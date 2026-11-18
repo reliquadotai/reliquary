@@ -103,7 +103,7 @@ def hold() -> None:
         _held = {}
 
 
-def flush(extra: dict, step: int | None) -> None:
+def flush(extra: dict, step: int | None) -> dict:
     """Send what ``hold`` collected and ``extra`` as one row at ``step``."""
     global _held
     held, _held = _held or {}, None
@@ -112,6 +112,7 @@ def flush(extra: dict, step: int | None) -> None:
         log_training_step(row, step)
     else:
         logger.info("telemetry step=%s %s", step, log_line(row))
+    return row
 
 
 def _plain(value: Any) -> Any:

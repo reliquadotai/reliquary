@@ -290,3 +290,35 @@ def test_a_retired_order_takes_no_new_trainer_pod(on):
         "executor_id": "pod-1", "token_sha256": "a" * 64, "model_id": "m", "model_revision": "r" * 40,
         "expires_at": 4_000_000_000, "scope": "trainer", "task_id": "order-train-t1"})
     assert answer.status_code == 409 and answer.json()["detail"] == "training_not_active"
+
+
+def test_training_profiles_and_outputs_share_hmac_and_registry_scope(on, monkeypatch):
+    profiles = on("GET", "/admin/v1/training/profiles")
+    assert profiles.status_code == 200
+    profile = next(p for p in profiles.json()["profiles"] if p["id"] == PROFILE)
+    assert profile["model"] and len(profile["revision"]) == 40
+    assert "reliquary_dapo_math_v1" in profile["environments"]
+    assert on.client.get("/admin/v1/training/profiles").status_code == 401
+    assert on("POST", "/admin/v1/training", _order()).status_code == 201
+    calls = []
+
+    class Store:
+        def outputs(self, task):
+            calls.append(task)
+            return {"schema": "reliquary/training-outputs/v1", "task_id": task}
+
+        def download(self, task, version, filename, **kwargs):
+            calls.append((task, version, filename))
+            if filename != "config.json":
+                raise KeyError(filename)
+            return {"task_id": task, "checkpoint": version, "filename": filename, "expires_at": 999}
+
+    monkeypatch.setattr("reliquary.shared.training_outputs.TrainingOutputsStore", Store)
+    assert on("GET", "/admin/v1/training/order-train-missing/outputs").status_code == 404
+    assert on("GET", "/admin/v1/training/foreign-task/outputs").status_code == 409
+    assert calls == []
+    assert on("GET", "/admin/v1/training/order-train-t1/outputs").json()["task_id"] == "order-train-t1"
+    path = "/admin/v1/training/order-train-t1/checkpoints/5/files/"
+    assert on("GET", path + "config.json").status_code == 200
+    assert on("GET", path + "absent.json").status_code == 404
+    assert on.client.get(path + "config.json").status_code == 401
