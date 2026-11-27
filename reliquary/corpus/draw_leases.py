@@ -100,6 +100,14 @@ class Lease:
                 "expires_at": self.expires_at}
 
 
+def _saved(lease: Lease) -> dict[str, Any]:
+    """A lease as written to the state file: ``q`` only when set, so an auction job's file is as before."""
+    row = asdict(lease)
+    if row["q"] is None:
+        del row["q"]
+    return row
+
+
 class DrawLeases:
     """The live leases of one draw job (``grant``, ``release``, ``refusal`` at submission, ``settle`` on accept)."""
 
@@ -211,7 +219,7 @@ class DrawLeases:
 
     def _encoded(self, leases: Mapping[str, Lease]) -> str:
         texts = self._texts
-        return ", ".join([texts.get(i) or texts.setdefault(i, json.dumps(asdict(lease)))
+        return ", ".join([texts.get(i) or texts.setdefault(i, json.dumps(_saved(lease)))
                           for i, lease in leases.items()])
 
     # -- bookkeeping ---------------------------------------------------------

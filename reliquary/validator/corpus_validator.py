@@ -816,7 +816,7 @@ def add_public_corpus_routes(app, routes) -> None:
 def build_corpus_jobs_app(*, jobs, store, records, tokenizer, verify_signature,
                           proof_chunk_tokens, prompt_job_for=None, vocab_size=None,
                           registration=None, contract=None,
-                          verify_skip_signature=None) -> FastAPI:
+                          verify_skip_signature=None, coldkey_of=None) -> FastAPI:
     """One app over one ``build_corpus_router`` per job (each with its own
     renderer, auditor queue and ban check); the registration gate is shared.
 
@@ -852,6 +852,7 @@ def build_corpus_jobs_app(*, jobs, store, records, tokenizer, verify_signature,
             auction=_auction_of(served),
             # A signed job's leases our sandbox failed: uncharged (set by `run_corpus_validator`).
             lease_fault=getattr(served, "lease_fault", None),
+            coldkey_of=coldkey_of,
         )
 
     def _auction_of(served):
@@ -864,12 +865,13 @@ def build_corpus_jobs_app(*, jobs, store, records, tokenizer, verify_signature,
         auditor = getattr(served, "auditor", None)
         built = []
         # Priced by contract: no audit card measured here, so its contracts hold their slots (no pacing), and no
-        # coldkey or outage signal (each hotkey its own operator; lapses charged as on an auction).
+        # outage signal (lapses charged as on an auction); coldkeys from the subnet registrations.
         auction = job_auction(getattr(served.entry, "params", None),
                               backlog=getattr(auditor, "audit_backlog", None),
                               state_path=state_path_for(str(served.entry.job_id)),
                               job=getattr(served, "job", None),
-                              remaining_tokens=lambda: built[0].progress_tokens() if built else None)
+                              remaining_tokens=lambda: built[0].progress_tokens() if built else None,
+                              coldkey_of=coldkey_of)
         built.append(auction)
         try:
             served.auction = auction          # one auction per job, whatever rebuilds its router
@@ -1551,6 +1553,7 @@ async def run_corpus_validator(*, wallet, netuid, signer_client, http_host, http
                                 proof_chunk_tokens=proof.chunk_tokens,
                                 vocab_size=vocab_size,
                                 registration=registered.reason if registered is not None else None,
+                                coldkey_of=registered.coldkey if registered is not None else None,
                                 contract=getattr(wiring[0].entry, "contract", None) if len(wiring) == 1 else None)
     routes_ref["routes"] = app.state.corpus_routes
     if sandbox_services is not None:

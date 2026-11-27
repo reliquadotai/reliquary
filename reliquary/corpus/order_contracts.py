@@ -1033,11 +1033,14 @@ class OrderContracts:
         while a window is open, its offers can deliver) and its median lease time."""
         q = self.q_avg()
         remaining = self.progress_tokens()
-        standing = self._standing.standing_offers(self._market) if self._phase == BIDDING else {}
+        with self._lock:
+            window = self._phase in (BIDDING, TOPUP)
+        # Read before this object's lock (the standing takes a file lock).
+        standing = self._standing.standing_offers(self._market) if window else {}
         with self._lock:
             slots = (sum(c.slots for c in self._contracts if c.state in LIVE_STATES)
                      + sum(w.capacity for w in self._waitlist))
-            if self._phase in (BIDDING, TOPUP):
+            if window:
                 # The window's close asks the demand before any contract exists: its offers are the supply.
                 slots += sum(cap for _, cap in self._bids.values())
                 slots += sum(int(cap) for hotkey, (_, cap) in standing.items() if hotkey not in self._bids)

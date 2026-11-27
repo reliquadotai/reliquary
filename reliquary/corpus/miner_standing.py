@@ -29,6 +29,8 @@ Q_LAMBDA = 1.0
 NEW_COLDKEY_SLOTS = 16
 CAP_FACTOR = 1.5
 
+STALE_ASK = "stale_ask"
+
 _DAY = 86400.0
 _PEAK_WINDOW = 7 * _DAY
 
@@ -45,7 +47,7 @@ def operator_id(hotkey: str, coldkey_of: Callable[[str], str | None] | None) -> 
 
 
 def _empty() -> dict:
-    return {"ops": {}, "peaks": {}, "reserved": {}, "offers": {}}
+    return {"ops": {}, "peaks": {}, "reserved": {}, "offers": {}, "posted": {}}
 
 
 class Standing:
@@ -189,13 +191,24 @@ class Standing:
                    and (hotkey is None or (len(row) > 3 and row[3] == hotkey)))
 
     # -- standing offers --
-    def post_standing(self, hotkey: str, op: str, market: str, price: float, capacity: int) -> None:
+    def post_standing(self, hotkey: str, op: str, market: str, price: float, capacity: int, *,
+                      issued_at: float | None = None) -> str | None:
+        """Post (capacity 0: withdraw) ``hotkey``'s standing offer. With ``issued_at``, a post not strictly newer
+        than the last one kept for (hotkey, market) is refused ``STALE_ASK``: a replayed or late older post never
+        revives a withdrawn offer."""
         with self._write() as data:
+            if issued_at is not None:
+                posted = data.setdefault("posted", {}).setdefault(market, {})
+                last = posted.get(hotkey)
+                if last is not None and float(issued_at) <= float(last):
+                    return STALE_ASK
+                posted[hotkey] = float(issued_at)
             book = data["offers"].setdefault(market, {})
             if capacity <= 0:
                 book.pop(hotkey, None)
             else:
                 book[hotkey] = [float(price), int(capacity), op]
+        return None
 
     def standing_offers(self, market: str) -> dict[str, tuple[float, int]]:
         return {hk: (p, c) for hk, (p, c, _op) in self._read()["offers"].get(market, {}).items()}

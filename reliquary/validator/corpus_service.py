@@ -2936,15 +2936,23 @@ def build_corpus_router(
             return []
         return [lease.to_wire() for lease in granted]
 
-    async def lease_corpus(request: CorpusLeaseRequest) -> CorpusLeaseResponse:
-        """A light lease on one of this draw job's free slots (``corpus.draw_leases``)."""
+    def _fresh(request) -> str | None:
+        """Why a signed single-use request is stale or replayed, else None (its nonce is not taken yet)."""
         now = time.time()
         if abs(now - request.issued_at) > LEASE_REQUEST_SKEW_SECONDS:
-            return _lease_refused("stale_request", {"now": int(now)})
+            return "stale_request"
         for nonce in [n for n, until in lease_nonces.items() if until <= now]:
             del lease_nonces[nonce]
-        if request.nonce in lease_nonces:
-            return _lease_refused("replayed_request")
+        return "replayed_request" if request.nonce in lease_nonces else None
+
+    def _take_nonce(request) -> None:
+        lease_nonces[request.nonce] = time.time() + 2 * LEASE_REQUEST_SKEW_SECONDS
+
+    async def lease_corpus(request: CorpusLeaseRequest) -> CorpusLeaseResponse:
+        """A light lease on one of this draw job's free slots (``corpus.draw_leases``)."""
+        stale = _fresh(request)
+        if stale is not None:
+            return _lease_refused(stale, {"now": int(time.time())} if stale == "stale_request" else None)
         refused = await _lease_gate(request)
         if refused is not None:
             return refused
@@ -2961,7 +2969,7 @@ def build_corpus_router(
                 if auction is not None:
                     auction.set_aside(request.miner_hotkey, until)
                 return _lease_refused(CorpusRejectReason.MINER_SUSPECT, {"suspect_until": int(until)})
-        lease_nonces[request.nonce] = now + 2 * LEASE_REQUEST_SKEW_SECONDS
+        _take_nonce(request)
         job = await _read_job_checked()
         if job is None:
             return _lease_refused(CorpusRejectReason.JOB_UNKNOWN, {"job_id": job_id})
@@ -2992,17 +3000,13 @@ def build_corpus_router(
             return CorpusAskResponse(accepted=False, reason=str(getattr(reason, "value", reason)),
                                      detail=detail or {})
 
-        now = time.time()
-        if abs(now - request.issued_at) > LEASE_REQUEST_SKEW_SECONDS:
-            return refused("stale_request", {"now": int(now)})
-        for nonce in [n for n, until in lease_nonces.items() if until <= now]:
-            del lease_nonces[nonce]
-        if request.nonce in lease_nonces:
-            return refused("replayed_request")
+        stale = _fresh(request)
+        if stale is not None:
+            return refused(stale, {"now": int(time.time())} if stale == "stale_request" else None)
         gated = await _lease_gate(request)
         if gated is not None:
             return refused(gated.reason, gated.detail)
-        lease_nonces[request.nonce] = now + 2 * LEASE_REQUEST_SKEW_SECONDS
+        _take_nonce(request)
         if auction is None:
             return refused("not_priced_by_auction")
         why = auction.post_ask(request.miner_hotkey, request.micro_alpha_per_mtoken / 1e6, request.capacity,
@@ -3012,25 +3016,14 @@ def build_corpus_router(
             return refused(why, auction.view(request.miner_hotkey) if _priced_by_contract(auction) else None)
         return CorpusAskResponse(accepted=True, reason="accepted", detail=auction.view(request.miner_hotkey))
 
-    def _fresh(request) -> str | None:
-        """Why a signed single-use request is stale or replayed, else None (its nonce is not taken yet)."""
-        now = time.time()
-        if abs(now - request.issued_at) > LEASE_REQUEST_SKEW_SECONDS:
-            return "stale_request"
-        for nonce in [n for n, until in lease_nonces.items() if until <= now]:
-            del lease_nonces[nonce]
-        return "replayed_request" if request.nonce in lease_nonces else None
-
-    def _take_nonce(request) -> None:
-        lease_nonces[request.nonce] = time.time() + 2 * LEASE_REQUEST_SKEW_SECONDS
-
     async def exit_corpus(request: CorpusExitRequest) -> CorpusAskResponse:
         """A hotkey leaves its contract on this job priced by contract, with notice (``OrderContracts.exit``)."""
         if not _priced_by_contract(auction):
             raise HTTPException(status_code=404, detail="not_contracted_pricing")
         stale = _fresh(request)
         if stale is not None:
-            return CorpusAskResponse(accepted=False, reason=stale, detail={"now": int(time.time())})
+            return CorpusAskResponse(accepted=False, reason=stale,
+                                     detail={"now": int(time.time())} if stale == "stale_request" else {})
         gated = await _lease_gate(request)
         if gated is not None:
             return CorpusAskResponse(accepted=False, reason=gated.reason, detail=gated.detail)
@@ -3050,11 +3043,11 @@ def build_corpus_router(
                                      detail=detail or {})
 
         spec = job if job is not None else await _read_job_checked()
-        if spec is None or market_key(spec) != request.market:
+        if not _priced_by_contract(auction) or spec is None or market_key(spec) != request.market:
             raise HTTPException(status_code=404, detail="unknown_market")
         stale = _fresh(request)
         if stale is not None:
-            return refused(stale, {"now": int(time.time())})
+            return refused(stale, {"now": int(time.time())} if stale == "stale_request" else None)
         if verify_lease_signature is None:
             return refused(CorpusRejectReason.SIGNATURE_UNVERIFIABLE)
         try:
@@ -3068,9 +3061,16 @@ def build_corpus_router(
             return refused(gated)
         _take_nonce(request)
         alpha = request.micro_alpha_per_mtoken / 1e6
-        await asyncio.to_thread(shared_standing().post_standing, request.miner_hotkey,
-                                operator_id(request.miner_hotkey, coldkey_of), request.market, alpha,
-                                request.capacity)
+
+        def post() -> str | None:
+            # The coldkey read may block; unknown, the hotkey is its own operator (as ``CorpusAuditor._operator``).
+            return shared_standing().post_standing(
+                request.miner_hotkey, operator_id(request.miner_hotkey, coldkey_of), request.market, alpha,
+                request.capacity, issued_at=request.issued_at)
+
+        if await asyncio.to_thread(post) is not None:
+            # Not newer than the offer kept for the market: a replay or a late older post.
+            raise HTTPException(status_code=409, detail="stale_ask")
         return CorpusAskResponse(accepted=True, reason="withdrawn" if request.capacity == 0 else "accepted",
                                  detail={"market": request.market, "price_alpha_per_mtoken": alpha,
                                          "capacity": request.capacity})
@@ -3466,11 +3466,12 @@ def build_corpus_jobs_router(routers: Mapping[str, APIRouter] | CorpusJobRoutes,
     async def standing_ask(request: CorpusStandingAskRequest) -> CorpusAskResponse:
         from reliquary.corpus.token_auction import market_key
 
-        # Any served job of the market checks the offer: it is kept for the market, not for that job.
+        # Any served contract job of the market checks the offer: it is kept for the market, not for that job.
         for job_id in sorted(routes.routers):
             if job_id not in routes.retired and market_key(routes.specs.get(job_id)) == request.market:
                 served = routes.routers[job_id]
-                if hasattr(served, "standing_ask_corpus"):
+                if (hasattr(served, "standing_ask_corpus")
+                        and _priced_by_contract(getattr(served, "auction", None))):
                     return await served.standing_ask_corpus(request)
         raise HTTPException(status_code=404, detail="unknown_market")
 

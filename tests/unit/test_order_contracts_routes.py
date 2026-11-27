@@ -211,13 +211,55 @@ def test_standing_ask_route_signed_and_withdrawn_with_zero(fake_r2, monkeypatch)
     book = miner_standing.shared_standing()
     assert book.standing_offers(MARKET) == {"5A": (pytest.approx(0.3), 4)}
     assert book._read()["offers"][MARKET]["5A"][2] == "coldkey:5COLD"
-    assert _standing(client, "5A", 0.3, 0).json()["reason"] == "withdrawn"
+    withdrawn = _signed(miner_hotkey="5A", market=MARKET, micro_alpha_per_mtoken=300_000, capacity=0)
+    withdrawn["issued_at"] += 1                       # newer than the post above
+    assert client.post("/corpus/asks", json=withdrawn).json()["reason"] == "withdrawn"
+    assert book.standing_offers(MARKET) == {}
+    # An older post sent again (a new nonce, so not a replay of the request): refused, the offer stays withdrawn.
+    late = _standing(client, "5A", 0.3, 4)
+    assert late.status_code == 409 and late.json()["detail"] == "stale_ask"
     assert book.standing_offers(MARKET) == {}
     unknown = _standing(client, "5A", 0.3, 4, market="org/Other|turn")
     assert unknown.status_code == 404 and unknown.json()["detail"] == "unknown_market"
-    body = _signed(miner_hotkey="5A", market=MARKET, micro_alpha_per_mtoken=1, capacity=1)
+    body = _signed(miner_hotkey="5B", market=MARKET, micro_alpha_per_mtoken=1, capacity=1)
     assert client.post("/corpus/asks", json=body).json()["accepted"] is True
     assert client.post("/corpus/asks", json=body).json()["reason"] == "replayed_request"
+
+
+def test_standing_asks_need_a_served_contract_job_on_the_market(fake_r2):
+    auction = TokenAuction(AuctionParams(ceiling=0.5 / 1e6 / EMISSION, miner_alpha_per_period=EMISSION))
+    client, _ = _app(fake_r2, auction, _Records())
+    answer = _standing(client, "5A", 0.3, 4)
+    assert answer.status_code == 404 and answer.json()["detail"] == "unknown_market"
+
+
+def test_contracts_on_a_real_order_demand_take_the_paced_slots():
+    from reliquary.corpus import lease_allocator as la
+    from reliquary.corpus.order_contracts import LEASE_NO_HISTORY_SECONDS
+
+    clock = Clock()
+    market = f"org/E2E-{secrets.token_hex(4)}|turn"
+    demand, bind = order_demand(job_id="e2e", market=market, audit=lambda: (1.0, 1.0),
+                                backlog_records=lambda: None, clock=clock)
+    contracts = OrderContracts(AuctionParams(ceiling=0.5 / 1e6 / EMISSION, miner_alpha_per_period=EMISSION),
+                               kind="order", job_id="e2e", market=market, demand=demand,
+                               standing=Standing(None, clock=clock), clock=clock, mean_tokens=90)
+    bind(contracts)
+    assert contracts.post_ask("5A", 0.2, 3) is None
+    assert contracts.post_ask("5B", 0.3, 3) is None
+    clock.now += 121
+    terms = contracts.admit("5A")
+    assert not isinstance(terms, str)
+    # A slot delivers 90 tokens per 900 s (no history yet); the card audits 1 token/s at q 1 and the queue stands
+    # at its target: 1 / 0.1 = 10 slots needed, capped by the card's share; 3 + 3 offered, all taken.
+    slot_rate = 90 / LEASE_NO_HISTORY_SECONDS
+    target = la.market_pace(market, clock).target("e2e")
+    needed = min(10, -(-target // slot_rate))
+    assert needed == 10                                # not the 64 initial leases: paced on the card
+    view = contracts.view()
+    assert view["budget"] == needed
+    assert contracts.view("5A")["contract"]["slots"] == 3
+    assert contracts.view("5B")["contract"]["slots"] == min(3, needed - 3)
 
 
 def test_exit_route(fake_r2):

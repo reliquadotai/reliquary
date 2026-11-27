@@ -137,3 +137,20 @@ def test_held_by_market_coldkey_and_hotkey(standing):
     assert standing.held("m", hotkey="h1") == 8
     assert standing.held("m", op="coldkey:A", hotkey="h2") == 4
     assert standing.free_slots("coldkey:A", "m", 20) == 8
+
+
+def test_a_replayed_older_post_never_revives_a_withdrawn_offer(tmp_path, clock):
+    from reliquary.corpus.miner_standing import STALE_ASK
+
+    a = Standing(tmp_path / "s.json", clock=clock)
+    b = Standing(tmp_path / "s.json", clock=clock)
+    assert a.post_standing("hk", "coldkey:A", "m", 0.5, 4, issued_at=100) is None
+    assert b.post_standing("hk", "coldkey:A", "m", 0.5, 0, issued_at=101) is None
+    # The first post replayed, through the other process: refused, the offer stays withdrawn.
+    assert a.post_standing("hk", "coldkey:A", "m", 0.5, 4, issued_at=100) == STALE_ASK
+    assert b.post_standing("hk", "coldkey:A", "m", 0.5, 4, issued_at=101) == STALE_ASK
+    assert a.standing_offers("m") == {} and b.standing_offers("m") == {}
+    assert a.post_standing("hk", "coldkey:A", "m", 0.4, 2, issued_at=102) is None
+    assert b.standing_offers("m") == {"hk": (0.4, 2)}
+    # Per (hotkey, market): another market keeps its own order.
+    assert b.post_standing("hk", "coldkey:A", "other", 0.4, 2, issued_at=50) is None
