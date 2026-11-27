@@ -53,6 +53,14 @@ logger = logging.getLogger(__name__)
 
 PRICING_PARAM = "pricing"
 PRICING_AUCTION = "auction"
+PRICING_CONTRACT = "contract"
+PRICING_MODES = (PRICING_AUCTION, PRICING_CONTRACT)
+CONTRACT_WINDOW_PARAM = "contract_window_seconds"
+AUDIT_COST_PARAM = "audit_cost_alpha_per_mtoken"
+CONTRACT_PARAMS = (CONTRACT_WINDOW_PARAM, AUDIT_COST_PARAM)
+CONTRACT_WINDOW_SECONDS = 120
+MIN_CONTRACT_WINDOW_SECONDS = 30
+MAX_CONTRACT_WINDOW_SECONDS = 3600
 INITIAL_LEASES_PARAM = "auction_initial_leases"
 BACKLOG_LOW_PARAM = "auction_backlog_low"
 BACKLOG_HIGH_PARAM = "auction_backlog_high"
@@ -189,15 +197,40 @@ def _whole(params: Mapping, name: str, default: int, low: int, high: int) -> int
     return int(float(value))
 
 
-def auction_params(params: Mapping | None) -> AuctionParams | None:
-    """The auction of a job's registry params; None when the job is not priced by auction. Raises ``ValueError``
-    on an auction declared without a price ceiling or with bad settings (``task_registry`` refuses them)."""
-    from reliquary.validator.corpus_periods import MAX_PRICE_EMISSION_PARAM, max_price
-
+def pricing_mode(params: Mapping | None) -> str | None:
+    """A job's pricing mode (``auction`` or ``contract``), None when it declares none; ``ValueError`` otherwise."""
     if not isinstance(params, Mapping) or params.get(PRICING_PARAM) is None:
         return None
-    if params[PRICING_PARAM] != PRICING_AUCTION:
-        raise ValueError(f"unknown pricing {params[PRICING_PARAM]!r}")
+    mode = params[PRICING_PARAM]
+    if mode not in PRICING_MODES:
+        raise ValueError(f"unknown pricing {mode!r}")
+    return mode
+
+
+def contract_window_seconds(params: Mapping | None) -> int:
+    """The length of a contract window (``contract_window_seconds``, default 120, within [30, 3600])."""
+    return _whole(params or {}, CONTRACT_WINDOW_PARAM, CONTRACT_WINDOW_SECONDS,
+                  MIN_CONTRACT_WINDOW_SECONDS, MAX_CONTRACT_WINDOW_SECONDS)
+
+
+def audit_cost_share(params: Mapping | None, ap: "AuctionParams") -> float:
+    """The audit cost a contract pays out of its price, as a pool share per token (0 when none is declared)."""
+    value = (params or {}).get(AUDIT_COST_PARAM)
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not math.isfinite(float(value)) or float(value) < 0:
+        raise ValueError(f"{AUDIT_COST_PARAM} must be a non-negative number")
+    return ap.share_of(float(value))
+
+
+def auction_params(params: Mapping | None) -> AuctionParams | None:
+    """The auction of a job's registry params (either pricing mode); None when the job declares no pricing. Raises
+    ``ValueError`` on a pricing declared without a price ceiling or with bad settings (``task_registry`` refuses
+    them)."""
+    from reliquary.validator.corpus_periods import MAX_PRICE_EMISSION_PARAM, max_price
+
+    if pricing_mode(params) is None:
+        return None
     ceiling = max_price(params)
     emission = params.get(MAX_PRICE_EMISSION_PARAM)
     if ceiling is None or emission is None:

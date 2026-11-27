@@ -165,7 +165,7 @@ def _validate_token_price(entry: TaskEntry) -> None:
         raise RegistryError(f"task {entry.task_id!r} price ceiling misses {', '.join(missing)}")
     # An async RL task takes a ceiling only as its auction's (``rl_auction``): its price multiplier has its own.
     rl_auction = (entry.mechanism in (MECHANISM_RL_DISCOVERED_PRICE, MECHANISM_SERVICE_RL)
-                  and entry.params.get("pricing") == "auction")
+                  and _pricing_mode_or_none(entry.params) is not None)
     if (not (entry.mechanism == MECHANISM_CORPUS_GENERATION or rl_auction)
             or entry.params.get("settlement") != SETTLEMENT_PERIOD_EMA):
         raise RegistryError(f"task {entry.task_id!r}: a price ceiling applies to a corpus task, or an async RL "
@@ -210,13 +210,24 @@ def _validate_token_price(entry: TaskEntry) -> None:
             raise RegistryError(f"task {entry.task_id!r} prices input tokens at 0 USD")
 
 
+def _pricing_mode_or_none(params) -> str | None:
+    from reliquary.corpus.token_auction import pricing_mode
+
+    try:
+        return pricing_mode(params)
+    except ValueError:
+        return None
+
+
 def _validate_pricing(entry: TaskEntry) -> None:
-    """A job priced by auction (``corpus.token_auction``): a corpus or async RL task settled by period, with a price
-    ceiling (an RL task: ``rl_auction``, one auction per env)."""
-    from reliquary.corpus.token_auction import AUCTION_PARAMS, PRICING_PARAM, auction_params
+    """A job priced by auction or contract (``corpus.token_auction``): a corpus or async RL task settled by period,
+    with a price ceiling (an RL task: ``rl_auction``, one auction per env)."""
+    from reliquary.corpus.token_auction import (
+        AUCTION_PARAMS, CONTRACT_PARAMS, PRICING_PARAM, audit_cost_share, auction_params, contract_window_seconds,
+    )
     from reliquary.validator.rl_auction import LAG_TARGET_PARAM, lag_target
 
-    declared = [f for f in (*AUCTION_PARAMS, LAG_TARGET_PARAM) if f in entry.params]
+    declared = [f for f in (*AUCTION_PARAMS, *CONTRACT_PARAMS, LAG_TARGET_PARAM) if f in entry.params]
     if not declared:
         return
     if PRICING_PARAM not in entry.params:
@@ -229,7 +240,9 @@ def _validate_pricing(entry: TaskEntry) -> None:
     if LAG_TARGET_PARAM in entry.params and not rl:
         raise RegistryError(f"task {entry.task_id!r}: {LAG_TARGET_PARAM} applies to an RL task")
     try:
-        auction_params(entry.params)
+        declared_auction = auction_params(entry.params)
+        contract_window_seconds(entry.params)
+        audit_cost_share(entry.params, declared_auction)
         if rl:
             lag_target(entry.params)
     except (TypeError, ValueError) as exc:
@@ -541,7 +554,7 @@ def set_cap(
 
     ``cap`` None keeps the cap. ``token_price`` (``corpus_periods.price_params``)
     sets a period task's price ceiling, None removes it, omitted keeps it.
-    ``pricing`` (``corpus.token_auction``: ``{"pricing": "auction", ...}``) prices it by auction, None removes the
+    ``pricing`` (``corpus.token_auction``: ``{"pricing": "auction" | "contract", ...}``) prices it by auction or contract, None removes the
     auction, omitted keeps it. A serving validator reads it when it wires the job.
 
     The contract and its digest stay as they are: a cap is what the task may
@@ -608,12 +621,12 @@ def set_cap(
             params.update({f: float(token_price[f]) for f in MAX_PRICE_PARAMS})
             params.update({f: float(token_price[f]) for f in optional if f in token_price})
     if pricing is not KEEP:
-        from reliquary.corpus.token_auction import AUCTION_PARAMS
+        from reliquary.corpus.token_auction import AUCTION_PARAMS, CONTRACT_PARAMS
 
-        for field in AUCTION_PARAMS:
+        for field in (*AUCTION_PARAMS, *CONTRACT_PARAMS):
             params.pop(field, None)
         if pricing is not None:
-            params.update({f: pricing[f] for f in AUCTION_PARAMS if f in pricing})
+            params.update({f: pricing[f] for f in (*AUCTION_PARAMS, *CONTRACT_PARAMS) if f in pricing})
     updated = {**entries, task_id: replace(entry, params=params)}
     validate_registry(updated)
     return updated

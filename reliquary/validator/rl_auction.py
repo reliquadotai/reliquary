@@ -27,7 +27,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from reliquary.corpus.token_auction import (
-    PRICING_AUCTION, PRICING_PARAM, AuctionParams, Terms, TokenAuction, auction_params, state_path_for,
+    PRICING_MODES, PRICING_PARAM, AuctionParams, Terms, TokenAuction, auction_params, state_path_for,
 )
 
 LAG_TARGET_PARAM = "rl_auction_lag_target"
@@ -47,7 +47,7 @@ YIELD_FLOOR = 0.1
 
 
 def rl_auction_declared(params: Mapping | None) -> bool:
-    return isinstance(params, Mapping) and params.get(PRICING_PARAM) == PRICING_AUCTION
+    return isinstance(params, Mapping) and params.get(PRICING_PARAM) in PRICING_MODES
 
 
 def lag_target(params: Mapping | None) -> int:
@@ -68,7 +68,7 @@ def env_budget(share: float, batch_groups: int, lag: int, buffered: int, trainab
 
 def auction_settings(params: Mapping, targets: Mapping[str, float], *, batch_groups: int) -> dict | None:
     """The registry params an RL auction reads (pricing, the ceiling and its emission, the lag target), checked;
-    None when the task is not priced by auction. ValueError on a bad declaration."""
+    None when the task is not priced by auction or contract. ValueError on a bad declaration."""
     from reliquary.validator.corpus_periods import MAX_PRICE_PARAMS
 
     if not rl_auction_declared(params):

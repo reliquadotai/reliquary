@@ -914,7 +914,12 @@ def tasks_set_cap(
     pricing: str = typer.Option(
         None, "--pricing",
         help="'auction': price the draw job by its miners' asks under the ceiling (corpus.token_auction); "
-             "'none': remove the auction. A serving validator applies it when it wires the job",
+             "'contract': price it by fixed-term contracts under the ceiling; "
+             "'none': remove the pricing. A serving validator applies it when it wires the job",
+    ),
+    contract_window_seconds: int = typer.Option(
+        None, "--contract-window-seconds",
+        help="With --pricing contract: the length of a contract window (default 120, within 30-3600)",
     ),
     auction_initial_leases: int = typer.Option(
         None, "--auction-initial-leases",
@@ -992,18 +997,27 @@ def tasks_set_cap(
     auction = {}
     if pricing is not None:
         from reliquary.corpus.token_auction import (
-            BACKLOG_HIGH_PARAM, BACKLOG_LOW_PARAM, INITIAL_LEASES_PARAM, PRICING_AUCTION, PRICING_PARAM,
+            BACKLOG_HIGH_PARAM, BACKLOG_LOW_PARAM, CONTRACT_WINDOW_PARAM, INITIAL_LEASES_PARAM, PRICING_AUCTION,
+            PRICING_CONTRACT, PRICING_PARAM,
         )
 
-        if pricing not in (PRICING_AUCTION, "none"):
-            typer.echo("error: --pricing is 'auction' or 'none'", err=True)
+        if pricing not in (PRICING_AUCTION, PRICING_CONTRACT, "none"):
+            typer.echo("error: --pricing is 'auction', 'contract' or 'none'", err=True)
             raise typer.Exit(code=1)
-        declared = {PRICING_PARAM: PRICING_AUCTION}
+        if contract_window_seconds is not None and pricing != PRICING_CONTRACT:
+            typer.echo("error: --contract-window-seconds needs --pricing contract", err=True)
+            raise typer.Exit(code=1)
+        declared = {PRICING_PARAM: pricing}
+        if contract_window_seconds is not None:
+            declared[CONTRACT_WINDOW_PARAM] = int(contract_window_seconds)
         for name, value in ((INITIAL_LEASES_PARAM, auction_initial_leases), (BACKLOG_LOW_PARAM, auction_backlog_low),
                             (BACKLOG_HIGH_PARAM, auction_backlog_high)):
             if value is not None:
                 declared[name] = int(value)
-        auction = {"pricing": declared if pricing == PRICING_AUCTION else None}
+        auction = {"pricing": declared if pricing != "none" else None}
+    elif contract_window_seconds is not None:
+        typer.echo("error: --contract-window-seconds needs --pricing contract", err=True)
+        raise typer.Exit(code=1)
     elif any(v is not None for v in (auction_initial_leases, auction_backlog_low, auction_backlog_high)):
         typer.echo("error: the --auction-* options need --pricing auction", err=True)
         raise typer.Exit(code=1)
@@ -1035,8 +1049,8 @@ def tasks_set_cap(
     elif priced:
         typer.echo(_describe_token_price(task_id, priced["token_price"], source))
     if auction:
-        typer.echo(f"task {task_id} is " + ("priced by auction under its ceiling" if auction["pricing"]
-                                             else "no longer priced by auction")
+        typer.echo(f"task {task_id} is " + (f"priced by {auction['pricing']['pricing']} under its ceiling"
+                                             if auction["pricing"] else "no longer priced by auction or contract")
                    + "; serving validators apply it when they wire the job")
 
 
