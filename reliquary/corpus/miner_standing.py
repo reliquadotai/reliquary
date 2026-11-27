@@ -171,17 +171,22 @@ class Standing:
         peak = max((s for t, s in days if t > now - _PEAK_WINDOW), default=0)
         return max(NEW_COLDKEY_SLOTS, math.ceil(CAP_FACTOR * peak))
 
-    def reserve(self, op: str, market: str, contract_id: str, slots: int) -> None:
+    def reserve(self, op: str, market: str, contract_id: str, slots: int, *, hotkey: str | None = None) -> None:
         with self._write() as data:
-            data["reserved"][contract_id] = [op, market, int(slots)]
+            data["reserved"][contract_id] = [op, market, int(slots)] + ([hotkey] if hotkey else [])
 
     def release(self, contract_id: str) -> None:
         with self._write() as data:
             data["reserved"].pop(contract_id, None)
 
     def free_slots(self, op: str, market: str, declared: int) -> int:
-        used = sum(s for o, m, s in self._read()["reserved"].values() if o == op and m == market)
-        return max(0, int(declared) - used)
+        return max(0, int(declared) - self.held(market, op=op))
+
+    def held(self, market: str, *, op: str | None = None, hotkey: str | None = None) -> int:
+        """Slots reserved on ``market`` by live contracts, of ``op`` and/or ``hotkey`` when given."""
+        return sum(row[2] for row in self._read()["reserved"].values()
+                   if row[1] == market and (op is None or row[0] == op)
+                   and (hotkey is None or (len(row) > 3 and row[3] == hotkey)))
 
     # -- standing offers --
     def post_standing(self, hotkey: str, op: str, market: str, price: float, capacity: int) -> None:

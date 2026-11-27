@@ -125,3 +125,15 @@ def test_unreadable_file_aborts_mutation_and_is_left_alone(tmp_path, clock):
         s.committed("coldkey:A", 1e6)
     assert path.read_bytes() == b"{not json"
     assert s.reliability("coldkey:A") == pytest.approx(0.8)  # reads keep working
+
+
+def test_held_by_market_coldkey_and_hotkey(standing):
+    standing.reserve("coldkey:A", "m", "j1:h1:0", 8, hotkey="h1")
+    standing.reserve("coldkey:A", "m", "j2:h2:0", 4, hotkey="h2")
+    standing.reserve("coldkey:A", "other", "j3:h1:0", 2, hotkey="h1")
+    standing.reserve("coldkey:B", "m", "j4:x:0", 3)
+    assert standing.held("m") == 15
+    assert standing.held("m", op="coldkey:A") == 12
+    assert standing.held("m", hotkey="h1") == 8
+    assert standing.held("m", op="coldkey:A", hotkey="h2") == 4
+    assert standing.free_slots("coldkey:A", "m", 20) == 8

@@ -126,10 +126,22 @@ def test_second_window_sees_only_free_capacity():
     close_window(first, clock)
     assert first.view("A1")["contract"]["slots"] == 10
     second.tick()
-    assert second.view("A2")["contract"]["slots"] == 2           # 12 declared, 10 held elsewhere
-    assert second.view("B")["contract"]["slots"] == 8
+    assert second.view("A2")["contract"]["slots"] == 6           # its own 12 free; the coldkey's cap 16 - 10
+    assert second.view("B")["contract"]["slots"] == 4
     first.end()
-    assert standing.free_slots("coldkey:ck", "m", 12) == 10
+    assert standing.held("m", op="coldkey:ck") == 6
+
+
+def test_same_hotkey_second_window_sees_only_its_free_gpus():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    first, _, _, _ = make_contracts(slots=10, clock=clock, standing=standing, job_id="j1")
+    second, _, _, _ = make_contracts(slots=10, clock=clock, standing=standing, job_id="j2")
+    first.post_ask("A", 0.1, 12)
+    second.post_ask("A", 0.1, 12)
+    close_window(first, clock)
+    second.tick()
+    assert second.view("A")["contract"]["slots"] == 2            # 12 declared, 10 held in the first task
 
 
 def test_pays_own_offer():
@@ -295,8 +307,22 @@ def test_two_hotkeys_of_one_coldkey_across_two_windows():
     close_window(first, clock)
     assert first.view("H1")["contract"]["slots"] == 8 and first.view("H2")["contract"] is None
     second.tick()
-    assert second.view("H1")["contract"]["slots"] == 8          # 16 declared, 8 held in the first task
-    assert second.view("H2")["contract"] is None and second.view("H2")["waitlisted"] is True
+    assert second.view("H1")["contract"] is None                # its 8 are held in the first task
+    assert second.view("H2")["contract"]["slots"] == 8          # the coldkey's cap: 16 - 8
+
+
+def test_sibling_holding_elsewhere_leaves_a_hotkey_its_own_gpus():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    coldkey = {"H1": "ck", "H2": "ck"}.get
+    first, _, _, _ = make_contracts(slots=8, clock=clock, standing=standing, coldkey_of=coldkey, job_id="j1")
+    second, _, _, _ = make_contracts(slots=8, clock=clock, standing=standing, coldkey_of=coldkey, job_id="j2")
+    first.post_ask("H1", 0.1, 8)
+    second.post_ask("H2", 0.1, 8)
+    close_window(first, clock)
+    second.tick()
+    assert second.view("H2")["contract"]["slots"] == 8
+    assert standing.held("m", op="coldkey:ck") == 16
 
 
 def test_new_coldkey_cap_shared_across_tasks():

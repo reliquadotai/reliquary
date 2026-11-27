@@ -95,8 +95,9 @@ def lease_q(standing: Standing, op: str, hotkey: str, order_q: float, held_of) -
 def select(candidates: list[Candidate], needed: int, standing: Standing, *, market: str, order_q: float,
            audit_cost: float, kind: str, held_of=None) -> tuple[list[Contract], list[Candidate]]:
     """Rank by ``price * (2 - r) + q * audit_cost`` (q = 0 for RL) and contract the cheapest until ``needed`` slots
-    are covered, the last one maybe in part. Each takes at most its capacity; a coldkey's hotkeys share its cap and
-    its declared capacity (the sum of theirs here), both net of the slots it holds in other contracts. Pure: the contracts come back without id or start
+    are covered, the last one maybe in part. A hotkey's capacity is its own GPUs: it takes at most that, net of
+    what it holds in other contracts on the market; a coldkey's cap is shared by its hotkeys, net of what the
+    coldkey holds in other contracts and of what its other hotkeys take here. Pure: the contracts come back without id or start
     (the caller writes and reserves them); the rest is the waitlist, in ranking order."""
     def adjusted(c: Candidate) -> float:
         q = lease_q(standing, c.operator, c.hotkey, order_q, held_of) if kind == "order" else 0.0
@@ -105,22 +106,18 @@ def select(candidates: list[Candidate], needed: int, standing: Standing, *, mark
     ranked = sorted(candidates, key=lambda c: (adjusted(c), c.hotkey))
     chosen: list[Contract] = []
     waitlist: list[Candidate] = []
-    declared: collections.Counter = collections.Counter()
-    for cand in candidates:
-        declared[cand.operator] += cand.capacity
-    cap_left = {op: standing.free_slots(op, market, standing.cap_slots(op, market)) for op in declared}
-    free_left = {op: standing.free_slots(op, market, total) for op, total in declared.items()}
+    cap_left = {op: standing.cap_slots(op, market) - standing.held(market, op=op)
+                for op in {c.operator for c in candidates}}
     left = max(0, int(needed))
     for cand in ranked:
         if left > 0:
             op = cand.operator
-            usable = min(cand.capacity, cap_left[op], free_left[op])
+            usable = min(cand.capacity - standing.held(market, hotkey=cand.hotkey), cap_left[op])
             if usable > 0:
                 slots = min(usable, left)
                 chosen.append(Contract("", cand.hotkey, cand.operator, cand.price, slots, 0.0, "active",
                                        allowance=slots))
                 cap_left[op] -= slots
-                free_left[op] -= slots
                 left -= slots
                 continue
         waitlist.append(cand)
@@ -256,7 +253,8 @@ class OrderContracts:
     def _write_contract(self, contract: Contract, now: float) -> Contract:
         written = replace(contract, contract_id=f"{self._job}:{contract.hotkey}:{self._serial}", started_at=now)
         self._serial += 1
-        self._standing.reserve(written.operator, self._market, written.contract_id, written.slots)
+        self._standing.reserve(written.operator, self._market, written.contract_id, written.slots,
+                               hotkey=written.hotkey)
         self._contracts.append(written)
         return written
 
@@ -530,7 +528,8 @@ class OrderContracts:
             # The standing may be a fresh one (kept in memory): hold the live contracts' slots again.
             for contract in self._contracts:
                 if contract.state in LIVE_STATES:
-                    self._standing.reserve(contract.operator, self._market, contract.contract_id, contract.slots)
+                    self._standing.reserve(contract.operator, self._market, contract.contract_id, contract.slots,
+                                           hotkey=contract.hotkey)
 
     def _load(self) -> None:
         if self._state_path is None or not self._state_path.exists():
