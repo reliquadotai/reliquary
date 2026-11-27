@@ -44,6 +44,8 @@ _RECORD_FIELDS = frozenset({
     "rendered_prompt", "received_at", "token_count", "completions",
 })
 _LEASE_FIELDS = frozenset({"lease_price", "lease_debit"})
+# A job priced by contract: the audit share its lease was granted at, in (0, 1]; optional beside the pair.
+LEASE_Q = "lease_q"
 # A single-turn record's prompt length in the job's tokens (absent on older
 # records and on episodes): what an input-priced ceiling pays for.
 PROMPT_TOKEN_COUNT = "prompt_token_count"
@@ -121,10 +123,13 @@ def _record_identity(job_id, submission_id, record) -> None:
         CorpusTrajectory,
     )
 
-    lease_keys = (set(record) - _RECORD_FIELDS - {PROMPT_TOKEN_COUNT}
+    lease_keys = (set(record) - _RECORD_FIELDS - {PROMPT_TOKEN_COUNT, LEASE_Q}
                   if isinstance(record, Mapping) else set())
     if (not isinstance(record, Mapping)
-            or set(record) - lease_keys - {PROMPT_TOKEN_COUNT} != _RECORD_FIELDS
+            or set(record) - lease_keys - {PROMPT_TOKEN_COUNT, LEASE_Q} != _RECORD_FIELDS
+            or (LEASE_Q in record and (
+                type(record[LEASE_Q]) not in (int, float) or not math.isfinite(record[LEASE_Q])
+                or not 0 < record[LEASE_Q] <= 1))
             or (PROMPT_TOKEN_COUNT in record and (
                 record.get("schema") != RECORD_SCHEMA_V1
                 or type(record[PROMPT_TOKEN_COUNT]) is not int or record[PROMPT_TOKEN_COUNT] < 0))
@@ -267,6 +272,8 @@ _META_KEYS = {
     # A job priced by auction (``corpus.token_auction``): the lease's price per token and the debt taken back.
     "lease_price": re.compile(rb'"lease_price":(-?[0-9][0-9.eE+-]*)'),
     "lease_debit": re.compile(rb'"lease_debit":(-?[0-9][0-9.eE+-]*)'),
+    # A job priced by contract (``corpus.order_contracts``): its lease's audit share.
+    LEASE_Q: re.compile(rb'"lease_q":(-?[0-9][0-9.eE+-]*)'),
 }
 
 
@@ -274,7 +281,7 @@ def _lease_terms(found: Mapping) -> dict:
     """The lease terms of a record's metadata, present only on a job priced by auction,
     and its prompt token count, present only when the record holds one."""
     terms = {}
-    for name in ("lease_price", "lease_debit"):
+    for name in ("lease_price", "lease_debit", LEASE_Q):
         value = found.get(name)
         if value is not None:
             terms[name] = float(value)

@@ -862,10 +862,15 @@ def build_corpus_jobs_app(*, jobs, store, records, tokenizer, verify_signature,
         if getattr(served, "auction", None) is not None:
             return served.auction
         auditor = getattr(served, "auditor", None)
+        built = []
+        # Priced by contract: no audit card measured here, so its contracts hold their slots (no pacing), and no
+        # coldkey or outage signal (each hotkey its own operator; lapses charged as on an auction).
         auction = job_auction(getattr(served.entry, "params", None),
                               backlog=getattr(auditor, "audit_backlog", None),
                               state_path=state_path_for(str(served.entry.job_id)),
-                              job=getattr(served, "job", None))
+                              job=getattr(served, "job", None),
+                              remaining_tokens=lambda: built[0].progress_tokens() if built else None)
+        built.append(auction)
         try:
             served.auction = auction          # one auction per job, whatever rebuilds its router
         except AttributeError:

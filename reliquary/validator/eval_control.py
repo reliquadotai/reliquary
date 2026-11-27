@@ -2685,7 +2685,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
             lease_fault=_lease_fault_of(w),
             # Held by this control for its audit (a restart's seed, a judge down): no lease runs out meanwhile.
             lease_held=functools.partial(routes.lease_clock_stopped, str(w.entry.job_id)),
-            episode_intake=getattr(w, "episode_intake", None))
+            episode_intake=getattr(w, "episode_intake", None), coldkey_of=operator_of)
         w.sync_lease_clock = router.sync_lease_clock
         return router
 
@@ -2702,15 +2702,41 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
     def _auction_of(w):
         """The job's token auction when its entry prices it so (``corpus.token_auction``), its leases opened by
         what waits for the audit: the auditor's queue and the batches sent to executors."""
-        from reliquary.corpus.token_auction import job_auction, state_path_for
+        from reliquary.corpus.token_auction import (
+            PRICING_CONTRACT, job_auction, market_key, pricing_mode, state_path_for,
+        )
 
         if not hasattr(w, "auction"):
             job_id = str(w.entry.job_id)
-            w.auction = job_auction(
-                getattr(w.entry, "params", None),
-                backlog=lambda: w.auditor.audit_backlog() + dispatcher.pending_items(job_id),
-                state_path=state_path_for(job_id), job=getattr(w, "job", None))
+            params = getattr(w.entry, "params", None)
             job = getattr(w, "job", None)
+
+            def backlog():
+                return w.auditor.audit_backlog() + dispatcher.pending_items(job_id)
+
+            try:
+                contract = pricing_mode(params) == PRICING_CONTRACT
+            except ValueError:
+                contract = False                                # ``job_auction`` logs and refuses it
+            if not contract:
+                w.auction = job_auction(params, backlog=backlog, state_path=state_path_for(job_id), job=job)
+            else:
+                from reliquary.corpus.order_contracts import order_demand
+
+                card = None if job is None else (job.checkpoint_repo, job.checkpoint_revision)
+                # The order's slots follow its model's audit card, at its share of the card (``MarketPace``).
+                demand, bind = order_demand(
+                    job_id=job_id, market=market_key(job),
+                    audit=None if card is None else (lambda: dispatcher.audit_pace(card)),
+                    backlog_records=backlog)
+                w.auction = job_auction(
+                    params, backlog=backlog, state_path=state_path_for(job_id), job=job, demand=demand,
+                    coldkey_of=operator_of, order_q=float(params.get("audit_q") or 1.0),
+                    remaining_tokens=lambda: w.auction.progress_tokens(),
+                    # Its leases' clock stopped by this control (a restart's seed, a judge down): our outage.
+                    outage=functools.partial(routes.lease_clock_stopped, job_id))
+                if w.auction is not None:
+                    bind(w.auction)
             if w.auction is not None and w.auction.measures and job is not None:
                 # The merit order fills what the model's audit cards verify, at the share this job audits.
                 model = (job.checkpoint_repo, job.checkpoint_revision)

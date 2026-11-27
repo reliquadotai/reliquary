@@ -343,6 +343,34 @@ class CorpusAskRequest(BaseModel):
     swap: bool | None = None
 
 
+class CorpusStandingAskRequest(BaseModel):
+    """A hotkey's signed standing offer on a market (``token_auction.market_key``) of jobs priced by contract:
+    counted as its bid in every window it posts nothing in, until replaced; ``capacity`` 0 withdraws it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    miner_hotkey: str = Field(min_length=1, max_length=64)
+    market: str = Field(min_length=1, max_length=512)
+    micro_alpha_per_mtoken: int = Field(ge=1, le=10**15)
+    capacity: int = Field(ge=0, le=10_000)
+    issued_at: int = Field(ge=0)
+    nonce: str = Field(pattern=r"^[0-9a-f]{32}$")
+    signature: str = Field(min_length=1, max_length=256)
+
+
+class CorpusExitRequest(BaseModel):
+    """A hotkey's signed exit from its contract on a job priced by contract: no new lease from now, its held ones
+    finish, and its slots are refilled after the notice."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(min_length=1, max_length=256)
+    miner_hotkey: str = Field(min_length=1, max_length=64)
+    issued_at: int = Field(ge=0)
+    nonce: str = Field(pattern=r"^[0-9a-f]{32}$")
+    signature: str = Field(min_length=1, max_length=256)
+
+
 class CorpusAskResponse(BaseModel):
     """``accepted`` with the job's auction view in ``detail``; else ``reason``."""
 

@@ -46,8 +46,12 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from reliquary.corpus import lease_allocator as la
+
+if TYPE_CHECKING:
+    from reliquary.corpus.order_contracts import OrderContracts
 
 logger = logging.getLogger(__name__)
 
@@ -971,15 +975,37 @@ def state_path_for(job_id: str) -> Path | None:
 
 def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | None = None,
                 clock: Callable[[], float] = time.time, mean_tokens: float = 1000.0,
-                state_path: str | os.PathLike | None = None, job=None) -> TokenAuction | None:
+                state_path: str | os.PathLike | None = None, job=None, demand=None,
+                coldkey_of: Callable[[str], str | None] | None = None, order_q: float = 1.0,
+                remaining_tokens: Callable[[], float | None] | None = None,
+                outage: Callable[[], bool] | None = None) -> TokenAuction | OrderContracts | None:
     """The auction a job's registry params declare, or None (an invalid declaration is logged and not run: the
-    registry refuses it, so this only guards an older registry read). ``job``: its spec, which names its market."""
+    registry refuses it, so this only guards an older registry read). ``job``: its spec, which names its market.
+    ``pricing: contract`` gets ``OrderContracts`` on ``demand`` (``order_demand``; none: no measure, the initial
+    leases), the coldkeys of ``coldkey_of``, the audit share ``order_q`` and ``outage`` (ours: never charged)."""
     try:
         declared = auction_params(params)
+        contract = pricing_mode(params) == PRICING_CONTRACT
+        if contract:
+            window = contract_window_seconds(params)
+            audit_cost = audit_cost_share(params, declared)
     except ValueError:
         logger.exception("token auction: invalid pricing params; the job is not priced by auction")
         return None
     if declared is None:
         return None
+    job_id = str(getattr(job, "job_id", None) or "job")
+    if contract:
+        from reliquary.corpus.contract_demand import OrderDemand
+        from reliquary.corpus.miner_standing import shared_standing
+        from reliquary.corpus.order_contracts import OrderContracts
+
+        if demand is None:
+            demand = OrderDemand(audit=lambda: None, backlog_tokens=lambda: None, q_avg=lambda: 1.0,
+                                 slot_rate=lambda: None, clock=clock)
+        return OrderContracts(declared, kind="order", job_id=job_id, market=market_key(job) or job_id,
+                              demand=demand, standing=shared_standing(), coldkey_of=coldkey_of, order_q=order_q,
+                              audit_cost=audit_cost, window_seconds=window, remaining_tokens=remaining_tokens,
+                              outage=outage, clock=clock, mean_tokens=mean_tokens, state_path=state_path)
     return TokenAuction(declared, clock=clock, backlog=backlog, mean_tokens=mean_tokens, state_path=state_path,
-                        market_name=market_key(job), job_id=str(getattr(job, "job_id", None) or "job"))
+                        market_name=market_key(job), job_id=job_id)

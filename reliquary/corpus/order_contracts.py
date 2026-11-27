@@ -27,7 +27,8 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Callable, Literal, Mapping
 
-from reliquary.corpus.contract_demand import Demand
+from reliquary.corpus import lease_allocator as la
+from reliquary.corpus.contract_demand import Demand, OrderDemand
 from reliquary.corpus.miner_standing import Standing, operator_id
 from reliquary.corpus.token_auction import (
     ALLOWANCE_FULL,
@@ -333,15 +334,16 @@ class OrderContracts:
 
     # -- pacing -----------------------------------------------------------------
 
-    def _slot_rate(self, contract: Contract) -> float:
+    def _slot_rate(self, contract: Contract | None = None) -> float:
         """Tokens per lease-second on ``contract``'s deliveries; the task's median before it has
-        ``LEASE_HISTORY_NEEDED``, and a mean record per no-history lease before anyone has."""
+        ``LEASE_HISTORY_NEEDED`` (or without ``contract``), and a mean record per no-history lease before anyone
+        has."""
         def measured(c: Contract) -> float | None:
             if c.deliveries < LEASE_HISTORY_NEEDED or c.lease_seconds <= 0:
                 return None
             return c.delivered_tokens / c.lease_seconds
 
-        own = measured(contract)
+        own = None if contract is None else measured(contract)
         if own is not None:
             return own
         rates = [r for r in map(measured, self._contracts) if r is not None]
@@ -1007,6 +1009,53 @@ class OrderContracts:
                     price_alpha_per_mtoken=None if contract is None else alpha(contract.price))
             return view
 
+    # -- the order's pace (``order_demand``) ------------------------------------
+
+    def slot_rate(self) -> float:
+        """Tokens per second one lease slot of this task delivers."""
+        with self._lock:
+            return self._slot_rate()
+
+    def q_avg(self) -> float:
+        """The live contracts' audit share, weighted by their delivered tokens (their slots before any); 1 with
+        none, or on RL."""
+        with self._lock:
+            rows = [(c.hotkey, c.operator, c.delivered_tokens or float(c.slots))
+                    for c in self._contracts if c.state in LIVE_STATES]
+        total = sum(w for _, _, w in rows)
+        if self._kind != "order" or total <= 0:
+            return 1.0
+        return sum(self._lease_q(h, op) * w for h, op, w in rows) / total
+
+    def pace_facts(self) -> dict:
+        """What this order reports to its market's pace (``MarketPace.report``), as ``TokenAuction._report``:
+        its remaining tokens (from its progress), its supply (tokens per second its live contracts, waitlist and,
+        while a window is open, its offers can deliver) and its median lease time."""
+        q = self.q_avg()
+        remaining = self.progress_tokens()
+        standing = self._standing.standing_offers(self._market) if self._phase == BIDDING else {}
+        with self._lock:
+            slots = (sum(c.slots for c in self._contracts if c.state in LIVE_STATES)
+                     + sum(w.capacity for w in self._waitlist))
+            if self._phase in (BIDDING, TOPUP):
+                # The window's close asks the demand before any contract exists: its offers are the supply.
+                slots += sum(cap for _, cap in self._bids.values())
+                slots += sum(int(cap) for hotkey, (_, cap) in standing.items() if hotkey not in self._bids)
+            recent = [t for times in self._deliveries.values() for t in list(times)[-32:]]
+            return {"q": q, "remaining_tokens": remaining, "supply": slots * self._slot_rate(),
+                    "lag_seconds": statistics.median(recent) if recent else None}
+
+    def progress_tokens(self) -> float | None:
+        """The order's slots left (``note_progress``) x its mean record, None before any progress."""
+        with self._lock:
+            if self._progress is None:
+                return None
+            return max(0, self._progress[1] - self._progress[0]) * self._mean_tokens
+
+    @property
+    def mean_tokens(self) -> float:
+        return self._mean_tokens
+
     # -- state ------------------------------------------------------------------
 
     def snapshot(self) -> dict:
@@ -1105,3 +1154,39 @@ class OrderContracts:
                 self._dirty = False
             except OSError:
                 logger.exception("order contracts: state %s not written", self._state_path)
+
+
+def order_demand(*, job_id: str, market: str | None,
+                 audit: Callable[[], tuple[float, float | None] | None] | None,
+                 backlog_records: Callable[[], int | None] | None = None,
+                 clock: Callable[[], float] = time.time) -> tuple[OrderDemand, Callable[[OrderContracts], None]]:
+    """An order's demand on its market's audit card, and the call that binds it to its ``OrderContracts`` once
+    built. Each read reports the order to the market's ``MarketPace`` (as ``TokenAuction._report``) and caps the
+    order at its share there, so ``auction`` orders on the same card keep theirs. ``backlog_records``: the
+    records waiting for the audit."""
+    bound: list[OrderContracts] = []
+    pace = la.market_pace(market, clock) if market is not None and audit is not None else None
+    if pace is not None:
+        pace.bind_audit(audit)
+
+    def backlog_tokens() -> float | None:
+        records = _guarded(backlog_records, what="audit backlog")
+        if records is None or not bound:
+            return None
+        return float(records) * bound[0].mean_tokens
+
+    def share() -> float | None:
+        if pace is None or not bound:
+            return None
+        facts = bound[0].pace_facts()
+        now = clock()
+        pace.report(job_id, q=facts["q"], remaining_tokens=facts["remaining_tokens"], deadline=None,
+                    supply=facts["supply"], backlog_tokens=backlog_tokens() or 0.0,
+                    unmet_at=now if demand.waiting_seconds(now) > 0 else None, lag_seconds=facts["lag_seconds"])
+        return pace.target(job_id)
+
+    demand = OrderDemand(audit=audit or (lambda: None), backlog_tokens=backlog_tokens,
+                         q_avg=lambda: bound[0].q_avg() if bound else 1.0,
+                         slot_rate=lambda: bound[0].slot_rate() if bound else None,
+                         market_share=share, clock=clock)
+    return demand, bound.append

@@ -831,10 +831,37 @@ CORPUS_LEASE_COUNT_DOMAIN = b"reliquary/corpus-lease/v2"
 # An offer that takes its next leases in its submissions' answers (``swap``).
 CORPUS_ASK_SWAP_DOMAIN = b"reliquary/corpus-ask/v3"
 
+# A job priced by contract (``corpus.order_contracts``): a standing offer per market, and an exit from a contract.
+CORPUS_STANDING_ASK_DOMAIN = b"reliquary/corpus-standing-ask/v1"
+CONTRACT_EXIT_DOMAIN = b"reliquary/contract-exit/v1"
+
+
+def build_corpus_standing_ask_binding(request) -> bytes:
+    body = _corpus_fields(request)
+    return _bound(CORPUS_STANDING_ASK_DOMAIN, [
+        str(body["market"]).encode(), str(body["miner_hotkey"]).encode(),
+        int(body["issued_at"]).to_bytes(8, "big", signed=False), str(body["nonce"]).encode(),
+        int(body["micro_alpha_per_mtoken"]).to_bytes(8, "big", signed=False),
+        int(body["capacity"]).to_bytes(8, "big", signed=False)])
+
+
+def build_contract_exit_binding(request) -> bytes:
+    body = _corpus_fields(request)
+    return _bound(CONTRACT_EXIT_DOMAIN, [
+        str(body["job_id"]).encode(), str(body["miner_hotkey"]).encode(),
+        int(body["issued_at"]).to_bytes(8, "big", signed=False), str(body["nonce"]).encode()])
+
 
 def build_corpus_lease_binding(request) -> bytes:
-    """A lease request's, a release's or an ask's binding (``CorpusAskRequest``), each under its own domain."""
+    """A lease request's, a release's, an ask's (``CorpusAskRequest``), a standing offer's or an exit's binding,
+    each under its own domain. An exit has a lease request's fields: it is told apart by its type."""
+    from reliquary.protocol.corpus_submission import CorpusExitRequest
+
+    if isinstance(request, CorpusExitRequest):
+        return build_contract_exit_binding(request)
     body = _corpus_fields(request)
+    if "market" in body:
+        return build_corpus_standing_ask_binding(request)
     if "micro_alpha_per_mtoken" in body:
         parts = [str(body["job_id"]).encode(), str(body["miner_hotkey"]).encode(),
                  int(body["issued_at"]).to_bytes(8, "big", signed=False), str(body["nonce"]).encode(),
