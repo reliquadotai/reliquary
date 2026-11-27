@@ -1755,8 +1755,8 @@ def eval_auditor(**kwargs):
             from reliquary.validator.corpus_service import draw_failure_slot, record_prompt_failure
 
             record = await self._records.read_submission(self._job_id, submission_id)
-            if record is None:
-                return
+            if record is None or record.get("tail_twin"):
+                return                        # a tail twin consumed no slot: its failure reopens none
             outcome = await record_prompt_failure(
                 self.job_store, self.job, int(record["prompt_index"]), submission_id,
                 **(draw_failure_slot(record) if has_draw(self.job) else {}))

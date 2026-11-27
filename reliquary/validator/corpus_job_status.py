@@ -119,9 +119,12 @@ def pay_status(*, cap: float, price: Mapping | None, last_period: Mapping | None
 def miner_pay(state: Mapping | None, miner_alpha_per_period: float | None) -> dict[str, Any]:
     """What the job's miners were paid, per settled period: its verified tokens, the pool share paid for
     them, and that share in alpha at the emission the job's price was set with (None without one). What
-    the platform bills an order on: the miners' pay at the auction's price (``corpus.token_auction``)."""
+    the platform bills an order on: the miners' pay at the auction's price (``corpus.token_auction``). A contract
+    order whose tail twins were paid (``period_twin_paid``) also names their pay per period and ``billed_alpha``:
+    the miners' pay less theirs, the customer billed once per delivered sample."""
     from reliquary.validator import corpus_periods as cp
 
+    twins = (state or {}).get("period_twin_paid")
     paid = (state or {}).get("period_paid") or {}
     tokens = (state or {}).get("period_tokens") or {}
     emission = None if miner_alpha_per_period is None else float(miner_alpha_per_period)
@@ -136,10 +139,18 @@ def miner_pay(state: Mapping | None, miner_alpha_per_period: float | None) -> di
             "paid_pool_share": share,
             "paid_alpha": alpha,
             "alpha_per_mtoken": None if alpha is None or count <= 0 else alpha / count * 1e6})
+        if twins is not None:
+            twin = float(twins.get(period) or 0.0)
+            periods[-1].update(tail_twin_pool_share=twin, tail_twin_alpha=None if emission is None else twin * emission)
     alphas = [p["paid_alpha"] for p in periods]
-    return {"periods": periods,
-            "verified_tokens": sum(p["verified_tokens"] for p in periods),
-            "paid_alpha": None if emission is None else math.fsum(alphas)}
+    pay = {"periods": periods,
+           "verified_tokens": sum(p["verified_tokens"] for p in periods),
+           "paid_alpha": None if emission is None else math.fsum(alphas)}
+    if twins is not None:
+        twin_alpha = None if emission is None else math.fsum(p["tail_twin_alpha"] for p in periods)
+        pay.update(tail_twin_alpha=twin_alpha,
+                   billed_alpha=None if emission is None else pay["paid_alpha"] - twin_alpha)
+    return pay
 
 
 def _eval_prompt_counts(job: Any, slots: Any, *, unaudited: int) -> dict[str, Any]:

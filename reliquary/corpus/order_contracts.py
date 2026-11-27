@@ -57,6 +57,8 @@ REPLACEMENT_WINDOW_SECONDS = 1800
 PACE_SECONDS = 30                      # allowances move at most this often
 TOPUP_AFTER_SECONDS = 900
 TOPUP_WINDOW_SECONDS = 120
+TAIL_SHARE = 0.02                      # an order's last share of slots: a lapsed prompt goes to two miners at once
+TAIL_RELIABILITY = 0.8                 # the reliability a twin's holder needs
 
 # Refusals (``admit``, ``post_ask``, ``exit``).
 WINDOW_OPEN = "bidding"
@@ -248,6 +250,39 @@ class OrderContracts:
 
     def swaps(self, hotkey: str) -> bool:
         return False
+
+    # -- the order's tail (spec section 12) ---------------------------------------
+
+    def in_tail(self) -> bool:
+        """An order whose filled slots reached ``1 - TAIL_SHARE`` of its total (at the last ``note_progress``)."""
+        with self._lock:
+            progress = self._progress
+        if self._kind != "order" or progress is None or progress[1] <= 0:
+            return False
+        return progress[0] / progress[1] >= 1 - TAIL_SHARE
+
+    def tail_pair(self, exclude: tuple[str, ...] = ()) -> tuple[str, str] | None:
+        """The two fastest active contracted hotkeys (measured slot rate) whose operator's reliability is at least
+        ``TAIL_RELIABILITY``, none of ``exclude`` nor set aside; None with fewer than two."""
+        now = self._clock()
+        with self._lock:
+            rows = [(c.hotkey, c.operator, self._slot_rate(c)) for c in self._contracts
+                    if c.state == "active" and c.hotkey not in exclude
+                    and self._aside.get(c.hotkey, -math.inf) <= now]
+        reliable = [(rate, hotkey) for hotkey, op, rate in rows
+                    if self._standing.reliability(op) >= TAIL_RELIABILITY]
+        reliable.sort(key=lambda row: (-row[0], row[1]))
+        hotkeys = list(dict.fromkeys(hotkey for _, hotkey in reliable))
+        return (hotkeys[0], hotkeys[1]) if len(hotkeys) >= 2 else None
+
+    def twin_terms(self, hotkey: str) -> Terms | None:
+        """A twin lease's terms: its holder's own frozen price and audit share, outside its allowance."""
+        with self._lock:
+            contract = self._live(hotkey)
+            if contract is None:
+                return None
+            price, op = contract.price, contract.operator
+        return Terms(price, hotkey, offer=price, q=self._lease_q(hotkey, op))
 
     def note_request(self, hotkey: str) -> None:
         pass

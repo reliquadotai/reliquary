@@ -981,6 +981,9 @@ class CorpusAuditor:
         if meta.get("prompt_token_count") is not None:
             # What an input-priced ceiling pays its prompt for (absent: unknown, unpaid).
             terms["prompt_token_count"] = int(meta["prompt_token_count"])
+        if meta.get("tail_twin") is True:
+            # A contract order's tail twin: paid, never delivered nor billed (its verdict says so).
+            terms["tail_twin"] = True
         if terms:
             self._lease_terms[submission_id] = terms
         bisect.insort(self._arrivals.setdefault(meta["hotkey"], []), received_at)
@@ -1440,8 +1443,8 @@ class CorpusAuditor:
         async with self._reopen_lock:
             try:
                 record = await self._records.read_submission(self._job_id, submission_id)
-                if record is None:
-                    return
+                if record is None or record.get("tail_twin"):
+                    return                    # a tail twin consumed no slot: its failure reopens none
                 outcome = await record_prompt_failure(self._slot_store, self._draw_job,
                                                       int(record["prompt_index"]), submission_id,
                                                       **draw_failure_slot(record))
@@ -1463,8 +1466,8 @@ class CorpusAuditor:
         async def entry(submission_id):
             async with gate:
                 record = await self._records.read_submission(self._job_id, submission_id)
-            if record is None:
-                return None
+            if record is None or record.get("tail_twin"):
+                return None                   # a tail twin consumed no slot
             slot = draw_failure_slot(record) if draw else {}
             return int(record["prompt_index"]), submission_id, slot.get("slot"), slot.get("hotkey")
 

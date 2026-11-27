@@ -46,6 +46,8 @@ _RECORD_FIELDS = frozenset({
 _LEASE_FIELDS = frozenset({"lease_price", "lease_debit"})
 # A job priced by contract: the audit share its lease was granted at, in (0, 1]; optional beside the pair.
 LEASE_Q = "lease_q"
+# A contract order's tail twin: paid at its lease's price, never delivered nor billed; true or absent, priced only.
+TAIL_TWIN = "tail_twin"
 # A single-turn record's prompt length in the job's tokens (absent on older
 # records and on episodes): what an input-priced ceiling pays for.
 PROMPT_TOKEN_COUNT = "prompt_token_count"
@@ -123,10 +125,11 @@ def _record_identity(job_id, submission_id, record) -> None:
         CorpusTrajectory,
     )
 
-    lease_keys = (set(record) - _RECORD_FIELDS - {PROMPT_TOKEN_COUNT, LEASE_Q}
+    lease_keys = (set(record) - _RECORD_FIELDS - {PROMPT_TOKEN_COUNT, LEASE_Q, TAIL_TWIN}
                   if isinstance(record, Mapping) else set())
     if (not isinstance(record, Mapping)
-            or set(record) - lease_keys - {PROMPT_TOKEN_COUNT, LEASE_Q} != _RECORD_FIELDS
+            or set(record) - lease_keys - {PROMPT_TOKEN_COUNT, LEASE_Q, TAIL_TWIN} != _RECORD_FIELDS
+            or (TAIL_TWIN in record and (record[TAIL_TWIN] is not True or lease_keys != _LEASE_FIELDS))
             or (LEASE_Q in record and (
                 type(record[LEASE_Q]) not in (int, float) or not math.isfinite(record[LEASE_Q])
                 or not 0 < record[LEASE_Q] <= 1))
@@ -274,6 +277,7 @@ _META_KEYS = {
     "lease_debit": re.compile(rb'"lease_debit":(-?[0-9][0-9.eE+-]*)'),
     # A job priced by contract (``corpus.order_contracts``): its lease's audit share.
     LEASE_Q: re.compile(rb'"lease_q":(-?[0-9][0-9.eE+-]*)'),
+    TAIL_TWIN: re.compile(rb'"tail_twin":(true)'),
 }
 
 
@@ -287,6 +291,8 @@ def _lease_terms(found: Mapping) -> dict:
             terms[name] = float(value)
     if found.get(PROMPT_TOKEN_COUNT) is not None:
         terms[PROMPT_TOKEN_COUNT] = int(found[PROMPT_TOKEN_COUNT])
+    if found.get(TAIL_TWIN) in (True, b"true"):
+        terms[TAIL_TWIN] = True
     return terms
 
 

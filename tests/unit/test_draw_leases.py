@@ -486,7 +486,7 @@ def test_a_save_encodes_only_the_leases_that_are_new(tmp_path, monkeypatch):
     assert encoded == [fifth.lease_id]
     saved = json.loads(path.read_text())
     assert len(saved["leases"]) == 5 and saved["lapsed"] == [] and saved["unused"] == {}
-    assert {k: v for k, v in real(fifth).items() if k != "q"} in saved["leases"]       # no q: an auction lease
+    assert {k: v for k, v in real(fifth).items() if k not in ("q", "twin")} in saved["leases"]   # an auction lease
     back = DrawLeases(job, clock=clock, rng=random.Random(1), seconds=100.0, limit_per_hotkey=False, state_path=path)
     assert len(back) == 5
 

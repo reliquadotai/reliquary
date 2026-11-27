@@ -41,6 +41,7 @@ from fastapi.routing import APIRoute
 from reliquary.corpus.admission import (
     Verdict,
     admit,
+    admit_twin,
     out_of_range_detail,
     skip,
     skip_refusal,
@@ -124,6 +125,8 @@ EXIT_SCOPED_PATH = "/corpus/jobs/{job_id}/exit"
 LEASE_RECORD_KEYS = ("lease_price", "lease_debit")
 # A job priced by contract adds its lease's audit share (optional: a record without it audits at the job's q).
 LEASE_Q_KEY = "lease_q"
+# A contract order's tail twin (``draw_leases.grant_twin``): paid at its lease's price, never delivered nor billed.
+TAIL_TWIN_KEY = "tail_twin"
 # A prompt longer than this (in characters) is tokenized off the event loop.
 PROMPT_COUNT_INLINE_CHARS = 32_768
 
@@ -137,7 +140,7 @@ def _priced_by_contract(auction) -> bool:
 def _same_record(standing: Mapping, record: Mapping, arrival) -> bool:
     """``standing`` is ``record`` accepted at ``arrival``, with the lease terms its first acceptance recorded."""
     expected = {**record, "received_at": arrival}
-    for key in (*LEASE_RECORD_KEYS, LEASE_Q_KEY):
+    for key in (*LEASE_RECORD_KEYS, LEASE_Q_KEY, TAIL_TWIN_KEY):
         expected.pop(key, None)
         if key in standing:
             expected[key] = standing[key]
@@ -1799,13 +1802,32 @@ def build_corpus_router(
                 leases = DrawLeases(job, validator_fault=lease_fault, held=lease_held)
             else:
                 # Beside the auction's state, so a control restart keeps the leases in flight.
+                book: list = []
                 leases = DrawLeases(job, limit_per_hotkey=False, validator_fault=lease_fault, held=lease_held,
                                     on_unused=lambda lease, held: auction.lease_ended(lease.hotkey, lease.price, held),
                                     state_path=(auction.state_path.with_suffix(".leases.json")
-                                                if auction.state_path is not None else None))
+                                                if auction.state_path is not None else None),
+                                    on_lapse=((lambda lease: _twin_lapsed(book[0], lease))
+                                              if _priced_by_contract(auction) and job.episode is None else None))
+                book.append(leases)
                 auction.bind_holdings(leases.counts)
             leases_by_job[job.job_id] = leases
             return leases
+
+    def _twin_lapsed(leases, lease) -> None:
+        """A contract order's tail (spec section 12): a lapsed slot goes to the two fastest reliable contracted
+        miners at once; without two, it is leased again as any open slot. Under the leases' lock."""
+        if lease.twin or leases.holders_now(lease.prompt_index, lease.slot) or not auction.in_tail():
+            return
+        pair = auction.tail_pair(exclude=(lease.hotkey,))
+        if pair is None:
+            return
+        for hotkey in pair:
+            terms = auction.twin_terms(hotkey)
+            if terms is None:
+                continue
+            leases.grant_twin(hotkey, lease.prompt_index, lease.slot, price=terms.price,
+                              seconds=auction.lease_seconds(hotkey, leases.seconds), offer=terms.offer, q=terms.q)
 
     def announce(sid: str) -> None:
         if sid not in announced and on_accepted is not None:
@@ -1894,6 +1916,7 @@ def build_corpus_router(
             **({key: pricing[key] for key in LEASE_RECORD_KEYS} if pricing else {}),
             **({LEASE_Q_KEY: float(pricing[LEASE_Q_KEY])}
                if pricing and pricing.get(LEASE_Q_KEY) is not None else {}),
+            **({TAIL_TWIN_KEY: True} if pricing and pricing.get(TAIL_TWIN_KEY) else {}),
             # Single-turn only: what an input-priced ceiling pays the prompt for.
             **({"prompt_token_count": int(prompt_tokens)}
                if prompt_tokens is not None and episode_facts is None else {}),
@@ -1903,9 +1926,10 @@ def build_corpus_router(
 
     async def _record_accepted(request: CorpusSubmissionRequest, served: str,
                                episode_facts: IntakeFacts | None = None, pricing: Mapping | None = None,
-                               prompt_tokens: int | None = None) -> None:
+                               prompt_tokens: int | None = None) -> bool | None:
+        """True: written (or no record store); False: already recorded; None: not written."""
         if records is None:
-            return
+            return True
         record = _accepted_record(request, served, episode_facts, pricing=pricing,
                                   prompt_tokens=prompt_tokens)
         submission_id = record["submission_id"]
@@ -1927,13 +1951,13 @@ def build_corpus_router(
                 "corpus record %s could not be written; its tokens go unpaid",
                 submission_id[:12],
             )
-            return
+            return None
         if not written:
             # Create-only store: False means this id already exists, almost
             # always a resend of the same signed submission whose record is
             # already queued -- not a fault, and not a second announcement.
             logger.info("corpus record %s already recorded", submission_id[:12])
-            return
+            return False
         if on_accepted is not None:
             # The slot and the record are both already durable: a subscriber's
             # own bug must not turn that into a bare 500, which would send the
@@ -1944,6 +1968,7 @@ def build_corpus_router(
                 logger.exception(
                     "corpus on_accepted callback failed for %s", submission_id[:12]
                 )
+        return True
 
     async def seal(chunks: list[list[str]]) -> list[SegmentRef]:
         """Seal pending digests into segments; shared by submit and skip."""
@@ -2138,9 +2163,15 @@ def build_corpus_router(
             if _leases(job).refusal(request.miner_hotkey, request.prompt_index, request.cursor) is not None:
                 return _refuse(CorpusRejectReason.DRAW_SLOT_LEASED,
                                {"prompt_index": request.prompt_index, "cursor": request.cursor})
+        twins = drawn and job.episode is None and _priced_by_contract(auction)
+        if twins:
+            twin = _leases(job).twin_open(request.miner_hotkey, request.prompt_index, request.cursor)
+            if twin is not None:
+                return await _submit_twin(job, request, twin, token_counts, last_token_ids, digests, prompt_tokens)
         # A job priced by auction pays a slot at its lease's price, less the hotkey's debt (``corpus.token_auction``):
         # the debit is taken now and given back unless this submission is newly accepted.
         pricing: dict | None = None
+        own = None
         if auction is not None and drawn:
             own = _leases(job).held(request.miner_hotkey, request.prompt_index, request.cursor)
             if own is not None and own.price is not None:
@@ -2196,7 +2227,7 @@ def build_corpus_router(
         def decide(slots: SlotLedger, cursors: CursorLedger, seen: AbstractSet[str]) -> Verdict:
             # Run inside a ledger turn, against the ledgers as the entries
             # before this one in the turn left them (`plan_turn`).
-            return admit(
+            verdict = admit(
                 job,
                 hotkey=request.miner_hotkey,
                 cursor=request.cursor,
@@ -2216,6 +2247,10 @@ def build_corpus_router(
                 episode_checked=episode_facts is not None,
                 session_key=session_key,
             )
+            if verdict.accepted and own is not None and own.twin:
+                # Known before any handler of this turn resumes: who took a twin slot is never paid as its twin.
+                twin_takers[(request.prompt_index, request.cursor)] = request.miner_hotkey
+            return verdict
 
         # A signed-sandbox session is claimed before the write and the claim ends
         # exactly once: `accepted` after an accepting write, `release` otherwise.
@@ -2298,7 +2333,15 @@ def build_corpus_router(
 
         if written is not None and drawn and (written.accepted or written.reason == CorpusRejectReason.DRAW_SLOT_TAKEN.value):
             # The slot is taken: its leases end.
-            _leases(job).settle(request.prompt_index, request.cursor, request.miner_hotkey)
+            own_twin = (twins and own is not None and own.twin and not written.accepted
+                        and twin_takers.get((request.prompt_index, request.cursor)) != request.miner_hotkey)
+            # A twin refused because the other twin took the slot in the same turn did not take it itself.
+            _leases(job).settle(request.prompt_index, request.cursor, None if own_twin else request.miner_hotkey)
+            if own_twin:
+                twin = _leases(job).twin_open(request.miner_hotkey, request.prompt_index, request.cursor)
+                if twin is not None:
+                    return await _submit_twin(job, request, twin, token_counts, last_token_ids, digests,
+                                              prompt_tokens)
         if written is not None:
             if record is not None and not written.accepted:
                 # Concurrent retries of the same signed request can share a
@@ -2329,6 +2372,46 @@ def build_corpus_router(
         )
         # Nothing was consumed, so the same work resubmits cleanly.
         raise HTTPException(status_code=503, detail="corpus_ledger_contention")
+
+    # Open twin leases with a submission in flight: one pay per twin lease, even for two different answers at once.
+    twins_in_flight: set[str] = set()
+    # Each twin slot's taker (prompt, slot) -> hotkey: its own resend sharing the turn is no twin's answer.
+    twin_takers: dict[tuple[int, int], str] = {}
+
+    async def _submit_twin(job, request, twin, token_counts, last_token_ids, digests,
+                           prompt_tokens) -> CorpusSubmissionResponse:
+        """The answer of a twin whose slot the other twin took (spec section 12): ``admit``'s checks, nothing
+        consumed, paid at its own lease's price, recorded ``tail_twin``: never delivered nor billed."""
+        if (twin.lease_id in twins_in_flight
+                or twin_takers.get((request.prompt_index, request.cursor)) == request.miner_hotkey):
+            return _refuse(CorpusRejectReason.DRAW_SLOT_TAKEN, {"draw_slot": request.cursor})
+        twins_in_flight.add(twin.lease_id)
+        try:
+            state = await _read_state(job)
+            verdict = admit_twin(job, cursor=request.cursor, prompt_index=request.prompt_index,
+                                 checkpoint_sha256=request.checkpoint_sha256, token_counts=token_counts,
+                                 last_token_ids=last_token_ids, digests=digests, slots=state.slots,
+                                 proof_counts=[len(c.proofs) for c in request.completions],
+                                 proof_chunk_tokens=proof_chunk_tokens)
+            if not verdict.accepted:
+                return _respond(verdict)
+            hotkey, tokens = request.miner_hotkey, sum(token_counts)
+            debit = auction.take_debit(hotkey, float(twin.price) * tokens)
+            pricing = {"lease_price": float(twin.price), "lease_debit": debit, TAIL_TWIN_KEY: True}
+            if twin.q is not None:
+                pricing[LEASE_Q_KEY] = float(twin.q)
+            written = await _record_accepted(request, job_id, None, pricing, prompt_tokens)
+            if written is not True:
+                auction.refund_debit(hotkey, debit)
+                if written is None:
+                    raise HTTPException(status_code=503, detail="corpus_store_unavailable")
+                return _respond(verdict)          # a resend of the answer already recorded
+            auction.observe_tokens(tokens)
+            auction.observe_delivery(hotkey, time.time() - twin.granted_at, offer=twin.offer, tokens=tokens)
+            _leases(job).end_twin(twin.lease_id)
+            return _respond(verdict)
+        finally:
+            twins_in_flight.discard(twin.lease_id)
 
     async def _hotkey_refusal(hotkey: str) -> CorpusRejectReason | None:
         """The registration and ban gates, shared by submit and skip; called
