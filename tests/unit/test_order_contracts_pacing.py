@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import pytest
 
-from tests.unit.contract_helpers import FakeDemand, close_window, lease, make_contracts, share
+from tests.unit.contract_helpers import Clock, FakeDemand, close_window, lease, make_contracts, share
 from reliquary.corpus.contract_demand import Limiter
+from reliquary.corpus.miner_standing import Standing
 from reliquary.corpus.order_contracts import (
     CONTRACTED,
     LEASE_NO_HISTORY_SECONDS,
@@ -24,6 +25,31 @@ class LimitedDemand(FakeDemand):
 
     def needed_slots(self, now):
         return self._limiter.apply(now, self.slots)
+
+
+class ShortDemand(FakeDemand):
+    """Waits like ``OrderDemand``: since the demand rose above the committed slots it is told of."""
+
+    def __init__(self, slots, clock):
+        super().__init__(slots)
+        self.clock, self.committed, self.since = clock, 0, None
+
+    def needed_slots(self, now):
+        self._track()
+        return self.slots
+
+    def note_committed(self, slots):
+        self.committed = slots
+        self._track()
+
+    def _track(self):
+        if self.slots is None or self.slots <= self.committed:
+            self.since = None
+        elif self.since is None:
+            self.since = self.clock.now
+
+    def waiting_seconds(self, now):
+        return 0.0 if self.since is None else now - self.since
 
 
 def _contract(c, hotkey):
@@ -170,7 +196,8 @@ def test_rl_waitlist_only_after_trainer_waits():
 
 
 def test_empty_window_opens_topup():
-    c, clock, _, _ = make_contracts(slots=4)
+    clock = Clock()
+    c, clock, _, _ = make_contracts(demand=ShortDemand(4, clock), clock=clock)
     close_window(c, clock)
     assert c.phase == "running" and c.view()["contracts"] == 0
     _pace(c, clock, TOPUP_AFTER_SECONDS - 1)
@@ -186,8 +213,8 @@ def test_empty_window_opens_topup():
 
 
 def test_topup_never_replaces_contracted_miner():
-    demand = FakeDemand(4)
-    c, clock, _, _ = make_contracts(demand=demand)
+    clock = Clock()
+    c, clock, _, _ = make_contracts(demand=ShortDemand(4, clock), clock=clock)
     c.post_ask("A", 0.4, 2)
     close_window(c, clock)
     _pace(c, clock, TOPUP_AFTER_SECONDS)
@@ -204,7 +231,8 @@ def test_topup_never_replaces_contracted_miner():
 
 def test_topup_restart_reopens_full_length(tmp_path):
     path = tmp_path / "job.json"
-    c, clock, standing, _ = make_contracts(slots=4, state_path=path)
+    clock = Clock()
+    c, clock, standing, _ = make_contracts(demand=ShortDemand(4, clock), clock=clock, state_path=path)
     close_window(c, clock)
     _pace(c, clock, TOPUP_AFTER_SECONDS)
     assert c.phase == "topup"
@@ -242,3 +270,71 @@ def test_commitment_follows_measured_slot_rate():
     delivered, committed = 8000, 4 * 10.0 * 60
     assert standing.reliability("hotkey:A") == pytest.approx(
         (8_000_000 + delivered) / (10_000_000 + committed))
+
+
+def test_target_unknown_keeps_allowances():
+    demand = FakeDemand(10)
+    c, clock, _, _ = make_contracts(demand=demand)
+    c.post_ask("A", 0.1, 6)
+    c.post_ask("B", 0.2, 4)
+    close_window(c, clock)
+    demand.slots = None
+    _pace(c, clock, 300)
+    assert _allowances(c, "AB") == {"A": 6, "B": 4}
+    assert {_contract(c, h)["state"] for h in "AB"} == {"active"}
+
+
+def test_release_ends_only_at_a_later_pace():
+    demand = FakeDemand(10)
+    c, clock, standing, _ = make_contracts(demand=demand)
+    c.post_ask("A", 0.1, 6)
+    c.post_ask("B", 0.2, 4)
+    close_window(c, clock)
+    demand.slots = 6
+    _pace(c, clock)                                              # holds nothing, but read before the release
+    assert _contract(c, "B")["state"] == "releasing"
+    _pace(c, clock)
+    assert _contract(c, "B") is None and standing.held("m", hotkey="B") == 0
+
+
+def _held_elsewhere(clock, standing, hotkey, slots):
+    """A task where ``hotkey`` holds ``slots`` of its own GPUs."""
+    other, _, _, _ = make_contracts(slots=slots, clock=clock, standing=standing, job_id="other")
+    other.post_ask(hotkey, 0.1, slots)
+    close_window(other, clock)
+    return other
+
+
+def test_order_topup_when_waitlist_unusable():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    other = _held_elsewhere(clock, standing, "W", 8)
+    c, _, _, _ = make_contracts(demand=ShortDemand(4, clock), clock=clock, standing=standing)
+    c.post_ask("W", 0.1, 8)
+    close_window(c, clock)
+    assert c.view("W")["waitlisted"] is True and c.view()["contracts"] == 0
+    _pace(c, clock, TOPUP_AFTER_SECONDS)
+    assert c.phase == "topup"
+    other.end()
+
+
+def test_topup_bidder_from_waitlist_holds_one_contract():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    other = _held_elsewhere(clock, standing, "W", 8)
+    demand = ShortDemand(4, clock)
+    c, _, _, _ = make_contracts(demand=demand, clock=clock, standing=standing)
+    c.post_ask("W", 0.1, 8)                                      # its GPUs are held elsewhere: waitlisted
+    close_window(c, clock)
+    _pace(c, clock, TOPUP_AFTER_SECONDS)
+    assert c.phase == "topup"
+    other.end()                                                  # its GPUs free up
+    assert c.post_ask("W", 0.1, 8) is None
+    _pace(c, clock, TOPUP_WINDOW_SECONDS)
+    assert _contract(c, "W")["slots"] == 4
+    assert c.view("W")["waitlisted"] is False
+    demand.slots = 8
+    _pace(c, clock)
+    _pace(c, clock)
+    live = [k for k in c.snapshot()["contracts"] if k["hotkey"] == "W" and k["state"] != "ended"]
+    assert len(live) == 1
