@@ -398,15 +398,19 @@ def test_demand_growth_is_not_a_fill():
     assert _fills(claim) == [(3, share(0.3))]                    # the hole's 3 slots; the other 3 are growth
 
 
+def _restart(c, clock, standing, book, path):
+    c.save(force=True)
+    again, _, _, _ = make_contracts(slots=6, state_path=path, clock=clock, standing=standing, book=book,
+                                    held_of=lambda h: 1.0, remaining_tokens=lambda: V)
+    return again
+
+
 def test_lapses_after_restart_not_charged(tmp_path):
     path = tmp_path / "job.json"
-    c, clock, standing, _ = _two_miners(state_path=path)
+    c, clock, standing, book = _two_miners(state_path=path)
     assert c.lease_seconds("A", 3600) == LEASE_NO_HISTORY_SECONDS   # leases granted for up to 3600 s
-    c.save(force=True)
     clock.now += 50
-    again, _, _, _ = make_contracts(slots=6, state_path=path, clock=clock, standing=standing,
-                                    held_of=lambda h: 1.0, remaining_tokens=lambda: V)
-    _show_up(again)
+    again = _restart(c, clock, standing, book, path)               # A took no lease yet, before or after
     _vanish(again)
     assert _contract(again, "A")["state"] == "active"
     _keep_up(again, clock, LEASE_NO_HISTORY_SECONDS)
@@ -416,6 +420,62 @@ def test_lapses_after_restart_not_charged(tmp_path):
     _vanish(again, lapses=1)
     assert _debt(again, "A") == pytest.approx(share(0.1) * MEAN)
     assert _contract(again, "A")["state"] == "active"
+
+
+def test_full_allowance_held_across_restart_is_not_a_no_show(tmp_path):
+    path = tmp_path / "job.json"
+    c, clock, standing, book = _two_miners(state_path=path)
+    book.held["A"] = 6                                           # its whole allowance, held over the restart,
+    again = _restart(c, clock, standing, book, path)             # with no record of it taking them
+    assert again.snapshot()["first_lease"] == {}
+    _pace_for(again, clock, DISAPPEAR_SECONDS)
+    assert _contract(again, "A")["state"] == "active"            # holding is showing up
+    _keep_up(again, clock, 2 * DISAPPEAR_SECONDS)                # it delivers; no new lease fits its allowance
+    assert _contract(again, "A")["state"] == "active"
+
+
+def test_full_allowance_held_without_delivery_is_slow():
+    c, clock, _, book = _two_miners()
+    book.held["A"] = 6
+    _pace_for(c, clock, DISAPPEAR_SECONDS + LEASE_NO_HISTORY_SECONDS)
+    assert _contract(c, "A") is None                             # held is no free pass: the rate rule applies
+
+
+def test_first_lease_survives_restart(tmp_path):
+    path = tmp_path / "job.json"
+    c, clock, standing, book = _two_miners(state_path=path)
+    lease(c, book, "A")
+    book.held["A"] = 0
+    again = _restart(c, clock, standing, book, path)
+    assert again.snapshot()["first_lease"] == c.snapshot()["first_lease"] != {}
+
+
+def test_rl_no_show_clock_starts_when_allowance_returns():
+    demand = FakeDemand(6)
+    c, clock, _, _ = make_contracts(demand=demand, kind="rl", held_of=lambda h: 1.0)
+    c.post_ask("A", 0.1, 6)
+    close_window(c, clock)
+    demand.slots = 0
+    _pace_for(c, clock, 1200)
+    assert _contract(c, "A")["allowance"] == 0
+    demand.slots = 6
+    _pace_for(c, clock, PACE_SECONDS)                            # its allowance comes back
+    _pace_for(c, clock, DISAPPEAR_SECONDS - PACE_SECONDS)
+    assert _contract(c, "A")["state"] == "active" and _claims(c) == []
+    _pace_for(c, clock, PACE_SECONDS)
+    assert _contract(c, "A") is None                             # a full no-show since its allowance came back
+
+
+def test_two_leavers_in_one_pass_get_the_same_volume_left():
+    c, clock, _, _ = make_contracts(slots=6, held_of=lambda h: 1.0, remaining_tokens=lambda: V)
+    c.post_ask("A", 0.1, 3)
+    c.post_ask("C", 0.1, 3)
+    close_window(c, clock)
+    c.exit("A")
+    c.exit("C")
+    clock.now += EXIT_NOTICE_SECONDS
+    c.tick()
+    assert [k["volume_left"] for k in _claims(c)] == [pytest.approx(V / 2)] * 2
 
 
 def test_open_claim_survives_restart(tmp_path):

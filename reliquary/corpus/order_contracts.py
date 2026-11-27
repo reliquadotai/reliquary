@@ -211,7 +211,8 @@ class OrderContracts:
         self._leaving: list[str] = []                       # claims (contract ids) whose hole awaits ``_refill``
         self._refilling: set[str] = set()                   # not saved
         self._remaining_seen: float | None = None           # the order's remaining tokens, last read
-        self._first_lease: dict[str, float] = {}            # contract id -> its first lease (not saved)
+        self._first_lease: dict[str, float] = {}            # contract id -> when it first showed up
+        self._woke_at: dict[str, float] = {}                # contract id -> its allowance last rose from 0 (not saved)
         self._lapses: dict[str, collections.deque] = {}      # contract id -> recent lapse times (not saved)
         self._committed_log: dict[str, collections.deque] = {}   # contract id -> (t, seconds, tokens) committed
         self._delivered_log: dict[str, collections.deque] = {}   # contract id -> (t, tokens) delivered
@@ -425,7 +426,7 @@ class OrderContracts:
                 return                                          # another caller paced it first
             self._paced_at = now
             self._commit(now, outage)
-            self._check_rates(now, outage)
+            self._check_rates(now, outage, held)
             if target is None:
                 self._end_released(held)
                 self._changed()
@@ -451,6 +452,8 @@ class OrderContracts:
             released: set[str] = set()
             for contract in self._contracts:
                 if contract.contract_id in allowances and contract.state in ("active", "releasing"):
+                    if contract.allowance <= 0 < allowances[contract.contract_id]:
+                        self._woke_at[contract.contract_id] = now
                     contract.allowance = allowances[contract.contract_id]
                     if self._kind == "order":
                         state = "active" if contract.allowance > 0 else "releasing"
@@ -527,22 +530,31 @@ class OrderContracts:
 
     # -- leavers ----------------------------------------------------------------
 
-    def _check_rates(self, now: float, outage: bool) -> None:
+    def _served(self) -> dict[str, float]:
+        """Each serving (active or exiting) contract's contracted rate, tokens per second."""
+        return {c.contract_id: c.slots * self._slot_rate(c) for c in self._contracts
+                if c.state in ("active", "exiting")}
+
+    def _check_rates(self, now: float, outage: bool, held: Mapping[str, int]) -> None:
         """An active contract that delivered under ``DISAPPEAR_RATE`` of its commitment over the last
         ``DISAPPEAR_SECONDS`` has disappeared. Checked from one lease length after its first lease; the window must
         be all commitment, so our outages (and a restart) measure nothing. A contract with an allowance that took no
-        lease for ``DISAPPEAR_SECONDS`` since its start, our last outage or a restart, whichever is latest, has
-        disappeared too."""
+        lease for ``DISAPPEAR_SECONDS`` since its start, its allowance last rising from 0, our last outage or a
+        restart, whichever is latest, has disappeared too. A held lease or a delivery is showing up."""
         if outage:
             self._outage_seen_at = now
             return
+        served = self._served()                                 # priced before anyone ends in this pass
         for contract in list(self._contracts):
             cid = contract.contract_id
             if contract.state != "active":
                 continue
-            if (cid not in self._first_lease and contract.allowance > 0
-                    and now >= max(contract.started_at, self._restored_at, self._outage_seen_at) + DISAPPEAR_SECONDS):
-                self._vanish(contract, now, "no-show")
+            if held.get(contract.hotkey, 0) > 0:
+                self._first_lease.setdefault(cid, now)
+            start = max(contract.started_at, self._woke_at.get(cid, -math.inf), self._restored_at,
+                        self._outage_seen_at)
+            if cid not in self._first_lease and contract.allowance > 0 and now >= start + DISAPPEAR_SECONDS:
+                self._vanish(contract, now, "no-show", served)
                 continue
             log = self._committed_log.get(cid)
             if not log:
@@ -560,31 +572,32 @@ class OrderContracts:
             committed = sum(tokens for _, _, tokens in log)
             if (covered >= DISAPPEAR_SECONDS - PACE_SECONDS and committed > 0
                     and sum(tokens for _, tokens in delivered) < DISAPPEAR_RATE * committed):
-                self._vanish(contract, now, "rate")
+                self._vanish(contract, now, "rate", served)
 
-    def _vanish(self, contract: Contract, now: float, why: str) -> None:
+    def _vanish(self, contract: Contract, now: float, why: str, served: Mapping[str, float] | None = None) -> None:
         """A disappearance: the contract ends at once (its held leases are left to expire) and its claim opens;
         the refill runs at the next ``_settle``."""
         if self._phase not in (RUNNING, TOPUP):
             return
+        served = self._served() if served is None else served
         self._end_contract(contract)
-        self._open_claim(contract, False, now)
+        self._open_claim(contract, False, now, served)
         logger.info("contracts disappearance job=%s hotkey=%s by=%s", self._job, contract.hotkey[:12], why)
 
     def _end_contract(self, contract: Contract) -> None:
         contract.state = "ended"
         self._standing.release(contract.contract_id)
-        for log in (self._lapses, self._committed_log, self._delivered_log, self._first_lease):
+        for log in (self._lapses, self._committed_log, self._delivered_log, self._first_lease, self._woke_at):
             log.pop(contract.contract_id, None)
 
-    def _open_claim(self, leaver: Contract, announced: bool, at: float) -> ExitClaim:
+    def _open_claim(self, leaver: Contract, announced: bool, at: float, served: Mapping[str, float]) -> ExitClaim:
         """The leaver's claim, priced before anything refills it. ``volume_left`` = its contracted rate x the
-        remaining time: the order's remaining tokens over the contracted rate it was served at (the leaver and the
-        active and exiting contracts), or ``EXIT_HORIZON_SECONDS`` (RL, or remaining unknown)."""
-        rate = leaver.slots * self._slot_rate(leaver)
+        remaining time: the order's remaining tokens over the contracted rate it was served at (``served``: the
+        active and exiting contracts, the leaver among them, before anyone ended), or ``EXIT_HORIZON_SECONDS`` (RL,
+        or remaining unknown)."""
+        rate = served.get(leaver.contract_id, leaver.slots * self._slot_rate(leaver))
         if self._kind == "order" and self._remaining_seen is not None:
-            total = rate + sum(c.slots * self._slot_rate(c) for c in self._contracts
-                               if c is not leaver and c.state in ("active", "exiting"))
+            total = sum(served.values()) + (0.0 if leaver.contract_id in served else rate)
             volume_left = max(0.0, self._remaining_seen) * rate / total if total > 0 else 0.0
         else:
             volume_left = rate * EXIT_HORIZON_SECONDS
@@ -613,10 +626,11 @@ class OrderContracts:
         with self._lock:
             if self._phase not in (RUNNING, TOPUP):
                 return
+            served = self._served()
             for contract in sorted(self._contracts, key=lambda c: c.exit_at or 0.0):
                 if contract.state == "exiting" and contract.exit_at is not None and contract.exit_at <= now:
                     self._end_contract(contract)
-                    self._open_claim(contract, True, contract.exit_at)
+                    self._open_claim(contract, True, contract.exit_at, served)
             leaving = [cid for cid in self._leaving if cid not in self._refilling]
             self._refilling.update(leaving)
         target = _guarded(self._demand.needed_slots, now, what="demand")
@@ -665,6 +679,8 @@ class OrderContracts:
                 if contract is None or contract.state != "active" or contract.allowance >= contract.slots:
                     continue
                 raised = min(contract.slots - contract.allowance, missing)
+                if contract.allowance <= 0:
+                    self._woke_at[contract.contract_id] = now
                 contract.allowance += raised
                 claim.fills.append((raised, contract.price))
                 missing -= raised
@@ -829,7 +845,9 @@ class OrderContracts:
             if held.get(hotkey, 0) + self._reserved[hotkey] >= contract.allowance:
                 return ALLOWANCE_FULL
             self._reserved[hotkey] += 1
-            self._first_lease.setdefault(contract.contract_id, self._clock())
+            if contract.contract_id not in self._first_lease:
+                self._first_lease[contract.contract_id] = self._clock()
+                self._dirty = True                              # saved with the next write
             price, op = contract.price, contract.operator
         # Read after this lock: ``held_of`` may take the ledger's.
         return Terms(price, hotkey, offer=price, q=self._lease_q(hotkey, op))
@@ -880,6 +898,7 @@ class OrderContracts:
                     contract.deliveries += 1
                     contract.lease_seconds += float(seconds)
                     if contract.state == "active":
+                        self._first_lease.setdefault(contract.contract_id, self._clock())
                         self._delivered_log.setdefault(contract.contract_id, collections.deque()).append(
                             (self._clock(), float(tokens)))
                     self._standing.delivered(contract.operator, float(tokens))
@@ -1008,6 +1027,7 @@ class OrderContracts:
                 "claims": [asdict(c) for c in self._claims],
                 "leaving": list(self._leaving),
                 "lease_default": self._lease_default,
+                "first_lease": dict(self._first_lease),
             }
 
     def restore(self, state: Mapping) -> None:
@@ -1040,6 +1060,7 @@ class OrderContracts:
                                          "fills": [(int(s), float(p)) for s, p in row.get("fills") or []]})
                             for row in state.get("claims") or []]
             self._leaving = [str(cid) for cid in state.get("leaving") or []]
+            self._first_lease = {str(k): float(v) for k, v in (state.get("first_lease") or {}).items()}
             if state.get("lease_default") is not None:
                 self._lease_default = float(state["lease_default"])
             # A restart is our outage: no lapse of a lease granted before it is charged.
