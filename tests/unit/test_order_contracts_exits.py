@@ -240,22 +240,41 @@ def test_one_lapse_is_not_a_disappearance():
     assert _contract(c, "A") is None
 
 
+def _pace_for(c, clock, seconds):
+    for _ in range(int(seconds // PACE_SECONDS)):
+        clock.now += PACE_SECONDS
+        c.tick()
+
+
 def test_disappearance_by_slow_rate():
-    c, clock, _, _ = _two_miners()
-    for _ in range(DISAPPEAR_SECONDS // PACE_SECONDS):
-        clock.now += PACE_SECONDS
-        c.tick()
-    assert _contract(c, "A")["state"] == "active"                # one slow window is not enough
-    for _ in range(DISAPPEAR_SECONDS // PACE_SECONDS + 2):
-        clock.now += PACE_SECONDS
-        c.tick()
+    c, clock, standing, book = _two_miners(own=0.1, other=0.3)
+    lease(c, book, "A")
+    _pace_for(c, clock, DISAPPEAR_SECONDS - PACE_SECONDS)
+    assert _contract(c, "A")["state"] == "active"                # its first lease has not run its length
+    _pace_for(c, clock, PACE_SECONDS)                            # one window under half its commitment
     assert _contract(c, "A") is None
     [claim] = _claims(c)
     assert claim["announced"] is False
+    assert claim["volume_left"] == pytest.approx(V)              # priced before the refill
+    assert _fills(claim) == [(6, share(0.3))]                    # pacing never fills a leaver's hole
+    assert standing.reliability("hotkey:A") < 8_000_000 / (10_000_000 + V)
+    _resolve(c, clock)
+    assert _debt(c, "A") == pytest.approx((share(0.3) - share(0.1)) * V)   # as an announced exit
+
+
+def test_rate_check_waits_a_lease_after_the_first_lease():
+    c, clock, _, book = _two_miners()
+    _pace_for(c, clock, 600)
+    lease(c, book, "A")
+    _pace_for(c, clock, LEASE_NO_HISTORY_SECONDS - PACE_SECONDS)
+    assert _contract(c, "A")["state"] == "active"
+    _pace_for(c, clock, PACE_SECONDS)
+    assert _contract(c, "A") is None
 
 
 def test_delivering_miner_does_not_disappear():
-    c, clock, _, _ = _two_miners()
+    c, clock, _, book = _two_miners()
+    lease(c, book, "A")
     for i in range(3 * DISAPPEAR_SECONDS // PACE_SECONDS):
         clock.now += PACE_SECONDS
         if i % 5 == 0:                                           # 6 slots, one record each per 150 s
@@ -267,15 +286,64 @@ def test_delivering_miner_does_not_disappear():
 
 def test_no_disappearance_during_outage():
     down = [True]
-    c, clock, _, _ = _two_miners(outage=lambda: down[0])
+    c, clock, _, book = _two_miners(outage=lambda: down[0])
+    lease(c, book, "A")
     _vanish(c)
     assert _contract(c, "A")["state"] == "active"
     assert _debt(c, "A") == 0
-    for _ in range(3 * DISAPPEAR_SECONDS // PACE_SECONDS):
-        clock.now += PACE_SECONDS
-        c.tick()
+    _pace_for(c, clock, 3 * DISAPPEAR_SECONDS)
     assert _contract(c, "A")["state"] == "active"
     assert _claims(c) == []
+
+
+def _held_elsewhere(clock, standing, hotkey, slots):
+    """A task where ``hotkey`` holds ``slots`` of its own GPUs."""
+    other, _, _, _ = make_contracts(slots=slots, clock=clock, standing=standing, job_id="other")
+    other.post_ask(hotkey, 0.1, slots)
+    close_window(other, clock)
+    return other
+
+
+def _hole_left_open(demand):
+    """C (3 slots) has disappeared while W, waitlisted, had its GPUs held elsewhere: C's hole stays unfilled."""
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    other = _held_elsewhere(clock, standing, "W", 6)
+    c, _, _, _ = make_contracts(demand=demand, clock=clock, standing=standing, held_of=lambda h: 1.0,
+                                remaining_tokens=lambda: V)
+    c.post_ask("C", 0.1, 3)
+    c.post_ask("A", 0.15, 3)
+    c.post_ask("W", 0.3, 6)
+    close_window(c, clock)
+    assert c.view("W")["waitlisted"] is True
+    _vanish(c, "C")
+    assert _contract(c, "C") is None and c.phase == "topup"
+    clock.now += 200
+    c.tick()                                                     # nobody bid
+    assert c.phase == "running" and _fills(_claims(c)[0]) == []
+    other.end()                                                  # W's GPUs free up
+    return c, clock
+
+
+def test_a_refill_fills_its_own_claim_only():
+    demand = FakeDemand(6)
+    c, clock = _hole_left_open(demand)
+    demand.slots = 3                                             # C's hole is no longer needed
+    _pace_for(c, clock, PACE_SECONDS)
+    _announce(c, clock, "A")
+    claims = {k["hotkey"]: k for k in _claims(c)}
+    assert _fills(claims["A"]) == [(3, share(0.3))]
+    assert _fills(claims["C"]) == []                             # A's departure leaves C's debt alone
+
+
+def test_demand_growth_is_not_a_fill():
+    demand = FakeDemand(6)
+    c, clock = _hole_left_open(demand)
+    demand.slots = 12
+    _pace_for(c, clock, PACE_SECONDS)
+    assert _contract(c, "W")["slots"] == 6
+    [claim] = _claims(c)
+    assert _fills(claim) == [(3, share(0.3))]                    # the hole's 3 slots; the other 3 are growth
 
 
 def test_lapses_after_restart_not_charged(tmp_path):

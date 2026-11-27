@@ -208,11 +208,13 @@ class OrderContracts:
         self._topup_needed = 0
         self._mean_tokens = float(mean_tokens)
         self._claims: list[ExitClaim] = []
-        self._leaving: list[tuple[str, bool, float]] = []     # (contract id, announced, at): ended, not refilled
+        self._leaving: list[str] = []                       # claims (contract ids) whose hole awaits ``_refill``
+        self._refilling: set[str] = set()                   # not saved
+        self._remaining_seen: float | None = None           # the order's remaining tokens, last read
+        self._first_lease: dict[str, float] = {}            # contract id -> its first lease (not saved)
         self._lapses: dict[str, collections.deque] = {}      # contract id -> recent lapse times (not saved)
         self._committed_log: dict[str, collections.deque] = {}   # contract id -> (t, seconds, tokens) committed
         self._delivered_log: dict[str, collections.deque] = {}   # contract id -> (t, tokens) delivered
-        self._slow_since: dict[str, float] = {}
         self._lease_default: float | None = None            # the longest lease asked for: the restart grace
         self._restored_at = -math.inf
         self._state_path = Path(state_path) if state_path is not None else None
@@ -271,9 +273,9 @@ class OrderContracts:
             return
         if closing:
             self._close_topup(now, bids)
-        self._settle(now)
         if pacing:
             self._pace(now)
+        self._settle(now)
 
     def _within_ceiling(self, price: float) -> bool:
         return price <= self.params.ceiling * (1 + 1e-9)
@@ -291,8 +293,16 @@ class OrderContracts:
             found.append(Candidate(hotkey, self._op(hotkey), price, min(int(cap), MAX_CAPACITY)))
         return found
 
+    def _read_remaining(self) -> None:
+        """Keep the order's remaining tokens at hand: a leaver's volume left is priced on it under the lock."""
+        if self._kind == "order":
+            remaining = _guarded(self._remaining_tokens, what="remaining tokens")
+            if remaining is not None:
+                self._remaining_seen = float(remaining)
+
     def _close(self, now: float, bids: Mapping[str, tuple[float, int]]) -> None:
         """Selection and contracts. Every outside read runs before this object's lock."""
+        self._read_remaining()
         needed = _guarded(self._demand.needed_slots, now, what="demand")
         needed = max(0, int(self.params.initial_leases if needed is None else needed))
         chosen, waitlist = select(self._candidates(bids), needed, self._standing, market=self._market,
@@ -376,14 +386,17 @@ class OrderContracts:
     def _live_hotkeys(self) -> set[str]:
         return {c.hotkey for c in self._contracts if c.state in LIVE_STATES}
 
-    def _take(self, chosen: list[Contract], now: float) -> list[Contract]:
+    def _take(self, chosen: list[Contract], now: float, claim: ExitClaim | None = None) -> list[Contract]:
         """Write the contracts ``select`` chose, except for a hotkey that got a live one meanwhile; the hotkeys
-        taken leave the current waitlist."""
+        taken leave the current waitlist. They fill ``claim`` when given (a refill), else the open holes."""
         live = self._live_hotkeys()
         written = [self._write_contract(c, now) for c in chosen if c.hotkey not in live]
         taken = {c.hotkey for c in written}
         self._waitlist = [w for w in self._waitlist if w.hotkey not in taken]
-        self._note_fills(written, now)
+        if claim is not None:
+            claim.fills.extend((c.slots, c.price) for c in written)
+        else:
+            self._note_fills(written, now)
         return written
 
     def _wait(self, rows: list[Candidate]) -> None:
@@ -405,6 +418,7 @@ class OrderContracts:
         target = _guarded(self._demand.needed_slots, now, what="demand")
         held = self._held()
         outage = bool(_guarded(self._outage, what="outage"))
+        self._read_remaining()
         with self._lock:
             if self._phase not in (RUNNING, TOPUP) or now - self._paced_at < PACE_SECONDS:
                 return                                          # another caller paced it first
@@ -418,8 +432,10 @@ class OrderContracts:
             target = max(0, int(target))
             self._needed = target
             paced = [replace(c) for c in self._contracts if c.state in ("active", "releasing")]
-            # An exiting contract keeps its place through the notice: it is refilled when it ends.
-            target = max(0, target - sum(c.allowance for c in self._contracts if c.state == "exiting"))
+            # An exiting contract keeps its place through the notice, a leaver's until ``_refill``: only that fills it.
+            leaving = set(self._leaving)
+            target = max(0, target - sum(c.allowance for c in self._contracts
+                                         if c.state == "exiting" or c.contract_id in leaving))
             live = self._live_hotkeys()
             waitlist = [w for w in self._waitlist if w.hotkey not in live]
         allowances, missing, take = self._plan(now, target, paced)
@@ -511,96 +527,114 @@ class OrderContracts:
     # -- leavers ----------------------------------------------------------------
 
     def _check_rates(self, now: float, outage: bool) -> None:
-        """An active contract whose deliveries over the last ``DISAPPEAR_SECONDS`` of commitment stay under
-        ``DISAPPEAR_RATE`` of it for ``DISAPPEAR_SECONDS`` has disappeared. Our outages measure nothing."""
+        """An active contract that delivered under ``DISAPPEAR_RATE`` of its commitment over the last
+        ``DISAPPEAR_SECONDS`` has disappeared. Checked from one lease length after its first lease; the window must
+        be all commitment, so our outages (and a restart) measure nothing."""
         if outage:
-            self._slow_since.clear()
             return
         for contract in list(self._contracts):
             cid = contract.contract_id
             log = self._committed_log.get(cid)
             if contract.state != "active" or not log:
-                self._slow_since.pop(cid, None)
                 continue
             while log and log[0][0] <= now - DISAPPEAR_SECONDS:
                 log.popleft()
             delivered = self._delivered_log.get(cid, collections.deque())
             while delivered and delivered[0][0] <= now - DISAPPEAR_SECONDS:
                 delivered.popleft()
+            first = self._first_lease.get(cid)
+            if first is None or now < first + self._lease_rule(contract.hotkey, self._lease_default
+                                                                 or LEASE_NO_HISTORY_SECONDS):
+                continue
             covered = sum(seconds for _, seconds, _ in log)
             committed = sum(tokens for _, _, tokens in log)
-            slow = (covered >= DISAPPEAR_SECONDS - PACE_SECONDS and committed > 0
-                    and sum(tokens for _, tokens in delivered) < DISAPPEAR_RATE * committed)
-            if not slow:
-                self._slow_since.pop(cid, None)
-            elif now - self._slow_since.setdefault(cid, now) >= DISAPPEAR_SECONDS:
+            if (covered >= DISAPPEAR_SECONDS - PACE_SECONDS and committed > 0
+                    and sum(tokens for _, tokens in delivered) < DISAPPEAR_RATE * committed):
                 self._vanish(contract, now, "rate")
 
     def _vanish(self, contract: Contract, now: float, why: str) -> None:
-        """A disappearance: the contract ends at once (its held leases are left to expire); refilled at the next
-        tick."""
+        """A disappearance: the contract ends at once (its held leases are left to expire) and its claim opens;
+        the refill runs at the next ``_settle``."""
         if self._phase not in (RUNNING, TOPUP):
             return
         self._end_contract(contract)
-        self._leaving.append((contract.contract_id, False, now))
+        self._open_claim(contract, False, now)
         logger.info("contracts disappearance job=%s hotkey=%s by=%s", self._job, contract.hotkey[:12], why)
 
     def _end_contract(self, contract: Contract) -> None:
         contract.state = "ended"
         self._standing.release(contract.contract_id)
-        for log in (self._lapses, self._committed_log, self._delivered_log, self._slow_since):
+        for log in (self._lapses, self._committed_log, self._delivered_log, self._first_lease):
             log.pop(contract.contract_id, None)
 
+    def _open_claim(self, leaver: Contract, announced: bool, at: float) -> ExitClaim:
+        """The leaver's claim, priced before anything refills it. ``volume_left`` = its contracted rate x the
+        remaining time: the order's remaining tokens over the contracted rate it was served at (the leaver and the
+        active and exiting contracts), or ``EXIT_HORIZON_SECONDS`` (RL, or remaining unknown)."""
+        rate = leaver.slots * self._slot_rate(leaver)
+        if self._kind == "order" and self._remaining_seen is not None:
+            total = rate + sum(c.slots * self._slot_rate(c) for c in self._contracts
+                               if c is not leaver and c.state in ("active", "exiting"))
+            volume_left = max(0.0, self._remaining_seen) * rate / total if total > 0 else 0.0
+        else:
+            volume_left = rate * EXIT_HORIZON_SECONDS
+        claim = ExitClaim(leaver.contract_id, leaver.hotkey, leaver.operator, leaver.price, leaver.slots,
+                          volume_left, at, announced, [])
+        self._claims.append(claim)
+        self._leaving.append(claim.claim_id)
+        if not announced:
+            # A disappearance: all the committed volume left counts as not delivered.
+            self._standing.committed(leaver.operator, volume_left)
+        self._changed(force=True)
+        return claim
+
     def _settle(self, now: float) -> None:
-        """End announced exits whose notice is over, refill every leaver's slots, resolve claims whose replacement
+        """End announced exits whose notice is over, refill every leaver's hole, resolve claims whose replacement
         window is over. Every outside read runs before this object's lock."""
         with self._lock:
             if self._phase not in (RUNNING, TOPUP):
                 return
-            for contract in self._contracts:
+            exits = any(c.state == "exiting" and c.exit_at is not None and c.exit_at <= now for c in self._contracts)
+            due = [c for c in self._claims if now >= c.at + REPLACEMENT_WINDOW_SECONDS]
+            if not exits and not self._leaving and not due:
+                return
+        if exits:
+            self._read_remaining()
+        with self._lock:
+            if self._phase not in (RUNNING, TOPUP):
+                return
+            for contract in sorted(self._contracts, key=lambda c: c.exit_at or 0.0):
                 if contract.state == "exiting" and contract.exit_at is not None and contract.exit_at <= now:
                     self._end_contract(contract)
-                    self._leaving.append((contract.contract_id, True, contract.exit_at))
-            leaving, self._leaving = self._leaving, []
-            due = [c for c in self._claims if now >= c.at + REPLACEMENT_WINDOW_SECONDS]
-        if not leaving and not due:
-            return
+                    self._open_claim(contract, True, contract.exit_at)
+            leaving = [cid for cid in self._leaving if cid not in self._refilling]
+            self._refilling.update(leaving)
         target = _guarded(self._demand.needed_slots, now, what="demand")
         target = None if target is None else max(0, int(target))
-        remaining = (_guarded(self._remaining_tokens, what="remaining tokens")
-                     if leaving and self._kind == "order" else None)
-        for cid, announced, at in leaving:
-            self._refill(now, cid, announced, at, target, remaining)
+        for cid in leaving:
+            try:
+                self._refill(now, cid, target)
+            finally:
+                with self._lock:
+                    self._refilling.discard(cid)
         if due:
             self._resolve(due, target)
 
-    def _refill(self, now: float, cid: str, announced: bool, at: float, target: int | None,
-                remaining: float | None) -> None:
-        """Open the leaver's claim and refill its slots: the waitlist at its own prices, then contracted miners with
-        room at theirs, then (orders) a top-up window for the rest."""
+    def _refill(self, now: float, cid: str, target: int | None) -> None:
+        """Fill the leaver's hole, recorded on its own claim: the waitlist at its own prices, then contracted miners
+        with room at theirs, then (orders) a top-up window for the rest."""
         with self._lock:
+            claim = next((c for c in self._claims if c.claim_id == cid), None)
             leaver = next((c for c in self._contracts if c.contract_id == cid), None)
-            if leaver is None or self._phase not in (RUNNING, TOPUP):
+            if claim is None or leaver is None or cid not in self._leaving or self._phase not in (RUNNING, TOPUP):
+                if cid in self._leaving:
+                    self._leaving.remove(cid)
                 return
-            rate = leaver.slots * self._slot_rate(leaver)
-            if self._kind == "order" and remaining is not None:
-                total = rate + sum(c.slots * self._slot_rate(c) for c in self._contracts if c.state in LIVE_STATES)
-                volume_left = max(0.0, float(remaining)) * rate / total if total > 0 else 0.0
-            else:
-                volume_left = rate * EXIT_HORIZON_SECONDS
-            claim = ExitClaim(cid, leaver.hotkey, leaver.operator, leaver.price, leaver.slots, volume_left, at,
-                              announced, [])
-            self._claims.append(claim)
-            leaver.allowance = 0
-            if not announced:
-                # A disappearance: all the committed volume left counts as not delivered.
-                self._standing.committed(leaver.operator, volume_left)
             in_use = sum(c.allowance for c in self._contracts if c.state in LIVE_STATES)
-            missing = leaver.slots if target is None else min(leaver.slots, max(0, target - in_use))
+            missing = claim.slots if target is None else min(claim.slots, max(0, target - in_use))
             live = self._live_hotkeys()
-            waitlist = [w for w in self._waitlist if w.hotkey not in live and w.hotkey != leaver.hotkey]
+            waitlist = [w for w in self._waitlist if w.hotkey not in live and w.hotkey != claim.hotkey]
             room = [replace(c) for c in self._contracts if c.state == "active" and c.allowance < c.slots]
-            self._changed(force=True)
         chosen: list[Contract] = []
         if missing > 0 and waitlist:
             chosen, _ = select(waitlist, missing, self._standing, market=self._market, order_q=self._order_q,
@@ -609,7 +643,9 @@ class OrderContracts:
                                                 audit_cost=self._audit_cost, kind=self._kind,
                                                 held_of=self._held_of), c.started_at, c.hotkey))
         with self._lock:
-            written = self._take(chosen, now)
+            if cid not in self._leaving:
+                return                                          # the task ended meanwhile
+            written = self._take(chosen, now, claim)
             missing -= sum(c.slots for c in written)
             by_id = {c.contract_id: c for c in self._contracts}
             for row in room:
@@ -622,17 +658,20 @@ class OrderContracts:
                 contract.allowance += raised
                 claim.fills.append((raised, contract.price))
                 missing -= raised
+            leaver.allowance = 0
+            self._leaving.remove(cid)
             logger.info("contracts leaver job=%s hotkey=%s announced=%s slots=%d volume_left=%.0f unfilled=%d",
-                        self._job, claim.hotkey[:12], announced, claim.slots, volume_left, missing)
+                        self._job, claim.hotkey[:12], claim.announced, claim.slots, claim.volume_left, missing)
             self._changed(force=True)
         if missing > 0 and self._kind == "order":
             self._open_topup(now, missing, refill=True)
 
     def _note_fills(self, written: list[Contract], now: float) -> None:
-        """Contracts taken while claims are open fill the oldest claim's unfilled slots first, at their prices."""
+        """A later take fills open holes (refilled claims' unfilled slots, oldest first) at its price, at most the
+        slots those holes still miss; the rest is demand growth."""
         left = {c.contract_id: c.slots for c in written}
         for claim in self._claims:
-            if now > claim.at + REPLACEMENT_WINDOW_SECONDS:
+            if now > claim.at + REPLACEMENT_WINDOW_SECONDS or claim.claim_id in self._leaving:
                 continue
             unfilled = claim.slots - sum(s for s, _ in claim.fills)
             for contract in written:
@@ -780,6 +819,7 @@ class OrderContracts:
             if held.get(hotkey, 0) + self._reserved[hotkey] >= contract.allowance:
                 return ALLOWANCE_FULL
             self._reserved[hotkey] += 1
+            self._first_lease.setdefault(contract.contract_id, self._clock())
             price, op = contract.price, contract.operator
         # Read after this lock: ``held_of`` may take the ledger's.
         return Terms(price, hotkey, offer=price, q=self._lease_q(hotkey, op))
@@ -806,10 +846,13 @@ class OrderContracts:
             if float(default) > (self._lease_default or 0.0):
                 self._lease_default = float(default)
                 self._changed()
-            times = self._deliveries.get(hotkey)
-            if not times or len(times) < LEASE_HISTORY_NEEDED:
-                return min(float(default), LEASE_NO_HISTORY_SECONDS)
-            return min(float(default), max(LEASE_FLOOR_SECONDS, 2.0 * statistics.median(times)))
+            return self._lease_rule(hotkey, default)
+
+    def _lease_rule(self, hotkey: str, default: float) -> float:
+        times = self._deliveries.get(hotkey)
+        if not times or len(times) < LEASE_HISTORY_NEEDED:
+            return min(float(default), LEASE_NO_HISTORY_SECONDS)
+        return min(float(default), max(LEASE_FLOOR_SECONDS, 2.0 * statistics.median(times)))
 
     def observe_delivery(self, hotkey: str, seconds: float, offer: float | None = None,
                          tokens: int | None = None) -> None:
@@ -953,7 +996,7 @@ class OrderContracts:
                 "mean_tokens": self._mean_tokens,
                 "topup_needed": self._topup_needed,
                 "claims": [asdict(c) for c in self._claims],
-                "leaving": [list(row) for row in self._leaving],
+                "leaving": list(self._leaving),
                 "lease_default": self._lease_default,
             }
 
@@ -986,8 +1029,7 @@ class OrderContracts:
             self._claims = [ExitClaim(**{**{k: v for k, v in row.items() if k in claim_fields},
                                          "fills": [(int(s), float(p)) for s, p in row.get("fills") or []]})
                             for row in state.get("claims") or []]
-            self._leaving = [(str(cid), bool(announced), float(at))
-                             for cid, announced, at in state.get("leaving") or []]
+            self._leaving = [str(cid) for cid in state.get("leaving") or []]
             if state.get("lease_default") is not None:
                 self._lease_default = float(state["lease_default"])
             # A restart is our outage: no lapse of a lease granted before it is charged.
