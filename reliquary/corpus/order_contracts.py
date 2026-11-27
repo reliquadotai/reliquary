@@ -1,0 +1,559 @@
+"""Order contracts (docs/design/2026-11-27-order-contracts-design.md): the pricing mode ``contract``.
+
+A task opens with a sealed window: each miner posts one offer ``(price, capacity)``, unseen by the others. At its
+close the offers (and the market's standing offers of miners that posted nothing) are ranked by adjusted price
+(``select``); the cheapest are contracted until the task's demand is covered, the rest wait in ranked order. Every
+lease pays its holder's own frozen offer. Same public calls as ``TokenAuction``.
+"""
+from __future__ import annotations
+
+import collections
+import json
+import logging
+import math
+import os
+import statistics
+import threading
+import time
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import Callable, Literal, Mapping
+
+from reliquary.corpus.contract_demand import Demand
+from reliquary.corpus.miner_standing import Standing, operator_id
+from reliquary.corpus.token_auction import (
+    ALLOWANCE_FULL,
+    ASK_ABOVE_PRICE,
+    CONTRACT_WINDOW_SECONDS,
+    DELIVERIES_KEPT,
+    MAX_ASK_ALPHA_PER_MTOKEN,
+    MAX_CAPACITY,
+    PRICING_CONTRACT,
+    SAVE_SECONDS,
+    TOKENS_EMA_WEIGHT,
+    AuctionParams,
+    Terms,
+)
+
+logger = logging.getLogger(__name__)
+
+LEASE_FLOOR_SECONDS = 300.0
+LEASE_NO_HISTORY_SECONDS = 900.0
+LEASE_HISTORY_NEEDED = 8               # deliveries before the lease follows the hotkey's median
+EXIT_NOTICE_SECONDS = 600
+
+# Refusals (``admit``, ``post_ask``, ``exit``).
+WINDOW_OPEN = "bidding"
+NOT_CONTRACTED = "not_contracted"
+WINDOW_CLOSED = "window_closed"
+EXITING = "exiting"
+
+Phase = Literal["bidding", "running", "topup", "ended"]
+BIDDING, RUNNING, TOPUP, ENDED = "bidding", "running", "topup", "ended"
+LIVE_STATES = ("active", "releasing", "exiting")
+
+
+@dataclass
+class Contract:
+    contract_id: str
+    hotkey: str
+    operator: str
+    price: float                        # pool share per token: the holder's own offer, frozen
+    slots: int
+    started_at: float
+    state: str                          # active | releasing | exiting | ended
+    allowance: int = 0
+    exit_at: float | None = None
+    delivered_tokens: float = 0.0
+    delivered_value: float = 0.0
+    replaces: str | None = None
+
+
+@dataclass(frozen=True)
+class Candidate:
+    hotkey: str
+    operator: str
+    price: float                        # pool share per token
+    capacity: int
+
+
+def _guarded(read: Callable | None, *args, what: str):
+    if read is None:
+        return None
+    try:
+        return read(*args)
+    except Exception:                   # a status read never stops a task
+        logger.exception("order contracts: %s unavailable", what)
+        return None
+
+
+def lease_q(standing: Standing, op: str, hotkey: str, order_q: float, held_of) -> float:
+    """The audit share a lease of ``op`` carries on an order."""
+    return standing.q(op, order_q, held=_guarded(held_of, hotkey, what="held value"))
+
+
+def select(candidates: list[Candidate], needed: int, standing: Standing, *, market: str, order_q: float,
+           audit_cost: float, kind: str, held_of=None) -> tuple[list[Contract], list[Candidate]]:
+    """Rank by ``price * (2 - r) + q * audit_cost`` (q = 0 for RL) and contract the cheapest until ``needed`` slots
+    are covered, the last one maybe in part. Each takes at most its capacity, its coldkey's cap and what its coldkey
+    has free on the market (shared by the coldkey's hotkeys). Pure: the contracts come back without id or start
+    (the caller writes and reserves them); the rest is the waitlist, in ranking order."""
+    def adjusted(c: Candidate) -> float:
+        q = lease_q(standing, c.operator, c.hotkey, order_q, held_of) if kind == "order" else 0.0
+        return c.price * (2.0 - standing.reliability(c.operator)) + q * audit_cost
+
+    ranked = sorted(candidates, key=lambda c: (adjusted(c), c.hotkey))
+    chosen: list[Contract] = []
+    waitlist: list[Candidate] = []
+    taken: collections.Counter = collections.Counter()
+    left = max(0, int(needed))
+    for cand in ranked:
+        if left > 0:
+            used = taken[cand.operator]
+            usable = min(cand.capacity, standing.cap_slots(cand.operator, market) - used,
+                         standing.free_slots(cand.operator, market, cand.capacity) - used)
+            if usable > 0:
+                slots = min(usable, left)
+                chosen.append(Contract("", cand.hotkey, cand.operator, cand.price, slots, 0.0, "active",
+                                       allowance=slots))
+                taken[cand.operator] += slots
+                left -= slots
+                continue
+        waitlist.append(cand)
+    return chosen, waitlist
+
+
+class OrderContracts:
+    def __init__(self, params: AuctionParams, *, kind: Literal["order", "rl"], job_id: str, market: str,
+                 demand: Demand, standing: Standing, coldkey_of: Callable[[str], str | None] | None = None,
+                 order_q: float = 1.0, audit_cost: float = 0.0, window_seconds: int = CONTRACT_WINDOW_SECONDS,
+                 remaining_tokens: Callable[[], float | None] | None = None,
+                 held_of: Callable[[str], float | None] | None = None,
+                 holdings: Callable[[], Mapping[str, int]] | None = None,
+                 outage: Callable[[], bool] | None = None, clock: Callable[[], float] = time.time,
+                 mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None) -> None:
+        if kind not in ("order", "rl"):
+            raise ValueError(f"unknown contract kind {kind!r}")
+        self.params = params
+        self._kind = kind
+        self._job = str(job_id)
+        self._market = str(market)
+        self._demand = demand
+        self._standing = standing
+        self._coldkey_of = coldkey_of
+        self._order_q = float(order_q)
+        self._audit_cost = float(audit_cost)
+        self._window_seconds = int(window_seconds)
+        self._remaining_tokens = remaining_tokens
+        self._held_of = held_of
+        self._holdings = holdings
+        self._outage = outage
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._phase: str = BIDDING
+        self._opened_at = float(clock())
+        self._bids: dict[str, tuple[float, int]] = {}          # hotkey -> (pool share per token, capacity)
+        self._contracts: list[Contract] = []
+        self._waitlist: list[Candidate] = []
+        self._serial = 0
+        self._needed: int | None = None
+        self._exits = 0
+        self._aside: dict[str, float] = {}
+        self._reserved: collections.Counter = collections.Counter()
+        self._debt: dict[str, float] = {}
+        self._deliveries: dict[str, collections.deque] = {}
+        self._progress: tuple[int, int] | None = None
+        self._mean_tokens = float(mean_tokens)
+        self._state_path = Path(state_path) if state_path is not None else None
+        self._saved_at = 0.0
+        self._dirty = False
+        self._load()
+
+    # -- TokenAuction's calls without meaning here ------------------------------
+
+    def bind_holdings(self, holdings: Callable[[], Mapping[str, int]]) -> None:
+        with self._lock:
+            self._holdings = holdings
+
+    @property
+    def merit(self) -> bool:
+        return False
+
+    @property
+    def measures(self) -> bool:
+        return False
+
+    def bind_merit(self, **kw) -> None:
+        pass
+
+    def note_progress(self, filled: int, total: int) -> None:
+        with self._lock:
+            self._progress = (int(filled), int(total))
+
+    def swaps(self, hotkey: str) -> bool:
+        return False
+
+    def note_request(self, hotkey: str) -> None:
+        pass
+
+    # -- the window -------------------------------------------------------------
+
+    @property
+    def phase(self) -> Phase:
+        return self._phase
+
+    def _window_ends_at(self) -> float:
+        return self._opened_at + self._window_seconds
+
+    def tick(self) -> None:
+        """The task's clock: closes the window when due."""
+        now = self._clock()
+        with self._lock:
+            closing = self._phase == BIDDING and now >= self._window_ends_at()
+            bids = dict(self._bids)
+        if closing:
+            self._close(now, bids)
+
+    def _op(self, hotkey: str) -> str:
+        return operator_id(hotkey, self._coldkey_of)
+
+    def _candidates(self, bids: Mapping[str, tuple[float, int]]) -> list[Candidate]:
+        found = [Candidate(h, self._op(h), price, cap) for h, (price, cap) in bids.items()]
+        # Standing offers are alpha per Mtoken (they span tasks of different emissions).
+        for hotkey, (alpha, cap) in self._standing.standing_offers(self._market).items():
+            price = self.params.share_of(alpha)
+            if hotkey in bids or not 0 < price <= self.params.ceiling or int(cap) < 1:
+                continue
+            found.append(Candidate(hotkey, self._op(hotkey), price, min(int(cap), MAX_CAPACITY)))
+        return found
+
+    def _close(self, now: float, bids: Mapping[str, tuple[float, int]]) -> None:
+        """Selection and contracts. Every outside read runs before this object's lock."""
+        needed = _guarded(self._demand.needed_slots, now, what="demand")
+        needed = max(0, int(self.params.initial_leases if needed is None else needed))
+        chosen, waitlist = select(self._candidates(bids), needed, self._standing, market=self._market,
+                                  order_q=self._order_q, audit_cost=self._audit_cost, kind=self._kind,
+                                  held_of=self._held_of)
+        with self._lock:
+            if self._phase != BIDDING:
+                return                                          # another caller closed it first
+            for contract in chosen:
+                self._write_contract(contract, now)
+            self._waitlist = waitlist
+            self._needed = needed
+            self._phase = RUNNING
+            logger.info("contracts closed job=%s needed=%d contracted=%d slots=%d waitlist=%d", self._job,
+                        needed, len(chosen), sum(c.slots for c in chosen), len(waitlist))
+            self._changed(force=True)
+
+    def _write_contract(self, contract: Contract, now: float) -> Contract:
+        written = replace(contract, contract_id=f"{self._job}:{contract.hotkey}:{self._serial}", started_at=now)
+        self._serial += 1
+        self._standing.reserve(written.operator, self._market, written.contract_id, written.slots)
+        self._contracts.append(written)
+        return written
+
+    def end(self) -> None:
+        """The task is over: every contract ends and its reservation is released."""
+        with self._lock:
+            for contract in self._contracts:
+                if contract.state != "ended":
+                    contract.state = "ended"
+                    self._standing.release(contract.contract_id)
+            self._phase = ENDED
+            self._bids.clear()
+            self._waitlist = []
+            self._changed(force=True)
+
+    def exit(self, hotkey: str) -> str | None:
+        """``hotkey`` leaves with notice: no new leases from now; its held ones finish."""
+        self.tick()
+        with self._lock:
+            contract = self._live(hotkey)
+            if contract is None:
+                return NOT_CONTRACTED
+            if contract.state == "exiting":
+                return None
+            contract.state = "exiting"
+            contract.exit_at = self._clock() + EXIT_NOTICE_SECONDS
+            self._exits += 1
+            self._changed(force=True)
+            return None
+
+    # -- offers -----------------------------------------------------------------
+
+    def post_ask(self, hotkey: str, alpha_per_mtoken: float, capacity: int | None = None,
+                 swap: bool = False) -> str | None:
+        """A sealed bid for this task while its window is open; it replaces the hotkey's earlier one."""
+        try:
+            alpha = float(alpha_per_mtoken)
+            cap = 1 if capacity is None else int(capacity)
+        except (TypeError, ValueError):
+            return "invalid_ask"
+        if not (math.isfinite(alpha) and 0 < alpha <= MAX_ASK_ALPHA_PER_MTOKEN and 1 <= cap <= MAX_CAPACITY):
+            return "invalid_ask"
+        self.tick()
+        price = self.params.share_of(alpha)
+        with self._lock:
+            if self._phase not in (BIDDING, TOPUP):
+                return WINDOW_CLOSED
+            if price > self.params.ceiling * (1 + 1e-9):
+                return ASK_ABOVE_PRICE
+            self._bids[hotkey] = (price, cap)
+            self._changed()
+        return None
+
+    def ask_of(self, hotkey: str) -> float | None:
+        """``hotkey``'s contract price, else its bid in the window (pool share per token), or None."""
+        with self._lock:
+            contract = self._live(hotkey)
+            if contract is not None:
+                return contract.price
+            bid = self._bids.get(hotkey)
+            return None if bid is None else bid[0]
+
+    # -- leases -----------------------------------------------------------------
+
+    def _held(self) -> Mapping[str, int]:
+        return _guarded(self._holdings, what="lease holdings") or {}
+
+    def _live(self, hotkey: str) -> Contract | None:
+        for contract in reversed(self._contracts):
+            if contract.hotkey == hotkey and contract.state in LIVE_STATES:
+                return contract
+        return None
+
+    def _latest(self, hotkey: str) -> Contract | None:
+        for contract in reversed(self._contracts):
+            if contract.hotkey == hotkey:
+                return contract
+        return None
+
+    def _lease_q(self, hotkey: str, op: str) -> float | None:
+        if self._kind != "order":
+            return None
+        return lease_q(self._standing, op, hotkey, self._order_q, self._held_of)
+
+    def admit(self, hotkey: str) -> Terms | str:
+        """Reserve one lease for ``hotkey`` under its contract's allowance, at its own price. Every reservation is
+        given back with ``unreserve`` once its lease is granted or not."""
+        # Read before this lock: the leases call this object under their own lock (an expiry's charge).
+        held = self._held()
+        self.tick()
+        with self._lock:
+            if self._phase == BIDDING:
+                return WINDOW_OPEN
+            contract = self._live(hotkey)
+            if contract is None:
+                return NOT_CONTRACTED
+            if contract.state == "exiting":
+                return EXITING
+            if self._aside.get(hotkey, -math.inf) > self._clock():
+                return ALLOWANCE_FULL
+            if held.get(hotkey, 0) + self._reserved[hotkey] >= contract.allowance:
+                return ALLOWANCE_FULL
+            self._reserved[hotkey] += 1
+            price, op = contract.price, contract.operator
+        # Read after this lock: ``held_of`` may take the ledger's.
+        return Terms(price, hotkey, offer=price, q=self._lease_q(hotkey, op))
+
+    def set_aside(self, hotkey: str, until: float) -> None:
+        """``hotkey`` gets no lease until ``until`` (unix seconds)."""
+        with self._lock:
+            now = self._clock()
+            self._aside = {h: t for h, t in self._aside.items() if t > now}
+            if until > now:
+                self._aside[hotkey] = float(until)
+
+    def unreserve(self, terms: Terms) -> None:
+        with self._lock:
+            if self._reserved[terms.hotkey] > 0:
+                self._reserved[terms.hotkey] -= 1
+            if self._reserved[terms.hotkey] <= 0:
+                del self._reserved[terms.hotkey]
+
+    def lease_seconds(self, hotkey: str, default: float, held: int = 0) -> float:
+        """Short leases: twice the hotkey's median delivery, within [floor, ``default``]; until it has delivered
+        ``LEASE_HISTORY_NEEDED`` times, ``LEASE_NO_HISTORY_SECONDS``."""
+        with self._lock:
+            times = self._deliveries.get(hotkey)
+            if not times or len(times) < LEASE_HISTORY_NEEDED:
+                return min(float(default), LEASE_NO_HISTORY_SECONDS)
+            return min(float(default), max(LEASE_FLOOR_SECONDS, 2.0 * statistics.median(times)))
+
+    def observe_delivery(self, hotkey: str, seconds: float, offer: float | None = None,
+                         tokens: int | None = None) -> None:
+        """A lease of ``hotkey`` delivered ``seconds`` after its grant, ``tokens`` long."""
+        if not math.isfinite(seconds) or seconds < 0:
+            return
+        held = self._held().get(hotkey, 0)
+        with self._lock:
+            self._deliveries.setdefault(hotkey, collections.deque(maxlen=DELIVERIES_KEPT)).append(float(seconds))
+            contract = self._latest(hotkey)
+            if contract is not None:
+                if tokens is not None and tokens > 0:
+                    contract.delivered_tokens += float(tokens)
+                    contract.delivered_value += float(tokens) * contract.price
+                    self._standing.delivered(contract.operator, float(tokens))
+                self._standing.note_busy(contract.operator, self._market, held)
+            self._changed()
+
+    def lease_ended(self, hotkey: str, price: float | None, held_fraction: float) -> None:
+        """A lease ended without a submission (expired: ``held_fraction`` 1; released: the share of its time held)."""
+        if price is None:
+            return
+        fraction = min(1.0, max(0.0, float(held_fraction)))
+        with self._lock:
+            owed = float(price) * self._mean_tokens * fraction
+            if owed > 0:
+                self._debt[hotkey] = self._debt.get(hotkey, 0.0) + owed
+            self._changed(force=True)
+
+    # -- submissions ------------------------------------------------------------
+
+    def take_debit(self, hotkey: str, value: float) -> float:
+        """Take up to ``value`` (pool share) of ``hotkey``'s debt against an accepted submission worth ``value``."""
+        with self._lock:
+            owed = self._debt.get(hotkey, 0.0)
+            taken = min(owed, max(0.0, float(value)))
+            if taken > 0:
+                left = owed - taken
+                if left > 1e-18:
+                    self._debt[hotkey] = left
+                else:
+                    del self._debt[hotkey]
+                self._changed(force=True)
+            return taken
+
+    def refund_debit(self, hotkey: str, amount: float) -> None:
+        if amount > 0:
+            with self._lock:
+                self._debt[hotkey] = self._debt.get(hotkey, 0.0) + float(amount)
+                self._changed(force=True)
+
+    def observe_tokens(self, token_count: int) -> None:
+        with self._lock:
+            self._mean_tokens += TOKENS_EMA_WEIGHT * (float(token_count) - self._mean_tokens)
+
+    # -- views ------------------------------------------------------------------
+
+    def debt_alpha(self, hotkey: str) -> float:
+        with self._lock:
+            return self._debt.get(hotkey, 0.0) * self.params.miner_alpha_per_period
+
+    def view(self, hotkey: str | None = None) -> dict:
+        """The public state. Never another hotkey's offer; with ``hotkey``, its own contract, allowance and debt.
+        Once the task ends, the distribution of the accepted offers."""
+        held = self._held()
+        self.tick()
+        q = None if hotkey is None else self._lease_q(hotkey, self._op(hotkey))
+        alpha = self.params.alpha_of
+        with self._lock:
+            view = {
+                "pricing": PRICING_CONTRACT,
+                "phase": self._phase,
+                "window_ends_at": self._window_ends_at(),
+                "ceiling_alpha_per_mtoken": alpha(self.params.ceiling),
+                "contracts": sum(1 for c in self._contracts if c.state in LIVE_STATES),
+                "waitlist": len(self._waitlist),
+                "budget": self._needed,
+                "leased": sum(held.values()),
+            }
+            if self._phase == ENDED:
+                prices = [alpha(c.price) for c in self._contracts]
+                view["accepted_offers"] = {
+                    "min": min(prices, default=None), "median": statistics.median(prices) if prices else None,
+                    "max": max(prices, default=None), "count": len(prices)}
+                view["exits"] = self._exits
+            if hotkey is not None:
+                contract = self._live(hotkey)
+                op = self._op(hotkey)
+                view.update(
+                    contract=None if contract is None else {
+                        "price_alpha_per_mtoken": alpha(contract.price), "slots": contract.slots,
+                        "allowance": contract.allowance, "state": contract.state},
+                    waitlisted=any(w.hotkey == hotkey for w in self._waitlist),
+                    allowance=0 if contract is None else contract.allowance,
+                    held=held.get(hotkey, 0),
+                    debt_alpha=self._debt.get(hotkey, 0.0) * self.params.miner_alpha_per_period,
+                    q=q,
+                    reliability=self._standing.reliability(op),
+                    price_alpha_per_mtoken=None if contract is None else alpha(contract.price))
+            return view
+
+    # -- state ------------------------------------------------------------------
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "phase": self._phase,
+                "opened_at": self._opened_at,
+                "serial": self._serial,
+                "needed": self._needed,
+                "exits": self._exits,
+                "bids": {h: [p, c] for h, (p, c) in self._bids.items()},
+                "contracts": [asdict(c) for c in self._contracts],
+                "waitlist": [[w.hotkey, w.operator, w.price, w.capacity] for w in self._waitlist],
+                "debt": dict(self._debt),
+                "deliveries": {h: list(d) for h, d in self._deliveries.items()},
+                "mean_tokens": self._mean_tokens,
+            }
+
+    def restore(self, state: Mapping) -> None:
+        """A restart is our outage: a window it interrupted reopens for its full length."""
+        with self._lock:
+            phase = state.get("phase") or BIDDING
+            self._phase = phase if phase in (BIDDING, RUNNING, TOPUP, ENDED) else BIDDING
+            self._opened_at = (float(self._clock()) if self._phase == BIDDING
+                               else float(state.get("opened_at") or self._clock()))
+            self._serial = int(state.get("serial") or 0)
+            self._needed = None if state.get("needed") is None else int(state["needed"])
+            self._exits = int(state.get("exits") or 0)
+            self._bids = {str(h): (float(p), int(c)) for h, (p, c) in (state.get("bids") or {}).items()}
+            self._contracts = [Contract(**row) for row in state.get("contracts") or []]
+            self._waitlist = [Candidate(str(h), str(op), float(p), int(c))
+                              for h, op, p, c in state.get("waitlist") or []]
+            self._debt = {str(h): float(v) for h, v in (state.get("debt") or {}).items() if float(v) > 0}
+            self._deliveries = {str(h): collections.deque((float(s) for s in d), maxlen=DELIVERIES_KEPT)
+                                for h, d in (state.get("deliveries") or {}).items()}
+            if state.get("mean_tokens") is not None:
+                self._mean_tokens = float(state["mean_tokens"])
+            # The standing may be a fresh one (kept in memory): hold the live contracts' slots again.
+            for contract in self._contracts:
+                if contract.state in LIVE_STATES:
+                    self._standing.reserve(contract.operator, self._market, contract.contract_id, contract.slots)
+
+    def _load(self) -> None:
+        if self._state_path is None or not self._state_path.exists():
+            return
+        try:
+            self.restore(json.loads(self._state_path.read_text()))
+        except Exception:
+            logger.exception("order contracts: state %s unreadable; starting empty", self._state_path)
+
+    @property
+    def state_path(self) -> Path | None:
+        """Where this task's state is written, if anywhere: its leases are written beside it."""
+        return self._state_path
+
+    def _changed(self, *, force: bool = False) -> None:
+        self._dirty = True
+        self.save(force=force)
+
+    def save(self, *, force: bool = False) -> None:
+        """Write the state to ``state_path`` (at most every ``SAVE_SECONDS`` unless forced)."""
+        if self._state_path is None:
+            return
+        with self._lock:
+            now = time.monotonic()
+            if not self._dirty or (not force and now - self._saved_at < SAVE_SECONDS):
+                return
+            try:
+                self._state_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._state_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.snapshot()))
+                os.replace(tmp, self._state_path)
+                self._saved_at = now
+                self._dirty = False
+            except OSError:
+                logger.exception("order contracts: state %s not written", self._state_path)

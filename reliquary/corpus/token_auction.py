@@ -254,6 +254,7 @@ class Terms:
     hotkey: str
     round: int | None = None
     offer: float | None = None
+    q: float | None = None              # a contract order's audit share for this lease (``OrderContracts``)
 
 
 @dataclass(frozen=True, slots=True)
