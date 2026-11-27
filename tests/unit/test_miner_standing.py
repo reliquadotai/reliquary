@@ -115,3 +115,13 @@ def test_shared_standing_uses_state_dir(tmp_path, monkeypatch):
     assert s is shared_standing()
     s.committed("coldkey:A", 1e6)
     assert (tmp_path / "standing.json").exists()
+
+
+def test_unreadable_file_aborts_mutation_and_is_left_alone(tmp_path, clock):
+    path = tmp_path / "s.json"
+    path.write_bytes(b"{not json")
+    s = Standing(path, clock=clock)
+    with pytest.raises(ValueError):
+        s.committed("coldkey:A", 1e6)
+    assert path.read_bytes() == b"{not json"
+    assert s.reliability("coldkey:A") == pytest.approx(0.8)  # reads keep working

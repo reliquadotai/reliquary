@@ -57,7 +57,7 @@ class Standing:
         self._mtime: float | None = None
 
     # -- storage --
-    def _load(self) -> None:
+    def _load(self, strict: bool = False) -> None:
         if self._path is None:
             return
         try:
@@ -70,6 +70,8 @@ class Standing:
         try:
             data = json.loads(self._path.read_text())
         except (OSError, ValueError):
+            if strict:
+                raise
             logger.exception("standing: %s unreadable; keeping the last copy", self._path)
             return
         self._data = {**_empty(), **data}
@@ -87,7 +89,7 @@ class Standing:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
                     self._mtime = None
-                    self._load()
+                    self._load(strict=True)  # a failed reload aborts: never overwrite what we could not read
                     yield self._data
                     tmp = self._path.with_name(self._path.name + ".tmp")
                     tmp.write_text(json.dumps(self._data))

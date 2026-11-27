@@ -19,7 +19,7 @@ to it).
 
 ## Global Constraints
 
-- Branch `docs/order-contracts` in `~/worktrees/catalyst-contracts`. Commit per task. Never push.
+- Branch `feat/order-contracts` in `~/worktrees/catalyst-contracts`. Commit per task. Never push.
 - Repo artifacts (code, comments, docs, commit messages) in English. Short comments.
 - Mode `auction` keeps working unchanged; every new behaviour is behind `pricing: "contract"`.
 - No rule where one miner's offer changes another miner's pay. A lease always pays its holder's own frozen offer.
