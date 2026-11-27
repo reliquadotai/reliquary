@@ -1,0 +1,117 @@
+import pytest
+
+from reliquary.corpus.miner_standing import (
+    Q_MIN, Standing, operator_id, shared_standing,
+)
+
+
+class Clock:
+    now = 1_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def standing(tmp_path, clock):
+    return Standing(tmp_path / "standing.json", clock=clock)
+
+
+def test_prior_reliability_is_0_8(standing):
+    assert standing.reliability("coldkey:A") == pytest.approx(0.8)
+
+
+def test_counters_halve_in_a_week(standing, clock):
+    standing.committed("coldkey:A", 10e6)
+    standing.delivered("coldkey:A", 0)
+    clock.now += 7 * 86400
+    assert standing.reliability("coldkey:A") == pytest.approx(8e6 / 15e6)
+
+
+def test_q_new_coldkey_is_one_and_falls_with_clean_audits(standing):
+    assert standing.q("coldkey:A", 0.1, held=1e9) == 1.0
+    standing.audited("coldkey:A", 50e6, clean=True)
+    assert standing.q("coldkey:A", 0.1, record_value=1.0, held=1e9) == pytest.approx(Q_MIN, abs=1e-3)
+
+
+def test_q_without_ledger_never_below_order_q(standing):
+    standing.audited("coldkey:A", 50e6, clean=True)
+    assert standing.q("coldkey:A", 0.1) == 0.1
+
+
+def test_q_third_term_dominates_when_record_is_large(standing):
+    standing.audited("coldkey:A", 50e6, clean=True)
+    assert standing.q("coldkey:A", 0.1, record_value=5e8, held=1e9) == pytest.approx(0.5)
+    assert standing.q("coldkey:A", 0.1, held=1e9) == pytest.approx(Q_MIN, abs=1e-3)
+
+
+def test_failed_audit_resets_trust(standing):
+    standing.audited("coldkey:A", 50e6, clean=True)
+    standing.audited("coldkey:A", 1e6, clean=False)
+    assert standing.q("coldkey:A", 0.1, held=1e9) == 1.0
+
+
+def test_eval_order_q_is_one(standing):
+    standing.audited("coldkey:A", 50e6, clean=True)
+    assert standing.q("coldkey:A", 1.0, held=1e9) == 1.0
+
+
+def test_cap_slots_new_and_peak(standing, clock):
+    assert standing.cap_slots("coldkey:A", "m") == 16
+    standing.note_busy("coldkey:A", "m", 40)
+    assert standing.cap_slots("coldkey:A", "m") == 60
+    clock.now += 8 * 86400
+    assert standing.cap_slots("coldkey:A", "m") == 16
+
+
+def test_capacity_reserved_across_contracts(standing):
+    standing.reserve("coldkey:A", "m", "c1", 6)
+    assert standing.free_slots("coldkey:A", "m", 10) == 4
+    standing.reserve("coldkey:A", "m", "c2", 9)
+    assert standing.free_slots("coldkey:A", "m", 10) == 0
+    standing.release("c1")
+    standing.release("c2")
+    assert standing.free_slots("coldkey:A", "m", 10) == 10
+
+
+def test_standing_offers_post_and_withdraw(standing):
+    standing.post_standing("hk1", "coldkey:A", "m", 0.5, 8)
+    assert standing.standing_offers("m") == {"hk1": (0.5, 8)}
+    standing.post_standing("hk1", "coldkey:A", "m", 0.5, 0)
+    assert standing.standing_offers("m") == {}
+
+
+def test_two_processes_share_the_file(tmp_path, clock):
+    a = Standing(tmp_path / "s.json", clock=clock)
+    b = Standing(tmp_path / "s.json", clock=clock)
+    a.committed("coldkey:A", 10e6)
+    assert b.reliability("coldkey:A") == pytest.approx(8e6 / 20e6)
+    b.post_standing("hk", "coldkey:A", "m", 1.0, 3)
+    assert a.standing_offers("m") == {"hk": (1.0, 3)}
+    a.delivered("coldkey:A", 10e6)
+    assert b.reliability("coldkey:A") == pytest.approx(18e6 / 20e6)
+
+
+def test_in_memory_without_path(clock):
+    s = Standing(None, clock=clock)
+    s.committed("coldkey:A", 10e6)
+    assert s.reliability("coldkey:A") == pytest.approx(0.4)
+
+
+def test_unknown_coldkey_falls_back_to_hotkey():
+    assert operator_id("5H", lambda h: None) == "hotkey:5H"
+    assert operator_id("5H", None) == "hotkey:5H"
+    assert operator_id("5H", lambda h: "5C") == "coldkey:5C"
+
+
+def test_shared_standing_uses_state_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("RELIQUARY_AUCTION_STATE_DIR", str(tmp_path))
+    s = shared_standing()
+    assert s is shared_standing()
+    s.committed("coldkey:A", 1e6)
+    assert (tmp_path / "standing.json").exists()

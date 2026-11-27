@@ -1,0 +1,205 @@
+"""Per-coldkey standing shared by orders and RL: reliability, capacity, standing offers, audit share q_i.
+
+One JSON file per validator host (``<RELIQUARY_AUCTION_STATE_DIR>/standing.json``), written under an
+``fcntl.flock`` so the corpus and RL validator processes see each other's writes. In memory without a path.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import math
+import os
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Callable
+
+from reliquary.corpus.token_auction import STATE_DIR_ENV
+
+logger = logging.getLogger(__name__)
+
+R_PRIOR_DELIVERED = 8_000_000
+R_PRIOR_COMMITTED = 10_000_000
+STANDING_HALF_LIFE_SECONDS = 7 * 86400
+Q_MIN = 0.02
+Q_T0 = 5_000_000
+Q_LAMBDA = 1.0
+NEW_COLDKEY_SLOTS = 16
+CAP_FACTOR = 1.5
+
+_DAY = 86400.0
+_PEAK_WINDOW = 7 * _DAY
+
+
+def operator_id(hotkey: str, coldkey_of: Callable[[str], str | None] | None) -> str:
+    """``coldkey:<ss58>`` when the coldkey is known, else ``hotkey:<ss58>`` (as ``CorpusAuditor._operator``)."""
+    coldkey = None
+    if coldkey_of is not None:
+        try:
+            coldkey = coldkey_of(hotkey)
+        except Exception:
+            logger.warning("coldkey of %s unavailable; standing kept by hotkey", hotkey[:12], exc_info=True)
+    return f"coldkey:{coldkey}" if isinstance(coldkey, str) and coldkey else f"hotkey:{hotkey}"
+
+
+def _empty() -> dict:
+    return {"ops": {}, "peaks": {}, "reserved": {}, "offers": {}}
+
+
+class Standing:
+    def __init__(self, path: Path | None, *, clock: Callable[[], float] = time.time):
+        self._path = Path(path) if path else None
+        self._clock = clock
+        self._mutex = threading.RLock()
+        self._data = _empty()
+        self._mtime: float | None = None
+
+    # -- storage --
+    def _load(self) -> None:
+        if self._path is None:
+            return
+        try:
+            mtime = self._path.stat().st_mtime_ns
+        except FileNotFoundError:
+            self._data, self._mtime = _empty(), None
+            return
+        if mtime == self._mtime:
+            return
+        try:
+            data = json.loads(self._path.read_text())
+        except (OSError, ValueError):
+            logger.exception("standing: %s unreadable; keeping the last copy", self._path)
+            return
+        self._data = {**_empty(), **data}
+        self._mtime = mtime
+
+    @contextmanager
+    def _write(self):
+        """Reload under the file lock, yield the data to mutate, then write it back atomically."""
+        with self._mutex:
+            if self._path is None:
+                yield self._data
+                return
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._path.with_name(self._path.name + ".lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    self._mtime = None
+                    self._load()
+                    yield self._data
+                    tmp = self._path.with_name(self._path.name + ".tmp")
+                    tmp.write_text(json.dumps(self._data))
+                    os.replace(tmp, self._path)
+                    self._mtime = self._path.stat().st_mtime_ns
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _read(self) -> dict:
+        with self._mutex:
+            self._load()
+            return self._data
+
+    # -- counters --
+    def _decayed(self, rec: dict | None, now: float) -> dict:
+        rec = dict(rec or {"c": 0.0, "d": 0.0, "clean": 0.0, "t": now})
+        f = 0.5 ** (max(0.0, now - rec["t"]) / STANDING_HALF_LIFE_SECONDS)
+        rec["c"] *= f
+        rec["d"] *= f
+        rec["t"] = now
+        return rec
+
+    def _bump(self, op: str, **add: float) -> None:
+        now = self._clock()
+        with self._write() as data:
+            rec = self._decayed(data["ops"].get(op), now)
+            for key, value in add.items():
+                rec[key] += value
+            data["ops"][op] = rec
+
+    def reliability(self, op: str) -> float:
+        rec = self._decayed(self._read()["ops"].get(op), self._clock())
+        return (rec["d"] + R_PRIOR_DELIVERED) / (rec["c"] + R_PRIOR_COMMITTED)
+
+    def committed(self, op: str, tokens: float) -> None:
+        self._bump(op, c=float(tokens))
+
+    def delivered(self, op: str, tokens: float) -> None:
+        self._bump(op, d=float(tokens))
+
+    def audited(self, op: str, tokens: float, clean: bool) -> None:
+        now = self._clock()
+        with self._write() as data:
+            rec = self._decayed(data["ops"].get(op), now)
+            rec["clean"] = rec["clean"] + float(tokens) if clean else 0.0
+            data["ops"][op] = rec
+
+    def q(self, op: str, order_q: float, *, record_value: float | None = None, held: float | None = None) -> float:
+        if order_q >= 1.0:
+            return 1.0
+        clean = self._read()["ops"].get(op, {}).get("clean", 0.0)
+        trust = Q_MIN + (1.0 - Q_MIN) * math.exp(-clean / Q_T0)
+        if held is None:
+            third = order_q
+        elif held > 0 and record_value is not None:
+            third = Q_LAMBDA * record_value / held
+        else:
+            third = 0.0
+        return min(1.0, max(Q_MIN, trust, third))
+
+    # -- capacity --
+    def note_busy(self, op: str, market: str, slots: int) -> None:
+        now = self._clock()
+        day = math.floor(now / _DAY) * _DAY
+        key = f"{op}|{market}"
+        with self._write() as data:
+            days = [d for d in data["peaks"].get(key, []) if d[0] > now - _PEAK_WINDOW]
+            for d in days:
+                if d[0] == day:
+                    d[1] = max(d[1], int(slots))
+                    break
+            else:
+                days.append([day, int(slots)])
+            data["peaks"][key] = days
+
+    def cap_slots(self, op: str, market: str) -> int:
+        now = self._clock()
+        days = self._read()["peaks"].get(f"{op}|{market}", [])
+        peak = max((s for t, s in days if t > now - _PEAK_WINDOW), default=0)
+        return max(NEW_COLDKEY_SLOTS, math.ceil(CAP_FACTOR * peak))
+
+    def reserve(self, op: str, market: str, contract_id: str, slots: int) -> None:
+        with self._write() as data:
+            data["reserved"][contract_id] = [op, market, int(slots)]
+
+    def release(self, contract_id: str) -> None:
+        with self._write() as data:
+            data["reserved"].pop(contract_id, None)
+
+    def free_slots(self, op: str, market: str, declared: int) -> int:
+        used = sum(s for o, m, s in self._read()["reserved"].values() if o == op and m == market)
+        return max(0, int(declared) - used)
+
+    # -- standing offers --
+    def post_standing(self, hotkey: str, op: str, market: str, price: float, capacity: int) -> None:
+        with self._write() as data:
+            book = data["offers"].setdefault(market, {})
+            if capacity <= 0:
+                book.pop(hotkey, None)
+            else:
+                book[hotkey] = [float(price), int(capacity), op]
+
+    def standing_offers(self, market: str) -> dict[str, tuple[float, int]]:
+        return {hk: (p, c) for hk, (p, c, _op) in self._read()["offers"].get(market, {}).items()}
+
+
+_shared: dict[str, Standing] = {}
+
+
+def shared_standing(clock: Callable[[], float] = time.time) -> Standing:
+    """The process's Standing on ``<RELIQUARY_AUCTION_STATE_DIR>/standing.json`` (in memory if unset)."""
+    root = os.environ.get(STATE_DIR_ENV) or ""
+    if root not in _shared:
+        _shared[root] = Standing(Path(root) / "standing.json" if root else None, clock=clock)
+    return _shared[root]
