@@ -214,10 +214,13 @@ def test_empty_window_opens_topup():
 
 def test_topup_never_replaces_contracted_miner():
     clock = Clock()
-    c, clock, _, _ = make_contracts(demand=ShortDemand(4, clock), clock=clock)
+    c, clock, _, book = make_contracts(demand=ShortDemand(4, clock), clock=clock)
     c.post_ask("A", 0.4, 2)
     close_window(c, clock)
-    _pace(c, clock, TOPUP_AFTER_SECONDS)
+    lease(c, book, "A")                                          # A shows up and delivers
+    _pace(c, clock, TOPUP_AFTER_SECONDS / 2)
+    c.observe_delivery("A", 100.0, tokens=2000)
+    _pace(c, clock, TOPUP_AFTER_SECONDS / 2)
     assert c.phase == "topup"
     assert c.post_ask("A", 0.05, 8) == CONTRACTED
     assert c.post_ask("B", 0.1, 8) is None

@@ -54,9 +54,27 @@ def _announce(c, clock, hotkey="A"):
     c.tick()
 
 
+def _show_up(c):
+    """Every contracted miner takes a lease: none is a no-show."""
+    for hotkey in "ABCW":
+        terms = c.admit(hotkey) if _contract(c, hotkey) else None
+        if terms is not None and not isinstance(terms, str):
+            c.unreserve(terms)
+
+
+def _keep_up(c, clock, seconds, step=300):
+    """Time passes while every contracted miner shows up and delivers one record per slot per ``step``."""
+    _show_up(c)
+    for _ in range(int(seconds // step)):
+        for hotkey in "ABCW":
+            for _ in range((_contract(c, hotkey) or {}).get("allowance", 0)):
+                c.observe_delivery(hotkey, float(step), tokens=1000)
+        clock.now += step
+        c.tick()
+
+
 def _resolve(c, clock):
-    clock.now += REPLACEMENT_WINDOW_SECONDS
-    c.tick()
+    _keep_up(c, clock, REPLACEMENT_WINDOW_SECONDS)
 
 
 def _vanish(c, hotkey="A", price=0.1, lapses=2):
@@ -231,8 +249,9 @@ def test_lapse_during_notice_counts_its_volume():
 
 def test_one_lapse_is_not_a_disappearance():
     c, clock, _, _ = _two_miners()
+    _show_up(c)
     c.lease_ended("A", share(0.1), 1.0)
-    clock.now += DISAPPEAR_SECONDS + 1
+    _keep_up(c, clock, DISAPPEAR_SECONDS + 300)
     _vanish(c, lapses=1)
     assert _contract(c, "A")["state"] == "active"
     assert _debt(c, "A") == pytest.approx(2 * share(0.1) * MEAN)
@@ -296,6 +315,39 @@ def test_no_disappearance_during_outage():
     assert _claims(c) == []
 
 
+def test_no_show_is_a_disappearance():
+    c, clock, standing, _ = _two_miners(own=0.1, other=0.3)
+    _pace_for(c, clock, DISAPPEAR_SECONDS - PACE_SECONDS)
+    assert _contract(c, "A")["state"] == "active"
+    _pace_for(c, clock, PACE_SECONDS)
+    assert _contract(c, "A") is None
+    [claim] = _claims(c)
+    assert claim["announced"] is False and claim["volume_left"] == pytest.approx(V)
+    assert _fills(claim) == [(6, share(0.3))]
+    assert standing.reliability("hotkey:A") < 8_000_000 / (10_000_000 + V)
+    _resolve(c, clock)
+    assert _debt(c, "A") == pytest.approx((share(0.3) - share(0.1)) * V)
+
+
+def test_no_show_measured_after_outage_and_restart(tmp_path):
+    down = [False]
+    path = tmp_path / "job.json"
+    c, clock, standing, _ = _two_miners(state_path=path, outage=lambda: down[0])
+    _pace_for(c, clock, 600)
+    down[0] = True
+    _pace_for(c, clock, PACE_SECONDS)
+    down[0] = False
+    _pace_for(c, clock, DISAPPEAR_SECONDS - PACE_SECONDS)
+    assert _contract(c, "A")["state"] == "active"                # counted from the outage, not the start
+    c.save(force=True)
+    again, _, _, _ = make_contracts(slots=6, state_path=path, clock=clock, standing=standing,
+                                    held_of=lambda h: 1.0, remaining_tokens=lambda: V)
+    _pace_for(again, clock, DISAPPEAR_SECONDS - PACE_SECONDS)
+    assert _contract(again, "A")["state"] == "active"            # counted from the restart
+    _pace_for(again, clock, PACE_SECONDS)
+    assert _contract(again, "A") is None
+
+
 def _held_elsewhere(clock, standing, hotkey, slots):
     """A task where ``hotkey`` holds ``slots`` of its own GPUs."""
     other, _, _, _ = make_contracts(slots=slots, clock=clock, standing=standing, job_id="other")
@@ -354,12 +406,13 @@ def test_lapses_after_restart_not_charged(tmp_path):
     clock.now += 50
     again, _, _, _ = make_contracts(slots=6, state_path=path, clock=clock, standing=standing,
                                     held_of=lambda h: 1.0, remaining_tokens=lambda: V)
+    _show_up(again)
     _vanish(again)
     assert _contract(again, "A")["state"] == "active"
-    clock.now += LEASE_NO_HISTORY_SECONDS
+    _keep_up(again, clock, LEASE_NO_HISTORY_SECONDS)
     _vanish(again)
     assert _contract(again, "A")["state"] == "active" and _debt(again, "A") == 0
-    clock.now += 3600 - LEASE_NO_HISTORY_SECONDS
+    _keep_up(again, clock, 3600 - LEASE_NO_HISTORY_SECONDS)
     _vanish(again, lapses=1)
     assert _debt(again, "A") == pytest.approx(share(0.1) * MEAN)
     assert _contract(again, "A")["state"] == "active"

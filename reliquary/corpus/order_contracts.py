@@ -217,6 +217,7 @@ class OrderContracts:
         self._delivered_log: dict[str, collections.deque] = {}   # contract id -> (t, tokens) delivered
         self._lease_default: float | None = None            # the longest lease asked for: the restart grace
         self._restored_at = -math.inf
+        self._outage_seen_at = -math.inf                    # the last pace that saw ``outage()`` (not saved)
         self._state_path = Path(state_path) if state_path is not None else None
         self._saved_at = 0.0
         self._dirty = False
@@ -529,13 +530,22 @@ class OrderContracts:
     def _check_rates(self, now: float, outage: bool) -> None:
         """An active contract that delivered under ``DISAPPEAR_RATE`` of its commitment over the last
         ``DISAPPEAR_SECONDS`` has disappeared. Checked from one lease length after its first lease; the window must
-        be all commitment, so our outages (and a restart) measure nothing."""
+        be all commitment, so our outages (and a restart) measure nothing. A contract with an allowance that took no
+        lease for ``DISAPPEAR_SECONDS`` since its start, our last outage or a restart, whichever is latest, has
+        disappeared too."""
         if outage:
+            self._outage_seen_at = now
             return
         for contract in list(self._contracts):
             cid = contract.contract_id
+            if contract.state != "active":
+                continue
+            if (cid not in self._first_lease and contract.allowance > 0
+                    and now >= max(contract.started_at, self._restored_at, self._outage_seen_at) + DISAPPEAR_SECONDS):
+                self._vanish(contract, now, "no-show")
+                continue
             log = self._committed_log.get(cid)
-            if contract.state != "active" or not log:
+            if not log:
                 continue
             while log and log[0][0] <= now - DISAPPEAR_SECONDS:
                 log.popleft()
