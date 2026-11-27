@@ -1,0 +1,244 @@
+"""Order contracts, pacing: allowances follow demand, release, waitlist take-up, top-up and committed volume."""
+from __future__ import annotations
+
+import pytest
+
+from tests.unit.contract_helpers import FakeDemand, close_window, lease, make_contracts, share
+from reliquary.corpus.contract_demand import Limiter
+from reliquary.corpus.order_contracts import (
+    CONTRACTED,
+    LEASE_NO_HISTORY_SECONDS,
+    PACE_SECONDS,
+    TOPUP_AFTER_SECONDS,
+    TOPUP_WINDOW_SECONDS,
+)
+from reliquary.corpus.token_auction import ALLOWANCE_FULL, Terms
+
+
+class LimitedDemand(FakeDemand):
+    """A raw demand through the real ``Limiter``, as ``OrderDemand`` gives it."""
+
+    def __init__(self, slots, waiting=0):
+        super().__init__(slots, waiting)
+        self._limiter = Limiter()
+
+    def needed_slots(self, now):
+        return self._limiter.apply(now, self.slots)
+
+
+def _contract(c, hotkey):
+    return c.view(hotkey)["contract"]
+
+
+def _allowances(c, hotkeys):
+    return {h: (_contract(c, h) or {}).get("allowance") for h in hotkeys}
+
+
+def _pace(c, clock, seconds=PACE_SECONDS):
+    clock.now += seconds
+    c.tick()
+
+
+def test_slow_card_minute_keeps_leases():
+    demand = LimitedDemand(10)
+    c, clock, _, _ = make_contracts(demand=demand)
+    c.post_ask("A", 0.1, 6)
+    c.post_ask("B", 0.2, 4)
+    close_window(c, clock)
+    demand.slots = 9                                            # inside the dead band
+    _pace(c, clock)
+    assert _allowances(c, "AB") == {"A": 6, "B": 4}
+    assert _contract(c, "B")["state"] == "active"
+    demand.slots = 10
+    _pace(c, clock)
+    assert _allowances(c, "AB") == {"A": 6, "B": 4}
+
+
+def test_pacing_runs_at_most_every_30_s():
+    demand = FakeDemand(10)
+    c, clock, _, _ = make_contracts(demand=demand)
+    c.post_ask("A", 0.1, 10)
+    close_window(c, clock)
+    demand.slots = 5
+    _pace(c, clock, PACE_SECONDS - 1)
+    assert _allowances(c, "A") == {"A": 10}
+    _pace(c, clock, 1)
+    assert _allowances(c, "A") == {"A": 5}
+
+
+def test_demand_down_releases_dearest_first():
+    demand = FakeDemand(10)
+    c, clock, standing, book = make_contracts(demand=demand)
+    c.post_ask("A", 0.1, 6)
+    c.post_ask("B", 0.2, 4)
+    close_window(c, clock)
+    lease(c, book, "B")
+    demand.slots = 8
+    _pace(c, clock)
+    assert _allowances(c, "AB") == {"A": 6, "B": 2}             # the last one in part
+    demand.slots = 6
+    _pace(c, clock)
+    assert _allowances(c, "AB") == {"A": 6, "B": 0}
+    assert _contract(c, "B")["state"] == "releasing"
+    assert c.admit("B") == ALLOWANCE_FULL
+    assert standing.held("m", hotkey="B") == 4                  # its held lease finishes first
+    r_b = standing.reliability("hotkey:B")
+    _pace(c, clock, 300)
+    # nothing committed after the release (a commit here would move r by ~1e-4; the half-life alone, ~1e-8)
+    assert standing.reliability("hotkey:B") == pytest.approx(r_b, abs=1e-7)
+    assert c.debt_alpha("B") == 0
+    book.held["B"] = 0
+    _pace(c, clock)
+    assert _contract(c, "B") is None
+    assert standing.held("m", hotkey="B") == 0
+    assert c.view("B")["waitlisted"] is True
+    assert c.snapshot()["contracts"][1]["state"] == "ended"
+
+
+def test_released_contract_comes_back_before_waitlist():
+    demand = FakeDemand(10)
+    c, clock, _, book = make_contracts(demand=demand)
+    c.post_ask("A", 0.1, 6)
+    c.post_ask("B", 0.2, 4)
+    c.post_ask("C", 0.3, 4)
+    close_window(c, clock)
+    lease(c, book, "B")
+    demand.slots = 6
+    _pace(c, clock)
+    assert _contract(c, "B")["state"] == "releasing"
+    demand.slots = 10
+    _pace(c, clock)
+    assert _contract(c, "B")["state"] == "active" and _allowances(c, "B") == {"B": 4}
+    assert _contract(c, "C") is None
+
+
+def test_demand_up_takes_waitlist_at_own_price():
+    demand = FakeDemand(6)
+    c, clock, _, _ = make_contracts(demand=demand)
+    c.post_ask("A", 0.1, 6)
+    c.post_ask("B", 0.2, 4)
+    c.post_ask("C", 0.3, 4)
+    close_window(c, clock)
+    assert _contract(c, "B") is None and c.view("B")["waitlisted"] is True
+    demand.slots = 12
+    _pace(c, clock)
+    assert {h: _contract(c, h)["slots"] for h in "ABC"} == {"A": 6, "B": 4, "C": 2}
+    assert c.admit("B").price == pytest.approx(share(0.2))
+    assert c.admit("C").price == pytest.approx(share(0.3))
+    view = c.view()
+    assert view["waitlist"] == 0 and view["budget"] == 12
+
+
+def test_rl_scales_everyone_keeps_place():
+    demand = FakeDemand(10)
+    c, clock, _, _ = make_contracts(kind="rl", demand=demand)
+    c.post_ask("A", 0.1, 6)
+    c.post_ask("B", 0.2, 4)
+    c.post_ask("C", 0.3, 4)
+    close_window(c, clock)
+    demand.slots = 5
+    _pace(c, clock)
+    assert _allowances(c, "AB") == {"A": 3, "B": 2}
+    demand.slots = 1
+    _pace(c, clock)
+    assert _allowances(c, "AB") == {"A": 1, "B": 1}             # at least 1 while the trainer wants any
+    demand.slots = 0
+    _pace(c, clock)
+    assert _allowances(c, "AB") == {"A": 0, "B": 0}
+    assert {_contract(c, h)["state"] for h in "AB"} == {"active"}
+    demand.slots = 20
+    _pace(c, clock)
+    assert _allowances(c, "AB") == {"A": 6, "B": 4}
+    assert _contract(c, "C") is None                             # the trainer has not waited
+
+
+def test_rl_waitlist_only_after_trainer_waits():
+    demand = FakeDemand(6)
+    c, clock, _, _ = make_contracts(kind="rl", demand=demand)
+    c.post_ask("A", 0.1, 6)
+    c.post_ask("C", 0.3, 4)
+    close_window(c, clock)
+    demand.slots = 10
+    demand.waiting = TOPUP_AFTER_SECONDS - 1
+    _pace(c, clock)
+    assert _contract(c, "C") is None
+    demand.waiting = TOPUP_AFTER_SECONDS
+    _pace(c, clock)
+    assert _contract(c, "C")["slots"] == 4
+    assert c.admit("C").price == pytest.approx(share(0.3))
+    assert c.phase == "running"
+
+
+def test_empty_window_opens_topup():
+    c, clock, _, _ = make_contracts(slots=4)
+    close_window(c, clock)
+    assert c.phase == "running" and c.view()["contracts"] == 0
+    _pace(c, clock, TOPUP_AFTER_SECONDS - 1)
+    assert c.phase == "running"
+    _pace(c, clock, PACE_SECONDS)
+    assert c.phase == "topup"
+    assert c.view()["window_ends_at"] == clock.now + TOPUP_WINDOW_SECONDS
+    assert c.post_ask("D", 0.2, 8) is None
+    _pace(c, clock, TOPUP_WINDOW_SECONDS)
+    assert c.phase == "running"
+    assert _contract(c, "D")["slots"] == 4
+    assert isinstance(c.admit("D"), Terms)
+
+
+def test_topup_never_replaces_contracted_miner():
+    demand = FakeDemand(4)
+    c, clock, _, _ = make_contracts(demand=demand)
+    c.post_ask("A", 0.4, 2)
+    close_window(c, clock)
+    _pace(c, clock, TOPUP_AFTER_SECONDS)
+    assert c.phase == "topup"
+    assert c.post_ask("A", 0.05, 8) == CONTRACTED
+    assert c.post_ask("B", 0.1, 8) is None
+    assert c.admit("A").price == pytest.approx(share(0.4))       # leases go on during the window
+    _pace(c, clock, TOPUP_WINDOW_SECONDS)
+    assert c.phase == "running"
+    assert _contract(c, "A")["slots"] == 2 and _contract(c, "A")["price_alpha_per_mtoken"] == pytest.approx(0.4)
+    assert _contract(c, "B")["slots"] == 2                       # the missing slots only
+    assert c.view("B")["waitlisted"] is False
+
+
+def test_topup_restart_reopens_full_length(tmp_path):
+    path = tmp_path / "job.json"
+    c, clock, standing, _ = make_contracts(slots=4, state_path=path)
+    close_window(c, clock)
+    _pace(c, clock, TOPUP_AFTER_SECONDS)
+    assert c.phase == "topup"
+    c.post_ask("D", 0.2, 8)
+    c.save(force=True)
+    clock.now += 100
+    again, _, _, _ = make_contracts(slots=4, state_path=path, clock=clock, standing=standing)
+    assert again.phase == "topup"
+    assert again.view()["window_ends_at"] == clock.now + TOPUP_WINDOW_SECONDS
+    _pace(again, clock, TOPUP_WINDOW_SECONDS)
+    assert _contract(again, "D")["slots"] == 4
+
+
+def test_outage_counts_no_commitment():
+    down = [False]
+    c, clock, standing, _ = make_contracts(slots=4, outage=lambda: down[0])
+    c.post_ask("A", 0.2, 4)
+    close_window(c, clock)
+    down[0] = True
+    _pace(c, clock, 60)
+    assert standing.reliability("hotkey:A") == pytest.approx(0.8)
+    down[0] = False
+    _pace(c, clock, 60)
+    committed = 4 * (1000.0 / LEASE_NO_HISTORY_SECONDS) * 60    # no history: mean tokens per no-history lease
+    assert standing.reliability("hotkey:A") == pytest.approx(8_000_000 / (10_000_000 + committed))
+
+
+def test_commitment_follows_measured_slot_rate():
+    c, clock, standing, _ = make_contracts(slots=4)
+    c.post_ask("A", 0.2, 4)
+    close_window(c, clock)
+    for _ in range(8):
+        c.observe_delivery("A", 100.0, tokens=1000)              # 10 tokens per lease-second
+    _pace(c, clock, 60)
+    delivered, committed = 8000, 4 * 10.0 * 60
+    assert standing.reliability("hotkey:A") == pytest.approx(
+        (8_000_000 + delivered) / (10_000_000 + committed))

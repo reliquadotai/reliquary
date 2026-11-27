@@ -4,6 +4,10 @@ A task opens with a sealed window: each miner posts one offer ``(price, capacity
 close the offers (and the market's standing offers of miners that posted nothing) are ranked by adjusted price
 (``select``); the cheapest are contracted until the task's demand is covered, the rest wait in ranked order. Every
 lease pays its holder's own frozen offer. Same public calls as ``TokenAuction``.
+
+While the task runs, ``tick`` paces the contracts on demand: orders release the dearest first and take the
+waitlist when it rises; RL scales every contract and keeps every place. A lasting shortfall the waitlist cannot
+cover opens a short top-up window for the missing slots only.
 """
 from __future__ import annotations
 
@@ -41,12 +45,16 @@ LEASE_FLOOR_SECONDS = 300.0
 LEASE_NO_HISTORY_SECONDS = 900.0
 LEASE_HISTORY_NEEDED = 8               # deliveries before the lease follows the hotkey's median
 EXIT_NOTICE_SECONDS = 600
+PACE_SECONDS = 30                      # allowances move at most this often
+TOPUP_AFTER_SECONDS = 900
+TOPUP_WINDOW_SECONDS = 120
 
 # Refusals (``admit``, ``post_ask``, ``exit``).
 WINDOW_OPEN = "bidding"
 NOT_CONTRACTED = "not_contracted"
 WINDOW_CLOSED = "window_closed"
 EXITING = "exiting"
+CONTRACTED = "contracted"              # a top-up bid from a hotkey that holds a contract here
 
 Phase = Literal["bidding", "running", "topup", "ended"]
 BIDDING, RUNNING, TOPUP, ENDED = "bidding", "running", "topup", "ended"
@@ -67,6 +75,8 @@ class Contract:
     delivered_tokens: float = 0.0
     delivered_value: float = 0.0
     replaces: str | None = None
+    deliveries: int = 0                 # deliveries with a token count, and their lease-seconds: the slot rate
+    lease_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -92,6 +102,13 @@ def lease_q(standing: Standing, op: str, hotkey: str, order_q: float, held_of) -
     return standing.q(op, order_q, held=_guarded(held_of, hotkey, what="held value"))
 
 
+def adjusted_price(offer: Candidate | Contract, standing: Standing, *, order_q: float, audit_cost: float, kind: str,
+                   held_of=None) -> float:
+    """``price * (2 - r) + q * audit_cost`` (q = 0 for RL)."""
+    q = lease_q(standing, offer.operator, offer.hotkey, order_q, held_of) if kind == "order" else 0.0
+    return offer.price * (2.0 - standing.reliability(offer.operator)) + q * audit_cost
+
+
 def select(candidates: list[Candidate], needed: int, standing: Standing, *, market: str, order_q: float,
            audit_cost: float, kind: str, held_of=None) -> tuple[list[Contract], list[Candidate]]:
     """Rank by ``price * (2 - r) + q * audit_cost`` (q = 0 for RL) and contract the cheapest until ``needed`` slots
@@ -100,8 +117,7 @@ def select(candidates: list[Candidate], needed: int, standing: Standing, *, mark
     coldkey holds in other contracts and of what its other hotkeys take here. Pure: the contracts come back without id or start
     (the caller writes and reserves them); the rest is the waitlist, in ranking order."""
     def adjusted(c: Candidate) -> float:
-        q = lease_q(standing, c.operator, c.hotkey, order_q, held_of) if kind == "order" else 0.0
-        return c.price * (2.0 - standing.reliability(c.operator)) + q * audit_cost
+        return adjusted_price(c, standing, order_q=order_q, audit_cost=audit_cost, kind=kind, held_of=held_of)
 
     ranked = sorted(candidates, key=lambda c: (adjusted(c), c.hotkey))
     chosen: list[Contract] = []
@@ -164,6 +180,11 @@ class OrderContracts:
         self._debt: dict[str, float] = {}
         self._deliveries: dict[str, collections.deque] = {}
         self._progress: tuple[int, int] | None = None
+        self._paced_at = 0.0
+        self._committed_at: float | None = None             # not saved: a restart counts nothing before it
+        self._short_since: float | None = None              # orders: demand above the contracted slots since
+        self._topup_opened_at = 0.0
+        self._topup_needed = 0
         self._mean_tokens = float(mean_tokens)
         self._state_path = Path(state_path) if state_path is not None else None
         self._saved_at = 0.0
@@ -204,16 +225,25 @@ class OrderContracts:
         return self._phase
 
     def _window_ends_at(self) -> float:
+        if self._phase == TOPUP:
+            return self._topup_opened_at + TOPUP_WINDOW_SECONDS
         return self._opened_at + self._window_seconds
 
     def tick(self) -> None:
-        """The task's clock: closes the window when due."""
+        """The task's clock: closes a window when due, paces the contracts at most every ``PACE_SECONDS``."""
         now = self._clock()
         with self._lock:
-            closing = self._phase == BIDDING and now >= self._window_ends_at()
+            closing = self._phase in (BIDDING, TOPUP) and now >= self._window_ends_at()
+            phase = self._phase
             bids = dict(self._bids)
-        if closing:
+            pacing = self._phase in (RUNNING, TOPUP) and now - self._paced_at >= PACE_SECONDS
+        if closing and phase == BIDDING:
             self._close(now, bids)
+            return
+        if closing:
+            self._close_topup(now, bids)
+        if pacing:
+            self._pace(now)
 
     def _within_ceiling(self, price: float) -> bool:
         return price <= self.params.ceiling * (1 + 1e-9)
@@ -246,6 +276,8 @@ class OrderContracts:
             self._waitlist = waitlist
             self._needed = needed
             self._phase = RUNNING
+            self._paced_at = self._committed_at = now
+            self._short_since = now if sum(c.slots for c in chosen) < needed else None
             logger.info("contracts closed job=%s needed=%d contracted=%d slots=%d waitlist=%d", self._job,
                         needed, len(chosen), sum(c.slots for c in chosen), len(waitlist))
             self._changed(force=True)
@@ -257,6 +289,155 @@ class OrderContracts:
                                hotkey=written.hotkey)
         self._contracts.append(written)
         return written
+
+    # -- pacing -----------------------------------------------------------------
+
+    def _slot_rate(self, contract: Contract) -> float:
+        """Tokens per lease-second on ``contract``'s deliveries; the task's median before it has
+        ``LEASE_HISTORY_NEEDED``, and a mean record per no-history lease before anyone has."""
+        def measured(c: Contract) -> float | None:
+            if c.deliveries < LEASE_HISTORY_NEEDED or c.lease_seconds <= 0:
+                return None
+            return c.delivered_tokens / c.lease_seconds
+
+        own = measured(contract)
+        if own is not None:
+            return own
+        rates = [r for r in map(measured, self._contracts) if r is not None]
+        return statistics.median(rates) if rates else self._mean_tokens / LEASE_NO_HISTORY_SECONDS
+
+    def _commit(self, now: float, outage: bool) -> None:
+        """Committed volume since the last call: each active contract's allowance x slot rate x dt. Our outages
+        count nothing."""
+        since, self._committed_at = self._committed_at, now
+        if outage or since is None or now <= since:
+            return
+        owed: dict[str, float] = collections.defaultdict(float)
+        for contract in self._contracts:
+            if contract.state == "active" and contract.allowance > 0:
+                owed[contract.operator] += contract.allowance * self._slot_rate(contract) * (now - since)
+        for op, tokens in owed.items():
+            self._standing.committed(op, tokens)
+
+    def _plan(self, now: float, target: int, paced: list[Contract]) -> tuple[dict[str, int], int, bool]:
+        """Each paced contract's allowance (by id), the slots still missing, and whether the waitlist may be taken.
+        Runs outside the lock (the ranking reads ``held_of``)."""
+        if self._kind == "rl":
+            total = sum(c.slots for c in paced)
+            scale = min(1.0, target / total) if total else 0.0
+            allowances = {c.contract_id: 0 if target <= 0 else max(1, round(c.slots * scale)) for c in paced}
+            waited = (_guarded(self._demand.waiting_seconds, now, what="demand wait") or 0.0) >= TOPUP_AFTER_SECONDS
+            return allowances, max(0, target - total), waited
+        ranked = sorted(paced, key=lambda c: (adjusted_price(c, self._standing, order_q=self._order_q,
+                                                             audit_cost=self._audit_cost, kind=self._kind,
+                                                             held_of=self._held_of), c.started_at, c.hotkey))
+        allowances, left = {}, target
+        for contract in ranked:
+            allowances[contract.contract_id] = min(contract.slots, left)
+            left -= allowances[contract.contract_id]
+        return allowances, left, True
+
+    def _pace(self, now: float) -> None:
+        """Commit volume, end released contracts that hold nothing, set allowances from demand, take the waitlist,
+        open a top-up on a lasting shortfall. Every outside read runs before this object's lock."""
+        target = _guarded(self._demand.needed_slots, now, what="demand")
+        held = self._held()
+        outage = bool(_guarded(self._outage, what="outage"))
+        with self._lock:
+            if self._phase not in (RUNNING, TOPUP) or now - self._paced_at < PACE_SECONDS:
+                return                                          # another caller paced it first
+            self._paced_at = now
+            self._commit(now, outage)
+            if target is None:
+                self._end_released(held)
+                self._changed()
+                return
+            target = max(0, int(target))
+            self._needed = target
+            paced = [replace(c) for c in self._contracts if c.state in ("active", "releasing")]
+            waitlist = list(self._waitlist)
+        allowances, missing, take = self._plan(now, target, paced)
+        chosen: list[Contract] = []
+        if missing > 0 and take and waitlist:
+            chosen, waitlist = select(waitlist, missing, self._standing, market=self._market,
+                                      order_q=self._order_q, audit_cost=self._audit_cost, kind=self._kind,
+                                      held_of=self._held_of)
+            missing -= sum(c.slots for c in chosen)
+        with self._lock:
+            if self._phase not in (RUNNING, TOPUP):
+                return
+            states = [c.state for c in self._contracts]
+            for contract in self._contracts:
+                if contract.contract_id in allowances and contract.state in ("active", "releasing"):
+                    contract.allowance = allowances[contract.contract_id]
+                    if self._kind == "order":
+                        contract.state = "active" if contract.allowance > 0 else "releasing"
+            for contract in chosen:
+                self._write_contract(contract, now)
+            self._waitlist = waitlist
+            self._end_released(held)
+            self._track_shortfall(now, missing, take)
+            committed = sum(c.slots for c in self._contracts if c.state == "active")
+            if chosen:
+                logger.info("contracts took job=%s from waitlist=%d slots=%d", self._job, len(chosen),
+                            sum(c.slots for c in chosen))
+            self._changed(force=bool(chosen) or states != [c.state for c in self._contracts[:len(states)]])
+        note = getattr(self._demand, "note_committed", None)
+        if note is not None:
+            _guarded(note, committed, what="committed slots")
+
+    def _end_released(self, held: Mapping[str, int]) -> None:
+        """A released contract whose leases have all finished ends; its hotkey goes back to the waitlist."""
+        for contract in self._contracts:
+            if contract.state == "releasing" and held.get(contract.hotkey, 0) <= 0:
+                contract.state = "ended"
+                contract.allowance = 0
+                self._standing.release(contract.contract_id)
+                bid = self._bids.get(contract.hotkey)
+                self._waitlist.append(Candidate(contract.hotkey, contract.operator, contract.price,
+                                                contract.slots if bid is None else bid[1]))
+
+    def _track_shortfall(self, now: float, missing: int, waited: bool) -> None:
+        """Open a top-up window once slots have been missing for ``TOPUP_AFTER_SECONDS`` (orders: since we saw it;
+        RL: the trainer has waited that long) with nothing left on the waitlist to take them."""
+        if missing <= 0:
+            self._short_since = None
+            return
+        if self._short_since is None:
+            self._short_since = now
+        lasted = waited if self._kind == "rl" else now - self._short_since >= TOPUP_AFTER_SECONDS
+        if self._phase == RUNNING and lasted:
+            self._phase = TOPUP
+            self._topup_opened_at = now
+            self._topup_needed = missing
+            self._bids.clear()
+            logger.info("contracts top-up job=%s missing=%d", self._job, missing)
+            self._changed(force=True)
+
+    def _close_topup(self, now: float, bids: Mapping[str, tuple[float, int]]) -> None:
+        """Contract the top-up bids up to the slots still missing; contracted hotkeys are never replaced."""
+        target = _guarded(self._demand.needed_slots, now, what="demand")
+        with self._lock:
+            live = {c.hotkey for c in self._contracts if c.state in LIVE_STATES}
+            committed = sum(c.slots for c in self._contracts if c.state == "active")
+            needed = self._topup_needed
+        if target is not None:
+            needed = min(needed, max(0, int(target) - committed))
+        candidates = [c for c in self._candidates(bids) if c.hotkey not in live]
+        chosen, waitlist = select(candidates, needed, self._standing, market=self._market, order_q=self._order_q,
+                                  audit_cost=self._audit_cost, kind=self._kind, held_of=self._held_of)
+        with self._lock:
+            if self._phase != TOPUP:
+                return
+            for contract in chosen:
+                self._write_contract(contract, now)
+            self._waitlist.extend(waitlist)
+            self._bids.clear()
+            self._phase = RUNNING
+            self._short_since = now if sum(c.slots for c in chosen) < needed else None
+            logger.info("contracts top-up closed job=%s needed=%d contracted=%d slots=%d", self._job, needed,
+                        len(chosen), sum(c.slots for c in chosen))
+            self._changed(force=True)
 
     def end(self) -> None:
         """The task is over: every contract ends and its reservation is released."""
@@ -304,6 +485,8 @@ class OrderContracts:
                 return WINDOW_CLOSED
             if not self._within_ceiling(price):
                 return ASK_ABOVE_PRICE
+            if self._phase == TOPUP and self._live(hotkey) is not None:
+                return CONTRACTED
             self._bids[hotkey] = (price, cap)
             self._changed(force=True)
         return None
@@ -399,6 +582,8 @@ class OrderContracts:
                 if tokens is not None and tokens > 0:
                     contract.delivered_tokens += float(tokens)
                     contract.delivered_value += float(tokens) * contract.price
+                    contract.deliveries += 1
+                    contract.lease_seconds += float(seconds)
                     self._standing.delivered(contract.operator, float(tokens))
                 self._standing.note_busy(contract.operator, self._market, held)
             self._changed()
@@ -502,16 +687,20 @@ class OrderContracts:
                 "debt": dict(self._debt),
                 "deliveries": {h: list(d) for h, d in self._deliveries.items()},
                 "mean_tokens": self._mean_tokens,
+                "topup_needed": self._topup_needed,
             }
 
     def restore(self, state: Mapping) -> None:
-        """A restart is our outage: a window it interrupted reopens for its full length."""
+        """A restart is our outage: a window it interrupted (bidding or top-up) reopens for its full length."""
         with self._lock:
             phase = state.get("phase") or BIDDING
             self._phase = phase if phase in (BIDDING, RUNNING, TOPUP, ENDED) else BIDDING
             self._opened_at = (float(self._clock()) if self._phase == BIDDING
                                else float(state.get("opened_at") or self._clock()))
             self._serial = int(state.get("serial") or 0)
+            self._topup_opened_at = float(self._clock())
+            self._topup_needed = int(state.get("topup_needed") or 0)
+            self._paced_at = float(self._clock())
             self._needed = None if state.get("needed") is None else int(state["needed"])
             self._exits = int(state.get("exits") or 0)
             self._bids = {str(h): (float(p), int(c)) for h, (p, c) in (state.get("bids") or {}).items()}
