@@ -261,13 +261,55 @@ def test_restart_keeps_contracts_and_debts(tmp_path):
     assert again2.phase == "ended"
 
 
-def test_contract_ids_stable_and_unique():
-    c, clock, _, _ = make_contracts(job_id="j9")
+def test_contract_ids_stable_and_unique(tmp_path):
+    path = tmp_path / "job.json"
+    c, clock, standing, _ = make_contracts(job_id="j9", state_path=path)
     c.post_ask("A", 0.2, 4)
     c.post_ask("B", 0.2, 4)
     close_window(c, clock)
-    ids = [k["contract_id"] for k in c.snapshot()["contracts"]]
-    assert sorted(ids) == ["j9:A:0", "j9:B:1"] or sorted(ids) == ["j9:A:1", "j9:B:0"]
+    assert [k["contract_id"] for k in c.snapshot()["contracts"]] == ["j9:A:0", "j9:B:1"]
+    again, _, _, _ = make_contracts(job_id="j9", state_path=path, clock=clock, standing=standing)
+    assert [k["contract_id"] for k in again.snapshot()["contracts"]] == ["j9:A:0", "j9:B:1"]
+    assert again.snapshot()["serial"] == 2
+
+
+def test_two_hotkeys_of_one_coldkey_in_one_window():
+    coldkey = {"H1": "ck", "H2": "ck"}.get
+    c, clock, standing, _ = make_contracts(slots=16, coldkey_of=coldkey)
+    c.post_ask("H1", 0.1, 8)
+    c.post_ask("H2", 0.1, 8)
+    close_window(c, clock)
+    assert c.view("H1")["contract"]["slots"] == 8 and c.view("H2")["contract"]["slots"] == 8
+    assert standing.free_slots("coldkey:ck", "m", 16) == 0
+
+
+def test_two_hotkeys_of_one_coldkey_across_two_windows():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    coldkey = {"H1": "ck", "H2": "ck"}.get
+    first, _, _, _ = make_contracts(slots=8, clock=clock, standing=standing, coldkey_of=coldkey, job_id="j1")
+    second, _, _, _ = make_contracts(slots=16, clock=clock, standing=standing, coldkey_of=coldkey, job_id="j2")
+    for task in (first, second):
+        task.post_ask("H1", 0.1, 8)
+        task.post_ask("H2", 0.1, 8)
+    close_window(first, clock)
+    assert first.view("H1")["contract"]["slots"] == 8 and first.view("H2")["contract"] is None
+    second.tick()
+    assert second.view("H1")["contract"]["slots"] == 8          # 16 declared, 8 held in the first task
+    assert second.view("H2")["contract"] is None and second.view("H2")["waitlisted"] is True
+
+
+def test_new_coldkey_cap_shared_across_tasks():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    first, _, _, _ = make_contracts(slots=20, clock=clock, standing=standing, job_id="j1")
+    second, _, _, _ = make_contracts(slots=20, clock=clock, standing=standing, job_id="j2")
+    first.post_ask("A", 0.1, 40)
+    second.post_ask("A", 0.1, 40)
+    close_window(first, clock)
+    assert first.view("A")["contract"]["slots"] == 16           # NEW_COLDKEY_SLOTS
+    second.tick()
+    assert second.view("A")["contract"] is None                 # its cap is used up elsewhere
 
 
 def test_view_after_end_publishes_distribution_only():

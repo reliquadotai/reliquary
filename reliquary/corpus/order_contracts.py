@@ -15,7 +15,7 @@ import os
 import statistics
 import threading
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Callable, Literal, Mapping
 
@@ -95,8 +95,8 @@ def lease_q(standing: Standing, op: str, hotkey: str, order_q: float, held_of) -
 def select(candidates: list[Candidate], needed: int, standing: Standing, *, market: str, order_q: float,
            audit_cost: float, kind: str, held_of=None) -> tuple[list[Contract], list[Candidate]]:
     """Rank by ``price * (2 - r) + q * audit_cost`` (q = 0 for RL) and contract the cheapest until ``needed`` slots
-    are covered, the last one maybe in part. Each takes at most its capacity, its coldkey's cap and what its coldkey
-    has free on the market (shared by the coldkey's hotkeys). Pure: the contracts come back without id or start
+    are covered, the last one maybe in part. Each takes at most its capacity; a coldkey's hotkeys share its cap and
+    its declared capacity (the sum of theirs here), both net of the slots it holds in other contracts. Pure: the contracts come back without id or start
     (the caller writes and reserves them); the rest is the waitlist, in ranking order."""
     def adjusted(c: Candidate) -> float:
         q = lease_q(standing, c.operator, c.hotkey, order_q, held_of) if kind == "order" else 0.0
@@ -105,18 +105,22 @@ def select(candidates: list[Candidate], needed: int, standing: Standing, *, mark
     ranked = sorted(candidates, key=lambda c: (adjusted(c), c.hotkey))
     chosen: list[Contract] = []
     waitlist: list[Candidate] = []
-    taken: collections.Counter = collections.Counter()
+    declared: collections.Counter = collections.Counter()
+    for cand in candidates:
+        declared[cand.operator] += cand.capacity
+    cap_left = {op: standing.free_slots(op, market, standing.cap_slots(op, market)) for op in declared}
+    free_left = {op: standing.free_slots(op, market, total) for op, total in declared.items()}
     left = max(0, int(needed))
     for cand in ranked:
         if left > 0:
-            used = taken[cand.operator]
-            usable = min(cand.capacity, standing.cap_slots(cand.operator, market) - used,
-                         standing.free_slots(cand.operator, market, cand.capacity) - used)
+            op = cand.operator
+            usable = min(cand.capacity, cap_left[op], free_left[op])
             if usable > 0:
                 slots = min(usable, left)
                 chosen.append(Contract("", cand.hotkey, cand.operator, cand.price, slots, 0.0, "active",
                                        allowance=slots))
-                taken[cand.operator] += slots
+                cap_left[op] -= slots
+                free_left[op] -= slots
                 left -= slots
                 continue
         waitlist.append(cand)
@@ -214,6 +218,9 @@ class OrderContracts:
         if closing:
             self._close(now, bids)
 
+    def _within_ceiling(self, price: float) -> bool:
+        return price <= self.params.ceiling * (1 + 1e-9)
+
     def _op(self, hotkey: str) -> str:
         return operator_id(hotkey, self._coldkey_of)
 
@@ -222,7 +229,7 @@ class OrderContracts:
         # Standing offers are alpha per Mtoken (they span tasks of different emissions).
         for hotkey, (alpha, cap) in self._standing.standing_offers(self._market).items():
             price = self.params.share_of(alpha)
-            if hotkey in bids or not 0 < price <= self.params.ceiling or int(cap) < 1:
+            if hotkey in bids or not 0 < price or not self._within_ceiling(price) or int(cap) < 1:
                 continue
             found.append(Candidate(hotkey, self._op(hotkey), price, min(int(cap), MAX_CAPACITY)))
         return found
@@ -297,10 +304,10 @@ class OrderContracts:
         with self._lock:
             if self._phase not in (BIDDING, TOPUP):
                 return WINDOW_CLOSED
-            if price > self.params.ceiling * (1 + 1e-9):
+            if not self._within_ceiling(price):
                 return ASK_ABOVE_PRICE
             self._bids[hotkey] = (price, cap)
-            self._changed()
+            self._changed(force=True)
         return None
 
     def ask_of(self, hotkey: str) -> float | None:
@@ -510,7 +517,9 @@ class OrderContracts:
             self._needed = None if state.get("needed") is None else int(state["needed"])
             self._exits = int(state.get("exits") or 0)
             self._bids = {str(h): (float(p), int(c)) for h, (p, c) in (state.get("bids") or {}).items()}
-            self._contracts = [Contract(**row) for row in state.get("contracts") or []]
+            known = {f.name for f in fields(Contract)}
+            self._contracts = [Contract(**{k: v for k, v in row.items() if k in known})
+                               for row in state.get("contracts") or []]
             self._waitlist = [Candidate(str(h), str(op), float(p), int(c))
                               for h, op, p, c in state.get("waitlist") or []]
             self._debt = {str(h): float(v) for h, v in (state.get("debt") or {}).items() if float(v) > 0}
