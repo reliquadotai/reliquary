@@ -1642,7 +1642,7 @@ def eval_auditor(**kwargs):
                              "its operator's unaudited passes; it is still tried again%s", self._job_id,
                              submission_id[:12], now - self._meta[submission_id][1],
                              ", and its operator's verdicts it could forfeit wait for its decision"
-                             if self._params.q < 1.0 else "")
+                             if self._sampled() else "")
             return True
 
         def settle_hold(self, verdicts, period_of) -> set[str]:
@@ -1651,7 +1651,7 @@ def eval_auditor(**kwargs):
             forfeit: `forfeits` voids up to the failure's receipt) are not settled, so that forfeit can still void them
             (`_void_forfeited` skips what is settled). Every other verdict is settled. ``verdicts``: id -> (hotkey, work
             period, received_at). At q = 1 a failure forfeits nothing: nothing is held."""
-            if self._params.q >= 1.0:
+            if not self._sampled():
                 return set()
             now = self._clock()
             until: dict[tuple[str, int], float] = {}
@@ -1676,7 +1676,7 @@ def eval_auditor(**kwargs):
             period, received up to them). Any other late verdict is paid as before."""
             marked = {sid for sid, verdict in verdicts.items()
                       if sid in self._left_out_ids or (verdict or {}).get("left_out_of_close")}
-            if self._params.q >= 1.0:
+            if not self._sampled():
                 return marked
             # The left-out records, from memory and from the marked verdicts of this call (a restart forgets the first).
             until: dict[tuple[str, int], float] = {}
@@ -2532,6 +2532,18 @@ def _also(first, second):
     return both
 
 
+def _contract_standing(entry):
+    """The shared `Standing` a contract order's audits feed (``corpus.miner_standing``); None for any other."""
+    from reliquary.corpus.miner_standing import shared_standing
+    from reliquary.corpus.token_auction import PRICING_CONTRACT, pricing_mode
+
+    try:
+        contract = pricing_mode(getattr(entry, "params", None)) == PRICING_CONTRACT
+    except ValueError:
+        contract = False
+    return shared_standing() if contract else None
+
+
 def wire_order_judge(w, *, records, job_store, remote, params, miner_states, beacon, round_at,
                      settle_archives=None, operator_of=None, arrivals_covered=None, threads=None,
                      settle_executor=None, retry_reopens: bool = False,
@@ -2585,7 +2597,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         job=job, job_store=job_store, reopen_slots=is_eval_source(job.prompt_source) or has_draw(job),
         draw_job=job if has_draw(job) else None, operator_of=operator_of, remote=remote,
         arrivals_covered=arrivals_covered, threads=threads, retry_reopens=retry_reopens,
-        restores_scored=restores_scored)
+        restores_scored=restores_scored, standing=_contract_standing(entry))
     w.settler.on_window = w.miners.window
     w.settler.on_read = on_read
     # The stake weighs a record's prompt as the settler pays it (`corpus_periods.work_value`).
