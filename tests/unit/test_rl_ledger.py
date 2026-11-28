@@ -657,3 +657,50 @@ def test_beats_are_throttled_and_old_outages_pruned(book):
     ledger.trainer_beat(NOW + 5)                                        # under BEAT_EVERY_S: not written
     assert book.db.execute("SELECT last_at FROM rl_trainer_beat").fetchall() == [(NOW,)]
     assert book.db.execute("SELECT COUNT(*) FROM rl_trainer_outages").fetchone()[0] == 0
+
+
+class _Debtor:
+    """An auction's debit side: ``owed`` pool share per hotkey, taken from the next accruals."""
+
+    def __init__(self, owed, coldkeys):
+        self.owed, self.coldkey_of = dict(owed), coldkeys.get
+        self.params = SimpleNamespace(miner_alpha_per_period=10.0)
+
+    def trained_tokens(self, environment, tokens):
+        pass
+
+    def take_debit(self, environment, hotkey, amount):
+        taken = min(self.owed.get(hotkey, 0.0), amount)
+        self.owed[hotkey] = self.owed.get(hotkey, 0.0) - taken
+        return taken
+
+
+def test_rl_period_debts_by_coldkey(book):
+    subs = service(book, probation_groups=0)
+    debtor = _Debtor({"A": 0.5 * GROUP_TOKENS * NOMINAL, "B": 0.25 * GROUP_TOKENS * NOMINAL, "C": 1.0}, {"A": "ck1", "B": "ck1"})
+    ledger = ledger_for(book, subs)
+    ledger.auctions = debtor
+    for i, hotkey in enumerate("ABC"):
+        trained(book, subs, 1 + i, hotkey=hotkey)
+    book.db.execute("UPDATE rl_leases SET price=?", (NOMINAL,))
+    book.db.commit()
+    ledger.ingest()
+    doc = ledger.settle(cp.period_end(cp.period_of(NOW)) + 200)[0]
+    debts = doc["debts_by_coldkey"]
+    assert set(debts) == {"coldkey:ck1", "hotkey:C"}
+    assert debts["coldkey:ck1"] == {"alpha": pytest.approx(0.75 * GROUP_TOKENS * NOMINAL * 10.0), "task_id": "rl-async",
+                                    "hotkeys": ["A", "B"]}
+    assert debts["hotkey:C"]["hotkeys"] == ["C"] and debts["hotkey:C"]["alpha"] == pytest.approx(
+        GROUP_TOKENS * NOMINAL * 10.0)
+
+
+def test_rl_period_without_debts_has_no_section(book):
+    subs = service(book, probation_groups=0)
+    debtor = _Debtor({}, {})
+    ledger = ledger_for(book, subs)
+    ledger.auctions = debtor
+    trained(book, subs, 1)
+    book.db.execute("UPDATE rl_leases SET price=?", (NOMINAL,))
+    book.db.commit()
+    ledger.ingest()
+    assert "debts_by_coldkey" not in ledger.settle(cp.period_end(cp.period_of(NOW)) + 200)[0]

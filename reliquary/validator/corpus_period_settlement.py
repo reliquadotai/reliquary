@@ -21,6 +21,7 @@ import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
 
+from reliquary.corpus.miner_standing import operator_id
 from reliquary.shared.async_tasks import gather_owned
 
 from reliquary.validator import corpus_periods as cp
@@ -94,7 +95,13 @@ class CorpusPeriodSettler:
                  ready: Callable[[list[str]], Awaitable[set[str]]] | None = None,
                  max_price: float | None = None, max_input_price: float | None = None,
                  hold: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
-                 capped: Callable[[dict, Callable[[float], int]], set[str]] | None = None) -> None:
+                 capped: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
+                 operator_of: Callable[[str], str | None] | None = None,
+                 emission: float | None = None) -> None:
+        # Debts taken from pay are listed per operator (its coldkey) in the archive; ``emission`` (the miners' alpha
+        # per period) converts a pool share to alpha, and without it the share is listed under its own unit.
+        self._operator_of = operator_of
+        self._emission = None if emission is None else float(emission)
         self._ready = ready
         self._hold = hold
         self._capped = capped
@@ -305,7 +312,34 @@ class CorpusPeriodSettler:
         if pending.get("input_price") is not None:
             document["max_price_input_per_token"] = pending["input_price"]
             document["input_tokens"] = pending["input_tokens"]
+        if pending.get("debts"):
+            document["debts_by_coldkey"] = self._debts_by_coldkey(pending["debts"])
         return document
+
+    def _debts_by_coldkey(self, debts: Mapping[str, float]) -> dict:
+        """``{operator: {alpha | share, task_id, hotkeys}}`` from ``{hotkey: pool share}``."""
+        shares: dict[str, float] = {}
+        hotkeys: dict[str, list[str]] = {}
+        for hotkey, share in debts.items():
+            operator = operator_id(hotkey, self._operator_of)
+            shares[operator] = shares.get(operator, 0.0) + float(share)
+            hotkeys.setdefault(operator, []).append(hotkey)
+        out = {}
+        for operator in sorted(shares):
+            amount = ({"alpha": shares[operator] * self._emission} if self._emission is not None
+                      else {"share": shares[operator], "unit": "pool_share"})
+            out[operator] = {**amount, "task_id": self._task_id, "hotkeys": sorted(hotkeys[operator])}
+        return out
+
+    @staticmethod
+    def _debts(batch) -> dict[str, float]:
+        """Pool share taken from each hotkey's pay by its passed verdicts' leases (twins count as any other)."""
+        debts: dict[str, float] = {}
+        for v in batch:
+            debit = float(v.get("lease_debit") or 0.0) if v and v.get("passed") else 0.0
+            if debit > 0:
+                debts[v["hotkey"]] = debts.get(v["hotkey"], 0.0) + debit
+        return debts
 
     async def _entry(self, work: int, due: int) -> int:
         """Where a new archive of ``work`` enters: from ``due`` on, beside at
@@ -513,6 +547,9 @@ class CorpusPeriodSettler:
                 "ids": ids, "rewards": share, "tokens": new_tokens, "totals": totals,
                 "period_tokens": earlier + new_tokens,
                 "period_paid": already + paid, "period_price": uniform}}
+            debts = self._debts(batch)
+            if debts:
+                state["pending"]["debts"] = debts
             if self._max_price is not None:
                 state["pending"].update(max_price=self._max_price, budget=budget)
             if input_price is not None:

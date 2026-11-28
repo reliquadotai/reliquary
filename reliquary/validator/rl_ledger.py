@@ -53,6 +53,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from reliquary.constants import RL_ROLLOUT_MATCH_FLOOR
+from reliquary.corpus.miner_standing import operator_id
 from reliquary.validator import corpus_periods as cp
 from reliquary.validator.rl_submit import BAN, FIRST_SCAN, TRAINED
 
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS rl_accruals(seq INTEGER PRIMARY KEY, lease_id TEXT NO
     matched_tokens INTEGER NOT NULL, token_price REAL NOT NULL, amount REAL NOT NULL, status TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS rl_accruals_open ON rl_accruals(status, period);
 CREATE INDEX IF NOT EXISTS rl_accruals_env ON rl_accruals(environment, kind, seq);
+CREATE TABLE IF NOT EXISTS rl_accrual_debits(seq INTEGER PRIMARY KEY, debit REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS rl_pay_bans(hotkey TEXT PRIMARY KEY, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS rl_pay_carry(hotkey TEXT NOT NULL, origin_period INTEGER NOT NULL, amount REAL NOT NULL,
     PRIMARY KEY(hotkey, origin_period));
@@ -215,15 +217,19 @@ class RlPayLedger:
                 else:
                     continue                      # untrained, first_scan_forfeited: no money
                 status = FORFEITED if self._banned(hotkey, at) else ACCRUED
+                debit = 0.0
                 if self.auctions is not None and status == ACCRUED:
                     if kind == TRAINED:
                         self.auctions.trained_tokens(environment, tokens)
                     # An undelivered lease's charge is taken back from the hotkey's next pay on the env.
-                    amount -= self.auctions.take_debit(environment, hotkey, amount)
+                    debit = self.auctions.take_debit(environment, hotkey, amount)
+                    amount -= debit
                 db.execute("INSERT INTO rl_accruals(seq, lease_id, hotkey, environment, kind, at, period, "
                            "matched_tokens, token_price, amount, status, budget_tokens) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                            (event["seq"], event["lease_id"], hotkey, environment, kind, at, self._open_period(at),
                             tokens, price, amount, status, budget_tokens))
+                if debit > 0:
+                    db.execute("INSERT INTO rl_accrual_debits(seq, debit) VALUES(?,?)", (event["seq"], debit))
             db.execute("UPDATE rl_pay_cursor SET seq=? WHERE id=0", (events[-1]["seq"],))
         return len(events)
 
@@ -267,6 +273,9 @@ class RlPayLedger:
                        "accrued_by_hotkey": {h: accrued[h] for h in sorted(accrued)}, "accrued_total": total,
                        "scale": scale, "cap": self.config.cap, "groups": len(rows),
                        "matched_tokens": sum(r[2] for r in rows)}
+                debts = self._debts_by_coldkey(period)
+                if debts:
+                    doc["debts_by_coldkey"] = debts
                 if self.config.carry_periods:
                     doc.update({"accrued_fresh": fresh, "carried_in": total - fresh, "carried_out": carried_out,
                                 "carry_periods": self.config.carry_periods})
@@ -281,6 +290,23 @@ class RlPayLedger:
                 out.append(doc)
         self.settled_through = closed
         return out
+
+    def _debts_by_coldkey(self, period: int) -> dict:
+        """The debts taken from this period's accruals, per operator, in alpha (the miners' emission per period)."""
+        if self.auctions is None:
+            return {}
+        rows = self.book.db.execute("SELECT a.hotkey, SUM(d.debit) FROM rl_accruals a JOIN rl_accrual_debits d "
+                                    "ON d.seq=a.seq WHERE a.status=? AND a.period=? GROUP BY a.hotkey", (ACCRUED, period)).fetchall()
+        coldkey_of = getattr(self.auctions, "coldkey_of", None)
+        alpha = float(self.auctions.params.miner_alpha_per_period)
+        shares: dict[str, float] = {}
+        hotkeys: dict[str, list[str]] = {}
+        for hotkey, share in rows:
+            operator = operator_id(hotkey, coldkey_of)
+            shares[operator] = shares.get(operator, 0.0) + share
+            hotkeys.setdefault(operator, []).append(hotkey)
+        return {op: {"alpha": shares[op] * alpha, "task_id": self.config.task_id, "hotkeys": sorted(hotkeys[op])}
+                for op in sorted(shares)}
 
     def _due_periods(self, closed: int, outages: list[tuple[float, float]] = ()) -> list[int]:
         """Closed periods to archive, oldest first: those holding accruals, while a carry is pending every period

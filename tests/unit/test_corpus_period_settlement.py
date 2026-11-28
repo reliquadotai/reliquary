@@ -306,3 +306,39 @@ def test_archive_keys_sort_and_parse():
     assert parse_key(key) == (12, 15)
     with pytest.raises(ValueError):
         period_archive_key("eval-x", 12, 11)
+
+
+def _debt_settler(records, archives, **kw):
+    return CorpusPeriodSettler(task_id="eval-x", job_id="eval-x", cap=0.1, records=records, archives=archives,
+                               oldest_pending=lambda: None, genesis=lambda: GENESIS, clock=lambda: at(9), **kw)
+
+
+def _leased(sid, hotkey, tokens, debit, **extra):
+    return {**verdict(sid, hotkey, tokens, at(3)), "lease_price": 1e-6, "lease_debit": debit, **extra}
+
+
+def test_archive_lists_debts_by_coldkey():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": _leased("a", "h1", 100, 0.01), "b": _leased("b", "h2", 100, 0.02),
+                        "t": _leased("t", "h3", 100, 0.005, tail_twin=True),
+                        "z": _leased("z", "h4", 100, 0.0)}
+    coldkeys = {"h1": "ck", "h2": "ck", "h3": "other"}
+    asyncio.run(_debt_settler(records, archives, operator_of=coldkeys.get, emission=1000.0).settle_once())
+    debts = next(iter(archives.docs.values()))["debts_by_coldkey"]
+    assert debts == {"coldkey:ck": {"alpha": pytest.approx(30.0), "task_id": "eval-x", "hotkeys": ["h1", "h2"]},
+                     "coldkey:other": {"alpha": pytest.approx(5.0), "task_id": "eval-x", "hotkeys": ["h3"]}}
+
+
+def test_archive_lists_pool_share_without_an_emission():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": _leased("a", "h1", 100, 0.01)}
+    asyncio.run(_debt_settler(records, archives).settle_once())
+    assert next(iter(archives.docs.values()))["debts_by_coldkey"] == {
+        "hotkey:h1": {"share": pytest.approx(0.01), "unit": "pool_share", "task_id": "eval-x", "hotkeys": ["h1"]}}
+
+
+def test_archive_without_debts_has_no_section():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": _leased("a", "h1", 100, 0.0), "b": verdict("b", "h2", 50, at(3))}
+    asyncio.run(_debt_settler(records, archives, emission=1000.0).settle_once())
+    assert "debts_by_coldkey" not in next(iter(archives.docs.values()))
