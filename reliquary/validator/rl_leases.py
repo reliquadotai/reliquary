@@ -83,9 +83,15 @@ TAKEN, COOLING, BLACKLISTED, QUOTA, STALE, BANNED = "taken", "cooling", "blackli
 # An auctioned task: no live offer on the env, or an offer above what the env pays now (repost lower).
 NO_ASK, ASK_ABOVE_PRICE = "no_ask", "ask_above_price"
 FULL = "full"     # the global cap: buffered groups reached ``max_pending_groups``
-REFUSALS = frozenset({TAKEN, COOLING, BLACKLISTED, QUOTA, STALE, BANNED, FULL, NO_ASK, ASK_ABOVE_PRICE})
+# A task priced by contract (``corpus.order_contracts``): its window is open, the hotkey holds no contract, it is
+# leaving one, or the window it bid in has closed.
+BIDDING, NOT_CONTRACTED, EXITING, WINDOW_CLOSED = "bidding", "not_contracted", "exiting", "window_closed"
+REFUSALS = frozenset({TAKEN, COOLING, BLACKLISTED, QUOTA, STALE, BANNED, FULL, NO_ASK, ASK_ABOVE_PRICE,
+                      BIDDING, NOT_CONTRACTED, EXITING, WINDOW_CLOSED})
 # ``corpus.token_auction``'s refusals as lease answers: an allowance used, or the env's budget out, is ``full``.
-AUCTION_REFUSALS = {"no_ask": NO_ASK, "ask_above_price": ASK_ABOVE_PRICE, "allowance_full": FULL}
+AUCTION_REFUSALS = {"no_ask": NO_ASK, "ask_above_price": ASK_ABOVE_PRICE, "allowance_full": FULL,
+                    BIDDING: BIDDING, NOT_CONTRACTED: NOT_CONTRACTED, EXITING: EXITING,
+                    WINDOW_CLOSED: WINDOW_CLOSED}
 OPEN, SUBMITTED, EXPIRED, RELEASED = "open", "submitted", "expired", "released"
 # Why a lease closed without a submission (``rl_leases.cause``): charged ones, then released ones.
 EXPIRED_CAUSE, FORFEITED, BOX_FAILED_OVER_BUDGET = "expired", "forfeited", "box_failed_over_budget"
@@ -823,10 +829,10 @@ class LeaseBook:
                 self._submitting[lease_id] = left
 
     def submit(self, lease_id: str, hotkey: str, *, in_zone: bool, delivered: bool = True,
-               now: float | None = None) -> Lease:
+               now: float | None = None, tokens: int | None = None) -> Lease:
         """End a lease by its submission (whatever its outcome). Closes its (env, prompt, k) and frees its quota
         slot (credited only when paid: ``credit``); ``delivered=False`` (a group refused for integrity: no work)
-        halves the quota.
+        halves the quota. ``tokens``: the group's (a contract's reliability counts them).
         LookupError: unknown, already ended or expired; PermissionError: another hotkey's lease, or a banned
         hotkey."""
         now = float(self.clock()) if now is None else now
@@ -838,7 +844,8 @@ class LeaseBook:
                 if self.auctions is not None:
                     if delivered:
                         _, offer = self._terms(lease_id)
-                        self.auctions.delivered(lease.environment, hotkey, now - lease.issued_at, offer)
+                        self.auctions.delivered(lease.environment, hotkey, now - lease.issued_at, offer,
+                                                tokens=tokens)
                     else:
                         self._charge_miss(lease, now)
                 elif delivered:

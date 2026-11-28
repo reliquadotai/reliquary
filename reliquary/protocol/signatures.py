@@ -1157,6 +1157,54 @@ def verify_rl_ask_signature(hotkey: str, *, at: int, environment: str, micro_alp
     return verify_hotkey_signature(hotkey, binding, signature)
 
 
+# An RL task priced by contract (``corpus.order_contracts``): a hotkey's standing offer on an env's market
+# (``rl|<env>``, capacity 0 withdraws it), and its exit from its contract on an env. Signed for one validator and
+# route, single-use; the exit shares the orders' exit domain, its fields (and route) are RL's.
+RL_STANDING_ASK_DOMAIN = b"reliquary/rl-standing-ask/v1"
+
+
+def build_rl_standing_ask_binding(*, hotkey: str, at: int, environment: str, micro_alpha_per_mtoken: int,
+                                  capacity: int, validator_hotkey: str, path: str) -> bytes:
+    for name, value in (("at", at), ("micro_alpha_per_mtoken", micro_alpha_per_mtoken), ("capacity", capacity)):
+        if type(value) is not int or value < 0:
+            raise TypeError(f"{name}: non-negative integer required")
+    return _bound(RL_STANDING_ASK_DOMAIN, [str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False),
+                                           str(environment).encode("utf-8"),
+                                           micro_alpha_per_mtoken.to_bytes(8, "big", signed=False),
+                                           capacity.to_bytes(4, "big", signed=False),
+                                           *_audience(validator_hotkey, path)])
+
+
+def verify_rl_standing_ask_signature(hotkey: str, *, at: int, environment: str, micro_alpha_per_mtoken: int,
+                                     capacity: int, signature: str, validator_hotkey: str, path: str) -> bool:
+    """False on any failure; fail-closed without bittensor."""
+    try:
+        binding = build_rl_standing_ask_binding(hotkey=hotkey, at=at, environment=environment,
+                                                micro_alpha_per_mtoken=micro_alpha_per_mtoken, capacity=capacity,
+                                                validator_hotkey=validator_hotkey, path=path)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return verify_hotkey_signature(hotkey, binding, signature)
+
+
+def build_rl_exit_binding(*, hotkey: str, at: int, environment: str, validator_hotkey: str, path: str) -> bytes:
+    if type(at) is not int or at < 0:
+        raise TypeError("at: non-negative integer seconds required")
+    return _bound(CONTRACT_EXIT_DOMAIN, [b"rl", str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False),
+                                         str(environment).encode("utf-8"), *_audience(validator_hotkey, path)])
+
+
+def verify_rl_exit_signature(hotkey: str, *, at: int, environment: str, signature: str, validator_hotkey: str,
+                             path: str) -> bool:
+    """False on any failure; fail-closed without bittensor."""
+    try:
+        binding = build_rl_exit_binding(hotkey=hotkey, at=at, environment=environment,
+                                        validator_hotkey=validator_hotkey, path=path)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return verify_hotkey_signature(hotkey, binding, signature)
+
+
 # A miner's async RL submission (rl-async-design.md §4.4), signed for one validator and route: the lease it ends
 # and the digest of its rollouts (``protocol.rl_submit.rollouts_digest``).
 RL_SUBMIT_DOMAIN = b"reliquary/rl-submit/v1"

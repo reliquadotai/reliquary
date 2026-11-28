@@ -554,15 +554,17 @@ class RlPayLedger:
         with self.book.lock:
             periods = [(w, e, p) for w, e, p in self.book.db.execute(
                 "SELECT work_period, entry_period, published FROM rl_pay_periods ORDER BY work_period DESC LIMIT 12")]
+        pricing = None
         if self.auctions is not None:             # each lease's own price: the auction's view per env
-            environments = {name: {"auction": view} for name, view in
-                            self.auctions.view()["environments"].items()}
+            view = self.auctions.view()
+            pricing = view.get("pricing", "auction")
+            environments = {name: {"auction": env_view} for name, env_view in view["environments"].items()}
         else:
             environments = self.prices.board()
         for name, entry in environments.items():
             entry["recent"] = self._recent(name)
         if self.auctions is not None:
-            return {"policy": "pay-per-matched-token/v1", "pricing": "auction", "floor": self.config.floor,
+            return {"policy": "pay-per-matched-token/v1", "pricing": pricing, "floor": self.config.floor,
                     "cap": self.config.cap, "period": cp.period_of(now, self.config.genesis),
                     "period_seconds": cp.PERIOD_SECONDS, "environments": environments, "hotkeys": balances,
                     "settled_periods": [{"work_period": w, "entry_period": e, "published": p == 1}
