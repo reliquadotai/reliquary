@@ -451,8 +451,10 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
 
         def read() -> dict:
             if book.auctions is not None:            # an auctioned task: the allowances its offers won
-                state = {"hotkey": address, "quota": book.quota_of(address, now),
-                         "auction": book.auctions.view(address)}
+                # Unsigned: priced by contract, the view tells only whether the hotkey holds a contract.
+                view = (book.auctions.view(address, own=False) if contract_priced()
+                        else book.auctions.view(address))
+                state = {"hotkey": address, "quota": book.quota_of(address, now), "auction": view}
             else:
                 state = book.quota.state(address, now)
             state.update(in_use=book.in_use(address), max_lag=book.config.max_lag, latest=book.latest_checkpoint,
@@ -648,6 +650,9 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
         address = ss58_address(hotkey) if hotkey else None
         if hotkey and address is None:
             return _refusal("malformed_request", {"errors": [{"loc": ["hotkey"], "type": "ss58_address"}]})
+        if contract_priced():
+            # Unsigned: only whether the hotkey holds a contract and its state; its terms come with its signed calls.
+            return _answer(await asyncio.to_thread(book.auctions.view, address, own=False))
         return _answer(await asyncio.to_thread(book.auctions.view, address))
 
     @router.get(f"{prefix}/lease/commitments")

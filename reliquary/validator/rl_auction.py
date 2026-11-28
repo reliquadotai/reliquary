@@ -28,6 +28,7 @@ is our outage.
 """
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections.abc import Callable, Mapping
@@ -55,6 +56,8 @@ YIELD_FLOOR = 0.1
 # The stops that end a training for good: a contract task ends its contracts on them. Any other stop (an admission
 # fence, a pending ledger) passes, and counts as our outage meanwhile.
 FINAL_STOPS = frozenset({"retired", "deadline", "max_steps", "max_tokens", "registry_retired", "registry_changed"})
+
+logger = logging.getLogger(__name__)
 
 
 def rl_auction_declared(params: Mapping | None) -> bool:
@@ -123,6 +126,7 @@ class RlAuctions:
         self.limits: dict[str, float] = {}       # a training order's (``from_params``); none: never stops
         self.admission: Callable[[], str | None] | None = None
         self.retired = False                     # the task's registry entry is retired (``retire``)
+        self.task_id = str(task_id)
         if pricing == PRICING_CONTRACT:
             from reliquary.corpus.contract_demand import RlDemand
             from reliquary.corpus.miner_standing import shared_standing
@@ -197,7 +201,8 @@ class RlAuctions:
                 return con.execute(sql, args).fetchone()
             finally:
                 con.close()
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            logger.warning("rl contracts: the lease book read failed (%s: %s)", type(exc).__name__, exc)
             return None
 
     def _unsettled(self, hotkey: str) -> float | None:
@@ -206,7 +211,7 @@ class RlAuctions:
 
         row = self._read("SELECT COALESCE(SUM(amount), 0) FROM rl_accruals WHERE hotkey=? AND status=?",
                          (hotkey, ACCRUED))
-        return 0.0 if row is None else max(0.0, float(row[0] or 0.0))
+        return None if row is None else max(0.0, float(row[0] or 0.0))     # None: unknown, not 0
 
     def _trainer_dead(self) -> bool:
         """The trainer stopped taking batches (``rl_buffer.dead_intervals``' open piece)."""
@@ -345,7 +350,8 @@ class RlAuctions:
 
     def admit(self, env: str, hotkey: str) -> Terms | str:
         if self.contracts and self.stopped() is not None:
-            return "allowance_full"                  # a contract's allowance stays; the fence holds its leases
+            # A window open, no contract or leaving it answers as such; else the fence holds a contract's leases.
+            return self.auctions[env].contract_refusal(hotkey) or "allowance_full"
         return self.auctions[env].admit(hotkey)
 
     def unreserve(self, env: str, terms: Terms) -> None:
@@ -412,15 +418,34 @@ class RlAuctions:
         return self.standing.post_standing(hotkey, operator_id(hotkey, self.coldkey_of), f"rl|{env}",
                                            float(alpha_per_mtoken), int(capacity), issued_at=issued_at)
 
-    def view(self, hotkey: str | None = None) -> dict:
+    def outstanding_debts_by_coldkey(self) -> dict:
+        """A task priced by contract: its debts not taken from pay yet, per operator over its envs
+        (``OrderContracts.outstanding_debts_by_coldkey``), each with the task id and its envs' job ids."""
+        out: dict[str, dict] = {}
+        if not self.contracts:
+            return out
+        for auction in self.auctions.values():
+            for op, row in auction.outstanding_debts_by_coldkey().items():
+                merged = out.setdefault(op, {"alpha": 0.0, "task_id": self.task_id, "job_ids": [], "hotkeys": [],
+                                             "contracts": []})
+                merged["alpha"] += row["alpha"]
+                merged["job_ids"].append(row["job_id"])
+                merged["hotkeys"] = sorted(set(merged["hotkeys"]) | set(row["hotkeys"]))
+                merged["contracts"].extend(row["contracts"])
+        return out
+
+    def view(self, hotkey: str | None = None, *, own: bool = True) -> dict:
+        """Per env, the public state; with ``hotkey``, its own (``own``: the caller proved it is ``hotkey``; else,
+        priced by contract, only whether it holds a contract there and its state)."""
         out = {}
         for env, auction in self.auctions.items():
-            view = auction.view(hotkey)
+            view = auction.view(hotkey, own=own) if self.contracts else auction.view(hotkey)
             view.update(share=self.shares[env], buffered=self.buffered(env), trainable_share=self.trainable(env),
                         target_groups=math.ceil(self.shares[env] * self.batch_groups * self.lag))
             out[env] = view
-        return {"pricing": self.pricing, "lag_target": self.lag, "batch_groups": self.batch_groups,
-                "environments": out, "stopped": self.stopped()}
+        head = {"pricing": self.pricing} if self.contracts else {}
+        return {**head, "lag_target": self.lag, "batch_groups": self.batch_groups, "environments": out,
+                "stopped": self.stopped()}
 
     def allowance(self, hotkey: str) -> int:
         """The leases ``hotkey`` may hold now over every env (its allowances; held ones included). Asking counts

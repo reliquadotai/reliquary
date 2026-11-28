@@ -198,8 +198,9 @@ def test_training_end_ends_contracts_without_debt(tmp_path, end):
         assert auctions.standing.held(f"rl|{ENV}") == 0                     # every reservation released
         clock.t += EXIT_NOTICE_SECONDS + REPLACEMENT_WINDOW_SECONDS + 10
         auctions.view()
-        assert auctions.auction(ENV).debt_alpha("A") == 0.0                  # the open exit claim was dropped
-        assert book.grant([ask("B", [2])])[0].refused == {2: "full"}
+        assert auctions.auction(ENV).debt_alpha("A") == 0.0                  # its notice never ran out: no claim
+        # Over for good: no contract any more, which the refusal says (the miner looks for another task).
+        assert book.grant([ask("B", [2])])[0].refused == {2: "not_contracted"}
     finally:
         book.close()
 
@@ -238,7 +239,7 @@ def test_rl_auction_task_unchanged(tmp_path):
     book = book_for(tmp_path, clock, auctions)
     try:
         assert isinstance(auctions.auction(ENV), TokenAuction)
-        assert auctions.view()["pricing"] == "auction"
+        assert "pricing" not in auctions.view()            # an auction task's view as before
         seen = []
         auctions.auction(ENV).observe_delivery = lambda *a, **kw: seen.append(kw.get("tokens"))
         auctions.delivered(ENV, "A", 1.0, None, tokens=999)
@@ -268,3 +269,22 @@ def test_build_rl_async_wires_contracts(tmp_path, monkeypatch):
         assert rl.book.auctions._db_path == str(tmp_path / "rl.sqlite3")
     finally:
         rl.close()
+
+
+def test_a_passing_fence_still_names_the_window_or_a_missing_contract(contracted):
+    book, auctions, clock = contracted
+    auctions.admission = lambda: "trainer_starting"
+    auctions.post_ask(ENV, "A", 0.5, 8)
+    assert book.grant([ask("A", [1])])[0].refused == {1: "bidding"}          # the window, not "full"
+    close_window(auctions, clock)
+    assert book.grant([ask("B", [2])])[0].refused == {2: "not_contracted"}
+    assert book.grant([ask("A", [3])])[0].refused == {3: "full"}             # contracted: the fence holds it
+
+
+def test_an_unreadable_lease_book_is_logged_and_unknown(tmp_path, caplog):
+    clock = Clock()
+    auctions = contracts_for(clock)
+    auctions._db_path = str(tmp_path / "missing.sqlite3")                    # read-only open of no file fails
+    with caplog.at_level("WARNING", logger="reliquary.validator.rl_auction"):
+        assert auctions._unsettled("A") is None                               # unknown, never a cap of 0
+    assert "lease book read failed" in caplog.text

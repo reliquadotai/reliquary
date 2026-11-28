@@ -918,7 +918,7 @@ def rl_async_loops(rl: RlAsync, *, archives, audit_model: AuditModel | None = No
     async def follow_registry() -> None:
         auctions = getattr(rl.book, "auctions", None)
         if auctions is not None and await registry_status() == "retired":
-            auctions.retire()
+            await asyncio.to_thread(auctions.retire)          # its contracts' state and standing writes
 
     async def metrics() -> None:
         row = await asyncio.to_thread(controller_metrics, rl, float(clock()), periods["metrics"], cards)
@@ -1224,7 +1224,7 @@ async def run_rl_async_validator(*, wallet, netuid: int, signer_client, http_hos
 
         spend = SpendPublisher(rl, rl.public_put)         # what the platform bills the order on
         if entry.status == "retired" and rl.book.auctions is not None:
-            rl.book.auctions.retire()
+            await asyncio.to_thread(rl.book.auctions.retire)
 
         async def registry_status() -> str | None:
             from reliquary.infrastructure import task_registry_store

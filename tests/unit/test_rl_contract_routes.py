@@ -108,3 +108,21 @@ def test_an_auction_task_serves_no_contract_route(tmp_path):
     client, _, _ = served(tmp_path, Clock(), pricing="auction")
     assert client.post("/rl/asks", json=standing_ask(NOW)).json()["reason"] == "not_contract_priced"
     assert client.post("/rl/exit", json=exit_body(NOW)).status_code == 404
+
+
+def test_the_unsigned_auction_route_tells_only_whether_a_contract_is_held(tmp_path):
+    clock = Clock()
+    client, auctions, _ = served(tmp_path, clock)
+    assert auctions.post_ask(ENV, MINER.ss58_address, 0.4, 4) is None
+    clock.t += 61
+    seen = client.get("/rl/auction", params={"hotkey": MINER.ss58_address}).json()["environments"][ENV]
+    assert seen["contract"] == {"state": "active"}
+    for key in ("price_alpha_per_mtoken", "debt_alpha", "reliability", "q", "allowance", "waitlisted"):
+        assert key not in seen
+    quota = client.get("/rl/quota", params={"hotkey": MINER.ss58_address}).json()["auction"]["environments"][ENV]
+    assert quota["contract"] == {"state": "active"} and "price_alpha_per_mtoken" not in quota
+    other = client.get("/rl/auction", params={"hotkey": VALIDATOR.ss58_address}).json()["environments"][ENV]
+    assert other["contract"] is None
+    # The miner's own signed calls still carry its terms (here, the book's view the quota answer uses).
+    assert auctions.view(MINER.ss58_address)["environments"][ENV]["contract"]["price_alpha_per_mtoken"] == \
+        pytest.approx(0.4)
