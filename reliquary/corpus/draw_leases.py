@@ -20,9 +20,11 @@ stops: none lapses or is charged, and when the hold ends each live and lapsed le
 lapsed lease whose slot another hotkey takes during the hold, or within ``HOLD_GRACE_SECONDS`` of its end, is not
 charged: its holder may have been retrying a delivery the hold refused. After that it is charged as ever.
 
-A contract order's tail (``grant_twin``, ``on_lapse``): a lapsed slot may be leased to two hotkeys at once, each a
-twin lease. When one twin takes the slot, the other's live lease stays open (``twin_open``) until its own expiry: its
-delivery is paid, not delivered, and it ends uncharged either way.
+A contract order's tail (``queue_twins``, ``on_lapse``): a lapsed slot is reserved for two hotkeys at once for one
+lease time, each handed its twin lease (``take_twins``) in its next answer, the lease's clock starting then; no twin
+handed out by then, the slot is leased again as any other. A twin lease is never charged: one that expires with the
+slot untaken just ends, and when one twin takes the slot the other's lease stays open (``twin_open``) until its own
+expiry, its delivery paid and not delivered.
 """
 from __future__ import annotations
 
@@ -157,6 +159,9 @@ class DrawLeases:
         self._lapsed: dict[str, Lease] = {}
         # Twin leases whose slot the other twin took: still paid if delivered before they expire, never charged.
         self._twins: dict[str, Lease] = {}
+        # Slots reserved for twins not handed out yet: "prompt:slot" -> {prompt_index, slot, until, terms}, terms
+        # hotkey -> {price, seconds, offer, q}.
+        self._queued: dict[str, dict] = {}
         # The route grants off the event loop and refuses and settles on it.
         self._lock = threading.RLock()
         self._state_path = Path(state_path) if state_path is not None else None
@@ -200,6 +205,9 @@ class DrawLeases:
                 lease = Lease(**raw)
                 if kept or lease.expires_at > now:
                     self._twins[lease.lease_id] = lease
+            for key, entry in (state.get("queued") or {}).items():
+                if kept or float(entry["until"]) > now:
+                    self._queued[str(key)] = dict(entry)
             spared = state.get("spared")
             self._spared = {str(i): float(t) for i, t in spared.items() if str(i) in self._lapsed} \
                 if isinstance(spared, Mapping) else {}
@@ -226,9 +234,10 @@ class DrawLeases:
                 clock = "" if self._stopped_at is None else f', "stopped_at": {json.dumps(self._stopped_at)}'
                 spared = "" if not self._spared else f', "spared": {json.dumps(self._spared, sort_keys=True)}'
                 twins = "" if not self._twins else f', "twins": [{self._encoded(self._twins)}]'
+                queued = "" if not self._queued else f', "queued": {json.dumps(self._queued, sort_keys=True)}'
                 tmp.write_text(f'{{"leases": [{self._encoded(self._by_id)}], '
                                f'"lapsed": [{self._encoded(self._lapsed)}], '
-                               f'"unused": {json.dumps(self._unused)}{clock}{spared}{twins}}}')
+                               f'"unused": {json.dumps(self._unused)}{clock}{spared}{twins}{queued}}}')
                 os.replace(tmp, self._state_path)
                 books = (self._by_id, self._lapsed, self._twins)
                 if len(self._texts) > 2 * sum(map(len, books)) + 64:
@@ -288,6 +297,8 @@ class DrawLeases:
                     book[lease_id] = replace(lease, granted_at=lease.granted_at + moved,
                                              expires_at=lease.expires_at + moved)
                     self._texts.pop(lease_id, None)
+        for entry in self._queued.values():
+            entry["until"] = float(entry["until"]) + (now - since)
         self._spared.update(dict.fromkeys(self._lapsed, now + HOLD_GRACE_SECONDS))
         self._stopped_at = None
         self._dirty = True
@@ -305,6 +316,10 @@ class DrawLeases:
             for lease_id in [i for i, lease in self._by_id.items() if lease.expires_at <= now]:
                 lease = self._by_id[lease_id]
                 self._drop(lease_id)
+                if lease.twin:
+                    # Never a lapse: the slot is leased again as any other (or kept by its other twin).
+                    self._log("expired", lease, " twin: not charged")
+                    continue
                 fault = self._fault(lease)
                 if fault is not None:
                     self._log("expired", lease, f" ours={fault[0]} ({fault[1]}): not charged")
@@ -317,6 +332,12 @@ class DrawLeases:
             for lease_id in [i for i, lease in self._twins.items() if lease.expires_at <= now]:
                 self._log("expired", self._twins.pop(lease_id), " twin, slot taken by the other: not charged")
                 self._dirty = True
+            for key in [k for k, entry in self._queued.items() if float(entry["until"]) <= now]:
+                entry = self._queued.pop(key)
+                self._dirty = True
+                logger.info("draw lease twins of job=%s prompt=%d slot=%d not handed out to %s: slot open again",
+                            getattr(self._job, "job_id", "?"), entry["prompt_index"], entry["slot"],
+                            ",".join(h[:8] for h in entry["terms"]))
             for lease_id in [i for i, lease in self._lapsed.items() if lease.expires_at + self.seconds <= now]:
                 self._charge_lapsed(self._lapsed.pop(lease_id), now)
             for hotkey in list(self._unused):
@@ -396,10 +417,10 @@ class DrawLeases:
             return len(self._by_id)
 
     def counts(self) -> dict[str, int]:
-        """Live leases per hotkey."""
+        """Live leases per hotkey, twins aside (they come on top of a contract's allowance)."""
         with self._lock:
             self.expire()
-            return dict(collections.Counter(lease.hotkey for lease in self._by_id.values()))
+            return dict(collections.Counter(lease.hotkey for lease in self._by_id.values() if not lease.twin))
 
     # -- the miner's side ----------------------------------------------------
 
@@ -424,6 +445,8 @@ class DrawLeases:
         tail = None
         for prompt_index, slot in free_slots(start):
             held = self._by_slot.get((prompt_index, slot), ())
+            if not held and f"{prompt_index}:{slot}" in self._queued:
+                continue                      # kept for its twins
             if not held:
                 return self._add(hotkey, prompt_index, slot, now, price, round, seconds, "granted", offer, q)
             leases = [self._by_id[i] for i in held]
@@ -448,11 +471,41 @@ class DrawLeases:
 
     def grant_twin(self, hotkey: str, prompt_index: int, slot: int, *, price: float | None,
                    seconds: float | None, offer: float | None, q: float | None) -> Lease:
-        """A twin lease for ``hotkey`` on this slot, beside any other twin (a contract order's tail). The caller
-        checks the slot is open; never expires anything (``on_lapse`` calls it from ``expire``)."""
+        """A twin lease for ``hotkey`` on this slot from now, beside any other twin (a contract order's tail). The
+        caller checks the slot is open; never expires anything."""
         with self._lock:
             return self._add(hotkey, prompt_index, slot, self._clock(), price, None, seconds, "granted_twin",
                              offer, q, twin=True)
+
+    def queue_twins(self, prompt_index: int, slot: int, terms: Mapping[str, Mapping[str, Any]]) -> None:
+        """Keep this open slot for these hotkeys' twin leases (``terms``: hotkey -> price, seconds, offer, q) for one
+        lease time; each gets its lease at its next ``take_twins``. Never expires anything (``on_lapse``)."""
+        with self._lock:
+            if not terms:
+                return
+            self._queued[f"{int(prompt_index)}:{int(slot)}"] = {
+                "prompt_index": int(prompt_index), "slot": int(slot), "until": self._clock() + self.seconds,
+                "terms": {h: dict(t) for h, t in terms.items()}}
+            self._changed()
+            logger.info("draw lease twins queued job=%s prompt=%d slot=%d for %s", getattr(self._job, "job_id", "?"),
+                        int(prompt_index), int(slot), ",".join(h[:8] for h in terms))
+
+    def take_twins(self, hotkey: str, limit: int | None = None) -> list[Lease]:
+        """The twin leases queued for ``hotkey`` (at most ``limit``), granted now (their clock starts here)."""
+        with self._lock:
+            self.expire()
+            granted = []
+            keys = [k for k, entry in self._queued.items() if hotkey in entry["terms"]]
+            for key in keys if limit is None else keys[:max(0, int(limit))]:
+                entry = self._queued[key]
+                terms = entry["terms"].pop(hotkey)
+                if not entry["terms"]:
+                    del self._queued[key]
+                self._dirty = True
+                granted.append(self.grant_twin(hotkey, entry["prompt_index"], entry["slot"], price=terms["price"],
+                                               seconds=terms["seconds"], offer=terms["offer"], q=terms["q"]))
+            self.save()
+            return granted
 
     def twin_open(self, hotkey: str, prompt_index: int, slot: int) -> Lease | None:
         """``hotkey``'s twin lease on this slot after the other twin took it, while it runs; else None."""
@@ -476,6 +529,12 @@ class DrawLeases:
     def release(self, hotkey: str, lease_id: str) -> bool:
         with self._lock:
             self._sync_clock()
+            live = self._by_id.get(lease_id)
+            if live is not None and live.twin and live.hotkey == hotkey:
+                self._drop(lease_id)
+                self._log("released", live, " twin: not charged")
+                self.save()
+                return True
             twin = self._twins.get(lease_id)
             if twin is not None and twin.hotkey == hotkey:
                 del self._twins[lease_id]
@@ -539,6 +598,8 @@ class DrawLeases:
             self._sync_clock()
             now = self._clock()
             key = (int(prompt_index), int(slot))
+            if self._queued.pop(f"{key[0]}:{key[1]}", None) is not None:
+                self._dirty = True
             for lease_id in list(self._by_slot.get(key, ())):
                 lease = self._by_id[lease_id]
                 self._drop(lease_id)

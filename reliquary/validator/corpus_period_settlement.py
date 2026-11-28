@@ -29,7 +29,6 @@ from reliquary.validator.corpus_settlement import (
     _union,
     period_price,
     rewards_for,
-    tail_twin_paid,
 )
 
 logger = logging.getLogger(__name__)
@@ -277,6 +276,8 @@ class CorpusPeriodSettler:
 
     @staticmethod
     def _add(totals: dict, verdicts) -> dict:
+        # A contract order's tail twins are paid (period_tokens) but never part of the job's public counts.
+        verdicts = [v for v in verdicts if not (v and v.get("tail_twin"))]
         passed = [v for v in verdicts if v and v.get("passed")]
         return {**totals, "verdicts": totals["verdicts"] + len(verdicts),
                 "passed": totals["passed"] + len(passed),
@@ -342,9 +343,6 @@ class CorpusPeriodSettler:
         if pending.get("period_price") is not None:
             final["period_price"] = {**(state.get("period_price") or {}),
                                      str(pending["work_period"]): pending["period_price"]}
-        if "period_twin_paid" in pending:
-            final["period_twin_paid"] = {**(state.get("period_twin_paid") or {}),
-                                         str(pending["work_period"]): pending["period_twin_paid"]}
         if "period_paid" in pending:
             # A pending recorded by an older binary has none: left unknown.
             final["period_paid"] = {**(state.get("period_paid") or {}),
@@ -515,11 +513,6 @@ class CorpusPeriodSettler:
                 "ids": ids, "rewards": share, "tokens": new_tokens, "totals": totals,
                 "period_tokens": earlier + new_tokens,
                 "period_paid": already + paid, "period_price": uniform}}
-            twin = tail_twin_paid(batch, paid)
-            twin_before = (state.get("period_twin_paid") or {}).get(str(period))
-            if twin > 0 or twin_before is not None:
-                # A contract order's tail twins: the miners' pay, not the customer's bill.
-                state["pending"]["period_twin_paid"] = float(twin_before or 0.0) + twin
             if self._max_price is not None:
                 state["pending"].update(max_price=self._max_price, budget=budget)
             if input_price is not None:

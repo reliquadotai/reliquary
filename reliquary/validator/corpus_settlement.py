@@ -112,21 +112,6 @@ def _priced_rewards(verdicts: list[Mapping], cap: float, price: float | None) ->
     return {hotkey: value * scale for hotkey, value in earned.items() if value * scale > 0}
 
 
-def tail_twin_paid(verdicts: Iterable[Mapping], paid: float) -> float:
-    """The part of ``paid`` (a priced period's pay for ``verdicts``) that went to a contract order's tail twins:
-    their leases' value over every passed lease's value (each less its debt)."""
-    def value(verdict: Mapping) -> float:
-        return max(0.0, int(verdict.get("token_count") or 0) * float(verdict["lease_price"])
-                   - float(verdict.get("lease_debit") or 0.0))
-
-    priced = [v for v in verdicts if v.get("passed") and v.get("lease_price") is not None]
-    twins = sum(value(v) for v in priced if v.get("tail_twin"))
-    if twins <= 0 or paid <= 0:
-        return 0.0
-    whole = sum(value(v) for v in priced)
-    return float(paid) * twins / whole if whole > 0 else 0.0
-
-
 def _union(settled, ids) -> list[str]:
     return sorted(set(settled or []) | set(ids))
 

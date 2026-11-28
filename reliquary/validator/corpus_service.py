@@ -1815,19 +1815,22 @@ def build_corpus_router(
             return leases
 
     def _twin_lapsed(leases, lease) -> None:
-        """A contract order's tail (spec section 12): a lapsed slot goes to the two fastest reliable contracted
-        miners at once; without two, it is leased again as any open slot. Under the leases' lock."""
+        """A contract order's tail (spec section 12): a lapsed slot is kept for the two fastest reliable contracted
+        miners at once, each handed its twin lease in its next answer; without two, it is leased again as any open
+        slot. Under the leases' lock."""
         if lease.twin or leases.holders_now(lease.prompt_index, lease.slot) or not auction.in_tail():
             return
         pair = auction.tail_pair(exclude=(lease.hotkey,))
         if pair is None:
             return
+        queued = {}
         for hotkey in pair:
             terms = auction.twin_terms(hotkey)
-            if terms is None:
-                continue
-            leases.grant_twin(hotkey, lease.prompt_index, lease.slot, price=terms.price,
-                              seconds=auction.lease_seconds(hotkey, leases.seconds), offer=terms.offer, q=terms.q)
+            if terms is not None:
+                queued[hotkey] = {"price": terms.price, "offer": terms.offer, "q": terms.q,
+                                  "seconds": auction.lease_seconds(hotkey, leases.seconds)}
+        if len(queued) == 2:
+            leases.queue_twins(lease.prompt_index, lease.slot, queued)
 
     def announce(sid: str) -> None:
         if sid not in announced and on_accepted is not None:
@@ -2331,11 +2334,14 @@ def build_corpus_router(
             else:
                 unpriced()
 
-        if written is not None and drawn and (written.accepted or written.reason == CorpusRejectReason.DRAW_SLOT_TAKEN.value):
+        # A twin refused because the other twin took the slot (or with it the job's last) in the same turn did not
+        # take it itself: it is still paid as a twin.
+        own_twin = (twins and written is not None and own is not None and own.twin and not written.accepted
+                    and written.reason in (CorpusRejectReason.DRAW_SLOT_TAKEN.value, "job_complete")
+                    and twin_takers.get((request.prompt_index, request.cursor)) not in (None, request.miner_hotkey))
+        if own_twin or (written is not None and drawn
+                        and (written.accepted or written.reason == CorpusRejectReason.DRAW_SLOT_TAKEN.value)):
             # The slot is taken: its leases end.
-            own_twin = (twins and own is not None and own.twin and not written.accepted
-                        and twin_takers.get((request.prompt_index, request.cursor)) != request.miner_hotkey)
-            # A twin refused because the other twin took the slot in the same turn did not take it itself.
             _leases(job).settle(request.prompt_index, request.cursor, None if own_twin else request.miner_hotkey)
             if own_twin:
                 twin = _leases(job).twin_open(request.miner_hotkey, request.prompt_index, request.cursor)
@@ -2360,6 +2366,9 @@ def build_corpus_router(
             response = _respond(written)
             if written.accepted and drawn and auction is not None:
                 swapped = await _swap_leases(job, request.miner_hotkey)
+                if twins:
+                    swapped = [*(lease.to_wire() for lease in _leases(job).take_twins(request.miner_hotkey)),
+                               *swapped]
                 if swapped:
                     response.detail["next_leases"] = swapped
             return response
@@ -2406,8 +2415,7 @@ def build_corpus_router(
                 if written is None:
                     raise HTTPException(status_code=503, detail="corpus_store_unavailable")
                 return _respond(verdict)          # a resend of the answer already recorded
-            auction.observe_tokens(tokens)
-            auction.observe_delivery(hotkey, time.time() - twin.granted_at, offer=twin.offer, tokens=tokens)
+            # Not a delivery of the order: its pace, mean record and the holder's rate stay as they were.
             _leases(job).end_twin(twin.lease_id)
             return _respond(verdict)
         finally:
@@ -3064,8 +3072,14 @@ def build_corpus_router(
         wanted = 1 if request.count is None else int(request.count)
         if auction is not None:
             auction.note_progress(state.slots.filled, state.slots.total)
-
-        granted, why = await asyncio.to_thread(_grant_leases, job, state, request.miner_hotkey, wanted)
+        # A contract order's tail: the twin leases kept for this hotkey come first, on top of its allowance.
+        twins = (_leases(job).take_twins(request.miner_hotkey, wanted)
+                 if _priced_by_contract(auction) and job.episode is None else [])
+        granted, why = [], None
+        if wanted > len(twins):
+            granted, why = await asyncio.to_thread(_grant_leases, job, state, request.miner_hotkey,
+                                                   wanted - len(twins))
+        granted = [*twins, *granted]
         if not granted:
             return _lease_refused(why, None if auction is None else auction.view(request.miner_hotkey))
         detail = {}
