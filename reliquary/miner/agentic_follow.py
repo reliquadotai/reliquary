@@ -27,7 +27,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from reliquary.miner.order_follow import IDLE_SECONDS, child_env, model_of
+from reliquary.miner.order_follow import (  # noqa: F401  (the contract names, re-exported)
+    CONTRACT_WINDOW_PHASES, EXITED_EXIT_CODE, EXITING, HELD, IDLE_SECONDS, UNCONTRACTED, UNCONTRACTED_EXIT_CODE,
+    UNCONTRACTED_RECHECK_SECONDS, UNKNOWN, child_env, contract_standing, http_own_view, model_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,11 +46,6 @@ STOP_GRACE_SECONDS = 120.0
 # failure of that order in a row, at most BACKOFF_MAX_SECONDS.
 BACKOFF_SECONDS = 60.0
 BACKOFF_MAX_SECONDS = 3600.0
-# An order priced by contract: a child holding no contract there, outside a window, exits with this code (the
-# follower re-ranks); without this hotkey's own view, its order waits UNCONTRACTED_RECHECK_SECONDS to be started again.
-UNCONTRACTED_EXIT_CODE = 75
-UNCONTRACTED_RECHECK_SECONDS = 600.0
-CONTRACT_WINDOW_PHASES = ("bidding", "topup")
 
 
 @dataclass(frozen=True)
@@ -274,24 +272,16 @@ class AgenticFollower:
         """On an order priced by contract: True when this hotkey holds a live contract there, False when it may
         bid (a window open, or its own view unknown), None when there is nothing for it (no contract, no window;
         or it is leaving its contract). Any other order: False."""
-        if (order.get("auction") or {}).get("pricing") != "contract":
-            return False
-        view = None
-        if self.own_view is not None:
-            try:
-                view = self.own_view(job_id)
-            except Exception:  # noqa: BLE001 - unknown: as without the route
-                logger.info("order %s: this hotkey's view is unreadable", job_id, exc_info=True)
-        if isinstance(view, Mapping) and "contract" in view:
-            contract = view.get("contract")
-            if isinstance(contract, Mapping):
-                if contract.get("state") == "exiting":
-                    self.done.add(job_id)                 # its exit is final: never started again
-                    return None
-                return True
-            return False if view.get("phase") in CONTRACT_WINDOW_PHASES else None
-        left = self.uncontracted.get(job_id)
-        return None if left is not None and now - left < UNCONTRACTED_RECHECK_SECONDS else False
+        standing = contract_standing(order, self.own_view)
+        if standing == EXITING:
+            self.done.add(job_id)                         # its exit is final: never started again
+            return None
+        if standing == UNCONTRACTED:
+            return None
+        if standing == UNKNOWN:
+            left = self.uncontracted.get(job_id)
+            return None if left is not None and now - left < UNCONTRACTED_RECHECK_SECONDS else False
+        return standing == HELD
 
     # -- the children --------------------------------------------------------
 
@@ -325,6 +315,10 @@ class AgenticFollower:
                 self.loaded.add(run.model)
             if stopped is not None:
                 logger.info("order %s stopped (exit %s)", run.job_id, code)
+            elif code == EXITED_EXIT_CODE:
+                self.done.add(run.job_id)                 # this hotkey left its contract: never started again
+                self.failures.pop(run.job_id, None)
+                logger.info("order %s left: this hotkey is leaving its contract there", run.job_id)
             elif code == UNCONTRACTED_EXIT_CODE:
                 # No contract on it and no window: started again on a contract or a window (``_contracted``).
                 self.uncontracted[run.job_id] = now
@@ -596,21 +590,6 @@ def http_listing(validator_url: str):
         return HttpCorpusClient(http, job_id=job_id).job()
 
     return list_jobs, read_manifest
-
-
-def http_own_view(validator_url: str, hotkey: str) -> Callable[[str], Mapping | None]:
-    """``own_view`` over ``GET /corpus/jobs/<job_id>/auction?hotkey=``: None when the order has no such view."""
-    import httpx
-
-    http = httpx.Client(base_url=validator_url, timeout=30.0)
-
-    def own_view(job_id: str) -> Mapping | None:
-        response = http.get(f"/corpus/jobs/{job_id}/auction", params={"hotkey": hotkey})
-        if response.status_code != 200:
-            return None
-        return response.json()
-
-    return own_view
 
 
 def served_sandbox_hotkey(validator_url: str) -> str | None:

@@ -3403,6 +3403,55 @@ def _corpus_exit(validator_url: str, job_id: str, *, wallet_name: str, hotkey: s
     typer.echo(json.dumps(answer))
     if not answer.get("accepted"):
         raise typer.Exit(code=1)
+    _withdraw_corpus_standing(client, job_id, wallet)
+
+
+def _withdraw_corpus_standing(client, job_id: str, wallet) -> None:
+    """After an exit: withdraw the hotkey's standing offer on the job's market (capacity 0), or it would count as
+    its bid in the market's next window, a top-up of this job included."""
+    from reliquary.corpus.job import parse_job
+    from reliquary.corpus.token_auction import market_key
+    from reliquary.miner.corpus_miner import ContractBids
+    from reliquary.protocol.signatures import sign_corpus_lease
+
+    try:
+        job = parse_job(client.job())
+    except Exception as exc:  # noqa: BLE001 - the exit stands; only the offer's market is unknown
+        typer.echo(f"warning: the job's market is unknown ({exc}): its standing offer is not withdrawn", err=True)
+        return
+    from collections import Counter
+
+    counts = Counter()
+    ContractBids(client=client, job=job, hotkey=wallet.hotkey.ss58_address, alpha_per_mtoken=None, capacity=0,
+                 sign_lease=lambda body: sign_corpus_lease(wallet, body), post_bid=lambda: None,
+                 sleep=_time.sleep, counts=counts).withdraw()
+    if counts["standing_withdrawn"]:
+        typer.echo(json.dumps({"standing_withdrawn": market_key(job)}))
+
+
+def _contract_exit_code(counts, leave_uncontracted: bool) -> None:
+    """A followed order's child: exit 76 once it is leaving its contract, 75 when it holds none (no window)."""
+    from reliquary.miner.order_follow import EXITED_EXIT_CODE, UNCONTRACTED_EXIT_CODE
+
+    if not leave_uncontracted:
+        return
+    if counts.get("lease_exiting"):
+        raise typer.Exit(code=EXITED_EXIT_CODE)
+    if counts.get("left_uncontracted"):
+        raise typer.Exit(code=UNCONTRACTED_EXIT_CODE)
+
+
+def _agentic_ask_capacity(alpha: float | None, capacity: int | None, concurrency: int) -> int | None:
+    """The capacity an agentic miner offers: its episodes at once (``--concurrency``, a follower slot's share),
+    never more: a contract is charged on the rate it promises, and the validator caps a hotkey's contracts on a
+    market by it."""
+    if alpha is None:
+        return capacity
+    if capacity is not None and capacity > concurrency:
+        logger.warning("--ask-capacity %d is over the %d episodes this miner runs at once: offering %d",
+                       capacity, concurrency, concurrency)
+        return concurrency
+    return concurrency if capacity is None else capacity
 
 
 @corpus_app.command("mine")
@@ -3432,8 +3481,12 @@ def corpus_mine(
     exit_job: str = typer.Option(
         None, "--exit-job",
         help="A job priced by contract: leave this hotkey's contract on it with notice (no new lease, the held "
-             "ones finish), print the validator's answer and stop",
+             "ones finish), withdraw its standing offer on the job's market, print the validator's answer and stop",
     ),
+    leave_uncontracted: bool = typer.Option(
+        False, "--leave-uncontracted", hidden=True,
+        help="Set by the order follower: end (exit 75) on a job priced by contract this hotkey holds no contract "
+             "on, outside a window; exit 76 once it is leaving its contract"),
     sync_envs: bool = typer.Option(
         True, "--sync-envs/--no-sync-envs",
         help="At start, install the agentic orders' env packages and harness that are missing or not at this "
@@ -3463,9 +3516,13 @@ def corpus_mine(
                             ("--ask-alpha-per-mtoken", ask_alpha_per_mtoken), ("--ask-capacity", ask_capacity)):
             if value is not None:
                 argv += [flag, str(value)]
+        from reliquary.miner.order_follow import http_own_view
+
+        address = _wallet_address(wallet_name, hotkey, wallet_path)
         follow_orders(list_orders=lambda: _served_orders(validator_url, strict=True),
                       mine=lambda job: run_child(job, argv), fetch=fetch_model,
-                      takes=single_turn_filter(http_listing(validator_url)[1]))
+                      takes=single_turn_filter(http_listing(validator_url)[1]),
+                      own_view=http_own_view(validator_url, address) if address else None)
         return
     if TASK_CONTRACT_ENV_VAR not in os.environ:
         _restart_with_served_contract(validator_url, job_id)
@@ -3556,13 +3613,14 @@ def corpus_mine(
             sign_skip=lambda body: sign_corpus_skip(wallet, body),
             sign_lease=lambda body: sign_corpus_lease(wallet, body),
             ask_alpha_per_mtoken=ask_alpha_per_mtoken, ask_capacity=ask_capacity,
-            max_steps=max_steps or None,
+            max_steps=max_steps or None, leave_uncontracted=leave_uncontracted,
         )
     except CorpusMinerHalted as exc:
         typer.echo(f"error: {exc}", err=True)
         typer.echo(dict(exc.counts))
         raise typer.Exit(code=1) from exc
     typer.echo(counts)
+    _contract_exit_code(counts, leave_uncontracted)
 
 
 @corpus_app.command("mine-agentic")
@@ -3767,10 +3825,9 @@ def corpus_mine_agentic(
                         sign_binding=lambda binding: wallet.hotkey.sign(binding).hex(),
                         sign_lease=lambda body: sign_corpus_lease(wallet, body),
                         ask_alpha_per_mtoken=ask_alpha_per_mtoken,
-                        ask_capacity=ask_capacity if ask_capacity is not None else (
-                            concurrency if ask_alpha_per_mtoken is not None else None),
+                        ask_capacity=_agentic_ask_capacity(ask_alpha_per_mtoken, ask_capacity, concurrency),
                         leave_uncontracted=leave_uncontracted)
-    from reliquary.miner.agentic_miner import STOPPED_EXIT_CODE, UNCONTRACTED_EXIT_CODE, until_terminated
+    from reliquary.miner.agentic_miner import STOPPED_EXIT_CODE, until_terminated
 
     counts = asyncio.run(until_terminated(run_agentic_miner(
         job=job, checkpoint_dir=directory, proof=proof, tokenizer=load_tokenizer(directory),
@@ -3789,8 +3846,7 @@ def corpus_mine_agentic(
         typer.echo(f"error: mining stopped for {', '.join(h[:8] for h in halted)}{hint}",
                    err=True)
         raise typer.Exit(code=3)
-    if any(c.get("left_uncontracted") for c in counts.values()):
-        raise typer.Exit(code=UNCONTRACTED_EXIT_CODE)
+    _contract_exit_code(next(iter(counts.values()), {}), leave_uncontracted)
 
 
 def _agentic_child_argv(*, validator_url, wallet_name, hotkey, wallet_path, episodes, max_num_seqs,
@@ -4713,7 +4769,7 @@ def _rl_exit(validator_url: str, validator_hotkey: str, wallet, environment: str
     """``--exit-env``: leave this hotkey's contract on ``environment`` with notice, once; prints the answer."""
     import httpx
 
-    from reliquary.miner.rl_async import HttpRlTransport, RequestRefused
+    from reliquary.miner.rl_async import HttpRlTransport, RequestRefused, withdraw_standing
     from reliquary.miner.rl_task_choice import task_prefix
 
     async def post() -> dict:
@@ -4721,7 +4777,10 @@ def _rl_exit(validator_url: str, validator_hotkey: str, wallet, environment: str
             transport = HttpRlTransport(client, base_url=validator_url, hotkey=wallet.hotkey.ss58_address,
                                         validator_hotkey=validator_hotkey, prefix=task_prefix(rl_task),
                                         sign_binding=lambda binding: wallet.hotkey.sign(binding).hex())
-            return await transport.exit(environment)
+            answer = await transport.exit(environment)
+            # Its standing offer would count as its bid in the market's next window: withdrawn.
+            answer["standing_withdrawn"] = await withdraw_standing(transport, environment)
+            return answer
 
     try:
         answer = asyncio.run(post())

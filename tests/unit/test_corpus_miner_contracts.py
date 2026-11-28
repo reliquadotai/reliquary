@@ -208,7 +208,7 @@ def test_an_agentic_miner_bids_once_waits_out_the_window_and_stops_on_exit(monke
         job=_drawn_job(), identities=[identity], client=client, engine=FakeEngine(),
         runners={harness_key(None): FakeRunner()}, decode=lambda ids: "".join(map(str, ids)),
         concurrency=1), timeout=10))
-    assert len(client.asks) == 1 and len(client.standing_bodies) == 1
+    assert len(client.asks) == 1 and [b["capacity"] for b in client.standing_bodies] == [8, 0]   # withdrawn on exit
     assert counts["5Hot"]["lease_bidding"] == 1 and counts["5Hot"]["lease_exiting"] == 1
     assert client.answers == []
 
@@ -394,3 +394,115 @@ def test_a_followed_agentic_child_leaves_a_job_it_holds_no_contract_on():
         runners={harness_key(None): FakeRunner()}, decode=lambda ids: "".join(map(str, ids)),
         concurrency=1), timeout=10))
     assert counts["5Hot"]["left_uncontracted"] == 1 and client.leases == 1
+
+
+# --- leaving a contract withdraws the standing offer; the single-turn follower ----------------------------
+class _StandingClient(_ContractClient):
+    """``POST /corpus/asks`` on a real ``Standing``, as the route keeps it (issued_at strictly newer)."""
+
+    def __init__(self, leases, standing, **kw):
+        super().__init__(leases, ask_view=_view("running"), ask_accepted=False, **kw)
+        self.book = standing
+
+    def standing_ask(self, body):
+        self.standing_bodies.append(body)
+        why = self.book.post_standing(body["miner_hotkey"], f"hotkey:{body['miner_hotkey']}", "m",
+                                      body["micro_alpha_per_mtoken"] / 1e6, body["capacity"],
+                                      issued_at=body["issued_at"])
+        return {"accepted": False, "reason": why} if why else {"accepted": True, "reason": "accepted"}
+
+
+def test_an_exit_withdraws_the_standing_offer_so_a_later_window_does_not_count_it(monkeypatch):
+    from reliquary.miner import corpus_miner
+    from tests.unit.contract_helpers import close_window, make_contracts
+
+    now = [1000.0]                                    # frozen: the withdrawal lands in the offer's second (409)
+    monkeypatch.setattr(corpus_miner.time, "time", lambda: now[0])
+    contracts, clock, standing, _ = make_contracts(slots=8)
+    client = _StandingClient([_refused("exiting", _view("running", contract={"state": "exiting"}))], standing)
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    counts = _mine(client, sleep=sleep)
+    assert counts["lease_exiting"] == 1 and counts["standing_withdrawn"] == 1
+    assert [b["capacity"] for b in client.standing_bodies] == [3, 0, 0] and slept == [1.0]
+    assert "5A" not in standing.standing_offers("m")
+    close_window(contracts, clock)                    # the market's next window: no bid from 5A
+    assert contracts.view("5A")["contract"] is None and contracts.view("5A")["waitlisted"] is False
+
+
+def test_the_exit_command_withdraws_the_standing_offer(monkeypatch):
+    from types import SimpleNamespace
+
+    import typer
+
+    from reliquary.cli import main
+
+    class Client:
+        def __init__(self):
+            self.standing = []
+
+        def job(self):
+            return {"job_id": "j"}
+
+        def standing_ask(self, body):
+            self.standing.append(body)
+            return {"accepted": True, "reason": "withdrawn"}
+
+    client = Client()
+    monkeypatch.setattr("reliquary.corpus.job.parse_job", lambda raw: _job())
+    wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="5A", sign=lambda b: b"\x01"))
+    monkeypatch.setattr("reliquary.protocol.signatures.sign_corpus_lease", lambda w, body: "lsig")
+    echoed = []
+    monkeypatch.setattr(typer, "echo", lambda *a, **k: echoed.append(a[0]))
+    main._withdraw_corpus_standing(client, "j", wallet)
+    [body] = client.standing
+    assert body["capacity"] == 0 and body["market"] == market_key(_job()) and body["signature"] == "lsig"
+
+
+def test_a_followed_corpus_child_leaves_a_job_it_holds_no_contract_on():
+    client = _ContractClient([_refused("not_contracted", _view("running"))] * 3, ask_view=_view("running"),
+                             ask_accepted=False)
+    slept = []
+    counts = _mine(client, sleep=slept.append, leave_uncontracted=True)
+    assert counts["left_uncontracted"] == 1 and slept == [] and len(client.leases) == 2
+
+
+def test_the_single_turn_follower_mines_its_contract_first_and_never_an_exited_job():
+    from reliquary.miner import order_follow as follow
+
+    views = {"lost": {"phase": "running", "contract": None},
+             "won": {"phase": "running", "contract": {"state": "active"}},
+             "left": {"phase": "running", "contract": {"state": "exiting"}},
+             "later": {"phase": "running", "contract": None}}
+    orders = [_contract_order("lost"), _contract_order("left"), _contract_order("later"),
+              {"job_id": "auction", "state": "open", "model": "org/A", "revision": "a" * 40},
+              _contract_order("won")]
+    codes = {"won": follow.EXITED_EXIT_CODE, "auction": 0, "later": follow.UNCONTRACTED_EXIT_CODE}
+    mined = []
+
+    def mine(job_id):
+        mined.append(job_id)
+        if job_id == "auction" and mined.count("auction") == 1:
+            views["later"] = {"phase": "topup", "contract": None}      # a top-up opens there
+        if job_id == "later":
+            views["later"] = {"phase": "running", "contract": None}    # it lost: no contract, no window
+        return codes[job_id]
+
+    follow.follow_orders(list_orders=lambda: orders, mine=mine, fetch=lambda m: None, sleep=lambda s: None,
+                         rounds=5, own_view=views.get)
+    # its contract first; never "lost" (no window), "left" (its exit) nor "won" again after its exit
+    assert mined[:3] == ["won", "auction", "later"] and "lost" not in mined and "left" not in mined
+    assert mined.count("won") == 1 and mined.count("later") == 1
+
+
+def test_an_agentic_miner_offers_no_more_than_it_runs_at_once():
+    from reliquary.cli.main import _agentic_ask_capacity
+
+    assert _agentic_ask_capacity(0.4, None, 4) == 4
+    assert _agentic_ask_capacity(0.4, 16, 4) == 4                     # a follower slot's share: never more
+    assert _agentic_ask_capacity(0.4, 2, 4) == 2
+    assert _agentic_ask_capacity(None, None, 4) is None

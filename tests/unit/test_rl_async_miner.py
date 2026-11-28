@@ -947,3 +947,22 @@ def test_rl_miner_leases_and_bids_no_more_on_an_env_it_is_leaving():
     transport.view = {**transport.view, "phase": "topup", "window_ends_at": clock.now + 120}
     asyncio.run(miner.refresh_quota())
     assert transport.asks == []                                       # a window, but never a bid to come back
+
+
+def test_rl_miner_withdraws_its_standing_offer_when_it_leaves_an_env():
+    clock = Clock()
+    transport = ContractTransport(clock, standing=[None, RequestRefused("stale_ask", retryable=False, status=409)])
+
+    async def lease(environment, checkpoint, prompt_ids):
+        return {"leases": [], "refused": [{"prompt_idx": p, "reason": "exiting"} for p in prompt_ids], "quota": 4}
+
+    transport.lease = lease
+    miner = contract_miner(transport, clock)
+    asyncio.run(miner.post_standing())
+    miner.quota = 4
+    asyncio.run(miner.lease_more())
+    # posted, then withdrawn (a 409 in the same second, sent again): never reposted after
+    assert transport.standing_posts == [(ENV, 500_000, 8), (ENV, 500_000, 0), (ENV, 500_000, 0)]
+    clock.now += 6000
+    asyncio.run(miner.post_standing())
+    assert len(transport.standing_posts) == 3

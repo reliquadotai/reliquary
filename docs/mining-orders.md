@@ -264,14 +264,17 @@ job (outside a window), and a miner on one `--job-id` waits for a top-up. A cont
 is charged as a disappearance, so the order follower and the RL task chooser read your own view of every order or
 task priced by contract (`GET /corpus/jobs/<job_id>/auction?hotkey=<ss58>`, `GET /rl/<task>/auction?hotkey=`) and
 mine a job or task where you hold a live contract first, whatever another pays. After `exiting` no lease or bid is
-asked on that job or env again. To leave:
+asked on that job or env again, and the standing offer on its market is withdrawn (capacity 0): left standing, it
+would count as your bid in the market's next window, a top-up of the task you are leaving included. The validator
+never contracts a hotkey on a market for more than its capacity, net of what it holds there on other tasks; an
+agentic miner offers at most the episodes it runs at once (`--concurrency`, a follower slot's share). To leave:
 
 ```sh
 reliquary corpus mine --validator-url https://api.reliqua.ai --wallet-name W --hotkey H --exit-job <job_id>
 reliquary mine-async --validator-url URL --validator-hotkey V --environments math --exit-env math [--rl-task <task>]
 ```
 
-Each posts the exit once and prints the validator's answer.
+Each posts the exit once, withdraws the standing offer on the market and prints the validator's answer.
 
 ## Your own numbers
 

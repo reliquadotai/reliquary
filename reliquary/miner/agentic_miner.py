@@ -19,7 +19,7 @@ from reliquary.corpus.job import PROMPT_ORDER_FREE, scores_model_closes
 from reliquary.corpus.slots import OpenMap, parse_open_map
 from reliquary.corpus.trajectory import BuiltTrajectory, TrajectoryUnbuildable, build_trajectory
 from reliquary.corpus.walk import job_walk_index
-from reliquary.miner.agentic_follow import UNCONTRACTED_EXIT_CODE  # noqa: F401  (the CLI's exit code)
+from reliquary.miner.order_follow import EXITED_EXIT_CODE, UNCONTRACTED_EXIT_CODE  # noqa: F401  (the CLI's codes)
 from reliquary.miner.corpus_miner import (
     _HALT, CONTRACT_ASK_QUIET, CONTRACT_WINDOW_PHASES, NOT_CONTRACTED_WAIT_SECONDS, ContractBids, CorpusJobRetired, CorpusMinerHalted, _retry,
 )
@@ -365,6 +365,7 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
         counts[f"lease_{reason}"] += 1
         if reason == "exiting":
             logger.info("%s is leaving its contract on %s: no new lease", tag, job.job_id)
+            bids.withdraw()
             return "exited"
         detail = answer.get("detail")
         if (reason == "not_contracted" and identity.leave_uncontracted

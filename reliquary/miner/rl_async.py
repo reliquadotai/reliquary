@@ -224,6 +224,27 @@ class HeldLease:
                 "issued_at": self.issued_at}
 
 
+async def withdraw_standing(transport, environment: str, micro_alpha_per_mtoken: int = 1) -> bool:
+    """Withdraw this hotkey's standing offer on ``rl|<environment>`` (capacity 0): it is leaving its contract on the
+    env, and an offer left standing would count as its bid in the market's next window (a top-up included). A post in
+    the same second as the last one kept (409) is sent again a second later. Whether it was taken."""
+    post = getattr(transport, "standing_ask", None)
+    if post is None:
+        return False
+    for attempt in range(2):
+        try:
+            await post(environment, max(1, int(micro_alpha_per_mtoken)), 0)
+        except RequestRefused as exc:
+            if (exc.status == 409 or exc.reason == "stale_ask") and not attempt:
+                await asyncio.sleep(STALE_ASK_WAIT_S)
+                continue
+            logger.warning("withdrawing the standing offer on rl|%s failed: %s", environment, exc.reason)
+            return False
+        logger.info("standing offer on rl|%s withdrawn: this hotkey is leaving its contract", environment)
+        return True
+    return False
+
+
 class RequestRefused(Exception):
     """A route answered with a refusal for the whole request. ``retryable``: 429/503/5xx or a transport error."""
 
@@ -776,8 +797,14 @@ class AsyncMiner:
         """Leave this hotkey's contract on ``environment`` with notice (``POST /rl/exit``): the validator's answer.
         No lease is asked on it after."""
         answer = await self.transport.exit(environment)
-        self._exited.add(environment)
+        await self._leave(environment)
         return answer
+
+    async def _leave(self, environment: str) -> None:
+        """No lease, bid nor standing offer on ``environment`` any more: this hotkey is leaving its contract."""
+        self._exited.add(environment)
+        self._standing_envs.discard(environment)
+        await withdraw_standing(self.transport, environment, self.config.asks.get(environment, (1, 0))[0])
 
     async def refresh_quota(self) -> None:
         await self.post_standing()
@@ -849,8 +876,8 @@ class AsyncMiner:
             planner.wait_for_outcome(lease.prompt_idx, lease.expires_at)
         for item in answer.get("refused", ()):
             self._note_refusal(planner, int(item["prompt_idx"]), str(item["reason"]))
-            if str(item["reason"]) == EXITING:
-                self._exited.add(environment)
+        if environment not in self._exited and any(str(i["reason"]) == EXITING for i in answer.get("refused", ())):
+            await self._leave(environment)
         self.stats["leased"] += len(granted)
         if granted:
             self._journal()

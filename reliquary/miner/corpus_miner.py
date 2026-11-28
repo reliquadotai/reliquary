@@ -409,7 +409,7 @@ def mine_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                max_steps: int | None = None, sleep=time.sleep,
                max_consecutive_failures: int = _MAX_CONSECUTIVE_FAILURES,
                sign_skip=None, sign_lease=None, ask_alpha_per_mtoken: float | None = None,
-               ask_capacity: int | None = None) -> dict[str, int]:
+               ask_capacity: int | None = None, leave_uncontracted: bool = False) -> dict[str, int]:
     """``_mine_steps``, ended cleanly (one log line, no retry) when the
     validator says the job is retired."""
     counts: Counter[str] = Counter()
@@ -419,7 +419,8 @@ def mine_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                                     tokenizer=tokenizer, render=render, sign=sign, max_steps=max_steps,
                                     sleep=sleep, max_consecutive_failures=max_consecutive_failures,
                                     counts=counts, sign_lease=sign_lease,
-                                    ask_alpha_per_mtoken=ask_alpha_per_mtoken, ask_capacity=ask_capacity)
+                                    ask_alpha_per_mtoken=ask_alpha_per_mtoken, ask_capacity=ask_capacity,
+                                    leave_uncontracted=leave_uncontracted)
         return _mine_steps(job=job, hotkey=hotkey, client=client, generator=generator,
                            tokenizer=tokenizer, render=render, sign=sign, max_steps=max_steps,
                            sleep=sleep, max_consecutive_failures=max_consecutive_failures,
@@ -556,6 +557,26 @@ class ContractBids:
             self._counts[f"standing_{answer.get('reason')}"] += 1
             logger.warning("the validator refused this hotkey's standing offer: %s", answer.get("reason"))
 
+    def withdraw(self) -> None:
+        """Withdraw the standing offer on the market (capacity 0), once: this hotkey is leaving its contract here,
+        and an offer left standing would count as its bid in the next window of the market (a top-up included).
+        A post in the same second as the last one kept (409) is sent again a second later."""
+        if self.market is None or self._sign is None or not callable(getattr(self._client, "standing_ask", None)):
+            return
+        self._standing = False
+        for attempt in range(2):
+            try:
+                answer = self._client.standing_ask(standing_ask_body(self.market, self._hotkey, self._alpha or 0.0,
+                                                                     0, self._sign))
+            except (CorpusTransientFailure, CorpusPermanentFailure) as exc:
+                logger.warning("withdrawing the standing offer on %s failed (%s)", self.market, exc)
+                return
+            if answer is None or answer.get("reason") != "stale_ask" or attempt:
+                break
+            self._sleep(STALE_ASK_WAIT_SECONDS)
+        self._counts["standing_withdrawn"] += 1
+        logger.info("standing offer on %s withdrawn: this hotkey is leaving its contract", self.market)
+
     @staticmethod
     def _window(view) -> tuple:
         return view.get("phase"), view.get("window_ends_at")
@@ -616,7 +637,8 @@ LEASE_WAIT_SECONDS = 30.0
 def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                      max_steps: int | None, sleep, max_consecutive_failures: int,
                      counts: Counter, sign_lease=None,
-                     ask_alpha_per_mtoken: float | None = None, ask_capacity: int | None = None) -> dict[str, int]:
+                     ask_alpha_per_mtoken: float | None = None, ask_capacity: int | None = None,
+                     leave_uncontracted: bool = False) -> dict[str, int]:
     """A forced-draw job (``corpus.eval_draw``): each step fills one draw slot of an open prompt, its
     completions the draw's samples, the slot sent as the cursor. Whatever they score, they are submitted.
 
@@ -739,6 +761,13 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                 # This hotkey left its contract on the job: no new lease here.
                 counts["lease_exiting"] += 1
                 logger.info("this hotkey is leaving its contract on %s: no new lease", job.job_id)
+                bids.withdraw()
+                break
+            elif (reason == "not_contracted" and leave_uncontracted
+                  and (answer.get("detail") or {}).get("phase") not in CONTRACT_WINDOW_PHASES):
+                # Followed orders: no contract and no window here, so the follower may mine another job.
+                counts["left_uncontracted"] += 1
+                logger.info("this hotkey holds no contract on %s and no window is open: leaving it", job.job_id)
                 break
             elif reason in ("bidding", "not_contracted"):
                 # Priced by contract: a window open (bid once, wait for its close), or no contract held here.
