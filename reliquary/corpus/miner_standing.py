@@ -30,6 +30,11 @@ NEW_COLDKEY_SLOTS = 16
 CAP_FACTOR = 1.5
 
 STALE_ASK = "stale_ask"
+# A reservation its contract has not refreshed for this long belongs to a task no process runs any more: dropped.
+RESERVATION_TTL_SECONDS = 3600
+RESERVATION_TOUCH_SECONDS = 300
+# Consecutive no-show disappearances of a hotkey on a market after which its standing offer is withdrawn.
+NO_SHOW_WITHDRAW = 3
 
 _DAY = 86400.0
 _PEAK_WINDOW = 7 * _DAY
@@ -47,7 +52,8 @@ def operator_id(hotkey: str, coldkey_of: Callable[[str], str | None] | None) -> 
 
 
 def _empty() -> dict:
-    return {"ops": {}, "peaks": {}, "reserved": {}, "offers": {}, "posted": {}}
+    return {"ops": {}, "peaks": {}, "reserved": {}, "offers": {}, "posted": {}, "seen": {}, "busy": {},
+            "no_shows": {}}
 
 
 class Standing:
@@ -124,7 +130,7 @@ class Standing:
 
     def reliability(self, op: str) -> float:
         rec = self._decayed(self._read()["ops"].get(op), self._clock())
-        return (rec["d"] + R_PRIOR_DELIVERED) / (rec["c"] + R_PRIOR_COMMITTED)
+        return min(1.0, (rec["d"] + R_PRIOR_DELIVERED) / (rec["c"] + R_PRIOR_COMMITTED))
 
     def committed(self, op: str, tokens: float) -> None:
         self._bump(op, c=float(tokens))
@@ -153,11 +159,19 @@ class Standing:
         return min(1.0, max(Q_MIN, trust, third))
 
     # -- capacity --
-    def note_busy(self, op: str, market: str, slots: int) -> None:
+    def note_busy(self, op: str, market: str, slots: int, *, contract_id: str | None = None) -> None:
+        """``op``'s busy slots on ``market`` today. With ``contract_id``, ``slots`` are that contract's held leases
+        and the day's peak is their sum over every live contract of ``op`` on the market (all hotkeys, all tasks)."""
         now = self._clock()
         day = math.floor(now / _DAY) * _DAY
         key = f"{op}|{market}"
         with self._write() as data:
+            if contract_id is not None:
+                busy = data.setdefault("busy", {})
+                if contract_id in data["reserved"]:
+                    busy[contract_id] = int(slots)
+                slots = sum(int(busy.get(cid, 0)) for cid, row in data["reserved"].items()
+                            if row[0] == op and row[1] == market)
             days = [d for d in data["peaks"].get(key, []) if d[0] > now - _PEAK_WINDOW]
             for d in days:
                 if d[0] == day:
@@ -176,10 +190,66 @@ class Standing:
     def reserve(self, op: str, market: str, contract_id: str, slots: int, *, hotkey: str | None = None) -> None:
         with self._write() as data:
             data["reserved"][contract_id] = [op, market, int(slots)] + ([hotkey] if hotkey else [])
+            data.setdefault("seen", {})[contract_id] = self._clock()
 
     def release(self, contract_id: str) -> None:
+        if contract_id not in self._read()["reserved"]:
+            return
         with self._write() as data:
-            data["reserved"].pop(contract_id, None)
+            self._drop(data, contract_id)
+
+    @staticmethod
+    def _drop(data: dict, contract_id: str) -> None:
+        data["reserved"].pop(contract_id, None)
+        data.setdefault("seen", {}).pop(contract_id, None)
+        data.setdefault("busy", {}).pop(contract_id, None)
+
+    def _expired(self, data: dict, now: float) -> list[str]:
+        seen = data.get("seen") or {}
+        return [cid for cid in data["reserved"]
+                if cid in seen and float(seen[cid]) < now - RESERVATION_TTL_SECONDS]
+
+    def sweep(self) -> int:
+        """Drop the reservations no live contract refreshed for ``RESERVATION_TTL_SECONDS`` (a task that ended
+        without ``end``, a process gone); a row never refreshed is given the TTL from now. The number dropped."""
+        now = self._clock()
+        data = self._read()
+        if not self._expired(data, now) and all(cid in (data.get("seen") or {}) for cid in data["reserved"]):
+            return 0
+        with self._write() as data:
+            seen = data.setdefault("seen", {})
+            for cid in data["reserved"]:
+                seen.setdefault(cid, now)
+            expired = self._expired(data, now)
+            for cid in expired:
+                self._drop(data, cid)
+        if expired:
+            logger.info("standing: %d stale reservation(s) dropped", len(expired))
+        return len(expired)
+
+    def keep_reserved(self, live: list[tuple[str, str, str, int, str]], idle: set[str] = frozenset()) -> None:
+        """Each ``(contract_id, op, market, slots, hotkey)`` of a task's live contracts holds its reservation
+        (written again if a sweep or a fresh standing lost it, refreshed every ``RESERVATION_TOUCH_SECONDS``),
+        except ``idle`` ones (nothing to lease for now), which give it back. Then ``sweep``."""
+        now = self._clock()
+        data = self._read()
+        seen = data.get("seen") or {}
+
+        def due(cid, op, market, slots, hotkey) -> bool:
+            if cid in idle:
+                return cid in data["reserved"]
+            return (data["reserved"].get(cid) != [op, market, int(slots), hotkey]
+                    or float(seen.get(cid, -math.inf)) < now - RESERVATION_TOUCH_SECONDS)
+
+        if any(due(*row) for row in live):
+            with self._write() as data:
+                for cid, op, market, slots, hotkey in live:
+                    if cid in idle:
+                        self._drop(data, cid)
+                    else:
+                        data["reserved"][cid] = [op, market, int(slots), hotkey]
+                        data.setdefault("seen", {})[cid] = now
+        self.sweep()
 
     def free_slots(self, op: str, market: str, declared: int) -> int:
         return max(0, int(declared) - self.held(market, op=op))
@@ -209,6 +279,26 @@ class Standing:
             else:
                 book[hotkey] = [float(price), int(capacity), op]
         return None
+
+    def note_no_show(self, hotkey: str, market: str) -> bool:
+        """A contract of ``hotkey`` on ``market`` ended as a no-show. At ``NO_SHOW_WITHDRAW`` in a row its standing
+        offer there is withdrawn (True): it keeps bidding a market it never shows up on."""
+        key = f"{market}|{hotkey}"
+        with self._write() as data:
+            shows = data.setdefault("no_shows", {})
+            shows[key] = int(shows.get(key, 0)) + 1
+            if shows[key] < NO_SHOW_WITHDRAW:
+                return False
+            shows.pop(key, None)
+            return data["offers"].get(market, {}).pop(hotkey, None) is not None
+
+    def showed_up(self, hotkey: str, market: str) -> None:
+        """``hotkey`` delivered on ``market``: its no-shows are no longer in a row."""
+        key = f"{market}|{hotkey}"
+        if key not in (self._read().get("no_shows") or {}):
+            return
+        with self._write() as data:
+            data.setdefault("no_shows", {}).pop(key, None)
 
     def standing_offers(self, market: str) -> dict[str, tuple[float, int]]:
         return {hk: (p, c) for hk, (p, c, _op) in self._read()["offers"].get(market, {}).items()}

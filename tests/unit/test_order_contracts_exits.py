@@ -502,11 +502,22 @@ def test_leaver_cannot_fill_its_own_hole():
     assert _contract(c, "A") is None
 
 
-def test_task_end_cancels_open_claims():
+def test_task_end_resolves_open_claims_with_fills_so_far():
     c, clock, _, _ = _two_miners()
     _announce(c, clock)
     assert len(_claims(c)) == 1
+    assert _fills(_claims(c)[0]) == [(6, share(0.3))]     # B took A's slots at its dearer price
     c.end()
     assert _claims(c) == []
+    assert _debt(c, "A") == pytest.approx((share(0.3) - share(0.1)) * V)
     _resolve(c, clock)
+    assert _debt(c, "A") == pytest.approx((share(0.3) - share(0.1)) * V)   # resolved once
+
+
+def test_task_end_charges_no_unfilled_slot():
+    c, clock, _, _ = make_contracts(slots=6, held_of=lambda h: 1.0, remaining_tokens=lambda: V)
+    c.post_ask("A", 0.1, 6)
+    close_window(c, clock)
+    _announce(c, clock)                    # nobody to refill A: the slots stay open
+    c.end()
     assert _debt(c, "A") == 0
