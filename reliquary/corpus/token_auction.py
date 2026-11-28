@@ -976,6 +976,11 @@ def state_path_for(job_id: str) -> Path | None:
     root = os.environ.get(STATE_DIR_ENV)
     if not root:
         return None
+    return state_path_in(root, job_id)
+
+
+def state_path_in(root: str | os.PathLike, job_id: str) -> Path:
+    """A job's auction state file under the state directory ``root``."""
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in str(job_id))
     return Path(root) / f"{safe}.json"
 

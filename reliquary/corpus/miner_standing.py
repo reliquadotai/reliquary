@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
-from reliquary.corpus.token_auction import STATE_DIR_ENV
+from reliquary.corpus.token_auction import STATE_DIR_ENV, state_path_in
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,9 @@ STALE_ASK = "stale_ask"
 # A reservation its contract has not refreshed for this long belongs to a task no process runs any more: dropped.
 RESERVATION_TTL_SECONDS = 3600
 RESERVATION_TOUCH_SECONDS = 300
+# A stale reservation whose task's state file says it is still running is kept (its process restarts and refreshes
+# it), unless that file was not written for this long either.
+TASK_STATE_ALIVE_SECONDS = 86400
 # Consecutive no-show disappearances of a hotkey on a market after which its standing offer is withdrawn.
 NO_SHOW_WITHDRAW = 3
 
@@ -207,7 +210,24 @@ class Standing:
     def _expired(self, data: dict, now: float) -> list[str]:
         seen = data.get("seen") or {}
         return [cid for cid in data["reserved"]
-                if cid in seen and float(seen[cid]) < now - RESERVATION_TTL_SECONDS]
+                if cid in seen and float(seen[cid]) < now - RESERVATION_TTL_SECONDS and not self._task_alive(cid)]
+
+    def _task_alive(self, contract_id: str) -> bool:
+        """The contract's task state, beside this file, says it still runs (written within
+        ``TASK_STATE_ALIVE_SECONDS``): a process down for a while restores and refreshes its reservations, so no sweep
+        from another process (or before its own restore) drops them."""
+        if self._path is None:
+            return False
+        state = state_path_in(self._path.parent, contract_id.rsplit(":", 2)[0])
+        try:
+            if time.time() - state.stat().st_mtime > TASK_STATE_ALIVE_SECONDS:
+                return False
+            saved = json.loads(state.read_text())
+        except (OSError, ValueError):
+            return False
+        return saved.get("phase") != "ended" and any(
+            row.get("contract_id") == contract_id and row.get("state") in ("active", "releasing", "exiting")
+            for row in saved.get("contracts") or [] if isinstance(row, dict))
 
     def sweep(self) -> int:
         """Drop the reservations no live contract refreshed for ``RESERVATION_TTL_SECONDS`` (a task that ended

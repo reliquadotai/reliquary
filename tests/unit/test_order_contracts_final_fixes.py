@@ -321,3 +321,89 @@ def test_contract_refusal_names_window_contract_or_exit():
     assert c.contract_refusal("B") == NOT_CONTRACTED
     c.exit("A")
     assert c.contract_refusal("A") == EXITING
+
+
+# ------------------------------------------------------------------ re-review: restarts and idle contracts
+
+
+def test_a_restart_after_a_long_downtime_never_frees_a_live_contracts_hotkey(tmp_path):
+    clock = Clock()
+    path = tmp_path / "standing.json"
+    standing = Standing(path, clock=clock)
+    standing.post_standing("A", "hotkey:A", "m", 0.1, 4)
+    first, _, _, _ = make_contracts(slots=4, clock=clock, standing=standing, job_id="j1",
+                                    state_path=tmp_path / "j1.json")
+    close_window(first, clock)
+    assert _contract(first, "A")["slots"] == 4
+    clock.now += 2 * RESERVATION_TTL_SECONDS                   # the process was down for two hours
+    again = Standing(path, clock=clock)                        # a fresh process on the same file
+    # Another task of the market starts before j1 is restored: its sweep keeps j1's reservation.
+    second, _, _, _ = make_contracts(slots=4, clock=clock, standing=again, job_id="j2",
+                                     state_path=tmp_path / "j2.json")
+    close_window(second, clock)
+    assert second.view("A")["contract"] is None
+    restored, _, _, _ = make_contracts(slots=4, clock=clock, standing=again, job_id="j1",
+                                       state_path=tmp_path / "j1.json")
+    assert _contract(restored, "A")["slots"] == 4 and again.held("m", hotkey="A") == 4
+
+
+def test_a_stale_reservation_whose_task_state_is_gone_is_swept(tmp_path):
+    clock = Clock()
+    standing = Standing(tmp_path / "standing.json", clock=clock)
+    first, _, _, _ = make_contracts(slots=4, clock=clock, standing=standing, job_id="j1",
+                                    state_path=tmp_path / "j1.json")
+    first.post_ask("A", 0.1, 4)
+    close_window(first, clock)
+    (tmp_path / "j1.json").unlink()
+    clock.now += 2 * RESERVATION_TTL_SECONDS
+    assert standing.sweep() == 1 and standing.held("m", hotkey="A") == 0
+
+
+def test_an_idle_contract_busy_elsewhere_when_a_slot_reopens_is_released_uncharged():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    standing.post_standing("A", "hotkey:A", "m", 0.1, 4)
+    first, _, _, _ = make_contracts(slots=4, clock=clock, standing=standing, job_id="j1",
+                                    held_of=lambda h: 1.0)
+    close_window(first, clock)
+    first.note_progress(10, 10)
+    _keep_ticking(first, clock, PACE_SECONDS)
+    assert standing.held("m", hotkey="A") == 0                 # idle: its GPUs are free
+    second, _, _, _ = make_contracts(slots=4, clock=clock, standing=standing, job_id="j2")
+    close_window(second, clock)
+    assert _contract(second, "A")["slots"] == 4                # contracted elsewhere at full capacity
+    first.note_progress(9, 10)                                 # a slot reopens on j1
+    _keep_ticking(first, clock, DISAPPEAR_SECONDS + 4 * PACE_SECONDS)
+    assert _contract(first, "A") is None and first.view("A")["waitlisted"] is True
+    assert first.debt_alpha("A") == 0
+    assert standing.held("m", hotkey="A") == 4                 # only j2's
+    assert standing.reliability("hotkey:A") == pytest.approx(PRIOR)
+
+
+def test_an_idle_contract_owes_nothing_and_comes_back_when_its_gpus_are_free():
+    c, clock, standing, book = make_contracts(slots=4)
+    c.post_ask("A", 0.1, 4)
+    close_window(c, clock)
+    c.note_progress(10, 10)
+    _keep_ticking(c, clock, 3 * DISAPPEAR_SECONDS)
+    assert _contract(c, "A")["state"] == "active"
+    assert standing.reliability("hotkey:A") == pytest.approx(PRIOR)
+    c.note_progress(9, 10)
+    _keep_ticking(c, clock, PACE_SECONDS)
+    assert standing.held("m", hotkey="A") == 4
+    _keep_ticking(c, clock, DISAPPEAR_SECONDS - 4 * PACE_SECONDS)   # its no-show clock started on its return
+    assert _contract(c, "A") is not None
+
+
+def test_free_slots_are_shared_not_owed_by_each_contract():
+    c, clock, standing, _ = make_contracts(slots=12)
+    c.post_ask("A", 0.1, 6)
+    c.post_ask("B", 0.2, 6)
+    close_window(c, clock)
+    c.note_progress(8, 10)                                     # two free slots, nobody holds any
+    rate = c.slot_rate()
+    clock.now += PACE_SECONDS
+    c.tick()
+    ops = standing._read()["ops"]
+    owed = sum(ops.get(op, {}).get("c", 0.0) for op in ("hotkey:A", "hotkey:B"))
+    assert owed == pytest.approx(2 * rate * PACE_SECONDS)

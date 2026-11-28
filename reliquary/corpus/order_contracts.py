@@ -266,6 +266,7 @@ class OrderContracts:
         self._restored_at = -math.inf
         self._outage_seen_at = -math.inf                    # the last pace that saw ``outage()`` (not saved)
         self._no_slot_seen_at = -math.inf                   # the last pace with no slot left to lease (not saved)
+        self._idle: set[str] = set()                        # contracts that gave their reservation back (full)
         self._state_path = Path(state_path) if state_path is not None else None
         self._saved_at = 0.0
         self._dirty = False
@@ -472,9 +473,16 @@ class OrderContracts:
             self._no_slot_seen_at = now                     # nothing to lease: no-show clocks start again
         owed: dict[str, float] = collections.defaultdict(float)
         for contract in self._contracts:
-            slots = contract.allowance if free is None else min(contract.allowance,
-                                                                held.get(contract.hotkey, 0) + free)
-            if contract.state == "active" and slots > 0:
+            if contract.state != "active" or contract.contract_id in self._idle:
+                continue                                # an idle contract gave its GPUs back: owes nothing
+            slots = contract.allowance
+            if free is not None:
+                # Its held leases, plus a share of the free slots: one free slot is never owed twice.
+                own = min(slots, held.get(contract.hotkey, 0))
+                extra = min(slots - own, free)
+                free -= extra
+                slots = own + extra
+            if slots > 0:
                 tokens = slots * self._slot_rate(contract) * (now - since)
                 owed[contract.operator] += tokens
                 self._committed_log.setdefault(contract.contract_id, collections.deque()).append(
@@ -602,10 +610,41 @@ class OrderContracts:
         an order with no slot left to fill (every one filled, the hotkey holding none) gives a contract's back for
         now, so its GPUs may serve another order of the market. Under this object's lock."""
         full = self._kind == "order" and self._progress is not None and self._progress[0] >= self._progress[1] > 0
+        now = self._clock()
+        for contract in list(self._contracts):
+            cid, busy = contract.contract_id, held.get(contract.hotkey, 0) > 0
+            if contract.state not in LIVE_STATES:
+                self._idle.discard(cid)
+            elif full and not busy:
+                if cid not in self._idle:
+                    self._idle.add(cid)
+                    self._committed_log.pop(cid, None)
+                    self._delivered_log.pop(cid, None)
+            elif cid in self._idle and (busy or self._room(contract) >= contract.slots):
+                # Back: it took a lease, or its GPUs are free again. Its no-show clock starts now.
+                self._idle.discard(cid)
+                self._woke_at[cid] = now
+            elif cid in self._idle:
+                # Its GPUs serve another task now: released without charge, back on the waitlist.
+                self._idle.discard(cid)
+                contract.state = "ended"
+                contract.allowance = 0
+                self._standing.release(cid)
+                self._wait([Candidate(contract.hotkey, contract.operator, contract.price, contract.slots)])
+                logger.info("contracts idle contract released job=%s hotkey=%s: busy on the market", self._job,
+                            contract.hotkey[:12])
+                self._dirty = True
         live = [(c.contract_id, c.operator, self._market, c.slots, c.hotkey) for c in self._contracts
                 if c.state in LIVE_STATES]
-        idle = {cid for cid, _, _, _, hotkey in live if full and held.get(hotkey, 0) <= 0}
-        _guarded(self._standing.keep_reserved, live, idle, what="reservations")
+        _guarded(self._standing.keep_reserved, live, set(self._idle), what="reservations")
+
+    def _room(self, contract: Contract) -> int:
+        """``contract``'s hotkey's capacity on the market (its bid, else its standing offer, else its contract) net
+        of what its other contracts there hold."""
+        bid = self._bids.get(contract.hotkey)
+        offer = self._standing.standing_offers(self._market).get(contract.hotkey)
+        capacity = max(contract.slots, 0 if bid is None else int(bid[1]), 0 if offer is None else int(offer[1]))
+        return capacity - self._standing.held(self._market, hotkey=contract.hotkey)
 
     def _end_released(self, held: Mapping[str, int], skip: set[str] = frozenset()) -> None:
         """A released contract whose leases have all finished ends; its hotkey goes back to the waitlist."""
@@ -681,7 +720,7 @@ class OrderContracts:
         served = self._served()                                 # priced before anyone ends in this pass
         for contract in list(self._contracts):
             cid = contract.contract_id
-            if contract.state != "active":
+            if contract.state != "active" or cid in self._idle:
                 continue
             if held.get(contract.hotkey, 0) > 0:
                 self._first_lease.setdefault(cid, now)
@@ -1245,6 +1284,7 @@ class OrderContracts:
                 "leaving": list(self._leaving),
                 "lease_default": self._lease_default,
                 "first_lease": dict(self._first_lease),
+                "idle": sorted(self._idle),
             }
 
     def restore(self, state: Mapping) -> None:
@@ -1284,8 +1324,9 @@ class OrderContracts:
             # A restart is our outage: no lapse of a lease granted before it is charged.
             self._restored_at = float(self._clock())
             # The standing may be a fresh one (kept in memory): hold the live contracts' slots again.
+            self._idle = {str(cid) for cid in state.get("idle") or []}
             for contract in self._contracts:
-                if contract.state in LIVE_STATES:
+                if contract.state in LIVE_STATES and contract.contract_id not in self._idle:
                     self._standing.reserve(contract.operator, self._market, contract.contract_id, contract.slots,
                                            hotkey=contract.hotkey)
 
