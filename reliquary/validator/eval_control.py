@@ -27,6 +27,7 @@ import json
 import itertools
 import logging
 import math
+import os
 import random
 import secrets
 import statistics
@@ -2712,6 +2713,25 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
 
         return corpus_lease_fault(sandbox.issuer, str(job.job_id))
 
+    def _shadow_of(w, job_id, params, job):
+        """``RELIQUARY_CONTRACT_SHADOW=1``: log once what contracts would have chosen from this auction's offers."""
+        try:
+            from reliquary.corpus.miner_standing import shared_standing
+            from reliquary.corpus.order_contracts import schedule_shadow
+            from reliquary.corpus.token_auction import (
+                audit_cost_share, auction_params, contract_window_seconds, market_key,
+            )
+
+            if os.environ.get("RELIQUARY_CONTRACT_SHADOW") != "1" or w.auction is None:
+                return
+            ap = auction_params(params)
+            schedule_shadow(
+                w.auction, job_id=job_id, delay=contract_window_seconds(params), market=market_key(job) or "",
+                standing=shared_standing(), coldkey_of=operator_of,
+                order_q=float((params or {}).get("audit_q") or 1.0), audit_cost=audit_cost_share(params, ap))
+        except Exception:
+            logger.exception("contract shadow not scheduled for job %s", job_id)
+
     def _auction_of(w):
         """The job's token auction when its entry prices it so (``corpus.token_auction``), its leases opened by
         what waits for the audit: the auditor's queue and the batches sent to executors."""
@@ -2733,6 +2753,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                 contract = False                                # ``job_auction`` logs and refuses it
             if not contract:
                 w.auction = job_auction(params, backlog=backlog, state_path=state_path_for(job_id), job=job)
+                _shadow_of(w, job_id, params, job)
             else:
                 from reliquary.corpus.order_contracts import order_demand
 

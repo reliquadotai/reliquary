@@ -165,6 +165,37 @@ def select(candidates: list[Candidate], needed: int, standing: Standing, *, mark
     return chosen, waitlist
 
 
+SHADOW_ENV = "RELIQUARY_CONTRACT_SHADOW"
+
+
+def log_shadow_selection(auction, *, job_id: str, market: str, standing: Standing, coldkey_of, order_q: float,
+                         audit_cost: float, kind: str = "order") -> None:
+    """Log what ``select`` would contract from an auction's live offers. Changes nothing; never raises."""
+    try:
+        offers = auction.live_offers()
+        needed = int(auction.view().get("budget") or auction.params.initial_leases)
+        candidates = [Candidate(h, operator_id(h, coldkey_of), price, cap) for h, (price, cap) in offers.items()]
+        contracts, waitlist = select(candidates, needed, standing, market=market, order_q=order_q,
+                                     audit_cost=audit_cost, kind=kind)
+        prices = [auction.params.alpha_of(c.price) for c in contracts]
+        median = statistics.median(prices) if prices else 0.0
+        logger.info("contract shadow job=%s contracted=%d waitlist=%d median_price=%.6g",
+                    job_id, len(contracts), len(waitlist), median)
+    except Exception:
+        logger.exception("contract shadow failed for job %s", job_id)
+
+
+def schedule_shadow(auction, *, job_id: str, delay: float, **kw) -> threading.Timer | None:
+    """With ``RELIQUARY_CONTRACT_SHADOW=1``, run ``log_shadow_selection`` once after ``delay`` seconds, on a daemon
+    timer. None (nothing scheduled) otherwise."""
+    if os.environ.get(SHADOW_ENV) != "1":
+        return None
+    timer = threading.Timer(delay, log_shadow_selection, args=(auction,), kwargs={"job_id": job_id, **kw})
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 class OrderContracts:
     def __init__(self, params: AuctionParams, *, kind: Literal["order", "rl"], job_id: str, market: str,
                  demand: Demand, standing: Standing, coldkey_of: Callable[[str], str | None] | None = None,

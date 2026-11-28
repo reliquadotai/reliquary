@@ -390,6 +390,13 @@ class TokenAuction:
             offer = self._live(hotkey, self._clock())
             return None if offer is None else offer.price
 
+    def live_offers(self) -> dict[str, tuple[float, int]]:
+        """Every live offer as ``hotkey -> (price, capacity)``, price in pool share per token. Read-only."""
+        with self._lock:
+            now = self._clock()
+            return {h: (o.price, o.capacity) for h, o in self._offers.items()
+                    if now - o.posted_at <= ASK_TTL_SECONDS}
+
     def _live(self, hotkey: str, now: float) -> Offer | None:
         offer = self._offers.get(hotkey)
         if offer is None:
