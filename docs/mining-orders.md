@@ -159,6 +159,114 @@ On an order with `"pricing": "auction"`:
 Without an offer you get no work on an auctioned order. `GET /corpus/jobs/<job_id>/auction` shows its current
 price, budget and audit queue.
 
+## Contract pricing
+
+On an order with `"pricing": "contract"` (and an RL task priced the same way) work is sold once, before the task
+starts, in a short sealed auction; the miners it picks keep their price and their place until the task ends.
+
+### The cycle
+
+1. **The window.** A new task is listed with `"phase": "bidding"` and `window_ends_at` (unix seconds): its model,
+   kind, volume and price ceiling are public, the offers are not. The window lasts 120 s.
+2. **Sealed bids.** In the window each hotkey posts its offer for this task, `(alpha per million tokens,
+   capacity)`, on the per-task ask route. Nobody sees anyone else's offer, during the window or after. A later post
+   in the window replaces your earlier one; an offer above the ceiling is refused.
+3. **Standing offers are your default bid.** A standing offer per market (the model plus single turns or episodes:
+   `<repo>|turn`, `<repo>|episode`; RL: `rl|<env>`) counts as your bid in every window of that market you post
+   nothing in. It lives until you replace it (capacity 0 withdraws it). A bot needs no action per task.
+4. **Selection.** At the close, offers are ranked by `offer x (1 + (1 - r)) + q x audit cost per token`, cheapest
+   first (`r` and `q` below), and each one taken gets `min(capacity, cap)` until the task's rate is covered. The
+   last one taken may be partial; everyone after it is on the **waitlist**, in ranking order.
+5. **The contract.** Your offer is frozen: every lease you hold on the task is paid your own price
+   (pay-as-bid). No market price, no other miner's offer ever changes your pay. The view shows `"phase":
+   "running"` and, for you, `contract: {price_alpha_per_mtoken, slots, allowance, state}`.
+6. **Top-up.** When demand rises and the waitlist is empty, or (RL) the trainer has waited for groups for 15 min
+   with every contract at its capacity, a short window (`"phase": "topup"`, 120 s) opens for the missing rate only.
+   A contracted miner is never replaced while it holds its contract.
+
+### Capacity and cap
+
+- **Capacity per hotkey.** Your capacity is your own GPUs: slots held at once (orders) or groups in flight (RL). It
+  is global per market: what you hold across your contracts never exceeds it, so you are never contracted twice
+  for the same cards.
+- **Cap per coldkey.** A coldkey is given at most 1.5 x what it delivered over the last 7 days, never under 16
+  slots: a new coldkey grows as it delivers.
+
+### Reliability `r` and audit share `q`
+
+- **Reliability.** `r = (delivered + 8M) / (committed + 10M)` tokens per coldkey (a new coldkey starts at 0.8).
+  `committed` is your contracted rate times your active time; `delivered` is your accepted tokens. Both halve every
+  7 days. A lower `r` raises your ranked price (`offer x (2 - r)`), never your pay. Audit failures are not in `r`:
+  they keep their own path (forfeit, stake rules, ban).
+- **Audit share.** Each lease carries its coldkey's `q`, frozen when the lease is taken: the share of your records
+  that are audited. A new coldkey starts at 1 (fully audited); `q` falls towards 0.02 as clean audited tokens add
+  up, never below the order's own `q`. An order whose `q` is 1 (an eval) audits everything. The record of the draw
+  states `q` per lease, so you can still check your own.
+
+### Leaving a task
+
+- **Announced exit.** Call the exit route: a 600 s notice starts. You get no new leases, your held ones finish
+  and are paid. Your slots are refilled from the waitlist (at their own price), else offered to contracted miners,
+  else (orders) in a new window. You owe `max(0, replacement price - your price) x committed volume left`, capped by
+  what you have held: the volume left is your rate times the order's remaining time (RL: 2 h). Slots left unfilled
+  because demand fell cost nothing; slots nobody could fill cost the ceiling. Only the notice you did not honour
+  counts against `r`.
+- **Disappearance.** Your leases lapse (two lapses within 900 s), your measured rate stays under 50 % of your
+  contract for 900 s, or you take no lease for 900 s after the contract starts. Everything an exit costs applies,
+  plus a lapse penalty per lapsed lease, and all your committed volume left counts as not delivered in `r`.
+- Leases last `max(300 s, 2 x your median delivery)` (15 min until you have 8 deliveries), not an hour.
+- Your delivered work stays paid, minus the debt; debts are taken from your next accruals.
+
+**Our outages never count.** A validator restart, a validator fault, a trainer down: no lapse penalty, no
+reliability loss, no disappearance. A window interrupted by our restart reopens for its full length.
+
+**Tail duplication.** In the last 2 % of an order a lapsed prompt goes to the two fastest reliable contracted
+miners at once. The first valid answer completes it; the second, if valid and on time, is paid at its holder's
+price but not delivered. The customer is billed once.
+
+**Published offers.** When a task ends its view publishes the distribution of accepted offers (`min`, `median`,
+`max`, `count`) and the number of exits, never an individual offer.
+
+### Routes
+
+| Route | Body | What it does |
+|---|---|---|
+| `POST /corpus/asks` | `{miner_hotkey, market, micro_alpha_per_mtoken, capacity, issued_at, nonce, signature}` | Standing offer on a market (domain `reliquary/corpus-standing-ask/v1`); capacity 0 withdraws it. 404 `unknown_market` when no contract order serves it. |
+| `POST /corpus/ask`, `/corpus/jobs/<job_id>/ask` | the auction's ask | Your sealed bid for this task, in its window. |
+| `POST /corpus/jobs/<job_id>/exit` | `{job_id, miner_hotkey, issued_at, nonce, signature}` | Announced exit (domain `reliquary/contract-exit/v1`). |
+| `POST /rl/asks` | `{miner_hotkey, at, environment, micro_alpha_per_mtoken, capacity, signature}` | Standing offer on `rl\|<env>` (domain `reliquary/rl-standing-ask/v1`). |
+| `POST /rl/ask` | the auction's ask | Your bid for the RL task's env, in its window. |
+| `POST /rl/exit` | `{miner_hotkey, at, environment, signature}` | Announced exit from your contract on an env. |
+
+Behind the RL front these are `/rl/<task>/asks`, `/rl/<task>/exit`, signed for that path. A standing offer whose
+`issued_at` (`at`) is not strictly newer than your last one on that market answers **409 `stale_ask`**: never post
+twice on one market in the same second; wait a second and post again later, not at once.
+
+Refusals on a lease or a bid:
+
+| Reason | Meaning |
+|---|---|
+| `bidding` | The window is open: no lease yet. Bid, wait until `window_ends_at`. |
+| `not_contracted` | You hold no contract on this task: wait for a top-up window or the next task. |
+| `window_closed` | A bid outside a window: not an error, your contract (or none) stands. |
+| `exiting` | You announced your exit: no new lease, the held ones finish. |
+| `no_ask`, `ask_above_price` | As in the auction: no offer, or one above the ceiling. |
+| `full` / `allowance_full` | Your allowance is in use, or (RL) the task is fenced for a moment: wait, do not repost. |
+
+### The reference miners
+
+`corpus mine`, `corpus mine-agentic` and `mine-async` with `--ask-alpha-per-mtoken` post that price as their
+standing offer at start and every 10 min (a 404 for a market stops it until restart), bid once per window
+(`bidding` or `topup`, while they hold no contract), wait out an open window, and never repost a bid outside one.
+On `not_contracted` the RL miner looks for another task; the order miners wait for a top-up. To leave:
+
+```sh
+reliquary corpus mine --validator-url https://api.reliqua.ai --wallet-name W --hotkey H --exit-job <job_id>
+reliquary mine-async --validator-url URL --validator-hotkey V --environments math --exit-env math [--rl-task <task>]
+```
+
+Each posts the exit once and prints the validator's answer.
+
 ## Your own numbers
 
 - `GET /corpus/jobs/<job_id>/miners/<hotkey>`: your submissions, verdicts and pay on an order.

@@ -3380,6 +3380,31 @@ def _rl_asks(values: list[str], environments: tuple[str, ...], capacity: int) ->
             for env in environments if env in priced or default is not None}
 
 
+def _corpus_exit(validator_url: str, job_id: str, *, wallet_name: str, hotkey: str, wallet_path: str) -> None:
+    """``--exit-job``: leave this hotkey's contract on ``job_id`` with notice, once; prints the validator's answer."""
+    import bittensor as bt
+    import httpx
+
+    from reliquary.miner.corpus_miner import CorpusPermanentFailure, CorpusTransientFailure, HttpCorpusClient, exit_body
+    from reliquary.protocol.signatures import build_contract_exit_binding
+
+    wallet_kwargs = {"name": wallet_name, "hotkey": hotkey}
+    if wallet_path:
+        wallet_kwargs["path"] = wallet_path
+    wallet = bt.Wallet(**wallet_kwargs)
+    client = HttpCorpusClient(httpx.Client(base_url=validator_url, timeout=60.0), job_id=job_id)
+    body = exit_body(job_id, wallet.hotkey.ss58_address,
+                     lambda b: wallet.hotkey.sign(build_contract_exit_binding(b)).hex())
+    try:
+        answer = client.exit(body)
+    except (CorpusPermanentFailure, CorpusTransientFailure) as exc:
+        typer.echo(f"error: the exit was not taken: {exc} {getattr(exc, 'detail', '') or ''}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps(answer))
+    if not answer.get("accepted"):
+        raise typer.Exit(code=1)
+
+
 @corpus_app.command("mine")
 def corpus_mine(
     validator_url: str = typer.Option(..., "--validator-url"),
@@ -3404,6 +3429,11 @@ def corpus_mine(
         help="A job priced by auction: the samples this hotkey can hold at once (default 1). Leases it cannot "
              "deliver are charged and halve it for an hour",
     ),
+    exit_job: str = typer.Option(
+        None, "--exit-job",
+        help="A job priced by contract: leave this hotkey's contract on it with notice (no new lease, the held "
+             "ones finish), print the validator's answer and stop",
+    ),
     sync_envs: bool = typer.Option(
         True, "--sync-envs/--no-sync-envs",
         help="At start, install the agentic orders' env packages and harness that are missing or not at this "
@@ -3417,6 +3447,9 @@ def corpus_mine(
     from reliquary.protocol.profiles import TASK_CONTRACT_ENV_VAR
 
     setup_logging("INFO")
+    if exit_job:
+        _corpus_exit(validator_url, exit_job, wallet_name=wallet_name, hotkey=hotkey, wallet_path=wallet_path)
+        return
     startup_check(sync_envs=sync_envs)
 
     if job_id is None and _served_orders(validator_url) is not None:
@@ -3571,6 +3604,10 @@ def corpus_mine_agentic(
     ask_capacity: int = typer.Option(
         None, "--ask-capacity",
         help="An order priced by auction: the samples this hotkey holds at once (default: its --concurrency)"),
+    exit_job: str = typer.Option(
+        None, "--exit-job",
+        help="An order priced by contract: leave this hotkey's contract on it with notice, print the validator's "
+             "answer and stop"),
     max_jobs: int = typer.Option(
         1, "--max-jobs", min=1,
         help="Following orders (no --job-id): orders mined at once, each in its own process and vLLM, with an "
@@ -3599,6 +3636,9 @@ def corpus_mine_agentic(
     from reliquary.protocol.profiles import TASK_CONTRACT_ENV_VAR
 
     setup_logging("INFO")
+    if exit_job:
+        _corpus_exit(validator_url, exit_job, wallet_name=wallet_name, hotkey=hotkey, wallet_path=wallet_path)
+        return
     startup_check(sync_envs=sync_envs)
 
     if job_id is None:
@@ -4647,6 +4687,28 @@ def miner_setups(
     typer.echo(f"{len(lines)} hotkey(s), {total} GPU(s)")
 
 
+def _rl_exit(validator_url: str, validator_hotkey: str, wallet, environment: str, rl_task: str | None) -> None:
+    """``--exit-env``: leave this hotkey's contract on ``environment`` with notice, once; prints the answer."""
+    import httpx
+
+    from reliquary.miner.rl_async import HttpRlTransport, RequestRefused
+    from reliquary.miner.rl_task_choice import task_prefix
+
+    async def post() -> dict:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            transport = HttpRlTransport(client, base_url=validator_url, hotkey=wallet.hotkey.ss58_address,
+                                        validator_hotkey=validator_hotkey, prefix=task_prefix(rl_task),
+                                        sign_binding=lambda binding: wallet.hotkey.sign(binding).hex())
+            return await transport.exit(environment)
+
+    try:
+        answer = asyncio.run(post())
+    except RequestRefused as exc:
+        typer.echo(json.dumps({"accepted": False, "reason": exc.reason, "detail": exc.detail}))
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps(answer))
+
+
 @app.command("mine-async")
 def mine_async(
     environments: str = typer.Option(
@@ -4715,6 +4777,10 @@ def mine_async(
         "", "--rl-task", help="Mine this RL task only (its /rl/<task> routes). Default: the task that pays best "
                               "for your envs (GET /rl/tasks), chosen again every 10 min; bare /rl on a validator "
                               "without it"),
+    exit_env: str = typer.Option(
+        "", "--exit-env", help="A task priced by contract: leave this hotkey's contract on this env with notice "
+                               "(no new lease, the held ones finish) on --rl-task (or bare /rl), print the answer "
+                               "and stop"),
     log_level: str = typer.Option("INFO", help="Log level"),
 ) -> None:
     """Mine the asynchronous RL protocol: lease prompts within the measured quota, generate 16 rollouts per lease
@@ -4765,6 +4831,12 @@ def mine_async(
         if wallet_path:
             wallet_kwargs["path"] = wallet_path
         wallet = bt.Wallet(**wallet_kwargs)
+    if exit_env:
+        if dry_run:
+            typer.echo("error: --exit-env needs a validator, not --dry-run", err=True)
+            raise typer.Exit(code=2)
+        _rl_exit(validator_url.rstrip("/"), validator_hotkey, wallet, exit_env, rl_task or None)
+        return
     try:
         asyncio.run(run_async_miner(
             config, validator_url=validator_url.rstrip("/"), validator_hotkey=validator_hotkey, wallet=wallet,

@@ -808,3 +808,122 @@ async def test_the_transport_tags_submissions_with_its_instance_and_drops_the_ta
         seen[:] = []
         assert (await transport.submit(encode_submission(held[2], rollouts, 0)))["verdict"] == "in_zone"
         assert seen == [False]
+
+
+# --- a task priced by contract ----------------------------------------------------------------------------
+class ContractTransport(DryRunTransport):
+    """A contract task's validator: its env's view in every quota answer, every bid and standing offer kept."""
+
+    def __init__(self, clock, *, standing=None):
+        super().__init__(quota=4, clock=clock)
+        self.view = {"pricing": "contract", "phase": "bidding", "window_ends_at": NOW + 100, "contract": None}
+        self.asks, self.standing_posts, self.exits = [], [], []
+        self.standing = list(standing or [])
+
+    async def quota(self) -> dict:
+        answer = await super().quota()
+        return {**answer, "auction": {"pricing": "contract", "environments": {ENV: dict(self.view)}}}
+
+    async def ask(self, env, price, capacity):
+        self.asks.append((env, price, capacity, self.view["phase"]))
+        if self.view["phase"] not in ("bidding", "topup"):
+            raise RequestRefused("ask_invalid", retryable=False, status=422, detail={"why": "window_closed"})
+        return {"accepted": True, "environment": env, "auction": dict(self.view)}
+
+    async def standing_ask(self, env, price, capacity):
+        self.standing_posts.append((env, price, capacity))
+        if self.standing:
+            refusal = self.standing.pop(0)
+            if refusal is not None:
+                raise refusal
+        return {"accepted": True, "market": f"rl|{env}"}
+
+    async def exit(self, env):
+        self.exits.append(env)
+        return {"accepted": True, "environment": env}
+
+
+def contract_miner(transport, clock):
+    config = AsyncMinerConfig(environments=(ENV,), asks={ENV: (500_000, 8)})
+    return AsyncMiner(config, transport=transport, generator=FakeGroupGenerator(),
+                      planners={ENV: PromptPlanner(ENV, (0, 50), rng=random.Random(0), clock=clock)},
+                      loaded_version=0, rng=random.Random(0), clock=clock)
+
+
+def test_rl_miner_no_repost_after_window():
+    clock = Clock()
+    transport = ContractTransport(clock)
+    miner = contract_miner(transport, clock)
+    asyncio.run(miner.refresh_quota())                                # its bid in the window, at start
+    asyncio.run(miner.refresh_quota())
+    assert [a[3] for a in transport.asks] == ["bidding"]
+    transport.view = {**transport.view, "phase": "running", "contract": {"price_alpha_per_mtoken": 0.5}}
+    for _ in range(3):
+        clock.now += 601
+        asyncio.run(miner.refresh_quota())
+    miner._note_refusal(miner.planners[ENV], 3, "bidding")
+    miner._note_refusal(miner.planners[ENV], 3, "full")                # a fence: wait, never a reason to repost
+    asyncio.run(miner.post_asks(force=True))
+    assert len(transport.asks) == 1                                    # never again outside a window
+    # a top-up window of a task it holds no contract on: one bid
+    transport.view = {**transport.view, "phase": "topup", "window_ends_at": clock.now + 120, "contract": None}
+    asyncio.run(miner.refresh_quota())
+    asyncio.run(miner.refresh_quota())
+    assert [a[3] for a in transport.asks] == ["bidding", "topup"]
+
+
+def test_rl_not_contracted_looks_for_another_task():
+    clock = Clock()
+    miner = contract_miner(ContractTransport(clock), clock)
+    miner._note_refusal(miner.planners[ENV], 3, "not_contracted")
+    assert miner.task_signal.is_set() and miner.quota == 0
+
+
+def test_rl_standing_offers_posted_every_ten_minutes_until_a_404(monkeypatch):
+    from reliquary.miner import rl_async
+
+    monkeypatch.setattr(rl_async, "STALE_ASK_WAIT_S", 0.0)
+    clock = Clock()
+    transport = ContractTransport(clock, standing=[None, RequestRefused("stale_ask", retryable=False, status=409),
+                                                   RequestRefused("not_contract_priced", retryable=False,
+                                                                  status=404)])
+    miner = contract_miner(transport, clock)
+    asyncio.run(miner.post_standing())
+    asyncio.run(miner.post_standing())
+    assert len(transport.standing_posts) == 1 and transport.standing_posts[0] == (ENV, 500_000, 8)
+    clock.now += 600
+    asyncio.run(miner.post_standing())                                 # 409: a second's wait, not retried at once
+    asyncio.run(miner.post_standing())
+    assert len(transport.standing_posts) == 2
+    clock.now += 600
+    asyncio.run(miner.post_standing())                                 # 404: no contract task serves the market
+    clock.now += 6000
+    asyncio.run(miner.post_standing())
+    assert len(transport.standing_posts) == 3
+
+
+def test_rl_exit_is_posted_once():
+    clock = Clock()
+    transport = ContractTransport(clock)
+    miner = contract_miner(transport, clock)
+    assert asyncio.run(miner.exit(ENV)) == {"accepted": True, "environment": ENV}
+    assert transport.exits == [ENV]
+
+
+def test_rl_bid_failing_on_our_side_is_posted_again_in_the_window():
+    clock = Clock()
+    transport = ContractTransport(clock)
+    real_ask, failures = transport.ask, [RequestRefused("503", retryable=True, status=503)]
+
+    async def flaky(env, price, capacity):
+        if failures:
+            transport.asks.append((env, price, capacity, "failed"))
+            raise failures.pop(0)
+        return await real_ask(env, price, capacity)
+
+    transport.ask = flaky
+    miner = contract_miner(transport, clock)
+    miner.auction_view = {"environments": {ENV: dict(transport.view)}}   # the window known: its bid is due
+    asyncio.run(miner.refresh_quota())
+    asyncio.run(miner.refresh_quota())
+    assert [a[3] for a in transport.asks] == ["failed", "bidding"]

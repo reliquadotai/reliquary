@@ -2,7 +2,9 @@
 
 A task is worth its expected pay for the envs this miner serves: per env, its share of the task's batch times what a
 lease pays there, the higher of the price of the moment and the miner's own ask (an ask over the env's ceiling wins
-nothing). Only envs with work to give count (a budget, or an allowance of the miner's own). The best task wins, ties
+nothing). An env priced by contract pays the miner's own contract price, its own ask while a window is open, and
+nothing to a miner holding no contract there (its own contract shows in its quota's view, kept per task). Only
+envs with work to give count (a budget, or an allowance of the miner's own). The best task wins, ties
 to the lowest task id; a task without an auction pays nothing the miner can tell, so it is taken only when pinned
 (``--rl-task``). A validator without ``/rl/tasks`` serves one task on the bare ``/rl`` routes.
 
@@ -61,6 +63,12 @@ def expected_pay(task: Mapping[str, Any], *, served_envs: Iterable[str], asks: M
         view = envs.get(env)
         if not isinstance(view, Mapping):
             continue
+        if view.get("pricing") == "contract":
+            price = _contract_pay(view, asks.get(env))
+            if price is not None:
+                total += (_number(view.get("share")) or 0.0) * price
+                any_work = True
+            continue
         if not ((_number(view.get("allowance")) or 0) > 0 or (_number(view.get("budget")) or 0) > 0):
             continue
         ask, ceiling = asks.get(env), _number(view.get("ceiling_alpha_per_mtoken"))
@@ -70,6 +78,21 @@ def expected_pay(task: Mapping[str, Any], *, served_envs: Iterable[str], asks: M
         total += (_number(view.get("share")) or 0.0) * price
         any_work = True
     return total if any_work else None
+
+
+def _contract_pay(view: Mapping[str, Any], ask: float | None) -> float | None:
+    """What a lease of an env priced by contract pays this miner: its own contract's price while it holds one (0
+    once it is leaving), its own ask in a window (``bidding`` or ``topup``; None without one or over the ceiling),
+    else 0 (not contracted)."""
+    contract = view.get("contract")
+    if isinstance(contract, Mapping):
+        return 0.0 if contract.get("state") == "exiting" else _number(contract.get("price_alpha_per_mtoken")) or 0.0
+    if view.get("phase") in ("bidding", "topup"):
+        ceiling = _number(view.get("ceiling_alpha_per_mtoken"))
+        if ask is None or (ceiling is not None and float(ask) > ceiling):
+            return None
+        return float(ask)
+    return 0.0
 
 
 def _model_fits(task: Mapping[str, Any], model: Mapping[str, Any] | None, current: str | None) -> bool:
@@ -155,6 +178,19 @@ class TaskChooser:
         self.model: Mapping[str, Any] | None = None     # the engine's, once known (``adopt_model``)
         self.denied: set[str] = set()                   # tasks the engine cannot play, for the process's life
         self.listed: dict[str, Mapping[str, Any]] = {}  # the last listing, by task id
+        # Task id -> its auction view for this hotkey (its quota's): a contract of its own shows only there.
+        self.own_views: dict[str, Mapping[str, Any]] = {}
+
+    def note_own_view(self, task_id: str | None, view: Mapping[str, Any] | None) -> None:
+        if task_id is not None and isinstance(view, Mapping):
+            self.own_views[task_id] = view
+
+    def _with_own_views(self, tasks: list[dict]) -> list[dict]:
+        out = []
+        for task in tasks:
+            own = self.own_views.get(str(task.get("task_id"))) if isinstance(task, Mapping) else None
+            out.append(task if own is None else {**task, "auction": {**(task.get("auction") or {}), **own}})
+        return out
 
     def deny(self, task_id: str | None) -> None:
         if task_id is not None:
@@ -180,6 +216,7 @@ class TaskChooser:
             return current
         if tasks is None:
             return None
+        tasks = self._with_own_views(tasks)
         self.listed = {str(t["task_id"]): t for t in tasks if isinstance(t, Mapping) and "task_id" in t}
         best = _best(tasks, served_envs=self.served_envs, asks=self.asks, model=self.model, current=current,
                      excluded=self.denied)
@@ -221,6 +258,7 @@ async def mine_until_moved(miner, chooser: TaskChooser, current: str | None, *, 
             last = clock()
             if getattr(miner, "model_mismatch", False):
                 chooser.deny(current)
+            chooser.note_own_view(current, getattr(miner, "auction_view", None))
             choice = await chooser.choose(current)
             while choice != current and vet is not None:
                 playable = await vet(choice)

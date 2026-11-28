@@ -52,7 +52,8 @@ class Candidate:
     job_id: str
     model: str | None
     pay: float
-    """Its auction's price of the moment, else its ceiling (alpha per million tokens); 0 when unpriced."""
+    """Its auction's price of the moment, else its ceiling (alpha per million tokens; an order priced by contract
+    lists its ceiling only); 0 when unpriced."""
     leases_free: bool
     signed: bool
 
@@ -67,8 +68,11 @@ def order_pay(order: Mapping) -> float:
 
 
 def leases_free(order: Mapping) -> bool:
-    """Whether its auction has leases left to grant (an order not priced by auction: unknown, so yes)."""
+    """Whether its auction has leases left to grant (an order not priced by auction: unknown, so yes). An order
+    priced by contract has work until it ends: a window to bid in, or leases for its contracted miners."""
     auction = order.get("auction") or {}
+    if auction.get("pricing") == "contract":
+        return auction.get("phase") != "ended"
     budget, leased = auction.get("budget"), auction.get("leased")
     if isinstance(budget, int) and isinstance(leased, int):
         return leased < budget
