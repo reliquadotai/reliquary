@@ -3546,8 +3546,10 @@ def build_corpus_jobs_router(routers: Mapping[str, APIRouter] | CorpusJobRoutes,
             raise HTTPException(status_code=503, detail=ORDERS_NOT_READY,
                                 headers={"Retry-After": str(NOT_READY_RETRY_SECONDS)})
         # ``jobs``: the ids open to mine now (older miners read it); ``orders``: every served job and its state.
-        # Off the event loop: a contract job's view runs its clock (state and standing writes).
-        listing = {"jobs": routes.open_jobs(), "orders": await asyncio.to_thread(routes.orders)}
+        # Off the event loop when a contract job is served: its view runs its clock (state and standing writes).
+        contract = any(_priced_by_contract(getattr(r, "auction", None)) for r in list(routes.routers.values()))
+        listing = {"jobs": routes.open_jobs(),
+                   "orders": await asyncio.to_thread(routes.orders) if contract else routes.orders()}
         if routes.sandbox_hotkey:
             listing["sandbox_hotkey"] = routes.sandbox_hotkey
         return listing
@@ -3617,7 +3619,7 @@ def build_corpus_jobs_router(routers: Mapping[str, APIRouter] | CorpusJobRoutes,
 
             if ss58_address(hotkey) is None:
                 raise HTTPException(status_code=422, detail="hotkey_not_ss58")
-        view = await asyncio.to_thread(served.auction_view, hotkey or None)
+        view = await _off_loop(getattr(served, "auction", None), served.auction_view, hotkey or None)
         if view is None:
             raise HTTPException(status_code=404, detail="not_priced_by_auction")
         return view
