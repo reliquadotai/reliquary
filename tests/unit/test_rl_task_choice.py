@@ -469,3 +469,15 @@ def test_the_chooser_reads_its_own_contracts_on_every_contract_task():
     # A contract being left is no reason to stay or go.
     own["b"] = {"environments": {"math": contract_env(1.0, "running", price=0.1, state="exiting")}}
     assert asyncio.run(chooser.choose("b")) == "c"
+
+
+def test_expected_pay_on_an_unsigned_own_view_is_the_miners_own_ask():
+    """The unsigned view (``/rl/<task>/auction?hotkey=``) names only the contract's state: its price is the miner's
+    own frozen offer, so its ask stands in, and the task with a contract is still chosen first."""
+    served = {"math"}
+    unsigned = {"pricing": "contract", "phase": "running", "ceiling_alpha_per_mtoken": 10.0, "budget": 0,
+                "share": 1.0, "contract": {"state": "active"}}
+    held = task("a", math=unsigned)
+    assert expected_pay(held, served_envs=served, asks={"math": 2.0}) == pytest.approx(2.0)
+    outside = task("c", math=contract_env(1.0, "running"))
+    assert choose_task([outside, held], served_envs=served, asks={"math": 2.0}) == "a"

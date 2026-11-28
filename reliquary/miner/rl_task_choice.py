@@ -86,11 +86,15 @@ def expected_pay(task: Mapping[str, Any], *, served_envs: Iterable[str], asks: M
 
 def _contract_pay(view: Mapping[str, Any], ask: float | None) -> float | None:
     """What a lease of an env priced by contract pays this miner: its own contract's price while it holds one (0
-    once it is leaving), its own ask in a window (``bidding`` or ``topup``; None without one or over the ceiling),
-    else 0 (not contracted)."""
+    once it is leaving; its own ask when the view, read unsigned, leaves the price out: the contract froze an offer
+    of its own), its own ask in a window (``bidding`` or ``topup``; None without one or over the ceiling), else 0
+    (not contracted)."""
     contract = view.get("contract")
     if isinstance(contract, Mapping):
-        return 0.0 if contract.get("state") == "exiting" else _number(contract.get("price_alpha_per_mtoken")) or 0.0
+        if contract.get("state") == "exiting":
+            return 0.0
+        price = _number(contract.get("price_alpha_per_mtoken"))
+        return price if price is not None else float(ask or 0.0)
     if view.get("phase") in ("bidding", "topup"):
         ceiling = _number(view.get("ceiling_alpha_per_mtoken"))
         if ask is None or (ceiling is not None and float(ask) > ceiling):

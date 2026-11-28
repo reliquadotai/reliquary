@@ -574,6 +574,10 @@ class ContractBids:
             if answer is None or answer.get("reason") != "stale_ask" or attempt:
                 break
             self._sleep(STALE_ASK_WAIT_SECONDS)
+        if not (isinstance(answer, dict) and answer.get("accepted")):
+            logger.warning("withdrawing the standing offer on %s was not accepted (%s)", self.market,
+                           None if not isinstance(answer, dict) else answer.get("reason"))
+            return
         self._counts["standing_withdrawn"] += 1
         logger.info("standing offer on %s withdrawn: this hotkey is leaving its contract", self.market)
 
@@ -618,6 +622,12 @@ class ContractBids:
 
 # An ask refusal on a job priced by contract that is no error: no window open, or a contract already held.
 CONTRACT_ASK_QUIET = frozenset({"window_closed", "contracted"})
+
+
+def _detail_of(answer) -> dict:
+    """An answer's ``detail`` when it is a mapping (an HTTP error's may be a bare string), else {}."""
+    detail = answer.get("detail") if isinstance(answer, dict) else None
+    return detail if isinstance(detail, dict) else {}
 
 
 def release_body(job_id: str, hotkey: str, lease_id: str, sign_lease) -> dict:
@@ -750,7 +760,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
             elif reason == "miner_suspect":
                 # Its audits just failed: no new work until the suspicion ends (its miner page says why).
                 counts["lease_miner_suspect"] += 1
-                until = float((answer.get("detail") or {}).get("suspect_until") or 0)
+                until = float(_detail_of(answer).get("suspect_until") or 0)
                 logger.warning("the validator holds this hotkey's leases until %s: its audits failed; check "
                                "/corpus/jobs/%s/miners/%s (model, revision, precision)",
                                time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until)) if until else "later",
@@ -764,7 +774,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                 bids.withdraw()
                 break
             elif (reason == "not_contracted" and leave_uncontracted
-                  and (answer.get("detail") or {}).get("phase") not in CONTRACT_WINDOW_PHASES):
+                  and _detail_of(answer).get("phase") not in CONTRACT_WINDOW_PHASES):
                 # Followed orders: no contract and no window here, so the follower may mine another job.
                 counts["left_uncontracted"] += 1
                 logger.info("this hotkey holds no contract on %s and no window is open: leaving it", job.job_id)
@@ -774,7 +784,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                 counts[f"lease_{reason}"] += 1
                 if not asking and counts[f"lease_{reason}"] == 1:
                     logger.warning("this job is priced by contract: set --ask-alpha-per-mtoken to bid")
-                sleep(bids.refusal_wait(reason, answer.get("detail")) if asking else NOT_CONTRACTED_WAIT_SECONDS)
+                sleep(bids.refusal_wait(reason, _detail_of(answer)) if asking else NOT_CONTRACTED_WAIT_SECONDS)
                 continue
             elif reason == "no_ask":
                 # A job priced by auction: post the ask now, or say how to set one.
@@ -833,7 +843,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
         reason = str(answer.get("reason"))
         counts[reason] += 1
         if leasing:
-            ready.extend(lease for lease in (answer.get("detail") or {}).get("next_leases") or ()
+            ready.extend(lease for lease in _detail_of(answer).get("next_leases") or ()
                          if isinstance(lease, dict) and lease.get("lease_id") is not None)
         if lease_id is not None and not answer.get("accepted") and reason != REASON_DRAW_SLOT_TAKEN:
             # Refused but not taken: the slot is free again for another miner at once.

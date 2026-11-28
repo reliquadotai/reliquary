@@ -2,6 +2,7 @@
 its sealed bid once per window, the wait for a window to close, and a job it holds no contract on."""
 from __future__ import annotations
 
+import collections
 import time
 
 import pytest
@@ -506,3 +507,20 @@ def test_an_agentic_miner_offers_no_more_than_it_runs_at_once():
     assert _agentic_ask_capacity(0.4, 16, 4) == 4                     # a follower slot's share: never more
     assert _agentic_ask_capacity(0.4, 2, 4) == 2
     assert _agentic_ask_capacity(None, None, 4) is None
+
+
+def test_a_withdrawal_still_refused_after_its_retry_is_not_counted():
+    client = _ContractClient([], ask_view=None, standing=[{"accepted": False, "reason": "stale_ask"}])
+    counts = collections.Counter()
+    bids = ContractBids(client=client, job=_job(), hotkey="5A", alpha_per_mtoken=0.25, capacity=3,
+                        sign_lease=lambda body: "lsig", post_bid=lambda: None, sleep=lambda s: None,
+                        counts=counts)
+    bids.withdraw()
+    assert len(client.standing_bodies) == 2 and counts["standing_withdrawn"] == 0
+
+
+def test_a_lease_refusal_with_a_bare_string_detail_is_no_crash():
+    client = _ContractClient([{"leased": False, "reason": "not_contracted", "detail": "not_contracted"},
+                              _granted(0, 0, "a" * 32)], ask_view=_view("running"), ask_accepted=False)
+    counts = _mine(client, sleep=lambda s: None, leave_uncontracted=True)
+    assert counts["left_uncontracted"] == 1
