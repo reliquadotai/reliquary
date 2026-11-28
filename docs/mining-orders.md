@@ -237,6 +237,7 @@ price but not delivered. The customer is billed once.
 | `POST /rl/asks` | `{miner_hotkey, at, environment, micro_alpha_per_mtoken, capacity, signature}` | Standing offer on `rl\|<env>` (domain `reliquary/rl-standing-ask/v1`). |
 | `POST /rl/ask` | the auction's ask | Your bid for the RL task's env, in its window. |
 | `POST /rl/exit` | `{miner_hotkey, at, environment, signature}` | Announced exit from your contract on an env. |
+| `GET /corpus/jobs/<job_id>/auction?hotkey=`, `GET /rl/auction?hotkey=` | | The task's view with your own `contract` (or `null`), allowance and debt. |
 
 Behind the RL front these are `/rl/<task>/asks`, `/rl/<task>/exit`, signed for that path. A standing offer whose
 `issued_at` (`at`) is not strictly newer than your last one on that market answers **409 `stale_ask`**: never post
@@ -258,7 +259,12 @@ Refusals on a lease or a bid:
 `corpus mine`, `corpus mine-agentic` and `mine-async` with `--ask-alpha-per-mtoken` post that price as their
 standing offer at start and every 10 min (a 404 for a market stops it until restart), bid once per window
 (`bidding` or `topup`, while they hold no contract), wait out an open window, and never repost a bid outside one.
-On `not_contracted` the RL miner looks for another task; the order miners wait for a top-up. To leave:
+On `not_contracted` the RL miner looks for another task; a `corpus mine-agentic` child following orders leaves the
+job (outside a window), and a miner on one `--job-id` waits for a top-up. A contract you hold and take no lease on
+is charged as a disappearance, so the order follower and the RL task chooser read your own view of every order or
+task priced by contract (`GET /corpus/jobs/<job_id>/auction?hotkey=<ss58>`, `GET /rl/<task>/auction?hotkey=`) and
+mine a job or task where you hold a live contract first, whatever another pays. After `exiting` no lease or bid is
+asked on that job or env again. To leave:
 
 ```sh
 reliquary corpus mine --validator-url https://api.reliqua.ai --wallet-name W --hotkey H --exit-job <job_id>

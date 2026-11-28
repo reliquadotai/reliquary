@@ -43,6 +43,11 @@ STOP_GRACE_SECONDS = 120.0
 # failure of that order in a row, at most BACKOFF_MAX_SECONDS.
 BACKOFF_SECONDS = 60.0
 BACKOFF_MAX_SECONDS = 3600.0
+# An order priced by contract: a child holding no contract there, outside a window, exits with this code (the
+# follower re-ranks); without this hotkey's own view, its order waits UNCONTRACTED_RECHECK_SECONDS to be started again.
+UNCONTRACTED_EXIT_CODE = 75
+UNCONTRACTED_RECHECK_SECONDS = 600.0
+CONTRACT_WINDOW_PHASES = ("bidding", "topup")
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,8 @@ class Candidate:
     lists its ceiling only); 0 when unpriced."""
     leases_free: bool
     signed: bool
+    contracted: bool = False
+    """This hotkey holds a live contract on it (priced by contract): mined first, a no-show is charged."""
 
 
 def order_pay(order: Mapping) -> float:
@@ -80,9 +87,10 @@ def leases_free(order: Mapping) -> bool:
 
 
 def rank(candidates: Sequence[Candidate], *, loaded: frozenset[str] = frozenset()) -> list[Candidate]:
-    """Best first: leases left, then pay, then a model already on disk, then the listed order."""
+    """Best first: a contract held, then leases left, then pay, then a model already on disk, then the listed
+    order."""
     indexed = list(enumerate(candidates))
-    indexed.sort(key=lambda item: (not item[1].leases_free, -item[1].pay,
+    indexed.sort(key=lambda item: (not item[1].contracted, not item[1].leases_free, -item[1].pay,
                                    item[1].model not in loaded, item[0]))
     return [candidate for _, candidate in indexed]
 
@@ -194,9 +202,13 @@ class AgenticFollower:
     retry_at: dict[str, float] = field(default_factory=dict)
     fetched: set[str] = field(default_factory=set)
     warned: set = field(default_factory=set)
-    # Orders whose child ended cleanly (complete): never started again.
+    # Orders whose child ended cleanly (complete, or this hotkey left its contract): never started again.
     done: set[str] = field(default_factory=set)
     loaded: set[str] = field(default_factory=set)
+    # ``own_view(job_id)``: this hotkey's view of an order priced by contract (its ``contract``), None unknown.
+    own_view: Callable[[str], Mapping | None] | None = None
+    # Orders priced by contract a child left uncontracted: when.
+    uncontracted: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.max_jobs < 1:
@@ -244,6 +256,9 @@ class AgenticFollower:
             job = self._job(job_id)
             if job is None:
                 continue
+            contracted = self._contracted(job_id, order, now)
+            if contracted is None:
+                continue
             signed = is_signed_sandbox(job)
             if signed and not hotkey:
                 if job_id not in self.warned:
@@ -252,8 +267,31 @@ class AgenticFollower:
                                    "validator names none, or not --validator-hotkey's): not mined", job_id)
                 continue
             found.append(Candidate(job_id, model_of(order) or f"{job.checkpoint_repo}@{job.checkpoint_revision}",
-                                   order_pay(order), leases_free(order), signed))
+                                   order_pay(order), leases_free(order), signed, contracted))
         return rank(found, loaded=frozenset(self.loaded))
+
+    def _contracted(self, job_id: str, order: Mapping, now: float) -> bool | None:
+        """On an order priced by contract: True when this hotkey holds a live contract there, False when it may
+        bid (a window open, or its own view unknown), None when there is nothing for it (no contract, no window;
+        or it is leaving its contract). Any other order: False."""
+        if (order.get("auction") or {}).get("pricing") != "contract":
+            return False
+        view = None
+        if self.own_view is not None:
+            try:
+                view = self.own_view(job_id)
+            except Exception:  # noqa: BLE001 - unknown: as without the route
+                logger.info("order %s: this hotkey's view is unreadable", job_id, exc_info=True)
+        if isinstance(view, Mapping) and "contract" in view:
+            contract = view.get("contract")
+            if isinstance(contract, Mapping):
+                if contract.get("state") == "exiting":
+                    self.done.add(job_id)                 # its exit is final: never started again
+                    return None
+                return True
+            return False if view.get("phase") in CONTRACT_WINDOW_PHASES else None
+        left = self.uncontracted.get(job_id)
+        return None if left is not None and now - left < UNCONTRACTED_RECHECK_SECONDS else False
 
     # -- the children --------------------------------------------------------
 
@@ -287,6 +325,11 @@ class AgenticFollower:
                 self.loaded.add(run.model)
             if stopped is not None:
                 logger.info("order %s stopped (exit %s)", run.job_id, code)
+            elif code == UNCONTRACTED_EXIT_CODE:
+                # No contract on it and no window: started again on a contract or a window (``_contracted``).
+                self.uncontracted[run.job_id] = now
+                self.failures.pop(run.job_id, None)
+                logger.info("order %s left: this hotkey holds no contract there", run.job_id)
             elif code == 0:
                 # Its job complete (or its --episodes done): not started again while the list still shows it.
                 self.done.add(run.job_id)
@@ -435,7 +478,7 @@ def child_command(job_id: str, argv: Sequence[str], *, validator_hotkey: str | N
                   concurrency: int, gpu_memory_utilization: float | None) -> list[str]:
     """This CLI mining ``job_id`` with the parent's options, on its slot's port and share."""
     command = [sys.executable, "-m", "reliquary.cli.main", "corpus", "mine-agentic", *argv,
-               "--job-id", job_id, "--port", str(port), "--concurrency", str(concurrency)]
+               "--job-id", job_id, "--port", str(port), "--concurrency", str(concurrency), "--leave-uncontracted"]
     if validator_hotkey:
         command += ["--validator-hotkey", validator_hotkey]
     if gpu_memory_utilization is not None:
@@ -553,6 +596,21 @@ def http_listing(validator_url: str):
         return HttpCorpusClient(http, job_id=job_id).job()
 
     return list_jobs, read_manifest
+
+
+def http_own_view(validator_url: str, hotkey: str) -> Callable[[str], Mapping | None]:
+    """``own_view`` over ``GET /corpus/jobs/<job_id>/auction?hotkey=``: None when the order has no such view."""
+    import httpx
+
+    http = httpx.Client(base_url=validator_url, timeout=30.0)
+
+    def own_view(job_id: str) -> Mapping | None:
+        response = http.get(f"/corpus/jobs/{job_id}/auction", params={"hotkey": hotkey})
+        if response.status_code != 200:
+            return None
+        return response.json()
+
+    return own_view
 
 
 def served_sandbox_hotkey(validator_url: str) -> str | None:

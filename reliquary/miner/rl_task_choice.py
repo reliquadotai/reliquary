@@ -12,6 +12,10 @@ The engine is built once: a task naming another model than the engine's is skipp
 the current task), and a task whose first anchor's config or tokenizer is not the engine's (``ModelFingerprint``) is
 denied for the process's life, as is one whose episode envs the engine cannot play (``vet``).
 
+A task where this miner holds a live contract (not one it is leaving) comes first, whatever another pays: a contract
+left without leases is charged as a disappearance. Its own views come from ``{task}/auction?hotkey=`` for each listed
+task with a served env priced by contract.
+
 The miner chooses again every ``RECHOOSE_S`` and when its task answers ``full`` or 404 (``mine_until_moved``). It
 moves only for ``MOVE_GAIN`` more pay, or when its task has no work left or is gone. A move leases nothing more on the
 old task and waits for its open leases to end before it goes.
@@ -95,6 +99,27 @@ def _contract_pay(view: Mapping[str, Any], ask: float | None) -> float | None:
     return 0.0
 
 
+def holds_contract(task: Mapping[str, Any], served_envs: Iterable[str]) -> bool:
+    """Whether this miner holds a live contract (not exiting) on one of its served envs of ``task``."""
+    auction = task.get("auction")
+    envs = auction.get("environments") if isinstance(auction, Mapping) else None
+    if not isinstance(envs, Mapping):
+        return False
+    for env in served_envs:
+        view = envs.get(env)
+        contract = view.get("contract") if isinstance(view, Mapping) else None
+        if isinstance(contract, Mapping) and contract.get("state") != "exiting":
+            return True
+    return False
+
+
+def _priced_by_contract(task: Mapping[str, Any], served_envs: Iterable[str]) -> bool:
+    auction = task.get("auction")
+    envs = auction.get("environments") if isinstance(auction, Mapping) else None
+    return isinstance(envs, Mapping) and any(
+        isinstance(envs.get(env), Mapping) and envs[env].get("pricing") == "contract" for env in served_envs)
+
+
 def _model_fits(task: Mapping[str, Any], model: Mapping[str, Any] | None, current: str | None) -> bool:
     if model is None:
         return True                   # the engine's model is not known yet: the anchor check guards
@@ -105,7 +130,9 @@ def _model_fits(task: Mapping[str, Any], model: Mapping[str, Any] | None, curren
 
 
 def _best(tasks: list[dict], *, served_envs, asks, model, current, excluded) -> tuple[float, str] | None:
+    """The best ``(pay, task_id)``: a contract held first, then pay, then the lowest id."""
     best: tuple[float, str] | None = None
+    best_held = False
     for task in tasks:
         if not isinstance(task, Mapping) or not TASK_ID.fullmatch(str(task.get("task_id"))):
             continue
@@ -115,8 +142,10 @@ def _best(tasks: list[dict], *, served_envs, asks, model, current, excluded) -> 
         pay = expected_pay(task, served_envs=served_envs, asks=asks)
         if pay is None:
             continue
-        if best is None or pay > best[0] or (pay == best[0] and task_id < best[1]):
-            best = (pay, task_id)
+        held = holds_contract(task, served_envs)
+        if (best is None or (held, pay) > (best_held, best[0])
+                or ((held, pay) == (best_held, best[0]) and task_id < best[1])):
+            best, best_held = (pay, task_id), held
     return best
 
 
@@ -155,6 +184,16 @@ class TaskListUnavailable(Exception):
     pass
 
 
+async def fetch_own_view(client, validator_url: str, hotkey: str, task_id: str) -> Mapping[str, Any] | None:
+    """``GET {task}/auction?hotkey=``: this hotkey's view of the task (its own contracts), None when unreadable."""
+    response = await client.get(validator_url.rstrip("/") + task_prefix(task_id) + "/auction",
+                                params={"hotkey": hotkey})
+    if response.status_code != 200:
+        return None
+    body = response.json()
+    return body if isinstance(body, Mapping) else None
+
+
 async def fetch_tasks(client, validator_url: str) -> list[dict] | None:
     """``GET /rl/tasks``; None when the validator has no such route (an old validator: bare ``/rl``)."""
     response = await client.get(validator_url.rstrip("/") + "/rl/tasks")
@@ -172,8 +211,9 @@ class TaskChooser:
     """``fetch``: the task list (``fetch_tasks``). ``asks``: the miner's own offers, alpha per million tokens."""
 
     def __init__(self, fetch: Callable[[], Awaitable[list[dict] | None]], *, served_envs: Iterable[str],
-                 asks: Mapping[str, float], pinned: str | None = None) -> None:
-        self._fetch, self.pinned = fetch, pinned
+                 asks: Mapping[str, float], pinned: str | None = None,
+                 fetch_own: Callable[[str], Awaitable[Mapping[str, Any] | None]] | None = None) -> None:
+        self._fetch, self.pinned, self._fetch_own = fetch, pinned, fetch_own
         self.served_envs, self.asks = set(served_envs), dict(asks)
         self.model: Mapping[str, Any] | None = None     # the engine's, once known (``adopt_model``)
         self.denied: set[str] = set()                   # tasks the engine cannot play, for the process's life
@@ -191,6 +231,19 @@ class TaskChooser:
             own = self.own_views.get(str(task.get("task_id"))) if isinstance(task, Mapping) else None
             out.append(task if own is None else {**task, "auction": {**(task.get("auction") or {}), **own}})
         return out
+
+    async def _read_own_views(self, tasks: list[dict]) -> None:
+        """This hotkey's own view of each listed task priced by contract on a served env (``fetch_own``)."""
+        if self._fetch_own is None:
+            return
+        for task in tasks:
+            task_id = str(task.get("task_id")) if isinstance(task, Mapping) else ""
+            if not TASK_ID.fullmatch(task_id) or not _priced_by_contract(task, self.served_envs):
+                continue
+            try:
+                self.note_own_view(task_id, await self._fetch_own(task_id))
+            except Exception as exc:  # noqa: BLE001 - unknown: its last view (or the listing) stands
+                logger.info("rl task %s: own view not read (%s)", task_id, type(exc).__name__)
 
     def deny(self, task_id: str | None) -> None:
         if task_id is not None:
@@ -216,6 +269,7 @@ class TaskChooser:
             return current
         if tasks is None:
             return None
+        await self._read_own_views(tasks)
         tasks = self._with_own_views(tasks)
         self.listed = {str(t["task_id"]): t for t in tasks if isinstance(t, Mapping) and "task_id" in t}
         best = _best(tasks, served_envs=self.served_envs, asks=self.asks, model=self.model, current=current,
@@ -228,6 +282,10 @@ class TaskChooser:
         pay = expected_pay(here, served_envs=self.served_envs, asks=self.asks)
         if best is None or best[1] == current:
             return current
+        if holds_contract(here, self.served_envs):
+            return current                                     # its contract here: never left for more pay
+        if holds_contract(self.listed[best[1]], self.served_envs):
+            return best[1]                                     # a contract held there: mined, whatever this pays
         if pay is None or best[0] >= MOVE_GAIN * pay:
             return best[1]
         return current
@@ -294,4 +352,4 @@ async def mine_until_moved(miner, chooser: TaskChooser, current: str | None, *, 
 
 
 __all__ = ["BARE_PREFIX", "MOVE_GAIN", "RECHOOSE_S", "ModelFingerprint", "TaskChooser", "TaskListUnavailable", "choose_task", "expected_pay",
-           "fetch_tasks", "mine_until_moved", "task_prefix"]
+           "fetch_own_view", "fetch_tasks", "holds_contract", "mine_until_moved", "task_prefix"]

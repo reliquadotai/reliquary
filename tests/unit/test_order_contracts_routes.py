@@ -349,3 +349,16 @@ def test_the_order_control_wires_a_contract_order(monkeypatch):
     contracts.note_progress(1, 3)
     assert contracts._remaining_tokens() == pytest.approx(2 * contracts.mean_tokens)
     assert contracts._demand._backlog() == pytest.approx(3 * contracts.mean_tokens)
+
+
+def test_the_auction_route_shows_a_hotkey_its_own_contract(fake_r2):
+    """The order follower reads its own contract per order (``?hotkey=``); the public view shows none."""
+    clock = Clock(time.time())
+    client, _ = _app(fake_r2, _contracts(clock, slots=4), _Records())
+    _ask(client, "5A", 0.3)
+    clock.now += 121
+    public = client.get("/corpus/jobs/swe-v1/auction").json()
+    assert "contract" not in public and public["phase"] == "running"
+    own = client.get("/corpus/jobs/swe-v1/auction", params={"hotkey": "5A"}).json()
+    assert own["contract"]["state"] == "active" and own["contract"]["price_alpha_per_mtoken"] == pytest.approx(0.3)
+    assert client.get("/corpus/jobs/swe-v1/auction", params={"hotkey": "5B"}).json()["contract"] is None

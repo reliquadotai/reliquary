@@ -34,7 +34,7 @@ import threading
 import time
 from typing import Any, NamedTuple, Protocol
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
@@ -3172,9 +3172,12 @@ def build_corpus_router(
                                  detail={"market": request.market, "price_alpha_per_mtoken": alpha,
                                          "capacity": request.capacity})
 
-    def auction_view() -> dict | None:
-        """The job's public auction rounds, or None when it is not priced by auction."""
-        return None if auction is None else auction.view()
+    def auction_view(hotkey: str | None = None) -> dict | None:
+        """The job's public auction rounds (with ``hotkey``, its own contract or allowance and debt, as
+        ``/rl/auction?hotkey=``), or None when it is not priced by auction."""
+        if auction is None:
+            return None
+        return auction.view(hotkey) if hotkey else auction.view()
 
     async def release_corpus_lease(request: CorpusLeaseReleaseRequest) -> CorpusLeaseResponse:
         refused = await _lease_gate(request)
@@ -3573,8 +3576,8 @@ def build_corpus_jobs_router(routers: Mapping[str, APIRouter] | CorpusJobRoutes,
         raise HTTPException(status_code=404, detail="unknown_market")
 
     @router.get(AUCTION_SCOPED_PATH)
-    async def auction_scoped(job_id: str) -> dict:
-        view = _served(job_id).auction_view()
+    async def auction_scoped(job_id: str, hotkey: str = Query("", max_length=64)) -> dict:
+        view = _served(job_id).auction_view(hotkey or None)
         if view is None:
             raise HTTPException(status_code=404, detail="not_priced_by_auction")
         return view

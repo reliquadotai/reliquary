@@ -631,6 +631,7 @@ class AsyncMiner:
         self._bid_windows: dict[str, tuple] = {}        # contract env -> the window (phase, end) bid in
         self._standing_at: float | None = None
         self._standing_envs = set(config.asks)          # envs whose market takes standing offers (404 drops one)
+        self._exited: set[str] = set()                  # contract envs this hotkey is leaving: no lease asked there
         self.stats = {"leased": 0, "submitted": 0, "submit_failed": 0, "expired_unsent": 0, "recovered": 0,
                       "refused": {}, "verdicts": {}}
         self._attempts: dict[str, int] = {}
@@ -713,6 +714,8 @@ class AsyncMiner:
             return 0
         now, accepted = self._clock(), 0
         for env, (price, capacity) in self.config.asks.items():
+            if env in self._exited:
+                continue                              # leaving its contract: never bid there again
             due = self._contract_bid_due(env)
             if due is False:
                 continue
@@ -770,8 +773,11 @@ class AsyncMiner:
         return accepted
 
     async def exit(self, environment: str) -> dict:
-        """Leave this hotkey's contract on ``environment`` with notice (``POST /rl/exit``): the validator's answer."""
-        return await self.transport.exit(environment)
+        """Leave this hotkey's contract on ``environment`` with notice (``POST /rl/exit``): the validator's answer.
+        No lease is asked on it after."""
+        answer = await self.transport.exit(environment)
+        self._exited.add(environment)
+        return answer
 
     async def refresh_quota(self) -> None:
         await self.post_standing()
@@ -795,8 +801,10 @@ class AsyncMiner:
         cap = min(self.quota, self.config.max_open) - len(self.open)
         return max(0, min(cap, self.config.queue_groups - len(self.queue), self.config.lease_batch))
 
-    def _next_environment(self) -> str:
-        names = list(self.config.environments)
+    def _next_environment(self) -> str | None:
+        names = [n for n in self.config.environments if n not in self._exited]
+        if not names:
+            return None
         weights = self._env_weights() if self._env_weights is not None else None
         if weights and any(float(weights.get(n, 0.0)) > 0 for n in names):
             return self._rng.choices(names, [max(0.0, float(weights.get(n, 0.0))) for n in names])[0]
@@ -810,6 +818,8 @@ class AsyncMiner:
         if room <= 0:
             return 0
         environment = self._next_environment()
+        if environment is None:
+            return 0                                  # leaving every env's contract: nothing to lease here
         planner = self.planners[environment]
         prompts = planner.pick(room)
         if not prompts:
@@ -839,6 +849,8 @@ class AsyncMiner:
             planner.wait_for_outcome(lease.prompt_idx, lease.expires_at)
         for item in answer.get("refused", ()):
             self._note_refusal(planner, int(item["prompt_idx"]), str(item["reason"]))
+            if str(item["reason"]) == EXITING:
+                self._exited.add(environment)
         self.stats["leased"] += len(granted)
         if granted:
             self._journal()
@@ -1561,7 +1573,9 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
 
     from reliquary.miner.ckpt_sync import CheckpointSync
     from reliquary.miner.rl_pay_client import PayWeights
-    from reliquary.miner.rl_task_choice import ModelFingerprint, TaskChooser, fetch_tasks, mine_until_moved, task_prefix
+    from reliquary.miner.rl_task_choice import (
+        ModelFingerprint, TaskChooser, fetch_own_view, fetch_tasks, mine_until_moved, task_prefix,
+    )
     from reliquary.shared.ckpt_delta import load_anchor_shards
 
     model_files = Path(work_dir) / "model-files"     # the anchors' HF config and tokenizer (CheckpointSync)
@@ -1588,7 +1602,9 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                     work_dir=work_dir, note=share_setup))
                 stack.callback(sharing.cancel)
             chooser = TaskChooser(lambda: fetch_tasks(client, validator_url), served_envs=config.environments,
-                                  asks={env: price / 1e6 for env, (price, _) in config.asks.items()}, pinned=rl_task)
+                                  asks={env: price / 1e6 for env, (price, _) in config.asks.items()}, pinned=rl_task,
+                                  fetch_own=lambda task_id: fetch_own_view(client, validator_url,
+                                                                           wallet.hotkey.ss58_address, task_id))
             task = await chooser.choose()
             logger.info("rl task: mining %s%s", task_prefix(task), " (pinned)" if rl_task else "")
         generator, first, engine_blocks, engine_model = None, True, None, ModelFingerprint()

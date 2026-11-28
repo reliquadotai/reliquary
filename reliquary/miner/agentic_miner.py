@@ -19,8 +19,9 @@ from reliquary.corpus.job import PROMPT_ORDER_FREE, scores_model_closes
 from reliquary.corpus.slots import OpenMap, parse_open_map
 from reliquary.corpus.trajectory import BuiltTrajectory, TrajectoryUnbuildable, build_trajectory
 from reliquary.corpus.walk import job_walk_index
+from reliquary.miner.agentic_follow import UNCONTRACTED_EXIT_CODE  # noqa: F401  (the CLI's exit code)
 from reliquary.miner.corpus_miner import (
-    _HALT, CONTRACT_ASK_QUIET, NOT_CONTRACTED_WAIT_SECONDS, ContractBids, CorpusJobRetired, CorpusMinerHalted, _retry,
+    _HALT, CONTRACT_ASK_QUIET, CONTRACT_WINDOW_PHASES, NOT_CONTRACTED_WAIT_SECONDS, ContractBids, CorpusJobRetired, CorpusMinerHalted, _retry,
 )
 from reliquary.miner.forced_draw import EvalDrawBinding, ForcedDraws
 from reliquary.protocol.sandbox_session import SessionRefused
@@ -73,6 +74,8 @@ class Identity:
     # for, posted before its first lease and again as `corpus_miner.mine_steps` does; None posts no ask.
     ask_alpha_per_mtoken: float | None = None
     ask_capacity: int | None = None
+    # A job priced by contract, mined for the order follower: not contracted and no window open ends the job here.
+    leave_uncontracted: bool = False
 
 
 def harness_key(harness_env: dict | None) -> tuple:
@@ -363,9 +366,16 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
         if reason == "exiting":
             logger.info("%s is leaving its contract on %s: no new lease", tag, job.job_id)
             return "exited"
+        detail = answer.get("detail")
+        if (reason == "not_contracted" and identity.leave_uncontracted
+                and (detail or {}).get("phase") not in CONTRACT_WINDOW_PHASES):
+            # Followed orders: no contract and no window here, so the follower may start another job.
+            counts["left_uncontracted"] += 1
+            logger.info("%s holds no contract on %s and no window is open: leaving it", tag, job.job_id)
+            return "exited"
         if reason in ("bidding", "not_contracted"):
             # Priced by contract: a window open (bid once, wait for its close), or no contract held here.
-            wait = bids.refusal_wait(reason, answer.get("detail")) if asking else None
+            wait = bids.refusal_wait(reason, detail) if asking else None
             if wait is None and counts[f"lease_{reason}"] == 1:
                 logger.warning("%s: this job is priced by contract: set --ask-alpha-per-mtoken to bid", tag)
             pause[0] = wait if wait is not None else NOT_CONTRACTED_WAIT_SECONDS

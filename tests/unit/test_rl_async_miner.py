@@ -927,3 +927,23 @@ def test_rl_bid_failing_on_our_side_is_posted_again_in_the_window():
     asyncio.run(miner.refresh_quota())
     asyncio.run(miner.refresh_quota())
     assert [a[3] for a in transport.asks] == ["failed", "bidding"]
+
+
+def test_rl_miner_leases_and_bids_no_more_on_an_env_it_is_leaving():
+    clock = Clock()
+    transport = ContractTransport(clock)
+    leases = []
+
+    async def lease(environment, checkpoint, prompt_ids):
+        leases.append(environment)
+        return {"leases": [], "refused": [{"prompt_idx": p, "reason": "exiting"} for p in prompt_ids], "quota": 4}
+
+    transport.lease = lease
+    miner = contract_miner(transport, clock)
+    miner.quota = 4
+    asyncio.run(miner.lease_more())
+    miner.quota = 4
+    assert asyncio.run(miner.lease_more()) == 0 and leases == [ENV]
+    transport.view = {**transport.view, "phase": "topup", "window_ends_at": clock.now + 120}
+    asyncio.run(miner.refresh_quota())
+    assert transport.asks == []                                       # a window, but never a bid to come back

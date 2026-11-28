@@ -444,3 +444,28 @@ def test_the_chooser_reads_its_own_contract_on_the_current_task():
     assert asyncio.run(chooser.choose("a")) == "b"                     # the listing shows no contract of its own
     chooser.note_own_view("a", {"environments": {"math": contract_env(1.0, "running", price=3.0)}})
     assert asyncio.run(chooser.choose("a")) == "a"
+
+
+def test_the_chooser_reads_its_own_contracts_on_every_contract_task():
+    """A standing offer may win a contract on another task: the chooser reads it there and goes."""
+    listed = [task("a", math=env(1.0, 5.0)), task("b", math=contract_env(1.0, "running"))]
+    own = {"b": {"environments": {"math": contract_env(1.0, "running", price=0.1)}}}
+    seen = []
+
+    async def fetch():
+        return listed
+
+    async def fetch_own(task_id):
+        seen.append(task_id)
+        return own.get(task_id)
+
+    chooser = TaskChooser(fetch, served_envs={"math"}, asks={"math": 1.0}, fetch_own=fetch_own)
+    assert asyncio.run(chooser.choose("a")) == "b"                     # held, though a pays 50x more
+    assert seen == ["b"]                                               # only the contract task is asked
+    # Held on its current task: it stays, whatever another pays.
+    listed.append(task("c", math=contract_env(1.0, "running")))
+    own["c"] = {"environments": {"math": contract_env(1.0, "running", price=9.0)}}
+    assert asyncio.run(chooser.choose("b")) == "b"
+    # A contract being left is no reason to stay or go.
+    own["b"] = {"environments": {"math": contract_env(1.0, "running", price=0.1, state="exiting")}}
+    assert asyncio.run(chooser.choose("b")) == "c"

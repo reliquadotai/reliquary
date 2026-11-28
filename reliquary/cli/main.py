@@ -3608,6 +3608,10 @@ def corpus_mine_agentic(
         None, "--exit-job",
         help="An order priced by contract: leave this hotkey's contract on it with notice, print the validator's "
              "answer and stop"),
+    leave_uncontracted: bool = typer.Option(
+        False, "--leave-uncontracted", hidden=True,
+        help="Set by the order follower: end (exit 75) on an order priced by contract this hotkey holds no "
+             "contract on, outside a window"),
     max_jobs: int = typer.Option(
         1, "--max-jobs", min=1,
         help="Following orders (no --job-id): orders mined at once, each in its own process and vLLM, with an "
@@ -3644,6 +3648,7 @@ def corpus_mine_agentic(
     if job_id is None:
         _follow_agentic_orders(
             validator_url=validator_url, validator_hotkey=validator_hotkey, max_jobs=max_jobs, gpus=gpus,
+            miner_hotkey=_wallet_address(wallet_name, hotkey, wallet_path),
             models=model, max_context=max_context, port=port, concurrency=concurrency,
             gpu_memory_utilization=gpu_memory_utilization,
             argv=_agentic_child_argv(
@@ -3763,8 +3768,9 @@ def corpus_mine_agentic(
                         sign_lease=lambda body: sign_corpus_lease(wallet, body),
                         ask_alpha_per_mtoken=ask_alpha_per_mtoken,
                         ask_capacity=ask_capacity if ask_capacity is not None else (
-                            concurrency if ask_alpha_per_mtoken is not None else None))
-    from reliquary.miner.agentic_miner import STOPPED_EXIT_CODE, until_terminated
+                            concurrency if ask_alpha_per_mtoken is not None else None),
+                        leave_uncontracted=leave_uncontracted)
+    from reliquary.miner.agentic_miner import STOPPED_EXIT_CODE, UNCONTRACTED_EXIT_CODE, until_terminated
 
     counts = asyncio.run(until_terminated(run_agentic_miner(
         job=job, checkpoint_dir=directory, proof=proof, tokenizer=load_tokenizer(directory),
@@ -3783,6 +3789,8 @@ def corpus_mine_agentic(
         typer.echo(f"error: mining stopped for {', '.join(h[:8] for h in halted)}{hint}",
                    err=True)
         raise typer.Exit(code=3)
+    if any(c.get("left_uncontracted") for c in counts.values()):
+        raise typer.Exit(code=UNCONTRACTED_EXIT_CODE)
 
 
 def _agentic_child_argv(*, validator_url, wallet_name, hotkey, wallet_path, episodes, max_num_seqs,
@@ -3798,8 +3806,21 @@ def _agentic_child_argv(*, validator_url, wallet_name, hotkey, wallet_path, epis
     return argv
 
 
+def _wallet_address(wallet_name: str, hotkey: str, wallet_path: str) -> str | None:
+    """The wallet hotkey's SS58 address, or None when it cannot be read (the follower then reads no own view)."""
+    try:
+        import bittensor as bt
+
+        kwargs = {"name": wallet_name, "hotkey": hotkey, **({"path": wallet_path} if wallet_path else {})}
+        return bt.Wallet(**kwargs).hotkey.ss58_address
+    except Exception:  # noqa: BLE001
+        logger.warning("the wallet's hotkey is unreadable: orders priced by contract are ranked without it",
+                       exc_info=True)
+        return None
+
+
 def _follow_agentic_orders(*, validator_url, validator_hotkey, max_jobs, gpus, models, max_context, port,
-                           concurrency, gpu_memory_utilization, argv) -> None:
+                           concurrency, gpu_memory_utilization, argv, miner_hotkey=None) -> None:
     from reliquary.miner import agentic_follow as follow
     from reliquary.miner.order_follow import fetch_model
 
@@ -3811,6 +3832,7 @@ def _follow_agentic_orders(*, validator_url, validator_hotkey, max_jobs, gpus, m
         list_jobs=list_jobs, read_manifest=read_manifest, fetch=fetch_model, max_jobs=max_jobs,
         limits=follow.Limits(models=frozenset(models), max_context=max_context),
         validator_hotkey=validator_hotkey,
+        own_view=follow.http_own_view(validator_url, miner_hotkey) if miner_hotkey else None,
         fits=follow.memory_fit(max_jobs=max_jobs, gpus=devices, gpu_memory_utilization=gpu_memory_utilization),
         launch=follow.popen_launcher(argv, max_jobs=max_jobs, port=port, concurrency=concurrency, gpus=devices,
                                      gpu_memory_utilization=gpu_memory_utilization))
