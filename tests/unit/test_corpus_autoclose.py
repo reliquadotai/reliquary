@@ -291,3 +291,47 @@ def test_the_job_set_loop_runs_the_autoclose_and_survives_its_failure():
 
     asyncio.run(go())
     assert seen[0] is job_set
+
+
+# --- a contract order's contracts end with the order (retired, removed, finished) -------------------------
+
+
+def _contract_router():
+    from tests.unit.contract_helpers import close_window, make_contracts
+
+    contracts, clock, standing, _ = make_contracts(slots=4)
+    contracts.post_ask("A", 0.1, 4)
+    close_window(contracts, clock)
+    assert standing.held("m", hotkey="A") == 4
+    return SimpleNamespace(auction=contracts), contracts, standing
+
+
+@pytest.mark.parametrize("how", ["retire", "remove"])
+def test_retiring_or_removing_a_contract_order_ends_its_contracts(how):
+    from reliquary.corpus.order_contracts import ENDED
+    from reliquary.validator.corpus_service import CorpusJobRoutes
+
+    router, contracts, standing = _contract_router()
+    routes = CorpusJobRoutes({"job-a": router})
+    getattr(routes, how)("job-a")
+    assert contracts.phase == ENDED and standing.held("m", hotkey="A") == 0
+
+
+def test_a_finished_contract_order_ends_its_contracts():
+    from reliquary.corpus.order_contracts import ENDED
+
+    job_set, _ = _job_set()
+    router, contracts, standing = _contract_router()
+    job_set._routes.routers["job-a"] = router
+    assert asyncio.run(job_set.job_finished("job-a")) is not None
+    assert contracts.phase == ENDED and standing.held("m", hotkey="A") == 0
+
+
+def test_an_unfinished_contract_order_keeps_its_contracts():
+    from reliquary.corpus.order_contracts import RUNNING
+
+    job_set, _ = _job_set(drained=False)
+    router, contracts, standing = _contract_router()
+    job_set._routes.routers["job-a"] = router
+    assert asyncio.run(job_set.job_finished("job-a")) is None
+    assert contracts.phase == RUNNING and standing.held("m", hotkey="A") == 4

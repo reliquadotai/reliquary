@@ -97,9 +97,12 @@ class CorpusPeriodSettler:
                  hold: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
                  capped: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
                  operator_of: Callable[[str], str | None] | None = None,
-                 emission: float | None = None) -> None:
-        # Debts taken from pay are listed per operator (its coldkey) in the archive; ``emission`` (the miners' alpha
-        # per period) converts a pool share to alpha, and without it the share is listed under its own unit.
+                 emission: float | None = None,
+                 outstanding: Callable[[], Mapping[str, dict]] | None = None) -> None:
+        # A job priced by contract (``outstanding`` given: its contracts' debts not taken yet, per operator) lists
+        # in its archives the debts taken from pay per operator (its coldkey) and that balance; ``emission`` (the
+        # miners' alpha per period) converts a pool share to alpha, and without it the share keeps its own unit.
+        self._outstanding = outstanding
         self._operator_of = operator_of
         self._emission = None if emission is None else float(emission)
         self._ready = ready
@@ -314,6 +317,9 @@ class CorpusPeriodSettler:
             document["input_tokens"] = pending["input_tokens"]
         if pending.get("debts"):
             document["debts_by_coldkey"] = self._debts_by_coldkey(pending["debts"])
+        if pending.get("outstanding_debts"):
+            # A balance as of this archive (not a flow): the latest archive's supersedes the earlier ones.
+            document["outstanding_debts_by_coldkey"] = pending["outstanding_debts"]
         return document
 
     def _debts_by_coldkey(self, debts: Mapping[str, float]) -> dict:
@@ -330,6 +336,17 @@ class CorpusPeriodSettler:
                       else {"share": shares[operator], "unit": "pool_share"})
             out[operator] = {**amount, "task_id": self._task_id, "hotkeys": sorted(hotkeys[operator])}
         return out
+
+    def outstanding_debts(self) -> dict | None:
+        """A job priced by contract: its debts not taken yet, per operator ({} with none); None for any other."""
+        return None if self._outstanding is None else self._outstanding_now()
+
+    def _outstanding_now(self) -> dict:
+        try:
+            return dict(self._outstanding() or {})
+        except Exception:
+            logger.exception("corpus task %s: outstanding debts unreadable; left out of this archive", self._task_id)
+            return {}
 
     @staticmethod
     def _debts(batch) -> dict[str, float]:
@@ -547,9 +564,13 @@ class CorpusPeriodSettler:
                 "ids": ids, "rewards": share, "tokens": new_tokens, "totals": totals,
                 "period_tokens": earlier + new_tokens,
                 "period_paid": already + paid, "period_price": uniform}}
-            debts = self._debts(batch)
-            if debts:
-                state["pending"]["debts"] = debts
+            if self._outstanding is not None:
+                debts = self._debts(batch)
+                if debts:
+                    state["pending"]["debts"] = debts
+                outstanding = self._outstanding_now()
+                if outstanding:
+                    state["pending"]["outstanding_debts"] = outstanding
             if self._max_price is not None:
                 state["pending"].update(max_price=self._max_price, budget=budget)
             if input_price is not None:

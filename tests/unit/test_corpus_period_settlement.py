@@ -309,6 +309,7 @@ def test_archive_keys_sort_and_parse():
 
 
 def _debt_settler(records, archives, **kw):
+    kw.setdefault("outstanding", lambda: {})          # a job priced by contract
     return CorpusPeriodSettler(task_id="eval-x", job_id="eval-x", cap=0.1, records=records, archives=archives,
                                oldest_pending=lambda: None, genesis=lambda: GENESIS, clock=lambda: at(9), **kw)
 
@@ -342,3 +343,23 @@ def test_archive_without_debts_has_no_section():
     records.verdicts = {"a": _leased("a", "h1", 100, 0.0), "b": verdict("b", "h2", 50, at(3))}
     asyncio.run(_debt_settler(records, archives, emission=1000.0).settle_once())
     assert "debts_by_coldkey" not in next(iter(archives.docs.values()))
+
+
+def test_an_auction_job_archive_lists_no_debts():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": _leased("a", "h1", 100, 0.01)}
+    asyncio.run(_debt_settler(records, archives, outstanding=None, emission=1000.0).settle_once())
+    doc = next(iter(archives.docs.values()))
+    assert "debts_by_coldkey" not in doc and "outstanding_debts_by_coldkey" not in doc
+
+
+def test_archive_lists_outstanding_debts_apart_from_debts_taken():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": _leased("a", "h1", 100, 0.01)}
+    owed = {"coldkey:ck": {"alpha": 7.0, "job_id": "eval-x", "hotkeys": ["h9"], "contracts": ["eval-x:h9:0"]}}
+    asyncio.run(_debt_settler(records, archives, emission=1000.0, operator_of={"h1": "ck"}.get,
+                              outstanding=lambda: owed).settle_once())
+    doc = next(iter(archives.docs.values()))
+    assert doc["outstanding_debts_by_coldkey"] == owed
+    assert doc["debts_by_coldkey"] == {"coldkey:ck": {"alpha": pytest.approx(10.0), "task_id": "eval-x",
+                                                      "hotkeys": ["h1"]}}

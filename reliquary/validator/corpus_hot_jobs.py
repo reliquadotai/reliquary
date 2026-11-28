@@ -499,6 +499,11 @@ class CorpusJobSet:
             last = self._status_cache.get(job_id)
             final = {**(last[1] if last else {"job_id": job_id}), "state": "drained",
                      "counts_complete": False}
+        owed = getattr(getattr(wiring, "settler", None), "outstanding_debts", None)
+        owed = owed() if callable(owed) else None
+        if owed:
+            # A contract order's debts never taken from pay, at its end (a balance, schema in docs/mining-orders.md).
+            final = {**final, "outstanding_debts_by_coldkey": owed}
         if self._finals is not None:
             # A durable settlement can become visible before the local totals catch up.
             if final["audited"] > final["settled"]:
@@ -556,6 +561,10 @@ class CorpusJobSet:
                 return None  # cannot tell yet what is still graded or replayed
         if not await self._drained(wiring) or self._routes.admission_pending(job_id):
             return None
+        from reliquary.validator.corpus_service import end_contracts
+
+        # Full and drained: no slot can reopen, so a contract order's contracts end here.
+        await asyncio.to_thread(end_contracts, getattr(self._routes, "routers", {}).get(job_id))
         return status
 
     async def _stop_jobs(self, job_id: str) -> None:

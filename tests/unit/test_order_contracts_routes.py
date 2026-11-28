@@ -351,14 +351,69 @@ def test_the_order_control_wires_a_contract_order(monkeypatch):
     assert contracts._demand._backlog() == pytest.approx(3 * contracts.mean_tokens)
 
 
-def test_the_auction_route_shows_a_hotkey_its_own_contract(fake_r2):
-    """The order follower reads its own contract per order (``?hotkey=``); the public view shows none."""
+ALICE = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+BOB = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+
+
+def test_the_auction_route_shows_a_hotkey_whether_it_holds_a_contract(fake_r2):
+    """The order follower reads whether it holds a contract per order (``?hotkey=``, unsigned): never its sealed
+    terms (price, slots, allowance, debt, r, q), which only its signed calls answer with."""
     clock = Clock(time.time())
     client, _ = _app(fake_r2, _contracts(clock, slots=4), _Records())
-    _ask(client, "5A", 0.3)
+    asked = _ask(client, ALICE, 0.3)
     clock.now += 121
     public = client.get("/corpus/jobs/swe-v1/auction").json()
     assert "contract" not in public and public["phase"] == "running"
-    own = client.get("/corpus/jobs/swe-v1/auction", params={"hotkey": "5A"}).json()
-    assert own["contract"]["state"] == "active" and own["contract"]["price_alpha_per_mtoken"] == pytest.approx(0.3)
-    assert client.get("/corpus/jobs/swe-v1/auction", params={"hotkey": "5B"}).json()["contract"] is None
+    own = client.get("/corpus/jobs/swe-v1/auction", params={"hotkey": ALICE}).json()
+    assert own["contract"] == {"state": "active"}
+    for key in ("price_alpha_per_mtoken", "debt_alpha", "reliability", "q", "allowance", "waitlisted"):
+        assert key not in own
+    assert client.get("/corpus/jobs/swe-v1/auction", params={"hotkey": BOB}).json()["contract"] is None
+    assert client.get("/corpus/jobs/swe-v1/auction", params={"hotkey": "5A"}).status_code == 422
+    # Signed: the ask's answer carries the hotkey's own terms.
+    assert asked["accepted"] is True and "price_alpha_per_mtoken" in asked["detail"]
+
+
+def _on_loop() -> bool:
+    import asyncio
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def test_contract_calls_from_the_routes_run_off_the_event_loop(fake_r2):
+    """A contract's calls write its state and the shared standing under a file lock: never on the event loop."""
+    clock = Clock(time.time())
+    contracts = _contracts(clock, slots=4)
+    client, _ = _app(fake_r2, contracts, _Records())
+    seen: dict[str, list[bool]] = {}
+    for name in ("post_ask", "exit", "view", "observe_delivery"):
+        real = getattr(contracts, name)
+
+        def spy(*a, _real=real, _name=name, **kw):
+            seen.setdefault(_name, []).append(_on_loop())
+            return _real(*a, **kw)
+
+        setattr(contracts, name, spy)
+    _ask(client, ALICE, 0.3)
+    _ask(client, "5A", 0.3)
+    clock.now += 121
+    lease = _lease(client, "5A")
+    assert _submit_as(client, "5A", lease["prompt_index"], lease["slot"])["accepted"] is True
+    client.get("/corpus/jobs")
+    client.get("/corpus/jobs/swe-v1/auction", params={"hotkey": ALICE})
+    client.post("/corpus/jobs/swe-v1/exit", json=_signed(job_id="swe-v1", miner_hotkey="5A"))
+    assert set(seen) == {"post_ask", "exit", "view", "observe_delivery"}
+    assert not any(on for calls in seen.values() for on in calls), seen
+
+
+def test_the_corpus_validator_refuses_contract_pricing():
+    from reliquary.validator.corpus_validator import refuse_contract_pricing
+
+    with pytest.raises(ValueError, match="order control"):
+        refuse_contract_pricing({"pricing": "contract"})
+    refuse_contract_pricing({"pricing": "auction"})
+    refuse_contract_pricing(None)

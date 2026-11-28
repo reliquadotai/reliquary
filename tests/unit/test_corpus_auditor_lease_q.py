@@ -126,3 +126,25 @@ def test_only_a_contract_order_feeds_the_shared_standing():
     assert _contract_standing(SimpleNamespace(params={"pricing": "contract"})) is shared_standing()
     assert _contract_standing(SimpleNamespace(params={"pricing": "auction"})) is None
     assert _contract_standing(SimpleNamespace(params={})) is None
+
+
+def test_a_contract_orders_outstanding_debts_come_from_its_contracts_or_their_state_file(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from reliquary.corpus.token_auction import STATE_DIR_ENV
+    from reliquary.validator.eval_control import _contract_outstanding
+    from tests.unit.contract_helpers import close_window, make_contracts, share
+
+    monkeypatch.setenv(STATE_DIR_ENV, str(tmp_path))
+    entry = SimpleNamespace(params={"pricing": "contract", "max_price_per_token": 1e-9,
+                                    "max_price_miner_alpha_per_period": 100.0})
+    assert _contract_outstanding(SimpleNamespace(), SimpleNamespace(params={}), "j", None) is None
+    contracts, clock, _, _ = make_contracts(slots=4, job_id="j", state_path=tmp_path / "j.json")
+    contracts.post_ask("A", 0.1, 4)
+    close_window(contracts, clock)
+    contracts.lease_ended("A", share(0.1), 1.0)
+    owed = contracts.outstanding_debts_by_coldkey()
+    assert owed["hotkey:A"]["contracts"] == ["j:A:0"]
+    # In the order control's process: its contracts; in a judge apart: their saved state.
+    assert _contract_outstanding(SimpleNamespace(auction=contracts), entry, "j", None)() == owed
+    assert _contract_outstanding(SimpleNamespace(), entry, "j", None)() == owed

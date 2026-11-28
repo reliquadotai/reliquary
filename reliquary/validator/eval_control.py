@@ -2545,6 +2545,28 @@ def _contract_standing(entry):
     return shared_standing() if contract else None
 
 
+def _contract_outstanding(w, entry, job_id: str, operator_of):
+    """A contract order's debts not taken yet, per coldkey: from its contracts in this process, else from their
+    saved state (a judge running apart from the order control); None for any other order: its archives list no
+    debts."""
+    if _contract_standing(entry) is None:
+        return None
+    from reliquary.corpus.order_contracts import outstanding_from_file
+    from reliquary.corpus.token_auction import auction_params, state_path_for
+
+    declared = auction_params(getattr(entry, "params", None))
+    emission = 0.0 if declared is None else float(declared.miner_alpha_per_period)
+
+    def outstanding() -> dict:
+        own = getattr(w, "auction", None)
+        if callable(getattr(own, "outstanding_debts_by_coldkey", None)):
+            return own.outstanding_debts_by_coldkey()
+        return outstanding_from_file(state_path_for(job_id), job_id=job_id, emission=emission,
+                                     coldkey_of=operator_of)
+
+    return outstanding
+
+
 def wire_order_judge(w, *, records, job_store, remote, params, miner_states, beacon, round_at,
                      settle_archives=None, operator_of=None, arrivals_covered=None, threads=None,
                      settle_executor=None, retry_reopens: bool = False,
@@ -2589,6 +2611,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         on_settled=on_settled, full_list_every_seconds=SETTLE_FULL_LIST_SECONDS, executor=settle_executor,
         max_price=cp.max_price(entry.params), max_input_price=cp.max_input_price(entry.params),
         operator_of=operator_of, emission=entry.params.get(cp.MAX_PRICE_EMISSION_PARAM),
+        outstanding=_contract_outstanding(w, entry, str(job.job_id), operator_of),
         # The stake guarantee past a parked record's give-up, and its late verdict paid within the cap.
         hold=lambda verdicts, period_of: w.auditor.settle_hold(verdicts, period_of),
         capped=lambda verdicts, period_of: w.auditor.settle_capped(verdicts, period_of))

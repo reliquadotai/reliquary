@@ -173,7 +173,10 @@ starts, in a short sealed auction; the miners it picks keep their price and thei
    in the window replaces your earlier one; an offer above the ceiling is refused.
 3. **Standing offers are your default bid.** A standing offer per market (the model plus single turns or episodes:
    `<repo>|turn`, `<repo>|episode`; RL: `rl|<env>`) counts as your bid in every window of that market you post
-   nothing in. It lives until you replace it (capacity 0 withdraws it). A bot needs no action per task.
+   nothing in. It lives until you replace it (capacity 0 withdraws it). A bot needs no action per task. While you
+   hold a live contract on a market your standing offer bids in none of its other windows (a bid you post for a
+   task still counts). After 3 no-shows in a row on a market (contracted, no lease taken for 900 s) the validator
+   withdraws your standing offer there; post it again when your miner is back.
 4. **Selection.** At the close, offers are ranked by `offer x (1 + (1 - r)) + q x audit cost per token`, cheapest
    first (`r` and `q` below), and each one taken gets `min(capacity, cap)` until the task's rate is covered. The
    last one taken may be partial; everyone after it is on the **waitlist**, in ranking order.
@@ -188,14 +191,16 @@ starts, in a short sealed auction; the miners it picks keep their price and thei
 
 - **Capacity per hotkey.** Your capacity is your own GPUs: slots held at once (orders) or groups in flight (RL). It
   is global per market: what you hold across your contracts never exceeds it, so you are never contracted twice
-  for the same cards.
-- **Cap per coldkey.** A coldkey is given at most 1.5 x what it delivered over the last 7 days, never under 16
-  slots: a new coldkey grows as it delivers.
+  for the same cards. A contract keeps its slots reserved until its task ends (finished, retired or cancelled); an
+  order with no slot left to fill gives them back for as long as that lasts.
+- **Cap per coldkey.** A coldkey is given at most 1.5 x the most leases it held at once on the market over the
+  last 7 days (all its hotkeys, all the market's tasks), never under 16 slots: a new coldkey grows as it delivers.
 
 ### Reliability `r` and audit share `q`
 
 - **Reliability.** `r = (delivered + 8M) / (committed + 10M)` tokens per coldkey (a new coldkey starts at 0.8).
-  `committed` is your contracted rate times your active time; `delivered` is your accepted tokens. Both halve every
+  `committed` is your contracted rate times your active time, counted only on slots you could lease (your held
+  leases plus the order's free slots); `delivered` is your accepted tokens. It never exceeds 1. Both halve every
   7 days. A lower `r` raises your ranked price (`offer x (2 - r)`), never your pay. Audit failures are not in `r`:
   they keep their own path (forfeit, stake rules, ban).
 - **Audit share.** Each lease carries its coldkey's `q`, frozen when the lease is taken: the share of your records
@@ -237,7 +242,7 @@ price but not delivered. The customer is billed once.
 | `POST /rl/asks` | `{miner_hotkey, at, environment, micro_alpha_per_mtoken, capacity, signature}` | Standing offer on `rl\|<env>` (domain `reliquary/rl-standing-ask/v1`). |
 | `POST /rl/ask` | the auction's ask | Your bid for the RL task's env, in its window. |
 | `POST /rl/exit` | `{miner_hotkey, at, environment, signature}` | Announced exit from your contract on an env. |
-| `GET /corpus/jobs/<job_id>/auction?hotkey=`, `GET /rl/auction?hotkey=` | | The task's view with your own `contract` (or `null`), allowance and debt. |
+| `GET /corpus/jobs/<job_id>/auction?hotkey=<ss58>`, `GET /rl/auction?hotkey=` | | Unsigned: the task's public view and whether the hotkey holds a contract, `contract: {state}` (or `null`). Your price, slots, allowance, debt, `r` and `q` come only in the answers to your signed calls (ask, lease, exit, RL quota). |
 
 Behind the RL front these are `/rl/<task>/asks`, `/rl/<task>/exit`, signed for that path. A standing offer whose
 `issued_at` (`at`) is not strictly newer than your last one on that market answers **409 `stale_ask`**: never post
@@ -275,6 +280,24 @@ reliquary mine-async --validator-url URL --validator-hotkey V --environments mat
 ```
 
 Each posts the exit once, withdraws the standing offer on the market and prints the validator's answer.
+
+### Debts in the period archives
+
+A task priced by contract lists two debt sections in each period archive (orders:
+`reliquary/corpus-periods/...`; RL: `reliquary/rl-async-period/v1`). The schema is **to agree with grizz** before
+the J+2 ledger (#595) reads it; pay itself does not change here.
+
+- `debts_by_coldkey`: what was taken from that archive's pay (a flow). `{"coldkey:<ss58>": {"alpha", "task_id",
+  "hotkeys": [...]}}` (orders without the emission: `"share"`, `"unit": "pool_share"`). Sum it over the archives of
+  a work period.
+- `outstanding_debts_by_coldkey`: what is still owed and not taken from pay yet, as of that archive (a balance,
+  never summed: the latest archive's supersedes the earlier ones; nothing in it was taken, so it never double counts
+  the first). Orders: `{"coldkey:<ss58>": {"alpha", "job_id", "hotkeys": [...], "contracts": [<contract id>...]}}`;
+  RL: the same with `"task_id"` and `"job_ids"` (one per env). An order's balance at its end is also in its final
+  status (`GET /corpus/jobs/<job_id>/status`). A debt left there (a miner that never delivers again) is for the J+2
+  ledger to impute on held obligations.
+
+Auction-priced tasks list neither section.
 
 ## Your own numbers
 

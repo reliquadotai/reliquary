@@ -813,6 +813,21 @@ def add_public_corpus_routes(app, routes) -> None:
         return await miner_status(routes.default, hotkey)
 
 
+def refuse_contract_pricing(params) -> None:
+    """ValueError for a task priced by contract: this validator measures no audit card and has no outage signal, so
+    its contracts could be neither paced nor kept from charging miners for our faults. The order control serves
+    them."""
+    from reliquary.corpus.token_auction import PRICING_CONTRACT, pricing_mode
+
+    try:
+        contract = pricing_mode(params) == PRICING_CONTRACT
+    except ValueError:
+        return                                  # an invalid declaration: ``job_auction`` logs and refuses it
+    if contract:
+        raise ValueError("pricing 'contract' is served by the order control (eval_control), not the corpus "
+                         "validator: no audit pace nor outage signal here")
+
+
 def build_corpus_jobs_app(*, jobs, store, records, tokenizer, verify_signature,
                           proof_chunk_tokens, prompt_job_for=None, vocab_size=None,
                           registration=None, contract=None,
@@ -862,17 +877,12 @@ def build_corpus_jobs_app(*, jobs, store, records, tokenizer, verify_signature,
 
         if getattr(served, "auction", None) is not None:
             return served.auction
+        refuse_contract_pricing(getattr(served.entry, "params", None))
         auditor = getattr(served, "auditor", None)
-        built = []
-        # Priced by contract: no audit card measured here, so its contracts hold their slots (no pacing), and no
-        # outage signal (lapses charged as on an auction); coldkeys from the subnet registrations.
         auction = job_auction(getattr(served.entry, "params", None),
                               backlog=getattr(auditor, "audit_backlog", None),
                               state_path=state_path_for(str(served.entry.job_id)),
-                              job=getattr(served, "job", None),
-                              remaining_tokens=lambda: built[0].progress_tokens() if built else None,
-                              coldkey_of=coldkey_of)
-        built.append(auction)
+                              job=getattr(served, "job", None))
         try:
             served.auction = auction          # one auction per job, whatever rebuilds its router
         except AttributeError:
@@ -1514,6 +1524,12 @@ async def run_corpus_validator(*, wallet, netuid, signer_client, http_host, http
                        auditor_kwargs=auditor_kwargs)
 
     for w in list(wiring):
+        try:
+            refuse_contract_pricing(getattr(w.entry, "params", None))
+        except ValueError as exc:
+            not_served(w.entry, w.job, "its pricing", exc, retried=False)
+            wiring.remove(w)
+            continue
         if w.job.episode is None:
             audit_and_settle(w)
             continue

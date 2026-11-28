@@ -137,6 +137,30 @@ def _priced_by_contract(auction) -> bool:
     return isinstance(auction, OrderContracts)
 
 
+async def _off_loop(auction, fn, *args, **kwargs):
+    """``fn(*args, **kwargs)``, off the event loop when ``auction`` prices by contract: its calls write its state
+    and the shared standing under a file lock. An auction's run inline, as before."""
+    if _priced_by_contract(auction):
+        return await asyncio.to_thread(functools.partial(fn, *args, **kwargs))
+    return fn(*args, **kwargs)
+
+
+def end_contracts(router) -> None:
+    """A job priced by contract is over (retired, cancelled, finished): its contracts end and give their
+    reservations back (``OrderContracts.end``). Nothing for any other job."""
+    auction = getattr(router, "auction", None)
+    if not _priced_by_contract(auction):
+        return
+    from reliquary.corpus.order_contracts import ENDED
+
+    if auction.phase == ENDED:
+        return
+    try:
+        auction.end()
+    except Exception:
+        logger.exception("contracts of a retired job not ended; their reservations expire on their own")
+
+
 def _same_record(standing: Mapping, record: Mapping, arrival) -> bool:
     """``standing`` is ``record`` accepted at ``arrival``, with the lease terms its first acceptance recorded."""
     expected = {**record, "received_at": arrival}
@@ -2329,8 +2353,9 @@ def build_corpus_router(
         if pricing is not None:
             if written is not None and written.accepted:
                 auction.observe_tokens(sum(token_counts))
-                auction.observe_delivery(request.miner_hotkey, time.time() - pricing["granted_at"],
-                                         offer=pricing["offer"], tokens=sum(token_counts))
+                await _off_loop(auction, auction.observe_delivery, request.miner_hotkey,
+                                time.time() - pricing["granted_at"], offer=pricing["offer"],
+                                tokens=sum(token_counts))
             else:
                 unpriced()
 
@@ -2367,8 +2392,8 @@ def build_corpus_router(
             if written.accepted and drawn and auction is not None:
                 swapped = await _swap_leases(job, request.miner_hotkey)
                 if twins:
-                    swapped = [*(lease.to_wire() for lease in _leases(job).take_twins(request.miner_hotkey)),
-                               *swapped]
+                    taken = await asyncio.to_thread(_leases(job).take_twins, request.miner_hotkey)
+                    swapped = [*(lease.to_wire() for lease in taken), *swapped]
                 if swapped:
                     response.detail["next_leases"] = swapped
             return response
@@ -3073,7 +3098,7 @@ def build_corpus_router(
         if auction is not None:
             auction.note_progress(state.slots.filled, state.slots.total)
         # A contract order's tail: the twin leases kept for this hotkey come first, on top of its allowance.
-        twins = (_leases(job).take_twins(request.miner_hotkey, wanted)
+        twins = (await asyncio.to_thread(_leases(job).take_twins, request.miner_hotkey, wanted)
                  if _priced_by_contract(auction) and job.episode is None else [])
         granted, why = [], None
         if wanted > len(twins):
@@ -3081,7 +3106,8 @@ def build_corpus_router(
                                                    wanted - len(twins))
         granted = [*twins, *granted]
         if not granted:
-            return _lease_refused(why, None if auction is None else auction.view(request.miner_hotkey))
+            return _lease_refused(why, None if auction is None
+                                  else await _off_loop(auction, auction.view, request.miner_hotkey))
         detail = {}
         if auction is not None:
             detail = {"price_alpha_per_mtoken": auction.params.alpha_of(granted[0].price)}
@@ -3106,12 +3132,14 @@ def build_corpus_router(
         _take_nonce(request)
         if auction is None:
             return refused("not_priced_by_auction")
-        why = auction.post_ask(request.miner_hotkey, request.micro_alpha_per_mtoken / 1e6, request.capacity,
-                               swap=bool(request.swap))
+        why = await _off_loop(auction, auction.post_ask, request.miner_hotkey,
+                              request.micro_alpha_per_mtoken / 1e6, request.capacity, swap=bool(request.swap))
         if why is not None:
             # A contract's refusal says when its window ends.
-            return refused(why, auction.view(request.miner_hotkey) if _priced_by_contract(auction) else None)
-        return CorpusAskResponse(accepted=True, reason="accepted", detail=auction.view(request.miner_hotkey))
+            return refused(why, await asyncio.to_thread(auction.view, request.miner_hotkey)
+                           if _priced_by_contract(auction) else None)
+        return CorpusAskResponse(accepted=True, reason="accepted",
+                                 detail=await _off_loop(auction, auction.view, request.miner_hotkey))
 
     async def exit_corpus(request: CorpusExitRequest) -> CorpusAskResponse:
         """A hotkey leaves its contract on this job priced by contract, with notice (``OrderContracts.exit``)."""
@@ -3125,9 +3153,9 @@ def build_corpus_router(
         if gated is not None:
             return CorpusAskResponse(accepted=False, reason=gated.reason, detail=gated.detail)
         _take_nonce(request)
-        why = auction.exit(request.miner_hotkey)
+        why = await asyncio.to_thread(auction.exit, request.miner_hotkey)
         return CorpusAskResponse(accepted=why is None, reason=why or "accepted",
-                                 detail=auction.view(request.miner_hotkey))
+                                 detail=await asyncio.to_thread(auction.view, request.miner_hotkey))
 
     async def standing_ask_corpus(request: CorpusStandingAskRequest) -> CorpusAskResponse:
         """A hotkey's standing offer on this job's market (``miner_standing.Standing.post_standing``): its bid in
@@ -3174,9 +3202,12 @@ def build_corpus_router(
 
     def auction_view(hotkey: str | None = None) -> dict | None:
         """The job's public auction rounds (with ``hotkey``, its own contract or allowance and debt, as
-        ``/rl/auction?hotkey=``), or None when it is not priced by auction."""
+        ``/rl/auction?hotkey=``), or None when it is not priced by auction. Unsigned: priced by contract, only
+        whether ``hotkey`` holds a contract and its state (its sealed terms come with its signed calls)."""
         if auction is None:
             return None
+        if hotkey and _priced_by_contract(auction):
+            return auction.view(hotkey, own=False)
         return auction.view(hotkey) if hotkey else auction.view()
 
     async def release_corpus_lease(request: CorpusLeaseReleaseRequest) -> CorpusLeaseResponse:
@@ -3304,6 +3335,7 @@ class CorpusJobRoutes:
 
     def retire(self, job_id: str) -> None:
         self.retired.add(job_id)
+        end_contracts(self.routers.get(job_id))
 
     def hold(self, job_id: str, until: Callable[[], bool], *, why: Callable[[], str | None] | None = None,
              latch: bool = True) -> None:
@@ -3366,6 +3398,7 @@ class CorpusJobRoutes:
     def remove(self, job_id: str) -> None:
         # Stays in `retired`: its miners keep hearing 410, not an unknown job.
         self.retired.add(job_id)
+        end_contracts(self.routers.get(job_id))
         self.routers.pop(job_id, None)
         self.contracts.pop(job_id, None)
         self.prompt_sources.pop(job_id, None)
@@ -3513,7 +3546,8 @@ def build_corpus_jobs_router(routers: Mapping[str, APIRouter] | CorpusJobRoutes,
             raise HTTPException(status_code=503, detail=ORDERS_NOT_READY,
                                 headers={"Retry-After": str(NOT_READY_RETRY_SECONDS)})
         # ``jobs``: the ids open to mine now (older miners read it); ``orders``: every served job and its state.
-        listing = {"jobs": routes.open_jobs(), "orders": routes.orders()}
+        # Off the event loop: a contract job's view runs its clock (state and standing writes).
+        listing = {"jobs": routes.open_jobs(), "orders": await asyncio.to_thread(routes.orders)}
         if routes.sandbox_hotkey:
             listing["sandbox_hotkey"] = routes.sandbox_hotkey
         return listing
@@ -3577,7 +3611,13 @@ def build_corpus_jobs_router(routers: Mapping[str, APIRouter] | CorpusJobRoutes,
 
     @router.get(AUCTION_SCOPED_PATH)
     async def auction_scoped(job_id: str, hotkey: str = Query("", max_length=64)) -> dict:
-        view = _served(job_id).auction_view(hotkey or None)
+        served = _served(job_id)
+        if hotkey and _priced_by_contract(getattr(served, "auction", None)):
+            from reliquary.validator.rl_lease_routes import ss58_address
+
+            if ss58_address(hotkey) is None:
+                raise HTTPException(status_code=422, detail="hotkey_not_ss58")
+        view = await asyncio.to_thread(served.auction_view, hotkey or None)
         if view is None:
             raise HTTPException(status_code=404, detail="not_priced_by_auction")
         return view
