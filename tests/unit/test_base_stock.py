@@ -258,6 +258,31 @@ def test_source_table_and_row_schemas():
                "private_tests": {"input": ["3"], "output": ["4"]}}
     assert stock_sources.code_contests(contest) == (
         "d", {"tests": {"inputs": ["1", "3"], "outputs": ["2", "4"]}})
-    unknown = next(s for s in stock_sources.SOURCES if s.name == "nemotron-science-v1")
-    with pytest.raises(NotImplementedError):
-        unknown.row_to_prompt({})
+    mcq = {"messages": [{"role": "user", "content": "Q?\nA) x\nB) y"},
+                        {"role": "assistant", "content": "Reasoning.\n\nThe Best Answer is B."}]}
+    assert stock_sources.nemotron_science_mcq(mcq)[1]["answer"] == "B"
+    rqa = {"messages": [{"role": "user", "content": "Put it inside \x08oxed{}."},
+                        {"role": "assistant", "content": "So \\[\\boxed{\\frac{1}{2}}\\]"}]}
+    prompt, reference = stock_sources.nemotron_science_rqa(rqa)
+    assert prompt == "Put it inside \\boxed{}." and reference["answer"] == "\\frac{1}{2}"
+    tools = {"messages": [{"role": "user", "content": "Check VIN 1F"}],
+             "metadata": json.dumps({"tools": [{"type": "function", "function": {"name": "vin"}}]})}
+    prompt, _ = stock_sources.nemotron_tool_calling(tools)
+    assert '"name": "vin"' in prompt and prompt.endswith("Check VIN 1F")
+    assert stock_sources.open_code_reasoning({"input": "q", "split": "test"}) is None
+    assert stock_sources.nemotron_if_chat(
+        {"messages": [{"role": "user", "content": "hi"}], "capability_target": "chat"}) is None
+
+
+def test_source_without_a_row_schema_refused_before_streaming(tmp_path):
+    stub = StockSource(name="later", hf_repo="fake/later", split="train", domain="math",
+                       licence="apache-2.0", verifiable=True, weight=1.0,
+                       row_to_prompt=stock_sources.unknown_schema("fake/later"))
+    opened = []
+    with pytest.raises(ValueError, match="no row schema"):
+        build_stock(tmp_path / "stock", total=1, seed=1,
+                    eval_sets=_eval_sets(tmp_path, ["e"]), sources=[_source("a", "chat"), stub],
+                    open_rows=lambda source: opened.append(source.name) or iter(()),
+                    domain_weights={"chat": 0.5, "math": 0.5})
+    assert opened == []
+    assert not any(getattr(s.row_to_prompt, "unknown_schema", False) for s in stock_sources.SOURCES)
