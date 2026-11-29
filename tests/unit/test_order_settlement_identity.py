@@ -31,7 +31,11 @@ def _settled() -> dict:
                         "3" * 64: _v("C", 900, ok=False), "4" * 64: _v("A", 7)})
     archives = _Archives()
     asyncio.run(_settler(records, archives).settle_once())
-    return {"archives": archives.written, "state": records.state}
+    # The per-hotkey token counts (2026-11-29) are the one key added since: the rest is pinned.
+    assert all("tokens_by_hotkey" in doc for doc in archives.written.values())
+    written = {work: {k: v for k, v in doc.items() if k != "tokens_by_hotkey"}
+               for work, doc in archives.written.items()}
+    return {"archives": written, "state": records.state}
 
 
 def test_settlement_of_an_existing_job_is_byte_identical():

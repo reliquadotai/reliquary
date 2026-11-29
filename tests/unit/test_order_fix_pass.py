@@ -532,6 +532,9 @@ def test_a_generation_order_settles_through_the_order_archives():
     assert asyncio.run(settler.settle_once()) == WORK
     archive = archives.written[WORK]
     assert archive["rewards_by_hotkey"] == pytest.approx({"A": 0.005, "B": 0.015})
+    # The per-hotkey token counts (2026-11-29) are the one key added since: the rest is pinned.
+    assert "tokens_by_hotkey" in archive
+    archive = {k: v for k, v in archive.items() if k != "tokens_by_hotkey"}
     digest = hashlib.sha256(json.dumps({"archive": archive, "state": records.state},
                                        sort_keys=True, separators=(",", ":")).encode()
                             ).hexdigest()
