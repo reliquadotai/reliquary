@@ -56,6 +56,9 @@ logger = logging.getLogger(__name__)
 ENDED = "ended"
 NOT_PRICED = "not_priced_by_auction"
 CONTRACTED_ELSEWHERE = "contracted_elsewhere"   # a contract still needs this coldkey's GPUs
+# A base task always samples at its leases' q (ruling R11): the registry fills these in when absent.
+BASE_AUDIT_Q = 0.02                                 # Q_MIN: the floor under every lease's q
+BASE_AUDIT_HOLD_SECONDS = 1800.0
 
 
 @dataclass(frozen=True, slots=True)

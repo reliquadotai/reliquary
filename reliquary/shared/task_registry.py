@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -273,6 +273,27 @@ def _validate_base(entry: TaskEntry) -> None:
         base_params(entry.params)
     except (TypeError, ValueError) as exc:
         raise RegistryError(f"task {entry.task_id!r}: {exc}") from exc
+    _base_audit(entry)
+
+
+def _base_audit(entry: TaskEntry) -> None:
+    """A base task samples at its leases' q (ruling R11): ``audit_q`` and ``audit_hold_seconds`` default to
+    ``BASE_AUDIT_Q`` and ``BASE_AUDIT_HOLD_SECONDS``; ``audit_q >= 1``, or a zero hold, is refused."""
+    from reliquary.corpus.base_order import BASE_AUDIT_HOLD_SECONDS, BASE_AUDIT_Q
+
+    defaults = {"audit_q": BASE_AUDIT_Q, "audit_hold_seconds": BASE_AUDIT_HOLD_SECONDS}
+    missing = {k: v for k, v in defaults.items() if k not in entry.params}
+    if missing:
+        if not isinstance(entry.params, MutableMapping):
+            raise RegistryError(f"task {entry.task_id!r}: a base order declares {', '.join(missing)}")
+        entry.params.update(missing)
+    try:
+        validate_audit_params(entry.params)
+    except ValueError as exc:
+        raise RegistryError(f"task {entry.task_id!r}: {exc}") from exc
+    # A zero hold under q < 1 is refused there.
+    if entry.params["audit_q"] >= 1.0:
+        raise RegistryError(f"task {entry.task_id!r}: a base order samples its audit (audit_q < 1)")
 
 
 def _validate_rl_start_pool(entry: TaskEntry, cap: float) -> None:

@@ -162,3 +162,64 @@ def test_finished_and_drained_base_job_ends_its_order():
     end_contracts(SimpleNamespace(auction=order))
     assert order.view()["ended"] is True
     end_contracts(SimpleNamespace(auction=order))                          # twice: harmless
+
+
+# -- ruling R11: a base task always samples at its leases' q -------------------------
+
+
+def test_bare_base_entry_gets_the_audit_defaults():
+    from reliquary.corpus.base_order import BASE_AUDIT_HOLD_SECONDS, BASE_AUDIT_Q
+    from reliquary.shared.task_registry import validate_entry
+    from tests.unit.test_base_order import _base_entry
+
+    entry = _base_entry()
+    validate_entry(entry)
+    assert entry.params["audit_q"] == BASE_AUDIT_Q == Q_MIN
+    assert entry.params["audit_hold_seconds"] == BASE_AUDIT_HOLD_SECONDS == 1800.0
+    # Declared values stand.
+    entry = _base_entry(audit_q=0.1, audit_hold_seconds=600)
+    validate_entry(entry)
+    assert entry.params["audit_q"] == 0.1 and entry.params["audit_hold_seconds"] == 600
+
+
+def test_base_entry_refuses_auditing_everything_or_no_hold():
+    import pytest
+
+    from reliquary.shared.task_registry import RegistryError, validate_entry
+    from tests.unit.test_base_order import _base_entry
+
+    with pytest.raises(RegistryError, match="audit_q < 1"):
+        validate_entry(_base_entry(audit_q=1))
+    with pytest.raises(RegistryError, match="audit_hold_seconds"):
+        validate_entry(_base_entry(audit_q=0.5, audit_hold_seconds=0))
+    with pytest.raises(RegistryError, match="audit_hold_seconds"):
+        validate_entry(_base_entry(audit_hold_seconds=0))
+
+
+def test_defaulted_base_entry_samples_at_lease_q():
+    from reliquary.shared.task_registry import validate_entry
+    from reliquary.validator.eval_control import _base_order_q
+    from tests.unit.test_base_order import _base_entry
+
+    entry = _base_entry()
+    validate_entry(entry)
+    params = AuditParams.from_params(entry.params)
+    assert params.q == Q_MIN
+    order, _, standing, _ = make_base_order(order_q=_base_order_q(entry.params), coldkey_of=lambda h: "ck")
+    new = order.admit(HK)
+    order.unreserve(new)
+    standing.audited("coldkey:ck", 1e9, clean=True)
+    trusted = order.admit(HK)
+    assert new.q == 1.0 and trusted.q == Q_MIN
+    # Enough arrivals at Q_MIN (1/q = 50) that the draw decides, not the slow-arrivals rule.
+    fresh = _pick(1, lambda s: not drawn(RAND, s, Q_MIN), start=10_000)[0]
+    sids = _pick(60, lambda s: True)
+    records = _Records({fresh: {**_rec(0), "lease_q": new.q},
+                        **{sid: {**_rec(0), "lease_q": trusted.q} for sid in sids}})
+    auditor = _judge(records, _States({HK: SAMPLED}), _Clock(T0 + 10), beacon=_Beacon(),
+                     params=params)
+    asyncio.run(auditor.judge_many([fresh, *sids]))
+    assert records.verdicts[fresh]["audited"] is True and "draw" not in records.verdicts[fresh]
+    hits = [sid for sid in sids if drawn(RAND, sid, Q_MIN)]
+    assert hits and all(records.verdicts[sid]["draw"]["q"] == Q_MIN for sid in hits)
+    assert all(sid not in records.verdicts for sid in sids if sid not in hits)   # undrawn: wait out the hold
