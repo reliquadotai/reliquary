@@ -55,6 +55,7 @@ DISAPPEAR_SECONDS = 900
 DISAPPEAR_RATE = 0.5
 REPLACEMENT_WINDOW_SECONDS = 1800
 PACE_SECONDS = 30                      # allowances move at most this often
+SHORT_TOUCH_SECONDS = 300              # a short mark is written again at most this often while it lasts
 TOPUP_AFTER_SECONDS = 900
 TOPUP_WINDOW_SECONDS = 120
 TAIL_SHARE = 0.02                      # an order's last share of slots: a lapsed prompt goes to two miners at once
@@ -267,6 +268,8 @@ class OrderContracts:
         self._outage_seen_at = -math.inf                    # the last pace that saw ``outage()`` (not saved)
         self._no_slot_seen_at = -math.inf                   # the last pace with no slot left to lease (not saved)
         self._idle: set[str] = set()                        # contracts that gave their reservation back (full)
+        self._short_marks: dict[str, float] = {}            # contract id -> its short mark's end, as written
+        self._shorts_checked = False                        # not saved: a restart clears the marks it left
         self._state_path = Path(state_path) if state_path is not None else None
         self._saved_at = 0.0
         self._dirty = False
@@ -746,6 +749,47 @@ class OrderContracts:
             if (covered >= DISAPPEAR_SECONDS - PACE_SECONDS and committed > 0
                     and sum(tokens for _, tokens in delivered) < DISAPPEAR_RATE * committed):
                 self._vanish(contract, now, "rate", served)
+        self._mark_shorts(now, held)
+
+    def _short(self, held: Mapping[str, int]) -> set[str]:
+        """The live, not idle contracts leasing fewer slots than they could (their allowance, bounded by the
+        order's free slots as in ``_commit``): under their contracted rate."""
+        free = self._free_slots(held)
+        short = set()
+        for contract in self._contracts:
+            if contract.state != "active" or contract.contract_id in self._idle or contract.allowance <= 0:
+                continue
+            own = min(contract.allowance, held.get(contract.hotkey, 0))
+            extra = contract.allowance - own if free is None else min(contract.allowance - own, free)
+            if free is not None:
+                free -= extra
+            if extra > 0:
+                short.add(contract.contract_id)
+        return short
+
+    def _mark_shorts(self, now: float, held: Mapping[str, int]) -> None:
+        """Contracts first: an operator under its rate on a contract is marked short in the standing (refreshed
+        while it lasts, expiring ``DISAPPEAR_SECONDS`` after), so no base order leases to it; the mark goes once
+        the contract is back at rate, idle or over."""
+        short = self._short(held)
+        for contract in self._contracts:
+            cid = contract.contract_id
+            if cid in short:
+                if self._short_marks.get(cid, -math.inf) < now + DISAPPEAR_SECONDS - SHORT_TOUCH_SECONDS:
+                    if self._mark_short(contract.operator, now + DISAPPEAR_SECONDS, cid):
+                        self._short_marks[cid] = now + DISAPPEAR_SECONDS
+            elif (cid in self._short_marks or not self._shorts_checked) and self._mark_short(
+                    contract.operator, 0.0, cid):
+                self._short_marks.pop(cid, None)
+        self._shorts_checked = True
+
+    def _mark_short(self, op: str, until: float, cid: str) -> bool:
+        try:
+            self._standing.mark_short(op, until, contract_id=cid)
+            return True
+        except Exception:                   # a standing write never stops a task
+            logger.exception("order contracts: short mark of %s not written", cid)
+            return False
 
     def _vanish(self, contract: Contract, now: float, why: str, served: Mapping[str, float] | None = None) -> None:
         """A disappearance: the contract ends at once (its held leases are left to expire) and its claim opens;
@@ -933,6 +977,7 @@ class OrderContracts:
                 if contract.state != "ended":
                     contract.state = "ended"
                     self._standing.release(contract.contract_id)
+            self._mark_shorts(self._clock(), {})
             self._phase = ENDED
             self._bids.clear()
             self._waitlist = []

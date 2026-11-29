@@ -56,7 +56,7 @@ def operator_id(hotkey: str, coldkey_of: Callable[[str], str | None] | None) -> 
 
 def _empty() -> dict:
     return {"ops": {}, "peaks": {}, "reserved": {}, "offers": {}, "posted": {}, "seen": {}, "busy": {},
-            "no_shows": {}}
+            "no_shows": {}, "short": {}}
 
 
 class Standing:
@@ -280,6 +280,32 @@ class Standing:
                    if row[1] == market and (op is None or row[0] == op)
                    and (hotkey is None or (len(row) > 3 and row[3] == hotkey)))
 
+    def held_by_hotkey(self, hotkey: str) -> int:
+        """Slots reserved by ``hotkey``'s live contracts over every market."""
+        return sum(row[2] for row in self._read()["reserved"].values() if len(row) > 3 and row[3] == hotkey)
+
+    # -- contracts first --
+    def mark_short(self, op: str, until: float, *, contract_id: str = "") -> None:
+        """``op`` is short on ``contract_id`` (a live contract delivering under its rate) until ``until``; an
+        ``until`` already past clears that mark. ``op`` stays short while any of its marks runs."""
+        now = self._clock()
+        if until <= now and contract_id not in (self._read().get("short") or {}).get(op, {}):
+            return
+        with self._write() as data:
+            book = data.setdefault("short", {})
+            marks = {cid: t for cid, t in book.get(op, {}).items() if float(t) > now and cid != contract_id}
+            if until > now:
+                marks[contract_id] = float(until)
+            if marks:
+                book[op] = marks
+            else:
+                book.pop(op, None)
+
+    def short(self, op: str, now: float | None = None) -> bool:
+        """A live contract of ``op`` delivers under its rate (a mark not expired)."""
+        now = self._clock() if now is None else now
+        return any(float(t) > now for t in ((self._read().get("short") or {}).get(op) or {}).values())
+
     # -- standing offers --
     def post_standing(self, hotkey: str, op: str, market: str, price: float, capacity: int, *,
                       issued_at: float | None = None) -> str | None:
@@ -322,6 +348,11 @@ class Standing:
 
     def standing_offers(self, market: str) -> dict[str, tuple[float, int]]:
         return {hk: (p, c) for hk, (p, c, _op) in self._read()["offers"].get(market, {}).items()}
+
+    def declared_capacity(self, hotkey: str) -> int | None:
+        """The largest capacity of ``hotkey``'s standing offers over every market; None without one."""
+        caps = [int(book[hotkey][1]) for book in self._read()["offers"].values() if hotkey in book]
+        return max(caps) if caps else None
 
 
 _shared: dict[str, Standing] = {}

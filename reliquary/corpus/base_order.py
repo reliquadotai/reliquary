@@ -10,6 +10,8 @@ as ``TokenAuction``:
   a ``DEAD_BAND`` around both marks. No audit card reachable (``backlog`` None): one lease per active coldkey.
 * **Sharing.** While the target is reached (recently), each active coldkey holds at most
   ``ceil(target / active coldkeys)``; within a coldkey, first come.
+* **Contracts first.** No lease to a coldkey a contract marks short (``Standing.short``), nor to a hotkey whose
+  contracts' reserved slots plus base leases reach its largest standing capacity: ``contracted_elsewhere``.
 * **Nothing committed.** No debt, no lapse charge, and no write to the standing (reliability, capacity and
   reservations are for contracts): only the auditor feeds the clean tokens behind q.
 """
@@ -53,6 +55,7 @@ logger = logging.getLogger(__name__)
 
 ENDED = "ended"
 NOT_PRICED = "not_priced_by_auction"
+CONTRACTED_ELSEWHERE = "contracted_elsewhere"   # a contract still needs this coldkey's GPUs
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,8 +212,15 @@ class BaseOrder:
 
     # -- leases -----------------------------------------------------------------
 
-    def _contract_refusal(self, hotkey: str, op: str) -> str | None:
-        """Why a coldkey a contract needs gets no base lease (contracts first); none yet."""
+    def _contract_refusal(self, hotkey: str, op: str, live: int) -> str | None:
+        """Contracts first: no base lease while a contract of the coldkey runs under its rate, nor past the
+        hotkey's largest standing capacity net of its contracts' reserved slots (``live``: its base leases out).
+        Reads the standing: outside this object's lock."""
+        if self._standing.short(op, self._clock()):
+            return CONTRACTED_ELSEWHERE
+        capacity = self._standing.declared_capacity(hotkey)
+        if capacity is not None and self._standing.held_by_hotkey(hotkey) + live >= capacity:
+            return CONTRACTED_ELSEWHERE
         return None
 
     def admit(self, hotkey: str) -> Terms | str:
@@ -225,7 +235,7 @@ class BaseOrder:
             seen = list(self._seen)
         ops = self._ops({hotkey, *held, *reserved, *seen})
         op = ops[hotkey]
-        refusal = self._contract_refusal(hotkey, op)
+        refusal = self._contract_refusal(hotkey, op, held.get(hotkey, 0) + reserved.get(hotkey, 0))
         if refusal is not None:
             return refusal
         with self._lock:
