@@ -237,7 +237,7 @@ class CorpusAuditor:
                  arrivals_covered: Callable[[], float | None] | None = None,
                  prefetch_rounds: bool = True, draw_job=None, slot_store=None,
                  operator_of: Callable[[str], str | None] | None = None, standing=None) -> None:
-        # A contract order's `Standing` (``corpus.miner_standing``): each audited verdict feeds its operator's
+        # A contract or base order's `Standing` (``corpus.miner_standing``): each audited verdict feeds its operator's
         # clean tokens, the trust its next leases' audit share (``lease_q``) is drawn from. None: not fed.
         self._standing = standing
         # A hotkey's chain operator (its registration's coldkey), None when unknown: the stake, the guards that
@@ -1855,9 +1855,9 @@ class CorpusAuditor:
             outcomes[k] = outcome[0]
 
     def _feed_standing(self, clean: Mapping[str, float], failed=()) -> None:
-        """A contract order's audits into its operators' standing: the tokens of the audited passes this process wrote
-        (each once), and a confirmed failure, which resets the operator's clean count. A standing write never stops
-        judging."""
+        """A contract or base order's audits into its operators' standing (``Standing.audited`` only): the tokens of
+        the audited passes this process wrote (each once), and a confirmed failure, which resets the operator's clean
+        count. A standing write never stops judging."""
         standing = getattr(self, "_standing", None)
         if standing is None:
             return

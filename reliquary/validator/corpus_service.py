@@ -157,10 +157,36 @@ async def _off_loop(auction, fn, *args, **kwargs):
     return fn(*args, **kwargs)
 
 
+# Base orders ending off the event loop: held until done.
+_ENDING: set[asyncio.Task] = set()
+
+
+def _end_base(order) -> None:
+    """A base order stops leasing (``BaseOrder.end``, which writes its state): off the event loop when called on it."""
+    def end() -> None:
+        try:
+            order.end()
+        except Exception:
+            logger.exception("base order of a retired job not ended")
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        end()                           # a worker thread (a finished job's close) or no loop
+        return
+    task = loop.create_task(_off_loop(order, end))
+    _ENDING.add(task)
+    task.add_done_callback(_ENDING.discard)
+
+
 def end_contracts(router) -> None:
     """A job priced by contract is over (retired, cancelled, finished): its contracts end and give their
-    reservations back (``OrderContracts.end``). Nothing for any other job."""
+    reservations back (``OrderContracts.end``). A base order stops leasing (``BaseOrder.end``). Nothing for any
+    other job."""
     auction = getattr(router, "auction", None)
+    if _is_base(auction):
+        _end_base(auction)
+        return
     if not _priced_by_contract(auction):
         return
     from reliquary.corpus.order_contracts import ENDED

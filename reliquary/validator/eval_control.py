@@ -2545,6 +2545,32 @@ def _contract_standing(entry):
     return shared_standing() if contract else None
 
 
+def _is_base_entry(entry) -> bool:
+    from reliquary.corpus.token_auction import PRICING_BASE, pricing_mode
+
+    try:
+        return pricing_mode(getattr(entry, "params", None)) == PRICING_BASE
+    except ValueError:
+        return False
+
+
+def _audited_standing(entry):
+    """The shared `Standing` an order's audited verdicts feed: a contract order's, and a base order's (its clean
+    tokens only, design 2026-11-29 section 9); None for any other."""
+    from reliquary.corpus.miner_standing import shared_standing
+
+    if _contract_standing(entry) is not None or _is_base_entry(entry):
+        return shared_standing()
+    return None
+
+
+def _base_order_q(params) -> float:
+    """A base order's audit share floor: its ``audit_q``, never under ``Q_MIN`` (absent: ``Q_MIN``)."""
+    from reliquary.corpus.miner_standing import Q_MIN
+
+    return max(Q_MIN, float((params or {}).get("audit_q") or Q_MIN))
+
+
 def _contract_outstanding(w, entry, job_id: str, operator_of):
     """A contract order's debts not taken yet, per coldkey: from its contracts in this process, else from their
     saved state (a judge running apart from the order control); None for any other order: its archives list no
@@ -2622,7 +2648,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         job=job, job_store=job_store, reopen_slots=is_eval_source(job.prompt_source) or has_draw(job),
         draw_job=job if has_draw(job) else None, operator_of=operator_of, remote=remote,
         arrivals_covered=arrivals_covered, threads=threads, retry_reopens=retry_reopens,
-        restores_scored=restores_scored, standing=_contract_standing(entry))
+        restores_scored=restores_scored, standing=_audited_standing(entry))
     w.settler.on_window = w.miners.window
     w.settler.on_read = on_read
     # The stake weighs a record's prompt as the settler pays it (`corpus_periods.work_value`).
@@ -2774,7 +2800,11 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                 contract = pricing_mode(params) == PRICING_CONTRACT
             except ValueError:
                 contract = False                                # ``job_auction`` logs and refuses it
-            if not contract:
+            if _is_base_entry(w.entry):
+                # Its leases carry their coldkey's audit share (``lease_q``); no contract to shadow.
+                w.auction = job_auction(params, backlog=backlog, state_path=state_path_for(job_id), job=job,
+                                        coldkey_of=operator_of, order_q=_base_order_q(params))
+            elif not contract:
                 w.auction = job_auction(params, backlog=backlog, state_path=state_path_for(job_id), job=job)
                 _shadow_of(w, job_id, params, job)
             else:
