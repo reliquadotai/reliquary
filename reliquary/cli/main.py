@@ -2967,6 +2967,24 @@ def base_stock_list(out: str = typer.Argument(..., help="A built stock directory
     typer.echo(json.dumps(manifest, indent=1))
 
 
+@base_stock_app.command("export")
+def base_stock_export(
+    job_ids: list[str] = typer.Argument(..., help="The base jobs to snapshot"),
+    stock: str = typer.Option(..., "--stock", help="The stock directory holding the jobs' shards"),
+    out: str = typer.Option(..., "--out", help="An empty directory for the snapshot"),
+) -> None:
+    """Grade every record of the jobs and write all.jsonl, filtered.jsonl and stats.json."""
+    from reliquary.base_task.export import export_snapshot
+
+    try:
+        stats = asyncio.run(export_snapshot(job_ids, Path(out), stock=Path(stock)))
+    except (ValueError, FileExistsError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps({k: stats[k] for k in ("records", "truncated", "correct", "filtered",
+                                                 "duplicates_dropped", "ungraded")}))
+
+
 sandbox_app = typer.Typer(help="Signed-episode sandboxes (reliquary-sandbox machines)")
 sandbox_machines_app = typer.Typer(help="The machine directory in R2")
 sandbox_app.add_typer(sandbox_machines_app, name="machines")

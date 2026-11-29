@@ -256,6 +256,14 @@ def _last_boxed(text: str) -> str | None:
 _MCQ_LETTER = re.compile(r"(?:Answer\s*(?:is)?\s*:?\s*|Best Answer is\s*)\(?\**([A-J])\b")
 
 
+def mcq_letter(text: str) -> str | None:
+    """The option letter a reply settles on: its last ``\\boxed{X}``, else its last "Answer: X"."""
+    boxed = _last_boxed(text)
+    letters = ([boxed.strip("() *")] if boxed and len(boxed.strip("() *")) == 1 else
+               _MCQ_LETTER.findall(text))
+    return letters[-1] if letters and letters[-1] in "ABCDEFGHIJ" else None
+
+
 def _science_prompt(row: Mapping) -> str | None:
     # Some rows hold "\x08oxed" for "\boxed" (a JSON "\b" escape).
     prompt = _first_user_turn(row.get("messages"))
@@ -269,11 +277,7 @@ def nemotron_science_mcq(row: Mapping):
     prompt = _science_prompt(row)
     if prompt is None:
         return None
-    answer = _last_assistant(row.get("messages")) or ""
-    boxed = _last_boxed(answer)
-    letters = ([boxed.strip("() *")] if boxed and len(boxed.strip("() *")) == 1 else
-               _MCQ_LETTER.findall(answer))
-    letter = letters[-1] if letters and letters[-1] in "ABCDEFGHIJ" else None
+    letter = mcq_letter(_last_assistant(row.get("messages")) or "")
     return prompt, (None if letter is None else {"answer": letter, "kind": "mcq",
                                                   "origin": "dataset generator"})
 
@@ -428,6 +432,7 @@ __all__ = [
     "StockSource",
     "check_sources",
     "exclusion_of",
+    "mcq_letter",
     "stream_hf_rows",
     "unknown_schema",
 ]
