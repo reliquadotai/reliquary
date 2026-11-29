@@ -860,6 +860,9 @@ class WeightOnlyValidator:
             logger.error("payout hotkey %s is the subnet owner's (its coldkey): the chain keeps its "
                          "incentive; its share burns", _hotkey)
             return None, 0.0
+        if not isinstance(held_by, str) or not held_by:
+            logger.error("payout hotkey %s coldkey is unavailable in the current metagraph; its share burns", _hotkey)
+            return None, 0.0
         return int(uid), fraction
 
     @staticmethod

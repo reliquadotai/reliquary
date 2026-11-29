@@ -183,6 +183,15 @@ async def test_a_collector_held_by_the_owners_coldkey_lets_its_part_burn():
     assert "subnet owner" in _errors(logger)
 
 
+@pytest.mark.parametrize("collector_cold", [None, "", 42])
+async def test_a_collector_without_proven_custody_lets_its_part_burn(collector_cold):
+    with _logged() as logger:
+        vector = await _vector({"alice": 0.4}, hotkey=COLLECTOR, tiers=((1_000, 1.0),),
+                               meta=_meta(collector_cold=collector_cold))
+    assert vector == {10: 0.4, 42: pytest.approx(0.6)}
+    assert "coldkey is unavailable" in _errors(logger)
+
+
 async def test_the_owner_hotkey_itself_is_never_the_collector():
     import reliquary.constants as C
     from reliquary.validator.weight_only import WeightOnlyValidator
