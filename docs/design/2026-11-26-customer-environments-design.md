@@ -246,7 +246,8 @@ later choice: one path for everything, at the cost of a round trip per group.
 | platform orders on a customer env: batch and eval quotes from `order-sets`, RL environments with settings | reliquary-platform `feat/customer-environments` | done (contract tests), not deployed |
 | scored batch rows | an eval order on the env | done: every sample with its score (`graded.parquet`), all audited |
 | batch `filter`/`annotate` at a partial audit | orders delivery | **open**: no platform order declares a job filter today, on any env; needs `CreateJob.filter` and a customer-env `job_grader` |
-| agentic customer images on the gateways | reliquary-sandbox | **open** (refused today as `agentic_not_supported`) |
+| agentic customer versions: in-box runner, task declarations, examples as episodes | `customer_env/episode.py`, `worker.py` `declare`, `qualify.py` | done (`2026-11-29-agentic-customer-envs.md`); needs a local gateway as the qualifier's `episodes`, else still refused `agentic_not_supported` |
+| agentic customer images on the gateways | reliquary-sandbox | **open**: the generic in-box entry and the image pull |
 
 Verified: unit tests (`tests/unit/test_customer_env_*.py`, `test_order_reference_graders.py`) and a Docker run
 (`RELIQUARY_DOCKER_TESTS=1 pytest tests/unit/test_customer_env_docker.py`, runc here; gVisor to run on the reward

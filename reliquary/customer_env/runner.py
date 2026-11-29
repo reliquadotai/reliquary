@@ -172,6 +172,17 @@ class RewardClient:
             if offset >= int(response["total"]) or offset >= max_rows:
                 return rows, refused
 
+    def declare_all(self, *, page: int = 1000, max_rows: int = 1_000_000) -> tuple[list[dict], list[dict]]:
+        """An agentic version's task declarations (``episode.declaration``) and the tasks it refused."""
+        tasks, refused, offset = [], [], 0
+        while True:
+            response = self._ok(self._worker.request({"op": "declare", "offset": offset, "limit": page}, 600.0))
+            tasks += response["tasks"]
+            refused += response["refused"]
+            offset += page
+            if offset >= int(response["total"]) or offset >= max_rows:
+                return tasks, refused
+
     @property
     def provenance(self) -> dict | None:
         return self._worker.provenance

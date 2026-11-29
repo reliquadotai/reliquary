@@ -31,6 +31,15 @@ class FakeBackend:
     def freeze(self, task):
         return {"key": task.key, "system": None, "prompt": task.prompt, "prompt_sha256": digest(None, task.prompt)}
 
+    def declare(self, task, index):
+        if task.key == "tools":
+            raise ValueError("LLM judges are not served")
+        turns = [{"role": "user", "content": task.prompt}]
+        return {"key": task.key, "index": index, "name": None, "messages": turns,
+                "prompt_sha256": digest(None, task.prompt), "workdir": "/app", "resources": {}, "timeout": {},
+                "artifacts": [], "runtime_env": {}, "task_hash": "h" + task.key,
+                "content_sha256": hashlib.sha256(f"{task.key}|{index}".encode()).hexdigest()}
+
     def score(self, key, prompt_sha256, answer):
         task = next((t for t in self._tasks if t.key == key), None)
         if task is None or digest(None, task.prompt) != prompt_sha256:

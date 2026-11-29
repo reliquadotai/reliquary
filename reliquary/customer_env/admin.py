@@ -6,6 +6,8 @@ host does) and never runs a customer's code (the reward host does).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 from dataclasses import dataclass
@@ -37,6 +39,14 @@ class Visibility(BaseModel):
     account: str = Field(min_length=1, max_length=128)
     public: bool | None = None
     listed: bool | None = None
+
+
+class EpisodeFiles(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    env_id: str = Field(min_length=1, max_length=300)
+
+
+MAX_EPISODE_FILES_BYTES = 64 * 1024 * 1024
 
 
 class OrderSets(BaseModel):
@@ -84,12 +94,13 @@ class CustomerEnvs:
 
 def from_environment() -> CustomerEnvs | None:
     """``RELIQUARY_CUSTOMER_ENV_DB``, ``RELIQUARY_BUILDER_URL`` and ``RELIQUARY_REWARD_HOST_URL`` (with the
-    client certificate of ``scoring.from_environment``), or None: the routes then answer 503."""
+    client certificate of ``scoring.from_environment``), or None: the routes then answer 503.
+    ``RELIQUARY_REWARD_HOST_EPISODES=1``: the reward host plays agentic examples (``host --episodes``)."""
     db, builder_url = os.environ.get("RELIQUARY_CUSTOMER_ENV_DB"), os.environ.get("RELIQUARY_BUILDER_URL")
     reward_url = os.environ.get("RELIQUARY_REWARD_HOST_URL")
     if not (db and builder_url and reward_url):
         return None
-    from reliquary.customer_env.host import RemoteBuilder, RemoteRewardClient
+    from reliquary.customer_env.host import RemoteBuilder, RemoteEpisodes, RemoteRewardClient
     from reliquary.customer_env.qualify import Qualifier
 
     cert = (os.environ.get("RELIQUARY_REWARD_HOST_CLIENT_CERT"), os.environ.get("RELIQUARY_REWARD_HOST_CLIENT_KEY"))
@@ -97,8 +108,12 @@ def from_environment() -> CustomerEnvs | None:
     registry = Registry(db)
     builder = RemoteBuilder(builder_url, cert=tls["cert"], verify=tls["ca"] or True)
 
+    # Agentic versions qualify on the reward host's local gateway, when it serves one.
+    episodes = (RemoteEpisodes(reward_url, **tls) if os.environ.get("RELIQUARY_REWARD_HOST_EPISODES") == "1"
+                else None)
+
     def make_qualifier(read_object, store):
-        return Qualifier(registry, read_object=read_object, builder=builder, store=store,
+        return Qualifier(registry, read_object=read_object, builder=builder, store=store, episodes=episodes,
                          open_worker=lambda image: RemoteRewardClient(reward_url, image, fresh=True, **tls))
 
     return CustomerEnvs(registry, make_qualifier)
@@ -179,6 +194,33 @@ def add_routes(router: APIRouter, envs: CustomerEnvs | None, *, deliveries, eval
         except ValueError as exc:
             raise HTTPException(409, str(exc)[:500]) from None
 
+    @router.post("/customer-envs/episode-files")
+    async def episode_files(body: EpisodeFiles) -> dict:
+        """A qualified agentic version's frozen files, as its order's gateways serve them
+        (``reliquary_sandbox.customer_versions``): its public record and ``tasks.jsonl``, checked here."""
+        import hashlib
+
+        from reliquary.customer_env.registry import subnet_key
+
+        envs_ = need()
+        try:
+            env = parse_env_id(body.env_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        record = envs_.registry.get(str(env))
+        if record is None:
+            raise HTTPException(404, "customer_env_unknown")
+        if record.status != "qualified" or record.kind != "agentic":
+            raise HTTPException(409, "customer_env_not_agentic: only a qualified agentic version has episode files")
+        record_body = await eval_store.get_bytes(subnet_key(env, "record.json"))
+        tasks = await eval_store.get_bytes(subnet_key(env, "tasks.jsonl"))
+        if record_body is None or tasks is None or hashlib.sha256(tasks).hexdigest() != record.prompt_set["sha256"]:
+            raise HTTPException(503, "customer_env_tasks_unavailable")
+        if len(tasks) + len(record_body) > MAX_EPISODE_FILES_BYTES:
+            raise HTTPException(413, "customer_env_tasks_too_large")
+        return {"env_id": record.env_id, "image": record.image_digest, "tasks_sha256": record.prompt_set["sha256"],
+                "record": json.loads(record_body), "tasks_jsonl": tasks.decode("utf-8")}
+
     def _record(raw: str):
         envs_ = need()
         try:
@@ -211,6 +253,8 @@ def add_routes(router: APIRouter, envs: CustomerEnvs | None, *, deliveries, eval
         envs_ = need()
         try:
             record = resolve(envs_.registry, body.env_id, account=body.account, product=body.purpose)
+            if record.kind == "agentic":
+                return await agentic_order_set(record, eval_store, start=body.start, end=body.end)
             rows = orders.select(await orders.read_rows(eval_store, record.env_id, record.prompt_set["sha256"]),
                                  body.start, body.end)
         except ValueError as exc:
@@ -233,6 +277,45 @@ def add_routes(router: APIRouter, envs: CustomerEnvs | None, *, deliveries, eval
                 errors_sink=_SubnetErrors(eval_store))
         except uploads.UploadRefused as exc:
             raise HTTPException(422, str(exc)[:500]) from None
+
+
+async def agentic_order_set(record, store, *, start: int | None, end: int | None) -> dict:
+    """An evaluation's set on an agentic version: references to its frozen tasks ``[start, end)``, published to the
+    subnet bucket (idempotent: the same range is the same set), and what its episode must pin. ValueError when the
+    version's frozen tasks are missing or changed."""
+    import asyncio
+    import tempfile
+    from pathlib import Path
+
+    from reliquary.customer_env import parse_env_id
+    from reliquary.customer_env.episode_source import CustomerEpisodeSource, gateway_env_package
+    from reliquary.customer_env.registry import subnet_key
+    from reliquary.eval.sets import build_source_set
+    from reliquary.eval.storage import publish_set
+
+    env = parse_env_id(record.env_id)
+    record_body = await store.get_bytes(subnet_key(env, "record.json"))
+    tasks_body = await store.get_bytes(subnet_key(env, "tasks.jsonl"))
+    if record_body is None or tasks_body is None:
+        raise ValueError("customer_env_tasks_unavailable: the frozen tasks are missing")
+    source = CustomerEpisodeSource(record.env_id, json.loads(record_body), tasks_body,
+                                   env_package=gateway_env_package())
+    low, high = start or 0, len(source) if end is None else end
+    if not 0 <= low < high <= len(source):
+        raise ValueError(f"rows_out_of_range: rows [{low}, {high}) of {len(source)}")
+    set_id = f"cust-{hashlib.sha256(record.env_id.encode()).hexdigest()[:16]}-r{low}-n{high - low}"
+    with tempfile.TemporaryDirectory(prefix="customer-set-") as tmp:
+        out = Path(tmp) / "set"
+        card = await asyncio.to_thread(
+            build_source_set, record.env_id, out=out, start=low, count=high - low, set_id=set_id,
+            open_bridged=lambda *_: source, clock=lambda: float(record.qualified_at or record.created_at))
+        await publish_set(out, platform=None, subnet=store)
+    return {"schema": "reliquary/customer-env-episode-set/v1", "set_id": card["set_id"], "count": card["count"],
+            "episode": {"env": {"package": "customer", "version": source.tasks_sha256, "split": source.split,
+                                "num_images": 1},
+                        "customer": {"env_id": record.env_id, "tasks_sha256": source.tasks_sha256,
+                                     "image": source.image},
+                        "sandbox": {"env": "customer", "env_package": source.identity}}}
 
 
 class _SubnetErrors:

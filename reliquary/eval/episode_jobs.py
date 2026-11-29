@@ -133,9 +133,27 @@ def eval_job_source(*, job_id, eval_set, prompt_count, prompt_start, renderer_id
     return source.name, count, set_contract_environment(card), seed
 
 
+def _refuse_customer_disagreeing_with_set(card, episode, env):
+    """A customer version's episode plays the version the set was frozen from: its tasks, its image and the
+    gateway entry's identity."""
+    frozen = card["customer"]
+    pinned = episode.get("customer") if isinstance(episode.get("customer"), dict) else {}
+    sandbox = episode.get("sandbox") if isinstance(episode.get("sandbox"), dict) else {}
+    if env.get("package") != "customer" or env.get("version") != frozen["tasks_sha256"]:
+        raise ValueError("a customer version's episode names package 'customer' at the sha256 of its tasks")
+    if {k: pinned.get(k) for k in ("env_id", "tasks_sha256", "image")} != \
+            {k: frozen[k] for k in ("env_id", "tasks_sha256", "image")}:
+        raise ValueError("the episode's customer version (id, tasks, image) is not the one the set was frozen from")
+    if sandbox.get("env") != "customer" or sandbox.get("env_package") != frozen["env_package"]:
+        raise ValueError(f"the set was frozen from {frozen['env_package']!r}, the episode pins "
+                         f"{sandbox.get('env_package')!r}")
+
+
 def _refuse_bridge_disagreeing_with_set(card, episode, env):
     """A bridged eval env's episode serves the set's package, at the identity, options and
     image lock the set was frozen from."""
+    if card.get("customer") is not None:
+        return _refuse_customer_disagreeing_with_set(card, episode, env)
     bridge, frozen = episode.get("bridge"), card.get("bridge") or {}
     sandbox = episode.get("sandbox") if isinstance(episode.get("sandbox"), dict) else {}
     if env.get("package") != card["source"]:

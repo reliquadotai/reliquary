@@ -7,6 +7,8 @@ It speaks JSON lines on stdin/stdout (the container has no network) and holds th
   prompt_sha256}], "refused": [{key, reason}]}`` (``name``: the task's own name, for the customer's examples)
 * ``{"op": "score", "items": [{key, prompt_sha256, answer}]}`` -> ``{"ok": true, "results": [{"score": x} |
   {"error": "source_drift" | "timeout" | "grader_error: ..."}]}``
+* ``{"op": "declare", "offset": 0, "limit": 1000}`` (an agentic version) -> ``{"ok": true, "total", "tasks":
+  [episode.declaration], "refused": [{key, reason}]}``
 
 A request it cannot read answers ``{"ok": false, "error": ...}``. This module imports only the standard library
 and ``reliquary.eval.verifiers_source``: the image installs reliquary without its dependencies.
@@ -31,6 +33,7 @@ class Backend(Protocol):
     def freeze(self, task) -> dict: ...  # {key, system, prompt, prompt_sha256}, or ValueError
     def refusal(self, task) -> str | None: ...
     def score(self, key: str, prompt_sha256: str, answer: str) -> float: ...
+    def declare(self, task, index: int) -> dict: ...  # episode.declaration, or ValueError
 
 
 class VerifiersBackend:
@@ -64,6 +67,11 @@ class VerifiersBackend:
 
     def score(self, key: str, prompt_sha256: str, answer: str) -> float:
         return self._scorer.score(self._taskset, self._args, key, prompt_sha256, answer)
+
+    def declare(self, task, index: int) -> dict:
+        from reliquary.customer_env.episode import declaration
+
+        return declaration(task, index)
 
 
 def _is_timeout(exc: BaseException) -> bool:
@@ -106,6 +114,19 @@ def _freeze(backend: Backend, offset: Any, limit: Any) -> dict:
     return {"ok": True, "total": len(tasks), "rows": rows, "refused": refused}
 
 
+def _declare(backend: Backend, offset: Any, limit: Any) -> dict:
+    if not isinstance(offset, int) or not isinstance(limit, int) or offset < 0 or not 0 < limit <= MAX_FREEZE_ROWS:
+        return {"ok": False, "error": f"declare takes offset >= 0 and 0 < limit <= {MAX_FREEZE_ROWS}"}
+    tasks = backend.tasks()
+    declared, refused = [], []
+    for index, task in enumerate(tasks[offset:offset + limit], start=offset):
+        try:
+            declared.append(backend.declare(task, index))
+        except ValueError as exc:
+            refused.append({"key": str(getattr(task, "key", "?")), "reason": str(exc)[:300]})
+    return {"ok": True, "total": len(tasks), "tasks": declared, "refused": refused}
+
+
 def handle(backend: Backend, request: Any) -> dict:
     if not isinstance(request, dict):
         return {"ok": False, "error": "a request is a JSON object"}
@@ -114,6 +135,8 @@ def handle(backend: Backend, request: Any) -> dict:
         return {"ok": True, "provenance": backend.provenance()}
     if op == "freeze":
         return _freeze(backend, request.get("offset", 0), request.get("limit"))
+    if op == "declare":
+        return _declare(backend, request.get("offset", 0), request.get("limit"))
     if op == "score":
         items = request.get("items")
         if not isinstance(items, list) or not 0 < len(items) <= MAX_SCORE_ITEMS:
