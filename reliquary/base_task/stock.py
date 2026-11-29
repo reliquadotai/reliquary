@@ -6,8 +6,8 @@ dedup (sha256 of the case- and space-folded text) and the near dedup (MinHash, 1
 permutations, Jaccard >= 0.8). Filters run before the dedup indexes see a row, so a
 dropped row never shadows a clean copy of it. First occurrence wins, in table order.
 
-The kept prompts are sampled to the domain weights (the whole stock shrinks when a
-domain runs short, so the weights hold), shuffled, split by verifiability (a
+The kept prompts are sampled to the domain weights (a short domain gives all its rows
+and its missing share is spread over the others by weight), shuffled, split by verifiability (a
 reference answer or tests: n = 4; none: n = 1) and written as eval sets of at most
 ``shard_size`` prompts. References go to ``grading.jsonl`` only, never to miners.
 """
@@ -230,13 +230,12 @@ def _collect(sources, open_rows, overlap: _EvalOverlap, dropped: dict[str, int])
 
 def _sample(sources, kept, total: int, domain_weights, rng: random.Random) -> list[_Prompt]:
     available = {d: sum(len(kept[s.name]) for s in sources if s.domain == d) for d in domain_weights}
-    # The largest stock the weights allow, no larger than asked.
-    feasible = min([total] + [math.floor(available[d] / w + 1e-9)
-                              for d, w in domain_weights.items() if w > 0])
-    if feasible <= 0:
-        short = [d for d in domain_weights if available[d] == 0]
-        raise ValueError(f"no prompt left in domain(s) {short}")
-    targets = _apportion(feasible, domain_weights)
+    # A short domain gives all it has; its missing share goes to the others in
+    # proportion to their weights (ruling R13). Only running out of rows shrinks the stock.
+    total = min(total, sum(available.values()))
+    if total <= 0:
+        raise ValueError("no prompt left in any domain")
+    targets = _fill(total, domain_weights, available)
     chosen: list[_Prompt] = []
     for domain, target in targets.items():
         members = [s for s in sources if s.domain == domain]
@@ -332,7 +331,8 @@ def build_stock(out: Path, *, total: int, seed: int, eval_sets: Path,
     manifest = {
         "schema": MANIFEST_SCHEMA, "seed": seed, "requested_total": total,
         "total": len(chosen), "shard_size": shard_size, "created_at": created_at,
-        "domain_weights": dict(domain_weights),
+        "domain_weights": {d: {"requested": w, "actual": round(domains.get(d, 0) / len(chosen), 6)}
+                           for d, w in domain_weights.items()},
         "sources": {s.name: {"hf_repo": s.hf_repo, "config": s.config, "split": s.split,
                              "domain": s.domain, "licence": s.licence,
                              "verifiable": s.verifiable, "weight": s.weight} for s in sources},

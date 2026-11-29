@@ -158,13 +158,27 @@ def test_weights_respected_within_2pct(tmp_path):
     assert manifest["counts"]["domains"] == counts
 
 
-def test_short_domain_scales_the_stock_down(tmp_path):
+def test_short_domain_share_spread_over_the_others(tmp_path):
     sources, rows, weights = _seven_domain_setup(per_source=400)
     rows["tools-0"], rows["tools-1"] = rows["tools-0"][:10], rows["tools-1"][:10]  # 20 tools rows
     cards = _build(tmp_path, sources, rows, total=1000, weights=weights)
-    assert sum(card["count"] for card in cards) == 500  # 20 / 0.04
+    counts: dict[str, int] = {}
+    for card in cards:
+        for domain, count in card["domains"].items():
+            counts[domain] = counts.get(domain, 0) + count
+    assert sum(counts.values()) == 1000  # the total is still met
+    assert counts["tools"] == 20  # all the short domain has
+    # The missing 20 go to the others in proportion to their weights.
+    rest = 1 - weights["tools"]
+    for domain, weight in weights.items():
+        if domain != "tools":
+            assert abs(counts[domain] - 1000 * weight / rest * (1 - 20 / 1000)) <= 1, domain
     manifest = json.loads((tmp_path / "stock" / "manifest.json").read_text())
-    assert manifest["requested_total"] == 1000 and manifest["total"] == 500
+    assert manifest["requested_total"] == 1000 and manifest["total"] == 1000
+    recorded = manifest["domain_weights"]
+    assert recorded["tools"] == {"requested": 0.04, "actual": 0.02}
+    assert recorded["chat"]["requested"] == 0.30
+    assert abs(recorded["chat"]["actual"] - counts["chat"] / 1000) < 1e-6
 
 
 def test_shards_are_valid_eval_sets(tmp_path, monkeypatch):
