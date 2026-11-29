@@ -148,6 +148,12 @@ About 5.5M unique prompts, about 47 % verifiable:
 - **Overflow** (decided): when orders would need more than the 90 %, the surplus is paid manually by us out of the
   orders' revenue, outside the weights. The validator records per hotkey what the clamp cut (the manual payout list).
 - An epoch with no validated tokens burns its 10 %.
+- **With grizz's J+2** (#595 ledger, #597 payer, #598 collector routing): customer orders may move to the
+  `collector` payout rail (no weight; paid by `reliquary ledger pay` from the collector at J+2). Their tokens still
+  count in the 10 % split, which stays on the weights. That rail is the "overflow paid out of order revenue". The
+  unpaid share that #598 routes to the collector becomes 1 − 0.10 − the weight-paid tasks' total. The 10 % term
+  changes the weight schedule that #595's reconciliation pins (`_period_weights` + `_replay_ema`), so that test
+  moves with it, and period archives must carry per-hotkey output tokens on every rail.
 - The rest of the 90 % that orders do not use burns (or goes to grizz's collector routing).
 - The split runs with the period archives; each archive records each hotkey's weighted tokens and its 10 % amount.
 
