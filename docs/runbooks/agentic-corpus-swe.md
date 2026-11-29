@@ -209,6 +209,7 @@ capacity.
 | `RELIQUARY_SANDBOX_CORPUS_QUOTA` | 1 | the corpus quota (step 4b): sessions per hotkey follow its demand within its fair share of the fleet; 0 = the fixed live caps |
 | `RELIQUARY_SANDBOX_QUOTA_MAX_LIVE_PER_HOTKEY` | 0 (the fleet's capacity) | with the quota: the safety ceiling of a hotkey's live sessions (0 or a positive integer) |
 | `RELIQUARY_SANDBOX_QUOTA_MAX_LIVE_PER_HOTKEY_JOB` | 0 (the fleet's capacity) | with the quota: the safety ceiling of a hotkey's live sessions on one job (0 or a positive integer) |
+| `RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR` | unset (no customer version) | a gateway's setting, read by the qualifier's local gateway (`customer_env.local_episodes`): the frozen files of the customer agentic versions it serves (reliquary-sandbox `docs/deployment.md`, customer env versions) |
 
 Fixed (not settings): one live session per (hotkey, prompt); a machine silent 60 s is
 drained; heartbeat summaries are written to R2 at most once a minute, each write bounded
