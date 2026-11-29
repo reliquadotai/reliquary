@@ -44,10 +44,11 @@ def test_a_declaration_freezes_the_prompt_and_what_the_sandbox_needs():
     assert declaration(task(prompt="Fix it."), 3)["content_sha256"] != d["content_sha256"]
 
 
-def test_the_system_prompt_leads_and_the_prompt_ends_with_the_user():
-    assert messages(task(system_prompt="You are in /app.")) == [
-        {"role": "system", "content": "You are in /app."}, {"role": "user", "content": "Fix the failing test."}]
-    with pytest.raises(NotServed, match="user turn"):
+def test_the_prompt_is_one_user_turn():
+    assert messages(task(prompt=[{"role": "user", "content": "Fix it."}])) == [{"role": "user", "content": "Fix it."}]
+    with pytest.raises(NotServed, match="system prompt"):
+        messages(task(system_prompt="You are in /app."))
+    with pytest.raises(NotServed, match="one user turn"):
         messages(task(prompt=[{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]))
 
 
@@ -55,7 +56,7 @@ def test_the_system_prompt_leads_and_the_prompt_ends_with_the_user():
     ({"image": "python:3.12"}, "its own image"),
     ({"resources": Model(cpu=1.0, memory=1.0, gpu="A100", disk=None)}, "GPU"),
     ({"prompt": None}, "no prompt"),
-    ({"prompt": [{"role": "user", "content": [{"type": "image_url"}]}]}, "not text"),
+    ({"prompt": [{"role": "user", "content": [{"type": "image_url"}]}]}, "user turn of text"),
 ])
 def test_a_task_the_sandbox_cannot_serve_is_refused(change, reason):
     with pytest.raises(NotServed, match=reason):

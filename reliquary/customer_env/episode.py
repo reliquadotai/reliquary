@@ -40,28 +40,22 @@ def _text(value: Any) -> str | None:
 
 
 def messages(task) -> list[dict]:
-    """The task's prompt as text turns (an optional system turn first), or NotServed."""
+    """The task's prompt as the one user turn an episode starts with (the agent's harness adds its own system
+    part), or NotServed."""
     data = task.data
-    out = []
-    system = getattr(data, "system_prompt", None)
-    if system is not None:
-        if not _text(system):
-            raise NotServed("its system prompt is not text")
-        out.append({"role": "system", "content": system})
+    if getattr(data, "system_prompt", None) is not None:
+        raise NotServed("an agentic task's prompt is one user turn: it has a system prompt")
     prompt = data.prompt
-    if isinstance(prompt, str):
-        prompt = [{"role": "user", "content": prompt}]
-    if not isinstance(prompt, list) or not prompt:
-        raise NotServed("it has no prompt")
-    for message in prompt:
+    if isinstance(prompt, list) and len(prompt) == 1:
+        message = prompt[0]
         role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
-        content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
-        if role not in ("system", "user", "assistant") or not _text(content):
-            raise NotServed("its prompt is not text turns")
-        out.append({"role": role, "content": content})
-    if out[-1]["role"] != "user":
-        raise NotServed("its prompt does not end with a user turn")
-    return out
+        prompt = (message.get("content") if isinstance(message, dict) else getattr(message, "content", None)) \
+            if role == "user" else None
+    elif prompt is None:
+        raise NotServed("it has no prompt")
+    if not _text(prompt):
+        raise NotServed("an agentic task's prompt is one user turn of text")
+    return [{"role": "user", "content": prompt}]
 
 
 def _canonical(value: Any) -> bytes:
