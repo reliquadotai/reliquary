@@ -5,7 +5,10 @@ validators call it over mutual TLS, as the remote CPU executor (``environment/gr
 
 * ``POST /v1/build`` (body: the archive, ``X-Env-Id``): builds and pushes the image, answers its digest;
 * ``POST /v1/freeze`` ``{image, offset, limit, fresh}`` and ``POST /v1/score`` ``{image, items, fresh}``:
-  through a warm worker per image, or a new sandbox with ``fresh`` (qualification's determinism check).
+  through a warm worker per image, or a new sandbox with ``fresh`` (qualification's determinism check);
+* ``POST /v1/declare`` ``{image}``: an agentic version's task declarations;
+* ``POST /v1/episode`` ``{image, env_id, declared, script}`` (``--episodes``): one example of an agentic version
+  played on a local gateway (``local_episodes``), answered as a score.
 
 Infrastructure failures answer 503 with the reason; a customer's failure on an item is in its result.
 """
@@ -70,7 +73,7 @@ def docker_client(image: str, *, runtime: str = "runsc") -> RewardClient:
     return RewardClient(WorkerProcess(sealed_argv(image, runtime=runtime)))
 
 
-def create_app(pool: WorkerPool, *, builder=None):
+def create_app(pool: WorkerPool, *, builder=None, episodes=None):
     app = FastAPI(title="Reliquary reward host", docs_url=None, redoc_url=None, openapi_url=None)
 
     async def body_json(request: Request) -> dict:
@@ -126,6 +129,26 @@ def create_app(pool: WorkerPool, *, builder=None):
 
         tasks, refused = await run_in_threadpool(through, body, lambda c: c.declare_all())
         return {"tasks": tasks, "refused": refused}
+
+    @app.post("/v1/episode")
+    async def episode(request: Request) -> dict:
+        body = await body_json(request)
+        if episodes is None:
+            raise HTTPException(404, "this host plays no episodes")
+        if not isinstance(body.get("declared"), dict) or not isinstance(body.get("script"), str):
+            raise HTTPException(422, "declared is an object and script a string")
+        try:
+            env_id = str(parse_env_id(body.get("env_id", "")))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        from starlette.concurrency import run_in_threadpool
+
+        try:
+            result = await run_in_threadpool(episodes.run, body["image"], body["declared"], body["script"],
+                                             env_id=env_id)
+        except RewardInfrastructureError as exc:
+            raise HTTPException(503, str(exc)[:500]) from None
+        return {"score": result.score, "error": result.error}
 
     @app.post("/v1/build")
     async def build(request: Request) -> dict:
@@ -202,6 +225,32 @@ class RemoteRewardClient:
         self._http.close()
 
 
+class RemoteEpisodes:
+    """``Qualifier.episodes`` over a reward host's ``/v1/episode``."""
+
+    def __init__(self, base_url: str, *, cert: tuple[str, str] | None = None, ca: str | None = None,
+                 timeout_s: float = 3600.0, transport=None) -> None:
+        import httpx
+
+        self._http = httpx.Client(base_url=base_url.rstrip("/"), cert=cert, verify=ca or True, timeout=timeout_s,
+                                  transport=transport)
+
+    def run(self, image: str, declared: dict, script: str, *, env_id: str):
+        import httpx
+
+        from reliquary.customer_env.runner import ScoreResult
+
+        try:
+            response = self._http.post("/v1/episode", json={"image": image, "env_id": env_id,
+                                                            "declared": declared, "script": script})
+        except httpx.HTTPError as exc:
+            raise RewardInfrastructureError(f"reward_host_unreachable: {exc}") from exc
+        if response.status_code != 200:
+            raise RewardInfrastructureError(f"reward_host_refused: {response.status_code} {response.text[:300]}")
+        body = response.json()
+        return ScoreResult(body.get("score"), body.get("error"))
+
+
 class RemoteBuilder:
     """A builder host's ``/v1/build``: the admin sends the archive as bytes and never unpacks it."""
 
@@ -234,16 +283,26 @@ def main() -> None:  # pragma: no cover - a service entrypoint
     parser.add_argument("--tls-key", default=os.environ.get("RELIQUARY_REWARD_HOST_TLS_KEY", ""))
     parser.add_argument("--client-ca", default=os.environ.get("RELIQUARY_REWARD_HOST_CLIENT_CA", ""))
     parser.add_argument("--build", action="store_true", help="also serve /v1/build (a builder host)")
+    parser.add_argument("--episodes", action="store_true",
+                        help="also serve /v1/episode on a local gateway (RELIQUARY_EPISODE_HELPER_BUSYBOX, "
+                             "RELIQUARY_EPISODE_HELPER_BUSYBOX_SHA256)")
     args = parser.parse_args()
     if not (args.tls_cert and args.tls_key and args.client_ca):
         raise SystemExit("TLS cert, key and client CA are required")
     pool = WorkerPool(docker_client, allowed_prefix=REPOSITORY + "/")
-    app = create_app(pool, builder=LocalBuilder(DockerBuilder()) if args.build else None)
+    episodes = None
+    if args.episodes:
+        from reliquary.customer_env.local_episodes import LocalGatewayEpisodes
+
+        episodes = LocalGatewayEpisodes(
+            episode_helper_busybox=os.environ["RELIQUARY_EPISODE_HELPER_BUSYBOX"],
+            episode_helper_busybox_sha256=os.environ["RELIQUARY_EPISODE_HELPER_BUSYBOX_SHA256"])
+    app = create_app(pool, builder=LocalBuilder(DockerBuilder()) if args.build else None, episodes=episodes)
     uvicorn.run(app, host=args.host, port=args.port, ssl_certfile=args.tls_cert, ssl_keyfile=args.tls_key,
                 ssl_ca_certs=args.client_ca, ssl_cert_reqs=ssl.CERT_REQUIRED)
 
 
-__all__ = ["RemoteBuilder", "RemoteRewardClient", "WorkerPool", "create_app", "docker_client"]
+__all__ = ["RemoteBuilder", "RemoteEpisodes", "RemoteRewardClient", "WorkerPool", "create_app", "docker_client"]
 
 if __name__ == "__main__":  # pragma: no cover
     main()

@@ -57,7 +57,7 @@ AGENTIC_USES = ("eval",)
 class Qualifier:
     """``read_object(key) -> bytes``; ``builder.build_archive(data, env) -> image digest``; ``open_worker(image) ->
     RewardClient`` (a fresh sandbox each call); ``store.create_bytes(key, body)`` (the subnet bucket);
-    ``episodes.run(image, declaration, script) -> ScoreResult`` (fresh boxes each call, or
+    ``episodes.run(image, declaration, script, env_id=...) -> ScoreResult`` (fresh boxes each call, or
     ``RewardInfrastructureError``) for agentic versions, None where none runs."""
 
     def __init__(self, registry: Registry, *, read_object: Callable[[str], bytes], builder,
@@ -190,7 +190,8 @@ class Qualifier:
             out = []
             for example in package.examples:
                 try:
-                    out.append(self._episodes.run(image, by_key[example.key], example.answer))
+                    out.append(self._episodes.run(image, by_key[example.key], example.answer,
+                                                  env_id=record.env_id))
                 except RewardInfrastructureError:
                     raise
             return out

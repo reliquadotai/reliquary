@@ -86,12 +86,13 @@ class CustomerEnvs:
 
 def from_environment() -> CustomerEnvs | None:
     """``RELIQUARY_CUSTOMER_ENV_DB``, ``RELIQUARY_BUILDER_URL`` and ``RELIQUARY_REWARD_HOST_URL`` (with the
-    client certificate of ``scoring.from_environment``), or None: the routes then answer 503."""
+    client certificate of ``scoring.from_environment``), or None: the routes then answer 503.
+    ``RELIQUARY_REWARD_HOST_EPISODES=1``: the reward host plays agentic examples (``host --episodes``)."""
     db, builder_url = os.environ.get("RELIQUARY_CUSTOMER_ENV_DB"), os.environ.get("RELIQUARY_BUILDER_URL")
     reward_url = os.environ.get("RELIQUARY_REWARD_HOST_URL")
     if not (db and builder_url and reward_url):
         return None
-    from reliquary.customer_env.host import RemoteBuilder, RemoteRewardClient
+    from reliquary.customer_env.host import RemoteBuilder, RemoteEpisodes, RemoteRewardClient
     from reliquary.customer_env.qualify import Qualifier
 
     cert = (os.environ.get("RELIQUARY_REWARD_HOST_CLIENT_CERT"), os.environ.get("RELIQUARY_REWARD_HOST_CLIENT_KEY"))
@@ -99,8 +100,12 @@ def from_environment() -> CustomerEnvs | None:
     registry = Registry(db)
     builder = RemoteBuilder(builder_url, cert=tls["cert"], verify=tls["ca"] or True)
 
+    # Agentic versions qualify on the reward host's local gateway, when it serves one.
+    episodes = (RemoteEpisodes(reward_url, **tls) if os.environ.get("RELIQUARY_REWARD_HOST_EPISODES") == "1"
+                else None)
+
     def make_qualifier(read_object, store):
-        return Qualifier(registry, read_object=read_object, builder=builder, store=store,
+        return Qualifier(registry, read_object=read_object, builder=builder, store=store, episodes=episodes,
                          open_worker=lambda image: RemoteRewardClient(reward_url, image, fresh=True, **tls))
 
     return CustomerEnvs(registry, make_qualifier)

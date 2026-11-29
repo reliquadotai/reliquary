@@ -86,8 +86,10 @@ Changing `environment/agentic_swe.py` changes `harness_sha256("signed-bash-v1")`
 
 1. In-box runner (`reliquary.customer_env.episode`): `declare`, `setup`, `finalize`, `score`; the base image ships
    it. Qualification freezes `tasks.jsonl`. (Catalyst) **Done.**
-2. The generic gateway entry and the approval of the customer images. (reliquary-sandbox) **Done**; the sync of
-   the frozen files and the image pull to the gateways, and a local gateway as the qualifier's `episodes`, remain.
+2. The generic gateway entry and the approval of the customer images. (reliquary-sandbox) **Done.** The
+   qualifier's `episodes` is the reward host's local gateway (`host --episodes`, `customer_env.local_episodes`;
+   the admin uses it with `RELIQUARY_REWARD_HOST_EPISODES=1`). The sync of a version's frozen files and image to
+   the order's gateways (a `customer` gateway group on the platform) remains.
 3. `CustomerEpisodeSource`, sets, jobs and `customer:` agentic evaluation orders. (Catalyst) **Done** on the admin
    and subnet side; the platform's order placement on an agentic version remains.
 4. RL training orders on an agentic customer version. (Catalyst)

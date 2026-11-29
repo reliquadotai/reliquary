@@ -102,7 +102,8 @@ class Episodes:
     def __init__(self, flip=False, fail=False):
         self.calls, self.flip, self.fail = [], flip, fail
 
-    def run(self, image, declared, script):
+    def run(self, image, declared, script, *, env_id):
+        assert env_id.startswith("customer:acct/my-env@")
         assert image == IMAGE
         self.calls.append((declared["key"], script))
         if self.fail:
@@ -157,3 +158,33 @@ def test_an_agentic_version_that_scores_differently_twice_is_reported(tmp_path):
     q, registry, store, env = agentic_setup(tmp_path, Episodes(flip=True))
     record = q.run(str(env))
     assert (record.status, record.reason) == ("qualified", "nondeterministic")
+
+
+def test_the_local_gateway_serves_the_one_task_as_a_qualified_version_and_reads_the_signed_reward(tmp_path):
+    import os
+
+    from reliquary.customer_env.local_episodes import DIR_ENV, LocalGatewayEpisodes, score_of
+    from tests.unit.test_customer_env_episode_eval import ENV_ID, IMAGE, declaration
+
+    seen, pulled = {}, []
+
+    def run_episode(workdir, *, split, image, script, options):
+        root = os.environ[DIR_ENV]
+        from reliquary.customer_env.episode_source import CustomerEpisodeSource
+
+        folder = os.path.join(root, *split.replace("@", "/").split("/"))
+        record = json.load(open(os.path.join(folder, "record.json")))
+        body = open(os.path.join(folder, "tasks.jsonl"), "rb").read()
+        source = CustomerEpisodeSource(ENV_ID, record, body, env_package="x==1+g0123456789abcdef")
+        seen.update(split=split, prompt=source.prompt(0), script=script, options=options)
+        return {"status": "graded", "reward": 1.0}
+
+    episodes = LocalGatewayEpisodes(workdir=tmp_path, run_episode=run_episode, pull=pulled.append,
+                                    episode_helper_busybox="/bb")
+    assert episodes.run(IMAGE, declaration(0), "echo fixed > /app/x", env_id=ENV_ID) == ScoreResult(1.0)
+    assert seen["prompt"] == "Fix bug 0." and seen["script"] == "echo fixed > /app/x"
+    assert seen["options"] == {"episode_helper_busybox": "/bb"} and pulled == [IMAGE]
+    assert DIR_ENV not in os.environ
+    assert score_of({"status": "box_failed"}) == ScoreResult(0.0, "box_failed")
+    with pytest.raises(RewardInfrastructureError, match="episode_aborted"):
+        score_of({"status": "aborted", "reason": "ours"})
