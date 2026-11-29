@@ -68,12 +68,27 @@ examples: for an agentic version an example's `answer` is a shell script run as 
 finalize and score run as on the gateway); its score must be `expected_score`. A second run in fresh boxes reports
 nondeterminism, as for single-turn. Run on a local gateway (`local_gateway`), never on a production one.
 
+## An evaluation on an agentic version
+
+`POST /admin/v1/customer-envs/order-sets` on an agentic version (purpose `eval`) publishes a set of references to
+its tasks `[start, end)` (idempotent: the same range is the same set, `cust-<hash>-r<start>-n<count>`) and answers
+what the order's episode pins: `env` (package `customer`, version the sha256 of `tasks.jsonl`, split
+`<account>/<name>@<sha256>`), `customer` (`env_id`, `tasks_sha256`, `image`) and `sandbox` (env `customer`, the
+gateway entry's `env_package`). The order is an eval job on that set, interaction `signed_bridged`, played in the
+signed sandbox: the set, the job, the session issuer, the miner and the validator's intake read the version
+through `customer_env.episode_source.CustomerEpisodeSource` (`agentic_swe.episode_bridged_source`), never its
+package. `RELIQUARY_CUSTOMER_ENV_PACKAGE` pins the gateways' `env_package` where reliquary-sandbox is not installed.
+
+Changing `environment/agentic_swe.py` changes `harness_sha256("signed-bash-v1")`: sealed `signed_episode` sets
+(the admin-corridor evaluations) are resealed, as after any reliquary-sandbox pin.
+
 ## Plan
 
 1. In-box runner (`reliquary.customer_env.episode`): `declare`, `setup`, `finalize`, `score`; the base image ships
-   it. Qualification freezes `tasks.jsonl`. (Catalyst)
-2. The generic gateway entry and the customer image pull. (reliquary-sandbox)
-3. `CustomerEpisodeSource` on the validator side, sessions for customer episodes, and `customer:` agentic
-   evaluation orders (`eval/sets.py`, `corpus/job.py`, `admin/service.py`). (Catalyst)
+   it. Qualification freezes `tasks.jsonl`. (Catalyst) **Done.**
+2. The generic gateway entry and the approval of the customer images. (reliquary-sandbox) **Done**; the sync of
+   the frozen files and the image pull to the gateways, and a local gateway as the qualifier's `episodes`, remain.
+3. `CustomerEpisodeSource`, sets, jobs and `customer:` agentic evaluation orders. (Catalyst) **Done** on the admin
+   and subnet side; the platform's order placement on an agentic version remains.
 4. RL training orders on an agentic customer version. (Catalyst)
 5. Per-task images for Harbor imports. (builder)
