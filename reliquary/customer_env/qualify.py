@@ -14,6 +14,12 @@ training choice of the customer's, reported (``reason``) but not refused.
 
 No model runs and no GPU is used. A failure of ours (bucket, registry, sandbox capacity) is ``infrastructure``:
 retried, never billed.
+
+An agentic version (docs/design/2026-11-29-agentic-customer-envs.md) freezes its task declarations instead of rows
+(``tasks.jsonl``), and its examples are episodes: the example's ``answer`` is a shell script run as the agent in the
+task's box, then the task is finalized and scored in the box as on a gateway (``episodes``, a local gateway); a
+second run in fresh boxes reports nondeterminism. It serves evaluations (agentic RL and batch come with their
+orders).
 """
 from __future__ import annotations
 
@@ -45,14 +51,20 @@ def rows_body(rows: list[dict]) -> bytes:
     return b"".join(json.dumps(r, sort_keys=True, separators=(",", ":")).encode() + b"\n" for r in rows)
 
 
+AGENTIC_USES = ("eval",)
+
+
 class Qualifier:
     """``read_object(key) -> bytes``; ``builder.build_archive(data, env) -> image digest``; ``open_worker(image) ->
-    RewardClient`` (a fresh sandbox each call); ``store.create_bytes(key, body)`` (the subnet bucket)."""
+    RewardClient`` (a fresh sandbox each call); ``store.create_bytes(key, body)`` (the subnet bucket);
+    ``episodes.run(image, declaration, script) -> ScoreResult`` (fresh boxes each call, or
+    ``RewardInfrastructureError``) for agentic versions, None where none runs."""
 
     def __init__(self, registry: Registry, *, read_object: Callable[[str], bytes], builder,
-                 open_worker: Callable[[str], RewardClient], store, clock=time.monotonic) -> None:
+                 open_worker: Callable[[str], RewardClient], store, clock=time.monotonic, episodes=None) -> None:
         self._registry, self._read, self._builder = registry, read_object, builder
         self._open, self._store, self._clock = open_worker, store, clock
+        self._episodes = episodes
 
     def run(self, env_id: str) -> Record:
         record = self._registry.get(env_id)
@@ -76,9 +88,9 @@ class Qualifier:
             raise _Refused("package_invalid", str(exc)) from None
         self._registry.update(record.env_id, status="building", kind=package.kind, license=package.license,
                               source=package.source)
-        if package.kind == "agentic":
+        if package.kind == "agentic" and self._episodes is None:
             raise _Refused("agentic_not_supported",
-                           "agentic environments run on the order's gateways: not served yet")
+                           "agentic versions qualify on a local gateway, and none runs here yet")
         try:
             from reliquary.customer_env.image import check_lock
 
@@ -90,6 +102,8 @@ class Qualifier:
         except BuildFailed as exc:
             raise _Refused("build_failed", str(exc)) from None
         self._registry.update(record.env_id, status="qualifying", image_digest=image)
+        if package.kind == "agentic":
+            return self._qualify_agentic(record, env, package, image)
 
         first = self._open(image)
         try:
@@ -150,6 +164,65 @@ class Qualifier:
                                  json.dumps(final.view(), sort_keys=True).encode())
         return final
 
+    def _qualify_agentic(self, record: Record, env, package, image: str) -> Record:
+        started = self._clock()
+        worker = self._open(image)
+        try:
+            try:
+                tasks, refused = worker.declare_all(max_rows=MAX_ROWS)
+            except RewardInfrastructureError as exc:
+                if str(exc).startswith("spawn_failed"):
+                    raise
+                raise _Refused("start_failed" if "start_failed" in str(exc) else "freeze_failed", str(exc)) from None
+        finally:
+            worker.close()
+        declare_s = self._clock() - started
+        if not tasks:
+            raise _Refused("freeze_failed", f"no task can be served: {refused[:5]}")
+        names = {t["name"]: t for t in tasks if t.get("name")}
+        by_key = {**({} if len(names) != len({t.get("name") for t in tasks}) else names),
+                  **{t["key"]: t for t in tasks}}
+        missing = sorted({e.key for e in package.examples} - set(by_key))
+        if missing:
+            raise _Refused("examples_failed", f"examples name tasks the taskset does not serve: {missing[:10]}")
+
+        def run_all():
+            out = []
+            for example in package.examples:
+                try:
+                    out.append(self._episodes.run(image, by_key[example.key], example.answer))
+                except RewardInfrastructureError:
+                    raise
+            return out
+
+        started = self._clock()
+        scored = run_all()
+        episode_s = self._clock() - started
+        report, wrong = [], []
+        for example, result in zip(package.examples, scored):
+            report.append({"key": example.key, "expected_score": example.expected_score,
+                           "score": result.score, "error": result.error})
+            if result.score is None or abs(result.score - example.expected_score) > SCORE_TOLERANCE:
+                wrong.append(report[-1])
+        if wrong:
+            self._registry.update(record.env_id, examples=report)
+            raise _Refused("examples_failed", json.dumps(wrong[:10]))
+        deterministic = [r.score for r in run_all()] == [r.score for r in scored]
+
+        body = rows_body(tasks)
+        tasks_sha = hashlib.sha256(body).hexdigest()
+        self._store.create_bytes(subnet_key(env, "tasks.jsonl"), body)
+        final = self._registry.update(
+            record.env_id, status="qualified", reason=None if deterministic else "nondeterministic",
+            detail=None if deterministic else "two runs in fresh boxes scored the examples differently",
+            uses=list(AGENTIC_USES), examples=report,
+            prompt_set={"count": len(tasks), "sha256": tasks_sha, "refused": len(refused), "file": "tasks.jsonl"},
+            cost={"qualification_seconds": round(declare_s + 2 * episode_s, 3), "scoring_ms_per_item": 0.0,
+                  "episode_seconds_per_example": round(episode_s / max(1, len(package.examples)), 3)})
+        self._store.create_bytes(subnet_key(env, "record.json"),
+                                 json.dumps(final.view(), sort_keys=True).encode())
+        return final
+
     @staticmethod
     def _score(client: RewardClient, items: list[dict]):
         try:
@@ -160,4 +233,4 @@ class Qualifier:
             raise _Refused("examples_failed", f"the worker failed on the examples: {exc}") from None
 
 
-__all__ = ["Qualifier", "rows_body"]
+__all__ = ["AGENTIC_USES", "Qualifier", "rows_body"]

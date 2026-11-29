@@ -119,6 +119,14 @@ def create_app(pool: WorkerPool, *, builder=None):
         rows, refused = await run_in_threadpool(through, body, lambda c: c.freeze_all())
         return {"rows": rows, "refused": refused}
 
+    @app.post("/v1/declare")
+    async def declare(request: Request) -> dict:
+        body = await body_json(request)
+        from starlette.concurrency import run_in_threadpool
+
+        tasks, refused = await run_in_threadpool(through, body, lambda c: c.declare_all())
+        return {"tasks": tasks, "refused": refused}
+
     @app.post("/v1/build")
     async def build(request: Request) -> dict:
         from starlette.concurrency import run_in_threadpool
@@ -185,6 +193,10 @@ class RemoteRewardClient:
     def freeze_all(self, **_):
         body = self._post("/v1/freeze", {})
         return body["rows"], body["refused"]
+
+    def declare_all(self, **_):
+        body = self._post("/v1/declare", {})
+        return body["tasks"], body["refused"]
 
     def close(self) -> None:
         self._http.close()
