@@ -41,6 +41,14 @@ class Visibility(BaseModel):
     listed: bool | None = None
 
 
+class EpisodeFiles(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    env_id: str = Field(min_length=1, max_length=300)
+
+
+MAX_EPISODE_FILES_BYTES = 64 * 1024 * 1024
+
+
 class OrderSets(BaseModel):
     model_config = ConfigDict(extra="forbid")
     env_id: str = Field(min_length=1, max_length=300)
@@ -185,6 +193,33 @@ def add_routes(router: APIRouter, envs: CustomerEnvs | None, *, deliveries, eval
             raise HTTPException(404, "customer_env_unknown") from None
         except ValueError as exc:
             raise HTTPException(409, str(exc)[:500]) from None
+
+    @router.post("/customer-envs/episode-files")
+    async def episode_files(body: EpisodeFiles) -> dict:
+        """A qualified agentic version's frozen files, as its order's gateways serve them
+        (``reliquary_sandbox.customer_versions``): its public record and ``tasks.jsonl``, checked here."""
+        import hashlib
+
+        from reliquary.customer_env.registry import subnet_key
+
+        envs_ = need()
+        try:
+            env = parse_env_id(body.env_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        record = envs_.registry.get(str(env))
+        if record is None:
+            raise HTTPException(404, "customer_env_unknown")
+        if record.status != "qualified" or record.kind != "agentic":
+            raise HTTPException(409, "customer_env_not_agentic: only a qualified agentic version has episode files")
+        record_body = await eval_store.get_bytes(subnet_key(env, "record.json"))
+        tasks = await eval_store.get_bytes(subnet_key(env, "tasks.jsonl"))
+        if record_body is None or tasks is None or hashlib.sha256(tasks).hexdigest() != record.prompt_set["sha256"]:
+            raise HTTPException(503, "customer_env_tasks_unavailable")
+        if len(tasks) + len(record_body) > MAX_EPISODE_FILES_BYTES:
+            raise HTTPException(413, "customer_env_tasks_too_large")
+        return {"env_id": record.env_id, "image": record.image_digest, "tasks_sha256": record.prompt_set["sha256"],
+                "record": json.loads(record_body), "tasks_jsonl": tasks.decode("utf-8")}
 
     def _record(raw: str):
         envs_ = need()

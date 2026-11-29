@@ -217,3 +217,36 @@ def test_the_admin_publishes_an_agentic_versions_set_once_and_names_what_the_epi
     assert batch.status_code == 422 and "not_qualified_for" in batch.text
     out = client.post("/admin/v1/customer-envs/order-sets", json={**order, "end": 9})
     assert out.status_code == 422 and "rows_out_of_range" in out.text
+
+
+def test_the_admin_hands_an_agentic_versions_frozen_files_to_its_gateways(tmp_path):
+    from fastapi import APIRouter, FastAPI
+    from fastapi.testclient import TestClient
+
+    from reliquary.customer_env.admin import CustomerEnvs, add_routes
+    from reliquary.customer_env.registry import Registry, subnet_key
+    from tests.unit.test_customer_env_admin import Bucket
+
+    registry = Registry(str(tmp_path / "envs.sqlite"))
+    env = env_id("acct", "fix", SHA)
+    registry.submit(env, "customer-envs/x")
+    record, body = frozen()
+    store = Bucket({subnet_key(env, "tasks.jsonl"): body})
+    router = APIRouter(prefix="/admin/v1")
+    add_routes(router, CustomerEnvs(registry, None), deliveries=Bucket(), eval_store=store)
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    ask = lambda: client.post("/admin/v1/customer-envs/episode-files", json={"env_id": ENV_ID})  # noqa: E731
+    assert ask().status_code == 409  # still queued
+    registry.update(ENV_ID, status="qualified", kind="agentic", uses=["eval"], image_digest=IMAGE,
+                    prompt_set=record["prompt_set"])
+    assert ask().status_code == 503  # no record.json in the bucket yet
+    store.objects[subnet_key(env, "record.json")] = json.dumps(registry.get(ENV_ID).view()).encode()
+    answer = ask().json()
+    assert (answer["image"], answer["tasks_sha256"]) == (IMAGE, record["prompt_set"]["sha256"])
+    assert answer["tasks_jsonl"].encode() == body and answer["record"]["env_id"] == ENV_ID
+    store.objects[subnet_key(env, "tasks.jsonl")] = body + b"{}\n"
+    assert ask().status_code == 503
+    assert client.post("/admin/v1/customer-envs/episode-files",
+                       json={"env_id": str(env_id("acct", "x", "b" * 64))}).status_code == 404
