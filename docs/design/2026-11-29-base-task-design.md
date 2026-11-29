@@ -126,9 +126,12 @@ About 5.5M unique prompts, about 47 % verifiable:
 
 - Every epoch, 10 % of the miners' emission is split across hotkeys in proportion to their validated weighted
   output tokens in that epoch, over all tasks (customer orders, RL, base task).
-- Weighted token = output tokens × the weight of the model that produced them. The weight approximates GPU cost per
-  output token relative to a 27B dense reference (= 1.0). V1 table: one weight per served model family, set by us,
-  published, versioned in the registry. Agentic and RL tokens use the weight of their model.
+- Weighted token = output tokens × the weight of the job's checkpoint (the checkpoint a job pins fixes its
+  precision, so no separate precision key). Weight = measured H100-seconds per output token of that checkpoint on a
+  fixed bench (vLLM, saturating batch, representative lengths) ÷ the same for Qwen3.8-27B FP8 (= 1.0), rounded to
+  0.05. A checkpoint not yet measured gets the formula fallback (active parameters ÷ 27e9, rounded to 0.05) until it
+  is. Table in the registry, published, versioned; re-measured only when a checkpoint is added. Agentic and RL
+  tokens use their checkpoint's weight (a per-task-type factor is left for later).
 - Counted tokens: output tokens of records that passed their audit or were not drawn for audit. Records forfeited
   by a failed audit, voided by a ban, or duplicates do not count. Prompt tokens do not count.
 - Correct and wrong answers count the same: under the forced draw the miner does not choose the output.

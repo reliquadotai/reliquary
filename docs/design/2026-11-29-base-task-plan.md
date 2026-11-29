@@ -300,8 +300,12 @@ Start only after `ledger/j2-payout` (#597, containing #595) is the base. #598 is
 
 ### Task 9: Token weight table
 
-- Registry key `token_weights: {model_family: float}`, versioned and published. Reference: 27B dense = 1.0.
-- Tests: an unknown family refuses the archive's 10 % (it is logged, never guessed), and the table round-trips.
+- Registry key `token_weights: {checkpoint_repo@revision: float}`, versioned and published; reference
+  Qwen3.8-27B FP8 = 1.0, values rounded to 0.05.
+- `scripts/token_weight_bench.py <checkpoint>`: vLLM, saturating batch, 512-token prompts, 2,048-token outputs;
+  prints H100-seconds per output token and the weight against the reference run.
+- Fallback for an unmeasured checkpoint: active parameters ÷ 27e9 rounded to 0.05 (read from its config), logged.
+- Tests: fallback used and logged for an unmeasured checkpoint, rounding, the table round-trips.
 
 ### Task 10: The 10 % term in the weight setter
 
