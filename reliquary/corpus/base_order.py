@@ -187,10 +187,10 @@ class BaseOrder:
             self._target = floor
         elif now - self._moved_at >= STEP_SECONDS:
             if value > self.params.backlog_high * (1 + DEAD_BAND):
-                self._target = max(floor, math.floor(self._target * (1 - STEP_FRACTION)))
+                self._target = max(floor, self._target - max(1, round(self._target * STEP_FRACTION)))
             elif (value < self.params.backlog_low * (1 - DEAD_BAND)
                   and (live >= self._target or now - self._full_at <= ACTIVE_SECONDS)):
-                self._target = min(MAX_LEASES, self._target + max(1, math.floor(self._target * STEP_FRACTION)))
+                self._target = min(MAX_LEASES, self._target + max(1, round(self._target * STEP_FRACTION)))
         if self._target != before:
             self._moved_at = now
             self._changed()

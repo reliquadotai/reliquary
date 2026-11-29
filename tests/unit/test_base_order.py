@@ -120,14 +120,25 @@ def test_base_paces_on_audit_backlog():
     backlog[0] = 5000
     clock.now += 300
     order.tick()
-    assert order.view()["target_leases"] == 28             # over high: down at most once per 5 min
+    assert order.view()["target_leases"] == 29             # over high: -round(10 %), once per 5 min
     clock.now += 299
     order.tick()
-    assert order.view()["target_leases"] == 28
+    assert order.view()["target_leases"] == 29
     backlog[0] = 1050                                      # within the dead band over high: held
     clock.now += 600
     order.tick()
-    assert order.view()["target_leases"] == 28
+    assert order.view()["target_leases"] == 29
+
+
+def test_base_steps_down_by_one_at_small_targets_to_the_floor():
+    order, clock, _, _ = make_base_order(backlog=lambda: 5000, initial_leases=5, backlog_low=100,
+                                         backlog_high=1000)
+    seen = []
+    for _ in range(6):
+        order.tick()
+        seen.append(order.view()["target_leases"])
+        clock.now += 300
+    assert seen == [4, 3, 2, 1, 1, 1]                      # never stalls, never under one lease per coldkey
 
 
 def test_base_grows_only_under_low_with_its_target_reached():
@@ -217,8 +228,8 @@ def test_base_end_and_restore_round_trip(tmp_path):
     order.save(force=True)
     again, _, _, _ = make_base_order(clock=clock, standing=standing, book=Book(), backlog=lambda: backlog[0],
                                      initial_leases=32, backlog_low=100, backlog_high=1000, state_path=path)
-    assert again.snapshot() == order.snapshot() and again.snapshot()["target"] == 28
-    assert again.view()["target_leases"] == 25             # a restart steers again at once on the backlog
+    assert again.snapshot() == order.snapshot() and again.snapshot()["target"] == 29
+    assert again.view()["target_leases"] == 26             # a restart steers again at once on the backlog
     order.end()
     ended, _, _, _ = make_base_order(clock=clock, standing=standing, state_path=path)
     assert ended.admit("hk") == "ended"
@@ -256,3 +267,23 @@ def test_the_cli_sets_base_pricing_at_cap_zero(monkeypatch):
         refused = run(app, ["tasks", "set-cap", "--task-id", "order-base", "--pricing", "base", *extra])
         assert refused.exit_code == 1, refused.output
     assert len(calls) == 1
+
+
+def test_base_order_calls_run_off_the_event_loop():
+    import asyncio
+    import threading
+
+    from reliquary.validator.corpus_service import _blocks, _off_loop
+
+    order, _, _, _ = make_base_order()
+    threads = []
+    view = order.view
+
+    def spy(*args, **kwargs):
+        threads.append(threading.current_thread())
+        return view(*args, **kwargs)
+
+    order.view = spy
+    answer = asyncio.run(_off_loop(order, order.view, "hk"))
+    assert answer["pricing"] == "base" and threads and threads[0] is not threading.main_thread()
+    assert _blocks(order) and not _blocks(None)

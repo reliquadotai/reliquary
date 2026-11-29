@@ -137,10 +137,18 @@ def _priced_by_contract(auction) -> bool:
     return isinstance(auction, OrderContracts)
 
 
+def _blocks(auction) -> bool:
+    """Whether ``auction``'s calls may block: a contract or base order reads coldkeys and the shared standing
+    under a file lock."""
+    from reliquary.corpus.base_order import BaseOrder
+
+    return _priced_by_contract(auction) or isinstance(auction, BaseOrder)
+
+
 async def _off_loop(auction, fn, *args, **kwargs):
-    """``fn(*args, **kwargs)``, off the event loop when ``auction`` prices by contract: its calls write its state
-    and the shared standing under a file lock. An auction's run inline, as before."""
-    if _priced_by_contract(auction):
+    """``fn(*args, **kwargs)``, off the event loop when ``auction``'s calls may block (``_blocks``). An auction's
+    run inline, as before."""
+    if _blocks(auction):
         return await asyncio.to_thread(functools.partial(fn, *args, **kwargs))
     return fn(*args, **kwargs)
 
@@ -3203,7 +3211,8 @@ def build_corpus_router(
     def auction_view(hotkey: str | None = None) -> dict | None:
         """The job's public auction rounds (with ``hotkey``, its own contract or allowance and debt, as
         ``/rl/auction?hotkey=``), or None when it is not priced by auction. Unsigned: priced by contract, only
-        whether ``hotkey`` holds a contract and its state (its sealed terms come with its signed calls)."""
+        whether ``hotkey`` holds a contract and its state (its sealed terms come with its signed calls). Callers run
+        it through ``_off_loop`` (or the listing's thread)."""
         if auction is None:
             return None
         if hotkey and _priced_by_contract(auction):
@@ -3546,8 +3555,8 @@ def build_corpus_jobs_router(routers: Mapping[str, APIRouter] | CorpusJobRoutes,
             raise HTTPException(status_code=503, detail=ORDERS_NOT_READY,
                                 headers={"Retry-After": str(NOT_READY_RETRY_SECONDS)})
         # ``jobs``: the ids open to mine now (older miners read it); ``orders``: every served job and its state.
-        # Off the event loop when a contract job is served: its view runs its clock (state and standing writes).
-        contract = any(_priced_by_contract(getattr(r, "auction", None)) for r in list(routes.routers.values()))
+        # Off the event loop when a contract or base job is served: its view runs its clock (state and standing).
+        contract = any(_blocks(getattr(r, "auction", None)) for r in list(routes.routers.values()))
         listing = {"jobs": routes.open_jobs(),
                    "orders": await asyncio.to_thread(routes.orders) if contract else routes.orders()}
         if routes.sandbox_hotkey:
