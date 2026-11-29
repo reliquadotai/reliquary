@@ -620,6 +620,10 @@ class ContractBids:
         return None
 
 
+# A base job's lease refusal (``corpus.base_order``): a contract still needs this coldkey's GPUs.
+CONTRACTED_ELSEWHERE = "contracted_elsewhere"
+# A base job that leases nothing more (its prompts exhausted, or retired).
+BASE_ENDED = "ended"
 # An ask refusal on a job priced by contract that is no error: no window open, or a contract already held.
 CONTRACT_ASK_QUIET = frozenset({"window_closed", "contracted"})
 
@@ -749,8 +753,8 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
             reason = None if answer is None else str(answer.get("reason"))
             if answer is not None and answer.get("leased"):
                 choice, lease_id = (int(answer["prompt_index"]), int(answer["slot"])), str(answer["lease_id"])
-            elif reason == "job_complete":
-                counts["job_complete"] += 1
+            elif reason in ("job_complete", BASE_ENDED):
+                counts["job_complete"] += 1                 # a base order ended (exhausted or retired) too
                 break
             elif reason in _HALT:
                 raise CorpusMinerHalted(f"the validator refused this hotkey: {reason}", counts=dict(counts))
@@ -786,6 +790,17 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                     logger.warning("this job is priced by contract: set --ask-alpha-per-mtoken to bid")
                 sleep(bids.refusal_wait(reason, _detail_of(answer)) if asking else NOT_CONTRACTED_WAIT_SECONDS)
                 continue
+            elif reason == CONTRACTED_ELSEWHERE:
+                # A base job: a contract needs this coldkey's GPUs. Leases still held go back now (free to drop).
+                counts["lease_contracted_elsewhere"] += 1
+                release_abandoned_leases(None)
+                ready.clear()
+                if leave_uncontracted:
+                    counts["left_contracted_elsewhere"] += 1
+                    logger.info("a contract needs this coldkey's GPUs: leaving the base job %s", job.job_id)
+                    break
+                sleep(NOT_CONTRACTED_WAIT_SECONDS)
+                continue
             elif reason == "no_ask":
                 # A job priced by auction: post the ask now, or say how to set one.
                 counts["lease_no_ask"] += 1
@@ -811,7 +826,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
         try:
             rendered = render(prompt_index)
             draws = [draw_context(job, prompt_index, slot, c) for c in range(job.sampling.n)]
-        except Exception:
+        except BaseException:       # an interruption too (a follower's SIGINT): the lease goes back
             release_abandoned_leases(lease_id)
             raise
         try:
@@ -827,7 +842,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
             release_failed_lease(lease_id)
             sleep(_TRANSIENT_BACKOFF_SECONDS[min(generation_failures - 1, len(_TRANSIENT_BACKOFF_SECONDS) - 1)])
             continue
-        except Exception:
+        except BaseException:
             release_abandoned_leases(lease_id)
             raise
         generation_failures = 0
@@ -836,7 +851,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                 job=job, hotkey=hotkey, cursor=slot, prompt_index=prompt_index,
                 rendered_prompt=rendered, generations=generations, tokenizer=tokenizer, sign=sign,
             )
-        except Exception:
+        except BaseException:
             release_abandoned_leases(lease_id)
             raise
         answer = _retry(lambda: client.submit(body), **retry_kwargs)

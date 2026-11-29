@@ -29,7 +29,7 @@ from typing import Any, Protocol
 
 from reliquary.miner.order_follow import (  # noqa: F401  (the contract names, re-exported)
     CONTRACT_WINDOW_PHASES, EXITED_EXIT_CODE, EXITING, HELD, IDLE_SECONDS, UNCONTRACTED, UNCONTRACTED_EXIT_CODE,
-    UNCONTRACTED_RECHECK_SECONDS, UNKNOWN, child_env, contract_standing, http_own_view, model_of,
+    UNCONTRACTED_RECHECK_SECONDS, UNKNOWN, base_ended, child_env, contract_standing, http_own_view, is_base, model_of,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +61,8 @@ class Candidate:
     signed: bool
     contracted: bool = False
     """This hotkey holds a live contract on it (priced by contract): mined first, a no-show is charged."""
+    base: bool = False
+    """A base order (pricing ``base``): paid only through the fixed share, mined last."""
 
 
 def order_pay(order: Mapping) -> float:
@@ -78,6 +80,8 @@ def leases_free(order: Mapping) -> bool:
     auction = order.get("auction") or {}
     if auction.get("pricing") == "contract":
         return auction.get("phase") != "ended"
+    if is_base(order):
+        return not base_ended(order)
     budget, leased = auction.get("budget"), auction.get("leased")
     if isinstance(budget, int) and isinstance(leased, int):
         return leased < budget
@@ -85,10 +89,10 @@ def leases_free(order: Mapping) -> bool:
 
 
 def rank(candidates: Sequence[Candidate], *, loaded: frozenset[str] = frozenset()) -> list[Candidate]:
-    """Best first: a contract held, then leases left, then pay, then a model already on disk, then the listed
-    order."""
+    """Best first: a contract held, then any order but a base one, then leases left, then pay, then a model already
+    on disk, then the listed order."""
     indexed = list(enumerate(candidates))
-    indexed.sort(key=lambda item: (not item[1].contracted, not item[1].leases_free, -item[1].pay,
+    indexed.sort(key=lambda item: (not item[1].contracted, item[1].base, not item[1].leases_free, -item[1].pay,
                                    item[1].model not in loaded, item[0]))
     return [candidate for _, candidate in indexed]
 
@@ -265,7 +269,7 @@ class AgenticFollower:
                                    "validator names none, or not --validator-hotkey's): not mined", job_id)
                 continue
             found.append(Candidate(job_id, model_of(order) or f"{job.checkpoint_repo}@{job.checkpoint_revision}",
-                                   order_pay(order), leases_free(order), signed, contracted))
+                                   order_pay(order), leases_free(order), signed, contracted, is_base(order)))
         return rank(found, loaded=frozenset(self.loaded))
 
     def _contracted(self, job_id: str, order: Mapping, now: float) -> bool | None:

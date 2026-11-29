@@ -3496,14 +3496,15 @@ def _withdraw_corpus_standing(client, job_id: str, wallet) -> None:
 
 
 def _contract_exit_code(counts, leave_uncontracted: bool) -> None:
-    """A followed order's child: exit 76 once it is leaving its contract, 75 when it holds none (no window)."""
+    """A followed order's child: exit 76 once it is leaving its contract, 75 when it holds none (no window) or,
+    on a base job, a contract needs this coldkey's GPUs."""
     from reliquary.miner.order_follow import EXITED_EXIT_CODE, UNCONTRACTED_EXIT_CODE
 
     if not leave_uncontracted:
         return
     if counts.get("lease_exiting"):
         raise typer.Exit(code=EXITED_EXIT_CODE)
-    if counts.get("left_uncontracted"):
+    if counts.get("left_uncontracted") or counts.get("left_contracted_elsewhere"):
         raise typer.Exit(code=UNCONTRACTED_EXIT_CODE)
 
 
@@ -3587,6 +3588,7 @@ def corpus_mine(
         address = _wallet_address(wallet_name, hotkey, wallet_path)
         follow_orders(list_orders=lambda: _served_orders(validator_url, strict=True),
                       mine=lambda job: run_child(job, argv), fetch=fetch_model,
+                      mine_base=lambda job, stop: run_child(job, argv, stop=stop),
                       takes=single_turn_filter(http_listing(validator_url)[1]),
                       own_view=http_own_view(validator_url, address) if address else None)
         return

@@ -11,10 +11,13 @@ from __future__ import annotations
 import logging
 import math
 import os
+import signal
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+
+from reliquary.corpus.token_auction import PRICING_BASE
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +35,21 @@ EXITED_EXIT_CODE = 76
 UNCONTRACTED_RECHECK_SECONDS = 600.0
 CONTRACT_WINDOW_PHASES = ("bidding", "topup")
 HELD, WINDOW, UNCONTRACTED, EXITING, UNKNOWN = "held", "window", "uncontracted", "exiting", "unknown"
+# A base order's child (pricing ``base``) refused ``contracted_elsewhere`` also exits UNCONTRACTED_EXIT_CODE: a
+# contract needs this coldkey's GPUs, so the order waits a pass. While it runs, the list is read this often to stop
+# it for a contract held or a priced order; a stopped child gets STOP_GRACE_SECONDS to give its lease back.
+BASE_PREEMPT_CHECK_SECONDS = 60.0
+STOP_GRACE_SECONDS = 120.0
+
+
+def is_base(order: Mapping) -> bool:
+    """A base order: no price of its own, mined only when no customer order is."""
+    return (order.get("auction") or {}).get("pricing") == PRICING_BASE
+
+
+def base_ended(order: Mapping) -> bool:
+    """A base order whose prompts are exhausted (or retired): it leases nothing more."""
+    return is_base(order) and bool((order.get("auction") or {}).get("ended"))
 
 
 def contract_standing(order: Mapping, own_view: Callable[[str], Mapping | None] | None) -> str | None:
@@ -81,16 +99,19 @@ def choose_order(orders: Sequence[Mapping], *, current: str | None = None,
     """The order to mine now, or None, and a model to fetch ahead (``repo@revision``), or None.
 
     Open orders first: one this hotkey holds a contract on (``held``), else one on the model already loaded, else
-    the first listed. With none open, the first starting order's model is fetched ahead."""
-    open_orders = [o for o in orders if o.get("state") == "open" and o.get("job_id") not in skip]
+    the first listed; a base order only when no other is open (and never one ended). With none open, the first
+    starting order's model is fetched ahead."""
+    open_orders = [o for o in orders if o.get("state") == "open" and o.get("job_id") not in skip
+                   and not base_ended(o)]
     for order in open_orders:
         if order.get("job_id") in held:
             return str(order["job_id"]), None
-    for order in open_orders:
-        if current is not None and model_of(order) == current:
-            return str(order["job_id"]), None
-    if open_orders:
-        return str(open_orders[0]["job_id"]), None
+    for group in ([o for o in open_orders if not is_base(o)], [o for o in open_orders if is_base(o)]):
+        for order in group:
+            if current is not None and model_of(order) == current:
+                return str(order["job_id"]), None
+        if group:
+            return str(group[0]["job_id"]), None
     for order in orders:
         if order.get("state") == "starting" and model_of(order) is not None:
             return None, model_of(order)
@@ -134,10 +155,12 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
                   fetch: Callable[[str], None], sleep: Callable[[float], None] = time.sleep,
                   clock: Callable[[], float] = time.monotonic, rounds: int | None = None,
                   takes: Callable[[Mapping], bool] | None = None,
-                  own_view: Callable[[str], Mapping | None] | None = None) -> None:
+                  own_view: Callable[[str], Mapping | None] | None = None,
+                  mine_base: Callable[[str, Callable[[], bool]], int] | None = None) -> None:
     """Mine open orders one after another; ``rounds`` bounds the loop (tests). ``takes`` keeps the orders this
     loop mines (`single_turn_filter`); None, every listed one. ``own_view``: this hotkey's view of an order priced
-    by contract (``contract_standing``)."""
+    by contract (``contract_standing``). ``mine_base(job_id, preempted)`` mines a base order until it ends or
+    ``preempted()`` (a contract held or a priced order open) says to stop it; None, through ``mine``."""
     current: str | None = None
     fetched: set[str] = set()
     # Orders whose child ended at once, skipped while another is open.
@@ -145,21 +168,15 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
     # Orders priced by contract: left (never again), and left uncontracted (when).
     exited: set[str] = set()
     uncontracted: dict[str, float] = {}
-    done = 0
-    while rounds is None or done < rounds:
-        done += 1
-        try:
-            orders = list_orders()
-        except Exception:
-            logger.warning("the order list is unreadable; retrying", exc_info=True)
-            sleep(IDLE_SECONDS)
-            continue
-        if orders is None:
-            logger.warning("the validator lists no orders (an older validator): pass --job-id")
-            return
-        if takes is not None:
+
+    def read() -> list[dict] | None:
+        orders = list_orders()
+        if orders is not None and takes is not None:
             orders = [order for order in orders if order.get("state") not in ("open", "starting") or takes(order)]
-        skip, held = set(failed) | exited, set()
+        return orders
+
+    def pick(orders: Sequence[Mapping], skipped: set[str]) -> tuple[str | None, str | None]:
+        skip, held = set(skipped) | exited, set()
         for order in orders:
             if order.get("state") != "open":
                 continue
@@ -173,7 +190,33 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
             elif standing == UNCONTRACTED or (
                     standing == UNKNOWN and clock() - uncontracted.get(job, -math.inf) < UNCONTRACTED_RECHECK_SECONDS):
                 skip.add(job)
-        job_id, ahead = choose_order(orders, current=current, skip=frozenset(skip), held=frozenset(held))
+        return choose_order(orders, current=current, skip=frozenset(skip), held=frozenset(held))
+
+    def preempted() -> bool:
+        """Whether a contract held or a priced order is open now: the base order's child gives way."""
+        try:
+            orders = read()
+        except Exception:  # noqa: BLE001 - unknown: the base order goes on
+            logger.info("the order list is unreadable; the base order goes on", exc_info=True)
+            return False
+        if not orders:
+            return False
+        job_id, _ = pick(orders, failed)
+        return job_id is not None and not any(o.get("job_id") == job_id and is_base(o) for o in orders)
+
+    done = 0
+    while rounds is None or done < rounds:
+        done += 1
+        try:
+            orders = read()
+        except Exception:
+            logger.warning("the order list is unreadable; retrying", exc_info=True)
+            sleep(IDLE_SECONDS)
+            continue
+        if orders is None:
+            logger.warning("the validator lists no orders (an older validator): pass --job-id")
+            return
+        job_id, ahead = pick(orders, failed)
         if job_id is None:
             if ahead is not None and ahead not in fetched:
                 logger.info("no open order; fetching %s for the one starting", ahead)
@@ -186,26 +229,57 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
             sleep(IDLE_SECONDS)
             continue
         order = next(o for o in orders if o.get("job_id") == job_id)
-        logger.info("mining order %s (%s)", job_id, model_of(order))
+        base = is_base(order)
+        logger.info("mining %sorder %s (%s)", "the base " if base else "", job_id, model_of(order))
         started = clock()
-        code = mine(job_id)
+        gave_way = [False]
+
+        def give_way() -> bool:
+            gave_way[0] = gave_way[0] or preempted()
+            return gave_way[0]
+
+        code = mine_base(job_id, give_way) if base and mine_base is not None else mine(job_id)
         current = model_of(order) or current
-        if code == EXITED_EXIT_CODE:
+        if gave_way[0]:
+            logger.info("base order %s stopped: a customer order is open", job_id)
+        elif base and code == UNCONTRACTED_EXIT_CODE:
+            failed.add(job_id)                          # a contract needs this coldkey: waits a pass
+            logger.info("base order %s left: a contract needs this coldkey's GPUs", job_id)
+        elif code == EXITED_EXIT_CODE:
             exited.add(job_id)
             logger.info("order %s left: this hotkey is leaving its contract there", job_id)
         elif code == UNCONTRACTED_EXIT_CODE:
             uncontracted[job_id] = clock()
             logger.info("order %s left: this hotkey holds no contract there", job_id)
-        elif code != 0 and clock() - started < QUICK_EXIT_SECONDS:
+        elif (code != 0 or base) and clock() - started < QUICK_EXIT_SECONDS:
+            # A base order's child ending at once with 0 found its prompts exhausted: the next shard's order next.
             logger.warning("order %s ended at once (exit %s); trying another", job_id, code)
             failed.add(job_id)
-            sleep(IDLE_SECONDS)
+            if code != 0:
+                sleep(IDLE_SECONDS)
         else:
             logger.info("order %s ended (exit %s)", job_id, code)
 
 
-def run_child(job_id: str, argv: Sequence[str]) -> int:
-    return subprocess.call(child_command(job_id, argv), env=child_env())
+def run_child(job_id: str, argv: Sequence[str], stop: Callable[[], bool] | None = None,
+              check_seconds: float = BASE_PREEMPT_CHECK_SECONDS) -> int:
+    """The child's exit code. With ``stop``, asked every ``check_seconds``: True interrupts the child (SIGINT: it
+    gives its lease back), killed after STOP_GRACE_SECONDS."""
+    if stop is None:
+        return subprocess.call(child_command(job_id, argv), env=child_env())
+    child = subprocess.Popen(child_command(job_id, argv), env=child_env())
+    while True:
+        try:
+            return child.wait(timeout=check_seconds)
+        except subprocess.TimeoutExpired:
+            if not stop():
+                continue
+        child.send_signal(signal.SIGINT)
+        try:
+            return child.wait(timeout=STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            return child.wait()
 
 
 def fetch_model(model: str) -> None:
