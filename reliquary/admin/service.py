@@ -1419,11 +1419,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     def order_pricing() -> dict:
         """An order job with a ceiling is priced by auction (``corpus.token_auction``) when
-        ``RELIQUARY_ORDER_PRICING`` says ``auction`` or ``contract``; else first come at the ceiling."""
-        from reliquary.corpus.token_auction import PRICING_MODES, PRICING_PARAM
+        ``RELIQUARY_ORDER_PRICING`` says ``auction`` or ``contract``; else first come at the ceiling. Never ``base``:
+        a base order has no ceiling."""
+        from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_CONTRACT, PRICING_PARAM
 
         chosen = os.environ.get(ORDER_PRICING_ENV, "").strip()
-        if chosen not in ("", *PRICING_MODES):
+        if chosen not in ("", PRICING_AUCTION, PRICING_CONTRACT):
             raise HTTPException(status_code=503, detail="order_pricing_misconfigured")
         return {PRICING_PARAM: chosen} if chosen else {}
 

@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING
 from reliquary.corpus import lease_allocator as la
 
 if TYPE_CHECKING:
+    from reliquary.corpus.base_order import BaseOrder
     from reliquary.corpus.order_contracts import OrderContracts
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,9 @@ logger = logging.getLogger(__name__)
 PRICING_PARAM = "pricing"
 PRICING_AUCTION = "auction"
 PRICING_CONTRACT = "contract"
-PRICING_MODES = (PRICING_AUCTION, PRICING_CONTRACT)
+# A permanent order at no price, paced on its audit (``corpus.base_order``).
+PRICING_BASE = "base"
+PRICING_MODES = (PRICING_AUCTION, PRICING_CONTRACT, PRICING_BASE)
 CONTRACT_WINDOW_PARAM = "contract_window_seconds"
 AUDIT_COST_PARAM = "audit_cost_alpha_per_mtoken"
 CONTRACT_PARAMS = (CONTRACT_WINDOW_PARAM, AUDIT_COST_PARAM)
@@ -202,7 +205,8 @@ def _whole(params: Mapping, name: str, default: int, low: int, high: int) -> int
 
 
 def pricing_mode(params: Mapping | None) -> str | None:
-    """A job's pricing mode (``auction`` or ``contract``), None when it declares none; ``ValueError`` otherwise."""
+    """A job's pricing mode (``auction``, ``contract`` or ``base``), None when it declares none; ``ValueError``
+    otherwise."""
     if not isinstance(params, Mapping) or params.get(PRICING_PARAM) is None:
         return None
     mode = params[PRICING_PARAM]
@@ -228,12 +232,12 @@ def audit_cost_share(params: Mapping | None, ap: "AuctionParams") -> float:
 
 
 def auction_params(params: Mapping | None) -> AuctionParams | None:
-    """The auction of a job's registry params (either pricing mode); None when the job declares no pricing. Raises
-    ``ValueError`` on a pricing declared without a price ceiling or with bad settings (``task_registry`` refuses
-    them)."""
+    """The auction of a job's registry params (auction or contract); None when the job declares no pricing, or
+    ``base`` (no price: ``base_order.base_params``). Raises ``ValueError`` on a pricing declared without a price
+    ceiling or with bad settings (``task_registry`` refuses them)."""
     from reliquary.validator.corpus_periods import MAX_PRICE_EMISSION_PARAM, max_price
 
-    if pricing_mode(params) is None:
+    if pricing_mode(params) in (None, PRICING_BASE):
         return None
     ceiling = max_price(params)
     emission = params.get(MAX_PRICE_EMISSION_PARAM)
@@ -990,11 +994,15 @@ def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | N
                 state_path: str | os.PathLike | None = None, job=None, demand=None,
                 coldkey_of: Callable[[str], str | None] | None = None, order_q: float = 1.0,
                 remaining_tokens: Callable[[], float | None] | None = None,
-                outage: Callable[[], bool] | None = None) -> TokenAuction | OrderContracts | None:
+                outage: Callable[[], bool] | None = None) -> TokenAuction | OrderContracts | BaseOrder | None:
     """The auction a job's registry params declare, or None (an invalid declaration is logged and not run: the
     registry refuses it, so this only guards an older registry read). ``job``: its spec, which names its market.
     ``pricing: contract`` gets ``OrderContracts`` on ``demand`` (``order_demand``; none: no measure, the initial
-    leases), the coldkeys of ``coldkey_of``, the audit share ``order_q`` and ``outage`` (ours: never charged)."""
+    leases), the coldkeys of ``coldkey_of``, the audit share ``order_q`` and ``outage`` (ours: never charged).
+    ``pricing: base`` gets ``BaseOrder`` on ``backlog``, ``coldkey_of`` and ``order_q``."""
+    if _is_base(params):
+        return _base_order(params, backlog=backlog, clock=clock, mean_tokens=mean_tokens, state_path=state_path,
+                           coldkey_of=coldkey_of, order_q=order_q)
     try:
         declared = auction_params(params)
         contract = pricing_mode(params) == PRICING_CONTRACT
@@ -1021,3 +1029,24 @@ def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | N
                               outage=outage, clock=clock, mean_tokens=mean_tokens, state_path=state_path)
     return TokenAuction(declared, clock=clock, backlog=backlog, mean_tokens=mean_tokens, state_path=state_path,
                         market_name=market_key(job), job_id=job_id)
+
+
+def _is_base(params: Mapping | None) -> bool:
+    try:
+        return pricing_mode(params) == PRICING_BASE
+    except ValueError:
+        return False                    # ``job_auction`` logs and refuses it
+
+
+def _base_order(params: Mapping, *, backlog, clock, mean_tokens, state_path, coldkey_of,
+                order_q: float) -> BaseOrder | None:
+    from reliquary.corpus.base_order import BaseOrder, base_params
+    from reliquary.corpus.miner_standing import shared_standing
+
+    try:
+        declared = base_params(params)
+    except ValueError:
+        logger.exception("token auction: invalid base params; the job is not run as a base order")
+        return None
+    return BaseOrder(declared, standing=shared_standing(), coldkey_of=coldkey_of, order_q=order_q,
+                     backlog=backlog, clock=clock, mean_tokens=mean_tokens, state_path=state_path)

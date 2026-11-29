@@ -221,9 +221,10 @@ def _pricing_mode_or_none(params) -> str | None:
 
 def _validate_pricing(entry: TaskEntry) -> None:
     """A job priced by auction or contract (``corpus.token_auction``): a corpus or async RL task settled by period,
-    with a price ceiling (an RL task: ``rl_auction``, one auction per env)."""
+    with a price ceiling (an RL task: ``rl_auction``, one auction per env); or a base order (``_validate_base``)."""
     from reliquary.corpus.token_auction import (
-        AUCTION_PARAMS, CONTRACT_PARAMS, PRICING_PARAM, audit_cost_share, auction_params, contract_window_seconds,
+        AUCTION_PARAMS, CONTRACT_PARAMS, PRICING_BASE, PRICING_PARAM, audit_cost_share, auction_params,
+        contract_window_seconds,
     )
     from reliquary.validator.rl_auction import LAG_TARGET_PARAM, lag_target
 
@@ -232,6 +233,9 @@ def _validate_pricing(entry: TaskEntry) -> None:
         return
     if PRICING_PARAM not in entry.params:
         raise RegistryError(f"task {entry.task_id!r}: {', '.join(declared)} need {PRICING_PARAM}")
+    if _pricing_mode_or_none(entry.params) == PRICING_BASE:
+        _validate_base(entry)
+        return
     rl = entry.mechanism in (MECHANISM_RL_DISCOVERED_PRICE, MECHANISM_SERVICE_RL)
     if (not (rl or entry.mechanism == MECHANISM_CORPUS_GENERATION)
             or entry.params.get("settlement") != SETTLEMENT_PERIOD_EMA):
@@ -245,6 +249,28 @@ def _validate_pricing(entry: TaskEntry) -> None:
         audit_cost_share(entry.params, declared_auction)
         if rl:
             lag_target(entry.params)
+    except (TypeError, ValueError) as exc:
+        raise RegistryError(f"task {entry.task_id!r}: {exc}") from exc
+
+
+def _validate_base(entry: TaskEntry) -> None:
+    """A base order (``corpus.base_order``): a corpus task settled by period, at cap 0, with no price of its own."""
+    from reliquary.corpus.base_order import base_params
+    from reliquary.corpus.token_auction import CONTRACT_PARAMS
+    from reliquary.validator.rl_auction import LAG_TARGET_PARAM
+
+    if (entry.mechanism != MECHANISM_CORPUS_GENERATION
+            or entry.params.get("settlement") != SETTLEMENT_PERIOD_EMA):
+        raise RegistryError(f"task {entry.task_id!r}: pricing base applies to a corpus task settled by period "
+                            f"({SETTLEMENT_PERIOD_EMA})")
+    if _number(entry.params.get("cap"), "cap") != 0.0:
+        raise RegistryError(f"task {entry.task_id!r}: a base order runs at cap 0")
+    priced = [f for f in (*MAX_PRICE_PARAMS, *MAX_PRICE_INPUT_PARAMS, *MAX_PRICE_USD_PARAMS, *CONTRACT_PARAMS,
+                          LAG_TARGET_PARAM) if f in entry.params]
+    if priced:
+        raise RegistryError(f"task {entry.task_id!r}: a base order has no price ({', '.join(priced)})")
+    try:
+        base_params(entry.params)
     except (TypeError, ValueError) as exc:
         raise RegistryError(f"task {entry.task_id!r}: {exc}") from exc
 

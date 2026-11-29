@@ -814,17 +814,17 @@ def add_public_corpus_routes(app, routes) -> None:
 
 
 def refuse_contract_pricing(params) -> None:
-    """ValueError for a task priced by contract: this validator measures no audit card and has no outage signal, so
-    its contracts could be neither paced nor kept from charging miners for our faults. The order control serves
-    them."""
-    from reliquary.corpus.token_auction import PRICING_CONTRACT, pricing_mode
+    """ValueError for a task priced by contract or base: this validator measures no audit card and has no outage
+    signal, so its contracts could be neither paced nor kept from charging miners for our faults. The order control
+    serves them."""
+    from reliquary.corpus.token_auction import PRICING_BASE, PRICING_CONTRACT, pricing_mode
 
     try:
-        contract = pricing_mode(params) == PRICING_CONTRACT
+        mode = pricing_mode(params)
     except ValueError:
         return                                  # an invalid declaration: ``job_auction`` logs and refuses it
-    if contract:
-        raise ValueError("pricing 'contract' is served by the order control (eval_control), not the corpus "
+    if mode in (PRICING_CONTRACT, PRICING_BASE):
+        raise ValueError(f"pricing {mode!r} is served by the order control (eval_control), not the corpus "
                          "validator: no audit pace nor outage signal here")
 
 

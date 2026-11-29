@@ -915,6 +915,7 @@ def tasks_set_cap(
         None, "--pricing",
         help="'auction': price the draw job by its miners' asks under the ceiling (corpus.token_auction); "
              "'contract': price it by fixed-term contracts under the ceiling; "
+             "'base': the permanent base order at no price (cap 0, no ceiling); "
              "'none': remove the pricing. A serving validator applies it when it wires the job",
     ),
     contract_window_seconds: int = typer.Option(
@@ -975,6 +976,13 @@ def tasks_set_cap(
     if clear_max_price and max_price_alpha_per_mtoken is not None:
         typer.echo("error: --clear-max-price and --max-price-alpha-per-mtoken conflict", err=True)
         raise typer.Exit(code=1)
+    if pricing == "base":
+        # A base order is paid only through the fixed share: cap 0, no price of its own.
+        if (cap not in (None, 0.0) or floor not in (None, 0.0) or max_price_alpha_per_mtoken is not None
+                or contract_window_seconds is not None):
+            typer.echo("error: --pricing base takes no cap, floor, price or contract window", err=True)
+            raise typer.Exit(code=1)
+        cap = 0.0
     if max_price_input_alpha_per_mtoken is not None and max_price_alpha_per_mtoken is None:
         typer.echo("error: --max-price-input-alpha-per-mtoken needs --max-price-alpha-per-mtoken",
                    err=True)
@@ -998,11 +1006,11 @@ def tasks_set_cap(
     if pricing is not None:
         from reliquary.corpus.token_auction import (
             BACKLOG_HIGH_PARAM, BACKLOG_LOW_PARAM, CONTRACT_WINDOW_PARAM, INITIAL_LEASES_PARAM, PRICING_AUCTION,
-            PRICING_CONTRACT, PRICING_PARAM,
+            PRICING_BASE, PRICING_CONTRACT, PRICING_PARAM,
         )
 
-        if pricing not in (PRICING_AUCTION, PRICING_CONTRACT, "none"):
-            typer.echo("error: --pricing is 'auction', 'contract' or 'none'", err=True)
+        if pricing not in (PRICING_AUCTION, PRICING_CONTRACT, PRICING_BASE, "none"):
+            typer.echo("error: --pricing is 'auction', 'contract', 'base' or 'none'", err=True)
             raise typer.Exit(code=1)
         if contract_window_seconds is not None and pricing != PRICING_CONTRACT:
             typer.echo("error: --contract-window-seconds needs --pricing contract", err=True)
@@ -1049,8 +1057,10 @@ def tasks_set_cap(
     elif priced:
         typer.echo(_describe_token_price(task_id, priced["token_price"], source))
     if auction:
-        typer.echo(f"task {task_id} is " + (f"priced by {auction['pricing']['pricing']} under its ceiling"
-                                             if auction["pricing"] else "no longer priced by auction or contract")
+        mode = (auction["pricing"] or {}).get("pricing")
+        typer.echo(f"task {task_id} is " + ("the base order, at no price" if mode == "base"
+                                             else f"priced by {mode} under its ceiling" if mode
+                                             else "no longer priced by auction or contract")
                    + "; serving validators apply it when they wire the job")
 
 

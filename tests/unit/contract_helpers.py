@@ -72,3 +72,17 @@ def lease(contracts, book, hotkey):
         book.take(terms)
         contracts.unreserve(terms)
     return terms
+
+
+def make_base_order(*, clock=None, standing=None, book=None, backlog=None, coldkey_of=None, order_q=1.0,
+                    initial_leases=64, backlog_low=8, backlog_high=32, **kw):
+    """``(order, clock, standing, book)``: a ``BaseOrder`` on a fresh in-memory standing."""
+    from reliquary.corpus.base_order import BaseOrder, BaseParams
+
+    clock = clock or Clock()
+    standing = standing if standing is not None else Standing(None, clock=clock)
+    book = book or Book()
+    params = BaseParams(initial_leases=initial_leases, backlog_low=backlog_low, backlog_high=backlog_high)
+    order = BaseOrder(params, standing=standing, coldkey_of=coldkey_of, order_q=order_q,
+                      backlog=backlog if backlog is not None else (lambda: 0), holdings=book, clock=clock, **kw)
+    return order, clock, standing, book
