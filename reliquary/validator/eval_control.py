@@ -2638,6 +2638,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         max_price=cp.max_price(entry.params), max_input_price=cp.max_input_price(entry.params),
         operator_of=operator_of, emission=entry.params.get(cp.MAX_PRICE_EMISSION_PARAM),
         outstanding=_contract_outstanding(w, entry, str(job.job_id), operator_of),
+        base=_is_base_entry(entry),
         # The stake guarantee past a parked record's give-up, and its late verdict paid within the cap.
         hold=lambda verdicts, period_of: w.auditor.settle_hold(verdicts, period_of),
         capped=lambda verdicts, period_of: w.auditor.settle_capped(verdicts, period_of))

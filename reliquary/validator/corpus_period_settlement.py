@@ -98,11 +98,14 @@ class CorpusPeriodSettler:
                  capped: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
                  operator_of: Callable[[str], str | None] | None = None,
                  emission: float | None = None,
-                 outstanding: Callable[[], Mapping[str, dict]] | None = None) -> None:
+                 outstanding: Callable[[], Mapping[str, dict]] | None = None,
+                 base: bool = False) -> None:
         # A job priced by contract (``outstanding`` given: its contracts' debts not taken yet, per operator) lists
         # in its archives the debts taken from pay per operator (its coldkey) and that balance; ``emission`` (the
         # miners' alpha per period) converts a pool share to alpha, and without it the share keeps its own unit.
         self._outstanding = outstanding
+        # A base job (cap 0, no price) pays nothing but still archives its per-hotkey tokens.
+        self._base = bool(base)
         self._operator_of = operator_of
         self._emission = None if emission is None else float(emission)
         self._ready = ready
@@ -294,6 +297,15 @@ class CorpusPeriodSettler:
                 "verified_tokens": totals["verified_tokens"]
                 + sum(int(v["token_count"]) for v in passed)}
 
+    @staticmethod
+    def _tokens_by_hotkey(verdicts) -> dict[str, int]:
+        # Passed output tokens per hotkey; tail twins are excluded, as in `_add`.
+        tokens: dict[str, int] = {}
+        for v in verdicts:
+            if v and v.get("passed") and not v.get("tail_twin"):
+                tokens[v["hotkey"]] = tokens.get(v["hotkey"], 0) + int(v["token_count"])
+        return tokens
+
     def _archive(self, pending: dict) -> dict:
         document = {"schema": PERIOD_ARCHIVE_SCHEMA, "task_id": self._task_id,
                     "job_id": self._job_id, "mechanism": "corpus-generation",
@@ -301,6 +313,9 @@ class CorpusPeriodSettler:
                     "entry_period": pending["entry_period"],
                     "rewards_by_hotkey": dict(pending["rewards"]),
                     "tokens": pending["tokens"], "verdicts": len(pending["ids"])}
+        if "tokens_by_hotkey" in pending:
+            # A pending recorded by an older binary has none: its archive omits the key.
+            document["tokens_by_hotkey"] = dict(pending["tokens_by_hotkey"])
         if "cap" in pending:
             # The cap this period was paid under: the weight setter pays the
             # archive up to it whatever the registry's cap is by then, so
@@ -487,7 +502,7 @@ class CorpusPeriodSettler:
             new_tokens = sum(int(v["token_count"]) for v in batch if v.get("passed"))
             earlier = int((state.get("period_tokens") or {}).get(str(period), 0))
             totals = self._add(state["totals"], batch)
-            if new_tokens <= 0 or self._cap <= 0:
+            if new_tokens <= 0 or (self._cap <= 0 and not self._base):
                 # Nothing payable (spec: that period's cap burns), or a cap of 0:
                 # the task is closed to new pay. Never reconsidered.
                 state = {**state, "settled": await self._off(_union, state["settled"], ids),
@@ -538,7 +553,7 @@ class CorpusPeriodSettler:
                                  else self._max_price * earlier)
                 budget = min(self._cap, earlier_value + new_value)
                 pool = max(0.0, budget - already)
-            if pool <= 0:
+            if pool <= 0 and not self._base:
                 logger.log(logging.WARNING if within_cap else logging.ERROR,
                            "corpus task %s: period %d already paid its budget; %d late verdict(s) paid nothing",
                            self._task_id, period, len(ids))
@@ -562,6 +577,7 @@ class CorpusPeriodSettler:
             state = {**state, "last_entry": entry, "pending": {
                 "work_period": period, "entry_period": entry, "cap": self._cap,
                 "ids": ids, "rewards": share, "tokens": new_tokens, "totals": totals,
+                "tokens_by_hotkey": self._tokens_by_hotkey(batch),
                 "period_tokens": earlier + new_tokens,
                 "period_paid": already + paid, "period_price": uniform}}
             if self._outstanding is not None:

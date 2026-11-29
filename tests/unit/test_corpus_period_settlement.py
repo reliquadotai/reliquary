@@ -363,3 +363,37 @@ def test_archive_lists_outstanding_debts_apart_from_debts_taken():
     assert doc["outstanding_debts_by_coldkey"] == owed
     assert doc["debts_by_coldkey"] == {"coldkey:ck": {"alpha": pytest.approx(10.0), "task_id": "eval-x",
                                                       "hotkeys": ["h1"]}}
+
+
+def test_archive_lists_tokens_by_hotkey():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": verdict("a", "h1", 100, at(3)), "b": verdict("b", "h1", 50, at(3)),
+                        "c": verdict("c", "h2", 70, at(3)), "x": verdict("x", "h3", 90, at(3), passed=False),
+                        "t": {**verdict("t", "h4", 40, at(3)), "tail_twin": True}}
+    asyncio.run(settler(records, archives, at(9)).settle_once())
+    assert next(iter(archives.docs.values()))["tokens_by_hotkey"] == {"h1": 150, "h2": 70}
+
+
+def test_base_archive_pays_nothing_counts_tokens():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": {**verdict("a", "h1", 100, at(3)), "lease_price": 0.0, "lease_debit": 0.0},
+                        "b": {**verdict("b", "h2", 60, at(3)), "lease_price": 0.0, "lease_debit": 0.0}}
+    s = CorpusPeriodSettler(task_id="eval-x", job_id="eval-x", cap=0.0, records=records, archives=archives,
+                            oldest_pending=lambda: None, genesis=lambda: GENESIS, clock=lambda: at(9), base=True)
+    assert asyncio.run(s.settle_once()) == 3
+    doc = next(iter(archives.docs.values()))
+    assert not any(doc["rewards_by_hotkey"].values())
+    assert doc["tokens_by_hotkey"] == {"h1": 100, "h2": 60}
+    assert records.state["pending"] is None
+
+
+def test_pending_written_by_older_binary_has_no_key():
+    records, archives = Records(), Archives(fail_once=True)
+    records.verdicts = {"a": verdict("a", "a", 10, at(2))}
+    with pytest.raises(ConnectionError):
+        asyncio.run(settler(records, archives, at(9)).settle_once())
+    assert records.state["pending"]["tokens_by_hotkey"] == {"a": 10}
+    del records.state["pending"]["tokens_by_hotkey"]
+    asyncio.run(settler(records, archives, at(15)).settle_once())
+    doc = next(iter(archives.docs.values()))
+    assert "tokens_by_hotkey" not in doc and doc["tokens"] == 10
