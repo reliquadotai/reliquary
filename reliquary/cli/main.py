@@ -2929,6 +2929,44 @@ def eval_run(
     typer.echo(json.dumps(result) if result is not None else "no evaluation task to claim")
 
 
+base_stock_app = typer.Typer(name="base-stock", help="The base task's prompt stock")
+app.add_typer(base_stock_app)
+
+
+@base_stock_app.command("build")
+def base_stock_build(
+    out: str = typer.Option(..., "--out", help="An empty directory for the shards"),
+    total: int = typer.Option(..., "--total", min=1, help="Prompts wanted (fewer if a domain runs short)"),
+    seed: int = typer.Option(..., "--seed", min=0),
+    eval_sets: str = typer.Option(..., "--eval-sets", help="A directory of eval sets to decontaminate against"),
+    shard_size: int = typer.Option(200_000, "--shard-size", min=1, max=200_000),
+) -> None:
+    """Stream the source table, filter, dedup, sample to the weights and write the shards."""
+    from reliquary.base_task.stock import build_stock
+
+    try:
+        cards = build_stock(Path(out), total=total, seed=seed, eval_sets=Path(eval_sets),
+                            shard_size=shard_size)
+    except (ValueError, FileExistsError, NotImplementedError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    for card in cards:
+        typer.echo(f"{card['prompt_source']}  n={card['n']}  count={card['count']}")
+
+
+@base_stock_app.command("list")
+def base_stock_list(out: str = typer.Argument(..., help="A built stock directory")) -> None:
+    """Print the stock's manifest."""
+    from reliquary.base_task.stock import read_manifest
+
+    try:
+        manifest = read_manifest(Path(out))
+    except FileNotFoundError as exc:
+        typer.echo(f"error: no manifest.json in {out}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps(manifest, indent=1))
+
+
 sandbox_app = typer.Typer(help="Signed-episode sandboxes (reliquary-sandbox machines)")
 sandbox_machines_app = typer.Typer(help="The machine directory in R2")
 sandbox_app.add_typer(sandbox_machines_app, name="machines")

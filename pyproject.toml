@@ -67,6 +67,10 @@ dev = [
 wandb = [
     "wandb>=0.16",
 ]
+# the base task's prompt stock builder (`reliquary base-stock build`): MinHash dedup
+stock = [
+    "datasketch>=1.6",
+]
 # Signed-episode sandboxes (plan 3): reliquary-sandbox, public, pinned by one commit.
 sandbox = [
     "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@d680d5e6f694c650f74b9dea4bc62930aad45da0",
