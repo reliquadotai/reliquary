@@ -51,6 +51,8 @@ class Record:
     public: bool = False
     listed: bool = False
     published_at: float | None = None
+    # "harbor" for an imported Harbor dataset (customer_env.harbor): each task names its own image.
+    format: str | None = None
 
     def view(self) -> dict:
         """What the platform reads: everything but the bucket key."""

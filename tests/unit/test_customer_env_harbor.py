@@ -1,0 +1,337 @@
+"""Importing a Harbor dataset: its tasks read as files (nothing of it runs), each distinct image mirrored or
+built once into our registry, then frozen as the declarations its gateway serves."""
+
+import base64
+import gzip
+import hashlib
+import io
+import json
+import subprocess
+import tarfile
+
+import pytest
+
+from reliquary.customer_env.harbor import (
+    HARBOR_IMAGE_PREFIX,
+    NotServed,
+    declaration,
+    image_name,
+    read_dataset,
+    read_task,
+    tasks_body,
+)
+from reliquary.customer_env.harbor_images import ImageFailed, declarations, import_images
+
+TOML_PUBLISHED = '''version = "1.0"
+[verifier]
+timeout_sec = 900.0
+[agent]
+timeout_sec = 1800.0
+[environment]
+docker_image = "alexgshaw/fix-bug:20251031"
+cpus = 2
+memory = "4G"
+storage = "10G"
+'''
+TOML_BUILT = '''artifacts = ["/app/output/report.json"]
+[task]
+name = "bench/sum-numbers"
+[verifier]
+timeout_sec = 600.0
+[agent]
+timeout_sec = 3600.0
+[environment]
+cpus = 1
+memory_mb = 2048
+storage_mb = 4096
+gpus = 0
+'''
+
+
+def make_task(root, name, toml, *, dockerfile="FROM ubuntu:24.04\n", solution="echo fixed > /app/state\n",
+              extra=None):
+    task = root / name
+    (task / "tests").mkdir(parents=True)
+    (task / "task.toml").write_text(toml)
+    (task / "instruction.md").write_text(f"Do {name}.\n")
+    (task / "tests" / "test.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n")
+    if dockerfile is not None:
+        (task / "environment").mkdir()
+        (task / "environment" / "Dockerfile").write_text(dockerfile)
+    if solution is not None:
+        (task / "solution").mkdir()
+        (task / "solution" / "solve.sh").write_text(solution)
+    for path, body in (extra or {}).items():
+        (task / path).parent.mkdir(parents=True, exist_ok=True)
+        (task / path).write_text(body)
+    return task
+
+
+def test_a_published_task_reads_its_image_limits_and_tests(tmp_path):
+    task = read_task(make_task(tmp_path, "fix-bug", TOML_PUBLISHED, dockerfile=None))
+    assert task.image.ref == "alexgshaw/fix-bug:20251031" and task.image.build is None
+    assert task.resources == {"cpu": 2.0, "memory": 4.0, "gpu": None, "disk": 10.0}
+    assert task.timeout["agent"] == 1800.0 and task.timeout["scoring"] == 900.0
+    assert task.instruction == "Do fix-bug." and task.solution == "echo fixed > /app/state\n"
+    with tarfile.open(fileobj=io.BytesIO(task.tests_tgz), mode="r:gz") as tar:
+        assert tar.getnames() == ["test.sh"]
+
+
+def test_a_dockerfile_task_is_built_from_its_environment_by_content_hash(tmp_path):
+    a = read_task(make_task(tmp_path, "sum-a", TOML_BUILT))
+    b = read_task(make_task(tmp_path, "sum-b", TOML_BUILT))
+    c = read_task(make_task(tmp_path, "sum-c", TOML_BUILT, dockerfile="FROM python:3.12-slim\n"))
+    assert a.image.ref is None and a.image.context_sha256 == b.image.context_sha256 != c.image.context_sha256
+    assert a.name == "bench/sum-numbers" and a.resources["memory"] == 2.0
+    assert a.artifacts == [{"source": "/app/output/report.json", "exclude": [], "required": False}]
+    assert image_name("FineEnvs/Open AI-Math", a) == f"{HARBOR_IMAGE_PREFIX}fineenvs-open-ai-math/env-" + \
+        a.image.context_sha256[:16]
+
+
+def test_the_tests_archive_is_reproducible(tmp_path):
+    one = read_task(make_task(tmp_path / "x", "t", TOML_BUILT)).tests_tgz
+    two = read_task(make_task(tmp_path / "y", "t", TOML_BUILT)).tests_tgz
+    assert one == two
+
+
+@pytest.mark.parametrize("toml, extra, reason", [
+    (TOML_BUILT.replace("gpus = 0", "gpus = 1"), None, "GPU"),
+    (TOML_BUILT.replace('timeout_sec = 600.0', 'timeout_sec = 600.0\nenvironment_mode = "separate"'), None,
+     "separate verifier"),
+    (TOML_BUILT + "allow_internet = true\n", None, "internet"),
+    (TOML_BUILT.replace("[verifier]", '[verifier]\nenv = {KEY = "${OPENAI_API_KEY}"}'), None, "template"),
+    (TOML_BUILT + 'healthcheck = {command = "true"}\n', None, "health check"),
+    (TOML_BUILT, {"environment/docker-compose.yaml": "services: {}\n"}, "compose"),
+    ("not = [toml", None, "does not read"),
+])
+def test_a_task_that_cannot_be_served_says_why(tmp_path, toml, extra, reason):
+    with pytest.raises(NotServed, match=reason):
+        read_task(make_task(tmp_path, "t", toml, extra=extra))
+
+
+def test_a_task_without_tests_or_image_is_refused(tmp_path):
+    task = make_task(tmp_path, "no-image", TOML_BUILT, dockerfile=None)
+    with pytest.raises(NotServed, match="names no image"):
+        read_task(task)
+    (task / "tests" / "test.sh").unlink()
+    with pytest.raises(NotServed, match="no tests/test.sh"):
+        read_task(task)
+
+
+class Docker:
+    """docker pull/tag/build/push/inspect: each push gives the target a digest in our registry."""
+
+    def __init__(self, fail=()):
+        self.calls, self.fail = [], set(fail)
+
+    def __call__(self, argv):
+        self.calls.append(list(argv))
+        verb = argv[1]
+        if verb in self.fail or (verb == "pull" and argv[-1] in self.fail):
+            return subprocess.CompletedProcess(argv, 1, "", f"{verb} refused")
+        if verb == "image":
+            target = argv[-1]
+            digest = hashlib.sha256(target.encode()).hexdigest()
+            return subprocess.CompletedProcess(argv, 0, json.dumps([target.rsplit(":", 1)[0] + "@sha256:" + digest]),
+                                               "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+def test_each_distinct_image_is_done_once_and_pinned(tmp_path):
+    make_task(tmp_path, "fix-bug", TOML_PUBLISHED, dockerfile=None)
+    make_task(tmp_path, "fix-bug-2", TOML_PUBLISHED, dockerfile=None)
+    make_task(tmp_path, "sum-a", TOML_BUILT)
+    make_task(tmp_path, "sum-b", TOML_BUILT)
+    make_task(tmp_path, "gpu", TOML_BUILT.replace("gpus = 0", "gpus = 2"))
+    docker = Docker()
+    lines, refused, solutions = declarations(tmp_path, "harborframework/tb", run=docker)
+    assert [d["key"] for d in lines] == ["fix-bug", "fix-bug-2", "sum-a", "sum-b"]
+    assert [d["index"] for d in lines] == [0, 1, 2, 3]
+    assert refused == [{"key": "gpu", "reason": "GPU tasks are not served"}]
+    assert sorted(c[1] for c in docker.calls if c[1] in ("pull", "build")) == ["build", "pull"]
+    assert lines[0]["image"] == lines[1]["image"] != lines[2]["image"] == lines[3]["image"]
+    assert all(d["image"].startswith(HARBOR_IMAGE_PREFIX + "harborframework-tb/") and "@sha256:" in d["image"]
+               for d in lines)
+    assert set(solutions) == {"fix-bug", "fix-bug-2", "sum-a", "sum-b"}
+    first = lines[0]
+    assert first["format"] == "harbor" and first["messages"] == [{"role": "user", "content": "Do fix-bug."}]
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(base64.b64decode(first["tests_tgz_b64"])))) as tar:
+        assert tar.getnames() == ["test.sh"]
+    rest = {k: v for k, v in first.items() if k != "content_sha256"}
+    assert first["content_sha256"] == hashlib.sha256(
+        json.dumps(rest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    assert tasks_body(lines).count(b"\n") == 4
+
+
+def test_a_failed_image_refuses_only_its_tasks(tmp_path):
+    make_task(tmp_path, "fix-bug", TOML_PUBLISHED, dockerfile=None)
+    make_task(tmp_path, "sum-a", TOML_BUILT)
+    tasks, _ = read_dataset(tmp_path)
+    images, refused = import_images(tasks, "x/y", run=Docker(fail={"alexgshaw/fix-bug:20251031"}))
+    assert list(images) == ["sum-a"] and refused[0]["key"] == "fix-bug" and "pull refused" in refused[0]["reason"]
+
+
+def test_only_our_pinned_images_make_a_declaration(tmp_path):
+    task = read_task(make_task(tmp_path, "t", TOML_BUILT))
+    for image in ("docker.io/x/y@sha256:" + "a" * 64, HARBOR_IMAGE_PREFIX + "x/y:latest"):
+        with pytest.raises(ValueError, match="mirrored task images"):
+            declaration(task, 0, image)
+    with pytest.raises(ImageFailed):
+        raise ImageFailed("x")
+
+
+# ---- qualification and registration ----------------------------------------------------------
+
+from reliquary.customer_env.harbor_qualify import (  # noqa: E402
+    HarborQualifier,
+    HarborRefused,
+    read_declarations,
+    sample_of,
+    version_of,
+)
+from reliquary.customer_env.registry import Registry, subnet_key  # noqa: E402
+from reliquary.customer_env.runner import RewardInfrastructureError, ScoreResult  # noqa: E402
+
+
+def imported(tmp_path, n=5):
+    for i in range(n):
+        make_task(tmp_path / "ds", f"task-{i}", TOML_BUILT.replace("bench/sum-numbers", f"bench/t{i}"),
+                  dockerfile=f"FROM ubuntu:24.04\nRUN echo {i}\n")
+    return declarations(tmp_path / "ds", "fineenvs/x", run=Docker())
+
+
+class Episodes:
+    """A local gateway's stand-in: the reference solves every task but `broken`; doing nothing solves none."""
+
+    def __init__(self, broken=(), idle_passes=(), fail=False):
+        self.broken, self.idle_passes, self.fail, self.calls = set(broken), set(idle_passes), fail, []
+
+    def run(self, image, declared, script, *, env_id):
+        self.calls.append((declared["key"], script))
+        assert image == declared["image"] and env_id.startswith("customer:catalog/x@")
+        if self.fail:
+            raise RewardInfrastructureError("spawn_failed: no gateway")
+        if script == "true":
+            return ScoreResult(1.0 if declared["key"] in self.idle_passes else 0.0)
+        return ScoreResult(0.0 if declared["key"] in self.broken else 1.0)
+
+
+class Store:
+    def __init__(self):
+        self.objects = {}
+
+    def create_bytes(self, key, body):
+        assert self.objects.get(key, body) == body
+        self.objects[key] = body
+
+
+def registered(tmp_path, body):
+    from reliquary.customer_env import parse_env_id
+
+    registry = Registry(str(tmp_path / "envs.sqlite"))
+    version = version_of("catalog", "x", body)
+    registry.submit(parse_env_id(version), "harbor-imports/catalog/x")
+    return registry, version
+
+
+def test_a_harbor_import_qualifies_on_its_sample_and_publishes_its_tasks(tmp_path):
+    lines, _, solutions = imported(tmp_path)
+    body = tasks_body(lines)
+    registry, version = registered(tmp_path, body)
+    store = Store()
+    record = HarborQualifier(registry, episodes=Episodes(), store=store, sample=3).run(version, body, solutions)
+    assert (record.status, record.kind, record.format, record.uses) == ("qualified", "agentic", "harbor", ["eval"])
+    assert record.prompt_set["sha256"] == hashlib.sha256(body).hexdigest() == version.rsplit("@", 1)[1]
+    assert len(record.examples) == 3 and all(e["passed"] for e in record.examples)
+    from reliquary.customer_env import parse_env_id
+
+    env = parse_env_id(version)
+    assert store.objects[subnet_key(env, "tasks.jsonl")] == body
+    assert json.loads(store.objects[subnet_key(env, "record.json")])["format"] == "harbor"
+    assert sample_of(version, lines, solutions, 3) == sample_of(version, lines, solutions, 3)
+
+
+@pytest.mark.parametrize("episodes, reason", [
+    (Episodes(broken={"task-0", "task-1", "task-2", "task-3", "task-4"}), "examples_failed"),
+    (Episodes(idle_passes={f"task-{i}" for i in range(5)}), "examples_failed"),
+    (Episodes(fail=True), "infrastructure"),
+])
+def test_a_harbor_import_whose_tests_do_not_measure_is_refused(tmp_path, episodes, reason):
+    lines, _, solutions = imported(tmp_path)
+    body = tasks_body(lines)
+    registry, version = registered(tmp_path, body)
+    record = HarborQualifier(registry, episodes=episodes, store=Store()).run(version, body, solutions)
+    assert (record.status, record.reason) == ("refused", reason)
+
+
+def test_declarations_that_are_not_harbor_lines_are_refused(tmp_path):
+    lines, _, _ = imported(tmp_path, n=2)
+    with pytest.raises(HarborRefused, match="position"):
+        read_declarations(tasks_body(list(reversed(lines))))
+    with pytest.raises(HarborRefused, match="position"):
+        read_declarations(tasks_body([{**lines[0], "image": "docker.io/x@sha256:" + "a" * 64}]))
+
+
+def test_an_evaluation_reads_each_harbor_task_in_its_own_image(tmp_path):
+    from reliquary.corpus.job import parse_job
+    from reliquary.customer_env.episode_source import CustomerEpisodeSource
+    from tests.unit.test_corpus_job_episode import _manifest
+    from tests.unit.test_corpus_job_signed_sandbox import sandbox_spec, signed_episode
+
+    lines, _, solutions = imported(tmp_path, n=3)
+    body = tasks_body(lines)
+    registry, version = registered(tmp_path, body)
+    record = HarborQualifier(registry, episodes=Episodes(), store=Store()).run(version, body, solutions)
+    source = CustomerEpisodeSource(version, record.view(), body, env_package="reliquary-sandbox==0.1.0+g" + "0" * 16)
+    assert source.harbor and source.image is None
+    assert [source.task_image(i) for i in range(3)] == [d["image"] for d in lines]
+    assert source.lock_images == {d["image"] for d in lines} and source.prompt(1) == "Do task-1."
+    episode = signed_episode(sandbox=sandbox_spec(env="customer", env_package=source.identity))
+    episode["env"] = {"package": "customer", "version": source.tasks_sha256, "split": source.split, "num_images": 1}
+    episode["customer"] = {"env_id": version, "tasks_sha256": source.tasks_sha256, "image": None}
+    job = parse_job(_manifest(prompt_source="eval-set:x:3:" + "e" * 64, episode=episode))
+    assert job.episode.customer["image"] is None
+
+
+def test_the_admin_registers_a_harbor_import_once_and_qualifies_it(tmp_path):
+    import asyncio as aio
+
+    from fastapi import APIRouter, FastAPI
+    from fastapi.testclient import TestClient
+
+    from reliquary.customer_env.admin import CustomerEnvs, add_routes
+    from tests.unit.test_customer_env_admin import Bucket
+
+    lines, _, solutions = imported(tmp_path)
+    body = tasks_body(lines).decode()
+    registry = Registry(str(tmp_path / "admin.sqlite"))
+    store = Bucket()
+
+    def app(episodes):
+        router = APIRouter(prefix="/admin/v1")
+        add_routes(router, CustomerEnvs(registry, None, episodes), deliveries=Bucket(), eval_store=store)
+        application = FastAPI()
+        application.include_router(router)
+        return TestClient(application)
+
+    request = {"account": "catalog", "name": "x", "tasks_jsonl": body, "solutions": solutions, "license": "MIT",
+               "source": {"hub": "huggingface", "owner": "FineEnvs", "name": "x", "revision": "abc123"}, "sample": 2}
+    assert app(None).post("/admin/v1/customer-envs/harbor-versions", json=request).status_code == 503
+    with app(Episodes()) as client:
+        answer = client.post("/admin/v1/customer-envs/harbor-versions", json=request)
+        assert answer.status_code == 200, answer.text
+        version = answer.json()["env_id"]
+        for _ in range(100):
+            if registry.get(version).status in ("qualified", "refused"):
+                break
+            aio.run(aio.sleep(0.05))
+        record = registry.get(version)
+        assert (record.status, record.format, record.license, record.source["owner"]) == (
+            "qualified", "harbor", "MIT", "FineEnvs")
+        again = client.post("/admin/v1/customer-envs/harbor-versions", json=request).json()
+        assert again == {"env_id": version, "status": "qualified"}
+        bad = client.post("/admin/v1/customer-envs/harbor-versions",
+                          json={**request, "tasks_jsonl": "{}\n"})
+        assert bad.status_code == 422
+        files = client.post("/admin/v1/customer-envs/episode-files", json={"env_id": version}).json()
+        assert files["format"] == "harbor" and files["image"] is None

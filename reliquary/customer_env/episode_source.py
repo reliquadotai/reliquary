@@ -23,6 +23,7 @@ from reliquary.sandbox.tasks import ResolvedTask, SweTaskResolver
 
 CUSTOMER_GATEWAY_ENV = "customer"
 CUSTOMER_IMAGE_PREFIX = "registry.reliqua.ai/customer-envs/"
+HARBOR_IMAGE_PREFIX = "registry.reliqua.ai/harbor/"
 GATEWAY_ENTRY = "reliquary_sandbox_verifiers.customer:sandbox_task"
 
 
@@ -60,17 +61,24 @@ class CustomerEpisodeSource:
         tasks_sha256 = hashlib.sha256(tasks_body).hexdigest()
         if tasks_sha256 != (record.get("prompt_set") or {}).get("sha256"):
             raise ValueError(f"{env_id}: tasks.jsonl is not the qualified one")
-        image = record.get("image_digest")
-        if not isinstance(image, str) or not image.startswith(CUSTOMER_IMAGE_PREFIX) or "@sha256:" not in image:
-            raise ValueError(f"{env_id}: its image is not one of our customer images")
+        self._tasks = [json.loads(line) for line in tasks_body.splitlines() if line.strip()]
+        self.harbor = record.get("format") == "harbor"
+        if self.harbor:  # each task names its own image (customer_env.harbor)
+            image = None
+            if not all(str(t.get("image", "")).startswith(HARBOR_IMAGE_PREFIX) and "@sha256:" in t["image"]
+                       for t in self._tasks):
+                raise ValueError(f"{env_id}: a task's image is not one of our mirrored task images")
+        else:
+            image = record.get("image_digest")
+            if not isinstance(image, str) or not image.startswith(CUSTOMER_IMAGE_PREFIX) or "@sha256:" not in image:
+                raise ValueError(f"{env_id}: its image is not one of our customer images")
         self.env_id, self.split = env_id, f"{env.account}/{env.name}@{env.sha256}"
         self.environment = CUSTOMER_GATEWAY_ENV
         self.image, self.tasks_sha256 = image, tasks_sha256
-        self._tasks = [json.loads(line) for line in tasks_body.splitlines() if line.strip()]
         self.identity = env_package
         self.options_sha256 = None
         self.lock_sha256 = None
-        self.lock_images = frozenset({image})
+        self.lock_images = frozenset(t["image"] for t in self._tasks) if self.harbor else frozenset({image})
         self.module_name = None
         self._resolver = SweTaskResolver(self.split, self._sandbox_task, cache_size=cache_size)
 
@@ -94,18 +102,22 @@ class CustomerEpisodeSource:
         return str(self._declared(index)["key"])
 
     def _sandbox_task(self, split: str, index: int):
-        from reliquary_sandbox_verifiers.customer import task_from_declaration
-
         if split != self.split:
             raise ValueError(f"{self.env_id} is served at {self.split}, not {split}")
+        if self.harbor:
+            from reliquary_sandbox_verifiers.customer_harbor import task_from_harbor
+
+            return task_from_harbor(self._declared(index))
+        from reliquary_sandbox_verifiers.customer import task_from_declaration
+
         return task_from_declaration(self._declared(index), image=self.image)
 
     async def resolve(self, index: int) -> ResolvedTask:
         return await self._resolver.resolve(int(index))
 
     def task_image(self, index: int) -> str:
-        self._declared(index)
-        return self.image
+        declared = self._declared(index)
+        return declared["image"] if self.harbor else self.image
 
     def prepare_timeout_s(self, index: int) -> float | None:
         return self._resolver._cached(int(index)).prepare_timeout_s
