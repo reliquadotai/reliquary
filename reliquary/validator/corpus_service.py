@@ -137,12 +137,16 @@ def _priced_by_contract(auction) -> bool:
     return isinstance(auction, OrderContracts)
 
 
+def _is_base(auction) -> bool:
+    from reliquary.corpus.base_order import BaseOrder
+
+    return isinstance(auction, BaseOrder)
+
+
 def _blocks(auction) -> bool:
     """Whether ``auction``'s calls may block: a contract or base order reads coldkeys and the shared standing
     under a file lock."""
-    from reliquary.corpus.base_order import BaseOrder
-
-    return _priced_by_contract(auction) or isinstance(auction, BaseOrder)
+    return _priced_by_contract(auction) or _is_base(auction)
 
 
 async def _off_loop(auction, fn, *args, **kwargs):
@@ -1832,6 +1836,13 @@ def build_corpus_router(
                 return leases
             if auction is None:
                 leases = DrawLeases(job, validator_fault=lease_fault, held=lease_held)
+            elif _is_base(auction):
+                # A base lease costs nothing to drop; beside the order's state to survive a restart.
+                leases = DrawLeases(job, free_drops=True, limit_per_hotkey=True, validator_fault=lease_fault,
+                                    held=lease_held,
+                                    state_path=(auction.state_path.with_suffix(".leases.json")
+                                                if auction.state_path is not None else None))
+                auction.bind_holdings(leases.counts)
             else:
                 # Beside the auction's state, so a control restart keeps the leases in flight.
                 book: list = []

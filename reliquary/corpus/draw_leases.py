@@ -129,7 +129,7 @@ class DrawLeases:
                  validator_fault: Callable[[Lease], tuple[str, str] | None] | None = None,
                  state_path: str | os.PathLike | None = None,
                  held: Callable[[], bool] | None = None,
-                 on_lapse: Callable[[Lease], None] | None = None) -> None:
+                 on_lapse: Callable[[Lease], None] | None = None, free_drops: bool = False) -> None:
         """``limit_per_hotkey`` False (a job priced by auction): no per-hotkey cap, the price decides who works.
         ``on_unused(lease, held_fraction)`` hears of a lease that ended without its slot taken: expired (1) or
         released (the share of its time it was held). ``validator_fault(lease)`` names ``(cause, detail)`` when
@@ -137,12 +137,14 @@ class DrawLeases:
         issuer's own refusals, never the miner's word): that lease ends uncharged, neither ``on_unused`` (no debt,
         no halved capacity) nor counted against the hotkey's unused leases. ``held()``: the control keeps miners
         off this job for its own reasons, so the leases' clock is stopped. ``on_lapse(lease)`` hears of a lease
-        that just lapsed, its slot open again (under this book's lock: it may call ``grant_twin``)."""
+        that just lapsed, its slot open again (under this book's lock: it may call ``grant_twin``). ``free_drops``
+        (a base job): an expired or released lease just ends, never lapsed, unused or heard by either hook."""
         self._job = job
         self._limit = bool(limit_per_hotkey)
         self._on_unused = on_unused
         self._validator_fault = validator_fault
         self._on_lapse = on_lapse
+        self._free_drops = bool(free_drops)
         self._clock = clock
         self._rng = rng or random.Random(secrets.randbits(64))
         self._max = int(max_per_hotkey)
@@ -319,6 +321,9 @@ class DrawLeases:
                 if lease.twin:
                     # Never a lapse: the slot is leased again as any other (or kept by its other twin).
                     self._log("expired", lease, " twin: not charged")
+                    continue
+                if self._free_drops:
+                    self._log("dropped free", lease, " expired")
                     continue
                 fault = self._fault(lease)
                 if fault is not None:
@@ -551,6 +556,10 @@ class DrawLeases:
             if lease is None or lease.hotkey != hotkey:
                 return False
             self._drop(lease_id)
+            if self._free_drops:
+                self._log("dropped free", lease, " released")
+                self.save()
+                return True
             span = lease.expires_at - lease.granted_at
             # During a hold, the share it had held when the clock stopped.
             at = self._clock() if self._stopped_at is None else max(self._stopped_at, lease.granted_at)
