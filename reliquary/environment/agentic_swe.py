@@ -252,8 +252,11 @@ def episode_support_refusal(episode, *, need_verifiers: bool) -> str | None:
         return f"episode.verifiers {episode.verifiers} is not the supported {SUPPORTED_VERIFIERS}"
     if _renderers_version() != RENDERERS_VERSION:
         return f"renderers {RENDERERS_VERSION} is not installed (found {_renderers_version()})"
-    installed = (installed_env_commit() if episode.env.package == "reliquary-swe"
-                 else _dist_commit(episode.env.package))
+    if getattr(episode, "is_customer", False):
+        installed = episode.env.version  # no package of the customer's here: its frozen tasks are read instead
+    else:
+        installed = (installed_env_commit() if episode.env.package == "reliquary-swe"
+                     else _dist_commit(episode.env.package))
     if installed != episode.env.version:
         return (f"{episode.env.package} is installed at {installed}, the job pins "
                 f"{episode.env.version}")
@@ -402,8 +405,24 @@ def bridged_source_for(package: str, split: str, bridge):
 
 
 def episode_bridged_source(episode):
-    """The bridged env an eval episode on a non-SWE package reads (`episode.bridge`)."""
+    """The task source an eval episode on a non-SWE package reads: the bridged env (`episode.bridge`), or a
+    customer version's frozen tasks (`episode.customer`), checked against what the episode pins."""
+    if getattr(episode, "is_customer", False):
+        return customer_episode_source(episode)
     return bridged_source_for(episode.env.package, episode.env.split, episode.bridge)
+
+
+def customer_episode_source(episode):
+    """A customer version's frozen tasks (``customer_env.episode_source``), at the identity the job pins; refused
+    (ValueError) when its tasks or image are not the episode's."""
+    from reliquary.customer_env.episode_source import open_source
+
+    pinned = episode.customer
+    source = open_source(pinned["env_id"], env_package=episode.sandbox.env_package)
+    if source.split != episode.env.split or source.tasks_sha256 != pinned["tasks_sha256"] \
+            or source.image != pinned["image"]:
+        raise ValueError(f"{pinned['env_id']}: its frozen tasks or image are not the ones the job pins")
+    return source
 
 
 def job_signed_source(job, *, prompt_of=None, row_of=None) -> SignedSweSource:
@@ -467,6 +486,8 @@ def sandbox_support_refusal(episode, *, need_bridge: bool = False) -> str | None
     refusal = sandbox_support.sandbox_commit_refusal(episode.sandbox.sandbox_commit)
     if refusal:
         return refusal
+    if getattr(episode, "is_customer", False):
+        return _customer_support_refusal(episode)
     package = episode.env.package
     pinned = episode.sandbox.env_package
     try:
@@ -501,6 +522,24 @@ def sandbox_support_refusal(episode, *, need_bridge: bool = False) -> str | None
             bridged_swe.bridged_env()
     except Exception as exc:  # e.g. an editable install: the bridge serves packaged tasksets only
         return f"the bridge cannot serve the installed {package} ({type(exc).__name__}: {exc})"
+    return None
+
+
+def _customer_support_refusal(episode) -> str | None:
+    """A customer version needs no package of the customer's: the gateway entry at the identity record 0 will
+    carry (reliquary-sandbox's own), and the version's frozen tasks as the job pins them."""
+    from reliquary.customer_env.episode_source import gateway_env_package
+
+    try:
+        identity = gateway_env_package()
+    except Exception as exc:
+        return f"the customer gateway entry cannot be loaded ({type(exc).__name__}: {exc})"
+    if identity != episode.sandbox.env_package:
+        return f"{identity} is installed, the job pins {episode.sandbox.env_package}"
+    try:
+        customer_episode_source(episode)
+    except Exception as exc:
+        return f"the customer version cannot be served ({type(exc).__name__}: {exc})"
     return None
 
 
