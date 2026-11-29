@@ -82,6 +82,22 @@ package. `RELIQUARY_CUSTOMER_ENV_PACKAGE` pins the gateways' `env_package` where
 Changing `environment/agentic_swe.py` changes `harness_sha256("signed-bash-v1")`: sealed `signed_episode` sets
 (the admin-corridor evaluations) are resealed, as after any reliquary-sandbox pin.
 
+## Harbor versions
+
+An imported Harbor dataset is a version of files, not code (`customer_env.harbor`): each task's `task.toml`,
+instruction, `tests/` and environment are read, never run. On the builder host (`customer_env.harbor_images`)
+each distinct image is mirrored (a published `docker_image`) or built (an `environment/Dockerfile`, by content
+hash, so identical environments build once) into `registry.reliqua.ai/harbor/`, pinned by digest, and each task
+becomes a declaration (`format: "harbor"`: its image, limits, artifacts, collect commands, `tests/` as a gzipped
+tar). `POST /admin/v1/customer-envs/harbor-versions` registers the import (the version is the sha256 of its
+declarations; its source and license are the dataset's) and qualifies it on a sample of its tasks
+(`customer_env.harbor_qualify`): the reference `solution/solve.sh` must grade 1 and an idle agent 0, on at least
+90% of the sample. The gateway grades a Harbor task in a pristine box of its image: its tests staged before the
+agent's state, `test.sh` run, Harbor's reward files read (reliquary-sandbox `customer_harbor`). The job's
+`episode.customer.image` is null: each task's image is in the frozen tasks. A separate verifier box
+(`[verifier].environment_mode = "separate"`, Terminal-Bench 3.0) is refused for now: it grades in an image of its
+own, built from `tests/Dockerfile`.
+
 ## Plan
 
 1. In-box runner (`reliquary.customer_env.episode`): `declare`, `setup`, `finalize`, `score`; the base image ships

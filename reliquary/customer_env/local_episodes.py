@@ -28,8 +28,9 @@ _RUN_LOCK = threading.Lock()
 DIR_ENV = "RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR"
 
 
-def write_version(root: Path, env_id: str, image: str, tasks: list[dict]) -> str:
-    """The version's files as the gateway reads them (a qualified agentic record naming them); its split."""
+def write_version(root: Path, env_id: str, image: str | None, tasks: list[dict]) -> str:
+    """The version's files as the gateway reads them (a qualified agentic record naming them; a Harbor version,
+    ``image`` None, names one per task); its split."""
     env = parse_env_id(env_id)
     folder = root / env.account / env.name / env.sha256
     folder.mkdir(parents=True, exist_ok=True)
@@ -37,6 +38,7 @@ def write_version(root: Path, env_id: str, image: str, tasks: list[dict]) -> str
     (folder / "tasks.jsonl").write_bytes(body)
     record = {"env_id": env_id, "account": env.account, "name": env.name, "sha256": env.sha256,
               "status": "qualified", "kind": "agentic", "image_digest": image,
+              **({} if image else {"format": "harbor"}),
               "prompt_set": {"count": len(tasks), "sha256": hashlib.sha256(body).hexdigest()}}
     (folder / "record.json").write_text(json.dumps(record, sort_keys=True))
     return f"{env.account}/{env.name}@{env.sha256}"
@@ -77,7 +79,8 @@ class LocalGatewayEpisodes:
         self._pull(image)
         with _RUN_LOCK, tempfile.TemporaryDirectory(prefix="customer-episode-", dir=self._workdir) as tmp:
             root = Path(tmp) / "versions"
-            split = write_version(root, env_id, image, [declared])
+            split = write_version(root, env_id, None if declared.get("format") == "harbor" else image,
+                                  [declared])
             previous = os.environ.get(DIR_ENV)
             os.environ[DIR_ENV] = str(root)
             try:

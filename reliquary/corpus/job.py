@@ -985,9 +985,10 @@ def _parse_customer(raw: Any, split: Any, version: Any) -> dict[str, str]:
     if raw["tasks_sha256"] != version:
         raise JobError("episode.customer.tasks_sha256 must be episode.env.version")
     image = raw["image"]
-    if (not isinstance(image, str) or not image.startswith("registry.reliqua.ai/customer-envs/")
-            or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", image)):
-        raise JobError("episode.customer.image must be the version's image in our customer registry")
+    # None: a Harbor version, whose tasks each name their own image (pinned in its frozen tasks).
+    if image is not None and (not isinstance(image, str) or not image.startswith("registry.reliqua.ai/customer-envs/")
+                              or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", image)):
+        raise JobError("episode.customer.image must be the version's image in our customer registry, or null")
     return {name: raw[name] for name in _CUSTOMER_FIELDS}
 
 

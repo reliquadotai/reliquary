@@ -41,6 +41,19 @@ class Visibility(BaseModel):
     listed: bool | None = None
 
 
+class HarborVersion(BaseModel):
+    """An imported Harbor dataset (``customer_env.harbor_images`` on the builder host): its declarations, its
+    reference solutions by task key, and its provenance."""
+    model_config = ConfigDict(extra="forbid")
+    account: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=63)
+    tasks_jsonl: str = Field(min_length=1, max_length=256 * 1024 * 1024)
+    solutions: dict[str, str] = Field(default_factory=dict)
+    license: str | None = Field(default=None, max_length=100)
+    source: dict[str, Any] | None = None
+    sample: int | None = Field(default=None, ge=1, le=200)
+
+
 class EpisodeFiles(BaseModel):
     model_config = ConfigDict(extra="forbid")
     env_id: str = Field(min_length=1, max_length=300)
@@ -90,6 +103,8 @@ class CustomerEnvs:
 
     registry: Registry
     make_qualifier: Any
+    # The qualifier's episodes (a reward host's local gateway), for Harbor imports; None where none runs.
+    episodes: Any = None
 
 
 def from_environment() -> CustomerEnvs | None:
@@ -116,7 +131,7 @@ def from_environment() -> CustomerEnvs | None:
         return Qualifier(registry, read_object=read_object, builder=builder, store=store, episodes=episodes,
                          open_worker=lambda image: RemoteRewardClient(reward_url, image, fresh=True, **tls))
 
-    return CustomerEnvs(registry, make_qualifier)
+    return CustomerEnvs(registry, make_qualifier, episodes)
 
 
 def order_resolver(envs: CustomerEnvs | None):
@@ -171,6 +186,41 @@ def add_routes(router: APIRouter, envs: CustomerEnvs | None, *, deliveries, eval
             start(record.env_id)
         return {"env_id": record.env_id, "status": record.status}
 
+    @router.post("/customer-envs/harbor-versions")
+    async def harbor_version(body: HarborVersion) -> dict:
+        """Registers an imported Harbor dataset as a version and qualifies it on a sample of its tasks
+        (``customer_env.harbor_qualify``); idempotent on its declarations."""
+        import hashlib
+
+        from reliquary.customer_env.harbor_qualify import HarborQualifier, HarborRefused, read_declarations
+        from reliquary.customer_env.package import PackageInvalid, _license, _source
+
+        envs_ = need()
+        if envs_.episodes is None:
+            raise HTTPException(503, "customer_envs_no_local_gateway: Harbor versions qualify on a local gateway")
+        if not ACCOUNT_RE.match(body.account) or not NAME_RE.match(body.name):
+            raise HTTPException(422, "account or name is not of the allowed form")
+        data = body.tasks_jsonl.encode()
+        try:
+            read_declarations(data)
+            license_, source = _license(body.license, "license"), _source(body.source)
+        except (HarborRefused, PackageInvalid) as exc:
+            raise HTTPException(422, f"package_invalid: {exc}"[:500]) from None
+        sha = hashlib.sha256(data).hexdigest()
+        version = env_id(body.account, body.name, sha)
+        existing = envs_.registry.get(str(version))
+        if existing is None and envs_.registry.in_flight(body.account) >= MAX_IN_FLIGHT_PER_ACCOUNT:
+            raise HTTPException(409, "too_many_qualifications")
+        record, created = envs_.registry.submit(version, f"harbor-imports/{body.account}/{body.name}/{sha}")
+        if created:
+            envs_.registry.update(record.env_id, kind="agentic", format="harbor", license=license_, source=source)
+            loop = asyncio.get_running_loop()
+            qualifier = HarborQualifier(envs_.registry, episodes=envs_.episodes, store=_SyncStore(eval_store, loop),
+                                        **({"sample": body.sample} if body.sample else {}))
+            running[record.env_id] = asyncio.create_task(
+                asyncio.to_thread(qualifier.run, record.env_id, data, dict(body.solutions)))
+        return {"env_id": record.env_id, "status": envs_.registry.get(record.env_id).status}
+
     @router.get("/customer-envs/accounts/{account}")
     async def for_account(account: str) -> dict:
         envs_ = need()
@@ -218,7 +268,8 @@ def add_routes(router: APIRouter, envs: CustomerEnvs | None, *, deliveries, eval
             raise HTTPException(503, "customer_env_tasks_unavailable")
         if len(tasks) + len(record_body) > MAX_EPISODE_FILES_BYTES:
             raise HTTPException(413, "customer_env_tasks_too_large")
-        return {"env_id": record.env_id, "image": record.image_digest, "tasks_sha256": record.prompt_set["sha256"],
+        return {"env_id": record.env_id, "image": record.image_digest, "format": record.format,
+                "tasks_sha256": record.prompt_set["sha256"],
                 "record": json.loads(record_body), "tasks_jsonl": tasks.decode("utf-8")}
 
     def _record(raw: str):
