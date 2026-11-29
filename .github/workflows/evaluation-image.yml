@@ -95,7 +95,7 @@ jobs:
           assert "qwen3_5_text" in CONFIG_MAPPING
           for name, commit in {
               "reliquary-sandbox": SANDBOX_COMMIT,
-              "reliquary-harness": "d680d5e6f694c650f74b9dea4bc62930aad45da0",
+              "reliquary-harness": "68e819a6caba5c3246d9db8a79aacfc8ab8dad52",
               "verifiers": "b2e4e8157783b2c0dffc7821044c87f29f1c3ccf",
           }.items():
               direct = json.loads(distribution(name).read_text("direct_url.json"))
