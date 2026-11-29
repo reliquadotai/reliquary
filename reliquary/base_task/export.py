@@ -8,7 +8,8 @@ local stock directory, checked against the job's prompt source, and its ``gradin
   reasoning block;
 * science multiple choice: the option letter of the answer (``sources.mcq_letter``) equals the reference;
 * code: ``correct`` None (``code_not_graded``). Its tests need the sandboxed grading service and a stdio judge;
-  left for a later task;
+  left for a later task. Its finished records go to ``ungraded.jsonl`` (deduplicated the same way) so none is
+  lost until it can be graded;
 * a prompt with no reference: not verifiable, ``correct`` None.
 
 ``filtered.jsonl`` keeps the finished records that are correct, if verifiable, deduplicated on the sha256 of
@@ -98,6 +99,9 @@ async def _job_records(job, records, prompts: list[dict], grading: list[dict]):
         if not 0 <= index < len(grading):
             raise ValueError(f"job {job.job_id}: prompt {index} is outside its shard")
         graded = grading[index]
+        if graded.get("problem_id") != prompts[index].get("problem_id"):
+            raise ValueError(f"shard {set_id}: grading row {index} is {graded.get('problem_id')!r}, "
+                             f"not {prompts[index].get('problem_id')!r}")
         truncated = row["finish_reason"] == "length"
         correct, detail = grade(graded, row["completion"], thinking=thinking)
         yield {
@@ -115,6 +119,12 @@ async def _job_records(job, records, prompts: list[dict], grading: list[dict]):
         }
 
 
+def held_for_grading(record: Mapping) -> bool:
+    """A finished verifiable record no grader here can mark (code): kept aside, not dropped."""
+    return (not record["truncated"] and record["verifiable"] and record["correct"] is None
+            and record["grader_detail"] == "code_not_graded")
+
+
 def keep(record: Mapping) -> bool:
     """Whether a record belongs in the filtered view (before dedup)."""
     if record["truncated"]:
@@ -125,7 +135,8 @@ def keep(record: Mapping) -> bool:
 async def export_snapshot(job_ids: Sequence[str], out: Path, *, stock: Path, records: Any = None,
                           read_job: Callable | None = None,
                           clock: Callable[[], float] = time.time) -> dict:
-    """Write ``all.jsonl``, ``filtered.jsonl`` and ``stats.json`` (last) into ``out`` (absent or empty)."""
+    """Write ``all.jsonl``, ``filtered.jsonl``, ``ungraded.jsonl`` and ``stats.json`` (last) into ``out``
+    (absent or empty)."""
     if not job_ids:
         raise ValueError("no job to export")
     out = Path(out)
@@ -146,12 +157,14 @@ async def export_snapshot(job_ids: Sequence[str], out: Path, *, stock: Path, rec
 
     out.mkdir(parents=True, exist_ok=True)
     seen: set[str] = set()
+    held: set[str] = set()
     totals: Counter = Counter()
     ungraded: Counter = Counter()
     domains: dict[str, Counter] = {}
     per_job = []
     with open(out / "all.jsonl", "w", encoding="utf-8") as every, \
-            open(out / "filtered.jsonl", "w", encoding="utf-8") as kept:
+            open(out / "filtered.jsonl", "w", encoding="utf-8") as kept, \
+            open(out / "ungraded.jsonl", "w", encoding="utf-8") as aside:
         for job, prompts, grading in jobs:
             job_totals: Counter = Counter()
             async for record in _job_records(job, records, prompts, grading):
@@ -167,6 +180,14 @@ async def export_snapshot(job_ids: Sequence[str], out: Path, *, stock: Path, rec
                     counter["completion_tokens"] += record["completion_tokens"]
                 if record["verifiable"] and record["correct"] is None:
                     ungraded[record["grader_detail"].split(":", 1)[0]] += 1
+                if held_for_grading(record):
+                    if record["output_sha256"] in held:
+                        totals["ungraded_duplicates_dropped"] += 1
+                    else:
+                        held.add(record["output_sha256"])
+                        aside.write(line)
+                        totals["ungraded_kept"] += 1
+                    continue
                 if not keep(record):
                     continue
                 if record["output_sha256"] in seen:
@@ -180,9 +201,10 @@ async def export_snapshot(job_ids: Sequence[str], out: Path, *, stock: Path, rec
                             "seed": getattr(job, "seed", None), **job_totals})
     stats = {
         "schema": SNAPSHOT_SCHEMA, "created_at": clock(), "filter": FILTER_RULE,
-        "code_grading": "not run: code records are correct=None",
+        "code_grading": "not run: code records are correct=None, finished ones in ungraded.jsonl",
         **{key: totals[key] for key in ("records", "truncated", "verifiable", "correct", "incorrect",
-                                        "completion_tokens", "filtered", "duplicates_dropped")},
+                                        "completion_tokens", "filtered", "duplicates_dropped",
+                                        "ungraded_kept", "ungraded_duplicates_dropped")},
         "ungraded": dict(sorted(ungraded.items())),
         "domains": {d: dict(c) for d, c in sorted(domains.items())},
         "jobs": per_job,
@@ -191,4 +213,5 @@ async def export_snapshot(job_ids: Sequence[str], out: Path, *, stock: Path, rec
     return stats
 
 
-__all__ = ["FILTER_RULE", "SNAPSHOT_SCHEMA", "export_snapshot", "grade", "keep", "load_shard"]
+__all__ = ["FILTER_RULE", "SNAPSHOT_SCHEMA", "export_snapshot", "grade", "held_for_grading", "keep",
+           "load_shard"]

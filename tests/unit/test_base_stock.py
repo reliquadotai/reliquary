@@ -300,3 +300,34 @@ def test_source_without_a_row_schema_refused_before_streaming(tmp_path):
                     domain_weights={"chat": 0.5, "math": 0.5})
     assert opened == []
     assert not any(getattr(s.row_to_prompt, "unknown_schema", False) for s in stock_sources.SOURCES)
+
+
+def test_verifiable_math_and_science_prompts_ask_for_a_box(tmp_path):
+    from reliquary.environment.openmathinstruct import _ANSWER_FORMAT_INSTRUCTION
+    from reliquary.eval.sets import prompt_sha256
+
+    def make(name, domain, weight, reference):
+        return StockSource(name=name, hf_repo=f"fake/{name}", split="train", domain=domain,
+                           licence="apache-2.0", verifiable=reference is not None, weight=weight,
+                           row_to_prompt=lambda row: (row["text"], reference))
+
+    sources = (make("m", "math", 1.0, {"answer": "4"}),
+               make("s", "science", 0.5, {"answer": "x", "kind": "boxed"}),
+               make("q", "science", 0.5, {"answer": "B", "kind": "mcq"}),
+               make("c", "chat", 1.0, None))
+    rows = {name: [{"text": _text(seed)}] for seed, name in enumerate("msqc", start=1)}
+    out = tmp_path / "stock"
+    _build(tmp_path, sources, rows, total=4, weights={"math": 0.4, "science": 0.4, "chat": 0.2})
+    prompts, hashes = {}, {}
+    for card in json.loads((out / "manifest.json").read_text())["shards"]:
+        directory = out / card["set_id"]
+        for line, graded in zip((directory / "prompts.jsonl").read_text().splitlines(),
+                                (directory / "grading.jsonl").read_text().splitlines()):
+            row = json.loads(line)
+            prompts[row["env"]] = row["messages"][0]["content"]
+            hashes[row["env"]] = json.loads(graded)["prompt_sha256"]
+    assert prompts["m"] == _text(1) + _ANSWER_FORMAT_INSTRUCTION
+    assert prompts["s"] == _text(2) + _ANSWER_FORMAT_INSTRUCTION
+    assert prompts["q"] == _text(3)
+    assert prompts["c"] == _text(4)
+    assert all(hashes[k] == prompt_sha256(prompts[k]) for k in prompts)

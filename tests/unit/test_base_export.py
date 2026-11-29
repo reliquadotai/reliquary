@@ -164,6 +164,20 @@ def test_code_left_ungraded(tmp_path):
     assert stats["ungraded"] == {"code_not_graded": 1}
 
 
+def test_code_kept_aside_for_grading(tmp_path):
+    stock, shards, job = _verifiable_job(tmp_path)
+    code, math = shards["fake-code"]["index"], shards["fake-math"]["index"]
+    stats, _, filtered, out = _export(tmp_path, stock, {"base-v": job}, {"base-v": [
+        (code, 0, "program one", True), (code, 1, "program one", True),
+        (code, 2, "program cut", False), (code, 3, "program two", True),
+        (math, 0, "\\boxed{4}", True)]})
+    aside = [json.loads(line) for line in (out / "ungraded.jsonl").read_text().splitlines()]
+    assert [r["output"] for r in aside] == ["program one", "program two"]
+    assert all(r["domain"] == "code" and r["correct"] is None for r in aside)
+    assert [r["output"] for r in filtered] == ["\\boxed{4}"]
+    assert stats["ungraded_kept"] == 2 and stats["ungraded_duplicates_dropped"] == 1
+
+
 def test_truncated_flagged_and_filtered(tmp_path):
     stock, shards, job = _verifiable_job(tmp_path)
     chat_card = shards["fake-chat"]["card"]
@@ -205,6 +219,20 @@ def test_refuses_a_stock_that_is_not_the_jobs(tmp_path):
     (stock / job.prompt_source.split(":")[1] / "grading.jsonl").write_text("{}\n")
     with pytest.raises(ValueError, match="grading.jsonl"):
         _export(tmp_path, stock, {"base-v": job}, {"base-v": []})
+
+
+def test_refuses_grading_rows_out_of_order(tmp_path):
+    stock, shards, job = _verifiable_job(tmp_path)
+    directory = stock / job.prompt_source.split(":")[1]
+    lines = (directory / "grading.jsonl").read_text().splitlines(keepends=True)
+    lines[0], lines[1] = lines[1], lines[0]
+    body = "".join(lines)
+    (directory / "grading.jsonl").write_text(body)
+    card = json.loads((directory / "set.json").read_text())
+    card["grading_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+    (directory / "set.json").write_text(json.dumps(card))
+    with pytest.raises(ValueError, match="grading row 0"):
+        _export(tmp_path, stock, {"base-v": job}, {"base-v": [(0, 0, "anything", True)]})
 
 
 def test_refuses_a_non_empty_output(tmp_path):

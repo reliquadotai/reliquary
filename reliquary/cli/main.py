@@ -2973,7 +2973,7 @@ def base_stock_export(
     stock: str = typer.Option(..., "--stock", help="The stock directory holding the jobs' shards"),
     out: str = typer.Option(..., "--out", help="An empty directory for the snapshot"),
 ) -> None:
-    """Grade every record of the jobs and write all.jsonl, filtered.jsonl and stats.json."""
+    """Grade every record of the jobs; write all.jsonl, filtered.jsonl, ungraded.jsonl and stats.json."""
     from reliquary.base_task.export import export_snapshot
 
     try:
@@ -2982,7 +2982,7 @@ def base_stock_export(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(json.dumps({k: stats[k] for k in ("records", "truncated", "correct", "filtered",
-                                                 "duplicates_dropped", "ungraded")}))
+                                                 "duplicates_dropped", "ungraded", "ungraded_kept")}))
 
 
 sandbox_app = typer.Typer(help="Signed-episode sandboxes (reliquary-sandbox machines)")

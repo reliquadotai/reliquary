@@ -10,6 +10,8 @@ The kept prompts are sampled to the domain weights (a short domain gives all its
 and its missing share is spread over the others by weight), shuffled, split by verifiability (a
 reference answer or tests: n = 4; none: n = 1) and written as eval sets of at most
 ``shard_size`` prompts. References go to ``grading.jsonl`` only, never to miners.
+Verifiable math and science prompts, multiple choice aside, end with the math environment's
+final-answer instruction (``answer_instruction``).
 """
 
 from __future__ import annotations
@@ -248,6 +250,21 @@ def _sample(sources, kept, total: int, domain_weights, rng: random.Random) -> li
     return chosen
 
 
+BOXED_DOMAINS = frozenset({"math", "science"})
+
+
+def answer_instruction(prompt: _Prompt) -> str:
+    """What a verifiable math or science prompt gets appended: the math environment's own
+    final-answer instruction. A multiple-choice prompt keeps its own format (the repo has no
+    letter instruction); dedup and decontamination ran on the prompt without it."""
+    if (prompt.reference is None or prompt.source.domain not in BOXED_DOMAINS
+            or prompt.reference.get("kind") == "mcq"):
+        return ""
+    from reliquary.environment.openmathinstruct import _ANSWER_FORMAT_INSTRUCTION
+
+    return _ANSWER_FORMAT_INSTRUCTION
+
+
 def _shard(directory: Path, set_id: str, prompts: list[_Prompt], *, n: int, seed: int,
            overlap: _EvalOverlap, created_at: float) -> ShardCard:
     from reliquary.eval.prompt_source import eval_source_for
@@ -260,14 +277,15 @@ def _shard(directory: Path, set_id: str, prompts: list[_Prompt], *, n: int, seed
     for ordinal, prompt in enumerate(prompts):
         problem_id = f"{set_id}-{ordinal:06d}"
         source = prompt.source
+        text = prompt.text + answer_instruction(prompt)
         rows.append({"problem_id": problem_id, "env": source.name, "set_id": set_id,
                      "interaction": INTERACTION,
-                     "messages": [{"role": "user", "content": prompt.text}]})
+                     "messages": [{"role": "user", "content": text}]})
         grading.append({"problem_id": problem_id, "source": source.name,
                         "hf_repo": source.hf_repo, "config": source.config,
                         "split": source.split, "source_index": prompt.index,
                         "domain": source.domain, "licence": source.licence,
-                        "prompt_sha256": prompt_sha256(prompt.text),
+                        "prompt_sha256": prompt_sha256(text),
                         "reference_sha256": (None if prompt.reference is None
                                              else digest(prompt.reference)),
                         "reference": prompt.reference})
@@ -352,4 +370,4 @@ def read_manifest(out: Path) -> dict:
     return json.loads((Path(out) / "manifest.json").read_text())
 
 
-__all__ = ["ShardCard", "build_stock", "exact_key", "has_pii", "normalise", "read_manifest"]
+__all__ = ["ShardCard", "answer_instruction", "build_stock", "exact_key", "has_pii", "normalise", "read_manifest"]
