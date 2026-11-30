@@ -28,7 +28,8 @@ from reliquary.shared.token_weights import round_weight, split_checkpoint  # noq
 
 PROMPT_TOKENS = 512
 OUTPUT_TOKENS = 2048
-# Well past vLLM's default max_num_seqs (256) on one card: the scheduler stays full for the whole run.
+# Pin the scheduler limit so hybrid checkpoints fit the H100's state cache.
+MAX_NUM_SEQS = 256
 NUM_PROMPTS = 1024
 SEED = 0
 
@@ -64,7 +65,7 @@ def build_plan(args: argparse.Namespace) -> dict:
         "checkpoint": args.checkpoint, "repo": repo, "revision": revision,
         "engine": "vllm", "tensor_parallel_size": args.tensor_parallel_size,
         "num_prompts": args.num_prompts, "prompt_tokens": PROMPT_TOKENS, "output_tokens": OUTPUT_TOKENS,
-        "max_model_len": args.max_model_len, "seed": SEED,
+        "max_model_len": args.max_model_len, "max_num_seqs": MAX_NUM_SEQS, "seed": SEED,
         "sampling": {"temperature": 0.6, "top_p": 0.95, "min_tokens": OUTPUT_TOKENS, "max_tokens": OUTPUT_TOKENS,
                      "ignore_eos": True},
         "reference": True if args.reference else str(args.reference_result),
@@ -101,7 +102,7 @@ def run_bench(plan: dict) -> dict:
     device = torch.cuda.get_device_name(0)
     check_device(device, any_gpu=plan["any_gpu"])  # before loading any weights
     llm = LLM(model=plan["repo"], revision=plan["revision"], tensor_parallel_size=plan["tensor_parallel_size"],
-              max_model_len=plan["max_model_len"], seed=plan["seed"])
+              max_model_len=plan["max_model_len"], max_num_seqs=plan["max_num_seqs"], seed=plan["seed"])
     vocab = llm.get_tokenizer().vocab_size
     rng = random.Random(plan["seed"])
     prompts = [TokensPrompt(prompt_token_ids=[rng.randrange(vocab) for _ in range(plan["prompt_tokens"])])

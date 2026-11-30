@@ -192,6 +192,7 @@ def test_the_bench_dry_run_prints_its_plan_and_loads_nothing(bench, capsys, monk
     plan = json.loads(capsys.readouterr().out)["plan"]
     assert plan["repo"] == "Qwen/Qwen3.5-9B" and plan["revision"] == SHA_B and plan["engine"] == "vllm"
     assert plan["prompt_tokens"] == 512 and plan["output_tokens"] == 2048 and plan["num_prompts"] >= 512
+    assert plan["num_prompts"] > plan["max_num_seqs"] == 256
     assert plan["sampling"]["min_tokens"] == plan["sampling"]["max_tokens"] == 2048
     assert plan["sampling"]["ignore_eos"] is True and plan["reference"] == "ref.json"
 
