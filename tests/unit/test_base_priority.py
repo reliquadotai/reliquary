@@ -64,6 +64,7 @@ def test_capacity_left_after_contract_slots():
     assert isinstance(_take(order, book, "a1"), Terms)
     # No standing offer: no capacity rule (the lease book's own per-hotkey cap applies).
     assert standing.declared_capacity("b1") is None
+    standing.audited("hotkey:b1", 5_000_000, clean=True)       # not new: past the 16-slot cap
     assert all(isinstance(_take(order, book, "b1"), Terms) for _ in range(20))
 
 

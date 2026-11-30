@@ -15,6 +15,7 @@ from reliquary.shared.task_registry import (
     MECHANISM_CORPUS_GENERATION, MECHANISM_RL_DISCOVERED_PRICE, RegistryError, TaskEntry, _validate_pricing,
     validate_entry,
 )
+from reliquary.corpus.base_order import CONTRACTED_ELSEWHERE
 from tests.unit.contract_helpers import Book, Clock, make_base_order
 
 
@@ -197,6 +198,34 @@ def test_base_is_first_come_while_leases_are_plenty():
                                         coldkey_of={"a1": "A", "a2": "A", "b1": "B"}.get)
     book.held = {"a1": 2, "b1": 1}
     assert not isinstance(order.admit("a2"), str)
+
+
+def test_a_new_coldkey_holds_at_most_16_base_slots_over_its_hotkeys():
+    from reliquary.corpus.miner_standing import NEW_COLDKEY_SLOTS, Q_T0
+
+    order, _, standing, book = make_base_order(coldkey_of={"a1": "A", "a2": "A", "b1": "B"}.get)
+    assert NEW_COLDKEY_SLOTS == 16
+    for i in range(10):
+        terms = order.admit("a1")
+        book.take(terms)
+        order.unreserve(terms)
+    pending = [order.admit("a2") for _ in range(6)]       # reservations count too
+    assert all(isinstance(t, Terms) for t in pending)
+    assert order.admit("a1") == ALLOWANCE_FULL and order.admit("a2") == ALLOWANCE_FULL
+    assert isinstance(order.admit("b1"), Terms)            # another coldkey is not held back
+    standing.audited("coldkey:A", Q_T0, clean=True)         # no longer new: the cap lifts
+    assert isinstance(order.admit("a2"), Terms)
+
+
+def test_a_coldkey_refused_contracted_elsewhere_is_not_active():
+    order, clock, standing, book = make_base_order(initial_leases=4, backlog_low=0, backlog=lambda: 10,
+                                                   coldkey_of={"a1": "A", "b1": "B"}.get)
+    standing.mark_short("coldkey:A", clock.now + 900)
+    book.held = {"b1": 4}
+    assert order.admit("b1") == ALLOWANCE_FULL             # the target is reached: leases are scarce
+    assert order.admit("a1") == CONTRACTED_ELSEWHERE
+    book.held = {"b1": 3}
+    assert isinstance(order.admit("b1"), Terms)            # B is the only active coldkey: the whole target
 
 
 def test_base_set_aside_and_end_refuse():

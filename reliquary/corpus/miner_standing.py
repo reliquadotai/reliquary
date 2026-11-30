@@ -148,6 +148,10 @@ class Standing:
             rec["clean"] = rec["clean"] + float(tokens) if clean else 0.0
             data["ops"][op] = rec
 
+    def clean_tokens(self, op: str) -> float:
+        """``op``'s clean audited tokens (the trust behind q; a dirty audit resets them)."""
+        return float(self._read()["ops"].get(op, {}).get("clean", 0.0))
+
     def q(self, op: str, order_q: float, *, record_value: float | None = None, held: float | None = None) -> float:
         if order_q >= 1.0:
             return 1.0

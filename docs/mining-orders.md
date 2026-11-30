@@ -326,7 +326,8 @@ reference answer or tests) and 1 otherwise. When a shard runs out its order ends
   standing capacity. Mine your contract; base leases come back once it is covered.
 - **Audit share.** Each base lease carries your coldkey's `q`, as on contracts: 1 for a new coldkey, falling
   towards 0.02 as clean audited tokens add up. Base records count only towards the clean audited tokens behind
-  `q`, never towards a contract's committed or delivered volume.
+  `q`, never towards a contract's committed or delivered volume. Until a coldkey has 5M clean audited tokens it
+  holds at most 16 base leases at once over all its hotkeys (`allowance_full` past that).
 - **Ended.** A lease refused `ended` (or `job_complete`) means the shard's order leases nothing more.
 
 The reference miners mine the base order only when no customer order is reachable:

@@ -12,6 +12,8 @@ as ``TokenAuction``:
   ``ceil(target / active coldkeys)``; within a coldkey, first come.
 * **Contracts first.** No lease to a coldkey a contract marks short (``Standing.short``), nor to a hotkey whose
   contracts' reserved slots plus base leases reach its largest standing capacity: ``contracted_elsewhere``.
+* **New coldkeys.** Under ``Q_T0`` clean audited tokens (audited at q near 1), a coldkey holds at most
+  ``NEW_COLDKEY_SLOTS`` base leases and reservations over all its hotkeys.
 * **Nothing committed.** No debt, no lapse charge, and no write to the standing (reliability, capacity and
   reservations are for contracts): only the auditor feeds the clean tokens behind q.
 """
@@ -29,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from reliquary.corpus.contract_demand import DEAD_BAND, STEP_FRACTION, STEP_SECONDS
-from reliquary.corpus.miner_standing import Standing, operator_id
+from reliquary.corpus.miner_standing import NEW_COLDKEY_SLOTS, Q_T0, Standing, operator_id
 from reliquary.corpus.order_contracts import lease_q
 from reliquary.corpus.token_auction import (
     ACTIVE_SECONDS,
@@ -230,8 +232,6 @@ class BaseOrder:
         """Reserve one lease for ``hotkey`` within the target and its coldkey's share. Every reservation is given
         back with ``unreserve`` once its lease is granted or not."""
         # Read before this lock: the leases call this object under their own lock.
-        self.note_request(hotkey)
-        self.tick()
         held = self._held()
         with self._lock:
             reserved = dict(self._reserved)
@@ -240,7 +240,10 @@ class BaseOrder:
         op = ops[hotkey]
         refusal = self._contract_refusal(hotkey, op, held.get(hotkey, 0) + reserved.get(hotkey, 0))
         if refusal is not None:
-            return refusal
+            return refusal                                  # not active: a contract has its GPUs
+        self.note_request(hotkey)
+        self.tick()
+        new = self._standing.clean_tokens(op) < Q_T0
         with self._lock:
             now = self._clock()
             if self._ended:
@@ -248,6 +251,8 @@ class BaseOrder:
             if self._aside.get(hotkey, -math.inf) > now:
                 return ALLOWANCE_FULL
             out = {h: held.get(h, 0) + self._reserved.get(h, 0) for h in {*held, *self._reserved}}
+            if new and sum(n for h, n in out.items() if ops.get(h) == op) >= NEW_COLDKEY_SLOTS:
+                return ALLOWANCE_FULL                       # its q = 1 audits stay bounded
             if sum(out.values()) >= self._target:
                 self._full_at = now
                 return ALLOWANCE_FULL
