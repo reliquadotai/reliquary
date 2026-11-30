@@ -14,6 +14,7 @@ import pytest
 from reliquary.customer_env.harbor import (
     HARBOR_EGRESS_PROFILE,
     HARBOR_IMAGE_PREFIX,
+    SOLUTION_ENV_FILE,
     NotServed,
     declaration,
     image_name,
@@ -73,7 +74,10 @@ def test_a_published_task_reads_its_image_limits_and_tests(tmp_path):
     assert task.image.ref == "alexgshaw/fix-bug:20251031" and task.image.build is None
     assert task.resources == {"cpu": 2.0, "memory": 4.0, "gpu": None, "disk": 10.0}
     assert task.timeout["agent"] == 1800.0 and task.timeout["scoring"] == 810.0  # 900 s declared, cut to the window
-    assert task.instruction == "Do fix-bug." and task.solution == "echo fixed > /app/state\n"
+    assert task.instruction == "Do fix-bug."
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(task.solution)), mode="r:gz") as tar:
+        assert tar.getnames() == [SOLUTION_ENV_FILE, "solve.sh"]
+        assert tar.extractfile("solve.sh").read() == b"echo fixed > /app/state\n"
     with tarfile.open(fileobj=io.BytesIO(task.tests_tgz), mode="r:gz") as tar:
         assert tar.getnames() == ["test.sh"]
 
@@ -169,14 +173,16 @@ def test_a_task_without_tests_or_image_is_refused(tmp_path):
 class Docker:
     """docker build/push and crane copy/digest: each copied or pushed target gets a digest in our registry."""
 
-    def __init__(self, fail=()):
-        self.calls, self.fail = [], set(fail)
+    def __init__(self, fail=(), workdir="/app"):
+        self.calls, self.fail, self.workdir = [], set(fail), workdir
 
     def __call__(self, argv):
         self.calls.append(list(argv))
         verb = argv[1]
         if verb in self.fail or (verb == "copy" and any(f in argv[-2] for f in self.fail)):
             return subprocess.CompletedProcess(argv, 1, "", f"{verb} refused")
+        if verb == "config":
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"config": {"WorkingDir": self.workdir}}), "")
         if verb == "digest":
             return subprocess.CompletedProcess(argv, 0, "sha256:" + hashlib.sha256(argv[-1].encode()).hexdigest() + "\n",
                                                "")
@@ -226,7 +232,7 @@ def test_a_failed_image_refuses_only_its_tasks(tmp_path):
     make_task(tmp_path, "fix-bug", TOML_PUBLISHED, dockerfile=None)
     make_task(tmp_path, "sum-a", TOML_BUILT)
     tasks, _ = read_dataset(tmp_path)
-    images, refused, verifiers = import_images(tasks, "x/y", run=Docker(fail={"alexgshaw/fix-bug:20251031"}))
+    images, refused, verifiers, _ = import_images(tasks, "x/y", run=Docker(fail={"alexgshaw/fix-bug:20251031"}))
     assert verifiers == {}
     assert list(images) == ["sum-a"] and refused[0]["key"] == "fix-bug" and "copy refused" in refused[0]["reason"]
 
@@ -298,6 +304,33 @@ def test_a_docker_hub_image_the_mirror_misses_is_copied_from_docker_hub():
     ghcr = Docker()
     mirror("ghcr.io/o/i:1", f"{HARBOR_IMAGE_PREFIX}x/i:1", run=ghcr)
     assert [c[4] for c in ghcr.calls if c[1] == "copy"] == ["ghcr.io/o/i:1"]
+
+
+def test_a_task_without_a_workdir_runs_in_its_images(tmp_path):
+    make_task(tmp_path, "no-workdir", TOML_BUILT)
+    make_task(tmp_path, "workdir", TOML_BUILT.replace("gpus = 0", 'gpus = 0\nworkdir = "/srv"'))
+    lines, _, _ = declarations(tmp_path, "x/y", run=Docker(workdir="/app"))
+    assert {d["key"]: d["workdir"] for d in lines} == {"no-workdir": "/app", "workdir": "/srv"}
+    lines, _, _ = declarations(tmp_path, "x/y", run=Docker(workdir=""))
+    assert {d["key"]: d["workdir"] for d in lines} == {"no-workdir": None, "workdir": "/srv"}
+
+
+def test_the_reference_is_played_as_harbors_oracle_plays_it(tmp_path):
+    from reliquary.customer_env.harbor_qualify import CHUNK, POLL_S, reference_calls
+
+    task = make_task(tmp_path, "t", TOML_BUILT + '[solution.env]\nMODE = "it\'s"\n',
+                     extra={"solution/big.bin": "x" * 300_000})
+    solution = read_task(task).solution
+    calls = reference_calls(solution, {"workdir": "/app", "timeout": {"agent": 900.0}})
+    chunks = [c for c in calls if c.startswith("printf %s ")]
+    assert "".join(c[len("printf %s '"):-len("' >> /tmp/rq-solution.b64")] for c in chunks) == solution
+    assert all(len(c) < 120 * 1024 for c in calls) and len(chunks) == -(-len(solution) // CHUNK)
+    start = next(c for c in calls if "setsid nohup" in c)
+    assert "cd /app" in start and "timeout 900 /solution/solve.sh" in start and SOLUTION_ENV_FILE in start
+    waits = calls[calls.index(start) + 1:]
+    assert len(waits) == 900 // POLL_S + 2 and all(f"-lt {POLL_S}" in w for w in waits)
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(solution)), mode="r:gz") as tar:
+        assert tar.extractfile(SOLUTION_ENV_FILE).read() == b"export MODE='it'\"'\"'s'\n"
 
 
 def test_only_our_pinned_images_make_a_declaration(tmp_path):

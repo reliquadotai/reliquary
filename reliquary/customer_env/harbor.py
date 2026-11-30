@@ -5,7 +5,8 @@ A Harbor task is files, not code: nothing here runs any of it. ``read_task`` rea
 its gateway serves (reliquary-sandbox ``reliquary_sandbox_verifiers.customer_harbor``): its instruction, its
 limits, its artifacts and collect commands, its `tests/` as a gzipped tar, and where its image comes from (a
 published ``[environment].docker_image``, or its ``environment/`` directory to build, by content hash). Its
-``solution/solve.sh`` is the reference qualification plays.
+``solution/`` (with its ``solve.sh``) is the reference qualification plays, as Harbor's oracle agent does: the
+directory at ``/solution``, ``solve.sh`` run from the image's working directory with ``[solution].env``.
 
 Grading runs in a fresh box of the task's image, its tests staged. A ``separate`` task (Harbor's verifier in a
 fresh copy of the environment) gets the agent's collected artifacts (and ``/logs/artifacts``) there, as Harbor
@@ -37,6 +38,7 @@ import hashlib
 import io
 import json
 import re
+import shlex
 import tarfile
 import tomllib
 from dataclasses import dataclass, field
@@ -49,6 +51,7 @@ MAX_SCORING_S = 810.0
 ``[verifier].timeout_sec`` above it is cut to it, as reliquary-environments' Terminal-Bench task does: the declared
 value bounds the tests' worst case, qualification's reference run measures the real one."""
 MAX_TESTS_BYTES = 16 * 1024 * 1024
+SOLUTION_ENV_FILE = ".reliquary-solution-env"
 MAX_INSTRUCTION_CHARS = 200_000
 _SIZE = re.compile(r"\A(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?\Z", re.I)
 _UNITS_MB = {"": 1 / 1024 / 1024, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}
@@ -83,6 +86,8 @@ class HarborTask:
     collect: list[str]
     tests_tgz: bytes = field(repr=False)
     solution: str | None = field(default=None, repr=False)
+    """``solution/`` as a base64 gzipped tar (``[solution].env`` added as ``SOLUTION_ENV_FILE``), None without a
+    ``solve.sh``."""
     verifier_image: ImageSource | None = None
     """A separate verifier's own image, None when it grades in a fresh copy of the task's."""
     verifier_workdir: str | None = None
@@ -103,10 +108,15 @@ def _mb(value) -> float | None:
     return float(match[1]) * _UNITS_MB[match[2].upper()]
 
 
-def deterministic_tgz(directory: Path) -> bytes:
-    """``directory`` as a reproducible gzipped tar: sorted, no times, no owners, regular files and dirs only."""
+def deterministic_tgz(directory: Path, *, extra: dict[str, bytes] | None = None) -> bytes:
+    """``directory`` as a reproducible gzipped tar: sorted, no times, no owners, regular files and dirs only;
+    ``extra`` files (name: bytes) first."""
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name, body in sorted((extra or {}).items()):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(body), 0o644
+            tar.addfile(info, io.BytesIO(body))
         for path in sorted(directory.rglob("*")):
             if path.is_symlink() or not (path.is_file() or path.is_dir()):
                 raise NotServed(f"{path.relative_to(directory)} is not a regular file or directory")
@@ -243,7 +253,12 @@ def read_task(task_dir: Path) -> HarborTask:
     collect = [c.get("command") for c in (verifier.get("collect") or []) if isinstance(c, dict)]
     if not all(isinstance(c, str) and c for c in collect):
         raise NotServed("a collect block names no command")
-    solution = task_dir / "solution" / "solve.sh"
+    solution = None
+    if (task_dir / "solution" / "solve.sh").is_file():
+        solution_env = _literal((config.get("solution") or {}).get("env"), "[solution].env")
+        packed = deterministic_tgz(task_dir / "solution", extra={SOLUTION_ENV_FILE: "".join(
+            f"export {k}={shlex.quote(v)}\n" for k, v in sorted(solution_env.items())).encode()})
+        solution = base64.b64encode(packed).decode() if len(packed) <= MAX_TESTS_BYTES else None
     name = ((config.get("task") or {}).get("name") or task_dir.name)
     return HarborTask(
         key=task_dir.name, name=str(name), instruction=instruction, image=image,
@@ -257,7 +272,7 @@ def read_task(task_dir: Path) -> HarborTask:
         env=_literal(environment.get("env"), "[environment].env"),
         verifier_env=_literal(verifier.get("env"), "[verifier].env"),
         collect=collect, tests_tgz=tests,
-        solution=solution.read_text() if solution.is_file() else None, network=network,
+        solution=solution, network=network,
         verifier_image=verifier_image, verifier_workdir=verifier_workdir,
         shared=mode == "shared")
 
@@ -287,22 +302,31 @@ def _ours(image: str) -> str:
     return image
 
 
-def declaration(task: HarborTask, index: int, image: str, verifier_image: str | None = None) -> dict:
-    """The frozen line the gateway serves, the task's images now ours (pinned by digest)."""
+def declaration(task: HarborTask, index: int, image: str, verifier_image: str | None = None, *,
+                image_workdir: str | None = None, verifier_image_workdir: str | None = None) -> dict:
+    """The frozen line the gateway serves, the task's images now ours (pinned by digest). A task that names no
+    working directory runs in its image's ``WORKDIR`` (``image_workdir``), as Harbor runs it; likewise its
+    verifier's."""
     _ours(image)
     if (task.verifier_image is None) != (verifier_image is None):
         raise ValueError("a task with a verifier image of its own declares it, and only such a task")
+    workdir = task.workdir or _absolute(image_workdir)
+    verifier_workdir = (task.verifier_workdir or _absolute(verifier_image_workdir)) if verifier_image else None
     turns = [{"role": "user", "content": task.instruction}]
     body = {"format": "harbor", "key": task.key, "index": index, "name": task.name, "messages": turns,
             "prompt_sha256": hashlib.sha256(_canonical(turns)).hexdigest(), "image": image,
-            "workdir": task.workdir, "resources": task.resources, "timeout": task.timeout,
+            "workdir": workdir, "resources": task.resources, "timeout": task.timeout,
             "artifacts": task.artifacts, "env": task.env, "verifier_env": task.verifier_env,
             "collect": task.collect, "tests_tgz_b64": base64.b64encode(task.tests_tgz).decode(),
             **({"network": task.network} if task.network else {}),
             **({"verifier_mode": "shared"} if task.shared else {}),
             **({"verifier_image": _ours(verifier_image)} if verifier_image else {}),
-            **({"verifier_workdir": task.verifier_workdir} if task.verifier_workdir else {})}
+            **({"verifier_workdir": verifier_workdir} if verifier_workdir else {})}
     return {**body, "content_sha256": hashlib.sha256(_canonical(body)).hexdigest()}
+
+
+def _absolute(path: str | None) -> str | None:
+    return path if isinstance(path, str) and path.startswith("/") else None
 
 
 def tasks_body(declarations: list[dict]) -> bytes:

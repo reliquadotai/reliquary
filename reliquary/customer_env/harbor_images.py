@@ -56,6 +56,17 @@ def _pushed_digest(run: Run, target: str) -> str:
     return f"{target.rsplit(':', 1)[0]}@{digest}"
 
 
+def working_dir(run: Run, pinned: str) -> str | None:
+    """The image's ``WORKDIR`` (its config's ``WorkingDir``), where Harbor runs the agent, the solution and the
+    tests when the task names none; None when the image sets none."""
+    try:
+        config = json.loads(_checked(run, [CRANE, "config", pinned]) or "{}")
+    except ValueError:
+        raise ImageFailed(f"{pinned}: its config does not read") from None
+    workdir = (config.get("config") or {}).get("WorkingDir") or None
+    return workdir if isinstance(workdir, str) and workdir.startswith("/") else None
+
+
 def _sources(ref: str) -> list[str]:
     """Where to copy ``ref`` from: a Docker Hub image through its mirror first, any other registry as named."""
     host, _, rest = ref.partition("/")
@@ -83,20 +94,25 @@ def build(context: str, target: str, *, run: Run = _run) -> str:
 
 
 def import_images(tasks: list[HarborTask], dataset: str, *, run: Run = _run,
-                  jobs: int = 1) -> tuple[dict[str, str], list[dict], dict[str, str]]:
-    """{task key: our image digest}, the tasks refused for an image, and {task key: our verifier image digest} for
-    the tasks whose verifier has one. Each distinct source is mirrored or built once, ``jobs`` at a time."""
+                  jobs: int = 1) -> tuple[dict[str, str], list[dict], dict[str, str], dict[str, str | None]]:
+    """{task key: our image digest}, the tasks refused for an image, {task key: our verifier image digest} for the
+    tasks whose verifier has one, and {our image digest: its WORKDIR}. Each distinct source is mirrored or built
+    once, ``jobs`` at a time."""
     sources: dict[str, tuple[HarborTask, ImageSource]] = {}
     for task in tasks:
         for image in (task.image, task.verifier_image):
             if image is not None:
                 sources.setdefault(_source(image), (task, image))
 
+    workdirs: dict[str, str | None] = {}
+
     def pin(task: HarborTask, image: ImageSource) -> str | ImageFailed:
         tag = re.sub(r"[^A-Za-z0-9_.-]", "-", (image.context_sha256 or image.ref or "")[:40]) or "x"
         target = f"{image_name(dataset, task, image)}:{tag[:128]}"
         try:
-            return mirror(image.ref, target, run=run) if image.ref else build(image.build, target, run=run)
+            pinned = mirror(image.ref, target, run=run) if image.ref else build(image.build, target, run=run)
+            workdirs[pinned] = working_dir(run, pinned)
+            return pinned
         except ImageFailed as exc:
             return exc
         except subprocess.TimeoutExpired as exc:
@@ -115,7 +131,7 @@ def import_images(tasks: list[HarborTask], dataset: str, *, run: Run = _run,
         images[task.key] = results[0]
         if task.verifier_image:
             verifiers[task.key] = results[1]
-    return images, refused, verifiers
+    return images, refused, verifiers, workdirs
 
 
 def _source(image: ImageSource) -> str:
@@ -127,10 +143,13 @@ def declarations(root: Path, dataset: str, *, run: Run = _run,
     """The dataset's servable tasks as frozen declarations (indexed by position), the refused ones with their
     reason, and the reference solutions by task key (``solution/solve.sh``)."""
     tasks, refused = read_dataset(root)
-    images, failed, verifiers = import_images(tasks, dataset, run=run, jobs=jobs)
+    images, failed, verifiers, workdirs = import_images(tasks, dataset, run=run, jobs=jobs)
     refused += failed
     served = [t for t in tasks if t.key in images]
-    lines = [declaration(task, index, images[task.key], verifiers.get(task.key)) for index, task in enumerate(served)]
+    lines = [declaration(task, index, images[task.key], verifiers.get(task.key),
+                         image_workdir=workdirs.get(images[task.key]),
+                         verifier_image_workdir=workdirs.get(verifiers.get(task.key)))
+             for index, task in enumerate(served)]
     return lines, refused, {t.key: t.solution for t in served if t.solution}
 
 
