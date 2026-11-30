@@ -72,6 +72,12 @@ def exclusion_of(source: StockSource) -> str | None:
     return None
 
 
+def row_licence_refused(row: Mapping) -> bool:
+    """A row carrying its own ``license`` (Nemotron v2) under a non-commercial or research-only one."""
+    licence = row.get("license") if isinstance(row, Mapping) else None
+    return isinstance(licence, str) and bool(_NON_COMMERCIAL.search(licence))
+
+
 def check_sources(sources: Iterable[StockSource]) -> None:
     """Refuse an excluded source, or one whose row schema is not written, before streaming."""
     for source in sources:

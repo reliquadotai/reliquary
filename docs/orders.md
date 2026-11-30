@@ -156,7 +156,10 @@ reliquary base-stock list /data/base-stock-s7      # the manifest: counts, drops
 ```
 
 - `--eval-sets`: a directory of eval sets (`prompts.jsonl` under it); a prompt sharing a 13-gram with any of them
-  is dropped. `--shard-size` is at most 200,000 (the default).
+  is dropped. An eval set that gives no 13-gram (no user turn of 13 words) guards nothing: it is logged and listed
+  under `eval_sets_without_ngrams` in the manifest.
+- A row carrying its own `license` (Nemotron v2) under a non-commercial or research-only one is dropped
+  (`dropped.row_licence`). `--shard-size` is at most 200,000 (the default).
 - Nemotron Post-Training v2 is gated on the Hub: accept its terms with the Hugging Face account the build runs as
   (its token), or its chat and multilingual sources fail.
 - Shards are eval sets: `base-s<seed>-verifiable-NNNN` (`n` = 4) and `base-s<seed>-open-NNNN` (`n` = 1). Each

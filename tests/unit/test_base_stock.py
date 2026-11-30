@@ -331,3 +331,29 @@ def test_verifiable_math_and_science_prompts_ask_for_a_box(tmp_path):
     assert prompts["q"] == _text(3)
     assert prompts["c"] == _text(4)
     assert all(hashes[k] == prompt_sha256(prompts[k]) for k in prompts)
+
+
+def test_eval_files_without_13_grams_are_counted_and_logged(tmp_path, caplog):
+    import logging
+
+    evals = _eval_sets(tmp_path, [" ".join(f"tok{i}" for i in range(13))])
+    hollow = evals / "hollow"
+    hollow.mkdir()
+    (hollow / "prompts.jsonl").write_text(json.dumps({"problem_id": "h-0", "prompt": "no messages here"}) + "\n")
+    with caplog.at_level(logging.WARNING, logger="reliquary.base_task.stock"):
+        build_stock(tmp_path / "stock", total=1, seed=7, eval_sets=evals, sources=[_source("a", "math")],
+                    open_rows=lambda source: iter([{"text": _text(1)}]), domain_weights={"math": 1.0})
+    manifest = json.loads((tmp_path / "stock" / "manifest.json").read_text())
+    assert manifest["eval_sets_without_ngrams"] == ["hollow/prompts.jsonl"]
+    assert any("hollow/prompts.jsonl" in r.getMessage() for r in caplog.records)
+
+
+def test_rows_under_a_non_commercial_licence_are_dropped(tmp_path):
+    rows = {"nemotron": [{"text": _text(1), "license": "cc-by-nc-4.0"},
+                         {"text": _text(2), "license": "research only"},
+                         {"text": _text(3), "license": "cc-by-4.0"},
+                         {"text": _text(4)}]}
+    _build(tmp_path, [_source("nemotron", "chat")], rows, total=10, weights={"chat": 1.0})
+    assert sorted(_prompts(tmp_path / "stock")) == sorted([_text(3), _text(4)])
+    manifest = json.loads((tmp_path / "stock" / "manifest.json").read_text())
+    assert manifest["dropped"]["row_licence"] == 2

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import random
 import re
@@ -33,8 +34,11 @@ from reliquary.base_task.sources import (
     SOURCES,
     StockSource,
     check_sources,
+    row_licence_refused,
     stream_hf_rows,
 )
+
+logger = logging.getLogger(__name__)
 
 MANIFEST_SCHEMA = "reliquary/base-stock/v1"
 MAX_SHARD_SIZE = 200_000
@@ -115,10 +119,12 @@ class _EvalOverlap:
         self.grams: set[int] = set()
         self.prompts: set[str] = set()
         self.files = []
+        self.without_ngrams: list[str] = []      # eval sets that guard nothing by 13-gram (no user turn)
         for path in files:
             body = path.read_bytes()
-            self.files.append({"path": str(path.relative_to(root)),
-                               "sha256": hashlib.sha256(body).hexdigest()})
+            name = str(path.relative_to(root))
+            self.files.append({"path": name, "sha256": hashlib.sha256(body).hexdigest()})
+            grams: set[int] = set()
             for line in body.splitlines():
                 # User turns only: a shared system prompt is not contamination.
                 for message in json.loads(line).get("messages") or ():
@@ -127,7 +133,11 @@ class _EvalOverlap:
                     content = message.get("content")
                     if isinstance(content, str) and content:
                         self.prompts.add(exact_key(content))
-                        self.grams |= _ngram_hashes(_words(content), EVAL_NGRAM)
+                        grams |= _ngram_hashes(_words(content), EVAL_NGRAM)
+            if not grams:
+                self.without_ngrams.append(name)
+                logger.warning("eval set %s gives no 13-gram (no user turn of 13 words): it guards nothing", name)
+            self.grams |= grams
 
     def overlaps(self, text: str) -> bool:
         if exact_key(text) in self.prompts:
@@ -214,6 +224,9 @@ def _collect(sources, open_rows, overlap: _EvalOverlap, dropped: dict[str, int])
     kept: dict[str, list[_Prompt]] = {source.name: [] for source in sources}
     for source in sources:
         for index, row in enumerate(open_rows(source)):
+            if row_licence_refused(row):
+                dropped["row_licence"] += 1
+                continue
             converted = source.row_to_prompt(row)
             text = normalise(converted[0]) if converted and isinstance(converted[0], str) else ""
             if not text:
@@ -335,7 +348,7 @@ def build_stock(out: Path, *, total: int, seed: int, eval_sets: Path,
     check_sources(sources)
     _check_weights(sources, domain_weights)
     overlap = _EvalOverlap(Path(eval_sets))
-    dropped = dict.fromkeys(("unusable", "pii", "eval_overlap", "exact_duplicate",
+    dropped = dict.fromkeys(("row_licence", "unusable", "pii", "eval_overlap", "exact_duplicate",
                              "near_duplicate"), 0)
     kept = _collect(sources, open_rows, overlap, dropped)
     rng = random.Random(seed)
@@ -363,6 +376,7 @@ def build_stock(out: Path, *, total: int, seed: int, eval_sets: Path,
                              "domain": s.domain, "licence": s.licence,
                              "verifiable": s.verifiable, "weight": s.weight} for s in sources},
         "eval_sets": overlap.files,
+        "eval_sets_without_ngrams": overlap.without_ngrams,
         "dropped": dropped,
         "kept": {name: len(rows) for name, rows in kept.items()},
         "counts": {"domains": {d: domains[d] for d in domain_weights if d in domains},
