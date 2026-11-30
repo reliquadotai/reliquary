@@ -605,6 +605,61 @@ def test_ledger_pay_is_a_dry_run_by_default(tmp_path, monkeypatch, contract):
         assert "to pay this plan: --execute --confirm-rao" in ready.output and "--confirm-plan" in ready.output
 
 
+def test_ledger_pay_reads_a_collector_rail_tasks_whole_history_past_the_window(tmp_path, monkeypatch):
+    """What a collector-rail task still owes never leaves the payer's view: work older than --history-days is
+    read, and an amount deferred under the floor waits and adds up with later work, however old. A native
+    task's old work is not read (the weights paid it)."""
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli
+
+    _registry_view(monkeypatch, rails={PAID: 0})
+    later = WORK + 20 * 20                                    # 20 days after WORK: due 2026-12-18 12:00 UTC
+    for task, work in ((PAID, WORK), (PAID, later), (NATIVE, WORK)):
+        folder = tmp_path / "archives" / task
+        folder.mkdir(parents=True, exist_ok=True)
+        doc = {"task_id": task, "job_id": task, "work_period": work, "rewards_by_hotkey": {"5A": 0.01},
+               "cap": 0.5, "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(work) + 600}
+        (folder / f"{work:010d}-{work + 1:010d}.json").write_text(json.dumps(doc))
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+
+    class _Subtensor:
+        async def close(self):
+            return None
+
+    async def fake_subtensor(network):
+        return _Subtensor()
+
+    monkeypatch.setattr(cli, "_subtensor", fake_subtensor)
+    monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: chain)
+    journal = tmp_path / "journal.sqlite"
+    handle = po.Journal(journal)
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal")
+    handle.close()
+    # The pass of 2026-12-20, 24 days after WORK, with the default 16 days of history: 1.476 alpha per
+    # obligation, under a 2 alpha floor alone, over it together.
+    args = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal", str(journal),
+            "--receipts", str(tmp_path / "receipts"), "--archives", str(tmp_path / "archives"),
+            "--min-transfer", "2", "--as-of", "2026-12-20T12:05:00"]
+    result = CliRunner().invoke(cli.ledger_app, args)
+    assert result.exit_code == 0, result.output
+    (path,) = (tmp_path / "receipts").glob("payout-2026-12-20-dry-run-*.json")
+    receipt = json.loads(path.read_text())
+    assert receipt["sources"]["history_days"] == 16 and receipt["sources"]["archives_read"] == 2
+    assert receipt["due"]["obligations"] == 2 and receipt["deferred_below_minimum"]["obligations"] == 0
+    (transfer,) = receipt["planned_transfers"]
+    assert transfer["coldkey"] == "5ColdA" and len(transfer["obligation_ids"]) == 2
+    assert transfer["amount_rao"] == 2 * 1_476_008_239
+    # Alone, the old obligation waits under the floor; it is not dropped.
+    (tmp_path / "archives" / PAID / f"{later:010d}-{later + 1:010d}.json").unlink()
+    alone = CliRunner().invoke(cli.ledger_app, args)
+    assert alone.exit_code == 0, alone.output
+    (newest,) = set((tmp_path / "receipts").glob("payout-2026-12-20-dry-run-*.json")) - {path}
+    deferred = json.loads(newest.read_text())
+    assert deferred["deferred_below_minimum"]["obligations"] == 1 and deferred["planned"]["transfers"] == 0
+    assert chain.submitted == []
+
+
 def test_ledger_pay_executes_only_from_the_registry_with_a_wallet(tmp_path):
     from typer.testing import CliRunner
 
