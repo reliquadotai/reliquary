@@ -51,6 +51,13 @@ def test_registry_refuses_base_with_cap_or_price():
         validate_entry(_base_entry(auction_backlog_low=10, auction_backlog_high=10))
 
 
+def test_registry_refuses_base_on_the_collector_rail():
+    # A base order pays nothing: the collector has nothing to pay. The native rail stays allowed.
+    validate_entry(_base_entry(payout_rail="native"))
+    with pytest.raises(RegistryError, match="collector"):
+        validate_entry(_base_entry(payout_rail="collector", payout_rail_from=23_817))
+
+
 def test_registry_refuses_base_on_rl():
     entry = replace(_base_entry(), mechanism=MECHANISM_RL_DISCOVERED_PRICE, job_id=None)
     with pytest.raises(RegistryError, match="corpus"):
