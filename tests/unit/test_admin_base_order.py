@@ -136,3 +136,57 @@ def test_one_live_base_order_at_a_time(admin, pins):  # noqa: F811
     entries = admin.registry["entries"]                                                 # ended (retired) by now
     entries["order-gen-base-1"] = replace(entries["order-gen-base-1"], status="retired", retired_at=1)
     assert admin("POST", "/admin/v1/jobs", second).status_code == 201
+
+
+def test_a_finished_base_order_retires_itself_and_frees_the_next(admin, pins, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    from reliquary.validator import corpus_close
+    from reliquary.validator.corpus_autoclose import AutoClose
+    from tests.unit.contract_helpers import make_base_order
+
+    assert admin("POST", "/admin/v1/jobs", _base_order()).status_code == 201
+    second = _base_order(job_id="order-gen-base-2")
+    assert admin("POST", "/admin/v1/jobs", second).status_code == 409
+    order, _, _, _ = make_base_order()
+    entry = admin.registry["entries"]["order-gen-base-1"]
+
+    class _Set:                                                # full and drained: job_finished ends the order
+        served = {"order-gen-base-1": SimpleNamespace(entry=entry)}
+
+        async def job_finished(self, job_id):
+            order.end()
+            return {"prompts_full": 3, "prompts_total": 3}
+
+    async def entries():
+        return dict(admin.registry["entries"])
+
+    monkeypatch.setattr(corpus_close, "current_drand_round", lambda: 4321)
+    assert asyncio.run(AutoClose(read_entries=entries, bases_only=True).run_once(_Set())) == [entry.task_id]
+    assert admin.registry["entries"]["order-gen-base-1"].status == "retired"
+    assert admin("POST", "/admin/v1/jobs", second).status_code == 201
+
+
+def test_the_cli_refuses_a_second_live_base_order(registry):  # noqa: F811
+    from dataclasses import replace
+
+    from typer.testing import CliRunner
+
+    from reliquary.cli.main import app
+    from tests.unit.test_base_order import _base_entry
+
+    first = _base_entry()
+    other = replace(_base_entry(pricing=None), task_id="order-gen-2", job_id="order-gen-2-v1",
+                    params={k: v for k, v in _base_entry().params.items() if k != "pricing"})
+    registry["entries"] = {first.task_id: first, other.task_id: other}
+    run = CliRunner().invoke
+    refused = run(app, ["tasks", "set-cap", "--task-id", "order-gen-2", "--pricing", "base"])
+    assert refused.exit_code == 1 and "order-base-v1" in refused.output and "one at a time" in refused.output
+    assert "pricing" not in registry["entries"]["order-gen-2"].params
+    again = run(app, ["tasks", "set-cap", "--task-id", first.task_id, "--pricing", "base",
+                      "--auction-initial-leases", "32"])            # the live one itself may be changed
+    assert again.exit_code == 0, again.output
+    registry["entries"][first.task_id] = replace(first, status="retired", retired_at=1)
+    ok = run(app, ["tasks", "set-cap", "--task-id", "order-gen-2", "--pricing", "base"])
+    assert ok.exit_code == 0, ok.output
+    assert registry["entries"]["order-gen-2"].params["pricing"] == "base"

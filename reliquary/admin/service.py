@@ -1586,13 +1586,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     def one_base_order(job_id: str):
         """The registry guard of a base order's creation: no other base order is active (one shard at a time; an
         ended one is retired)."""
-        from reliquary.validator.corpus_autoclose import is_base_entry
+        from reliquary.validator.corpus_autoclose import open_base_order
 
         def guard(before, updated=None) -> None:
-            for other in before.values():
-                if other.status == "active" and other.job_id != job_id and is_base_entry(other):
-                    raise HTTPException(status_code=409, detail=(
-                        f"base order {other.job_id!r} (task {other.task_id!r}) is still open: one at a time"))
+            other = open_base_order(before, job_id=job_id)
+            if other is not None:
+                raise HTTPException(status_code=409, detail=(
+                    f"base order {other.job_id!r} (task {other.task_id!r}) is still open: one at a time"))
 
         return guard
 

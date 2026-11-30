@@ -43,7 +43,9 @@ HELD, WINDOW, UNCONTRACTED, EXITING, UNKNOWN = "held", "window", "uncontracted",
 # to give its lease back.
 CONTRACTED_ELSEWHERE_SECONDS = 300.0
 # A base order's child that ends by itself (exit 0, not stopped) found it ended (job_complete or ended): that order
-# is not started again for BASE_DONE_SECONDS (an hour: a slot a failed audit reopens is mined again later).
+# is not started again for BASE_DONE_SECONDS. A slot a failed audit reopens shows in the listed view within one
+# validator autoclose pass (its progress follows the ledger, ruling R21): mined then by followers not backed off,
+# and by this one after the hour.
 BASE_DONE_SECONDS = 3600.0
 BASE_PREEMPT_CHECK_SECONDS = 60.0
 STOP_GRACE_SECONDS = 120.0

@@ -18,9 +18,11 @@ RELIQUARY_TASK_ID still stops that validator from starting, and a retirement
 frees nothing a 0 cap has not already freed. ``reliquary tasks close`` retires
 it when the operator takes it out of the configuration.
 
-A base order (pricing ``base``, cap 0 from the start) has no cap to close: once
-full and drained its order ends (``job_finished``) and its task is retired, so
-the next base order can be created (one live at a time).
+A base order (pricing ``base``, cap 0 from the start) has no cap to close: each
+pass refreshes its progress from the ledger (its view's ``ended`` follows it, a
+reopened slot included); once full and drained its order ends
+(``job_finished``) and its task is retired, so the next base order can be
+created (one live at a time).
 
 On by default; ``RELIQUARY_CORPUS_AUTOCLOSE=0`` turns it off.
 """
@@ -77,6 +79,27 @@ def is_base_entry(entry) -> bool:
         return pricing_mode(getattr(entry, "params", None)) == PRICING_BASE
     except ValueError:
         return False
+
+
+def open_base_order(entries, *, task_id: str | None = None, job_id: str | None = None):
+    """The active base entry other than ``task_id`` / ``job_id``, if any: one base order is live at a time."""
+    for other in entries.values():
+        if (other.status == "active" and is_base_entry(other)
+                and (task_id is None or other.task_id != task_id) and (job_id is None or other.job_id != job_id)):
+            return other
+    return None
+
+
+def one_base_guard(task_id: str):
+    """A registry write's guard making ``task_id`` a base order: refused while another base order is active."""
+    from reliquary.shared.task_registry import RegistryError
+
+    def guard(before, updated=None) -> None:
+        other = open_base_order(before, task_id=task_id)
+        if other is not None:
+            raise RegistryError(f"base order {other.job_id!r} (task {other.task_id!r}) is still open: one at a time")
+
+    return guard
 
 
 def retire_guard(task_id: str, job_id: str):
@@ -145,6 +168,11 @@ class AutoClose:
                     or (not base and float(entry.params.get("cap", 0.0)) <= 0.0)
                     or getattr(entry, "admission", "open") != "open"):
                 continue
+            if base and callable(getattr(job_set, "note_base_progress", None)):
+                try:
+                    await job_set.note_base_progress(job_id)
+                except Exception:
+                    logger.exception("base job %s: its progress could not be read; retrying later", job_id)
             try:
                 status = await job_set.job_finished(job_id)
             except Exception:
@@ -206,6 +234,8 @@ __all__ = [
     "autoclose_enabled",
     "close_guard",
     "is_base_entry",
+    "one_base_guard",
+    "open_base_order",
     "retire_base",
     "retire_guard",
     "write_cap_zero",

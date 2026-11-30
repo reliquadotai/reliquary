@@ -1035,6 +1035,11 @@ def tasks_set_cap(
             audit_ban_window_seconds, audit_ban_seconds)):
         typer.echo("error: nothing to change: give --cap or a price option", err=True)
         raise typer.Exit(code=1)
+    base_guard = {}
+    if pricing == "base":
+        from reliquary.validator.corpus_autoclose import one_base_guard
+
+        base_guard = {"guard": one_base_guard(task_id)}      # one live base order at a time
     try:
         asyncio.run(store.set_task_cap(
             task_id, cap, floor=floor, min_incentive_share=min_incentive_share, audit_q=audit_q,
@@ -1044,7 +1049,7 @@ def tasks_set_cap(
             audit_ban_after_failures=audit_ban_after_failures,
             audit_ban_window_seconds=audit_ban_window_seconds,
             audit_ban_seconds=audit_ban_seconds,
-            **priced, **auction,
+            **priced, **auction, **base_guard,
         ))
     except (RegistryError, store.RegistryConflict) as exc:
         typer.echo(f"error: {exc}", err=True)

@@ -199,12 +199,14 @@ with `"pricing": "base"`. It is created already priced base, so no `tasks set-ca
 - `thinking: true` renders through the model's thinking chat template (`chat-template-thinking-v1`) at its default
   effort: V1 base orders set no effort of their own.
 - `samples_per_prompt` must be the shard card's `n` (4 verifiable, 1 open): 422 otherwise.
-- One base order at a time: while one is active a second is refused (409, naming the open one). An ended base
+- One base order at a time: while one is active a second is refused (409, naming the open one; `tasks set-cap
+  --pricing base` on another task is refused too). An ended base
   order is retired (by itself once full and drained, or `POST /admin/v1/tasks/<task_id>/retire`), which frees the
   place.
 
 When a shard is exhausted its job completes: leases are refused `job_complete` and its view says `ended` once
-every slot is filled. Once it is also drained (every submission audited and settled), the order control ends the
+every slot is filled (refreshed from the ledger at every autoclose pass, so a slot a failed audit reopens shows
+again). Once it is also drained (every submission audited and settled), the order control ends the
 order and retires its task by itself (`corpus_autoclose`, every 600 s). Then create the next shard's order the
 same way.
 

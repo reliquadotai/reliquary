@@ -567,6 +567,19 @@ class CorpusJobSet:
         await asyncio.to_thread(end_contracts, getattr(self._routes, "routers", {}).get(job_id))
         return status
 
+    async def note_base_progress(self, job_id: str) -> None:
+        """A base order's view follows its ledger, not its last lease request: a slot an audit reopened after
+        the view said ``ended`` shows again (ruling R21)."""
+        from reliquary.validator.corpus_service import _is_base
+
+        wiring = self.served.get(job_id)
+        router = getattr(self._routes, "routers", {}).get(job_id)
+        auction = getattr(router, "auction", None)
+        if wiring is None or not _is_base(auction):
+            return
+        _, state = await router.ledger_state(wiring.job)
+        await asyncio.to_thread(auction.note_progress, state.slots.filled, state.slots.total)
+
     async def _stop_jobs(self, job_id: str) -> None:
         """Cancel this job once, and retain ownership until its workers exit."""
         tasks = self._tasks.get(job_id, ())

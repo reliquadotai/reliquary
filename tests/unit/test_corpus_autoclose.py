@@ -350,7 +350,7 @@ def _base_job_set(*, drained=True):
 
     job_set, _ = _job_set(drained=drained)
     entry = _base_entry()
-    job_set.served = {entry.job_id: SimpleNamespace(entry=entry, grader=None)}
+    job_set.served = {entry.job_id: SimpleNamespace(entry=entry, grader=None, job=None)}
     order, _, _, _ = make_base_order()
     job_set._routes.routers[entry.job_id] = SimpleNamespace(auction=order)
     return job_set, order
@@ -413,3 +413,37 @@ def test_the_real_base_retire_is_guarded(monkeypatch):
     assert state["entries"]["order-base"].status == "retired" and state["entries"]["order-base"].retired_at == 1234
     with pytest.raises(AlreadyClosed):
         asyncio.run(retire_base("order-base", "order-gen-base"))
+
+
+def test_a_base_view_follows_its_ledger_when_an_audit_reopens_a_slot():
+    """Ruling R21: the view said ended (the last lease request saw every slot filled); a failed audit then reopens
+    a slot. The next pass shows it open again, so it is leased; once it is complete the order ends and retires."""
+    from reliquary.corpus.token_auction import Terms
+
+    job_set, order = _base_job_set()
+    ledger = SimpleNamespace(filled=10, total=10)
+
+    async def ledger_state(job):
+        return job, SimpleNamespace(slots=ledger)
+
+    job_set._routes.routers["order-gen-base"].ledger_state = ledger_state
+
+    async def compute(job_id, *, drained=False):
+        return {**STATUS, "prompts_full": 10 if ledger.filled >= ledger.total else 9}
+
+    job_set._compute_status = compute
+    retired = []
+
+    async def retire(task_id, job_id):
+        retired.append(task_id)
+
+    auto = AutoClose(read_entries=_Registry(_base_entry()).read, retire_base=retire, bases_only=True)
+    order.note_progress(10, 10)
+    assert order.view()["ended"] is True                       # followers drop it
+    ledger.total = 11                                          # an audit failed during the drain
+    assert asyncio.run(auto.run_once(job_set)) == [] and retired == []
+    assert order.view()["ended"] is False                      # listed open again
+    assert isinstance(order.admit("hk"), Terms)                # and leasable
+    ledger.filled = 11                                         # mined, audited, settled
+    assert asyncio.run(auto.run_once(job_set)) == ["order-base"] and retired == ["order-base"]
+    assert order.view()["ended"] is True and order.admit("hk") == "ended"
