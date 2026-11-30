@@ -143,6 +143,15 @@ def test_a_phase_overrides_the_baseline_and_the_declaration_carries_the_plan(tmp
     assert offline.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": True, "grading": False}
 
 
+def test_a_shared_task_says_so_and_a_separate_one_keeps_its_declaration(tmp_path):
+    image = f"{HARBOR_IMAGE_PREFIX}b/t@sha256:{'a' * 64}"
+    shared = read_task(make_task(tmp_path, "t", TOML_BUILT))
+    assert shared.shared and declaration(shared, 0, image)["verifier_mode"] == "shared"
+    separate = read_task(make_task(tmp_path / "s", "t", TOML_BUILT.replace(
+        "timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"')))
+    assert not separate.shared and "verifier_mode" not in declaration(separate, 0, image)
+
+
 def test_a_task_without_tests_or_image_is_refused(tmp_path):
     task = make_task(tmp_path, "no-image", TOML_BUILT, dockerfile=None)
     with pytest.raises(NotServed, match="names no image"):

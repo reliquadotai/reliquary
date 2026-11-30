@@ -7,9 +7,11 @@ limits, its artifacts and collect commands, its `tests/` as a gzipped tar, and w
 published ``[environment].docker_image``, or its ``environment/`` directory to build, by content hash). Its
 ``solution/solve.sh`` is the reference qualification plays.
 
-Grading is always Harbor's ``separate`` mode without a verifier image of its own: a fresh box of the task's
-image, the agent's collected artifacts (and ``/logs/artifacts``) restored, the tests staged. A ``shared`` task's
-tests read the agent's box as it was left: it qualifies only where its artifacts carry what the tests read.
+Grading runs in a fresh box of the task's image, its tests staged. A ``separate`` task (Harbor's verifier in a
+fresh copy of the environment) gets the agent's collected artifacts (and ``/logs/artifacts``) there, as Harbor
+does. A ``shared`` task's tests read the agent's box as it was left: its declaration says ``verifier_mode:
+"shared"`` and its gateway carries the agent's whole filesystem into the grading box (reliquary-sandbox
+``customer_harbor``); a process the agent left running does not travel, so such a task fails qualification.
 
 A task that asks for the internet (``[environment].network_mode`` ``public`` / ``allowlist``, the deprecated
 ``allow_internet``, or a phase's ``network_mode``) gets the egress profile ``HARBOR_EGRESS_PROFILE`` (the gateway's
@@ -74,6 +76,8 @@ class HarborTask:
     tests_tgz: bytes = field(repr=False)
     solution: str | None = field(default=None, repr=False)
     network: dict | None = None
+    shared: bool = False
+    """Harbor's ``shared`` verifier mode: the tests read the agent's whole box."""
     """``{"profile", "agent", "grading"}`` (reliquary-sandbox ``TaskNetwork``) when a phase is online, else None."""
 
 
@@ -214,7 +218,8 @@ def read_task(task_dir: Path) -> HarborTask:
         env=_literal(environment.get("env"), "[environment].env"),
         verifier_env=_literal(verifier.get("env"), "[verifier].env"),
         collect=collect, tests_tgz=tests,
-        solution=solution.read_text() if solution.is_file() else None, network=network)
+        solution=solution.read_text() if solution.is_file() else None, network=network,
+        shared=mode == "shared")
 
 
 def task_dirs(root: Path) -> list[Path]:
@@ -246,7 +251,8 @@ def declaration(task: HarborTask, index: int, image: str) -> dict:
             "workdir": task.workdir, "resources": task.resources, "timeout": task.timeout,
             "artifacts": task.artifacts, "env": task.env, "verifier_env": task.verifier_env,
             "collect": task.collect, "tests_tgz_b64": base64.b64encode(task.tests_tgz).decode(),
-            **({"network": task.network} if task.network else {})}
+            **({"network": task.network} if task.network else {}),
+            **({"verifier_mode": "shared"} if task.shared else {})}
     return {**body, "content_sha256": hashlib.sha256(_canonical(body)).hexdigest()}
 
 
