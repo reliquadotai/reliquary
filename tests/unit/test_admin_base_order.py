@@ -32,9 +32,9 @@ def _base_set(*, count=3, n=4):
 
 
 def _base_order(**kw):
-    return _order("gen", job_id="order-gen-base-1", eval_set_id=_base_set(), env="base", prompt_count=3,
-                  samples_per_prompt=4, max_new_tokens=16384, thinking=True,
-                  sampling={"temperature": 0.6, "top_p": 0.95, "top_k": 0}, pricing="base", **kw)
+    return _order("gen", **{"job_id": "order-gen-base-1", "eval_set_id": _base_set(), "env": "base",
+                            "prompt_count": 3, "samples_per_prompt": 4, "max_new_tokens": 16384, "thinking": True,
+                            "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 0}, "pricing": "base", **kw})
 
 
 def test_the_base_order_is_created_priced_base(admin, pins):  # noqa: F811
@@ -116,3 +116,23 @@ def test_a_base_stock_shard_is_refused_by_jobs_create_eval_set(tmp_path, monkeyp
     refused = CliRunner().invoke(app, _eval_args(**{"--eval-set": SHARD, "--job-id": "eval-base-shard"}))
     assert refused.exit_code == 1 and "drawn only by the base order" in refused.output
     assert list(registry["entries"]) == ["default"]
+
+
+def test_a_base_order_takes_the_shard_card_samples_per_prompt(admin, pins):  # noqa: F811
+    refused = admin("POST", "/admin/v1/jobs", _base_order(samples_per_prompt=1))     # the card says n = 4
+    assert refused.status_code == 422 and "samples_per_prompt must be the shard's n (4)" in refused.text
+    assert "order-gen-base-1" not in admin.registry["entries"]
+
+
+def test_one_live_base_order_at_a_time(admin, pins):  # noqa: F811
+    from dataclasses import replace
+
+    assert admin("POST", "/admin/v1/jobs", _base_order()).status_code == 201
+    second = _base_order(job_id="order-gen-base-2")
+    refused = admin("POST", "/admin/v1/jobs", second)
+    assert refused.status_code == 409 and "order-gen-base-1" in refused.text
+    assert "order-gen-base-2" not in admin.registry["entries"]
+    assert admin("POST", "/admin/v1/jobs", _base_order()).status_code == 200          # its replay still answers
+    entries = admin.registry["entries"]                                                 # ended (retired) by now
+    entries["order-gen-base-1"] = replace(entries["order-gen-base-1"], status="retired", retired_at=1)
+    assert admin("POST", "/admin/v1/jobs", second).status_code == 201

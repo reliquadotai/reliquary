@@ -1024,6 +1024,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             if base_set != is_base_order(body):
                 raise HTTPException(status_code=422, detail=(
                     "a base order draws from a base stock shard" if is_base_order(body) else BASE_STOCK_ONLY))
+            if base_set and body.samples_per_prompt != int(card.get("n") or 0):
+                raise HTTPException(status_code=422, detail=(
+                    f"a base order's samples_per_prompt must be the shard's n ({card.get('n')})"))
             if not evaluation and not base_set and card.get("source_kind") != "upload":
                 # Our sets are held out: their completions are never deliverable training data.
                 raise HTTPException(status_code=422, detail="a generation order draws from an upload, not an eval set")
@@ -1580,11 +1583,28 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
         return job_contract(manifest, entry)
 
+    def one_base_order(job_id: str):
+        """The registry guard of a base order's creation: no other base order is active (one shard at a time; an
+        ended one is retired)."""
+        from reliquary.validator.corpus_autoclose import is_base_entry
+
+        def guard(before, updated=None) -> None:
+            for other in before.values():
+                if other.status == "active" and other.job_id != job_id and is_base_entry(other):
+                    raise HTTPException(status_code=409, detail=(
+                        f"base order {other.job_id!r} (task {other.task_id!r}) is still open: one at a time"))
+
+        return guard
+
     @router.post("/jobs")
     async def create_job(body: CreateJob, response: Response) -> dict:
         from reliquary.corpus.job import parse_job
         from reliquary.eval.prompt_source import gen_job_prefix
 
+        if is_base_order(body):
+            # Before anything is written; checked again in the registry write.
+            entries, _ = await registry_store.read_registry(strict=False)
+            one_base_order(body.job_id)(entries)
         manifest, entry = await prepare_job(body)
         cap = float(entry.params["cap"])
         from reliquary.eval.prompt_source import eval_job_prefix
@@ -1634,8 +1654,16 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                                            **await token_price(body.max_price_usd_per_mtoken),
                                            **order_pricing()})
             entry = await sized_entry(entry, parse_job(manifest), body.audit_executors)
+        guard = await draining_limits(cap)
+        if is_base_order(body):
+            caps, single = guard, one_base_order(body.job_id)
+
+            def guard(before, updated) -> None:
+                single(before, updated)
+                if caps is not None:
+                    caps(before, updated)
         try:
-            await registry_store.create_task(entry, guard=await draining_limits(cap))
+            await registry_store.create_task(entry, guard=guard)
         except (RegistryError, registry_store.RegistryConflict) as exc:
             # Lost to an identical concurrent call: its task is this answer.
             for other in await entries_naming(body.job_id):
