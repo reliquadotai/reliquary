@@ -1299,6 +1299,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             )
         except (RegistryError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        from reliquary.corpus.job import parse_job
+
+        # The token weight table and the archives' frozen weights key a checkpoint by its commit sha.
+        if not re.fullmatch(r"[0-9a-f]{40}", str(parse_job(manifest).checkpoint_revision or "")):
+            raise HTTPException(status_code=422, detail="a job pins its checkpoint at a 40-hex commit sha")
         if is_base_order(body):
             from dataclasses import replace
 

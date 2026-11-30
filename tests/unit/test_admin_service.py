@@ -1206,3 +1206,15 @@ def test_a_token_ceiling_is_refused_on_a_job_that_is_not_an_order(admin):
                     _job(max_price_usd_per_mtoken={"input": 0.5, "output": 2.0}))
     assert refused.status_code == 422 and "max_price_usd_per_mtoken" in refused.text
     assert "math-a" not in admin.registry["entries"]
+
+
+@pytest.fixture
+def branch_catalog(monkeypatch):
+    """The catalog pins its model by a branch name instead of a commit sha."""
+    monkeypatch.setitem(MODELS, MODEL, {**MODELS[MODEL], "revision": "main"})
+
+
+def test_a_job_on_a_branch_revision_is_refused(branch_catalog, admin):
+    response = admin("POST", "/admin/v1/jobs", _job())
+    assert response.status_code == 422 and "40-hex commit sha" in response.text
+    assert "math-a" not in admin.registry["entries"]
