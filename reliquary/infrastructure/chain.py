@@ -51,30 +51,53 @@ async def close_subtensor(subtensor) -> None:
         logger.warning("close_subtensor swallowed error: %s", e)
 
 
+async def _subnet_emission(subtensor, netuid: int):
+    """Read gross alpha and its independent miner and owner shares at one finalized head."""
+    from async_substrate_interface.errors import StorageFunctionNotFound
+
+    head = await asyncio.wait_for(subtensor.substrate.get_chain_finalised_head(), timeout=CHAIN_READ_TIMEOUT)
+    info = await asyncio.wait_for(subtensor.subnet(netuid, block_hash=head), timeout=CHAIN_READ_TIMEOUT)
+    try:
+        stored = await asyncio.wait_for(
+            subtensor.query_subtensor("SubnetEmissionWeights", params=[netuid], block_hash=head),
+            timeout=CHAIN_READ_TIMEOUT,
+        )
+    except StorageFunctionNotFound:
+        # Historical runtimes had only a global u16 owner cut and halved the remainder.
+        stored = await asyncio.wait_for(
+            subtensor.query_subtensor("SubnetOwnerCut", block_hash=head), timeout=CHAIN_READ_TIMEOUT,
+        )
+        cut = getattr(stored, "value", stored)
+        if type(cut) is not int or not 0 <= cut <= 65535:
+            raise ValueError("invalid legacy subnet owner cut")
+        denominator = 2 * 65535
+        owner, miner = 2 * cut, 65535 - cut
+    else:
+        # Burn, recycle, owner, validator, miner are absolute u64 parts. Gamma
+        # lives in a separate map, so this vector need not sum to u64::MAX.
+        parts = getattr(stored, "value", stored)
+        denominator = (1 << 64) - 1
+        if (not isinstance(parts, (list, tuple)) or len(parts) != 5
+                or any(type(x) is not int or x < 0 for x in parts)
+                or not 0 < sum(parts) <= denominator):
+            raise ValueError("invalid subnet emission weights")
+        owner, miner = parts[2], parts[4]
+    gross_rao = info.alpha_out_emission.rao
+    return info, {"alpha_out_per_block": gross_rao / 10**9, "owner_cut": owner / denominator,
+                  "miner_alpha_per_block": (gross_rao * miner) / (denominator * 10**9), "netuid": int(netuid)}
+
+
 async def miner_alpha_per_block(subtensor, netuid: int = NETUID) -> dict:
-    """The subnet's alpha emitted to its miners per block: its alpha out,
-    less the owner's cut, halved between miners and validators."""
-    info = await asyncio.wait_for(subtensor.subnet(netuid), timeout=CHAIN_READ_TIMEOUT)
-    raw_cut = await asyncio.wait_for(subtensor.query_subtensor("SubnetOwnerCut"),
-                                     timeout=CHAIN_READ_TIMEOUT)
-    cut = int(getattr(raw_cut, "value", raw_cut)) / 65535
-    alpha_out = float(info.alpha_out_emission)
-    return {"alpha_out_per_block": alpha_out, "owner_cut": cut,
-            "miner_alpha_per_block": alpha_out * (1.0 - cut) / 2.0, "netuid": int(netuid)}
+    """The miner slot's gross alpha emission per block, for pricing estimates."""
+    _, emission = await _subnet_emission(subtensor, netuid)
+    return emission
 
 
 async def subnet_pool(subtensor, netuid: int = NETUID) -> dict:
-    """The subnet pool's alpha price in TAO (TAO reserve over alpha reserve)
-    and the miners' alpha per block (``miner_alpha_per_block``), in one read."""
-    info = await asyncio.wait_for(subtensor.subnet(netuid), timeout=CHAIN_READ_TIMEOUT)
-    raw_cut = await asyncio.wait_for(subtensor.query_subtensor("SubnetOwnerCut"),
-                                     timeout=CHAIN_READ_TIMEOUT)
-    cut = int(getattr(raw_cut, "value", raw_cut)) / 65535
-    alpha_out = float(info.alpha_out_emission)
+    """Miner emission and the subnet's TAO/alpha reserve ratio at the same block."""
+    info, emission = await _subnet_emission(subtensor, netuid)
     tao_in, alpha_in = float(info.tao_in), float(info.alpha_in)
-    return {"alpha_out_per_block": alpha_out, "owner_cut": cut,
-            "miner_alpha_per_block": alpha_out * (1.0 - cut) / 2.0, "netuid": int(netuid),
-            "tao_in": tao_in, "alpha_in": alpha_in,
+    return {**emission, "tao_in": tao_in, "alpha_in": alpha_in,
             "alpha_price_tao": tao_in / alpha_in if alpha_in > 0 else None}
 
 
