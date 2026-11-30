@@ -1056,7 +1056,7 @@ def _token_price(alpha_per_mtoken: float, miner_alpha_per_day: float | None, *,
         read = asyncio.run(_read_miner_emission())
         emission = read["miner_alpha_per_block"] * blocks
         source = (f"on-chain netuid {read['netuid']}: alpha out {read['alpha_out_per_block']:.6f}"
-                  f"/block, owner cut {read['owner_cut']:.4f}")
+                  f"/block, miner alpha {read['miner_alpha_per_block']:.6f}/block")
     return cp.price_params(alpha_per_mtoken, emission, time.time(),
                            input_alpha_per_mtoken=input_alpha_per_mtoken), source
 
