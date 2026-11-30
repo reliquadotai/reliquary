@@ -5,11 +5,14 @@ H100-seconds per output token of that checkpoint (``scripts/token_weight_bench.p
 reference, Qwen3.8-27B FP8 (= 1.0), rounded to 0.05. A checkpoint not measured yet gets the formula fallback:
 active parameters / 27e9, rounded to 0.05, read from its config and logged.
 
-The table is the registry's top-level ``token_weights`` key::
+The table is its own registry object, ``reliquary/tasks/token_weights.json`` (``task_registry_store``), beside
+``registry.json`` so that no task writer, old or new, can drop or rewind it::
 
-    {"version": 3, "reference": "Qwen/Qwen3.8-27B-FP8@<rev>", "weights": {"<repo>@<revision>": 1.0, ...}}
+    {"schema": "reliquary/token-weights/v1", "version": 3, "reference": "Qwen/Qwen3.8-27B-FP8@<sha>",
+     "weights": {"<repo>@<40-hex commit sha>": 1.0, ...}}
 
-``version`` counts the table's changes, so a split can say which table it used.
+``version`` counts the table's changes and only goes up, so a split can say which table it used. A revision is a
+full commit sha: a branch name could resolve to different configs on different validators.
 """
 
 from __future__ import annotations
@@ -17,14 +20,16 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-TOKEN_WEIGHTS_KEY = "token_weights"
+TOKEN_WEIGHTS_SCHEMA = "reliquary/token-weights/v1"
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 WEIGHT_STEP = 0.05
 # Qwen3.8-27B: the reference's weight is 1.0 by definition, and the fallback scales from its size.
 REFERENCE_ACTIVE_PARAMETERS = 27e9
@@ -53,19 +58,20 @@ class TokenWeights:
 
 
 def checkpoint_key(repo: str, revision: str) -> str:
-    """``repo@revision``: the checkpoint a job pins, as the table names it."""
+    """``repo@revision`` (a 40-hex commit sha): the checkpoint a job pins, as the table names it."""
     return f"{repo}@{revision}"
 
 
 def split_checkpoint(key: str) -> tuple[str, str]:
     repo, sep, revision = key.rpartition("@") if isinstance(key, str) else ("", "", "")
-    if not sep or not repo or not revision or "@" in repo:
-        raise _error(f"token weight checkpoint must be repo@revision, got {key!r}")
+    if not sep or not repo or "@" in repo or not _COMMIT_SHA.fullmatch(revision):
+        raise _error(f"token weight checkpoint must be repo@<40-hex commit sha>, got {key!r}")
     return repo, revision
 
 
 def round_weight(value: float) -> float:
-    """To the nearest 0.05, never below 0.05: a checkpoint's tokens always count for something."""
+    """To the nearest 0.05, with a floor of 0.05 (a choice, not in the spec): a model under about 0.7B active
+    parameters would otherwise round to 0, and its tokens would count for nothing."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"a token weight comes from a positive finite ratio, got {value!r}")
     steps = max(1, round(value / WEIGHT_STEP))
@@ -92,33 +98,25 @@ def validate_token_weights(table: TokenWeights) -> None:
             raise _error(f"token_weights reference {table.reference!r} must weigh 1.0")
 
 
-def token_weights_from_document(document: Mapping[str, Any]) -> TokenWeights:
-    """The table in a registry document; an absent key is the empty table (every checkpoint on the fallback)."""
-    raw = document.get(TOKEN_WEIGHTS_KEY)
-    if raw is None:
-        return TokenWeights()
-    if not isinstance(raw, Mapping) or set(raw) - {"version", "reference", "weights"}:
-        raise _error("registry 'token_weights' must be an object of version, reference and weights")
-    weights = raw.get("weights", {})
-    if not isinstance(weights, Mapping):
-        raise _error("registry 'token_weights.weights' must be an object")
-    table = TokenWeights(version=raw.get("version", 0), reference=raw.get("reference"), weights=weights)
+def parse_token_weights(raw: bytes) -> TokenWeights:
+    """The ``token_weights.json`` object, checked."""
+    try:
+        document = json.loads(raw)
+    except ValueError as exc:
+        raise _error(f"token weight table is not JSON: {exc}") from exc
+    if (not isinstance(document, dict) or set(document) != {"schema", "version", "reference", "weights"}
+            or document["schema"] != TOKEN_WEIGHTS_SCHEMA or not isinstance(document["weights"], Mapping)):
+        raise _error("token weight table has an unsupported shape")
+    table = TokenWeights(version=document["version"], reference=document["reference"], weights=document["weights"])
     validate_token_weights(table)
     return table
 
 
-def parse_token_weights(raw: bytes) -> TokenWeights:
-    try:
-        document = json.loads(raw)
-    except ValueError as exc:
-        raise _error(f"registry is not JSON: {exc}") from exc
-    if not isinstance(document, dict):
-        raise _error("registry must be an object")
-    return token_weights_from_document(document)
-
-
-def token_weights_to_document(table: TokenWeights) -> dict[str, Any]:
-    return {"version": table.version, "reference": table.reference, "weights": dict(table.weights)}
+def render_token_weights(table: TokenWeights) -> bytes:
+    validate_token_weights(table)
+    return json.dumps({"schema": TOKEN_WEIGHTS_SCHEMA, "version": table.version, "reference": table.reference,
+                       "weights": dict(table.weights)}, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode()
 
 
 def with_weight(table: TokenWeights, checkpoint: str, weight: float, *, reference: bool = False) -> TokenWeights:
@@ -140,7 +138,11 @@ def with_weight(table: TokenWeights, checkpoint: str, weight: float, *, referenc
 def active_parameters(config: Mapping[str, Any]) -> int:
     """Parameters one output token runs through, estimated from a Hugging Face config: attention and MLP per layer
     (a MoE's routed experts per token, its shared experts and router), embeddings and an untied head. A multimodal
-    config is read through its ``text_config``. Every attention layer is counted at full-attention shape."""
+    config is read through its ``text_config``.
+
+    Choices: the embeddings count (once if tied, plus the head if untied), as model cards count parameters, so
+    the 27e9 reference matches Qwen3.8-27B's own figure. Every attention layer is counted at full-attention shape
+    (hybrid linear-attention layers are approximate), and DeepSeek's leading dense layers are not told apart."""
     c = config.get("text_config") or config
     try:
         h, layers, vocab = int(c["hidden_size"]), int(c["num_hidden_layers"]), int(c["vocab_size"])
@@ -177,7 +179,8 @@ def fallback_weight(checkpoint: str, *, read_config: ConfigReader = hub_config) 
 
 
 def token_weight(table: TokenWeights, checkpoint: str, *, read_config: ConfigReader = hub_config) -> float:
-    """The weight of one output token of ``checkpoint``: measured if the table has it, else the fallback, logged."""
+    """The weight of one output token of ``checkpoint``: measured if the table has it, else the fallback, logged.
+    Raises if the fallback cannot be computed; a split uses ``resolve_weights``."""
     measured = table.weights.get(checkpoint)
     if measured is not None:
         return measured
@@ -185,3 +188,18 @@ def token_weight(table: TokenWeights, checkpoint: str, *, read_config: ConfigRea
     logger.warning("token weight of %s not measured (table v%d): fallback %.2f from its active parameters",
                    checkpoint, table.version, weight)
     return weight
+
+
+def resolve_weights(table: TokenWeights, checkpoints: Iterable[str], *,
+                    read_config: ConfigReader = hub_config) -> dict[str, float]:
+    """The weight of each checkpoint a split counts, each config read and logged once. Never raises: a checkpoint
+    whose weight cannot be had (not repo@sha, config unreadable or without a parameter count) is left out, so
+    its tokens are excluded from the split, and logged."""
+    weights: dict[str, float] = {}
+    for checkpoint in sorted(set(checkpoints)):
+        try:
+            weights[checkpoint] = token_weight(table, checkpoint, read_config=read_config)
+        except Exception as exc:  # noqa: BLE001 -- a split must not stop on one checkpoint
+            logger.error("token weight of %s unavailable (table v%d): its tokens are excluded from the split: %r",
+                         checkpoint, table.version, exc)
+    return weights

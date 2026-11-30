@@ -1,5 +1,6 @@
 """The token weight table (docs/design/2026-11-29-base-task-design.md section 8): measured weights against
-Qwen3.8-27B FP8 = 1.0, rounded to 0.05; an unmeasured checkpoint falls back to active parameters / 27e9, logged."""
+Qwen3.8-27B FP8 = 1.0, rounded to 0.05, in their own registry object; an unmeasured checkpoint falls back to
+active parameters / 27e9, logged."""
 from __future__ import annotations
 
 import importlib.util
@@ -10,14 +11,19 @@ from pathlib import Path
 import pytest
 
 from reliquary.infrastructure import task_registry_store as store
-from reliquary.shared.task_registry import RegistryError, parse_registry, render_registry
+from reliquary.shared.task_registry import RegistryError, render_registry
 from reliquary.shared.token_weights import (
-    TokenWeights, active_parameters, parse_token_weights, round_weight, token_weight, with_weight,
+    TOKEN_WEIGHTS_SCHEMA, TokenWeights, active_parameters, parse_token_weights, render_token_weights,
+    resolve_weights, round_weight, split_checkpoint, token_weight, with_weight,
 )
-from tests.unit.test_task_registry_store import FakeR2, _entry
+from tests.unit.test_corpus_job_store import _FakeMultiObjectR2
+from tests.unit.test_task_registry_store import _entry
 
-REF = "Qwen/Qwen3.8-27B-FP8@0123abcd"
-SMALL = "Qwen/Qwen3.5-9B@feedbeef"
+SHA_A, SHA_B, SHA_C, SHA_D = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+REF = f"Qwen/Qwen3.8-27B-FP8@{SHA_A}"
+SMALL = f"Qwen/Qwen3.5-9B@{SHA_B}"
+DENSE = f"Org/Dense@{SHA_C}"
+MOE = f"Qwen/Qwen3-30B-A3B@{SHA_D}"
 # A dense config of about 27e9 active parameters (64 layers, hidden 5120), and a 3B-active MoE.
 DENSE_27B = {"hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 151_936, "num_attention_heads": 40,
              "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 21_760, "tie_word_embeddings": False}
@@ -25,10 +31,19 @@ MOE_A3B = {"text_config": {"hidden_size": 2048, "num_hidden_layers": 48, "vocab_
                            "num_attention_heads": 32, "num_key_value_heads": 4, "head_dim": 128,
                            "intermediate_size": 6144, "moe_intermediate_size": 768, "num_experts": 128,
                            "num_experts_per_tok": 8}, "tie_word_embeddings": False}
+CONFIGS = {DENSE: DENSE_27B, MOE: MOE_A3B}
 
 
 def _table() -> TokenWeights:
     return with_weight(with_weight(TokenWeights(), REF, 1.0, reference=True), SMALL, 0.42)
+
+
+def _reader(reads=None):
+    def read_config(repo, revision):
+        if reads is not None:
+            reads.append((repo, revision))
+        return CONFIGS[f"{repo}@{revision}"]
+    return read_config
 
 
 def test_weights_round_to_the_nearest_0_05_and_never_below_it():
@@ -43,6 +58,14 @@ def test_weights_round_to_the_nearest_0_05_and_never_below_it():
             round_weight(bad)
 
 
+def test_a_checkpoint_is_pinned_by_a_full_commit_sha():
+    assert split_checkpoint(REF) == ("Qwen/Qwen3.8-27B-FP8", SHA_A)
+    for bad in ("Qwen/Qwen3.5-9B@main", "Qwen/Qwen3.5-9B@abc123", f"Qwen/Qwen3.5-9B@{'A' * 40}",
+                "no-revision", f"@{SHA_A}", f"a@b@{SHA_A}"):
+        with pytest.raises(RegistryError):
+            split_checkpoint(bad)
+
+
 def test_the_table_versions_each_measure_and_keeps_its_reference_at_one():
     table = _table()
     assert table.version == 2 and table.reference == REF
@@ -50,52 +73,93 @@ def test_the_table_versions_each_measure_and_keeps_its_reference_at_one():
     with pytest.raises(RegistryError):
         with_weight(table, REF, 0.9)                         # the reference is not re-weighted
     with pytest.raises(RegistryError):
-        with_weight(table, "Other/Ref@1", 1.0, reference=True)  # one reference
+        with_weight(table, DENSE, 1.0, reference=True)       # one reference
     with pytest.raises(RegistryError):
-        with_weight(TokenWeights(), SMALL, 0.4)               # a measure needs the reference first
+        with_weight(TokenWeights(), SMALL, 0.4)              # a measure needs the reference first
     with pytest.raises(RegistryError):
-        with_weight(table, "no-revision", 0.4)
+        with_weight(table, "Qwen/Qwen3.5-9B@main", 0.4)
 
 
-def test_the_table_round_trips_through_the_registry_and_an_empty_one_keeps_the_old_bytes():
-    entries = {"default": _entry("default", 0.6)}
-    rendered = render_registry(entries, _table())
-    assert parse_token_weights(rendered) == _table()
-    assert parse_registry(rendered) == entries
-    assert json.loads(rendered)["token_weights"] == {"version": 2, "reference": REF,
-                                                     "weights": {REF: 1.0, SMALL: 0.4}}
-    assert render_registry(entries, TokenWeights()) == render_registry(entries)
-    assert parse_token_weights(render_registry(entries)) == TokenWeights()
+def test_the_table_round_trips_through_its_object():
+    raw = render_token_weights(_table())
+    assert parse_token_weights(raw) == _table()
+    assert json.loads(raw) == {"schema": TOKEN_WEIGHTS_SCHEMA, "version": 2, "reference": REF,
+                               "weights": {REF: 1.0, SMALL: 0.4}}
 
 
 def test_a_malformed_table_is_refused():
-    def doc(table):
-        return json.dumps({"registry_version": 1, "tasks": {}, "token_weights": table}).encode()
+    def doc(**fields):
+        return json.dumps({"schema": TOKEN_WEIGHTS_SCHEMA, "version": 1, "reference": REF,
+                           "weights": {REF: 1.0}, **fields}).encode()
 
-    for bad in ({"version": 1, "reference": REF, "weights": {REF: 0.9}},          # reference not 1.0
-                {"version": 1, "reference": None, "weights": {SMALL: 0.4}},       # no reference
-                {"version": 1, "reference": REF, "weights": {REF: 1.0, SMALL: 0.42}},  # not rounded
-                {"version": 1, "reference": REF, "weights": {REF: 1.0, "x": 0.4}},     # not repo@revision
-                {"version": -1, "reference": None, "weights": {}},
-                {"version": 1, "reference": REF, "weights": {REF: 1.0}, "extra": 1},
-                [1.0]):
+    for bad in (doc(weights={REF: 0.9}),                     # reference not 1.0
+                doc(reference=None, weights={SMALL: 0.4}),   # no reference
+                doc(weights={REF: 1.0, SMALL: 0.42}),        # not rounded
+                doc(weights={REF: 1.0, "x@main": 0.4}),      # not repo@sha
+                doc(version=-1), doc(schema="other"), doc(extra=1), b"[1.0]", b"not json"):
         with pytest.raises(RegistryError):
-            parse_token_weights(doc(bad))
+            parse_token_weights(bad)
+
+
+@pytest.fixture
+def r2(monkeypatch):
+    client = _FakeMultiObjectR2()
+    monkeypatch.setattr(store, "get_s3_client", lambda **kw: client)
+    return client
 
 
 @pytest.mark.asyncio
-async def test_registry_writes_keep_the_table_and_set_token_weight_publishes_it(monkeypatch):
-    client = FakeR2(render_registry({"default": _entry("default", 0.5)}))
-    monkeypatch.setattr(store, "get_s3_client", lambda **kw: client)
+async def test_set_token_weight_publishes_its_own_object_and_task_writes_never_touch_it(r2):
+    r2.objects[store.REGISTRY_KEY] = (render_registry({"default": _entry("default", 0.5)}), '"r1"')
+    assert await store.read_token_weights() == TokenWeights()
 
     await store.set_token_weight(REF, 1.0, reference=True)
     await store.set_token_weight(SMALL, 0.42)
     assert await store.read_token_weights() == _table()
-    # Any other registry write carries the table through, even across a lost race.
-    client.steal_once = client.body
+    table_object = r2.objects[store.TOKEN_WEIGHTS_OBJECT_KEY]
     await store.set_task_cap("default", 0.4)
     assert (await store.read_registry())[0]["default"].params["cap"] == 0.4
-    assert await store.read_token_weights() == _table()
+    assert r2.objects[store.TOKEN_WEIGHTS_OBJECT_KEY] == table_object
+    assert "token_weights" not in json.loads(r2.objects[store.REGISTRY_KEY][0])
+
+
+@pytest.mark.asyncio
+async def test_a_bad_table_never_blocks_a_task_read_or_write(r2):
+    r2.objects[store.REGISTRY_KEY] = (render_registry({"default": _entry("default", 0.5)}), '"r1"')
+    r2.objects[store.TOKEN_WEIGHTS_OBJECT_KEY] = (b'{"schema": "other"}', '"t1"')
+    await store.set_task_cap("default", 0.4)
+    assert (await store.read_registry())[0]["default"].params["cap"] == 0.4
+    with pytest.raises(RegistryError):
+        await store.read_token_weights()
+
+
+@pytest.mark.asyncio
+async def test_the_table_version_only_goes_up(r2):
+    await store.set_token_weight(REF, 1.0, reference=True)
+    current, etag = await store._read_token_weights_object()
+    rewound = TokenWeights(version=current.version, reference=REF, weights={REF: 1.0, SMALL: 0.4})
+    with pytest.raises(RegistryError, match="increase"):
+        await store._write_token_weights_object(rewound, current, etag)
+    assert await store.read_token_weights() == current
+
+
+@pytest.mark.asyncio
+async def test_set_token_weight_reapplies_against_the_winner_of_a_race(r2, monkeypatch):
+    await store.set_token_weight(REF, 1.0, reference=True)
+    original, raced = r2.put_object, []
+
+    async def put(**kw):
+        if not raced:
+            # Another operator publishes a measure between our read and our write.
+            raced.append(True)
+            winner = with_weight(await store.read_token_weights(), DENSE, 1.2)
+            r2.objects[store.TOKEN_WEIGHTS_OBJECT_KEY] = (render_token_weights(winner), '"won"')
+        return await original(**kw)
+
+    monkeypatch.setattr(r2, "put_object", put)
+    await store.set_token_weight(SMALL, 0.42)
+    table = await store.read_token_weights()
+    assert table.version == 3 and dict(table.weights) == {REF: 1.0, DENSE: 1.2, SMALL: 0.4}
 
 
 def test_a_measured_checkpoint_reads_its_weight_without_its_config():
@@ -107,18 +171,39 @@ def test_a_measured_checkpoint_reads_its_weight_without_its_config():
 
 def test_an_unmeasured_checkpoint_falls_back_to_its_active_parameters_and_is_logged(caplog):
     reads = []
-
-    def read_config(repo, revision):
-        reads.append((repo, revision))
-        return {"Org/Dense@r1": DENSE_27B, "Qwen/Qwen3-30B-A3B@r2": MOE_A3B}[f"{repo}@{revision}"]
-
     with caplog.at_level(logging.WARNING, logger="reliquary.shared.token_weights"):
-        assert token_weight(_table(), "Org/Dense@r1", read_config=read_config) == 1.0
-        assert token_weight(_table(), "Qwen/Qwen3-30B-A3B@r2", read_config=read_config) == 0.1
-    assert reads == [("Org/Dense", "r1"), ("Qwen/Qwen3-30B-A3B", "r2")]
+        assert token_weight(_table(), DENSE, read_config=_reader(reads)) == 1.0
+        assert token_weight(_table(), MOE, read_config=_reader(reads)) == 0.1
+    assert reads == [("Org/Dense", SHA_C), ("Qwen/Qwen3-30B-A3B", SHA_D)]
     logged = [r.getMessage() for r in caplog.records]
     assert len(logged) == 2 and all("not measured" in m and "fallback" in m for m in logged)
-    assert "Org/Dense@r1" in logged[0] and "1.00" in logged[0]
+    assert DENSE in logged[0] and "1.00" in logged[0]
+
+
+def test_resolve_weights_reads_and_logs_each_checkpoint_once(caplog):
+    reads = []
+    with caplog.at_level(logging.WARNING, logger="reliquary.shared.token_weights"):
+        weights = resolve_weights(_table(), [DENSE, SMALL, DENSE, MOE, DENSE], read_config=_reader(reads))
+    assert weights == {DENSE: 1.0, SMALL: 0.4, MOE: 0.1}
+    assert sorted(reads) == [("Org/Dense", SHA_C), ("Qwen/Qwen3-30B-A3B", SHA_D)]
+    assert sum(DENSE in r.getMessage() for r in caplog.records) == 1
+
+
+def test_resolve_weights_excludes_a_checkpoint_it_cannot_weigh_and_never_raises(caplog):
+    unreadable, bad_config = f"Org/Gone@{'e' * 40}", f"Org/Odd@{'f' * 40}"
+
+    def read_config(repo, revision):
+        key = f"{repo}@{revision}"
+        if key == unreadable:
+            raise OSError("hub unreachable")
+        return {"hidden_size": 1} if key == bad_config else CONFIGS[key]
+
+    with caplog.at_level(logging.WARNING, logger="reliquary.shared.token_weights"):
+        weights = resolve_weights(_table(), [unreadable, bad_config, "Org/Branch@main", DENSE],
+                                  read_config=read_config)
+    assert weights == {DENSE: 1.0}
+    excluded = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(excluded) == 3 and all("excluded from the split" in m for m in excluded)
 
 
 def test_active_parameters_count_routed_experts_only():
@@ -131,6 +216,7 @@ def test_active_parameters_count_routed_experts_only():
 # -- the bench script -----------------------------------------------------------
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "token_weight_bench.py"
+H100 = "NVIDIA H100 80GB HBM3"
 
 
 @pytest.fixture(scope="module")
@@ -141,11 +227,16 @@ def bench():
     return module
 
 
+def _measured(spt, device=H100):
+    return lambda plan: {"device": device, "wall_seconds": 10.0, "output_tokens": 1000,
+                         "h100_seconds_per_output_token": spt}
+
+
 def test_the_bench_dry_run_prints_its_plan_and_loads_nothing(bench, capsys, monkeypatch):
     monkeypatch.setattr(bench, "run_bench", lambda plan: pytest.fail("a dry run runs nothing"))
     assert bench.main([SMALL, "--reference-result", "ref.json", "--dry-run"]) == 0
     plan = json.loads(capsys.readouterr().out)["plan"]
-    assert plan["repo"] == "Qwen/Qwen3.5-9B" and plan["revision"] == "feedbeef" and plan["engine"] == "vllm"
+    assert plan["repo"] == "Qwen/Qwen3.5-9B" and plan["revision"] == SHA_B and plan["engine"] == "vllm"
     assert plan["prompt_tokens"] == 512 and plan["output_tokens"] == 2048 and plan["num_prompts"] >= 512
     assert plan["sampling"]["min_tokens"] == plan["sampling"]["max_tokens"] == 2048
     assert plan["sampling"]["ignore_eos"] is True and plan["reference"] == "ref.json"
@@ -153,45 +244,36 @@ def test_the_bench_dry_run_prints_its_plan_and_loads_nothing(bench, capsys, monk
 
 def test_the_bench_weighs_against_the_reference_run(bench, tmp_path, capsys, monkeypatch):
     ref = tmp_path / "ref.json"
-    monkeypatch.setattr(bench, "run_bench", lambda plan: {"device": "NVIDIA H100 80GB HBM3", "wall_seconds": 10.0,
-                                                          "output_tokens": 1000,
-                                                          "h100_seconds_per_output_token": 0.01})
+    monkeypatch.setattr(bench, "run_bench", _measured(0.01))
     assert bench.main([REF, "--reference", "--output", str(ref)]) == 0
     assert json.loads(ref.read_text())["weight"] == 1.0
-    monkeypatch.setattr(bench, "run_bench", lambda plan: {"device": "NVIDIA H100 80GB HBM3", "wall_seconds": 10.0,
-                                                          "output_tokens": 1000,
-                                                          "h100_seconds_per_output_token": 0.0042})
+    monkeypatch.setattr(bench, "run_bench", _measured(0.0042))
     assert bench.main([SMALL, "--reference-result", str(ref)]) == 0
     assert "weight 0.40" in capsys.readouterr().out.splitlines()[-1]
 
 
+def test_the_bench_never_publishes_against_a_reference_not_run_on_an_h100(bench, tmp_path, monkeypatch):
+    ref = tmp_path / "ref.json"
+    monkeypatch.setattr(bench, "run_bench", _measured(0.01, device="NVIDIA A100-SXM4-80GB"))
+    assert bench.main([REF, "--reference", "--any-gpu", "--output", str(ref)]) == 0
+    monkeypatch.setattr(bench, "run_bench", lambda plan: pytest.fail("refused before running"))
+    with pytest.raises(SystemExit, match="not an H100"):
+        bench.main([SMALL, "--reference-result", str(ref), "--publish"])
+
+
+def test_the_bench_checks_the_card_before_loading_weights(bench):
+    bench.check_device(H100, any_gpu=False)
+    bench.check_device("NVIDIA A100-SXM4-80GB", any_gpu=True)
+    with pytest.raises(SystemExit, match="not an H100"):
+        bench.check_device("NVIDIA A100-SXM4-80GB", any_gpu=False)
+    source = SCRIPT.read_text()
+    assert source.index("check_device(device") < source.index("llm = LLM(")
+
+
 def test_the_bench_refuses_a_bad_checkpoint_or_a_non_h100_publish(bench):
-    with pytest.raises(RegistryError):
-        bench.parse_args(["no-revision", "--reference"])
+    with pytest.raises(SystemExit):
+        bench.parse_args(["Qwen/Qwen3.5-9B@main", "--reference"])
     with pytest.raises(SystemExit):
         bench.parse_args([SMALL, "--reference", "--any-gpu", "--publish"])
     with pytest.raises(SystemExit):
         bench.parse_args([SMALL])                               # reference or a reference run
-
-
-@pytest.mark.asyncio
-async def test_a_task_write_against_a_moved_registry_conflicts_instead_of_rewinding_the_table(monkeypatch):
-    from botocore.exceptions import ClientError
-
-    entries = {"default": _entry("default", 0.5)}
-    client = FakeR2(render_registry(entries, _table()))
-    monkeypatch.setattr(store, "get_s3_client", lambda **kw: client)
-    with pytest.raises(ClientError):
-        await store.write_registry(entries, '"stale"')
-    assert parse_token_weights(client.body) == _table() and client.puts == 0
-
-
-@pytest.mark.asyncio
-async def test_a_bad_table_never_stops_a_task_read(monkeypatch):
-    document = json.loads(render_registry({"default": _entry("default", 0.5)}))
-    document["token_weights"] = {"version": 1, "reference": REF, "weights": {REF: 0.9}}
-    client = FakeR2(json.dumps(document).encode())
-    monkeypatch.setattr(store, "get_s3_client", lambda **kw: client)
-    assert set((await store.read_registry())[0]) == {"default"}
-    with pytest.raises(RegistryError):
-        await store.read_token_weights()

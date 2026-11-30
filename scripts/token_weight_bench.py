@@ -5,9 +5,9 @@ vLLM, one saturating batch of synthetic 512-token prompts, each forced to 2,048 
 H100-seconds per output token and, against a reference run of Qwen3.8-27B FP8, the weight rounded to 0.05.
 
     # the reference, once
-    python scripts/token_weight_bench.py Qwen/Qwen3.8-27B-FP8@REV --reference --output ref.json
+    python scripts/token_weight_bench.py Qwen/Qwen3.8-27B-FP8@SHA --reference --output ref.json
     # any other checkpoint
-    python scripts/token_weight_bench.py ORG/MODEL@REV --reference-result ref.json --output model.json [--publish]
+    python scripts/token_weight_bench.py ORG/MODEL@SHA --reference-result ref.json --output model.json [--publish]
 
 ``--dry-run`` prints the plan and loads nothing. ``--publish`` writes the weight to the registry's table.
 """
@@ -35,7 +35,7 @@ SEED = 0
 
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("checkpoint", help="repo@revision")
+    p.add_argument("checkpoint", help="repo@<40-hex commit sha>")
     ref = p.add_mutually_exclusive_group(required=True)
     ref.add_argument("--reference", action="store_true", help="this run is the reference (weight 1.0)")
     ref.add_argument("--reference-result", type=Path, help="the reference run's --output JSON")
@@ -47,7 +47,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--publish", action="store_true", help="write the weight to the registry's token_weights")
     p.add_argument("--dry-run", action="store_true", help="print the plan and exit")
     args = p.parse_args(argv)
-    split_checkpoint(args.checkpoint)
+    try:
+        split_checkpoint(args.checkpoint)
+    except ValueError as exc:
+        p.error(str(exc))
     if args.publish and args.any_gpu:
         p.error("--publish needs an H100 run")
     if args.num_prompts < 1 or args.tensor_parallel_size < 1:
@@ -66,15 +69,22 @@ def build_plan(args: argparse.Namespace) -> dict:
                      "ignore_eos": True},
         "reference": True if args.reference else str(args.reference_result),
         "output": None if args.output is None else str(args.output),
-        "publish": args.publish,
+        "publish": args.publish, "any_gpu": args.any_gpu,
     }
 
 
-def reference_seconds_per_token(path: Path) -> tuple[str, float]:
+def reference_seconds_per_token(path: Path, *, publish: bool) -> tuple[str, float]:
     result = json.loads(path.read_text(encoding="utf-8"))
     if not result.get("reference"):
         raise SystemExit(f"{path} is not a reference run")
+    if publish and "H100" not in str(result.get("device", "")):
+        raise SystemExit(f"{path} was measured on {result.get('device')!r}, not an H100: it cannot be published against")
     return result["checkpoint"], float(result["h100_seconds_per_output_token"])
+
+
+def check_device(device: str, *, any_gpu: bool) -> None:
+    if "H100" not in device and not any_gpu:
+        raise SystemExit(f"this card is {device}, not an H100: rerun on an H100 or pass --any-gpu")
 
 
 def weight_against(seconds_per_token: float, reference_seconds: float) -> float:
@@ -89,6 +99,7 @@ def run_bench(plan: dict) -> dict:
     from vllm.inputs import TokensPrompt
 
     device = torch.cuda.get_device_name(0)
+    check_device(device, any_gpu=plan["any_gpu"])  # before loading any weights
     llm = LLM(model=plan["repo"], revision=plan["revision"], tensor_parallel_size=plan["tensor_parallel_size"],
               max_model_len=plan["max_model_len"], seed=plan["seed"])
     vocab = llm.get_tokenizer().vocab_size
@@ -111,10 +122,8 @@ def main(argv=None) -> int:
     if args.dry_run:
         print(json.dumps({"plan": plan}, indent=2))
         return 0
-    reference = None if args.reference else reference_seconds_per_token(args.reference_result)
+    reference = None if args.reference else reference_seconds_per_token(args.reference_result, publish=args.publish)
     measured = run_bench(plan)
-    if "H100" not in measured["device"] and not args.any_gpu:
-        raise SystemExit(f"measured on {measured['device']}, not an H100: rerun on an H100 or pass --any-gpu")
     spt = measured["h100_seconds_per_output_token"]
     weight = 1.0 if args.reference else weight_against(spt, reference[1])
     result = {**plan, **measured, "reference": bool(args.reference),
