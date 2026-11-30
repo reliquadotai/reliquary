@@ -146,23 +146,21 @@ def test_contracted_elsewhere_stops_base_child():
     assert exited.value.exit_code == follow.UNCONTRACTED_EXIT_CODE
 
     mined, slept = [], []
+    clock = _Clock()
 
     def mine_base(job_id, preempted):
         mined.append(job_id)
         return follow.UNCONTRACTED_EXIT_CODE
 
-    clock = _Clock()
+    def wait(seconds):
+        slept.append(seconds)
+        clock.now += seconds
 
-    def mine(job_id):
-        mined.append(job_id)
-        clock.now += 3600
-        return 0
-
-    orders = [_base("base")]
-    follow.follow_orders(list_orders=lambda: orders, mine=mine, mine_base=mine_base, fetch=lambda m: None,
-                         sleep=slept.append, clock=clock, rounds=3)
-    # refused, then a pass with nothing else open (waits), then the base order again
-    assert mined == ["base", "base"] and slept == [follow.IDLE_SECONDS]
+    follow.follow_orders(list_orders=lambda: [_base("base")], mine=lambda j: 0, mine_base=mine_base,
+                         fetch=lambda m: None, sleep=wait, clock=clock, rounds=12)
+    # Refused, then left alone for CONTRACTED_ELSEWHERE_SECONDS (10 idle passes), then the base order again.
+    idle = int(follow.CONTRACTED_ELSEWHERE_SECONDS / follow.IDLE_SECONDS)
+    assert mined == ["base", "base"] and slept == [follow.IDLE_SECONDS] * idle
 
     # Not followed: it waits and leases again.
     client = _BaseClient([_elsewhere(), _granted(0, 0, "a" * 32)])
@@ -211,3 +209,24 @@ def test_a_preempted_child_is_interrupted_so_it_gives_its_lease_back(monkeypatch
         return len(asked) >= 2                                    # goes on once, then gives way
 
     assert follow.run_child("base", [], stop=stop, check_seconds=0.2) == 7 and len(asked) == 2
+
+
+def test_a_priced_order_that_failed_preempts_the_base_order_once_its_back_off_has_passed():
+    # P fails at once; the base order is mined meanwhile, and gives way to P once P's back-off is over.
+    clock, mined, polls = _Clock(), [], []
+
+    def mine(job_id):
+        mined.append(job_id)
+        clock.now += 1
+        return 1
+
+    def mine_base(job_id, preempted):
+        mined.append(job_id)
+        polls.append(preempted())                                 # P still backed off: goes on
+        clock.now += follow.FAILED_BACKOFF_SECONDS
+        polls.append(preempted())                                 # its back-off over: gives way
+        return -2
+
+    follow.follow_orders(list_orders=lambda: [_priced("P"), _base("base")], mine=mine, mine_base=mine_base,
+                         fetch=lambda m: None, sleep=lambda s: None, clock=clock, rounds=3)
+    assert mined == ["P", "base", "P"] and polls == [False, True]

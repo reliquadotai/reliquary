@@ -22,9 +22,11 @@ from reliquary.corpus.token_auction import PRICING_BASE
 logger = logging.getLogger(__name__)
 
 # How long to wait between two reads of the order list while nothing is open, and after a child that ended
-# at once (a refused or failed start), so a broken order is not restarted in a loop.
+# at once (a refused or failed start), so a broken order is not restarted in a loop. Such an order is skipped for
+# FAILED_BACKOFF_SECONDS while another is open (and tried again on a pass with nothing else to mine).
 IDLE_SECONDS = 30.0
 QUICK_EXIT_SECONDS = 60.0
+FAILED_BACKOFF_SECONDS = 600.0
 
 # Orders priced by contract (both followers). A child holding no contract there outside a window exits
 # UNCONTRACTED_EXIT_CODE (its order waits for a window, or UNCONTRACTED_RECHECK_SECONDS without this hotkey's own
@@ -36,8 +38,10 @@ UNCONTRACTED_RECHECK_SECONDS = 600.0
 CONTRACT_WINDOW_PHASES = ("bidding", "topup")
 HELD, WINDOW, UNCONTRACTED, EXITING, UNKNOWN = "held", "window", "uncontracted", "exiting", "unknown"
 # A base order's child (pricing ``base``) refused ``contracted_elsewhere`` also exits UNCONTRACTED_EXIT_CODE: a
-# contract needs this coldkey's GPUs, so the order waits a pass. While it runs, the list is read this often to stop
-# it for a contract held or a priced order; a stopped child gets STOP_GRACE_SECONDS to give its lease back.
+# contract needs this coldkey's GPUs, so the order is left alone for CONTRACTED_ELSEWHERE_SECONDS. While it runs, the
+# list is read this often to stop it for a contract held or a priced order; a stopped child gets STOP_GRACE_SECONDS
+# to give its lease back.
+CONTRACTED_ELSEWHERE_SECONDS = 300.0
 BASE_PREEMPT_CHECK_SECONDS = 60.0
 STOP_GRACE_SECONDS = 120.0
 
@@ -163,8 +167,15 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
     ``preempted()`` (a contract held or a priced order open) says to stop it; None, through ``mine``."""
     current: str | None = None
     fetched: set[str] = set()
-    # Orders whose child ended at once, skipped while another is open.
-    failed: set[str] = set()
+    # Orders whose child ended at once: since when (skipped FAILED_BACKOFF_SECONDS while another is open). A base
+    # order refused contracted_elsewhere: until when (skipped until then, whatever else is open).
+    failed_at: dict[str, float] = {}
+    base_off_until: dict[str, float] = {}
+
+    def held_off() -> set[str]:
+        now = clock()
+        return ({job for job, at in failed_at.items() if now - at < FAILED_BACKOFF_SECONDS}
+                | {job for job, until in base_off_until.items() if now < until})
     # Orders priced by contract: left (never again), and left uncontracted (when).
     exited: set[str] = set()
     uncontracted: dict[str, float] = {}
@@ -175,8 +186,8 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
             orders = [order for order in orders if order.get("state") not in ("open", "starting") or takes(order)]
         return orders
 
-    def pick(orders: Sequence[Mapping], skipped: set[str]) -> tuple[str | None, str | None]:
-        skip, held = set(skipped) | exited, set()
+    def pick(orders: Sequence[Mapping]) -> tuple[str | None, str | None]:
+        skip, held = held_off() | exited, set()
         for order in orders:
             if order.get("state") != "open":
                 continue
@@ -201,7 +212,7 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
             return False
         if not orders:
             return False
-        job_id, _ = pick(orders, failed)
+        job_id, _ = pick(orders)
         return job_id is not None and not any(o.get("job_id") == job_id and is_base(o) for o in orders)
 
     done = 0
@@ -216,7 +227,7 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
         if orders is None:
             logger.warning("the validator lists no orders (an older validator): pass --job-id")
             return
-        job_id, ahead = pick(orders, failed)
+        job_id, ahead = pick(orders)
         if job_id is None:
             if ahead is not None and ahead not in fetched:
                 logger.info("no open order; fetching %s for the one starting", ahead)
@@ -225,7 +236,7 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
                     fetched.add(ahead)
                 except Exception:
                     logger.warning("fetching %s failed", ahead, exc_info=True)
-            failed.clear()
+            failed_at.clear()                           # nothing else to mine: a failed order is tried again
             sleep(IDLE_SECONDS)
             continue
         order = next(o for o in orders if o.get("job_id") == job_id)
@@ -243,7 +254,7 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
         if gave_way[0]:
             logger.info("base order %s stopped: a customer order is open", job_id)
         elif base and code == UNCONTRACTED_EXIT_CODE:
-            failed.add(job_id)                          # a contract needs this coldkey: waits a pass
+            base_off_until[job_id] = clock() + CONTRACTED_ELSEWHERE_SECONDS   # a contract needs this coldkey
             logger.info("base order %s left: a contract needs this coldkey's GPUs", job_id)
         elif code == EXITED_EXIT_CODE:
             exited.add(job_id)
@@ -254,7 +265,7 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
         elif (code != 0 or base) and clock() - started < QUICK_EXIT_SECONDS:
             # A base order's child ending at once with 0 found its prompts exhausted: the next shard's order next.
             logger.warning("order %s ended at once (exit %s); trying another", job_id, code)
-            failed.add(job_id)
+            failed_at[job_id] = clock()
             if code != 0:
                 sleep(IDLE_SECONDS)
         else:

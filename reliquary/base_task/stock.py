@@ -38,6 +38,8 @@ from reliquary.base_task.sources import (
 
 MANIFEST_SCHEMA = "reliquary/base-stock/v1"
 MAX_SHARD_SIZE = 200_000
+# A shard card's source kind: only the base order draws from such a set (the admin checks it).
+BASE_STOCK_SOURCE_KIND = "base_stock"
 VERIFIABLE_N, OPEN_N = 4, 1
 EVAL_NGRAM = 13
 MINHASH_PERMS, NEAR_JACCARD, SHINGLE = 128, 0.8, 3
@@ -294,7 +296,7 @@ def _shard(directory: Path, set_id: str, prompts: list[_Prompt], *, n: int, seed
     licences = {p.source.name: p.source.licence for p in prompts}
     card = {
         "schema": SET_SCHEMA, "set_id": set_id, "env": "base", "source": "base-stock",
-        "source_kind": "base_stock", "interaction": INTERACTION, "split": None,
+        "source_kind": BASE_STOCK_SOURCE_KIND, "interaction": INTERACTION, "split": None,
         "count": len(rows), "n": n, "seed": seed, "verifiable": n == VERIFIABLE_N,
         "domains": domains, "sources": sources, "licences": dict(sorted(licences.items())),
         "order": "a seeded shuffle of the stock; an order of N problems takes the first N",

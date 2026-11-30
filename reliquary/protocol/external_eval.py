@@ -44,8 +44,9 @@ EXTERNAL_BODIES: Mapping[str, EnvironmentProfile] = MappingProxyType(
 
 def contract_environment_for(card: Mapping) -> str:
     """The environment an eval job on this set declares: its catalog source,
-    or the external eval environment for a set built from a Verifiers taskset or a customer upload."""
-    if card.get("source_kind") in ("verifiers", "upload"):
+    or the external eval environment for a set built from a Verifiers taskset, a customer upload or a base stock
+    shard."""
+    if card.get("source_kind") in ("verifiers", "upload", "base_stock"):
         return EXTERNAL_EVAL_ENVIRONMENT
     return card["source"]
 

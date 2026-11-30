@@ -184,6 +184,13 @@ class CreateJob(BaseModel):
     # A forced-draw eval order on a SWE or bridged (TMax) set: the manifest's signed-sandbox
     # `episode` that plays its references (as `jobs create --episode-file`).
     episode: dict[str, Any] | None = None
+    # The base order (``corpus.base_order``): a pinned forced-draw generation order on a base stock shard, created
+    # priced base (cap 0, no ceiling, audited at its leases' q). Only it may draw from such a shard.
+    pricing: Literal["base"] | None = None
+
+
+def is_base_order(body: "CreateJob") -> bool:
+    return body.pricing == "base"
 
 
 class OrderSampling(BaseModel):
@@ -1007,7 +1014,14 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             card, prompts_body = await read_set(body.eval_set_id)
             if evaluation:
                 await require_set_grader(card, body=body)
-            if not evaluation and card.get("source_kind") != "upload":
+            from reliquary.base_task.stock import BASE_STOCK_SOURCE_KIND
+
+            base_set = card.get("source_kind") == BASE_STOCK_SOURCE_KIND
+            if base_set != is_base_order(body):
+                raise HTTPException(status_code=422, detail=(
+                    "a base order draws from a base stock shard" if is_base_order(body)
+                    else "a base stock shard is drawn only by the base order (pricing base)"))
+            if not evaluation and not base_set and card.get("source_kind") != "upload":
                 # Our sets are held out: their completions are never deliverable training data.
                 raise HTTPException(status_code=422, detail="a generation order draws from an upload, not an eval set")
             if card.get("source_kind") == "upload":
@@ -1086,13 +1100,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     # An episode renders through its own renderer: no thinking toggle.
                     "thinking": None if episode is not None else body.thinking, "episode": episode,
                     "draw": body.draw, "judge": judge, "seed": seed,
-                    "audit_q": 1.0 if evaluation else (body.audit_q or GEN_AUDIT_PARAMS["audit_q"]),
+                    "audit_q": 1.0 if evaluation else order_audit(body)["audit_q"],
                     **({"reuse_auditors_only": True} if body.reuse_auditors_only else {}),
                     **audit_executors_of(body)})
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-        audit = {"audit_q": 1.0} if evaluation else {
-            **GEN_AUDIT_PARAMS, **({"audit_q": body.audit_q} if body.audit_q is not None else {})}
+        audit = {"audit_q": 1.0} if evaluation else order_audit(body)
         return dict(
             model_revision=pin.revision, model_architecture=pin.architecture,
             checkpoint_sha256=pin.checkpoint_sha256, eos_token_id=pin.eos_token_id,
@@ -1103,6 +1116,18 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             **({} if evaluation else {"submit": "scoped"}),
             **({"episode": episode, "renderer_id": episode["renderer"]} if episode is not None else {}),
         )
+
+    def order_audit(body: CreateJob) -> dict:
+        """A generation order's audit params: the order defaults, or the base order's (R11: q 0.02, a 1800 s
+        hold), with the asked ``audit_q``."""
+        from reliquary.corpus.base_order import BASE_AUDIT_HOLD_SECONDS, BASE_AUDIT_Q
+
+        audit = dict(GEN_AUDIT_PARAMS)
+        if is_base_order(body):
+            audit.update(audit_q=BASE_AUDIT_Q, audit_hold_seconds=BASE_AUDIT_HOLD_SECONDS)
+        if body.audit_q is not None:
+            audit["audit_q"] = body.audit_q
+        return audit
 
     def order_episode(body: CreateJob, card: Mapping, pin, *, evaluation: bool) -> dict | None:
         """The order's episode as its manifest carries it, None on a single-turn set: on a SWE or bridged (TMax)
@@ -1192,6 +1217,15 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=422, detail=(
                 "max_price_usd_per_mtoken applies to eval and generation orders"))
         cap = body.cap
+        if is_base_order(body):
+            if not (generation and pinned and body.eval_set_id is not None):
+                raise HTTPException(status_code=422, detail=(
+                    "the base order is a pinned forced-draw generation order on a base stock shard"))
+            if body.max_price_usd_per_mtoken is not None or cap not in (None, 0.0):
+                raise HTTPException(status_code=422, detail="the base order has no price: cap 0, no ceiling")
+            if body.audit_q is not None and body.audit_q >= 1.0:
+                raise HTTPException(status_code=422, detail="the base order samples its audit (audit_q < 1)")
+            cap = 0.0
         if body.episode is not None and not (pinned and evaluation):
             raise HTTPException(status_code=422, detail="an episode order is a forced-draw evaluation (draw, no "
                                 "qualification)")
@@ -1238,6 +1272,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             )
         except (RegistryError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if is_base_order(body):
+            from dataclasses import replace
+
+            from reliquary.corpus.token_auction import PRICING_BASE, PRICING_PARAM
+
+            entry = replace(entry, params={**entry.params, PRICING_PARAM: PRICING_BASE})
         from reliquary.protocol.release_contract import canonical_sha256
 
         if ((body.manifest_sha256 is not None and body.manifest_sha256 != canonical_sha256(manifest))

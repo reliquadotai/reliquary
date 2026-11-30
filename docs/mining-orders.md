@@ -335,8 +335,10 @@ The reference miners mine the base order only when no customer order is reachabl
   follower reads the list every 60 s, and as soon as you hold a contract or a priced order is open it interrupts
   the child (SIGINT), which hands its lease back, and mines that order instead.
 - On `contracted_elsewhere` a followed child gives back the leases it holds and exits (code 75). The follower
-  tries another order on its next pass and comes back to the base order only after that. A miner on one
+  leaves that base order alone for 300 s (mining any other order meanwhile), then tries it again. A miner on one
   `--job-id` waits 60 s and asks again.
+- An order whose child failed at once is skipped for 600 s while another is open; once that is over it preempts
+  the base order like any other.
 - A base child that ends at once with nothing to do (its shard exhausted) is not restarted while another order,
   such as the next shard's, is open.
 - `corpus mine-agentic` ranks a base order last too; base orders are single turn, so it does not take them.

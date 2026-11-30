@@ -142,7 +142,7 @@ of the miner emission (not live yet). Miners mine it only when no customer order
   is audited at its coldkey's `q`, never under the order's `audit_q`. **`audit_q >= 1` is refused**, and a stored
   base entry with it fails the registry parse, so every validator would refuse the registry: never write one.
 - Only the order control serves it (an `order-gen-` job); the corpus control refuses pricing `base`.
-- Lease time: the default `lease_seconds(job)` (300 s + `max_new_tokens / 10`, about 30 min at 16,384).
+- Lease time: the default `lease_seconds(job)` (300 s + `max_new_tokens / 10`, about 32 min at 16,384).
 - Dropping a base lease is free, and a coldkey a contract still needs is refused `contracted_elsewhere`.
 
 ### Building a stock shard
@@ -173,44 +173,26 @@ reliquary eval publish-set /data/base-stock-s7/base-s7-verifiable-0000
 
 ### Creating the order
 
-Through the admin, as a pinned forced-draw generation order on the shard (section 3), created at cap 0 so nothing
-is paid before it is priced:
+Through the admin (`POST /admin/v1/jobs`, section 3): a pinned forced-draw generation order on the published shard,
+with `"pricing": "base"`. It is created already priced base, so no `tasks set-cap` step follows:
 
 ```json
 {"job_id": "order-gen-base-s7-verifiable-0000", "model": "<teacher repo>", "revision": "<40-hex>",
  "eval_set_id": "base-s7-verifiable-0000", "env": "base",
  "prompt_start": 0, "prompt_count": <card count>, "samples_per_prompt": <card n>,
  "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 0, "min_p": 0.0},
- "max_new_tokens": 16384, "thinking": true, "draw": "gumbel_max", "audit_q": 0.02, "cap": 0}
+ "max_new_tokens": 16384, "thinking": true, "draw": "gumbel_max", "pricing": "base"}
 ```
 
-then price it base, with the base audit hold (the admin writes a generation order's 600 s):
-
-```sh
-reliquary tasks set-cap --task-id order-gen-base-s7-verifiable-0000 --pricing base --audit-hold-seconds 1800
-```
-
-`--pricing base` sets the cap to 0 and refuses `--cap` (other than 0), `--floor`, a max price and a contract
-window; an entry that already has a price ceiling needs `--clear-max-price` too. Serving validators apply it when
-they wire the job.
-
-**Gap:** the admin refuses a generation order on any set but an upload (`422 a generation order draws from an
-upload, not an eval set`, `admin/service.py`, `pinned_order_arguments`): a stock shard's card has
-`source_kind: "base_stock"`. Until the admin accepts that kind, the order needs the three objects it would write,
-written by hand: the job manifest, the order record (`reliquary/order-job/v2`, `kind: "generation"`,
-`source: {"set_id": <set_id>, "problems": <count>}`, `samples: <n>`, `audit_q: 0.02`, the sampling, budget,
-`thinking`, `draw`, judge and seed above; the order control serves the job only if it matches), and this
-registry entry:
-
-```json
-{"task_id": "order-gen-base-s7-verifiable-0000", "job_id": "order-gen-base-s7-verifiable-0000",
- "mechanism": "corpus-generation", "status": "active",
- "params": {"cap": 0.0, "floor": 0.0, "pricing": "base", "settlement": "period-ema-v1",
-            "min_incentive_share": 0.0, "audit_q": 0.02, "audit_hold_seconds": 1800,
-            "audit_probation_submissions": 20, "audit_suspect_seconds": 86400, "audit_ban_after_failures": 3,
-            "audit_ban_window_seconds": 604800, "audit_ban_seconds": 604800, "...": "the controller params"},
- "contract": "<the contract jobs create composes for the teacher model and the eval-set source>"}
-```
+- The registry entry gets `pricing: "base"`, cap 0 (and floor 0), `audit_q` 0.02 and `audit_hold_seconds` 1800
+  (the base defaults; the order record carries the same `audit_q`). An `audit_q` may be given, under 1.
+- Refused (422): a cap other than 0, a `max_price_usd_per_mtoken`, `audit_q` 1, an evaluation (`order-eval-`),
+  and a base order on anything but a base stock shard (an upload, our eval sets, a catalog env).
+- Only the base order draws from a base stock shard (`source_kind: "base_stock"`): any other order on one is
+  refused.
+- `thinking: true` renders through the model's thinking chat template (`chat-template-thinking-v1`) at its default
+  effort: V1 base orders set no effort of their own.
+- `samples_per_prompt` must be the shard card's `n` (4 verifiable, 1 open).
 
 When a shard is exhausted its job completes (leases are refused `job_complete`; once the job is closed its view
 says `ended`): create the next shard's order the same way.
