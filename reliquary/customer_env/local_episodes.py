@@ -44,14 +44,19 @@ def write_version(root: Path, env_id: str, image: str | None, tasks: list[dict])
     return f"{env.account}/{env.name}@{env.sha256}"
 
 
+EARNED = ("box_failed", "budget_exhausted", "expired")
+"""Final statuses the example's own script caused: its box failed under it, or it ran past the session's
+budgets or lifetime (a reference too long for the task's declared limits). A 0 it earned, not ours."""
+
+
 def score_of(final: dict) -> ScoreResult:
-    """The example's score from the signed final record: graded is its reward; the box failing under the agent's
-    script is a 0 the example earned; anything else is ours."""
+    """The example's score from the signed final record: graded is its reward; an ``EARNED`` status is a 0 the
+    example earned; anything else is ours."""
     status = final.get("status")
     if status == "graded" and isinstance(final.get("reward"), float):
         return ScoreResult(final["reward"])
-    if status == "box_failed":
-        return ScoreResult(0.0, "box_failed")
+    if status in EARNED:
+        return ScoreResult(0.0, f"{status}: {final.get('reason') or ''}".rstrip(": ")[:200])
     raise RewardInfrastructureError(f"episode_{status}: {final.get('reason') or final.get('detail') or ''}"[:300])
 
 
@@ -106,11 +111,18 @@ class LocalGatewayEpisodes:
 
         from reliquary_sandbox_service.episodes.local_gateway import local_gateway, run_scripted_episode
 
+        from reliquary_sandbox.episode_client import EpisodeClosed
+
         with local_gateway(workdir, envs={CUSTOMER_GATEWAY_ENV: GATEWAY_ENTRY}, images=[image],
                            **options) as gateway:
-            episode = asyncio.run(run_scripted_episode(
-                gateway, env=CUSTOMER_GATEWAY_ENV, split=split, index=0,
-                calls=[("bash", {"command": c}) for c in ([script] if isinstance(script, str) else script)]))
+            try:
+                episode = asyncio.run(run_scripted_episode(
+                    gateway, env=CUSTOMER_GATEWAY_ENV, split=split, index=0,
+                    calls=[("bash", {"command": c}) for c in ([script] if isinstance(script, str) else script)]))
+            except EpisodeClosed as closed:  # ended before the script did: its signed final record says why
+                if closed.final is None:
+                    raise
+                return dict(closed.final.get("body") or closed.final)
         return dict(episode.final)
 
 

@@ -191,5 +191,9 @@ def test_the_local_gateway_serves_the_one_task_as_a_qualified_version_and_reads_
                          pull=pulled.append).run(IMAGE, harbor, "true", env_id=ENV_ID)
     assert pulled[1:] == [IMAGE, verifier]  # a verifier image of its own is present before the episode
     assert score_of({"status": "box_failed"}) == ScoreResult(0.0, "box_failed")
+    # a reference that outran the task's budgets or the session's lifetime earned its 0
+    assert score_of({"status": "budget_exhausted", "reason": "max_calls"}) == \
+        ScoreResult(0.0, "budget_exhausted: max_calls")
+    assert score_of({"status": "expired"}) == ScoreResult(0.0, "expired")
     with pytest.raises(RewardInfrastructureError, match="episode_aborted"):
         score_of({"status": "aborted", "reason": "ours"})
