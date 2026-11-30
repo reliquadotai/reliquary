@@ -164,7 +164,7 @@ def _config(**overrides):
 
 def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, day=PASS_DAY, config=None,
           collector=(PAID,), contract_tasks=(), wait_seconds=600.0, confirm="dry run", plan="dry run",
-          receipted=True):
+          receipted=True, unpublished=None):
     """One pass. Executing confirms, by default, the total and the plan a dry
     run just printed, and marks what its receipt reports once written: what
     an operator (the CLI) does."""
@@ -180,7 +180,7 @@ def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, da
             contract_tasks=contract_tasks, pass_day=day, terms=TERMS, now=now, execute=execute,
             signer=signer or (FakeSigner() if execute else None), confirm_rao=confirm_rao,
             confirm_plan=confirm_plan, wait_seconds=wait_seconds, poll_seconds=12.0, clock=lambda: clock.t,
-            sleep=sleep))
+            sleep=sleep, unpublished=unpublished))
 
     if execute and "dry run" in (confirm, plan):
         preview = run(False, None, None)
@@ -1001,6 +1001,70 @@ def typer_bad_parameter():
     import typer
 
     return typer.BadParameter
+
+
+def test_a_pass_stops_while_an_earlier_paid_batch_is_not_published(journal):
+    """journal-init can tell a journal that is not the one that paid only from the published index: a pass pays
+    again only once every earlier paid batch is in it."""
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    stopped = _pass(obligations, journal, chain, unpublished=["0xabc"])
+    assert "not in the published index" in stopped["stopped"] and chain.submitted == []
+    assert stopped["unpublished_paid_batches"] == ["0xabc"] and journal.batches() == []
+    assert stopped["planned"]["transfers"] == 1       # what it would pay is still shown
+    unchecked = _pass(obligations, journal, chain, execute=False)
+    assert unchecked["unpublished_paid_batches"] is None and unchecked["stopped"] is None
+    paid = _pass(obligations, journal, chain, unpublished=[])
+    assert paid["stopped"] is None and paid["paid"]["transfers"] == 1
+
+
+def test_ledger_pay_reads_the_published_index_against_its_executed_receipts(tmp_path, monkeypatch, journal):
+    from unittest.mock import AsyncMock
+
+    from reliquary.ledger import cli, receipts
+
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    receipt = _pass(obligations, journal, chain)
+    po.write_receipt(receipt, tmp_path / "receipts")
+    paid = {b["extrinsic_hash"] for b in receipt["batches"]}
+    po.write_receipt(_pass(obligations, journal, chain, execute=False), tmp_path / "receipts")   # a dry run: ignored
+
+    def unpublished(published, *, strict):
+        monkeypatch.setattr(receipts, "published_batches", AsyncMock(return_value=published))
+        return asyncio.run(cli.unpublished_paid_batches(tmp_path / "receipts", strict=strict))
+
+    assert unpublished(set(), strict=True) == sorted(paid)
+    assert unpublished(paid, strict=True) == []
+    monkeypatch.setattr(receipts, "published_batches", AsyncMock(side_effect=RuntimeError("no bucket")))
+    with pytest.raises(RuntimeError):
+        asyncio.run(cli.unpublished_paid_batches(tmp_path / "receipts", strict=True))
+    assert asyncio.run(cli.unpublished_paid_batches(tmp_path / "receipts", strict=False)) is None
+    # No executed receipt that paid: nothing to check, the bucket is not read.
+    monkeypatch.setattr(receipts, "published_batches", AsyncMock(side_effect=AssertionError("not read")))
+    assert asyncio.run(cli.unpublished_paid_batches(tmp_path / "none", strict=True)) == []
+
+    # Through the command: a dry run beside that unpublished receipt says the execution would stop.
+    from typer.testing import CliRunner
+
+    _registry_view(monkeypatch, rails={PAID: 0})
+    folder = tmp_path / "archives" / PAID
+    folder.mkdir(parents=True)
+    doc = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5B": 0.01}, "cap": 0.5,
+           "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
+    (folder / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
+    monkeypatch.setattr(cli, "_subtensor", AsyncMock(return_value=SimpleNamespace(close=AsyncMock())))
+    monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: chain)
+    monkeypatch.setattr(receipts, "published_batches", AsyncMock(return_value=set()))
+    journal.close()
+    args = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal",
+            str(journal.path), "--receipts", str(tmp_path / "receipts"), "--archives", str(tmp_path / "archives"),
+            "--as-of", "2026-11-28T12:05:00"]
+    held = CliRunner().invoke(cli.ledger_app, args)
+    assert held.exit_code == 3 and "not in the published index" in held.output, held.output
+    monkeypatch.setattr(receipts, "published_batches", AsyncMock(return_value=paid))
+    ready = CliRunner().invoke(cli.ledger_app, args)
+    assert ready.exit_code == 0 and "--confirm-plan" in ready.output, ready.output
 
 
 # -- an outcome the chain does not tell, or a read that cannot be right, is never settled as unpaid ----------------------

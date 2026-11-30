@@ -71,7 +71,9 @@ for publication: the plan and its digest, each batch (nonce, extrinsic hash,
 block, events, fee in TAO), the collector's stake before and after, and the
 totals. Every batch whose fate is known goes in a receipt: the journal marks
 it once its receipt is written, and a pass lists any it finds unmarked (after
-a crash).
+a crash). A pass stops while a receipt of an earlier one that paid is not in
+the published index (``check_published``): the index is what tells a journal
+that did not pay from the one that did.
 """
 
 from __future__ import annotations
@@ -1070,12 +1072,25 @@ async def fit_batch(group: Sequence[Transfer], signer: Signer, limit: tuple[int,
         group = group[:max(1, min(len(group) - 1, math.floor(len(group) * shrink)))]
 
 
+def check_published(receipt: dict, unpublished: Collection[str] | None) -> None:
+    """Stop while a receipt of an earlier pass lists a paid batch that the
+    public index does not: until it is published, a journal lost or restored
+    with it would not know that batch, and nothing would tell journal-init.
+    ``unpublished`` None: the index was not read (a dry run without the
+    bucket); the receipt says so."""
+    receipt["unpublished_paid_batches"] = None if unpublished is None else sorted(unpublished)
+    if unpublished:
+        _stop(receipt, f"{len(unpublished)} paid batch(es) of earlier passes are in local receipts but not in the "
+                       "published index: publish them first (reliquary ledger publish --execute). Until they are, a "
+                       "journal lost or restored with them could not tell they were paid")
+
+
 async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: PayoutChain, config: PayoutConfig,
                 collector_tasks: Mapping[str, int] | Collection[str], pass_day: date, terms: PayTerms, now: float,
                 contract_tasks: Collection[str] = (), execute: bool = False, signer: Signer | None = None,
                 confirm_rao: int | None = None,
                 confirm_plan: str | None = None, wait_seconds: float = 600.0, poll_seconds: float = 12.0,
-                clock=time.time, sleep=asyncio.sleep) -> dict:
+                clock=time.time, sleep=asyncio.sleep, unpublished: Collection[str] | None = None) -> dict:
     if execute:
         if signer is None:
             raise PayoutError("executing a pass needs a signer")
@@ -1096,6 +1111,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     pending, unreadable = await recover(journal, chain, config, receipt, execute=execute)
     head, expected = await check_journal(journal, chain, config, receipt, pending=pending, unreadable=unreadable)
     owner_coldkey = await check_collector(chain, config, receipt, head)
+    check_published(receipt, unpublished)
 
     # 2. The floor per destination, at the subnet's price at this head.
     price = await chain.alpha_price_rao(head)
@@ -1307,6 +1323,7 @@ __all__ = [
     "batches_of",
     "check_collector",
     "check_journal",
+    "check_published",
     "close_receipt",
     "collector_rails",
     "destinations",
