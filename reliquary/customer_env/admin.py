@@ -354,11 +354,16 @@ async def agentic_order_set(record, store, *, start: int | None, end: int | None
     low, high = start or 0, len(source) if end is None else end
     if not 0 <= low < high <= len(source):
         raise ValueError(f"rows_out_of_range: rows [{low}, {high}) of {len(source)}")
+    # The sampled tasks qualification left out (harbor_qualify), those of this range.
+    excluded = (json.loads(record_body).get("prompt_set") or {}).get("excluded") or {}
+    in_range = {source.instance_id(i) for i in range(low, high)} if excluded else set()
+    exclude = {key: why for key, why in excluded.items() if key in in_range}
     set_id = f"cust-{hashlib.sha256(record.env_id.encode()).hexdigest()[:16]}-r{low}-n{high - low}"
     with tempfile.TemporaryDirectory(prefix="customer-set-") as tmp:
         out = Path(tmp) / "set"
         card = await asyncio.to_thread(
             build_source_set, record.env_id, out=out, start=low, count=high - low, set_id=set_id,
+            exclude=exclude or None,
             open_bridged=lambda *_: source, clock=lambda: float(record.qualified_at or record.created_at))
         await publish_set(out, platform=None, subnet=store)
     return {"schema": "reliquary/customer-env-episode-set/v1", "set_id": card["set_id"], "count": card["count"],

@@ -332,8 +332,11 @@ def test_the_reference_is_played_as_harbors_oracle_plays_it(tmp_path):
     assert "cd /app" in start and "timeout 900 /solution/solve.sh" in start and SOLUTION_ENV_FILE in start
     waits = calls[calls.index(start) + 1:]
     assert len(waits) == 900 // POLL_S + 2 and all(f"-lt {POLL_S}" in w for w in waits)
-    long = reference_calls(solution, {"timeout": {"agent": 28800.0}})
-    assert len(long) == MAX_CALLS and "cd /" in next(c for c in long if "setsid nohup" in c)
+    long = reference_calls(solution, {"timeout": {"agent": 28800.0}})  # 8 h: every wait fits
+    assert len(long) == len(calls) - len(waits) + 28800 // POLL_S + 2 <= MAX_CALLS
+    assert "cd /" in next(c for c in long if "setsid nohup" in c)
+    huge = reference_calls(solution, {"timeout": {"agent": 200000.0}})
+    assert len(huge) == MAX_CALLS
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(solution)), mode="r:gz") as tar:
         assert tar.extractfile(SOLUTION_ENV_FILE).read() == b"export MODE='it'\"'\"'s'\n"
 
@@ -416,6 +419,22 @@ def test_a_harbor_import_qualifies_on_its_sample_and_publishes_its_tasks(tmp_pat
     assert store.objects[subnet_key(env, "tasks.jsonl")] == body
     assert json.loads(store.objects[subnet_key(env, "record.json")])["format"] == "harbor"
     assert sample_of(version, lines, solutions, 3) == sample_of(version, lines, solutions, 3)
+
+
+def test_a_dataset_qualifies_without_the_sampled_tasks_our_boxes_cannot_serve(tmp_path):
+    lines, _, solutions = imported(tmp_path, n=10)
+    body = tasks_body(lines)
+    registry, version = registered(tmp_path, body)
+    record = HarborQualifier(registry, episodes=Episodes(broken={"task-3"}, idle_passes={"task-7"}),
+                             store=Store(), sample=10).run(version, body, solutions)
+    assert record.status == "qualified" and record.prompt_set["sha256"] == hashlib.sha256(body).hexdigest()
+    assert record.prompt_set["excluded"] == {"task-3": "qualification: the reference graded 0.0",
+                                             "task-7": "qualification: an idle agent graded 1.0"}
+    (tmp_path / "b").mkdir()
+    registry, version = registered(tmp_path / "b", body)
+    record = HarborQualifier(registry, episodes=Episodes(broken={"task-1", "task-2", "task-3", "task-4"}),
+                             store=Store(), sample=10).run(version, body, solutions)
+    assert (record.status, record.reason) == ("refused", "examples_failed")  # 60% of the sample
 
 
 @pytest.mark.parametrize("episodes, reason", [

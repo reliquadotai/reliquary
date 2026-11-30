@@ -250,3 +250,41 @@ def test_the_admin_hands_an_agentic_versions_frozen_files_to_its_gateways(tmp_pa
     assert ask().status_code == 503
     assert client.post("/admin/v1/customer-envs/episode-files",
                        json={"env_id": str(env_id("acct", "x", "b" * 64))}).status_code == 404
+
+
+def test_an_evaluation_set_leaves_out_the_tasks_qualification_excluded(monkeypatch):
+    from types import SimpleNamespace
+
+    from reliquary.customer_env import admin
+    from reliquary.customer_env.registry import subnet_key
+
+    rec, body = frozen(n=6)
+    rec["prompt_set"]["excluded"] = {"k2": "qualification: the reference graded 0.0",
+                                     "k5": "qualification: an idle agent graded 1.0"}
+    monkeypatch.setattr("reliquary.customer_env.episode_source.gateway_env_package", lambda: ENV_PACKAGE)
+    from reliquary.customer_env import parse_env_id
+
+    env = parse_env_id(ENV_ID)
+
+    class Store:
+        def __init__(self):
+            self.objects = {subnet_key(env, "record.json"): json.dumps(rec).encode(),
+                            subnet_key(env, "tasks.jsonl"): body}
+
+        async def get_bytes(self, key):
+            return self.objects.get(key)
+
+        async def create_bytes(self, key, data):
+            if key in self.objects:
+                return False
+            self.objects[key] = data
+            return True
+
+    store = Store()
+    record = SimpleNamespace(env_id=ENV_ID, qualified_at=1700000000.5, created_at=1.0)
+    whole = asyncio.run(admin.agentic_order_set(record, store, start=None, end=None))
+    assert whole["count"] == 4  # k2 and k5 left out
+    card = json.loads(next(v for k, v in store.objects.items() if k.endswith(whole["set_id"] + "/set.json")))
+    assert card["selection"]["exclude"] == rec["prompt_set"]["excluded"]
+    part = asyncio.run(admin.agentic_order_set(record, store, start=0, end=2))
+    assert part["count"] == 2  # an exclusion outside the range is not this set's
