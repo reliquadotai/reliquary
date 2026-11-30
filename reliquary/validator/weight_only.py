@@ -161,12 +161,13 @@ class WeightOnlyValidator:
                         continue
 
                     self._active_submit_epoch = current_epoch_id
-                    submitted = False
                     try:
                         submitted = await self.submit_once()
-                    finally:
-                        if not submitted:
-                            self._record_no_new_vector(current_epoch_id)
+                    except Exception:
+                        self._record_no_new_vector(current_epoch_id)
+                        raise
+                    if not submitted:
+                        self._record_no_new_vector(current_epoch_id)
                     self._last_submit_epoch = current_epoch_id
                     self._bootstrap_pending = False
                     logger.info(

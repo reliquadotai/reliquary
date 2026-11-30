@@ -100,11 +100,14 @@ def weight_period(at: float, *, lag_epochs: int, epoch_seconds: float = cp.PERIO
 
 def fixed_share_epochs(epochs: Sequence[EpochPay], activation_block: int | None, *, lag_epochs: int,
                        epoch_blocks: int = round(cp.PERIOD_SECONDS / BLOCK_TIME_SECONDS)) -> list[bool]:
-    """For each epoch, whether the weight-set it pays had the fixed share on: the epoch ``lag_epochs`` before it
-    (by block, ``epoch_blocks`` apart) ends at or after ``activation_block``. None: never on."""
+    """For each epoch (in order), whether the weight-set it pays had the fixed share on: the epoch ``lag_epochs``
+    before it ends at or after ``activation_block``. That epoch's block is read from ``epochs`` when listed, else
+    taken ``epoch_blocks`` per epoch back. None: never on."""
     if activation_block is None:
         return [False] * len(epochs)
-    return [int(e.block) - lag_epochs * epoch_blocks >= int(activation_block) for e in epochs]
+    paid_by = [int(epochs[k - lag_epochs].block) if k >= lag_epochs else int(e.block) - lag_epochs * epoch_blocks
+               for k, e in enumerate(epochs)]
+    return [block >= int(activation_block) for block in paid_by]
 
 
 def load_overflow(directory) -> tuple[dict[int, dict[str, float]], dict]:
