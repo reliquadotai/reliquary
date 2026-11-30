@@ -14,7 +14,9 @@ from dataclasses import replace
 from collections.abc import Mapping
 
 from reliquary.infrastructure.storage import get_s3_client
-from reliquary.shared.token_weights import TokenWeights, parse_token_weights, render_token_weights, with_weight
+from reliquary.shared.token_weights import (
+    TokenWeights, parse_token_weights, render_token_weights, with_fallback, with_weight,
+)
 from reliquary.shared.task_registry import (
     KEEP,
     TaskEntry,
@@ -339,6 +341,27 @@ async def set_token_weight(checkpoint: str, weight: float, *, reference: bool = 
             await _write_token_weights_object(with_weight(table, checkpoint, weight, reference=reference), table,
                                               etag, **client_kwargs)
             return
+        except ClientError as exc:
+            if _error_code(exc) not in _CONFLICT_CODES:
+                raise
+            logger.info("token weight table changed under us (attempt %d/%d); re-reading", attempt, attempts)
+    raise RegistryConflict(f"token weight table kept changing under us after {attempts} attempts")
+
+
+async def ensure_token_weight(checkpoint: str, *, read_config, attempts: int = 5, **client_kwargs) -> float:
+    """``checkpoint``'s weight in the published table, its formula fallback written (flagged) first when the table
+    has none (``shared.token_weights.with_fallback``), re-applied against the winner of a lost race. The config is
+    read only when the table lacks the checkpoint."""
+    from botocore.exceptions import ClientError
+
+    for attempt in range(1, attempts + 1):
+        table, etag = await _read_token_weights_object(**client_kwargs)
+        if checkpoint in table.weights:
+            return table.weights[checkpoint]
+        updated = with_fallback(table, checkpoint, read_config=read_config)
+        try:
+            await _write_token_weights_object(updated, table, etag, **client_kwargs)
+            return updated.weights[checkpoint]
         except ClientError as exc:
             if _error_code(exc) not in _CONFLICT_CODES:
                 raise

@@ -14,7 +14,7 @@ from reliquary.infrastructure import task_registry_store as store
 from reliquary.shared.task_registry import RegistryError, render_registry
 from reliquary.shared.token_weights import (
     TOKEN_WEIGHTS_SCHEMA, TokenWeights, active_parameters, parse_token_weights, render_token_weights,
-    resolve_weights, round_weight, split_checkpoint, token_weight, with_weight,
+    resolve_weights, round_weight, split_checkpoint, token_weight, with_fallback, with_weight,
 )
 from tests.unit.test_corpus_job_store import _FakeMultiObjectR2
 from tests.unit.test_task_registry_store import _entry
@@ -277,3 +277,39 @@ def test_the_bench_refuses_a_bad_checkpoint_or_a_non_h100_publish(bench):
         bench.parse_args([SMALL, "--reference", "--any-gpu", "--publish"])
     with pytest.raises(SystemExit):
         bench.parse_args([SMALL])                               # reference or a reference run
+
+
+def test_a_fallback_is_written_flagged_and_a_measure_clears_the_flag():
+    reads = []
+    table = with_fallback(TokenWeights(), DENSE, read_config=_reader(reads))
+    # No measured weight yet, so no reference is needed.
+    assert dict(table.weights) == {DENSE: 1.0} and table.fallback == {DENSE} and table.reference is None
+    assert parse_token_weights(render_token_weights(table)) == table
+    assert json.loads(render_token_weights(table))["fallback"] == [DENSE]
+    assert with_fallback(table, DENSE, read_config=_reader(reads)) is table and len(reads) == 1
+    measured = with_weight(with_weight(table, REF, 1.0, reference=True), DENSE, 1.12)
+    assert measured.fallback == frozenset() and measured.weights[DENSE] == 1.1
+    assert "fallback" not in json.loads(render_token_weights(measured))
+
+
+def test_a_fallback_flag_names_a_weighed_checkpoint_other_than_the_reference():
+    def doc(**fields):
+        return json.dumps({"schema": TOKEN_WEIGHTS_SCHEMA, "version": 2, "reference": REF,
+                           "weights": {REF: 1.0, SMALL: 0.4}, **fields}).encode()
+
+    assert parse_token_weights(doc(fallback=[SMALL])).fallback == {SMALL}
+    for bad in (doc(fallback=[DENSE]), doc(fallback=[REF]), doc(fallback=SMALL), doc(fallback=[1])):
+        with pytest.raises(RegistryError):
+            parse_token_weights(bad)
+
+
+@pytest.mark.asyncio
+async def test_ensure_token_weight_writes_a_missing_fallback_once(r2):
+    reads = []
+    assert await store.ensure_token_weight(DENSE, read_config=_reader(reads)) == 1.0
+    assert await store.ensure_token_weight(DENSE, read_config=_reader(reads)) == 1.0
+    table = await store.read_token_weights()
+    assert table.version == 1 and table.fallback == {DENSE} and len(reads) == 1
+    await store.set_token_weight(REF, 1.0, reference=True)
+    assert await store.ensure_token_weight(REF, read_config=_reader(reads)) == 1.0 and len(reads) == 1
+

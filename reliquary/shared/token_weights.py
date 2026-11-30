@@ -13,6 +13,10 @@ The table is its own registry object, ``reliquary/tasks/token_weights.json`` (``
 
 ``version`` counts the table's changes and only goes up, so a split can say which table it used. A revision is a
 full commit sha: a branch name could resolve to different configs on different validators.
+
+The weight setter reads this table only (no Hub read, no formula). So that an unmeasured checkpoint is still paid,
+the admin writes its formula fallback here when it creates an order on it (``with_fallback``), listed under an
+optional ``"fallback"`` key until a measure replaces it.
 """
 
 from __future__ import annotations
@@ -48,9 +52,12 @@ class TokenWeights:
     version: int = 0
     reference: str | None = None
     weights: Mapping[str, float] = field(default_factory=dict)
+    # Checkpoints whose weight is the formula fallback, not a measure.
+    fallback: frozenset[str] = frozenset()
 
     def __post_init__(self):
         object.__setattr__(self, "weights", MappingProxyType(dict(self.weights)))
+        object.__setattr__(self, "fallback", frozenset(self.fallback))
 
     @property
     def empty(self) -> bool:
@@ -90,7 +97,10 @@ def validate_token_weights(table: TokenWeights) -> None:
         if (isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight)
                 or weight <= 0 or not _is_rounded(weight)):
             raise _error(f"token weight of {key!r} must be a positive multiple of {WEIGHT_STEP}, got {weight!r}")
-    if table.weights and table.reference is None:
+    for key in table.fallback:
+        if key not in table.weights or key == table.reference:
+            raise _error(f"token weight fallback {key!r} must be a weighed checkpoint other than the reference")
+    if set(table.weights) - table.fallback and table.reference is None:
         raise _error("token_weights names no reference checkpoint")
     if table.reference is not None:
         split_checkpoint(table.reference)
@@ -104,19 +114,25 @@ def parse_token_weights(raw: bytes) -> TokenWeights:
         document = json.loads(raw)
     except ValueError as exc:
         raise _error(f"token weight table is not JSON: {exc}") from exc
-    if (not isinstance(document, dict) or set(document) != {"schema", "version", "reference", "weights"}
-            or document["schema"] != TOKEN_WEIGHTS_SCHEMA or not isinstance(document["weights"], Mapping)):
+    keys = {"schema", "version", "reference", "weights"}
+    if (not isinstance(document, dict) or set(document) - {"fallback"} != keys
+            or document["schema"] != TOKEN_WEIGHTS_SCHEMA or not isinstance(document["weights"], Mapping)
+            or not isinstance(document.get("fallback", []), list)
+            or not all(isinstance(key, str) for key in document.get("fallback", []))):
         raise _error("token weight table has an unsupported shape")
-    table = TokenWeights(version=document["version"], reference=document["reference"], weights=document["weights"])
+    table = TokenWeights(version=document["version"], reference=document["reference"], weights=document["weights"],
+                         fallback=frozenset(document.get("fallback", [])))
     validate_token_weights(table)
     return table
 
 
 def render_token_weights(table: TokenWeights) -> bytes:
     validate_token_weights(table)
-    return json.dumps({"schema": TOKEN_WEIGHTS_SCHEMA, "version": table.version, "reference": table.reference,
-                       "weights": dict(table.weights)}, sort_keys=True, separators=(",", ":"),
-                      allow_nan=False).encode()
+    document = {"schema": TOKEN_WEIGHTS_SCHEMA, "version": table.version, "reference": table.reference,
+                "weights": dict(table.weights)}
+    if table.fallback:
+        document["fallback"] = sorted(table.fallback)
+    return json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
 def with_weight(table: TokenWeights, checkpoint: str, weight: float, *, reference: bool = False) -> TokenWeights:
@@ -130,7 +146,8 @@ def with_weight(table: TokenWeights, checkpoint: str, weight: float, *, referenc
     elif checkpoint == table.reference:
         raise _error(f"{checkpoint!r} is the reference and weighs 1.0")
     updated = TokenWeights(version=table.version + 1, reference=checkpoint if reference else table.reference,
-                           weights={**table.weights, checkpoint: round_weight(weight)})
+                           weights={**table.weights, checkpoint: round_weight(weight)},
+                           fallback=table.fallback - {checkpoint})
     validate_token_weights(updated)
     return updated
 
@@ -176,6 +193,18 @@ def fallback_weight(checkpoint: str, *, read_config: ConfigReader = hub_config) 
     repo, revision = split_checkpoint(checkpoint)
     params = active_parameters(read_config(repo, revision))
     return round_weight(params / REFERENCE_ACTIVE_PARAMETERS)
+
+
+def with_fallback(table: TokenWeights, checkpoint: str, *, read_config: ConfigReader = hub_config) -> TokenWeights:
+    """The table with ``checkpoint``'s formula fallback, flagged, one version up; the table itself when it already
+    weighs that checkpoint. Raises if the fallback cannot be computed."""
+    if checkpoint in table.weights:
+        return table
+    weight = fallback_weight(checkpoint, read_config=read_config)
+    updated = TokenWeights(version=table.version + 1, reference=table.reference,
+                           weights={**table.weights, checkpoint: weight}, fallback=table.fallback | {checkpoint})
+    validate_token_weights(updated)
+    return updated
 
 
 def token_weight(table: TokenWeights, checkpoint: str, *, read_config: ConfigReader = hub_config) -> float:

@@ -81,6 +81,8 @@ def admin(tmp_path, monkeypatch, registry):  # noqa: F811
     sessions = MemorySessionStore()
     # What the admin reads of a model's own files: per model, facts or an error.
     facts = {}
+    # What the token weight fallback reads of a model's config, per repo@revision.
+    configs = {}
 
     async def model_facts(repo, revision):
         found = facts.get(repo, {"architecture": "Qwen3ForCausalLM", "eos_token_id": 151645})
@@ -94,7 +96,8 @@ def admin(tmp_path, monkeypatch, registry):  # noqa: F811
                            deliveries=LocalDirectorySink(tmp_path / "p"),
                            open_environment=lambda source, split: GradingEnvironment(source),
                            grade_scorer=_plain_scorer, require_sandbox=lambda spec: None,
-                           work_dir=tmp_path / "work", order_sessions=sessions)
+                           work_dir=tmp_path / "work", order_sessions=sessions,
+                           token_weight_config=lambda repo, revision: configs[f"{repo}@{revision}"])
     client = TestClient(app)
     client.__enter__()
 
@@ -109,6 +112,7 @@ def admin(tmp_path, monkeypatch, registry):  # noqa: F811
     call.registry, call.bucket, call.records, call.root = registry, fake, records, tmp_path
     call.app, call.client = app, client
     call.facts = facts
+    call.configs = configs
     call.sessions = sessions
     yield call
     client.__exit__(None, None, None)

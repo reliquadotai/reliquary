@@ -21,6 +21,10 @@ is that the chain paid what the archives settled.
   factor there, times the epoch's pot;
 - ``onchain_alpha``: what the hotkey received as miner incentive in them.
 
+With the fixed share on (``constants.FIXED_SHARE``), its shares
+(``fixed_share_shares``) join the archives' on the same schedule: the
+collector rail's tokens count there too.
+
 Tasks the weights do not pay (the collector rail) are left out, and so are
 hotkeys that are not miners (the collector). The gap is per hotkey, summed
 over every task it worked on: a pass says the chain paid each hotkey what its
@@ -63,6 +67,17 @@ class EpochPay:
     pay: Mapping[str, float]
     burned: float = 0.0
     pot: float | None = None
+
+
+# The task name the fixed share's shares carry (``fixed_share_shares``): no registry task has it.
+FIXED_SHARE_TASK = "fixed-share"
+
+
+def fixed_share_shares(split: Iterable[Mapping]) -> list[tuple[str, int, str, float]]:
+    """The fixed share as shares on the same schedule (``WeightOnlyValidator._fixed_share_split``: each period's
+    share by hotkey, replayed like an archive entered in that period)."""
+    return [(FIXED_SHARE_TASK, int(doc["entry_period"]), str(hotkey), float(share))
+            for doc in split for hotkey, share in (doc.get("rewards_by_hotkey") or {}).items()]
 
 
 def ema_factor(age: int, *, alpha: float = cp.PERIOD_ALPHA, depth: int = cp.REPLAY_DEPTH) -> float:

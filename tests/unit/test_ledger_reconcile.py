@@ -45,36 +45,59 @@ def _refs():
         rewards = {"5A": 0.002 + 0.0001 * i, "5B": 0.004 if i < 15 else 0.0005}
         if i % 3 == 0:
             rewards["5C"] = 0.001
+        tokens = {hk: int(v * 10**8) for hk, v in rewards.items()}
+        tokens["5D"] = 50_000 if i % 4 else 0          # base-like work: tokens, no reward
         doc = {"task_id": TASK, "work_period": work, "rewards_by_hotkey": rewards, "cap": 0.02,
-               "budget": 0.02, "max_price_per_token": 1e-8, "tokens": 10**6}
+               "budget": 0.02, "max_price_per_token": 1e-8, "tokens": 10**6, "tokens_by_hotkey": tokens}
         refs.append(ob.ArchiveRef(task_id=TASK, work_period=work, entry_period=work + 1 + (i % 2),
                                   document=doc, settled_at=cp.period_end(work) + 500))
     return refs
 
 
 def _entry():
-    return SimpleNamespace(params={"cap": 0.02, "settlement": cp.SETTLEMENT_PERIOD_EMA,
+    return SimpleNamespace(job_id="job-recon", params={"cap": 0.02, "settlement": cp.SETTLEMENT_PERIOD_EMA,
                                    "min_incentive_share": 0.0, "min_incentive_ramp_start": 0.0})
 
 
-def _native_weights(refs, period):
+CHECKPOINT = ("Org/Model-9B", "e" * 40)
+
+
+def _fixed_split(refs, period, share):
+    from reliquary.shared.token_weights import TokenWeights, with_weight
+
+    table = with_weight(TokenWeights(), "Qwen/Qwen3.8-27B-FP8@" + "a" * 40, 1.0, reference=True)
+    table = with_weight(table, f"{CHECKPOINT[0]}@{CHECKPOINT[1]}", 0.35)
+
+    async def jobs(job_id):
+        return SimpleNamespace(checkpoint_repo=CHECKPOINT[0], checkpoint_revision=CHECKPOINT[1])
+
+    now = cp.period_end(period - 1, GENESIS) + 60
+    return asyncio.run(WeightOnlyValidator._fixed_share_split({TASK: _entry()}, share=share, table=table,
+                                                              archives=_Archives(refs), jobs=jobs, now=now,
+                                                              genesis=GENESIS))
+
+
+def _native_weights(refs, period, *, fixed_share=0.0):
     """What a weight-set at ``period`` pays, the way ``submit_once`` combines it."""
     declared = {TASK: _entry()}
     now = cp.period_end(period - 1, GENESIS) + 60
     periods = asyncio.run(WeightOnlyValidator._period_weights(declared, archives=_Archives(refs), now=now,
                                                               genesis=GENESIS))
+    extra = {}
+    if fixed_share:
+        extra = {"fixed": cp.replay(_fixed_split(refs, period, fixed_share), period), "fixed_share": fixed_share}
     return WeightOnlyValidator._replay_ema([], caps=WeightOnlyValidator._caps_by_task(declared),
                                            floors={TASK: (0.0, 0.0)}, periods=periods,
-                                           period_caps=WeightOnlyValidator._period_caps_by_task(declared))
+                                           period_caps=WeightOnlyValidator._period_caps_by_task(declared), **extra)
 
 
-def _epochs(refs, *, lag, first_period, count, offset=700.0, skew=None, pot=E):
+def _epochs(refs, *, lag, first_period, count, offset=700.0, skew=None, pot=E, fixed_share=0.0):
     """Epochs whose pay is exactly the weights replayed ``lag`` epochs earlier, times the epoch's pot."""
     out = []
     for k in range(count):
         at = cp.period_end(first_period + k - 1, GENESIS) + offset
         period = rc.weight_period(at, lag_epochs=lag)
-        pay = {hk: w * pot for hk, w in _native_weights(refs, period).items()}
+        pay = {hk: w * pot for hk, w in _native_weights(refs, period, fixed_share=fixed_share).items()}
         if skew:
             pay = {hk: v * skew.get(hk, 1.0) for hk, v in pay.items()}
         out.append(rc.EpochPay(block=1000 + 360 * k, at=at, pay=pay, pot=pot))
@@ -113,6 +136,42 @@ def test_a_chain_paying_the_weights_exactly_reconciles_and_passes():
     assert result["window"]["epochs"] == 30 and result["window"]["history_too_short"] is False
     fit = result["lag_fit"]
     assert min(fit, key=lambda lag: fit[lag]) == "1"
+
+
+def _fixed_shares(refs, share):
+    """Every entry period's fixed share, as shares: a period's split is the same from any weight-set that reads it."""
+    split = {}
+    for period in range(FIRST, FIRST + 80):
+        for doc in _fixed_split(refs, period, share):
+            split.setdefault(doc["entry_period"], doc)
+    return rc.fixed_share_shares(split.values())
+
+
+def test_the_schedule_with_the_fixed_share_is_the_weight_setters_replay():
+    refs = _refs()
+    shares = [*ob.build_ledger(refs, ceilings=CEILINGS).shares, *_fixed_shares(refs, 0.10)]
+    epoch = rc.EpochPay(block=1, at=0.0, pay={}, pot=1.0)
+    for period in (FIRST + 2, FIRST + 10, FIRST + 29, FIRST + 40):
+        native = _native_weights(refs, period, fixed_share=0.10)
+        expected = rc.expected_alpha(shares, [epoch], [period])
+        assert set(expected) == set(native) and ("5D" in native) == (period > FIRST + 2)
+        for hotkey, weight in native.items():
+            assert expected[hotkey] == pytest.approx(weight, abs=1e-12)
+
+
+def test_a_chain_paying_the_fixed_share_reconciles_to_1e_8_alpha():
+    refs = _refs()
+    shares = [*ob.build_ledger(refs, ceilings=CEILINGS).shares, *_fixed_shares(refs, 0.10)]
+    epochs = _epochs(refs, lag=1, first_period=FIRST + 26, count=30, fixed_share=0.10)
+    result = rc.reconcile(shares, epochs, start=epochs[0].at, end=epochs[-1].at + 1, lag_epochs=1,
+                          earliest_entry=FIRST + 1)
+    assert result["criterion"]["pass"] is True and result["criterion"]["hotkeys_checked"] == 4
+    for row in result["hotkeys"]:
+        assert abs(row["gap_alpha"]) < 1e-8
+    # Without the fixed share's shares, the same chain does not reconcile.
+    bare = rc.reconcile(ob.build_ledger(refs, ceilings=CEILINGS).shares, epochs, start=epochs[0].at,
+                        end=epochs[-1].at + 1, lag_epochs=1)
+    assert bare["criterion"]["pass"] is False
 
 
 def test_a_hotkey_paid_two_percent_short_fails_the_criterion_alone():

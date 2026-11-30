@@ -82,6 +82,12 @@ async def _read_subnet_pool() -> dict:
         await close_subtensor(subtensor)
 
 
+async def _ensure_token_weight(checkpoint: str, *, read_config) -> float:
+    from reliquary.infrastructure.task_registry_store import ensure_token_weight
+
+    return await ensure_token_weight(checkpoint, read_config=read_config)
+
+
 async def _fetch_tao_usd() -> float:
     import httpx
 
@@ -500,7 +506,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                      upload_tokenizer=None, subnet_pool=None, tao_usd=None,
                      sandbox_machine_prefix: str | None = None, sandbox_machines=None,
                      order_sessions=None, training_runtime_store=None, rl_spend_reader=None,
-                     pod_checkpoint_store=None, customer_envs=None) -> FastAPI:
+                     pod_checkpoint_store=None, customer_envs=None, token_weight_config=None) -> FastAPI:
     """The admin app. ``deliveries`` is the platform bucket's sink (None turns
     the export and grade routes off); ``records`` the subnet's record store;
     ``eval_store`` the subnet bucket holding the eval sets' grading files; ``order_sessions``
@@ -515,7 +521,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     ``rl_spend_reader(run)`` returns a training task's spend summary or None (default: ``rl_spend.read_spend``).
     ``pod_checkpoint_store`` holds the final models of orders run on rented pods (default: the private bucket).
     ``customer_envs`` (``customer_env.admin.CustomerEnvs``; default: ``customer_env.admin.from_environment``)
-    serves the customer env routes; unconfigured, they answer 503."""
+    serves the customer env routes; unconfigured, they answer 503.
+    ``token_weight_config(repo, revision)`` reads a checkpoint's config for the formula fallback an order on an
+    unweighed checkpoint writes to the token weight table (default: ``shared.token_weights.hub_config``)."""
     from reliquary.infrastructure import corpus_executor_store as executors
     from reliquary.infrastructure import corpus_job_store as job_store
     from reliquary.infrastructure import task_registry_store as registry_store
@@ -1588,6 +1596,20 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
         return job_contract(manifest, entry)
 
+    async def weigh_checkpoint(job) -> None:
+        """The order's checkpoint in the token weight table, its formula fallback written when it has no entry: the
+        weight setter reads that table only, so an unmeasured checkpoint is paid its fallback. A failure is logged
+        and the order goes on; its tokens are then excluded from the fixed share until the table weighs it."""
+        from reliquary.shared.token_weights import checkpoint_key, hub_config
+
+        checkpoint = checkpoint_key(job.checkpoint_repo, job.checkpoint_revision)
+        try:
+            weight = await _ensure_token_weight(checkpoint, read_config=token_weight_config or hub_config)
+        except Exception as exc:  # noqa: BLE001 -- the order does not depend on it
+            logger.error("admin: token weight of %s not written: %r", checkpoint, exc)
+            return
+        logger.info("admin: token weight of %s is %.2f", checkpoint, weight)
+
     def one_base_order(job_id: str):
         """The registry guard of a base order's creation: no other base order is active (one shard at a time; an
         ended one is retired)."""
@@ -1659,6 +1681,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                                            **await token_price(body.max_price_usd_per_mtoken),
                                            **order_pricing()})
             entry = await sized_entry(entry, parse_job(manifest), body.audit_executors)
+        await weigh_checkpoint(parse_job(manifest))
         guard = await draining_limits(cap)
         if is_base_order(body):
             caps, single = guard, one_base_order(body.job_id)
