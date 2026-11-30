@@ -7,7 +7,7 @@ import json
 
 from reliquary.eval import qualification as qual
 from tests.unit.test_admin_eval_jobs import MODEL, REVISION, admin  # noqa: F401
-from tests.unit.test_jobs_cli import registry  # noqa: F401
+from tests.unit.test_jobs_cli import bucket, registry  # noqa: F401
 from tests.unit.test_order_pinned import _on_upload, _order, pins  # noqa: F401
 
 SHARD = "base-s7-verifiable-0000"
@@ -77,3 +77,42 @@ def test_a_base_order_draws_from_nothing_but_a_base_stock_shard(admin, pins):  #
     assert on_upload.status_code == 422 and "a base order draws from a base stock shard" in on_upload.text
     on_env = admin("POST", "/admin/v1/jobs", {**_order("gen", eval_set_id=None), "pricing": "base"})
     assert on_env.status_code == 422
+
+
+def test_a_base_stock_shard_is_refused_on_the_qualified_eval_path(admin):  # noqa: F811
+    from tests.unit.test_admin_eval_jobs import _eval_job, _qualification, _qualify
+
+    _base_set()
+    refused = admin("POST", "/admin/v1/qualifications", _qualification(qualification_id="order-q2", set_id=SHARD))
+    assert refused.status_code == 422 and "drawn only by the base order" in refused.text
+    # A qualified model's eval job on the shard.
+    assert admin("POST", "/admin/v1/qualifications", _qualification()).status_code == 201
+    _qualify(admin)
+    job = admin("POST", "/admin/v1/jobs", _eval_job(eval_set_id=SHARD, env="base", prompt_count=3))
+    assert job.status_code == 422 and "drawn only by the base order" in job.text
+
+
+def test_a_base_stock_shard_is_refused_by_jobs_create_eval_set(tmp_path, monkeypatch, bucket, registry):  # noqa: F811
+    from typer.testing import CliRunner
+
+    from reliquary.cli.main import app
+    from reliquary.eval import prompt_source as ps
+    from tests.unit.test_eval_validator_mode import _eval_args
+    from tests.unit.test_jobs_cli import _rl_entry
+
+    shard = tmp_path / SHARD
+    shard.mkdir()
+    row = {"problem_id": f"{SHARD}-000000", "env": "numina", "set_id": SHARD, "interaction": "single_turn",
+           "messages": [{"role": "user", "content": "What is 1 + 1?"}]}
+    (shard / "prompts.jsonl").write_text(json.dumps(row) + "\n")
+    (shard / "grading.jsonl").write_text(json.dumps({"problem_id": row["problem_id"], "reference": "2"}) + "\n")
+    (shard / "set.json").write_text(json.dumps({"schema": "reliquary/eval-set/v1", "set_id": SHARD, "env": "base",
+                                                "source": "base-stock", "source_kind": "base_stock",
+                                                "interaction": "single_turn", "count": 1, "n": 4}))
+    monkeypatch.setattr(ps, "_loaded", {})
+    monkeypatch.setattr(ps, "FETCHERS", [ps._from_directory])
+    monkeypatch.setenv(ps.SETS_DIR_ENV, str(tmp_path))
+    registry["entries"] = {"default": _rl_entry("default", 0.5)}
+    refused = CliRunner().invoke(app, _eval_args(**{"--eval-set": SHARD, "--job-id": "eval-base-shard"}))
+    assert refused.exit_code == 1 and "drawn only by the base order" in refused.output
+    assert list(registry["entries"]) == ["default"]

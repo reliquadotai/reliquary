@@ -99,6 +99,10 @@ def eval_job_source(*, job_id, eval_set, prompt_count, prompt_start, renderer_id
     from reliquary.validator.corpus_service import CHAT_TEMPLATE_RENDERERS
 
     card, prompts = read_published_set(eval_set)
+    from reliquary.base_task.stock import BASE_STOCK_ONLY, is_base_stock_set
+
+    if is_base_stock_set(card):
+        raise ValueError(BASE_STOCK_ONLY)
     validate_set(card, current_grader=True)
     interaction = card.get("interaction", "single_turn")
     if interaction == "single_turn":

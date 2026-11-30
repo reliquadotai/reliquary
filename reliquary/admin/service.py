@@ -806,6 +806,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if card_body is None or prompts_body is None:
             raise HTTPException(status_code=404, detail="set_unknown")
         card = json.loads(card_body)
+        from reliquary.base_task.stock import BASE_STOCK_ONLY, is_base_stock_set
+
+        if is_base_stock_set(card):
+            raise HTTPException(status_code=422, detail=BASE_STOCK_ONLY)
         await require_set_grader(card, body=body)
         if body.env not in (card["env"], card["source"]):
             raise HTTPException(status_code=422, detail=f"set {set_id} is a {card['env']} set")
@@ -1014,13 +1018,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             card, prompts_body = await read_set(body.eval_set_id)
             if evaluation:
                 await require_set_grader(card, body=body)
-            from reliquary.base_task.stock import BASE_STOCK_SOURCE_KIND
+            from reliquary.base_task.stock import BASE_STOCK_ONLY, is_base_stock_set
 
-            base_set = card.get("source_kind") == BASE_STOCK_SOURCE_KIND
+            base_set = is_base_stock_set(card)
             if base_set != is_base_order(body):
                 raise HTTPException(status_code=422, detail=(
-                    "a base order draws from a base stock shard" if is_base_order(body)
-                    else "a base stock shard is drawn only by the base order (pricing base)"))
+                    "a base order draws from a base stock shard" if is_base_order(body) else BASE_STOCK_ONLY))
             if not evaluation and not base_set and card.get("source_kind") != "upload":
                 # Our sets are held out: their completions are never deliverable training data.
                 raise HTTPException(status_code=422, detail="a generation order draws from an upload, not an eval set")
@@ -1051,7 +1054,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             episode = order_episode(body, card, pin, evaluation=evaluation)
             source = eval_source_for(body.eval_set_id, prompts_body, body.prompt_count)
             register_eval_prompts(source, prompts_body)
-            prompt_source, contract_environment = source.name, set_contract_environment(card)
+            if base_set:
+                from reliquary.protocol.external_eval import EXTERNAL_EVAL_ENVIRONMENT
+
+                # A frozen prompt set of ours, like an upload: no catalog env behind it.
+                prompt_source, contract_environment = source.name, EXTERNAL_EVAL_ENVIRONMENT
+            else:
+                prompt_source, contract_environment = source.name, set_contract_environment(card)
             declared_source = {"set_id": source.set_id, "problems": body.prompt_count}
         else:
             if body.episode is not None:
@@ -2266,6 +2275,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 card_body = await eval_store.get_bytes(subnet_key(body.set_id, "set.json"))
                 if card_body is None:
                     raise HTTPException(status_code=404, detail="set_unknown")
+                from reliquary.base_task.stock import BASE_STOCK_ONLY, is_base_stock_set
+
+                if is_base_stock_set(json.loads(card_body)):
+                    raise HTTPException(status_code=422, detail=BASE_STOCK_ONLY)
                 await require_set_grader(json.loads(card_body))
             # Before any executor is rented: a model that can never be served.
             await refuse_unservable_model(body.model, body.revision)

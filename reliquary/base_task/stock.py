@@ -40,6 +40,12 @@ MANIFEST_SCHEMA = "reliquary/base-stock/v1"
 MAX_SHARD_SIZE = 200_000
 # A shard card's source kind: only the base order draws from such a set (the admin checks it).
 BASE_STOCK_SOURCE_KIND = "base_stock"
+BASE_STOCK_ONLY = "a base stock shard is drawn only by the base order (pricing base)"
+
+
+def is_base_stock_set(card) -> bool:
+    """A set card of a base stock shard."""
+    return isinstance(card, dict) and card.get("source_kind") == BASE_STOCK_SOURCE_KIND
 VERIFIABLE_N, OPEN_N = 4, 1
 EVAL_NGRAM = 13
 MINHASH_PERMS, NEAR_JACCARD, SHINGLE = 128, 0.8, 3
