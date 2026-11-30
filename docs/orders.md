@@ -140,10 +140,13 @@ of the miner emission (not live yet). Miners mine it only when no customer order
   (32), as on an auction.
 - Audit: `audit_q` defaults to 0.02 and `audit_hold_seconds` to 1800 when absent; declared values stand. Each lease
   is audited at its coldkey's `q`, never under the order's `audit_q`. **`audit_q >= 1` is refused**, and a stored
-  base entry with it fails the registry parse, so every validator would refuse the registry: never write one.
+  base entry with it fails the strict registry parse, so every validator would refuse the registry: never write a
+  base entry by hand; always write it through the admin (`POST /admin/v1/jobs`) or the CLI (`tasks set-cap
+  --pricing base`), which apply these defaults and checks.
 - Only the order control serves it (an `order-gen-` job); the corpus control refuses pricing `base`.
 - Lease time: the default `lease_seconds(job)` (300 s + `max_new_tokens / 10`, about 32 min at 16,384).
-- Dropping a base lease is free, and a coldkey a contract still needs is refused `contracted_elsewhere`.
+- Dropping a base lease is free, and a coldkey a contract still needs is refused `contracted_elsewhere`. A base
+  lease dropped on expiry is gone: unlike an auction lease, its late delivery is not accepted.
 
 ### Building a stock shard
 

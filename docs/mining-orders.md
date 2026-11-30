@@ -317,7 +317,8 @@ reference answer or tests) and 1 otherwise. When a shard runs out its order ends
   nothing. The validator sends out only as many leases as its audit keeps up with (`target_leases`, steered by
   `backlog`), shared evenly between active coldkeys when they are scarce (`allowance_full`: wait and ask again).
 - **Free drops.** Dropping a base lease costs nothing: no lapse charge, no halving of your capacity, no effect on
-  your reliability `r`. A lease you do not deliver returns its slot when it expires;
+  your reliability `r`. A lease you do not deliver returns its slot when it expires, and a delivery after that
+  is not accepted late (unlike an auction lease): submit within the lease time;
   `POST /corpus/jobs/<job_id>/lease/release` (`{job_id, miner_hotkey, lease_id, signature}`) returns it at once.
 - **Contracts first.** A coldkey that a contract still needs gets no base lease: the refusal is
   `contracted_elsewhere`. That is the case while one of your contracts holds fewer leases than its allowance less
