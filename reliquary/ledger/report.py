@@ -145,6 +145,8 @@ def render_text(report: Mapping, *, top: int = 15) -> str:
                      f"{totals['onchain_unscheduled_alpha']:.6f}; owner burned {totals['owner_burned_alpha']:.3f}")
         lines.append(f"  criterion |gap| <= {crit['tolerance']:.1%}: {crit['hotkeys_within']}/{crit['hotkeys_checked']} "
                      f"hotkeys within -> {'PASS' if crit['pass'] else 'FAIL'}")
+        if recon.get("fixed_share"):
+            lines.append(f"  fixed share: {recon['fixed_share']['note']}")
         lines.append("  lag fit (summed |gap| / expected): " + ", ".join(
             f"{lag}: {'-' if value is None else f'{value:.3%}'}" for lag, value in recon["lag_fit"].items()))
         for row in recon["hotkeys"][:top]:

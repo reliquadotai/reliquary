@@ -130,6 +130,10 @@ def report_command(
     min_alpha: float = typer.Option(0.0, "--min-alpha", help="hotkeys scheduled less than this are not checked"),
     out: Path = typer.Option(None, "--out", help="directory for report-<day>.json and obligations-<day>.jsonl"),
     as_json: bool = typer.Option(False, "--json", help="print the whole report as JSON"),
+    overflow_dir: Path = typer.Option(None, "--overflow-dir", help="with --chain and the fixed share on: the "
+                                                                  "designated validator's weight-overflow/ lists; "
+                                                                  "the clamp's cut is credited from them "
+                                                                  "(without them it is not modelled)"),
 ) -> None:
     """Build the obligations and the report of one pass. Read-only."""
     from reliquary.ledger.obligations import PayTerms, pass_day
@@ -156,7 +160,8 @@ def report_command(
         pending=pending, rate=rate, fixed_rate=fixed, budgets=_parse_budgets(order_budget),
         fallbacks=_parse_fallbacks(fallback), collector_hotkey=collector_hotkey,
         history_days=history_days, chain=chain, network=network, netuid=netuid, window_days=window_days,
-        lag_epochs=lag_epochs, tolerance=tolerance, min_alpha=min_alpha, first_seen=first_seen))
+        lag_epochs=lag_epochs, tolerance=tolerance, min_alpha=min_alpha, first_seen=first_seen,
+        overflow_dir=overflow_dir))
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
         (out / f"report-{day.isoformat()}.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
@@ -172,7 +177,7 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
                          history_days: int, chain: bool, network: str, netuid: int, window_days: int,
                          lag_epochs: int | None, tolerance: float, min_alpha: float,
                          first_seen: dict[str, float], fallbacks: tuple[str, ...] = (),
-                         collector_hotkey: str | None = None):
+                         collector_hotkey: str | None = None, overflow_dir: Path | None = None):
     """Read every input (read-only) and assemble the report; returns (report, ledger)."""
     from reliquary.ledger import sources
     from reliquary.ledger.obligations import (
@@ -253,10 +258,14 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
             used["chain"] = {"network": network, "netuid": netuid, **meta}
             lag = lag_epochs if lag_epochs is not None else (
                 meta["commit_reveal_period"] if meta["commit_reveal"] else 0)
-            reconciliation = reconcile(ledger.shares, epochs, start=start, end=end, lag_epochs=lag,
-                                       tolerance=tolerance, min_alpha=min_alpha, earliest_entry=first_work,
-                                       exclude_tasks=collector_tasks,
-                                       exclude_hotkeys=[collector_hotkey] if collector_hotkey else [])
+            fixed_shares, activation, cuts, fixed_note = await fixed_share_terms(
+                refs, start=start, end=end, overflow_dir=overflow_dir)
+            reconciliation = reconcile([*ledger.shares, *fixed_shares], epochs, start=start, end=end,
+                                       lag_epochs=lag, tolerance=tolerance, min_alpha=min_alpha,
+                                       earliest_entry=first_work, exclude_tasks=collector_tasks,
+                                       exclude_hotkeys=[collector_hotkey] if collector_hotkey else [],
+                                       fixed_share_from_block=activation, cuts=cuts)
+            reconciliation["fixed_share"] = fixed_note
     finally:
         if subtensor is not None:
             from reliquary.infrastructure.chain import close_subtensor
@@ -266,6 +275,62 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
                           reconciliation=reconciliation, sources=used, floored_tasks=floored,
                           collector_tasks=collector_tasks)
     return report, ledger
+
+
+class _RefArchives:
+    """The report's archives, as the weight setter's split reads period archives (``R2PeriodArchives``)."""
+
+    def __init__(self, refs) -> None:
+        self._docs = {(ref.task_id, ref.work_period, ref.entry_period): ref.document for ref in refs}
+
+    async def list(self, task_id):
+        return sorted((work, entry) for task, work, entry in self._docs if task == task_id)
+
+    async def read(self, task_id, work, entry):
+        return self._docs.get((task_id, work, entry))
+
+
+async def fixed_share_terms(refs, *, start: float, end: float, overflow_dir: Path | None = None,
+                            declared=None, read_table=None, activation: int | None = None,
+                            share: float | None = None):
+    """The fixed share for the reconciliation: (its shares, its activation block, the clamp's cuts, a note).
+
+    The split is the weight setter's own (``WeightOnlyValidator._fixed_share_split``) over the report's archives,
+    for every entry period the window's weight-sets replay. The cuts come from ``overflow_dir`` (the designated
+    validator's lists, ``reconcile.load_overflow``); without it the clamp is left out, and the note says so.
+    Defaults: the registry, the published table (read only for an archive without frozen weights), and
+    ``constants.FIXED_SHARE`` / ``FIXED_SHARE_ACTIVATION_BLOCK``."""
+    from reliquary import constants
+    from reliquary.ledger.reconcile import MAX_LAG_FIT, fixed_share_shares, load_overflow
+    from reliquary.validator import corpus_periods as cp
+    from reliquary.validator.weight_only import WeightOnlyValidator
+
+    activation = constants.FIXED_SHARE_ACTIVATION_BLOCK if activation is None else activation
+    share = constants.FIXED_SHARE if share is None else share
+    if activation is None:
+        return [], None, None, {"activation_block": None, "note": "off (no activation block): not paid"}
+    if declared is None:
+        from reliquary.infrastructure.task_registry_store import read_registry
+
+        declared, _ = await read_registry(strict=False)
+    if read_table is None:
+        from reliquary.infrastructure.task_registry_store import read_token_weights as read_table
+    current = cp.period_of(end)
+    depth = current - cp.period_of(start) + MAX_LAG_FIT + 1 + cp.REPLAY_DEPTH
+    split = await WeightOnlyValidator._fixed_share_split(declared, share=share, table=read_table,
+                                                         archives=_RefArchives(refs), now=end,
+                                                         genesis=cp.PERIOD_EPOCH, depth=depth)
+    note = {"activation_block": activation, "share": share, "entry_periods": len(split)}
+    if overflow_dir is None:
+        return fixed_share_shares(split), activation, None, {
+            **note, "overflow": None,
+            "note": (f"{share:.0%} from block {activation}, {len(split)} entry periods; the clamp to "
+                     f"{1 - share:.0%} is NOT modelled (no --overflow-dir): a hotkey it cut shows a gap")}
+    cuts, read = load_overflow(overflow_dir)
+    return fixed_share_shares(split), activation, cuts, {
+        **note, "overflow": read,
+        "note": (f"{share:.0%} from block {activation}, {len(split)} entry periods; the clamp's cut credited "
+                 f"from {read['lists']} list(s) and {read['markers']} marker(s) in {overflow_dir}")}
 
 
 @ledger_app.command("pay")

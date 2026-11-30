@@ -23,7 +23,11 @@ is that the chain paid what the archives settled.
 
 With the fixed share on (``constants.FIXED_SHARE``), its shares
 (``fixed_share_shares``) join the archives' on the same schedule: the
-collector rail's tokens count there too.
+collector rail's tokens count there too. They count only in epochs that pay a
+weight-set from the activation block on (``fixed_share_epochs``). The clamp of
+the tasks to 1 - FIXED_SHARE is credited from the weight setter's overflow
+lists (``load_overflow``): what it cut from a hotkey at a weight-set is paid
+by hand, not by the chain. Without them the clamp is not modelled.
 
 Tasks the weights do not pay (the collector rail) are left out, and so are
 hotkeys that are not miners (the collector). The gap is per hotkey, summed
@@ -94,27 +98,80 @@ def weight_period(at: float, *, lag_epochs: int, epoch_seconds: float = cp.PERIO
     return cp.period_of(float(at) - lag_epochs * float(epoch_seconds) - float(lead_seconds), genesis)
 
 
+def fixed_share_epochs(epochs: Sequence[EpochPay], activation_block: int | None, *, lag_epochs: int,
+                       epoch_blocks: int = round(cp.PERIOD_SECONDS / BLOCK_TIME_SECONDS)) -> list[bool]:
+    """For each epoch, whether the weight-set it pays had the fixed share on: the epoch ``lag_epochs`` before it
+    (by block, ``epoch_blocks`` apart) ends at or after ``activation_block``. None: never on."""
+    if activation_block is None:
+        return [False] * len(epochs)
+    return [int(e.block) - lag_epochs * epoch_blocks >= int(activation_block) for e in epochs]
+
+
+def load_overflow(directory) -> tuple[dict[int, dict[str, float]], dict]:
+    """The weight setter's overflow lists (``$RELIQUARY_STATE_DIR/weight-overflow/<epoch block>.json``), as the
+    clamp's cut per hotkey keyed by the period its weight-set replayed. A marker (``previous_vector_stands``:
+    that weight-set abstained or failed) carries the previous list forward: the chain kept the previous vector.
+    Returns (cuts, what was read)."""
+    import json
+    from pathlib import Path
+
+    docs = []
+    for path in Path(directory).glob("*.json"):
+        doc = json.loads(path.read_text())
+        docs.append(doc)
+    docs.sort(key=lambda doc: int(doc["epoch_block"]))
+    cuts: dict[int, dict[str, float]] = {}
+    last: dict[str, float] = {}
+    lists = markers = unkeyed = 0
+    for doc in docs:
+        if doc.get("previous_vector_stands"):
+            markers += 1
+            cut = last
+        else:
+            lists += 1
+            cut = {str(hk): float(v["pool_share"]) for hk, v in (doc.get("hotkeys") or {}).items()}
+            last = cut
+        if doc.get("weight_period") is None:
+            unkeyed += 1
+            continue
+        cuts[int(doc["weight_period"])] = dict(cut)
+    return cuts, {"directory": str(directory), "lists": lists, "markers": markers, "without_period": unkeyed}
+
+
 def expected_alpha(shares: Iterable[tuple[str, int, str, float]], epochs: Sequence[EpochPay],
-                   periods: Sequence[int], *, exclude_tasks: Iterable[str] = ()) -> dict[str, float]:
+                   periods: Sequence[int], *, exclude_tasks: Iterable[str] = (),
+                   fixed_active: Sequence[bool] | None = None,
+                   cuts: Mapping[int, Mapping[str, float]] | None = None) -> dict[str, float]:
     """Per hotkey, what the weights replaying ``shares`` pay over ``epochs``
     (each at its own pot), ``periods[k]`` being the period epoch k's weights
-    replayed (a period counted twice pays twice)."""
+    replayed (a period counted twice pays twice).
+
+    ``fixed_active[k]``: whether epoch k pays the fixed share's shares (default:
+    always). ``cuts[period]``: what the clamp cut from each hotkey at the
+    weight-set that replayed ``period`` (``load_overflow``), paid by hand: taken
+    off what the chain owes."""
     skip = {str(task) for task in exclude_tasks}
     by_entry: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    fixed_by_entry: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     for task, entry, hotkey, share in shares:
-        if str(task) not in skip:
-            by_entry[int(entry)][str(hotkey)] += float(share)
+        if str(task) in skip:
+            continue
+        into = fixed_by_entry if str(task) == FIXED_SHARE_TASK else by_entry
+        into[int(entry)][str(hotkey)] += float(share)
     parts: dict[str, list[float]] = defaultdict(list)
-    for epoch, period in zip(epochs, periods):
+    for k, (epoch, period) in enumerate(zip(epochs, periods)):
         if epoch.pot is None:
             continue
+        sources = [by_entry]
+        if fixed_active is None or fixed_active[k]:
+            sources.append(fixed_by_entry)
         for age in range(cp.REPLAY_DEPTH + 1):
-            held = by_entry.get(period - age)
-            if not held:
-                continue
             factor = ema_factor(age) * float(epoch.pot)
-            for hotkey, share in held.items():
-                parts[hotkey].append(share * factor)
+            for source in sources:
+                for hotkey, share in (source.get(period - age) or {}).items():
+                    parts[hotkey].append(share * factor)
+        for hotkey, cut in ((cuts or {}).get(period) or {}).items():
+            parts[str(hotkey)].append(-float(cut) * float(epoch.pot))
     return {hotkey: math.fsum(values) for hotkey, values in parts.items()}
 
 
@@ -130,7 +187,9 @@ def reconcile(shares: Iterable[tuple[str, int, str, float]], epochs: Iterable[Ep
               end: float, lag_epochs: int = 1, lead_seconds: float = LEAD_SECONDS,
               epoch_seconds: float = cp.PERIOD_SECONDS, tolerance: float = TOLERANCE, min_alpha: float = 0.0,
               genesis: float = cp.PERIOD_EPOCH, earliest_entry: int | None = None,
-              exclude_tasks: Iterable[str] = (), exclude_hotkeys: Iterable[str] = ()) -> dict:
+              exclude_tasks: Iterable[str] = (), exclude_hotkeys: Iterable[str] = (),
+              fixed_share_from_block: int | None = None,
+              cuts: Mapping[int, Mapping[str, float]] | None = None) -> dict:
     """Per hotkey, what the weights replaying ``shares`` should have paid in the
     epochs of [start, end) against what the chain paid in them.
 
@@ -139,7 +198,9 @@ def reconcile(shares: Iterable[tuple[str, int, str, float]], epochs: Iterable[Ep
     window reaches back past ``REPLAY_DEPTH`` periods after it, the report says
     the history is too short. ``exclude_tasks``: tasks the weights do not pay;
     ``exclude_hotkeys``: hotkeys that are not miners (their pay is reported
-    apart)."""
+    apart). ``fixed_share_from_block``: the fixed share's activation block
+    (its shares count from the epochs that pay it; None: they always count).
+    ``cuts``: the clamp's cut per weight-set period (``load_overflow``)."""
     if lag_epochs < 0:
         raise ValueError("lag_epochs must be >= 0")
     if not 0 <= tolerance:
@@ -153,8 +214,14 @@ def reconcile(shares: Iterable[tuple[str, int, str, float]], epochs: Iterable[Ep
         return [weight_period(e.at, lag_epochs=lag, epoch_seconds=epoch_seconds, lead_seconds=lead_seconds,
                               genesis=genesis) for e in inside]
 
+    def active_at(lag: int) -> list[bool] | None:
+        if fixed_share_from_block is None:
+            return None
+        return fixed_share_epochs(inside, fixed_share_from_block, lag_epochs=lag)
+
     periods = periods_at(lag_epochs)
-    expected = expected_alpha(shares, inside, periods, exclude_tasks=skip_tasks)
+    expected = expected_alpha(shares, inside, periods, exclude_tasks=skip_tasks,
+                              fixed_active=active_at(lag_epochs), cuts=cuts)
     paid = onchain_alpha(inside)
     rows = []
     for hotkey in sorted((set(expected) | set(paid)) - others):
@@ -192,7 +259,8 @@ def reconcile(shares: Iterable[tuple[str, int, str, float]], epochs: Iterable[Ep
                    "excluded_hotkeys_alpha": {hotkey: paid.get(hotkey, 0.0) for hotkey in sorted(others)},
                    "miner_pot_alpha": math.fsum(pots) if len(pots) == len(inside) and pots else None},
         "lag_fit": lag_fit(shares, inside, paid, epoch_seconds=epoch_seconds, lead_seconds=lead_seconds,
-                           genesis=genesis, exclude_tasks=skip_tasks, exclude_hotkeys=others),
+                           genesis=genesis, exclude_tasks=skip_tasks, exclude_hotkeys=others,
+                           fixed_active=active_at, cuts=cuts),
         "hotkeys": rows,
     }
 
@@ -200,7 +268,8 @@ def reconcile(shares: Iterable[tuple[str, int, str, float]], epochs: Iterable[Ep
 def lag_fit(shares: Sequence, epochs: Sequence[EpochPay], paid: Mapping[str, float] | None = None, *,
             epoch_seconds: float = cp.PERIOD_SECONDS, lead_seconds: float = LEAD_SECONDS,
             genesis: float = cp.PERIOD_EPOCH, exclude_tasks: Iterable[str] = (),
-            exclude_hotkeys: Iterable[str] = ()) -> dict[str, float | None]:
+            exclude_hotkeys: Iterable[str] = (), fixed_active=None,
+            cuts: Mapping[int, Mapping[str, float]] | None = None) -> dict[str, float | None]:
     """For each lag from 0 to ``MAX_LAG_FIT`` epochs, the summed absolute gap of
     every hotkey over the expected total: the lag that fits the chain best has
     the smallest."""
@@ -211,7 +280,9 @@ def lag_fit(shares: Sequence, epochs: Sequence[EpochPay], paid: Mapping[str, flo
         periods = [weight_period(e.at, lag_epochs=lag, epoch_seconds=epoch_seconds, lead_seconds=lead_seconds,
                                  genesis=genesis) for e in epochs]
         expected = {hotkey: owed for hotkey, owed in
-                    expected_alpha(shares, epochs, periods, exclude_tasks=exclude_tasks).items()
+                    expected_alpha(shares, epochs, periods, exclude_tasks=exclude_tasks,
+                                   fixed_active=None if fixed_active is None else fixed_active(lag),
+                                   cuts=cuts).items()
                     if hotkey not in others}
         total = math.fsum(expected.values())
         miss = math.fsum(abs(paid.get(hotkey, 0.0) - owed) for hotkey, owed in expected.items())
@@ -226,7 +297,10 @@ __all__ = [
     "TOLERANCE",
     "ema_factor",
     "expected_alpha",
+    "fixed_share_epochs",
+    "fixed_share_shares",
     "lag_fit",
+    "load_overflow",
     "onchain_alpha",
     "reconcile",
     "weight_period",
