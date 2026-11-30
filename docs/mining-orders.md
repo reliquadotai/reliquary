@@ -341,8 +341,8 @@ The reference miners mine the base order only when no customer order is reachabl
   `--job-id` waits 60 s and asks again.
 - An order whose child failed at once is skipped for 600 s while another is open; once that is over it preempts
   the base order like any other.
-- A base child that ends at once with nothing to do (its shard exhausted) is not restarted while another order,
-  such as the next shard's, is open.
+- A base child that ends by itself (its shard exhausted: `job_complete` or `ended`) is not started again for an
+  hour, however long it took to start; the next shard's order is mined as soon as it opens.
 - `corpus mine-agentic` ranks a base order last too; base orders are single turn, so it does not take them.
 
 ## Your own numbers

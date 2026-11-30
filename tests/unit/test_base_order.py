@@ -240,6 +240,14 @@ def test_base_set_aside_and_end_refuse():
     assert order.admit("hk") == "ended" and order.view()["ended"] is True
 
 
+def test_base_view_says_ended_once_every_slot_is_filled():
+    order, _, _, _ = make_base_order()
+    order.note_progress(9, 10)
+    assert order.view()["ended"] is False
+    order.note_progress(10, 10)
+    assert order.view()["ended"] is True
+
+
 # -- state ---------------------------------------------------------------------
 
 

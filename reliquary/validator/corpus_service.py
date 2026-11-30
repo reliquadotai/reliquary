@@ -3138,6 +3138,8 @@ def build_corpus_router(
             return _lease_refused("not_a_draw_job")
         state = await _read_state(job)
         if state.slots.is_complete:
+            if _is_base(auction):
+                auction.note_progress(state.slots.filled, state.slots.total)   # its view says ended
             return _lease_refused(CorpusRejectReason.JOB_COMPLETE)
         wanted = 1 if request.count is None else int(request.count)
         if auction is not None:

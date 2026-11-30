@@ -327,12 +327,15 @@ class BaseOrder:
         if hotkey is not None and own:
             q = lease_q(self._standing, operator_id(hotkey, self._coldkey_of), hotkey, self._order_q, None)
         with self._lock:
+            # Every slot filled (the lease route's last read): nothing more to lease, though its end waits for
+            # the drain (``end``).
+            exhausted = self._progress is not None and self._progress[0] >= self._progress[1] > 0
             view = {
                 "pricing": PRICING_BASE,
                 "live_leases": sum(held.values()),
                 "target_leases": self._target,
                 "backlog": self._last_backlog,
-                "ended": self._ended,
+                "ended": self._ended or exhausted,
             }
             if hotkey is not None:
                 view["held"] = held.get(hotkey, 0)

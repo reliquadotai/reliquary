@@ -197,6 +197,50 @@ def test_base_exhausted_job_moves_to_next_shard():
     assert counts["job_complete"] == 1 and client.submitted == [(0, 0)] and slept == [] and len(client.leases) == 1
 
 
+def test_a_slow_starting_exhausted_base_child_is_not_restarted():
+    # Its child loads the model for longer than QUICK_EXIT_SECONDS, then finds the job complete (exit 0): the
+    # follower does not start that order again.
+    clock, mined, slept = _Clock(), [], []
+
+    def mine_base(job_id, preempted):
+        mined.append(job_id)
+        clock.now += 2 * follow.QUICK_EXIT_SECONDS
+        return 0
+
+    def wait(seconds):
+        slept.append(seconds)
+        clock.now += seconds
+
+    follow.follow_orders(list_orders=lambda: [_base("s1")], mine=lambda j: 1, mine_base=mine_base,
+                         fetch=lambda m: None, sleep=wait, clock=clock, rounds=6)
+    assert mined == ["s1"] and slept == [follow.IDLE_SECONDS] * 5
+
+
+def test_a_finished_base_order_stays_off_in_one_follower():
+    # The next shard's order opens later: mined then, the finished one still not.
+    clock, mined = _Clock(), []
+
+    def mine_base(job_id, preempted):
+        mined.append(job_id)
+        clock.now += 2 * follow.QUICK_EXIT_SECONDS
+        return 0
+
+    def wait(seconds):
+        clock.now += seconds
+
+    orders = [[_base("s1")]]
+    rounds = iter(range(100))
+
+    def listing():
+        if next(rounds) == 3:
+            orders[0] = [_base("s1"), _base("s2")]           # the next shard's order opens
+        return orders[0]
+
+    follow.follow_orders(list_orders=listing, mine=lambda j: 1, mine_base=mine_base,
+                         fetch=lambda m: None, sleep=wait, clock=clock, rounds=6)
+    assert mined == ["s1", "s2"]
+
+
 def test_a_preempted_child_is_interrupted_so_it_gives_its_lease_back(monkeypatch):
     import sys
 

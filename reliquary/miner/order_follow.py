@@ -42,6 +42,9 @@ HELD, WINDOW, UNCONTRACTED, EXITING, UNKNOWN = "held", "window", "uncontracted",
 # list is read this often to stop it for a contract held or a priced order; a stopped child gets STOP_GRACE_SECONDS
 # to give its lease back.
 CONTRACTED_ELSEWHERE_SECONDS = 300.0
+# A base order's child that ends by itself (exit 0, not stopped) found it ended (job_complete or ended): that order
+# is not started again for BASE_DONE_SECONDS (an hour: a slot a failed audit reopens is mined again later).
+BASE_DONE_SECONDS = 3600.0
 BASE_PREEMPT_CHECK_SECONDS = 60.0
 STOP_GRACE_SECONDS = 120.0
 
@@ -170,7 +173,7 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
     # Orders whose child ended at once: since when (skipped FAILED_BACKOFF_SECONDS while another is open). A base
     # order refused contracted_elsewhere: until when (skipped until then, whatever else is open).
     failed_at: dict[str, float] = {}
-    base_off_until: dict[str, float] = {}
+    base_off_until: dict[str, float] = {}           # contracted_elsewhere, or the order found ended
 
     def held_off() -> set[str]:
         now = clock()
@@ -256,14 +259,17 @@ def follow_orders(*, list_orders: Callable[[], list[dict] | None], mine: Callabl
         elif base and code == UNCONTRACTED_EXIT_CODE:
             base_off_until[job_id] = clock() + CONTRACTED_ELSEWHERE_SECONDS   # a contract needs this coldkey
             logger.info("base order %s left: a contract needs this coldkey's GPUs", job_id)
+        elif base and code == 0:
+            # Its prompts exhausted (job_complete) or the order ended: the next base order, if one opens.
+            base_off_until[job_id] = clock() + BASE_DONE_SECONDS
+            logger.info("base order %s ended: not started again", job_id)
         elif code == EXITED_EXIT_CODE:
             exited.add(job_id)
             logger.info("order %s left: this hotkey is leaving its contract there", job_id)
         elif code == UNCONTRACTED_EXIT_CODE:
             uncontracted[job_id] = clock()
             logger.info("order %s left: this hotkey holds no contract there", job_id)
-        elif (code != 0 or base) and clock() - started < QUICK_EXIT_SECONDS:
-            # A base order's child ending at once with 0 found its prompts exhausted: the next shard's order next.
+        elif code != 0 and clock() - started < QUICK_EXIT_SECONDS:
             logger.warning("order %s ended at once (exit %s); trying another", job_id, code)
             failed_at[job_id] = clock()
             if code != 0:

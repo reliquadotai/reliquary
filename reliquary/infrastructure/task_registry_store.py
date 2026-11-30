@@ -207,10 +207,10 @@ async def create_task(entry: TaskEntry, *, attempts: int = 5, guard=None,
 
 
 async def retire_task_entry(
-    task_id: str, retired_at: int, *, attempts: int = 5, **client_kwargs
+    task_id: str, retired_at: int, *, attempts: int = 5, guard=None, **client_kwargs
 ) -> None:
     await _mutate(
-        lambda e: retire_task(e, task_id, retired_at),
+        lambda e: _guarded(e, retire_task(e, task_id, retired_at), guard),
         attempts=attempts,
         **client_kwargs,
     )

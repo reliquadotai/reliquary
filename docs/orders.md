@@ -194,8 +194,10 @@ with `"pricing": "base"`. It is created already priced base, so no `tasks set-ca
   effort: V1 base orders set no effort of their own.
 - `samples_per_prompt` must be the shard card's `n` (4 verifiable, 1 open).
 
-When a shard is exhausted its job completes (leases are refused `job_complete`; once the job is closed its view
-says `ended`): create the next shard's order the same way.
+When a shard is exhausted its job completes: leases are refused `job_complete` and its view says `ended` once
+every slot is filled. Once it is also drained (every submission audited and settled), the order control ends the
+order and retires its task by itself (`corpus_autoclose`, every 600 s). Then create the next shard's order the
+same way.
 
 ## 8. Not yet
 

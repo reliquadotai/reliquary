@@ -97,3 +97,13 @@ def test_base_order_job_gets_a_free_drop_book(fake_r2, tmp_path):
     assert book._free_drops and book._limit and book._on_unused is None and book._on_lapse is None
     assert book._state_path == Path(tmp_path) / "base.leases.json"
     assert order._holdings() == {"5A": 1}
+
+
+def test_a_complete_base_job_says_ended_in_its_view(fake_r2, tmp_path, monkeypatch):
+    order, _, _, _ = make_base_order()
+    client, _ = _route(fake_r2, order, _Records(), prompts=8)
+    assert _lease(client, "5A")["leased"] is True and order.view()["ended"] is False
+    monkeypatch.setattr(SlotLedger, "filled", property(lambda self: self.total))
+    monkeypatch.setattr(SlotLedger, "is_complete", property(lambda self: True))
+    assert _lease(client, "5B")["reason"] == "job_complete"
+    assert order.view()["ended"] is True                       # followers stop starting it

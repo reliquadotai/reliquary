@@ -335,3 +335,81 @@ def test_an_unfinished_contract_order_keeps_its_contracts():
     job_set._routes.routers["job-a"] = router
     assert asyncio.run(job_set.job_finished("job-a")) is None
     assert contracts.phase == RUNNING and standing.held("m", hotkey="A") == 4
+
+
+# --- a base order (cap 0 from the start) ends and its task retires once full and drained ------------------
+
+
+def _base_entry(task_id="order-base", job_id="order-gen-base", status="active"):
+    return SimpleNamespace(task_id=task_id, job_id=job_id, status=status, admission="open",
+                           params={"cap": 0.0, "settlement": "period-ema-v1", "pricing": "base"})
+
+
+def _base_job_set(*, drained=True):
+    from tests.unit.contract_helpers import make_base_order
+
+    job_set, _ = _job_set(drained=drained)
+    entry = _base_entry()
+    job_set.served = {entry.job_id: SimpleNamespace(entry=entry, grader=None)}
+    order, _, _, _ = make_base_order()
+    job_set._routes.routers[entry.job_id] = SimpleNamespace(auction=order)
+    return job_set, order
+
+
+@pytest.mark.parametrize("bases_only", [False, True])
+def test_a_full_and_drained_base_order_ends_and_retires(bases_only):
+    job_set, order = _base_job_set()
+    retired = []
+
+    async def retire(task_id, job_id):
+        retired.append((task_id, job_id))
+
+    priced = _entry()
+    registry = _Registry(_base_entry(), priced)
+    job_set.served[priced.job_id] = SimpleNamespace(entry=priced, grader=None,
+                                                    settler=SimpleNamespace(set_cap=lambda c: None))
+    auto = AutoClose(read_entries=registry.read, write_cap_zero=registry.write, retire_base=retire,
+                     bases_only=bases_only)
+    closed = asyncio.run(auto.run_once(job_set))
+    assert "order-base" in closed and retired == [("order-base", "order-gen-base")]
+    assert order.view()["ended"] is True and order.admit("hk") == "ended"
+    # The order control leaves its priced orders to the admin; the corpus control closes them as before.
+    assert registry.writes == ([] if bases_only else [("corpus-a", "job-a")])
+    assert asyncio.run(auto.run_once(job_set)) == [] and len(retired) == 1
+
+
+def test_an_undrained_base_order_is_left_open():
+    job_set, order = _base_job_set(drained=False)
+    retired = []
+
+    async def retire(task_id, job_id):
+        retired.append(task_id)
+
+    auto = AutoClose(read_entries=_Registry(_base_entry()).read, retire_base=retire, bases_only=True)
+    assert asyncio.run(auto.run_once(job_set)) == [] and retired == []
+    assert order.view()["ended"] is False
+
+
+def test_the_real_base_retire_is_guarded(monkeypatch):
+    import reliquary.infrastructure.task_registry_store as store
+    from reliquary.validator import corpus_close
+    from reliquary.validator.corpus_autoclose import retire_base
+
+    state = {"entries": {"order-base": _base_entry()}}
+
+    async def read(**kw):
+        return dict(state["entries"]), "etag"
+
+    async def write(entries, etag, **kw):
+        state["entries"] = dict(entries)
+
+    monkeypatch.setattr(store, "read_registry", read)
+    monkeypatch.setattr(store, "write_registry", write)
+    monkeypatch.setattr(store, "retire_task",
+                        lambda e, t, r: {**e, t: SimpleNamespace(**{**vars(e[t]), "status": "retired",
+                                                                    "retired_at": r})})
+    monkeypatch.setattr(corpus_close, "current_drand_round", lambda: 1234)
+    asyncio.run(retire_base("order-base", "order-gen-base"))
+    assert state["entries"]["order-base"].status == "retired" and state["entries"]["order-base"].retired_at == 1234
+    with pytest.raises(AlreadyClosed):
+        asyncio.run(retire_base("order-base", "order-gen-base"))

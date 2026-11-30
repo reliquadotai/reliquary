@@ -3106,6 +3106,11 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
     add_public_corpus_routes(app, routes)
     app.include_router(build_eval_executor_router(dispatcher=dispatcher, directory=directory,
                                                   qualifications=qualifications))
+    from reliquary.validator.corpus_autoclose import AutoClose, autoclose_enabled
+
+    # A full and drained base order ends and its task retires by itself; priced orders keep the admin's lifecycle.
+    autoclose = (AutoClose(read_entries=read_entries, bases_only=True)
+                 if read_entries is not None and autoclose_enabled() else None)
     job_set = CorpusJobSet(
         routes=routes, router_for=router_for, wire=wire,
         jobs_of=lambda w: ([] if getattr(w, "judge_link", None) is not None else [
@@ -3121,7 +3126,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
         wire_retired=True,
         drained=lambda w: job_drained(auditor=w.auditor, records=records,
                                       job_id=w.job.job_id),
-        clock=clock)
+        autoclose=autoclose, clock=clock)
     drain_seconds = order_audit_drain_seconds()
     max_executors = order_max_audit_executors()
     sizing = ExecutorSizing(clock=clock)
