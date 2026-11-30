@@ -296,16 +296,14 @@ class WeightOnlyValidator:
                 periods = await self._period_weights(declared)
             else:
                 from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
-                from reliquary.infrastructure.task_registry_store import read_token_weights
                 from reliquary.validator import corpus_periods as cp
                 from reliquary.validator.corpus_period_settlement import _drand_genesis
 
                 # One instant and one read of each archive for the task pay and the fixed share.
                 period_archives, now, genesis = _ReadOnce(R2PeriodArchives()), self._attempt_now, _drand_genesis()
                 periods = await self._period_weights(declared, archives=period_archives, now=now, genesis=genesis)
-                # The table is read only if an archive predates frozen weights.
-                split = await self._fixed_share_split(declared, share=fixed_share, table=read_token_weights,
-                                                      archives=period_archives, now=now, genesis=genesis)
+                split = await self._fixed_share_split(declared, share=fixed_share, archives=period_archives,
+                                                      now=now, genesis=genesis)
                 weight_period = cp.period_of(now, genesis)
                 fixed = cp.replay(split, weight_period)
         except Exception:
@@ -668,24 +666,16 @@ class WeightOnlyValidator:
         return [(work, entry, await doc_of(work, entry)) for work, entry in keys if (work, entry) not in replaced]
 
     @staticmethod
-    async def _fixed_share_split(declared: Mapping[str, Any], *, share: float, table, archives=None,
-                                 jobs=None, now: float | None = None,
-                                 genesis: float | None = None, depth: int | None = None) -> list[dict]:
+    async def _fixed_share_split(declared: Mapping[str, Any], *, share: float, archives=None,
+                                 now: float | None = None, genesis: float | None = None,
+                                 depth: int | None = None) -> list[dict]:
         """The fixed share of each period within the replay depth, as archives ``cp.replay`` pays:
-        ``{"entry_period", "rewards_by_hotkey"}``, ``share`` split by the weighted tokens of every period task's
-        archives entered in that period (a record counts once its archive settles, after its audit hold), on
-        every rail, the collector's included. A period with no weighted token has no entry: its share burns.
-
-        An archive's weighted tokens are the ones frozen in it at settlement (``weighted_tokens_by_hotkey``,
-        beside the ``token_weight`` used): a later table never moves a settled period's split. An archive whose
-        ``token_weight`` has no weight (no table entry at settlement, or the table unreadable then) counts nothing. Only an archive written
-        before the key existed is weighed now: ``tokens_by_hotkey`` x its job's checkpoint
-        (``checkpoint_repo@checkpoint_revision``) in the published ``table``, logged; no Hub read, no formula, and
-        a task with no job or an unweighed checkpoint is left out, logged. ``jobs(job_id)`` reads a job (default:
-        the job store). ``table`` is the table, or an async reader of it, called only when such an archive is
-        found (once). ``depth``: how many periods back (default ``REPLAY_DEPTH``; ``ledger report`` reads a
-        whole window)."""
-        from reliquary.shared.token_weights import checkpoint_key
+        ``{"entry_period", "rewards_by_hotkey"}``, ``share`` split by the verified output tokens
+        (``tokens_by_hotkey``) of every period task's archives entered in that period (a record counts once its
+        archive settles, after its audit hold), on every rail, the collector's and the base's included. A token
+        counts the same whatever its model (ruling R34). An archive without ``tokens_by_hotkey`` counts nothing;
+        a period with no token has no entry: its share burns. ``depth``: how many periods back (default
+        ``REPLAY_DEPTH``; ``ledger report`` reads a whole window)."""
         from reliquary.validator import corpus_periods as cp
 
         tasks = sorted(str(t) for t, e in (declared or {}).items() if cp.is_period_task(e))
@@ -695,64 +685,31 @@ class WeightOnlyValidator:
             from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
 
             archives = R2PeriodArchives()
-        if jobs is None:
-            from reliquary.infrastructure.corpus_job_store import read_job
-
-            async def jobs(job_id):
-                return (await read_job(job_id))[0]
         if genesis is None:
             from reliquary.validator.corpus_period_settlement import _drand_genesis
 
             genesis = _drand_genesis()
         current = cp.period_of(time.time() if now is None else now, genesis)
-        weighted: dict[int, dict[str, float]] = {}
-        def add(entry: int, counts: Mapping, weight: float) -> None:
-            into = weighted.setdefault(int(entry), {})
-            for hotkey, count in counts.items():
-                if (isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(count)
-                        or count <= 0):
-                    continue
-                into[str(hotkey)] = into.get(str(hotkey), 0.0) + float(count) * weight
-
+        counted: dict[int, dict[str, float]] = {}
         for task_id in tasks:
-            legacy = []
-            for work, entry, doc in await WeightOnlyValidator._entered_archives(archives, task_id, current,
-                                                                                depth=depth):
-                if "token_weight" in doc:
-                    frozen = doc.get("weighted_tokens_by_hotkey")
-                    if isinstance(frozen, Mapping):
-                        add(entry, frozen, 1.0)
-                    else:
-                        logger.info("fixed share: archive %s %d-%d had no token weight at settlement (%s); "
-                                    "left out", task_id, work, entry, doc.get("token_weight"))
-                    continue
+            for _work, entry, doc in await WeightOnlyValidator._entered_archives(archives, task_id, current,
+                                                                                 depth=depth):
                 tokens = doc.get("tokens_by_hotkey")
-                if isinstance(tokens, Mapping) and tokens:
-                    legacy.append((work, entry, tokens))
-            if not legacy:
-                continue
-            if callable(table):
-                table = await table()
-            job_id = getattr(declared[task_id], "job_id", None)
-            job = await jobs(job_id) if job_id else None
-            checkpoint = None if job is None else checkpoint_key(job.checkpoint_repo, job.checkpoint_revision)
-            weight = None if checkpoint is None else table.weights.get(checkpoint)
-            if weight is None:
-                logger.error("fixed share: task %s (checkpoint %s) has no token weight in table v%d; its %d archive(s) "
-                             "without frozen weights are left out of the split", task_id, checkpoint,
-                             table.version, len(legacy))
-                continue
-            logger.warning("fixed share: task %s has %d archive(s) written before frozen weights; weighed at %.2f "
-                           "from table v%d", task_id, len(legacy), weight, table.version)
-            for _work, entry, tokens in legacy:
-                add(entry, tokens, float(weight))
+                if not isinstance(tokens, Mapping):
+                    continue
+                into = counted.setdefault(int(entry), {})
+                for hotkey, count in tokens.items():
+                    if (isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(count)
+                            or count <= 0):
+                        continue
+                    into[str(hotkey)] = into.get(str(hotkey), 0.0) + float(count)
         docs = []
-        for entry in sorted(weighted):
-            total = math.fsum(weighted[entry].values())
+        for entry in sorted(counted):
+            total = math.fsum(counted[entry].values())
             if total <= 0.0:
                 continue
             docs.append({"entry_period": entry,
-                         "rewards_by_hotkey": {hk: share * v / total for hk, v in sorted(weighted[entry].items())}})
+                         "rewards_by_hotkey": {hk: share * v / total for hk, v in sorted(counted[entry].items())}})
         return docs
 
     @staticmethod

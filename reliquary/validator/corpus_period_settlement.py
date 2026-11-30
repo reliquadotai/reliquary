@@ -20,7 +20,6 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any
 
 from reliquary.corpus.miner_standing import operator_id
 from reliquary.shared.async_tasks import gather_owned
@@ -62,30 +61,6 @@ def oldest_of(*sources: Callable[[], float | None]) -> Callable[[], float | None
     return oldest
 
 
-# Reads of the token weight table before a period's archive is frozen as unreadable (counts nothing).
-WEIGHT_READ_ATTEMPTS = 3
-WEIGHT_RETRY_SECONDS = 2.0
-# An unweighed checkpoint is logged at most this often per job.
-UNWEIGHED_LOG_SECONDS = 3600.0
-
-
-def frozen_weight_args(job) -> dict:
-    """The settler's ``checkpoint`` and ``token_weights`` for ``job``: its pinned checkpoint, weighed in the
-    published token weight table at each settlement. A job without a pinned checkpoint: none (tokens only)."""
-    from reliquary.shared.token_weights import checkpoint_key
-
-    repo, revision = getattr(job, "checkpoint_repo", None), getattr(job, "checkpoint_revision", None)
-    if not repo or not revision:
-        return {}
-    return {"checkpoint": checkpoint_key(repo, revision), "token_weights": _read_token_weights}
-
-
-async def _read_token_weights():
-    from reliquary.infrastructure.task_registry_store import read_token_weights
-
-    return await read_token_weights()
-
-
 class CorpusPeriodSettler:
     """The corpus settler (observe, settle_once, set_cap, settled_count,
     totals, on_settled, on_window), on the period clock.
@@ -124,14 +99,7 @@ class CorpusPeriodSettler:
                  operator_of: Callable[[str], str | None] | None = None,
                  emission: float | None = None,
                  outstanding: Callable[[], Mapping[str, dict]] | None = None,
-                 base: bool = False, checkpoint: str | None = None,
-                 token_weights: Callable[[], Awaitable[Any]] | None = None) -> None:
-        # The fixed share's inputs, frozen in each archive: ``checkpoint`` (the job's repo@sha) weighed in the table
-        # ``token_weights()`` returns at settlement. Without them the archive carries tokens only.
-        self._checkpoint = checkpoint
-        self._token_weights = token_weights
-        self.weight_retry_seconds = WEIGHT_RETRY_SECONDS
-        self._unweighed_logged_at: float | None = None
+                 base: bool = False) -> None:
         # A job priced by contract (``outstanding`` given: its contracts' debts not taken yet, per operator) lists
         # in its archives the debts taken from pay per operator (its coldkey) and that balance; ``emission`` (the
         # miners' alpha per period) converts a pool share to alpha, and without it the share keeps its own unit.
@@ -338,37 +306,6 @@ class CorpusPeriodSettler:
                 tokens[v["hotkey"]] = tokens.get(v["hotkey"], 0) + int(v["token_count"])
         return tokens
 
-    async def _frozen_weight(self) -> dict | None:
-        """``{"checkpoint", "weight", "table_version"}``: the job's token weight in the published table now (weight
-        None when the table has no entry for it). A table still unreadable after ``WEIGHT_READ_ATTEMPTS`` reads
-        gives ``{"checkpoint", "weight": None, "unreadable": True}``: the archive counts nothing in the fixed share,
-        never re-weighed later (R24). None only without a table or checkpoint (tokens only)."""
-        if self._token_weights is None or self._checkpoint is None:
-            return None
-        table = None
-        for attempt in range(1, WEIGHT_READ_ATTEMPTS + 1):
-            try:
-                table = await self._token_weights()
-                break
-            except Exception as exc:  # noqa: BLE001 -- pay is settled without it
-                logger.warning("corpus task %s: token weight table unreadable (attempt %d/%d): %r",
-                               self._task_id, attempt, WEIGHT_READ_ATTEMPTS, exc)
-                if attempt < WEIGHT_READ_ATTEMPTS:
-                    await asyncio.sleep(self.weight_retry_seconds * attempt)
-        if table is None:
-            logger.error("corpus task %s: token weight table unreadable; this period's tokens are left out of the "
-                         "fixed share", self._task_id)
-            return {"checkpoint": self._checkpoint, "weight": None, "unreadable": True}
-        weight = table.weights.get(self._checkpoint)
-        if weight is None:
-            now = self._clock()
-            if self._unweighed_logged_at is None or now - self._unweighed_logged_at >= UNWEIGHED_LOG_SECONDS:
-                self._unweighed_logged_at = now
-                logger.warning("corpus task %s: checkpoint %s has no token weight in table v%d; its tokens are left "
-                               "out of the fixed share", self._task_id, self._checkpoint, table.version)
-        return {"checkpoint": self._checkpoint, "weight": None if weight is None else float(weight),
-                "table_version": int(table.version)}
-
     def _archive(self, pending: dict) -> dict:
         document = {"schema": PERIOD_ARCHIVE_SCHEMA, "task_id": self._task_id,
                     "job_id": self._job_id, "mechanism": "corpus-generation",
@@ -379,11 +316,6 @@ class CorpusPeriodSettler:
         if "tokens_by_hotkey" in pending:
             # A pending recorded by an older binary has none: its archive omits the key.
             document["tokens_by_hotkey"] = dict(pending["tokens_by_hotkey"])
-        if "token_weight" in pending:
-            # The fixed share splits from these, never from a later table.
-            document["token_weight"] = dict(pending["token_weight"])
-            if "weighted_tokens_by_hotkey" in pending:
-                document["weighted_tokens_by_hotkey"] = dict(pending["weighted_tokens_by_hotkey"])
         if "cap" in pending:
             # The cap this period was paid under: the weight setter pays the
             # archive up to it whatever the registry's cap is by then, so
@@ -648,13 +580,6 @@ class CorpusPeriodSettler:
                 "tokens_by_hotkey": self._tokens_by_hotkey(batch),
                 "period_tokens": earlier + new_tokens,
                 "period_paid": already + paid, "period_price": uniform}}
-            frozen = await self._frozen_weight()
-            if frozen is not None:
-                state["pending"]["token_weight"] = frozen
-                if frozen["weight"] is not None:
-                    tokens = state["pending"]["tokens_by_hotkey"]
-                    state["pending"]["weighted_tokens_by_hotkey"] = {
-                        hk: count * frozen["weight"] for hk, count in sorted(tokens.items())}
             if self._outstanding is not None:
                 debts = self._debts(batch)
                 if debts:

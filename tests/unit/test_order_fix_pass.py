@@ -532,9 +532,7 @@ def test_a_generation_order_settles_through_the_order_archives():
     assert asyncio.run(settler.settle_once()) == WORK
     archive = archives.written[WORK]
     assert archive["rewards_by_hotkey"] == pytest.approx({"A": 0.005, "B": 0.015})
-    # Keys added on purpose since: `tokens_by_hotkey` (2026-11-29), stripped here; a validator-wired settler
-    # also writes `token_weight` and `weighted_tokens_by_hotkey` (R24, pinned by WIRED_ARCHIVE_GOLDEN in
-    # test_corpus_period_settlement.py), which this unwired settler does not. The rest is pinned.
+    # The per-hotkey token counts (2026-11-29) are the one key added since: the rest is pinned.
     assert "tokens_by_hotkey" in archive
     archive = {k: v for k, v in archive.items() if k != "tokens_by_hotkey"}
     digest = hashlib.sha256(json.dumps({"archive": archive, "state": records.state},
