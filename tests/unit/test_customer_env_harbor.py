@@ -167,7 +167,7 @@ def test_a_task_without_tests_or_image_is_refused(tmp_path):
 
 
 class Docker:
-    """docker pull/tag/build/push/inspect: each push gives the target a digest in our registry."""
+    """docker build/push and crane copy/digest: each copied or pushed target gets a digest in our registry."""
 
     def __init__(self, fail=()):
         self.calls, self.fail = [], set(fail)
@@ -175,12 +175,10 @@ class Docker:
     def __call__(self, argv):
         self.calls.append(list(argv))
         verb = argv[1]
-        if verb in self.fail or (verb == "pull" and argv[-1] in self.fail):
+        if verb in self.fail or (verb == "copy" and any(f in argv[-2] for f in self.fail)):
             return subprocess.CompletedProcess(argv, 1, "", f"{verb} refused")
-        if verb == "image":
-            target = argv[-1]
-            digest = hashlib.sha256(target.encode()).hexdigest()
-            return subprocess.CompletedProcess(argv, 0, json.dumps([target.rsplit(":", 1)[0] + "@sha256:" + digest]),
+        if verb == "digest":
+            return subprocess.CompletedProcess(argv, 0, "sha256:" + hashlib.sha256(argv[-1].encode()).hexdigest() + "\n",
                                                "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -196,7 +194,10 @@ def test_each_distinct_image_is_done_once_and_pinned(tmp_path):
     assert [d["key"] for d in lines] == ["fix-bug", "fix-bug-2", "sum-a", "sum-b"]
     assert [d["index"] for d in lines] == [0, 1, 2, 3]
     assert refused == [{"key": "gpu", "reason": "GPU tasks are not served"}]
-    assert sorted(c[1] for c in docker.calls if c[1] in ("pull", "build")) == ["build", "pull"]
+    assert sorted(c[1] for c in docker.calls if c[1] in ("copy", "build")) == ["build", "copy"]
+    copy = next(c for c in docker.calls if c[1] == "copy")
+    assert copy[:4] == ["crane", "copy", "--platform", "linux/amd64"]
+    assert copy[4] == "mirror.gcr.io/alexgshaw/fix-bug:20251031"  # Docker Hub through its mirror
     assert lines[0]["image"] == lines[1]["image"] != lines[2]["image"] == lines[3]["image"]
     assert all(d["image"].startswith(HARBOR_IMAGE_PREFIX + "harborframework-tb/") and "@sha256:" in d["image"]
                for d in lines)
@@ -218,7 +219,7 @@ def test_images_done_in_parallel_give_the_same_declarations(tmp_path):
         make_task(tmp_path, name, TOML_BUILT, dockerfile=f"FROM ubuntu:24.04\nRUN echo {name}\n")
     serial, parallel = Docker(), Docker()
     assert declarations(tmp_path, "x/y", run=serial) == declarations(tmp_path, "x/y", run=parallel, jobs=8)
-    assert sorted(c[1] for c in parallel.calls if c[1] in ("pull", "build")) == ["build"] * 3 + ["pull"]
+    assert sorted(c[1] for c in parallel.calls if c[1] in ("copy", "build")) == ["build"] * 3 + ["copy"]
 
 
 def test_a_failed_image_refuses_only_its_tasks(tmp_path):
@@ -227,7 +228,7 @@ def test_a_failed_image_refuses_only_its_tasks(tmp_path):
     tasks, _ = read_dataset(tmp_path)
     images, refused, verifiers = import_images(tasks, "x/y", run=Docker(fail={"alexgshaw/fix-bug:20251031"}))
     assert verifiers == {}
-    assert list(images) == ["sum-a"] and refused[0]["key"] == "fix-bug" and "pull refused" in refused[0]["reason"]
+    assert list(images) == ["sum-a"] and refused[0]["key"] == "fix-bug" and "copy refused" in refused[0]["reason"]
 
 
 SEPARATE = TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"')
@@ -276,6 +277,19 @@ def test_a_declaration_names_a_verifier_image_exactly_when_the_task_has_one(tmp_
     with pytest.raises(ValueError, match="mirrored task images"):
         declaration(with_one, 0, image, "docker.io/v@sha256:" + "a" * 64)
     assert declaration(with_one, 0, image, verifier)["verifier_image"] == verifier
+
+
+def test_a_docker_hub_image_the_mirror_misses_is_copied_from_docker_hub():
+    from reliquary.customer_env.harbor_images import mirror
+
+    docker = Docker(fail={"mirror.gcr.io"})
+    pinned = mirror("alexgshaw/fix-bug:20251031", f"{HARBOR_IMAGE_PREFIX}x/fix-bug:1", run=docker)
+    assert [c[4] for c in docker.calls if c[1] == "copy"] == ["mirror.gcr.io/alexgshaw/fix-bug:20251031",
+                                                               "docker.io/alexgshaw/fix-bug:20251031"]
+    assert pinned.startswith(f"{HARBOR_IMAGE_PREFIX}x/fix-bug@sha256:")
+    ghcr = Docker()
+    mirror("ghcr.io/o/i:1", f"{HARBOR_IMAGE_PREFIX}x/i:1", run=ghcr)
+    assert [c[4] for c in ghcr.calls if c[1] == "copy"] == ["ghcr.io/o/i:1"]
 
 
 def test_only_our_pinned_images_make_a_declaration(tmp_path):

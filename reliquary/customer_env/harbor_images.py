@@ -1,6 +1,12 @@
 """The images of a Harbor import, on the builder host: each task's published image mirrored into our registry,
 or its ``environment/`` built, then pinned by digest (``harbor.declaration``).
 
+A mirror is a registry-to-registry manifest copy (``crane copy``, as ``runbooks/image-mirror`` did for the SWE
+locks): no pull into the builder's Docker, the ``linux/amd64`` manifest only, Docker Hub images read through
+``mirror.gcr.io`` (Docker Hub's anonymous pull limit) and from Docker Hub when the mirror misses. Every digest is
+read back from our registry (``crane digest``): Docker's containerd image store names the source's multi-platform
+index in ``RepoDigests`` after a single-platform push, a digest our registry does not hold.
+
 Each distinct source is done once: one published ref, or one environment content hash, however many tasks share
 it. A build runs the dataset's own Dockerfile with no secret and our registry as its only destination, as a
 customer package's build does (``image.DockerBuilder``); nothing of the dataset runs anywhere else.
@@ -22,6 +28,9 @@ from reliquary.customer_env.harbor import HarborTask, ImageSource, declaration, 
 
 Run = Callable[[Sequence[str]], subprocess.CompletedProcess]
 BUILD_TIMEOUT_S = 3600
+CRANE = "crane"
+PLATFORM = "linux/amd64"
+DOCKER_HUB_MIRROR = "mirror.gcr.io"
 
 
 class ImageFailed(RuntimeError):
@@ -40,20 +49,31 @@ def _checked(run: Run, argv: list[str]) -> str:
 
 
 def _pushed_digest(run: Run, target: str) -> str:
-    """The digest our registry holds for ``target`` once pushed: ``repo@sha256:...``."""
-    out = _checked(run, ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", target])
-    repo = target.rsplit(":", 1)[0]
-    for name in json.loads(out or "[]") or []:
-        if name.startswith(repo + "@sha256:") and re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", name):
-            return name
-    raise ImageFailed(f"{target} was pushed but names no digest in our registry")
+    """The digest our registry holds for ``target``: ``repo@sha256:...``."""
+    digest = _checked(run, [CRANE, "digest", target]).strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ImageFailed(f"{target} names no digest in our registry")
+    return f"{target.rsplit(':', 1)[0]}@{digest}"
+
+
+def _sources(ref: str) -> list[str]:
+    """Where to copy ``ref`` from: a Docker Hub image through its mirror first, any other registry as named."""
+    host, _, rest = ref.partition("/")
+    if rest and ("." in host or ":" in host or host == "localhost") and host != "docker.io":
+        return [ref]
+    path = rest if host == "docker.io" else ref
+    path = path if "/" in path else f"library/{path}"
+    return [f"{DOCKER_HUB_MIRROR}/{path}", f"docker.io/{path}"]
 
 
 def mirror(ref: str, target: str, *, run: Run = _run) -> str:
-    _checked(run, ["docker", "pull", "--quiet", ref])
-    _checked(run, ["docker", "tag", ref, target])
-    _checked(run, ["docker", "push", "--quiet", target])
-    return _pushed_digest(run, target)
+    failure = None
+    for source in _sources(ref):
+        done = run([CRANE, "copy", "--platform", PLATFORM, source, target])
+        if done.returncode == 0:
+            return _pushed_digest(run, target)
+        failure = (done.stderr or done.stdout)[-500:]
+    raise ImageFailed(f"crane copy failed: {failure}")
 
 
 def build(context: str, target: str, *, run: Run = _run) -> str:
