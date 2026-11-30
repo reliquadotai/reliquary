@@ -119,6 +119,7 @@ class CorpusPeriodSettler:
                  full_list_every_seconds: float | None = None, executor=None,
                  ready: Callable[[list[str]], Awaitable[set[str]]] | None = None,
                  max_price: float | None = None, max_input_price: float | None = None,
+                 collector_from: int | None = None,
                  hold: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
                  capped: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
                  operator_of: Callable[[str], str | None] | None = None,
@@ -149,6 +150,7 @@ class CorpusPeriodSettler:
         self._max_price = None if max_price is None else float(max_price)
         # Pool share one prompt token may pay, beside it; None: prompts unpaid.
         self._max_input_price = None if max_input_price is None else float(max_input_price)
+        self._collector_from = collector_from
         self._task_id = task_id
         self._job_id = job_id
         self._cap = float(cap)
@@ -384,6 +386,8 @@ class CorpusPeriodSettler:
             document["token_weight"] = dict(pending["token_weight"])
             if "weighted_tokens_by_hotkey" in pending:
                 document["weighted_tokens_by_hotkey"] = dict(pending["weighted_tokens_by_hotkey"])
+        if "payout_rail" in pending:
+            document["payout_rail"] = pending["payout_rail"]
         if "cap" in pending:
             # The cap this period was paid under: the weight setter pays the
             # archive up to it whatever the registry's cap is by then, so
@@ -662,6 +666,8 @@ class CorpusPeriodSettler:
                 outstanding = self._outstanding_now()
                 if outstanding:
                     state["pending"]["outstanding_debts"] = outstanding
+            if self._collector_from is not None:
+                state["pending"]["payout_rail"] = "collector" if period >= self._collector_from else "native"
             if self._max_price is not None:
                 state["pending"].update(max_price=self._max_price, budget=budget)
             if input_price is not None:
