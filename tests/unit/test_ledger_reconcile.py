@@ -21,6 +21,7 @@ TASK = "order-gen-recon"
 CEILINGS = {TASK: [ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8,
                               pricing=ob.PRICING_FIXED)]}
 FIRST = 23_700
+CHECKPOINT = ("Org/Model-9B", "e" * 40)
 
 
 class _Archives:
@@ -49,6 +50,13 @@ def _refs():
         tokens["5D"] = 50_000 if i % 4 else 0          # base-like work: tokens, no reward
         doc = {"task_id": TASK, "work_period": work, "rewards_by_hotkey": rewards, "cap": 0.02,
                "budget": 0.02, "max_price_per_token": 1e-8, "tokens": 10**6, "tokens_by_hotkey": tokens}
+        # Frozen at settlement (R24); every fifth one predates the key, one had no table entry then (R22/R23).
+        if i % 5 != 4:
+            weight = None if i == 7 else 0.35
+            doc["token_weight"] = {"checkpoint": f"{CHECKPOINT[0]}@{CHECKPOINT[1]}", "weight": weight,
+                                   "table_version": 2}
+            if weight is not None:
+                doc["weighted_tokens_by_hotkey"] = {hk: v * weight for hk, v in tokens.items()}
         refs.append(ob.ArchiveRef(task_id=TASK, work_period=work, entry_period=work + 1 + (i % 2),
                                   document=doc, settled_at=cp.period_end(work) + 500))
     return refs
@@ -57,9 +65,6 @@ def _refs():
 def _entry():
     return SimpleNamespace(job_id="job-recon", params={"cap": 0.02, "settlement": cp.SETTLEMENT_PERIOD_EMA,
                                    "min_incentive_share": 0.0, "min_incentive_ramp_start": 0.0})
-
-
-CHECKPOINT = ("Org/Model-9B", "e" * 40)
 
 
 def _fixed_split(refs, period, share):

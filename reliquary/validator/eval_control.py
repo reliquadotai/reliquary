@@ -2605,7 +2605,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
     from reliquary.validator.corpus_miner_status import (
         MinerBook, feed, proof_thresholds, read_recent_windows,
     )
-    from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler, oldest_of
+    from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler, frozen_weight_args, oldest_of
     from reliquary.validator.corpus_settlement import SETTLE_FULL_LIST_SECONDS, settler_fed
 
     entry, job, cap = w.entry, w.job, w.cap
@@ -2639,6 +2639,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         operator_of=operator_of, emission=entry.params.get(cp.MAX_PRICE_EMISSION_PARAM),
         outstanding=_contract_outstanding(w, entry, str(job.job_id), operator_of),
         base=_is_base_entry(entry),
+        **frozen_weight_args(job),
         # The stake guarantee past a parked record's give-up, and its late verdict paid within the cap.
         hold=lambda verdicts, period_of: w.auditor.settle_hold(verdicts, period_of),
         capped=lambda verdicts, period_of: w.auditor.settle_capped(verdicts, period_of))

@@ -617,14 +617,17 @@ class WeightOnlyValidator:
                                  jobs=None, now: float | None = None,
                                  genesis: float | None = None) -> list[dict]:
         """The fixed share of each period within the replay depth, as archives ``cp.replay`` pays:
-        ``{"entry_period", "rewards_by_hotkey"}``, ``share`` split by ``tokens_by_hotkey`` x token weight over
-        every period task's archives entered in that period (a record counts once its archive settles, after
-        its audit hold), on every rail, the collector's included. A period with no weighted token has no entry:
-        its share burns.
+        ``{"entry_period", "rewards_by_hotkey"}``, ``share`` split by the weighted tokens of every period task's
+        archives entered in that period (a record counts once its archive settles, after its audit hold), on
+        every rail, the collector's included. A period with no weighted token has no entry: its share burns.
 
-        A task's weight is its job's checkpoint (``checkpoint_repo@checkpoint_revision``) in the published
-        ``table`` only: no Hub read, no formula. A task with no job, or whose checkpoint the table does not
-        weigh, is left out of the split and logged. ``jobs(job_id)`` reads a job (default: the job store)."""
+        An archive's weighted tokens are the ones frozen in it at settlement (``weighted_tokens_by_hotkey``,
+        beside the ``token_weight`` used): a later table never moves a settled period's split. An archive whose
+        ``token_weight`` has no weight (no table entry at settlement) counts nothing. Only an archive written
+        before the key existed is weighed now: ``tokens_by_hotkey`` x its job's checkpoint
+        (``checkpoint_repo@checkpoint_revision``) in the published ``table``, logged; no Hub read, no formula, and
+        a task with no job or an unweighed checkpoint is left out, logged. ``jobs(job_id)`` reads a job (default:
+        the job store)."""
         from reliquary.shared.token_weights import checkpoint_key
         from reliquary.validator import corpus_periods as cp
 
@@ -646,27 +649,43 @@ class WeightOnlyValidator:
             genesis = _drand_genesis()
         current = cp.period_of(time.time() if now is None else now, genesis)
         weighted: dict[int, dict[str, float]] = {}
+        def add(entry: int, counts: Mapping, weight: float) -> None:
+            into = weighted.setdefault(int(entry), {})
+            for hotkey, count in counts.items():
+                if (isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(count)
+                        or count <= 0):
+                    continue
+                into[str(hotkey)] = into.get(str(hotkey), 0.0) + float(count) * weight
+
         for task_id in tasks:
-            entered = [(entry, doc.get("tokens_by_hotkey"))
-                       for _work, entry, doc in await WeightOnlyValidator._entered_archives(archives, task_id, current)]
-            entered = [(entry, tokens) for entry, tokens in entered if isinstance(tokens, Mapping) and tokens]
-            if not entered:
+            legacy = []
+            for work, entry, doc in await WeightOnlyValidator._entered_archives(archives, task_id, current):
+                if "token_weight" in doc:
+                    frozen = doc.get("weighted_tokens_by_hotkey")
+                    if isinstance(frozen, Mapping):
+                        add(entry, frozen, 1.0)
+                    else:
+                        logger.info("fixed share: archive %s %d-%d had no token weight at settlement (%s); "
+                                    "left out", task_id, work, entry, doc.get("token_weight"))
+                    continue
+                tokens = doc.get("tokens_by_hotkey")
+                if isinstance(tokens, Mapping) and tokens:
+                    legacy.append((work, entry, tokens))
+            if not legacy:
                 continue
             job_id = getattr(declared[task_id], "job_id", None)
             job = await jobs(job_id) if job_id else None
             checkpoint = None if job is None else checkpoint_key(job.checkpoint_repo, job.checkpoint_revision)
             weight = None if checkpoint is None else table.weights.get(checkpoint)
             if weight is None:
-                logger.error("fixed share: task %s (checkpoint %s) has no token weight in table v%d; its tokens "
-                             "are left out of the split", task_id, checkpoint, table.version)
+                logger.error("fixed share: task %s (checkpoint %s) has no token weight in table v%d; its %d archive(s) "
+                             "without frozen weights are left out of the split", task_id, checkpoint,
+                             table.version, len(legacy))
                 continue
-            for entry, tokens in entered:
-                into = weighted.setdefault(int(entry), {})
-                for hotkey, count in tokens.items():
-                    if (isinstance(count, bool) or not isinstance(count, (int, float)) or not math.isfinite(count)
-                            or count <= 0):
-                        continue
-                    into[str(hotkey)] = into.get(str(hotkey), 0.0) + float(count) * float(weight)
+            logger.warning("fixed share: task %s has %d archive(s) written before frozen weights; weighed at %.2f "
+                           "from table v%d", task_id, len(legacy), weight, table.version)
+            for _work, entry, tokens in legacy:
+                add(entry, tokens, float(weight))
         docs = []
         for entry in sorted(weighted):
             total = math.fsum(weighted[entry].values())

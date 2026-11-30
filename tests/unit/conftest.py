@@ -97,3 +97,15 @@ def _no_token_weight_writes(monkeypatch):
         raise RuntimeError("token weight table not reachable from unit tests")
 
     monkeypatch.setattr(service, "_ensure_token_weight", ensure)
+
+
+@pytest.fixture(autouse=True)
+def _no_token_weight_reads_at_settlement(monkeypatch):
+    """A settler wired by the validator freezes its job's weight from the published table: never the real one in a
+    unit test (a test that wants a table passes its own ``token_weights``)."""
+    import reliquary.validator.corpus_period_settlement as settlement
+
+    async def unreadable():
+        raise RuntimeError("token weight table not reachable from unit tests")
+
+    monkeypatch.setattr(settlement, "_read_token_weights", unreadable)

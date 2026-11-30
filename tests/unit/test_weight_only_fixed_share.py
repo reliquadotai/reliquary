@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import struct
+import sys
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -197,8 +198,9 @@ async def test_unpaid_share_with_fixed_share():
 PERIODS = {"t1": {"alice": 0.7, "5FReader": 0.6}}
 
 
-async def _submitted(monkeypatch, *, activation, epoch=1_000):
-    """The vector ``submit_once`` sets with the fixed share's activation block at ``activation``."""
+async def _submitted(monkeypatch, *, activation, epoch=1_000, payout=None, tiers=(), docs=None, table=TABLE):
+    """The vector ``submit_once`` sets with the fixed share's activation block at ``activation``. ``docs``: the
+    period archives the real split reads (None: the split is empty)."""
     import reliquary.constants as C
     import reliquary.validator.weight_only as wov_mod
 
@@ -210,13 +212,15 @@ async def _submitted(monkeypatch, *, activation, epoch=1_000):
         return True
 
     async def periods(declared, **kw):
-        return PERIODS
+        return sys.modules[__name__].PERIODS
 
     async def no_table(**kw):
         raise AssertionError("off, the token weight table is never read")
 
     monkeypatch.setattr(C, "FIXED_SHARE_ACTIVATION_BLOCK", activation)
     monkeypatch.setattr(C, "UID_BURN", None)
+    monkeypatch.setattr(C, "PAYOUT_HOTKEY", payout)
+    monkeypatch.setattr(C, "PAYOUT_TIERS", tiers)
     monkeypatch.setattr(wov_mod.storage, "list_task_ids", AsyncMock(return_value=[]))
     monkeypatch.setattr(wov_mod, "read_registry", AsyncMock(return_value=(declared, "etag")))
     monkeypatch.setattr(wov_mod.chain, "get_subtensor", AsyncMock(return_value=object()))
@@ -227,11 +231,18 @@ async def _submitted(monkeypatch, *, activation, epoch=1_000):
     from reliquary.infrastructure import task_registry_store
 
     monkeypatch.setattr(task_registry_store, "read_token_weights",
-                        no_table if activation is None or epoch < activation else AsyncMock(return_value=TABLE))
+                        no_table if activation is None or epoch < activation else AsyncMock(return_value=table))
     monkeypatch.setattr("reliquary.validator.corpus_period_settlement._drand_genesis", lambda: GENESIS)
     wov = WeightOnlyValidator(wallet=_FakeWallet(), netuid=81)
     monkeypatch.setattr(wov, "_period_weights", periods, raising=False)
-    monkeypatch.setattr(wov, "_fixed_share_split", AsyncMock(return_value=[]), raising=False)
+    if docs is None:
+        monkeypatch.setattr(wov, "_fixed_share_split", AsyncMock(return_value=[]), raising=False)
+    else:
+        from reliquary.infrastructure import corpus_job_store, corpus_period_store
+
+        monkeypatch.setattr(corpus_period_store, "R2PeriodArchives", lambda: _Archives(docs))
+        monkeypatch.setattr(corpus_job_store, "read_job", AsyncMock(side_effect=lambda job_id: (JOBS.get(job_id), None)))
+        monkeypatch.setattr(wov_mod, "time", SimpleNamespace(time=lambda: NOW))
     wov._active_submit_epoch = epoch
     assert await wov.submit_once() is True
     return captured
@@ -254,6 +265,95 @@ async def test_off_the_submitted_vector_is_todays_bit_for_bit(monkeypatch, tmp_p
     assert on[10] == pytest.approx(0.7 / 1.3 * 0.9) and on[42] == pytest.approx(0.1)
     listed = json.loads((tmp_path / "weight-overflow" / "1000.json").read_text())
     assert listed["pool_share"] == pytest.approx(0.4)
+
+
+def _todays_rule(tasks, *, collector_fraction=0.0):
+    """A frozen copy of the vector before the fixed share (#598 included): the tasks rescaled to 1.0 when over it,
+    the collector its fraction of 1 - the registered total, the owner's UID the rest."""
+    total = sum(tasks.values())
+    if total > 1.0:
+        tasks = {hk: v / total for hk, v in tasks.items()}
+    uid_of = {"alice": 10, "5FReader": 237}
+    vector, registered = {}, 0.0
+    for hk, w in tasks.items():
+        vector[uid_of[hk]] = vector.get(uid_of[hk], 0.0) + w
+        registered += w
+    burn = max(0.0, 1.0 - registered)
+    payout = 0.0
+    if burn > 0:
+        if collector_fraction:
+            payout = burn * collector_fraction
+            vector[77] = payout
+        if burn - payout > 0:
+            vector[42] = burn - payout
+    return vector
+
+
+async def test_off_with_a_collector_tier_the_vector_is_598s_bit_for_bit(monkeypatch, tmp_path):
+    monkeypatch.setenv("RELIQUARY_STATE_DIR", str(tmp_path))
+    tasks = {"alice": 0.35, "5FReader": 0.2}
+    monkeypatch.setattr(sys.modules[__name__], "PERIODS", {"t1": tasks})
+    expected = _todays_rule(tasks, collector_fraction=0.5)
+    assert set(expected) == {10, 237, 77, 42}
+    for activation, epoch in ((None, 1_000), (5_000, 4_999)):
+        got = await _submitted(monkeypatch, activation=activation, epoch=epoch, payout=COLLECTOR,
+                               tiers=((1_000, 0.5),))
+        assert list(got) == list(expected)
+        assert [struct.pack("<d", got[u]) for u in got] == [struct.pack("<d", expected[u]) for u in expected]
+
+
+def _frozen(tokens, weight, checkpoint=SMALL, version=2):
+    return {"tokens_by_hotkey": dict(tokens),
+            "token_weight": {"checkpoint": checkpoint, "weight": weight, "table_version": version},
+            **({} if weight is None else {"weighted_tokens_by_hotkey": {hk: v * weight for hk, v in tokens.items()}})}
+
+
+async def test_on_submit_once_pays_the_split_of_the_archives(monkeypatch, tmp_path):
+    monkeypatch.setenv("RELIQUARY_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(sys.modules[__name__], "PERIODS", {"t1": {"alice": 0.3}})
+    docs = {("t1", 9, CURRENT): _frozen({"alice": 100, "5FReader": 300}, 0.4),
+            ("t1", 8, CURRENT - 1): _frozen({"5FReader": 50}, 0.4)}
+    got = await _submitted(monkeypatch, activation=1_000, epoch=1_000, payout=COLLECTOR, tiers=((1_000, 0.5),),
+                           docs=docs)
+    a = cp.PERIOD_ALPHA
+    alice = 0.10 * 0.25 * a
+    reader = 0.10 * 0.75 * a + 0.10 * a * (1 - a)
+    assert got[10] == pytest.approx(0.3 + alice) and got[237] == pytest.approx(reader)
+    # The collector takes half of 1 - 0.10 - 0.3; the burn the rest, the fixed share's unpaid part included.
+    assert got[77] == pytest.approx(0.3)
+    assert got[42] == pytest.approx(1.0 - 0.3 - alice - reader - 0.3)
+    assert sum(got.values()) == pytest.approx(1.0, abs=1e-15)
+
+
+async def test_a_later_table_change_does_not_alter_a_frozen_archives_split():
+    declared = {"small": _task("job-small"), "big": _task("job-big")}
+    docs = {("small", 1, CURRENT): _frozen({"a": 100}, 0.4), ("big", 1, CURRENT): _frozen({"b": 40}, 1.0, REF),
+            ("big", 2, CURRENT - 1): _frozen({"c": 10**6}, None, REF)}
+
+    async def no_jobs(job_id):
+        raise AssertionError("a frozen archive never reads its job")
+
+    async def split(table):
+        return await WeightOnlyValidator._fixed_share_split(declared, share=0.10, table=table,
+                                                            archives=_Archives(docs), jobs=no_jobs, now=NOW,
+                                                            genesis=GENESIS)
+
+    before = await split(TABLE)
+    remeasured = with_weight(TABLE, SMALL, 0.9)
+    assert await split(remeasured) == before == await split(TokenWeights())
+    # a: 100 x 0.4 = 40, b: 40 x 1.0 = 40; c had no weight at settlement and counts nothing.
+    assert before == [{"entry_period": CURRENT, "rewards_by_hotkey": {"a": pytest.approx(0.05),
+                                                                      "b": pytest.approx(0.05)}}]
+
+
+async def test_an_archive_from_before_frozen_weights_is_weighed_now_and_logged():
+    declared = {"small": _task("job-small")}
+    docs = {("small", 1, CURRENT): {"tokens_by_hotkey": {"a": 10}}}
+    with patch("reliquary.validator.weight_only.logger") as logger:
+        split = await _split(declared, docs)
+    assert split == [{"entry_period": CURRENT, "rewards_by_hotkey": {"a": pytest.approx(0.10)}}]
+    warned = " ".join(str(c.args[0]) % c.args[1:] for c in logger.warning.call_args_list)
+    assert "before frozen weights" in warned
 
 
 def test_the_shipped_fixed_share_is_off_and_ten_percent():

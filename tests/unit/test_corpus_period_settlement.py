@@ -397,3 +397,67 @@ def test_pending_written_by_older_binary_has_no_key():
     asyncio.run(settler(records, archives, at(15)).settle_once())
     doc = next(iter(archives.docs.values()))
     assert "tokens_by_hotkey" not in doc and doc["tokens"] == 10
+
+
+# -- the fixed share's inputs, frozen at settlement (ruling R24) ------------------------------------
+
+
+_CHECKPOINT = "Org/Model-9B@" + "e" * 40
+
+
+def _weighed_settler(records, archives, now, table):
+    async def read():
+        if isinstance(table, Exception):
+            raise table
+        return table
+
+    return CorpusPeriodSettler(task_id="eval-x", job_id="eval-x", cap=0.1, records=records, archives=archives,
+                               oldest_pending=lambda: None, genesis=lambda: GENESIS, clock=lambda: now,
+                               checkpoint=_CHECKPOINT, token_weights=read)
+
+
+def _weights(**entries):
+    from reliquary.shared.token_weights import TokenWeights, with_weight
+
+    table = with_weight(TokenWeights(), "Qwen/Qwen3.8-27B-FP8@" + "a" * 40, 1.0, reference=True)
+    for checkpoint, weight in entries.items():
+        table = with_weight(table, checkpoint, weight)
+    return table
+
+
+def test_archive_freezes_its_weighted_tokens_and_the_weight_used():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": verdict("a", "h1", 100, at(3)), "b": verdict("b", "h2", 60, at(3))}
+    asyncio.run(_weighed_settler(records, archives, at(9), _weights(**{_CHECKPOINT: 0.35})).settle_once())
+    doc = next(iter(archives.docs.values()))
+    assert doc["token_weight"] == {"checkpoint": _CHECKPOINT, "weight": 0.35, "table_version": 2}
+    assert doc["weighted_tokens_by_hotkey"] == {"h1": pytest.approx(35.0), "h2": pytest.approx(21.0)}
+    assert doc["tokens_by_hotkey"] == {"h1": 100, "h2": 60}
+
+
+def test_a_checkpoint_without_a_table_entry_freezes_no_weighted_tokens():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": verdict("a", "h1", 100, at(3))}
+    asyncio.run(_weighed_settler(records, archives, at(9), _weights()).settle_once())
+    doc = next(iter(archives.docs.values()))
+    assert doc["token_weight"] == {"checkpoint": _CHECKPOINT, "weight": None, "table_version": 1}
+    assert "weighted_tokens_by_hotkey" not in doc
+
+
+def test_an_unreadable_table_settles_the_archive_with_tokens_only():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": verdict("a", "h1", 100, at(3))}
+    asyncio.run(_weighed_settler(records, archives, at(9), ConnectionError("r2")).settle_once())
+    doc = next(iter(archives.docs.values()))
+    assert "token_weight" not in doc and "weighted_tokens_by_hotkey" not in doc and doc["tokens_by_hotkey"]
+
+
+def test_the_frozen_weight_is_the_pendings_not_the_table_at_archive_time():
+    # The archive write fails once; the table changes before the retry: the pending's weight is the one written.
+    records, archives = Records(), Archives(fail_once=True)
+    records.verdicts = {"a": verdict("a", "h1", 10, at(2))}
+    with pytest.raises(ConnectionError):
+        asyncio.run(_weighed_settler(records, archives, at(9), _weights(**{_CHECKPOINT: 0.35})).settle_once())
+    asyncio.run(_weighed_settler(records, archives, at(15), _weights(**{_CHECKPOINT: 0.9})).settle_once())
+    doc = next(iter(archives.docs.values()))
+    assert doc["token_weight"]["weight"] == 0.35 and doc["weighted_tokens_by_hotkey"] == {"h1": pytest.approx(3.5)}

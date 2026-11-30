@@ -112,6 +112,34 @@ planned tiers are 1 %, 10 %, 50 % and 100 %.
 - The collector's hotkey and its policy (what it keeps, burns and pays) are
   published before any tier above 1 %.
 
+### The fixed share
+
+A fixed share of the miners' emission (`FIXED_SHARE`, 10 %) goes to hotkeys in
+proportion to their weighted output tokens (design 2026-11-29, section 8). It
+is off until `FIXED_SHARE_ACTIVATION_BLOCK` is set in `reliquary/constants.py`,
+and that ships the way a collector tier does: in a release at least two tempos
+ahead of its block. Once it is on:
+
+- The tasks are clamped to 1 − `FIXED_SHARE`, and the fixed share itself is
+  never clamped. The collector's tier applies to 1 − `FIXED_SHARE` − the
+  tasks' total. A period with no tokens burns its share.
+- Each period archive freezes its inputs when it settles:
+  `weighted_tokens_by_hotkey` (tokens × the token weight at settlement), and
+  `token_weight` (the `checkpoint`, the `weight` and the `table_version`). The
+  weight setter splits from those frozen values. It never re-weighs a settled
+  archive from today's table. Only archives written before the key existed are
+  weighed from the current table, and the weight setter logs a warning when it
+  does. An archive whose checkpoint had no table entry at settlement counts
+  nothing.
+- Change the token weight table (`reliquary/tasks/token_weights.json`:
+  `scripts/token_weight_bench.py --publish`, or the admin's fallback for a new
+  checkpoint) outside the weight submit window, the last
+  `EPOCH_SUBMIT_LEAD_BLOCKS` blocks of an epoch. A change inside the window
+  can reach some settlers before others for one period.
+- What the clamp cuts from each hotkey is paid by hand. The weight setter
+  writes it per epoch to `$RELIQUARY_STATE_DIR/weight-overflow/<epoch block>.json`
+  (pool share and alpha) and logs it at WARNING.
+
 ### What goes in `.env`
 
 The example file is annotated. The required keys:
