@@ -198,7 +198,8 @@ async def test_unpaid_share_with_fixed_share():
 PERIODS = {"t1": {"alice": 0.7, "5FReader": 0.6}}
 
 
-async def _submitted(monkeypatch, *, activation, epoch=1_000, payout=None, tiers=(), docs=None, table=TABLE):
+async def _submitted(monkeypatch, *, activation, epoch=1_000, payout=None, tiers=(), docs=None, table=TABLE,
+                     table_reader=None):
     """The vector ``submit_once`` sets with the fixed share's activation block at ``activation``. ``docs``: the
     period archives the real split reads (None: the split is empty)."""
     import reliquary.constants as C
@@ -231,7 +232,8 @@ async def _submitted(monkeypatch, *, activation, epoch=1_000, payout=None, tiers
     from reliquary.infrastructure import task_registry_store
 
     monkeypatch.setattr(task_registry_store, "read_token_weights",
-                        no_table if activation is None or epoch < activation else AsyncMock(return_value=table))
+                        no_table if activation is None or epoch < activation
+                        else table_reader or AsyncMock(return_value=table))
     monkeypatch.setattr("reliquary.validator.corpus_period_settlement._drand_genesis", lambda: GENESIS)
     wov = WeightOnlyValidator(wallet=_FakeWallet(), netuid=81)
     monkeypatch.setattr(wov, "_period_weights", periods, raising=False)
@@ -363,3 +365,99 @@ def test_the_shipped_fixed_share_is_off_and_ten_percent():
     assert C.fixed_share_at(None, 10**9) == 0.0
     assert C.fixed_share_at(1_000, 999) == 0.0 and C.fixed_share_at(1_000, 1_000) == 0.10
     assert C.fixed_share_at(1_000, None) == 0.0
+
+
+# -- the fix wave: lazy table, no epoch, markers ------------------------------------------
+
+
+async def test_the_table_is_read_only_for_an_archive_without_frozen_weights():
+    declared = {"small": _task("job-small"), "big": _task("job-big")}
+    frozen = {("small", 1, CURRENT): _frozen({"a": 100}, 0.4)}
+    reads = []
+
+    async def reader():
+        reads.append(1)
+        return TABLE
+
+    split = await WeightOnlyValidator._fixed_share_split(declared, share=0.10, table=reader,
+                                                         archives=_Archives(frozen), jobs=_jobs, now=NOW,
+                                                         genesis=GENESIS)
+    assert reads == [] and split[0]["rewards_by_hotkey"] == {"a": pytest.approx(0.10)}
+    # Two tasks with archives from before the key: one read.
+    legacy = {**frozen, ("small", 2, CURRENT): {"tokens_by_hotkey": {"b": 100}},
+              ("big", 2, CURRENT): {"tokens_by_hotkey": {"c": 40}}}
+    await WeightOnlyValidator._fixed_share_split(declared, share=0.10, table=reader, archives=_Archives(legacy),
+                                                 jobs=_jobs, now=NOW, genesis=GENESIS)
+    assert reads == [1]
+
+
+async def test_on_with_frozen_archives_the_weight_setter_never_reads_the_table(monkeypatch, tmp_path):
+    monkeypatch.setenv("RELIQUARY_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(sys.modules[__name__], "PERIODS", {"t1": {"alice": 0.3}})
+    docs = {("t1", 9, CURRENT): _frozen({"alice": 100, "5FReader": 300}, 0.4)}
+
+    async def unreadable(**kw):
+        raise OSError("the table is unreachable")
+
+    got = await _submitted(monkeypatch, activation=1_000, epoch=1_000, docs=docs, table_reader=unreadable)
+    assert got[237] == pytest.approx(0.10 * 0.75 * cp.PERIOD_ALPHA)
+
+
+async def test_no_epoch_id_with_an_activation_block_abstains(monkeypatch):
+    import reliquary.constants as C
+    import reliquary.validator.weight_only as wov_mod
+
+    registry = AsyncMock(side_effect=OSError("the registry, read after the guard"))
+    monkeypatch.setattr(wov_mod, "read_registry", registry)
+    monkeypatch.setattr(C, "FIXED_SHARE_ACTIVATION_BLOCK", 5_000)
+    wov = WeightOnlyValidator(wallet=_FakeWallet(), netuid=81)
+    assert wov._active_submit_epoch is None
+    assert await wov.submit_once() is False and registry.await_count == 0
+    # With an epoch, or with no activation block, it goes on (to the registry read).
+    assert await wov.submit_once(epoch_id=6_000) is False and registry.await_count == 1
+    monkeypatch.setattr(C, "FIXED_SHARE_ACTIVATION_BLOCK", None)
+    assert await wov.submit_once() is False and registry.await_count == 2
+
+
+async def test_an_active_epoch_without_a_new_vector_leaves_a_marker(monkeypatch, tmp_path):
+    import asyncio
+
+    import reliquary.constants as C
+    import reliquary.validator.weight_only as wov_mod
+
+    monkeypatch.setenv("RELIQUARY_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(C, "FIXED_SHARE_ACTIVATION_BLOCK", 1_000)
+    blocks = iter([900, 1_900])
+
+    async def current_block(_subtensor):
+        try:
+            return next(blocks)
+        except StopIteration:
+            raise asyncio.CancelledError from None
+
+    monkeypatch.setattr(wov_mod.chain, "get_subtensor", AsyncMock(return_value=object()))
+    monkeypatch.setattr(wov_mod.chain, "close_subtensor", AsyncMock(return_value=None))
+    monkeypatch.setattr(wov_mod.chain, "get_current_block", current_block)
+    monkeypatch.setattr(wov_mod.chain, "blocks_until_next_epoch", AsyncMock(return_value=10))
+    monkeypatch.setattr("reliquary.signer.backend.weights_submission_wait_blocks", AsyncMock(return_value=0))
+    monkeypatch.setattr(wov_mod.asyncio, "sleep", AsyncMock(return_value=None))
+    outcomes = iter([False, RuntimeError("chain down")])
+
+    async def submit_once():
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    wov = WeightOnlyValidator(wallet=_FakeWallet(), netuid=81)
+    monkeypatch.setattr(wov, "submit_once", submit_once)
+    monkeypatch.setattr(wov_mod.time, "time", lambda: NOW)
+    monkeypatch.setattr("reliquary.validator.corpus_period_settlement._drand_genesis", lambda: GENESIS)
+    with pytest.raises(asyncio.CancelledError):
+        await wov.run()
+    # Epoch 910 is before the activation block: no marker. Epoch 1910 abstained, then failed: one marker.
+    directory = tmp_path / "weight-overflow"
+    assert sorted(p.name for p in directory.iterdir()) == ["1910.json"]
+    marker = json.loads((directory / "1910.json").read_text())
+    assert marker == {"epoch_block": 1_910, "submitted": False, "previous_vector_stands": True,
+                      "weight_period": CURRENT}

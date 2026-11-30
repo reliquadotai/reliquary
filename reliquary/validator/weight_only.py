@@ -161,7 +161,12 @@ class WeightOnlyValidator:
                         continue
 
                     self._active_submit_epoch = current_epoch_id
-                    submitted = await self.submit_once()
+                    submitted = False
+                    try:
+                        submitted = await self.submit_once()
+                    finally:
+                        if not submitted:
+                            self._record_no_new_vector(current_epoch_id)
                     self._last_submit_epoch = current_epoch_id
                     self._bootstrap_pending = False
                     logger.info(
@@ -205,6 +210,17 @@ class WeightOnlyValidator:
         connection cannot stall a submission. We open many of these per
         day (one per epoch), and ``initialize`` is cheap (~0.5s).
         """
+        from reliquary.constants import FIXED_SHARE_ACTIVATION_BLOCK as _fixed_from
+        from reliquary.constants import fixed_share_at
+
+        # The epoch the weights are for (``run`` sets it): the fixed share is on from its activation block.
+        epoch_block = epoch_id if epoch_id is not None else getattr(self, "_active_submit_epoch", None)
+        if epoch_block is None and _fixed_from is not None:
+            # Without an epoch the share would be off while #598's collector tier reads the metagraph block, so the
+            # collector could take the fixed share's 10 %: a vector no other validator sets. Never submitted.
+            logger.error("No epoch id: cannot tell whether the fixed share (from block %d) is on; abstaining",
+                         _fixed_from)
+            return False
         try:
             declared, _ = await read_registry()
         except Exception:
@@ -268,13 +284,9 @@ class WeightOnlyValidator:
             # Never submit a vector reconstructed from partially read history.
             logger.exception("Archive read failed; abstaining from this epoch")
             return False
-        from reliquary.constants import FIXED_SHARE_ACTIVATION_BLOCK as _fixed_from
-        from reliquary.constants import fixed_share_at
-
-        # The epoch the weights are for (``run`` sets it): the fixed share is on from its activation block.
-        epoch_block = epoch_id if epoch_id is not None else getattr(self, "_active_submit_epoch", None)
         fixed_share = fixed_share_at(_fixed_from, epoch_block)
         fixed: dict[str, float] = {}
+        weight_period = None
         try:
             if fixed_share <= 0.0:
                 periods = await self._period_weights(declared)
@@ -287,9 +299,11 @@ class WeightOnlyValidator:
                 # One instant and one read of each archive for the task pay and the fixed share.
                 period_archives, now, genesis = _ReadOnce(R2PeriodArchives()), time.time(), _drand_genesis()
                 periods = await self._period_weights(declared, archives=period_archives, now=now, genesis=genesis)
-                split = await self._fixed_share_split(declared, share=fixed_share, table=await read_token_weights(),
+                # The table is read only if an archive predates frozen weights.
+                split = await self._fixed_share_split(declared, share=fixed_share, table=read_token_weights,
                                                       archives=period_archives, now=now, genesis=genesis)
-                fixed = cp.replay(split, cp.period_of(now, genesis))
+                weight_period = cp.period_of(now, genesis)
+                fixed = cp.replay(split, weight_period)
         except Exception:
             # A period task's pay unreadable: a vector without it would hand its
             # share to nobody this epoch and look confident doing so.
@@ -357,9 +371,10 @@ class WeightOnlyValidator:
                     submitted = await self._submit_weights(subtensor, miner_weights)
             finally:
                 self._active_submit_epoch = previous_epoch
-            if fixed_share > 0.0 and overflow:
+            if fixed_share > 0.0:
                 try:
-                    await self._record_overflow(subtensor, epoch_block, overflow, submitted=submitted)
+                    await self._record_overflow(subtensor, epoch_block, overflow, submitted=submitted,
+                                                weight_period=weight_period)
                 except Exception:  # the weights are set: never retried for the list
                     logger.exception("overflow list of epoch %s not recorded", epoch_block)
         finally:
@@ -368,13 +383,14 @@ class WeightOnlyValidator:
 
     @staticmethod
     async def _record_overflow(subtensor, epoch_block: int | None, overflow: Mapping[str, float], *,
-                               submitted: bool) -> str | None:
+                               submitted: bool, weight_period: int | None = None) -> str | None:
         """The manual payout list of one epoch: per hotkey, what the clamp to 1 - FIXED_SHARE cut from its
         tasks' weight (pool share), and that in alpha at the miners' current emission per epoch (None when the
         chain read fails). Written to ``$RELIQUARY_STATE_DIR/weight-overflow/<epoch block>.json`` when the
-        weights were submitted, logged either way. The path, or None."""
+        weights were submitted (an empty list too: every active epoch has its file), logged either way.
+        ``weight_period``: the period the weights replayed (``ledger reconcile`` keys the cut by it). The path,
+        or None."""
         import json
-        import os
 
         from reliquary.constants import BLOCK_TIME_SECONDS
         from reliquary.validator import corpus_periods as cp
@@ -387,11 +403,21 @@ class WeightOnlyValidator:
             logger.warning("overflow: the miners' emission is unreadable (%r); alpha left out", exc)
         cut = {hk: {"pool_share": v, "alpha": None if per_epoch is None else v * per_epoch}
                for hk, v in sorted(overflow.items()) if v > 0}
-        document = {"epoch_block": epoch_block, "submitted": submitted, "miner_alpha_per_epoch": per_epoch,
+        document = {"epoch_block": epoch_block, "submitted": submitted, "weight_period": weight_period,
+                    "miner_alpha_per_epoch": per_epoch,
                     "pool_share": math.fsum(c["pool_share"] for c in cut.values()), "hotkeys": cut}
-        logger.warning("overflow (manual payout) epoch %s: %s", epoch_block, json.dumps(document, sort_keys=True))
+        if cut:
+            logger.warning("overflow (manual payout) epoch %s: %s", epoch_block,
+                           json.dumps(document, sort_keys=True))
         if not submitted or epoch_block is None:
             return None
+        return WeightOnlyValidator._write_overflow_file(epoch_block, document)
+
+    @staticmethod
+    def _write_overflow_file(epoch_block: int, document: Mapping) -> str | None:
+        import json
+        import os
+
         directory = os.path.join(os.environ.get("RELIQUARY_STATE_DIR", "/root/reliquary/state"), "weight-overflow")
         try:
             os.makedirs(directory, exist_ok=True)
@@ -403,6 +429,27 @@ class WeightOnlyValidator:
             logger.error("overflow list of epoch %s not written: %r", epoch_block, exc)
             return None
         return path
+
+    @staticmethod
+    def _record_no_new_vector(epoch_block: int) -> str | None:
+        """An epoch whose weight-set abstained or failed, with the fixed share on: a marker in the overflow list
+        that this validator's previous vector stands, so its last list still holds for this epoch
+        (``ledger.reconcile.load_overflow`` carries it forward). Never raises."""
+        from reliquary.constants import FIXED_SHARE_ACTIVATION_BLOCK as _fixed_from
+        from reliquary.constants import fixed_share_at
+        from reliquary.validator import corpus_periods as cp
+        from reliquary.validator.corpus_period_settlement import _drand_genesis
+
+        try:
+            if fixed_share_at(_fixed_from, epoch_block) <= 0.0:
+                return None
+            document = {"epoch_block": int(epoch_block), "submitted": False, "previous_vector_stands": True,
+                        "weight_period": cp.period_of(time.time(), _drand_genesis())}
+            logger.warning("overflow: no new vector for epoch %s; the previous one stands", epoch_block)
+            return WeightOnlyValidator._write_overflow_file(int(epoch_block), document)
+        except Exception:  # noqa: BLE001 -- a marker never stops the loop
+            logger.exception("overflow marker of epoch %s not written", epoch_block)
+            return None
 
     @staticmethod
     def _validated_service_archives(archives: list[dict], declared: Mapping[str, Any], *,
@@ -579,14 +626,17 @@ class WeightOnlyValidator:
         return weights
 
     @staticmethod
-    async def _entered_archives(archives, task_id: str, current: int, *, keep=None) -> list[tuple[int, int, Mapping]]:
+    async def _entered_archives(archives, task_id: str, current: int, *, keep=None,
+                                depth: int | None = None) -> list[tuple[int, int, Mapping]]:
         """``(work, entry, document)`` of each of the task's period archives entered within the replay depth
-        (and passing ``keep(work, entry)``), those another archive replaces left out. Unreadable raises."""
+        (``depth`` periods back, default ``REPLAY_DEPTH``) and passing ``keep(work, entry)``, those another
+        archive replaces left out. Unreadable raises."""
         from reliquary.validator import corpus_periods as cp
 
+        depth = cp.REPLAY_DEPTH if depth is None else int(depth)
         listed = await archives.list(task_id)
         keys = [(work, entry) for work, entry in listed
-                if 0 <= current - entry <= cp.REPLAY_DEPTH and (keep is None or keep(work, entry))]
+                if 0 <= current - entry <= depth and (keep is None or keep(work, entry))]
         # A key that may have been replaced: an earlier entry of its work
         # period exists. Those earlier archives are read to find out.
         entries_of: dict[int, list[int]] = {}
@@ -615,7 +665,7 @@ class WeightOnlyValidator:
     @staticmethod
     async def _fixed_share_split(declared: Mapping[str, Any], *, share: float, table, archives=None,
                                  jobs=None, now: float | None = None,
-                                 genesis: float | None = None) -> list[dict]:
+                                 genesis: float | None = None, depth: int | None = None) -> list[dict]:
         """The fixed share of each period within the replay depth, as archives ``cp.replay`` pays:
         ``{"entry_period", "rewards_by_hotkey"}``, ``share`` split by the weighted tokens of every period task's
         archives entered in that period (a record counts once its archive settles, after its audit hold), on
@@ -627,7 +677,9 @@ class WeightOnlyValidator:
         before the key existed is weighed now: ``tokens_by_hotkey`` x its job's checkpoint
         (``checkpoint_repo@checkpoint_revision``) in the published ``table``, logged; no Hub read, no formula, and
         a task with no job or an unweighed checkpoint is left out, logged. ``jobs(job_id)`` reads a job (default:
-        the job store)."""
+        the job store). ``table`` is the table, or an async reader of it, called only when such an archive is
+        found (once). ``depth``: how many periods back (default ``REPLAY_DEPTH``; ``ledger report`` reads a
+        whole window)."""
         from reliquary.shared.token_weights import checkpoint_key
         from reliquary.validator import corpus_periods as cp
 
@@ -659,7 +711,8 @@ class WeightOnlyValidator:
 
         for task_id in tasks:
             legacy = []
-            for work, entry, doc in await WeightOnlyValidator._entered_archives(archives, task_id, current):
+            for work, entry, doc in await WeightOnlyValidator._entered_archives(archives, task_id, current,
+                                                                                depth=depth):
                 if "token_weight" in doc:
                     frozen = doc.get("weighted_tokens_by_hotkey")
                     if isinstance(frozen, Mapping):
@@ -673,6 +726,8 @@ class WeightOnlyValidator:
                     legacy.append((work, entry, tokens))
             if not legacy:
                 continue
+            if callable(table):
+                table = await table()
             job_id = getattr(declared[task_id], "job_id", None)
             job = await jobs(job_id) if job_id else None
             checkpoint = None if job is None else checkpoint_key(job.checkpoint_repo, job.checkpoint_revision)
