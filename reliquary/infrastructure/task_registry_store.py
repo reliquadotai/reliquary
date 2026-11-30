@@ -349,12 +349,14 @@ async def set_token_weight(checkpoint: str, weight: float, *, reference: bool = 
     raise RegistryConflict(f"token weight table kept changing under us after {attempts} attempts")
 
 
-async def ensure_token_weight(checkpoint: str, *, estimate, attempts: int = 5, **client_kwargs) -> float:
+async def ensure_token_weight(checkpoint: str, *, estimate, attempts: int = 5, **client_kwargs) -> float | None:
     """``checkpoint``'s weight in the published table, its formula fallback written (flagged) first when the table
-    has none (``shared.token_weights.with_fallback``), re-applied against the winner of a lost race.
+    has none (``shared.token_weights.with_fallback``), re-applied against the winner of a lost race. None: its
+    class gets no fallback, so it is listed ``needs_measure`` with no weight (its tokens count once measured).
 
-    ``estimate(checkpoint)`` gives the fallback (``admin.token_weight_fallback``: ``.weight``, ``.needs_measure``);
-    it reads the Hub, so it runs in a worker thread, once, and only when the table lacks the checkpoint."""
+    ``estimate(checkpoint)`` gives the fallback (``admin.token_weight_fallback``: ``.weight``, None for none); it
+    reads the Hub, so it runs in a worker thread, once, and only when the table neither weighs nor lists the
+    checkpoint. A failing estimate raises and writes nothing."""
     from botocore.exceptions import ClientError
 
     found = None
@@ -362,15 +364,17 @@ async def ensure_token_weight(checkpoint: str, *, estimate, attempts: int = 5, *
         table, etag = await _read_token_weights_object(**client_kwargs)
         if checkpoint in table.weights:
             return table.weights[checkpoint]
+        if checkpoint in table.needs_measure:
+            return None
         if found is None:
             found = await asyncio.to_thread(estimate, checkpoint)
-        updated = with_fallback(table, checkpoint, found.weight, needs_measure=found.needs_measure)
+        updated = with_fallback(table, checkpoint, found.weight)
         try:
             await _write_token_weights_object(updated, table, etag, **client_kwargs)
-            if found.needs_measure:
-                logger.warning("token weight of %s written at the fallback cap %.2f: measure it", checkpoint,
-                               found.weight)
-            return updated.weights[checkpoint]
+            if found.weight is None:
+                logger.warning("token weight of %s: no fallback for class %s; listed needs_measure, its tokens "
+                               "count once the bench measures it", checkpoint, found.architecture)
+            return found.weight
         except ClientError as exc:
             if _error_code(exc) not in _CONFLICT_CODES:
                 raise

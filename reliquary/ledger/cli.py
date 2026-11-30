@@ -264,7 +264,8 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
                                        lag_epochs=lag, tolerance=tolerance, min_alpha=min_alpha,
                                        earliest_entry=first_work, exclude_tasks=collector_tasks,
                                        exclude_hotkeys=[collector_hotkey] if collector_hotkey else [],
-                                       fixed_share_from_block=activation, cuts=cuts)
+                                       fixed_share_from_block=activation, cuts=cuts,
+                                       epoch_blocks=int(meta.get("tempo", 360)) + 1)
             reconciliation["fixed_share"] = fixed_note
     finally:
         if subtensor is not None:

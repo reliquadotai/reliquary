@@ -2984,8 +2984,9 @@ def token_weights_set_fallback(
 
     For a job the admin order route did not create (``reliquary jobs create``, internal jobs, CLI base orders):
     without a table entry its archives freeze no weight and its tokens never count in the fixed share. The
-    fallback is active parameters / 27e9 from its config, bounded by its weights' total size, capped at 1.0
-    (flagged needs_measure above it). A measure (scripts/token_weight_bench.py --publish) replaces it."""
+    fallback is given to a dense class only: the parameters in its safetensors headers / 27e9, capped at 1.0. Any
+    other class is listed needs_measure with no weight. A measure (scripts/token_weight_bench.py --publish)
+    replaces either."""
     from reliquary.admin.token_weight_fallback import hub_estimate
     from reliquary.infrastructure.task_registry_store import ensure_token_weight, read_token_weights
     from reliquary.shared.task_registry import RegistryError
@@ -3005,10 +3006,12 @@ def token_weights_set_fallback(
     except (OSError, ValueError, RegistryError) as exc:
         typer.echo(f"error: {checkpoint}: no fallback written: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    flags = [name for name, keys in (("fallback", table.fallback), ("needs_measure", table.needs_measure))
-             if checkpoint in keys]
-    typer.echo(f"{checkpoint}: weight {weight:.2f} (table v{table.version}"
-               f"{''.join(', ' + flag for flag in flags) or ', measured'})")
+    if weight is None:
+        typer.echo(f"{checkpoint}: no weight, needs_measure (table v{table.version}): its class gets no fallback; "
+                   "measure it with scripts/token_weight_bench.py --publish")
+        return
+    kind = "fallback" if checkpoint in table.fallback else "measured"
+    typer.echo(f"{checkpoint}: weight {weight:.2f} (table v{table.version}, {kind})")
 
 
 base_stock_app = typer.Typer(name="base-stock", help="The base task's prompt stock")

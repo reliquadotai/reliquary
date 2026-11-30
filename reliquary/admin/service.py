@@ -507,7 +507,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                      sandbox_machine_prefix: str | None = None, sandbox_machines=None,
                      order_sessions=None, training_runtime_store=None, rl_spend_reader=None,
                      pod_checkpoint_store=None, customer_envs=None, token_weight_config=None,
-                     token_weight_total_size=None) -> FastAPI:
+                     token_weight_parameter_count=None) -> FastAPI:
     """The admin app. ``deliveries`` is the platform bucket's sink (None turns
     the export and grade routes off); ``records`` the subnet's record store;
     ``eval_store`` the subnet bucket holding the eval sets' grading files; ``order_sessions``
@@ -523,9 +523,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     ``pod_checkpoint_store`` holds the final models of orders run on rented pods (default: the private bucket).
     ``customer_envs`` (``customer_env.admin.CustomerEnvs``; default: ``customer_env.admin.from_environment``)
     serves the customer env routes; unconfigured, they answer 503.
-    ``token_weight_config(repo, revision)`` and ``token_weight_total_size(repo, revision)`` read a checkpoint's
-    config and the bytes of its weights for the formula fallback an order on an unweighed checkpoint writes to the
-    token weight table (default: the Hub, ``admin.token_weight_fallback``)."""
+    ``token_weight_config(repo, revision)`` and ``token_weight_parameter_count(repo, revision)`` read a
+    checkpoint's class and the parameters in its safetensors headers for the formula fallback an order on an
+    unweighed checkpoint writes to the token weight table (default: the Hub, ``admin.token_weight_fallback``)."""
     from reliquary.infrastructure import corpus_executor_store as executors
     from reliquary.infrastructure import corpus_job_store as job_store
     from reliquary.infrastructure import task_registry_store as registry_store
@@ -1614,9 +1614,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         try:
             # The estimate reads the Hub: the store runs it off the event loop.
             weight = await _ensure_token_weight(checkpoint, estimate=hub_estimate(token_weight_config,
-                                                                                  token_weight_total_size))
+                                                                                  token_weight_parameter_count))
         except Exception as exc:  # noqa: BLE001 -- the order does not depend on it
             logger.error("admin: token weight of %s not written: %r", checkpoint, exc)
+            return
+        if weight is None:
+            logger.warning("admin: %s has no token weight (needs a measure: scripts/token_weight_bench.py); its "
+                           "tokens do not count in the fixed share until then", checkpoint)
             return
         logger.info("admin: token weight of %s is %.2f", checkpoint, weight)
 

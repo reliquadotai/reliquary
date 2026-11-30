@@ -48,7 +48,7 @@ def _reader(reads=None):
 
 def _estimate(reads=None):
     """The admin's estimate over ``CONFIGS``, with room for any size of weights."""
-    return hub_estimate(_reader(reads), lambda repo, revision: 10**12)
+    return hub_estimate(_reader(reads), lambda repo, revision: 27 * 10**9)
 
 
 def test_weights_round_to_the_nearest_0_05_and_never_below_it():
@@ -245,17 +245,18 @@ def test_a_fallback_is_written_flagged_and_a_measure_clears_the_flag():
     assert "fallback" not in json.loads(render_token_weights(measured))
 
 
-def test_a_fallback_at_the_cap_is_flagged_needs_measure_and_never_above_it():
-    table = with_fallback(TokenWeights(), DENSE, 1.0, needs_measure=True)
-    assert table.needs_measure == {DENSE} and table.fallback == {DENSE}
-    document = json.loads(render_token_weights(table))
-    assert document["needs_measure"] == [DENSE]
+def test_a_checkpoint_without_a_fallback_is_listed_needs_measure_with_no_weight():
+    table = with_fallback(TokenWeights(), MOE, None)
+    assert table.needs_measure == {MOE} and MOE not in table.weights and table.fallback == frozenset()
+    assert json.loads(render_token_weights(table))["needs_measure"] == [MOE]
     assert parse_token_weights(render_token_weights(table)) == table
+    assert with_fallback(table, MOE, 0.5) is table                  # listed: left as it is until measured
     with pytest.raises(RegistryError):
-        with_fallback(TokenWeights(), DENSE, 1.05)
-    measured = with_weight(with_weight(table, REF, 1.0, reference=True), DENSE, 2.3)
-    assert measured.needs_measure == frozenset() and "needs_measure" not in json.loads(render_token_weights(measured))
-    # Only a fallback can need a measure.
+        with_fallback(TokenWeights(), DENSE, 1.05)                    # a fallback never above the cap
+    measured = with_weight(with_weight(table, REF, 1.0, reference=True), MOE, 0.12)
+    assert measured.needs_measure == frozenset() and measured.weights[MOE] == 0.1
+    assert "needs_measure" not in json.loads(render_token_weights(measured))
+    # A listed checkpoint has no weight.
     bad = json.dumps({"schema": TOKEN_WEIGHTS_SCHEMA, "version": 2, "reference": REF,
                       "weights": {REF: 1.0, SMALL: 0.4}, "needs_measure": [SMALL]}).encode()
     with pytest.raises(RegistryError):
@@ -282,13 +283,19 @@ async def test_ensure_token_weight_writes_a_missing_fallback_once(r2):
     assert table.version == 1 and table.fallback == {DENSE} and len(reads) == 1
     await store.set_token_weight(REF, 1.0, reference=True)
     assert await store.ensure_token_weight(REF, estimate=_estimate(reads)) == 1.0 and len(reads) == 1
+    # A MoE class: listed needs_measure once, no weight.
+    assert await store.ensure_token_weight(MOE, estimate=_estimate(reads)) is None
+    assert await store.ensure_token_weight(MOE, estimate=_estimate(reads)) is None
+    table = await store.read_token_weights()
+    assert table.needs_measure == {MOE} and MOE not in table.weights and len(reads) == 2
 
 
 
 def test_the_consensus_side_can_import_no_hub_reader():
     import reliquary.shared.token_weights as shared
 
-    for name in ("hub_config", "resolve_weights", "token_weight", "fallback_weight", "active_parameters"):
+    for name in ("hub_config", "resolve_weights", "token_weight", "fallback_weight", "active_parameters",
+                 "hub_parameter_count"):
         assert not hasattr(shared, name), name
     root = Path(__file__).parents[2] / "reliquary"
     assert "huggingface_hub" not in (root / "shared" / "token_weights.py").read_text()

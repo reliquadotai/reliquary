@@ -436,3 +436,12 @@ def _table():
 
     table = with_weight(TokenWeights(), "Qwen/Qwen3.8-27B-FP8@" + "a" * 40, 1.0, reference=True)
     return with_weight(table, f"{CHECKPOINT[0]}@{CHECKPOINT[1]}", 0.35)
+
+
+def test_the_epoch_a_weight_set_pays_is_keyed_by_number_not_list_position():
+    # Epochs 361 blocks apart, epoch 5 missing from the read: epoch 6 pays epoch 4's weight-set at lag 2.
+    epochs = [rc.EpochPay(block=10_000 + 361 * n, at=float(n), pay={}) for n in range(10) if n != 5]
+    activation = 10_000 + 361 * 4
+    got = rc.fixed_share_epochs(epochs, activation, lag_epochs=2)
+    numbers = [n for n in range(10) if n != 5]
+    assert got == [n - 2 >= 4 for n in numbers]

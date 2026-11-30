@@ -461,3 +461,37 @@ async def test_an_active_epoch_without_a_new_vector_leaves_a_marker(monkeypatch,
     marker = json.loads((directory / "1910.json").read_text())
     assert marker == {"epoch_block": 1_910, "submitted": False, "previous_vector_stands": True,
                       "weight_period": CURRENT}
+
+
+async def test_a_marker_names_the_period_of_the_failed_attempt(monkeypatch, tmp_path):
+    import asyncio
+
+    import reliquary.constants as C
+    import reliquary.validator.weight_only as wov_mod
+
+    monkeypatch.setenv("RELIQUARY_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(C, "FIXED_SHARE_ACTIVATION_BLOCK", 1_000)
+    blocks = iter([1_900])
+
+    async def current_block(_subtensor):
+        try:
+            return next(blocks)
+        except StopIteration:
+            raise asyncio.CancelledError from None
+
+    # The attempt starts in CURRENT; by the time it has abstained the clock is three periods on.
+    clock = iter([NOW])
+    monkeypatch.setattr(wov_mod.time, "time", lambda: next(clock, NOW + 3 * cp.PERIOD_SECONDS))
+    monkeypatch.setattr(wov_mod, "read_registry", AsyncMock(side_effect=OSError("registry unreadable")))
+    monkeypatch.setattr(wov_mod.chain, "get_subtensor", AsyncMock(return_value=object()))
+    monkeypatch.setattr(wov_mod.chain, "close_subtensor", AsyncMock(return_value=None))
+    monkeypatch.setattr(wov_mod.chain, "get_current_block", current_block)
+    monkeypatch.setattr(wov_mod.chain, "blocks_until_next_epoch", AsyncMock(return_value=10))
+    monkeypatch.setattr("reliquary.signer.backend.weights_submission_wait_blocks", AsyncMock(return_value=0))
+    monkeypatch.setattr(wov_mod.asyncio, "sleep", AsyncMock(return_value=None))
+    monkeypatch.setattr("reliquary.validator.corpus_period_settlement._drand_genesis", lambda: GENESIS)
+    wov = WeightOnlyValidator(wallet=_FakeWallet(), netuid=81)
+    with pytest.raises(asyncio.CancelledError):
+        await wov.run()
+    marker = json.loads((tmp_path / "weight-overflow" / "1910.json").read_text())
+    assert marker["previous_vector_stands"] is True and marker["weight_period"] == CURRENT

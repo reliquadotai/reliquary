@@ -57,6 +57,8 @@ LEAD_SECONDS = float(EPOCH_SUBMIT_LEAD_BLOCKS * BLOCK_TIME_SECONDS)
 # The reconciliation criterion: every hotkey within 1 % over the window.
 TOLERANCE = 0.01
 MAX_LAG_FIT = 3
+# Blocks between epoch boundaries: the subnet's tempo (360) + 1.
+EPOCH_BLOCKS = 361
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,14 +101,22 @@ def weight_period(at: float, *, lag_epochs: int, epoch_seconds: float = cp.PERIO
 
 
 def fixed_share_epochs(epochs: Sequence[EpochPay], activation_block: int | None, *, lag_epochs: int,
-                       epoch_blocks: int = round(cp.PERIOD_SECONDS / BLOCK_TIME_SECONDS)) -> list[bool]:
-    """For each epoch (in order), whether the weight-set it pays had the fixed share on: the epoch ``lag_epochs``
-    before it ends at or after ``activation_block``. That epoch's block is read from ``epochs`` when listed, else
-    taken ``epoch_blocks`` per epoch back. None: never on."""
+                       epoch_blocks: int = EPOCH_BLOCKS) -> list[bool]:
+    """For each epoch, whether the weight-set it pays had the fixed share on: the epoch ``lag_epochs`` before it
+    ends at or after ``activation_block``. Epochs are keyed by number (blocks from the first over
+    ``epoch_blocks``, tempo + 1), so a gap in the list never shifts which epoch pays which; an epoch not listed
+    is taken ``epoch_blocks`` per epoch back. None: never on."""
     if activation_block is None:
         return [False] * len(epochs)
-    paid_by = [int(epochs[k - lag_epochs].block) if k >= lag_epochs else int(e.block) - lag_epochs * epoch_blocks
-               for k, e in enumerate(epochs)]
+    if not epochs:
+        return []
+    first = min(int(e.block) for e in epochs)
+
+    def number(e) -> int:
+        return round((int(e.block) - first) / epoch_blocks)
+
+    by_number = {number(e): int(e.block) for e in epochs}
+    paid_by = [by_number.get(number(e) - lag_epochs, int(e.block) - lag_epochs * epoch_blocks) for e in epochs]
     return [block >= int(activation_block) for block in paid_by]
 
 
@@ -192,7 +202,7 @@ def reconcile(shares: Iterable[tuple[str, int, str, float]], epochs: Iterable[Ep
               genesis: float = cp.PERIOD_EPOCH, earliest_entry: int | None = None,
               exclude_tasks: Iterable[str] = (), exclude_hotkeys: Iterable[str] = (),
               fixed_share_from_block: int | None = None,
-              cuts: Mapping[int, Mapping[str, float]] | None = None) -> dict:
+              cuts: Mapping[int, Mapping[str, float]] | None = None, epoch_blocks: int = EPOCH_BLOCKS) -> dict:
     """Per hotkey, what the weights replaying ``shares`` should have paid in the
     epochs of [start, end) against what the chain paid in them.
 
@@ -220,7 +230,7 @@ def reconcile(shares: Iterable[tuple[str, int, str, float]], epochs: Iterable[Ep
     def active_at(lag: int) -> list[bool] | None:
         if fixed_share_from_block is None:
             return None
-        return fixed_share_epochs(inside, fixed_share_from_block, lag_epochs=lag)
+        return fixed_share_epochs(inside, fixed_share_from_block, lag_epochs=lag, epoch_blocks=epoch_blocks)
 
     periods = periods_at(lag_epochs)
     expected = expected_alpha(shares, inside, periods, exclude_tasks=skip_tasks,

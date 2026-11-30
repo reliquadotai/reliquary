@@ -1,16 +1,17 @@
-"""The formula fallback of an unmeasured checkpoint's token weight (design 2026-11-29 section 8): active
-parameters / 27e9, rounded to 0.05, read from the checkpoint's own files on the Hub.
+"""The formula fallback of an unmeasured checkpoint's token weight (design 2026-11-29 section 8, ruling R33).
 
 Admin side only. The weight setter and the settlers read the published table (``shared.token_weights``) and
 never this module, so nothing in consensus reads the Hub. The admin writes a fallback when an order is created
 (``admin.service``); an operator writes one with ``reliquary token-weights set-fallback``.
 
-A config is untrusted (an order's customer may write it), so the estimate:
-- reads the fields the architecture's own loader reads: a ``text_config`` only for a known multimodal wrapper,
-  expert keys only for a known mixture-of-experts class;
-- is bounded by the checkpoint's total parameters (``model.safetensors.index.json`` ``metadata.total_size`` over
-  the bytes per parameter), which the weights themselves fix;
-- is capped at ``FALLBACK_CAP``: an estimate above it is written at the cap, flagged ``needs_measure``.
+Nothing the uploader writes as a number is trusted:
+- only a known dense class (``architectures[0]`` in ``DENSE_CLASSES``) gets a fallback, whose active parameters
+  are all its parameters;
+- that count is the sum of the tensor shapes in the safetensors headers (``get_safetensors_metadata``), never a
+  config field or the index's ``total_size``;
+- the weight is that count / 27e9, rounded to 0.05, capped at 1.0.
+A MoE, wrapper or unknown class gets no weight: it is listed ``needs_measure`` until the bench measures it, and
+its tokens do not count meanwhile.
 """
 
 from __future__ import annotations
@@ -28,116 +29,42 @@ from reliquary.shared.token_weights import (
 )
 
 ConfigReader = Callable[[str, str], Mapping[str, Any]]
-# (repo, revision) -> bytes of tensor data in the checkpoint.
-TotalSizeReader = Callable[[str, str], int]
+# (repo, revision) -> parameters in the safetensors headers, summed over every dtype.
+ParameterCounter = Callable[[str, str], int]
 
-# Classes whose loader reads the language model from ``text_config``.
-MULTIMODAL_WRAPPERS = frozenset({
-    "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration", "Gemma3ForConditionalGeneration",
-    "Gemma4ForConditionalGeneration", "Mistral3ForConditionalGeneration", "Llama4ForConditionalGeneration",
-    "Qwen3VLForConditionalGeneration", "Qwen3VLMoeForConditionalGeneration", "LlavaForConditionalGeneration",
+# Dense text classes: every parameter runs for every token.
+DENSE_CLASSES = frozenset({
+    "Qwen3ForCausalLM", "Qwen3_5ForCausalLM", "Qwen2ForCausalLM", "LlamaForCausalLM", "MistralForCausalLM",
+    "Gemma2ForCausalLM", "Gemma3ForCausalLM", "Phi3ForCausalLM", "Olmo2ForCausalLM",
 })
-# Classes whose loader routes experts (Gemma 4 ships dense and MoE checkpoints under one class).
-MOE_CLASSES = frozenset({
-    "Qwen3_5MoeForConditionalGeneration", "Qwen3MoeForCausalLM", "Qwen2MoeForCausalLM", "Qwen3NextForCausalLM",
-    "MixtralForCausalLM", "DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM", "OlmoeForCausalLM",
-    "GptOssForCausalLM", "Glm4MoeForCausalLM", "Llama4ForConditionalGeneration",
-    "Qwen3VLMoeForConditionalGeneration", "Gemma4ForConditionalGeneration",
-})
-# The same, by ``model_type``, for a config that names no class.
-_WRAPPER_TYPES = frozenset({"qwen3_5", "qwen3_5_moe", "gemma3", "gemma4", "mistral3", "llama4", "qwen3_vl",
-                            "qwen3_vl_moe", "llava"})
-_MOE_TYPES = frozenset({"qwen3_5_moe", "qwen3_moe", "qwen2_moe", "qwen3_next", "mixtral", "deepseek_v2",
-                        "deepseek_v3", "olmoe", "gpt_oss", "glm4_moe", "llama4", "qwen3_vl_moe", "gemma4"})
-_DTYPE_BYTES = {"float32": 4, "float": 4, "bfloat16": 2, "float16": 2, "half": 2, "float8_e4m3fn": 1,
-                "float8_e5m2": 1}
 
 
 @dataclass(frozen=True)
 class Fallback:
-    weight: float
-    needs_measure: bool
-    active: int
-    total: int
+    # None: no fallback for this class; the checkpoint needs a measure.
+    weight: float | None
+    architecture: str | None
+    parameters: int | None = None
 
-
-def _family(config: Mapping[str, Any]) -> tuple[bool, bool]:
-    """(multimodal wrapper, routes experts), by ``architectures[0]``, else ``model_type``."""
-    names = config.get("architectures")
-    if isinstance(names, list) and names and isinstance(names[0], str):
-        return names[0] in MULTIMODAL_WRAPPERS, names[0] in MOE_CLASSES
-    kind = config.get("model_type")
-    return kind in _WRAPPER_TYPES, kind in _MOE_TYPES
-
-
-def active_parameters(config: Mapping[str, Any]) -> int:
-    """Parameters one output token runs through: attention and MLP per layer (a MoE's routed experts per token,
-    its shared experts and router), embeddings and an untied head.
-
-    Only the fields the class's loader reads count: ``text_config`` for a known multimodal wrapper, expert keys
-    for a known MoE class; anything else in the config is ignored. Every attention layer is counted at
-    full-attention shape (hybrid linear-attention layers are approximate)."""
-    wrapper, moe = _family(config)
-    c = config["text_config"] if wrapper and isinstance(config.get("text_config"), Mapping) else config
-    try:
-        h, layers, vocab = int(c["hidden_size"]), int(c["num_hidden_layers"]), int(c["vocab_size"])
-        heads = int(c["num_attention_heads"])
-        kv_heads = int(c.get("num_key_value_heads") or heads)
-        head_dim = int(c.get("head_dim") or h // heads)
-        attention = 2 * h * heads * head_dim + 2 * h * kv_heads * head_dim
-        experts = (c.get("num_experts") or c.get("num_local_experts") or c.get("n_routed_experts")) if moe else None
-        if experts:
-            expert_size = int(c.get("moe_intermediate_size") or c["intermediate_size"])
-            per_token = int(c.get("num_experts_per_tok") or c["top_k_experts"])
-            mlp = 3 * h * expert_size * min(per_token, int(experts)) + h * int(experts)
-            mlp += 3 * h * int(c.get("shared_expert_intermediate_size") or 0)
-            mlp += 3 * h * expert_size * int(c.get("n_shared_experts") or 0)
-        else:
-            mlp = 3 * h * int(c["intermediate_size"])
-        values = (h, layers, vocab, heads, kv_heads, head_dim, mlp)
-    except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
-        raise ValueError(f"config does not give an active parameter count: {exc!r}") from exc
-    if min(values) <= 0:
-        raise ValueError(f"config gives a non-positive dimension: {values}")
-    embeddings = vocab * h * (1 if c.get("tie_word_embeddings", config.get("tie_word_embeddings")) else 2)
-    return layers * (attention + mlp) + embeddings
-
-
-def bytes_per_parameter(config: Mapping[str, Any]) -> float:
-    """What one stored parameter weighs: the quantization's bits when it names them (8 for FP8), else the dtype's
-    size. An unknown quantization counts 4 bits and an unknown dtype 1 byte: the bound stays loose, never
-    tighter than the weights."""
-    text = config.get("text_config") if isinstance(config.get("text_config"), Mapping) else {}
-    quant = config.get("quantization_config") or text.get("quantization_config")
-    if isinstance(quant, Mapping):
-        bits = quant.get("bits") or quant.get("num_bits") or quant.get("weight_bits")
-        if bits is None and "fp8" in str(quant.get("quant_method", "")).lower():
-            bits = 8
-        try:
-            bits = int(bits)
-        except (TypeError, ValueError):
-            bits = 0
-        return bits / 8 if 0 < bits <= 32 else 0.5
-    dtype = config.get("torch_dtype") or config.get("dtype") or text.get("torch_dtype") or text.get("dtype")
-    return float(_DTYPE_BYTES.get(str(dtype), 1))
+    @property
+    def needs_measure(self) -> bool:
+        return self.weight is None
 
 
 def estimate_fallback(checkpoint: str, *, read_config: ConfigReader,
-                      read_total_size: TotalSizeReader) -> Fallback:
-    """``checkpoint``'s fallback: its active parameters, bounded by its total parameters, over 27e9, rounded;
-    above ``FALLBACK_CAP`` it is the cap, flagged ``needs_measure``. Raises when either read fails or the config
-    gives no count."""
+                      count_parameters: ParameterCounter) -> Fallback:
+    """``checkpoint``'s fallback: for a dense class, its header parameter count / 27e9, rounded, capped at 1.0;
+    for any other class, none (``needs_measure``). Raises when a read fails, so nothing is written (R28)."""
     repo, revision = split_checkpoint(checkpoint)
-    config = read_config(repo, revision)
-    active = active_parameters(config)
-    size = read_total_size(repo, revision)
-    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-        raise ValueError(f"{checkpoint}: no total size of its weights ({size!r})")
-    total = int(size / bytes_per_parameter(config))
-    ratio = min(active, total) / REFERENCE_ACTIVE_PARAMETERS
-    if ratio > FALLBACK_CAP:
-        return Fallback(weight=FALLBACK_CAP, needs_measure=True, active=active, total=total)
-    return Fallback(weight=round_weight(ratio), needs_measure=False, active=active, total=total)
+    names = read_config(repo, revision).get("architectures")
+    architecture = names[0] if isinstance(names, list) and names and isinstance(names[0], str) else None
+    if architecture not in DENSE_CLASSES:
+        return Fallback(weight=None, architecture=architecture)
+    parameters = count_parameters(repo, revision)
+    if isinstance(parameters, bool) or not isinstance(parameters, int) or parameters <= 0:
+        raise ValueError(f"{checkpoint}: no parameter count in its safetensors headers ({parameters!r})")
+    weight = min(FALLBACK_CAP, round_weight(parameters / REFERENCE_ACTIVE_PARAMETERS))
+    return Fallback(weight=weight, architecture=architecture, parameters=parameters)
 
 
 def hub_config(repo: str, revision: str) -> Mapping[str, Any]:
@@ -148,30 +75,21 @@ def hub_config(repo: str, revision: str) -> Mapping[str, Any]:
         return json.load(handle)
 
 
-def hub_total_size(repo: str, revision: str) -> int:
-    """``metadata.total_size`` of the checkpoint's ``model.safetensors.index.json``; a single-file checkpoint (no
-    index) sums its top-level ``*.safetensors`` files."""
-    from huggingface_hub import HfApi, hf_hub_download
-    from huggingface_hub.utils import EntryNotFoundError
+def hub_parameter_count(repo: str, revision: str) -> int:
+    """The parameters of the checkpoint's tensors, from their safetensors headers, summed over every dtype."""
+    from huggingface_hub import HfApi
 
-    try:
-        path = hf_hub_download(repo, "model.safetensors.index.json", revision=revision)
-    except EntryNotFoundError:
-        info = HfApi().model_info(repo, revision=revision, files_metadata=True)
-        return sum(int(s.size or 0) for s in info.siblings or ()
-                   if "/" not in s.rfilename and s.rfilename.endswith(".safetensors"))
-    with open(path, encoding="utf-8") as handle:
-        return int(json.load(handle)["metadata"]["total_size"])
+    metadata = HfApi().get_safetensors_metadata(repo, revision=revision)
+    return int(sum(int(n) for n in metadata.parameter_count.values()))
 
 
 def hub_estimate(read_config: ConfigReader | None = None,
-                 read_total_size: TotalSizeReader | None = None) -> Callable[[str], Fallback]:
+                 count_parameters: ParameterCounter | None = None) -> Callable[[str], Fallback]:
     """The estimate the admin and the CLI write, reading the Hub unless readers are given."""
     def estimate(checkpoint: str) -> Fallback:
         return estimate_fallback(checkpoint, read_config=read_config or hub_config,
-                                 read_total_size=read_total_size or hub_total_size)
+                                 count_parameters=count_parameters or hub_parameter_count)
     return estimate
 
 
-__all__ = ["FALLBACK_CAP", "Fallback", "active_parameters", "bytes_per_parameter", "estimate_fallback",
-           "hub_config", "hub_estimate", "hub_total_size"]
+__all__ = ["DENSE_CLASSES", "Fallback", "estimate_fallback", "hub_config", "hub_estimate", "hub_parameter_count"]

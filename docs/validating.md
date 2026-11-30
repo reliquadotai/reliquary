@@ -158,13 +158,14 @@ ahead of its block.
   keeps that validator's previous vector, so its previous list still holds.
   A cut is also logged at WARNING.
 - A token weight the table lacks is written by the admin when an order is
-  created on the checkpoint: its formula fallback, active parameters ÷ 27e9.
-  Only the fields the checkpoint's class loads count (expert keys for a known
-  mixture-of-experts class, `text_config` for a known multimodal wrapper). The
-  estimate is bounded by the weights' total parameters
-  (`model.safetensors.index.json` `metadata.total_size` ÷ bytes per parameter)
-  and capped at 1.0. An estimate above the cap is written at 1.0 and listed
-  under `needs_measure`: measure it with `scripts/token_weight_bench.py`.
+  created on the checkpoint. Only a known dense class (`architectures[0]`,
+  e.g. `Qwen3ForCausalLM`) gets a formula fallback: the parameter count of its
+  safetensors headers (tensor shapes, summed over every dtype) ÷ 27e9, rounded
+  to 0.05 and capped at 1.0. No config field and no index `total_size` is
+  read. A MoE, multimodal-wrapper or unknown class gets no weight: it is listed
+  under `needs_measure`, the admin logs it, and its tokens count only once
+  `scripts/token_weight_bench.py --publish` measures it. If the headers cannot
+  be read, nothing is written.
 - Known gap: tokens of a period that writes no archive are never in the split.
   A non-base task with cap 0, or a period whose pay budget is already spent
   (pool 0), settles its verdicts without an archive, so their passed tokens
@@ -182,8 +183,12 @@ In this order:
 2. **Give every live job a table entry.** Only the admin order route
    (`POST /admin/v1/jobs`) writes fallbacks. A job from `reliquary jobs create`,
    an internal job, or a base order created from the CLI needs one written:
-   measure it (`token_weight_bench.py ... --publish`), or write its fallback with
-   `reliquary token-weights set-fallback <repo>@<40-hex sha>`. A job pins its
+   measure it (`token_weight_bench.py ... --publish`), or, for a dense class,
+   write its fallback with `reliquary token-weights set-fallback <repo>@<40-hex sha>`.
+   A MoE, wrapper or unknown class (Qwen3.8-27B's conditional class included)
+   has no fallback: `set-fallback` only lists it `needs_measure`, and only the
+   bench gives it a weight. Check the table's `needs_measure` list: each entry
+   there is a live checkpoint whose tokens do not count yet. A job pins its
    checkpoint by commit sha; the admin refuses any other revision (422).
 3. **Check the archives.** Recent period archives of every live task carry a
    non-null `token_weight.weight` (and `weighted_tokens_by_hotkey`). One with

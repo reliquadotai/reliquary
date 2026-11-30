@@ -12,8 +12,9 @@ from tests.unit.test_order_pinned import _order, pins  # noqa: F401
 from tests.unit.test_token_weights import DENSE_27B, REF
 
 CHECKPOINT = f"{MODEL}@{REVISION}"
-# About 7.9e9 active parameters: 0.3 of the reference.
+# A dense class of 8.1e9 parameters in its headers: 0.3 of the reference.
 CONFIG_8B = {**DENSE_27B, "num_hidden_layers": 16}
+COUNT_8B = 8_100_000_000
 
 
 def _published(r2) -> TokenWeights:
@@ -25,6 +26,7 @@ def test_an_order_on_an_unweighed_checkpoint_writes_its_fallback_flagged(admin, 
     monkeypatch.setattr(store, "get_s3_client", lambda **kw: r2)
     monkeypatch.setattr(service, "_ensure_token_weight", _real_ensure)
     admin.configs[CHECKPOINT] = CONFIG_8B
+    admin.counts[CHECKPOINT] = COUNT_8B
     created = admin("POST", "/admin/v1/jobs", _order())
     assert created.status_code == 201, created.text
     published = _published(r2)
@@ -76,27 +78,32 @@ def test_the_hub_reads_run_off_the_event_loop(admin, pins, monkeypatch):  # noqa
 
     monkeypatch.setattr(fallback, "estimate_fallback", recorded)
     admin.configs[CHECKPOINT] = CONFIG_8B
+    admin.counts[CHECKPOINT] = COUNT_8B
     created = admin("POST", "/admin/v1/jobs", _order())
     assert created.status_code == 201, created.text
     assert threads == ["worker"]
 
 
-def test_a_crafted_config_is_bounded_by_its_weights_and_capped(admin, pins, monkeypatch):  # noqa: F811
-    from tests.unit.test_token_weight_fallback import BIG, Q06, Q06_BYTES
+def test_a_dense_order_is_weighed_from_its_headers_and_a_moe_order_needs_a_measure(admin, pins,  # noqa: F811
+                                                                                     monkeypatch):
+    from unittest.mock import MagicMock
 
     r2 = _FakeMultiObjectR2()
     monkeypatch.setattr(store, "get_s3_client", lambda **kw: r2)
     monkeypatch.setattr(service, "_ensure_token_weight", _real_ensure)
-    # A 0.6B checkpoint whose config claims expert keys and a big text config: its weights bound it.
-    admin.configs[CHECKPOINT] = {**Q06, **BIG, "num_experts": 512, "num_experts_per_tok": 512,
-                                 "text_config": {**Q06, **BIG}}
-    admin.sizes[CHECKPOINT] = Q06_BYTES
+    # Expert keys and a big text config on a dense class change nothing: the headers count.
+    admin.configs[CHECKPOINT] = {**CONFIG_8B, "num_experts": 512, "num_experts_per_tok": 512,
+                                 "text_config": {**CONFIG_8B, "num_hidden_layers": 400}}
+    admin.counts[CHECKPOINT] = 600_000_000
     assert admin("POST", "/admin/v1/jobs", _order()).status_code == 201
-    published = _published(r2)
-    assert dict(published.weights) == {CHECKPOINT: 0.05} and published.needs_measure == frozenset()
-    # A big model is capped at 1.0 and flagged.
+    assert dict(_published(r2).weights) == {CHECKPOINT: 0.05}
+    # A MoE class: no weight written, listed needs_measure, logged.
     r2.objects.clear()
-    admin.sizes[CHECKPOINT] = 10**13
+    admin.configs[CHECKPOINT] = {"architectures": ["Qwen3MoeForCausalLM"]}
+    logger = MagicMock()
+    monkeypatch.setattr(service, "logger", logger)
     assert admin("POST", "/admin/v1/jobs", _order(job_id="order-eval-p2")).status_code == 201
     published = _published(r2)
-    assert dict(published.weights) == {CHECKPOINT: 1.0} and published.needs_measure == {CHECKPOINT}
+    assert dict(published.weights) == {} and published.needs_measure == {CHECKPOINT}
+    warned = " ".join(str(c.args[0]) % c.args[1:] for c in logger.warning.call_args_list)
+    assert "needs a measure" in warned and CHECKPOINT in warned

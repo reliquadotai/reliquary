@@ -83,8 +83,8 @@ def admin(tmp_path, monkeypatch, registry):  # noqa: F811
     facts = {}
     # What the token weight fallback reads of a model's config, per repo@revision.
     configs = {}
-    # And the bytes of its weights (default: room for any config).
-    sizes = {}
+    # And the parameters in its safetensors headers (none: unreadable).
+    counts = {}
 
     async def model_facts(repo, revision):
         found = facts.get(repo, {"architecture": "Qwen3ForCausalLM", "eos_token_id": 151645})
@@ -100,7 +100,7 @@ def admin(tmp_path, monkeypatch, registry):  # noqa: F811
                            grade_scorer=_plain_scorer, require_sandbox=lambda spec: None,
                            work_dir=tmp_path / "work", order_sessions=sessions,
                            token_weight_config=lambda repo, revision: configs[f"{repo}@{revision}"],
-                           token_weight_total_size=lambda repo, revision: sizes.get(f"{repo}@{revision}", 10**12))
+                           token_weight_parameter_count=lambda repo, revision: counts.get(f"{repo}@{revision}"))
     client = TestClient(app)
     client.__enter__()
 
@@ -116,7 +116,7 @@ def admin(tmp_path, monkeypatch, registry):  # noqa: F811
     call.app, call.client = app, client
     call.facts = facts
     call.configs = configs
-    call.sizes = sizes
+    call.counts = counts
     call.sessions = sessions
     yield call
     client.__exit__(None, None, None)

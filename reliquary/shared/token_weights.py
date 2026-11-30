@@ -18,7 +18,8 @@ full commit sha: a branch name could resolve to different configs on different v
 This module is pure: it reads no file and no Hub, so the consensus side (weight setter, settlers) can import it.
 They read this table only. So that an unmeasured checkpoint is still paid, the admin writes its formula fallback
 here when it creates an order on it (``with_fallback``), listed under an optional ``"fallback"`` key until a
-measure replaces it; a fallback that hit the cap is also listed under ``"needs_measure"``.
+measure replaces it. A checkpoint whose class gets no fallback is listed under ``"needs_measure"`` with no weight:
+its tokens count once the bench measures it.
 """
 
 from __future__ import annotations
@@ -52,7 +53,8 @@ class TokenWeights:
     weights: Mapping[str, float] = field(default_factory=dict)
     # Checkpoints whose weight is the formula fallback, not a measure.
     fallback: frozenset[str] = frozenset()
-    # Fallbacks whose estimate was above the cap and were written at it: measure them.
+    # Checkpoints with no weight that the bench must measure (no fallback for their class): their tokens do
+    # not count until then.
     needs_measure: frozenset[str] = frozenset()
 
     def __post_init__(self):
@@ -102,8 +104,9 @@ def validate_token_weights(table: TokenWeights) -> None:
         if key not in table.weights or key == table.reference:
             raise _error(f"token weight fallback {key!r} must be a weighed checkpoint other than the reference")
     for key in table.needs_measure:
-        if key not in table.fallback:
-            raise _error(f"token weight needs_measure {key!r} must be a fallback")
+        split_checkpoint(key)
+        if key in table.weights:
+            raise _error(f"token weight needs_measure {key!r} must have no weight")
     if set(table.weights) - table.fallback and table.reference is None:
         raise _error("token_weights names no reference checkpoint")
     if table.reference is not None:
@@ -160,19 +163,22 @@ def with_weight(table: TokenWeights, checkpoint: str, weight: float, *, referenc
     return updated
 
 
-def with_fallback(table: TokenWeights, checkpoint: str, weight: float, *,
-                  needs_measure: bool = False) -> TokenWeights:
+def with_fallback(table: TokenWeights, checkpoint: str, weight: float | None) -> TokenWeights:
     """The table with ``checkpoint`` at its formula fallback ``weight`` (``admin.token_weight_fallback``), flagged,
-    one version up; ``needs_measure`` when the estimate was above the cap and written at it. The table itself
-    when it already weighs that checkpoint. A fallback never weighs more than ``FALLBACK_CAP``."""
+    one version up; with ``weight`` None (no fallback for its class), listed ``needs_measure`` with no weight.
+    The table itself when it already weighs or lists that checkpoint. A fallback never weighs more than
+    ``FALLBACK_CAP``."""
     split_checkpoint(checkpoint)
-    if checkpoint in table.weights:
+    if checkpoint in table.weights or checkpoint in table.needs_measure:
         return table
-    if not weight <= FALLBACK_CAP:
-        raise _error(f"a fallback weighs at most {FALLBACK_CAP}, got {weight!r}")
-    updated = TokenWeights(version=table.version + 1, reference=table.reference,
-                           weights={**table.weights, checkpoint: round_weight(weight)},
-                           fallback=table.fallback | {checkpoint},
-                           needs_measure=table.needs_measure | ({checkpoint} if needs_measure else set()))
+    if weight is None:
+        updated = TokenWeights(version=table.version + 1, reference=table.reference, weights=table.weights,
+                               fallback=table.fallback, needs_measure=table.needs_measure | {checkpoint})
+    else:
+        if not weight <= FALLBACK_CAP:
+            raise _error(f"a fallback weighs at most {FALLBACK_CAP}, got {weight!r}")
+        updated = TokenWeights(version=table.version + 1, reference=table.reference,
+                               weights={**table.weights, checkpoint: round_weight(weight)},
+                               fallback=table.fallback | {checkpoint}, needs_measure=table.needs_measure)
     validate_token_weights(updated)
     return updated

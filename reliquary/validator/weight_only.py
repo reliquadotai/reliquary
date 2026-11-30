@@ -92,6 +92,8 @@ class WeightOnlyValidator:
         self._last_submit_epoch: int | None = None
         self._active_submit_epoch: int | None = None
         self._bootstrap_pending = True
+        # When the last submit_once started: the instant its weights replay, and its marker's period.
+        self._attempt_now: float | None = None
 
     async def run(self) -> None:
         """Poll the epoch boundary and submit weights once per epoch.
@@ -164,10 +166,10 @@ class WeightOnlyValidator:
                     try:
                         submitted = await self.submit_once()
                     except Exception:
-                        self._record_no_new_vector(current_epoch_id)
+                        self._record_no_new_vector(current_epoch_id, now=self._attempt_now)
                         raise
                     if not submitted:
-                        self._record_no_new_vector(current_epoch_id)
+                        self._record_no_new_vector(current_epoch_id, now=self._attempt_now)
                     self._last_submit_epoch = current_epoch_id
                     self._bootstrap_pending = False
                     logger.info(
@@ -211,6 +213,7 @@ class WeightOnlyValidator:
         connection cannot stall a submission. We open many of these per
         day (one per epoch), and ``initialize`` is cheap (~0.5s).
         """
+        self._attempt_now = time.time()
         from reliquary.constants import FIXED_SHARE_ACTIVATION_BLOCK as _fixed_from
         from reliquary.constants import fixed_share_at
 
@@ -298,7 +301,7 @@ class WeightOnlyValidator:
                 from reliquary.validator.corpus_period_settlement import _drand_genesis
 
                 # One instant and one read of each archive for the task pay and the fixed share.
-                period_archives, now, genesis = _ReadOnce(R2PeriodArchives()), time.time(), _drand_genesis()
+                period_archives, now, genesis = _ReadOnce(R2PeriodArchives()), self._attempt_now, _drand_genesis()
                 periods = await self._period_weights(declared, archives=period_archives, now=now, genesis=genesis)
                 # The table is read only if an archive predates frozen weights.
                 split = await self._fixed_share_split(declared, share=fixed_share, table=read_token_weights,
@@ -432,10 +435,11 @@ class WeightOnlyValidator:
         return path
 
     @staticmethod
-    def _record_no_new_vector(epoch_block: int) -> str | None:
+    def _record_no_new_vector(epoch_block: int, *, now: float | None = None) -> str | None:
         """An epoch whose weight-set abstained or failed, with the fixed share on: a marker in the overflow list
         that this validator's previous vector stands, so its last list still holds for this epoch
-        (``ledger.reconcile.load_overflow`` carries it forward). Never raises."""
+        (``ledger.reconcile.load_overflow`` carries it forward). ``now``: when that attempt started, so the
+        marker names the period its weights would have replayed. Never raises."""
         from reliquary.constants import FIXED_SHARE_ACTIVATION_BLOCK as _fixed_from
         from reliquary.constants import fixed_share_at
         from reliquary.validator import corpus_periods as cp
@@ -445,7 +449,7 @@ class WeightOnlyValidator:
             if fixed_share_at(_fixed_from, epoch_block) <= 0.0:
                 return None
             document = {"epoch_block": int(epoch_block), "submitted": False, "previous_vector_stands": True,
-                        "weight_period": cp.period_of(time.time(), _drand_genesis())}
+                        "weight_period": cp.period_of(time.time() if now is None else now, _drand_genesis())}
             logger.warning("overflow: no new vector for epoch %s; the previous one stands", epoch_block)
             return WeightOnlyValidator._write_overflow_file(int(epoch_block), document)
         except Exception:  # noqa: BLE001 -- a marker never stops the loop
