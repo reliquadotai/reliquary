@@ -18,6 +18,20 @@ RUN python3 -c "from importlib.metadata import version; import torch; assert ver
     && python3 -c "import torch; assert torch.version.cuda == '12.9'" \
     && rm /tmp/miner-constraints.txt
 
+# FlashInfer compiles Hopper FP8 kernels against the CUDA toolkit layout.
+# PyTorch provides these CUDA 12 headers and libraries in wheels.
+RUN set -e; nvidia=/usr/local/lib/python3.12/dist-packages/nvidia; \
+    for header in "$nvidia"/cublas/include/cublas*.h "$nvidia"/cuda_nvrtc/include/nvrtc.h; do \
+        test -r "$header"; dest="/usr/local/cuda/include/${header##*/}"; \
+        test -e "$dest" || ln -s "$header" "$dest"; \
+    done; \
+    test -r "$nvidia/cuda_nvrtc/lib/libnvrtc.so.12"; \
+    ln -s "$nvidia/cuda_nvrtc/lib/libnvrtc.so.12" /usr/local/cuda/lib64/libnvrtc.so; \
+    printf '#include <nvrtc.h>\n#include <cublasLt.h>\nint main() { int major, minor; return nvrtcVersion(&major, &minor); }\n' > /tmp/check-nvrtc.cc; \
+    c++ -I/usr/local/cuda/include /tmp/check-nvrtc.cc -L/usr/local/cuda/lib64 -lnvrtc -o /tmp/check-nvrtc; \
+    LD_LIBRARY_PATH="$nvidia/cuda_nvrtc/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" /tmp/check-nvrtc; \
+    rm /tmp/check-nvrtc /tmp/check-nvrtc.cc
+
 RUN useradd --uid 10001 --user-group --create-home --home-dir /home/miner miner \
     && mkdir -p /opt/reliquary-miner /home/miner/.cache \
     && chown -R miner:miner /opt/reliquary-miner /home/miner
