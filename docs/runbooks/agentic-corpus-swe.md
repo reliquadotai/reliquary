@@ -210,6 +210,7 @@ capacity.
 | `RELIQUARY_SANDBOX_QUOTA_MAX_LIVE_PER_HOTKEY` | 0 (the fleet's capacity) | with the quota: the safety ceiling of a hotkey's live sessions (0 or a positive integer) |
 | `RELIQUARY_SANDBOX_QUOTA_MAX_LIVE_PER_HOTKEY_JOB` | 0 (the fleet's capacity) | with the quota: the safety ceiling of a hotkey's live sessions on one job (0 or a positive integer) |
 | `RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR` | unset (no customer version) | a gateway's setting, read by the qualifier's local gateway (`customer_env.local_episodes`): the frozen files of the customer agentic versions it serves (reliquary-sandbox `docs/deployment.md`, customer env versions) |
+| `RELIQUARY_SANDBOX_EPISODE_EGRESS_NETWORK`, `..._EGRESS_PROFILES`, `..._EGRESS_ENVS` | unset (every box offline) | the qualifier's local gateway, for a Harbor task asking for the internet: the profile `packages` offered to the env `customer` (`{"customer": ["packages"]}`), as the platform's `customer` gateways set it (reliquary-sandbox `scripts/egress-host-setup.sh`); without it the gateway refuses such a task (`task_refused`) |
 
 Fixed (not settings): one live session per (hotkey, prompt); a machine silent 60 s is
 drained; heartbeat summaries are written to R2 at most once a minute, each write bounded

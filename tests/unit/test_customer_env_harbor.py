@@ -12,7 +12,9 @@ import tarfile
 import pytest
 
 from reliquary.customer_env.harbor import (
+    HARBOR_EGRESS_PROFILE,
     HARBOR_IMAGE_PREFIX,
+    SOLUTION_ENV_FILE,
     NotServed,
     declaration,
     image_name,
@@ -71,8 +73,11 @@ def test_a_published_task_reads_its_image_limits_and_tests(tmp_path):
     task = read_task(make_task(tmp_path, "fix-bug", TOML_PUBLISHED, dockerfile=None))
     assert task.image.ref == "alexgshaw/fix-bug:20251031" and task.image.build is None
     assert task.resources == {"cpu": 2.0, "memory": 4.0, "gpu": None, "disk": 10.0}
-    assert task.timeout["agent"] == 1800.0 and task.timeout["scoring"] == 900.0
-    assert task.instruction == "Do fix-bug." and task.solution == "echo fixed > /app/state\n"
+    assert task.timeout["agent"] == 1800.0 and task.timeout["scoring"] == 810.0  # 900 s declared, cut to the window
+    assert task.instruction == "Do fix-bug."
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(task.solution)), mode="r:gz") as tar:
+        assert tar.getnames() == [SOLUTION_ENV_FILE, "solve.sh"]
+        assert tar.extractfile("solve.sh").read() == b"echo fixed > /app/state\n"
     with tarfile.open(fileobj=io.BytesIO(task.tests_tgz), mode="r:gz") as tar:
         assert tar.getnames() == ["test.sh"]
 
@@ -96,17 +101,66 @@ def test_the_tests_archive_is_reproducible(tmp_path):
 
 @pytest.mark.parametrize("toml, extra, reason", [
     (TOML_BUILT.replace("gpus = 0", "gpus = 1"), None, "GPU"),
-    (TOML_BUILT.replace('timeout_sec = 600.0', 'timeout_sec = 600.0\nenvironment_mode = "separate"'), None,
-     "separate verifier"),
-    (TOML_BUILT + "allow_internet = true\n", None, "internet"),
+    (TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "shared"')
+     + '[verifier.environment]\ndocker_image = "v:1"\n', None, "shared verifier cannot"),
+    (TOML_BUILT + '[verifier.environment]\ngpus = 1\n', None, "GPU or a health check"),
+    (TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"'),
+     {"tests/docker-compose.yaml": "services: {}\n"}, "verifier environment that is a compose"),
+    (TOML_BUILT.replace("[verifier]", '[verifier]\nenvironment_mode = "both"'), None, "not one Harbor defines"),
+    (TOML_BUILT + 'network_mode = "open"\n', None, "not one Harbor defines"),
     (TOML_BUILT.replace("[verifier]", '[verifier]\nenv = {KEY = "${OPENAI_API_KEY}"}'), None, "template"),
     (TOML_BUILT + 'healthcheck = {command = "true"}\n', None, "health check"),
     (TOML_BUILT, {"environment/docker-compose.yaml": "services: {}\n"}, "compose"),
     ("not = [toml", None, "does not read"),
+    ('artifacts = [{ source = "/shared", service = "api" }]\n' + TOML_BUILT.split("\n", 1)[1], None,
+     "compose service"),
+    ('artifacts = ["out"]\n' + TOML_BUILT.split("\n", 1)[1], None, "absolute paths"),
 ])
 def test_a_task_that_cannot_be_served_says_why(tmp_path, toml, extra, reason):
     with pytest.raises(NotServed, match=reason):
         read_task(make_task(tmp_path, "t", toml, extra=extra))
+
+
+def test_a_separate_verifier_in_a_fresh_copy_of_the_environment_is_our_grading(tmp_path):
+    toml = TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"') \
+        + "allow_internet = false\n"
+    task = read_task(make_task(tmp_path, "t", toml))
+    assert task.network is None
+    assert "network" not in declaration(task, 0, f"{HARBOR_IMAGE_PREFIX}b/t@sha256:{'a' * 64}")
+
+
+@pytest.mark.parametrize("tail, network", [
+    ("", {"agent": True, "grading": True}),  # Harbor's default baseline is public
+    ("allow_internet = true\n", {"agent": True, "grading": True}),
+    ('network_mode = "public"\n', {"agent": True, "grading": True}),
+    ('network_mode = "allowlist"\n', {"agent": True, "grading": True}),
+    ("allow_internet = false\n", None),
+    ('network_mode = "no-network"\nallow_internet = true\n', None),
+])
+def test_the_environment_baseline_puts_both_phases_on_our_egress_profile(tmp_path, tail, network):
+    task = read_task(make_task(tmp_path, "t", TOML_BUILT + tail))
+    assert task.network == (None if network is None else {"profile": HARBOR_EGRESS_PROFILE, **network})
+
+
+def test_a_phase_overrides_the_baseline_and_the_declaration_carries_the_plan(tmp_path):
+    toml = (TOML_BUILT.replace("[verifier]", '[verifier]\nnetwork_mode = "no-network"')
+            + "allow_internet = true\n")
+    task = read_task(make_task(tmp_path, "t", toml))
+    assert task.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": True, "grading": False}
+    line = declaration(task, 0, f"{HARBOR_IMAGE_PREFIX}b/t@sha256:{'a' * 64}")
+    assert line["network"] == task.network
+    offline = read_task(make_task(tmp_path / "o", "t", TOML_BUILT.replace(
+        "[agent]", '[agent]\nnetwork_mode = "public"') + "allow_internet = false\n"))
+    assert offline.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": True, "grading": False}
+
+
+def test_a_shared_task_says_so_and_a_separate_one_keeps_its_declaration(tmp_path):
+    image = f"{HARBOR_IMAGE_PREFIX}b/t@sha256:{'a' * 64}"
+    shared = read_task(make_task(tmp_path, "t", TOML_BUILT))
+    assert shared.shared and declaration(shared, 0, image)["verifier_mode"] == "shared"
+    separate = read_task(make_task(tmp_path / "s", "t", TOML_BUILT.replace(
+        "timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"')))
+    assert not separate.shared and "verifier_mode" not in declaration(separate, 0, image)
 
 
 def test_a_task_without_tests_or_image_is_refused(tmp_path):
@@ -119,20 +173,20 @@ def test_a_task_without_tests_or_image_is_refused(tmp_path):
 
 
 class Docker:
-    """docker pull/tag/build/push/inspect: each push gives the target a digest in our registry."""
+    """docker build/push and crane copy/digest: each copied or pushed target gets a digest in our registry."""
 
-    def __init__(self, fail=()):
-        self.calls, self.fail = [], set(fail)
+    def __init__(self, fail=(), workdir="/app"):
+        self.calls, self.fail, self.workdir = [], set(fail), workdir
 
     def __call__(self, argv):
         self.calls.append(list(argv))
         verb = argv[1]
-        if verb in self.fail or (verb == "pull" and argv[-1] in self.fail):
+        if verb in self.fail or (verb == "copy" and any(f in argv[-2] for f in self.fail)):
             return subprocess.CompletedProcess(argv, 1, "", f"{verb} refused")
-        if verb == "image":
-            target = argv[-1]
-            digest = hashlib.sha256(target.encode()).hexdigest()
-            return subprocess.CompletedProcess(argv, 0, json.dumps([target.rsplit(":", 1)[0] + "@sha256:" + digest]),
+        if verb == "config":
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"config": {"WorkingDir": self.workdir}}), "")
+        if verb == "digest":
+            return subprocess.CompletedProcess(argv, 0, "sha256:" + hashlib.sha256(argv[-1].encode()).hexdigest() + "\n",
                                                "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -148,7 +202,10 @@ def test_each_distinct_image_is_done_once_and_pinned(tmp_path):
     assert [d["key"] for d in lines] == ["fix-bug", "fix-bug-2", "sum-a", "sum-b"]
     assert [d["index"] for d in lines] == [0, 1, 2, 3]
     assert refused == [{"key": "gpu", "reason": "GPU tasks are not served"}]
-    assert sorted(c[1] for c in docker.calls if c[1] in ("pull", "build")) == ["build", "pull"]
+    assert sorted(c[1] for c in docker.calls if c[1] in ("copy", "build")) == ["build", "copy"]
+    copy = next(c for c in docker.calls if c[1] == "copy")
+    assert copy[:4] == ["crane", "copy", "--platform", "linux/amd64"]
+    assert copy[4] == "mirror.gcr.io/alexgshaw/fix-bug:20251031"  # Docker Hub through its mirror
     assert lines[0]["image"] == lines[1]["image"] != lines[2]["image"] == lines[3]["image"]
     assert all(d["image"].startswith(HARBOR_IMAGE_PREFIX + "harborframework-tb/") and "@sha256:" in d["image"]
                for d in lines)
@@ -163,12 +220,125 @@ def test_each_distinct_image_is_done_once_and_pinned(tmp_path):
     assert tasks_body(lines).count(b"\n") == 4
 
 
+def test_images_done_in_parallel_give_the_same_declarations(tmp_path):
+    for name in ("fix-bug", "fix-bug-2"):
+        make_task(tmp_path, name, TOML_PUBLISHED, dockerfile=None)
+    for name in ("a", "b", "c"):
+        make_task(tmp_path, name, TOML_BUILT, dockerfile=f"FROM ubuntu:24.04\nRUN echo {name}\n")
+    serial, parallel = Docker(), Docker()
+    assert declarations(tmp_path, "x/y", run=serial) == declarations(tmp_path, "x/y", run=parallel, jobs=8)
+    assert sorted(c[1] for c in parallel.calls if c[1] in ("copy", "build")) == ["build"] * 3 + ["copy"]
+
+
 def test_a_failed_image_refuses_only_its_tasks(tmp_path):
     make_task(tmp_path, "fix-bug", TOML_PUBLISHED, dockerfile=None)
     make_task(tmp_path, "sum-a", TOML_BUILT)
     tasks, _ = read_dataset(tmp_path)
-    images, refused = import_images(tasks, "x/y", run=Docker(fail={"alexgshaw/fix-bug:20251031"}))
-    assert list(images) == ["sum-a"] and refused[0]["key"] == "fix-bug" and "pull refused" in refused[0]["reason"]
+    images, refused, verifiers, _ = import_images(tasks, "x/y", run=Docker(fail={"alexgshaw/fix-bug:20251031"}))
+    assert verifiers == {}
+    assert list(images) == ["sum-a"] and refused[0]["key"] == "fix-bug" and "copy refused" in refused[0]["reason"]
+
+
+SEPARATE = TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"')
+
+
+def test_a_verifier_timeout_beyond_the_gateways_window_is_cut_to_it(tmp_path):
+    from reliquary.customer_env.harbor import MAX_SCORING_S
+
+    task = read_task(make_task(tmp_path, "t", TOML_BUILT.replace("timeout_sec = 600.0", "timeout_sec = 12234.0")))
+    assert task.timeout["scoring"] == MAX_SCORING_S == 810.0
+    assert read_task(make_task(tmp_path / "s", "t", TOML_BUILT)).timeout["scoring"] == 600.0
+
+
+def test_an_artifact_table_of_the_agents_box_is_its_source(tmp_path):
+    toml = 'artifacts = [{ source = "/app/out" }, "/app/log"]\n' + TOML_BUILT.split("\n", 1)[1]
+    task = read_task(make_task(tmp_path, "t", toml))
+    assert [a["source"] for a in task.artifacts] == ["/app/out", "/app/log"]
+
+
+def test_a_verifier_image_follows_harbors_precedence(tmp_path):
+    published = read_task(make_task(tmp_path / "p", "t", TOML_BUILT.replace("gpus = 0", "gpus = 0\nallow_internet = false") + (
+        '[verifier.environment]\ndocker_image = "kx/verifier:1"\nworkdir = "/app/t"\nallow_internet = true\n'),
+        extra={"tests/Dockerfile": "FROM ubuntu:24.04\n"}))
+    assert published.verifier_image.ref == "kx/verifier:1" and published.verifier_workdir == "/app/t"
+    assert published.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": False, "grading": True}
+    built = read_task(make_task(tmp_path / "b", "t", SEPARATE, extra={"tests/Dockerfile": "FROM ubuntu:24.04\n"}))
+    assert built.verifier_image.build.endswith("/tests") and built.verifier_image.context_sha256
+    assert built.verifier_workdir is None and built.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": True,
+                                                                   "grading": True}
+    fresh = read_task(make_task(tmp_path / "f", "t", SEPARATE))
+    shared = read_task(make_task(tmp_path / "s", "t", TOML_BUILT, extra={"tests/Dockerfile": "FROM x\n"}))
+    assert fresh.verifier_image is None and shared.verifier_image is None  # Harbor reads tests/ only when separate
+
+
+def test_each_verifier_image_is_done_once_and_declared_with_its_task(tmp_path):
+    for name in ("a", "b"):
+        make_task(tmp_path, name, SEPARATE, extra={"tests/Dockerfile": "FROM ubuntu:24.04\n"})
+    make_task(tmp_path, "c", SEPARATE)
+    docker = Docker()
+    lines, refused, _ = declarations(tmp_path, "harborframework/tb3", run=docker)
+    assert refused == [] and [c[1] for c in docker.calls].count("build") == 2  # one env, one verifier context
+    assert lines[0]["verifier_image"] == lines[1]["verifier_image"] != lines[0]["image"]
+    assert "/verifier-" in lines[0]["verifier_image"] and "verifier_image" not in lines[2]
+    failing = Docker(fail={"build"})
+    assert declarations(tmp_path, "harborframework/tb3", run=failing)[0] == []
+
+
+def test_a_declaration_names_a_verifier_image_exactly_when_the_task_has_one(tmp_path):
+    image, verifier = (f"{HARBOR_IMAGE_PREFIX}b/{n}@sha256:{'a' * 64}" for n in ("t", "v"))
+    with_one = read_task(make_task(tmp_path / "v", "t", SEPARATE, extra={"tests/Dockerfile": "FROM x\n"}))
+    without = read_task(make_task(tmp_path / "n", "t", SEPARATE))
+    for task, given in ((with_one, None), (without, verifier)):
+        with pytest.raises(ValueError, match="verifier image of its own"):
+            declaration(task, 0, image, given)
+    with pytest.raises(ValueError, match="mirrored task images"):
+        declaration(with_one, 0, image, "docker.io/v@sha256:" + "a" * 64)
+    assert declaration(with_one, 0, image, verifier)["verifier_image"] == verifier
+
+
+def test_a_docker_hub_image_the_mirror_misses_is_copied_from_docker_hub():
+    from reliquary.customer_env.harbor_images import mirror
+
+    docker = Docker(fail={"mirror.gcr.io"})
+    pinned = mirror("alexgshaw/fix-bug:20251031", f"{HARBOR_IMAGE_PREFIX}x/fix-bug:1", run=docker)
+    assert [c[4] for c in docker.calls if c[1] == "copy"] == ["mirror.gcr.io/alexgshaw/fix-bug:20251031",
+                                                               "docker.io/alexgshaw/fix-bug:20251031"]
+    assert pinned.startswith(f"{HARBOR_IMAGE_PREFIX}x/fix-bug@sha256:")
+    ghcr = Docker()
+    mirror("ghcr.io/o/i:1", f"{HARBOR_IMAGE_PREFIX}x/i:1", run=ghcr)
+    assert [c[4] for c in ghcr.calls if c[1] == "copy"] == ["ghcr.io/o/i:1"]
+
+
+def test_a_task_without_a_workdir_runs_in_its_images(tmp_path):
+    make_task(tmp_path, "no-workdir", TOML_BUILT)
+    make_task(tmp_path, "workdir", TOML_BUILT.replace("gpus = 0", 'gpus = 0\nworkdir = "/srv"'))
+    lines, _, _ = declarations(tmp_path, "x/y", run=Docker(workdir="/app"))
+    assert {d["key"]: d["workdir"] for d in lines} == {"no-workdir": "/app", "workdir": "/srv"}
+    lines, _, _ = declarations(tmp_path, "x/y", run=Docker(workdir=""))
+    assert {d["key"]: d["workdir"] for d in lines} == {"no-workdir": None, "workdir": "/srv"}
+
+
+def test_the_reference_is_played_as_harbors_oracle_plays_it(tmp_path):
+    from reliquary.customer_env.harbor_qualify import CHUNK, MAX_CALLS, POLL_S, reference_calls
+
+    task = make_task(tmp_path, "t", TOML_BUILT + '[solution.env]\nMODE = "it\'s"\n',
+                     extra={"solution/big.bin": "x" * 300_000})
+    solution = read_task(task).solution
+    calls = reference_calls(solution, {"workdir": "/app", "timeout": {"agent": 900.0}})
+    chunks = [c for c in calls if c.startswith("printf %s ")]
+    assert "".join(c[len("printf %s '"):-len("' >> /tmp/rq-solution.b64")] for c in chunks) == solution
+    assert all(len(c) < 120 * 1024 for c in calls) and len(chunks) == -(-len(solution) // CHUNK)
+    start = next(c for c in calls if "setsid nohup" in c)
+    assert "cd /app" in start and "timeout 900 /solution/solve.sh" in start and SOLUTION_ENV_FILE in start
+    waits = calls[calls.index(start) + 1:]
+    assert len(waits) == 900 // POLL_S + 2 and all(f"-lt {POLL_S}" in w for w in waits)
+    long = reference_calls(solution, {"timeout": {"agent": 28800.0}})  # 8 h: every wait fits
+    assert len(long) == len(calls) - len(waits) + 28800 // POLL_S + 2 <= MAX_CALLS
+    assert "cd /" in next(c for c in long if "setsid nohup" in c)
+    huge = reference_calls(solution, {"timeout": {"agent": 200000.0}})
+    assert len(huge) == MAX_CALLS
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(solution)), mode="r:gz") as tar:
+        assert tar.extractfile(SOLUTION_ENV_FILE).read() == b"export MODE='it'\"'\"'s'\n"
 
 
 def test_only_our_pinned_images_make_a_declaration(tmp_path):
@@ -249,6 +419,22 @@ def test_a_harbor_import_qualifies_on_its_sample_and_publishes_its_tasks(tmp_pat
     assert store.objects[subnet_key(env, "tasks.jsonl")] == body
     assert json.loads(store.objects[subnet_key(env, "record.json")])["format"] == "harbor"
     assert sample_of(version, lines, solutions, 3) == sample_of(version, lines, solutions, 3)
+
+
+def test_a_dataset_qualifies_without_the_sampled_tasks_our_boxes_cannot_serve(tmp_path):
+    lines, _, solutions = imported(tmp_path, n=10)
+    body = tasks_body(lines)
+    registry, version = registered(tmp_path, body)
+    record = HarborQualifier(registry, episodes=Episodes(broken={"task-3"}, idle_passes={"task-7"}),
+                             store=Store(), sample=10).run(version, body, solutions)
+    assert record.status == "qualified" and record.prompt_set["sha256"] == hashlib.sha256(body).hexdigest()
+    assert record.prompt_set["excluded"] == {"task-3": "qualification: the reference graded 0.0",
+                                             "task-7": "qualification: an idle agent graded 1.0"}
+    (tmp_path / "b").mkdir()
+    registry, version = registered(tmp_path / "b", body)
+    record = HarborQualifier(registry, episodes=Episodes(broken={"task-1", "task-2", "task-3", "task-4"}),
+                             store=Store(), sample=10).run(version, body, solutions)
+    assert (record.status, record.reason) == ("refused", "examples_failed")  # 60% of the sample
 
 
 @pytest.mark.parametrize("episodes, reason", [

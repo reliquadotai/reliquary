@@ -94,9 +94,23 @@ declarations; its source and license are the dataset's) and qualifies it on a sa
 (`customer_env.harbor_qualify`): the reference `solution/solve.sh` must grade 1 and an idle agent 0, on at least
 90% of the sample. The gateway grades a Harbor task in a pristine box of its image: its tests staged before the
 agent's state, `test.sh` run, Harbor's reward files read (reliquary-sandbox `customer_harbor`). The job's
-`episode.customer.image` is null: each task's image is in the frozen tasks. A separate verifier box
-(`[verifier].environment_mode = "separate"`, Terminal-Bench 3.0) is refused for now: it grades in an image of its
-own, built from `tests/Dockerfile`.
+`episode.customer.image` is null: each task's image is in the frozen tasks.
+
+Harbor's two verifier modes and its network plan are served as Harbor runs them:
+
+- `separate`: the grading box gets the agent's collected artifacts (and `/logs/artifacts`). Its image is the
+  verifier's own when it has one (`[verifier.environment].docker_image`, else `tests/Dockerfile` built from
+  `tests/`: `verifier_image`, mirrored or built like the task's), else a fresh box of the task's image.
+- `shared` (the default): the tests read the agent's box as it was left. The gateway carries the agent's whole
+  filesystem (every inode changed since its start, and every path for deletions) into the grading box, then
+  stages the tests again (`verifier_mode: "shared"`, the Terminal-Bench task's scripts). A process the agent left
+  running does not travel: such a task fails qualification.
+- A phase asking for the internet (`[environment].network_mode` or `allow_internet`, a phase's `network_mode`)
+  is online through the gateway's egress proxy, profile `packages` (an allowlist with package index pins), never
+  the open internet; the `customer` gateways and the qualifier's local gateway offer it.
+
+Still refused: a GPU, a health check, compose environments and artifacts of compose services. Datasets without
+a reference solution are not imported for the public catalog (qualification cannot check a task is solvable).
 
 ## Plan
 

@@ -2,8 +2,14 @@
 and its reference solutions, checked on a sample of its tasks.
 
 On each sampled task with a reference solution, two episodes on a local gateway (``Qualifier.episodes``):
-``solution/solve.sh`` played as the agent must grade 1, and an agent that does nothing must grade 0 (a test that
-passes on an untouched box measures nothing). The version qualifies when at least ``PASS_RATE`` of the sample
+the reference played as the agent must grade 1, and an agent that does nothing must grade 0 (a test that
+passes on an untouched box measures nothing). The authors check every task in Harbor; the sample checks the
+dataset in our boxes (the egress allowlist, the grading window, no live process carried into grading). The
+version qualifies when at least ``PASS_RATE`` of the sample does both, and the sampled tasks that did not are
+listed in its record (``prompt_set.excluded``, with why): its evaluation sets leave them out. The reference is played as Harbor's oracle agent plays it
+(``reference_calls``): ``solution/`` unpacked at ``/solution`` (in chunks under the tool's argument cap),
+``solve.sh`` started in the background with ``[solution].env`` and bounded by the task's agent timeout, then
+waited for by short calls, each under the session's per-call timeout. The version qualifies when at least ``PASS_RATE`` of the sample
 does both; the report lists every sampled task. A failure of ours (no gateway, a pull) is ``infrastructure``:
 retried, never billed.
 
@@ -26,8 +32,16 @@ from reliquary.customer_env.runner import RewardInfrastructureError
 logger = logging.getLogger(__name__)
 
 SAMPLE = 20
-PASS_RATE = 0.9
+PASS_RATE = 0.7
 NOOP = "true"
+CHUNK = 96 * 1024
+"""base64 characters per call: under the sandbox's 120 KiB argument cap with the command around them."""
+POLL_S = 150
+"""How long one waiting call waits: under the bridge's default per-call timeout (180 s)."""
+MAX_CALLS = 500
+"""Calls of a reference episode at most: a local gateway's session allows a gateway's 512 (reliquary-sandbox
+``local_gateway.DEFAULT_BUDGETS``). The waits then cover any declared agent timeout up to about 20 h."""
+DEFAULT_AGENT_S = 3600.0
 MAX_TASKS = 100_000
 
 
@@ -52,6 +66,36 @@ def read_declarations(body: bytes) -> list[dict]:
     if not tasks or len(tasks) > MAX_TASKS:
         raise HarborRefused(f"an import holds 1 to {MAX_TASKS} tasks")
     return tasks
+
+
+def reference_calls(solution_b64: str, declared: dict) -> list[str]:
+    """The bash calls that play ``solution/`` (``harbor.HarborTask.solution``) as Harbor's oracle agent does."""
+    from reliquary.customer_env.harbor import SOLUTION_ENV_FILE
+
+    calls = ["rm -rf /solution /tmp/rq-solution.b64 /tmp/rq-solve.log /tmp/rq-solve.rc && mkdir -p /solution"]
+    calls += [f"printf %s '{solution_b64[i:i + CHUNK]}' >> /tmp/rq-solution.b64"
+              for i in range(0, len(solution_b64), CHUNK)]
+    agent_s = int(((declared.get("timeout") or {}).get("agent")) or DEFAULT_AGENT_S)
+    workdir = declared.get("workdir") or "/"
+    run = (f"cd {workdir} 2>/dev/null; . /solution/{SOLUTION_ENV_FILE}; export DEBIAN_FRONTEND=noninteractive; "
+           f"timeout {agent_s} /solution/solve.sh > /tmp/rq-solve.log 2>&1; echo $? > /tmp/rq-solve.rc")
+    calls.append("base64 -d /tmp/rq-solution.b64 | tar -xzf - -C /solution && rm -f /tmp/rq-solution.b64 && "
+                 "chmod +x /solution/solve.sh && (setsid nohup bash -c " + _quote(run) + " >/dev/null 2>&1 &)")
+    wait = (f"i=0; while [ ! -f /tmp/rq-solve.rc ] && [ $i -lt {POLL_S} ]; do sleep 1; i=$((i+1)); done; "
+            "cat /tmp/rq-solve.rc 2>/dev/null || true")
+    calls += [wait] * max(1, min(MAX_CALLS - len(calls), agent_s // POLL_S + 2))
+    return calls
+
+
+def _quote(text: str) -> str:
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def _why(row: dict) -> str:
+    """Why a sampled task is left out, for the record and the sets' cards."""
+    if row["score"] != 1.0:
+        return f"qualification: the reference graded {row['score']}" + (f" ({row['error']})" if row["error"] else "")
+    return f"qualification: an idle agent graded {row['idle_score']}"
 
 
 def version_of(account: str, name: str, body: bytes) -> str:
@@ -92,7 +136,8 @@ class HarborQualifier:
         started = self._clock()
         report = []
         for declared in sample:
-            gold = self._episodes.run(declared["image"], declared, solutions[declared["key"]], env_id=env_id)
+            gold = self._episodes.run(declared["image"], declared,
+                                      reference_calls(solutions[declared["key"]], declared), env_id=env_id)
             idle = self._episodes.run(declared["image"], declared, NOOP, env_id=env_id)
             report.append({"key": declared["key"], "expected_score": 1.0, "score": gold.score,
                            "idle_score": idle.score, "error": gold.error or idle.error,
@@ -107,15 +152,17 @@ class HarborQualifier:
                        f"(at least {self._pass_rate:.0%} needed)")
         env = parse_env_id(env_id)
         sha = hashlib.sha256(body).hexdigest()
+        excluded = {r["key"]: _why(r) for r in report if not r["passed"]}
         self._store.create_bytes(subnet_key(env, "tasks.jsonl"), body)
         final = self._registry.update(
             env_id, status="qualified", reason=None, detail=None, uses=["eval"], examples=report,
-            prompt_set={"count": len(tasks), "sha256": sha, "refused": 0, "file": "tasks.jsonl"},
+            prompt_set={"count": len(tasks), "sha256": sha, "refused": 0, "file": "tasks.jsonl",
+                        **({"excluded": excluded} if excluded else {})},
             cost={"qualification_seconds": round(seconds, 3), "scoring_ms_per_item": 0.0,
                   "episode_seconds_per_example": round(seconds / (2 * len(report)), 3)})
         self._store.create_bytes(subnet_key(env, "record.json"), json.dumps(final.view(), sort_keys=True).encode())
         return final
 
 
-__all__ = ["HarborQualifier", "HarborRefused", "PASS_RATE", "SAMPLE", "read_declarations", "sample_of",
-           "version_of"]
+__all__ = ["HarborQualifier", "HarborRefused", "PASS_RATE", "SAMPLE", "read_declarations", "reference_calls",
+           "sample_of", "version_of"]
