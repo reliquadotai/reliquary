@@ -906,7 +906,7 @@ def tasks_set_cap(
     miner_emission_alpha_per_day: float = typer.Option(
         None, "--miner-emission-alpha-per-day",
         help="Miner alpha emitted per day, to convert the price to a pool share; "
-             "omitted, read on-chain (alpha out per block, less the owner cut, halved)",
+             "omitted, use the subnet's finalized miner emission per block",
     ),
     clear_max_price: bool = typer.Option(
         False, "--clear-max-price", help="Remove the task's price ceiling: the cap alone",
