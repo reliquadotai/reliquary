@@ -279,6 +279,23 @@ class HttpCorpusClient:
         without the route (404, 405)."""
         return _unless_absent(lambda: self._http.post(self._path("ask"), json=body), absent=(404, 405))
 
+    def standing_ask(self, body: dict) -> dict | None:
+        """Post this hotkey's standing offer on a market of jobs priced by contract (``POST /corpus/asks``). None
+        when no contract job serves the market, or from a validator without the route (404, 405); a 409 (an offer
+        not newer than the one kept) answers ``stale_ask``."""
+        try:
+            return issue_corpus_request(lambda: self._http.post("/corpus/asks", json=body))
+        except CorpusPermanentFailure as exc:
+            if exc.status in (404, 405):
+                return None
+            if exc.status == 409:
+                return {"accepted": False, "reason": "stale_ask"}
+            raise
+
+    def exit(self, body: dict) -> dict:
+        """Leave this hotkey's contract on the job, with notice (``POST /corpus/jobs/{job_id}/exit``)."""
+        return issue_corpus_request(lambda: self._http.post(f"/corpus/jobs/{body['job_id']}/exit", json=body))
+
     def open_prompts(self) -> dict | None:
         """Which prompts still have a slot (``slots.parse_open_map`` reads it),
         or None from a validator without the route (404, 405) or a job too
@@ -392,7 +409,7 @@ def mine_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                max_steps: int | None = None, sleep=time.sleep,
                max_consecutive_failures: int = _MAX_CONSECUTIVE_FAILURES,
                sign_skip=None, sign_lease=None, ask_alpha_per_mtoken: float | None = None,
-               ask_capacity: int | None = None) -> dict[str, int]:
+               ask_capacity: int | None = None, leave_uncontracted: bool = False) -> dict[str, int]:
     """``_mine_steps``, ended cleanly (one log line, no retry) when the
     validator says the job is retired."""
     counts: Counter[str] = Counter()
@@ -402,7 +419,8 @@ def mine_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                                     tokenizer=tokenizer, render=render, sign=sign, max_steps=max_steps,
                                     sleep=sleep, max_consecutive_failures=max_consecutive_failures,
                                     counts=counts, sign_lease=sign_lease,
-                                    ask_alpha_per_mtoken=ask_alpha_per_mtoken, ask_capacity=ask_capacity)
+                                    ask_alpha_per_mtoken=ask_alpha_per_mtoken, ask_capacity=ask_capacity,
+                                    leave_uncontracted=leave_uncontracted)
         return _mine_steps(job=job, hotkey=hotkey, client=client, generator=generator,
                            tokenizer=tokenizer, render=render, sign=sign, max_steps=max_steps,
                            sleep=sleep, max_consecutive_failures=max_consecutive_failures,
@@ -467,6 +485,155 @@ def ask_body(job_id: str, hotkey: str, alpha_per_mtoken: float, sign_lease, capa
     return body
 
 
+def standing_ask_body(market: str, hotkey: str, alpha_per_mtoken: float, capacity: int, sign_lease) -> dict:
+    """A fresh signed standing offer (``CorpusStandingAskRequest``) on ``market`` (``token_auction.market_key``)."""
+    body = {"miner_hotkey": hotkey, "market": market,
+            "micro_alpha_per_mtoken": max(1, round(float(alpha_per_mtoken) * 1e6)), "capacity": int(capacity),
+            "issued_at": int(time.time()), "nonce": secrets.token_hex(16)}
+    body["signature"] = sign_lease(body)
+    return body
+
+
+def exit_body(job_id: str, hotkey: str, sign_exit) -> dict:
+    """A fresh signed exit (``CorpusExitRequest``); ``sign_exit`` signs its ``build_contract_exit_binding``."""
+    body = {"job_id": job_id, "miner_hotkey": hotkey, "issued_at": int(time.time()), "nonce": secrets.token_hex(16)}
+    body["signature"] = sign_exit(body)
+    return body
+
+
+# A job priced by contract (``corpus.order_contracts``): the standing offer is posted at start and this often; a
+# hotkey holding no contract there looks again after NOT_CONTRACTED_WAIT_SECONDS; a stale offer (409) waits a second.
+STANDING_REPOST_SECONDS = 600.0
+NOT_CONTRACTED_WAIT_SECONDS = 60.0
+STALE_ASK_WAIT_SECONDS = 1.0
+CONTRACT_WINDOW_PHASES = ("bidding", "topup")
+# The shortest and longest waits for a window to close.
+WINDOW_WAIT_MIN_SECONDS, WINDOW_WAIT_MAX_SECONDS = 1.0, 600.0
+
+
+class ContractBids:
+    """A hotkey's offers on a job that may be priced by contract: its standing offer on the job's market at start
+    and every ``STANDING_REPOST_SECONDS`` (until the validator says no contract job serves the market), and its bid
+    for the task once per window (``bidding`` or ``topup``) while it holds no contract there. ``post_bid`` posts
+    that bid (the miner's ask); ``priced`` turns on once an answer shows the job is priced by contract."""
+
+    def __init__(self, *, client, job, hotkey: str, alpha_per_mtoken: float | None, capacity: int | None,
+                 sign_lease, post_bid, sleep, clock=time.monotonic, wall=time.time, counts=None) -> None:
+        from reliquary.corpus.token_auction import market_key
+
+        self._client, self._hotkey, self._alpha, self._sign = client, hotkey, alpha_per_mtoken, sign_lease
+        self._capacity = 1 if capacity is None else int(capacity)
+        self._post_bid, self._sleep, self._clock, self._wall = post_bid, sleep, clock, wall
+        self._counts = counts if counts is not None else Counter()
+        self.market = market_key(job)
+        self.priced = False
+        self._standing = (self.market is not None and alpha_per_mtoken is not None and sign_lease is not None
+                          and callable(getattr(client, "standing_ask", None)))
+        self._standing_at: float | None = None
+        self._bid_window: tuple | None = None
+
+    def post_standing(self) -> None:
+        if not self._standing:
+            return
+        now = self._clock()
+        if self._standing_at is not None and now - self._standing_at < STANDING_REPOST_SECONDS:
+            return
+        self._standing_at = now
+        try:
+            answer = self._client.standing_ask(standing_ask_body(self.market, self._hotkey, self._alpha,
+                                                                 self._capacity, self._sign))
+        except (CorpusTransientFailure, CorpusPermanentFailure) as exc:
+            logger.warning("posting the standing offer on %s failed (%s); next try in %d s", self.market, exc,
+                           STANDING_REPOST_SECONDS)
+            return
+        if answer is None:
+            logger.info("no job priced by contract serves %s: no standing offer posted", self.market)
+            self._standing = False
+        elif answer.get("reason") == "stale_ask":
+            # Not newer than the offer kept (two posts in one second): never posted again at once.
+            self._counts["standing_stale_ask"] += 1
+            self._sleep(STALE_ASK_WAIT_SECONDS)
+        elif not answer.get("accepted"):
+            self._counts[f"standing_{answer.get('reason')}"] += 1
+            logger.warning("the validator refused this hotkey's standing offer: %s", answer.get("reason"))
+
+    def withdraw(self) -> None:
+        """Withdraw the standing offer on the market (capacity 0), once: this hotkey is leaving its contract here,
+        and an offer left standing would count as its bid in the next window of the market (a top-up included).
+        A post in the same second as the last one kept (409) is sent again a second later."""
+        if self.market is None or self._sign is None or not callable(getattr(self._client, "standing_ask", None)):
+            return
+        self._standing = False
+        for attempt in range(2):
+            try:
+                answer = self._client.standing_ask(standing_ask_body(self.market, self._hotkey, self._alpha or 0.0,
+                                                                     0, self._sign))
+            except (CorpusTransientFailure, CorpusPermanentFailure) as exc:
+                logger.warning("withdrawing the standing offer on %s failed (%s)", self.market, exc)
+                return
+            if answer is None or answer.get("reason") != "stale_ask" or attempt:
+                break
+            self._sleep(STALE_ASK_WAIT_SECONDS)
+        if not (isinstance(answer, dict) and answer.get("accepted")):
+            logger.warning("withdrawing the standing offer on %s was not accepted (%s)", self.market,
+                           None if not isinstance(answer, dict) else answer.get("reason"))
+            return
+        self._counts["standing_withdrawn"] += 1
+        logger.info("standing offer on %s withdrawn: this hotkey is leaving its contract", self.market)
+
+    @staticmethod
+    def _window(view) -> tuple:
+        return view.get("phase"), view.get("window_ends_at")
+
+    def note(self, view, *, bid: bool = False) -> None:
+        """Read a job's contract view (an ask's or a lease refusal's detail). ``bid``: it answers this window's
+        bid. Otherwise, in a window this hotkey has not bid in and holding no contract, bid now (once)."""
+        if not isinstance(view, dict) or view.get("pricing") != "contract":
+            return
+        self.priced = True
+        if view.get("phase") not in CONTRACT_WINDOW_PHASES:
+            return
+        if bid:
+            self._bid_window = self._window(view)
+        elif view.get("contract") is None and self._window(view) != self._bid_window:
+            self._bid_window = self._window(view)
+            self._post_bid()
+
+    def window_wait(self, view) -> float:
+        """Seconds until the view's window closes, bounded by ``WINDOW_WAIT_MIN_SECONDS`` and ``..._MAX_SECONDS``."""
+        ends = view.get("window_ends_at") if isinstance(view, dict) else None
+        if not isinstance(ends, (int, float)):
+            return NOT_CONTRACTED_WAIT_SECONDS
+        return min(WINDOW_WAIT_MAX_SECONDS, max(WINDOW_WAIT_MIN_SECONDS, float(ends) - self._wall()))
+
+    def refusal_wait(self, reason: str, view) -> float | None:
+        """How long to wait after a contract lease refusal (``bidding`` or ``not_contracted``), having bid first
+        when a window is open; None for any other refusal."""
+        if reason == "bidding":
+            self.note(view)
+            return self.window_wait(view)
+        if reason == "not_contracted":
+            self.note(view)
+            if isinstance(view, dict) and view.get("phase") in CONTRACT_WINDOW_PHASES:
+                return self.window_wait(view)
+            return NOT_CONTRACTED_WAIT_SECONDS
+        return None
+
+
+# A base job's lease refusal (``corpus.base_order``): a contract still needs this coldkey's GPUs.
+CONTRACTED_ELSEWHERE = "contracted_elsewhere"
+# A base job that leases nothing more (its prompts exhausted, or retired).
+BASE_ENDED = "ended"
+# An ask refusal on a job priced by contract that is no error: no window open, or a contract already held.
+CONTRACT_ASK_QUIET = frozenset({"window_closed", "contracted"})
+
+
+def _detail_of(answer) -> dict:
+    """An answer's ``detail`` when it is a mapping (an HTTP error's may be a bare string), else {}."""
+    detail = answer.get("detail") if isinstance(answer, dict) else None
+    return detail if isinstance(detail, dict) else {}
+
+
 def release_body(job_id: str, hotkey: str, lease_id: str, sign_lease) -> dict:
     body = {"job_id": job_id, "miner_hotkey": hotkey, "lease_id": lease_id}
     body["signature"] = sign_lease(body)
@@ -484,7 +651,8 @@ LEASE_WAIT_SECONDS = 30.0
 def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                      max_steps: int | None, sleep, max_consecutive_failures: int,
                      counts: Counter, sign_lease=None,
-                     ask_alpha_per_mtoken: float | None = None, ask_capacity: int | None = None) -> dict[str, int]:
+                     ask_alpha_per_mtoken: float | None = None, ask_capacity: int | None = None,
+                     leave_uncontracted: bool = False) -> dict[str, int]:
     """A forced-draw job (``corpus.eval_draw``): each step fills one draw slot of an open prompt, its
     completions the draw's samples, the slot sent as the cursor. Whatever they score, they are submitted.
 
@@ -528,11 +696,21 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
         now = time.monotonic()
         if not asking or (not force and asked_at[0] is not None and now - asked_at[0] < ASK_REPOST_SECONDS):
             return
+        if not force and bids.priced:
+            return                          # priced by contract: a bid once per window, never on a timer
         answer = _retry(ask_call, **retry_kwargs)
         asked_at[0] = now
-        if answer is not None and not answer.get("accepted"):
+        if answer is None:
+            return
+        bids.note(answer.get("detail"), bid=True)
+        if not answer.get("accepted"):
             counts[f"ask_{answer.get('reason')}"] += 1
-            logger.warning("the validator refused this hotkey's ask: %s", answer.get("reason"))
+            if not (bids.priced and answer.get("reason") in CONTRACT_ASK_QUIET):
+                logger.warning("the validator refused this hotkey's ask: %s", answer.get("reason"))
+
+    bids = ContractBids(client=client, job=job, hotkey=hotkey, alpha_per_mtoken=ask_alpha_per_mtoken,
+                        capacity=ask_capacity, sign_lease=sign_lease if asking else None,
+                        post_bid=lambda: post_ask(force=True), sleep=sleep, counts=counts)
 
     def release_failed_lease(lease_id: str | None) -> None:
         if lease_id is None:
@@ -564,6 +742,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
         steps += 1
         lease_id = None
         choice = None
+        bids.post_standing()
         post_ask()
         if leasing and ready:
             given = ready.pop(0)
@@ -574,8 +753,8 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
             reason = None if answer is None else str(answer.get("reason"))
             if answer is not None and answer.get("leased"):
                 choice, lease_id = (int(answer["prompt_index"]), int(answer["slot"])), str(answer["lease_id"])
-            elif reason == "job_complete":
-                counts["job_complete"] += 1
+            elif reason in ("job_complete", BASE_ENDED):
+                counts["job_complete"] += 1                 # a base order ended (exhausted or retired) too
                 break
             elif reason in _HALT:
                 raise CorpusMinerHalted(f"the validator refused this hotkey: {reason}", counts=dict(counts))
@@ -585,12 +764,42 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
             elif reason == "miner_suspect":
                 # Its audits just failed: no new work until the suspicion ends (its miner page says why).
                 counts["lease_miner_suspect"] += 1
-                until = float((answer.get("detail") or {}).get("suspect_until") or 0)
+                until = float(_detail_of(answer).get("suspect_until") or 0)
                 logger.warning("the validator holds this hotkey's leases until %s: its audits failed; check "
                                "/corpus/jobs/%s/miners/%s (model, revision, precision)",
                                time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until)) if until else "later",
                                job.job_id, hotkey)
                 sleep(min(600.0, max(LEASE_WAIT_SECONDS, until - time.time())))
+                continue
+            elif reason == "exiting":
+                # This hotkey left its contract on the job: no new lease here.
+                counts["lease_exiting"] += 1
+                logger.info("this hotkey is leaving its contract on %s: no new lease", job.job_id)
+                bids.withdraw()
+                break
+            elif (reason == "not_contracted" and leave_uncontracted
+                  and _detail_of(answer).get("phase") not in CONTRACT_WINDOW_PHASES):
+                # Followed orders: no contract and no window here, so the follower may mine another job.
+                counts["left_uncontracted"] += 1
+                logger.info("this hotkey holds no contract on %s and no window is open: leaving it", job.job_id)
+                break
+            elif reason in ("bidding", "not_contracted"):
+                # Priced by contract: a window open (bid once, wait for its close), or no contract held here.
+                counts[f"lease_{reason}"] += 1
+                if not asking and counts[f"lease_{reason}"] == 1:
+                    logger.warning("this job is priced by contract: set --ask-alpha-per-mtoken to bid")
+                sleep(bids.refusal_wait(reason, _detail_of(answer)) if asking else NOT_CONTRACTED_WAIT_SECONDS)
+                continue
+            elif reason == CONTRACTED_ELSEWHERE:
+                # A base job: a contract needs this coldkey's GPUs. Leases still held go back now (free to drop).
+                counts["lease_contracted_elsewhere"] += 1
+                release_abandoned_leases(None)
+                ready.clear()
+                if leave_uncontracted:
+                    counts["left_contracted_elsewhere"] += 1
+                    logger.info("a contract needs this coldkey's GPUs: leaving the base job %s", job.job_id)
+                    break
+                sleep(NOT_CONTRACTED_WAIT_SECONDS)
                 continue
             elif reason == "no_ask":
                 # A job priced by auction: post the ask now, or say how to set one.
@@ -617,7 +826,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
         try:
             rendered = render(prompt_index)
             draws = [draw_context(job, prompt_index, slot, c) for c in range(job.sampling.n)]
-        except Exception:
+        except BaseException:       # an interruption too (a follower's SIGINT): the lease goes back
             release_abandoned_leases(lease_id)
             raise
         try:
@@ -633,7 +842,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
             release_failed_lease(lease_id)
             sleep(_TRANSIENT_BACKOFF_SECONDS[min(generation_failures - 1, len(_TRANSIENT_BACKOFF_SECONDS) - 1)])
             continue
-        except Exception:
+        except BaseException:
             release_abandoned_leases(lease_id)
             raise
         generation_failures = 0
@@ -642,14 +851,14 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
                 job=job, hotkey=hotkey, cursor=slot, prompt_index=prompt_index,
                 rendered_prompt=rendered, generations=generations, tokenizer=tokenizer, sign=sign,
             )
-        except Exception:
+        except BaseException:
             release_abandoned_leases(lease_id)
             raise
         answer = _retry(lambda: client.submit(body), **retry_kwargs)
         reason = str(answer.get("reason"))
         counts[reason] += 1
         if leasing:
-            ready.extend(lease for lease in (answer.get("detail") or {}).get("next_leases") or ()
+            ready.extend(lease for lease in _detail_of(answer).get("next_leases") or ()
                          if isinstance(lease, dict) and lease.get("lease_id") is not None)
         if lease_id is not None and not answer.get("accepted") and reason != REASON_DRAW_SLOT_TAKEN:
             # Refused but not taken: the slot is free again for another miner at once.

@@ -359,8 +359,10 @@ class RlAsync:
 
 def build_rl_async(settings: RlAsyncSettings, *, path: str | os.PathLike[str], grader, board=None,
                    prompt_range: Mapping[str, Any] | None = None, submit_config=None,
-                   collector_interval_s: float | None = None, clock: Callable[[], float] = time.time) -> RlAsync:
-    """Every async component on one SQLite file at ``path`` (restart-safe: open leases, buffer, ledger, prices)."""
+                   collector_interval_s: float | None = None, clock: Callable[[], float] = time.time,
+                   coldkey_of: Callable[[str], str | None] | None = None) -> RlAsync:
+    """Every async component on one SQLite file at ``path`` (restart-safe: open leases, buffer, ledger, prices).
+    ``coldkey_of``: a hotkey's registration coldkey (a task priced by contract keeps its standing per coldkey)."""
     from reliquary.validator.rl_lease_quota import QuotaController
     from reliquary.validator.rl_leases import LeaseBook, LeaseBookConfig, LeaseCollector
     from reliquary.validator.rl_ledger import LedgerConfig, RlPayLedger
@@ -378,8 +380,11 @@ def build_rl_async(settings: RlAsyncSettings, *, path: str | os.PathLike[str], g
         from reliquary.validator.rl_auction import RlAuctions
 
         # The auction's budget is the trainer's batch: the global cap, lanes and per-env maxima stay off.
+        from reliquary.corpus.contract_demand import rl_trainer_waiting
+
         auctions = RlAuctions.from_params(settings.auction, settings.targets, batch_groups=settings.batch_groups,
-                                          task_id=settings.task_id, clock=clock)
+                                          task_id=settings.task_id, clock=clock, coldkey_of=coldkey_of,
+                                          trainer_waiting=rl_trainer_waiting(path, clock))
         lane_max = None
     book = LeaseBook(path, LeaseBookConfig(expiry_s=dict(settings.lease_expiry_s),
                                            prompt_range=None if prompt_range is None else dict(prompt_range),
@@ -917,7 +922,7 @@ def rl_async_loops(rl: RlAsync, *, archives, audit_model: AuditModel | None = No
     async def follow_registry() -> None:
         auctions = getattr(rl.book, "auctions", None)
         if auctions is not None and await registry_status() == "retired":
-            auctions.retire()
+            await asyncio.to_thread(auctions.retire)          # its contracts' state and standing writes
 
     async def metrics() -> None:
         row = await asyncio.to_thread(controller_metrics, rl, float(clock()), periods["metrics"], cards)
@@ -1138,7 +1143,13 @@ async def run_rl_async_validator(*, wallet, netuid: int, signer_client, http_hos
                                              episode_envs, settings.episodes)
     state_dir = _validator_state_dir()
     state_dir.mkdir(parents=True, exist_ok=True)
-    rl = build_rl_async(settings, path=state_dir / DB_NAME, grader=grader, prompt_range=ranges)
+    registered = None
+    if registration_gate:
+        from reliquary.validator.corpus_registration import RegisteredHotkeys, load_registered_hotkeys
+
+        registered = RegisteredHotkeys(load=lambda: load_registered_hotkeys(netuid))
+    rl = build_rl_async(settings, path=state_dir / DB_NAME, grader=grader, prompt_range=ranges,
+                        coldkey_of=None if registered is None else registered.coldkey)
     training_admission = None
     if order is not None:
         from reliquary.validator.rl_training_orders import TrainingAdmission, load_training_entry
@@ -1184,11 +1195,7 @@ async def run_rl_async_validator(*, wallet, netuid: int, signer_client, http_hos
     if not token and not pod_order:
         logger.warning("%s unset: no trainer link is served; the async trainer cannot connect", TRAINER_TOKEN_ENV)
 
-    registered = None
-    if registration_gate:
-        from reliquary.validator.corpus_registration import RegisteredHotkeys, load_registered_hotkeys
-
-        registered = RegisteredHotkeys(load=lambda: load_registered_hotkeys(netuid))
+    if registered is not None:
         if not await registered.refresh():
             logger.warning("subnet registrations unknown at start; miners get 503 until they load")
     if settings.episodes:
@@ -1221,7 +1228,7 @@ async def run_rl_async_validator(*, wallet, netuid: int, signer_client, http_hos
 
         spend = SpendPublisher(rl, rl.public_put)         # what the platform bills the order on
         if entry.status == "retired" and rl.book.auctions is not None:
-            rl.book.auctions.retire()
+            await asyncio.to_thread(rl.book.auctions.retire)
 
         async def registry_status() -> str | None:
             from reliquary.infrastructure import task_registry_store

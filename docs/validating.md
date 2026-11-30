@@ -112,6 +112,104 @@ planned tiers are 1 %, 10 %, 50 % and 100 %.
 - The collector's hotkey and its policy (what it keeps, burns and pays) are
   published before any tier above 1 %.
 
+### The fixed share
+
+A fixed share of the miners' emission (`FIXED_SHARE`, 10 %) goes to hotkeys in
+proportion to their weighted output tokens (design 2026-11-29, section 8). It
+is off until `FIXED_SHARE_ACTIVATION_BLOCK` is set in `reliquary/constants.py`,
+and that ships the way a collector tier does: in a release at least two tempos
+ahead of its block.
+
+- The tasks are clamped to 1 − `FIXED_SHARE`, and the fixed share itself is
+  never clamped. The collector's tier applies to 1 − `FIXED_SHARE` − the
+  tasks' total. A period with no tokens burns its share.
+- Each period archive freezes its inputs when it settles:
+  `weighted_tokens_by_hotkey` (tokens × the token weight at settlement), and
+  `token_weight` (the `checkpoint`, the `weight` and the `table_version`). The
+  weight setter splits from those frozen values. It never re-weighs a settled
+  archive from today's table.
+- The two keys appear from deploy on, whether the share is on or off. This is
+  intended: the weights are frozen ahead of activation, so the first active
+  epochs already split frozen data.
+- Which archives count nothing:
+  - an archive whose checkpoint had no table entry at settlement (`weight`
+    null);
+  - an archive whose settler could not read the table after its retries
+    (`weight` null, `"unreadable": true`).
+
+  Neither is weighed later. Only an archive without `token_weight` at all was
+  written before the key existed. The weight setter weighs that one from the
+  current table and logs a warning when it does.
+- Change the token weight table (`reliquary/tasks/token_weights.json`:
+  `scripts/token_weight_bench.py --publish`, `reliquary token-weights
+  set-fallback`, or the admin's fallback for a new checkpoint) outside the
+  weight submit window, the last
+  `EPOCH_SUBMIT_LEAD_BLOCKS` blocks of an epoch. The weight setter reads the
+  current table for archives written before the frozen weights existed. A
+  change inside the window can reach some validators before others, and they
+  would then weigh those archives differently for that epoch. Settled frozen
+  archives are not affected.
+- What the clamp cuts from each hotkey is paid by hand. With the share on,
+  the weight setter writes one file per epoch it submits to
+  `$RELIQUARY_STATE_DIR/weight-overflow/<epoch block>.json`: per hotkey the
+  pool share cut and its alpha, and the `weight_period` its weights replayed.
+  The list is empty when nothing was cut. An epoch whose weight-set abstains
+  or fails gets a marker instead (`"previous_vector_stands": true`): the chain
+  keeps that validator's previous vector, so its previous list still holds.
+  A cut is also logged at WARNING.
+- A token weight the table lacks is written by the admin when an order is
+  created on the checkpoint. Only a known dense class (`architectures[0]`,
+  e.g. `Qwen3ForCausalLM`) gets a formula fallback: the parameter count of its
+  safetensors headers (tensor shapes, summed over every dtype) ÷ 27e9, rounded
+  to 0.05 and capped at 1.0. No config field and no index `total_size` is
+  read. A MoE, multimodal-wrapper or unknown class gets no weight: it is listed
+  under `needs_measure`, the admin logs it, and its tokens count only once
+  `scripts/token_weight_bench.py --publish` measures it. If the headers cannot
+  be read, nothing is written.
+- Known gap: tokens of a period that writes no archive are never in the split.
+  A non-base task with cap 0, or a period whose pay budget is already spent
+  (pool 0), settles its verdicts without an archive, so their passed tokens
+  are not counted. The base task always archives.
+
+#### Activating the fixed share
+
+In this order:
+
+1. **Bootstrap the reference** before anything settles that should count:
+   `scripts/token_weight_bench.py <reference repo>@<sha> --reference --publish`
+   on an H100. Until the table names the reference, every archive of the
+   reference checkpoint freezes `weight: null`, and that is permanent: it is
+   never re-weighed.
+2. **Give every live job a table entry.** Only the admin order route
+   (`POST /admin/v1/jobs`) writes fallbacks. A job from `reliquary jobs create`,
+   an internal job, or a base order created from the CLI needs one written:
+   measure it (`token_weight_bench.py ... --publish`), or, for a dense class,
+   write its fallback with `reliquary token-weights set-fallback <repo>@<40-hex sha>`.
+   A MoE, wrapper or unknown class (Qwen3.8-27B's conditional class included)
+   has no fallback: `set-fallback` only lists it `needs_measure`, and only the
+   bench gives it a weight. Check the table's `needs_measure` list: each entry
+   there is a live checkpoint whose tokens do not count yet. A job pins its
+   checkpoint by commit sha; the admin refuses any other revision (422).
+3. **Check the archives.** Recent period archives of every live task carry a
+   non-null `token_weight.weight` (and `weighted_tokens_by_hotkey`). One with
+   `weight: null` counts nothing in its period.
+4. **Pick the activation block** at least `REPLAY_DEPTH` periods (24, about
+   29 h) after both the release that freezes the weights at settlement and the
+   reference's table entry are live. Earlier, the first active epochs replay
+   periods whose archives carry no frozen weight.
+5. **Make room for the share.** Lower the registry caps and the admin's
+   `pool_max` so that the tasks' caps sum to 0.9 or less. Otherwise the clamp
+   cuts every epoch, and the cut is paid by hand.
+6. **Designate one validator for the overflow files**, the owner's, and say so
+   in the release notes. Every validator writes its own files, but they agree
+   only while their vectors agree; the manual payout reads one validator's
+   files, never a merge. Copy its `weight-overflow/` directory to the payer's
+   machine before each pass, and reconcile with
+   `reliquary ledger report --chain --overflow-dir <that copy>`: the report
+   then credits the clamp's cut (a hotkey's cut is owed by hand, not by the
+   chain). Without `--overflow-dir` the report says the clamp is not modelled,
+   and a hotkey the clamp cut shows a gap.
+
 ### What goes in `.env`
 
 The example file is annotated. The required keys:

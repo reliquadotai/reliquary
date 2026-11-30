@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -78,6 +78,19 @@ KEEP = object()
 # starting prices pay a period at the target mix; the cap stays the most a
 # period pays. Absent: the cap.
 RL_START_POOL_PARAM = "rl_start_pool"
+# How a task's miners are paid, chosen when the task is added and never changed
+# after (``require_payout_rail_unchanged``, which the registry store applies to
+# every write): ``native`` (also when absent) by the weights; ``collector``:
+# from ``PAYOUT_RAIL_FROM_PARAM`` (a work period, the task's first) on, the
+# weight setter gives the task's archives no weight and the payer
+# (``reliquary.ledger.payout``) pays their settled obligations from the
+# collector's stake at J+2. Only a task settled by period can be paid by the
+# collector: the payer pays period archives.
+PAYOUT_RAIL_PARAM = "payout_rail"
+PAYOUT_RAIL_FROM_PARAM = "payout_rail_from"
+PAYOUT_RAIL_NATIVE = "native"
+PAYOUT_RAIL_COLLECTOR = "collector"
+PAYOUT_RAILS = (PAYOUT_RAIL_NATIVE, PAYOUT_RAIL_COLLECTOR)
 
 # Float addition of exact decimals is not exact; 1.0 must not fail by 1e-16.
 _SUM_TOLERANCE = 1e-9
@@ -165,7 +178,7 @@ def _validate_token_price(entry: TaskEntry) -> None:
         raise RegistryError(f"task {entry.task_id!r} price ceiling misses {', '.join(missing)}")
     # An async RL task takes a ceiling only as its auction's (``rl_auction``): its price multiplier has its own.
     rl_auction = (entry.mechanism in (MECHANISM_RL_DISCOVERED_PRICE, MECHANISM_SERVICE_RL)
-                  and entry.params.get("pricing") == "auction")
+                  and _pricing_mode_or_none(entry.params) is not None)
     if (not (entry.mechanism == MECHANISM_CORPUS_GENERATION or rl_auction)
             or entry.params.get("settlement") != SETTLEMENT_PERIOD_EMA):
         raise RegistryError(f"task {entry.task_id!r}: a price ceiling applies to a corpus task, or an async RL "
@@ -210,17 +223,32 @@ def _validate_token_price(entry: TaskEntry) -> None:
             raise RegistryError(f"task {entry.task_id!r} prices input tokens at 0 USD")
 
 
+def _pricing_mode_or_none(params) -> str | None:
+    from reliquary.corpus.token_auction import pricing_mode
+
+    try:
+        return pricing_mode(params)
+    except ValueError:
+        return None
+
+
 def _validate_pricing(entry: TaskEntry) -> None:
-    """A job priced by auction (``corpus.token_auction``): a corpus or async RL task settled by period, with a price
-    ceiling (an RL task: ``rl_auction``, one auction per env)."""
-    from reliquary.corpus.token_auction import AUCTION_PARAMS, PRICING_PARAM, auction_params
+    """A job priced by auction or contract (``corpus.token_auction``): a corpus or async RL task settled by period,
+    with a price ceiling (an RL task: ``rl_auction``, one auction per env); or a base order (``_validate_base``)."""
+    from reliquary.corpus.token_auction import (
+        AUCTION_PARAMS, CONTRACT_PARAMS, PRICING_BASE, PRICING_PARAM, audit_cost_share, auction_params,
+        contract_window_seconds,
+    )
     from reliquary.validator.rl_auction import LAG_TARGET_PARAM, lag_target
 
-    declared = [f for f in (*AUCTION_PARAMS, LAG_TARGET_PARAM) if f in entry.params]
+    declared = [f for f in (*AUCTION_PARAMS, *CONTRACT_PARAMS, LAG_TARGET_PARAM) if f in entry.params]
     if not declared:
         return
     if PRICING_PARAM not in entry.params:
         raise RegistryError(f"task {entry.task_id!r}: {', '.join(declared)} need {PRICING_PARAM}")
+    if _pricing_mode_or_none(entry.params) == PRICING_BASE:
+        _validate_base(entry)
+        return
     rl = entry.mechanism in (MECHANISM_RL_DISCOVERED_PRICE, MECHANISM_SERVICE_RL)
     if (not (rl or entry.mechanism == MECHANISM_CORPUS_GENERATION)
             or entry.params.get("settlement") != SETTLEMENT_PERIOD_EMA):
@@ -229,11 +257,137 @@ def _validate_pricing(entry: TaskEntry) -> None:
     if LAG_TARGET_PARAM in entry.params and not rl:
         raise RegistryError(f"task {entry.task_id!r}: {LAG_TARGET_PARAM} applies to an RL task")
     try:
-        auction_params(entry.params)
+        declared_auction = auction_params(entry.params)
+        contract_window_seconds(entry.params)
+        audit_cost_share(entry.params, declared_auction)
         if rl:
             lag_target(entry.params)
     except (TypeError, ValueError) as exc:
         raise RegistryError(f"task {entry.task_id!r}: {exc}") from exc
+
+
+def _validate_base(entry: TaskEntry) -> None:
+    """A base order (``corpus.base_order``): a corpus task settled by period, at cap 0, with no price of its own."""
+    from reliquary.corpus.base_order import base_params
+    from reliquary.corpus.token_auction import CONTRACT_PARAMS
+    from reliquary.validator.rl_auction import LAG_TARGET_PARAM
+
+    if (entry.mechanism != MECHANISM_CORPUS_GENERATION
+            or entry.params.get("settlement") != SETTLEMENT_PERIOD_EMA):
+        raise RegistryError(f"task {entry.task_id!r}: pricing base applies to a corpus task settled by period "
+                            f"({SETTLEMENT_PERIOD_EMA})")
+    if _number(entry.params.get("cap"), "cap") != 0.0:
+        raise RegistryError(f"task {entry.task_id!r}: a base order runs at cap 0")
+    priced = [f for f in (*MAX_PRICE_PARAMS, *MAX_PRICE_INPUT_PARAMS, *MAX_PRICE_USD_PARAMS, *CONTRACT_PARAMS,
+                          LAG_TARGET_PARAM) if f in entry.params]
+    if priced:
+        raise RegistryError(f"task {entry.task_id!r}: a base order has no price ({', '.join(priced)})")
+    # A base order pays nothing: the collector would have no rate to pay it at.
+    if entry.params.get(PAYOUT_RAIL_PARAM) == PAYOUT_RAIL_COLLECTOR:
+        raise RegistryError(f"task {entry.task_id!r}: a base order pays nothing, so it cannot be on the "
+                            f"{PAYOUT_RAIL_COLLECTOR} rail")
+    try:
+        base_params(entry.params)
+    except (TypeError, ValueError) as exc:
+        raise RegistryError(f"task {entry.task_id!r}: {exc}") from exc
+    _base_audit(entry)
+
+
+def _base_audit(entry: TaskEntry) -> None:
+    """A base task samples at its leases' q (ruling R11): ``audit_q`` and ``audit_hold_seconds`` default to
+    ``BASE_AUDIT_Q`` and ``BASE_AUDIT_HOLD_SECONDS``; ``audit_q >= 1``, or a zero hold, is refused."""
+    from reliquary.corpus.base_order import BASE_AUDIT_HOLD_SECONDS, BASE_AUDIT_Q
+
+    defaults = {"audit_q": BASE_AUDIT_Q, "audit_hold_seconds": BASE_AUDIT_HOLD_SECONDS}
+    missing = {k: v for k, v in defaults.items() if k not in entry.params}
+    if missing:
+        if not isinstance(entry.params, MutableMapping):
+            raise RegistryError(f"task {entry.task_id!r}: a base order declares {', '.join(missing)}")
+        entry.params.update(missing)
+    try:
+        validate_audit_params(entry.params)
+    except ValueError as exc:
+        raise RegistryError(f"task {entry.task_id!r}: {exc}") from exc
+    # A zero hold under q < 1 is refused there.
+    if entry.params["audit_q"] >= 1.0:
+        raise RegistryError(f"task {entry.task_id!r}: a base order samples its audit (audit_q < 1)")
+
+
+def payout_rail(params) -> str:
+    """How a task's miners are paid (``PAYOUT_RAIL_PARAM``): ``native`` unless it
+    declares the collector."""
+    if isinstance(params, Mapping) and params.get(PAYOUT_RAIL_PARAM) == PAYOUT_RAIL_COLLECTOR:
+        return PAYOUT_RAIL_COLLECTOR
+    return PAYOUT_RAIL_NATIVE
+
+
+def payout_rail_from(params) -> int | None:
+    """The first work period a collector-rail task's archives are the
+    collector's to pay (and get no weight); None for a native task. A
+    collector-rail task without a valid one (the registry refuses it, so only
+    a hand-edited object) starts at 0: the weight setter and the payer read it
+    alike, and never both pay a period."""
+    if payout_rail(params) != PAYOUT_RAIL_COLLECTOR:
+        return None
+    start = params.get(PAYOUT_RAIL_FROM_PARAM)
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        return 0
+    return start
+
+
+def _validate_payout_rail(entry: TaskEntry) -> None:
+    rail = entry.params.get(PAYOUT_RAIL_PARAM)
+    start = entry.params.get(PAYOUT_RAIL_FROM_PARAM)
+    if rail is None and start is None:
+        return
+    if rail not in PAYOUT_RAILS:
+        raise RegistryError(f"task {entry.task_id!r}: {PAYOUT_RAIL_PARAM} must be one of "
+                            f"{', '.join(PAYOUT_RAILS)}, got {rail!r}")
+    if rail == PAYOUT_RAIL_COLLECTOR:
+        if entry.params.get("settlement") != SETTLEMENT_PERIOD_EMA:
+            raise RegistryError(f"task {entry.task_id!r}: only a task settled by period "
+                                f"({SETTLEMENT_PERIOD_EMA}) can be paid by the collector")
+        if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+            raise RegistryError(f"task {entry.task_id!r}: the collector rail needs {PAYOUT_RAIL_FROM_PARAM}, "
+                                f"the first work period it pays, got {start!r}")
+        # The payer pays only at the rate frozen in a corpus task's price ceiling: an RL task's
+        # rollouts have none, and would only ever be held.
+        if entry.mechanism != MECHANISM_CORPUS_GENERATION:
+            raise RegistryError(f"task {entry.task_id!r}: only a corpus task ({MECHANISM_CORPUS_GENERATION}) can be "
+                                "paid by the collector: the payer pays the rate frozen in its price ceiling")
+    elif start is not None:
+        raise RegistryError(f"task {entry.task_id!r}: {PAYOUT_RAIL_FROM_PARAM} goes with the collector rail only")
+
+
+def require_payout_rail_unchanged(before: Mapping[str, TaskEntry], after: Mapping[str, TaskEntry]) -> None:
+    """Refuse a registry write that changes the payout rail, or its first work
+    period, of a task that already exists: moving a task between rails would
+    pay its past work twice (by the weights, then by the collector) or not at
+    all. The rail is chosen when the task is added, and only then."""
+    for task_id, old in before.items():
+        new = after.get(task_id)
+        if new is None:
+            continue
+        for key in (PAYOUT_RAIL_PARAM, PAYOUT_RAIL_FROM_PARAM):
+            if old.params.get(key) != new.params.get(key):
+                raise RegistryError(f"task {task_id!r}: {key} cannot change once the task exists "
+                                    f"({old.params.get(key)!r} -> {new.params.get(key)!r})")
+
+
+def require_fleet_knows_payout_rail(entry: TaskEntry, *, acknowledged: bool) -> None:
+    """Refuse to declare a collector-rail task unless the operator confirms
+    that every validator with a permit runs a weight setter that gives it no
+    weight. One that does not still pays the task through the weights, while
+    the collector pays it too: its work would be paid twice. Like
+    ``require_fleet_knows_corpus_generation``, a deployment precondition the
+    CLI states, not an invariant of the object."""
+    if payout_rail(entry.params) != PAYOUT_RAIL_COLLECTOR or acknowledged:
+        return
+    raise RegistryError(
+        f"refusing to declare {entry.task_id!r} on the collector rail: a validator whose weight setter "
+        f"predates the rail still pays the task through the weights, and the collector would pay it again. "
+        f"Confirm every validator with a permit runs a binary that knows the rail, then declare the task "
+        f"again with the acknowledgement flag.")
 
 
 def _validate_rl_start_pool(entry: TaskEntry, cap: float) -> None:
@@ -336,6 +490,7 @@ def validate_entry(entry: TaskEntry) -> None:
             raise RegistryError(f"{TAIL_CAP_PARAM} must be between 0.0 and 1.0, got {tail}")
     _validate_token_price(entry)
     _validate_pricing(entry)
+    _validate_payout_rail(entry)
     _validate_rl_start_pool(entry, cap)
     floor = _number(entry.params["floor"], "floor")
     if floor > cap:
@@ -541,7 +696,7 @@ def set_cap(
 
     ``cap`` None keeps the cap. ``token_price`` (``corpus_periods.price_params``)
     sets a period task's price ceiling, None removes it, omitted keeps it.
-    ``pricing`` (``corpus.token_auction``: ``{"pricing": "auction", ...}``) prices it by auction, None removes the
+    ``pricing`` (``corpus.token_auction``: ``{"pricing": "auction" | "contract", ...}``) prices it by auction or contract, None removes the
     auction, omitted keeps it. A serving validator reads it when it wires the job.
 
     The contract and its digest stay as they are: a cap is what the task may
@@ -608,12 +763,12 @@ def set_cap(
             params.update({f: float(token_price[f]) for f in MAX_PRICE_PARAMS})
             params.update({f: float(token_price[f]) for f in optional if f in token_price})
     if pricing is not KEEP:
-        from reliquary.corpus.token_auction import AUCTION_PARAMS
+        from reliquary.corpus.token_auction import AUCTION_PARAMS, CONTRACT_PARAMS
 
-        for field in AUCTION_PARAMS:
+        for field in (*AUCTION_PARAMS, *CONTRACT_PARAMS):
             params.pop(field, None)
         if pricing is not None:
-            params.update({f: pricing[f] for f in AUCTION_PARAMS if f in pricing})
+            params.update({f: pricing[f] for f in (*AUCTION_PARAMS, *CONTRACT_PARAMS) if f in pricing})
     updated = {**entries, task_id: replace(entry, params=params)}
     validate_registry(updated)
     return updated

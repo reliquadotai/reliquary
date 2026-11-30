@@ -118,3 +118,41 @@ def test_the_two_caps_may_not_exceed_the_single_pool():
     )
     with pytest.raises(RegistryError):
         add_task({"default": rl}, _entry())
+
+
+def _contract_entry(**extra):
+    from reliquary.validator.corpus_periods import price_params
+
+    return _entry(params={"settlement": "period-ema-v1", "pricing": "contract", **price_params(1.0, 1.0, 1e9),
+                          **extra})
+
+
+def test_registry_accepts_contract_task():
+    validate_entry(_contract_entry())
+    validate_entry(_contract_entry(contract_window_seconds=60, audit_cost_alpha_per_mtoken=0.1))
+    with pytest.raises(RegistryError):
+        validate_entry(_contract_entry(contract_window_seconds=5))
+    with pytest.raises(RegistryError):
+        validate_entry(_contract_entry(pricing="dutch"))
+
+
+def test_contract_params_need_a_pricing():
+    from dataclasses import replace
+
+    entry = _contract_entry()
+    params = {k: v for k, v in entry.params.items() if k != "pricing"}
+    with pytest.raises(RegistryError):
+        validate_entry(replace(entry, params={**params, "contract_window_seconds": 60}))
+
+
+def test_set_cap_updates_contract_params():
+    entries = {"corpus-math": _contract_entry(contract_window_seconds=60)}
+    kept = set_cap(entries, "corpus-math", 0.1)
+    assert kept["corpus-math"].params["contract_window_seconds"] == 60
+    changed = set_cap(entries, "corpus-math", 0.1,
+                      pricing={"pricing": "contract", "contract_window_seconds": 90})
+    assert changed["corpus-math"].params["contract_window_seconds"] == 90
+    auctioned = set_cap(entries, "corpus-math", 0.1, pricing={"pricing": "auction"})
+    assert "contract_window_seconds" not in auctioned["corpus-math"].params
+    cleared = set_cap(entries, "corpus-math", 0.1, pricing=None)
+    assert "pricing" not in cleared["corpus-math"].params

@@ -53,6 +53,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from reliquary.constants import RL_ROLLOUT_MATCH_FLOOR
+from reliquary.corpus.miner_standing import operator_id
 from reliquary.validator import corpus_periods as cp
 from reliquary.validator.rl_submit import BAN, FIRST_SCAN, TRAINED
 
@@ -122,6 +123,19 @@ def paid_tokens(detail: dict, floor: float) -> int:
     return sum(int(c) for m, c in zip(match, counts) if m >= floor)
 
 
+_AUCTION_NOTE = ("Units are fractions of the task's emission cap. A trained rollout at or above the floor earns its "
+                 "matched tokens x its lease's price (the auction's price of the moment when granted, never under the "
+                 "holder's offer); an out-of-zone first scan earns 25 % of that price x the env's mean matched tokens "
+                 "per trained group. A lease not delivered is charged its price x that mean, taken from the next pay "
+                 "on the env. A period pays at most the cap.")
+_CONTRACT_NOTE = ("Units are fractions of the task's emission cap. A trained rollout at or above the floor earns its "
+                  "matched tokens x its lease's price (its holder's own contract price, frozen for the training); an "
+                  "out-of-zone first scan earns 25 % of that price x the env's mean matched tokens per trained group. "
+                  "A lease not delivered is charged its price x that mean, taken from the next pay on the env, as is "
+                  "a leaver's replacement debt. A period pays at most the cap.")
+_DEBITS_TABLE = "CREATE TABLE IF NOT EXISTS rl_accrual_debits(seq INTEGER PRIMARY KEY, debit REAL NOT NULL)"
+
+
 class RlPayLedger:
     def __init__(self, book, submissions, prices, config: LedgerConfig,
                  clock: Callable[[], float] = time.time) -> None:
@@ -134,6 +148,9 @@ class RlPayLedger:
         self.settled_through: int | None = None   # the last period the latest settle closed (memory only)
         with book.lock:
             book.db.executescript(_SCHEMA)
+            if self._contracts():
+                # A task priced by contract lists the debts taken from each accrual in its archives.
+                book.db.execute(_DEBITS_TABLE)
             columns = {row[1] for row in book.db.execute("PRAGMA table_info(rl_accruals)")}
             if "budget_tokens" not in columns:
                 book.db.execute("ALTER TABLE rl_accruals ADD COLUMN budget_tokens REAL")
@@ -215,15 +232,20 @@ class RlPayLedger:
                 else:
                     continue                      # untrained, first_scan_forfeited: no money
                 status = FORFEITED if self._banned(hotkey, at) else ACCRUED
+                debit = 0.0
                 if self.auctions is not None and status == ACCRUED:
                     if kind == TRAINED:
                         self.auctions.trained_tokens(environment, tokens)
                     # An undelivered lease's charge is taken back from the hotkey's next pay on the env.
-                    amount -= self.auctions.take_debit(environment, hotkey, amount)
+                    debit = self.auctions.take_debit(environment, hotkey, amount)
+                    amount -= debit
                 db.execute("INSERT INTO rl_accruals(seq, lease_id, hotkey, environment, kind, at, period, "
                            "matched_tokens, token_price, amount, status, budget_tokens) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                            (event["seq"], event["lease_id"], hotkey, environment, kind, at, self._open_period(at),
                             tokens, price, amount, status, budget_tokens))
+                if debit > 0 and self._contracts():
+                    db.execute(_DEBITS_TABLE)
+                    db.execute("INSERT INTO rl_accrual_debits(seq, debit) VALUES(?,?)", (event["seq"], debit))
             db.execute("UPDATE rl_pay_cursor SET seq=? WHERE id=0", (events[-1]["seq"],))
         return len(events)
 
@@ -267,6 +289,13 @@ class RlPayLedger:
                        "accrued_by_hotkey": {h: accrued[h] for h in sorted(accrued)}, "accrued_total": total,
                        "scale": scale, "cap": self.config.cap, "groups": len(rows),
                        "matched_tokens": sum(r[2] for r in rows)}
+                debts = self._debts_by_coldkey(period)
+                if debts:
+                    doc["debts_by_coldkey"] = debts
+                owed = self.auctions.outstanding_debts_by_coldkey() if self._contracts() else {}
+                if owed:
+                    # A balance as of this archive (not a flow): the latest archive's supersedes the earlier ones.
+                    doc["outstanding_debts_by_coldkey"] = owed
                 if self.config.carry_periods:
                     doc.update({"accrued_fresh": fresh, "carried_in": total - fresh, "carried_out": carried_out,
                                 "carry_periods": self.config.carry_periods})
@@ -281,6 +310,27 @@ class RlPayLedger:
                 out.append(doc)
         self.settled_through = closed
         return out
+
+    def _contracts(self) -> bool:
+        return self.auctions is not None and bool(getattr(self.auctions, "contracts", False))
+
+    def _debts_by_coldkey(self, period: int) -> dict:
+        """The debts taken from this period's accruals, per operator, in alpha (the miners' emission per period)."""
+        if not self._contracts():
+            return {}
+        self.book.db.execute(_DEBITS_TABLE)
+        rows = self.book.db.execute("SELECT a.hotkey, SUM(d.debit) FROM rl_accruals a JOIN rl_accrual_debits d "
+                                    "ON d.seq=a.seq WHERE a.status=? AND a.period=? GROUP BY a.hotkey", (ACCRUED, period)).fetchall()
+        coldkey_of = getattr(self.auctions, "coldkey_of", None)
+        alpha = float(self.auctions.params.miner_alpha_per_period)
+        shares: dict[str, float] = {}
+        hotkeys: dict[str, list[str]] = {}
+        for hotkey, share in rows:
+            operator = operator_id(hotkey, coldkey_of)
+            shares[operator] = shares.get(operator, 0.0) + share
+            hotkeys.setdefault(operator, []).append(hotkey)
+        return {op: {"alpha": shares[op] * alpha, "task_id": self.config.task_id, "hotkeys": sorted(hotkeys[op])}
+                for op in sorted(shares)}
 
     def _due_periods(self, closed: int, outages: list[tuple[float, float]] = ()) -> list[int]:
         """Closed periods to archive, oldest first: those holding accruals, while a carry is pending every period
@@ -554,25 +604,22 @@ class RlPayLedger:
         with self.book.lock:
             periods = [(w, e, p) for w, e, p in self.book.db.execute(
                 "SELECT work_period, entry_period, published FROM rl_pay_periods ORDER BY work_period DESC LIMIT 12")]
+        pricing = None
         if self.auctions is not None:             # each lease's own price: the auction's view per env
-            environments = {name: {"auction": view} for name, view in
-                            self.auctions.view()["environments"].items()}
+            view = self.auctions.view()
+            pricing = view.get("pricing", "auction")
+            environments = {name: {"auction": env_view} for name, env_view in view["environments"].items()}
         else:
             environments = self.prices.board()
         for name, entry in environments.items():
             entry["recent"] = self._recent(name)
         if self.auctions is not None:
-            return {"policy": "pay-per-matched-token/v1", "pricing": "auction", "floor": self.config.floor,
+            return {"policy": "pay-per-matched-token/v1", "pricing": pricing, "floor": self.config.floor,
                     "cap": self.config.cap, "period": cp.period_of(now, self.config.genesis),
                     "period_seconds": cp.PERIOD_SECONDS, "environments": environments, "hotkeys": balances,
                     "settled_periods": [{"work_period": w, "entry_period": e, "published": p == 1}
                                         for w, e, p in periods],
-                    "note": ("Units are fractions of the task's emission cap. A trained rollout at or above the floor "
-                             "earns its matched tokens x its lease's price (the auction's price of the moment when "
-                             "granted, never under the holder's offer); an out-of-zone first scan earns 25 % of that "
-                             "price x the env's mean matched tokens per trained group. A lease not delivered is "
-                             "charged its price x that mean, taken from the next pay on the env. A period pays at "
-                             "most the cap.")}
+                    "note": _CONTRACT_NOTE if pricing == "contract" else _AUCTION_NOTE}
         return {"policy": "pay-per-matched-token/v1", "floor": self.config.floor, "cap": self.config.cap,
                 "start_pool": getattr(self.prices, "start_pool", self.config.cap),
                 "period": cp.period_of(now, self.config.genesis), "period_seconds": cp.PERIOD_SECONDS,

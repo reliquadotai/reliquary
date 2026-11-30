@@ -27,6 +27,7 @@ import json
 import itertools
 import logging
 import math
+import os
 import random
 import secrets
 import statistics
@@ -1642,7 +1643,7 @@ def eval_auditor(**kwargs):
                              "its operator's unaudited passes; it is still tried again%s", self._job_id,
                              submission_id[:12], now - self._meta[submission_id][1],
                              ", and its operator's verdicts it could forfeit wait for its decision"
-                             if self._params.q < 1.0 else "")
+                             if self._sampled() else "")
             return True
 
         def settle_hold(self, verdicts, period_of) -> set[str]:
@@ -1651,7 +1652,7 @@ def eval_auditor(**kwargs):
             forfeit: `forfeits` voids up to the failure's receipt) are not settled, so that forfeit can still void them
             (`_void_forfeited` skips what is settled). Every other verdict is settled. ``verdicts``: id -> (hotkey, work
             period, received_at). At q = 1 a failure forfeits nothing: nothing is held."""
-            if self._params.q >= 1.0:
+            if not self._sampled():
                 return set()
             now = self._clock()
             until: dict[tuple[str, int], float] = {}
@@ -1676,7 +1677,7 @@ def eval_auditor(**kwargs):
             period, received up to them). Any other late verdict is paid as before."""
             marked = {sid for sid, verdict in verdicts.items()
                       if sid in self._left_out_ids or (verdict or {}).get("left_out_of_close")}
-            if self._params.q >= 1.0:
+            if not self._sampled():
                 return marked
             # The left-out records, from memory and from the marked verdicts of this call (a restart forgets the first).
             until: dict[tuple[str, int], float] = {}
@@ -1755,8 +1756,8 @@ def eval_auditor(**kwargs):
             from reliquary.validator.corpus_service import draw_failure_slot, record_prompt_failure
 
             record = await self._records.read_submission(self._job_id, submission_id)
-            if record is None:
-                return
+            if record is None or record.get("tail_twin"):
+                return                        # a tail twin consumed no slot: its failure reopens none
             outcome = await record_prompt_failure(
                 self.job_store, self.job, int(record["prompt_index"]), submission_id,
                 **(draw_failure_slot(record) if has_draw(self.job) else {}))
@@ -2532,6 +2533,66 @@ def _also(first, second):
     return both
 
 
+def _contract_standing(entry):
+    """The shared `Standing` a contract order's audits feed (``corpus.miner_standing``); None for any other."""
+    from reliquary.corpus.miner_standing import shared_standing
+    from reliquary.corpus.token_auction import PRICING_CONTRACT, pricing_mode
+
+    try:
+        contract = pricing_mode(getattr(entry, "params", None)) == PRICING_CONTRACT
+    except ValueError:
+        contract = False
+    return shared_standing() if contract else None
+
+
+def _is_base_entry(entry) -> bool:
+    from reliquary.corpus.token_auction import PRICING_BASE, pricing_mode
+
+    try:
+        return pricing_mode(getattr(entry, "params", None)) == PRICING_BASE
+    except ValueError:
+        return False
+
+
+def _audited_standing(entry):
+    """The shared `Standing` an order's audited verdicts feed: a contract order's, and a base order's (its clean
+    tokens only, design 2026-11-29 section 9); None for any other."""
+    from reliquary.corpus.miner_standing import shared_standing
+
+    if _contract_standing(entry) is not None or _is_base_entry(entry):
+        return shared_standing()
+    return None
+
+
+def _base_order_q(params) -> float:
+    """A base order's audit share floor: its ``audit_q``, never under ``Q_MIN`` (absent: ``Q_MIN``)."""
+    from reliquary.corpus.miner_standing import Q_MIN
+
+    return max(Q_MIN, float((params or {}).get("audit_q") or Q_MIN))
+
+
+def _contract_outstanding(w, entry, job_id: str, operator_of):
+    """A contract order's debts not taken yet, per coldkey: from its contracts in this process, else from their
+    saved state (a judge running apart from the order control); None for any other order: its archives list no
+    debts."""
+    if _contract_standing(entry) is None:
+        return None
+    from reliquary.corpus.order_contracts import outstanding_from_file
+    from reliquary.corpus.token_auction import auction_params, state_path_for
+
+    declared = auction_params(getattr(entry, "params", None))
+    emission = 0.0 if declared is None else float(declared.miner_alpha_per_period)
+
+    def outstanding() -> dict:
+        own = getattr(w, "auction", None)
+        if callable(getattr(own, "outstanding_debts_by_coldkey", None)):
+            return own.outstanding_debts_by_coldkey()
+        return outstanding_from_file(state_path_for(job_id), job_id=job_id, emission=emission,
+                                     coldkey_of=operator_of)
+
+    return outstanding
+
+
 def wire_order_judge(w, *, records, job_store, remote, params, miner_states, beacon, round_at,
                      settle_archives=None, operator_of=None, arrivals_covered=None, threads=None,
                      settle_executor=None, retry_reopens: bool = False,
@@ -2544,7 +2605,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
     from reliquary.validator.corpus_miner_status import (
         MinerBook, feed, proof_thresholds, read_recent_windows,
     )
-    from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler, oldest_of
+    from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler, frozen_weight_args, oldest_of
     from reliquary.validator.corpus_settlement import SETTLE_FULL_LIST_SECONDS, settler_fed
 
     entry, job, cap = w.entry, w.job, w.cap
@@ -2575,6 +2636,10 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         oldest_pending=oldest_of(*pending), ready=grader.ready if grader is not None else None,
         on_settled=on_settled, full_list_every_seconds=SETTLE_FULL_LIST_SECONDS, executor=settle_executor,
         max_price=cp.max_price(entry.params), max_input_price=cp.max_input_price(entry.params),
+        operator_of=operator_of, emission=entry.params.get(cp.MAX_PRICE_EMISSION_PARAM),
+        outstanding=_contract_outstanding(w, entry, str(job.job_id), operator_of),
+        base=_is_base_entry(entry),
+        **frozen_weight_args(job),
         # The stake guarantee past a parked record's give-up, and its late verdict paid within the cap.
         hold=lambda verdicts, period_of: w.auditor.settle_hold(verdicts, period_of),
         capped=lambda verdicts, period_of: w.auditor.settle_capped(verdicts, period_of))
@@ -2585,7 +2650,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         job=job, job_store=job_store, reopen_slots=is_eval_source(job.prompt_source) or has_draw(job),
         draw_job=job if has_draw(job) else None, operator_of=operator_of, remote=remote,
         arrivals_covered=arrivals_covered, threads=threads, retry_reopens=retry_reopens,
-        restores_scored=restores_scored)
+        restores_scored=restores_scored, standing=_audited_standing(entry))
     w.settler.on_window = w.miners.window
     w.settler.on_read = on_read
     # The stake weighs a record's prompt as the settler pays it (`corpus_periods.work_value`).
@@ -2685,7 +2750,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
             lease_fault=_lease_fault_of(w),
             # Held by this control for its audit (a restart's seed, a judge down): no lease runs out meanwhile.
             lease_held=functools.partial(routes.lease_clock_stopped, str(w.entry.job_id)),
-            episode_intake=getattr(w, "episode_intake", None))
+            episode_intake=getattr(w, "episode_intake", None), coldkey_of=operator_of)
         w.sync_lease_clock = router.sync_lease_clock
         return router
 
@@ -2699,18 +2764,68 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
 
         return corpus_lease_fault(sandbox.issuer, str(job.job_id))
 
+    def _shadow_of(w, job_id, params, job):
+        """``RELIQUARY_CONTRACT_SHADOW=1``: log once what contracts would have chosen from this auction's offers."""
+        try:
+            from reliquary.corpus.miner_standing import shared_standing
+            from reliquary.corpus.order_contracts import schedule_shadow
+            from reliquary.corpus.token_auction import (
+                audit_cost_share, auction_params, contract_window_seconds, market_key,
+            )
+
+            if os.environ.get("RELIQUARY_CONTRACT_SHADOW") != "1" or w.auction is None:
+                return
+            ap = auction_params(params)
+            schedule_shadow(
+                w.auction, job_id=job_id, delay=contract_window_seconds(params), market=market_key(job) or "",
+                standing=shared_standing(), coldkey_of=operator_of,
+                order_q=float((params or {}).get("audit_q") or 1.0), audit_cost=audit_cost_share(params, ap))
+        except Exception:
+            logger.exception("contract shadow not scheduled for job %s", job_id)
+
     def _auction_of(w):
         """The job's token auction when its entry prices it so (``corpus.token_auction``), its leases opened by
         what waits for the audit: the auditor's queue and the batches sent to executors."""
-        from reliquary.corpus.token_auction import job_auction, state_path_for
+        from reliquary.corpus.token_auction import (
+            PRICING_CONTRACT, job_auction, market_key, pricing_mode, state_path_for,
+        )
 
         if not hasattr(w, "auction"):
             job_id = str(w.entry.job_id)
-            w.auction = job_auction(
-                getattr(w.entry, "params", None),
-                backlog=lambda: w.auditor.audit_backlog() + dispatcher.pending_items(job_id),
-                state_path=state_path_for(job_id), job=getattr(w, "job", None))
+            params = getattr(w.entry, "params", None)
             job = getattr(w, "job", None)
+
+            def backlog():
+                return w.auditor.audit_backlog() + dispatcher.pending_items(job_id)
+
+            try:
+                contract = pricing_mode(params) == PRICING_CONTRACT
+            except ValueError:
+                contract = False                                # ``job_auction`` logs and refuses it
+            if _is_base_entry(w.entry):
+                # Its leases carry their coldkey's audit share (``lease_q``); no contract to shadow.
+                w.auction = job_auction(params, backlog=backlog, state_path=state_path_for(job_id), job=job,
+                                        coldkey_of=operator_of, order_q=_base_order_q(params))
+            elif not contract:
+                w.auction = job_auction(params, backlog=backlog, state_path=state_path_for(job_id), job=job)
+                _shadow_of(w, job_id, params, job)
+            else:
+                from reliquary.corpus.order_contracts import order_demand
+
+                card = None if job is None else (job.checkpoint_repo, job.checkpoint_revision)
+                # The order's slots follow its model's audit card, at its share of the card (``MarketPace``).
+                demand, bind = order_demand(
+                    job_id=job_id, market=market_key(job),
+                    audit=None if card is None else (lambda: dispatcher.audit_pace(card)),
+                    backlog_records=backlog)
+                w.auction = job_auction(
+                    params, backlog=backlog, state_path=state_path_for(job_id), job=job, demand=demand,
+                    coldkey_of=operator_of, order_q=float(params.get("audit_q") or 1.0),
+                    remaining_tokens=lambda: w.auction.progress_tokens(),
+                    # Its leases' clock stopped by this control (a restart's seed, a judge down): our outage.
+                    outage=functools.partial(routes.lease_clock_stopped, job_id))
+                if w.auction is not None:
+                    bind(w.auction)
             if w.auction is not None and w.auction.measures and job is not None:
                 # The merit order fills what the model's audit cards verify, at the share this job audits.
                 model = (job.checkpoint_repo, job.checkpoint_revision)
@@ -2992,6 +3107,11 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
     add_public_corpus_routes(app, routes)
     app.include_router(build_eval_executor_router(dispatcher=dispatcher, directory=directory,
                                                   qualifications=qualifications))
+    from reliquary.validator.corpus_autoclose import AutoClose, autoclose_enabled
+
+    # A full and drained base order ends and its task retires by itself; priced orders keep the admin's lifecycle.
+    autoclose = (AutoClose(read_entries=read_entries, bases_only=True)
+                 if read_entries is not None and autoclose_enabled() else None)
     job_set = CorpusJobSet(
         routes=routes, router_for=router_for, wire=wire,
         jobs_of=lambda w: ([] if getattr(w, "judge_link", None) is not None else [
@@ -3007,7 +3127,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
         wire_retired=True,
         drained=lambda w: job_drained(auditor=w.auditor, records=records,
                                       job_id=w.job.job_id),
-        clock=clock)
+        autoclose=autoclose, clock=clock)
     drain_seconds = order_audit_drain_seconds()
     max_executors = order_max_audit_executors()
     sizing = ExecutorSizing(clock=clock)

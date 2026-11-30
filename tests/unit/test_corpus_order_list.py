@@ -59,3 +59,13 @@ def test_a_job_still_being_wired_is_listed_restoring_and_never_open():
     assert [(o["job_id"], o["state"]) for o in routes.orders()] == [("a", "open"), ("b", "restoring")]
     assert routes.orders()[1] == {"job_id": "b", "state": "restoring"}
     assert routes.open_jobs() == ["a"]
+
+
+def test_jobs_list_labels_contract():
+    view = {"pricing": "contract", "phase": "bidding", "window_ends_at": 6120.0}
+    routes = JobRoutes()
+    routes.add("a", SimpleNamespace(auction_view=lambda: view), spec=_spec("a"))
+    routes.add("b", SimpleNamespace(auction_view=lambda: {"price_alpha_per_mtoken": 0.3}), spec=_spec("b"))
+    orders = {o["job_id"]: o for o in routes.orders()}
+    assert orders["a"]["pricing"] == "contract" and orders["a"]["auction"]["phase"] == "bidding"
+    assert orders["b"]["pricing"] == "auction"

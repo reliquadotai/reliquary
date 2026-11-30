@@ -406,3 +406,78 @@ async def test_an_episode_miner_moves_to_a_task_on_its_model(tmp_path, monkeypat
         AsyncMinerConfig(environments=("math",)), validator_url="http://v", validator_hotkey="5Val", wallet=wallet,
         work_dir=str(tmp_path), fake_generator=True), 5)
     assert seen == ["/rl/a", "/rl/c"]                            # b pays most, on another model
+
+
+def contract_env(share, phase, *, price=None, state="active", ceiling=10.0):
+    view = {"pricing": "contract", "phase": phase, "ceiling_alpha_per_mtoken": ceiling, "budget": 0, "share": share,
+            "contract": None if price is None else {"price_alpha_per_mtoken": price, "slots": 4, "allowance": 4,
+                                                    "state": state}}
+    return view
+
+
+def test_expected_pay_contract_price():
+    served = {"math"}
+    # contracted: its own contract price, whatever its ask
+    held = task("a", math=contract_env(0.5, "running", price=3.0))
+    assert expected_pay(held, served_envs=served, asks={"math": 1.0}) == pytest.approx(1.5)
+    # in a window (or a top-up one): its own ask, unless over the ceiling
+    for phase in ("bidding", "topup"):
+        bidding = task("b", math=contract_env(1.0, phase))
+        assert expected_pay(bidding, served_envs=served, asks={"math": 2.0}) == pytest.approx(2.0)
+        assert expected_pay(bidding, served_envs=served, asks={"math": 20.0}) is None
+        assert expected_pay(bidding, served_envs=served, asks={}) is None
+    # not contracted, or leaving: nothing
+    outside = task("c", math=contract_env(1.0, "running"))
+    assert expected_pay(outside, served_envs=served, asks={"math": 2.0}) == 0.0
+    leaving = task("d", math=contract_env(1.0, "running", price=3.0, state="exiting"))
+    assert expected_pay(leaving, served_envs=served, asks={"math": 2.0}) == 0.0
+    assert choose_task([outside, held], served_envs=served, asks={"math": 2.0}) == "a"
+
+
+def test_the_chooser_reads_its_own_contract_on_the_current_task():
+    listed = [task("a", math=contract_env(1.0, "running")), task("b", math=env(1.0, 1.0))]
+
+    async def fetch():
+        return listed
+
+    chooser = TaskChooser(fetch, served_envs={"math"}, asks={"math": 1.0})
+    assert asyncio.run(chooser.choose("a")) == "b"                     # the listing shows no contract of its own
+    chooser.note_own_view("a", {"environments": {"math": contract_env(1.0, "running", price=3.0)}})
+    assert asyncio.run(chooser.choose("a")) == "a"
+
+
+def test_the_chooser_reads_its_own_contracts_on_every_contract_task():
+    """A standing offer may win a contract on another task: the chooser reads it there and goes."""
+    listed = [task("a", math=env(1.0, 5.0)), task("b", math=contract_env(1.0, "running"))]
+    own = {"b": {"environments": {"math": contract_env(1.0, "running", price=0.1)}}}
+    seen = []
+
+    async def fetch():
+        return listed
+
+    async def fetch_own(task_id):
+        seen.append(task_id)
+        return own.get(task_id)
+
+    chooser = TaskChooser(fetch, served_envs={"math"}, asks={"math": 1.0}, fetch_own=fetch_own)
+    assert asyncio.run(chooser.choose("a")) == "b"                     # held, though a pays 50x more
+    assert seen == ["b"]                                               # only the contract task is asked
+    # Held on its current task: it stays, whatever another pays.
+    listed.append(task("c", math=contract_env(1.0, "running")))
+    own["c"] = {"environments": {"math": contract_env(1.0, "running", price=9.0)}}
+    assert asyncio.run(chooser.choose("b")) == "b"
+    # A contract being left is no reason to stay or go.
+    own["b"] = {"environments": {"math": contract_env(1.0, "running", price=0.1, state="exiting")}}
+    assert asyncio.run(chooser.choose("b")) == "c"
+
+
+def test_expected_pay_on_an_unsigned_own_view_is_the_miners_own_ask():
+    """The unsigned view (``/rl/<task>/auction?hotkey=``) names only the contract's state: its price is the miner's
+    own frozen offer, so its ask stands in, and the task with a contract is still chosen first."""
+    served = {"math"}
+    unsigned = {"pricing": "contract", "phase": "running", "ceiling_alpha_per_mtoken": 10.0, "budget": 0,
+                "share": 1.0, "contract": {"state": "active"}}
+    held = task("a", math=unsigned)
+    assert expected_pay(held, served_envs=served, asks={"math": 2.0}) == pytest.approx(2.0)
+    outside = task("c", math=contract_env(1.0, "running"))
+    assert choose_task([outside, held], served_envs=served, asks={"math": 2.0}) == "a"

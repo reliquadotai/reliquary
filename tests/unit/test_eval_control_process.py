@@ -162,6 +162,8 @@ def test_one_process_serves_eval_jobs_of_two_models(world, monkeypatch):
             store=BucketJobStore(), records=BucketRecordStore(), dispatcher=dispatcher,
             directory=directory, verify_signature=lambda request: True,
             tokenizer_for=tokenizer_for, qualifications=queue, read_entries=read_entries)
+        # A finished base order ends and retires here; priced orders keep the admin's lifecycle.
+        assert job_set._autoclose is not None and job_set._autoclose._bases_only
         await job_set.refresh()
         assert sorted(job_set.served) == ["order-eval-a", "order-eval-b"]
         assert sorted(loaded) == ["customer/A", "customer/B"]

@@ -140,8 +140,8 @@ async def export_rows(*, job, records, grade=None, counts: dict | None = None,
     voided = await voided_submission_ids(records, job.job_id)
     for submission_id in ids:
         verdict = await records.read_verdict(job.job_id, submission_id)
-        if not verdict or not verdict.get("passed"):
-            continue
+        if not verdict or not verdict.get("passed") or verdict.get("tail_twin"):
+            continue                          # a contract order's tail twin is paid, never delivered
         if submission_id in voided:
             counts["voided"] += 1
             continue

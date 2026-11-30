@@ -159,6 +159,193 @@ On an order with `"pricing": "auction"`:
 Without an offer you get no work on an auctioned order. `GET /corpus/jobs/<job_id>/auction` shows its current
 price, budget and audit queue.
 
+## Contract pricing
+
+On an order with `"pricing": "contract"` (and an RL task priced the same way) work is sold once, before the task
+starts, in a short sealed auction; the miners it picks keep their price and their place until the task ends.
+
+### The cycle
+
+1. **The window.** A new task is listed with `"phase": "bidding"` and `window_ends_at` (unix seconds): its model,
+   kind, volume and price ceiling are public, the offers are not. The window lasts 120 s.
+2. **Sealed bids.** In the window each hotkey posts its offer for this task, `(alpha per million tokens,
+   capacity)`, on the per-task ask route. Nobody sees anyone else's offer, during the window or after. A later post
+   in the window replaces your earlier one; an offer above the ceiling is refused.
+3. **Standing offers are your default bid.** A standing offer per market (the model plus single turns or episodes:
+   `<repo>|turn`, `<repo>|episode`; RL: `rl|<env>`) counts as your bid in every window of that market you post
+   nothing in. It lives until you replace it (capacity 0 withdraws it). A bot needs no action per task. While you
+   hold a live contract on a market your standing offer bids in none of its other windows (a bid you post for a
+   task still counts). After 3 no-shows in a row on a market (contracted, no lease taken for 900 s) the validator
+   withdraws your standing offer there; post it again when your miner is back.
+4. **Selection.** At the close, offers are ranked by `offer x (1 + (1 - r)) + q x audit cost per token`, cheapest
+   first (`r` and `q` below), and each one taken gets `min(capacity, cap)` until the task's rate is covered. The
+   last one taken may be partial; everyone after it is on the **waitlist**, in ranking order.
+5. **The contract.** Your offer is frozen: every lease you hold on the task is paid your own price
+   (pay-as-bid). No market price, no other miner's offer ever changes your pay. The view shows `"phase":
+   "running"` and, for you, `contract: {price_alpha_per_mtoken, slots, allowance, state}`.
+6. **Top-up.** When demand rises and the waitlist is empty, or (RL) the trainer has waited for groups for 15 min
+   with every contract at its capacity, a short window (`"phase": "topup"`, 120 s) opens for the missing rate only.
+   A contracted miner is never replaced while it holds its contract.
+
+### Capacity and cap
+
+- **Capacity per hotkey.** Your capacity is your own GPUs: slots held at once (orders) or groups in flight (RL). It
+  is global per market: what you hold across your contracts never exceeds it, so you are never contracted twice
+  for the same cards. A contract keeps its slots reserved until its task ends (finished, retired or cancelled); an
+  order with no slot left to fill gives them back for as long as that lasts.
+- **Cap per coldkey.** A coldkey is given at most 1.5 x the most leases it held at once on the market over the
+  last 7 days (all its hotkeys, all the market's tasks), never under 16 slots: a new coldkey grows as it delivers.
+
+### Reliability `r` and audit share `q`
+
+- **Reliability.** `r = (delivered + 8M) / (committed + 10M)` tokens per coldkey (a new coldkey starts at 0.8).
+  `committed` is your contracted rate times your active time, counted only on slots you could lease (your held
+  leases plus the order's free slots); `delivered` is your accepted tokens. It never exceeds 1. Both halve every
+  7 days. A lower `r` raises your ranked price (`offer x (2 - r)`), never your pay. Audit failures are not in `r`:
+  they keep their own path (forfeit, stake rules, ban).
+- **Audit share.** Each lease carries its coldkey's `q`, frozen when the lease is taken: the share of your records
+  that are audited. A new coldkey starts at 1 (fully audited); `q` falls towards 0.02 as clean audited tokens add
+  up, never below the order's own `q`. An order whose `q` is 1 (an eval) audits everything. The record of the draw
+  states `q` per lease, so you can still check your own.
+
+### Leaving a task
+
+- **Announced exit.** Call the exit route: a 600 s notice starts. You get no new leases, your held ones finish
+  and are paid. Your slots are refilled from the waitlist (at their own price), else offered to contracted miners,
+  else (orders) in a new window. You owe `max(0, replacement price - your price) x committed volume left`, capped by
+  what you have held: the volume left is your rate times the order's remaining time (RL: 2 h). Slots left unfilled
+  because demand fell cost nothing; slots nobody could fill cost the ceiling. Only the notice you did not honour
+  counts against `r`.
+- **Disappearance.** Your leases lapse (two lapses within 900 s), your measured rate stays under 50 % of your
+  contract for 900 s, or you take no lease for 900 s after the contract starts. Everything an exit costs applies,
+  plus a lapse penalty per lapsed lease, and all your committed volume left counts as not delivered in `r`.
+- Leases last `max(300 s, 2 x your median delivery)` (15 min until you have 8 deliveries), not an hour.
+- Your delivered work stays paid, minus the debt; debts are taken from your next accruals.
+
+**Our outages never count.** A validator restart, a validator fault, a trainer down: no lapse penalty, no
+reliability loss, no disappearance. A window interrupted by our restart reopens for its full length.
+
+**Tail duplication.** In the last 2 % of an order a lapsed prompt goes to the two fastest reliable contracted
+miners at once. The first valid answer completes it; the second, if valid and on time, is paid at its holder's
+price but not delivered. The customer is billed once.
+
+**Published offers.** When a task ends its view publishes the distribution of accepted offers (`min`, `median`,
+`max`, `count`) and the number of exits, never an individual offer.
+
+### Routes
+
+| Route | Body | What it does |
+|---|---|---|
+| `POST /corpus/asks` | `{miner_hotkey, market, micro_alpha_per_mtoken, capacity, issued_at, nonce, signature}` | Standing offer on a market (domain `reliquary/corpus-standing-ask/v1`); capacity 0 withdraws it. 404 `unknown_market` when no contract order serves it. |
+| `POST /corpus/ask`, `/corpus/jobs/<job_id>/ask` | the auction's ask | Your sealed bid for this task, in its window. |
+| `POST /corpus/jobs/<job_id>/exit` | `{job_id, miner_hotkey, issued_at, nonce, signature}` | Announced exit (domain `reliquary/contract-exit/v1`). |
+| `POST /rl/asks` | `{miner_hotkey, at, environment, micro_alpha_per_mtoken, capacity, signature}` | Standing offer on `rl\|<env>` (domain `reliquary/rl-standing-ask/v1`). |
+| `POST /rl/ask` | the auction's ask | Your bid for the RL task's env, in its window. |
+| `POST /rl/exit` | `{miner_hotkey, at, environment, signature}` | Announced exit from your contract on an env. |
+| `GET /corpus/jobs/<job_id>/auction?hotkey=<ss58>`, `GET /rl/auction?hotkey=` | | Unsigned: the task's public view and whether the hotkey holds a contract, `contract: {state}` (or `null`). Your price, slots, allowance, debt, `r` and `q` come only in the answers to your signed calls (ask, lease, exit, RL quota). |
+
+Behind the RL front these are `/rl/<task>/asks`, `/rl/<task>/exit`, signed for that path. A standing offer whose
+`issued_at` (`at`) is not strictly newer than your last one on that market answers **409 `stale_ask`**: never post
+twice on one market in the same second; wait a second and post again later, not at once.
+
+Refusals on a lease or a bid:
+
+| Reason | Meaning |
+|---|---|
+| `bidding` | The window is open: no lease yet. Bid, wait until `window_ends_at`. |
+| `not_contracted` | You hold no contract on this task: wait for a top-up window or the next task. |
+| `window_closed` | A bid outside a window: not an error, your contract (or none) stands. |
+| `exiting` | You announced your exit: no new lease, the held ones finish. |
+| `no_ask`, `ask_above_price` | As in the auction: no offer, or one above the ceiling. |
+| `full` / `allowance_full` | Your allowance is in use, or (RL) the task is fenced for a moment: wait, do not repost. |
+
+### The reference miners
+
+`corpus mine`, `corpus mine-agentic` and `mine-async` with `--ask-alpha-per-mtoken` post that price as their
+standing offer at start and every 10 min (a 404 for a market stops it until restart), bid once per window
+(`bidding` or `topup`, while they hold no contract), wait out an open window, and never repost a bid outside one.
+On `not_contracted` the RL miner looks for another task; a `corpus mine-agentic` child following orders leaves the
+job (outside a window), and a miner on one `--job-id` waits for a top-up. A contract you hold and take no lease on
+is charged as a disappearance, so the order follower and the RL task chooser read your own view of every order or
+task priced by contract (`GET /corpus/jobs/<job_id>/auction?hotkey=<ss58>`, `GET /rl/<task>/auction?hotkey=`) and
+mine a job or task where you hold a live contract first, whatever another pays. After `exiting` no lease or bid is
+asked on that job or env again, and the standing offer on its market is withdrawn (capacity 0): left standing, it
+would count as your bid in the market's next window, a top-up of the task you are leaving included. The validator
+never contracts a hotkey on a market for more than its capacity, net of what it holds there on other tasks; an
+agentic miner offers at most the episodes it runs at once (`--concurrency`, a follower slot's share). To leave:
+
+```sh
+reliquary corpus mine --validator-url https://api.reliqua.ai --wallet-name W --hotkey H --exit-job <job_id>
+reliquary mine-async --validator-url URL --validator-hotkey V --environments math --exit-env math [--rl-task <task>]
+```
+
+Each posts the exit once, withdraws the standing offer on the market and prints the validator's answer.
+
+### Debts in the period archives
+
+A task priced by contract lists two debt sections in each period archive (orders:
+`reliquary/corpus-periods/...`; RL: `reliquary/rl-async-period/v1`). The schema is **to agree with grizz** before
+the J+2 ledger (#595) reads it; pay itself does not change here.
+
+- `debts_by_coldkey`: what was taken from that archive's pay (a flow). `{"coldkey:<ss58>": {"alpha", "task_id",
+  "hotkeys": [...]}}` (orders without the emission: `"share"`, `"unit": "pool_share"`). Sum it over the archives of
+  a work period.
+- `outstanding_debts_by_coldkey`: what is still owed and not taken from pay yet, as of that archive (a balance,
+  never summed: the latest archive's supersedes the earlier ones; nothing in it was taken, so it never double counts
+  the first). Orders: `{"coldkey:<ss58>": {"alpha", "job_id", "hotkeys": [...], "contracts": [<contract id>...]}}`;
+  RL: the same with `"task_id"` and `"job_ids"` (one per env). An order's balance at its end is also in its final
+  status (`GET /corpus/jobs/<job_id>/status`). A debt left there (a miner that never delivers again) is for the J+2
+  ledger to impute on held obligations.
+
+Auction-priced tasks list neither section.
+
+## Base task
+
+The base order (`"pricing": "base"`) is a permanent order on our own prompt stock: one shard of up to 200,000
+prompts at a time, generated by the teacher model with a forced draw, 4 samples per verifiable prompt (one with a
+reference answer or tests) and 1 otherwise. When a shard runs out its order ends and the next shard's order opens.
+
+```json
+{"job_id": "order-gen-...", "state": "open", "pricing": "base",
+ "auction": {"pricing": "base", "live_leases": 40, "target_leases": 64, "backlog": 12, "ended": false}}
+```
+
+- **What it pays.** Nothing by itself: its leases carry a price of 0 and it has no ceiling, no ask and no
+  contract. Its tokens are to be paid from a fixed 10 % share of the miner emission. **That share is not live
+  yet**: it comes with the second part of this work. Until then base work earns nothing.
+- **No offer needed.** Lease as on any draw order; an ask is refused `not_priced_by_auction`, which changes
+  nothing. The validator sends out only as many leases as its audit keeps up with (`target_leases`, steered by
+  `backlog`), shared evenly between active coldkeys when they are scarce (`allowance_full`: wait and ask again).
+- **Free drops.** Dropping a base lease costs nothing: no lapse charge, no halving of your capacity, no effect on
+  your reliability `r`. A lease you do not deliver returns its slot when it expires, and a delivery after that
+  is not accepted late (unlike an auction lease): submit within the lease time;
+  `POST /corpus/jobs/<job_id>/lease/release` (`{job_id, miner_hotkey, lease_id, signature}`) returns it at once.
+- **Contracts first.** A coldkey that a contract still needs gets no base lease: the refusal is
+  `contracted_elsewhere`. That is the case while one of your contracts holds fewer leases than its allowance less
+  a tolerance (`max(1, ceil(10 %))` of it) on two paces (30 s) in a row, on any hotkey of the coldkey (the first
+  pace back within tolerance clears it), or when a hotkey's reserved contract slots plus its base leases reach its largest
+  standing capacity. Mine your contract; base leases come back once it is covered.
+- **Audit share.** Each base lease carries your coldkey's `q`, as on contracts: 1 for a new coldkey, falling
+  towards 0.02 as clean audited tokens add up. Base records count only towards the clean audited tokens behind
+  `q`, never towards a contract's committed or delivered volume. Until a coldkey has 5M clean audited tokens it
+  holds at most 16 base leases at once over all its hotkeys (`allowance_full` past that).
+- **Ended.** A lease refused `ended` (or `job_complete`) means the shard's order leases nothing more.
+
+The reference miners mine the base order only when no customer order is reachable:
+
+- `corpus mine` without `--job-id` ranks it after every other open order (a contract you hold first, then any
+  priced order, then a base order; never one whose view says `ended`). While its child mines the base order the
+  follower reads the list every 60 s, and as soon as you hold a contract or a priced order is open it interrupts
+  the child (SIGINT), which hands its lease back, and mines that order instead.
+- On `contracted_elsewhere` a followed child gives back the leases it holds and exits (code 75). The follower
+  leaves that base order alone for 300 s (mining any other order meanwhile), then tries it again. A miner on one
+  `--job-id` waits 60 s and asks again.
+- An order whose child failed at once is skipped for 600 s while another is open; once that is over it preempts
+  the base order like any other.
+- A base child that ends by itself (its shard exhausted: `job_complete` or `ended`) is not started again for an
+  hour, however long it took to start; the next shard's order is mined as soon as it opens.
+- `corpus mine-agentic` ranks a base order last too; base orders are single turn, so it does not take them.
+
 ## Your own numbers
 
 - `GET /corpus/jobs/<job_id>/miners/<hotkey>`: your submissions, verdicts and pay on an order.

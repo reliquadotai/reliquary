@@ -395,7 +395,7 @@ def wire_job_judge(w, *, records, judge_records, judge_threads, archives, proof,
     # job, its grader nothing ungraded or held (ruling P21).
     from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
     from reliquary.validator import corpus_periods as cp
-    from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler, oldest_of
+    from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler, frozen_weight_args, oldest_of
 
     grader = getattr(w, "grader", None)
     sources = [lambda: w.auditor.oldest_pending_received_at()]
@@ -408,7 +408,8 @@ def wire_job_judge(w, *, records, judge_records, judge_threads, archives, proof,
         executor=judge_threads.codec,
         ready=grader.ready if grader is not None else None,
         max_price=cp.max_price(w.entry.params),
-        max_input_price=cp.max_input_price(w.entry.params))
+        max_input_price=cp.max_input_price(w.entry.params),
+        **frozen_weight_args(w.job))
     w.auditor = CorpusAuditor(job_id=w.job.job_id, records=judge_records, model=model,
                               tokenizer=tokenizer, proof=proof, params=params,
                               miner_states=MinerStates(judge_records, w.job.job_id),
@@ -813,10 +814,25 @@ def add_public_corpus_routes(app, routes) -> None:
         return await miner_status(routes.default, hotkey)
 
 
+def refuse_contract_pricing(params) -> None:
+    """ValueError for a task priced by contract or base: this validator measures no audit card and has no outage
+    signal, so its contracts could be neither paced nor kept from charging miners for our faults. The order control
+    serves them."""
+    from reliquary.corpus.token_auction import PRICING_BASE, PRICING_CONTRACT, pricing_mode
+
+    try:
+        mode = pricing_mode(params)
+    except ValueError:
+        return                                  # an invalid declaration: ``job_auction`` logs and refuses it
+    if mode in (PRICING_CONTRACT, PRICING_BASE):
+        raise ValueError(f"pricing {mode!r} is served by the order control (eval_control), not the corpus "
+                         "validator: no audit pace nor outage signal here")
+
+
 def build_corpus_jobs_app(*, jobs, store, records, tokenizer, verify_signature,
                           proof_chunk_tokens, prompt_job_for=None, vocab_size=None,
                           registration=None, contract=None,
-                          verify_skip_signature=None) -> FastAPI:
+                          verify_skip_signature=None, coldkey_of=None) -> FastAPI:
     """One app over one ``build_corpus_router`` per job (each with its own
     renderer, auditor queue and ban check); the registration gate is shared.
 
@@ -852,6 +868,7 @@ def build_corpus_jobs_app(*, jobs, store, records, tokenizer, verify_signature,
             auction=_auction_of(served),
             # A signed job's leases our sandbox failed: uncharged (set by `run_corpus_validator`).
             lease_fault=getattr(served, "lease_fault", None),
+            coldkey_of=coldkey_of,
         )
 
     def _auction_of(served):
@@ -861,6 +878,7 @@ def build_corpus_jobs_app(*, jobs, store, records, tokenizer, verify_signature,
 
         if getattr(served, "auction", None) is not None:
             return served.auction
+        refuse_contract_pricing(getattr(served.entry, "params", None))
         auditor = getattr(served, "auditor", None)
         auction = job_auction(getattr(served.entry, "params", None),
                               backlog=getattr(auditor, "audit_backlog", None),
@@ -1507,6 +1525,12 @@ async def run_corpus_validator(*, wallet, netuid, signer_client, http_host, http
                        auditor_kwargs=auditor_kwargs)
 
     for w in list(wiring):
+        try:
+            refuse_contract_pricing(getattr(w.entry, "params", None))
+        except ValueError as exc:
+            not_served(w.entry, w.job, "its pricing", exc, retried=False)
+            wiring.remove(w)
+            continue
         if w.job.episode is None:
             audit_and_settle(w)
             continue
@@ -1546,6 +1570,7 @@ async def run_corpus_validator(*, wallet, netuid, signer_client, http_host, http
                                 proof_chunk_tokens=proof.chunk_tokens,
                                 vocab_size=vocab_size,
                                 registration=registered.reason if registered is not None else None,
+                                coldkey_of=registered.coldkey if registered is not None else None,
                                 contract=getattr(wiring[0].entry, "contract", None) if len(wiring) == 1 else None)
     routes_ref["routes"] = app.state.corpus_routes
     if sandbox_services is not None:

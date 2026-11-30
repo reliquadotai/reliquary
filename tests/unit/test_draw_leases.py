@@ -486,6 +486,20 @@ def test_a_save_encodes_only_the_leases_that_are_new(tmp_path, monkeypatch):
     assert encoded == [fifth.lease_id]
     saved = json.loads(path.read_text())
     assert len(saved["leases"]) == 5 and saved["lapsed"] == [] and saved["unused"] == {}
-    assert real(fifth) in saved["leases"]
+    assert {k: v for k, v in real(fifth).items() if k not in ("q", "twin")} in saved["leases"]   # an auction lease
     back = DrawLeases(job, clock=clock, rng=random.Random(1), seconds=100.0, limit_per_hotkey=False, state_path=path)
     assert len(back) == 5
+
+
+def test_an_auction_leases_file_has_no_q_and_a_contract_lease_keeps_its_q(tmp_path):
+    import json
+
+    path = tmp_path / "job.leases.json"
+    job, _, _, clock, leases, free = _setup(prompts=2, slots=1, limit_per_hotkey=False, state_path=path)
+    plain = leases.grant("a", free, price=1e-6, offer=1e-6)
+    saved = json.loads(path.read_text())["leases"]
+    assert "q" not in saved[0]                     # as before: a rollback reads this file
+    contracted = leases.grant("b", free, price=1e-6, offer=1e-6, q=0.25)
+    back = DrawLeases(job, clock=clock, rng=random.Random(1), seconds=100.0, limit_per_hotkey=False, state_path=path)
+    assert back.held("a", plain.prompt_index, plain.slot).q is None
+    assert back.held("b", contracted.prompt_index, contracted.slot).q == 0.25
