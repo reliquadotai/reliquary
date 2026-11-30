@@ -96,7 +96,9 @@ def test_check_rates_marks_and_clears_short():
         assert isinstance(lease(contracts, book, "A"), Terms)
     _tick(contracts, clock)
     assert not standing.short("hotkey:A")                       # back at rate: cleared at once
-    book.held["A"] = 3                                          # one slot left empty
+    book.held["A"] = 2                                          # two slots left empty: past the tolerance
+    _tick(contracts, clock)
+    assert not standing.short("hotkey:A")                       # one pass is a dip
     _tick(contracts, clock)
     assert standing.short("hotkey:A")
     contracts.end()
@@ -138,5 +140,54 @@ def test_contracted_miner_switch_drops_base_leases_free():
     assert calls == [] and not leases._unused and not leases._lapsed
     for _ in range(4):
         assert isinstance(lease(contracts, cbook, "A"), Terms)
+    _tick(contracts, clock)
+    assert not standing.short("hotkey:A")
+
+
+def _at_rate(slots, clock, standing):
+    contracts, _, _, book = make_contracts(slots=slots, clock=clock, standing=standing)
+    contracts.post_ask("A", 0.1, slots)
+    close_window(contracts, clock)
+    for _ in range(slots):
+        assert isinstance(lease(contracts, book, "A"), Terms)
+    _tick(contracts, clock)
+    assert not standing.short("hotkey:A")
+    return contracts, book
+
+
+def test_one_pass_dip_does_not_mark_short():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    contracts, book = _at_rate(4, clock, standing)
+    book.held["A"] = 0                                          # a submit-then-lease gap, one pass long
+    _tick(contracts, clock)
+    assert not standing.short("hotkey:A")
+    book.held["A"] = 4
+    _tick(contracts, clock)
+    book.held["A"] = 0                                          # not consecutive: counts afresh
+    _tick(contracts, clock)
+    assert not standing.short("hotkey:A")
+
+
+def test_shortfall_within_tolerance_never_marks():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    contracts, book = _at_rate(16, clock, standing)              # 16: a new coldkey's cap
+    book.held["A"] = 14                                         # 16 - max(1, ceil(1.6)) = 14: within tolerance
+    _tick(contracts, clock, 5 * PACE_SECONDS)
+    assert not standing.short("hotkey:A")
+    book.held["A"] = 13
+    _tick(contracts, clock, 2 * PACE_SECONDS)
+    assert standing.short("hotkey:A")
+
+
+def test_sustained_shortfall_marks_and_recovery_clears():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    contracts, book = _at_rate(4, clock, standing)
+    book.held["A"] = 1
+    _tick(contracts, clock, 2 * PACE_SECONDS)
+    assert standing.short("hotkey:A")
+    book.held["A"] = 3                                          # within tolerance: cleared on the first pass
     _tick(contracts, clock)
     assert not standing.short("hotkey:A")

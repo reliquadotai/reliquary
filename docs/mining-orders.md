@@ -320,8 +320,9 @@ reference answer or tests) and 1 otherwise. When a shard runs out its order ends
   your reliability `r`. A lease you do not deliver returns its slot when it expires;
   `POST /corpus/jobs/<job_id>/lease/release` (`{job_id, miner_hotkey, lease_id, signature}`) returns it at once.
 - **Contracts first.** A coldkey that a contract still needs gets no base lease: the refusal is
-  `contracted_elsewhere`. That is the case while one of your contracts holds fewer leases than its allowance, on
-  any hotkey of the coldkey, or when a hotkey's reserved contract slots plus its base leases reach its largest
+  `contracted_elsewhere`. That is the case while one of your contracts holds fewer leases than its allowance less
+  a tolerance (`max(1, ceil(10 %))` of it) on two paces (30 s) in a row, on any hotkey of the coldkey (the first
+  pace back within tolerance clears it), or when a hotkey's reserved contract slots plus its base leases reach its largest
   standing capacity. Mine your contract; base leases come back once it is covered.
 - **Audit share.** Each base lease carries your coldkey's `q`, as on contracts: 1 for a new coldkey, falling
   towards 0.02 as clean audited tokens add up. Base records count only towards the clean audited tokens behind

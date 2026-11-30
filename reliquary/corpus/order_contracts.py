@@ -56,6 +56,8 @@ DISAPPEAR_RATE = 0.5
 REPLACEMENT_WINDOW_SECONDS = 1800
 PACE_SECONDS = 30                      # allowances move at most this often
 SHORT_TOUCH_SECONDS = 300              # a short mark is written again at most this often while it lasts
+SHORT_TOLERANCE = 0.10                 # a contract is short past max(1, ceil(10 %)) of its allowance unheld...
+SHORT_PASSES = 2                       # ...on this many paces in a row (a submit-then-lease gap is no shortfall)
 TOPUP_AFTER_SECONDS = 900
 TOPUP_WINDOW_SECONDS = 120
 TAIL_SHARE = 0.02                      # an order's last share of slots: a lapsed prompt goes to two miners at once
@@ -270,6 +272,7 @@ class OrderContracts:
         self._idle: set[str] = set()                        # contracts that gave their reservation back (full)
         self._short_marks: dict[str, float] = {}            # contract id -> its short mark's end, as written
         self._shorts_checked = False                        # not saved: a restart clears the marks it left
+        self._short_passes: dict[str, int] = {}             # contract id -> paces in a row past the tolerance
         self._state_path = Path(state_path) if state_path is not None else None
         self._saved_at = 0.0
         self._dirty = False
@@ -753,7 +756,7 @@ class OrderContracts:
 
     def _short(self, held: Mapping[str, int]) -> set[str]:
         """The live, not idle contracts leasing fewer slots than they could (their allowance, bounded by the
-        order's free slots as in ``_commit``): under their contracted rate."""
+        order's free slots as in ``_commit``) by more than ``SHORT_TOLERANCE``: under their contracted rate."""
         free = self._free_slots(held)
         short = set()
         for contract in self._contracts:
@@ -763,15 +766,17 @@ class OrderContracts:
             extra = contract.allowance - own if free is None else min(contract.allowance - own, free)
             if free is not None:
                 free -= extra
-            if extra > 0:
+            if extra > max(1, math.ceil(SHORT_TOLERANCE * contract.allowance)):
                 short.add(contract.contract_id)
         return short
 
     def _mark_shorts(self, now: float, held: Mapping[str, int]) -> None:
         """Contracts first: an operator under its rate on a contract is marked short in the standing (refreshed
         while it lasts, expiring ``DISAPPEAR_SECONDS`` after), so no base order leases to it; the mark goes once
-        the contract is back at rate, idle or over."""
-        short = self._short(held)
+        the contract is back within tolerance, idle or over. Marked after ``SHORT_PASSES`` short paces in a row."""
+        below = self._short(held)
+        self._short_passes = {cid: self._short_passes.get(cid, 0) + 1 for cid in below}
+        short = {cid for cid, n in self._short_passes.items() if n >= SHORT_PASSES}
         for contract in self._contracts:
             cid = contract.contract_id
             if cid in short:
