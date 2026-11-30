@@ -510,13 +510,31 @@ def build_source_set(source: str, *, out: str | Path, split: str | None = None,
     if count_tokens:
         raise ValueError("--count-tokens is for a Verifiers source")
     from reliquary.corpus.job import BRIDGED_EVAL_PACKAGES
+    from reliquary.customer_env import is_customer_env
     from reliquary.protocol.environment_catalog import ENVIRONMENT_CATALOG
 
     bridged = None
-    if (source in BRIDGED_EVAL_PACKAGES) != (bridge is not None):
+    customer = is_customer_env(source)
+    if not customer and (source in BRIDGED_EVAL_PACKAGES) != (bridge is not None):
         raise ValueError(f"a bridge belongs to a bridged eval env ({sorted(BRIDGED_EVAL_PACKAGES)}), "
                          "and one needs it")
-    if source in BRIDGED_EVAL_PACKAGES:
+    if customer:
+        # A customer's agentic version: its frozen tasks (never its package), at the split its gateway serves.
+        if bridge is not None:
+            raise ValueError("a customer version is read from its frozen tasks, not through a bridge")
+        if open_bridged is None:
+            from reliquary.customer_env.episode_source import open_source as open_customer
+
+            def open_bridged(env_id, _split, _bridge):
+                return open_customer(env_id)
+
+        bridged = open_bridged(source, split, None)
+        if split is not None and split != bridged.split:
+            raise ValueError(f"{source!r} is served at {bridged.split!r}, not {split!r}")
+        split = bridged.split
+        spec, profile, interaction, environment = None, None, "signed_bridged", None
+        length_of = lambda _split: len(bridged)  # noqa: E731
+    elif source in BRIDGED_EVAL_PACKAGES:
         if not split:
             raise ValueError(f"{source!r} needs the split its gateway serves")
         if set(bridge) != {"options", "image_lock_sha256"}:
@@ -614,7 +632,10 @@ def build_source_set(source: str, *, out: str | Path, split: str | None = None,
         card["env_manifest"] = (bridged_swe.package_version() if interaction == "swe"
                                 else bridged.identity if bridged is not None
                                 else getattr(spec, "environment_manifest_sha256", None))
-    if bridged is not None:
+    if customer:
+        card["customer"] = {"env_id": source, "tasks_sha256": bridged.tasks_sha256, "image": bridged.image,
+                            "env_package": bridged.identity}
+    elif bridged is not None:
         card["bridge"] = {"options": dict(bridge["options"]),
                           "image_lock_sha256": bridge["image_lock_sha256"],
                           "options_sha256": bridged.options_sha256, "env_package": bridged.identity}
