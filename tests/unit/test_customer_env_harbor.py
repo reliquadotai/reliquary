@@ -211,6 +211,16 @@ def test_each_distinct_image_is_done_once_and_pinned(tmp_path):
     assert tasks_body(lines).count(b"\n") == 4
 
 
+def test_images_done_in_parallel_give_the_same_declarations(tmp_path):
+    for name in ("fix-bug", "fix-bug-2"):
+        make_task(tmp_path, name, TOML_PUBLISHED, dockerfile=None)
+    for name in ("a", "b", "c"):
+        make_task(tmp_path, name, TOML_BUILT, dockerfile=f"FROM ubuntu:24.04\nRUN echo {name}\n")
+    serial, parallel = Docker(), Docker()
+    assert declarations(tmp_path, "x/y", run=serial) == declarations(tmp_path, "x/y", run=parallel, jobs=8)
+    assert sorted(c[1] for c in parallel.calls if c[1] in ("pull", "build")) == ["build"] * 3 + ["pull"]
+
+
 def test_a_failed_image_refuses_only_its_tasks(tmp_path):
     make_task(tmp_path, "fix-bug", TOML_PUBLISHED, dockerfile=None)
     make_task(tmp_path, "sum-a", TOML_BUILT)

@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -61,27 +62,32 @@ def build(context: str, target: str, *, run: Run = _run) -> str:
     return _pushed_digest(run, target)
 
 
-def import_images(tasks: list[HarborTask], dataset: str, *,
-                  run: Run = _run) -> tuple[dict[str, str], list[dict], dict[str, str]]:
+def import_images(tasks: list[HarborTask], dataset: str, *, run: Run = _run,
+                  jobs: int = 1) -> tuple[dict[str, str], list[dict], dict[str, str]]:
     """{task key: our image digest}, the tasks refused for an image, and {task key: our verifier image digest} for
-    the tasks whose verifier has one; each source done once."""
-    done: dict[str, str | ImageFailed] = {}
+    the tasks whose verifier has one. Each distinct source is mirrored or built once, ``jobs`` at a time."""
+    sources: dict[str, tuple[HarborTask, ImageSource]] = {}
+    for task in tasks:
+        for image in (task.image, task.verifier_image):
+            if image is not None:
+                sources.setdefault(_source(image), (task, image))
 
-    def pinned(task: HarborTask, image: ImageSource) -> str | ImageFailed:
-        source = image.ref or f"build:{image.context_sha256}"
-        if source not in done:
-            tag = re.sub(r"[^A-Za-z0-9_.-]", "-", (image.context_sha256 or image.ref or "")[:40]) or "x"
-            target = f"{image_name(dataset, task, image)}:{tag[:128]}"
-            try:
-                done[source] = (mirror(image.ref, target, run=run) if image.ref
-                                else build(image.build, target, run=run))
-            except (ImageFailed, subprocess.TimeoutExpired) as exc:
-                done[source] = exc if isinstance(exc, ImageFailed) else ImageFailed(f"timed out: {exc}")
-        return done[source]
+    def pin(task: HarborTask, image: ImageSource) -> str | ImageFailed:
+        tag = re.sub(r"[^A-Za-z0-9_.-]", "-", (image.context_sha256 or image.ref or "")[:40]) or "x"
+        target = f"{image_name(dataset, task, image)}:{tag[:128]}"
+        try:
+            return mirror(image.ref, target, run=run) if image.ref else build(image.build, target, run=run)
+        except ImageFailed as exc:
+            return exc
+        except subprocess.TimeoutExpired as exc:
+            return ImageFailed(f"timed out: {exc}")
+
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        done = dict(zip(sources, pool.map(lambda pair: pin(*pair), sources.values())))
 
     images, refused, verifiers = {}, [], {}
     for task in tasks:
-        results = [pinned(task, task.image)] + ([pinned(task, task.verifier_image)] if task.verifier_image else [])
+        results = [done[_source(task.image)]] + ([done[_source(task.verifier_image)]] if task.verifier_image else [])
         failed = next((r for r in results if isinstance(r, ImageFailed)), None)
         if failed is not None:
             refused.append({"key": task.key, "reason": f"image: {failed}"[:300]})
@@ -92,11 +98,16 @@ def import_images(tasks: list[HarborTask], dataset: str, *,
     return images, refused, verifiers
 
 
-def declarations(root: Path, dataset: str, *, run: Run = _run) -> tuple[list[dict], list[dict], dict[str, str]]:
+def _source(image: ImageSource) -> str:
+    return image.ref or f"build:{image.context_sha256}"
+
+
+def declarations(root: Path, dataset: str, *, run: Run = _run,
+                 jobs: int = 1) -> tuple[list[dict], list[dict], dict[str, str]]:
     """The dataset's servable tasks as frozen declarations (indexed by position), the refused ones with their
     reason, and the reference solutions by task key (``solution/solve.sh``)."""
     tasks, refused = read_dataset(root)
-    images, failed, verifiers = import_images(tasks, dataset, run=run)
+    images, failed, verifiers = import_images(tasks, dataset, run=run, jobs=jobs)
     refused += failed
     served = [t for t in tasks if t.key in images]
     lines = [declaration(task, index, images[task.key], verifiers.get(task.key)) for index, task in enumerate(served)]
@@ -109,8 +120,9 @@ def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - a buil
     parser.add_argument("root", type=Path, help="the dataset's downloaded directory")
     parser.add_argument("--dataset", required=True, help="owner/name, naming our image repositories")
     parser.add_argument("-o", "--output", type=Path, required=True, help="declarations.jsonl")
+    parser.add_argument("--jobs", type=int, default=8, help="images mirrored or built at once")
     ns = parser.parse_args(argv)
-    lines, refused, solutions = declarations(ns.root, ns.dataset)
+    lines, refused, solutions = declarations(ns.root, ns.dataset, jobs=ns.jobs)
     ns.output.write_bytes(tasks_body(lines))
     ns.output.with_suffix(".solutions.json").write_text(json.dumps(solutions))
     print(json.dumps({"tasks": len(lines), "refused": refused[:50], "refused_count": len(refused),
