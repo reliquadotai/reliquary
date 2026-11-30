@@ -104,9 +104,11 @@ own, built from `tests/Dockerfile`.
    it. Qualification freezes `tasks.jsonl`. (Catalyst) **Done.**
 2. The generic gateway entry and the approval of the customer images. (reliquary-sandbox) **Done.** The
    qualifier's `episodes` is the reward host's local gateway (`host --episodes`, `customer_env.local_episodes`;
-   the admin uses it with `RELIQUARY_REWARD_HOST_EPISODES=1`). The sync of a version's frozen files and image to
-   the order's gateways (a `customer` gateway group on the platform) remains.
-3. `CustomerEpisodeSource`, sets, jobs and `customer:` agentic evaluation orders. (Catalyst) **Done** on the admin
-   and subnet side; the platform's order placement on an agentic version remains.
+   the admin uses it with `RELIQUARY_REWARD_HOST_EPISODES=1`). The sync of a version's frozen files and images to
+   the `customer` gateway group: **Done** (platform #280, #283: Worker `customer-versions`, `rq-customer-sync`).
+3. `CustomerEpisodeSource`, sets, jobs and `customer:` agentic evaluation orders. (Catalyst) **Done**, with the
+   platform's evaluation orders on an agentic version (platform #280).
 4. RL training orders on an agentic customer version. (Catalyst)
-5. Per-task images for Harbor imports. (builder)
+5. Per-task images for Harbor imports (`harbor_images`, #612). **Done.**
+
+Next: one path for our envs too, `2026-11-30-one-agentic-path.md`.
