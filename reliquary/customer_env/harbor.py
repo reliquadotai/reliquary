@@ -44,6 +44,10 @@ from pathlib import Path
 
 HARBOR_IMAGE_PREFIX = "registry.reliqua.ai/harbor/"
 HARBOR_EGRESS_PROFILE = "packages"
+MAX_SCORING_S = 810.0
+"""A gateway's verification window for one grading step (reliquary-sandbox ``MAX_GRADING_TIMEOUT_S``). A Harbor
+``[verifier].timeout_sec`` above it is cut to it, as reliquary-environments' Terminal-Bench task does: the declared
+value bounds the tests' worst case, qualification's reference run measures the real one."""
 MAX_TESTS_BYTES = 16 * 1024 * 1024
 MAX_INSTRUCTION_CHARS = 200_000
 _SIZE = re.compile(r"\A(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?\Z", re.I)
@@ -248,7 +252,7 @@ def read_task(task_dir: Path) -> HarborTask:
                    "gpu": None, "disk": disk / 1024 if disk else None},
         timeout={"setup": None, "agent": float(agent["timeout_sec"]) if agent.get("timeout_sec") else None,
                  "finalize": None,
-                 "scoring": float(verifier["timeout_sec"]) if verifier.get("timeout_sec") else None},
+                 "scoring": min(float(verifier["timeout_sec"]), MAX_SCORING_S) if verifier.get("timeout_sec") else None},
         artifacts=[{"source": a, "exclude": [], "required": False} for a in artifacts],
         env=_literal(environment.get("env"), "[environment].env"),
         verifier_env=_literal(verifier.get("env"), "[verifier].env"),

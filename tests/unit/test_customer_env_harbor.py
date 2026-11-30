@@ -72,7 +72,7 @@ def test_a_published_task_reads_its_image_limits_and_tests(tmp_path):
     task = read_task(make_task(tmp_path, "fix-bug", TOML_PUBLISHED, dockerfile=None))
     assert task.image.ref == "alexgshaw/fix-bug:20251031" and task.image.build is None
     assert task.resources == {"cpu": 2.0, "memory": 4.0, "gpu": None, "disk": 10.0}
-    assert task.timeout["agent"] == 1800.0 and task.timeout["scoring"] == 900.0
+    assert task.timeout["agent"] == 1800.0 and task.timeout["scoring"] == 810.0  # 900 s declared, cut to the window
     assert task.instruction == "Do fix-bug." and task.solution == "echo fixed > /app/state\n"
     with tarfile.open(fileobj=io.BytesIO(task.tests_tgz), mode="r:gz") as tar:
         assert tar.getnames() == ["test.sh"]
@@ -232,6 +232,14 @@ def test_a_failed_image_refuses_only_its_tasks(tmp_path):
 
 
 SEPARATE = TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"')
+
+
+def test_a_verifier_timeout_beyond_the_gateways_window_is_cut_to_it(tmp_path):
+    from reliquary.customer_env.harbor import MAX_SCORING_S
+
+    task = read_task(make_task(tmp_path, "t", TOML_BUILT.replace("timeout_sec = 600.0", "timeout_sec = 12234.0")))
+    assert task.timeout["scoring"] == MAX_SCORING_S == 810.0
+    assert read_task(make_task(tmp_path / "s", "t", TOML_BUILT)).timeout["scoring"] == 600.0
 
 
 def test_an_artifact_table_of_the_agents_box_is_its_source(tmp_path):
