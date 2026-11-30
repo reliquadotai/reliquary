@@ -110,6 +110,7 @@ def test_a_task_without_a_price_writes_the_same_archive_as_before():
     assert set(doc) == {"schema", "task_id", "job_id", "mechanism", "work_period",
                         "entry_period", "rewards_by_hotkey", "tokens", "verdicts", "cap",
                         "tokens_by_hotkey"}          # added 2026-11-29, nothing else
+    # A validator-wired settler (frozen_weight_args) also adds token_weight and weighted_tokens_by_hotkey (R24).
     assert sum(doc["rewards_by_hotkey"].values()) == pytest.approx(0.1)
 
 

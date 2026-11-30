@@ -62,6 +62,13 @@ def oldest_of(*sources: Callable[[], float | None]) -> Callable[[], float | None
     return oldest
 
 
+# Reads of the token weight table before a period's archive is frozen as unreadable (counts nothing).
+WEIGHT_READ_ATTEMPTS = 3
+WEIGHT_RETRY_SECONDS = 2.0
+# An unweighed checkpoint is logged at most this often per job.
+UNWEIGHED_LOG_SECONDS = 3600.0
+
+
 def frozen_weight_args(job) -> dict:
     """The settler's ``checkpoint`` and ``token_weights`` for ``job``: its pinned checkpoint, weighed in the
     published token weight table at each settlement. A job without a pinned checkpoint: none (tokens only)."""
@@ -123,6 +130,8 @@ class CorpusPeriodSettler:
         # ``token_weights()`` returns at settlement. Without them the archive carries tokens only.
         self._checkpoint = checkpoint
         self._token_weights = token_weights
+        self.weight_retry_seconds = WEIGHT_RETRY_SECONDS
+        self._unweighed_logged_at: float | None = None
         # A job priced by contract (``outstanding`` given: its contracts' debts not taken yet, per operator) lists
         # in its archives the debts taken from pay per operator (its coldkey) and that balance; ``emission`` (the
         # miners' alpha per period) converts a pool share to alpha, and without it the share keeps its own unit.
@@ -331,20 +340,32 @@ class CorpusPeriodSettler:
 
     async def _frozen_weight(self) -> dict | None:
         """``{"checkpoint", "weight", "table_version"}``: the job's token weight in the published table now (weight
-        None when the table has no entry for it). None without a table, or when it cannot be read (logged): the
-        archive then carries tokens only, as an older binary's."""
+        None when the table has no entry for it). A table still unreadable after ``WEIGHT_READ_ATTEMPTS`` reads
+        gives ``{"checkpoint", "weight": None, "unreadable": True}``: the archive counts nothing in the fixed share,
+        never re-weighed later (R24). None only without a table or checkpoint (tokens only)."""
         if self._token_weights is None or self._checkpoint is None:
             return None
-        try:
-            table = await self._token_weights()
-        except Exception as exc:  # noqa: BLE001 -- pay is settled without it
-            logger.error("corpus task %s: token weight table unreadable (%r); archive without frozen weights",
-                         self._task_id, exc)
-            return None
+        table = None
+        for attempt in range(1, WEIGHT_READ_ATTEMPTS + 1):
+            try:
+                table = await self._token_weights()
+                break
+            except Exception as exc:  # noqa: BLE001 -- pay is settled without it
+                logger.warning("corpus task %s: token weight table unreadable (attempt %d/%d): %r",
+                               self._task_id, attempt, WEIGHT_READ_ATTEMPTS, exc)
+                if attempt < WEIGHT_READ_ATTEMPTS:
+                    await asyncio.sleep(self.weight_retry_seconds * attempt)
+        if table is None:
+            logger.error("corpus task %s: token weight table unreadable; this period's tokens are left out of the "
+                         "fixed share", self._task_id)
+            return {"checkpoint": self._checkpoint, "weight": None, "unreadable": True}
         weight = table.weights.get(self._checkpoint)
         if weight is None:
-            logger.error("corpus task %s: checkpoint %s has no token weight in table v%d; its tokens are left out of "
-                         "the fixed share", self._task_id, self._checkpoint, table.version)
+            now = self._clock()
+            if self._unweighed_logged_at is None or now - self._unweighed_logged_at >= UNWEIGHED_LOG_SECONDS:
+                self._unweighed_logged_at = now
+                logger.warning("corpus task %s: checkpoint %s has no token weight in table v%d; its tokens are left "
+                               "out of the fixed share", self._task_id, self._checkpoint, table.version)
         return {"checkpoint": self._checkpoint, "weight": None if weight is None else float(weight),
                 "table_version": int(table.version)}
 

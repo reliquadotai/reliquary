@@ -105,7 +105,9 @@ def _no_token_weight_reads_at_settlement(monkeypatch):
     unit test (a test that wants a table passes its own ``token_weights``)."""
     import reliquary.validator.corpus_period_settlement as settlement
 
-    async def unreadable():
-        raise RuntimeError("token weight table not reachable from unit tests")
+    async def empty():
+        from reliquary.shared.token_weights import TokenWeights
 
-    monkeypatch.setattr(settlement, "_read_token_weights", unreadable)
+        return TokenWeights()
+
+    monkeypatch.setattr(settlement, "_read_token_weights", empty)

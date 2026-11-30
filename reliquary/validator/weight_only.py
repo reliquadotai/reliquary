@@ -623,7 +623,7 @@ class WeightOnlyValidator:
 
         An archive's weighted tokens are the ones frozen in it at settlement (``weighted_tokens_by_hotkey``,
         beside the ``token_weight`` used): a later table never moves a settled period's split. An archive whose
-        ``token_weight`` has no weight (no table entry at settlement) counts nothing. Only an archive written
+        ``token_weight`` has no weight (no table entry at settlement, or the table unreadable then) counts nothing. Only an archive written
         before the key existed is weighed now: ``tokens_by_hotkey`` x its job's checkpoint
         (``checkpoint_repo@checkpoint_revision``) in the published ``table``, logged; no Hub read, no formula, and
         a task with no job or an unweighed checkpoint is left out, logged. ``jobs(job_id)`` reads a job (default:

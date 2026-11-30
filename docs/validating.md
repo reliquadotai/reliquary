@@ -118,7 +118,7 @@ A fixed share of the miners' emission (`FIXED_SHARE`, 10 %) goes to hotkeys in
 proportion to their weighted output tokens (design 2026-11-29, section 8). It
 is off until `FIXED_SHARE_ACTIVATION_BLOCK` is set in `reliquary/constants.py`,
 and that ships the way a collector tier does: in a release at least two tempos
-ahead of its block. Once it is on:
+ahead of its block.
 
 - The tasks are clamped to 1 − `FIXED_SHARE`, and the fixed share itself is
   never clamped. The collector's tier applies to 1 − `FIXED_SHARE` − the
@@ -127,15 +127,27 @@ ahead of its block. Once it is on:
   `weighted_tokens_by_hotkey` (tokens × the token weight at settlement), and
   `token_weight` (the `checkpoint`, the `weight` and the `table_version`). The
   weight setter splits from those frozen values. It never re-weighs a settled
-  archive from today's table. Only archives written before the key existed are
-  weighed from the current table, and the weight setter logs a warning when it
-  does. An archive whose checkpoint had no table entry at settlement counts
-  nothing.
+  archive from today's table.
+- The two keys appear from deploy on, whether the share is on or off. This is
+  intended: the weights are frozen ahead of activation, so the first active
+  epochs already split frozen data.
+- Which archives count nothing:
+  - an archive whose checkpoint had no table entry at settlement (`weight`
+    null);
+  - an archive whose settler could not read the table after its retries
+    (`weight` null, `"unreadable": true`).
+
+  Neither is weighed later. Only an archive without `token_weight` at all was
+  written before the key existed. The weight setter weighs that one from the
+  current table and logs a warning when it does.
 - Change the token weight table (`reliquary/tasks/token_weights.json`:
   `scripts/token_weight_bench.py --publish`, or the admin's fallback for a new
   checkpoint) outside the weight submit window, the last
-  `EPOCH_SUBMIT_LEAD_BLOCKS` blocks of an epoch. A change inside the window
-  can reach some settlers before others for one period.
+  `EPOCH_SUBMIT_LEAD_BLOCKS` blocks of an epoch. The weight setter reads the
+  current table for archives written before the frozen weights existed. A
+  change inside the window can reach some validators before others, and they
+  would then weigh those archives differently for that epoch. Settled frozen
+  archives are not affected.
 - What the clamp cuts from each hotkey is paid by hand. The weight setter
   writes it per epoch to `$RELIQUARY_STATE_DIR/weight-overflow/<epoch block>.json`
   (pool share and alpha) and logs it at WARNING.
