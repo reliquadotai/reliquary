@@ -122,13 +122,15 @@ def test_a_task_that_cannot_be_served_says_why(tmp_path, toml, extra, reason):
 
 
 def test_a_separate_verifier_in_a_fresh_copy_of_the_environment_is_our_grading(tmp_path):
-    toml = TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"')
+    toml = TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"') \
+        + "allow_internet = false\n"
     task = read_task(make_task(tmp_path, "t", toml))
     assert task.network is None
     assert "network" not in declaration(task, 0, f"{HARBOR_IMAGE_PREFIX}b/t@sha256:{'a' * 64}")
 
 
 @pytest.mark.parametrize("tail, network", [
+    ("", {"agent": True, "grading": True}),  # Harbor's default baseline is public
     ("allow_internet = true\n", {"agent": True, "grading": True}),
     ('network_mode = "public"\n', {"agent": True, "grading": True}),
     ('network_mode = "allowlist"\n', {"agent": True, "grading": True}),
@@ -148,7 +150,7 @@ def test_a_phase_overrides_the_baseline_and_the_declaration_carries_the_plan(tmp
     line = declaration(task, 0, f"{HARBOR_IMAGE_PREFIX}b/t@sha256:{'a' * 64}")
     assert line["network"] == task.network
     offline = read_task(make_task(tmp_path / "o", "t", TOML_BUILT.replace(
-        "[agent]", '[agent]\nnetwork_mode = "public"')))
+        "[agent]", '[agent]\nnetwork_mode = "public"') + "allow_internet = false\n"))
     assert offline.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": True, "grading": False}
 
 
@@ -255,14 +257,15 @@ def test_an_artifact_table_of_the_agents_box_is_its_source(tmp_path):
 
 
 def test_a_verifier_image_follows_harbors_precedence(tmp_path):
-    published = read_task(make_task(tmp_path / "p", "t", TOML_BUILT + (
+    published = read_task(make_task(tmp_path / "p", "t", TOML_BUILT.replace("gpus = 0", "gpus = 0\nallow_internet = false") + (
         '[verifier.environment]\ndocker_image = "kx/verifier:1"\nworkdir = "/app/t"\nallow_internet = true\n'),
         extra={"tests/Dockerfile": "FROM ubuntu:24.04\n"}))
     assert published.verifier_image.ref == "kx/verifier:1" and published.verifier_workdir == "/app/t"
     assert published.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": False, "grading": True}
     built = read_task(make_task(tmp_path / "b", "t", SEPARATE, extra={"tests/Dockerfile": "FROM ubuntu:24.04\n"}))
     assert built.verifier_image.build.endswith("/tests") and built.verifier_image.context_sha256
-    assert built.verifier_workdir is None and built.network is None
+    assert built.verifier_workdir is None and built.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": True,
+                                                                   "grading": True}
     fresh = read_task(make_task(tmp_path / "f", "t", SEPARATE))
     shared = read_task(make_task(tmp_path / "s", "t", TOML_BUILT, extra={"tests/Dockerfile": "FROM x\n"}))
     assert fresh.verifier_image is None and shared.verifier_image is None  # Harbor reads tests/ only when separate

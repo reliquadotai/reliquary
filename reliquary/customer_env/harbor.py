@@ -15,7 +15,7 @@ does. A ``shared`` task's tests read the agent's box as it was left: its declara
 ``customer_harbor``); a process the agent left running does not travel, so such a task fails qualification.
 
 A task that asks for the internet (``[environment].network_mode`` ``public`` / ``allowlist``, the deprecated
-``allow_internet``, or a phase's ``network_mode``) gets the egress profile ``HARBOR_EGRESS_PROFILE`` (the gateway's
+``allow_internet``, or a phase's ``network_mode``; Harbor's default when none is set is public) gets the egress profile ``HARBOR_EGRESS_PROFILE`` (the gateway's
 proxy with its host allowlist, never the open internet) in the phases that ask for it; a task whose reference
 solution needs more fails qualification.
 
@@ -160,8 +160,12 @@ def _online(mode, where: str) -> bool | None:
 
 
 def _baseline(environment: dict, where: str) -> bool:
+    """Harbor's environment baseline: ``network_mode``, else the deprecated ``allow_internet``, else public."""
     online = _online(environment.get("network_mode"), where)
-    return environment.get("allow_internet") is True if online is None else online
+    if online is not None:
+        return online
+    allow = environment.get("allow_internet")
+    return allow if isinstance(allow, bool) else True
 
 
 def task_network(environment: dict, agent: dict, verifier: dict) -> dict | None:
