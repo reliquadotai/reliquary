@@ -18,9 +18,13 @@ A task that asks for the internet (``[environment].network_mode`` ``public`` / `
 proxy with its host allowlist, never the open internet) in the phases that ask for it; a task whose reference
 solution needs more fails qualification.
 
-Refused (``NotServed``, with the reason): a GPU, a verifier image of its own (``[verifier].environment`` or a
-``tests/Dockerfile``: not served yet), a health check, an environment that is a compose file, environment
-variables that are templates (no secret reaches a box), tests over the declaration's cap.
+A ``separate`` task whose verifier is an image of its own (Harbor's precedence: ``[verifier.environment]``'s
+``docker_image``, else ``tests/Dockerfile`` built from ``tests/``) grades in a box of that image, mirrored or built
+into our registry like the task's own (``verifier_image``).
+
+Refused (``NotServed``, with the reason): a GPU, a health check, an environment (or a verifier's) that is a
+compose file, environment variables that are templates (no secret reaches a box), tests over the declaration's
+cap.
 
 ``declaration(task, image)`` is the frozen line, once its image is in our registry; ``harbor_record`` the
 version's record (``format: "harbor"``).
@@ -75,6 +79,9 @@ class HarborTask:
     collect: list[str]
     tests_tgz: bytes = field(repr=False)
     solution: str | None = field(default=None, repr=False)
+    verifier_image: ImageSource | None = None
+    """A separate verifier's own image, None when it grades in a fresh copy of the task's."""
+    verifier_workdir: str | None = None
     network: dict | None = None
     shared: bool = False
     """Harbor's ``shared`` verifier mode: the tests read the agent's whole box."""
@@ -138,20 +145,25 @@ def _online(mode, where: str) -> bool | None:
     raise NotServed(f"{where}.network_mode {mode!r} is not one Harbor defines")
 
 
+def _baseline(environment: dict, where: str) -> bool:
+    online = _online(environment.get("network_mode"), where)
+    return environment.get("allow_internet") is True if online is None else online
+
+
 def task_network(environment: dict, agent: dict, verifier: dict) -> dict | None:
     """Harbor's network plan (``harbor.trial.network_policy``) on our one egress profile: the environment's
     baseline (``network_mode``, else the deprecated ``allow_internet``), each phase's ``network_mode`` overriding
-    it. Grading runs in a fresh copy of the environment, so its baseline is the environment's too."""
-    baseline = _online(environment.get("network_mode"), "[environment]")
-    if baseline is None:
-        baseline = environment.get("allow_internet") is True
+    it. Grading's baseline is the verifier's own environment when it declares one, else the task's."""
+    baseline = _baseline(environment, "[environment]")
     legacy = (agent.get("network") or {}).get("mode")
     agent_online = _online(agent.get("network_mode"), "[agent]")
     if agent_online is None and legacy is not None:
         agent_online = _online(legacy, "[agent].network")
     agent_online = baseline if agent_online is None else agent_online
+    own = verifier.get("environment")
     grading = _online(verifier.get("network_mode"), "[verifier]")
-    grading = baseline if grading is None else grading
+    if grading is None:
+        grading = _baseline(own, "[verifier.environment]") if isinstance(own, dict) else baseline
     if not (agent_online or grading):
         return None
     return {"profile": HARBOR_EGRESS_PROFILE, "agent": agent_online, "grading": grading}
@@ -174,8 +186,13 @@ def read_task(task_dir: Path) -> HarborTask:
     mode = verifier.get("environment_mode") or ("separate" if verifier.get("environment") else "shared")
     if mode not in ("shared", "separate"):
         raise NotServed(f"[verifier].environment_mode {mode!r} is not one Harbor defines")
-    if verifier.get("environment") or (task_dir / "tests" / "Dockerfile").exists():
-        raise NotServed("a verifier image of its own is not served yet")
+    own = verifier.get("environment")
+    if own is not None and not isinstance(own, dict):
+        raise NotServed("[verifier.environment] is a table")
+    if own is not None and mode == "shared":
+        raise NotServed("a shared verifier cannot have an environment of its own")
+    if own and ((own.get("gpus") or 0) not in (0, "0") or own.get("healthcheck")):
+        raise NotServed("a verifier environment with a GPU or a health check is not served")
     if environment.get("healthcheck"):
         raise NotServed("a health check is not served")
     network = task_network(environment, agent, verifier)
@@ -185,6 +202,17 @@ def read_task(task_dir: Path) -> HarborTask:
     tests_dir = task_dir / "tests"
     if not (tests_dir / "test.sh").is_file():
         raise NotServed("the task has no tests/test.sh")
+    verifier_image = None
+    if mode == "separate":
+        if own and own.get("docker_image"):
+            verifier_image = ImageSource(ref=str(own["docker_image"]))
+        elif (tests_dir / "Dockerfile").is_file():
+            verifier_image = ImageSource(build=str(tests_dir), context_sha256=tree_sha256(tests_dir))
+        elif any((tests_dir / name).exists() for name in ("docker-compose.yaml", "docker-compose.yml")):
+            raise NotServed("a verifier environment that is a compose file is not served")
+    verifier_workdir = (own or {}).get("workdir") if verifier_image else None
+    if verifier_workdir is not None and not (isinstance(verifier_workdir, str) and verifier_workdir.startswith("/")):
+        raise NotServed("[verifier.environment].workdir is an absolute path")
     tests = deterministic_tgz(tests_dir)
     if len(tests) > MAX_TESTS_BYTES:
         raise NotServed(f"its tests are over {MAX_TESTS_BYTES} bytes packed")
@@ -199,7 +227,14 @@ def read_task(task_dir: Path) -> HarborTask:
     disk = _mb(environment.get("storage_mb") or environment.get("storage"))
     cpus = environment.get("cpus")
     artifacts = config.get("artifacts") or []
-    if not isinstance(artifacts, list) or not all(isinstance(a, str) and a.startswith("/") for a in artifacts):
+    if not isinstance(artifacts, list):
+        raise NotServed("artifacts are a list")
+    if any(isinstance(a, dict) and a.get("service") not in (None, "main") for a in artifacts):
+        raise NotServed("an artifact of a compose service is not served")
+    if any(isinstance(a, dict) and (a.get("destination") or a.get("exclude")) for a in artifacts):
+        raise NotServed("an artifact with a destination or exclude patterns is not served")
+    artifacts = [a.get("source") if isinstance(a, dict) else a for a in artifacts]
+    if not all(isinstance(a, str) and a.startswith("/") for a in artifacts):
         raise NotServed("artifacts are absolute paths")
     collect = [c.get("command") for c in (verifier.get("collect") or []) if isinstance(c, dict)]
     if not all(isinstance(c, str) and c for c in collect):
@@ -219,6 +254,7 @@ def read_task(task_dir: Path) -> HarborTask:
         verifier_env=_literal(verifier.get("env"), "[verifier].env"),
         collect=collect, tests_tgz=tests,
         solution=solution.read_text() if solution.is_file() else None, network=network,
+        verifier_image=verifier_image, verifier_workdir=verifier_workdir,
         shared=mode == "shared")
 
 
@@ -241,10 +277,17 @@ def _canonical(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
-def declaration(task: HarborTask, index: int, image: str) -> dict:
-    """The frozen line the gateway serves, the task's image now ours (pinned by digest)."""
+def _ours(image: str) -> str:
     if not image.startswith(HARBOR_IMAGE_PREFIX) or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", image):
         raise ValueError(f"{image!r} is not one of our mirrored task images")
+    return image
+
+
+def declaration(task: HarborTask, index: int, image: str, verifier_image: str | None = None) -> dict:
+    """The frozen line the gateway serves, the task's images now ours (pinned by digest)."""
+    _ours(image)
+    if (task.verifier_image is None) != (verifier_image is None):
+        raise ValueError("a task with a verifier image of its own declares it, and only such a task")
     turns = [{"role": "user", "content": task.instruction}]
     body = {"format": "harbor", "key": task.key, "index": index, "name": task.name, "messages": turns,
             "prompt_sha256": hashlib.sha256(_canonical(turns)).hexdigest(), "image": image,
@@ -252,7 +295,9 @@ def declaration(task: HarborTask, index: int, image: str) -> dict:
             "artifacts": task.artifacts, "env": task.env, "verifier_env": task.verifier_env,
             "collect": task.collect, "tests_tgz_b64": base64.b64encode(task.tests_tgz).decode(),
             **({"network": task.network} if task.network else {}),
-            **({"verifier_mode": "shared"} if task.shared else {})}
+            **({"verifier_mode": "shared"} if task.shared else {}),
+            **({"verifier_image": _ours(verifier_image)} if verifier_image else {}),
+            **({"verifier_workdir": task.verifier_workdir} if task.verifier_workdir else {})}
     return {**body, "content_sha256": hashlib.sha256(_canonical(body)).hexdigest()}
 
 
@@ -260,13 +305,16 @@ def tasks_body(declarations: list[dict]) -> bytes:
     return b"".join(json.dumps(d, sort_keys=True, separators=(",", ":")).encode() + b"\n" for d in declarations)
 
 
-def image_name(dataset: str, task: HarborTask) -> str:
-    """Our repository for a task's image: one per published ref, one per environment content hash."""
+def image_name(dataset: str, task: HarborTask, source: ImageSource | None = None) -> str:
+    """Our repository for one of a task's images (its own by default): one per published ref, one per build
+    context content hash (``env-`` for an environment, ``verifier-`` for a verifier's ``tests/``)."""
+    source = source or task.image
     slug = re.sub(r"[^a-z0-9]+", "-", dataset.lower()).strip("-")[:80] or "dataset"
-    if task.image.ref:
-        tail = re.sub(r"[^a-z0-9._-]+", "-", task.image.ref.lower().split("@", 1)[0].replace(":", "-"))[:120]
+    if source.ref:
+        tail = re.sub(r"[^a-z0-9._-]+", "-", source.ref.lower().split("@", 1)[0].replace(":", "-"))[:120]
         return f"{HARBOR_IMAGE_PREFIX}{slug}/{tail}"
-    return f"{HARBOR_IMAGE_PREFIX}{slug}/env-{task.image.context_sha256[:16]}"
+    kind = "verifier" if source is task.verifier_image else "env"
+    return f"{HARBOR_IMAGE_PREFIX}{slug}/{kind}-{source.context_sha256[:16]}"
 
 
 __all__ = ["HARBOR_IMAGE_PREFIX", "HarborTask", "ImageSource", "NotServed", "declaration", "deterministic_tgz",

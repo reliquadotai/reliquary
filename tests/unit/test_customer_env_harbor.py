@@ -97,15 +97,20 @@ def test_the_tests_archive_is_reproducible(tmp_path):
 
 @pytest.mark.parametrize("toml, extra, reason", [
     (TOML_BUILT.replace("gpus = 0", "gpus = 1"), None, "GPU"),
-    (TOML_BUILT.replace("[verifier]", '[verifier.environment]\ndocker_image = "v:1"\n[verifier]'), None,
-     "verifier image of its own"),
-    (TOML_BUILT, {"tests/Dockerfile": "FROM ubuntu:24.04\n"}, "verifier image of its own"),
+    (TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "shared"')
+     + '[verifier.environment]\ndocker_image = "v:1"\n', None, "shared verifier cannot"),
+    (TOML_BUILT + '[verifier.environment]\ngpus = 1\n', None, "GPU or a health check"),
+    (TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"'),
+     {"tests/docker-compose.yaml": "services: {}\n"}, "verifier environment that is a compose"),
     (TOML_BUILT.replace("[verifier]", '[verifier]\nenvironment_mode = "both"'), None, "not one Harbor defines"),
     (TOML_BUILT + 'network_mode = "open"\n', None, "not one Harbor defines"),
     (TOML_BUILT.replace("[verifier]", '[verifier]\nenv = {KEY = "${OPENAI_API_KEY}"}'), None, "template"),
     (TOML_BUILT + 'healthcheck = {command = "true"}\n', None, "health check"),
     (TOML_BUILT, {"environment/docker-compose.yaml": "services: {}\n"}, "compose"),
     ("not = [toml", None, "does not read"),
+    ('artifacts = [{ source = "/shared", service = "api" }]\n' + TOML_BUILT.split("\n", 1)[1], None,
+     "compose service"),
+    ('artifacts = ["out"]\n' + TOML_BUILT.split("\n", 1)[1], None, "absolute paths"),
 ])
 def test_a_task_that_cannot_be_served_says_why(tmp_path, toml, extra, reason):
     with pytest.raises(NotServed, match=reason):
@@ -210,8 +215,57 @@ def test_a_failed_image_refuses_only_its_tasks(tmp_path):
     make_task(tmp_path, "fix-bug", TOML_PUBLISHED, dockerfile=None)
     make_task(tmp_path, "sum-a", TOML_BUILT)
     tasks, _ = read_dataset(tmp_path)
-    images, refused = import_images(tasks, "x/y", run=Docker(fail={"alexgshaw/fix-bug:20251031"}))
+    images, refused, verifiers = import_images(tasks, "x/y", run=Docker(fail={"alexgshaw/fix-bug:20251031"}))
+    assert verifiers == {}
     assert list(images) == ["sum-a"] and refused[0]["key"] == "fix-bug" and "pull refused" in refused[0]["reason"]
+
+
+SEPARATE = TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"')
+
+
+def test_an_artifact_table_of_the_agents_box_is_its_source(tmp_path):
+    toml = 'artifacts = [{ source = "/app/out" }, "/app/log"]\n' + TOML_BUILT.split("\n", 1)[1]
+    task = read_task(make_task(tmp_path, "t", toml))
+    assert [a["source"] for a in task.artifacts] == ["/app/out", "/app/log"]
+
+
+def test_a_verifier_image_follows_harbors_precedence(tmp_path):
+    published = read_task(make_task(tmp_path / "p", "t", TOML_BUILT + (
+        '[verifier.environment]\ndocker_image = "kx/verifier:1"\nworkdir = "/app/t"\nallow_internet = true\n'),
+        extra={"tests/Dockerfile": "FROM ubuntu:24.04\n"}))
+    assert published.verifier_image.ref == "kx/verifier:1" and published.verifier_workdir == "/app/t"
+    assert published.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": False, "grading": True}
+    built = read_task(make_task(tmp_path / "b", "t", SEPARATE, extra={"tests/Dockerfile": "FROM ubuntu:24.04\n"}))
+    assert built.verifier_image.build.endswith("/tests") and built.verifier_image.context_sha256
+    assert built.verifier_workdir is None and built.network is None
+    fresh = read_task(make_task(tmp_path / "f", "t", SEPARATE))
+    shared = read_task(make_task(tmp_path / "s", "t", TOML_BUILT, extra={"tests/Dockerfile": "FROM x\n"}))
+    assert fresh.verifier_image is None and shared.verifier_image is None  # Harbor reads tests/ only when separate
+
+
+def test_each_verifier_image_is_done_once_and_declared_with_its_task(tmp_path):
+    for name in ("a", "b"):
+        make_task(tmp_path, name, SEPARATE, extra={"tests/Dockerfile": "FROM ubuntu:24.04\n"})
+    make_task(tmp_path, "c", SEPARATE)
+    docker = Docker()
+    lines, refused, _ = declarations(tmp_path, "harborframework/tb3", run=docker)
+    assert refused == [] and [c[1] for c in docker.calls].count("build") == 2  # one env, one verifier context
+    assert lines[0]["verifier_image"] == lines[1]["verifier_image"] != lines[0]["image"]
+    assert "/verifier-" in lines[0]["verifier_image"] and "verifier_image" not in lines[2]
+    failing = Docker(fail={"build"})
+    assert declarations(tmp_path, "harborframework/tb3", run=failing)[0] == []
+
+
+def test_a_declaration_names_a_verifier_image_exactly_when_the_task_has_one(tmp_path):
+    image, verifier = (f"{HARBOR_IMAGE_PREFIX}b/{n}@sha256:{'a' * 64}" for n in ("t", "v"))
+    with_one = read_task(make_task(tmp_path / "v", "t", SEPARATE, extra={"tests/Dockerfile": "FROM x\n"}))
+    without = read_task(make_task(tmp_path / "n", "t", SEPARATE))
+    for task, given in ((with_one, None), (without, verifier)):
+        with pytest.raises(ValueError, match="verifier image of its own"):
+            declaration(task, 0, image, given)
+    with pytest.raises(ValueError, match="mirrored task images"):
+        declaration(with_one, 0, image, "docker.io/v@sha256:" + "a" * 64)
+    assert declaration(with_one, 0, image, verifier)["verifier_image"] == verifier
 
 
 def test_only_our_pinned_images_make_a_declaration(tmp_path):
