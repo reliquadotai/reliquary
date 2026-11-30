@@ -14,6 +14,7 @@ from dataclasses import replace
 from collections.abc import Mapping
 
 from reliquary.infrastructure.storage import get_s3_client
+from reliquary.shared.token_weights import TokenWeights, parse_token_weights, with_weight
 from reliquary.shared.task_registry import (
     KEEP,
     TaskEntry,
@@ -119,6 +120,21 @@ async def read_registry(
     is letting an operator see a broken registry in order to repair it).
     Every other caller keeps the strict default.
     """
+    entries, _, etag = await _read_document(strict=strict, with_table=False, **client_kwargs)
+    return entries, etag
+
+
+async def read_token_weights(**client_kwargs) -> TokenWeights:
+    """The registry's token weight table (``shared.token_weights``); absent reads empty."""
+    _, table, _ = await _read_document(strict=False, with_table=True, **client_kwargs)
+    return table
+
+
+async def _read_document(
+    *, strict: bool, with_table: bool, **client_kwargs
+) -> tuple[dict[str, TaskEntry], TokenWeights, str | None]:
+    """Tasks, token weight table and ETag. The table is parsed only when asked: a bad
+    table never stops a task read."""
     from botocore.exceptions import ClientError
 
     bucket = client_kwargs.pop("bucket_name", None) or os.getenv(
@@ -129,34 +145,59 @@ async def read_registry(
             response = await client.get_object(Bucket=bucket, Key=REGISTRY_KEY)
         except ClientError as exc:
             if _error_code(exc) in _ABSENT_CODES:
-                return {}, None
+                return {}, TokenWeights(), None
             raise
         body = await response["Body"].read()
         entries = parse_registry(body, strict=strict)
+        table = parse_token_weights(body) if with_table else TokenWeights()
         etag = response.get("ETag")
     if any(entry.mechanism == MECHANISM_CORPUS_GENERATION for entry in entries.values()):
         tasks, _ = await _read_admissions(bucket_name=bucket, **client_kwargs)
         entries = _overlay_admissions(entries, tasks)
-    return entries, etag
+    return entries, table, etag
 
 
 async def write_registry(
-    entries: Mapping[str, TaskEntry], etag: str | None, **client_kwargs
+    entries: Mapping[str, TaskEntry], etag: str | None, *, token_weights: TokenWeights | None = None,
+    **client_kwargs
 ) -> str | None:
-    """Conditional put. Raises ClientError with a conflict code if we lost."""
+    """Conditional put. Raises ClientError with a conflict code if we lost.
+
+    ``token_weights=None`` keeps the table the object holds at ``etag``
+    (read under that ETag, so the put replaces exactly that table): a task
+    write never drops or rewinds the token weights."""
     validate_registry(entries)
     bucket = client_kwargs.pop("bucket_name", None) or os.getenv(
         "R2_BUCKET_ID", "reliquary"
     )
     condition = {"IfNoneMatch": "*"} if etag is None else {"IfMatch": etag}
     async with get_s3_client(**client_kwargs) as client:
+        if token_weights is None:
+            token_weights = await _token_weights_at(client, bucket, etag)
         response = await client.put_object(
             Bucket=bucket,
             Key=REGISTRY_KEY,
-            Body=render_registry(entries),
+            Body=render_registry(entries, token_weights),
             **condition,
         )
     return response.get("ETag")
+
+
+async def _token_weights_at(client, bucket: str, etag: str | None) -> TokenWeights:
+    """The table of the registry object at ``etag``; a conflict if it moved."""
+    from botocore.exceptions import ClientError
+
+    if etag is None:
+        return TokenWeights()
+    try:
+        response = await client.get_object(Bucket=bucket, Key=REGISTRY_KEY)
+    except ClientError as exc:
+        if _error_code(exc) not in _ABSENT_CODES:
+            raise
+        response = None
+    if response is None or response.get("ETag") != etag:
+        raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+    return parse_token_weights(await response["Body"].read())
 
 
 async def _mutate(change, *, attempts: int, **client_kwargs) -> None:
@@ -284,3 +325,21 @@ async def set_task_cap(
         attempts=attempts,
         **client_kwargs,
     )
+
+
+async def set_token_weight(checkpoint: str, weight: float, *, reference: bool = False, attempts: int = 5,
+                           **client_kwargs) -> None:
+    """Publish a measured token weight (``shared.token_weights.with_weight``): one table version up,
+    re-applied against the winner of a lost race. The tasks are written back as read."""
+    from botocore.exceptions import ClientError
+
+    for _ in range(attempts):
+        entries, table, etag = await _read_document(strict=True, with_table=True, **client_kwargs)
+        try:
+            await write_registry(entries, etag, token_weights=with_weight(table, checkpoint, weight,
+                                                                          reference=reference), **client_kwargs)
+            return
+        except ClientError as exc:
+            if _error_code(exc) not in _CONFLICT_CODES:
+                raise
+    raise RegistryConflict(f"task registry kept changing under us after {attempts} attempts")

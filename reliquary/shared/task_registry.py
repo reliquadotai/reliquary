@@ -871,8 +871,10 @@ def parse_registry(raw: bytes, *, strict: bool = True) -> dict[str, TaskEntry]:
     return entries
 
 
-def render_registry(entries: Mapping[str, TaskEntry]) -> bytes:
-    """Canonical bytes: sorted keys, so two writers produce the same object."""
+def render_registry(entries: Mapping[str, TaskEntry], token_weights=None) -> bytes:
+    """Canonical bytes: sorted keys, so two writers produce the same object. ``token_weights``
+    (``shared.token_weights.TokenWeights``) is the one global key; omitted when empty, so a registry
+    without it renders as before."""
     def _body(entry: TaskEntry) -> dict[str, Any]:
         body = {
             "profile_id": entry.profile_id,
@@ -913,6 +915,13 @@ def render_registry(entries: Mapping[str, TaskEntry]) -> bytes:
             task_id: _body(entry) for task_id, entry in sorted(entries.items())
         },
     }
+    if token_weights is not None and not token_weights.empty:
+        from reliquary.shared.token_weights import (
+            TOKEN_WEIGHTS_KEY, token_weights_to_document, validate_token_weights,
+        )
+
+        validate_token_weights(token_weights)
+        document[TOKEN_WEIGHTS_KEY] = token_weights_to_document(token_weights)
     # allow_nan=False: the Python default emits bare NaN/Infinity literals that
     # no other JSON reader accepts, so an unreadable object would reach R2.
     return json.dumps(
