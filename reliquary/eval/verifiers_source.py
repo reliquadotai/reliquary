@@ -517,7 +517,7 @@ def build_set(source: str, *, out: str | Path, start: int, count: int | None,
             card["license_note"] = notes["license_note"]
     if count_tokens:
         card["prompt_tokens"] = count_prompt_tokens(prompts, count_tokens, load_tokenizer)
-    return sets.write_set(directory, prompts, grading, card, protocol=protocol)
+    return sets._write_set(directory, prompts, grading, card, protocol=protocol)
 
 
 __all__ = [

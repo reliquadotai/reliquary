@@ -2108,6 +2108,9 @@ def jobs_export(
                                 source=source, counts=counts, sft_only=sft,
                                 quarantined=quarantined, codec=codec)
         else:
+            from reliquary.corpus.delivery import SingleTurnExportRecords
+
+            records = SingleTurnExportRecords(BucketRecordStore())
             grade = _job_grader(job) if apply_filter else None
             counts = {}
             seen = None
@@ -2117,8 +2120,8 @@ def jobs_export(
                 for other in dedupe_against or ():
                     if (await job_store.read_job(other))[0] is None:
                         raise typer.BadParameter(f"no job {other!r} to dedupe against")
-                seen = await job_fingerprints(BucketRecordStore(), list(dedupe_against or ()))
-            rows = export_rows(job=job, records=BucketRecordStore(), grade=grade, counts=counts,
+                seen = await job_fingerprints(records, list(dedupe_against or ()))
+            rows = export_rows(job=job, records=records, grade=grade, counts=counts,
                                seen=seen)
         temporary = f"{out}.{os.getpid()}.tmp"
         written = 0

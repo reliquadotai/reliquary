@@ -389,7 +389,7 @@ def install(single: bool = False) -> None:
     from tests.unit.test_corpus_service import _Environment, _Renderer, _Spec
 
     client = lambda **kw: FileS3()  # noqa: E731
-    for module in (job_store, record_store, storage):
+    for module in (job_store, record_store, storage, registry):
         module.get_s3_client = client
     corpus_settlement.R2Archives = FileArchives
     from reliquary.infrastructure import corpus_period_store
