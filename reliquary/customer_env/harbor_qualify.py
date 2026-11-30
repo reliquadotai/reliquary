@@ -35,8 +35,9 @@ CHUNK = 96 * 1024
 """base64 characters per call: under the sandbox's 120 KiB argument cap with the command around them."""
 POLL_S = 150
 """How long one waiting call waits: under the bridge's default per-call timeout (180 s)."""
-MAX_POLLS = 400
-"""Waiting calls at most (the session's call cap is 512 by default): 400 x 150 s is over 16 h."""
+MAX_CALLS = 60
+"""Calls of a reference episode at most: a local gateway's session allows 64 (reliquary-sandbox
+``local_gateway.DEFAULT_BUDGETS``). What is left after the upload waits: about 2 h 20 for a small solution."""
 DEFAULT_AGENT_S = 3600.0
 MAX_TASKS = 100_000
 
@@ -79,7 +80,7 @@ def reference_calls(solution_b64: str, declared: dict) -> list[str]:
                  "chmod +x /solution/solve.sh && (setsid nohup bash -c " + _quote(run) + " >/dev/null 2>&1 &)")
     wait = (f"i=0; while [ ! -f /tmp/rq-solve.rc ] && [ $i -lt {POLL_S} ]; do sleep 1; i=$((i+1)); done; "
             "cat /tmp/rq-solve.rc 2>/dev/null || true")
-    calls += [wait] * min(MAX_POLLS, agent_s // POLL_S + 2)
+    calls += [wait] * max(1, min(MAX_CALLS - len(calls), agent_s // POLL_S + 2))
     return calls
 
 

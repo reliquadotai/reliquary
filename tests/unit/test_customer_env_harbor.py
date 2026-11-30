@@ -316,7 +316,7 @@ def test_a_task_without_a_workdir_runs_in_its_images(tmp_path):
 
 
 def test_the_reference_is_played_as_harbors_oracle_plays_it(tmp_path):
-    from reliquary.customer_env.harbor_qualify import CHUNK, POLL_S, reference_calls
+    from reliquary.customer_env.harbor_qualify import CHUNK, MAX_CALLS, POLL_S, reference_calls
 
     task = make_task(tmp_path, "t", TOML_BUILT + '[solution.env]\nMODE = "it\'s"\n',
                      extra={"solution/big.bin": "x" * 300_000})
@@ -329,6 +329,8 @@ def test_the_reference_is_played_as_harbors_oracle_plays_it(tmp_path):
     assert "cd /app" in start and "timeout 900 /solution/solve.sh" in start and SOLUTION_ENV_FILE in start
     waits = calls[calls.index(start) + 1:]
     assert len(waits) == 900 // POLL_S + 2 and all(f"-lt {POLL_S}" in w for w in waits)
+    long = reference_calls(solution, {"timeout": {"agent": 28800.0}})
+    assert len(long) == MAX_CALLS and "cd /" in next(c for c in long if "setsid nohup" in c)
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(solution)), mode="r:gz") as tar:
         assert tar.extractfile(SOLUTION_ENV_FILE).read() == b"export MODE='it'\"'\"'s'\n"
 
