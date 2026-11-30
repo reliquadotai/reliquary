@@ -77,6 +77,8 @@ class LocalGatewayEpisodes:
 
     def run(self, image: str, declared: dict, script: str, *, env_id: str) -> ScoreResult:
         self._pull(image)
+        if declared.get("verifier_image"):  # a Harbor task grading in an image of its own
+            self._pull(declared["verifier_image"])
         with _RUN_LOCK, tempfile.TemporaryDirectory(prefix="customer-episode-", dir=self._workdir) as tmp:
             root = Path(tmp) / "versions"
             split = write_version(root, env_id, None if declared.get("format") == "harbor" else image,
