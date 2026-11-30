@@ -501,7 +501,7 @@ class CorpusJobSet:
                      "counts_complete": False}
         owed = getattr(getattr(wiring, "settler", None), "outstanding_debts", None)
         owed = owed() if callable(owed) else None
-        if owed:
+        if owed is not None:
             # A contract order's debts never taken from pay, at its end (a balance, schema in docs/mining-orders.md).
             final = {**final, "outstanding_debts_by_coldkey": owed}
         if self._finals is not None:

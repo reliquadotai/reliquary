@@ -2581,14 +2581,14 @@ def _contract_outstanding(w, entry, job_id: str, operator_of):
     from reliquary.corpus.token_auction import auction_params, state_path_for
 
     declared = auction_params(getattr(entry, "params", None))
-    emission = 0.0 if declared is None else float(declared.miner_alpha_per_period)
-
-    def outstanding() -> dict:
+    def outstanding() -> tuple[dict, float] | None:
         own = getattr(w, "auction", None)
         if callable(getattr(own, "outstanding_debts_by_coldkey", None)):
-            return own.outstanding_debts_by_coldkey()
-        return outstanding_from_file(state_path_for(job_id), job_id=job_id, emission=emission,
-                                     coldkey_of=operator_of)
+            return own.outstanding_debts_by_coldkey(), time.time()
+        if declared is None:
+            return None
+        return outstanding_from_file(state_path_for(job_id), job_id=job_id,
+                                     emission=float(declared.miner_alpha_per_period), coldkey_of=operator_of)
 
     return outstanding
 

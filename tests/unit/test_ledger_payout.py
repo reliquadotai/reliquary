@@ -163,7 +163,8 @@ def _config(**overrides):
 
 
 def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, day=PASS_DAY, config=None,
-          collector=(PAID,), wait_seconds=600.0, confirm="dry run", plan="dry run", receipted=True):
+          collector=(PAID,), contract_tasks=(), wait_seconds=600.0, confirm="dry run", plan="dry run",
+          receipted=True):
     """One pass. Executing confirms, by default, the total and the plan a dry
     run just printed, and marks what its receipt reports once written: what
     an operator (the CLI) does."""
@@ -176,7 +177,7 @@ def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, da
     def run(execute, confirm_rao, confirm_plan):
         return asyncio.run(po.run_pass(
             obligations, journal=journal, chain=chain, config=config or _config(), collector_tasks=collector,
-            pass_day=day, terms=TERMS, now=now, execute=execute,
+            contract_tasks=contract_tasks, pass_day=day, terms=TERMS, now=now, execute=execute,
             signer=signer or (FakeSigner() if execute else None), confirm_rao=confirm_rao,
             confirm_plan=confirm_plan, wait_seconds=wait_seconds, poll_seconds=12.0, clock=lambda: clock.t,
             sleep=sleep))
@@ -267,6 +268,20 @@ def test_only_the_collector_rail_is_ever_paid(journal):
     paid_ids = {oid for b in receipt["batches"] for t in b["transfers"] for oid in t["obligation_ids"]}
     assert paid_ids == {o.obligation_id for o in obligations if o.task_id == PAID}
     assert all(o.obligation_id not in _states(journal, obligations) for o in obligations if o.task_id == NATIVE)
+
+
+def test_unreconciled_contract_debt_holds_only_the_collectors_contract_work(journal):
+    third = "another-collector-task"
+    obligations = _ledger({PAID: {"5A": 0.01}, NATIVE: {"5B": 0.02}, third: {"5C": 0.03}})
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    receipt = _pass(obligations, journal, chain, collector=(PAID, third), contract_tasks=(PAID, NATIVE))
+    by_task = {o.task_id: o.obligation_id for o in obligations}
+    assert receipt["held"]["contract_debt_unreconciled"]["obligation_ids"] == [by_task[PAID]]
+    assert receipt["native_rail"]["obligations"] == 1
+    assert list(_states(journal, obligations)) == [by_task[third]]
+    assert receipt["paid"]["transfers"] == len(chain.submitted) == 1
+    assert _pass(obligations, journal, chain, collector=(PAID, third),
+                 contract_tasks=(PAID, NATIVE))["planned"]["transfers"] == 0
 
 
 def test_a_send_that_raised_after_landing_is_read_from_the_chain_never_resent(journal):
@@ -539,7 +554,8 @@ def _registry_view(monkeypatch, rails=None):
     monkeypatch.setattr(sources, "read_registry_ceilings", read)
 
 
-def test_ledger_pay_is_a_dry_run_by_default(tmp_path, monkeypatch):
+@pytest.mark.parametrize("contract", [False, True])
+def test_ledger_pay_is_a_dry_run_by_default(tmp_path, monkeypatch, contract):
     from typer.testing import CliRunner
 
     from reliquary.ledger import cli
@@ -549,6 +565,8 @@ def test_ledger_pay_is_a_dry_run_by_default(tmp_path, monkeypatch):
     folder.mkdir(parents=True)
     doc = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
            "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
+    if contract:
+        doc["pricing"] = "contract"
     (folder / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
     chain = FakeChain(stake_rao=10**12, owners=OWNERS)
 
@@ -568,7 +586,8 @@ def test_ledger_pay_is_a_dry_run_by_default(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.ledger_app, args)
     # No journal yet: the dry run plans, and says an execution would stop until one is initialised.
     assert result.exit_code == 3, result.output
-    assert "DRY-RUN pass of 2026-11-28" in result.output and "planned 1 transfer(s)" in result.output
+    assert "DRY-RUN pass of 2026-11-28" in result.output
+    assert f"planned {0 if contract else 1} transfer(s)" in result.output
     assert "not initialised" in result.output and "--confirm-plan" not in result.output
     assert not journal.exists() and chain.submitted == []
     (receipt,) = (tmp_path / "receipts").glob("payout-2026-11-28-dry-run-*.json")
@@ -579,7 +598,11 @@ def test_ledger_pay_is_a_dry_run_by_default(tmp_path, monkeypatch):
     handle.close()
     ready = CliRunner().invoke(cli.ledger_app, args)
     assert ready.exit_code == 0, ready.output
-    assert "to pay this plan: --execute --confirm-rao" in ready.output and "--confirm-plan" in ready.output
+    if contract:
+        assert "contract debt unreconciled 1" in ready.output
+        assert "--confirm-plan" not in ready.output
+    else:
+        assert "to pay this plan: --execute --confirm-rao" in ready.output and "--confirm-plan" in ready.output
 
 
 def test_ledger_pay_executes_only_from_the_registry_with_a_wallet(tmp_path):

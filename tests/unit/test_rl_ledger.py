@@ -720,7 +720,7 @@ def test_rl_auction_task_lists_no_debts_nor_debit_table(book):
     assert not book.db.execute("SELECT 1 FROM sqlite_master WHERE name='rl_accrual_debits'").fetchone()
 
 
-def test_rl_period_without_debts_has_no_section(book):
+def test_rl_period_with_zero_outstanding_debt_records_an_empty_balance(book):
     subs = service(book, probation_groups=0)
     debtor = _Debtor({}, {})
     ledger = ledger_for(book, subs)
@@ -729,4 +729,9 @@ def test_rl_period_without_debts_has_no_section(book):
     book.db.execute("UPDATE rl_leases SET price=?", (NOMINAL,))
     book.db.commit()
     ledger.ingest()
-    assert "debts_by_coldkey" not in ledger.settle(cp.period_end(cp.period_of(NOW)) + 200)[0]
+    now = cp.period_end(cp.period_of(NOW)) + 200
+    doc = ledger.settle(now)[0]
+    assert "debts_by_coldkey" not in doc
+    assert doc["pricing"] == "contract"
+    assert doc["outstanding_debts_by_coldkey"] == {}
+    assert doc["outstanding_debts_observed_at"] == now

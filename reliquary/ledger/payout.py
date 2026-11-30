@@ -1072,7 +1072,8 @@ async def fit_batch(group: Sequence[Transfer], signer: Signer, limit: tuple[int,
 
 async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: PayoutChain, config: PayoutConfig,
                 collector_tasks: Mapping[str, int] | Collection[str], pass_day: date, terms: PayTerms, now: float,
-                execute: bool = False, signer: Signer | None = None, confirm_rao: int | None = None,
+                contract_tasks: Collection[str] = (), execute: bool = False, signer: Signer | None = None,
+                confirm_rao: int | None = None,
                 confirm_plan: str | None = None, wait_seconds: float = 600.0, poll_seconds: float = 12.0,
                 clock=time.time, sleep=asyncio.sleep) -> dict:
     if execute:
@@ -1112,6 +1113,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     mine = [o for o in due if o.task_id in rails and o.work_period >= rails[o.task_id]]
     unconfirmed_rail = [o for o in mine if o.archived_rail not in (None, "collector")]
     mine = [o for o in mine if o.archived_rail in (None, "collector")]
+    contract_debt_unreconciled = [o for o in mine if o.task_id in contract_tasks]
+    mine = [o for o in mine if o.task_id not in contract_tasks]
     unfrozen = [o for o in mine if o.rate_source != RATE_FROZEN]
     mine = [o for o in mine if o.rate_source == RATE_FROZEN]
     rows = journal.rows(o.obligation_id for o in mine)
@@ -1142,7 +1145,9 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         "available_rao": available,
         "due": _count(due), "native_rail": _count(native), "already_past_due": _count(past),
         "deferred_below_minimum": _count(deferred), "unfunded": _count(unfunded), "ownerless": _count(ownerless),
-        "held": {"rail_unconfirmed": _listed(unconfirmed_rail), "rate_not_frozen": _listed(unfrozen), "amount_changed": _listed(changed),
+        "held": {"rail_unconfirmed": _listed(unconfirmed_rail),
+                 "contract_debt_unreconciled": _listed(contract_debt_unreconciled),
+                 "rate_not_frozen": _listed(unfrozen), "amount_changed": _listed(changed),
                  "to_subnet_owner": _listed(to_owner), "coldkey_refused": _listed(refused)},
         "journal_only": {"obligations": len(journal_only),
                          "rao": sum(int(r["amount_rao"]) for r in journal_only.values()),

@@ -292,10 +292,10 @@ class RlPayLedger:
                 debts = self._debts_by_coldkey(period)
                 if debts:
                     doc["debts_by_coldkey"] = debts
-                owed = self.auctions.outstanding_debts_by_coldkey() if self._contracts() else {}
-                if owed:
-                    # A balance as of this archive (not a flow): the latest archive's supersedes the earlier ones.
-                    doc["outstanding_debts_by_coldkey"] = owed
+                if self._contracts():
+                    doc["pricing"] = "contract"
+                    doc["outstanding_debts_by_coldkey"] = self.auctions.outstanding_debts_by_coldkey()
+                    doc["outstanding_debts_observed_at"] = float(now)
                 if self.config.carry_periods:
                     doc.update({"accrued_fresh": fresh, "carried_in": total - fresh, "carried_out": carried_out,
                                 "carry_periods": self.config.carry_periods})

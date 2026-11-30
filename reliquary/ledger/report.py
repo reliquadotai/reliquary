@@ -8,22 +8,91 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+import math
 from datetime import date, datetime, timedelta, timezone
 
 from reliquary.ledger.obligations import (
     RAO_PER_ALPHA,
+    ArchiveRef,
     LEDGER_STATES,
     Ledger,
     Obligation,
     PayTerms,
     PendingWork,
     RatePolicy,
+    archive_parts,
     by_hotkey,
     pay_instant,
     state_at,
 )
 
 REPORT_SCHEMA = "reliquary/obligation-report/v1"
+
+
+SETTLEMENT_DEBTS = "debts_by_coldkey"
+OUTSTANDING_DEBTS = "outstanding_debts_by_coldkey"
+DEBT_OBSERVED_AT = "outstanding_debts_observed_at"
+
+
+def _nonnegative_number(value) -> bool:
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
+def _debt_totals(rows: Mapping) -> dict[str, float]:
+    totals = {"alpha": [], "pool_share": []}
+    if not isinstance(rows, Mapping):
+        raise ValueError("contract debt rows must be a mapping")
+    for row in rows.values():
+        if not isinstance(row, Mapping):
+            raise ValueError("contract debt row must be a mapping")
+        if "alpha" in row and "share" not in row:
+            unit, amount = "alpha", row["alpha"]
+        elif "alpha" not in row and row.get("unit") == "pool_share":
+            unit, amount = "pool_share", row.get("share")
+        else:
+            raise ValueError("contract debt row must record one supported unit")
+        if not _nonnegative_number(amount):
+            raise ValueError("invalid contract debt amount")
+        totals[unit].append(amount)
+    return {unit: math.fsum(values) for unit, values in totals.items()}
+
+
+def contract_debt_summary(archives: Iterable[ArchiveRef]) -> dict | None:
+    """Report settlement deductions and the latest recorded balance per task."""
+    lifetime_deductions = []
+    snapshots: dict[str, tuple[float, Mapping]] = {}
+    legacy = unavailable = 0
+    for ref, _ in archive_parts(archives):
+        doc = ref.document
+        if SETTLEMENT_DEBTS in doc:
+            lifetime_deductions.append(_debt_totals(doc[SETTLEMENT_DEBTS]))
+        if OUTSTANDING_DEBTS not in doc:
+            unavailable += doc.get("pricing") == "contract"
+            continue
+        observed = doc.get(DEBT_OBSERVED_AT)
+        if observed is None:
+            legacy += 1
+            continue
+        if not _nonnegative_number(observed):
+            raise ValueError("invalid contract debt observation time")
+        balance = doc[OUTSTANDING_DEBTS]
+        previous = snapshots.get(ref.task_id)
+        if previous is None or observed > previous[0]:
+            snapshots[ref.task_id] = observed, balance
+        elif observed == previous[0] and balance != previous[1]:
+            raise ValueError("conflicting contract debt snapshots at the same observation time")
+    if not (lifetime_deductions or snapshots or legacy or unavailable):
+        return None
+    return {
+        "reported_settlement_deductions": {unit: math.fsum(row[unit] for row in lifetime_deductions)
+                                           for unit in ("alpha", "pool_share")},
+        "last_observed_balances": [
+            {"task_id": task, "observed_at": observed, **_debt_totals(balance)}
+            for task, (observed, balance) in sorted(snapshots.items())
+        ],
+        "legacy_balance_archives": legacy,
+        "unavailable_balance_archives": unavailable,
+    }
 
 
 def iso(t: float | None) -> str | None:
@@ -133,6 +202,13 @@ def render_text(report: Mapping, *, top: int = 15) -> str:
     if report["anomalies"]:
         kinds = Counter(a["kind"] for a in report["anomalies"])
         lines.append("Anomalies: " + ", ".join(f"{kind} {count}" for kind, count in sorted(kinds.items())))
+    if debts := report.get("contract_debts"):
+        deductions = debts["reported_settlement_deductions"]
+        lines.append(f"Contract debts in archives (read-only): {deductions['alpha']:.9f} alpha and "
+                     f"{deductions['pool_share']:.9f} pool share reported as deducted at settlement; "
+                     f"{len(debts['last_observed_balances'])} dated balances; "
+                     f"{debts['legacy_balance_archives']} older archives without observation time, "
+                     f"{debts['unavailable_balance_archives']} archives without an available balance.")
     recon = report.get("reconciliation")
     if recon:
         window, crit, totals = recon["window"], recon["criterion"], recon["totals"]

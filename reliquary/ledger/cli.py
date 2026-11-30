@@ -190,7 +190,7 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
         pending_from_archives,
     )
     from reliquary.ledger.reconcile import reconcile
-    from reliquary.ledger.report import daily_report
+    from reliquary.ledger.report import contract_debt_summary, daily_report
     from reliquary.validator import corpus_periods as cp
 
     first_work = cp.period_of(day_start(pay_day - timedelta(days=history_days)))
@@ -277,6 +277,8 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
     report = daily_report(ledger, now=now, pay_day=pay_day, terms=terms, rates=policy, pending=pending_items,
                           reconciliation=reconciliation, sources=used, floored_tasks=floored,
                           collector_tasks=collector_tasks)
+    if debts := contract_debt_summary(refs):
+        report["contract_debts"] = debts
     return report, ledger
 
 
@@ -457,14 +459,17 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
     from reliquary.ledger import sources
     from reliquary.ledger.obligations import RATE_FROZEN, RatePolicy, build_ledger, day_start
     from reliquary.ledger.payout import Journal, PayoutConfig, incomplete_receipt, run_pass, write_receipt
+    from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
     from reliquary.validator import corpus_periods as cp
 
     first_work = cp.period_of(day_start(pay_day - timedelta(days=history_days)))
     ceilings, pay_ceilings, rails, registry_present = {}, {}, {}, None
+    contract_tasks: set[str] = set()
     if prices == "registry":
         view = await sources.read_registry_ceilings()
         ceilings, pay_ceilings = view.ceilings, view.pay_ceilings
         rails, registry_present = dict(view.collector_from), view.present
+        contract_tasks.update(view.contract_tasks)
     rails.update({str(task): 0 for task in assume_collector if str(task) not in rails})
     source = sources.BucketArchives() if archives == "r2" else sources.DirectoryArchives(archives)
     refs = [ref for ref in await source.refs(work_from=first_work, full_tasks=rails)
@@ -473,6 +478,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         jobs = {str(ref.document.get("job_id") or ref.task_id): ref.task_id for ref in refs}
         by_job = await asyncio.to_thread(sources.api_ceilings, api or sources.DEFAULT_API, list(jobs))
         ceilings = {jobs[job]: found for job, found in by_job.items()}
+    contract_tasks.update(ref.task_id for ref in refs if ref.document.get("pricing") == "contract"
+                          or SETTLEMENT_DEBTS in ref.document or OUTSTANDING_DEBTS in ref.document)
     # The rate frozen in each order's ceiling, and no fallback: an archive priced under no known ceiling owes
     # nothing the payer may pay (an anomaly), and the payer holds anything not valued at its frozen rate.
     policy = RatePolicy(mode=RATE_FROZEN)
@@ -490,7 +497,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                                  collector_hotkey=collector_hotkey) if execute else None)
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
-                                     collector_tasks=rails, pass_day=pay_day, terms=terms, now=now,
+                                     collector_tasks=rails, contract_tasks=contract_tasks,
+                                     pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds)
         except (Exception, asyncio.CancelledError) as exc:
