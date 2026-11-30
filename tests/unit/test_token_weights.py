@@ -1,20 +1,20 @@
 """The token weight table (docs/design/2026-11-29-base-task-design.md section 8): measured weights against
-Qwen3.8-27B FP8 = 1.0, rounded to 0.05, in their own registry object; an unmeasured checkpoint falls back to
-active parameters / 27e9, logged."""
+Qwen3.8-27B FP8 = 1.0, rounded to 0.05, in their own registry object; an unmeasured checkpoint's formula fallback
+is written there, flagged (the estimate itself: test_token_weight_fallback.py)."""
 from __future__ import annotations
 
 import importlib.util
 import json
-import logging
 from pathlib import Path
 
 import pytest
 
 from reliquary.infrastructure import task_registry_store as store
 from reliquary.shared.task_registry import RegistryError, render_registry
+from reliquary.admin.token_weight_fallback import hub_estimate
 from reliquary.shared.token_weights import (
-    TOKEN_WEIGHTS_SCHEMA, TokenWeights, active_parameters, parse_token_weights, render_token_weights,
-    resolve_weights, round_weight, split_checkpoint, token_weight, with_fallback, with_weight,
+    TOKEN_WEIGHTS_SCHEMA, TokenWeights, parse_token_weights, render_token_weights, round_weight, split_checkpoint,
+    with_fallback, with_weight,
 )
 from tests.unit.test_corpus_job_store import _FakeMultiObjectR2
 from tests.unit.test_task_registry_store import _entry
@@ -25,9 +25,9 @@ SMALL = f"Qwen/Qwen3.5-9B@{SHA_B}"
 DENSE = f"Org/Dense@{SHA_C}"
 MOE = f"Qwen/Qwen3-30B-A3B@{SHA_D}"
 # A dense config of about 27e9 active parameters (64 layers, hidden 5120), and a 3B-active MoE.
-DENSE_27B = {"hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 151_936, "num_attention_heads": 40,
+DENSE_27B = {"architectures": ["Qwen3ForCausalLM"], "hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 151_936, "num_attention_heads": 40,
              "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 21_760, "tie_word_embeddings": False}
-MOE_A3B = {"text_config": {"hidden_size": 2048, "num_hidden_layers": 48, "vocab_size": 151_936,
+MOE_A3B = {"architectures": ["Qwen3_5MoeForConditionalGeneration"], "text_config": {"hidden_size": 2048, "num_hidden_layers": 48, "vocab_size": 151_936,
                            "num_attention_heads": 32, "num_key_value_heads": 4, "head_dim": 128,
                            "intermediate_size": 6144, "moe_intermediate_size": 768, "num_experts": 128,
                            "num_experts_per_tok": 8}, "tie_word_embeddings": False}
@@ -44,6 +44,11 @@ def _reader(reads=None):
             reads.append((repo, revision))
         return CONFIGS[f"{repo}@{revision}"]
     return read_config
+
+
+def _estimate(reads=None):
+    """The admin's estimate over ``CONFIGS``, with room for any size of weights."""
+    return hub_estimate(_reader(reads), lambda repo, revision: 10**12)
 
 
 def test_weights_round_to_the_nearest_0_05_and_never_below_it():
@@ -162,57 +167,6 @@ async def test_set_token_weight_reapplies_against_the_winner_of_a_race(r2, monke
     assert table.version == 3 and dict(table.weights) == {REF: 1.0, DENSE: 1.2, SMALL: 0.4}
 
 
-def test_a_measured_checkpoint_reads_its_weight_without_its_config():
-    def no_config(repo, revision):
-        raise AssertionError("a measured checkpoint does not read its config")
-
-    assert token_weight(_table(), SMALL, read_config=no_config) == 0.4
-
-
-def test_an_unmeasured_checkpoint_falls_back_to_its_active_parameters_and_is_logged(caplog):
-    reads = []
-    with caplog.at_level(logging.WARNING, logger="reliquary.shared.token_weights"):
-        assert token_weight(_table(), DENSE, read_config=_reader(reads)) == 1.0
-        assert token_weight(_table(), MOE, read_config=_reader(reads)) == 0.1
-    assert reads == [("Org/Dense", SHA_C), ("Qwen/Qwen3-30B-A3B", SHA_D)]
-    logged = [r.getMessage() for r in caplog.records]
-    assert len(logged) == 2 and all("not measured" in m and "fallback" in m for m in logged)
-    assert DENSE in logged[0] and "1.00" in logged[0]
-
-
-def test_resolve_weights_reads_and_logs_each_checkpoint_once(caplog):
-    reads = []
-    with caplog.at_level(logging.WARNING, logger="reliquary.shared.token_weights"):
-        weights = resolve_weights(_table(), [DENSE, SMALL, DENSE, MOE, DENSE], read_config=_reader(reads))
-    assert weights == {DENSE: 1.0, SMALL: 0.4, MOE: 0.1}
-    assert sorted(reads) == [("Org/Dense", SHA_C), ("Qwen/Qwen3-30B-A3B", SHA_D)]
-    assert sum(DENSE in r.getMessage() for r in caplog.records) == 1
-
-
-def test_resolve_weights_excludes_a_checkpoint_it_cannot_weigh_and_never_raises(caplog):
-    unreadable, bad_config = f"Org/Gone@{'e' * 40}", f"Org/Odd@{'f' * 40}"
-
-    def read_config(repo, revision):
-        key = f"{repo}@{revision}"
-        if key == unreadable:
-            raise OSError("hub unreachable")
-        return {"hidden_size": 1} if key == bad_config else CONFIGS[key]
-
-    with caplog.at_level(logging.WARNING, logger="reliquary.shared.token_weights"):
-        weights = resolve_weights(_table(), [unreadable, bad_config, "Org/Branch@main", DENSE],
-                                  read_config=read_config)
-    assert weights == {DENSE: 1.0}
-    excluded = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-    assert len(excluded) == 3 and all("excluded from the split" in m for m in excluded)
-
-
-def test_active_parameters_count_routed_experts_only():
-    assert 26.5e9 < active_parameters(DENSE_27B) < 27.5e9
-    assert 2.5e9 < active_parameters(MOE_A3B) < 3.5e9
-    with pytest.raises(ValueError):
-        active_parameters({"hidden_size": 1})
-
-
 # -- the bench script -----------------------------------------------------------
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "token_weight_bench.py"
@@ -280,16 +234,32 @@ def test_the_bench_refuses_a_bad_checkpoint_or_a_non_h100_publish(bench):
 
 
 def test_a_fallback_is_written_flagged_and_a_measure_clears_the_flag():
-    reads = []
-    table = with_fallback(TokenWeights(), DENSE, read_config=_reader(reads))
+    table = with_fallback(TokenWeights(), DENSE, 1.0)
     # No measured weight yet, so no reference is needed.
     assert dict(table.weights) == {DENSE: 1.0} and table.fallback == {DENSE} and table.reference is None
     assert parse_token_weights(render_token_weights(table)) == table
     assert json.loads(render_token_weights(table))["fallback"] == [DENSE]
-    assert with_fallback(table, DENSE, read_config=_reader(reads)) is table and len(reads) == 1
+    assert with_fallback(table, DENSE, 0.5) is table
     measured = with_weight(with_weight(table, REF, 1.0, reference=True), DENSE, 1.12)
     assert measured.fallback == frozenset() and measured.weights[DENSE] == 1.1
     assert "fallback" not in json.loads(render_token_weights(measured))
+
+
+def test_a_fallback_at_the_cap_is_flagged_needs_measure_and_never_above_it():
+    table = with_fallback(TokenWeights(), DENSE, 1.0, needs_measure=True)
+    assert table.needs_measure == {DENSE} and table.fallback == {DENSE}
+    document = json.loads(render_token_weights(table))
+    assert document["needs_measure"] == [DENSE]
+    assert parse_token_weights(render_token_weights(table)) == table
+    with pytest.raises(RegistryError):
+        with_fallback(TokenWeights(), DENSE, 1.05)
+    measured = with_weight(with_weight(table, REF, 1.0, reference=True), DENSE, 2.3)
+    assert measured.needs_measure == frozenset() and "needs_measure" not in json.loads(render_token_weights(measured))
+    # Only a fallback can need a measure.
+    bad = json.dumps({"schema": TOKEN_WEIGHTS_SCHEMA, "version": 2, "reference": REF,
+                      "weights": {REF: 1.0, SMALL: 0.4}, "needs_measure": [SMALL]}).encode()
+    with pytest.raises(RegistryError):
+        parse_token_weights(bad)
 
 
 def test_a_fallback_flag_names_a_weighed_checkpoint_other_than_the_reference():
@@ -306,10 +276,21 @@ def test_a_fallback_flag_names_a_weighed_checkpoint_other_than_the_reference():
 @pytest.mark.asyncio
 async def test_ensure_token_weight_writes_a_missing_fallback_once(r2):
     reads = []
-    assert await store.ensure_token_weight(DENSE, read_config=_reader(reads)) == 1.0
-    assert await store.ensure_token_weight(DENSE, read_config=_reader(reads)) == 1.0
+    assert await store.ensure_token_weight(DENSE, estimate=_estimate(reads)) == 1.0
+    assert await store.ensure_token_weight(DENSE, estimate=_estimate(reads)) == 1.0
     table = await store.read_token_weights()
     assert table.version == 1 and table.fallback == {DENSE} and len(reads) == 1
     await store.set_token_weight(REF, 1.0, reference=True)
-    assert await store.ensure_token_weight(REF, read_config=_reader(reads)) == 1.0 and len(reads) == 1
+    assert await store.ensure_token_weight(REF, estimate=_estimate(reads)) == 1.0 and len(reads) == 1
 
+
+
+def test_the_consensus_side_can_import_no_hub_reader():
+    import reliquary.shared.token_weights as shared
+
+    for name in ("hub_config", "resolve_weights", "token_weight", "fallback_weight", "active_parameters"):
+        assert not hasattr(shared, name), name
+    root = Path(__file__).parents[2] / "reliquary"
+    assert "huggingface_hub" not in (root / "shared" / "token_weights.py").read_text()
+    for consensus in ("validator/weight_only.py", "validator/corpus_period_settlement.py"):
+        assert "token_weight_fallback" not in (root / consensus).read_text(), consensus

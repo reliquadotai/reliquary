@@ -52,5 +52,51 @@ def test_a_fallback_that_cannot_be_had_never_stops_the_order(admin, pins, monkey
     assert store.TOKEN_WEIGHTS_OBJECT_KEY not in r2.objects
 
 
-async def _real_ensure(checkpoint, *, read_config):
-    return await store.ensure_token_weight(checkpoint, read_config=read_config)
+async def _real_ensure(checkpoint, *, estimate):
+    return await store.ensure_token_weight(checkpoint, estimate=estimate)
+
+
+def test_the_hub_reads_run_off_the_event_loop(admin, pins, monkeypatch):  # noqa: F811
+    import asyncio
+
+    r2 = _FakeMultiObjectR2()
+    monkeypatch.setattr(store, "get_s3_client", lambda **kw: r2)
+    monkeypatch.setattr(service, "_ensure_token_weight", _real_ensure)
+    from reliquary.admin import token_weight_fallback as fallback
+
+    threads, real = [], fallback.estimate_fallback
+
+    def recorded(checkpoint, **readers):
+        try:
+            asyncio.get_running_loop()
+            threads.append("on the event loop")
+        except RuntimeError:
+            threads.append("worker")
+        return real(checkpoint, **readers)
+
+    monkeypatch.setattr(fallback, "estimate_fallback", recorded)
+    admin.configs[CHECKPOINT] = CONFIG_8B
+    created = admin("POST", "/admin/v1/jobs", _order())
+    assert created.status_code == 201, created.text
+    assert threads == ["worker"]
+
+
+def test_a_crafted_config_is_bounded_by_its_weights_and_capped(admin, pins, monkeypatch):  # noqa: F811
+    from tests.unit.test_token_weight_fallback import BIG, Q06, Q06_BYTES
+
+    r2 = _FakeMultiObjectR2()
+    monkeypatch.setattr(store, "get_s3_client", lambda **kw: r2)
+    monkeypatch.setattr(service, "_ensure_token_weight", _real_ensure)
+    # A 0.6B checkpoint whose config claims expert keys and a big text config: its weights bound it.
+    admin.configs[CHECKPOINT] = {**Q06, **BIG, "num_experts": 512, "num_experts_per_tok": 512,
+                                 "text_config": {**Q06, **BIG}}
+    admin.sizes[CHECKPOINT] = Q06_BYTES
+    assert admin("POST", "/admin/v1/jobs", _order()).status_code == 201
+    published = _published(r2)
+    assert dict(published.weights) == {CHECKPOINT: 0.05} and published.needs_measure == frozenset()
+    # A big model is capped at 1.0 and flagged.
+    r2.objects.clear()
+    admin.sizes[CHECKPOINT] = 10**13
+    assert admin("POST", "/admin/v1/jobs", _order(job_id="order-eval-p2")).status_code == 201
+    published = _published(r2)
+    assert dict(published.weights) == {CHECKPOINT: 1.0} and published.needs_measure == {CHECKPOINT}

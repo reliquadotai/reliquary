@@ -82,10 +82,10 @@ async def _read_subnet_pool() -> dict:
         await close_subtensor(subtensor)
 
 
-async def _ensure_token_weight(checkpoint: str, *, read_config) -> float:
+async def _ensure_token_weight(checkpoint: str, *, estimate) -> float:
     from reliquary.infrastructure.task_registry_store import ensure_token_weight
 
-    return await ensure_token_weight(checkpoint, read_config=read_config)
+    return await ensure_token_weight(checkpoint, estimate=estimate)
 
 
 async def _fetch_tao_usd() -> float:
@@ -506,7 +506,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                      upload_tokenizer=None, subnet_pool=None, tao_usd=None,
                      sandbox_machine_prefix: str | None = None, sandbox_machines=None,
                      order_sessions=None, training_runtime_store=None, rl_spend_reader=None,
-                     pod_checkpoint_store=None, customer_envs=None, token_weight_config=None) -> FastAPI:
+                     pod_checkpoint_store=None, customer_envs=None, token_weight_config=None,
+                     token_weight_total_size=None) -> FastAPI:
     """The admin app. ``deliveries`` is the platform bucket's sink (None turns
     the export and grade routes off); ``records`` the subnet's record store;
     ``eval_store`` the subnet bucket holding the eval sets' grading files; ``order_sessions``
@@ -522,8 +523,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     ``pod_checkpoint_store`` holds the final models of orders run on rented pods (default: the private bucket).
     ``customer_envs`` (``customer_env.admin.CustomerEnvs``; default: ``customer_env.admin.from_environment``)
     serves the customer env routes; unconfigured, they answer 503.
-    ``token_weight_config(repo, revision)`` reads a checkpoint's config for the formula fallback an order on an
-    unweighed checkpoint writes to the token weight table (default: ``shared.token_weights.hub_config``)."""
+    ``token_weight_config(repo, revision)`` and ``token_weight_total_size(repo, revision)`` read a checkpoint's
+    config and the bytes of its weights for the formula fallback an order on an unweighed checkpoint writes to the
+    token weight table (default: the Hub, ``admin.token_weight_fallback``)."""
     from reliquary.infrastructure import corpus_executor_store as executors
     from reliquary.infrastructure import corpus_job_store as job_store
     from reliquary.infrastructure import task_registry_store as registry_store
@@ -1600,11 +1602,14 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         """The order's checkpoint in the token weight table, its formula fallback written when it has no entry: the
         weight setter reads that table only, so an unmeasured checkpoint is paid its fallback. A failure is logged
         and the order goes on; its tokens are then excluded from the fixed share until the table weighs it."""
-        from reliquary.shared.token_weights import checkpoint_key, hub_config
+        from reliquary.admin.token_weight_fallback import hub_estimate
+        from reliquary.shared.token_weights import checkpoint_key
 
         checkpoint = checkpoint_key(job.checkpoint_repo, job.checkpoint_revision)
         try:
-            weight = await _ensure_token_weight(checkpoint, read_config=token_weight_config or hub_config)
+            # The estimate reads the Hub: the store runs it off the event loop.
+            weight = await _ensure_token_weight(checkpoint, estimate=hub_estimate(token_weight_config,
+                                                                                  token_weight_total_size))
         except Exception as exc:  # noqa: BLE001 -- the order does not depend on it
             logger.error("admin: token weight of %s not written: %r", checkpoint, exc)
             return

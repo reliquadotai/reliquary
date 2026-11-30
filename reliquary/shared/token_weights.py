@@ -2,8 +2,9 @@
 
 A weighted token is an output token times the weight of the checkpoint its job pins. The weight is the measured
 H100-seconds per output token of that checkpoint (``scripts/token_weight_bench.py``) over the same for the
-reference, Qwen3.8-27B FP8 (= 1.0), rounded to 0.05. A checkpoint not measured yet gets the formula fallback:
-active parameters / 27e9, rounded to 0.05, read from its config and logged.
+reference, Qwen3.8-27B FP8 (= 1.0), rounded to 0.05. A checkpoint not measured yet gets the formula fallback
+(active parameters / 27e9, rounded to 0.05, capped at 1.0), written into the table by the admin side
+(``admin.token_weight_fallback``).
 
 The table is its own registry object, ``reliquary/tasks/token_weights.json`` (``task_registry_store``), beside
 ``registry.json`` so that no task writer, old or new, can drop or rewind it::
@@ -14,31 +15,28 @@ The table is its own registry object, ``reliquary/tasks/token_weights.json`` (``
 ``version`` counts the table's changes and only goes up, so a split can say which table it used. A revision is a
 full commit sha: a branch name could resolve to different configs on different validators.
 
-The weight setter reads this table only (no Hub read, no formula). So that an unmeasured checkpoint is still paid,
-the admin writes its formula fallback here when it creates an order on it (``with_fallback``), listed under an
-optional ``"fallback"`` key until a measure replaces it.
+This module is pure: it reads no file and no Hub, so the consensus side (weight setter, settlers) can import it.
+They read this table only. So that an unmeasured checkpoint is still paid, the admin writes its formula fallback
+here when it creates an order on it (``with_fallback``), listed under an optional ``"fallback"`` key until a
+measure replaces it; a fallback that hit the cap is also listed under ``"needs_measure"``.
 """
 
 from __future__ import annotations
 
 import json
-import logging
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
-
-logger = logging.getLogger(__name__)
 
 TOKEN_WEIGHTS_SCHEMA = "reliquary/token-weights/v1"
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 WEIGHT_STEP = 0.05
 # Qwen3.8-27B: the reference's weight is 1.0 by definition, and the fallback scales from its size.
 REFERENCE_ACTIVE_PARAMETERS = 27e9
-
-ConfigReader = Callable[[str, str], Mapping[str, Any]]
+# No fallback weighs more than the reference until a measure says so.
+FALLBACK_CAP = 1.0
 
 
 def _error(message: str) -> Exception:
@@ -54,10 +52,13 @@ class TokenWeights:
     weights: Mapping[str, float] = field(default_factory=dict)
     # Checkpoints whose weight is the formula fallback, not a measure.
     fallback: frozenset[str] = frozenset()
+    # Fallbacks whose estimate was above the cap and were written at it: measure them.
+    needs_measure: frozenset[str] = frozenset()
 
     def __post_init__(self):
         object.__setattr__(self, "weights", MappingProxyType(dict(self.weights)))
         object.__setattr__(self, "fallback", frozenset(self.fallback))
+        object.__setattr__(self, "needs_measure", frozenset(self.needs_measure))
 
     @property
     def empty(self) -> bool:
@@ -100,6 +101,9 @@ def validate_token_weights(table: TokenWeights) -> None:
     for key in table.fallback:
         if key not in table.weights or key == table.reference:
             raise _error(f"token weight fallback {key!r} must be a weighed checkpoint other than the reference")
+    for key in table.needs_measure:
+        if key not in table.fallback:
+            raise _error(f"token weight needs_measure {key!r} must be a fallback")
     if set(table.weights) - table.fallback and table.reference is None:
         raise _error("token_weights names no reference checkpoint")
     if table.reference is not None:
@@ -115,13 +119,15 @@ def parse_token_weights(raw: bytes) -> TokenWeights:
     except ValueError as exc:
         raise _error(f"token weight table is not JSON: {exc}") from exc
     keys = {"schema", "version", "reference", "weights"}
-    if (not isinstance(document, dict) or set(document) - {"fallback"} != keys
+    lists = ("fallback", "needs_measure")
+    if (not isinstance(document, dict) or set(document) - set(lists) != keys
             or document["schema"] != TOKEN_WEIGHTS_SCHEMA or not isinstance(document["weights"], Mapping)
-            or not isinstance(document.get("fallback", []), list)
-            or not all(isinstance(key, str) for key in document.get("fallback", []))):
+            or not all(isinstance(document.get(name, []), list) for name in lists)
+            or not all(isinstance(key, str) for name in lists for key in document.get(name, []))):
         raise _error("token weight table has an unsupported shape")
     table = TokenWeights(version=document["version"], reference=document["reference"], weights=document["weights"],
-                         fallback=frozenset(document.get("fallback", [])))
+                         fallback=frozenset(document.get("fallback", [])),
+                         needs_measure=frozenset(document.get("needs_measure", [])))
     validate_token_weights(table)
     return table
 
@@ -132,6 +138,8 @@ def render_token_weights(table: TokenWeights) -> bytes:
                 "weights": dict(table.weights)}
     if table.fallback:
         document["fallback"] = sorted(table.fallback)
+    if table.needs_measure:
+        document["needs_measure"] = sorted(table.needs_measure)
     return json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
@@ -147,88 +155,24 @@ def with_weight(table: TokenWeights, checkpoint: str, weight: float, *, referenc
         raise _error(f"{checkpoint!r} is the reference and weighs 1.0")
     updated = TokenWeights(version=table.version + 1, reference=checkpoint if reference else table.reference,
                            weights={**table.weights, checkpoint: round_weight(weight)},
-                           fallback=table.fallback - {checkpoint})
+                           fallback=table.fallback - {checkpoint}, needs_measure=table.needs_measure - {checkpoint})
     validate_token_weights(updated)
     return updated
 
 
-def active_parameters(config: Mapping[str, Any]) -> int:
-    """Parameters one output token runs through, estimated from a Hugging Face config: attention and MLP per layer
-    (a MoE's routed experts per token, its shared experts and router), embeddings and an untied head. A multimodal
-    config is read through its ``text_config``.
-
-    Choices: the embeddings count (once if tied, plus the head if untied), as model cards count parameters, so
-    the 27e9 reference matches Qwen3.8-27B's own figure. Every attention layer is counted at full-attention shape
-    (hybrid linear-attention layers are approximate), and DeepSeek's leading dense layers are not told apart."""
-    c = config.get("text_config") or config
-    try:
-        h, layers, vocab = int(c["hidden_size"]), int(c["num_hidden_layers"]), int(c["vocab_size"])
-        heads = int(c["num_attention_heads"])
-        kv_heads = int(c.get("num_key_value_heads") or heads)
-        head_dim = int(c.get("head_dim") or h // heads)
-        attention = 2 * h * heads * head_dim + 2 * h * kv_heads * head_dim
-        experts = c.get("num_experts") or c.get("num_local_experts") or c.get("n_routed_experts")
-        if experts:
-            expert_size = int(c.get("moe_intermediate_size") or c["intermediate_size"])
-            mlp = 3 * h * expert_size * int(c["num_experts_per_tok"]) + h * int(experts)
-            mlp += 3 * h * int(c.get("shared_expert_intermediate_size") or 0)
-            mlp += 3 * h * expert_size * int(c.get("n_shared_experts") or 0)
-        else:
-            mlp = 3 * h * int(c["intermediate_size"])
-    except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
-        raise ValueError(f"config does not give an active parameter count: {exc!r}") from exc
-    embeddings = vocab * h * (1 if c.get("tie_word_embeddings", config.get("tie_word_embeddings")) else 2)
-    return layers * (attention + mlp) + embeddings
-
-
-def hub_config(repo: str, revision: str) -> Mapping[str, Any]:
-    """A checkpoint's ``config.json`` at its pinned revision, from the Hub (cached locally by huggingface_hub)."""
-    from huggingface_hub import hf_hub_download
-
-    with open(hf_hub_download(repo, "config.json", revision=revision), encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def fallback_weight(checkpoint: str, *, read_config: ConfigReader = hub_config) -> float:
-    repo, revision = split_checkpoint(checkpoint)
-    params = active_parameters(read_config(repo, revision))
-    return round_weight(params / REFERENCE_ACTIVE_PARAMETERS)
-
-
-def with_fallback(table: TokenWeights, checkpoint: str, *, read_config: ConfigReader = hub_config) -> TokenWeights:
-    """The table with ``checkpoint``'s formula fallback, flagged, one version up; the table itself when it already
-    weighs that checkpoint. Raises if the fallback cannot be computed."""
+def with_fallback(table: TokenWeights, checkpoint: str, weight: float, *,
+                  needs_measure: bool = False) -> TokenWeights:
+    """The table with ``checkpoint`` at its formula fallback ``weight`` (``admin.token_weight_fallback``), flagged,
+    one version up; ``needs_measure`` when the estimate was above the cap and written at it. The table itself
+    when it already weighs that checkpoint. A fallback never weighs more than ``FALLBACK_CAP``."""
+    split_checkpoint(checkpoint)
     if checkpoint in table.weights:
         return table
-    weight = fallback_weight(checkpoint, read_config=read_config)
+    if not weight <= FALLBACK_CAP:
+        raise _error(f"a fallback weighs at most {FALLBACK_CAP}, got {weight!r}")
     updated = TokenWeights(version=table.version + 1, reference=table.reference,
-                           weights={**table.weights, checkpoint: weight}, fallback=table.fallback | {checkpoint})
+                           weights={**table.weights, checkpoint: round_weight(weight)},
+                           fallback=table.fallback | {checkpoint},
+                           needs_measure=table.needs_measure | ({checkpoint} if needs_measure else set()))
     validate_token_weights(updated)
     return updated
-
-
-def token_weight(table: TokenWeights, checkpoint: str, *, read_config: ConfigReader = hub_config) -> float:
-    """The weight of one output token of ``checkpoint``: measured if the table has it, else the fallback, logged.
-    Raises if the fallback cannot be computed; a split uses ``resolve_weights``."""
-    measured = table.weights.get(checkpoint)
-    if measured is not None:
-        return measured
-    weight = fallback_weight(checkpoint, read_config=read_config)
-    logger.warning("token weight of %s not measured (table v%d): fallback %.2f from its active parameters",
-                   checkpoint, table.version, weight)
-    return weight
-
-
-def resolve_weights(table: TokenWeights, checkpoints: Iterable[str], *,
-                    read_config: ConfigReader = hub_config) -> dict[str, float]:
-    """The weight of each checkpoint a split counts, each config read and logged once. Never raises: a checkpoint
-    whose weight cannot be had (not repo@sha, config unreadable or without a parameter count) is left out, so
-    its tokens are excluded from the split, and logged."""
-    weights: dict[str, float] = {}
-    for checkpoint in sorted(set(checkpoints)):
-        try:
-            weights[checkpoint] = token_weight(table, checkpoint, read_config=read_config)
-        except Exception as exc:  # noqa: BLE001 -- a split must not stop on one checkpoint
-            logger.error("token weight of %s unavailable (table v%d): its tokens are excluded from the split: %r",
-                         checkpoint, table.version, exc)
-    return weights

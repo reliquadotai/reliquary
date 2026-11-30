@@ -93,7 +93,7 @@ def _no_token_weight_writes(monkeypatch):
     that did not ask for it (``test_admin_token_weight.py`` restores the real hook)."""
     import reliquary.admin.service as service
 
-    async def ensure(checkpoint, *, read_config):
+    async def ensure(checkpoint, *, estimate):
         raise RuntimeError("token weight table not reachable from unit tests")
 
     monkeypatch.setattr(service, "_ensure_token_weight", ensure)

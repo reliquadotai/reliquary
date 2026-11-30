@@ -7,6 +7,7 @@ recompute the sum against the winner before it retries.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import json
@@ -348,19 +349,27 @@ async def set_token_weight(checkpoint: str, weight: float, *, reference: bool = 
     raise RegistryConflict(f"token weight table kept changing under us after {attempts} attempts")
 
 
-async def ensure_token_weight(checkpoint: str, *, read_config, attempts: int = 5, **client_kwargs) -> float:
+async def ensure_token_weight(checkpoint: str, *, estimate, attempts: int = 5, **client_kwargs) -> float:
     """``checkpoint``'s weight in the published table, its formula fallback written (flagged) first when the table
-    has none (``shared.token_weights.with_fallback``), re-applied against the winner of a lost race. The config is
-    read only when the table lacks the checkpoint."""
+    has none (``shared.token_weights.with_fallback``), re-applied against the winner of a lost race.
+
+    ``estimate(checkpoint)`` gives the fallback (``admin.token_weight_fallback``: ``.weight``, ``.needs_measure``);
+    it reads the Hub, so it runs in a worker thread, once, and only when the table lacks the checkpoint."""
     from botocore.exceptions import ClientError
 
+    found = None
     for attempt in range(1, attempts + 1):
         table, etag = await _read_token_weights_object(**client_kwargs)
         if checkpoint in table.weights:
             return table.weights[checkpoint]
-        updated = with_fallback(table, checkpoint, read_config=read_config)
+        if found is None:
+            found = await asyncio.to_thread(estimate, checkpoint)
+        updated = with_fallback(table, checkpoint, found.weight, needs_measure=found.needs_measure)
         try:
             await _write_token_weights_object(updated, table, etag, **client_kwargs)
+            if found.needs_measure:
+                logger.warning("token weight of %s written at the fallback cap %.2f: measure it", checkpoint,
+                               found.weight)
             return updated.weights[checkpoint]
         except ClientError as exc:
             if _error_code(exc) not in _CONFLICT_CODES:
