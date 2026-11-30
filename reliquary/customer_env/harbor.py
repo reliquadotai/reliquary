@@ -7,10 +7,18 @@ limits, its artifacts and collect commands, its `tests/` as a gzipped tar, and w
 published ``[environment].docker_image``, or its ``environment/`` directory to build, by content hash). Its
 ``solution/solve.sh`` is the reference qualification plays.
 
-Refused (``NotServed``, with the reason): a GPU, a separate verifier box (``[verifier].environment_mode =
-"separate"``: graded in an image of its own, not served yet), a health check, an environment that is a compose
-file, environment variables that are templates (no secret reaches a box), tests over the declaration's cap, a
-task asking for the internet.
+Grading is always Harbor's ``separate`` mode without a verifier image of its own: a fresh box of the task's
+image, the agent's collected artifacts (and ``/logs/artifacts``) restored, the tests staged. A ``shared`` task's
+tests read the agent's box as it was left: it qualifies only where its artifacts carry what the tests read.
+
+A task that asks for the internet (``[environment].network_mode`` ``public`` / ``allowlist``, the deprecated
+``allow_internet``, or a phase's ``network_mode``) gets the egress profile ``HARBOR_EGRESS_PROFILE`` (the gateway's
+proxy with its host allowlist, never the open internet) in the phases that ask for it; a task whose reference
+solution needs more fails qualification.
+
+Refused (``NotServed``, with the reason): a GPU, a verifier image of its own (``[verifier].environment`` or a
+``tests/Dockerfile``: not served yet), a health check, an environment that is a compose file, environment
+variables that are templates (no secret reaches a box), tests over the declaration's cap.
 
 ``declaration(task, image)`` is the frozen line, once its image is in our registry; ``harbor_record`` the
 version's record (``format: "harbor"``).
@@ -29,6 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 HARBOR_IMAGE_PREFIX = "registry.reliqua.ai/harbor/"
+HARBOR_EGRESS_PROFILE = "packages"
 MAX_TESTS_BYTES = 16 * 1024 * 1024
 MAX_INSTRUCTION_CHARS = 200_000
 _SIZE = re.compile(r"\A(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?\Z", re.I)
@@ -64,6 +73,8 @@ class HarborTask:
     collect: list[str]
     tests_tgz: bytes = field(repr=False)
     solution: str | None = field(default=None, repr=False)
+    network: dict | None = None
+    """``{"profile", "agent", "grading"}`` (reliquary-sandbox ``TaskNetwork``) when a phase is online, else None."""
 
 
 def _mb(value) -> float | None:
@@ -113,6 +124,35 @@ def _literal(values, where: str) -> dict:
     return dict(values)
 
 
+def _online(mode, where: str) -> bool | None:
+    if mode is None:
+        return None
+    if mode == "no-network":
+        return False
+    if mode in ("public", "allowlist"):
+        return True
+    raise NotServed(f"{where}.network_mode {mode!r} is not one Harbor defines")
+
+
+def task_network(environment: dict, agent: dict, verifier: dict) -> dict | None:
+    """Harbor's network plan (``harbor.trial.network_policy``) on our one egress profile: the environment's
+    baseline (``network_mode``, else the deprecated ``allow_internet``), each phase's ``network_mode`` overriding
+    it. Grading runs in a fresh copy of the environment, so its baseline is the environment's too."""
+    baseline = _online(environment.get("network_mode"), "[environment]")
+    if baseline is None:
+        baseline = environment.get("allow_internet") is True
+    legacy = (agent.get("network") or {}).get("mode")
+    agent_online = _online(agent.get("network_mode"), "[agent]")
+    if agent_online is None and legacy is not None:
+        agent_online = _online(legacy, "[agent].network")
+    agent_online = baseline if agent_online is None else agent_online
+    grading = _online(verifier.get("network_mode"), "[verifier]")
+    grading = baseline if grading is None else grading
+    if not (agent_online or grading):
+        return None
+    return {"profile": HARBOR_EGRESS_PROFILE, "agent": agent_online, "grading": grading}
+
+
 def read_task(task_dir: Path) -> HarborTask:
     """One task directory, or NotServed."""
     try:
@@ -127,12 +167,14 @@ def read_task(task_dir: Path) -> HarborTask:
     agent = config.get("agent") or {}
     if (environment.get("gpus") or 0) not in (0, "0"):
         raise NotServed("GPU tasks are not served")
-    if verifier.get("environment_mode", "shared") != "shared":
-        raise NotServed("a separate verifier box is not served yet")
+    mode = verifier.get("environment_mode") or ("separate" if verifier.get("environment") else "shared")
+    if mode not in ("shared", "separate"):
+        raise NotServed(f"[verifier].environment_mode {mode!r} is not one Harbor defines")
+    if verifier.get("environment") or (task_dir / "tests" / "Dockerfile").exists():
+        raise NotServed("a verifier image of its own is not served yet")
     if environment.get("healthcheck"):
         raise NotServed("a health check is not served")
-    if environment.get("allow_internet") is True or (agent.get("network") or {}).get("mode") == "public":
-        raise NotServed("the task asks for the internet: boxes are offline")
+    network = task_network(environment, agent, verifier)
     env_dir = task_dir / "environment"
     if any((env_dir / name).exists() for name in ("docker-compose.yaml", "docker-compose.yml", "compose.yaml")):
         raise NotServed("an environment that is a compose file is not served")
@@ -172,7 +214,7 @@ def read_task(task_dir: Path) -> HarborTask:
         env=_literal(environment.get("env"), "[environment].env"),
         verifier_env=_literal(verifier.get("env"), "[verifier].env"),
         collect=collect, tests_tgz=tests,
-        solution=solution.read_text() if solution.is_file() else None)
+        solution=solution.read_text() if solution.is_file() else None, network=network)
 
 
 def task_dirs(root: Path) -> list[Path]:
@@ -203,7 +245,8 @@ def declaration(task: HarborTask, index: int, image: str) -> dict:
             "prompt_sha256": hashlib.sha256(_canonical(turns)).hexdigest(), "image": image,
             "workdir": task.workdir, "resources": task.resources, "timeout": task.timeout,
             "artifacts": task.artifacts, "env": task.env, "verifier_env": task.verifier_env,
-            "collect": task.collect, "tests_tgz_b64": base64.b64encode(task.tests_tgz).decode()}
+            "collect": task.collect, "tests_tgz_b64": base64.b64encode(task.tests_tgz).decode(),
+            **({"network": task.network} if task.network else {})}
     return {**body, "content_sha256": hashlib.sha256(_canonical(body)).hexdigest()}
 
 

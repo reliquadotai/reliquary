@@ -12,6 +12,7 @@ import tarfile
 import pytest
 
 from reliquary.customer_env.harbor import (
+    HARBOR_EGRESS_PROFILE,
     HARBOR_IMAGE_PREFIX,
     NotServed,
     declaration,
@@ -96,9 +97,11 @@ def test_the_tests_archive_is_reproducible(tmp_path):
 
 @pytest.mark.parametrize("toml, extra, reason", [
     (TOML_BUILT.replace("gpus = 0", "gpus = 1"), None, "GPU"),
-    (TOML_BUILT.replace('timeout_sec = 600.0', 'timeout_sec = 600.0\nenvironment_mode = "separate"'), None,
-     "separate verifier"),
-    (TOML_BUILT + "allow_internet = true\n", None, "internet"),
+    (TOML_BUILT.replace("[verifier]", '[verifier.environment]\ndocker_image = "v:1"\n[verifier]'), None,
+     "verifier image of its own"),
+    (TOML_BUILT, {"tests/Dockerfile": "FROM ubuntu:24.04\n"}, "verifier image of its own"),
+    (TOML_BUILT.replace("[verifier]", '[verifier]\nenvironment_mode = "both"'), None, "not one Harbor defines"),
+    (TOML_BUILT + 'network_mode = "open"\n', None, "not one Harbor defines"),
     (TOML_BUILT.replace("[verifier]", '[verifier]\nenv = {KEY = "${OPENAI_API_KEY}"}'), None, "template"),
     (TOML_BUILT + 'healthcheck = {command = "true"}\n', None, "health check"),
     (TOML_BUILT, {"environment/docker-compose.yaml": "services: {}\n"}, "compose"),
@@ -107,6 +110,37 @@ def test_the_tests_archive_is_reproducible(tmp_path):
 def test_a_task_that_cannot_be_served_says_why(tmp_path, toml, extra, reason):
     with pytest.raises(NotServed, match=reason):
         read_task(make_task(tmp_path, "t", toml, extra=extra))
+
+
+def test_a_separate_verifier_in_a_fresh_copy_of_the_environment_is_our_grading(tmp_path):
+    toml = TOML_BUILT.replace("timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"')
+    task = read_task(make_task(tmp_path, "t", toml))
+    assert task.network is None
+    assert "network" not in declaration(task, 0, f"{HARBOR_IMAGE_PREFIX}b/t@sha256:{'a' * 64}")
+
+
+@pytest.mark.parametrize("tail, network", [
+    ("allow_internet = true\n", {"agent": True, "grading": True}),
+    ('network_mode = "public"\n', {"agent": True, "grading": True}),
+    ('network_mode = "allowlist"\n', {"agent": True, "grading": True}),
+    ("allow_internet = false\n", None),
+    ('network_mode = "no-network"\nallow_internet = true\n', None),
+])
+def test_the_environment_baseline_puts_both_phases_on_our_egress_profile(tmp_path, tail, network):
+    task = read_task(make_task(tmp_path, "t", TOML_BUILT + tail))
+    assert task.network == (None if network is None else {"profile": HARBOR_EGRESS_PROFILE, **network})
+
+
+def test_a_phase_overrides_the_baseline_and_the_declaration_carries_the_plan(tmp_path):
+    toml = (TOML_BUILT.replace("[verifier]", '[verifier]\nnetwork_mode = "no-network"')
+            + "allow_internet = true\n")
+    task = read_task(make_task(tmp_path, "t", toml))
+    assert task.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": True, "grading": False}
+    line = declaration(task, 0, f"{HARBOR_IMAGE_PREFIX}b/t@sha256:{'a' * 64}")
+    assert line["network"] == task.network
+    offline = read_task(make_task(tmp_path / "o", "t", TOML_BUILT.replace(
+        "[agent]", '[agent]\nnetwork_mode = "public"')))
+    assert offline.network == {"profile": HARBOR_EGRESS_PROFILE, "agent": True, "grading": False}
 
 
 def test_a_task_without_tests_or_image_is_refused(tmp_path):
