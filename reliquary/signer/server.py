@@ -24,9 +24,12 @@ def main() -> None:
         format="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
     )
     from reliquary.signer.backend import BittensorSignerBackend
+    from reliquary.signer.gamma_pay import gamma_pay_config_from_env
     from reliquary.signer.journal import SignerJournal
     from reliquary.signer.service import SignerPolicy, create_signer_app
 
+    # Read first: a malformed payment configuration must stop the signer before it serves.
+    gamma_pay = gamma_pay_config_from_env(os.environ)
     network = _required("BT_NETWORK")
     netuid = int(_required("BT_NETUID"))
     expected_hotkey = _required("RELIQUARY_SIGNER_EXPECTED_HOTKEY")
@@ -52,7 +55,15 @@ def main() -> None:
         expected_hotkey=expected_hotkey,
     )
     journal = SignerJournal(_required("RELIQUARY_SIGNER_JOURNAL"))
-    app = create_signer_app(policy=policy, backend=backend, journal=journal)
+    app = create_signer_app(
+        policy=policy, backend=backend, journal=journal, gamma_pay=gamma_pay,
+    )
+    logging.getLogger(__name__).info(
+        "gamma payments: %s",
+        "disabled"
+        if gamma_pay is None
+        else json.dumps(gamma_pay.public(), sort_keys=True),
+    )
 
     bind_ip = _required("RELIQUARY_SIGNER_HOST")
     port = int(os.environ.get("RELIQUARY_SIGNER_PORT", "8444"))
@@ -75,6 +86,7 @@ def main() -> None:
                 "signer_hotkey": backend.hotkey_address,
                 "network": network,
                 "netuid": netuid,
+                "gamma_pay_mode": "disabled" if gamma_pay is None else gamma_pay.mode,
             },
             sort_keys=True,
             separators=(",", ":"),

@@ -13,6 +13,8 @@ from reliquary.signer.protocol import (
     SIGNER_PROTOCOL_VERSION,
     CheckpointSignRequest,
     CheckpointSignResponse,
+    GammaLinkSignRequest,
+    GammaLinkSignResponse,
     RlIndexSignRequest,
     RlIndexSignResponse,
     RlObservationSignRequest,
@@ -26,6 +28,7 @@ from reliquary.signer.protocol import (
     axon_operation_id,
     checkpoint_operation_id,
     checkpoint_payload,
+    gamma_link_operation_id,
     rl_index_operation_id,
     rl_observation_operation_id,
     weights_operation_id,
@@ -227,6 +230,32 @@ class RemoteSignerClient:
         verifier = bt.Keypair(ss58_address=self.expected_hotkey)
         if not verifier.verify(data=document_signing_payload(document), signature=signature):
             raise RuntimeError("remote observation signature verification failed")
+        return signature
+
+    def sign_gamma_link(self, message: str) -> bytes:
+        """The hotkey's signature of a provider's link message, for the signer's pinned account."""
+        operation = gamma_link_operation_id(message)
+        request = GammaLinkSignRequest(operation_id=operation, message=message)
+        with httpx.Client(
+            verify=self._tls_context,
+            timeout=15.0,
+            trust_env=False,
+        ) as client:
+            response = client.post(
+                f"{self.base_url}/v1/gamma/pay/link/sign",
+                json=request.model_dump(),
+            )
+            response.raise_for_status()
+        result = GammaLinkSignResponse.model_validate(response.json())
+        self._check_hotkey(result.signer_hotkey)
+        if result.operation_id != operation:
+            raise RuntimeError("signer link response is not bound to the request")
+        signature = bytes.fromhex(result.signature_hex)
+        import bittensor as bt
+
+        verifier = bt.Keypair(ss58_address=self.expected_hotkey)
+        if not verifier.verify(data=message.encode("utf-8"), signature=signature):
+            raise RuntimeError("remote link signature verification failed")
         return signature
 
     async def last_weight_epoch(self) -> int | None:
