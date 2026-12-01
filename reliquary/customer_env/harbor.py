@@ -23,9 +23,15 @@ A ``separate`` task whose verifier is an image of its own (Harbor's precedence: 
 ``docker_image``, else ``tests/Dockerfile`` built from ``tests/``) grades in a box of that image, mirrored or built
 into our registry like the task's own (``verifier_image``).
 
-Refused (``NotServed``, with the reason): a GPU, a health check, an environment (or a verifier's) that is a
-compose file, environment variables that are templates (no secret reaches a box), tests over the declaration's
-cap.
+A health check (``[environment.healthcheck]``, Harbor's readiness command, which datasets use as the task's setup)
+is declared and run in the agent's box before the agent, as Harbor runs it (reliquary-sandbox ``customer_harbor``).
+
+No secret reaches a box: a variable whose whole value is a template (``${HF_TOKEN}``) is left unset, or set to its
+literal default (``${X:-value}``); its task qualifies only if it works without it (public data). A template inside a
+longer value is refused.
+
+Refused (``NotServed``, with the reason): a GPU, an environment (or a verifier's) that is a compose file or has a
+health check of its own, tests over the declaration's cap.
 
 ``declaration(task, image)`` is the frozen line, once its image is in our registry; ``harbor_record`` the
 version's record (``format: "harbor"``).
@@ -92,6 +98,8 @@ class HarborTask:
     """A separate verifier's own image, None when it grades in a fresh copy of the task's."""
     verifier_workdir: str | None = None
     network: dict | None = None
+    healthcheck: dict | None = None
+    """Harbor's ``[environment.healthcheck]`` with its defaults, run before the agent."""
     shared: bool = False
     """Harbor's ``shared`` verifier mode: the tests read the agent's whole box."""
     """``{"profile", "agent", "grading"}`` (reliquary-sandbox ``TaskNetwork``) when a phase is online, else None."""
@@ -140,13 +148,48 @@ def tree_sha256(directory: Path) -> str:
     return outer.hexdigest()
 
 
+_TEMPLATE = re.compile(r"\A\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}$]*))?\}\Z")
+
+
 def _literal(values, where: str) -> dict:
+    """A table of literal strings. A whole-value template (``${NAME}``, ``${NAME:-default}``) asks for the runner's
+    environment, which a box never sees: it is dropped, or replaced by its literal default."""
     values = values or {}
     if not isinstance(values, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in values.items()):
         raise NotServed(f"{where} is a table of strings")
-    if any("${" in v for v in values.values()):
-        raise NotServed(f"{where} holds a template: no secret reaches a box")
-    return dict(values)
+    out = {}
+    for key, value in values.items():
+        template = _TEMPLATE.match(value)
+        if template:
+            if template.group(2) is not None:
+                out[key] = template.group(2)
+            continue
+        if "${" in value:
+            raise NotServed(f"{where} holds a template inside a value: no secret reaches a box")
+        out[key] = value
+    return out
+
+
+_HEALTHCHECK_DEFAULTS = {"interval_sec": 5.0, "timeout_sec": 30.0, "start_period_sec": 0.0,
+                         "start_interval_sec": 5.0, "retries": 3}
+
+
+def _healthcheck(value) -> dict | None:
+    """Harbor's ``HealthcheckConfig`` with its defaults, numbers bounded as the gateway checks them."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("command"), str) or not value["command"].strip():
+        raise NotServed("[environment.healthcheck] needs a command")
+    unknown = set(value) - {"command", *_HEALTHCHECK_DEFAULTS}
+    if unknown:
+        raise NotServed(f"[environment.healthcheck] has unknown fields {sorted(unknown)}")
+    check = {"command": value["command"], **{k: value.get(k, d) for k, d in _HEALTHCHECK_DEFAULTS.items()}}
+    numbers = [check[k] for k in _HEALTHCHECK_DEFAULTS]
+    if not all(isinstance(n, (int, float)) and not isinstance(n, bool) and 0 <= n <= 3600 for n in numbers) \
+            or not 1 <= check["retries"] <= 1000 or check["timeout_sec"] < 1:
+        raise NotServed("[environment.healthcheck] numbers are out of range")
+    check["retries"] = int(check["retries"])
+    return check
 
 
 def _online(mode, where: str) -> bool | None:
@@ -211,8 +254,7 @@ def read_task(task_dir: Path) -> HarborTask:
         raise NotServed("a shared verifier cannot have an environment of its own")
     if own and ((own.get("gpus") or 0) not in (0, "0") or own.get("healthcheck")):
         raise NotServed("a verifier environment with a GPU or a health check is not served")
-    if environment.get("healthcheck"):
-        raise NotServed("a health check is not served")
+    healthcheck = _healthcheck(environment.get("healthcheck"))
     network = task_network(environment, agent, verifier)
     env_dir = task_dir / "environment"
     if any((env_dir / name).exists() for name in ("docker-compose.yaml", "docker-compose.yml", "compose.yaml")):
@@ -277,7 +319,7 @@ def read_task(task_dir: Path) -> HarborTask:
         verifier_env=_literal(verifier.get("env"), "[verifier].env"),
         collect=collect, tests_tgz=tests,
         solution=solution, network=network,
-        verifier_image=verifier_image, verifier_workdir=verifier_workdir,
+        verifier_image=verifier_image, verifier_workdir=verifier_workdir, healthcheck=healthcheck,
         shared=mode == "shared")
 
 
@@ -324,6 +366,7 @@ def declaration(task: HarborTask, index: int, image: str, verifier_image: str | 
             "collect": task.collect, "tests_tgz_b64": base64.b64encode(task.tests_tgz).decode(),
             **({"network": task.network} if task.network else {}),
             **({"verifier_mode": "shared"} if task.shared else {}),
+            **({"healthcheck": task.healthcheck} if task.healthcheck else {}),
             **({"verifier_image": _ours(verifier_image)} if verifier_image else {}),
             **({"verifier_workdir": verifier_workdir} if verifier_workdir else {})}
     return {**body, "content_sha256": hashlib.sha256(_canonical(body)).hexdigest()}

@@ -108,8 +108,11 @@ def test_the_tests_archive_is_reproducible(tmp_path):
      {"tests/docker-compose.yaml": "services: {}\n"}, "verifier environment that is a compose"),
     (TOML_BUILT.replace("[verifier]", '[verifier]\nenvironment_mode = "both"'), None, "not one Harbor defines"),
     (TOML_BUILT + 'network_mode = "open"\n', None, "not one Harbor defines"),
-    (TOML_BUILT.replace("[verifier]", '[verifier]\nenv = {KEY = "${OPENAI_API_KEY}"}'), None, "template"),
-    (TOML_BUILT + 'healthcheck = {command = "true"}\n', None, "health check"),
+    (TOML_BUILT.replace("[verifier]", '[verifier]\nenv = {KEY = "Bearer ${OPENAI_API_KEY}"}'), None,
+     "template inside a value"),
+    (TOML_BUILT + 'healthcheck = {retries = 3}\n', None, "needs a command"),
+    (TOML_BUILT + 'healthcheck = {command = "true", every = 3}\n', None, "unknown fields"),
+    (TOML_BUILT + 'healthcheck = {command = "true", retries = 0}\n', None, "out of range"),
     (TOML_BUILT, {"environment/docker-compose.yaml": "services: {}\n"}, "compose"),
     ("not = [toml", None, "does not read"),
     ('artifacts = [{ source = "/shared", service = "api" }]\n' + TOML_BUILT.split("\n", 1)[1], None,
@@ -161,6 +164,23 @@ def test_a_shared_task_says_so_and_a_separate_one_keeps_its_declaration(tmp_path
     separate = read_task(make_task(tmp_path / "s", "t", TOML_BUILT.replace(
         "timeout_sec = 600.0", 'timeout_sec = 600.0\nenvironment_mode = "separate"')))
     assert not separate.shared and "verifier_mode" not in declaration(separate, 0, image)
+
+
+def test_a_whole_value_template_is_left_unset_or_set_to_its_default(tmp_path):
+    toml = TOML_BUILT.replace("[verifier]", '[verifier]\nenv = {KEY = "${OPENAI_API_KEY}", MODE = "${MODE:-strict}"}')
+    task = read_task(make_task(tmp_path, "t", toml + 'env = {HF_TOKEN = "${HF_TOKEN}", LANG = "C"}\n'))
+    assert task.verifier_env == {"MODE": "strict"} and task.env == {"LANG": "C"}
+
+
+def test_a_health_check_is_declared_with_harbors_defaults(tmp_path):
+    toml = TOML_BUILT + '[environment.healthcheck]\ncommand = "test -f /ready"\nretries = 30\ninterval_sec = 2.0\n'
+    task = read_task(make_task(tmp_path, "t", toml))
+    assert task.healthcheck == {"command": "test -f /ready", "interval_sec": 2.0, "timeout_sec": 30.0,
+                                "start_period_sec": 0.0, "start_interval_sec": 5.0, "retries": 30}
+    line = declaration(task, 0, f"{HARBOR_IMAGE_PREFIX}b/t@sha256:{'a' * 64}")
+    assert line["healthcheck"] == task.healthcheck
+    plain = read_task(make_task(tmp_path / "p", "t", TOML_BUILT))
+    assert plain.healthcheck is None and "healthcheck" not in declaration(plain, 0, line["image"])
 
 
 def test_a_task_without_tests_or_image_is_refused(tmp_path):
@@ -384,6 +404,34 @@ class Episodes:
         if script == "true":
             return ScoreResult(1.0 if declared["key"] in self.idle_passes else 0.0)
         return ScoreResult(0.0 if declared["key"] in self.broken else 1.0)
+
+
+class FlakyEpisodes(Episodes):
+    """Some tasks cannot even open (a health check that never passes)."""
+
+    def __init__(self, unopenable, **kw):
+        super().__init__(**kw)
+        self.unopenable = set(unopenable)
+
+    def run(self, image, declared, script, *, env_id):
+        if declared["key"] in self.unopenable:
+            raise RewardInfrastructureError("local_gateway: EpisodeError: 422: health check failed 3 times in a row")
+        return super().run(image, declared, script, env_id=env_id)
+
+
+def test_a_task_that_cannot_open_is_left_out_and_most_failing_is_ours(tmp_path):
+    lines, _, solutions = imported(tmp_path, n=10)
+    body = tasks_body(lines)
+    registry, version = registered(tmp_path, body)
+    record = HarborQualifier(registry, episodes=FlakyEpisodes({"task-4"}), store=Store(), sample=10).run(
+        version, body, solutions)
+    assert record.status == "qualified"
+    assert record.prompt_set["excluded"]["task-4"].startswith("qualification: open failed: ")
+    (tmp_path / "b").mkdir()
+    registry, version = registered(tmp_path / "b", body)
+    record = HarborQualifier(registry, episodes=FlakyEpisodes({f"task-{i}" for i in range(5)}), store=Store(),
+                             sample=10).run(version, body, solutions)
+    assert (record.status, record.reason) == ("refused", "infrastructure")
 
 
 class Store:

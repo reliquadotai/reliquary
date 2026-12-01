@@ -93,6 +93,8 @@ def _quote(text: str) -> str:
 
 def _why(row: dict) -> str:
     """Why a sampled task is left out, for the record and the sets' cards."""
+    if row["score"] is None:
+        return f"qualification: {row['error']}"
     if row["score"] != 1.0:
         return f"qualification: the reference graded {row['score']}" + (f" ({row['error']})" if row["error"] else "")
     return f"qualification: an idle agent graded {row['idle_score']}"
@@ -134,14 +136,24 @@ class HarborQualifier:
             return self._registry.update(env_id, status="refused", reason="examples_failed",
                                          detail="no task has a reference solution (solution/solve.sh)")
         started = self._clock()
-        report = []
+        report, ours = [], 0
         for declared in sample:
-            gold = self._episodes.run(declared["image"], declared,
-                                      reference_calls(solutions[declared["key"]], declared), env_id=env_id)
-            idle = self._episodes.run(declared["image"], declared, NOOP, env_id=env_id)
+            try:
+                gold = self._episodes.run(declared["image"], declared,
+                                          reference_calls(solutions[declared["key"]], declared), env_id=env_id)
+                idle = self._episodes.run(declared["image"], declared, NOOP, env_id=env_id)
+            except RewardInfrastructureError as exc:
+                # One task's open failing (its health check, its image) is that task's; most of the sample
+                # failing so is ours, and the import is retried.
+                ours += 1
+                report.append({"key": declared["key"], "expected_score": 1.0, "score": None, "idle_score": None,
+                               "error": f"open failed: {exc}"[:300], "passed": False})
+                continue
             report.append({"key": declared["key"], "expected_score": 1.0, "score": gold.score,
                            "idle_score": idle.score, "error": gold.error or idle.error,
                            "passed": gold.score == 1.0 and idle.score == 0.0})
+        if ours * 2 >= len(sample):
+            raise RewardInfrastructureError(f"{ours} of {len(sample)} sampled tasks failed to open")
         seconds = self._clock() - started
         rate = sum(r["passed"] for r in report) / len(report)
         if rate < self._pass_rate:
