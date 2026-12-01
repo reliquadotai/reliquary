@@ -195,8 +195,8 @@ def test_a_task_without_tests_or_image_is_refused(tmp_path):
 class Docker:
     """docker build/push and crane copy/digest: each copied or pushed target gets a digest in our registry."""
 
-    def __init__(self, fail=(), workdir="/app"):
-        self.calls, self.fail, self.workdir = [], set(fail), workdir
+    def __init__(self, fail=(), workdir="/app", held=()):
+        self.calls, self.fail, self.workdir, self.held = [], set(fail), workdir, set(held)
 
     def __call__(self, argv):
         self.calls.append(list(argv))
@@ -205,6 +205,9 @@ class Docker:
             return subprocess.CompletedProcess(argv, 1, "", f"{verb} refused")
         if verb == "config":
             return subprocess.CompletedProcess(argv, 0, json.dumps({"config": {"WorkingDir": self.workdir}}), "")
+        written = any(c[1] in ("push", "copy") and c[-1] == argv[-1] for c in self.calls[:-1])
+        if verb == "digest" and not (written or argv[-1] in self.held):  # not in our registry (yet)
+            return subprocess.CompletedProcess(argv, 1, "", "MANIFEST_UNKNOWN")
         if verb == "digest":
             return subprocess.CompletedProcess(argv, 0, "sha256:" + hashlib.sha256(argv[-1].encode()).hexdigest() + "\n",
                                                "")
@@ -248,6 +251,16 @@ def test_images_done_in_parallel_give_the_same_declarations(tmp_path):
     serial, parallel = Docker(), Docker()
     assert declarations(tmp_path, "x/y", run=serial) == declarations(tmp_path, "x/y", run=parallel, jobs=8)
     assert sorted(c[1] for c in parallel.calls if c[1] in ("copy", "build")) == ["build"] * 3 + ["copy"]
+
+
+def test_a_context_our_registry_already_holds_is_not_built_again(tmp_path):
+    make_task(tmp_path, "sum-a", TOML_BUILT)
+    first = Docker()
+    lines, _, _ = declarations(tmp_path, "x/y", run=first)
+    target = next(c[-1] for c in first.calls if c[1] == "push")
+    again = Docker(held={target})
+    assert declarations(tmp_path, "x/y", run=again)[0] == lines
+    assert not any(c[1] in ("build", "push") for c in again.calls)
 
 
 def test_a_failed_image_refuses_only_its_tasks(tmp_path):

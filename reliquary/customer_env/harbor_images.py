@@ -88,6 +88,12 @@ def mirror(ref: str, target: str, *, run: Run = _run) -> str:
 
 
 def build(context: str, target: str, *, run: Run = _run) -> str:
+    """Build ``context`` into ``target``, unless our registry already holds ``target``: its tag is the context's
+    content hash (``import_images``), so the image there was built from these very files (an interrupted import, a
+    dataset synced again)."""
+    held = run([CRANE, "digest", target])
+    if held.returncode == 0 and re.fullmatch(r"sha256:[0-9a-f]{64}", (held.stdout or "").strip()):
+        return f"{target.rsplit(':', 1)[0]}@{held.stdout.strip()}"
     _checked(run, ["docker", "build", "--quiet", "--pull", "--network", "default", "-t", target, context])
     _checked(run, ["docker", "push", "--quiet", target])
     return _pushed_digest(run, target)
