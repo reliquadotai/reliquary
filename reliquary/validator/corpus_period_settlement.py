@@ -20,7 +20,9 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
 
+from reliquary.corpus.miner_standing import operator_id
 from reliquary.shared.async_tasks import gather_owned
 
 from reliquary.validator import corpus_periods as cp
@@ -60,6 +62,30 @@ def oldest_of(*sources: Callable[[], float | None]) -> Callable[[], float | None
     return oldest
 
 
+# Reads of the token weight table before a period's archive is frozen as unreadable (counts nothing).
+WEIGHT_READ_ATTEMPTS = 3
+WEIGHT_RETRY_SECONDS = 2.0
+# An unweighed checkpoint is logged at most this often per job.
+UNWEIGHED_LOG_SECONDS = 3600.0
+
+
+def frozen_weight_args(job) -> dict:
+    """The settler's ``checkpoint`` and ``token_weights`` for ``job``: its pinned checkpoint, weighed in the
+    published token weight table at each settlement. A job without a pinned checkpoint: none (tokens only)."""
+    from reliquary.shared.token_weights import checkpoint_key
+
+    repo, revision = getattr(job, "checkpoint_repo", None), getattr(job, "checkpoint_revision", None)
+    if not repo or not revision:
+        return {}
+    return {"checkpoint": checkpoint_key(repo, revision), "token_weights": _read_token_weights}
+
+
+async def _read_token_weights():
+    from reliquary.infrastructure.task_registry_store import read_token_weights
+
+    return await read_token_weights()
+
+
 class CorpusPeriodSettler:
     """The corpus settler (observe, settle_once, set_cap, settled_count,
     totals, on_settled, on_window), on the period clock.
@@ -72,7 +98,19 @@ class CorpusPeriodSettler:
 
     ``ready(ids)``: which of ``ids`` may be paid now
     (an episode job's grader answers the graded ones); the others are left
-    for a later call, never paid ungraded. None pays every verdict."""
+    for a later call, never paid ungraded. None pays every verdict.
+
+    ``hold({id: (hotkey, work period, received_at)}, period_of)``: verdicts of
+    closed periods to leave unsettled for now (an order's parked record past its
+    give-up holds its operator's verdicts it could forfeit: ``EvalAuditor.settle_hold``);
+    a later call settles them, as any late verdict.
+
+    ``capped({id: verdict}, period_of)``: which verdicts are paid within what is
+    left of their period's cap, never past it, when that period was settled
+    before without them (an order's parked records decided after they left the
+    close, and the verdicts their stake hold kept back: ``EvalAuditor.settle_capped``).
+    Any other late verdict is paid against its period's whole count, as before; a
+    verdict of a period settled for the first time is paid with its period."""
 
     def __init__(self, *, task_id, job_id, cap, records, archives,
                  oldest_pending: Callable[[], float | None],
@@ -80,12 +118,39 @@ class CorpusPeriodSettler:
                  slack_seconds: float = ADMISSION_SLACK_SECONDS, on_settled=None,
                  full_list_every_seconds: float | None = None, executor=None,
                  ready: Callable[[list[str]], Awaitable[set[str]]] | None = None,
-                 max_price: float | None = None, max_input_price: float | None = None) -> None:
+                 max_price: float | None = None, max_input_price: float | None = None,
+                 collector_from: int | None = None,
+                 hold: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
+                 capped: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
+                 operator_of: Callable[[str], str | None] | None = None,
+                 emission: float | None = None,
+                 outstanding: Callable[[], tuple[Mapping[str, dict], float] | None] | None = None,
+                 base: bool = False, checkpoint: str | None = None,
+                 token_weights: Callable[[], Awaitable[Any]] | None = None) -> None:
+        # The fixed share's inputs, frozen in each archive: ``checkpoint`` (the job's repo@sha) weighed in the table
+        # ``token_weights()`` returns at settlement. Without them the archive carries tokens only.
+        self._checkpoint = checkpoint
+        self._token_weights = token_weights
+        self.weight_retry_seconds = WEIGHT_RETRY_SECONDS
+        self._unweighed_logged_at: float | None = None
+        # A job priced by contract (``outstanding`` given: its contracts' debts not taken yet, per operator) lists
+        # in its archives the debts taken from pay per operator (its coldkey) and that balance; ``emission`` (the
+        # miners' alpha per period) converts a pool share to alpha, and without it the share keeps its own unit.
+        self._outstanding = outstanding
+        # A base job (cap 0, no price) pays nothing but still archives its per-hotkey tokens.
+        self._base = bool(base)
+        self._operator_of = operator_of
+        self._emission = None if emission is None else float(emission)
         self._ready = ready
+        self._hold = hold
+        self._capped = capped
+        # Verdicts `hold` kept back once: released late, they are expected, and logged as such.
+        self._held_once: set[str] = set()
         # Pool share one verified token may pay at most; None: the cap alone.
         self._max_price = None if max_price is None else float(max_price)
         # Pool share one prompt token may pay, beside it; None: prompts unpaid.
         self._max_input_price = None if max_input_price is None else float(max_input_price)
+        self._collector_from = collector_from
         self._task_id = task_id
         self._job_id = job_id
         self._cap = float(cap)
@@ -258,11 +323,53 @@ class CorpusPeriodSettler:
 
     @staticmethod
     def _add(totals: dict, verdicts) -> dict:
+        # A contract order's tail twins are paid (period_tokens) but never part of the job's public counts.
+        verdicts = [v for v in verdicts if not (v and v.get("tail_twin"))]
         passed = [v for v in verdicts if v and v.get("passed")]
         return {**totals, "verdicts": totals["verdicts"] + len(verdicts),
                 "passed": totals["passed"] + len(passed),
                 "verified_tokens": totals["verified_tokens"]
                 + sum(int(v["token_count"]) for v in passed)}
+
+    @staticmethod
+    def _tokens_by_hotkey(verdicts) -> dict[str, int]:
+        # Passed output tokens per hotkey; tail twins are excluded, as in `_add`.
+        tokens: dict[str, int] = {}
+        for v in verdicts:
+            if v and v.get("passed") and not v.get("tail_twin"):
+                tokens[v["hotkey"]] = tokens.get(v["hotkey"], 0) + int(v["token_count"])
+        return tokens
+
+    async def _frozen_weight(self) -> dict | None:
+        """``{"checkpoint", "weight", "table_version"}``: the job's token weight in the published table now (weight
+        None when the table has no entry for it). A table still unreadable after ``WEIGHT_READ_ATTEMPTS`` reads
+        gives ``{"checkpoint", "weight": None, "unreadable": True}``: the archive counts nothing in the fixed share,
+        never re-weighed later (R24). None only without a table or checkpoint (tokens only)."""
+        if self._token_weights is None or self._checkpoint is None:
+            return None
+        table = None
+        for attempt in range(1, WEIGHT_READ_ATTEMPTS + 1):
+            try:
+                table = await self._token_weights()
+                break
+            except Exception as exc:  # noqa: BLE001 -- pay is settled without it
+                logger.warning("corpus task %s: token weight table unreadable (attempt %d/%d): %r",
+                               self._task_id, attempt, WEIGHT_READ_ATTEMPTS, exc)
+                if attempt < WEIGHT_READ_ATTEMPTS:
+                    await asyncio.sleep(self.weight_retry_seconds * attempt)
+        if table is None:
+            logger.error("corpus task %s: token weight table unreadable; this period's tokens are left out of the "
+                         "fixed share", self._task_id)
+            return {"checkpoint": self._checkpoint, "weight": None, "unreadable": True}
+        weight = table.weights.get(self._checkpoint)
+        if weight is None:
+            now = self._clock()
+            if self._unweighed_logged_at is None or now - self._unweighed_logged_at >= UNWEIGHED_LOG_SECONDS:
+                self._unweighed_logged_at = now
+                logger.warning("corpus task %s: checkpoint %s has no token weight in table v%d; its tokens are left "
+                               "out of the fixed share", self._task_id, self._checkpoint, table.version)
+        return {"checkpoint": self._checkpoint, "weight": None if weight is None else float(weight),
+                "table_version": int(table.version)}
 
     def _archive(self, pending: dict) -> dict:
         document = {"schema": PERIOD_ARCHIVE_SCHEMA, "task_id": self._task_id,
@@ -271,6 +378,16 @@ class CorpusPeriodSettler:
                     "entry_period": pending["entry_period"],
                     "rewards_by_hotkey": dict(pending["rewards"]),
                     "tokens": pending["tokens"], "verdicts": len(pending["ids"])}
+        if "tokens_by_hotkey" in pending:
+            # A pending recorded by an older binary has none: its archive omits the key.
+            document["tokens_by_hotkey"] = dict(pending["tokens_by_hotkey"])
+        if "token_weight" in pending:
+            # The fixed share splits from these, never from a later table.
+            document["token_weight"] = dict(pending["token_weight"])
+            if "weighted_tokens_by_hotkey" in pending:
+                document["weighted_tokens_by_hotkey"] = dict(pending["weighted_tokens_by_hotkey"])
+        if "payout_rail" in pending:
+            document["payout_rail"] = pending["payout_rail"]
         if "cap" in pending:
             # The cap this period was paid under: the weight setter pays the
             # archive up to it whatever the registry's cap is by then, so
@@ -285,7 +402,57 @@ class CorpusPeriodSettler:
         if pending.get("input_price") is not None:
             document["max_price_input_per_token"] = pending["input_price"]
             document["input_tokens"] = pending["input_tokens"]
+        if "pricing" in pending:
+            document["pricing"] = pending["pricing"]
+        if pending.get("debts"):
+            document["debts_by_coldkey"] = self._debts_by_coldkey(pending["debts"])
+        if "outstanding_debts" in pending:
+            document["outstanding_debts_by_coldkey"] = pending["outstanding_debts"]
+            if "outstanding_debts_observed_at" in pending:
+                document["outstanding_debts_observed_at"] = pending["outstanding_debts_observed_at"]
         return document
+
+    def _debts_by_coldkey(self, debts: Mapping[str, float]) -> dict:
+        """``{operator: {alpha | share, task_id, hotkeys}}`` from ``{hotkey: pool share}``."""
+        shares: dict[str, float] = {}
+        hotkeys: dict[str, list[str]] = {}
+        for hotkey, share in debts.items():
+            operator = operator_id(hotkey, self._operator_of)
+            shares[operator] = shares.get(operator, 0.0) + float(share)
+            hotkeys.setdefault(operator, []).append(hotkey)
+        out = {}
+        for operator in sorted(shares):
+            amount = ({"alpha": shares[operator] * self._emission} if self._emission is not None
+                      else {"share": shares[operator], "unit": "pool_share"})
+            out[operator] = {**amount, "task_id": self._task_id, "hotkeys": sorted(hotkeys[operator])}
+        return out
+
+    def outstanding_debts(self) -> dict | None:
+        """A job priced by contract: its debts not taken yet, per operator ({} with none); None for any other."""
+        snapshot = self._outstanding_now() if self._outstanding is not None else None
+        return None if snapshot is None else snapshot[0]
+
+    def _outstanding_now(self) -> tuple[dict, float] | None:
+        try:
+            assert self._outstanding is not None
+            snapshot = self._outstanding()
+            if snapshot is None:
+                return None
+            debts, observed_at = snapshot
+            return dict(debts), observed_at
+        except Exception:
+            logger.exception("corpus task %s: outstanding debts unreadable; left out of this archive", self._task_id)
+            return None
+
+    @staticmethod
+    def _debts(batch) -> dict[str, float]:
+        """Pool share taken from each hotkey's pay by its passed verdicts' leases (twins count as any other)."""
+        debts: dict[str, float] = {}
+        for v in batch:
+            debit = float(v.get("lease_debit") or 0.0) if v and v.get("passed") else 0.0
+            if debit > 0:
+                debts[v["hotkey"]] = debts.get(v["hotkey"], 0.0) + debit
+        return debts
 
     async def _entry(self, work: int, due: int) -> int:
         """Where a new archive of ``work`` enters: from ``due`` on, beside at
@@ -384,23 +551,39 @@ class CorpusPeriodSettler:
         lister = getattr(self._records, "list_voided_ids", None)
         voided = set(await lister(self._job_id)) if lister is not None else set()
         self._count_open(new_ids, verdicts, voided, genesis)
+        held: set[str] = set()
+        if self._hold is not None:
+            # After the close bound and the reads, as `ready`: a hold lifted meanwhile only pays later.
+            held = self._hold({sid: (verdict.get("hotkey"), self._work_period(verdict, genesis),
+                                     verdict.get("received_at"))
+                               for sid, verdict in verdicts.items() if verdict is not None},
+                              lambda at: cp.period_of(float(at), genesis))
+            self._held_once |= held
         by_period: dict[int, list[str]] = defaultdict(list)
         for sid in new_ids:
             verdict = verdicts.get(sid)
             if verdict is None:
                 continue  # listed before it was readable: next call
             period = self._work_period(verdict, genesis)
-            if period <= closed:
+            if period <= closed and sid not in held:
                 by_period[period].append(sid)
+        # Capped only in a period settled before this call (without them); in a period settled for the first time they
+        # are paid with it.
+        paid_before = {int(period) for period, tokens in (state.get("period_tokens") or {}).items() if tokens}
+        capped = (self._capped({sid: verdicts[sid] for period, ids in by_period.items() if period in paid_before
+                                for sid in ids}, lambda at: cp.period_of(float(at), genesis))
+                  if self._capped is not None and paid_before & set(by_period) else set())
+        # A period's capped verdicts are settled apart, after its others: the cap they are paid within counts them.
+        batches = sorted({(period, sid in capped) for period, ids in by_period.items() for sid in ids})
         last = None
-        for period in sorted(by_period):
-            ids = by_period[period]
+        for period, within_cap in batches:
+            ids = [sid for sid in by_period[period] if (sid in capped) == within_cap]
             batch = [verdicts[sid] if sid not in voided else {**verdicts[sid], "passed": False}
                      for sid in ids]
             new_tokens = sum(int(v["token_count"]) for v in batch if v.get("passed"))
             earlier = int((state.get("period_tokens") or {}).get(str(period), 0))
             totals = self._add(state["totals"], batch)
-            if new_tokens <= 0 or self._cap <= 0:
+            if new_tokens <= 0 or (self._cap <= 0 and not self._base):
                 # Nothing payable (spec: that period's cap burns), or a cap of 0:
                 # the task is closed to new pay. Never reconsidered.
                 state = {**state, "settled": await self._off(_union, state["settled"], ids),
@@ -409,7 +592,12 @@ class CorpusPeriodSettler:
                 self._report(state, ids)
                 self.open_periods.pop(str(period), None)
                 continue
-            if earlier:
+            if earlier and (within_cap or all(sid in self._held_once for sid in ids)):
+                # An order's parked records decided after their period closed without them, and the verdicts their
+                # stake guarantee held back: expected.
+                logger.warning("corpus task %s: %d late verdict(s) for settled period %d (parked or held back)",
+                               self._task_id, len(ids), period)
+            elif earlier:
                 # A verdict for a period already paid: its close missed it (it
                 # should not). Paid against the period's whole token count, so the
                 # period pays slightly over its cap; loud, never silent.
@@ -426,6 +614,9 @@ class CorpusPeriodSettler:
                 else self._max_input_price)
             if self._max_price is None:
                 pool = self._cap * new_tokens / (earlier + new_tokens)
+                if within_cap:
+                    # A parked record decided late (owner, 2026-11-26): within what is left of the cap.
+                    pool = min(pool, max(0.0, self._cap - already))
             elif input_price is None:
                 # The whole period never pays past min(cap, price x its tokens),
                 # whatever was paid for it earlier.
@@ -443,9 +634,10 @@ class CorpusPeriodSettler:
                                  else self._max_price * earlier)
                 budget = min(self._cap, earlier_value + new_value)
                 pool = max(0.0, budget - already)
-            if pool <= 0:
-                logger.error("corpus task %s: period %d already paid its budget; %d late "
-                             "verdict(s) paid nothing", self._task_id, period, len(ids))
+            if pool <= 0 and not self._base:
+                logger.log(logging.WARNING if within_cap else logging.ERROR,
+                           "corpus task %s: period %d already paid its budget; %d late verdict(s) paid nothing",
+                           self._task_id, period, len(ids))
                 state = {**state, "settled": await self._off(_union, state["settled"], ids),
                          "totals": totals}
                 etag = await self._records.write_settlement(self._job_id, state, etag)
@@ -466,8 +658,28 @@ class CorpusPeriodSettler:
             state = {**state, "last_entry": entry, "pending": {
                 "work_period": period, "entry_period": entry, "cap": self._cap,
                 "ids": ids, "rewards": share, "tokens": new_tokens, "totals": totals,
+                "tokens_by_hotkey": self._tokens_by_hotkey(batch),
                 "period_tokens": earlier + new_tokens,
                 "period_paid": already + paid, "period_price": uniform}}
+            frozen = await self._frozen_weight()
+            if frozen is not None:
+                state["pending"]["token_weight"] = frozen
+                if frozen["weight"] is not None:
+                    tokens = state["pending"]["tokens_by_hotkey"]
+                    state["pending"]["weighted_tokens_by_hotkey"] = {
+                        hk: count * frozen["weight"] for hk, count in sorted(tokens.items())}
+            if self._outstanding is not None:
+                state["pending"]["pricing"] = "contract"
+                debts = self._debts(batch)
+                if debts:
+                    state["pending"]["debts"] = debts
+                snapshot = self._outstanding_now()
+                if snapshot is not None:
+                    debt_balance, observed_at = snapshot
+                    state["pending"]["outstanding_debts"] = debt_balance
+                    state["pending"]["outstanding_debts_observed_at"] = observed_at
+            if self._collector_from is not None:
+                state["pending"]["payout_rail"] = "collector" if period >= self._collector_from else "native"
             if self._max_price is not None:
                 state["pending"].update(max_price=self._max_price, budget=budget)
             if input_price is not None:

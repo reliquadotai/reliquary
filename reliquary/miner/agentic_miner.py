@@ -19,7 +19,10 @@ from reliquary.corpus.job import PROMPT_ORDER_FREE, scores_model_closes
 from reliquary.corpus.slots import OpenMap, parse_open_map
 from reliquary.corpus.trajectory import BuiltTrajectory, TrajectoryUnbuildable, build_trajectory
 from reliquary.corpus.walk import job_walk_index
-from reliquary.miner.corpus_miner import _HALT, CorpusJobRetired, CorpusMinerHalted, _retry
+from reliquary.miner.order_follow import EXITED_EXIT_CODE, UNCONTRACTED_EXIT_CODE  # noqa: F401  (the CLI's codes)
+from reliquary.miner.corpus_miner import (
+    _HALT, CONTRACT_ASK_QUIET, CONTRACT_WINDOW_PHASES, NOT_CONTRACTED_WAIT_SECONDS, ContractBids, CorpusJobRetired, CorpusMinerHalted, _retry,
+)
 from reliquary.miner.forced_draw import EvalDrawBinding, ForcedDraws
 from reliquary.protocol.sandbox_session import SessionRefused
 
@@ -32,6 +35,9 @@ SESSION_HALT = frozenset({
     "job_complete", "stale_request", "malformed_request", "engagement_kind_unsupported",
     "validator_unavailable",
 })
+# Of those, the validator not answering (a restart, an outage): no new episode starts, but the running ones go on
+# and submit, retrying until their deadline. Their sessions are already open.
+SESSION_STOP_STARTING = frozenset({"validator_unavailable"})
 SESSION_HALT_HINTS = {
     "bad_signature": " (is --validator-hotkey this validator's hotkey?)",
     "stale_request": " (is this machine's clock right?)",
@@ -68,6 +74,8 @@ class Identity:
     # for, posted before its first lease and again as `corpus_miner.mine_steps` does; None posts no ask.
     ask_alpha_per_mtoken: float | None = None
     ask_capacity: int | None = None
+    # A job priced by contract, mined for the order follower: not contracted and no window open ends the job here.
+    leave_uncontracted: bool = False
 
 
 def harness_key(harness_env: dict | None) -> tuple:
@@ -282,6 +290,8 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
                          precheck=None, open_prompts: OpenPrompts | None = None,
                          stop_ids: frozenset = frozenset()) -> None:
     tasks: set[asyncio.Task] = set()
+    # Episodes that have a session (work under way), as against ones still waiting for their open.
+    working: set[asyncio.Task] = set()
     if open_prompts is None:
         open_prompts = OpenPrompts(job, client)
     tag = identity.hotkey[:8]
@@ -301,6 +311,8 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
         now = time.monotonic()
         if not asking or (not force and asked_at[0] is not None and now - asked_at[0] < ASK_REPOST_SECONDS):
             return
+        if not force and bids.priced:
+            return                          # priced by contract: a bid once per window, never on a timer
         try:
             answer = client.ask(ask_body(job.job_id, identity.hotkey, identity.ask_alpha_per_mtoken,
                                          identity.sign_lease, identity.ask_capacity))
@@ -308,16 +320,29 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
             logger.warning("%s: posting the ask failed (%r)", tag, exc)
             return
         asked_at[0] = now
-        if answer is not None and not answer.get("accepted"):
+        if answer is None:
+            return
+        bids.note(answer.get("detail"), bid=True)
+        if not answer.get("accepted"):
             counts[f"ask_{answer.get('reason')}"] += 1
-            logger.warning("%s: the validator refused this hotkey's ask: %s", tag, answer.get("reason"))
+            if not (bids.priced and answer.get("reason") in CONTRACT_ASK_QUIET):
+                logger.warning("%s: the validator refused this hotkey's ask: %s", tag, answer.get("reason"))
+
+    bids = ContractBids(client=client, job=job, hotkey=identity.hotkey,
+                        alpha_per_mtoken=identity.ask_alpha_per_mtoken, capacity=identity.ask_capacity,
+                        sign_lease=identity.sign_lease if asking else None,
+                        post_bid=lambda: post_ask(force=True), sleep=time.sleep, counts=counts)
+    # How long to wait after the last "wait" outcome (a contract window's close may be later than the default).
+    pause = [DRAW_SLOT_WAIT_SECONDS]
 
     def take_lease():
         """``((prompt, slot), lease_id)``, ``"wait"`` (none free now), ``"complete"``, or None (no leases here:
         slots from the open map)."""
         from reliquary.miner.corpus_miner import _LEASE_FALLBACK, lease_body
 
+        bids.post_standing()
         post_ask()
+        pause[0] = DRAW_SLOT_WAIT_SECONDS
         try:
             answer = _retry(lambda: client.lease(lease_body(job.job_id, identity.hotkey, identity.sign_lease)),
                             sleep=time.sleep, counts=counts, max_consecutive_failures=5)
@@ -338,6 +363,24 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
             leasing[0] = False
             return None
         counts[f"lease_{reason}"] += 1
+        if reason == "exiting":
+            logger.info("%s is leaving its contract on %s: no new lease", tag, job.job_id)
+            bids.withdraw()
+            return "exited"
+        detail = answer.get("detail")
+        if (reason == "not_contracted" and identity.leave_uncontracted
+                and (detail or {}).get("phase") not in CONTRACT_WINDOW_PHASES):
+            # Followed orders: no contract and no window here, so the follower may start another job.
+            counts["left_uncontracted"] += 1
+            logger.info("%s holds no contract on %s and no window is open: leaving it", tag, job.job_id)
+            return "exited"
+        if reason in ("bidding", "not_contracted"):
+            # Priced by contract: a window open (bid once, wait for its close), or no contract held here.
+            wait = bids.refusal_wait(reason, detail) if asking else None
+            if wait is None and counts[f"lease_{reason}"] == 1:
+                logger.warning("%s: this job is priced by contract: set --ask-alpha-per-mtoken to bid", tag)
+            pause[0] = wait if wait is not None else NOT_CONTRACTED_WAIT_SECONDS
+            return "wait"
         if reason == "no_ask":
             if asking:
                 post_ask(force=True)
@@ -354,13 +397,33 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
             logger.info("%s: releasing lease %s failed (%r)", tag, lease_id[:8], exc)
 
     def halt() -> None:
-        """The identity is done (job complete, retired, halted): episodes still
+        """The identity is done (job complete, retired, the hotkey refused): episodes still
         running would only submit into a refusal, so they are cancelled."""
         stop.set()
         current = asyncio.current_task()
         for task in tasks:
             if task is not current and not task.done():
                 task.cancel()
+
+    def stop_starting() -> None:
+        """The validator stopped answering (a restart, an outage): nothing more starts and episodes still waiting
+        for their session are cancelled, but the ones under way go on and submit, retrying until their deadline."""
+        stop.set()
+        current = asyncio.current_task()
+        for task in tasks:
+            if task is not current and not task.done() and task not in working:
+                task.cancel()
+
+    def stop_on(exc: BaseException) -> None:
+        """Stop for ``exc``: a call the validator kept failing only stops the starts (``stop_starting``), any
+        other stop cancels every running episode (``halt``)."""
+        counts["halted"] += 1
+        if isinstance(exc, CorpusMinerHalted) and exc.failed_call:
+            logger.error("%s starts no more episodes, its running ones go on: %s", tag, exc)
+            stop_starting()
+        else:
+            logger.error("%s stops: %s", tag, exc)
+            halt()
 
     async def report(pending: list, prompt_index: int) -> None:
         """Report the signed sessions in `pending` (not submitted), each once."""
@@ -383,15 +446,16 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
                       pending: list) -> str | None:
         deadline = getattr(runner, "deadline", None)
         limit = deadline(prompt_index) if deadline is not None else None
-        on_session = sessions.append
-        if drawn:
-            # A forced-draw eval job: every generate session of the episode draws sample `cursor`'s stream,
-            # bound before its first turn (the forced engine refuses an unbound one).
-            binding = EvalDrawBinding(job, prompt_index, cursor)
+        this = asyncio.current_task()
+        binding = EvalDrawBinding(job, prompt_index, cursor) if drawn else None
 
-            def on_session(session_id: str) -> None:
+        def on_session(session_id: str) -> None:
+            if binding is not None:
+                # A forced-draw eval job: every generate session of the episode draws sample `cursor`'s stream,
+                # bound before its first turn (the forced engine refuses an unbound one).
                 engine._draws.bind(session_id, binding)
-                sessions.append(session_id)
+            sessions.append(session_id)
+            working.add(this)
         try:
             async with asyncio.timeout(limit):
                 result = await runner.run(prompt_index, on_session=on_session)
@@ -403,7 +467,12 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
             counts[f"session_refused:{refused.reason}"] += 1
             logger.warning("episode %d of %s: no sandbox session (%s)", prompt_index, tag,
                            refused.reason)
-            if refused.reason in SESSION_HALT:
+            if refused.reason in SESSION_STOP_STARTING:
+                counts["halted"] += 1
+                logger.error("%s starts no more episodes, its running ones go on: the validator does not "
+                             "answer its sandbox opens (%s)", tag, refused.reason)
+                stop_starting()
+            elif refused.reason in SESSION_HALT:
                 counts["halted"] += 1
                 logger.error("%s stops: the validator refuses its sandbox sessions (%s)%s", tag,
                              refused.reason, SESSION_HALT_HINTS.get(refused.reason, ""))
@@ -486,10 +555,8 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
             await unsubmitted()
             return
         except (CorpusJobRetired, CorpusMinerHalted) as exc:
-            counts["halted"] += 1
-            logger.error("%s stops: %s", tag, exc)
             await unsubmitted()
-            halt()
+            stop_on(exc)
             return
         reason = str(answer.get("reason"))
         if reason == "accepted":
@@ -527,6 +594,7 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
             logger.exception("episode %d of %s crashed", prompt_index, tag)
             await bounded_report(pending, prompt_index)
         finally:
+            working.discard(asyncio.current_task())
             for session_id in dict.fromkeys(sessions):
                 try:
                     engine.drop_session(session_id)
@@ -581,19 +649,18 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
                     try:
                         outcome = await asyncio.to_thread(take_lease)
                     except (CorpusJobRetired, CorpusMinerHalted) as exc:
-                        counts["halted"] += 1
-                        logger.error("%s stops: %s", tag, exc)
-                        halt()
+                        stop_on(exc)
                         slots.release()
                         break
-                    if outcome == "complete":
-                        counts["job_complete"] += 1
+                    if outcome in ("complete", "exited"):
+                        if outcome == "complete":
+                            counts["job_complete"] += 1
                         stop.set()
                         slots.release()
                         break
                     if outcome == "wait":
                         slots.release()
-                        await asyncio.sleep(DRAW_SLOT_WAIT_SECONDS)
+                        await asyncio.sleep(pause[0])
                         continue
                     if outcome is not None:
                         (prompt, slot), lease_id = outcome

@@ -4,6 +4,7 @@ Immutable values that all network participants must agree on.
 No os.getenv() overrides. Changes require coordinated deployment.
 """
 
+import hashlib as _hashlib
 import math as _math
 import os as _os
 
@@ -721,6 +722,117 @@ _UID_BURN_RAW = _os.environ.get("RELIQUARY_UID_BURN", "").strip()
 UID_BURN: int | None = int(_UID_BURN_RAW) if _UID_BURN_RAW else None
 if UID_BURN is not None and UID_BURN < 0:
     raise ValueError("RELIQUARY_UID_BURN must be a non-negative uid")
+
+# A collector for part of the unpaid share, instead of the burn.
+#
+# PAYOUT_HOTKEY is an SS58 hotkey, resolved to its UID at every weight-set in
+# the same metagraph snapshot as the owner's. With no UID there, the owner's
+# own hotkey, or one held by the subnet owner's coldkey (the chain keeps an
+# owner hotkey's incentive), its part burns: never a guessed UID.
+#
+# PAYOUT_TIERS is the part of the unpaid share it receives, by chain block:
+# ((activation block, fraction), ...), blocks strictly increasing. The weights
+# set for an epoch route the fraction of the last tier whose activation block
+# is at or before the block that epoch ends at (its epoch id, the same for
+# every submission in it); before the first tier, none. The rest burns.
+#
+# Code only, never the environment: every validator with a permit must route
+# alike, or Yuma consensus clips the collector's weight. A tier is a release
+# that appends one (block, fraction) at least two tempos ahead, so every
+# validator holds it, the trainer restarted by hand included, before it takes
+# effect; they then all switch in the same epoch, whenever each restarted
+# (docs/runbooks/collector-payouts.md). None and (), the defaults: the unpaid
+# share burns whole, as it always did.
+PAYOUT_HOTKEY: str | None = None
+PAYOUT_TIERS: tuple[tuple[int, float], ...] = ()
+
+_BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_SS58_PREFIX = 42
+
+
+def is_ss58_account(address) -> bool:
+    """Whether ``address`` is an SS58 address (generic prefix 42) of a 32-byte
+    account with a valid checksum: base58, then blake2b-512 of ``SS58PRE`` and
+    the payload, whose first two bytes end the address."""
+    if not isinstance(address, str) or not address or any(c not in _BASE58 for c in address):
+        return False
+    number = 0
+    for c in address:
+        number = number * 58 + _BASE58.index(c)
+    raw = number.to_bytes((number.bit_length() + 7) // 8, "big")
+    raw = b"\0" * (len(address) - len(address.lstrip("1"))) + raw
+    if len(raw) != 35 or raw[0] != _SS58_PREFIX:
+        return False
+    return raw[33:] == _hashlib.blake2b(b"SS58PRE" + raw[:33], digest_size=64).digest()[:2]
+
+
+def payout_settings(hotkey: str | None, tiers) -> tuple[str | None, tuple[tuple[int, float], ...]]:
+    """``(PAYOUT_HOTKEY, PAYOUT_TIERS)`` checked: a hotkey is None or an SS58
+    account with a valid checksum; tiers are (block, fraction) pairs, blocks
+    whole, at least 0 and strictly increasing, fractions numbers in [0, 1], and
+    any fraction above 0 only with a hotkey. Anything else refuses to import."""
+    if hotkey is not None and not is_ss58_account(hotkey):
+        raise ValueError(f"PAYOUT_HOTKEY={hotkey!r} is not an SS58 address with a valid checksum")
+    if not isinstance(tiers, tuple):
+        raise ValueError(f"PAYOUT_TIERS must be a tuple of (block, fraction), got {tiers!r}")
+    checked: list[tuple[int, float]] = []
+    for tier in tiers:
+        if not isinstance(tier, tuple) or len(tier) != 2:
+            raise ValueError(f"a payout tier is (activation block, fraction), got {tier!r}")
+        block, fraction = tier
+        if isinstance(block, bool) or not isinstance(block, int) or block < 0:
+            raise ValueError(f"a payout tier's activation block must be a whole number >= 0, got {block!r}")
+        if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not 0.0 <= fraction <= 1.0:
+            raise ValueError(f"a payout tier's fraction must be a number in [0.0, 1.0], got {fraction!r}")  # NaN too
+        if checked and block <= checked[-1][0]:
+            raise ValueError(f"payout tiers' activation blocks must increase, got {block} after {checked[-1][0]}")
+        if fraction > 0.0 and hotkey is None:
+            raise ValueError("a payout tier routes a fraction above 0 but PAYOUT_HOTKEY is None")
+        checked.append((block, float(fraction)))
+    return hotkey, tuple(checked)
+
+
+def payout_fraction(tiers, epoch_block: int | None) -> float:
+    """The collector's fraction for the weights set for the epoch that ends at
+    ``epoch_block``: the last tier at or before it; 0 before the first tier or
+    with no block."""
+    if epoch_block is None:
+        return 0.0
+    fraction = 0.0
+    for block, tier_fraction in tiers:
+        if block <= int(epoch_block):
+            fraction = tier_fraction
+    return fraction
+
+
+PAYOUT_HOTKEY, PAYOUT_TIERS = payout_settings(PAYOUT_HOTKEY, PAYOUT_TIERS)
+
+# The fixed share (docs/design/2026-11-29-base-task-design.md section 8): a reserve of every weight-set, split
+# by the weighted output tokens of the period archives entered in each period (every rail, the collector's
+# included) and replayed on the archives' own schedule. The global clamp never touches it: the tasks are scaled
+# to fit 1 - FIXED_SHARE, what that cuts is listed per hotkey for a manual payout, and a period with no tokens
+# burns its reserve. Code only, like PAYOUT_TIERS: it is on for the weights of every epoch ending at or after
+# FIXED_SHARE_ACTIVATION_BLOCK, a block set by a release at least two tempos ahead. None: off, the weights are
+# exactly what they were.
+FIXED_SHARE = 0.10
+FIXED_SHARE_ACTIVATION_BLOCK: int | None = None
+
+
+def fixed_share_at(activation_block: int | None, epoch_block: int | None, share: float = FIXED_SHARE) -> float:
+    """The fixed share of the weights set for the epoch ending at ``epoch_block``: ``share`` from the
+    activation block on, 0 before it, with no activation block or with no block."""
+    if activation_block is None or epoch_block is None or int(epoch_block) < int(activation_block):
+        return 0.0
+    return float(share)
+
+
+if not 0.0 <= FIXED_SHARE < 1.0:
+    raise ValueError(f"FIXED_SHARE must be in [0, 1), got {FIXED_SHARE!r}")
+if FIXED_SHARE_ACTIVATION_BLOCK is not None and (isinstance(FIXED_SHARE_ACTIVATION_BLOCK, bool)
+                                                 or not isinstance(FIXED_SHARE_ACTIVATION_BLOCK, int)
+                                                 or FIXED_SHARE_ACTIVATION_BLOCK < 0):
+    raise ValueError(f"FIXED_SHARE_ACTIVATION_BLOCK must be None or a block >= 0, got "
+                     f"{FIXED_SHARE_ACTIVATION_BLOCK!r}")
 
 # ────────────────  CONTINUOUS VALIDATION  ────────────────
 

@@ -44,6 +44,10 @@ _RECORD_FIELDS = frozenset({
     "rendered_prompt", "received_at", "token_count", "completions",
 })
 _LEASE_FIELDS = frozenset({"lease_price", "lease_debit"})
+# A job priced by contract: the audit share its lease was granted at, in (0, 1]; optional beside the pair.
+LEASE_Q = "lease_q"
+# A contract order's tail twin: paid at its lease's price, never delivered nor billed; true or absent, priced only.
+TAIL_TWIN = "tail_twin"
 # A single-turn record's prompt length in the job's tokens (absent on older
 # records and on episodes): what an input-priced ceiling pays for.
 PROMPT_TOKEN_COUNT = "prompt_token_count"
@@ -121,10 +125,14 @@ def _record_identity(job_id, submission_id, record) -> None:
         CorpusTrajectory,
     )
 
-    lease_keys = (set(record) - _RECORD_FIELDS - {PROMPT_TOKEN_COUNT}
+    lease_keys = (set(record) - _RECORD_FIELDS - {PROMPT_TOKEN_COUNT, LEASE_Q, TAIL_TWIN}
                   if isinstance(record, Mapping) else set())
     if (not isinstance(record, Mapping)
-            or set(record) - lease_keys - {PROMPT_TOKEN_COUNT} != _RECORD_FIELDS
+            or set(record) - lease_keys - {PROMPT_TOKEN_COUNT, LEASE_Q, TAIL_TWIN} != _RECORD_FIELDS
+            or (TAIL_TWIN in record and (record[TAIL_TWIN] is not True or lease_keys != _LEASE_FIELDS))
+            or (LEASE_Q in record and (
+                type(record[LEASE_Q]) not in (int, float) or not math.isfinite(record[LEASE_Q])
+                or not 0 < record[LEASE_Q] <= 1))
             or (PROMPT_TOKEN_COUNT in record and (
                 record.get("schema") != RECORD_SCHEMA_V1
                 or type(record[PROMPT_TOKEN_COUNT]) is not int or record[PROMPT_TOKEN_COUNT] < 0))
@@ -267,6 +275,9 @@ _META_KEYS = {
     # A job priced by auction (``corpus.token_auction``): the lease's price per token and the debt taken back.
     "lease_price": re.compile(rb'"lease_price":(-?[0-9][0-9.eE+-]*)'),
     "lease_debit": re.compile(rb'"lease_debit":(-?[0-9][0-9.eE+-]*)'),
+    # A job priced by contract (``corpus.order_contracts``): its lease's audit share.
+    LEASE_Q: re.compile(rb'"lease_q":(-?[0-9][0-9.eE+-]*)'),
+    TAIL_TWIN: re.compile(rb'"tail_twin":(true)'),
 }
 
 
@@ -274,12 +285,14 @@ def _lease_terms(found: Mapping) -> dict:
     """The lease terms of a record's metadata, present only on a job priced by auction,
     and its prompt token count, present only when the record holds one."""
     terms = {}
-    for name in ("lease_price", "lease_debit"):
+    for name in ("lease_price", "lease_debit", LEASE_Q):
         value = found.get(name)
         if value is not None:
             terms[name] = float(value)
     if found.get(PROMPT_TOKEN_COUNT) is not None:
         terms[PROMPT_TOKEN_COUNT] = int(found[PROMPT_TOKEN_COUNT])
+    if found.get(TAIL_TWIN) in (True, b"true"):
+        terms[TAIL_TWIN] = True
     return terms
 
 
@@ -422,6 +435,24 @@ async def write_final_status(job_id, status, **client_kwargs) -> bool:
     return await _create(_final_status_key(job_id), status, **client_kwargs)
 
 
+def _delivery_stamp_key(job_id: str, delivery_id: str) -> str:
+    from reliquary.corpus.delivery import validated_delivery_id
+
+    return (f"{JOB_KEY_PREFIX}{_validated_job_id(job_id)}/delivery-stamps/"
+            f"{validated_delivery_id(delivery_id)}.json")
+
+
+async def read_delivery_stamp(job_id, delivery_id, **client_kwargs) -> dict | None:
+    return await _read(_delivery_stamp_key(job_id, delivery_id), **client_kwargs)
+
+
+async def write_delivery_stamp(job_id, delivery_id, stamp, **client_kwargs) -> bool:
+    """When a delivery of the job was stamped, kept from before its first upload so
+    that every attempt stamps the same ``created`` (``delivery._delivery_stamp``):
+    create-only; False when another create won or is still in flight."""
+    return await _create(_delivery_stamp_key(job_id, delivery_id), stamp, **client_kwargs)
+
+
 def _miners_key(job_id: str) -> str:
     return f"{JOB_KEY_PREFIX}{_validated_job_id(job_id)}/miners.json"
 
@@ -539,6 +570,12 @@ class BucketRecordStore:
 
     async def write_final_status(self, job_id, status):
         return await write_final_status(job_id, status, **self._kw)
+
+    async def read_delivery_stamp(self, job_id, delivery_id):
+        return await read_delivery_stamp(job_id, delivery_id, **self._kw)
+
+    async def write_delivery_stamp(self, job_id, delivery_id, stamp):
+        return await write_delivery_stamp(job_id, delivery_id, stamp, **self._kw)
 
     async def read_miners(self, job_id):
         return await read_miners(job_id, **self._kw)

@@ -31,11 +31,35 @@ def test_off_by_default(monkeypatch, request, rates):  # noqa: F811
     monkeypatch.delenv(training.TRAINING_ORDERS_ENV, raising=False)
     client = request.getfixturevalue("admin")
     assert client("POST", "/admin/v1/training", _order()).status_code == 404
+    assert client("GET", "/admin/v1/training/capabilities").status_code == 404
 
 
 def test_a_bad_flag_is_a_configuration_error():
     with pytest.raises(ValueError):
         training.training_enabled({training.TRAINING_ORDERS_ENV: "yes"})
+
+
+def test_legacy_order_digest_is_preserved_when_quote_binding_is_absent():
+    assert training.order_digest(training.CreateTraining(**_order())) == (
+        "33a31835ba45c4f5eaa0904cd701b016eabd6377351a608f00edd735ce688bb0")
+
+
+def test_quote_binding_is_opaque_immutable_and_echoed_by_the_admin(on):
+    bound = dict(quote_id="quote-1", quote_sha256="c" * 64, billing_basis=training.BILLING_BASIS)
+    created = on("POST", "/admin/v1/training", _order(**bound))
+    assert created.status_code == 201
+    assert all(created.json()["order"][key] == value for key, value in bound.items())
+    assert on("POST", "/admin/v1/training", _order(**bound)).status_code == 200
+    assert on("POST", "/admin/v1/training", _order(**{**bound, "quote_sha256": "d" * 64})).status_code == 409
+
+
+@pytest.mark.parametrize("binding", [
+    {"quote_id": "quote-1"}, {"quote_sha256": "c" * 64},
+    {"quote_id": "quote-1", "quote_sha256": "c" * 64},
+    {"quote_id": "quote-1", "quote_sha256": "not-a-digest", "billing_basis": training.BILLING_BASIS},
+])
+def test_partial_or_malformed_quote_binding_is_refused(on, binding):
+    assert on("POST", "/admin/v1/training", _order(**binding)).status_code == 422
 
 
 def test_an_order_declares_an_async_rl_task_priced_by_auction(on):
@@ -62,47 +86,6 @@ def test_a_replay_answers_the_task_and_another_order_under_its_id_is_refused(on)
     assert on("POST", "/admin/v1/training", _order()).status_code == 201
     replay = on("POST", "/admin/v1/training", _order())
     assert replay.status_code == 200 and replay.json()["created"] is False
-
-
-def test_private_training_identity_is_frozen_and_available_to_the_authenticated_trainer(on):
-    from reliquary.shared.private_training_wandb import private_wandb_run_id
-    from reliquary.validator.rl_async_service import rl_async_settings
-
-    binding = {"entity": "test-team", "project": "private-training",
-               "run_id": private_wandb_run_id("owned-order", "order-train-t1")}
-    request = _order(order_id="owned-order", wandb=binding)
-    created = on("POST", "/admin/v1/training", request)
-    assert created.status_code == 201, created.text
-    assert created.json()["order"]["order_id"] == "owned-order"
-    assert created.json()["order"]["wandb"] == binding
-    entry = on.registry["entries"]["order-train-t1"]
-    settings = rl_async_settings(entry, entry.params["cap"], environ={})
-    assert settings.order_id == "owned-order" and settings.wandb == binding
-    assert on("POST", "/admin/v1/training", request).status_code == 200
-    changed = {**binding, "project": "different-private-project"}
-    assert on("POST", "/admin/v1/training", {**request, "wandb": changed}).status_code == 409
-    assert entry.params["training_order"]["wandb"] == binding
-
-
-@pytest.mark.parametrize("extra", [
-    {"order_id": "owned-order"},
-    {"wandb": {"entity": "test-team", "project": "private-training", "run_id": "wrong"}},
-    {"order_id": "owned-order", "wandb": {"entity": "test-team", "project": "private-training", "run_id": "wrong"}},
-    {"order_id": "owned-order", "wandb": {"entity": "test-team", "project": "private-training",
-                                         "run_id": "wrong", "api_key": "not-a-real-key"}},
-])
-def test_private_telemetry_must_name_one_exact_order_and_task_before_creation(on, extra):
-    answer = on("POST", "/admin/v1/training", _order(**extra))
-    assert answer.status_code == 422, answer.text
-    assert "order-train-t1" not in on.registry["entries"]
-
-
-def test_legacy_order_digest_does_not_change_when_optional_telemetry_fields_are_absent():
-    from reliquary.protocol.release_contract import canonical_sha256
-
-    request = training.CreateTraining(**_order())
-    legacy = request.model_dump(mode="json", exclude={"order_id", "wandb"})
-    assert training.order_digest(request) == canonical_sha256(legacy)
 
 
 @pytest.mark.parametrize("over", [
@@ -141,6 +124,22 @@ def test_a_malformed_order_is_refused(on, over):
     assert on("POST", "/admin/v1/training", _order(**over)).status_code == 422
 
 
+@pytest.mark.parametrize("profile_id", ["qwen35-9b-reliquary-suite-v10-gumbel-dev1",
+                                        "qwen38-27b-reliquary-suite-v10-gumbel-dev1"])
+def test_the_larger_models_train_every_env_of_their_profile(on, profile_id):
+    from reliquary.protocol.profiles import PROFILES
+
+    names = sorted(PROFILES[profile_id].environments)
+    shares = [10000 // len(names)] * len(names)
+    shares[0] += 10000 - sum(shares)
+    envs = [{"name": name, "share_bps": share} for name, share in zip(names, shares)]
+    assert training.training_refusal(training.CreateTraining(**_order(profile_id=profile_id,
+                                                                       environments=envs))) is None
+    created = on("POST", "/admin/v1/training", _order(profile_id=profile_id))
+    assert created.status_code == 201, created.text
+    assert on.registry["entries"]["order-train-t1"].profile_id == profile_id
+
+
 def test_an_env_without_rl_rows_is_refused(monkeypatch):
     from reliquary import env_catalog
 
@@ -153,11 +152,48 @@ def test_status_and_retire(on):
     assert on("POST", "/admin/v1/training", _order()).status_code == 201
     status = on("GET", "/admin/v1/training/order-train-t1")
     assert status.status_code == 200 and status.json()["order"]["training_id"] == "t1"
+    assert status.json()["runtime"] == {"state": "unknown", "managed": False}
     retired = on("POST", "/admin/v1/training/order-train-t1/retire", {})
     assert retired.status_code == 200 and retired.json()["status"] == "retired"
     assert on("POST", "/admin/v1/training/order-train-t1/retire", {}).json()["status"] == "retired"
     assert on("GET", "/admin/v1/training/order-train-nope").status_code == 404
     assert on("GET", "/admin/v1/training/default").status_code == 409
+
+
+def test_capabilities_do_not_claim_a_managed_paid_runtime(on):
+    assert on.client.get("/admin/v1/training/capabilities").status_code == 401
+    response = on("GET", "/admin/v1/training/capabilities")
+    assert response.status_code == 200
+    assert response.json() == {"schema": "reliquary/training-capabilities/v1", "task_declaration": True,
+                               "runtime_orchestration": False, "final_usage": False,
+                               "checkpoint_delivery": False, "paid_admission": False}
+
+
+def test_admin_retirement_fences_a_live_training_book_without_cancelling_issued_work(on, tmp_path):
+    import asyncio
+
+    from reliquary.validator.rl_async_service import build_rl_async, rl_async_settings
+    from reliquary.validator.rl_leases import LeaseRequest
+    from reliquary.validator.rl_training_orders import TrainingAdmission, load_training_entry
+
+    assert on("POST", "/admin/v1/training", _order()).status_code == 201
+    entry = on.registry["entries"]["order-train-t1"]
+    settings = rl_async_settings(entry, entry.params["cap"], max_tokens=lambda env: 4000)
+    rl = build_rl_async(settings, path=tmp_path / "live.sqlite3", grader=None)
+    try:
+        gate = TrainingAdmission(entry, rl.book, load=load_training_entry)
+        rl.book.auctions.admission = gate.reason
+        assert asyncio.run(gate.refresh())
+        rl.book.adopt_checkpoint(0)
+        env = "reliquary_dapo_math_v1"
+        rl.book.auctions.post_ask(env, "A", .2, 8)
+        lease = rl.book.grant([LeaseRequest("A", env, (1,), 0)])[0].leases[0]
+        assert on("POST", "/admin/v1/training/order-train-t1/retire", {}).status_code == 200
+        assert not asyncio.run(gate.refresh()) and gate.reason() == "registry_retired"
+        assert not rl.book.grant([LeaseRequest("A", env, (2,), 0)])[0].leases
+        assert rl.book.submit(lease.lease_id, "A", in_zone=True).state == "submitted"
+    finally:
+        rl.close()
 
 
 def test_the_order_freezes_its_alpha_rate(on):
@@ -194,6 +230,7 @@ def spend(monkeypatch):
 
 def test_the_spend_route_adds_the_frozen_rate(on, spend):
     assert on("POST", "/admin/v1/training", _order()).status_code == 201
+    assert on.client.get("/admin/v1/training/order-train-t1/spend").status_code == 401
     assert on("GET", "/admin/v1/training/order-train-t1/spend").status_code == 404     # not written yet
     spend["order-train-t1"] = _summary(True, False)
     answer = on("GET", "/admin/v1/training/order-train-t1/spend")
@@ -243,9 +280,21 @@ def test_retire_revokes_the_tasks_trainer_pods(on):
 
     pod("pod-1", "order-train-t1")
     pod("pod-2", "order-train-t2")
-    assert on("POST", "/admin/v1/training/order-train-t1/retire", {}).status_code == 200
+    retired = on("POST", "/admin/v1/training/order-train-t1/retire", {})
+    assert retired.status_code == 200 and retired.json()["final_usage"] is None
     assert on("GET", "/admin/v1/executors/pod-1").json()["status"] == "revoked"
     assert on("GET", "/admin/v1/executors/pod-2").json()["status"] == "active"
+
+
+def test_quote_bound_order_refuses_external_trainer_registration(on):
+    order = _order(quote_id="quote-1", quote_sha256="c" * 64, billing_basis=training.BILLING_BASIS)
+    created = on("POST", "/admin/v1/training", order)
+    assert created.status_code == 201
+    pod = {"executor_id": "external-pod", "token_sha256": "d" * 64, "model_id": "m", "model_revision": "r",
+           "expires_at": 4e12, "scope": "trainer", "task_id": created.json()["task_id"]}
+    refused = on("POST", "/admin/v1/executors", pod)
+    assert refused.status_code == 409 and refused.json()["detail"] == "training_requires_owned_runtime"
+    assert on("GET", "/admin/v1/executors/external-pod").status_code == 404
 
 
 def _order_entry(on, **params):
@@ -274,6 +323,105 @@ def test_a_training_order_refuses_a_pay_carry(on, where):
         rl_async_settings(entry, entry.params["cap"], environ=environ)
     plain = on.registry["entries"]["order-train-t1"]
     assert rl_async_settings(plain, plain.params["cap"], environ={}).pay_carry_periods == 0
+
+
+def test_a_pod_orders_model_is_served_from_the_private_bucket(on, monkeypatch):
+    from reliquary.rl_orders import checkpoint_delivery as delivery
+    from reliquary.rl_orders import pod_delivery
+
+    class Held:
+        manifest = None
+
+        def load_manifest(self, task_id):
+            assert task_id == "order-train-t1"
+            return self.manifest
+
+        def open_range(self, task_id, artifact_id, header):
+            if header == "bytes=9-1":
+                raise delivery.CheckpointRangeError("bad")
+            if self.manifest is None:
+                raise FileNotFoundError("none")
+            return delivery.ArtifactRead(b"abc", {"content_type": "application/octet-stream"}, 1, 3, 10, True, "d" * 64)
+
+    held = Held()
+    monkeypatch.setattr(pod_delivery.PodCheckpointStore, "from_env", classmethod(lambda cls, **kw: held))
+    assert on("POST", "/admin/v1/training", _order()).status_code == 201
+    route = "/admin/v1/training/order-train-t1/checkpoint"
+    assert on.client.get(route).status_code == 401
+    assert on("GET", route).status_code == 404                                 # not frozen yet
+    assert on("GET", f"{route}/files/{'a' * 64}").status_code == 404
+    held.manifest = {"schema": pod_delivery.SCHEMA, "task_id": "order-train-t1"}
+    assert on("GET", route).json() == held.manifest
+    file = on("GET", f"{route}/files/{'a' * 64}")
+    assert file.status_code == 206 and file.content == b"abc"
+    assert file.headers["Content-Range"] == "bytes 1-3/10"
+
+
+def test_a_quote_bound_orders_model_stays_on_its_own_runtime(on, monkeypatch):
+    from reliquary.rl_orders import pod_delivery
+
+    def refused(cls, **kw):
+        raise AssertionError("a quote-bound order never reads the pod store")
+
+    monkeypatch.setattr(pod_delivery.PodCheckpointStore, "from_env", classmethod(refused))
+    bound = dict(quote_id="quote-1", quote_sha256="c" * 64, billing_basis=training.BILLING_BASIS)
+    assert on("POST", "/admin/v1/training", _order(**bound)).status_code == 201
+    assert on("GET", "/admin/v1/training/order-train-t1/checkpoint").status_code == 503
+
+
+def test_a_retired_order_takes_no_new_trainer_pod(on):
+    assert on("POST", "/admin/v1/training", _order()).status_code == 201
+    assert on("POST", "/admin/v1/training/order-train-t1/retire", {}).status_code == 200
+    answer = on("POST", "/admin/v1/executors", {
+        "executor_id": "pod-1", "token_sha256": "a" * 64, "model_id": "m", "model_revision": "r" * 40,
+        "expires_at": 4_000_000_000, "scope": "trainer", "task_id": "order-train-t1"})
+    assert answer.status_code == 409 and answer.json()["detail"] == "training_not_active"
+
+
+def test_private_training_identity_is_frozen_and_available_to_the_authenticated_trainer(on):
+    from reliquary.shared.private_training_wandb import private_wandb_run_id
+    from reliquary.validator.rl_async_service import rl_async_settings
+
+    binding = {"entity": "test-team", "project": "private-training",
+               "run_id": private_wandb_run_id("owned-order", "order-train-t1")}
+    request = _order(order_id="owned-order", wandb=binding)
+    created = on("POST", "/admin/v1/training", request)
+    assert created.status_code == 201, created.text
+    assert created.json()["order"]["order_id"] == "owned-order"
+    assert created.json()["order"]["wandb"] == binding
+    entry = on.registry["entries"]["order-train-t1"]
+    settings = rl_async_settings(entry, entry.params["cap"], environ={})
+    assert settings.order_id == "owned-order" and settings.wandb == binding
+    assert on("POST", "/admin/v1/training", request).status_code == 200
+    changed = {**binding, "project": "different-private-project"}
+    assert on("POST", "/admin/v1/training", {**request, "wandb": changed}).status_code == 409
+    assert entry.params["training_order"]["wandb"] == binding
+
+
+@pytest.mark.parametrize("extra", [
+    {"order_id": "owned-order"},
+    {"wandb": {"entity": "test-team", "project": "private-training", "run_id": "wrong"}},
+    {"order_id": "owned-order", "wandb": {"entity": "test-team", "project": "private-training", "run_id": "wrong"}},
+    {"order_id": "owned-order", "wandb": {"entity": "test-team", "project": "private-training",
+                                         "run_id": "wrong", "api_key": "not-a-real-key"}},
+])
+def test_private_telemetry_must_name_one_exact_order_and_task_before_creation(on, extra):
+    answer = on("POST", "/admin/v1/training", _order(**extra))
+    assert answer.status_code == 422, answer.text
+    assert "order-train-t1" not in on.registry["entries"]
+
+
+def test_legacy_order_digest_does_not_change_when_optional_telemetry_fields_are_absent():
+    from reliquary.protocol.release_contract import canonical_sha256
+
+    request = training.CreateTraining(**_order())
+    legacy = request.model_dump(mode="json", exclude={"order_id", "wandb", "quote_id", "quote_sha256",
+                                                      "billing_basis", "account"})
+    for env in legacy["environments"]:
+        for key in ("max_new_tokens", "thinking"):
+            if env[key] is None:
+                env.pop(key)
+    assert training.order_digest(request) == canonical_sha256(legacy)
 
 
 def test_training_profiles_and_outputs_share_hmac_and_registry_scope(on, monkeypatch):

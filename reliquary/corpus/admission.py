@@ -133,22 +133,8 @@ def admit(
                            detail={"why": "this sandbox session was already paid"})
         checks = (lambda: check_duplicates(digests, seen),)
     else:
-        checks = (
-            lambda: check_completion_count(len(token_counts), job.sampling),
-            lambda: check_token_budget(token_counts, job.sampling),
-            lambda: check_termination(
-                token_counts,
-                last_token_ids,
-                sampling=job.sampling,
-                eos_token_id=job.eos_token_id,
-            ),
-            lambda: check_duplicates(digests, seen),
-            lambda: (
-                check_proof_shape(token_counts, proof_counts, proof_chunk_tokens)
-                if proof_chunk_tokens is not None
-                else CheckResult(ok=True)
-            ),
-        )
+        checks = _completion_checks(job, token_counts, last_token_ids, digests, seen, proof_counts,
+                                    proof_chunk_tokens)
     # Callables, not results: a junk submission is refused on its first failing
     # check rather than walked once per check.
     for check in checks:
@@ -183,6 +169,64 @@ def admit(
     remaining = slots.consume(prompt_index)
     _advance(job, cursors, hotkey)
     return Verdict(True, "accepted", slots_remaining=remaining)
+
+
+def _completion_checks(job, token_counts, last_token_ids, digests, seen, proof_counts, proof_chunk_tokens):
+    return (
+        lambda: check_completion_count(len(token_counts), job.sampling),
+        lambda: check_token_budget(token_counts, job.sampling),
+        lambda: check_termination(
+            token_counts,
+            last_token_ids,
+            sampling=job.sampling,
+            eos_token_id=job.eos_token_id,
+        ),
+        lambda: check_duplicates(digests, seen),
+        lambda: (
+            check_proof_shape(token_counts, proof_counts, proof_chunk_tokens)
+            if proof_chunk_tokens is not None
+            else CheckResult(ok=True)
+        ),
+    )
+
+
+def admit_twin(
+    job: JobSpec,
+    *,
+    cursor: int,
+    prompt_index: int,
+    checkpoint_sha256: str,
+    token_counts: Sequence[int],
+    last_token_ids: Sequence[int],
+    digests: Sequence[str],
+    slots: SlotLedger,
+    proof_counts: Sequence[int] | None = None,
+    proof_chunk_tokens: int | None = None,
+) -> Verdict:
+    """A contract order's tail twin (``draw_leases.grant_twin``) on a draw slot the other twin already took: the
+    checks ``admit`` runs on a single-turn submission, consuming nothing. Accepted, it is paid, never delivered.
+    Its samples are the same draw as the other twin's, so only duplicates within it are refused."""
+    lengths = {"token_counts": len(token_counts), "digests": len(digests), "last_token_ids": len(last_token_ids)}
+    if len(set(lengths.values())) != 1:
+        return Verdict(False, "malformed_submission", detail=lengths)
+    if proof_chunk_tokens is not None and proof_counts is None:
+        return Verdict(False, "malformed_submission", detail={"proof_counts": None})
+    if job.episode is not None or not has_draw(job):
+        return Verdict(False, "malformed_submission", detail={"tail_twin": "single-turn draw jobs only"})
+    if checkpoint_sha256 != job.checkpoint_sha256:
+        return Verdict(False, "checkpoint_mismatch",
+                       detail={"expected": job.checkpoint_sha256, "got": checkpoint_sha256})
+    if not job.owns(prompt_index):
+        return Verdict(False, "prompt_mismatch", detail=out_of_range_detail(job, prompt_index))
+    cursors_open = slots.draw_cursors(prompt_index, slot_count(job))
+    if not 0 <= cursor < cursors_open:
+        return Verdict(False, REASON_BAD_CURSOR, detail={"why": "the cursor is the draw slot", "slots": cursors_open})
+    for check in _completion_checks(job, token_counts, last_token_ids, digests, frozenset(), proof_counts,
+                                    proof_chunk_tokens):
+        result = check()
+        if not result.ok:
+            return Verdict(False, result.reason or "", detail=dict(result.detail))
+    return Verdict(True, "accepted", slots_remaining=slots.remaining(prompt_index), detail={"tail_twin": True})
 
 
 # The most walk steps one skip may cover, and how far `skip_target` looks.

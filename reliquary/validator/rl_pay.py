@@ -49,6 +49,7 @@ NOTE = (
     "An estimate, not a promise. A window pays each environment's pool split by its paid "
     "groups; a hotkey's weight is the EMA of its per-window share (half-life ~25 windows), "
     "so alpha is reckoned over the whole cycle from one window's open to the next. "
+    "Historical alpha estimates use the current miner emission rate. "
     "alpha_per_mtoken_paid counts every completion token of the paid groups. Per GPU-hour, "
     "an environment accepts groups only part of the cycle (accepting_fraction_of_cycle is a "
     "lower bound: the time to reach its target) and pays only part of what is sent "

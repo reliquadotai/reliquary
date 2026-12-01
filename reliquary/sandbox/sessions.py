@@ -461,8 +461,11 @@ class CorpusEngagements:
     kind = "corpus"
 
     def __init__(self, jobs: Callable[[str], SignedJobView | None], book: SessionBook,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 not_ready: Callable[[str], bool] | None = None) -> None:
+        # ``not_ready(job_id)``: a job without a view yet that is about to be served (its control restarting).
         self._jobs, self._book, self._clock = jobs, book, clock
+        self._not_ready = not_ready
 
     def submittable_close(self, record: SessionRecord, final: Mapping[str, Any]) -> bool:
         """A budget close the job scores as 0 (`corpus.job.model_closed`): submitted, not redone."""
@@ -477,6 +480,8 @@ class CorpusEngagements:
         job_id, index = engagement.get("job_id"), engagement.get("prompt_index")
         view = self._jobs(job_id) if isinstance(job_id, str) else None
         if view is None:
+            if self._not_ready is not None and self._not_ready(job_id):
+                return Refusal("job_not_ready", {"job_id": job_id}, retry_after=retry)
             return Refusal("job_not_served", {"job_id": job_id})
         job = view.job
         if not is_signed_sandbox(job):
@@ -940,6 +945,7 @@ class SessionIssuer:
                  clock: Callable[[], float] = time.time,
                  new_session_id: Callable[[], str] = lambda: uuid.uuid4().hex,
                  events: SessionEvents | None = None, record_faults: bool = False,
+                 record_open_refusals: bool = False,
                  open_refusal_check: Callable[[Mapping[str, Any], SessionRecord], bool | None] | None = None,
                  queue=None, operator_of: Callable[[str], str | None] | None = None,
                  entitled: Callable[[str], int] | None = None, quota=None) -> None:
@@ -964,6 +970,9 @@ class SessionIssuer:
         # The RL wiring's listeners and fault records (a corpus issuer has neither: its records keep their bytes).
         self._events = events
         self._record_faults = bool(record_faults)
+        # The corpus issuer records only a failed open's fault (a signed refusal, an answer our restart lost): its
+        # miner's quota and draw lease are then not charged for it (``corpus_quota``, ``corpus_lease_faults``).
+        self._record_open_refusals = bool(record_open_refusals)
         # A gateway's signed open refusal of a session: True verified, False not, None cannot judge now.
         self._open_refusal_check = open_refusal_check
         # The RL open queue (``open_queue.OpenQueue``): opens finding no room wait there, outside the lock. A corpus
@@ -1526,6 +1535,7 @@ class SessionIssuer:
         (``open_refused:<reason>``; a receipt that cannot be judged now is refused ``directory_unavailable``,
         retryably), a failed open whose answer our restart lost (``validator_restarted``), a proven runtime
         start failure (``runtime_exec_failed``) and a grading-pool abort caused by others (``grading_pool``).
+        With ``record_open_refusals`` (the corpus issuer), only the two faults of a failed open are.
         A withdrawal never records one."""
         withdraw = reason == WITHDRAW
         closable = (LIVE, CLOSED_GRADED) if withdraw else (LIVE,)
@@ -1554,7 +1564,7 @@ class SessionIssuer:
         final, fault = None, None
         if reason == "open_failed":
             status = "open_failed"
-            if self._record_faults:
+            if self._record_faults or self._record_open_refusals:
                 verdict = (None if open_refusal is None or self._open_refusal_check is None
                            else self._open_refusal_check(open_refusal, record))
                 if open_refusal is not None and self._open_refusal_check is not None and verdict is None:

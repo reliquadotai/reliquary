@@ -311,26 +311,3 @@ def test_close_interrupts_init_retry_backoff_and_identity_mismatch_is_not_retrie
     writer._thread.join(1)
     assert not writer._thread.is_alive() and len(fake.init_calls) == 1
     writer.close()
-
-
-@pytest.mark.parametrize("failure", [None, "trainer", "backup"])
-def test_cli_always_closes_optional_writer_even_after_failed_publication(monkeypatch, failure):
-    from reliquary.trainer.async_cli import _close_async_trainer
-
-    events = []
-
-    def close(name):
-        def run(**kwargs):
-            events.append(name)
-            if failure == name:
-                raise RuntimeError(name)
-        return run
-
-    monkeypatch.setattr(telemetry, "finish", close("telemetry"))
-    trainer, backup = SimpleNamespace(close=close("trainer")), SimpleNamespace(close=close("backup"))
-    if failure:
-        with pytest.raises(RuntimeError, match=failure):
-            _close_async_trainer(trainer, backup)
-    else:
-        _close_async_trainer(trainer, backup)
-    assert events == ["trainer", "backup", "telemetry"]

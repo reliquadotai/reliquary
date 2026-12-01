@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import contextlib
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import replace
 import heapq
 import logging
@@ -20,7 +20,7 @@ import math
 import os
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 import torch
 
@@ -32,6 +32,7 @@ from reliquary.corpus.audit_policy import (
     AuditParams,
     MinerState,
     after_confirmed_failure,
+    after_operator_failure,
     after_pass,
     decision,
     drawn,
@@ -59,8 +60,9 @@ MAX_CONSECUTIVE_VALIDATOR_ERRORS = 5
 # What fits depends on the card and checkpoint (131,072 overran an H100 beside
 # Qwen3.8-27B), so the operator may lower it.
 AUDIT_BATCH_TOKENS = int(os.environ.get("RELIQUARY_CORPUS_AUDIT_BATCH_TOKENS", "131072"))
-# Store reads in flight at once when many records must be read before judging.
-READ_CONCURRENCY = 16
+# Store reads in flight at once when many records must be read before judging. At 16 a 9B order's pass read
+# ~9 records/s on 2026-11-19, its arrival rate: each pass spent ~17 min reading and the audit card idled.
+READ_CONCURRENCY = 64
 # Records read at once only for their shortest completion (`_learn_shortest`), then dropped.
 SHORTEST_READ_SLICE = 64
 # Verdict writes in flight at once. One at a time, each create-only PUT took
@@ -120,6 +122,31 @@ WINDOW_EPSILON_SECONDS = 1e-3
 BEACON_GRACE_SECONDS = 2.0
 # Verdicts a failure reconcile reads at once: read one by one, 10k verdicts took ~10 minutes (2026-11-11).
 RECONCILE_READS = 16
+# Ids a failure reconcile or a slot reopen schedules at once, each slice read whole before the next: a start's
+# reconcile or a large forfeit never holds a task, or a record, per failure (read all at once, a 7,000-record
+# forfeit of ~3,200-token records would hold ~0.85 GiB of decoded records: measured in a synthetic benchmark
+# (fake store, synthetic records), 2026-11-25).
+RECONCILE_SLICE_IDS = 2048
+# A quarantine re-audit (`reaudit_executor`; at each judge start, `EvalAuditor.restore_scored` re-audits every pass an
+# executor still quarantined scored) reads and audits those passes in slices, filled as they are read
+# (`_reaudit_in_slices`), each dropped once audited: a slice holds at most REAUDIT_SLICE_RECORDS records and
+# REAUDIT_SLICE_TOKENS audit tokens (`_audit_tokens`: what its audit's items hold; a longer record alone), and
+# REAUDIT_SLICES_IN_FLIGHT slices are read and audited at once. The bound is records and tokens, never bytes:
+# 2,000 records of ~3,200 tokens held 433 MiB read all at once, 111 MiB with these bounds; 256 records of 60,000
+# tokens held 519 MiB in slices of 128 records alone, 130 MiB with these (synthetic benchmark: fake store and remote,
+# synthetic records, 2026-11-25).
+# On the order judge each slice is one PairedAuditDispatcher.score request (`EvalAuditor._forward` ignores `local`):
+# its leases (MAX_LEASE_ITEMS = 64 items, MAX_LEASE_TOKENS each; two by records or tokens for a full slice) join the
+# tail of the model's FIFO, shared with every judging pass. A toy FIFO model (not production data; 0.2 s an item of
+# ~3,200 tokens) gives for 2,000 passes 0.9 min with 8 idle executors (as with every pass in one request; 3.4 min one
+# slice at a time) and 9.6 min with 4 executors at 70 % background load and a 50-lease backlog (4.5; 13.2). Under
+# load the pool's spare capacity bounds a re-audit that does not queue all its leases at once: 7,000 passes with 2
+# such executors took 46.8 min (17.1 in one request, holding every record; 41.0 with 8 slices in flight, at twice
+# the memory). Past RESTORE_WAIT_SECONDS (`order_judge_process`, 45 min) the first settlement runs without the
+# restore: a pass settled before its void stays paid, as before, likelier under load.
+REAUDIT_SLICE_RECORDS = 128
+REAUDIT_SLICE_TOKENS = 524_288
+REAUDIT_SLICES_IN_FLIGHT = 4
 # How long after its receipt a sampled record's draw round is out (the round after receipt's next, two drand
 # periods, plus BEACON_GRACE_SECONDS) and the undecidable retry has come back to it (`audit_backlog`).
 DRAW_WAIT_SECONDS = 12.0
@@ -156,6 +183,8 @@ _WORST_ZERO = {"worst_exp": 0, "worst_mant_mean": 0.0, "worst_mant_median": 0.0}
 _BANNED_VOID = {"passed": False, "audited": False, "reason": "banned"}
 # Unpaid work of a hotkey received up to one of its confirmed failures (`forfeits`).
 _FORFEITED = {"passed": False, "audited": False, "reason": "forfeited"}
+# A re-audit's void document: these fields, then its failure's outcome (`reaudit_executor`).
+_VOID_ONLY = ("schema", "submission_id", "hotkey", "executor_id", "voided_at")
 
 
 # A hotkey refused at least this often, this unlikely at the rate of the job's other hotkeys, is charged.
@@ -166,8 +195,10 @@ FREQUENT_REFUSALS_P = 1e-4
 def frequent_refusals(refused: int, audited: int, others_refused: int, others_audited: int) -> bool:
     """Whether ``refused`` of ``audited`` is far above the others' rate: P(X >= refused) under Binomial(audited,
     p) below FREQUENT_REFUSALS_P, p the others' rate with one refusal and one pass added (no evidence yet: 1/2, so
-    nothing is charged before the others have been audited)."""
-    if refused < FREQUENT_REFUSALS_MIN or audited <= 0:
+    nothing is charged before the others have been audited). More refusals than audits is no count the auditor
+    keeps (each audit counts at most one refusal, `CorpusAuditor._count_draw`): nothing is charged on it, where the
+    binomial tail, empty, would charge whatever the others' rate."""
+    if refused < FREQUENT_REFUSALS_MIN or audited <= 0 or refused > audited:
         return False
     p = (others_refused + 1) / (others_audited + 2)
     if p >= 1.0:
@@ -204,10 +235,29 @@ class CorpusAuditor:
                  scorer: Callable | None = None,
                  vocab_size: int | None = None,
                  arrivals_covered: Callable[[], float | None] | None = None,
-                 prefetch_rounds: bool = True, draw_job=None, slot_store=None) -> None:
+                 prefetch_rounds: bool = True, draw_job=None, slot_store=None,
+                 operator_of: Callable[[str], str | None] | None = None, standing=None) -> None:
+        # A contract or base order's `Standing` (``corpus.miner_standing``): each audited verdict feeds its operator's
+        # clean tokens, the trust its next leases' audit share (``lease_q``) is drawn from. None: not fed.
+        self._standing = standing
+        # A hotkey's chain operator (its registration's coldkey), None when unknown: the stake, the guards that
+        # keep it unpaid, and a failure's forfeit then span the operator's every hotkey (`_operator`).
+        self._operator_of = operator_of
+        # Each hotkey's operator as this process first resolved it, and each operator's hotkeys seen.
+        self._operators: dict[str, str] = {}
+        self._members: dict[str, set[str]] = {}
+        # Why each record this process audited was audited (`_audit_reason`), counted once its verdict lands,
+        # and the reason of each record decided "audit" and not judged yet.
+        self.audit_reasons: Counter = Counter()
+        self._audit_reason_of: dict[str, str] = {}
+        # The pending records this process found at its start (`_start`) until judged: a restart's backlog, not
+        # the leases' (`audit_backlog`).
+        self._restart_backlog: set[str] = set()
         # Fetch, in the background, every drand round the pending records need.
         self._prefetch = prefetch_rounds
         self._job_id = job_id
+        # Each hotkey's standing as its last pass read it (``_ahead_candidates``).
+        self._state_cache: dict[str, MinerState] = {}
         # A forced-draw job (``corpus.eval_draw``): its samples carry no proof; each is judged against its draw
         # alone, from the diagnostics whichever forward scores it computes (``corpus.draw_audit``).
         self._draw_job = draw_job
@@ -255,16 +305,24 @@ class CorpusAuditor:
         # A job priced by auction: each record's lease terms (``lease_price``, ``lease_debit``), copied to its verdict,
         # with its ``prompt_token_count`` when the record holds one.
         self._lease_terms: dict[str, dict[str, float]] = {}
+        # A job priced by contract: each record's lease audit share (``lease_q``), frozen when its lease was taken.
+        self._lease_q: dict[str, float] = {}
         self._heap: list[tuple[float, float, str]] = []
         self._wake: asyncio.Event | None = None
         # Set by a pass for the ids it leaves pending: when to judge them again.
         self._next_due: dict[str, float] = {}
         # Write errors of the current judge_many, raised after its backward audit.
         self._deferred: list[BaseException] = []
-        # Forced-draw audits per hotkey [audited, refused], the job's totals, and the ids counted (`_count_refusal`).
+        # Forced-draw audits per hotkey [audited, refused], the job's totals, the ids counted and those counted as
+        # refusals (`_count_draw`); the outcome each id a re-audit refused came back with (`_recount_refusal`).
         self._draw_counts: dict[str, list[int]] = {}
         self._draw_totals = [0, 0]
         self._draw_counted: set[str] = set()
+        self._draw_refused: set[str] = set()
+        self._draw_recounted: dict[str, dict] = {}
+        # Set while a judge's restart counts the audits written before it (`EvalAuditor.restore_scored`): the
+        # counts are partial, so no refusal is charged for frequent refusals on them (`_charged_if_frequent`).
+        self._draw_restoring = False
         # Passes this process wrote, per hotkey (received_at, id), and whether the job's earlier ones
         # were read once: a forfeit then never lists the job again (`_void_forfeited`).
         self._paid: dict[str, list[tuple[float, str]]] = {}
@@ -275,9 +333,9 @@ class CorpusAuditor:
         self._undrawn: set[str] = set()
         # Draws read from cached randomness for the backlog count (``_undrawn_by_cached_draw``).
         self._draw_known: dict[str, bool] = {}
-        # `stake_at_receipt`: per hotkey, sorted (receipt, pay, held, id) of what a later failure could forfeit
-        # (held: left unaudited and undrawn; else an audited pass); each record's stake as first counted; the
-        # records already in a hotkey's list.
+        # `stake_at_receipt`: per operator (`_operator`), sorted (receipt, pay, held, id) of what a later failure
+        # could forfeit (held: left unaudited and undrawn; else an audited pass); each record's stake as first
+        # counted; the records already in an operator's list.
         self._forfeitable_at: dict[str, list[tuple[float, float, bool, str]]] = {}
         self._stake: dict[str, float] = {}
         self._staked: set[str] = set()
@@ -287,8 +345,8 @@ class CorpusAuditor:
         self._read_for_shortest: set[str] = set()
         # Since when no pending record may still need an audit (`audits_pending`), None while one may.
         self._audits_idle_since: float | None = None
-        # The fewest arrivals in a hold that keep a hotkey off the slow-hotkey rule.
-        self._enough = self._fewest_not_slow(params.q)
+        # The fewest arrivals in a hold that keep a hotkey off the slow-hotkey rule, per q (`_enough_for`).
+        self._enough: dict[float, int] = {}
         self._rescan_every = rescan_every_seconds
         self._max_validator_errors = max_validator_errors
         self._validator_errors = 0
@@ -322,6 +380,13 @@ class CorpusAuditor:
         # flight by id. Dropped once judged, or when the executor that scored them is quarantined.
         self._ahead: dict[str, dict] = {}
         self._ahead_flight: dict[str, asyncio.Future] = {}
+        # Ids a pass is auditing (its outcome taken from ahead, or scored now) until it returns: never sent ahead
+        # meanwhile. 2026-11-19: they were in no other set from the pass taking their outcome to their verdict's
+        # write, the oldest drawn records, so the loop sent each again: half the card's scores were thrown away,
+        # and the auction, sized on the card's scores, opened twice the leases its verdicts could take.
+        self._in_pass: set[str] = set()
+        # Outcomes scored ahead and thrown away (their record judged first): GPU work no verdict used.
+        self.ahead_wasted = 0
         # Rounds raced in the current judge_many: one race per round per pass,
         # never one per record whose draw lands on a failing round.
         self._raced: set[int] = set()
@@ -370,6 +435,32 @@ class CorpusAuditor:
         while n < 1.0 / q:
             n += 1
         return n
+
+    def _enough_for(self, q: float) -> int:
+        enough = getattr(self, "_enough", None)
+        if not isinstance(enough, dict):
+            enough = self._enough = {}
+        if q not in enough:
+            enough[q] = self._fewest_not_slow(q)
+        return enough[q]
+
+    def _q_of(self, submission_id: str) -> float:
+        """The audit share a record is sampled at: its lease's ``lease_q`` (a contract order), else the job's q. At
+        q = 1 (an eval order) every record is audited, whatever its lease says."""
+        q = self._params.q
+        if q >= 1.0:
+            return q
+        lease = getattr(self, "_lease_q", {}).get(submission_id)
+        return q if lease is None else lease
+
+    def _params_of(self, submission_id: str) -> AuditParams:
+        q = self._q_of(submission_id)
+        return self._params if q == self._params.q else replace(self._params, q=q)
+
+    def _sampled(self) -> bool:
+        """Whether any record of the job may go unaudited. A lease's q is read only below a job q of 1, so this is
+        the job's q < 1."""
+        return self._params.q < 1.0
 
     def enqueue(self, submission_id: str, *, live: bool = True) -> None:
         """Judge ``submission_id`` now, unless it is already scheduled.
@@ -444,21 +535,22 @@ class CorpusAuditor:
         at = received_at + self._params.hold_seconds + self._accept_slack
         if self.stake_at_receipt:
             return max(at, now)  # its stake is counted once: only the hold's end changes the decision
-        return max(min(at, self._window_ends(hotkey, now)), now)
+        return max(min(at, self._window_ends(hotkey, now, self._q_of(submission_id))), now)
 
-    def _retry_at(self, hotkey: str, now: float) -> float:
+    def _retry_at(self, hotkey: str, now: float, q: float | None = None) -> float:
         """A record left undecided this pass (its or a sibling's draw round
         not out yet): one drand period on, or sooner if its hotkey turns slow."""
-        return max(min(now + UNDECIDABLE_RETRY_SECONDS, self._window_ends(hotkey, now)), now)
+        return max(min(now + UNDECIDABLE_RETRY_SECONDS, self._window_ends(hotkey, now, q)), now)
 
-    def _window_ends(self, hotkey: str, now: float) -> float:
+    def _window_ends(self, hotkey: str, now: float, q: float | None = None) -> float:
         """When ``hotkey``'s arrivals inside the hold, as counted at ``now``,
-        fall below 1/q if no other arrives."""
+        fall below 1/q (the job's q by default) if no other arrives."""
+        enough = self._enough_for(self._params.q if q is None else q)
         arrivals = self._arrivals.get(hotkey, [])
         seen = bisect.bisect_right(arrivals, now)
-        if not self._enough or seen < self._enough:
+        if not enough or seen < enough:
             return math.inf
-        return arrivals[seen - self._enough] + self._params.hold_seconds + WINDOW_EPSILON_SECONDS
+        return arrivals[seen - enough] + self._params.hold_seconds + WINDOW_EPSILON_SECONDS
 
     def oldest_pending_received_at(self) -> float | None:
         """The earliest instant a submission still undecided may have been
@@ -473,7 +565,9 @@ class CorpusAuditor:
           less the slack;
         - found by a listing and never readable: it holds every period open for
           ``UNKNOWN_ARRIVAL_GIVE_UP_SECONDS``, then is logged and left out, so one
-          corrupt record cannot freeze a task's pay for ever.
+          corrupt record cannot freeze a task's pay for ever;
+        - an order's record parked past its give-up (`_left_out_of_close`): left out
+          the same way, for the same reason.
 
         Raises ``LookupError`` before the seed, or while the feed's coverage is
         unreadable: until then an unknown backlog may hold anything."""
@@ -485,7 +579,7 @@ class CorpusAuditor:
         oldest = None if covered == math.inf else covered - self._accept_slack
         now = self._clock()
         for sid in dict.fromkeys((*self._meta, *self._unreadable, *self._queued)):
-            if sid in self._judged:
+            if sid in self._judged or self._left_out_of_close(sid, now):
                 continue
             if sid in self._meta:
                 at = self._meta[sid][1]
@@ -504,6 +598,26 @@ class CorpusAuditor:
             oldest = at if oldest is None else min(oldest, at)
         return oldest
 
+    # -- an order's parked records (`eval_control`): none here ---------------
+
+    def _is_parked(self, submission_id: str) -> bool:
+        """Whether a pending record is parked: an audit no executor could return. Never sent ahead."""
+        return False
+
+    def _parked_wait(self, submission_id: str, now: float) -> float | None:
+        """While a parked record is not due to be tried again, the next instant it changes: tried again, or let go of
+        its period's close (None: due, or not parked). Until then no pass audits it, and as a sibling it holds its
+        operator's unaudited passes received within their hold of it, as an undecided record does."""
+        return None
+
+    def _left_out_of_close(self, submission_id: str, now: float) -> bool:
+        """Whether an undecided record no longer holds its period's close, nor its operator's unaudited passes as a
+        sibling (a parked record past its give-up)."""
+        return False
+
+    def _note_held(self, submission_id: str, parked) -> None:
+        """``submission_id`` waits for these parked siblings: judged again once one is decided (none here)."""
+
     def audits_pending(self) -> int | None:
         """Pending records that may still need a GPU audit: every one not decided yet, and every one waiting out
         its hold whose decision at the hold's end could still be an audit. Not counted: a record known undrawn
@@ -513,13 +627,13 @@ class CorpusAuditor:
         if not self._seeded:
             self._audits_idle_since = None
             return None
-        enough = 1.0 / self._params.q
         pending = 0
         for sid in dict.fromkeys((*self._meta, *self._unreadable, *self._queued)):
             if sid in self._judged:
                 continue
-            if (self.stake_at_receipt and self._params.q < 1.0 and sid in self._undrawn
-                    and self._stake.get(sid, 0.0) >= enough):
+            q = self._q_of(sid)
+            if (self.stake_at_receipt and q < 1.0 and sid in self._undrawn
+                    and self._stake.get(sid, 0.0) >= 1.0 / q):
                 continue
             pending += 1
         if pending:
@@ -539,6 +653,10 @@ class CorpusAuditor:
         records, completions = self._completions_read
         per_record = completions / records if records else 1.0
         return pending * self.audit_share() * per_record
+
+    def audit_decisions(self) -> int:
+        """How many verdicts ``audit_share`` stands on (since this process started)."""
+        return int(self._decided["audit"] + self._decided["pass_unaudited"])
 
     def audit_share(self) -> float:
         """The share of this job's records the GPU audits: its verdicts audited so far (probation and slow-hotkey
@@ -567,16 +685,19 @@ class CorpusAuditor:
         records received less than DRAW_WAIT_SECONDS ago: their draw round is not out yet, so they wait for the
         clock, not for the audit, and counting them would cap the job's flow at the backlog mark whatever its
         audit card could take. Nor are records known undrawn or already audited ahead: no GPU work is left in
-        them (2026-11-12: a backlog of 174 such records cut the budget while the card idled)."""
+        them (2026-11-12: a backlog of 174 such records cut the budget while the card idled). Nor the records
+        found pending at this process's start: no lease open now sent them, so fewer leases would not drain
+        them sooner (2026-11-19: 6k of them cut k from 1 to 0.25 after a restart, the card then waiting)."""
         now = self._clock()
-        sampled = self._params.q < 1.0
+        sampled = self._sampled()
         cutoff = now - DRAW_WAIT_SECONDS
         count = 0
         for submission_id, at in self._due.items():
             if at > now:
                 continue
             # Known undrawn (paid or held at its hold's end), or already audited ahead: no GPU work left.
-            if submission_id in self._undrawn or submission_id in self._ahead:
+            if (submission_id in self._undrawn or submission_id in self._ahead
+                    or submission_id in getattr(self, "_restart_backlog", ())):
                 continue
             if sampled:
                 received = (self._meta[submission_id][1] if submission_id in self._meta
@@ -601,7 +722,10 @@ class CorpusAuditor:
             randomness = self._randomness.get(int(self._round_at(received_at)) + 1)
             if randomness is None:
                 return False
-            known = self._draw_known[submission_id] = drawn(randomness, submission_id, self._params.q)
+            known = drawn(randomness, submission_id, self._q_of(submission_id))
+            if submission_id in self._meta:
+                # Cached once read only: before, its lease's q is unknown and the job's stands in.
+                self._draw_known[submission_id] = known
         except Exception:
             return False
         return not known
@@ -617,8 +741,11 @@ class CorpusAuditor:
         self._draw_known.pop(submission_id, None)
         self._stake.pop(submission_id, None)
         self._shortest.pop(submission_id, None)
-        self._ahead.pop(submission_id, None)
+        if self._ahead.pop(submission_id, None) is not None:
+            self.ahead_wasted = getattr(self, "ahead_wasted", 0) + 1
         self._read_for_shortest.discard(submission_id)
+        getattr(self, "_restart_backlog", set()).discard(submission_id)
+        getattr(self, "_audit_reason_of", {}).pop(submission_id, None)
         if submission_id in self._meta:
             self._unjudged.get(self._meta[submission_id][0], set()).discard(submission_id)
 
@@ -848,12 +975,20 @@ class CorpusAuditor:
         received_at = float(received) if received is not None else self._clock()
         self._meta[submission_id] = (meta["hotkey"], received_at, int(meta["token_count"]))
         terms = {k: float(meta[k]) for k in ("lease_price", "lease_debit") if meta.get(k) is not None}
+        if meta.get("lease_q") is not None:
+            # Its draw states this q (`_decide`); kept off the verdict's lease terms.
+            self._lease_q[submission_id] = float(meta["lease_q"])
         if meta.get("prompt_token_count") is not None:
             # What an input-priced ceiling pays its prompt for (absent: unknown, unpaid).
             terms["prompt_token_count"] = int(meta["prompt_token_count"])
+        if meta.get("tail_twin") is True:
+            # A contract order's tail twin: paid, never delivered nor billed (its verdict says so).
+            terms["tail_twin"] = True
         if terms:
             self._lease_terms[submission_id] = terms
         bisect.insort(self._arrivals.setdefault(meta["hotkey"], []), received_at)
+        # Its hotkey joins its operator's members now: a record read and never decided is still a sibling.
+        self._operator(meta["hotkey"])
         if submission_id not in self._judged:
             self._unjudged.setdefault(meta["hotkey"], set()).add(submission_id)
 
@@ -901,22 +1036,50 @@ class CorpusAuditor:
         prompt = self._lease_terms.get(submission_id, {}).get("prompt_token_count", 0)
         return float(tokens) + self.stake_input_weight * float(prompt)
 
+    def _operator(self, hotkey: str) -> str:
+        """The operator a hotkey's records are staked, guarded and forfeited with: ``coldkey:<ss58>`` when
+        ``operator_of`` knows its coldkey, else ``hotkey:<ss58>`` (the hotkey alone). Fixed for this process at
+        first sight, so every structure keyed by it agrees; a later coldkey swap only takes effect at a restart,
+        whose stakes are counted afresh."""
+        if getattr(self, "_operators", None) is None:
+            self._operators, self._members = {}, {}
+        operator = self._operators.get(hotkey)
+        if operator is None:
+            coldkey = None
+            operator_of = getattr(self, "_operator_of", None)
+            if operator_of is not None:
+                try:
+                    coldkey = operator_of(hotkey)
+                except Exception:
+                    logger.warning("operator of %s unavailable; staked alone", hotkey[:12], exc_info=True)
+            operator = f"coldkey:{coldkey}" if isinstance(coldkey, str) and coldkey else f"hotkey:{hotkey}"
+            self._operators[hotkey] = operator
+            self._members.setdefault(operator, set()).add(hotkey)
+        return operator
+
     def _stake_of(self, submission_id: str, now: float) -> float:
-        """`stake_at_receipt`'s count for decision(), once per record: 1 + the pay of its hotkey's records
+        """`stake_at_receipt`'s count for decision(), once per record: 1 + the pay of its operator's records
         received in the hold before it, in its own settlement period, that a charged failure of it is sure to
         forfeit, over its own pay:
 
         - left unaudited and undrawn: it lies inside each one's hold, so none is paid before it is decided and,
           drawn or slow, audited (the sibling guards);
         - an audited pass: the period settles only once nothing received in it is undecided, so not before
-          its verdict, which a failure writes after the forfeit.
+          its verdict, which a failure writes after the forfeit. An order's parked record left out of the close
+          (`_left_out_of_close`) keeps that guarantee for its operator: the settler holds the operator's verdicts of
+          its period until it is decided (`EvalAuditor.settle_hold`).
 
         One period: its records are paid at one rate (a capped period scales them all alike). Cheating on it
-        then costs at least q · (that count) of its pay: at least its pay from 1/q on."""
+        then costs at least q · (that count) of its pay: at least its pay from 1/q on.
+
+        Its operator's, not its hotkey's: a confirmed failure forfeits the operator's every hotkey's unpaid work
+        up to it (`after_operator_failure`), and every guard that keeps a held record unpaid until the records
+        that may catch it are decided spans the operator (`_judge_once`). An operator splitting its hotkeys over
+        several coldkeys is staked per coldkey: what one hotkey alone is staked at worst."""
         stake = self._stake.get(submission_id)
         if stake is None:
             hotkey, received_at, _ = self._meta[submission_id]
-            entries = self._forfeitable_at.get(hotkey, [])
+            entries = self._forfeitable_at.get(self._operator(hotkey), [])
             # Older than any record still pending could need: dropped (a backlog past it only audits more).
             cut = bisect.bisect_left(entries, (now - self._params.hold_seconds - STAKE_KEEP_SECONDS,))
             for entry in entries[:cut]:
@@ -938,8 +1101,31 @@ class CorpusAuditor:
             return
         self._staked.add(submission_id)
         hotkey, received_at, _ = self._meta[submission_id]
-        bisect.insort(self._forfeitable_at.setdefault(hotkey, []),
+        bisect.insort(self._forfeitable_at.setdefault(self._operator(hotkey), []),
                       (received_at, self._pay(submission_id), held, submission_id))
+
+    def _unstake(self, submission_id: str) -> None:
+        """A pass voided uncharged (`reaudit_executor`): no failure can forfeit it any more. It leaves its
+        operator's list (it stays in `_staked`, never counted again), and the stakes that may have counted it, of
+        its operator's records received in the hold after it and in its settlement period (each counted once,
+        `_stake_of`), are counted again at their next decision."""
+        if submission_id not in self._meta:
+            return
+        hotkey, received_at, _ = self._meta[submission_id]
+        operator = self._operator(hotkey)
+        entries = self._forfeitable_at.get(operator, [])
+        at = bisect.bisect_left(entries, (received_at,))
+        while at < len(entries) and entries[at][0] == received_at:
+            if entries[at][3] == submission_id:
+                del entries[at]
+                break
+            at += 1
+        period = _settlement_period(received_at)
+        for sid in [sid for sid in self._stake if sid in self._meta]:
+            other, other_at, _ = self._meta[sid]
+            if (received_at < other_at <= received_at + self._params.hold_seconds
+                    and _settlement_period(other_at) == period and self._operator(other) == operator):
+                del self._stake[sid]
 
     def _stake_applies(self, submission_id: str) -> bool:
         """Whether a failure of this record would be charged, and so forfeit its stake: a forced-draw refusal
@@ -957,7 +1143,7 @@ class CorpusAuditor:
         restart, it is unknown and `_stake_applies` would fall back to the arrivals rule, which audits every record
         decided once its hotkey stopped submitting (2026-11-09: 99 % of an order). Each is read in full once, in
         slices kept only for their length; a failed read is tried again on a later pass."""
-        if not self.stake_at_receipt or self._draw_job is None or self._params.q >= 1.0:
+        if not self.stake_at_receipt or self._draw_job is None or not self._sampled():
             return
         wanted = [sid for sid in dict.fromkeys(submission_ids)
                   if sid in self._meta and sid not in self._shortest and sid not in self._read_for_shortest
@@ -1101,27 +1287,98 @@ class CorpusAuditor:
                     del solo_exc
         return judged
 
-    def _count_refusal(self, submission_id: str, hotkey: str, outcome: dict) -> dict:
-        """Count a forced-draw audit for its hotkey; an uncharged refusal is charged when its hotkey is refused far
-        more often than the job's other hotkeys (``frequent_refusals``): one edit at a time, repeated. Counted once
-        per submission, in this process (a restart starts the counts again)."""
-        if self._draw_job is None or submission_id in self._draw_counted:
-            return outcome
-        refused = not outcome["passed"] and outcome.get("reason") == "draw_mismatch"
-        if not (outcome["passed"] or refused):
-            return outcome
+    def _count_draw(self, submission_id: str, hotkey: str, refused: bool) -> bool:
+        """One forced-draw audit of ``hotkey``, a pass or a refusal, counted once per submission: whether this call
+        counted it. The only path that adds an audit to the counts. A judging pass (`_count_refusal`), a re-audit and
+        a judge's restart (`_count_restored`) each count an id here, checked as they add it: an id one of them
+        counted, even while another awaited a read of it, is skipped by the others."""
+        if submission_id in self._draw_counted:
+            return False
         self._draw_counted.add(submission_id)
+        if refused:
+            self._draw_refused.add(submission_id)
         counts = self._draw_counts.setdefault(hotkey, [0, 0])
         counts[0] += 1
         counts[1] += int(refused)
         self._draw_totals[0] += 1
         self._draw_totals[1] += int(refused)
-        if refused and outcome.get("penalty") is False and frequent_refusals(
+        return True
+
+    def _count_refusal(self, submission_id: str, hotkey: str, outcome: dict) -> dict:
+        """Count a forced-draw audit for its hotkey; an uncharged refusal is charged when its hotkey is refused far
+        more often than the job's other hotkeys (``frequent_refusals``): one edit at a time, repeated. Counted once
+        per submission (`_count_draw`), in this process; a judge's restart counts again the audits written before
+        it (`_count_restored`)."""
+        if self._draw_job is None:
+            return outcome
+        refused = not outcome["passed"] and outcome.get("reason") == "draw_mismatch"
+        if not (outcome["passed"] or refused) or not self._count_draw(submission_id, hotkey, refused):
+            return outcome
+        return self._charged_if_frequent(hotkey, outcome) if refused else outcome
+
+    def _charged_if_frequent(self, hotkey: str, outcome: dict) -> dict:
+        """A counted refusal without penalty, charged when its hotkey's counts are far above the job's other
+        hotkeys' (``frequent_refusals``). Not while a judge's restart is still counting the audits written before
+        it (`_draw_restoring`): a hotkey whose earlier audits are not all counted yet reads refused far more often
+        than it is (2026-11-26 probe: 3 of 3, where its 103 audits hold 3 refusals). The refusal stays counted, and
+        the hotkey's later refusals are judged on whole counts."""
+        counts = self._draw_counts[hotkey]
+        if outcome.get("penalty") is False and not self._draw_restoring and frequent_refusals(
                 counts[1], counts[0], self._draw_totals[1] - counts[1], self._draw_totals[0] - counts[0]):
             logger.warning("corpus job %s: %s refused %d of %d audits, far above the job's other hotkeys: charged",
                            self._job_id, hotkey[:12], counts[1], counts[0])
             return {**outcome, "penalty": True, "charged_for": "frequent_refusals"}
         return outcome
+
+    def _recount_refusal(self, submission_id: str, hotkey: str, outcome: dict) -> dict:
+        """A forced-draw refusal that the re-audit of a quarantined executor's pass repeats (`reaudit_executor`),
+        counted as a judging pass that refused it counts one (`_count_refusal`): the passing audit its judging pass
+        counted becomes a refusal, and the same rule charges a drift when its hotkey is now refused far more often
+        than the job's other hotkeys (a penalised refusal comes back as it is). An id already counted as a refusal
+        (its judging pass refused it, its verdict write failed, and a later pass wrote a pass) is not counted again;
+        an id never counted (no judging pass of this process, and no restart's count, `_count_restored`) is counted
+        in full. Once per submission: a later re-audit of it (the pair's other executor's, or a retry after
+        `_escalate` or a void write raised) counts nothing and gets back the outcome this one came back with, a
+        frequent-refusals charge included, so a retry still escalates it (`after_confirmed_failure` is idempotent)."""
+        if self._draw_job is None or outcome.get("reason") != "draw_mismatch":
+            return outcome
+        if submission_id in self._draw_recounted:
+            return self._draw_recounted[submission_id]
+        if not self._count_draw(submission_id, hotkey, True) and submission_id not in self._draw_refused:
+            self._draw_refused.add(submission_id)
+            self._draw_counts.setdefault(hotkey, [0, 0])[1] += 1
+            self._draw_totals[1] += 1
+        outcome = self._draw_recounted[submission_id] = self._charged_if_frequent(hotkey, outcome)
+        return outcome
+
+    def _count_restored(self, submission_id: str, verdict: Mapping, void: Mapping | None) -> None:
+        """A verdict written before this process (a judge's restart, ``EvalAuditor.restore_scored``), counted as the
+        judging pass that wrote it counted its audit (`_count_refusal`): an audited pass, or one forfeited as its
+        verdict was written (``{**_FORFEITED, "audited": True}``), as a passing audit; a forced-draw refusal as a
+        refusal; nothing else. ``void``: its void, read for an audited pass an executor scored. A re-audit's void
+        (it names its executor; its "reason" is the failure's own) of a forced-draw refusal adds the refusal that
+        re-audit counted (`_recount_refusal`), penalised or not, and keeps the outcome it came back with; any other
+        void adds nothing (a forfeit changes no count). Through `_count_draw`: an id this process counted already
+        (judged or re-audited since its start, or an earlier attempt of the restore) is left as it is. Never
+        charges: the judging pass or re-audit that wrote it decided that.
+
+        Two audits a restart cannot see, both of a hotkey already charged: a pass audited in the batch that banned
+        its hotkey is written as a ban, unaudited, and is not counted, where its judging pass counted a passing
+        audit; and a pass another failure's forfeit voided before its executor's re-audit refused it keeps that
+        forfeit's void (create-only), so it counts as the passing audit its judging pass counted, without the
+        refusal that re-audit added."""
+        if self._draw_job is None or not verdict.get("audited"):
+            return
+        reason = verdict.get("reason")
+        passed = bool(verdict.get("passed")) or reason == "forfeited"
+        refused = not verdict.get("passed") and reason == "draw_mismatch"
+        if not (passed or refused):
+            return
+        recounted = (passed and isinstance(void, Mapping) and void.get("executor_id") is not None
+                     and void.get("reason") == "draw_mismatch")
+        if self._count_draw(submission_id, str(verdict.get("hotkey")), refused or recounted) and recounted:
+            self._draw_recounted[submission_id] = {key: value for key, value in void.items()
+                                                   if key not in _VOID_ONLY}
 
     def _received(self, submission_id: str, record: Mapping | None = None) -> float | None:
         meta = self._meta.get(submission_id)
@@ -1156,6 +1413,9 @@ class CorpusAuditor:
         """Create-only: the verdict that stands, and whether this call wrote it."""
         written = await self._records.write_verdict(self._job_id, submission_id, verdict)
         standing = verdict if written else await self._records.read_verdict(self._job_id, submission_id)
+        reasons = getattr(self, "audit_reasons", None)
+        if written and verdict.get("audited") and reasons is not None:
+            reasons[getattr(self, "_audit_reason_of", {}).get(submission_id, "other")] += 1
         self._mark_judged(submission_id)
         # Reopen before reporting: the status must not see the verdict while the ledger still counts it passing.
         if standing is not None and not standing.get("passed"):
@@ -1183,8 +1443,8 @@ class CorpusAuditor:
         async with self._reopen_lock:
             try:
                 record = await self._records.read_submission(self._job_id, submission_id)
-                if record is None:
-                    return
+                if record is None or record.get("tail_twin"):
+                    return                    # a tail twin consumed no slot: its failure reopens none
                 outcome = await record_prompt_failure(self._slot_store, self._draw_job,
                                                       int(record["prompt_index"]), submission_id,
                                                       **draw_failure_slot(record))
@@ -1194,6 +1454,48 @@ class CorpusAuditor:
             except Exception:
                 logger.exception("corpus job %s: failure of %s not recorded in the ledger", self._job_id,
                                  submission_id[:12])
+
+    async def _failure_entries(self, submission_ids: Sequence[str], *, draw: bool) -> list[tuple]:
+        """What ``record_prompt_failures`` takes for these submissions, in their order (one no longer stored is
+        skipped). A record is dropped as soon as its entry is taken, so at most READ_CONCURRENCY (64) are held, and
+        RECONCILE_SLICE_IDS ids are scheduled at a time: only the entries, ~200 bytes each, outlive their reads."""
+        from reliquary.validator.corpus_service import draw_failure_slot
+
+        gate = asyncio.Semaphore(READ_CONCURRENCY)
+
+        async def entry(submission_id):
+            async with gate:
+                record = await self._records.read_submission(self._job_id, submission_id)
+            if record is None or record.get("tail_twin"):
+                return None                   # a tail twin consumed no slot
+            slot = draw_failure_slot(record) if draw else {}
+            return int(record["prompt_index"]), submission_id, slot.get("slot"), slot.get("hotkey")
+
+        ids, entries = list(submission_ids), []
+        for start in range(0, len(ids), RECONCILE_SLICE_IDS):
+            found = await gather_owned(entry(sid) for sid in ids[start:start + RECONCILE_SLICE_IDS])
+            entries.extend(item for item in found if item is not None)
+        return entries
+
+    async def _reopen_slots(self, submission_ids: Sequence[str]) -> None:
+        """Many failed samples of a forced-draw job, in one ledger write. Never raises, as ``_reopen_slot``."""
+        if self._slot_store is None or not submission_ids:
+            return
+        from reliquary.validator.corpus_service import record_prompt_failures
+
+        if getattr(self, "_reopen_lock", None) is None:
+            self._reopen_lock = asyncio.Lock()
+        async with self._reopen_lock:
+            try:
+                entries = await self._failure_entries(submission_ids, draw=True)
+                outcomes = await record_prompt_failures(self._slot_store, self._draw_job, entries)
+                used = sum(1 for outcome in outcomes.values() if outcome is False)
+                if used:
+                    logger.warning("corpus job %s: %d failure(s) used their prompt's last attempt",
+                                   self._job_id, used)
+            except Exception:
+                logger.exception("corpus job %s: %d failure(s) not recorded in the ledger", self._job_id,
+                                 len(submission_ids))
 
     async def _reconcile_quietly(self) -> None:
         try:
@@ -1205,13 +1507,13 @@ class CorpusAuditor:
 
     async def reconcile_failures(self) -> int:
         """Every failed or voided sample of a forced-draw job recorded in the ledger: a stop between a verdict and
-        its ledger write would leave its prompt full without it."""
+        its ledger write would leave its prompt full without it. Only those the ledger may lack are read
+        (``unrecorded_failures``)."""
         if self._slot_store is None:
             return 0
-        ids = list(await self._records.list_verdict_ids(self._job_id))
-        failed = await failed_verdicts(self._records, self._job_id, ids)
-        for submission_id in failed:
-            await self._reopen_slot(submission_id)
+        failed, unrecorded = await unrecorded_failures(self._records, self._job_id, self._slot_store,
+                                                       self._draw_job)
+        await self._reopen_slots(unrecorded)
         return len(failed)
 
     # Verdict writes of this auditor in flight at once, over every concurrent
@@ -1334,18 +1636,35 @@ class CorpusAuditor:
 
     def _ahead_candidates(self, limit: int) -> list[str]:
         """Pending records sure to be audited whatever their pass decides, oldest first: on a sampled job those
-        whose draw round is out (its randomness cached) and drawn; at q = 1, every one."""
-        q = self._params.q
+        of a hotkey its last pass found in probation or suspect, or too slow to be sampled (fewer than 1/q
+        submissions in a hold), and those whose draw round is out (its randomness cached) and drawn; at q = 1,
+        every one.
+
+        2026-11-18: only drawn records were sent ahead, while most audits of a 27B order were new hotkeys in
+        probation: they waited for their pass, and the audit card idled between passes (50-70 % busy)."""
+        now = self._clock()
         found: list[tuple[float, str]] = []
         for sids in self._unjudged.values():
             for submission_id in sids:
                 if (submission_id in self._judged or submission_id in self._ahead
-                        or submission_id in self._ahead_flight or submission_id not in self._meta):
+                        or submission_id in self._ahead_flight or submission_id not in self._meta
+                        or submission_id in getattr(self, "_in_pass", ()) or self._is_parked(submission_id)):
+                    # A parked record is tried again by its pass alone, after its cool-down (`_parked_wait`).
                     continue
-                received_at = self._meta[submission_id][1]
+                hotkey, received_at, _ = self._meta[submission_id]
+                q = self._q_of(submission_id)
                 if q < 1.0:
+                    state = self._state_cache.get(hotkey)
+                    if state is not None:
+                        standing = effective_state(state, now, self._params)
+                        if standing == "banned":
+                            continue
+                        if standing in ("probation", "suspect") or (
+                                not self.stake_at_receipt and self._recent(hotkey, now) < 1.0 / q):
+                            found.append((received_at, submission_id))
+                            continue
                     if self._round_at is None:
-                        return []
+                        continue
                     try:
                         randomness = self._randomness.get(int(self._round_at(received_at)) + 1)
                         if randomness is None or not drawn(randomness, submission_id, q):
@@ -1363,7 +1682,13 @@ class CorpusAuditor:
                 return
             for sid, outcome in zip(ids, await self._audit_outcomes([records[sid] for sid in ids])):
                 # A validator-side error is left for the pass to meet itself.
-                if isinstance(outcome, dict) and sid not in self._judged:
+                if not isinstance(outcome, dict):
+                    continue
+                # A record its pass took while this batch flew is not wasted: that pass waits for this batch
+                # and takes the outcome (`_outcomes_ahead_or_now`).
+                if sid in self._judged:
+                    self.ahead_wasted = getattr(self, "ahead_wasted", 0) + 1
+                else:
                     self._ahead[sid] = outcome
         except Exception:
             logger.warning("corpus job %s: audit ahead of %d record(s) failed; their pass audits them",
@@ -1395,6 +1720,19 @@ class CorpusAuditor:
                              deferred: list | None = None) -> tuple[list[dict | None], set[str]]:
         """Audit, re-audit each failure alone, write the verdicts and move each
         hotkey's state. Returns the verdicts and the hotkeys with a confirmed failure."""
+        in_pass = getattr(self, "_in_pass", None)
+        if in_pass is None:
+            in_pass = self._in_pass = set()
+        mine = set(ids) - in_pass
+        in_pass |= mine
+        try:
+            return await self._audit_records_in_pass(ids, records, draws, deferred=deferred)
+        finally:
+            in_pass -= mine
+
+    async def _audit_records_in_pass(self, ids: list[str], records: list[dict],
+                                     draws: dict[str, dict], *,
+                                     deferred: list | None = None) -> tuple[list[dict | None], set[str]]:
         outcomes = await self._outcomes_ahead_or_now(ids, records)
         failing = [k for k, outcome in enumerate(outcomes)
                    if isinstance(outcome, dict) and not outcome["passed"]]
@@ -1405,10 +1743,16 @@ class CorpusAuditor:
             again = await self._audit_outcomes([records[k] for k in failing], local=True)
             for k, outcome in zip(failing, again):
                 outcomes[k] = outcome
+            if len(failing) > 1:
+                await self._charges_alone(records, outcomes, failing)
 
         for submission_id, outcome in zip(ids, outcomes):
             if isinstance(outcome, dict):
                 self._validator_errors = 0
+            elif getattr(outcome, "undecided", False):
+                # An order's parked record (`eval_control._Parked`): neither the miner's fault nor ours. Pending, it
+                # counts nowhere towards a halt; whoever parked it logged it.
+                continue
             else:
                 # Ours, not the miner's: leave it pending for the next rescan.
                 self._validator_errors += 1
@@ -1456,6 +1800,7 @@ class CorpusAuditor:
                 draws.get(submission_id) if outcome["audited"] else None)))
         landed = await self._write_all([(ids[k], verdict) for k, _, verdict in planned])
         passes: dict[str, list[float]] = {}
+        clean: dict[str, float] = {}
         for (k, outcome, _), result in zip(planned, landed):
             if isinstance(result, BaseException):
                 continue
@@ -1467,6 +1812,8 @@ class CorpusAuditor:
                     self._count_forfeitable(ids[k], held=False)
                 hotkey = records[k]["hotkey"]
                 passes.setdefault(hotkey, []).append((ids[k], outcome["worst_mant_mean"]))
+                operator = self._operator(hotkey)
+                clean[operator] = clean.get(operator, 0.0) + float(records[k]["token_count"])
                 for executor_id in outcome.get("scored_by", ()):
                     self._remote_scored.setdefault(executor_id, []).append(ids[k])
 
@@ -1479,6 +1826,7 @@ class CorpusAuditor:
                 return m
             return change
 
+        self._feed_standing(clean)
         # At most PASS_IDS per hotkey per write: a retry of a write that landed
         # finds every one of its ids still in pass_ids and counts none twice.
         while passes and self._miner_states is not None:
@@ -1494,14 +1842,45 @@ class CorpusAuditor:
             self._raise_first(landed)
         return results, failed_hotkeys
 
+    async def _charges_alone(self, records: list[dict], outcomes: list, failing: list[int]) -> None:
+        """A forced-draw refusal about to be charged, judged once more in a batch of its own: a sanction must not
+        depend on what its sample was packed with (2026-11-23: one gap 4.097 packed, 3.016 alone, threshold 4.0).
+        The outcome alone stands, whatever it is; a validator error there leaves the record pending, uncharged."""
+        if getattr(self, "_draw_job", None) is None:
+            return
+        charged = [k for k in failing if isinstance(outcomes[k], dict) and not outcomes[k]["passed"]
+                   and outcomes[k].get("reason") == "draw_mismatch" and outcomes[k].get("penalty", True)]
+        alone = await gather_owned(self._audit_outcomes([records[k]], local=True) for k in charged)
+        for k, outcome in zip(charged, alone):
+            outcomes[k] = outcome[0]
+
+    def _feed_standing(self, clean: Mapping[str, float], failed=()) -> None:
+        """A contract or base order's audits into its operators' standing (``Standing.audited`` only): the tokens of
+        the audited passes this process wrote (each once), and a confirmed failure, which resets the operator's clean
+        count. A standing write never stops judging."""
+        standing = getattr(self, "_standing", None)
+        if standing is None:
+            return
+        try:
+            for operator in failed:
+                standing.audited(operator, 0.0, clean=False)
+            for operator, tokens in clean.items():
+                if operator not in failed:
+                    standing.audited(operator, tokens, clean=True)
+        except Exception:
+            logger.exception("corpus job %s: standing update failed", self._job_id)
+
     async def _escalate(self, failures: dict[str, list[str]], now: float,
-                        received: Mapping[str, float] | None = None) -> dict[str, MinerState]:
+                        received: Mapping[str, float] | None = None, *,
+                        documents: Mapping[str, dict] | None = None) -> dict[str, MinerState]:
         """Each hotkey's confirmed failures, in one write (miners.json is one key);
-        then its unpaid passes received up to them are voided (`forfeits`)."""
+        then its unpaid passes received up to them are voided (`forfeits`). The other hotkeys of its operator
+        (`_operator`) forfeit theirs too, and turn suspect (`after_operator_failure`): they made the stake.
+        ``documents``: a re-audit's own voids, written for its passes that the forfeit voids (`_void_forfeited`)."""
         if self._miner_states is None:
             return {}
         # At q = 1 every submission is audited, so no cheat is ever paid: nothing to forfeit.
-        received = (received or {}) if self._params.q < 1.0 else {}
+        received = (received or {}) if self._sampled() else {}
 
         def escalate(sids: list[str]) -> Callable[[MinerState], MinerState]:
             def change(m: MinerState) -> MinerState:
@@ -1511,17 +1890,40 @@ class CorpusAuditor:
                 return m
             return change
 
-        states = await self._miner_states.update_many(
-            {hotkey: escalate(sids) for hotkey, sids in failures.items()})
+        changes = {hotkey: escalate(sids) for hotkey, sids in failures.items()}
+        if self._sampled():
+            # Per operator, the latest receipt among its hotkeys' failures (None: no receipt known).
+            latest: dict[str, float | None] = {}
+            for hotkey, sids in failures.items():
+                operator = self._operator(hotkey)
+                times = [received[sid] for sid in sids if received.get(sid) is not None]
+                if latest.get(operator) is not None:
+                    times.append(latest[operator])
+                latest[operator] = max(times, default=None)
+            for operator, at in latest.items():
+                for member in self._members.get(operator, ()):
+                    if member not in failures:
+                        changes[member] = (lambda at: lambda m: after_operator_failure(
+                            m, self._params, now, at))(at)
+            siblings = sorted(set(changes) - set(failures))
+            if siblings:
+                logger.warning("corpus job %s: %d hotkey(s) of a failing operator forfeit and turn suspect: %s",
+                               self._job_id, len(siblings), ", ".join(h[:12] for h in siblings))
+        states = await self._miner_states.update_many(changes)
+        self._feed_standing({}, failed={self._operator(hotkey) for hotkey in failures})
         # Before the failing verdicts are written: a stop in between re-audits them, which voids again.
-        await self._void_forfeited({hotkey: states[hotkey] for hotkey in failures
-                                    if states[hotkey].forfeit_before is not None}, now)
+        await self._void_forfeited({hotkey: states[hotkey] for hotkey in changes
+                                    if states[hotkey].forfeit_before is not None}, now, documents)
         return states
 
-    async def _void_forfeited(self, states: Mapping[str, MinerState], now: float) -> list[str]:
+    async def _void_forfeited(self, states: Mapping[str, MinerState], now: float,
+                              documents: Mapping[str, dict] | None = None) -> list[str]:
         """Void every written, unsettled pass of these hotkeys that their failures forfeit. The job's
         verdicts are read once per process (a pass written before a restart counts); after that, the
-        passes this process wrote are enough."""
+        passes this process wrote are enough. A pass in ``documents`` (a re-audit's failures, `reaudit_executor`)
+        gets its document there, the void that re-audit would write: voids are create-only, and a "forfeited" one
+        would leave no trace of the refusal that re-audit counted for a judge's restart to count again
+        (`_count_restored`)."""
         writer = getattr(self._records, "write_voided", None)
         if not states or writer is None:
             return []
@@ -1533,49 +1935,92 @@ class CorpusAuditor:
             if callable(settlement) else set()
         if not self._paid_loaded:
             await self._load_paid(settled)
-        forfeited = []
+        work: list[tuple[str, tuple[float, str], dict]] = []
         for hotkey, state in states.items():
             kept = []
-            for received_at, sid in self._paid.get(hotkey, ()):
+            for paid in self._paid.get(hotkey, ()):
+                received_at, sid = paid
                 if sid in settled or sid in self._voided_ids:
                     continue
                 if not forfeits(state, received_at):
-                    kept.append((received_at, sid))
+                    kept.append(paid)
                     continue
-                document = {"schema": VOIDED_SCHEMA, "submission_id": sid, "hotkey": hotkey,
-                            "reason": "forfeited", "voided_at": now, "forfeit_before": state.forfeit_before}
-                await writer(self._job_id, sid, document)
-                self._voided_ids.add(sid)
-                self._report_voided(sid, document)
-                await self._reopen_slot(sid)
-                forfeited.append(sid)
+                work.append((hotkey, paid, (documents or {}).get(sid) or {
+                    "schema": VOIDED_SCHEMA, "submission_id": sid, "hotkey": hotkey,
+                    "reason": "forfeited", "voided_at": now, "forfeit_before": state.forfeit_before}))
             self._paid[hotkey] = kept
+        # In parallel: 2,077 written one at a time held the judge, and the audit card, for 7 min (2026-11-23).
+        gate = asyncio.Semaphore(max(1, self.write_concurrency))
+
+        async def void(document):
+            async with gate:
+                await writer(self._job_id, document["submission_id"], document)
+
+        outcomes = await gather_owned((void(document) for _, _, document in work), return_exceptions=True)
+        written = []
+        for (hotkey, paid, document), outcome in zip(work, outcomes):
+            if isinstance(outcome, BaseException):
+                # Still owed: raised below, and the re-audit of the failure voids it again.
+                self._paid[hotkey].append(paid)
+                continue
+            self._voided_ids.add(document["submission_id"])
+            written.append(document)
+        forfeited = [document["submission_id"] for document in written]
+        # Before the status hears of them: it must not see a void while the ledger still counts its slot taken.
+        await self._reopen_slots(forfeited)
+        for document in written:
+            self._report_voided(document["submission_id"], document)
         if forfeited:
             logger.warning("corpus job %s: %d unpaid pass(es) forfeited by confirmed failures of %s",
                            self._job_id, len(forfeited), ", ".join(sorted(states)))
+        self._raise_first(outcomes)
         return forfeited
 
     async def _load_paid(self, settled: set[str]) -> None:
-        """The job's unsettled passing verdicts written before this process (every hotkey: one read for all)."""
+        """The job's unsettled passing verdicts written before this process (every hotkey: one read for all),
+        READ_CONCURRENCY at a time (`_in_order`): only a pass's hotkey and receipt outlive its read (a task and a
+        verdict per id held ~143 MiB for ~59k verdicts with read latency: synthetic benchmark, fake store)."""
         known = {sid for paid in self._paid.values() for _, sid in paid}
         ids = [sid for sid in await self._records.list_verdict_ids(self._job_id)
                if sid not in known and sid not in self._voided_ids and sid not in settled]
-        gate = asyncio.Semaphore(READ_CONCURRENCY)
 
         async def one(sid):
-            async with gate:
-                return sid, await self._records.read_verdict(self._job_id, sid)
-
-        for sid, verdict in await gather_owned(one(sid) for sid in ids):
+            verdict = await self._records.read_verdict(self._job_id, sid)
             if verdict and verdict.get("passed") and isinstance(verdict.get("received_at"), (int, float)):
-                self._paid.setdefault(verdict.get("hotkey"), []).append((float(verdict["received_at"]), sid))
+                return verdict.get("hotkey"), float(verdict["received_at"])
+            return None
+
+        for sid, paid in zip(ids, await _in_order(one, ids, READ_CONCURRENCY)):
+            if paid is not None:
+                self._paid.setdefault(paid[0], []).append((paid[1], sid))
         self._paid_loaded = True
+
+    async def _reopen_reaudited(self, submission_ids: Sequence[str], *, drift: bool) -> None:
+        """Called by the re-audit (`reaudit_executor`) with the drifts it voids, charged for frequent refusals or
+        not, once every void is written or one raised (those whose void write returned), then with its penalised
+        refusals once every void is written. Here only a drift's slot reopens, as a judging pass reopens every
+        refused sample's (`_write`); a penalised refusal's reopens with its forfeit (q < 1, unsettled) or at the next
+        start's reconcile. Never raises."""
+        if drift:
+            for submission_id in submission_ids:
+                await self._reopen_slot(submission_id)
 
     async def reaudit_executor(self, executor_id: str) -> list[str]:
         """Re-audit on this GPU every pass written from a quarantined executor's
         scores that is unsettled or settled inside the hold window. A failure
         (confirmed by a second audit, as §7.2 asks) is charged to its miner as
-        any failed audit is, and its submission is voided so it is not paid."""
+        any failed audit is, and its submission is voided: not paid, unless it
+        was already settled inside the hold window. A refusal without penalty
+        (forced-draw drift) is voided uncharged, as a judging pass refuses it
+        uncharged (`_audit_records_in_pass`), unless that pass would charge it
+        for frequent refusals; charged or not, its slot reopens once every void
+        is written, before the status hears of its void, as that pass reopens
+        every refused sample's (`_write`). The draw counts take what that pass
+        counts: each forced-draw refusal repeated as a refusal of its hotkey
+        (`_recount_refusal`, in receipt order), and each pass confirmed that
+        this process never counted as a passing audit (`_count_refusal`); a
+        judge's restart counts every audit written before it first
+        (`EvalAuditor.restore_scored`)."""
         # Its outcomes computed ahead are not taken either: those records are audited again by their pass.
         self._ahead = {sid: outcome for sid, outcome in self._ahead.items()
                        if executor_id not in (outcome.get("scored_by") or ())}
@@ -1594,32 +2039,179 @@ class CorpusAuditor:
                 if now - audited_at > self._params.hold_seconds:
                     continue
             chosen.append(sid)
-        records = await self._read_all(chosen)
-        ids = [sid for sid in chosen if sid in records]
-        failed: dict[str, dict] = {}
-        for sid, outcome in zip(ids, await self._audit_outcomes(
-                [records[sid] for sid in ids], local=True)):
-            if isinstance(outcome, dict) and not outcome["passed"]:
-                again = (await self._audit_outcomes([records[sid]], local=True))[0]
-                if isinstance(again, dict) and not again["passed"]:
-                    failed[sid] = again
+        # Read and audited a slice at a time, a few slices at once (`_reaudit_in_slices`), each slice's confirmed
+        # passes counted in it; every other effect below after the last slice, as after one audit of them all: a
+        # confirmed failure keeps its hotkey and receipt, nothing else of its record.
+        audited, confirmed = await self._reaudit_in_slices(chosen)
+        failed = {sid: outcome for sid, (outcome, _, _) in confirmed.items()}
+        held = {sid: (hotkey, received) for sid, (_, hotkey, received) in confirmed.items()}
+        del confirmed
+        drifts = {sid for sid, outcome in failed.items() if not outcome.get("penalty", True)}
         if failed:
+            # In receipt order, as the judging passes that wrote them took them: the rule then charges the latest
+            # drifts, whose forfeit (q < 1) reaches furthest. After a restart, the passes of an executor are listed in
+            # verdict id order (`EvalAuditor.restore_scored`), which has nothing to do with time.
+            failed = dict(sorted(failed.items(), key=lambda item: (held[item[0]][1] or 0.0, item[0])))
+            for sid, outcome in failed.items():
+                # Its judging pass counted a pass: a forced-draw refusal now, as a judging pass that refused it
+                # counts one. A drift is charged if its hotkey is now refused far more often than the job's other
+                # hotkeys, as that pass would charge it; a penalised refusal comes back as it is. After every
+                # slice's passes are counted, as after one audit of them all.
+                failed[sid] = self._recount_refusal(sid, held[sid][0], outcome)
+            writer = getattr(self._records, "write_voided", None)
+            documents = {sid: {"schema": VOIDED_SCHEMA, "submission_id": sid, "hotkey": held[sid][0],
+                               "executor_id": executor_id, "reason": "executor_quarantined", "voided_at": now,
+                               **outcome}
+                         for sid, outcome in failed.items()}
+            # A refusal without penalty (forced-draw drift) is no confirmed failure: no suspicion, no ban, no forfeit,
+            # not even of its own pass. Still voided below: a judging pass would have refused it.
+            uncharged = {sid for sid, outcome in failed.items() if not outcome.get("penalty", True)}
+            if writer is not None:
+                for sid in uncharged:
+                    # Out of the stake before anything below awaits, so no decision meanwhile counts it. If the
+                    # escalation or a void write raises, it stays unvoided and payable until a retry voids it, but
+                    # out of the stake: its operator's later records are audited more often, never less, and a later
+                    # forfeit still voids it (it stays in `_paid`).
+                    self._unstake(sid)
             by_hotkey: dict[str, list[str]] = {}
             for sid in failed:
-                by_hotkey.setdefault(records[sid]["hotkey"], []).append(sid)
-            await self._escalate(by_hotkey, now, {sid: self._received(sid, records[sid]) for sid in failed})
-            writer = getattr(self._records, "write_voided", None)
-            for sid, outcome in failed.items():
-                if writer is not None:
-                    document = {
-                        "schema": VOIDED_SCHEMA, "submission_id": sid,
-                        "hotkey": records[sid]["hotkey"], "executor_id": executor_id,
-                        "reason": "executor_quarantined", "voided_at": now, **outcome}
-                    await writer(self._job_id, sid, document)
-                    self._report_voided(sid, document)
+                if sid not in uncharged:
+                    by_hotkey.setdefault(held[sid][0], []).append(sid)
+            if by_hotkey:
+                # Its forfeit writes this re-audit's own void for each of its failures it voids (`_void_forfeited`).
+                await self._escalate(by_hotkey, now, {sid: held[sid][1] for sid in failed}, documents=documents)
+            if writer is not None:
+                landed: list[str] = []
+                try:
+                    for sid, document in documents.items():
+                        await writer(self._job_id, sid, document)
+                        if sid in uncharged:
+                            # Out of the forfeit books: a later forfeit must not void it again (a list of the job's
+                            # voids read later holds it).
+                            if self._voided_ids is not None:
+                                self._voided_ids.add(sid)
+                            hotkey = held[sid][0]
+                            if hotkey in self._paid:
+                                self._paid[hotkey] = [paid for paid in self._paid[hotkey] if paid[1] != sid]
+                        if sid in drifts:
+                            landed.append(sid)
+                        else:
+                            self._report_voided(sid, document)
+                finally:
+                    if landed:
+                        # Refused samples, charged for frequent refusals or not: their slots reopen once every void
+                        # is written, or one raised (a slow ledger write must not hold back the next voids while the
+                        # settler may pay them), and before the status hears of their voids, as a judging pass
+                        # reopens every refused sample's (`_write`). A forfeit may have voided a pass and reopened its
+                        # slot already: that of a charged failure of its hotkey or operator received at or after it,
+                        # in this re-audit or in an earlier or concurrent judging pass or re-audit (a pass stays
+                        # listed for its executor's re-audit, voided or not). Its void above was then refused
+                        # (create-only), and this reopen changes nothing (idempotent per submission).
+                        await self._reopen_reaudited(landed, drift=True)
+                        for sid in landed:
+                            self._report_voided(sid, documents[sid])
         logger.warning("corpus job %s: re-audited %d pass(es) scored by quarantined executor "
-                       "%s; %d failed", self._job_id, len(ids), executor_id, len(failed))
+                       "%s; %d failed (%d uncharged)", self._job_id, audited, executor_id, len(failed),
+                       sum(1 for outcome in failed.values() if not outcome.get("penalty", True)))
+        await self._reopen_reaudited(sorted(set(failed) - drifts), drift=False)
         return sorted(failed)
+
+    async def _reaudit_in_slices(self, chosen: list[str]) -> tuple[int, dict[str, tuple]]:
+        """``_reaudit_slice`` over ``chosen`` in slices of at most REAUDIT_SLICE_RECORDS records and
+        REAUDIT_SLICE_TOKENS audit tokens (`_audit_tokens`; a longer record alone), up to REAUDIT_SLICES_IN_FLIGHT of
+        them read and audited at once: how many records were read, and the confirmed failures in the order of
+        ``chosen``.
+
+        A record's size is known once it is read, so each slice is filled as it is read: one record first, alone,
+        then each worker takes the next ids of ``chosen`` in groups no larger than the room left in its slice at the
+        size of the widest record the slice holds (an empty slice: the largest of the last group read;
+        READ_CONCURRENCY at most), and closes the slice once that room is under one such record. Each record read
+        joins the slice while it fits; the rest is left to the next slice any worker fills: a slice is cut at most
+        one group past its end. Every id is read once; an unreadable one joins no slice. At most
+        REAUDIT_SLICES_IN_FLIGHT slices' records are alive at once, besides what a group read past its slice. A
+        slice's records need not be consecutive in ``chosen``, and the slices end in any order: the failures are
+        returned in the order of ``chosen``."""
+        spare: deque[tuple[str, dict, int]] = deque()      # read past a slice, for the next: (id, record, size)
+        position, largest, audited = 0, 0, 0
+        confirmed: dict[str, tuple] = {}
+
+        async def read(count: int) -> None:
+            nonlocal position, largest
+            group = chosen[position:position + count]
+            position += len(group)
+            records = await self._read_all(group)
+            sized = [(sid, records[sid], _audit_tokens(records[sid])) for sid in group if sid in records]
+            del records
+            if sized:
+                largest = max(size for _, _, size in sized)
+            spare.extend(sized)
+
+        async def fill() -> dict[str, dict]:
+            records: dict[str, dict] = {}
+            tokens = widest = 0
+            while True:
+                while spare:
+                    sid, record, size = spare[0]
+                    if records and (len(records) >= REAUDIT_SLICE_RECORDS or tokens + size > REAUDIT_SLICE_TOKENS):
+                        return records
+                    spare.popleft()
+                    records[sid] = record
+                    tokens, widest = tokens + size, max(widest, size)
+                if position >= len(chosen) or len(records) >= REAUDIT_SLICE_RECORDS:
+                    return records
+                # The next records sized as the widest one the slice holds, or as the last group's largest.
+                expected, room = max(1, widest if records else largest), REAUDIT_SLICE_TOKENS - tokens
+                if records and room < expected:
+                    return records
+                await read(min(REAUDIT_SLICE_RECORDS - len(records), max(1, room // expected), READ_CONCURRENCY))
+
+        async def work() -> None:
+            nonlocal audited
+            while True:
+                records = await fill()
+                if not records:
+                    return
+                # `_reaudit_slice` empties the dict once the slice's first audit is done.
+                count, found = await self._reaudit_slice(records)
+                audited += count
+                confirmed.update(found)
+
+        while not spare and position < len(chosen):
+            await read(1)           # a size to start from
+        await gather_owned(work() for _ in range(max(1, REAUDIT_SLICES_IN_FLIGHT)))
+        return audited, {sid: confirmed[sid] for sid in chosen if sid in confirmed}
+
+    async def _reaudit_slice(self, records: dict[str, dict]) -> tuple[int, dict[str, tuple]]:
+        """One slice of ``reaudit_executor``, read (id -> record; the dict is emptied once their first audit is
+        done): how many records it held, and each failure a second audit, of its record alone, confirmed: (outcome,
+        hotkey, receipt). Each pass it confirms, by its first audit or its second, is counted here, as a judging pass
+        counts its final outcome (`_count_refusal`). A record that passes the first audit, packed with its slice, is
+        dropped then (its hotkey kept to be counted); one that fails it, once audited alone."""
+        ids = list(records)
+        if not ids:
+            return 0, {}
+        outcomes = await self._audit_outcomes(list(records.values()), local=True)
+        firsts = [(sid, outcome, records[sid] if isinstance(outcome, dict) and not outcome["passed"]
+                   else records[sid]["hotkey"]) for sid, outcome in zip(ids, outcomes)]
+        records.clear()
+        del outcomes
+        confirmed: dict[str, tuple] = {}
+        for k, (sid, outcome, kept) in enumerate(firsts):
+            firsts[k], hotkey = None, kept
+            if isinstance(outcome, dict) and not outcome["passed"]:
+                record, hotkey = kept, kept["hotkey"]
+                again = (await self._audit_outcomes([record], local=True))[0]
+                if isinstance(again, dict) and not again["passed"]:
+                    confirmed[sid] = (again, hotkey, self._received(sid, record))
+                    continue
+                outcome = again
+            if isinstance(outcome, dict) and outcome["passed"]:
+                # Counted once per submission, as its judging pass counted it (`_count_refusal`): a pass this process
+                # counted already, judged here or counted by a restart (`EvalAuditor.restore_scored`), stays as it is;
+                # the drifts are counted after the last slice. A pass's count decides nothing (only a refusal is ever
+                # charged), so the order the slices in flight end in changes no count.
+                self._count_refusal(sid, hotkey, outcome)
+        return len(ids), confirmed
 
     async def _randomness_for(self, round_number: int) -> str | None:
         """The drand randomness of a round, lowercased, or None (fetch error,
@@ -1668,7 +2260,7 @@ class CorpusAuditor:
         """Fetch together the drand rounds _decide will ask for one by one; it
         then reads them from the cache. A round that fails is not raced again
         this pass (``_raced``). Returns how many rounds were raced."""
-        if self._params.q >= 1.0 or self._beacon is None or self._round_at is None:
+        if not self._sampled() or self._beacon is None or self._round_at is None:
             return 0
         rounds, cached = set(), set()
         for sid in submission_ids:
@@ -1705,13 +2297,15 @@ class CorpusAuditor:
         its draw round is not out yet (the rescan comes back for it)."""
         hotkey, received_at, _ = self._meta[submission_id]
         randomness, draw, recent = None, None, 0
-        if self._params.q < 1.0 and effective_state(state, now, self._params) == "sampled":
+        # Its lease's audit share (a contract order), else the job's.
+        params = self._params_of(submission_id)
+        if params.q < 1.0 and effective_state(state, now, self._params) == "sampled":
             if not self._seeded:
                 await self._seed(await self.pending_ids())
             # The stake needs the draw first (a drawn record is audited whatever it holds).
             staked = self.stake_at_receipt and self._stake_applies(submission_id)
             recent = math.inf if staked else self._recent(hotkey, now)
-            if (recent >= 1.0 / self._params.q and self._beacon is not None
+            if (recent >= 1.0 / params.q and self._beacon is not None
                     and self._round_at is not None):
                 # round_at(t) is the first round published strictly after t;
                 # one more round keeps the miner signing before its
@@ -1735,21 +2329,44 @@ class CorpusAuditor:
                         return "undecidable", None
                     randomness = await self._randomness_for(round_number)
                     if randomness is not None:
-                        draw = {"round": round_number, "q": self._params.q,
-                                "drawn": drawn(randomness, submission_id, self._params.q)}
+                        draw = {"round": round_number, "q": params.q,
+                                "drawn": drawn(randomness, submission_id, params.q)}
                         if not draw["drawn"] and submission_id not in self._judged:
                             self._undrawn.add(submission_id)
             if staked:
                 recent = self._stake_of(submission_id, now) if draw is not None else 0
-        choice = decision(state, params=self._params, now=now, received_at=received_at,
+        choice = decision(state, params=params, now=now, received_at=received_at,
                           recent_submissions=recent, randomness_hex=randomness,
                           submission_id=submission_id, slack_seconds=self._accept_slack)
+        reason = None
         if choice == "pass_unaudited" and self._short_draw(submission_id):
             # Never paid unaudited: its refusal is not charged, so only an audit stops a cheap short sample.
-            choice = "audit"
+            choice, reason = "audit", "short"
+        if choice == "audit" and getattr(self, "_audit_reason_of", None) is not None:
+            self._audit_reason_of[submission_id] = reason or self._audit_reason(
+                state, now, recent, randomness, draw, staked=self.stake_at_receipt and self._stake_applies(
+                    submission_id), q=params.q)
         if self.stake_at_receipt and choice in ("wait", "pass_unaudited"):
             self._count_forfeitable(submission_id, held=True)
         return choice, draw
+
+    def _audit_reason(self, state: MinerState, now: float, recent: float, randomness: str | None,
+                      draw: dict | None, *, staked: bool, q: float | None = None) -> str:
+        """Which rule of decision() audits a record: its hotkey's standing, a full audit (q = 1), the slow-hotkey
+        rule on its operator's stake or on its hotkey's arrivals, no randomness, or the draw."""
+        standing = effective_state(state, now, self._params)
+        if standing in ("probation", "suspect"):
+            return standing
+        q = self._params.q if q is None else q
+        if q >= 1.0:
+            return "full"
+        if staked and draw is None:
+            return "no_randomness"  # the stake is counted only once the draw is known
+        if recent < 1.0 / q:
+            return "slow_stake" if staked else "slow_arrivals"
+        if randomness is None or draw is None:
+            return "no_randomness"
+        return "drawn"
 
     def _short_draw(self, submission_id: str) -> bool:
         """Whether a forced-draw record holds a completion too short for its refusal to be charged."""
@@ -1765,6 +2382,12 @@ class CorpusAuditor:
         for submission_id in submission_ids:
             # This pass's word on when to judge it again replaces an earlier one.
             self._next_due.pop(submission_id, None)
+        # A parked record cooling down is not tried in this pass, nor in its backward audit: judged again once due.
+        cooling = {sid: at for sid in submission_ids if (at := self._parked_wait(sid, now)) is not None}
+        if cooling:
+            self._next_due.update(cooling)
+            self._choices["parked_cooling"] += len(cooling)
+            submission_ids = [sid for sid in submission_ids if sid not in cooling]
         read: dict[str, dict] = {}
         read.update(await self._read_all(
             [sid for sid in submission_ids if sid not in self._meta]))
@@ -1773,10 +2396,16 @@ class CorpusAuditor:
             # Oldest first: a record's stake counts the earlier ones this pass leaves unaudited.
             known.sort(key=lambda sid: self._meta[sid][1])
         states = await self._states({self._meta[sid][0] for sid in known}, now)
+        # What the audit ahead reads to send a probation hotkey's records before their pass.
+        self._state_cache.update(states)
         await self._learn_shortest(known, states, now)
 
         audit_ids, draws, unaudited, voided = [], {}, [], []
-        # Per hotkey, arrival times of records whose draw round is not out yet.
+        # Per operator, (receipt, when it next changes, id) of its parked siblings cooling down (`_parked_wait`).
+        parked_siblings: dict[str, list[tuple[float, float, str]]] = {}
+        # Per operator (`_operator`: the hotkey alone unless its coldkey is known), arrival times of records whose
+        # draw round is not out yet. Every guard below that keeps a record unpaid until the records that could
+        # catch it are decided spans its operator, as its stake does (`_stake_of`).
         undecided: dict[str, list[float]] = {}
         with self._timed("decide"):
             rounds_needed = await self._prefetch_rounds(known, now, states)
@@ -1794,8 +2423,8 @@ class CorpusAuditor:
             elif choice == "void_banned":
                 voided.append(submission_id)
             elif choice == "undecidable":
-                undecided.setdefault(hotkey, []).append(received_at)
-                self._next_due[submission_id] = self._retry_at(hotkey, now)
+                undecided.setdefault(self._operator(hotkey), []).append(received_at)
+                self._next_due[submission_id] = self._retry_at(hotkey, now, self._q_of(submission_id))
             elif choice == "wait":
                 self._next_due[submission_id] = self._wait_until(submission_id, now)
 
@@ -1819,11 +2448,14 @@ class CorpusAuditor:
             in_pass = set(known)
             # A sibling known undrawn decides "wait" or "pass_unaudited" here:
             # its hotkey's state and recent count are X's, its draw is fixed.
+            # Siblings are the operator's records, whichever of its hotkeys.
+            # A parked record past its give-up is no sibling any more (`_left_out_of_close`).
             candidates = {}
-            for hotkey in {self._meta[sid][0] for sid, _ in unaudited}:
-                candidates[hotkey] = sorted(
-                    (self._meta[sid][1], sid) for sid in self._unjudged.get(hotkey, ())
-                    if sid not in in_pass and sid not in self._undrawn)
+            for operator in {self._operator(self._meta[sid][0]) for sid, _ in unaudited}:
+                candidates[operator] = sorted(
+                    (self._meta[sid][1], sid) for member in self._members.get(operator, ())
+                    for sid in self._unjudged.get(member, ())
+                    if sid not in in_pass and sid not in self._undrawn and not self._left_out_of_close(sid, now))
             # The oldest payable records first, while their siblings fit the
             # pass; the others wait for the next passes (nothing is paid early).
             hold_end: dict[str, float] = {}
@@ -1833,26 +2465,30 @@ class CorpusAuditor:
             kept, waiting = [], []
             for submission_id, draw in sorted(unaudited, key=lambda u: self._meta[u[0]][1]):
                 hotkey, received_at, _ = self._meta[submission_id]
-                until = max(hold_end.get(hotkey, 0.0), received_at + self._params.hold_seconds)
-                count = bisect.bisect_right(candidates[hotkey], (until, "\uffff"))
-                grown = sum(taken.values()) - taken.get(hotkey, 0) + count
+                operator = self._operator(hotkey)
+                until = max(hold_end.get(operator, 0.0), received_at + self._params.hold_seconds)
+                count = bisect.bisect_right(candidates[operator], (until, "\uffff"))
+                grown = sum(taken.values()) - taken.get(operator, 0) + count
                 if grown > PASS_SIBLINGS:
                     if not hold_end:
                         # Even the oldest does not fit: decide the first of its
                         # siblings now (their draws become known, the undrawn
                         # leave its set) and pay it in a later pass. Only what
                         # lies before the first sibling left out is decided.
-                        hold_end[hotkey], taken[hotkey] = until, PASS_SIBLINGS
-                        horizon[hotkey] = candidates[hotkey][PASS_SIBLINGS][0]
+                        hold_end[operator], taken[operator] = until, PASS_SIBLINGS
+                        horizon[operator] = candidates[operator][PASS_SIBLINGS][0]
                     waiting.append(submission_id)
                     continue
-                hold_end[hotkey], taken[hotkey] = until, count
+                hold_end[operator], taken[operator] = until, count
                 kept.append((submission_id, draw))
             for submission_id in waiting:
                 self._next_due[submission_id] = now
             unaudited = [u for u in unaudited if u in kept]
-            siblings = {hotkey: [sid for _, sid in candidates[hotkey][:taken[hotkey]]]
-                        for hotkey in hold_end}
+            siblings = {operator: [sid for _, sid in candidates[operator][:taken[operator]]]
+                        for operator in hold_end}
+            # A sibling of another hotkey of the operator is decided under its own hotkey's state.
+            states.update(await self._states(
+                {self._meta[sid][0] for sids in siblings.values() for sid in sids} - set(states), now))
             with self._timed("decide"):
                 rounds_needed += await self._prefetch_rounds(
                     [sid for sids in siblings.values() for sid in sids], now, states)
@@ -1862,22 +2498,28 @@ class CorpusAuditor:
                         self._pass_rounds[1], self._pass_rounds[0])
             await self._learn_shortest([sid for sids in siblings.values() for sid in sids], states, now)
             reused: list[tuple[str, dict | None]] = []
-            for hotkey, sids in siblings.items():
+            for operator, sids in siblings.items():
                 for sid in sids:
+                    at = self._parked_wait(sid, now)
+                    if at is not None:
+                        # Parked, cooling down: undecided until it is tried again (or let go of the close).
+                        self._choices["sibling_parked"] += 1
+                        parked_siblings.setdefault(operator, []).append((self._meta[sid][1], at, sid))
+                        continue
                     with self._timed("decide"):
-                        choice, draw = await self._decide(sid, now, states[hotkey])
+                        choice, draw = await self._decide(sid, now, states[self._meta[sid][0]])
                     self._choices["sibling_" + choice] += 1
                     if choice == "audit":
                         audit_ids.append(sid)
                         if draw is not None:
                             draws[sid] = draw
                     elif choice == "undecidable":
-                        undecided.setdefault(hotkey, []).append(self._meta[sid][1])
+                        undecided.setdefault(operator, []).append(self._meta[sid][1])
                     elif (choice == "pass_unaudited"
                           and (self._meta[sid][1] + self._params.hold_seconds
-                               < horizon[hotkey] if hotkey in horizon
+                               < horizon[operator] if operator in horizon
                                else self._meta[sid][1] + self._params.hold_seconds
-                               <= hold_end[hotkey])):
+                               <= hold_end[operator])):
                         # Payable, and every sibling that could catch it is
                         # decided in this pass too (its hold ends inside the
                         # window): paid here under the same guards, not decided
@@ -1887,15 +2529,16 @@ class CorpusAuditor:
             unaudited = unaudited + reused
 
         # The pass's budget: the oldest audits first, the rest in later passes.
-        # A hotkey with a deferred audit pays nothing unaudited this pass (the
+        # An operator with a deferred audit pays nothing unaudited this pass (the
         # deferred one may be the drawn sibling that would catch it).
         audit_ids, later = self._within_budget(audit_ids, set(submission_ids))
-        # Per hotkey, the oldest receipt among its deferred audits: a record
+        # Per operator, the oldest receipt among its deferred audits: a record
         # whose hold reaches it waits; an older one does not.
         deferred_from: dict[str, float] = {}
         for sid in later:
             hotkey, received_at, _ = self._meta[sid]
-            deferred_from[hotkey] = min(deferred_from.get(hotkey, math.inf), received_at)
+            operator = self._operator(hotkey)
+            deferred_from[operator] = min(deferred_from.get(operator, math.inf), received_at)
         for sid in later:
             self._next_due[sid] = now
             self._schedule(sid, now)
@@ -1908,7 +2551,7 @@ class CorpusAuditor:
             read.update(await self._read_all([sid for sid in audit_ids if sid not in read]))
             records = [read.get(sid) for sid in audit_ids]
             pairs = [(sid, r) for sid, r in zip(audit_ids, records) if r is not None]
-            errored = {self._meta[sid][0] for sid, r in zip(audit_ids, records) if r is None}
+            errored = {self._operator(self._meta[sid][0]) for sid, r in zip(audit_ids, records) if r is None}
         # Nothing the audit does reads the store: what is unreadable is known now.
         unreadable = bool(self._unreadable)
         if unaudited and unreadable:
@@ -1921,34 +2564,43 @@ class CorpusAuditor:
             after = self._covered()
             covered = None if covered is None or after is None else min(covered, after)
         uncovered = 0
-        audited_hotkeys = {self._meta[sid][0] for sid in audit_ids}
+        audited_operators = {self._operator(self._meta[sid][0]) for sid in audit_ids}
         early, late = [], []
         for submission_id, draw in unaudited:
             hotkey, received_at, token_count = self._meta[submission_id]
+            operator = self._operator(hotkey)
             # Wait while a sibling that could still catch this record is
             # undecided or hit a validator error this pass, or while any
             # pending record is unreadable (its hotkey could be this one).
-            if unreadable or hotkey in errored:
+            if unreadable or operator in errored:
                 continue  # judged again at the next rescan
             if not self._covers(covered, received_at):
                 # A sibling the front accepted may not have been handed over
                 # yet: as with an unreadable record, it could catch this one.
                 uncovered += 1
                 if covered is not None:
-                    self._next_due[submission_id] = self._retry_at(hotkey, now)
+                    self._next_due[submission_id] = self._retry_at(hotkey, now, self._q_of(submission_id))
                 continue
-            if deferred_from.get(hotkey, math.inf) <= received_at + self._params.hold_seconds or any(
+            if deferred_from.get(operator, math.inf) <= received_at + self._params.hold_seconds or any(
                     t <= received_at + self._params.hold_seconds
-                    for t in undecided.get(hotkey, ())):
-                self._next_due[submission_id] = self._retry_at(hotkey, now)
+                    for t in undecided.get(operator, ())):
+                self._next_due[submission_id] = self._retry_at(hotkey, now, self._q_of(submission_id))
+                continue
+            parked_until = [(at, sid) for t, at, sid in parked_siblings.get(operator, ())
+                            if t <= received_at + self._params.hold_seconds]
+            if parked_until:
+                # A parked sibling could still catch it: judged again when that sibling is tried or let go, or as soon
+                # as it is decided (`_note_held`).
+                self._next_due[submission_id] = max(now, min(at for at, _ in parked_until))
+                self._note_held(submission_id, [sid for _, sid in parked_until])
                 continue
             paid = {"passed": True, "audited": False, "reason": None, **_WORST_ZERO}
             if forfeits(states[hotkey], received_at):
                 paid = dict(_FORFEITED)
             verdict = (submission_id, self._verdict(submission_id, hotkey, token_count, paid, draw))
-            # No record of this hotkey is audited in this pass, so no failure
+            # No record of this operator is audited in this pass, so no failure
             # or error of it can come from the audit: written alongside it.
-            (late if hotkey in audited_hotkeys else early).append(verdict)
+            (late if operator in audited_operators else early).append(verdict)
         if uncovered:
             logger.warning("corpus job %s: arrival feed covers up to %s; %d unaudited pass(es) "
                            "wait", self._job_id, "nothing" if covered is None
@@ -1964,14 +2616,18 @@ class CorpusAuditor:
                     results, failed = await self._audit_records(
                         [sid for sid, _ in pairs], [r for _, r in pairs], draws,
                         deferred=self._deferred)
-                errored |= {r["hotkey"] for (_, r), result in zip(pairs, results) if result is None}
+                # A parked record past its give-up holds nobody's pass, even when it parks again here.
+                errored |= {self._operator(r["hotkey"]) for (sid, r), result in zip(pairs, results)
+                            if result is None and not self._left_out_of_close(sid, now)}
         finally:
             landed = await alongside
+        failed_operators = {self._operator(hotkey) for hotkey in failed}
         # After the audits and escalations are durable, as before.
         landed += await self._write_all([
             (sid, verdict) for sid, verdict in late
-            # A failed hotkey is suspect now: the backward audit decides its records.
-            if verdict["hotkey"] not in failed and verdict["hotkey"] not in errored])
+            # A failed operator is suspect now: the backward audit decides its records.
+            if self._operator(verdict["hotkey"]) not in failed_operators
+            and self._operator(verdict["hotkey"]) not in errored])
         # Raised by judge_many once the backward audit of `failed` has run.
         self._deferred.extend(r for r in landed if isinstance(r, BaseException))
         return failed
@@ -2009,7 +2665,7 @@ class CorpusAuditor:
             tried: set[str] = set()
             failed = await self._judge_once(list(submission_ids))
             # At q = 1 every held record is already being audited on arrival.
-            while failed and self._params.q < 1.0:
+            while failed and self._sampled():
                 # §7.2: every record of a hotkey just found cheating that has no
                 # verdict yet is audited (it is suspect now) before it can be paid.
                 # From memory, never a listing (670-850 s a pass at 146k pending,
@@ -2021,8 +2677,9 @@ class CorpusAuditor:
                 await self._read_all([sid for sid in pending if sid not in self._meta])
                 # Each held record once per pass: one whose verdict did not land (a write error) waits for
                 # the next pass, instead of being audited again here forever while the queue waits.
-                held = [sid for sid in pending if sid in self._meta and self._meta[sid][0] in failed
-                        and sid not in tried]
+                failed_operators = {self._operator(hotkey) for hotkey in failed}
+                held = [sid for sid in pending if sid in self._meta
+                        and self._operator(self._meta[sid][0]) in failed_operators and sid not in tried]
                 tried.update(held)
                 if not held:
                     break
@@ -2036,11 +2693,11 @@ class CorpusAuditor:
             logger.info(
                 "corpus judge pass: job=%s ids=%d total=%.1fs list=%.1fs read=%.1fs "
                 "state=%.1fs decide=%.1fs drand=%.1fs audit=%.1fs gpu_wait=%.1fs "
-                "forward=%.1fs write=%.1fs choices=%s",
+                "forward=%.1fs write=%.1fs choices=%s audit_reasons_total=%s ahead_wasted_total=%d",
                 self._job_id, len(submission_ids), time.monotonic() - start,
                 *(self._phase[p] for p in ("list", "read", "state", "decide", "drand", "audit",
                                            "gpu_wait", "forward", "write")),
-                dict(self._choices))
+                dict(self._choices), dict(getattr(self, "audit_reasons", {})), getattr(self, "ahead_wasted", 0))
             self._phase.clear()
             self._choices.clear()
 
@@ -2117,8 +2774,14 @@ class CorpusAuditor:
         now: the first passes then take them oldest first."""
         pending = await self.pending_ids()
         await self._seed(pending)
+        self._restart_backlog.update(pending)
+        # All due at one instant, so the heap takes them by arrival: each enqueue read its own clock, a few µs
+        # apart, and the first passes took them in listing (hash) order. A record decided before its operator's
+        # earlier records then found no stake and was audited (2026-11-19: 789 slow-stake audits after a restart).
+        now = self._clock()
         for submission_id in pending:
-            self.enqueue(submission_id, live=False)
+            if submission_id not in self._queued and submission_id not in self._judged:
+                self._schedule(submission_id, now)
 
     async def _next_batch(self) -> list[str]:
         """The due ids, at most RUN_BATCH_IDS, once at least one is due."""
@@ -2198,7 +2861,7 @@ class CorpusAuditor:
         rescan = asyncio.create_task(self._rescan_forever())
         ahead = asyncio.create_task(self._audit_ahead_forever()) if self._remote is not None else None
         prefetch = (asyncio.create_task(self._prefetch_forever())
-                    if self._prefetch and self._params.q < 1.0 and self._beacon is not None
+                    if self._prefetch and self._sampled() and self._beacon is not None
                     and self._round_at is not None else None)
         try:
             while True:
@@ -2229,8 +2892,43 @@ class CorpusAuditor:
             await asyncio.gather(rescan, *others, return_exceptions=True)
 
 
+def _audit_tokens(record: Mapping) -> int:
+    """The tokens a record's audit items hold (`_prepare`; what `_lease_units` bounds a lease by): the prompt once
+    per completion with each completion's tokens, or a trajectory's prompt and tokens. The prompt is counted by the
+    record's ``prompt_token_count``, or else by the UTF-8 length of its text (a byte-level token spells at least a
+    byte). A malformed record counts its ``token_count``."""
+    try:
+        completions = record["completions"]
+        if record.get("schema") == RECORD_SCHEMA_V2:
+            return sum(len(completion["prompt_tokens"]) + len(completion["tokens"]) for completion in completions)
+        prompt = record.get("prompt_token_count")
+        if not isinstance(prompt, int):
+            prompt = len(record["rendered_prompt"].encode())
+        return sum(prompt + len(completion["tokens"]) for completion in completions)
+    except (KeyError, TypeError, AttributeError):
+        count = record.get("token_count")
+        return count if isinstance(count, int) else 0
+
+
+async def _in_order(call: Callable, items: Sequence, workers: int) -> list:
+    """``await call(item)`` for each of ``items``, ``workers`` at once, the results in their order: as many tasks
+    as workers, each taking the next item once its call returns. Bounded as a slice at a time is, but a slow call
+    holds up one worker, never every call of its slice (`RECONCILE_SLICE_IDS`'s slices wait on their slowest)."""
+    results: list = [None] * len(items)
+    indexes = iter(range(len(items)))
+
+    async def work():
+        for k in indexes:
+            results[k] = await call(items[k])
+
+    await gather_owned(work() for _ in range(min(max(1, workers), len(items))))
+    return results
+
+
 async def failed_verdicts(records, job_id: str, ids: list[str]) -> list[str]:
-    """The ids among ``ids`` whose verdict failed or whose record was voided, read RECONCILE_READS at a time."""
+    """The ids among ``ids`` whose verdict failed or whose record was voided, in their order: read RECONCILE_READS
+    at a time, RECONCILE_SLICE_IDS scheduled at once. A task per id held ~83-143 MiB for ~59k verdicts with read
+    latency, by Python version, measured in a synthetic benchmark (fake store, synthetic records)."""
     lister = getattr(records, "list_voided_ids", None)
     voided = set(await lister(job_id)) if lister is not None else set()
     gate = asyncio.Semaphore(RECONCILE_READS)
@@ -2240,8 +2938,51 @@ async def failed_verdicts(records, job_id: str, ids: list[str]) -> list[str]:
             verdict = await records.read_verdict(job_id, submission_id)
         return bool(verdict) and (not verdict.get("passed") or submission_id in voided)
 
-    outcomes = await asyncio.gather(*(failed(sid) for sid in ids))
-    return [sid for sid, out in zip(ids, outcomes) if out]
+    found = []
+    for start in range(0, len(ids), RECONCILE_SLICE_IDS):
+        part = ids[start:start + RECONCILE_SLICE_IDS]
+        outcomes = await asyncio.gather(*(failed(sid) for sid in part))
+        found.extend(sid for sid, out in zip(part, outcomes) if out)
+    return found
+
+
+async def unrecorded_failures(records, job_id: str, store, job) -> tuple[list[str], list[str]]:
+    """Every failed or voided id of the job (``failed_verdicts`` of all its verdicts), and, in the same order, those
+    its ledger may not record yet: the only ones a reconcile reads, so a judge start does not read every failed
+    record of every open order again. A failed ledger write's log line counts only these.
+
+    The skip assumes that a failure is recorded at its own record's prompt, under its id's first 12 hex; that no
+    write of a running validator drops one; that verdicts are never deleted or moved; that the listing holds every
+    verdict written before it began; and that a failure is recorded only after its verdict is written. One write
+    breaks the last: when a verdict's create conflicts and the re-read finds none (R2's 409, a create of that key
+    still in flight, such as its own earlier attempt), ``EvalAuditor._write`` records the failure of the verdict it
+    tried to write, before any verdict of that id can be listed, and the one that lands may pass. It stays: waiting
+    for a verdict read back would leave that failure unrecorded until the next start when the create in flight is
+    its own.
+
+    With the ledger read before the verdicts are listed, a recorded prefix that a single listed verdict carries is
+    that submission's own failure, which ``record_prompt_failures`` would leave as it is. A prefix two listed
+    verdicts share is read (the ledger tells failures apart by prefix within one prompt only), and so is every
+    failure when ``store`` is None or the ledger cannot be read. Every listed verdict counts toward its prefix,
+    failed or not, so the pass that lands after the exception still shares its prefix. Until it is listed, a
+    failure carrying that prefix on another prompt is skipped (for random ids about n/2^48 per such conflict, n the
+    job's failures), and read by the first reconcile that lists both."""
+    recorded: set[str] = set()
+    # First: a failure this read finds had its verdict written before it, so before the listing below, which then
+    # carries its prefix (the exception above aside). Listed first, a twin judged in between would not be.
+    if store is not None and job is not None:
+        from reliquary.validator.corpus_service import recorded_failure_ids
+
+        try:
+            recorded = await recorded_failure_ids(store, job)
+        except Exception:
+            logger.warning("corpus job %s: ledger unread before the failure reconcile; every failure is read",
+                           job_id, exc_info=True)
+    ids = list(await records.list_verdict_ids(job_id))
+    failed = await failed_verdicts(records, job_id, ids)
+    # Every listed verdict, failed or not: the one `EvalAuditor._write` recorded a failure for may land as a pass.
+    listed = Counter(sid[:12] for sid in ids)
+    return failed, [sid for sid in failed if sid[:12] not in recorded or listed[sid[:12]] > 1]
 
 
 def _finite(value):

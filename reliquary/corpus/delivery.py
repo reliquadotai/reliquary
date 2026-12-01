@@ -298,6 +298,25 @@ async def _bounded(calls, gate: asyncio.Semaphore) -> list:
     return await asyncio.gather(*(one(c) for c in calls))
 
 
+def is_tail_twin(*documents: Mapping | None) -> bool:
+    """A contract order's tail twin (its verdict or record says so): paid, never delivered nor billed."""
+    return any(bool((document or {}).get("tail_twin")) for document in documents)
+
+
+class SingleTurnExportRecords:
+    """Hide paid tail twins from the single-turn dataset and its deduplication."""
+
+    def __init__(self, records):
+        self._records = records
+
+    def __getattr__(self, name):
+        return getattr(self._records, name)
+
+    async def read_verdict(self, job_id, submission_id):
+        verdict = await self._records.read_verdict(job_id, submission_id)
+        return None if is_tail_twin(verdict) else verdict
+
+
 async def passing_batches(*, job, records, counts: dict, concurrency: int = READ_CONCURRENCY,
                           window: int = READ_WINDOW,
                           on_verdict: Callable[[str, Mapping], Any] | None = None,
@@ -306,8 +325,9 @@ async def passing_batches(*, job, records, counts: dict, concurrency: int = READ
     voided submission whose record is readable, in verdict-id order, a window at a time (at most ``concurrency``
     reads in flight). The delivery and the eval grading both read through it.
 
-    ``counts`` gets ``verdicts``, ``passing_submissions``, ``voided`` and ``missing_records``; ``on_verdict``
-    sees every verdict read, passing or not."""
+    ``counts`` gets ``verdicts``, ``passing_submissions``, ``voided`` and ``missing_records``, and ``tail_twin``
+    once a contract order's tail twin is left out (paid, never delivered); ``on_verdict`` sees every verdict read,
+    passing or not."""
     from reliquary.corpus.export import submission_voided, voided_submission_ids
 
     ids = list(await records.list_verdict_ids(job.job_id))
@@ -336,6 +356,9 @@ async def passing_batches(*, job, records, counts: dict, concurrency: int = READ
                 # A verdict can be visible before its record (R2 is not transactional).
                 logger.warning("corpus delivery: submission %s passed but has no record", sid[:12])
                 counts["missing_records"] += 1
+                continue
+            if is_tail_twin(verdict, record):
+                counts["tail_twin"] = counts.get("tail_twin", 0) + 1
                 continue
             counts["passing_submissions"] += 1
             batch.append((sid, verdict, record))
@@ -449,17 +472,21 @@ def _row_ids(set_rows, prompt_index: int) -> tuple[str | None, str | None]:
     return row.get("problem_id"), custom if isinstance(custom, str) else None
 
 
-def _prompt_tokens(rendered: str, count_tokens) -> int | None:
-    """A prompt's token count: exact for a prompt given as token ids, else ``count_tokens`` (a tokenizer), else
-    unknown."""
+def _prompt_token_counts(
+    rendered: str, count_tokens, frozen_ids: list[int] | None,
+) -> tuple[int | None, int | None]:
+    """Return the reporting count and the billable count backed by matching frozen token IDs."""
     from reliquary.corpus.encoding import is_token_ids_text, prompt_token_ids
 
     if is_token_ids_text(rendered):
         try:
-            return len(prompt_token_ids(None, rendered))
+            ids = prompt_token_ids(None, rendered)
         except ValueError:
-            return None
-    return None if count_tokens is None else int(count_tokens(rendered))
+            return None, None
+        length = len(ids)
+        return length, length if ids == frozen_ids else None
+    reported = None if count_tokens is None else int(count_tokens(rendered))
+    return reported, None
 
 
 async def delivery_rows_v3(*, job, records, counts: dict, grade=None, drop_rejected: bool = False,
@@ -485,17 +512,23 @@ async def delivery_rows_v3(*, job, records, counts: dict, grade=None, drop_rejec
                   rows_accepted=0 if grade is not None else None,
                   rejected_dropped=0 if drop_rejected else None,
                   completion_tokens=0, audited_completion_tokens=0, prompt_tokens=0,
-                  prompt_tokens_unknown=0, samples_by_prompt={}, delivered_by_prompt={})
+                  prompt_tokens_unknown=0, billable_prompt_tokens=0,
+                  samples_by_prompt={}, delivered_by_prompt={})
     prompted: set[str] = set()
     async for batch in passing_batches(job=job, records=records, counts=counts, concurrency=concurrency,
                                        window=window, on_verdict=on_verdict):
         rows = []
+        billable_prompts: dict[str, int] = {}
         for sid, verdict, record in batch:
             prompt_index = int(record["prompt_index"])
             problem_id, custom_id = _row_ids(set_rows, prompt_index)
             rendered = record.get("rendered_prompt") or ""
             prompt_sha = hashlib.sha256(rendered.encode()).hexdigest()
-            prompt_tokens = _prompt_tokens(rendered, count_tokens)
+            frozen_ids = (set_rows[prompt_index].get("prompt_token_ids")
+                          if set_rows is not None and 0 <= prompt_index < len(set_rows) else None)
+            prompt_tokens, billable = _prompt_token_counts(rendered, count_tokens, frozen_ids)
+            if billable is not None:
+                billable_prompts[sid] = billable
             cursor = record.get("cursor")
             slot = int(cursor) if drawn and isinstance(cursor, int) and not isinstance(cursor, bool) else None
             audited = verdict.get("audited", True) is True
@@ -540,6 +573,11 @@ async def delivery_rows_v3(*, job, records, counts: dict, grade=None, drop_rejec
             counts["rows"] += 1
             counts["finish_reason"][row["finish_reason"]] += 1
             counts["completion_tokens"] += row["completion_tokens"]
+            if counts["billable_prompt_tokens"] is not None:
+                # A missing count makes the delivery total unknown, even if other rows are exact.
+                billable = billable_prompts.get(row["submission_id"])
+                counts["billable_prompt_tokens"] = (
+                    None if billable is None else counts["billable_prompt_tokens"] + billable)
             if row["audited"]:
                 counts["audited_completion_tokens"] += row["completion_tokens"]
             if row["submission_id"] not in prompted:
@@ -729,7 +767,7 @@ async def episode_rows(*, job, records, renderer, source, counts: dict, sft_only
     for start in range(0, len(ids), window):
         chunk = ids[start:start + window]
         verdicts = await _bounded((records.read_verdict(job.job_id, s) for s in chunk), gate)
-        passing = [sid for sid, v in zip(chunk, verdicts) if v and v.get("passed")]
+        passing = [sid for sid, v in zip(chunk, verdicts) if v and v.get("passed") and not is_tail_twin(v)]
         counts["passing_submissions"] += len(passing)
         kept = [sid for sid in passing if sid not in voided]
         counts["voided"] += len(passing) - len(kept)
@@ -1179,17 +1217,64 @@ async def export_delivery(*, job, records, sink, delivery_id: str, grade=None,
     return manifest
 
 
-async def _stored_stamp(sink, report_key: str, *, job, delivery_id: str, clock) -> float:
-    """The creation time of a delivery whose report was written before a crash, else now."""
+class DeliveryStampContended(RuntimeError):
+    """The create of the delivery's stamp was refused and none reads back yet (another attempt's create is still
+    in flight): retry the delivery."""
+
+
+# A stamp create refused while none reads back (another attempt's create is still in flight: R2 answers 409
+# until it lands) is tried this many times, backing off from this delay, as a seen segment's is.
+STAMP_ATTEMPTS = 4
+STAMP_RETRY_DELAY_SECONDS = 0.2
+
+
+async def _delivery_stamp(sink, records, report_key: str, *, job, delivery_id: str, clock) -> float:
+    """The delivery's creation time, the same on every attempt made with this code (an older admin never reads
+    the kept stamp). An OpenAI line embeds it (``created``) and its shard goes up before ``report.json``, to a
+    platform that keeps the first bytes of every delivery object (create-only: other bytes are refused), so a
+    retry must stamp its shards as the first attempt did. It is the report's when one was written, else the one
+    the record store kept for this delivery, else now, kept there before anything is uploaded. A kept stamp is a
+    time, not a contract pin: one kept under another job contract is still used, with a warning. A record store
+    without delivery stamps (a test's) stamps each attempt anew."""
+    from reliquary.protocol.release_contract import canonical_sha256
+
     stored_report = await sink.get_json(report_key)
-    if stored_report is None:
+    if stored_report is not None:
+        if (stored_report.get("job_id") != job.job_id or stored_report.get("delivery_id") != delivery_id
+                or stored_report.get("job") != job.to_contract()):
+            raise ValueError("delivery report belongs to another job contract")
+        stamp = stored_report.get("created_at")
+        if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+            raise ValueError("delivery report has no creation timestamp")
+        return stamp
+    read, write = getattr(records, "read_delivery_stamp", None), getattr(records, "write_delivery_stamp", None)
+    if read is None or write is None:
+        if getattr(sink, "create_only", False):
+            logger.warning("corpus delivery %s of %s: the record store keeps no delivery stamps, so a retry of "
+                           "this export may be refused by the platform", delivery_id, job.job_id)
         return clock()
-    if (stored_report.get("job_id") != job.job_id or stored_report.get("delivery_id") != delivery_id
-            or stored_report.get("job") != job.to_contract()):
-        raise ValueError("delivery report belongs to another job contract")
-    stamp = stored_report.get("created_at")
+    contract = canonical_sha256(job.to_contract())
+    stored = await read(job.job_id, delivery_id)
+    for attempt in range(STAMP_ATTEMPTS):
+        if stored is not None:
+            break
+        if attempt:
+            await asyncio.sleep(STAMP_RETRY_DELAY_SECONDS * 2 ** (attempt - 1))
+        stamp = clock()
+        if await write(job.job_id, delivery_id, {"job_id": job.job_id, "delivery_id": delivery_id,
+                                                 "job_manifest_sha256": contract, "created_at": stamp}):
+            return stamp
+        stored = await read(job.job_id, delivery_id)
+    if stored is None:
+        raise DeliveryStampContended(f"the stamp of delivery {delivery_id} of {job.job_id} stayed contended "
+                                     "and absent: retry the delivery")
+    stamp = stored.get("created_at") if isinstance(stored, Mapping) else None
     if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
-        raise ValueError("delivery report has no creation timestamp")
+        raise ValueError(f"the stamp kept for delivery {delivery_id} of {job.job_id} has no creation timestamp")
+    if (stored.get("job_id"), stored.get("delivery_id"), stored.get("job_manifest_sha256")) \
+            != (job.job_id, delivery_id, contract):
+        logger.warning("corpus delivery %s of %s: its stamp was kept under another job contract; using it",
+                       delivery_id, job.job_id)
     return stamp
 
 
@@ -1218,7 +1303,7 @@ async def _export_v3(*, job, records, sink, delivery_id: str, grade, filter_note
     if stored is not None:
         validate_cached_delivery(stored, job=job, sink=sink)
         return stored
-    stamp = await _stored_stamp(sink, report_key, job=job, delivery_id=delivery_id, clock=clock)
+    stamp = await _delivery_stamp(sink, records, report_key, job=job, delivery_id=delivery_id, clock=clock)
     root = Path(work_dir) if work_dir is not None else Path(tempfile.gettempdir())
     root.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=f"delivery-{delivery_id}-", dir=root))
@@ -1300,12 +1385,12 @@ async def _export_v3(*, job, records, sink, delivery_id: str, grade, filter_note
                     "threshold": job.filter.threshold} if grade is not None
                    else {"applied": False, "mode": "none", "note": filter_note}),
         "verification": verification_block(job, verdicts=counts["verdicts"], audited=audited, refusals=refusals),
-        # What the customer is charged on: the completion tokens of the rows delivered (audited ones checked).
         "billing": {"basis": "completion_tokens_of_delivered_rows",
                     "completion_tokens": counts["completion_tokens"],
                     "audited_completion_tokens": counts["audited_completion_tokens"],
                     "prompt_tokens": counts["prompt_tokens"],
-                    "prompt_tokens_unknown": counts["prompt_tokens_unknown"]},
+                    "prompt_tokens_unknown": counts["prompt_tokens_unknown"],
+                    "billable_prompt_tokens": counts["billable_prompt_tokens"]},
         "shards": len(shards), "error_shards": len(error_shards),
     }
     await sink.put_json(report_key, report)
@@ -1454,6 +1539,8 @@ class HTTPDeliverySink:
     max_file_bytes = 64 * 1024 * 1024
     max_json_bytes = 1024 * 1024
     requires_job_contract_pin = True
+    # The platform keeps the first bytes of every object: the same bytes again are accepted, others refused.
+    create_only = True
     evaluation_supported = False
     _key = re.compile(r"^deliveries/subnet-([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-"
                       r"[89ab][0-9a-f]{3}-[0-9a-f]{12})/([A-Za-z0-9_.()-]{1,100})$")
@@ -1606,6 +1693,7 @@ class HTTPDeliverySink:
 __all__ = [
     "DELIVERY_SCHEMA",
     "DELIVERY_SCHEMA_V3",
+    "DeliveryStampContended",
     "V3_FILTERS",
     "V3_FORMATS",
     "V3_ROW_FIELDS",

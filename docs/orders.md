@@ -42,8 +42,18 @@ ingest it (`reliquary/orders/uploads.py`):
 - A bad line is an error line (`batch-uploads/<upload_id>/errors.jsonl` in the platform bucket), never a failed file.
   Refused per line: greedy, `logit_bias`, penalties, logprobs, `stop`, `stream`, structured output, another model.
 - Limits: 50,000 lines, 200 MB per file. Idempotent on the request.
-- `purpose: "eval"` needs a `reference` per line and a grader of `orders.graders` (`boxed_math_v1`,
-  `exact_match_v1`; listed by `GET /admin/v1/architectures`).
+- `purpose: "eval"` needs a `reference` per line and a grader of `orders.graders` (listed, with what each
+  reads, by `GET /admin/v1/architectures`). A line whose reference the grader cannot read is `invalid_reference`.
+  Each grader reads the answer after the reasoning block; an answer over 100,000 characters scores 0.
+  - `boxed_math_v1`: the last `\boxed{}` equals the reference (numbers, fractions, LaTeX values).
+  - `exact_match_v1`: the answer, stripped, equals the reference, stripped.
+  - `numeric_v1`: reference `"42"`, `"1/3"`, `"2.5e3"` or `"100 ± 5"` (`+/-` too). The answer's last
+    `\boxed{}` value, else its last number, within the tolerance, else within 1e-6 x max(1, |reference|).
+  - `choice_v1`: reference one letter. The answer's last `\boxed{X}`, else its last `answer is X` /
+    `Answer: X`, else an answer that is only `X` (or `(X)`).
+  - `json_match_v1`: reference one JSON value, as text. The answer's last ` ```json ` fence, else the whole
+    answer, equals it as JSON: key order ignored, `1` equals `1.0`, a boolean is not a number, duplicate keys
+    and `NaN` fail.
 
 The answer lists the groups (`set_id`, `prompt_source`, `count`, `sampling`, prompt token counts), the error count
 and file, and a preview of the first rows.
@@ -126,7 +136,91 @@ One delivery for every order (`reliquary/corpus/delivery.py`); the eval grading 
 - `report.json`: counts, the verification block (draw key, judge, audited share, refusals), and the billing basis:
   verified tokens of delivered rows.
 
-## 7. Not yet
+## 7. The base order (pricing `base`)
+
+A permanent generation order on our own prompt stock, at no price: its tokens are to be paid from a fixed 10 % share
+of the miner emission (not live yet). Miners mine it only when no customer order is reachable
+(`docs/mining-orders.md`, "Base task"). One base order at a time, one stock shard per order.
+
+### Registry
+
+- `pricing: "base"` on a corpus-generation task settled by period (`period-ema-v1`). Its cap is 0, and it takes no
+  price params: a max price, a USD ceiling or a contract window is refused.
+- Pacing params, optional: `auction_initial_leases` (default 64), `auction_backlog_low` (8), `auction_backlog_high`
+  (32), as on an auction.
+- Audit: `audit_q` defaults to 0.02 and `audit_hold_seconds` to 1800 when absent; declared values stand. Each lease
+  is audited at its coldkey's `q`, never under the order's `audit_q`. **`audit_q >= 1` is refused**, and a stored
+  base entry with it fails the strict registry parse, so every validator would refuse the registry: never write a
+  base entry by hand; always write it through the admin (`POST /admin/v1/jobs`) or the CLI (`tasks set-cap
+  --pricing base`), which apply these defaults and checks.
+- Only the order control serves it (an `order-gen-` job); the corpus control refuses pricing `base`.
+- Lease time: the default `lease_seconds(job)` (300 s + `max_new_tokens / 10`, about 32 min at 16,384).
+- Dropping a base lease is free, and a coldkey a contract still needs is refused `contracted_elsewhere`. A base
+  lease dropped on expiry is gone: unlike an auction lease, its late delivery is not accepted.
+
+### Building a stock shard
+
+Run the build on a large-RAM box: it holds every kept prompt and the dedup index in memory.
+
+```sh
+uv pip install -e ".[stock]"      # datasketch, for the MinHash dedup
+reliquary base-stock build --out /data/base-stock-s7 --total 2000000 --seed 7 --eval-sets /data/eval-sets
+reliquary base-stock list /data/base-stock-s7      # the manifest: counts, drops, shard cards
+```
+
+- `--eval-sets`: a directory of eval sets (`prompts.jsonl` under it); a prompt sharing a 13-gram with any of them
+  is dropped. An eval set that gives no 13-gram (no user turn of 13 words) guards nothing: it is logged and listed
+  under `eval_sets_without_ngrams` in the manifest.
+- A row carrying its own `license` (Nemotron v2) under a non-commercial or research-only one is dropped
+  (`dropped.row_licence`). `--shard-size` is at most 200,000 (the default).
+- Nemotron Post-Training v2 is gated on the Hub: accept its terms with the Hugging Face account the build runs as
+  (its token), or its chat and multilingual sources fail.
+- Shards are eval sets: `base-s<seed>-verifiable-NNNN` (`n` = 4) and `base-s<seed>-open-NNNN` (`n` = 1). Each
+  shard card in the manifest has `set_id`, `count`, `n` and `prompt_source = eval-set:<set_id>:<count>:<sha256>`:
+  the middle field is the prompt count, **not** the samples per prompt. The order's `samples_per_prompt` must be
+  the card's `n`.
+- References stay in `grading.jsonl` (validator side); miners get the prompts only.
+
+Publish a shard to the subnet bucket (`R2_*`); a stock shard is an operator set, so it never reaches the platform:
+
+```sh
+reliquary eval publish-set /data/base-stock-s7/base-s7-verifiable-0000
+```
+
+### Creating the order
+
+Through the admin (`POST /admin/v1/jobs`, section 3): a pinned forced-draw generation order on the published shard,
+with `"pricing": "base"`. It is created already priced base, so no `tasks set-cap` step follows:
+
+```json
+{"job_id": "order-gen-base-s7-verifiable-0000", "model": "<teacher repo>", "revision": "<40-hex>",
+ "eval_set_id": "base-s7-verifiable-0000", "env": "base",
+ "prompt_start": 0, "prompt_count": <card count>, "samples_per_prompt": <card n>,
+ "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 0, "min_p": 0.0},
+ "max_new_tokens": 16384, "thinking": true, "draw": "gumbel_max", "pricing": "base"}
+```
+
+- The registry entry gets `pricing: "base"`, cap 0 (and floor 0), `audit_q` 0.02 and `audit_hold_seconds` 1800
+  (the base defaults; the order record carries the same `audit_q`). An `audit_q` may be given, under 1.
+- Refused (422): a cap other than 0, a `max_price_usd_per_mtoken`, `audit_q` 1, an evaluation (`order-eval-`),
+  and a base order on anything but a base stock shard (an upload, our eval sets, a catalog env).
+- Only the base order draws from a base stock shard (`source_kind: "base_stock"`): any other order on one is
+  refused.
+- `thinking: true` renders through the model's thinking chat template (`chat-template-thinking-v1`) at its default
+  effort: V1 base orders set no effort of their own.
+- `samples_per_prompt` must be the shard card's `n` (4 verifiable, 1 open): 422 otherwise.
+- One base order at a time: while one is active a second is refused (409, naming the open one; `tasks set-cap
+  --pricing base` on another task is refused too). An ended base
+  order is retired (by itself once full and drained, or `POST /admin/v1/tasks/<task_id>/retire`), which frees the
+  place.
+
+When a shard is exhausted its job completes: leases are refused `job_complete` and its view says `ended` once
+every slot is filled (refreshed from the ledger at every autoclose pass, so a slot a failed audit reopens shows
+again). Once it is also drained (every submission audited and settled), the order control ends the
+order and retires its task by itself (`corpus_autoclose`, every 600 s). Then create the next shard's order the
+same way.
+
+## 8. Not yet
 
 - Agentic environments (episodes, sandboxes) as order sources: the source is designed to take them; the
   suite-harness draw is the missing piece.

@@ -67,6 +67,12 @@ TAKEN, COOLING, BLACKLISTED, QUOTA, STALE = "taken", "cooling", "blacklisted", "
 # A task priced by auction (validator ``rl_auction``): no live offer on the env, or one over what it pays now.
 NO_ASK, ASK_ABOVE_PRICE = "no_ask", "ask_above_price"
 ASK_REPOST_S = 600.0                    # an offer lives an hour on the validator: reposted well before
+# A task priced by contract (``corpus.order_contracts``): a bid once per window (``bidding`` or ``topup``) while no
+# contract is held; ``not_contracted``: another task is looked for; ``exiting``: this hotkey is leaving the env.
+BIDDING, NOT_CONTRACTED, EXITING = "bidding", "not_contracted", "exiting"
+CONTRACT_WINDOW_PHASES = ("bidding", "topup")
+STANDING_REPOST_S = 600.0               # the standing offers: posted at start and this often
+STALE_ASK_WAIT_S = 1.0                  # a standing offer not newer than the last one kept (409): wait, no retry
 # An episode task the validator's sandbox fleet cannot host now (retry later) or at all (another task meanwhile).
 FLEET_UNAVAILABLE, TASK_UNSERVABLE = "fleet_unavailable", "task_unservable"
 FLEET_RETRY_S, UNSERVABLE_HOLD_S = 60.0, 3600.0
@@ -205,27 +211,73 @@ class HeldLease:
     nonce: str
     expires_at: float
     issued_at: float = 0.0
+    # A customer env's generation settings, from its task's contract (``max_new_tokens``, ``thinking``): no
+    # compiled profile names that env. None: the env's own profile entry.
+    env_settings: tuple[int, bool] | None = None
 
     @classmethod
     def from_wire(cls, body: Mapping[str, Any]) -> HeldLease:
+        settings = body.get("env_settings")
+        if settings is not None:
+            tokens, thinking = settings.get("max_new_tokens"), settings.get("thinking")
+            if (not isinstance(tokens, int) or isinstance(tokens, bool) or not 0 < tokens <= 1 << 20
+                    or not isinstance(thinking, bool)):
+                raise ValueError("a lease's env_settings are max_new_tokens (int) and thinking (bool)")
+            settings = (tokens, thinking)
         return cls(str(body["lease_id"]), str(body["environment"]), int(body["prompt_idx"]),
                    int(body["checkpoint"]), str(body["nonce"]), float(body["expires_at"]),
-                   float(body.get("issued_at", 0.0)))
+                   float(body.get("issued_at", 0.0)), settings)
 
     def to_wire(self) -> dict:
-        return {"lease_id": self.lease_id, "environment": self.environment, "prompt_idx": self.prompt_idx,
+        wire = {"lease_id": self.lease_id, "environment": self.environment, "prompt_idx": self.prompt_idx,
                 "checkpoint": self.checkpoint, "nonce": self.nonce, "expires_at": self.expires_at,
                 "issued_at": self.issued_at}
+        if self.env_settings is not None:
+            wire["env_settings"] = {"max_new_tokens": self.env_settings[0], "thinking": self.env_settings[1]}
+        return wire
+
+    def max_new_tokens(self) -> int:
+        from reliquary.constants import max_new_tokens_for_environment
+
+        return self.env_settings[0] if self.env_settings else max_new_tokens_for_environment(self.environment)
+
+    def thinking(self) -> bool:
+        from reliquary.constants import thinking_for_environment
+
+        return self.env_settings[1] if self.env_settings else thinking_for_environment(self.environment)
+
+
+async def withdraw_standing(transport, environment: str, micro_alpha_per_mtoken: int = 1) -> bool:
+    """Withdraw this hotkey's standing offer on ``rl|<environment>`` (capacity 0): it is leaving its contract on the
+    env, and an offer left standing would count as its bid in the market's next window (a top-up included). A post in
+    the same second as the last one kept (409) is sent again a second later. Whether it was taken."""
+    post = getattr(transport, "standing_ask", None)
+    if post is None:
+        return False
+    for attempt in range(2):
+        try:
+            await post(environment, max(1, int(micro_alpha_per_mtoken)), 0)
+        except RequestRefused as exc:
+            if (exc.status == 409 or exc.reason == "stale_ask") and not attempt:
+                await asyncio.sleep(STALE_ASK_WAIT_S)
+                continue
+            logger.warning("withdrawing the standing offer on rl|%s failed: %s", environment, exc.reason)
+            return False
+        logger.info("standing offer on rl|%s withdrawn: this hotkey is leaving its contract", environment)
+        return True
+    return False
 
 
 class RequestRefused(Exception):
     """A route answered with a refusal for the whole request. ``retryable``: 429/503/5xx or a transport error."""
 
     def __init__(self, reason: str, *, retryable: bool, retry_after: float | None = None,
-                 errors: Sequence[Mapping[str, Any]] = ()) -> None:
+                 errors: Sequence[Mapping[str, Any]] = (), status: int | None = None,
+                 detail: Mapping[str, Any] | None = None) -> None:
         super().__init__(reason)
         self.reason, self.retryable, self.retry_after = reason, retryable, retry_after
         self.errors = list(errors)                    # a malformed_request's field errors ({loc, type})
+        self.status, self.detail = status, dict(detail or {})
 
 
 @dataclass(frozen=True)
@@ -327,16 +379,18 @@ class HttpRlTransport:
         if response.status_code == 200:
             return response.json()
         errors: list = []
+        detail: dict = {}
         try:
             answer = response.json()
             reason = str(answer.get("reason") or response.status_code)
             errors = [e for e in answer.get("errors") or [] if isinstance(e, dict)]
+            detail = answer.get("detail") if isinstance(answer.get("detail"), dict) else {}
         except (ValueError, AttributeError):
             reason = str(response.status_code)
         retry_after = response.headers.get("Retry-After")
         raise RequestRefused(reason, retryable=response.status_code in (429, 503) or response.status_code >= 500,
                              retry_after=float(retry_after) if retry_after and retry_after.isdigit() else None,
-                             errors=errors)
+                             errors=errors, status=response.status_code, detail=detail)
 
     async def prompt_state(self, since: int, environment: str) -> dict:
         return await self._call("GET", f"{self._prefix}/prompts/state",
@@ -389,6 +443,19 @@ class HttpRlTransport:
                                     headers={**headers, "Content-Type": "application/json", "Content-Encoding": GZIP})
         return await self._call("POST", path, json=body, headers=headers)
 
+    async def customer_envs(self) -> list[str]:
+        """``GET /rl/customer-envs``: the task's customer envs, ``[]`` on a validator that serves none."""
+        try:
+            answer = await self._call("GET", f"{self._prefix}/customer-envs")
+        except RequestRefused as exc:
+            if exc.reason == "404":
+                return []
+            raise
+        from reliquary.customer_env.rl import register_customer_envs
+
+        # Known to this miner's registry from here: every later read of the env (rows, leases) is by its id.
+        return register_customer_envs(answer.get("environments") or ())
+
     async def episodes(self) -> dict:
         """``GET /rl/episodes``: the validator's episode envs (their blocks), ``{}`` when it serves none."""
         try:
@@ -419,6 +486,31 @@ class HttpRlTransport:
         body["signature"] = self._sign(build_rl_ask_binding(
             hotkey=self.hotkey, at=at, environment=environment, micro_alpha_per_mtoken=int(micro_alpha_per_mtoken),
             capacity=int(capacity), validator_hotkey=self.validator_hotkey, path=path))
+        return await self._call("POST", path, json=body)
+
+    async def standing_ask(self, environment: str, micro_alpha_per_mtoken: int, capacity: int) -> dict:
+        """``POST /rl/asks``: this hotkey's standing offer on the env's market (``rl|<env>``) of tasks priced by
+        contract; capacity 0 withdraws it."""
+        from reliquary.protocol.signatures import build_rl_standing_ask_binding
+
+        path = f"{self._prefix}/asks"
+        at = int(self._clock())
+        body = {"miner_hotkey": self.hotkey, "at": at, "environment": environment,
+                "micro_alpha_per_mtoken": int(micro_alpha_per_mtoken), "capacity": int(capacity)}
+        body["signature"] = self._sign(build_rl_standing_ask_binding(
+            hotkey=self.hotkey, at=at, environment=environment, micro_alpha_per_mtoken=int(micro_alpha_per_mtoken),
+            capacity=int(capacity), validator_hotkey=self.validator_hotkey, path=path))
+        return await self._call("POST", path, json=body)
+
+    async def exit(self, environment: str) -> dict:
+        """``POST /rl/exit``: leave this hotkey's contract on the env, with notice."""
+        from reliquary.protocol.signatures import build_rl_exit_binding
+
+        path = f"{self._prefix}/exit"
+        at = int(self._clock())
+        body = {"miner_hotkey": self.hotkey, "at": at, "environment": environment}
+        body["signature"] = self._sign(build_rl_exit_binding(
+            hotkey=self.hotkey, at=at, environment=environment, validator_hotkey=self.validator_hotkey, path=path))
         return await self._call("POST", path, json=body)
 
     async def forfeit(self, lease_id: str, reason: str | None = None) -> dict:
@@ -558,6 +650,10 @@ class AsyncMinerConfig:
     # A task priced by auction: env -> (micro-alpha per million matched tokens, groups held at once). The miner
     # posts these offers before leasing and every ``ASK_REPOST_S``; a validator without an auction ignores them.
     asks: Mapping[str, tuple[int, int]] = field(default_factory=dict)
+    # Also serve every customer env a task trains: its prompts and settings come from that task's controller
+    # (``/rl/customer-envs``, the lease's ``env_settings``), its rewards from the validator's reward host.
+    customer_envs: bool = False
+    customer_ask: tuple[int, int] | None = None   # the offer posted on each customer env (the bare ask)
 
     def __post_init__(self) -> None:
         if not self.environments:
@@ -592,6 +688,11 @@ class AsyncMiner:
         self.quota: int | None = None
         self._asked_at: dict[str, float] = {}           # env -> when its offer was last accepted
         self._asks_served = True                        # False once the validator says it runs no auction
+        self.auction_view: Mapping[str, Any] | None = None   # the task's view for this hotkey (its last quota)
+        self._bid_windows: dict[str, tuple] = {}        # contract env -> the window (phase, end) bid in
+        self._standing_at: float | None = None
+        self._standing_envs = set(config.asks)          # envs whose market takes standing offers (404 drops one)
+        self._exited: set[str] = set()                  # contract envs this hotkey is leaving: no lease asked there
         self.stats = {"leased": 0, "submitted": 0, "submit_failed": 0, "expired_unsent": 0, "recovered": 0,
                       "refused": {}, "verdicts": {}}
         self._attempts: dict[str, int] = {}
@@ -646,16 +747,43 @@ class AsyncMiner:
         elif expiry is not None and environment in self.planners:
             self.planners[environment].note_lease_expiry(expiry)
 
+    def _env_view(self, env: str) -> Mapping[str, Any]:
+        envs = (self.auction_view or {}).get("environments")
+        view = envs.get(env) if isinstance(envs, Mapping) else None
+        return view if isinstance(view, Mapping) else {}
+
+    def _contract_bid_due(self, env: str) -> bool | None:
+        """On an env priced by contract, whether its bid is due now: a window open this hotkey has not bid in,
+        holding no contract. None on any other env (its offers on a timer, as an auction's)."""
+        view = self._env_view(env)
+        if view.get("pricing") != "contract":
+            return None
+        window = (view.get("phase"), view.get("window_ends_at"))
+        return (view.get("phase") in CONTRACT_WINDOW_PHASES and view.get("contract") is None
+                and self._bid_windows.get(env) != window)
+
+    def _note_bid(self, env: str, view: Mapping[str, Any]) -> None:
+        if view.get("pricing") == "contract" and view.get("phase") in CONTRACT_WINDOW_PHASES:
+            self._bid_windows[env] = (view.get("phase"), view.get("window_ends_at"))
+
     async def post_asks(self, *, force: bool = False) -> int:
         """Post the offers that are due (or all, ``force``); the number accepted. A validator that runs no auction
-        (``not_auctioned``) is not asked again."""
+        (``not_auctioned``) is not asked again. On an env priced by contract, a bid once per window and never
+        outside one, ``force`` or not."""
         ask = getattr(self.transport, "ask", None)
         if not self.config.asks or ask is None or not self._asks_served:
             return 0
         now, accepted = self._clock(), 0
         for env, (price, capacity) in self.config.asks.items():
-            if not force and now - self._asked_at.get(env, -ASK_REPOST_S) < ASK_REPOST_S:
+            if env in self._exited:
+                continue                              # leaving its contract: never bid there again
+            due = self._contract_bid_due(env)
+            if due is False:
                 continue
+            if due is None and not force and now - self._asked_at.get(env, -ASK_REPOST_S) < ASK_REPOST_S:
+                continue
+            if due:
+                self._note_bid(env, self._env_view(env))
             try:
                 answer = await ask(env, int(price), int(capacity))
             except RequestRefused as exc:
@@ -663,19 +791,70 @@ class AsyncMiner:
                     logger.info("the validator prices this task without an auction: offers not posted")
                     self._asks_served = False
                     return accepted
-                logger.warning("offer on %s refused: %s", env, exc.reason)
+                if due and exc.retryable:
+                    self._bid_windows.pop(env, None)          # not taken: bid again at the next poll
+                why = exc.detail.get("why")
+                if why in ("window_closed", "contracted"):
+                    logger.info("offer on %s not taken: %s", env, why)    # no window open: no error
+                else:
+                    logger.warning("offer on %s refused: %s%s", env, exc.reason, f" ({why})" if why else "")
                 continue
             self._asked_at[env] = now
             accepted += 1
             view = answer.get("auction") or {}
+            self._note_bid(env, view)
             logger.info("offer on %s: %s micro-alpha/M x %d; price now %s, allowance %s", env, price, capacity,
                         view.get("price_alpha_per_mtoken"), view.get("allowance"))
         return accepted
 
+    async def post_standing(self) -> int:
+        """Post the standing offers (one per env's market, ``rl|<env>``) at start and every ``STANDING_REPOST_S``;
+        the number accepted. A market no contract task serves (404) is not posted again; a stale one (409) waits
+        ``STALE_ASK_WAIT_S`` and is not retried now."""
+        post = getattr(self.transport, "standing_ask", None)
+        now = self._clock()
+        if post is None or not self._standing_envs or (
+                self._standing_at is not None and now - self._standing_at < STANDING_REPOST_S):
+            return 0
+        self._standing_at, accepted = now, 0
+        for env in sorted(self._standing_envs):
+            price, capacity = self.config.asks[env]
+            try:
+                await post(env, int(price), int(capacity))
+            except RequestRefused as exc:
+                if exc.status == 404 or exc.reason == "404":
+                    logger.info("no task priced by contract serves rl|%s: no standing offer posted", env)
+                    self._standing_envs.discard(env)
+                elif exc.status == 409 or exc.reason == "stale_ask":
+                    await asyncio.sleep(STALE_ASK_WAIT_S)
+                else:
+                    logger.warning("standing offer on %s refused: %s", env, exc.reason)
+                continue
+            accepted += 1
+        return accepted
+
+    async def exit(self, environment: str) -> dict:
+        """Leave this hotkey's contract on ``environment`` with notice (``POST /rl/exit``): the validator's answer.
+        No lease is asked on it after."""
+        answer = await self.transport.exit(environment)
+        await self._leave(environment)
+        return answer
+
+    async def _leave(self, environment: str) -> None:
+        """No lease, bid nor standing offer on ``environment`` any more: this hotkey is leaving its contract."""
+        self._exited.add(environment)
+        self._standing_envs.discard(environment)
+        await withdraw_standing(self.transport, environment, self.config.asks.get(environment, (1, 0))[0])
+
     async def refresh_quota(self) -> None:
+        await self.post_standing()
         await self.post_asks()
         answer = await self.transport.quota()
         self.quota = int(answer["quota"])
+        if isinstance(answer.get("auction"), Mapping):
+            self.auction_view = answer["auction"]
+            if any(self._contract_bid_due(env) for env in self.config.asks):
+                await self.post_asks()            # a window opened: its bid now, not at the next poll
         self._note_expiries(answer)
         logger.info("rl miner: k=%s quota=%d open=%d queued=%d %s", self.loaded_version, self.quota,
                     len(self.open), len(self.queue), self.stats)
@@ -689,8 +868,10 @@ class AsyncMiner:
         cap = min(self.quota, self.config.max_open) - len(self.open)
         return max(0, min(cap, self.config.queue_groups - len(self.queue), self.config.lease_batch))
 
-    def _next_environment(self) -> str:
-        names = list(self.config.environments)
+    def _next_environment(self) -> str | None:
+        names = [n for n in self.config.environments if n not in self._exited]
+        if not names:
+            return None
         weights = self._env_weights() if self._env_weights is not None else None
         if weights and any(float(weights.get(n, 0.0)) > 0 for n in names):
             return self._rng.choices(names, [max(0.0, float(weights.get(n, 0.0))) for n in names])[0]
@@ -704,6 +885,8 @@ class AsyncMiner:
         if room <= 0:
             return 0
         environment = self._next_environment()
+        if environment is None:
+            return 0                                  # leaving every env's contract: nothing to lease here
         planner = self.planners[environment]
         prompts = planner.pick(room)
         if not prompts:
@@ -733,6 +916,8 @@ class AsyncMiner:
             planner.wait_for_outcome(lease.prompt_idx, lease.expires_at)
         for item in answer.get("refused", ()):
             self._note_refusal(planner, int(item["prompt_idx"]), str(item["reason"]))
+        if environment not in self._exited and any(str(i["reason"]) == EXITING for i in answer.get("refused", ())):
+            await self._leave(environment)
         self.stats["leased"] += len(granted)
         if granted:
             self._journal()
@@ -747,10 +932,15 @@ class AsyncMiner:
             planner.wait_for_outcome(prompt)          # a rival holds (prompt, k): its scan, or its expiry, comes
         elif reason in (COOLING, BLACKLISTED):
             planner.mark(prompt, reason)              # our table is behind: the next state poll catches up
-        elif reason in (QUOTA, FULL, ASK_ABOVE_PRICE):
-            self.quota = len(self.open)               # the validator counts fewer, or is full: wait for its next quota
-            if reason == FULL:
+        elif reason in (QUOTA, FULL, ASK_ABOVE_PRICE, BIDDING, EXITING):
+            # The validator counts fewer, is full or fenced, its window is open, or this hotkey is leaving the env:
+            # wait for its next quota (a window's bid goes with it).
+            self.quota = len(self.open)
+            if reason in (FULL, EXITING):
                 self.task_signal.set()
+        elif reason == NOT_CONTRACTED:
+            self.quota = len(self.open)               # no contract here: another task, or this one's top-up
+            self.task_signal.set()
         elif reason == NO_ASK:
             self._asked_at.clear()                    # the validator lost our offer (restart, expiry): repost now
             self.quota = len(self.open)
@@ -1276,20 +1466,18 @@ class VllmGroupGenerator:
         model_meta = None if generation is None else type("Meta", (), {"generation_config": generation})()
         self.eos_ids = sorted(resolve_eos_token_ids(model_meta, self.tokenizer))
 
-    def _prompt(self, environment: str, prompt_idx: int) -> list[int]:
-        from reliquary.constants import thinking_for_environment
+    def _prompt(self, lease: HeldLease) -> list[int]:
         from reliquary.environment import load_environment
         from reliquary.protocol.tokens import encode_prompt
 
-        env = self._envs.get(environment)
+        env = self._envs.get(lease.environment)
         if env is None:
-            env = self._envs[environment] = load_environment(environment)
-        problem = env.get_problem(prompt_idx)
-        return encode_prompt(self.tokenizer, problem["prompt"], thinking=thinking_for_environment(environment))
+            env = self._envs[lease.environment] = load_environment(lease.environment)
+        problem = env.get_problem(lease.prompt_idx)
+        return encode_prompt(self.tokenizer, problem["prompt"], thinking=lease.thinking(),
+                             system=problem.get("system") or None)
 
     def generate(self, leases: Sequence[HeldLease]) -> list[list[list[int]]]:
-        from reliquary.constants import max_new_tokens_for_environment
-
         from reliquary.protocol.rl_draw import lease_extra_args
 
         if self._engine is None:
@@ -1297,25 +1485,23 @@ class VllmGroupGenerator:
         # One engine call for the whole batch (leases x ROLLOUTS requests): each request carries its own lease's
         # draw (nonce, prompt, k, rollout index), read by request id in the runner-keyed processor.
         return self._engine.generate_batch(
-            [(self._prompt(lease.environment, lease.prompt_idx),
+            [(self._prompt(lease),
               [lease_extra_args(lease.nonce, lease.prompt_idx, lease.checkpoint, r) for r in range(ROLLOUTS)],
-              max_new_tokens_for_environment(lease.environment)) for lease in leases],
+              lease.max_new_tokens()) for lease in leases],
             eos_ids=self.eos_ids)
 
     def advance(self, leases: Sequence[HeldLease], budget_s: float) -> list[tuple[str, list[list[int]]]]:
         """Continuous batching: start ``leases`` in the running engine, step it for about ``budget_s``, return the
         groups that completed as ``(lease id, rollouts)``."""
-        from reliquary.constants import max_new_tokens_for_environment
-
         from reliquary.protocol.rl_draw import lease_extra_args
 
         if self._engine is None:
             raise RuntimeError("no weights loaded")
         for lease in leases:
             self._engine.add_group(
-                lease.lease_id, self._prompt(lease.environment, lease.prompt_idx),
+                lease.lease_id, self._prompt(lease),
                 [lease_extra_args(lease.nonce, lease.prompt_idx, lease.checkpoint, r) for r in range(ROLLOUTS)],
-                max_new_tokens_for_environment(lease.environment), eos_ids=self.eos_ids)
+                lease.max_new_tokens(), eos_ids=self.eos_ids)
         return self._engine.step_groups(budget_s)
 
     def abort(self) -> None:
@@ -1450,7 +1636,9 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
 
     from reliquary.miner.ckpt_sync import CheckpointSync
     from reliquary.miner.rl_pay_client import PayWeights
-    from reliquary.miner.rl_task_choice import ModelFingerprint, TaskChooser, fetch_tasks, mine_until_moved, task_prefix
+    from reliquary.miner.rl_task_choice import (
+        ModelFingerprint, TaskChooser, fetch_own_view, fetch_tasks, mine_until_moved, task_prefix,
+    )
     from reliquary.shared.ckpt_delta import load_anchor_shards
 
     model_files = Path(work_dir) / "model-files"     # the anchors' HF config and tokenizer (CheckpointSync)
@@ -1477,7 +1665,10 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                     work_dir=work_dir, note=share_setup))
                 stack.callback(sharing.cancel)
             chooser = TaskChooser(lambda: fetch_tasks(client, validator_url), served_envs=config.environments,
-                                  asks={env: price / 1e6 for env, (price, _) in config.asks.items()}, pinned=rl_task)
+                                  asks={env: price / 1e6 for env, (price, _) in config.asks.items()}, pinned=rl_task,
+                                  fetch_own=lambda task_id: fetch_own_view(client, validator_url,
+                                                                           wallet.hotkey.ss58_address, task_id),
+                                  customer_envs=config.customer_envs)
             task = await chooser.choose()
             logger.info("rl task: mining %s%s", task_prefix(task), " (pinned)" if rl_task else "")
         generator, first, engine_blocks, engine_model = None, True, None, ModelFingerprint()
@@ -1536,9 +1727,16 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                 engine_blocks = blocks
                 if chooser is not None:
                     chooser.adopt_model(task)
+            task_envs = tuple(config.environments)
+            if config.customer_envs and not dry_run:
+                from reliquary.customer_env.rl import ROWS_URL_ENV
+
+                # This task's customer envs: their rows come from its controller, read when first leased.
+                os.environ[ROWS_URL_ENV] = f"{validator_url.rstrip('/')}{prefix}"
+                task_envs += tuple(e for e in await transport.customer_envs() if e not in task_envs)
             sources = getattr(getattr(generator, "episodes", None), "sources", None) or {}
-            ranges = planner_ranges(config.environments, sources=sources, blocks=blocks, prompt_ranges=prompt_ranges)
-            planners = {name: PromptPlanner(name, ranges[name]) for name in config.environments}
+            ranges = planner_ranges(task_envs, sources=sources, blocks=blocks, prompt_ranges=prompt_ranges)
+            planners = {name: PromptPlanner(name, ranges[name]) for name in task_envs}
             state, loaded = None, None
             if first and initial_dir is not None:
                 state = load_anchor_shards(sorted(Path(initial_dir).glob("*.safetensors")))
@@ -1548,8 +1746,12 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                 generator.load_weights({}, 0)
                 loaded = 0
             task_config = config
+            if task_envs != config.environments:
+                added = {e: config.customer_ask for e in task_envs if e not in config.environments
+                         and config.customer_ask is not None}
+                task_config = dataclasses.replace(config, environments=task_envs, asks={**config.asks, **added})
             if task_dir is not None and config.state_dir:
-                task_config = dataclasses.replace(config, state_dir=str(Path(config.state_dir) / "tasks" / task))
+                task_config = dataclasses.replace(task_config, state_dir=str(Path(config.state_dir) / "tasks" / task))
             miner = AsyncMiner(task_config, transport=transport, generator=generator, planners=planners,
                                checkpoint_sync=sync, loaded_version=loaded, state=state, env_weights=weights)
             miner.model_check = engine_model.matches

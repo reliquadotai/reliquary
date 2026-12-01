@@ -679,3 +679,63 @@ def test_a_state_written_by_the_first_volume_price_keeps_its_deliveries(tmp_path
     assert len(entries) == 21 and entries[0][1] == "5A"
     assert [alpha for _, _, alpha in entries] == pytest.approx([0.3] * 21)
     assert again.params.alpha_of(again._volume_price(clock.now)) == pytest.approx(0.3)
+
+
+def test_an_unknown_audit_share_leaves_the_market_as_it_was():
+    from types import SimpleNamespace
+
+    reports = []
+    pace = SimpleNamespace(report=lambda job, **kw: reports.append(kw["q"]))
+
+    def unknown():
+        raise LookupError("no fresh snapshot")
+
+    auction = SimpleNamespace(_pace=pace, _q=unknown, _q_weight=unknown, _q_hint=0.2, _progress=None, _mean_tokens=1.0,
+                              _job="judged", _deadline=None, _allocation=None, _last_backlog=0, _unmet_at=None,
+                              _median_seconds=lambda: None)
+    TokenAuction._report(auction, 0.0, {})
+    assert reports == [] and auction._q_hint == 0.2
+    auction._q, auction._q_weight = (lambda: 0.3), (lambda: 1000)
+    TokenAuction._report(auction, 0.0, {})
+    assert reports == [0.3]
+
+
+# --- contract pricing ---------------------------------------------------------------------------------------------
+
+
+def test_contract_pricing_is_accepted():
+    from reliquary.corpus.token_auction import audit_cost_share, contract_window_seconds, pricing_mode
+
+    p = {"pricing": "contract", **price_params(1.0, 100.0, 1.0)}
+    assert pricing_mode(p) == "contract"
+    assert auction_params(p).ceiling == pytest.approx(1e-8)
+    assert contract_window_seconds(p) == 120
+    assert audit_cost_share(p, auction_params(p)) == 0.0
+    assert pricing_mode({}) is None and pricing_mode(None) is None
+
+
+def test_unknown_pricing_refused():
+    from reliquary.corpus.token_auction import pricing_mode
+
+    with pytest.raises(ValueError):
+        pricing_mode({"pricing": "dutch"})
+    with pytest.raises(ValueError):
+        auction_params({"pricing": "dutch", **price_params(1.0, 100.0, 1.0)})
+
+
+@pytest.mark.parametrize("value", [29, 3601, True, 1.5])
+def test_contract_window_is_bounded(value):
+    from reliquary.corpus.token_auction import contract_window_seconds
+
+    with pytest.raises(ValueError):
+        contract_window_seconds({"contract_window_seconds": value})
+    assert contract_window_seconds({"contract_window_seconds": 30}) == 30
+
+
+def test_audit_cost_is_a_pool_share():
+    from reliquary.corpus.token_auction import audit_cost_share
+
+    p = {"pricing": "contract", **price_params(1.0, 100.0, 1.0), "audit_cost_alpha_per_mtoken": 50.0}
+    assert audit_cost_share(p, auction_params(p)) == pytest.approx(50.0 / 1e6 / 100.0)
+    with pytest.raises(ValueError):
+        audit_cost_share({**p, "audit_cost_alpha_per_mtoken": -1}, auction_params(p))

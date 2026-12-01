@@ -65,9 +65,10 @@ _JOB_FIELDS = (
 # predates it refuses a manifest carrying it (unknown field): miners and
 # validators of a job with ``prompt_start > 0`` need a build that knows it.
 _OPTIONAL_JOB_FIELDS = ("prompt_start", "seed", "submit", "episode", "judge", "max_prompt_tokens")
-# The longest prompt a job may declare it holds (``max_prompt_tokens``): a long-context job's miners size their
-# engine to it; the wire bounds a completion at the same.
+# Miners size their engine to this allowance plus the completion budget. A single-turn draw can
+# use the remainder of its audit item's sequence for the prompt.
 MAX_JOB_PROMPT_TOKENS = 131072
+MAX_DRAWN_SEQUENCE_TOKENS = 262144
 # A forced-draw job's judge (``corpus.eval_draw.judge``): how far a sample may stray from its draw.
 _JUDGE_FIELDS = ("floor_rate", "grace", "gap_tolerance", "terminal_gap", "edge_margin")
 MIN_JUDGE_FLOOR_RATE = 0.5
@@ -138,10 +139,15 @@ SWE_PACKAGE = "reliquary-swe"
 # (`agentic_swe.sandbox_support_refusal`): naming one here only lets a manifest carry it.
 # The environment catalog's ``bridged`` packages (``reliquary.env_catalog``).
 BRIDGED_EVAL_PACKAGES = frozenset(name for name, env in ENV_CATALOG.items() if env.bridged)
-EPISODE_ENV_PACKAGES = frozenset({SWE_PACKAGE, SUITE_PACKAGE}) | BRIDGED_EVAL_PACKAGES
+# A customer's agentic version (docs/design/2026-11-29-agentic-customer-envs.md): its package is never installed
+# here. The episode names it in `episode.customer` ({env_id, tasks_sha256, image}); its tasks are read from its
+# frozen files (`customer_env.episode_source`), the gateway serves it as the env "customer" at the split
+# `<account>/<name>@<sha256>`, and `episode.env.version` is the sha256 of its tasks.
+CUSTOMER_PACKAGE = "customer"
+EPISODE_ENV_PACKAGES = frozenset({SWE_PACKAGE, SUITE_PACKAGE, CUSTOMER_PACKAGE}) | BRIDGED_EVAL_PACKAGES
 EPISODE_HARNESSES = frozenset({"bash", SUITE_HARNESS})
 # The packages each harness runs: never mixed.
-_HARNESS_PACKAGES = {"bash": frozenset({SWE_PACKAGE}) | BRIDGED_EVAL_PACKAGES,
+_HARNESS_PACKAGES = {"bash": frozenset({SWE_PACKAGE, CUSTOMER_PACKAGE}) | BRIDGED_EVAL_PACKAGES,
                      SUITE_HARNESS: frozenset({SUITE_PACKAGE})}
 _EPISODE_FIELDS = ("env", "harness", "renderer", "verifiers", "max_turns",
                    "max_tokens_per_turn", "max_total_tokens", "replay_fraction_failed")
@@ -160,11 +166,12 @@ _RENDERER_RE = re.compile(r"\Arenderers:[a-z0-9.]+@\d+\.\d+\.\d+\Z")
 EXECUTION_REPLAY = "replay"
 EXECUTION_SIGNED_SANDBOX = "signed_sandbox"
 EXECUTIONS = frozenset({EXECUTION_REPLAY, EXECUTION_SIGNED_SANDBOX})
-_EPISODE_OPTIONAL_FIELDS = ("execution", "sandbox", "harness_spec", "bridge", "profile",
+_EPISODE_OPTIONAL_FIELDS = ("execution", "sandbox", "harness_spec", "bridge", "customer", "profile",
                             "limit_cut_fails")
 # `bridge` (a bridged eval env's only, so every other manifest hashes as before): the
 # options the gateway serves the env with and the digest of its image lock.
 _BRIDGE_FIELDS = ("options", "image_lock_sha256")
+_CUSTOMER_FIELDS = ("env_id", "tasks_sha256", "image")
 # `harness_spec` (written only when set, so every manifest that predates it hashes
 # byte-identically): the reliquary-harness spec the bash harness renders with, pinned by
 # digest. Absent, the compatibility harness bash-vf-b2e4e81@1. The binaries check it
@@ -259,6 +266,9 @@ _SANDBOX_TOOL_SETS = (["bash"], ["bash", "edit"])
 # record 0's env_package for an env served through the verifiers bridge:
 # `<distribution>==<version>+g<first 16 hex of the code digest>.vfb<bridge version>`.
 _ENV_PACKAGE_SUFFIX_RE = re.compile(r"\A[^=+\s]+\+g[0-9a-f]{16}\.vfb[1-9][0-9]*\Z")
+# record 0's env_package for a customer version: the gateway entry's distribution,
+# `<distribution>==<version>+g<first 16 hex of the code digest>` (one value for every version).
+_CUSTOMER_ENV_PACKAGE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*==[^=+\s]+\+g[0-9a-f]{16}\Z")
 
 
 class JobError(ValueError):
@@ -338,12 +348,15 @@ def judge_field(partial: Mapping[str, Any]) -> dict[str, Any] | None:
     return None if judge == DEFAULT_DRAW_JUDGE else judge.to_contract()
 
 
-def _max_prompt_tokens(raw) -> int | None:
+def _max_prompt_tokens(raw, sampling: Sampling) -> int | None:
     if "max_prompt_tokens" not in raw:
         return None
     value = _positive_int(raw, "max_prompt_tokens")
-    if value > MAX_JOB_PROMPT_TOKENS:
-        raise JobError(f"max_prompt_tokens must be at most {MAX_JOB_PROMPT_TOKENS}, got {value}")
+    limit = MAX_JOB_PROMPT_TOKENS
+    if sampling.draw is not None and "episode" not in raw:
+        limit = MAX_DRAWN_SEQUENCE_TOKENS - sampling.max_new_tokens
+    if value > limit:
+        raise JobError(f"max_prompt_tokens must be at most {limit} for this job, got {value}")
     return value
 
 
@@ -452,6 +465,8 @@ class EpisodeSpec:
     harness_spec: Mapping[str, str] | None = None
     # A bridged eval env's {"options", "image_lock_sha256"}; None for reliquary-swe and suites.
     bridge: Mapping[str, Any] | None = None
+    # A customer version's {"env_id", "tasks_sha256", "image"} (package "customer"); None otherwise.
+    customer: Mapping[str, str] | None = None
     # An `EPISODE_PROFILES` name; None: the default ceilings.
     profile: str | None = None
     # An eval episode that states its limits directly (no profile): a run cut by a model limit
@@ -464,7 +479,12 @@ class EpisodeSpec:
 
     @property
     def is_bridged(self) -> bool:
-        return self.bridge is not None
+        """Its tasks come from a source other than reliquary-swe's (a bridged env, a customer version)."""
+        return self.bridge is not None or self.customer is not None
+
+    @property
+    def is_customer(self) -> bool:
+        return self.customer is not None
 
     def to_contract(self) -> dict[str, Any]:
         if self.is_suite:
@@ -485,6 +505,8 @@ class EpisodeSpec:
         if self.bridge is not None:
             contract["bridge"] = {"options": dict(self.bridge["options"]),
                                   "image_lock_sha256": self.bridge["image_lock_sha256"]}
+        if self.customer is not None:
+            contract["customer"] = dict(self.customer)
         if self.profile is not None:
             contract["profile"] = self.profile
         if self.limit_cut_fails:
@@ -718,7 +740,11 @@ def _parse_sandbox(raw: Any, package: str, cpu_ceiling: int | None = None) -> Sa
     if raw["env"] != package:
         raise JobError(f"episode.sandbox.env must be the episode's package {package!r}")
     env_package = raw["env_package"]
-    if (not isinstance(env_package, str) or not env_package.startswith(f"{package}==")
+    if package == CUSTOMER_PACKAGE:
+        if not isinstance(env_package, str) or not _CUSTOMER_ENV_PACKAGE_RE.match(env_package):
+            raise JobError("episode.sandbox.env_package must read '<distribution>==<version>+g<16 hex>', "
+                           "the customer entry's env_package record 0 carries")
+    elif (not isinstance(env_package, str) or not env_package.startswith(f"{package}==")
             or not _ENV_PACKAGE_SUFFIX_RE.match(env_package[len(package) + 2:])):
         raise JobError("episode.sandbox.env_package must read "
                        "'<package>==<version>+g<16 hex>.vfb<bridge version>', "
@@ -779,7 +805,11 @@ def _parse_episode(raw: Any, eval_job: bool = False) -> EpisodeSpec:
     env = _fields(raw["env"], _EPISODE_ENV_FIELDS, "episode.env")
     if not isinstance(env["package"], str) or env["package"] not in EPISODE_ENV_PACKAGES:
         raise JobError(f"episode.env.package must be one of {sorted(EPISODE_ENV_PACKAGES)}")
-    if not isinstance(env["version"], str) or not _COMMIT_RE.match(env["version"]):
+    customer_episode = env["package"] == CUSTOMER_PACKAGE
+    if customer_episode:
+        if not isinstance(env["version"], str) or not _SHA256_RE.match(env["version"]):
+            raise JobError("episode.env.version of a customer version is the sha256 of its tasks")
+    elif not isinstance(env["version"], str) or not _COMMIT_RE.match(env["version"]):
         raise JobError("episode.env.version must be the environment repository's 40-hex commit")
     _check_split(env["split"], eval_job)
     if raw["harness"] not in EPISODE_HARNESSES:
@@ -829,6 +859,15 @@ def _parse_episode(raw: Any, eval_job: bool = False) -> EpisodeSpec:
         bridge = _parse_bridge(raw["bridge"])
     elif "bridge" in raw:
         raise JobError(f"episode.bridge is only for {sorted(BRIDGED_EVAL_PACKAGES)}")
+    customer = None
+    if customer_episode:
+        if not eval_job or execution != EXECUTION_SIGNED_SANDBOX:
+            raise JobError("a customer version runs only in an eval job on the signed sandbox")
+        if "customer" not in raw:
+            raise JobError("an episode on a customer version needs episode.customer")
+        customer = _parse_customer(raw["customer"], env["split"], env["version"])
+    elif "customer" in raw:
+        raise JobError(f"episode.customer is only for package {CUSTOMER_PACKAGE!r}")
     episode = EpisodeSpec(
         env=EpisodeEnv(package=env["package"], version=env["version"], split=env["split"],
                        num_images=_bounded_int(env, "num_images", 1, 1000, "episode.env")),
@@ -837,7 +876,7 @@ def _parse_episode(raw: Any, eval_job: bool = False) -> EpisodeSpec:
         max_tokens_per_turn=_bounded_int(raw, "max_tokens_per_turn", 1, max_total, "episode"),
         max_total_tokens=max_total,
         replay_fraction_failed=float(fraction),
-        execution=execution, sandbox=sandbox, harness_spec=harness_spec, bridge=bridge,
+        execution=execution, sandbox=sandbox, harness_spec=harness_spec, bridge=bridge, customer=customer,
         profile=raw.get("profile"), limit_cut_fails=direct,
     )
     if profile is not None:
@@ -929,6 +968,28 @@ def _parse_bridge(raw: Any) -> dict[str, Any]:
     if not isinstance(lock, str) or not _SHA256_RE.match(lock):
         raise JobError("episode.bridge.image_lock_sha256 must be a 64-hex sha256")
     return {"options": dict(options), "image_lock_sha256": lock}
+
+
+def _parse_customer(raw: Any, split: Any, version: Any) -> dict[str, str]:
+    """`episode.customer`: the version, its tasks' sha256 (`episode.env.version`) and its image; the split is the
+    version as the gateway names it."""
+    from reliquary.customer_env import parse_env_id
+
+    raw = _fields(raw, _CUSTOMER_FIELDS, "episode.customer")
+    try:
+        env = parse_env_id(raw["env_id"])
+    except ValueError as exc:
+        raise JobError(f"episode.customer.env_id: {exc}") from None
+    if split != f"{env.account}/{env.name}@{env.sha256}":
+        raise JobError("episode.env.split of a customer version is <account>/<name>@<sha256> of its env_id")
+    if raw["tasks_sha256"] != version:
+        raise JobError("episode.customer.tasks_sha256 must be episode.env.version")
+    image = raw["image"]
+    # None: a Harbor version, whose tasks each name their own image (pinned in its frozen tasks).
+    if image is not None and (not isinstance(image, str) or not image.startswith("registry.reliqua.ai/customer-envs/")
+                              or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", image)):
+        raise JobError("episode.customer.image must be the version's image in our customer registry, or null")
+    return {name: raw[name] for name in _CUSTOMER_FIELDS}
 
 
 def parse_harness_spec(raw: Any, where: str) -> dict[str, str]:
@@ -1034,6 +1095,7 @@ def parse_job(raw: Mapping[str, Any]) -> JobSpec:
         raise JobError(f"deadline_round must be a non-negative round or null, got {deadline_round!r}")
 
     prompt_source = _text(raw, "prompt_source")
+    sampling = _parse_sampling(raw["sampling"])
     job = JobSpec(
         job_id=job_id,
         checkpoint_repo=_text(raw, "checkpoint_repo"),
@@ -1043,7 +1105,7 @@ def parse_job(raw: Mapping[str, Any]) -> JobSpec:
         prompt_count=_positive_int(raw, "prompt_count"),
         renderer_id=_text(raw, "renderer_id"),
         eos_token_id=_non_negative_int(raw, "eos_token_id"),
-        sampling=_parse_sampling(raw["sampling"]),
+        sampling=sampling,
         slots_per_prompt=_positive_int(raw, "slots_per_prompt"),
         filter=_parse_filter(raw["filter"]),
         prompt_order=prompt_order,
@@ -1053,7 +1115,7 @@ def parse_job(raw: Mapping[str, Any]) -> JobSpec:
         ),
         seed=_non_negative_int(raw, "seed") if "seed" in raw else None,
         submit=_submit(raw),
-        max_prompt_tokens=_max_prompt_tokens(raw),
+        max_prompt_tokens=_max_prompt_tokens(raw, sampling),
         judge=_judge(raw),
         episode=(_parse_episode(raw["episode"], is_eval_source(prompt_source))
                  if "episode" in raw else None),

@@ -83,13 +83,20 @@ TAKEN, COOLING, BLACKLISTED, QUOTA, STALE, BANNED = "taken", "cooling", "blackli
 # An auctioned task: no live offer on the env, or an offer above what the env pays now (repost lower).
 NO_ASK, ASK_ABOVE_PRICE = "no_ask", "ask_above_price"
 FULL = "full"     # the global cap: buffered groups reached ``max_pending_groups``
-REFUSALS = frozenset({TAKEN, COOLING, BLACKLISTED, QUOTA, STALE, BANNED, FULL, NO_ASK, ASK_ABOVE_PRICE})
+# A task priced by contract (``corpus.order_contracts``): its window is open, the hotkey holds no contract, it is
+# leaving one, or the window it bid in has closed.
+BIDDING, NOT_CONTRACTED, EXITING, WINDOW_CLOSED = "bidding", "not_contracted", "exiting", "window_closed"
+REFUSALS = frozenset({TAKEN, COOLING, BLACKLISTED, QUOTA, STALE, BANNED, FULL, NO_ASK, ASK_ABOVE_PRICE,
+                      BIDDING, NOT_CONTRACTED, EXITING, WINDOW_CLOSED})
 # ``corpus.token_auction``'s refusals as lease answers: an allowance used, or the env's budget out, is ``full``.
-AUCTION_REFUSALS = {"no_ask": NO_ASK, "ask_above_price": ASK_ABOVE_PRICE, "allowance_full": FULL}
+AUCTION_REFUSALS = {"no_ask": NO_ASK, "ask_above_price": ASK_ABOVE_PRICE, "allowance_full": FULL,
+                    BIDDING: BIDDING, NOT_CONTRACTED: NOT_CONTRACTED, EXITING: EXITING,
+                    WINDOW_CLOSED: WINDOW_CLOSED}
 OPEN, SUBMITTED, EXPIRED, RELEASED = "open", "submitted", "expired", "released"
 # Why a lease closed without a submission (``rl_leases.cause``): charged ones, then released ones.
 EXPIRED_CAUSE, FORFEITED, BOX_FAILED_OVER_BUDGET = "expired", "forfeited", "box_failed_over_budget"
 BOX_FAILED = "box_failed"                # a released cause the gateway can also give for the agent's own doing
+ORDER_DRAIN = "order_drain"              # the controller ended the order; never a miner miss or sandbox failure
 DAY_S = 86_400.0
 IN_ZONE, TOO_EASY, TOO_HARD, TRUNCATED = "in_zone", "too_easy", "too_hard", "truncated"
 VERDICTS = frozenset({IN_ZONE, TOO_EASY, TOO_HARD, TRUNCATED})
@@ -184,9 +191,16 @@ class Lease:
 
     def to_public(self) -> dict:
         """What the holder is told (the holder's own lease: no other lease is ever listed)."""
-        return {"lease_id": self.lease_id, "environment": self.environment, "prompt_idx": self.prompt_idx,
-                "checkpoint": self.checkpoint, "nonce": self.nonce, "issued_at": self.issued_at,
-                "expires_at": self.expires_at}
+        public = {"lease_id": self.lease_id, "environment": self.environment, "prompt_idx": self.prompt_idx,
+                  "checkpoint": self.checkpoint, "nonce": self.nonce, "issued_at": self.issued_at,
+                  "expires_at": self.expires_at}
+        if self.environment.startswith("customer:"):
+            # No compiled profile names a customer env: the miner renders and caps it by this task's contract.
+            from reliquary.constants import max_new_tokens_for_environment, thinking_for_environment
+
+            public["env_settings"] = {"max_new_tokens": int(max_new_tokens_for_environment(self.environment)),
+                                      "thinking": bool(thinking_for_environment(self.environment))}
+        return public
 
 
 @dataclass(frozen=True)
@@ -551,7 +565,13 @@ class LeaseBook:
     def _close_unsubmitted(self, lease: Lease, now: float, charged: str) -> str:
         """Close an open lease that will not be submitted: released when the sandbox side verifiably failed it (no
         quota cut, no scan), charged as its expiry otherwise. Returns its new state."""
-        failure = self._verified_failure(lease)
+        meta = dict(self.db.execute("SELECT key,value FROM rl_lease_meta WHERE key IN "
+                                    "('training_runtime_id','training_trainer_quiesced','training_registry_stop','training_limit_stop')"))
+        cancelled = (meta.get("training_runtime_id")
+                     and meta.get("training_trainer_quiesced") == meta["training_runtime_id"]
+                     and (meta.get("training_registry_stop") or meta.get("training_limit_stop")))
+        failure = ((ORDER_DRAIN, "order closed after trainer quiescence") if cancelled
+                   else self._verified_failure(lease))
         if failure is not None and failure[0] == BOX_FAILED:
             used = self.db.execute("SELECT COUNT(*) FROM rl_leases WHERE hotkey=? AND state=? AND cause=? AND "
                                    "closed_at>?", (lease.hotkey, RELEASED, BOX_FAILED, now - DAY_S)).fetchone()[0]
@@ -596,6 +616,35 @@ class LeaseBook:
         now = float(self.clock()) if now is None else now
         with self._txn():
             return self._expire(now)
+
+    def release_for_order_drain(self, *, runtime_id: str, now: float | None = None) -> int:
+        """After the controller's grace period, release a sealed order's unsubmitted leases without penalty.
+
+        The caller measures the grace with its own monotonic clock. Submissions already held for grading keep
+        their leases until their real outcome is recorded; no client-supplied timestamp ends another's work.
+        """
+        now = float(self.clock()) if now is None else float(now)
+        if not math.isfinite(now):
+            raise ValueError("invalid order drainage time")
+        with self._txn():
+            meta = dict(self.db.execute("SELECT key,value FROM rl_lease_meta"))
+            if (not isinstance(runtime_id, str) or not runtime_id
+                    or meta.get("training_runtime_id") != runtime_id
+                    or meta.get("training_trainer_quiesced") != runtime_id
+                    or not (meta.get("training_registry_stop") or meta.get("training_limit_stop"))):
+                raise ValueError("order drainage is not authorized for this runtime")
+            rows = self.db.execute(f"SELECT {_COLUMNS} FROM rl_leases WHERE state=?", (OPEN,)).fetchall()
+            released = 0
+            for row in rows:
+                lease = self._lease(row)
+                if lease.lease_id in self._submitting:
+                    continue
+                self.db.execute("UPDATE rl_leases SET state=?,closed_at=?,cause=? WHERE lease_id=? AND state=?",
+                                (RELEASED, now, ORDER_DRAIN, lease.lease_id, OPEN))
+                if self.quota is not None:
+                    self.quota.record_release(lease.hotkey, lease, now=now)
+                released += 1
+            return released
 
     def grant(self, requests: list[LeaseRequest], now: float | None = None) -> list[LeaseAnswer]:
         """Resolve one interval's requests together. Raises ValueError if any request is malformed. A banned hotkey,
@@ -787,10 +836,10 @@ class LeaseBook:
                 self._submitting[lease_id] = left
 
     def submit(self, lease_id: str, hotkey: str, *, in_zone: bool, delivered: bool = True,
-               now: float | None = None) -> Lease:
+               now: float | None = None, tokens: int | None = None) -> Lease:
         """End a lease by its submission (whatever its outcome). Closes its (env, prompt, k) and frees its quota
         slot (credited only when paid: ``credit``); ``delivered=False`` (a group refused for integrity: no work)
-        halves the quota.
+        halves the quota. ``tokens``: the group's (a contract's reliability counts them).
         LookupError: unknown, already ended or expired; PermissionError: another hotkey's lease, or a banned
         hotkey."""
         now = float(self.clock()) if now is None else now
@@ -802,7 +851,8 @@ class LeaseBook:
                 if self.auctions is not None:
                     if delivered:
                         _, offer = self._terms(lease_id)
-                        self.auctions.delivered(lease.environment, hotkey, now - lease.issued_at, offer)
+                        self.auctions.delivered(lease.environment, hotkey, now - lease.issued_at, offer,
+                                                tokens=tokens)
                     else:
                         self._charge_miss(lease, now)
                 elif delivered:
@@ -1030,7 +1080,7 @@ class LeaseCollector:
 
 __all__ = [
     "BANNED", "BLACKLISTED", "BOX_FAILED", "BOX_FAILED_OVER_BUDGET", "COMMIT_DOMAIN", "COOLDOWN", "COOLING", "EXPIRED", "EXPIRED_CAUSE", "FORFEITED", "FULL", "IN_ZONE", "NONCE_DOMAIN", "OPEN", "QUOTA",
-    "VALIDATOR_UNAVAILABLE", "NO_ASK", "ASK_ABOVE_PRICE", "AUCTION_REFUSALS",
+    "VALIDATOR_UNAVAILABLE", "ORDER_DRAIN", "NO_ASK", "ASK_ABOVE_PRICE", "AUCTION_REFUSALS",
     "REFUSALS", "RELEASED", "SECRET_REVEAL_LAG", "STALE", "SUBMITTED", "TAKEN", "TOO_EASY", "TOO_HARD", "TRUNCATED", "VERDICTS",
     "Lease", "LeaseAnswer", "LeaseBook", "LeaseBookConfig", "LeaseCollector", "LeaseRequest", "Scan",
     "classify_group", "lease_expiry_s", "lease_nonce", "secret_commitment", "verify_reveal",

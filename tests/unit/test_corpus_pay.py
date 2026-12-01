@@ -194,19 +194,68 @@ def test_an_unreadable_bucket_keeps_the_last_history():
 # -- the chain ----------------------------------------------------------------------
 
 
-def test_the_subnet_pool_price_is_tao_in_over_alpha_in(monkeypatch):
+class EmissionChain:
+    def __init__(self, weights):
+        self.substrate = self
+        self.weights = weights
+        self.legacy_reads = 0
+
+    async def get_chain_finalised_head(self):
+        return "finalized"
+
+    async def subnet(self, netuid, *, block_hash):
+        assert (netuid, block_hash) == (81, "finalized")
+        return SimpleNamespace(alpha_out_emission=SimpleNamespace(rao=1_000_000_000),
+                               tao_in=2_000.0, alpha_in=400_000.0)
+
+    async def query_subtensor(self, name, *, params=None, block_hash):
+        assert block_hash == "finalized"
+        if name == "SubnetOwnerCut":
+            assert params is None
+            self.legacy_reads += 1
+            return SimpleNamespace(value=11796)
+        assert (name, params) == ("SubnetEmissionWeights", [81])
+        if isinstance(self.weights, Exception):
+            raise self.weights
+        return SimpleNamespace(value=self.weights)
+
+
+def test_split_leaves_gamma_out_of_miner_pay_and_reads_pool_at_same_head():
     from reliquary.infrastructure import chain
 
-    class Subtensor:
-        async def subnet(self, netuid):
-            return SimpleNamespace(alpha_out_emission=1.0, tao_in=2_000.0, alpha_in=400_000.0)
-
-        async def query_subtensor(self, name):
-            return SimpleNamespace(value=11796)  # 18 %
-
-    read = asyncio.run(chain.subnet_pool(Subtensor()))
+    one = 2**64 - 1
+    # The omitted 8% is Gamma, included in the denominator.
+    weights = tuple(one * pct // 100 for pct in (0, 0, 18, 41, 33))
+    source = EmissionChain(weights)
+    read = asyncio.run(chain.subnet_pool(source))
     assert read["alpha_price_tao"] == pytest.approx(0.005)
-    assert read["miner_alpha_per_block"] == pytest.approx(0.41, rel=1e-3)
+    assert read["owner_cut"] == weights[2] / one
+    assert read["miner_alpha_per_block"] == weights[4] / one
+    assert asyncio.run(chain.miner_alpha_per_block(source))["miner_alpha_per_block"] == read["miner_alpha_per_block"]
+    assert source.legacy_reads == 0
+
+
+def test_only_runtime_without_split_uses_historical_owner_cut():
+    from async_substrate_interface.errors import StorageFunctionNotFound
+    from reliquary.infrastructure import chain
+
+    source = EmissionChain(StorageFunctionNotFound("SubnetEmissionWeights"))
+    read = asyncio.run(chain.miner_alpha_per_block(source))
+    assert read["miner_alpha_per_block"] == (65535 - 11796) / (2 * 65535)
+    assert source.legacy_reads == 1
+
+
+@pytest.mark.parametrize("weights,error", [
+    (ConnectionError("unavailable"), ConnectionError), (None, ValueError),
+    ((1, 2), ValueError), ((0, 0, 0, 1, 2**64), ValueError), ((0, 0, 0, 1, 0.5), ValueError),
+])
+def test_split_read_failure_does_not_invent_a_legacy_rate(weights, error):
+    from reliquary.infrastructure import chain
+
+    source = EmissionChain(weights)
+    with pytest.raises(error):
+        asyncio.run(chain.subnet_pool(source))
+    assert source.legacy_reads == 0
 
 
 def test_an_unreadable_chain_gives_nulls_never_an_error():

@@ -32,6 +32,7 @@ from reliquary.admin.auth import (
     TIMESTAMP_HEADER,
     HmacVerifier,
 )
+from reliquary.corpus.job import JOB_ID_RE, MAX_DRAWN_SEQUENCE_TOKENS, MAX_JOB_PROMPT_TOKENS
 
 from reliquary.sandbox.evaluation_engagements import EvaluationSessionRequest
 
@@ -79,6 +80,12 @@ async def _read_subnet_pool() -> dict:
         return await subnet_pool(subtensor)
     finally:
         await close_subtensor(subtensor)
+
+
+async def _ensure_token_weight(checkpoint: str, *, estimate) -> float:
+    from reliquary.infrastructure.task_registry_store import ensure_token_weight
+
+    return await ensure_token_weight(checkpoint, estimate=estimate)
 
 
 async def _fetch_tao_usd() -> float:
@@ -171,7 +178,7 @@ class CreateJob(BaseModel):
     draw: Literal["gumbel_max"] | None = None
     judge: dict[str, float | int] | None = Field(default=None, max_length=8)
     # A long-context order: its longest prompt in tokens (miners size their engine to it).
-    max_prompt_tokens: int | None = Field(default=None, gt=0, le=131072)
+    max_prompt_tokens: int | None = Field(default=None, gt=0, le=MAX_DRAWN_SEQUENCE_TOKENS)
     # A forced-draw order without a qualification pins its model here (``orders.models``): the full revision.
     revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     # A reviewed contract can be pinned before the first durable write.
@@ -183,6 +190,13 @@ class CreateJob(BaseModel):
     # A forced-draw eval order on a SWE or bridged (TMax) set: the manifest's signed-sandbox
     # `episode` that plays its references (as `jobs create --episode-file`).
     episode: dict[str, Any] | None = None
+    # The base order (``corpus.base_order``): a pinned forced-draw generation order on a base stock shard, created
+    # priced base (cap 0, no ceiling, audited at its leases' q). Only it may draw from such a shard.
+    pricing: Literal["base"] | None = None
+
+
+def is_base_order(body: "CreateJob") -> bool:
+    return body.pricing == "base"
 
 
 class OrderSampling(BaseModel):
@@ -438,6 +452,23 @@ def cap_limits(pool_max: float, *, drained_tasks=frozenset()) -> Callable[[Mappi
     return guard
 
 
+def cap_room(entries: Mapping, task_id: str, pool_max: float, *,
+             drained_tasks=frozenset()) -> tuple[float, str]:
+    """The largest cap the active corpus task ``task_id`` can hold, every other entry as it is, and the bound
+    that sets it: ``declared`` (declared caps within 1.0, retired ones included, as ``validate_registry``
+    counts them) or ``pool`` (``cap_limits``'s paying corpus caps within ``pool_max``). ``cap_limits``'s
+    paying total within 1.0 never binds first: paying caps are a part of the declared ones."""
+    from reliquary.shared.task_registry import MECHANISM_CORPUS_GENERATION
+
+    others = [e for key, e in entries.items() if key != task_id]
+    declared = 1.0 - sum(float(e.params.get("cap") or 0.0) for e in others)
+    pool = float(pool_max) - sum(
+        float(e.params.get("cap") or 0.0) for e in others
+        if e.mechanism == MECHANISM_CORPUS_GENERATION
+        and (e.status == "active" or e.task_id not in drained_tasks))
+    return (max(0.0, declared), "declared") if declared <= pool else (max(0.0, pool), "pool")
+
+
 def _public_executor(document: Mapping) -> dict:
     return {k: v for k, v in document.items() if k != "token_sha256"}
 
@@ -474,7 +505,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                      model_facts=None, evaluation_sessions=None, pin_model=None,
                      upload_tokenizer=None, subnet_pool=None, tao_usd=None,
                      sandbox_machine_prefix: str | None = None, sandbox_machines=None,
-                     order_sessions=None, rl_spend_reader=None, training_outputs_store=None) -> FastAPI:
+                     order_sessions=None, training_runtime_store=None, rl_spend_reader=None,
+                     pod_checkpoint_store=None, customer_envs=None, token_weight_config=None,
+                     token_weight_parameter_count=None, training_outputs_store=None) -> FastAPI:
     """The admin app. ``deliveries`` is the platform bucket's sink (None turns
     the export and grade routes off); ``records`` the subnet's record store;
     ``eval_store`` the subnet bucket holding the eval sets' grading files; ``order_sessions``
@@ -484,7 +517,15 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     (async, USD per TAO) convert an order's USD token ceiling. ``sandbox_machine_prefix``
     turns on the sandbox machine routes for the machines named with it (the platform's rented
     gateways) and only those; ``sandbox_machines`` is the machine directory (``sandbox_store``).
-    ``rl_spend_reader(run)``: a training task's spend summary or None (default: ``rl_spend.read_spend``)."""
+    ``training_runtime_store`` or the private ``RELIQUARY_TRAINING_RUNTIME_ROOT`` supplies verified local
+    runtime observations and immutable final usage/checkpoint reads. Paid admission stays closed.
+    ``rl_spend_reader(run)`` returns a training task's spend summary or None (default: ``rl_spend.read_spend``).
+    ``pod_checkpoint_store`` holds the final models of orders run on rented pods (default: the private bucket).
+    ``customer_envs`` (``customer_env.admin.CustomerEnvs``; default: ``customer_env.admin.from_environment``)
+    serves the customer env routes; unconfigured, they answer 503.
+    ``token_weight_config(repo, revision)`` and ``token_weight_parameter_count(repo, revision)`` read a
+    checkpoint's class and the parameters in its safetensors headers for the formula fallback an order on an
+    unweighed checkpoint writes to the token weight table (default: the Hub, ``admin.token_weight_fallback``)."""
     from reliquary.infrastructure import corpus_executor_store as executors
     from reliquary.infrastructure import corpus_job_store as job_store
     from reliquary.infrastructure import task_registry_store as registry_store
@@ -564,6 +605,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=401, detail=refusal)
 
     router = APIRouter(prefix="/admin/v1", dependencies=[Depends(signed)])
+    from reliquary.customer_env import admin as customer_env_admin
+
+    customer_envs_served = customer_envs if customer_envs is not None else customer_env_admin.from_environment()
 
     def in_scope(name: str) -> None:
         if not name.startswith(task_prefix):
@@ -668,7 +712,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         try:
             await registry_store.release_task_cap(entry.task_id)
             logger.info("admin: released the cap of drained task %s", entry.task_id)
-        except Exception:  # noqa: BLE001 - the next create retries; the guard still counts it until then
+        except Exception:  # noqa: BLE001 - drained for good, never listed again: not retried before a restart
             logger.warning("admin: could not release the cap of drained task %s", entry.task_id, exc_info=True)
 
     def price_of(entry) -> dict | None:
@@ -717,6 +761,20 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 f"rows [{start}, {start + count}) run past {env!r}, which has "
                 f"{source_rows[env]} rows"))
 
+    async def require_prompt_budget(body: CreateJob, card: dict, revision: str) -> None:
+        from reliquary.eval.episode_jobs import prompt_budget_refusal
+
+        refusal = prompt_budget_refusal(card, model=body.model, revision=revision,
+                                       renderer_id=THINKING_RENDERERS[body.thinking], count=body.prompt_count,
+                                       max_prompt_tokens=body.max_prompt_tokens)
+        if refusal:
+            if not JOB_ID_RE.fullmatch(body.job_id):
+                raise HTTPException(status_code=422, detail=f"unusable job id {body.job_id!r}")
+            existing, _ = await job_store.read_job(body.job_id)
+            task_id = body.task_id or body.job_id
+            if existing is None or not any(task.task_id == task_id for task in await entries_naming(body.job_id)):
+                raise HTTPException(status_code=422, detail=refusal)
+
     def refuse_unsupported(result: dict) -> None:
         from reliquary.constants import SUPPORTED_ARCHITECTURES
 
@@ -763,10 +821,16 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if card_body is None or prompts_body is None:
             raise HTTPException(status_code=404, detail="set_unknown")
         card = json.loads(card_body)
+        from reliquary.base_task.stock import BASE_STOCK_ONLY, is_base_stock_set
+
+        if is_base_stock_set(card):
+            raise HTTPException(status_code=422, detail=BASE_STOCK_ONLY)
+        await require_set_grader(card, body=body)
         if body.env not in (card["env"], card["source"]):
             raise HTTPException(status_code=422, detail=f"set {set_id} is a {card['env']} set")
         if body.prompt_count > int(card["count"]):
             raise HTTPException(status_code=422, detail=f"set {set_id} holds {card['count']} problems")
+        await require_prompt_budget(body, card, record["revision"])
         # Thresholds hold only for the conditions they were measured under.
         wanted = {"set_id": set_id, "problems": body.prompt_count,
                   "sampling": body.sampling.conditions(), "max_new_tokens": body.max_new_tokens,
@@ -890,6 +954,47 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=404, detail="set_unknown")
         return json.loads(card_body), prompts_body
 
+    def validate_local_grader(card: dict) -> None:
+        from importlib.metadata import PackageNotFoundError, version
+        from reliquary.eval.protocol import validate_set
+        from reliquary.eval.verifiers_source import installed_artifacts, taskset_id
+
+        sealed = validate_set(card, current_grader=True)
+        if (deliveries is None or not getattr(deliveries, "evaluation_supported", True)
+                or not sealed or card.get("source_kind") != "verifiers"
+                or card.get("interaction", "single_turn") != "single_turn"):
+            return
+        # These single-turn rewards run on the admin. Read installed metadata and files without loading a task.
+        taskset = card["taskset"]
+        package = taskset["package"]
+        if taskset_id(card["source"]) != taskset["id"]:
+            raise ValueError("set protocol taskset source drift")
+        expected = (taskset["package_version"], taskset["verifiers_version"], taskset["artifact_sha256"])
+        try:
+            installed = (version(package), version("verifiers"), installed_artifacts(package))
+        except (PackageNotFoundError, OSError, ValueError, TypeError, AttributeError) as exc:
+            raise HTTPException(status_code=503, detail="taskset grader unavailable") from exc
+        if installed != expected:
+            raise ValueError("set protocol taskset grader drift")
+
+    async def require_set_grader(card: dict, *, body: CreateJob | None = None) -> None:
+        if body is not None:
+            from reliquary.corpus.job import JOB_ID_RE
+
+            if not JOB_ID_RE.fullmatch(body.job_id):
+                raise HTTPException(status_code=422, detail=f"unusable job id {body.job_id!r}")
+            existing, _ = await job_store.read_job(body.job_id)
+            task_id = body.task_id or body.job_id
+            if existing is not None and any(entry.task_id == task_id for entry in await entries_naming(body.job_id)):
+                # A manifest left by a failed registry write can still open new work on retry.
+                return
+        try:
+            await asyncio.to_thread(validate_local_grader, card)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise HTTPException(status_code=422, detail="set protocol malformed") from exc
+
     def upload_sampling_differs(sampling: Mapping, body: CreateJob) -> list[str]:
         """An order on an upload's group runs the sampling its lines asked for (``orders.uploads``)."""
         given = {**body.sampling.model_dump(), "max_tokens": body.max_new_tokens, "seed": body.seed,
@@ -926,10 +1031,24 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             if body.prompt_start != 0:
                 raise HTTPException(status_code=422, detail="an order on a set starts at its first problem")
             card, prompts_body = await read_set(body.eval_set_id)
-            if not evaluation and card.get("source_kind") != "upload":
+            if evaluation:
+                await require_set_grader(card, body=body)
+            from reliquary.base_task.stock import BASE_STOCK_ONLY, is_base_stock_set
+
+            base_set = is_base_stock_set(card)
+            if base_set != is_base_order(body):
+                raise HTTPException(status_code=422, detail=(
+                    "a base order draws from a base stock shard" if is_base_order(body) else BASE_STOCK_ONLY))
+            if base_set and body.samples_per_prompt != int(card.get("n") or 0):
+                raise HTTPException(status_code=422, detail=(
+                    f"a base order's samples_per_prompt must be the shard's n ({card.get('n')})"))
+            if not evaluation and not base_set and card.get("source_kind") != "upload":
                 # Our sets are held out: their completions are never deliverable training data.
                 raise HTTPException(status_code=422, detail="a generation order draws from an upload, not an eval set")
             if card.get("source_kind") == "upload":
+                if (body.max_prompt_tokens or 0) > MAX_JOB_PROMPT_TOKENS:
+                    raise HTTPException(status_code=422, detail=(
+                        f"max_prompt_tokens must be at most {MAX_JOB_PROMPT_TOKENS} for a token-ID upload"))
                 if (card.get("model"), card.get("revision")) != (body.model, body.revision):
                     raise HTTPException(status_code=422, detail="the upload was rendered for another model")
                 if evaluation and not card.get("graded"):
@@ -948,10 +1067,18 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 raise HTTPException(status_code=422, detail=f"set {body.eval_set_id} is a {card.get('env')} set")
             if body.prompt_count > int(card["count"]):
                 raise HTTPException(status_code=422, detail=f"set {body.eval_set_id} holds {card['count']} problems")
+            if evaluation:
+                await require_prompt_budget(body, card, pin.revision)
             episode = order_episode(body, card, pin, evaluation=evaluation)
             source = eval_source_for(body.eval_set_id, prompts_body, body.prompt_count)
             register_eval_prompts(source, prompts_body)
-            prompt_source, contract_environment = source.name, set_contract_environment(card)
+            if base_set:
+                from reliquary.protocol.external_eval import EXTERNAL_EVAL_ENVIRONMENT
+
+                # A frozen prompt set of ours, like an upload: no catalog env behind it.
+                prompt_source, contract_environment = source.name, EXTERNAL_EVAL_ENVIRONMENT
+            else:
+                prompt_source, contract_environment = source.name, set_contract_environment(card)
             declared_source = {"set_id": source.set_id, "problems": body.prompt_count}
         else:
             if body.episode is not None:
@@ -974,6 +1101,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         from reliquary.miner.corpus_miner import PROMPT_ALLOWANCE_TOKENS
 
         longest = max(PROMPT_ALLOWANCE_TOKENS, body.max_prompt_tokens or 0) + body.max_new_tokens
+        if (body.max_prompt_tokens or 0) > MAX_JOB_PROMPT_TOKENS and pin.max_position_embeddings is None:
+            raise HTTPException(status_code=422, detail="context_unknown: long prompt needs the model's context limit")
         if episode is not None:
             longest = max(longest, int(episode["max_total_tokens"]))
         if pin.max_position_embeddings is not None and longest > pin.max_position_embeddings:
@@ -998,13 +1127,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     # An episode renders through its own renderer: no thinking toggle.
                     "thinking": None if episode is not None else body.thinking, "episode": episode,
                     "draw": body.draw, "judge": judge, "seed": seed,
-                    "audit_q": 1.0 if evaluation else (body.audit_q or GEN_AUDIT_PARAMS["audit_q"]),
+                    "audit_q": 1.0 if evaluation else order_audit(body)["audit_q"],
                     **({"reuse_auditors_only": True} if body.reuse_auditors_only else {}),
                     **audit_executors_of(body)})
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-        audit = {"audit_q": 1.0} if evaluation else {
-            **GEN_AUDIT_PARAMS, **({"audit_q": body.audit_q} if body.audit_q is not None else {})}
+        audit = {"audit_q": 1.0} if evaluation else order_audit(body)
         return dict(
             model_revision=pin.revision, model_architecture=pin.architecture,
             checkpoint_sha256=pin.checkpoint_sha256, eos_token_id=pin.eos_token_id,
@@ -1015,6 +1143,18 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             **({} if evaluation else {"submit": "scoped"}),
             **({"episode": episode, "renderer_id": episode["renderer"]} if episode is not None else {}),
         )
+
+    def order_audit(body: CreateJob) -> dict:
+        """A generation order's audit params: the order defaults, or the base order's (R11: q 0.02, a 1800 s
+        hold), with the asked ``audit_q``."""
+        from reliquary.corpus.base_order import BASE_AUDIT_HOLD_SECONDS, BASE_AUDIT_Q
+
+        audit = dict(GEN_AUDIT_PARAMS)
+        if is_base_order(body):
+            audit.update(audit_q=BASE_AUDIT_Q, audit_hold_seconds=BASE_AUDIT_HOLD_SECONDS)
+        if body.audit_q is not None:
+            audit["audit_q"] = body.audit_q
+        return audit
 
     def order_episode(body: CreateJob, card: Mapping, pin, *, evaluation: bool) -> dict | None:
         """The order's episode as its manifest carries it, None on a single-turn set: on a SWE or bridged (TMax)
@@ -1085,6 +1225,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 f"a generation order's ids both start with {gen_prefix!r}"))
         # A forced-draw order needs no qualification: one path for eval and generation, on a set or an env.
         pinned = (evaluation or generation) and body.draw is not None and body.qualification_id is None
+        if (body.max_prompt_tokens or 0) > MAX_JOB_PROMPT_TOKENS and not pinned:
+            raise HTTPException(status_code=422, detail="max_prompt_tokens above 131072 requires a pinned draw order")
         if body.eval_set_id is not None and not (evaluation or (generation and pinned)):
             raise HTTPException(status_code=422, detail=(
                 f"an eval job's ids start with {eval_prefix!r}, and only an eval job's"))
@@ -1102,6 +1244,15 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=422, detail=(
                 "max_price_usd_per_mtoken applies to eval and generation orders"))
         cap = body.cap
+        if is_base_order(body):
+            if not (generation and pinned and body.eval_set_id is not None):
+                raise HTTPException(status_code=422, detail=(
+                    "the base order is a pinned forced-draw generation order on a base stock shard"))
+            if body.max_price_usd_per_mtoken is not None or cap not in (None, 0.0):
+                raise HTTPException(status_code=422, detail="the base order has no price: cap 0, no ceiling")
+            if body.audit_q is not None and body.audit_q >= 1.0:
+                raise HTTPException(status_code=422, detail="the base order samples its audit (audit_q < 1)")
+            cap = 0.0
         if body.episode is not None and not (pinned and evaluation):
             raise HTTPException(status_code=422, detail="an episode order is a forced-draw evaluation (draw, no "
                                 "qualification)")
@@ -1148,6 +1299,17 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             )
         except (RegistryError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        from reliquary.corpus.job import parse_job
+
+        # The token weight table and the archives' frozen weights key a checkpoint by its commit sha.
+        if not re.fullmatch(r"[0-9a-f]{40}", str(parse_job(manifest).checkpoint_revision or "")):
+            raise HTTPException(status_code=422, detail="a job pins its checkpoint at a 40-hex commit sha")
+        if is_base_order(body):
+            from dataclasses import replace
+
+            from reliquary.corpus.token_auction import PRICING_BASE, PRICING_PARAM
+
+            entry = replace(entry, params={**entry.params, PRICING_PARAM: PRICING_BASE})
         from reliquary.protocol.release_contract import canonical_sha256
 
         if ((body.manifest_sha256 is not None and body.manifest_sha256 != canonical_sha256(manifest))
@@ -1203,8 +1365,81 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         cap = sizing.sized_cap(asked, estimate=estimate, start=start)
         return replace(entry, params={**entry.params, "cap": cap, "floor": cap, sizing.CAP_MAX_PARAM: asked})
 
+    def open_order(entry) -> bool:
+        """An order a raise may lift: active, admitting work, and not at cap 0 (being closed)."""
+        return (entry is not None and entry.status == "active" and entry.admission == "open"
+                and float(entry.params["cap"]) > 0.0)
+
+    def unchanged_guard(task_id: str, read_cap: float, cap: float, limits, check=None):
+        """The registry guard of a resize written from a read: the task still as read (else a resize would undo
+        a concurrent write: an operator's PATCH, a close, a pause), ``check`` on the registry written, then
+        ``limits``. A replay of the same write after a lost response is let through."""
+        from reliquary.shared.task_registry import RegistryError
+
+        def guard(before: Mapping, after: Mapping) -> None:
+            found = before.get(task_id)
+            if found is None or found.status != "active":
+                raise RegistryError(f"{task_id} is no longer active")
+            now = float(found.params["cap"])
+            if now == cap:
+                return
+            if now != read_cap:
+                raise RegistryError(f"the cap of {task_id} changed under the resize")
+            if check is not None:
+                check(before, found)
+            limits(before, after)
+
+        return guard
+
+    async def bounded_raise(task_id: str, sized: float) -> float | None:
+        """Raise ``task_id`` toward ``sized`` as far as the free room allows, ``cap_sizing.NEW_ORDER_RESERVE``
+        kept free for a new order (``cap_sizing.raise_room``): the cap written, or None when that would not
+        raise it by ``RESIZE_MIN_CHANGE``, the order is not open, or the registry moved under it."""
+        from reliquary.admin import cap_sizing as sizing
+        from reliquary.shared.task_registry import RegistryError
+
+        entries, _ = await registry_store.read_registry(strict=False)
+        if not open_order(entries.get(task_id)):
+            return None
+        # Then listed, as every resize always did: a drained retired task released here gives its room back,
+        # to this raise and to the next, even when this one is then held.
+        limits = await draining_limits(float(sized))
+        entries, _ = await registry_store.read_registry(strict=False)
+        entry = entries.get(task_id)
+        if not open_order(entry):
+            return None
+        current = float(entry.params["cap"])
+        room, bound = cap_room(entries, task_id, float(pool_max), drained_tasks=set(drained_tasks))
+        allowed = sizing.raise_room(room)
+        # Rounded down to the micro-share, never up into the reserve.
+        cap = math.floor(min(float(sized), allowed) * 1e6 + 1e-6) / 1e6
+        if cap <= current or cap - current < sizing.RESIZE_MIN_CHANGE * current:
+            logger.info("admin: cap of %s stays %s (sized %s): %.6f %s room, %s kept for a new order, %.6f allowed",
+                        task_id, current, sized, room, bound, sizing.NEW_ORDER_RESERVE, max(0.0, allowed))
+            return None
+
+        def still_room(before: Mapping, found) -> None:
+            if not open_order(found):
+                raise RegistryError(f"{task_id} is paused or being closed")
+            still = sizing.raise_room(cap_room(before, task_id, float(pool_max),
+                                               drained_tasks=set(drained_tasks))[0])
+            if cap > still + _SUM_TOLERANCE:
+                raise RegistryError("no room left with a new order's start kept free")
+
+        try:
+            await registry_store.set_task_cap(task_id, cap, guard=unchanged_guard(
+                task_id, current, cap, limits, check=still_room))
+        except (RegistryError, registry_store.RegistryConflict) as exc:
+            logger.warning("admin: cap of %s stays %s (raise to %s refused): %s", task_id, current, cap, exc)
+            return None
+        held = f", held to the {bound} room" if allowed < float(sized) else ""
+        logger.info("admin: cap of %s %s -> %s (sized %s%s)", task_id, current, cap, sized, held)
+        return cap
+
     async def resize_order_caps() -> int:
-        """Resize every active order task with a ``cap_max`` from the control's status; the count changed."""
+        """Resize every active order task with a ``cap_max`` from the control's status; the count changed.
+        A raise goes as far as the free room allows, a new order's start kept free (``bounded_raise``); a
+        resize never undoes a concurrent write (``unchanged_guard``)."""
         from reliquary.admin import cap_sizing as sizing
         from reliquary.shared.task_registry import MECHANISM_CORPUS_GENERATION, RegistryError
         from reliquary.validator.eval_control import read_control_status
@@ -1223,13 +1458,24 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             cap = None if not facts else sizing.resized(entry.params, facts, status, clock())
             if cap is None:
                 continue
-            try:
-                await registry_store.set_task_cap(entry.task_id, cap, guard=await draining_limits(cap))
-            except (RegistryError, registry_store.RegistryConflict) as exc:
-                logger.warning("admin: cap of %s stays %s (sized %s): %s", entry.task_id,
-                               entry.params["cap"], cap, exc)
+            read_cap = float(entry.params["cap"])
+            if cap < read_cap and read_cap <= sizing.START_CAP and not facts.get("recent_paid"):
+                # A new order keeps its start until a period of it settles: sized down on its first minutes,
+                # the reserve could keep it from climbing back.
                 continue
-            logger.info("admin: cap of %s %s -> %s", entry.task_id, entry.params["cap"], cap)
+            if cap > read_cap:
+                # Until 2026-11-25 a raise the registry refused kept the cap: an order asking 0.25 every
+                # 5 minutes stayed at 0.0323 for hours when it could have held 0.152 (0.1197 free).
+                if await bounded_raise(entry.task_id, cap) is not None:
+                    changed += 1
+                continue
+            try:
+                await registry_store.set_task_cap(entry.task_id, cap, guard=unchanged_guard(
+                    entry.task_id, read_cap, cap, await draining_limits(cap)))
+            except (RegistryError, registry_store.RegistryConflict) as exc:
+                logger.warning("admin: cap of %s stays %s (sized %s): %s", entry.task_id, read_cap, cap, exc)
+                continue
+            logger.info("admin: cap of %s %s -> %s", entry.task_id, read_cap, cap)
             changed += 1
         return changed
 
@@ -1245,13 +1491,14 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     def order_pricing() -> dict:
         """An order job with a ceiling is priced by auction (``corpus.token_auction``) when
-        ``RELIQUARY_ORDER_PRICING`` says ``auction``; else first come at the ceiling."""
-        from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_PARAM
+        ``RELIQUARY_ORDER_PRICING`` says ``auction`` or ``contract``; else first come at the ceiling. Never ``base``:
+        a base order has no ceiling."""
+        from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_CONTRACT, PRICING_PARAM
 
         chosen = os.environ.get(ORDER_PRICING_ENV, "").strip()
-        if chosen not in ("", PRICING_AUCTION):
+        if chosen not in ("", PRICING_AUCTION, PRICING_CONTRACT):
             raise HTTPException(status_code=503, detail="order_pricing_misconfigured")
-        return {PRICING_PARAM: PRICING_AUCTION} if chosen == PRICING_AUCTION else {}
+        return {PRICING_PARAM: chosen} if chosen else {}
 
     def task_document(entry) -> dict:
         from reliquary.shared.task_registry import render_registry
@@ -1356,11 +1603,49 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
         return job_contract(manifest, entry)
 
+    async def weigh_checkpoint(job) -> None:
+        """The order's checkpoint in the token weight table, its formula fallback written when it has no entry: the
+        weight setter reads that table only, so an unmeasured checkpoint is paid its fallback. A failure is logged
+        and the order goes on; its tokens are then excluded from the fixed share until the table weighs it."""
+        from reliquary.admin.token_weight_fallback import hub_estimate
+        from reliquary.shared.token_weights import checkpoint_key
+
+        checkpoint = checkpoint_key(job.checkpoint_repo, job.checkpoint_revision)
+        try:
+            # The estimate reads the Hub: the store runs it off the event loop.
+            weight = await _ensure_token_weight(checkpoint, estimate=hub_estimate(token_weight_config,
+                                                                                  token_weight_parameter_count))
+        except Exception as exc:  # noqa: BLE001 -- the order does not depend on it
+            logger.error("admin: token weight of %s not written: %r", checkpoint, exc)
+            return
+        if weight is None:
+            logger.warning("admin: %s has no token weight (needs a measure: scripts/token_weight_bench.py); its "
+                           "tokens do not count in the fixed share until then", checkpoint)
+            return
+        logger.info("admin: token weight of %s is %.2f", checkpoint, weight)
+
+    def one_base_order(job_id: str):
+        """The registry guard of a base order's creation: no other base order is active (one shard at a time; an
+        ended one is retired)."""
+        from reliquary.validator.corpus_autoclose import open_base_order
+
+        def guard(before, updated=None) -> None:
+            other = open_base_order(before, job_id=job_id)
+            if other is not None:
+                raise HTTPException(status_code=409, detail=(
+                    f"base order {other.job_id!r} (task {other.task_id!r}) is still open: one at a time"))
+
+        return guard
+
     @router.post("/jobs")
     async def create_job(body: CreateJob, response: Response) -> dict:
         from reliquary.corpus.job import parse_job
         from reliquary.eval.prompt_source import gen_job_prefix
 
+        if is_base_order(body):
+            # Before anything is written; checked again in the registry write.
+            entries, _ = await registry_store.read_registry(strict=False)
+            one_base_order(body.job_id)(entries)
         manifest, entry = await prepare_job(body)
         cap = float(entry.params["cap"])
         from reliquary.eval.prompt_source import eval_job_prefix
@@ -1410,8 +1695,17 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                                            **await token_price(body.max_price_usd_per_mtoken),
                                            **order_pricing()})
             entry = await sized_entry(entry, parse_job(manifest), body.audit_executors)
+        await weigh_checkpoint(parse_job(manifest))
+        guard = await draining_limits(cap)
+        if is_base_order(body):
+            caps, single = guard, one_base_order(body.job_id)
+
+            def guard(before, updated) -> None:
+                single(before, updated)
+                if caps is not None:
+                    caps(before, updated)
         try:
-            await registry_store.create_task(entry, guard=await draining_limits(cap))
+            await registry_store.create_task(entry, guard=guard)
         except (RegistryError, registry_store.RegistryConflict) as exc:
             # Lost to an identical concurrent call: its task is this answer.
             for other in await entries_naming(body.job_id):
@@ -1487,8 +1781,23 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     if training_enabled():
         from reliquary.admin.training import (
-            order_digest, training_entry, training_refusal, training_spend, training_task_id, training_view,
+            order_digest, training_capabilities, training_entry, training_refusal, training_spend,
+            training_task_id, training_view,
         )
+        from reliquary.rl_orders.finalize import TrainingRuntimeStore
+
+        runtime_root = os.environ.get("RELIQUARY_TRAINING_RUNTIME_ROOT", "").strip()
+        if training_runtime_store is None and runtime_root:
+            training_runtime_store = TrainingRuntimeStore(runtime_root)
+
+        async def training_answer(entry):
+            answer = {**training_view(entry), "final_usage": None}
+            if training_runtime_store is not None:
+                try:
+                    answer.update(await asyncio.to_thread(training_runtime_store.view, entry))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise HTTPException(status_code=503, detail="training_runtime_unavailable") from exc
+            return answer
 
         async def training_task(task_id: str):
             in_scope(task_id)
@@ -1514,18 +1823,29 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 if (existing.params.get("training_order") or {}).get("order_sha256") != digest:
                     raise HTTPException(status_code=409, detail="training_id_reused")
                 response.status_code = 200
-                return {**training_view(existing), "created": False}
+                return {**(await training_answer(existing)), "created": False}
 
             if (answer := await replayed()) is not None:
                 return answer
-            refusal = training_refusal(body)
+            customer_env = customer_env_admin.order_resolver(customer_envs_served)
+            refusal = training_refusal(body, customer_env=customer_env)
             if refusal is not None:
                 raise HTTPException(status_code=422, detail=refusal)
+            architecture = None
+            if any(e.name.startswith("customer:") for e in body.environments):
+                from reliquary.protocol.profiles import PROFILES
+
+                template = PROFILES[body.profile_id]
+                try:
+                    architecture = (await model_facts(template.model_id, template.model_revision))["architecture"]
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=f"model_files_unreadable: {exc}") from exc
             try:
                 entry = training_entry(body, task_prefix=task_prefix,
                                        price_params=await token_price(
                                            TokenCeiling(input=0.0, output=body.max_price_usd_per_mtoken)),
-                                       created_at=clock())
+                                       created_at=clock(), customer_env=customer_env,
+                                       model_architecture=architecture)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             try:
@@ -1537,7 +1857,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
             logger.info("admin: declared training %s as task %s", body.training_id, task_id)
             response.status_code = 201
-            return {**training_view(entry), "created": True}
+            return {**(await training_answer(entry)), "created": True}
+
+        @router.get("/training/capabilities")
+        async def training_service_capabilities() -> dict:
+            return training_capabilities()
 
         @router.get("/training/profiles")
         async def training_profiles() -> dict:
@@ -1560,7 +1884,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 raise HTTPException(status_code=503, detail="training_outputs_unreadable") from exc
 
         @router.get("/training/{task_id}/checkpoints/{version}/files/{filename}")
-        async def training_checkpoint_file(task_id: str, version: int, filename: str) -> dict:
+        async def training_checkpoint_version_file(task_id: str, version: int, filename: str) -> dict:
             await training_task(task_id)
             if version < 0:
                 raise HTTPException(status_code=422, detail="invalid_checkpoint")
@@ -1573,7 +1897,72 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
         @router.get("/training/{task_id}")
         async def training_status(task_id: str) -> dict:
-            return training_view(await training_task(task_id))
+            return await training_answer(await training_task(task_id))
+
+        async def final_training(entry):
+            if training_runtime_store is None:
+                raise HTTPException(status_code=503, detail="training_checkpoint_unavailable")
+            try:
+                final = await asyncio.to_thread(training_runtime_store.final, entry)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=503, detail="training_checkpoint_unavailable") from exc
+            if final is None:
+                raise HTTPException(status_code=404, detail="training_checkpoint_unknown")
+            return final
+
+        def pod_store():
+            nonlocal pod_checkpoint_store
+            if pod_checkpoint_store is None:
+                from reliquary.rl_orders.pod_delivery import PodCheckpointStore
+
+                pod_checkpoint_store = PodCheckpointStore.from_env()
+            return pod_checkpoint_store
+
+        def on_pods(entry) -> bool:
+            from reliquary.rl_orders.runtime import requires_owned_training_runtime
+
+            return not requires_owned_training_runtime(entry.params["training_order"])
+
+        @router.get("/training/{task_id}/checkpoint")
+        async def training_checkpoint(task_id: str):
+            entry = await training_task(task_id)
+            if on_pods(entry):
+                try:
+                    manifest = await asyncio.to_thread(pod_store().load_manifest, task_id)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise HTTPException(status_code=503, detail="training_checkpoint_unavailable") from exc
+                if manifest is None:
+                    raise HTTPException(status_code=404, detail="training_checkpoint_unknown")
+                return manifest
+            final = await final_training(entry)
+            return final["checkpoint"]
+
+        @router.get("/training/{task_id}/checkpoint/files/{artifact_id}")
+        async def training_checkpoint_file(task_id: str, artifact_id: str, request: Request):
+            from reliquary.rl_orders.checkpoint_delivery import CheckpointRangeError
+
+            entry = await training_task(task_id)
+            pods = on_pods(entry)
+            if not pods:
+                await final_training(entry)
+            if re.fullmatch(r"[0-9a-f]{64}", artifact_id) is None:
+                raise HTTPException(status_code=404, detail="training_checkpoint_file_unknown")
+            try:
+                store = pod_store() if pods else training_runtime_store.checkpoints
+                item = await asyncio.to_thread(store.open_range, task_id, artifact_id, request.headers.get("range"))
+            except CheckpointRangeError as exc:
+                raise HTTPException(status_code=416, detail="training_checkpoint_range_invalid") from exc
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="training_checkpoint_file_unknown") from exc
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=503, detail="training_checkpoint_file_unavailable") from exc
+            headers = {"Cache-Control": "private, no-store", "Accept-Ranges": "bytes",
+                       "Content-Length": str(len(item.data)), "X-Content-SHA256": item.sha256,
+                       "Content-Disposition": f'attachment; filename="{artifact_id}.bin"'}
+            if item.partial:
+                headers["Content-Range"] = f"bytes {item.start}-{item.end}/{item.total}"
+            return Response(content=item.data, status_code=206 if item.partial else 200,
+                            media_type=item.artifact["content_type"], headers=headers)
 
         @router.get("/training/{task_id}/spend")
         async def training_spend_route(task_id: str) -> dict:
@@ -1619,7 +2008,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             except Exception as exc:
                 logger.warning("admin: the trainer pods of %s were not all revoked: %r", task_id, exc)
                 raise HTTPException(status_code=503, detail="trainer_pods_not_revoked") from exc
-            return training_view(await training_task(task_id))
+            return await training_answer(await training_task(task_id))
 
         async def revoke_trainer_pods(task_id: str) -> None:
             """A retired order's pods lose the trainer link (each retire call retries what is left)."""
@@ -1701,12 +2090,18 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     @router.post("/executors")
     async def register_executor(body: RegisterExecutor, response: Response) -> dict:
         if body.scope == "trainer":
+            from reliquary.rl_orders.runtime import requires_owned_training_runtime
+
             if body.task_id is None:
                 raise HTTPException(status_code=422, detail="a trainer executor needs its task_id")
             entries, _ = await registry_store.read_registry(strict=False)
             entry = entries.get(body.task_id)
             if entry is None or "training_order" not in entry.params:
                 raise HTTPException(status_code=422, detail="training_unknown")
+            if requires_owned_training_runtime(entry.params["training_order"]):
+                raise HTTPException(status_code=409, detail="training_requires_owned_runtime")
+            if entry.status != "active":           # a late registration would hold the order's model delivery
+                raise HTTPException(status_code=409, detail="training_not_active")
         try:
             document, created = await executors.register_executor(
                 executor_id=body.executor_id, token_sha256=body.token_sha256,
@@ -1890,9 +2285,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if deliveries is None:
             raise HTTPException(status_code=503, detail="platform_bucket_unavailable")
         if body.grader is not None:
-            from reliquary.orders.graders import REFERENCE_GRADERS
+            from reliquary.orders.graders import REFERENCE_GRADERS, is_known_grader
 
-            if body.grader not in REFERENCE_GRADERS:
+            if not is_known_grader(body.grader):
                 raise HTTPException(status_code=422, detail=(
                     f"grader_unknown: {body.grader!r}; graders: {sorted(REFERENCE_GRADERS)}"))
         if upload_tokenizer is None:
@@ -1920,6 +2315,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         except Exception as exc:
             logger.warning("upload %s could not be ingested", body.object_key, exc_info=True)
             raise HTTPException(status_code=503, detail="upload_unavailable") from exc
+
+    customer_env_admin.add_routes(router, customer_envs_served, deliveries=deliveries, eval_store=eval_store,
+                                  load_tokenizer=upload_tokenizer)
 
     @router.get("/architectures")
     async def architectures() -> dict:
@@ -1989,6 +2387,15 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             await refuse_past_the_source(body.env, wanted["prompt_start"], body.problems)
         existing, _ = await qualifications.read(body.qualification_id)
         if existing is None:
+            if body.set_id is not None:
+                card_body = await eval_store.get_bytes(subnet_key(body.set_id, "set.json"))
+                if card_body is None:
+                    raise HTTPException(status_code=404, detail="set_unknown")
+                from reliquary.base_task.stock import BASE_STOCK_ONLY, is_base_stock_set
+
+                if is_base_stock_set(json.loads(card_body)):
+                    raise HTTPException(status_code=422, detail=BASE_STOCK_ONLY)
+                await require_set_grader(json.loads(card_body))
             # Before any executor is rented: a model that can never be served.
             await refuse_unservable_model(body.model, body.revision)
 

@@ -85,3 +85,29 @@ def _fake_sandbox_rl_split(monkeypatch):
     swe = env_catalog.CATALOG["reliquary-swe"]
     fake = dataclasses.replace(swe, rows=(*swe.rows, env_catalog.Rows("rl", "train:rl", what="fake sandbox")))
     monkeypatch.setattr(env_catalog, "CATALOG", MappingProxyType({**env_catalog.CATALOG, swe.name: fake}))
+
+
+@pytest.fixture(autouse=True)
+def _no_token_weight_writes(monkeypatch):
+    """An admin order writes its checkpoint's fallback to the published token weight table: never from a test
+    that did not ask for it (``test_admin_token_weight.py`` restores the real hook)."""
+    import reliquary.admin.service as service
+
+    async def ensure(checkpoint, *, estimate):
+        raise RuntimeError("token weight table not reachable from unit tests")
+
+    monkeypatch.setattr(service, "_ensure_token_weight", ensure)
+
+
+@pytest.fixture(autouse=True)
+def _no_token_weight_reads_at_settlement(monkeypatch):
+    """A settler wired by the validator freezes its job's weight from the published table: never the real one in a
+    unit test (a test that wants a table passes its own ``token_weights``)."""
+    import reliquary.validator.corpus_period_settlement as settlement
+
+    async def empty():
+        from reliquary.shared.token_weights import TokenWeights
+
+        return TokenWeights()
+
+    monkeypatch.setattr(settlement, "_read_token_weights", empty)

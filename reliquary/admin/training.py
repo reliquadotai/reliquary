@@ -5,8 +5,10 @@ their shares, the trainer's batch, its limits and a price ceiling. The admin ser
 priced by the RL auction (docs/design/2026-11-16-rl-auction.md): one market per env, leases kept ``lag_target``
 checkpoints ahead of the trainer.
 
-Off unless ``RELIQUARY_TRAINING_ORDERS=on``: the routes are not served, and a request answers 404. The controller
-and the trainer are still started by an operator for each task (one controller per container).
+Off unless ``RELIQUARY_TRAINING_ORDERS=on``: the routes are not served, and a request answers 404. An optional
+operator-run local supervisor starts and drains a controller/trainer pair on explicitly allocated resources.
+The signed capabilities route still refuses paid admission pending real runtime qualification; a declaration
+or registry retirement proves neither runtime execution nor final usage nor a delivered checkpoint.
 
 The task is an ``rl-discovered-price`` async task, not a ``service-rl`` one: the async controller reads its
 ``env_split`` and ``rl_*`` params, and nothing async consumes a service contract yet.
@@ -15,7 +17,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -31,6 +33,14 @@ MAX_ENVIRONMENTS = 16
 DEFAULT_PLANNED_TOKENS_PER_PERIOD = 2e8
 # The limits the order carries: the RL auction leases nothing once one is reached (``rl_auction.RlAuctions.stopped``).
 TRAINING_PARAM = "training_order"
+BILLING_BASIS = "matched_token_ceiling_and_trainer_time_v1"
+
+
+def training_capabilities() -> dict:
+    """Declaration is available; it does not establish a managed, billable training service."""
+    return {"schema": "reliquary/training-capabilities/v1", "task_declaration": True,
+            "runtime_orchestration": False, "final_usage": False, "checkpoint_delivery": False,
+            "paid_admission": False}
 
 
 def training_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -44,8 +54,11 @@ def training_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 class TrainingEnvironment(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=300)
     share_bps: int = Field(ge=1, le=10000)
+    # A customer env's settings, carried in the task's contract (a profile env keeps the profile's).
+    max_new_tokens: int | None = Field(default=None, ge=16, le=131072)
+    thinking: bool | None = None
 
 
 class TrainingLimits(BaseModel):
@@ -65,6 +78,11 @@ class CreateTraining(BaseModel):
     batch_groups: int = Field(default=DEFAULT_BATCH_GROUPS, ge=1, le=MAX_BATCH_GROUPS)
     lag_target: int = Field(default=2, ge=1, le=16)
     cap: float | None = Field(default=None, gt=0, le=1)
+    quote_id: str | None = Field(default=None, min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9-]*$")
+    quote_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    billing_basis: Literal["matched_token_ceiling_and_trainer_time_v1"] | None = None
+    # The platform account ordering it: required to name its own customer envs.
+    account: str | None = Field(default=None, min_length=1, max_length=128)
     # Optional private telemetry identity; the platform supplies both together.
     order_id: str | None = Field(default=None, min_length=1, max_length=128)
     wandb: dict[str, str] | None = None
@@ -76,14 +94,20 @@ class CreateTraining(BaseModel):
             raise ValueError("an environment is named twice")
         if sum(e.share_bps for e in self.environments) != 10000:
             raise ValueError("environment shares must sum to 10000 bps")
+        bound = (self.quote_id, self.quote_sha256, self.billing_basis)
+        if any(value is not None for value in bound) and any(value is None for value in bound):
+            raise ValueError("quote_id, quote_sha256 and billing_basis must be supplied together")
         if (self.order_id is None) != (self.wandb is None):
             raise ValueError("private training telemetry requires both order_id and wandb")
         return self
 
 
-def training_refusal(body: CreateTraining) -> str | None:
+def training_refusal(body: CreateTraining, *, customer_env=None) -> str | None:
     """Why the order cannot train (None: it can): a profile that is not an async RL one, an env outside it, or
-    an env without live RL rows in the catalog."""
+    an env without live RL rows in the catalog. A customer env (``customer:...``) is outside every profile: it
+    trains when ``customer_env(name, account)`` finds it qualified for RL and the order's own or public, and
+    the order gives its ``max_new_tokens``."""
+    from reliquary.customer_env import is_customer_env
     from reliquary.env_catalog import entry as catalog_entry
     from reliquary.protocol.profiles import DRAW_GUMBEL_MAX, PROFILES
 
@@ -93,6 +117,20 @@ def training_refusal(body: CreateTraining) -> str | None:
     if profile.sampling.draw != DRAW_GUMBEL_MAX:
         return f"profile {body.profile_id!r} is not drawn by Gumbel-max: async RL cannot audit it"
     for env in body.environments:
+        if is_customer_env(env.name):
+            if body.account is None:
+                return f"environment {env.name!r} is a customer env: the order names its account"
+            if env.max_new_tokens is None:
+                return f"customer env {env.name!r} needs max_new_tokens"
+            if customer_env is None:
+                return "customer envs are unavailable on this admin"
+            try:
+                customer_env(env.name, body.account)
+            except ValueError as exc:
+                return f"customer env {env.name!r}: {exc}"
+            continue
+        if env.max_new_tokens is not None or env.thinking is not None:
+            return f"environment {env.name!r} keeps its profile's settings: only a customer env sets them"
         if env.name not in profile.environments:
             return f"environment {env.name!r} is not in profile {body.profile_id!r}"
         catalog = catalog_entry(env.name)
@@ -101,24 +139,71 @@ def training_refusal(body: CreateTraining) -> str | None:
     return None
 
 
+def trainable_environments() -> tuple[str, ...]:
+    """Every env some training order may name (``training_refusal`` lets it through): an env of a Gumbel-max
+    profile with live RL rows in the catalog. A controller loads each env its order gives a share, so the host
+    running the controllers carries every one of them (``reliquary corpus order-control-check``)."""
+    from reliquary.env_catalog import entry as catalog_entry
+    from reliquary.protocol.profiles import DRAW_GUMBEL_MAX, PROFILES
+
+    names = {name for profile in PROFILES.values() if profile.sampling.draw == DRAW_GUMBEL_MAX
+             for name in profile.environments}
+    return tuple(sorted(name for name in names
+                        if (env := catalog_entry(name)) is not None and any(r.live for r in env.rows_of("rl"))))
+
+
 def order_digest(body: CreateTraining) -> str:
     """The order as the platform sent it: a replay under the same id must carry the same order."""
     from reliquary.protocol.release_contract import canonical_sha256
 
-    values = body.model_dump(mode="json")
-    # Keep pre-telemetry requests byte-equivalent for idempotent retries of old orders.
-    for name in ("order_id", "wandb"):
-        if values[name] is None:
-            values.pop(name)
-    return canonical_sha256(values)
+    document = body.model_dump(mode="json")
+    for key in ("quote_id", "quote_sha256", "billing_basis", "account", "order_id", "wandb"):
+        if document[key] is None:
+            document.pop(key)  # Existing declarations retain their original replay digest.
+    for env in document["environments"]:
+        for key in ("max_new_tokens", "thinking"):
+            if env[key] is None:
+                env.pop(key)
+    return canonical_sha256(document)
 
 
 def training_task_id(body: CreateTraining, task_prefix: str) -> str:
     return f"{task_prefix}{TRAINING_ID_INFIX}{body.training_id}"
 
 
+def customer_contract_entry(body: CreateTraining, *, task_id: str, cap: float, split: Mapping[str, float],
+                            model_architecture: str | None):
+    """The entry of a training naming customer envs: it CARRIES its contract, the profile's with each customer
+    env's settings added, so its controller and trainer run the customer envs as profile envs (every per-env read
+    of the validator side follows), and its leases carry them to the miners. The contract keeps the template's
+    profile id: every check that compares profile ids holds; its digest is what differs."""
+    from dataclasses import replace
+
+    from reliquary.cli.main import build_contract_task_entry
+    from reliquary.environment.abi import canonical_sha256
+    from reliquary.protocol.profiles import PROFILES
+
+    if not model_architecture:
+        raise ValueError("a training with customer envs needs its model's architecture")
+    profile = PROFILES[body.profile_id]
+    entry = build_contract_task_entry(task_id=task_id, from_profile=body.profile_id, model_id=profile.model_id,
+                                      model_revision=profile.model_revision, model_architecture=model_architecture,
+                                      environments=None, cap=cap, overrides={})
+    contract = dict(entry.contract)
+    contract["profile_id"] = profile.profile_id
+    environments = dict(contract["environments"])
+    for env in body.environments:
+        if env.name in profile.environments:
+            continue
+        environments[env.name] = {"max_new_tokens": int(env.max_new_tokens), "answer_format": None, "bft": None,
+                                  "thinking": bool(env.thinking) if env.thinking is not None else True}
+    contract["environments"] = environments
+    return replace(entry, profile_id=profile.profile_id, contract=contract,
+                   profile_sha256=canonical_sha256(contract), env_split=dict(split))
+
+
 def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapping[str, Any],
-                   created_at: float):
+                   created_at: float, customer_env=None, model_architecture: str | None = None):
     """The registry entry of a training order (``price_params``: the ceiling in the task's alpha, as an order's,
     with the USD rate it was converted at). ValueError on an order the registry would refuse."""
     from dataclasses import replace
@@ -128,16 +213,22 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
     from reliquary.validator.rl_async_service import BATCH_GROUPS_PARAM
     from reliquary.validator.rl_auction import LAG_TARGET_PARAM
 
-    refusal = training_refusal(body)
+    refusal = training_refusal(body, customer_env=customer_env)
     if refusal is not None:
         raise ValueError(refusal)
     from reliquary.protocol.profiles import PROFILES
 
     shares = {e.name: e.share_bps / 10000 for e in body.environments}
-    split = {name: shares.get(name, 0.0) for name in PROFILES[body.profile_id].environments}
+    profile = PROFILES[body.profile_id]
+    customer = [e for e in body.environments if e.name not in profile.environments]
+    split = {name: shares.get(name, 0.0) for name in (*profile.environments, *(e.name for e in customer))}
     cap = DEFAULT_TRAINING_CAP if body.cap is None else float(body.cap)
-    entry = build_task_entry(task_id=training_task_id(body, task_prefix), profile_id=body.profile_id, cap=cap,
-                             overrides={}, env_split=split)
+    if customer:
+        entry = customer_contract_entry(body, task_id=training_task_id(body, task_prefix), cap=cap, split=split,
+                                        model_architecture=model_architecture)
+    else:
+        entry = build_task_entry(task_id=training_task_id(body, task_prefix), profile_id=body.profile_id, cap=cap,
+                                 overrides={}, env_split=split)
     entry = with_rl_async_params(entry, planned_tokens_per_period=DEFAULT_PLANNED_TOKENS_PER_PERIOD)
     from reliquary.validator.corpus_periods import MAX_PRICE_ALPHA_USD_PARAM
 
@@ -150,6 +241,8 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
              "usd_per_alpha": float(price_params[MAX_PRICE_ALPHA_USD_PARAM])}
     if body.limits.max_tokens is not None:
         order["max_tokens"] = body.limits.max_tokens
+    if body.quote_id is not None:
+        order.update(quote_id=body.quote_id, quote_sha256=body.quote_sha256, billing_basis=body.billing_basis)
     if body.order_id is not None:
         from reliquary.shared.private_training_wandb import validate_private_wandb_binding
 
@@ -190,21 +283,12 @@ def training_view(entry) -> dict:
             "cap": float(params.get("cap", 0.0)), "retired_at": entry.retired_at,
             "environments": {k: v for k, v in (entry.env_split or {}).items() if v > 0},
             "batch_groups": params.get("rl_batch_groups"), "lag_target": params.get("rl_auction_lag_target"),
-            "order": params.get(TRAINING_PARAM)}
+            "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
 
 
-__all__ = [
-    "TRAINING_ORDERS_ENV",
-    "CreateTraining",
-    "order_digest",
-    "training_enabled",
-    "training_entry",
-    "training_profiles",
-    "training_refusal",
-    "training_spend",
-    "training_task_id",
-    "training_view",
-]
+__all__ = ["CreateTraining", "TRAINING_ORDERS_ENV", "order_digest", "training_enabled", "training_entry", "training_refusal",
+           "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
+           "training_view"]
 
 
 def training_profiles(*, task_prefix: str | None = None) -> dict:
