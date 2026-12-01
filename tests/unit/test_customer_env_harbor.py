@@ -112,7 +112,7 @@ def test_the_tests_archive_is_reproducible(tmp_path):
      "template inside a value"),
     (TOML_BUILT + 'healthcheck = {retries = 3}\n', None, "needs a command"),
     (TOML_BUILT + 'healthcheck = {command = "true", every = 3}\n', None, "unknown fields"),
-    (TOML_BUILT + 'healthcheck = {command = "true", retries = 0}\n', None, "out of range"),
+    (TOML_BUILT + 'healthcheck = {command = "true", retries = -1}\n', None, "out of range"),
     (TOML_BUILT, {"environment/docker-compose.yaml": "services: {}\n"}, "compose"),
     ("not = [toml", None, "does not read"),
     ('artifacts = [{ source = "/shared", service = "api" }]\n' + TOML_BUILT.split("\n", 1)[1], None,

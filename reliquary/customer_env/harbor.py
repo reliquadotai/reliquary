@@ -212,7 +212,7 @@ def _healthcheck(value) -> dict | None:
     check = {"command": value["command"], **{k: value.get(k, d) for k, d in _HEALTHCHECK_DEFAULTS.items()}}
     numbers = [check[k] for k in _HEALTHCHECK_DEFAULTS]
     if not all(isinstance(n, (int, float)) and not isinstance(n, bool) and 0 <= n <= 3600 for n in numbers) \
-            or not 1 <= check["retries"] <= 1000 or check["timeout_sec"] < 1:
+            or not 0 <= check["retries"] <= 1000 or check["timeout_sec"] < 1:
         raise NotServed("[environment.healthcheck] numbers are out of range")
     check["retries"] = int(check["retries"])
     return check
