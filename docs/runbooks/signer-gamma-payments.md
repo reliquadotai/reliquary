@@ -19,7 +19,9 @@ The mode is `disabled` unless the signer's environment says otherwise.
 - **Bounded amounts.** A payment is at most `MAX_PER_SPEND`. Payments planned
   within a day of blocks, plus the life of one extrinsic, total at most
   `MAX_PER_DAY`. When the deposit has a daily spend cap, the lower of the two
-  applies, and a cap of 0 pauses the payments.
+  applies, and a cap of 0 pauses the payments. A payment also fits what that
+  cap allows at the block it is planned: the chain keeps the cap with a bucket
+  that refills by the cap every 7,200 blocks, and refuses a spend above it.
 - **Never paid twice.** A payment is written to the journal before it is
   signed and marked as sent before it leaves. It is then settled only by the
   chain's cumulative `GammaSpent` counter for this hotkey at this service, read
@@ -136,6 +138,7 @@ The outcome of a pass is one of:
 | `waiting_for_open_payment` | A payment may still land; nothing else is paid |
 | `observed` | `observe` mode: a payment would have been made |
 | `daily_ceiling_reached`, `deposit_below_minimum`, `no_deposit` | Nothing to pay now |
+| `deposit_cap_reached` | The deposit's own cap allows less than `MIN_SPEND` at this block; it refills |
 | `service_not_registered`, `service_url_mismatch` | The chain no longer matches the pin |
 | `signing_failed` | It failed before anything was signed; it will be tried again |
 | `previous_payment_not_included` | The last payment expired unsent; the next pass may pay |
@@ -169,7 +172,9 @@ again.
 
 - The signer's ceiling counts its own payments. A spend made outside the
   signer with the same hotkey is not counted, and can send a payment to review.
-- When the deposit has a cap, the signer assumes the cap refills within a day
-  of blocks. If the chain refuses a spend, it is retried at a later pass.
+- When the deposit has a cap, the signer reads the cap and its bucket at each
+  pass and pays at most what they allow at that block; the rest follows as the
+  bucket refills. A cap the signer cannot read stops the payments, with
+  `gamma daily spend cap is unreadable` in the log, until the signer is updated.
 - A provider's own credit is not read here. Compare the provider's figures
   with `GammaSpent` from the service that consumes the balance.

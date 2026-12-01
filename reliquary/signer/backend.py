@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from typing import Callable, Protocol
 
 
+# The chain refills what a deposit's daily spend cap allows by the cap over this many blocks.
+GAMMA_REFILL_BLOCKS = 7200
+
+
 @dataclass(frozen=True)
 class ChainResult:
     accepted: bool
@@ -26,6 +30,9 @@ class GammaChainState:
     balance_rao: int | None
     # None when the deposit has no daily spend cap; 0 pauses it.
     daily_spend_cap_rao: int | None
+    # What that cap lets the hotkey spend at this block, where the chain refuses more; None
+    # without a cap. It only grows until the next spend.
+    spend_allowance_rao: int | None
     # Everything the signer hotkey has spent at the service so far. It only grows.
     spent_rao: int
 
@@ -39,6 +46,25 @@ def _amount(value, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise RuntimeError(f"gamma {name} is unreadable")
     return int(value)
+
+
+def _spend_cap(value, block_number: int) -> tuple[int | None, int | None]:
+    """A deposit's daily spend cap and what it allows at ``block_number``; None twice without one.
+
+    The chain keeps the cap with a bucket, ``{cap, bucket: (allowed, block)}``: what was allowed
+    at that block, refilled by the cap every ``GAMMA_REFILL_BLOCKS``, up to the cap.
+    """
+    value = _plain(value)
+    if value is None:
+        return None, None
+    bucket = _plain(value.get("bucket")) if isinstance(value, dict) else None
+    if not isinstance(bucket, (list, tuple)) or len(bucket) != 2:
+        raise RuntimeError("gamma daily spend cap is unreadable")
+    cap = _amount(value.get("cap"), "daily spend cap")
+    allowed = _amount(bucket[0], "daily spend cap")
+    since = _amount(bucket[1], "daily spend cap")
+    refill = cap * max(0, block_number - since) // GAMMA_REFILL_BLOCKS
+    return cap, min(cap, allowed + refill)
 
 
 def _service_url(value) -> str | None:
@@ -280,14 +306,18 @@ class BittensorSignerBackend:
         deposit = _plain(deposit)
         if deposit is not None and not isinstance(deposit, dict):
             raise RuntimeError("gamma deposit is unreadable")
-        cap = None if deposit is None else _plain(deposit.get("daily_spend_cap"))
+        block_number = _amount(block_number, "block number")
+        cap, allowance = _spend_cap(
+            None if deposit is None else deposit.get("daily_spend_cap"), block_number,
+        )
         spent = _plain(spent)
         return GammaChainState(
-            block_number=_amount(block_number, "block number"),
+            block_number=block_number,
             block_hash=str(block_hash),
             service_url=_service_url(registered),
             balance_rao=None if deposit is None else _amount(deposit.get("balance"), "balance"),
-            daily_spend_cap_rao=None if cap is None else _amount(cap, "daily spend cap"),
+            daily_spend_cap_rao=cap,
+            spend_allowance_rao=allowance,
             spent_rao=0 if spent is None else _amount(spent, "spent total"),
         )
 
