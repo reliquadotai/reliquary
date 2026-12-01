@@ -37,12 +37,15 @@ from reliquary.constants import (
     VALIDATOR_HTTP_PORT,
 )
 from reliquary.environment.registry import resolve_environment_mix
+from reliquary.ledger.cli import ledger_app
 from reliquary.protocol.profiles import ACTIVE_PROTOCOL_PROFILE
 from reliquary.validator.errors import FatalProofPlaneError
 
 _DEFAULT_ENVS = DEFAULT_ENVIRONMENTS
 
 app = typer.Typer(name="reliquary", help="Reliquary — Verifiable Inference Subnet")
+# The payout ledger (read-only): `reliquary ledger report`.
+app.add_typer(ledger_app)
 
 logger = logging.getLogger(__name__)
 
@@ -914,7 +917,13 @@ def tasks_set_cap(
     pricing: str = typer.Option(
         None, "--pricing",
         help="'auction': price the draw job by its miners' asks under the ceiling (corpus.token_auction); "
-             "'none': remove the auction. A serving validator applies it when it wires the job",
+             "'contract': price it by fixed-term contracts under the ceiling; "
+             "'base': the permanent base order at no price (cap 0, no ceiling); "
+             "'none': remove the pricing. A serving validator applies it when it wires the job",
+    ),
+    contract_window_seconds: int = typer.Option(
+        None, "--contract-window-seconds",
+        help="With --pricing contract: the length of a contract window (default 120, within 30-3600)",
     ),
     auction_initial_leases: int = typer.Option(
         None, "--auction-initial-leases",
@@ -970,6 +979,13 @@ def tasks_set_cap(
     if clear_max_price and max_price_alpha_per_mtoken is not None:
         typer.echo("error: --clear-max-price and --max-price-alpha-per-mtoken conflict", err=True)
         raise typer.Exit(code=1)
+    if pricing == "base":
+        # A base order is paid only through the fixed share: cap 0, no price of its own.
+        if (cap not in (None, 0.0) or floor not in (None, 0.0) or max_price_alpha_per_mtoken is not None
+                or contract_window_seconds is not None):
+            typer.echo("error: --pricing base takes no cap, floor, price or contract window", err=True)
+            raise typer.Exit(code=1)
+        cap = 0.0
     if max_price_input_alpha_per_mtoken is not None and max_price_alpha_per_mtoken is None:
         typer.echo("error: --max-price-input-alpha-per-mtoken needs --max-price-alpha-per-mtoken",
                    err=True)
@@ -992,18 +1008,27 @@ def tasks_set_cap(
     auction = {}
     if pricing is not None:
         from reliquary.corpus.token_auction import (
-            BACKLOG_HIGH_PARAM, BACKLOG_LOW_PARAM, INITIAL_LEASES_PARAM, PRICING_AUCTION, PRICING_PARAM,
+            BACKLOG_HIGH_PARAM, BACKLOG_LOW_PARAM, CONTRACT_WINDOW_PARAM, INITIAL_LEASES_PARAM, PRICING_AUCTION,
+            PRICING_BASE, PRICING_CONTRACT, PRICING_PARAM,
         )
 
-        if pricing not in (PRICING_AUCTION, "none"):
-            typer.echo("error: --pricing is 'auction' or 'none'", err=True)
+        if pricing not in (PRICING_AUCTION, PRICING_CONTRACT, PRICING_BASE, "none"):
+            typer.echo("error: --pricing is 'auction', 'contract', 'base' or 'none'", err=True)
             raise typer.Exit(code=1)
-        declared = {PRICING_PARAM: PRICING_AUCTION}
+        if contract_window_seconds is not None and pricing != PRICING_CONTRACT:
+            typer.echo("error: --contract-window-seconds needs --pricing contract", err=True)
+            raise typer.Exit(code=1)
+        declared = {PRICING_PARAM: pricing}
+        if contract_window_seconds is not None:
+            declared[CONTRACT_WINDOW_PARAM] = int(contract_window_seconds)
         for name, value in ((INITIAL_LEASES_PARAM, auction_initial_leases), (BACKLOG_LOW_PARAM, auction_backlog_low),
                             (BACKLOG_HIGH_PARAM, auction_backlog_high)):
             if value is not None:
                 declared[name] = int(value)
-        auction = {"pricing": declared if pricing == PRICING_AUCTION else None}
+        auction = {"pricing": declared if pricing != "none" else None}
+    elif contract_window_seconds is not None:
+        typer.echo("error: --contract-window-seconds needs --pricing contract", err=True)
+        raise typer.Exit(code=1)
     elif any(v is not None for v in (auction_initial_leases, auction_backlog_low, auction_backlog_high)):
         typer.echo("error: the --auction-* options need --pricing auction", err=True)
         raise typer.Exit(code=1)
@@ -1013,6 +1038,11 @@ def tasks_set_cap(
             audit_ban_window_seconds, audit_ban_seconds)):
         typer.echo("error: nothing to change: give --cap or a price option", err=True)
         raise typer.Exit(code=1)
+    base_guard = {}
+    if pricing == "base":
+        from reliquary.validator.corpus_autoclose import one_base_guard
+
+        base_guard = {"guard": one_base_guard(task_id)}      # one live base order at a time
     try:
         asyncio.run(store.set_task_cap(
             task_id, cap, floor=floor, min_incentive_share=min_incentive_share, audit_q=audit_q,
@@ -1022,7 +1052,7 @@ def tasks_set_cap(
             audit_ban_after_failures=audit_ban_after_failures,
             audit_ban_window_seconds=audit_ban_window_seconds,
             audit_ban_seconds=audit_ban_seconds,
-            **priced, **auction,
+            **priced, **auction, **base_guard,
         ))
     except (RegistryError, store.RegistryConflict) as exc:
         typer.echo(f"error: {exc}", err=True)
@@ -1035,8 +1065,10 @@ def tasks_set_cap(
     elif priced:
         typer.echo(_describe_token_price(task_id, priced["token_price"], source))
     if auction:
-        typer.echo(f"task {task_id} is " + ("priced by auction under its ceiling" if auction["pricing"]
-                                             else "no longer priced by auction")
+        mode = (auction["pricing"] or {}).get("pricing")
+        typer.echo(f"task {task_id} is " + ("the base order, at no price" if mode == "base"
+                                             else f"priced by {mode} under its ceiling" if mode
+                                             else "no longer priced by auction or contract")
                    + "; serving validators apply it when they wire the job")
 
 
@@ -1708,6 +1740,19 @@ def jobs_create(
         hidden=True,
         help="Accepted and ignored: every validator now settles period-ema-v1.",
     ),
+    payout_rail: str = typer.Option(
+        "native",
+        "--payout-rail",
+        help="How the order's miners are paid, chosen now and never changed: 'native' (the weights) or "
+        "'collector' (the payer pays its obligations at J+2 from the collector's stake; the weights give it "
+        "none). Collector needs --fleet-skips-collector-rail.",
+    ),
+    fleet_skips_collector_rail: bool = typer.Option(
+        False,
+        "--fleet-skips-collector-rail",
+        help="With --payout-rail collector: confirms every validator with a permit runs a weight setter that "
+        "gives collector-rail tasks no weight; one that does not would pay the order a second time.",
+    ),
     fleet_knows_corpus_generation: bool = typer.Option(
         False,
         "--fleet-knows-corpus-generation",
@@ -1798,6 +1843,28 @@ def jobs_create(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     del fleet_knows_period_settlement  # every validator settles period-ema-v1 now
+    if payout_rail not in ("native", "collector"):
+        typer.echo(f"error: --payout-rail is 'native' or 'collector', got {payout_rail!r}", err=True)
+        raise typer.Exit(code=2)
+    if payout_rail == "collector":
+        from dataclasses import replace as _replace
+
+        from reliquary.shared.task_registry import (
+            PAYOUT_RAIL_COLLECTOR,
+            PAYOUT_RAIL_FROM_PARAM,
+            PAYOUT_RAIL_PARAM,
+            require_fleet_knows_payout_rail,
+        )
+        from reliquary.validator import corpus_periods as _cp
+
+        # The rail starts with the task: every period it will ever work in is the collector's to pay.
+        entry = _replace(entry, params={**entry.params, PAYOUT_RAIL_PARAM: PAYOUT_RAIL_COLLECTOR,
+                                        PAYOUT_RAIL_FROM_PARAM: _cp.period_of(_time.time())})
+        try:
+            require_fleet_knows_payout_rail(entry, acknowledged=fleet_skips_collector_rail)
+        except RegistryError as exc:
+            typer.echo(f"error: {exc} Pass --fleet-skips-collector-rail.", err=True)
+            raise typer.Exit(code=1) from exc
 
     # Before either write, so a refusal leaves nothing behind. The guard is in
     # `task_registry` and does not know this CLI, so the flag is named here.
@@ -2041,6 +2108,9 @@ def jobs_export(
                                 source=source, counts=counts, sft_only=sft,
                                 quarantined=quarantined, codec=codec)
         else:
+            from reliquary.corpus.delivery import SingleTurnExportRecords
+
+            records = SingleTurnExportRecords(BucketRecordStore())
             grade = _job_grader(job) if apply_filter else None
             counts = {}
             seen = None
@@ -2050,8 +2120,8 @@ def jobs_export(
                 for other in dedupe_against or ():
                     if (await job_store.read_job(other))[0] is None:
                         raise typer.BadParameter(f"no job {other!r} to dedupe against")
-                seen = await job_fingerprints(BucketRecordStore(), list(dedupe_against or ()))
-            rows = export_rows(job=job, records=BucketRecordStore(), grade=grade, counts=counts,
+                seen = await job_fingerprints(records, list(dedupe_against or ()))
+            rows = export_rows(job=job, records=records, grade=grade, counts=counts,
                                seen=seen)
         temporary = f"{out}.{os.getpid()}.tmp"
         written = 0
@@ -2905,6 +2975,104 @@ def eval_run(
     typer.echo(json.dumps(result) if result is not None else "no evaluation task to claim")
 
 
+token_weights_app = typer.Typer(name="token-weights", help="The token weight table of the fixed share")
+app.add_typer(token_weights_app)
+
+
+@token_weights_app.command("set-fallback")
+def token_weights_set_fallback(
+    checkpoint: str = typer.Argument(..., help="repo@<40-hex commit sha>, as the job pins it"),
+) -> None:
+    """Write CHECKPOINT's formula fallback to the published table, unless the table already weighs it.
+
+    For a job the admin order route did not create (``reliquary jobs create``, internal jobs, CLI base orders):
+    without a table entry its archives freeze no weight and its tokens never count in the fixed share. The
+    fallback is given to a dense class only: the parameters in its safetensors headers / 27e9, capped at 1.0. Any
+    other class is listed needs_measure with no weight. A measure (scripts/token_weight_bench.py --publish)
+    replaces either."""
+    from reliquary.admin.token_weight_fallback import hub_estimate
+    from reliquary.infrastructure.task_registry_store import ensure_token_weight, read_token_weights
+    from reliquary.shared.task_registry import RegistryError
+    from reliquary.shared.token_weights import split_checkpoint
+
+    try:
+        split_checkpoint(checkpoint)
+    except RegistryError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    async def write():
+        weight = await ensure_token_weight(checkpoint, estimate=hub_estimate())
+        return weight, await read_token_weights()
+
+    try:
+        weight, table = asyncio.run(write())
+    except (OSError, ValueError, RegistryError) as exc:
+        typer.echo(f"error: {checkpoint}: no fallback written: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if weight is None:
+        typer.echo(f"{checkpoint}: no weight, needs_measure (table v{table.version}): its class gets no fallback; "
+                   "measure it with scripts/token_weight_bench.py --publish")
+        return
+    kind = "fallback" if checkpoint in table.fallback else "measured"
+    typer.echo(f"{checkpoint}: weight {weight:.2f} (table v{table.version}, {kind})")
+
+
+base_stock_app = typer.Typer(name="base-stock", help="The base task's prompt stock")
+app.add_typer(base_stock_app)
+
+
+@base_stock_app.command("build")
+def base_stock_build(
+    out: str = typer.Option(..., "--out", help="An empty directory for the shards"),
+    total: int = typer.Option(..., "--total", min=1, help="Prompts wanted (fewer if a domain runs short)"),
+    seed: int = typer.Option(..., "--seed", min=0),
+    eval_sets: str = typer.Option(..., "--eval-sets", help="A directory of eval sets to decontaminate against"),
+    shard_size: int = typer.Option(200_000, "--shard-size", min=1, max=200_000),
+) -> None:
+    """Stream the source table, filter, dedup, sample to the weights and write the shards."""
+    from reliquary.base_task.stock import build_stock
+
+    try:
+        cards = build_stock(Path(out), total=total, seed=seed, eval_sets=Path(eval_sets),
+                            shard_size=shard_size)
+    except (ValueError, FileExistsError, NotImplementedError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    for card in cards:
+        typer.echo(f"{card['prompt_source']}  n={card['n']}  count={card['count']}")
+
+
+@base_stock_app.command("list")
+def base_stock_list(out: str = typer.Argument(..., help="A built stock directory")) -> None:
+    """Print the stock's manifest."""
+    from reliquary.base_task.stock import read_manifest
+
+    try:
+        manifest = read_manifest(Path(out))
+    except FileNotFoundError as exc:
+        typer.echo(f"error: no manifest.json in {out}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps(manifest, indent=1))
+
+
+@base_stock_app.command("export")
+def base_stock_export(
+    job_ids: list[str] = typer.Argument(..., help="The base jobs to snapshot"),
+    stock: str = typer.Option(..., "--stock", help="The stock directory holding the jobs' shards"),
+    out: str = typer.Option(..., "--out", help="An empty directory for the snapshot"),
+) -> None:
+    """Grade every record of the jobs; write all.jsonl, filtered.jsonl, ungraded.jsonl and stats.json."""
+    from reliquary.base_task.export import export_snapshot
+
+    try:
+        stats = asyncio.run(export_snapshot(job_ids, Path(out), stock=Path(stock)))
+    except (ValueError, FileExistsError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps({k: stats[k] for k in ("records", "truncated", "correct", "filtered",
+                                                 "duplicates_dropped", "ungraded", "ungraded_kept")}))
+
+
 sandbox_app = typer.Typer(help="Signed-episode sandboxes (reliquary-sandbox machines)")
 sandbox_machines_app = typer.Typer(help="The machine directory in R2")
 sandbox_app.add_typer(sandbox_machines_app, name="machines")
@@ -3366,6 +3534,81 @@ def _rl_asks(values: list[str], environments: tuple[str, ...], capacity: int) ->
             for env in environments if env in priced or default is not None}
 
 
+def _corpus_exit(validator_url: str, job_id: str, *, wallet_name: str, hotkey: str, wallet_path: str) -> None:
+    """``--exit-job``: leave this hotkey's contract on ``job_id`` with notice, once; prints the validator's answer."""
+    import bittensor as bt
+    import httpx
+
+    from reliquary.miner.corpus_miner import CorpusPermanentFailure, CorpusTransientFailure, HttpCorpusClient, exit_body
+    from reliquary.protocol.signatures import build_contract_exit_binding
+
+    wallet_kwargs = {"name": wallet_name, "hotkey": hotkey}
+    if wallet_path:
+        wallet_kwargs["path"] = wallet_path
+    wallet = bt.Wallet(**wallet_kwargs)
+    client = HttpCorpusClient(httpx.Client(base_url=validator_url, timeout=60.0), job_id=job_id)
+    body = exit_body(job_id, wallet.hotkey.ss58_address,
+                     lambda b: wallet.hotkey.sign(build_contract_exit_binding(b)).hex())
+    try:
+        answer = client.exit(body)
+    except (CorpusPermanentFailure, CorpusTransientFailure) as exc:
+        typer.echo(f"error: the exit was not taken: {exc} {getattr(exc, 'detail', '') or ''}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps(answer))
+    if not answer.get("accepted"):
+        raise typer.Exit(code=1)
+    _withdraw_corpus_standing(client, job_id, wallet)
+
+
+def _withdraw_corpus_standing(client, job_id: str, wallet) -> None:
+    """After an exit: withdraw the hotkey's standing offer on the job's market (capacity 0), or it would count as
+    its bid in the market's next window, a top-up of this job included."""
+    from reliquary.corpus.job import parse_job
+    from reliquary.corpus.token_auction import market_key
+    from reliquary.miner.corpus_miner import ContractBids
+    from reliquary.protocol.signatures import sign_corpus_lease
+
+    try:
+        job = parse_job(client.job())
+    except Exception as exc:  # noqa: BLE001 - the exit stands; only the offer's market is unknown
+        typer.echo(f"warning: the job's market is unknown ({exc}): its standing offer is not withdrawn", err=True)
+        return
+    from collections import Counter
+
+    counts = Counter()
+    ContractBids(client=client, job=job, hotkey=wallet.hotkey.ss58_address, alpha_per_mtoken=None, capacity=0,
+                 sign_lease=lambda body: sign_corpus_lease(wallet, body), post_bid=lambda: None,
+                 sleep=_time.sleep, counts=counts).withdraw()
+    if counts["standing_withdrawn"]:
+        typer.echo(json.dumps({"standing_withdrawn": market_key(job)}))
+
+
+def _contract_exit_code(counts, leave_uncontracted: bool) -> None:
+    """A followed order's child: exit 76 once it is leaving its contract, 75 when it holds none (no window) or,
+    on a base job, a contract needs this coldkey's GPUs."""
+    from reliquary.miner.order_follow import EXITED_EXIT_CODE, UNCONTRACTED_EXIT_CODE
+
+    if not leave_uncontracted:
+        return
+    if counts.get("lease_exiting"):
+        raise typer.Exit(code=EXITED_EXIT_CODE)
+    if counts.get("left_uncontracted") or counts.get("left_contracted_elsewhere"):
+        raise typer.Exit(code=UNCONTRACTED_EXIT_CODE)
+
+
+def _agentic_ask_capacity(alpha: float | None, capacity: int | None, concurrency: int) -> int | None:
+    """The capacity an agentic miner offers: its episodes at once (``--concurrency``, a follower slot's share),
+    never more: a contract is charged on the rate it promises, and the validator caps a hotkey's contracts on a
+    market by it."""
+    if alpha is None:
+        return capacity
+    if capacity is not None and capacity > concurrency:
+        logger.warning("--ask-capacity %d is over the %d episodes this miner runs at once: offering %d",
+                       capacity, concurrency, concurrency)
+        return concurrency
+    return concurrency if capacity is None else capacity
+
+
 @corpus_app.command("mine")
 def corpus_mine(
     validator_url: str = typer.Option(..., "--validator-url"),
@@ -3390,6 +3633,15 @@ def corpus_mine(
         help="A job priced by auction: the samples this hotkey can hold at once (default 1). Leases it cannot "
              "deliver are charged and halve it for an hour",
     ),
+    exit_job: str = typer.Option(
+        None, "--exit-job",
+        help="A job priced by contract: leave this hotkey's contract on it with notice (no new lease, the held "
+             "ones finish), withdraw its standing offer on the job's market, print the validator's answer and stop",
+    ),
+    leave_uncontracted: bool = typer.Option(
+        False, "--leave-uncontracted", hidden=True,
+        help="Set by the order follower: end (exit 75) on a job priced by contract this hotkey holds no contract "
+             "on, outside a window; exit 76 once it is leaving its contract"),
     sync_envs: bool = typer.Option(
         True, "--sync-envs/--no-sync-envs",
         help="At start, install the agentic orders' env packages and harness that are missing or not at this "
@@ -3403,6 +3655,9 @@ def corpus_mine(
     from reliquary.protocol.profiles import TASK_CONTRACT_ENV_VAR
 
     setup_logging("INFO")
+    if exit_job:
+        _corpus_exit(validator_url, exit_job, wallet_name=wallet_name, hotkey=hotkey, wallet_path=wallet_path)
+        return
     startup_check(sync_envs=sync_envs)
 
     if job_id is None and _served_orders(validator_url) is not None:
@@ -3416,9 +3671,14 @@ def corpus_mine(
                             ("--ask-alpha-per-mtoken", ask_alpha_per_mtoken), ("--ask-capacity", ask_capacity)):
             if value is not None:
                 argv += [flag, str(value)]
+        from reliquary.miner.order_follow import http_own_view
+
+        address = _wallet_address(wallet_name, hotkey, wallet_path)
         follow_orders(list_orders=lambda: _served_orders(validator_url, strict=True),
                       mine=lambda job: run_child(job, argv), fetch=fetch_model,
-                      takes=single_turn_filter(http_listing(validator_url)[1]))
+                      mine_base=lambda job, stop: run_child(job, argv, stop=stop),
+                      takes=single_turn_filter(http_listing(validator_url)[1]),
+                      own_view=http_own_view(validator_url, address) if address else None)
         return
     if TASK_CONTRACT_ENV_VAR not in os.environ:
         _restart_with_served_contract(validator_url, job_id)
@@ -3509,13 +3769,14 @@ def corpus_mine(
             sign_skip=lambda body: sign_corpus_skip(wallet, body),
             sign_lease=lambda body: sign_corpus_lease(wallet, body),
             ask_alpha_per_mtoken=ask_alpha_per_mtoken, ask_capacity=ask_capacity,
-            max_steps=max_steps or None,
+            max_steps=max_steps or None, leave_uncontracted=leave_uncontracted,
         )
     except CorpusMinerHalted as exc:
         typer.echo(f"error: {exc}", err=True)
         typer.echo(dict(exc.counts))
         raise typer.Exit(code=1) from exc
     typer.echo(counts)
+    _contract_exit_code(counts, leave_uncontracted)
 
 
 @corpus_app.command("mine-agentic")
@@ -3557,6 +3818,14 @@ def corpus_mine_agentic(
     ask_capacity: int = typer.Option(
         None, "--ask-capacity",
         help="An order priced by auction: the samples this hotkey holds at once (default: its --concurrency)"),
+    exit_job: str = typer.Option(
+        None, "--exit-job",
+        help="An order priced by contract: leave this hotkey's contract on it with notice, print the validator's "
+             "answer and stop"),
+    leave_uncontracted: bool = typer.Option(
+        False, "--leave-uncontracted", hidden=True,
+        help="Set by the order follower: end (exit 75) on an order priced by contract this hotkey holds no "
+             "contract on, outside a window"),
     max_jobs: int = typer.Option(
         1, "--max-jobs", min=1,
         help="Following orders (no --job-id): orders mined at once, each in its own process and vLLM, with an "
@@ -3585,11 +3854,15 @@ def corpus_mine_agentic(
     from reliquary.protocol.profiles import TASK_CONTRACT_ENV_VAR
 
     setup_logging("INFO")
+    if exit_job:
+        _corpus_exit(validator_url, exit_job, wallet_name=wallet_name, hotkey=hotkey, wallet_path=wallet_path)
+        return
     startup_check(sync_envs=sync_envs)
 
     if job_id is None:
         _follow_agentic_orders(
             validator_url=validator_url, validator_hotkey=validator_hotkey, max_jobs=max_jobs, gpus=gpus,
+            miner_hotkey=_wallet_address(wallet_name, hotkey, wallet_path),
             models=model, max_context=max_context, port=port, concurrency=concurrency,
             gpu_memory_utilization=gpu_memory_utilization,
             argv=_agentic_child_argv(
@@ -3708,8 +3981,8 @@ def corpus_mine_agentic(
                         sign_binding=lambda binding: wallet.hotkey.sign(binding).hex(),
                         sign_lease=lambda body: sign_corpus_lease(wallet, body),
                         ask_alpha_per_mtoken=ask_alpha_per_mtoken,
-                        ask_capacity=ask_capacity if ask_capacity is not None else (
-                            concurrency if ask_alpha_per_mtoken is not None else None))
+                        ask_capacity=_agentic_ask_capacity(ask_alpha_per_mtoken, ask_capacity, concurrency),
+                        leave_uncontracted=leave_uncontracted)
     from reliquary.miner.agentic_miner import STOPPED_EXIT_CODE, until_terminated
 
     counts = asyncio.run(until_terminated(run_agentic_miner(
@@ -3729,6 +4002,7 @@ def corpus_mine_agentic(
         typer.echo(f"error: mining stopped for {', '.join(h[:8] for h in halted)}{hint}",
                    err=True)
         raise typer.Exit(code=3)
+    _contract_exit_code(next(iter(counts.values()), {}), leave_uncontracted)
 
 
 def _agentic_child_argv(*, validator_url, wallet_name, hotkey, wallet_path, episodes, max_num_seqs,
@@ -3744,8 +4018,21 @@ def _agentic_child_argv(*, validator_url, wallet_name, hotkey, wallet_path, epis
     return argv
 
 
+def _wallet_address(wallet_name: str, hotkey: str, wallet_path: str) -> str | None:
+    """The wallet hotkey's SS58 address, or None when it cannot be read (the follower then reads no own view)."""
+    try:
+        import bittensor as bt
+
+        kwargs = {"name": wallet_name, "hotkey": hotkey, **({"path": wallet_path} if wallet_path else {})}
+        return bt.Wallet(**kwargs).hotkey.ss58_address
+    except Exception:  # noqa: BLE001
+        logger.warning("the wallet's hotkey is unreadable: orders priced by contract are ranked without it",
+                       exc_info=True)
+        return None
+
+
 def _follow_agentic_orders(*, validator_url, validator_hotkey, max_jobs, gpus, models, max_context, port,
-                           concurrency, gpu_memory_utilization, argv) -> None:
+                           concurrency, gpu_memory_utilization, argv, miner_hotkey=None) -> None:
     from reliquary.miner import agentic_follow as follow
     from reliquary.miner.order_follow import fetch_model
 
@@ -3757,6 +4044,7 @@ def _follow_agentic_orders(*, validator_url, validator_hotkey, max_jobs, gpus, m
         list_jobs=list_jobs, read_manifest=read_manifest, fetch=fetch_model, max_jobs=max_jobs,
         limits=follow.Limits(models=frozenset(models), max_context=max_context),
         validator_hotkey=validator_hotkey,
+        own_view=follow.http_own_view(validator_url, miner_hotkey) if miner_hotkey else None,
         fits=follow.memory_fit(max_jobs=max_jobs, gpus=devices, gpu_memory_utilization=gpu_memory_utilization),
         launch=follow.popen_launcher(argv, max_jobs=max_jobs, port=port, concurrency=concurrency, gpus=devices,
                                      gpu_memory_utilization=gpu_memory_utilization))
@@ -4633,6 +4921,31 @@ def miner_setups(
     typer.echo(f"{len(lines)} hotkey(s), {total} GPU(s)")
 
 
+def _rl_exit(validator_url: str, validator_hotkey: str, wallet, environment: str, rl_task: str | None) -> None:
+    """``--exit-env``: leave this hotkey's contract on ``environment`` with notice, once; prints the answer."""
+    import httpx
+
+    from reliquary.miner.rl_async import HttpRlTransport, RequestRefused, withdraw_standing
+    from reliquary.miner.rl_task_choice import task_prefix
+
+    async def post() -> dict:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            transport = HttpRlTransport(client, base_url=validator_url, hotkey=wallet.hotkey.ss58_address,
+                                        validator_hotkey=validator_hotkey, prefix=task_prefix(rl_task),
+                                        sign_binding=lambda binding: wallet.hotkey.sign(binding).hex())
+            answer = await transport.exit(environment)
+            # Its standing offer would count as its bid in the market's next window: withdrawn.
+            answer["standing_withdrawn"] = await withdraw_standing(transport, environment)
+            return answer
+
+    try:
+        answer = asyncio.run(post())
+    except RequestRefused as exc:
+        typer.echo(json.dumps({"accepted": False, "reason": exc.reason, "detail": exc.detail}))
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps(answer))
+
+
 @app.command("mine-async")
 def mine_async(
     environments: str = typer.Option(
@@ -4701,6 +5014,10 @@ def mine_async(
         "", "--rl-task", help="Mine this RL task only (its /rl/<task> routes). Default: the task that pays best "
                               "for your envs (GET /rl/tasks), chosen again every 10 min; bare /rl on a validator "
                               "without it"),
+    exit_env: str = typer.Option(
+        "", "--exit-env", help="A task priced by contract: leave this hotkey's contract on this env with notice "
+                               "(no new lease, the held ones finish) on --rl-task (or bare /rl), print the answer "
+                               "and stop"),
     rl_customer_envs: bool = typer.Option(
         False, "--rl-customer-envs",
         help="Also serve the customer environments a task trains: their prompts and generation settings come from "
@@ -4758,6 +5075,12 @@ def mine_async(
         if wallet_path:
             wallet_kwargs["path"] = wallet_path
         wallet = bt.Wallet(**wallet_kwargs)
+    if exit_env:
+        if dry_run:
+            typer.echo("error: --exit-env needs a validator, not --dry-run", err=True)
+            raise typer.Exit(code=2)
+        _rl_exit(validator_url.rstrip("/"), validator_hotkey, wallet, exit_env, rl_task or None)
+        return
     try:
         asyncio.run(run_async_miner(
             config, validator_url=validator_url.rstrip("/"), validator_hotkey=validator_hotkey, wallet=wallet,

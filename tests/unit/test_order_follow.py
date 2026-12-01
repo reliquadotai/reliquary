@@ -98,18 +98,27 @@ def test_corpus_mine_without_a_job_follows_the_listed_orders(monkeypatch):
     seen = {}
     monkeypatch.setattr(main, "_served_orders", lambda url, strict=False: [])
 
-    def fake_follow(*, list_orders, mine, fetch, takes=None):
+    def fake_follow(*, list_orders, mine, fetch, takes=None, own_view=None, mine_base=None):
         seen["orders"] = list_orders()
         mine("order-gen-1")
+        mine_base("order-base-1", lambda: False)
 
     monkeypatch.setattr(follow, "follow_orders", fake_follow)
-    monkeypatch.setattr(follow, "run_child", lambda job_id, argv: seen.setdefault("child", (job_id, argv)) and 0)
+
+    def fake_child(job_id, argv, stop=None):
+        seen.setdefault("children", []).append((job_id, stop))
+        seen.setdefault("child", (job_id, argv))
+        return 0
+
+    monkeypatch.setattr(follow, "run_child", fake_child)
     result = CliRunner().invoke(main.app, [
         "corpus", "mine", "--validator-url", "https://api.example", "--hotkey", "hk",
         "--ask-alpha-per-mtoken", "0.3", "--ask-capacity", "8"])
     assert result.exit_code == 0, result.output
     job_id, argv = seen["child"]
     assert job_id == "order-gen-1" and seen["orders"] == []
+    # a base order's child is run with its preemption check
+    assert seen["children"][0][1] is None and callable(seen["children"][1][1])
     assert argv[argv.index("--validator-url") + 1] == "https://api.example"
     assert argv[argv.index("--hotkey") + 1] == "hk"
     assert argv[argv.index("--ask-alpha-per-mtoken") + 1] == "0.3"

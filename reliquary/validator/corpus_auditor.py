@@ -236,7 +236,10 @@ class CorpusAuditor:
                  vocab_size: int | None = None,
                  arrivals_covered: Callable[[], float | None] | None = None,
                  prefetch_rounds: bool = True, draw_job=None, slot_store=None,
-                 operator_of: Callable[[str], str | None] | None = None) -> None:
+                 operator_of: Callable[[str], str | None] | None = None, standing=None) -> None:
+        # A contract or base order's `Standing` (``corpus.miner_standing``): each audited verdict feeds its operator's
+        # clean tokens, the trust its next leases' audit share (``lease_q``) is drawn from. None: not fed.
+        self._standing = standing
         # A hotkey's chain operator (its registration's coldkey), None when unknown: the stake, the guards that
         # keep it unpaid, and a failure's forfeit then span the operator's every hotkey (`_operator`).
         self._operator_of = operator_of
@@ -302,6 +305,8 @@ class CorpusAuditor:
         # A job priced by auction: each record's lease terms (``lease_price``, ``lease_debit``), copied to its verdict,
         # with its ``prompt_token_count`` when the record holds one.
         self._lease_terms: dict[str, dict[str, float]] = {}
+        # A job priced by contract: each record's lease audit share (``lease_q``), frozen when its lease was taken.
+        self._lease_q: dict[str, float] = {}
         self._heap: list[tuple[float, float, str]] = []
         self._wake: asyncio.Event | None = None
         # Set by a pass for the ids it leaves pending: when to judge them again.
@@ -340,8 +345,8 @@ class CorpusAuditor:
         self._read_for_shortest: set[str] = set()
         # Since when no pending record may still need an audit (`audits_pending`), None while one may.
         self._audits_idle_since: float | None = None
-        # The fewest arrivals in a hold that keep a hotkey off the slow-hotkey rule.
-        self._enough = self._fewest_not_slow(params.q)
+        # The fewest arrivals in a hold that keep a hotkey off the slow-hotkey rule, per q (`_enough_for`).
+        self._enough: dict[float, int] = {}
         self._rescan_every = rescan_every_seconds
         self._max_validator_errors = max_validator_errors
         self._validator_errors = 0
@@ -431,6 +436,32 @@ class CorpusAuditor:
             n += 1
         return n
 
+    def _enough_for(self, q: float) -> int:
+        enough = getattr(self, "_enough", None)
+        if not isinstance(enough, dict):
+            enough = self._enough = {}
+        if q not in enough:
+            enough[q] = self._fewest_not_slow(q)
+        return enough[q]
+
+    def _q_of(self, submission_id: str) -> float:
+        """The audit share a record is sampled at: its lease's ``lease_q`` (a contract order), else the job's q. At
+        q = 1 (an eval order) every record is audited, whatever its lease says."""
+        q = self._params.q
+        if q >= 1.0:
+            return q
+        lease = getattr(self, "_lease_q", {}).get(submission_id)
+        return q if lease is None else lease
+
+    def _params_of(self, submission_id: str) -> AuditParams:
+        q = self._q_of(submission_id)
+        return self._params if q == self._params.q else replace(self._params, q=q)
+
+    def _sampled(self) -> bool:
+        """Whether any record of the job may go unaudited. A lease's q is read only below a job q of 1, so this is
+        the job's q < 1."""
+        return self._params.q < 1.0
+
     def enqueue(self, submission_id: str, *, live: bool = True) -> None:
         """Judge ``submission_id`` now, unless it is already scheduled.
 
@@ -504,21 +535,22 @@ class CorpusAuditor:
         at = received_at + self._params.hold_seconds + self._accept_slack
         if self.stake_at_receipt:
             return max(at, now)  # its stake is counted once: only the hold's end changes the decision
-        return max(min(at, self._window_ends(hotkey, now)), now)
+        return max(min(at, self._window_ends(hotkey, now, self._q_of(submission_id))), now)
 
-    def _retry_at(self, hotkey: str, now: float) -> float:
+    def _retry_at(self, hotkey: str, now: float, q: float | None = None) -> float:
         """A record left undecided this pass (its or a sibling's draw round
         not out yet): one drand period on, or sooner if its hotkey turns slow."""
-        return max(min(now + UNDECIDABLE_RETRY_SECONDS, self._window_ends(hotkey, now)), now)
+        return max(min(now + UNDECIDABLE_RETRY_SECONDS, self._window_ends(hotkey, now, q)), now)
 
-    def _window_ends(self, hotkey: str, now: float) -> float:
+    def _window_ends(self, hotkey: str, now: float, q: float | None = None) -> float:
         """When ``hotkey``'s arrivals inside the hold, as counted at ``now``,
-        fall below 1/q if no other arrives."""
+        fall below 1/q (the job's q by default) if no other arrives."""
+        enough = self._enough_for(self._params.q if q is None else q)
         arrivals = self._arrivals.get(hotkey, [])
         seen = bisect.bisect_right(arrivals, now)
-        if not self._enough or seen < self._enough:
+        if not enough or seen < enough:
             return math.inf
-        return arrivals[seen - self._enough] + self._params.hold_seconds + WINDOW_EPSILON_SECONDS
+        return arrivals[seen - enough] + self._params.hold_seconds + WINDOW_EPSILON_SECONDS
 
     def oldest_pending_received_at(self) -> float | None:
         """The earliest instant a submission still undecided may have been
@@ -595,13 +627,13 @@ class CorpusAuditor:
         if not self._seeded:
             self._audits_idle_since = None
             return None
-        enough = 1.0 / self._params.q
         pending = 0
         for sid in dict.fromkeys((*self._meta, *self._unreadable, *self._queued)):
             if sid in self._judged:
                 continue
-            if (self.stake_at_receipt and self._params.q < 1.0 and sid in self._undrawn
-                    and self._stake.get(sid, 0.0) >= enough):
+            q = self._q_of(sid)
+            if (self.stake_at_receipt and q < 1.0 and sid in self._undrawn
+                    and self._stake.get(sid, 0.0) >= 1.0 / q):
                 continue
             pending += 1
         if pending:
@@ -657,7 +689,7 @@ class CorpusAuditor:
         found pending at this process's start: no lease open now sent them, so fewer leases would not drain
         them sooner (2026-11-19: 6k of them cut k from 1 to 0.25 after a restart, the card then waiting)."""
         now = self._clock()
-        sampled = self._params.q < 1.0
+        sampled = self._sampled()
         cutoff = now - DRAW_WAIT_SECONDS
         count = 0
         for submission_id, at in self._due.items():
@@ -690,7 +722,10 @@ class CorpusAuditor:
             randomness = self._randomness.get(int(self._round_at(received_at)) + 1)
             if randomness is None:
                 return False
-            known = self._draw_known[submission_id] = drawn(randomness, submission_id, self._params.q)
+            known = drawn(randomness, submission_id, self._q_of(submission_id))
+            if submission_id in self._meta:
+                # Cached once read only: before, its lease's q is unknown and the job's stands in.
+                self._draw_known[submission_id] = known
         except Exception:
             return False
         return not known
@@ -940,9 +975,15 @@ class CorpusAuditor:
         received_at = float(received) if received is not None else self._clock()
         self._meta[submission_id] = (meta["hotkey"], received_at, int(meta["token_count"]))
         terms = {k: float(meta[k]) for k in ("lease_price", "lease_debit") if meta.get(k) is not None}
+        if meta.get("lease_q") is not None:
+            # Its draw states this q (`_decide`); kept off the verdict's lease terms.
+            self._lease_q[submission_id] = float(meta["lease_q"])
         if meta.get("prompt_token_count") is not None:
             # What an input-priced ceiling pays its prompt for (absent: unknown, unpaid).
             terms["prompt_token_count"] = int(meta["prompt_token_count"])
+        if meta.get("tail_twin") is True:
+            # A contract order's tail twin: paid, never delivered nor billed (its verdict says so).
+            terms["tail_twin"] = True
         if terms:
             self._lease_terms[submission_id] = terms
         bisect.insort(self._arrivals.setdefault(meta["hotkey"], []), received_at)
@@ -1102,7 +1143,7 @@ class CorpusAuditor:
         restart, it is unknown and `_stake_applies` would fall back to the arrivals rule, which audits every record
         decided once its hotkey stopped submitting (2026-11-09: 99 % of an order). Each is read in full once, in
         slices kept only for their length; a failed read is tried again on a later pass."""
-        if not self.stake_at_receipt or self._draw_job is None or self._params.q >= 1.0:
+        if not self.stake_at_receipt or self._draw_job is None or not self._sampled():
             return
         wanted = [sid for sid in dict.fromkeys(submission_ids)
                   if sid in self._meta and sid not in self._shortest and sid not in self._read_for_shortest
@@ -1402,8 +1443,8 @@ class CorpusAuditor:
         async with self._reopen_lock:
             try:
                 record = await self._records.read_submission(self._job_id, submission_id)
-                if record is None:
-                    return
+                if record is None or record.get("tail_twin"):
+                    return                    # a tail twin consumed no slot: its failure reopens none
                 outcome = await record_prompt_failure(self._slot_store, self._draw_job,
                                                       int(record["prompt_index"]), submission_id,
                                                       **draw_failure_slot(record))
@@ -1425,8 +1466,8 @@ class CorpusAuditor:
         async def entry(submission_id):
             async with gate:
                 record = await self._records.read_submission(self._job_id, submission_id)
-            if record is None:
-                return None
+            if record is None or record.get("tail_twin"):
+                return None                   # a tail twin consumed no slot
             slot = draw_failure_slot(record) if draw else {}
             return int(record["prompt_index"]), submission_id, slot.get("slot"), slot.get("hotkey")
 
@@ -1601,7 +1642,6 @@ class CorpusAuditor:
 
         2026-11-18: only drawn records were sent ahead, while most audits of a 27B order were new hotkeys in
         probation: they waited for their pass, and the audit card idled between passes (50-70 % busy)."""
-        q = self._params.q
         now = self._clock()
         found: list[tuple[float, str]] = []
         for sids in self._unjudged.values():
@@ -1612,6 +1652,7 @@ class CorpusAuditor:
                     # A parked record is tried again by its pass alone, after its cool-down (`_parked_wait`).
                     continue
                 hotkey, received_at, _ = self._meta[submission_id]
+                q = self._q_of(submission_id)
                 if q < 1.0:
                     state = self._state_cache.get(hotkey)
                     if state is not None:
@@ -1759,6 +1800,7 @@ class CorpusAuditor:
                 draws.get(submission_id) if outcome["audited"] else None)))
         landed = await self._write_all([(ids[k], verdict) for k, _, verdict in planned])
         passes: dict[str, list[float]] = {}
+        clean: dict[str, float] = {}
         for (k, outcome, _), result in zip(planned, landed):
             if isinstance(result, BaseException):
                 continue
@@ -1770,6 +1812,8 @@ class CorpusAuditor:
                     self._count_forfeitable(ids[k], held=False)
                 hotkey = records[k]["hotkey"]
                 passes.setdefault(hotkey, []).append((ids[k], outcome["worst_mant_mean"]))
+                operator = self._operator(hotkey)
+                clean[operator] = clean.get(operator, 0.0) + float(records[k]["token_count"])
                 for executor_id in outcome.get("scored_by", ()):
                     self._remote_scored.setdefault(executor_id, []).append(ids[k])
 
@@ -1782,6 +1826,7 @@ class CorpusAuditor:
                 return m
             return change
 
+        self._feed_standing(clean)
         # At most PASS_IDS per hotkey per write: a retry of a write that landed
         # finds every one of its ids still in pass_ids and counts none twice.
         while passes and self._miner_states is not None:
@@ -1809,6 +1854,22 @@ class CorpusAuditor:
         for k, outcome in zip(charged, alone):
             outcomes[k] = outcome[0]
 
+    def _feed_standing(self, clean: Mapping[str, float], failed=()) -> None:
+        """A contract or base order's audits into its operators' standing (``Standing.audited`` only): the tokens of
+        the audited passes this process wrote (each once), and a confirmed failure, which resets the operator's clean
+        count. A standing write never stops judging."""
+        standing = getattr(self, "_standing", None)
+        if standing is None:
+            return
+        try:
+            for operator in failed:
+                standing.audited(operator, 0.0, clean=False)
+            for operator, tokens in clean.items():
+                if operator not in failed:
+                    standing.audited(operator, tokens, clean=True)
+        except Exception:
+            logger.exception("corpus job %s: standing update failed", self._job_id)
+
     async def _escalate(self, failures: dict[str, list[str]], now: float,
                         received: Mapping[str, float] | None = None, *,
                         documents: Mapping[str, dict] | None = None) -> dict[str, MinerState]:
@@ -1819,7 +1880,7 @@ class CorpusAuditor:
         if self._miner_states is None:
             return {}
         # At q = 1 every submission is audited, so no cheat is ever paid: nothing to forfeit.
-        received = (received or {}) if self._params.q < 1.0 else {}
+        received = (received or {}) if self._sampled() else {}
 
         def escalate(sids: list[str]) -> Callable[[MinerState], MinerState]:
             def change(m: MinerState) -> MinerState:
@@ -1830,7 +1891,7 @@ class CorpusAuditor:
             return change
 
         changes = {hotkey: escalate(sids) for hotkey, sids in failures.items()}
-        if self._params.q < 1.0:
+        if self._sampled():
             # Per operator, the latest receipt among its hotkeys' failures (None: no receipt known).
             latest: dict[str, float | None] = {}
             for hotkey, sids in failures.items():
@@ -1849,6 +1910,7 @@ class CorpusAuditor:
                 logger.warning("corpus job %s: %d hotkey(s) of a failing operator forfeit and turn suspect: %s",
                                self._job_id, len(siblings), ", ".join(h[:12] for h in siblings))
         states = await self._miner_states.update_many(changes)
+        self._feed_standing({}, failed={self._operator(hotkey) for hotkey in failures})
         # Before the failing verdicts are written: a stop in between re-audits them, which voids again.
         await self._void_forfeited({hotkey: states[hotkey] for hotkey in changes
                                     if states[hotkey].forfeit_before is not None}, now, documents)
@@ -2198,7 +2260,7 @@ class CorpusAuditor:
         """Fetch together the drand rounds _decide will ask for one by one; it
         then reads them from the cache. A round that fails is not raced again
         this pass (``_raced``). Returns how many rounds were raced."""
-        if self._params.q >= 1.0 or self._beacon is None or self._round_at is None:
+        if not self._sampled() or self._beacon is None or self._round_at is None:
             return 0
         rounds, cached = set(), set()
         for sid in submission_ids:
@@ -2235,13 +2297,15 @@ class CorpusAuditor:
         its draw round is not out yet (the rescan comes back for it)."""
         hotkey, received_at, _ = self._meta[submission_id]
         randomness, draw, recent = None, None, 0
-        if self._params.q < 1.0 and effective_state(state, now, self._params) == "sampled":
+        # Its lease's audit share (a contract order), else the job's.
+        params = self._params_of(submission_id)
+        if params.q < 1.0 and effective_state(state, now, self._params) == "sampled":
             if not self._seeded:
                 await self._seed(await self.pending_ids())
             # The stake needs the draw first (a drawn record is audited whatever it holds).
             staked = self.stake_at_receipt and self._stake_applies(submission_id)
             recent = math.inf if staked else self._recent(hotkey, now)
-            if (recent >= 1.0 / self._params.q and self._beacon is not None
+            if (recent >= 1.0 / params.q and self._beacon is not None
                     and self._round_at is not None):
                 # round_at(t) is the first round published strictly after t;
                 # one more round keeps the miner signing before its
@@ -2265,13 +2329,13 @@ class CorpusAuditor:
                         return "undecidable", None
                     randomness = await self._randomness_for(round_number)
                     if randomness is not None:
-                        draw = {"round": round_number, "q": self._params.q,
-                                "drawn": drawn(randomness, submission_id, self._params.q)}
+                        draw = {"round": round_number, "q": params.q,
+                                "drawn": drawn(randomness, submission_id, params.q)}
                         if not draw["drawn"] and submission_id not in self._judged:
                             self._undrawn.add(submission_id)
             if staked:
                 recent = self._stake_of(submission_id, now) if draw is not None else 0
-        choice = decision(state, params=self._params, now=now, received_at=received_at,
+        choice = decision(state, params=params, now=now, received_at=received_at,
                           recent_submissions=recent, randomness_hex=randomness,
                           submission_id=submission_id, slack_seconds=self._accept_slack)
         reason = None
@@ -2281,23 +2345,24 @@ class CorpusAuditor:
         if choice == "audit" and getattr(self, "_audit_reason_of", None) is not None:
             self._audit_reason_of[submission_id] = reason or self._audit_reason(
                 state, now, recent, randomness, draw, staked=self.stake_at_receipt and self._stake_applies(
-                    submission_id))
+                    submission_id), q=params.q)
         if self.stake_at_receipt and choice in ("wait", "pass_unaudited"):
             self._count_forfeitable(submission_id, held=True)
         return choice, draw
 
     def _audit_reason(self, state: MinerState, now: float, recent: float, randomness: str | None,
-                      draw: dict | None, *, staked: bool) -> str:
+                      draw: dict | None, *, staked: bool, q: float | None = None) -> str:
         """Which rule of decision() audits a record: its hotkey's standing, a full audit (q = 1), the slow-hotkey
         rule on its operator's stake or on its hotkey's arrivals, no randomness, or the draw."""
         standing = effective_state(state, now, self._params)
         if standing in ("probation", "suspect"):
             return standing
-        if self._params.q >= 1.0:
+        q = self._params.q if q is None else q
+        if q >= 1.0:
             return "full"
         if staked and draw is None:
             return "no_randomness"  # the stake is counted only once the draw is known
-        if recent < 1.0 / self._params.q:
+        if recent < 1.0 / q:
             return "slow_stake" if staked else "slow_arrivals"
         if randomness is None or draw is None:
             return "no_randomness"
@@ -2359,7 +2424,7 @@ class CorpusAuditor:
                 voided.append(submission_id)
             elif choice == "undecidable":
                 undecided.setdefault(self._operator(hotkey), []).append(received_at)
-                self._next_due[submission_id] = self._retry_at(hotkey, now)
+                self._next_due[submission_id] = self._retry_at(hotkey, now, self._q_of(submission_id))
             elif choice == "wait":
                 self._next_due[submission_id] = self._wait_until(submission_id, now)
 
@@ -2514,12 +2579,12 @@ class CorpusAuditor:
                 # yet: as with an unreadable record, it could catch this one.
                 uncovered += 1
                 if covered is not None:
-                    self._next_due[submission_id] = self._retry_at(hotkey, now)
+                    self._next_due[submission_id] = self._retry_at(hotkey, now, self._q_of(submission_id))
                 continue
             if deferred_from.get(operator, math.inf) <= received_at + self._params.hold_seconds or any(
                     t <= received_at + self._params.hold_seconds
                     for t in undecided.get(operator, ())):
-                self._next_due[submission_id] = self._retry_at(hotkey, now)
+                self._next_due[submission_id] = self._retry_at(hotkey, now, self._q_of(submission_id))
                 continue
             parked_until = [(at, sid) for t, at, sid in parked_siblings.get(operator, ())
                             if t <= received_at + self._params.hold_seconds]
@@ -2600,7 +2665,7 @@ class CorpusAuditor:
             tried: set[str] = set()
             failed = await self._judge_once(list(submission_ids))
             # At q = 1 every held record is already being audited on arrival.
-            while failed and self._params.q < 1.0:
+            while failed and self._sampled():
                 # §7.2: every record of a hotkey just found cheating that has no
                 # verdict yet is audited (it is suspect now) before it can be paid.
                 # From memory, never a listing (670-850 s a pass at 146k pending,
@@ -2796,7 +2861,7 @@ class CorpusAuditor:
         rescan = asyncio.create_task(self._rescan_forever())
         ahead = asyncio.create_task(self._audit_ahead_forever()) if self._remote is not None else None
         prefetch = (asyncio.create_task(self._prefetch_forever())
-                    if self._prefetch and self._params.q < 1.0 and self._beacon is not None
+                    if self._prefetch and self._sampled() and self._beacon is not None
                     and self._round_at is not None else None)
         try:
             while True:

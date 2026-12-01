@@ -19,7 +19,10 @@ from reliquary.corpus.job import PROMPT_ORDER_FREE, scores_model_closes
 from reliquary.corpus.slots import OpenMap, parse_open_map
 from reliquary.corpus.trajectory import BuiltTrajectory, TrajectoryUnbuildable, build_trajectory
 from reliquary.corpus.walk import job_walk_index
-from reliquary.miner.corpus_miner import _HALT, CorpusJobRetired, CorpusMinerHalted, _retry
+from reliquary.miner.order_follow import EXITED_EXIT_CODE, UNCONTRACTED_EXIT_CODE  # noqa: F401  (the CLI's codes)
+from reliquary.miner.corpus_miner import (
+    _HALT, CONTRACT_ASK_QUIET, CONTRACT_WINDOW_PHASES, NOT_CONTRACTED_WAIT_SECONDS, ContractBids, CorpusJobRetired, CorpusMinerHalted, _retry,
+)
 from reliquary.miner.forced_draw import EvalDrawBinding, ForcedDraws
 from reliquary.protocol.sandbox_session import SessionRefused
 
@@ -71,6 +74,8 @@ class Identity:
     # for, posted before its first lease and again as `corpus_miner.mine_steps` does; None posts no ask.
     ask_alpha_per_mtoken: float | None = None
     ask_capacity: int | None = None
+    # A job priced by contract, mined for the order follower: not contracted and no window open ends the job here.
+    leave_uncontracted: bool = False
 
 
 def harness_key(harness_env: dict | None) -> tuple:
@@ -306,6 +311,8 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
         now = time.monotonic()
         if not asking or (not force and asked_at[0] is not None and now - asked_at[0] < ASK_REPOST_SECONDS):
             return
+        if not force and bids.priced:
+            return                          # priced by contract: a bid once per window, never on a timer
         try:
             answer = client.ask(ask_body(job.job_id, identity.hotkey, identity.ask_alpha_per_mtoken,
                                          identity.sign_lease, identity.ask_capacity))
@@ -313,16 +320,29 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
             logger.warning("%s: posting the ask failed (%r)", tag, exc)
             return
         asked_at[0] = now
-        if answer is not None and not answer.get("accepted"):
+        if answer is None:
+            return
+        bids.note(answer.get("detail"), bid=True)
+        if not answer.get("accepted"):
             counts[f"ask_{answer.get('reason')}"] += 1
-            logger.warning("%s: the validator refused this hotkey's ask: %s", tag, answer.get("reason"))
+            if not (bids.priced and answer.get("reason") in CONTRACT_ASK_QUIET):
+                logger.warning("%s: the validator refused this hotkey's ask: %s", tag, answer.get("reason"))
+
+    bids = ContractBids(client=client, job=job, hotkey=identity.hotkey,
+                        alpha_per_mtoken=identity.ask_alpha_per_mtoken, capacity=identity.ask_capacity,
+                        sign_lease=identity.sign_lease if asking else None,
+                        post_bid=lambda: post_ask(force=True), sleep=time.sleep, counts=counts)
+    # How long to wait after the last "wait" outcome (a contract window's close may be later than the default).
+    pause = [DRAW_SLOT_WAIT_SECONDS]
 
     def take_lease():
         """``((prompt, slot), lease_id)``, ``"wait"`` (none free now), ``"complete"``, or None (no leases here:
         slots from the open map)."""
         from reliquary.miner.corpus_miner import _LEASE_FALLBACK, lease_body
 
+        bids.post_standing()
         post_ask()
+        pause[0] = DRAW_SLOT_WAIT_SECONDS
         try:
             answer = _retry(lambda: client.lease(lease_body(job.job_id, identity.hotkey, identity.sign_lease)),
                             sleep=time.sleep, counts=counts, max_consecutive_failures=5)
@@ -343,6 +363,24 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
             leasing[0] = False
             return None
         counts[f"lease_{reason}"] += 1
+        if reason == "exiting":
+            logger.info("%s is leaving its contract on %s: no new lease", tag, job.job_id)
+            bids.withdraw()
+            return "exited"
+        detail = answer.get("detail")
+        if (reason == "not_contracted" and identity.leave_uncontracted
+                and (detail or {}).get("phase") not in CONTRACT_WINDOW_PHASES):
+            # Followed orders: no contract and no window here, so the follower may start another job.
+            counts["left_uncontracted"] += 1
+            logger.info("%s holds no contract on %s and no window is open: leaving it", tag, job.job_id)
+            return "exited"
+        if reason in ("bidding", "not_contracted"):
+            # Priced by contract: a window open (bid once, wait for its close), or no contract held here.
+            wait = bids.refusal_wait(reason, detail) if asking else None
+            if wait is None and counts[f"lease_{reason}"] == 1:
+                logger.warning("%s: this job is priced by contract: set --ask-alpha-per-mtoken to bid", tag)
+            pause[0] = wait if wait is not None else NOT_CONTRACTED_WAIT_SECONDS
+            return "wait"
         if reason == "no_ask":
             if asking:
                 post_ask(force=True)
@@ -614,14 +652,15 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
                         stop_on(exc)
                         slots.release()
                         break
-                    if outcome == "complete":
-                        counts["job_complete"] += 1
+                    if outcome in ("complete", "exited"):
+                        if outcome == "complete":
+                            counts["job_complete"] += 1
                         stop.set()
                         slots.release()
                         break
                     if outcome == "wait":
                         slots.release()
-                        await asyncio.sleep(DRAW_SLOT_WAIT_SECONDS)
+                        await asyncio.sleep(pause[0])
                         continue
                     if outcome is not None:
                         (prompt, slot), lease_id = outcome

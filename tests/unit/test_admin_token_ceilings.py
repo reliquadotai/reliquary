@@ -146,3 +146,10 @@ def test_a_misspelt_order_pricing_refuses_the_order(admin, pins, rates, monkeypa
     monkeypatch.setenv(service.ORDER_PRICING_ENV, "auctoin")
     refused = admin("POST", "/admin/v1/jobs", _order(max_price_usd_per_mtoken=CEILING))
     assert refused.status_code == 503 and "order_pricing_misconfigured" in refused.text
+
+
+def test_base_is_no_default_for_priced_orders(admin, pins, rates, monkeypatch):  # noqa: F811
+    # A base order has no price: a priced order can never be one.
+    monkeypatch.setenv(service.ORDER_PRICING_ENV, "base")
+    refused = admin("POST", "/admin/v1/jobs", _order(max_price_usd_per_mtoken=CEILING))
+    assert refused.status_code == 503 and "order_pricing_misconfigured" in refused.text

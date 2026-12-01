@@ -298,6 +298,25 @@ async def _bounded(calls, gate: asyncio.Semaphore) -> list:
     return await asyncio.gather(*(one(c) for c in calls))
 
 
+def is_tail_twin(*documents: Mapping | None) -> bool:
+    """A contract order's tail twin (its verdict or record says so): paid, never delivered nor billed."""
+    return any(bool((document or {}).get("tail_twin")) for document in documents)
+
+
+class SingleTurnExportRecords:
+    """Hide paid tail twins from the single-turn dataset and its deduplication."""
+
+    def __init__(self, records):
+        self._records = records
+
+    def __getattr__(self, name):
+        return getattr(self._records, name)
+
+    async def read_verdict(self, job_id, submission_id):
+        verdict = await self._records.read_verdict(job_id, submission_id)
+        return None if is_tail_twin(verdict) else verdict
+
+
 async def passing_batches(*, job, records, counts: dict, concurrency: int = READ_CONCURRENCY,
                           window: int = READ_WINDOW,
                           on_verdict: Callable[[str, Mapping], Any] | None = None,
@@ -306,8 +325,9 @@ async def passing_batches(*, job, records, counts: dict, concurrency: int = READ
     voided submission whose record is readable, in verdict-id order, a window at a time (at most ``concurrency``
     reads in flight). The delivery and the eval grading both read through it.
 
-    ``counts`` gets ``verdicts``, ``passing_submissions``, ``voided`` and ``missing_records``; ``on_verdict``
-    sees every verdict read, passing or not."""
+    ``counts`` gets ``verdicts``, ``passing_submissions``, ``voided`` and ``missing_records``, and ``tail_twin``
+    once a contract order's tail twin is left out (paid, never delivered); ``on_verdict`` sees every verdict read,
+    passing or not."""
     from reliquary.corpus.export import submission_voided, voided_submission_ids
 
     ids = list(await records.list_verdict_ids(job.job_id))
@@ -336,6 +356,9 @@ async def passing_batches(*, job, records, counts: dict, concurrency: int = READ
                 # A verdict can be visible before its record (R2 is not transactional).
                 logger.warning("corpus delivery: submission %s passed but has no record", sid[:12])
                 counts["missing_records"] += 1
+                continue
+            if is_tail_twin(verdict, record):
+                counts["tail_twin"] = counts.get("tail_twin", 0) + 1
                 continue
             counts["passing_submissions"] += 1
             batch.append((sid, verdict, record))
@@ -744,7 +767,7 @@ async def episode_rows(*, job, records, renderer, source, counts: dict, sft_only
     for start in range(0, len(ids), window):
         chunk = ids[start:start + window]
         verdicts = await _bounded((records.read_verdict(job.job_id, s) for s in chunk), gate)
-        passing = [sid for sid, v in zip(chunk, verdicts) if v and v.get("passed")]
+        passing = [sid for sid, v in zip(chunk, verdicts) if v and v.get("passed") and not is_tail_twin(v)]
         counts["passing_submissions"] += len(passing)
         kept = [sid for sid in passing if sid not in voided]
         counts["voided"] += len(passing) - len(kept)

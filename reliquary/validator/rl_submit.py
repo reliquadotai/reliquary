@@ -542,7 +542,8 @@ class RlSubmissions:
         with self.book.transaction():
             # a group the validator failed to grade is not the miner's fault: its slot is freed, unhalved
             self.book.submit(lease_id, hotkey, in_zone=verdict == IN_ZONE,
-                             delivered=verdict != REJECTED or graded.reject in GRADER_FAULTS, now=arrived_at)
+                             delivered=verdict != REJECTED or graded.reject in GRADER_FAULTS, now=arrived_at,
+                             tokens=tokens)
             scan = None if verdict == REJECTED else self.book.record_outcome(
                 lease.environment, lease.prompt_idx, lease.checkpoint, graded.rewards, verdict, now=arrived_at)
             audit = training = None
