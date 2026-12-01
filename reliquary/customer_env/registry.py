@@ -10,6 +10,7 @@ The frozen prompts and the final record are also written create-only to the subn
 from __future__ import annotations
 
 import json
+import base64
 import sqlite3
 import threading
 import time
@@ -56,10 +57,19 @@ class Record:
     verified: bool | None = None
     verified_at: float | None = None
 
-    def view(self) -> dict:
-        """What the platform reads: everything but the bucket key."""
+    def execution_view(self) -> dict:
+        """Immutable validator input. Keep exact task exclusions, unlike the discovery projection."""
         out = asdict(self)
         out.pop("object_key")
+        return out
+
+    def view(self) -> dict:
+        """What the platform reads: everything but the bucket key."""
+        out = self.execution_view()
+        nested = (self.prompt_set or {}).get("verified")
+        if self.verified is not None and nested is not None and nested != self.verified:
+            raise ValueError("conflicting verification evidence")
+        out["verified"] = nested if isinstance(nested, bool) else self.verified
         excluded = (self.prompt_set or {}).get("excluded")
         if isinstance(excluded, dict):
             reasons = {}
@@ -72,7 +82,8 @@ class Record:
         else:
             out["excluded"] = None
         if isinstance(out.get("prompt_set"), dict):
-            out["prompt_set"].pop("excluded", None)
+            out["prompt_set"]["excluded"] = out["excluded"]
+            out["prompt_set"]["verified"] = out["verified"]
         return out
 
 
@@ -133,6 +144,40 @@ class Registry:
         rows = self._db.execute("SELECT body FROM customer_envs WHERE status = 'qualified'"
                                 " AND json_extract(body, '$.public') = 1 AND json_extract(body, '$.listed') = 1")
         return sorted((Record(**json.loads(r[0])) for r in rows), key=lambda r: r.published_at or 0, reverse=True)
+
+    def catalog_page(self, account: str, cursor: str | None, limit: int) -> dict:
+        """Account-scoped keyset scan, including explicit unlist/disable changes.
+
+        Versions are never deleted; clients must not infer removal from absence. Inserts before the
+        cursor are picked up by the next complete scan. No full-catalog materialization or row cap.
+        """
+        from reliquary.customer_env import ACCOUNT_RE
+        if not ACCOUNT_RE.fullmatch(account) or not 1 <= limit <= 50:
+            raise ValueError("invalid catalogue page")
+        after = ""
+        if cursor is not None:
+            try:
+                if not 1 <= len(cursor) <= 1024:
+                    raise ValueError()
+                state = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+                after = state["after"]
+                if state["account"] != account or parse_env_id(after).account != account:
+                    raise ValueError()
+            except (ValueError, KeyError, TypeError):
+                raise ValueError("invalid catalogue cursor") from None
+        with self._lock:
+            rows = self._db.execute("SELECT body FROM customer_envs WHERE account=? AND env_id>? "
+                                    "ORDER BY env_id LIMIT ?", (account, after, limit + 1)).fetchall()
+        records = [Record(**json.loads(row[0])) for row in rows[:limit]]
+        views = []
+        for record in records:
+            view = record.view()
+            for key in ("examples", "detail"):
+                view.pop(key, None)
+            views.append(view)
+        next_cursor = base64.urlsafe_b64encode(json.dumps({"account": account, "after": records[-1].env_id})
+                                              .encode()).decode().rstrip("=") if len(rows) > limit else None
+        return {"versions": views, "next_cursor": next_cursor}
 
     def publish(self, env_id: str, *, account: str, public: bool | None, listed: bool | None) -> Record:
         """The owner's change of visibility, or ValueError: public needs a qualified version with a license and

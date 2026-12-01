@@ -172,7 +172,7 @@ class HarborQualifier:
                         **({"excluded": excluded} if excluded else {})},
             cost={"qualification_seconds": round(seconds, 3), "scoring_ms_per_item": 0.0,
                   "episode_seconds_per_example": round(seconds / (2 * len(report)), 3)})
-        self._store.create_bytes(subnet_key(env, "record.json"), json.dumps(final.view(), sort_keys=True).encode())
+        self._store.create_bytes(subnet_key(env, "record.json"), json.dumps(final.execution_view(), sort_keys=True).encode())
         return final
 
 

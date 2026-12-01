@@ -42,6 +42,13 @@ class Visibility(BaseModel):
     listed: bool | None = None
 
 
+class CatalogPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account: str = Field(min_length=1, max_length=128)
+    cursor: str | None = Field(default=None, max_length=1024)
+    limit: int = Field(default=50, ge=1, le=50, strict=True)
+
+
 class HarborVersion(BaseModel):
     """An imported Harbor dataset (``customer_env.harbor_images`` on the builder host): its declarations, its
     reference solutions by task key, and its provenance."""
@@ -261,6 +268,13 @@ def add_routes(router: APIRouter, envs: CustomerEnvs | None, *, deliveries, eval
     async def catalog() -> dict:
         return {"versions": [r.view() for r in need().registry.catalog()]}
 
+    @router.post("/customer-envs/catalog-page")
+    async def catalog_page(body: CatalogPage) -> dict:
+        try:
+            return need().registry.catalog_page(body.account, body.cursor, body.limit)
+        except ValueError:
+            raise HTTPException(422, "invalid_catalogue_page") from None
+
     @router.post("/customer-envs/visibility")
     async def visibility(body: Visibility) -> dict:
         envs_ = need()
@@ -378,7 +392,11 @@ async def agentic_order_set(record, store, *, start: int | None, end: int | None
     tasks_body = await store.get_bytes(subnet_key(env, "tasks.jsonl"))
     if record_body is None or tasks_body is None:
         raise ValueError("customer_env_tasks_unavailable: the frozen tasks are missing")
-    source = CustomerEpisodeSource(record.env_id, json.loads(record_body), tasks_body,
+    frozen_record = json.loads(record_body)
+    expected = (getattr(record, "prompt_set", None) or {}).get("excluded") or {}
+    if expected != ((frozen_record.get("prompt_set") or {}).get("excluded") or {}):
+        raise ValueError("customer_env_record_inconsistent: requalify as a new immutable version")
+    source = CustomerEpisodeSource(record.env_id, frozen_record, tasks_body,
                                    env_package=gateway_env_package())
     low, high = start or 0, len(source) if end is None else end
     if not 0 <= low < high <= len(source):

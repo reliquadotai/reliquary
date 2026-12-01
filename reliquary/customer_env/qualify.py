@@ -161,7 +161,7 @@ class Qualifier:
             cost={"qualification_seconds": round(freeze_s + 3 * score_s, 3),
                   "scoring_ms_per_item": round(1000 * score_s / max(1, len(items)), 3)})
         self._store.create_bytes(subnet_key(env, "record.json"),
-                                 json.dumps(final.view(), sort_keys=True).encode())
+                                 json.dumps(final.execution_view(), sort_keys=True).encode())
         return final
 
     def _qualify_agentic(self, record: Record, env, package, image: str) -> Record:
@@ -221,7 +221,7 @@ class Qualifier:
             cost={"qualification_seconds": round(declare_s + 2 * episode_s, 3), "scoring_ms_per_item": 0.0,
                   "episode_seconds_per_example": round(episode_s / max(1, len(package.examples)), 3)})
         self._store.create_bytes(subnet_key(env, "record.json"),
-                                 json.dumps(final.view(), sort_keys=True).encode())
+                                 json.dumps(final.execution_view(), sort_keys=True).encode())
         return final
 
     @staticmethod

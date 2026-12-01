@@ -133,11 +133,11 @@ def register(registry: Registry, store, body: CatalogVersion, *, image_exists: C
         registry.submit(version, f"catalog-imports/{body.account}/{body.name}/{sha}")
     registry.update(
         str(version), status="qualified", reason=None, detail=None, kind="agentic", format="harbor",
-        uses=["eval"] if body.verified else [], examples=report, license=license_, source=source,
+        uses=["eval"] if body.verified else [], verified=body.verified, examples=report, license=license_, source=source,
         prompt_set={"count": len(tasks), "sha256": sha, "refused": 0, "file": "tasks.jsonl",
                     "verified": body.verified, **({"excluded": excluded} if excluded else {})})
     final = registry.publish(str(version), account=body.account, public=True, listed=True)
-    store.create_bytes(subnet_key(version, "record.json"), json.dumps(final.view(), sort_keys=True).encode())
+    store.create_bytes(subnet_key(version, "record.json"), json.dumps(final.execution_view(), sort_keys=True).encode())
     return final
 
 
@@ -171,13 +171,35 @@ def report_of(out: Path) -> tuple[list[dict], bool]:
     return report, verified
 
 
+def source_of(dataset: str, *, hub: str = "huggingface", url: str | None = None,
+              revision: str | None = None, license: str) -> dict:
+    """Attribute an import to its actual hub; Prime URLs are explicit, never guessed."""
+    from urllib.parse import urlsplit
+    from reliquary.customer_env.package import _source
+    owner, sep, name = dataset.partition("/")
+    if not sep or not owner or not name or "/" in name:
+        raise CatalogRefused("dataset must be owner/name")
+    hosts = {"huggingface": {"huggingface.co"},
+             "prime_hub": {"app.primeintellect.ai", "hub.primeintellect.ai", "primeintellect.ai"}}
+    if hub not in hosts or (hub == "prime_hub" and not url):
+        raise CatalogRefused("Prime imports require --source-url pointing to the original environment")
+    url = url or f"https://huggingface.co/datasets/{dataset}"
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname not in hosts[hub] or parsed.username or parsed.password or parsed.port:
+        raise CatalogRefused("source URL must belong to the selected hub")
+    return _source({"hub": hub, "owner": owner, "name": name, "url": url, "license": license,
+                    **({"revision": revision} if revision else {})})
+
+
 def main(argv: list[str] | None = None) -> int:  # pragma: no cover - the builder's command
     from reliquary.eval.operator import AdminClient
 
     parser = argparse.ArgumentParser(prog="python -m reliquary.customer_env.catalog_import", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out", type=Path, help="the dataset's import directory (declarations.jsonl, one/)")
-    parser.add_argument("--dataset", required=True, help="owner/name on Hugging Face")
+    parser.add_argument("--dataset", required=True, help="original owner/name on the selected hub")
+    parser.add_argument("--hub", choices=("huggingface", "prime_hub"), default="huggingface")
+    parser.add_argument("--source-url", help="original environment URL (required for Prime)")
     parser.add_argument("--revision", help="the dataset revision imported")
     parser.add_argument("--license", required=True, help="SPDX id or short name")
     parser.add_argument("--name", help="the version's name (default: from the dataset)")
@@ -186,8 +208,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - the builde
     owner, _, dataset = ns.dataset.partition("/")
     name = ns.name or re.sub(r"[^a-z0-9-]+", "-", dataset.lower()).strip("-")[:63]
     report, verified = report_of(ns.out)
-    source = {"hub": "huggingface", "owner": owner, "name": dataset, "url": f"https://huggingface.co/datasets/{ns.dataset}",
-              "license": ns.license, **({"revision": ns.revision} if ns.revision else {})}
+    source = source_of(ns.dataset, hub=ns.hub, url=ns.source_url, revision=ns.revision, license=ns.license)
     body = {"name": name, "tasks_jsonl": (ns.out / "declarations.jsonl").read_text(), "report": report,
             "verified": verified, "license": ns.license, "source": source}
     secret = os.environ["RELIQUARY_ADMIN_SECRET"].encode()

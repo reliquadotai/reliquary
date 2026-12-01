@@ -193,7 +193,7 @@ def test_the_admin_publishes_an_agentic_versions_set_once_and_names_what_the_epi
     record, body = frozen()
     registry.update(ENV_ID, status="qualified", kind="agentic", uses=["eval"], image_digest=IMAGE,
                     prompt_set=record["prompt_set"])
-    store = Bucket({subnet_key(env, "record.json"): json.dumps(registry.get(ENV_ID).view()).encode(),
+    store = Bucket({subnet_key(env, "record.json"): json.dumps(registry.get(ENV_ID).execution_view()).encode(),
                     subnet_key(env, "tasks.jsonl"): body})
     router = APIRouter(prefix="/admin/v1")
     add_routes(router, CustomerEnvs(registry, None), deliveries=Bucket(), eval_store=store)
@@ -242,7 +242,7 @@ def test_the_admin_hands_an_agentic_versions_frozen_files_to_its_gateways(tmp_pa
     registry.update(ENV_ID, status="qualified", kind="agentic", uses=["eval"], image_digest=IMAGE,
                     prompt_set=record["prompt_set"])
     assert ask().status_code == 503  # no record.json in the bucket yet
-    store.objects[subnet_key(env, "record.json")] = json.dumps(registry.get(ENV_ID).view()).encode()
+    store.objects[subnet_key(env, "record.json")] = json.dumps(registry.get(ENV_ID).execution_view()).encode()
     answer = ask().json()
     assert (answer["image"], answer["tasks_sha256"]) == (IMAGE, record["prompt_set"]["sha256"])
     assert answer["tasks_jsonl"].encode() == body and answer["record"]["env_id"] == ENV_ID
@@ -281,7 +281,7 @@ def test_an_evaluation_set_leaves_out_the_tasks_qualification_excluded(monkeypat
             return True
 
     store = Store()
-    record = SimpleNamespace(env_id=ENV_ID, qualified_at=1700000000.5, created_at=1.0)
+    record = SimpleNamespace(env_id=ENV_ID, qualified_at=1700000000.5, created_at=1.0, prompt_set=rec["prompt_set"])
     whole = asyncio.run(admin.agentic_order_set(record, store, start=None, end=None))
     assert whole["count"] == 4  # k2 and k5 left out
     card = json.loads(next(v for k, v in store.objects.items() if k.endswith(whole["set_id"] + "/set.json")))
