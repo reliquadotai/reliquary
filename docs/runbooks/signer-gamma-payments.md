@@ -30,13 +30,17 @@ The mode is `disabled` unless the signer's environment says otherwise.
   moved by the full amount, it landed. Anything else needs a person.
 - **It shares the lock of every chain write**, so a payment and a weight
   submission never use the hotkey's nonce at the same time.
+- **One link message.** The signer signs the provider's message that links its
+  hotkey to an account only when the message has the exact configured shape and
+  names this hotkey, the pinned account, the pinned subnet and a time within
+  the last ten minutes. No other text is signed.
 
 ## Before turning it on
 
 1. **Make the provider credit the right account.** A provider usually credits
    gamma to the account linked to the spending hotkey. Link the hotkey at the
-   provider first: a spend made before that may be credited somewhere else. The
-   signer cannot check this, since it is not on the chain.
+   provider first, as described below: a spend made before that may be credited
+   somewhere else. The signer cannot check this, since it is not on the chain.
 2. **Set a daily spend cap on the deposit** with the coldkey. It limits what a
    leaked hotkey could spend, whatever this service is configured to do.
 3. **Run in `observe` for a day.** The signer reads the chain and logs what it
@@ -59,6 +63,53 @@ with at most nine decimals. A malformed value stops the signer at start.
 | `MIN_SPEND` | Smallest payment worth sending, at least 0.1 | `1` |
 | `KEEP` | Gamma left in the deposit | `0` |
 | `INTERVAL_SECONDS` | Time between passes, 60 to 86400 | `3600` |
+| `LINK_ACCOUNT` | The provider account the hotkey may be linked to | unset |
+| `LINK_TEMPLATE` | The provider's link message, with four placeholders | unset |
+
+`LINK_ACCOUNT` and `LINK_TEMPLATE` go together. While they are unset the
+signer signs no link message.
+
+## Linking the hotkey to the provider's account
+
+The provider issues a short message and credits the account once the hotkey
+has signed it. `LINK_TEMPLATE` is that message with `{hotkey}`, `{account}`,
+`{netuid}` and `{timestamp}` in place of the four values, for example:
+
+```text
+Link hotkey {hotkey} to Example account {account} for SN{netuid} gamma credits at {timestamp}
+```
+
+Each placeholder appears once and they are separated by text. Everything else
+in the message must match the template character for character.
+
+The provider's API key never goes to the signer. From the control host, which
+holds the signer's client certificate:
+
+1. Ask the provider for its link message for the signer hotkey, with the
+   provider account's own credentials.
+2. Ask the signer to sign it:
+
+   ```bash
+   LINK_MESSAGE='<the message>' python - <<'PY'
+   import os
+   from reliquary.signer.client import RemoteSignerClient
+
+   client = RemoteSignerClient.from_environment(
+       network=os.environ["BT_NETWORK"],
+       netuid=int(os.environ["BT_NETUID"]),
+       repo_id=os.environ["RELIQUARY_SIGNER_REPO_ID"],
+   )
+   print(client.sign_gamma_link(os.environ["LINK_MESSAGE"]).hex())
+   PY
+   ```
+
+   The client checks that the signature comes from the expected hotkey. A
+   refusal names its reason: `link_message_malformed`, `link_hotkey_denied`,
+   `link_account_denied`, `link_netuid_denied`, `link_message_stale` or
+   `gamma_link_operation_disabled`.
+3. Send the hotkey, the message and the signature back to the provider while
+   the message is still valid, then check that the provider lists the hotkey
+   under the account.
 
 ## Reading its state
 
