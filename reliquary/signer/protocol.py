@@ -370,6 +370,31 @@ class RlObservationSignResponse(CheckpointSignResponse):
     pass
 
 
+MAX_GAMMA_LINK_MESSAGE = 400
+
+
+class GammaLinkSignRequest(_StrictModel):
+    """A provider's challenge that links the signer hotkey to one account for gamma credits.
+
+    The service signs it only when it has the exact configured shape and names the signer
+    hotkey, the configured account and subnet, and a recent time.
+    """
+
+    protocol_version: Literal[1] = SIGNER_PROTOCOL_VERSION
+    operation_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    message: str = Field(min_length=20, max_length=MAX_GAMMA_LINK_MESSAGE, pattern=r"^[ -~]+$")
+
+    @model_validator(mode="after")
+    def validate_binding(self) -> "GammaLinkSignRequest":
+        if self.operation_id != gamma_link_operation_id(self.message):
+            raise ValueError("operation_id does not bind this message")
+        return self
+
+
+class GammaLinkSignResponse(CheckpointSignResponse):
+    """``signature_hex``: the hotkey's signature of the message's UTF-8 bytes."""
+
+
 class SignerHealth(_StrictModel):
     protocol_version: Literal[1] = SIGNER_PROTOCOL_VERSION
     status: Literal["ok"] = "ok"
@@ -412,6 +437,10 @@ def weights_operation_id(
             "weights": [float(weight) for weight in weights],
         },
     )
+
+
+def gamma_link_operation_id(message: str) -> str:
+    return operation_id("gamma-link-sign", {"message": str(message)})
 
 
 def axon_operation_id(*, netuid: int, ip: str, port: int) -> str:

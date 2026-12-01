@@ -772,3 +772,236 @@ async def test_the_backend_signs_a_mortal_spend_with_the_hotkey_and_reports_befo
             era_current=9_625_814, on_signed=on_signed,
         )
     assert len(reported) == 3  # signed and journalled each time, before the send
+
+
+# --- linking the hotkey to the provider's account -----------------------------------------------
+
+ACCOUNT = "0f0f6e1a-0000-4000-8000-000000000001"
+TEMPLATE = "Link hotkey {hotkey} to Example account {account} for SN{netuid} gamma credits at {timestamp}"
+NOW = 1_796_000_000.0
+
+
+def link_config(**changes) -> GammaPayConfig:
+    return config(mode="observe", link_account=ACCOUNT, link_template=TEMPLATE, **changes)
+
+
+def link_message(hotkey: str, *, account: str = ACCOUNT, netuid: int = 51, at: int = int(NOW) - 30) -> str:
+    return f"Link hotkey {hotkey} to Example account {account} for SN{netuid} gamma credits at {at}"
+
+
+@dataclass
+class LinkBackend:
+    """A real key, so that signatures are checked for what they sign."""
+
+    keypair: object
+    payloads: list = field(default_factory=list)
+
+    @property
+    def hotkey_address(self) -> str:
+        return self.keypair.ss58_address
+
+    def sign_gamma_link(self, payload: bytes) -> bytes:
+        self.payloads.append(payload)
+        return bytes(self.keypair.sign(payload))
+
+
+@pytest.fixture
+def keypair():
+    import bittensor as bt
+
+    return bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+
+
+def link_request(message: str) -> dict:
+    from reliquary.signer.protocol import gamma_link_operation_id
+
+    return {"protocol_version": 1, "operation_id": gamma_link_operation_id(message), "message": message}
+
+
+def link_app(tmp_path, keypair, gamma_pay):
+    backend = LinkBackend(keypair)
+    journal = SignerJournal(str(tmp_path / "journal" / "signer.sqlite3"))
+    app = create_signer_app(
+        policy=SignerPolicy(network="finney", netuid=81, repo_id="org/repo"),
+        backend=backend, journal=journal, clock=lambda: NOW, gamma_pay=gamma_pay,
+    )
+    return app, backend, journal
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Link hotkey {hotkey} to Example account {account} for SN{netuid} gamma credits",
+        "Link {hotkey} and {hotkey} to account {account} for SN{netuid} at {timestamp}",
+        "Link hotkey {hotkey} to Example account {account} for subnet {netuid}{timestamp}",
+        "Link hotkey {hotkey} to Example account {account} for SN{netuid} at {timestamp} {anything}",
+        "Link hotkey {hotkey} to Example {account} for SN{netuid} gamma credits at {timestamp} }",
+        "{hotkey} {account} {netuid} {timestamp}",
+        "Link hotkey {hotkey} to account {account} for SN{netuid} at {timestamp}" + " padding" * 40,
+    ],
+)
+def test_a_link_template_must_fix_everything_but_four_fields(template):
+    from reliquary.signer.gamma_pay import link_pattern
+
+    with pytest.raises(RuntimeError, match="LINK_TEMPLATE"):
+        link_pattern(template)
+    with pytest.raises(RuntimeError):
+        gamma_pay_config_from_env(live_env(LINK_ACCOUNT=ACCOUNT, LINK_TEMPLATE=template))
+
+
+def test_link_settings_go_together():
+    loaded = gamma_pay_config_from_env(live_env(LINK_ACCOUNT=ACCOUNT, LINK_TEMPLATE=TEMPLATE))
+    assert (loaded.link_account, loaded.link_template) == (ACCOUNT, TEMPLATE)
+    assert loaded.public()["link_account"] == ACCOUNT
+    assert gamma_pay_config_from_env(live_env()).link_account is None
+    for changes in ({"LINK_ACCOUNT": ACCOUNT}, {"LINK_TEMPLATE": TEMPLATE},
+                    {"LINK_ACCOUNT": "two words", "LINK_TEMPLATE": TEMPLATE}):
+        with pytest.raises(RuntimeError):
+            gamma_pay_config_from_env(live_env(**changes))
+
+
+def test_only_the_link_to_the_pinned_account_passes(keypair):
+    from reliquary.signer.gamma_pay import LINK_MAX_AGE_SECONDS, LINK_MAX_SKEW_SECONDS, LinkRefused
+
+    own = keypair.ss58_address
+    cfg = link_config()
+
+    def reason(message: str, configuration: GammaPayConfig = cfg) -> str | None:
+        try:
+            configuration.check_link_message(message, signer_hotkey=own, now=NOW)
+        except LinkRefused as refused:
+            return refused.reason
+        return None
+
+    assert reason(link_message(own)) is None
+    assert reason(link_message(own, at=int(NOW) - LINK_MAX_AGE_SECONDS)) is None
+    assert reason(link_message(own, at=int(NOW) + LINK_MAX_SKEW_SECONDS)) is None
+    assert reason(link_message(own, at=int(NOW) - LINK_MAX_AGE_SECONDS - 1)) == "link_message_stale"
+    assert reason(link_message(own, at=int(NOW) + LINK_MAX_SKEW_SECONDS + 1)) == "link_message_stale"
+    assert reason(link_message(SERVICE)) == "link_hotkey_denied"
+    assert reason(link_message(own, account="0f0f6e1a-0000-4000-8000-000000000002")) == "link_account_denied"
+    assert reason(link_message(own, netuid=81)) == "link_netuid_denied"
+    for malformed in (
+        link_message(own) + " and sign in",
+        "Please " + link_message(own),
+        link_message(own).replace("Link hotkey", "Unlink hotkey"),
+        link_message(own).replace(" gamma credits", "  gamma credits"),
+        link_message(own).lower(),
+        link_message(own) + "\n",
+        f"Sign in to Example as hotkey {own} at {int(NOW)}",
+        f"Link hotkey {own} to Example account {ACCOUNT} for SN51 gamma credits at soon",
+    ):
+        assert reason(malformed) == "link_message_malformed", malformed
+    assert reason(link_message(own), config(mode="observe")) == "gamma_link_operation_disabled"
+
+
+def test_the_link_route_signs_the_checked_message_once(tmp_path, keypair):
+    app, backend, journal = link_app(tmp_path, keypair, link_config())
+    message = link_message(keypair.ss58_address)
+    with TestClient(app) as client:
+        first = client.post("/v1/gamma/pay/link/sign", json=link_request(message))
+        assert first.status_code == 200
+        body = first.json()
+        assert body["signer_hotkey"] == keypair.ss58_address and body["cached"] is False
+        assert keypair.verify(data=message.encode(), signature=bytes.fromhex(body["signature_hex"]))
+        assert backend.payloads == [message.encode()]
+
+        again = client.post("/v1/gamma/pay/link/sign", json=link_request(message)).json()
+        assert again["cached"] is True and again["signature_hex"] == body["signature_hex"]
+        assert len(backend.payloads) == 1
+
+        for refused, detail in (
+            (link_message(SERVICE), "link_hotkey_denied"),
+            (link_message(keypair.ss58_address, account="another-account"), "link_account_denied"),
+            (link_message(keypair.ss58_address, netuid=81), "link_netuid_denied"),
+            (link_message(keypair.ss58_address, at=int(NOW) - 3600), "link_message_stale"),
+            (f"Sign in to Example as hotkey {keypair.ss58_address} at {int(NOW)}", "link_message_malformed"),
+        ):
+            answer = client.post("/v1/gamma/pay/link/sign", json=link_request(refused))
+            assert (answer.status_code, answer.json()["detail"]) == (403, detail)
+
+        unbound = link_request(message)
+        unbound["operation_id"] = "0" * 64
+        assert client.post("/v1/gamma/pay/link/sign", json=unbound).status_code == 422
+        extra = {**link_request(message), "payload": "00"}
+        assert client.post("/v1/gamma/pay/link/sign", json=extra).status_code == 422
+        unicode_request = link_request(message + " ✓")
+        assert client.post("/v1/gamma/pay/link/sign", json=unicode_request).status_code == 422
+        assert len(backend.payloads) == 1
+    journal.close()
+
+
+@pytest.mark.parametrize("gamma_pay", [None, config(mode="observe")])
+def test_no_link_is_signed_unless_an_account_is_pinned(tmp_path, keypair, gamma_pay):
+    app, backend, journal = link_app(tmp_path, keypair, gamma_pay)
+    with TestClient(app) as client:
+        answer = client.post(
+            "/v1/gamma/pay/link/sign", json=link_request(link_message(keypair.ss58_address)),
+        )
+        assert (answer.status_code, answer.json()["detail"]) == (403, "gamma_link_operation_disabled")
+    assert backend.payloads == []
+    journal.close()
+
+
+def test_a_link_signature_lost_to_a_restart_can_be_asked_again(tmp_path):
+    from reliquary.signer.protocol import gamma_link_operation_id
+
+    path = str(tmp_path / "journal.sqlite3")
+    operation = gamma_link_operation_id("a link message of sufficient length")
+    first = SignerJournal(path)
+    first.reserve(operation_id=operation, kind="gamma-link-sign", payload_digest=operation)
+    first.close()
+    second = SignerJournal(path)
+    assert second.reserve(
+        operation_id=operation, kind="gamma-link-sign", payload_digest=operation,
+    ).cached_response is None
+    second.close()
+
+
+class _Routed:
+    """``httpx.Client`` stand-in that sends the client's requests to the signer app."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def __call__(self, **_kwargs):
+        return self
+
+    def __enter__(self):
+        self.client = TestClient(self.app).__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.client.__exit__(*exc)
+
+    def post(self, url, json):
+        return self.client.post(url.removeprefix("https://signer.test"), json=json)
+
+
+def remote_client(monkeypatch, app, hotkey: str):
+    import reliquary.signer.client as client_module
+    from reliquary.signer.client import RemoteSignerClient
+
+    monkeypatch.setattr(client_module.httpx, "Client", _Routed(app))
+    client = RemoteSignerClient.__new__(RemoteSignerClient)
+    client.base_url, client._tls_context, client.netuid = "https://signer.test", None, 81
+    client.expected_hotkey, client.repo_id = hotkey, "org/repo"
+    return client
+
+
+def test_the_client_returns_a_link_signature_it_has_checked(monkeypatch, tmp_path, keypair):
+    import bittensor as bt
+
+    app, _backend, journal = link_app(tmp_path, keypair, link_config())
+    message = link_message(keypair.ss58_address)
+    signature = remote_client(monkeypatch, app, keypair.ss58_address).sign_gamma_link(message)
+    assert keypair.verify(data=message.encode(), signature=signature)
+    journal.close()
+
+    # A signer holding another key answers for its own hotkey: the client refuses it.
+    other = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+    other_app, _other_backend, other_journal = link_app(tmp_path / "other", other, link_config())
+    client = remote_client(monkeypatch, other_app, keypair.ss58_address)
+    with pytest.raises(RuntimeError, match="unexpected hotkey"):
+        client.sign_gamma_link(link_message(other.ss58_address))
+    other_journal.close()

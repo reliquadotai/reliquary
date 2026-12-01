@@ -47,6 +47,17 @@ WINDOW_BLOCKS = DAY_BLOCKS + ERA_PERIOD
 FOLLOW_UP_SECONDS = 120.0
 FIRST_PASS_DELAY_SECONDS = 30.0
 
+# A link message is signed for ten minutes after the provider issued it.
+LINK_MAX_AGE_SECONDS = 600
+LINK_MAX_SKEW_SECONDS = 300
+# What each placeholder of the link template may hold.
+_LINK_FIELDS = {
+    "hotkey": r"[1-9A-HJ-NP-Za-km-z]{46,50}",
+    "account": r"[A-Za-z0-9._-]{1,80}",
+    "netuid": r"[0-9]{1,5}",
+    "timestamp": r"[0-9]{9,11}",
+}
+
 MODES = ("disabled", "observe", "live")
 _SS58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{46,50}$")
 _AMOUNT = re.compile(r"^[0-9]{1,10}(\.[0-9]{1,9})?$")
@@ -69,6 +80,40 @@ def format_gamma(rao: int) -> str:
     return f"{whole}.{part:09d}"
 
 
+def link_pattern(template: str) -> re.Pattern:
+    """The exact shape of the provider's link message, from a template with four placeholders.
+
+    ``{hotkey}``, ``{account}``, ``{netuid}`` and ``{timestamp}`` appear once each, separated
+    by literal text. Nothing else in a message may vary.
+    """
+    parts = re.split(r"\{([a-z]+)\}", str(template))
+    literals, names = parts[0::2], parts[1::2]
+    text = "".join(literals)
+    if (
+        sorted(names) != sorted(_LINK_FIELDS)
+        or len(str(template)) > 300
+        or not re.fullmatch(r"[ -z|~]*", text)  # printable ASCII without braces
+        or len(text) < 20
+        or not all(literals[1:-1])
+    ):
+        raise RuntimeError(
+            f"{_PREFIX}LINK_TEMPLATE must hold {{hotkey}}, {{account}}, {{netuid}} and "
+            "{timestamp} once each, separated by text"
+        )
+    pattern = re.escape(literals[0])
+    for name, literal in zip(names, literals[1:]):
+        pattern += f"(?P<{name}>{_LINK_FIELDS[name]})" + re.escape(literal)
+    return re.compile(pattern)
+
+
+class LinkRefused(Exception):
+    """A link message the signer will not sign. ``reason`` is safe to return to the caller."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class GammaPayConfig:
     mode: str
@@ -80,9 +125,31 @@ class GammaPayConfig:
     min_spend_rao: int
     keep_rao: int
     interval_seconds: float
+    # The provider account the hotkey may be linked to, and the provider's link message.
+    # Both unset: the signer signs no link message.
+    link_account: str | None = None
+    link_template: str | None = None
+
+    def check_link_message(self, message: str, *, signer_hotkey: str, now: float) -> None:
+        """Raise ``LinkRefused`` unless ``message`` links this hotkey to the pinned account."""
+        if self.link_account is None or self.link_template is None:
+            raise LinkRefused("gamma_link_operation_disabled")
+        match = link_pattern(self.link_template).fullmatch(str(message))
+        if match is None:
+            raise LinkRefused("link_message_malformed")
+        if match["hotkey"] != signer_hotkey:
+            raise LinkRefused("link_hotkey_denied")
+        if match["account"] != self.link_account:
+            raise LinkRefused("link_account_denied")
+        if int(match["netuid"]) != self.netuid:
+            raise LinkRefused("link_netuid_denied")
+        age = float(now) - int(match["timestamp"])
+        if age > LINK_MAX_AGE_SECONDS or age < -LINK_MAX_SKEW_SECONDS:
+            raise LinkRefused("link_message_stale")
 
     def public(self) -> dict:
         return {
+            "link_account": self.link_account,
             "mode": self.mode,
             "netuid": self.netuid,
             "service": self.service,
@@ -140,6 +207,13 @@ def gamma_pay_config_from_env(env: Mapping[str, str]) -> GammaPayConfig | None:
     interval_text = raw("INTERVAL_SECONDS", "3600")
     if not interval_text.isdigit() or not 60 <= int(interval_text) <= 86400:
         raise RuntimeError(f"{_PREFIX}INTERVAL_SECONDS must be between 60 and 86400")
+    link_account, link_template = raw("LINK_ACCOUNT") or None, raw("LINK_TEMPLATE") or None
+    if (link_account is None) != (link_template is None):
+        raise RuntimeError(f"{_PREFIX}LINK_ACCOUNT and {_PREFIX}LINK_TEMPLATE go together")
+    if link_account is not None:
+        if not re.fullmatch(_LINK_FIELDS["account"], link_account):
+            raise RuntimeError(f"{_PREFIX}LINK_ACCOUNT must be the provider's account identifier")
+        link_pattern(link_template)
     return GammaPayConfig(
         mode=mode,
         netuid=int(netuid_text),
@@ -150,6 +224,8 @@ def gamma_pay_config_from_env(env: Mapping[str, str]) -> GammaPayConfig | None:
         min_spend_rao=min_spend,
         keep_rao=keep,
         interval_seconds=float(int(interval_text)),
+        link_account=link_account,
+        link_template=link_template,
     )
 
 

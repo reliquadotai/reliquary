@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI, HTTPException
 
 from reliquary.signer.backend import SignerBackend
-from reliquary.signer.gamma_pay import GammaPayConfig, GammaPayer
+from reliquary.signer.gamma_pay import GammaPayConfig, GammaPayer, LinkRefused
 from reliquary.signer.journal import (
     JournalConflict,
     JournalReplay,
@@ -21,6 +21,8 @@ from reliquary.signer.journal import (
 from reliquary.signer.protocol import (
     CheckpointSignRequest,
     CheckpointSignResponse,
+    GammaLinkSignRequest,
+    GammaLinkSignResponse,
     RlIndexSignRequest,
     RlIndexSignResponse,
     RlObservationSignRequest,
@@ -139,6 +141,47 @@ def create_signer_app(
         if gamma_payer is None:
             return {"config": {"mode": "disabled"}}
         return gamma_payer.status()
+
+    @app.post("/v1/gamma/pay/link/sign")
+    async def sign_gamma_link(request: GammaLinkSignRequest) -> GammaLinkSignResponse:
+        """Sign the provider's message that links this hotkey to the one pinned account."""
+        if gamma_pay is None:
+            raise HTTPException(status_code=403, detail="gamma_link_operation_disabled")
+        try:
+            gamma_pay.check_link_message(
+                request.message, signer_hotkey=backend.hotkey_address, now=clock(),
+            )
+        except LinkRefused as exc:
+            raise HTTPException(status_code=403, detail=exc.reason) from exc
+        reservation = _reserve_or_http(
+            journal,
+            operation_id=request.operation_id,
+            kind="gamma-link-sign",
+            payload_digest=request.operation_id,
+        )
+        if reservation.cached_response is not None:
+            cached = dict(reservation.cached_response)
+            cached["cached"] = True
+            return GammaLinkSignResponse.model_validate(cached)
+        try:
+            signature = await asyncio.to_thread(
+                backend.sign_gamma_link, request.message.encode("utf-8"),
+            )
+            response = GammaLinkSignResponse(
+                operation_id=request.operation_id,
+                signer_hotkey=backend.hotkey_address,
+                signature_hex=signature.hex(),
+            )
+            journal.complete(request.operation_id, response.model_dump())
+            logger.info(
+                "gamma link signed operation=%s account=%s subnet=%d",
+                request.operation_id[:12], gamma_pay.link_account, gamma_pay.netuid,
+            )
+            return response
+        except Exception as exc:
+            journal.fail_definite(request.operation_id, type(exc).__name__)
+            logger.exception("gamma link signing failed operation=%s", request.operation_id[:12])
+            raise HTTPException(status_code=503, detail="gamma_link_signing_failed") from exc
 
     @app.post("/v1/checkpoints/sign")
     async def sign_checkpoint(request: CheckpointSignRequest) -> CheckpointSignResponse:
