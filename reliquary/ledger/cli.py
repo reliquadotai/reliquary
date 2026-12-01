@@ -37,8 +37,9 @@ FIRST_SEEN_FILE = "pending_first_seen.json"
 # Where the payer keeps its one journal and its receipts on the machine it runs on (the owner's, for the pilot).
 DEFAULT_JOURNAL = "~/.reliquary/payout/journal.sqlite"
 DEFAULT_RECEIPTS = "~/.reliquary/payout/receipts"
-# The approved terms of a pass (J+2, 12:00 UTC, no extra hold): the only ones an execution pays at.
-APPROVED_TERMS = {"lag_days": 2, "pay_at": "12:00", "hold_hours": 0.0}
+# The approved terms of a pass (J+2, 12:00 UTC, no extra hold, nothing announced before it is due): the only
+# ones an execution pays at.
+APPROVED_TERMS = {"lag_days": 2, "pay_at": "12:00", "hold_hours": 0.0, "announce_lead_hours": 0.0}
 
 
 @ledger_app.callback()
@@ -385,8 +386,17 @@ def pay_command(
     confirm_plan: str = typer.Option(None, "--confirm-plan", help="with --execute: the plan digest the dry run "
                                                                   "printed; any other plan sends nothing"),
     payer: str = typer.Option(None, "--payer", help="the account that signs when it is not the collector's "
-                                                    "coldkey (SS58): one that holds a Transfer proxy on it, with "
-                                                    "no delay. Default: the collector's coldkey signs"),
+                                                    "coldkey (SS58): one that holds a Transfer proxy on it, and "
+                                                    "no other. Default: the collector's coldkey signs"),
+    payer_delay: int = typer.Option(0, "--payer-delay", help="with --payer: the least delay, in blocks, its proxy "
+                                                             "must have. 0: a proxy with no delay pays each batch "
+                                                             "at once. Above 0 (7200 is 24 h): each batch is "
+                                                             "announced, then executed by a later pass once the "
+                                                             "delay has passed"),
+    announce_lead_hours: float = typer.Option(0.0, "--announce-lead-hours",
+                                              help="with --payer-delay: announce what will be due within this "
+                                                   "many hours, so that it is executed when due rather than a "
+                                                   "delay later; dry run only, other than 0"),
     wallet_name: str = typer.Option(None, "--wallet-name", help="with --execute: the wallet that signs (the "
                                                                 "collector's, or with --payer the payer's)"),
     wallet_path: str = typer.Option(None, "--wallet-path", help="with --execute: where the wallet lives"),
@@ -399,6 +409,12 @@ def pay_command(
     With --payer, the batches are signed by that account as a proxy of the collector's coldkey (Proxy.proxy,
     type Transfer): the coldkey can stay offline. The stake still leaves the collector's coldkey; the fee and
     the nonce are the payer's.
+
+    With --payer-delay, the payer's proxy has a delay: a pass announces each batch (Proxy.announce of its hash),
+    and a later pass, once the delay has passed, executes it (Proxy.proxy_announced). In between, the
+    collector's coldkey can reject it, and reliquary ledger withdraw has the payer remove it. Run a pass again
+    after the delay to execute: it needs no confirmation, the plan was confirmed when it was announced. From
+    10 % of the unpaid share routed to the collector on, only a payer with a delay of 7200 blocks or more pays.
 
     Only tasks on the collector rail (payout_rail: collector in the registry) are ever paid, from the rail's
     first work period on, at their frozen rate. An execution pays at the approved terms only, at the clock's
@@ -421,10 +437,12 @@ def pay_command(
             raise typer.BadParameter("--execute reads the bucket's archives (--archives r2), not a copy")
         if as_of or pay_day:
             raise typer.BadParameter("--execute pays as of now: --as-of and --pay-day are for a dry run")
-        if (lag_days, pay_at, hold_hours) != (APPROVED_TERMS["lag_days"], APPROVED_TERMS["pay_at"],
-                                               APPROVED_TERMS["hold_hours"]):
-            raise typer.BadParameter("--execute pays at the approved terms (J+2 at 12:00 UTC, no hold): "
-                                     "--lag-days, --pay-at and --hold-hours are for a dry run")
+        if (lag_days, pay_at, hold_hours, announce_lead_hours) != (
+                APPROVED_TERMS["lag_days"], APPROVED_TERMS["pay_at"], APPROVED_TERMS["hold_hours"],
+                APPROVED_TERMS["announce_lead_hours"]):
+            raise typer.BadParameter("--execute pays at the approved terms (J+2 at 12:00 UTC, no hold, nothing "
+                                     "announced before it is due): --lag-days, --pay-at, --hold-hours and "
+                                     "--announce-lead-hours are for a dry run")
         if assume_collector:
             raise typer.BadParameter("--assume-collector is for a dry run only")
         if not wallet_name:
@@ -433,6 +451,11 @@ def pay_command(
     if payer is not None and payer in (collector_coldkey, collector_hotkey):
         raise typer.BadParameter("--payer is an account other than the collector's: leave it out when the "
                                  "collector's coldkey signs")
+    if payer_delay < 0 or (payer_delay and payer is None):
+        raise typer.BadParameter("--payer-delay is the delay, in blocks, of the proxy --payer signs through")
+    if not math.isfinite(announce_lead_hours) or announce_lead_hours < 0 or (announce_lead_hours
+                                                                            and not payer_delay):
+        raise typer.BadParameter("--announce-lead-hours is a number of hours >= 0, with --payer-delay")
     now = _parse_instant(as_of)
     terms = PayTerms(lag_days=lag_days, pay_at_seconds=_parse_clock(pay_at), hold_seconds=hold_hours * 3600)
     day = date.fromisoformat(pay_day) if pay_day else pass_day(now, terms)
@@ -448,6 +471,7 @@ def pay_command(
         now=now, as_of_supplied=bool(as_of), pay_day=day, terms=terms, archives=archives, prices=prices, api=api,
         history_days=history_days, network=network, netuid=netuid,
         collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey, payer=payer,
+        payer_delay=payer_delay, announce_lead_seconds=announce_lead_hours * 3600,
         journal_path=journal.expanduser(), receipts=receipts.expanduser(), batch_size=batch_size,
         era_period=era_period, confirm_rao=confirm_rao, confirm_plan=confirm_plan,
         reserve_rao=math.floor(reserve * RAO_PER_ALPHA),
@@ -466,11 +490,13 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                          min_transfer_rao: int | None, assume_collector: list[str], execute: bool,
                          wallet_name: str | None, wallet_path: str | None, wait_seconds: float,
                          confirm_rao: int | None = None, confirm_plan: str | None = None,
-                         as_of_supplied: bool = False, payer: str | None = None):
+                         as_of_supplied: bool = False, payer: str | None = None, payer_delay: int = 0,
+                         announce_lead_seconds: float = 0.0):
     """Build the ledger (read-only), then run one pass; returns (receipt, receipt path).
 
     Collector-rail tasks are read whole (what is still owed never leaves view); other tasks over the last
     ``history_days`` only, to count what the weights pay. Obligations are valued at the frozen rate only."""
+    from reliquary.constants import PAYOUT_TIERS
     from reliquary.ledger import sources
     from reliquary.ledger.obligations import RATE_FROZEN, RatePolicy, build_ledger, day_start
     from reliquary.ledger.payout import Journal, PayoutConfig, incomplete_receipt, run_pass, write_receipt
@@ -504,7 +530,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
     try:
         config = PayoutConfig(netuid=netuid, collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
                               min_transfer_rao=min_transfer_rao, batch_size=batch_size, reserve_rao=reserve_rao,
-                              era_period=era_period, payer=payer)
+                              era_period=era_period, payer=payer, payer_delay=payer_delay)
         chain = _payout_chain(subtensor, netuid=netuid, collector_coldkey=collector_coldkey,
                               collector_hotkey=collector_hotkey, payer=payer)
         journal = Journal(journal_path, read_only=not execute)
@@ -517,7 +543,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                                      collector_tasks=rails, contract_tasks=contract_tasks,
                                      pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
-                                     confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished)
+                                     confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished,
+                                     payout_tiers=PAYOUT_TIERS, announce_lead_seconds=announce_lead_seconds)
         except (Exception, asyncio.CancelledError) as exc:
             # Whatever the journal settled before the error goes in a receipt now, marked incomplete.
             if execute:
@@ -674,6 +701,29 @@ def settle_command(
     typer.echo(f"batch {batch_id} settled as {'landed' if landed else 'paying nothing'}")
 
 
+@ledger_app.command("withdraw")
+def withdraw_command(
+    batch_id: str = typer.Argument(..., help="a batch that was announced and is not paid"),
+    reason: str = typer.Option(..., "--reason", help="why its announcement is removed"),
+    journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal"),
+) -> None:
+    """Have an announced batch's announcement removed from the chain, never executed.
+
+    Nothing is signed here: the next pay --execute sends the removal (Proxy.remove_announcement, signed by the
+    payer), and the batch's obligations are due again once it landed. Also for a batch that stopped the payer
+    (foreign, unknown) while its announcement may still stand: it cannot be settled as paying nothing before."""
+    from reliquary.ledger.payout import Journal, PayoutError
+
+    handle = Journal(journal.expanduser())
+    try:
+        handle.withdraw(batch_id, reason=reason, by_person=True)
+    except PayoutError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    finally:
+        handle.close()
+    typer.echo(f"batch {batch_id}: its announcement is removed by the next pass that executes")
+
+
 @ledger_app.command("clear-held")
 def clear_held_command(
     coldkey: str = typer.Option(None, "--coldkey", help="a coldkey held after failed transfers"),
@@ -754,7 +804,9 @@ def render_payout(receipt) -> str:
     lines = [f"{receipt['mode'].upper()} pass of {receipt['pass_day']} (collector {receipt['collector_coldkey']})"
              + (" INCOMPLETE" if receipt.get("incomplete") else "")]
     if receipt.get("payer"):
-        lines.append(f"  signed by payer {receipt['payer']}, as a proxy of the collector's coldkey")
+        delay = receipt.get("payer_delay")
+        lines.append(f"  signed by payer {receipt['payer']}, as a proxy of the collector's coldkey"
+                     + (f", with a delay of {delay} block(s): batches are announced, then executed" if delay else ""))
     if "collector_stake_rao" in receipt:
         nonce = receipt.get("nonce") or {}
         lines.append(f"  stake {alpha(receipt['collector_stake_rao'])} alpha at block {receipt['finalized_block']}, "
@@ -774,6 +826,10 @@ def render_payout(receipt) -> str:
         lines.append("  held for a person: " + ", ".join(f"{name.replace('_', ' ')} {int(v.get('obligations') or 0)}"
                                                          for name, v in held.items())
                      + f"; due in the journal but in no archive {count('journal_only')}")
+    for batch in receipt.get("announced", []):
+        total = sum(int(t["amount_rao"]) for t in batch["transfers"])
+        lines.append(f"  announced batch {batch['batch_id']} ({len(batch['transfers'])} transfer(s), {alpha(total)} "
+                     f"alpha, call {batch['announcement']['call_hash']}) {batch['status']}: {batch['detail']}")
     for batch in receipt.get("unreported", []) + receipt.get("recovered", []) + receipt.get("batches", []):
         lines.append(f"  batch {batch['batch_id']} {batch['state']} nonce {batch['nonce']} "
                      f"block {batch['block_number']}: {batch['detail']}")

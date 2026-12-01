@@ -16,13 +16,16 @@ provider and a zero time are all refused.
 ``SubtensorModule.transfer_stake`` calls with the collector's coldkey, at the
 nonce and the mortal era it is given. ``ProxySigner`` signs the same batch
 inside ``Proxy.proxy``, with the key of a payer that holds a ``Transfer`` proxy
-on the collector's coldkey: the coldkey itself signs nothing. Only
+on the collector's coldkey: the coldkey itself signs nothing. When that proxy
+has a delay, it signs instead ``Proxy.announce`` of the batch's hash, later
+``Proxy.proxy_announced`` of the batch, or ``Proxy.remove_announcement``. Only
 ``reliquary ledger pay --execute`` builds either.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Mapping, Sequence
 
 from reliquary.ledger.payout import (
@@ -86,6 +89,24 @@ def outcome(events: Sequence[Mapping]) -> bool | None:
     if success == failed:
         return None
     return success
+
+
+def hash_hex(value) -> str | None:
+    """A decoded 32-byte hash as lower-case hex with ``0x``, from hex, bytes
+    or a (nested) tuple of its bytes; None when it is not one."""
+    value = getattr(value, "value", value)
+    while isinstance(value, (list, tuple)) and len(value) == 1:
+        value = value[0]
+    if isinstance(value, (list, tuple)) and len(value) == 32 and all(
+            isinstance(b, int) and not isinstance(b, bool) and 0 <= b < 256 for b in value):
+        value = bytes(value)
+    if isinstance(value, (bytes, bytearray)):
+        return "0x" + bytes(value).hex() if len(value) == 32 else None
+    if isinstance(value, str):
+        digits = value[2:] if value.startswith(("0x", "0X")) else value
+        if len(digits) == 64 and all(c in "0123456789abcdefABCDEF" for c in digits):
+            return "0x" + digits.lower()
+    return None
 
 
 def _account(value) -> str | None:
@@ -170,6 +191,32 @@ class SubtensorPayoutChain:
                 kind = next(iter(kind))
             found.append({"delegate": _account(definition.get("delegate")), "proxy_type": kind,
                           "delay": definition.get("delay")})
+        return found
+
+    async def payer_announcements(self, block: int) -> list[dict]:
+        """The calls the signing account has announced and that stand on the
+        chain (``Proxy.Announcements``: the announcements, then the deposit):
+        ``{"real", "call_hash", "height"}`` each, the account as SS58, the
+        hash in lower-case hex. None at all is the storage's empty default,
+        which is also what a node's error decodes to: the account is read at
+        the same block first, and that read refuses a default."""
+        await self.payer_nonce(block)
+        stored = await self._read(self.subtensor.substrate.query("Proxy", "Announcements", [self.signing_account],
+                                                                 block_hash=await self._hash(block)))
+        value = getattr(stored, "value", stored)
+        if not isinstance(value, (list, tuple)) or len(value) != 2 or not isinstance(value[0], (list, tuple)):
+            raise ChainReadError(f"the payer's announcements read {value!r} at block {block}: not (announcements, "
+                                 "deposit)")
+        found = []
+        for announcement in value[0]:
+            if not isinstance(announcement, Mapping):
+                raise ChainReadError(f"an announcement reads {announcement!r} at block {block}")
+            real, call_hash = _account(announcement.get("real")), hash_hex(announcement.get("call_hash"))
+            height = announcement.get("height")
+            if real is None or call_hash is None or isinstance(height, bool) or not isinstance(height, int) \
+                    or not 0 < height <= int(block):
+                raise ChainReadError(f"an announcement reads {announcement!r} at block {block}")
+            found.append({"real": real, "call_hash": call_hash, "height": height})
         return found
 
     async def hotkey_owner(self, hotkey: str, block: int) -> str | None:
@@ -321,12 +368,11 @@ class WalletSigner:
         """The call that is signed: the batch itself."""
         return await self._batch(transfers)
 
-    async def declared_weight(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
-                              era_period: int) -> tuple[int, int | None]:
-        """The batch's declared weight, (ref_time, proof_size), from the node's
+    async def _weigh(self, call, *, nonce: int, era_block: int, era_period: int) -> tuple[int, int | None]:
+        """A call's declared weight, (ref_time, proof_size), from the node's
         fee query of it unsigned: the public key only, nothing is signed."""
         info = await self.subtensor.substrate.get_payment_info(
-            call=await self._call(transfers), keypair=self.wallet.coldkeypub,
+            call=call, keypair=self.wallet.coldkeypub,
             era={"period": int(era_period), "current": int(era_block)}, nonce=int(nonce))
         weight = info.get("weight") if isinstance(info, Mapping) else None
         if isinstance(weight, Mapping) and weight.get("ref_time"):
@@ -335,14 +381,22 @@ class WalletSigner:
             return weight, None
         raise ChainReadError(f"the node's fee query gave no weight for the batch: {info!r}")
 
-    async def sign(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
-                   era_period: int) -> SignedBatch:
-        call = await self._call(transfers)
+    async def _sign(self, call, *, nonce: int, era_block: int, era_period: int) -> SignedBatch:
         extrinsic = await self.subtensor.substrate.create_signed_extrinsic(
             call=call, keypair=self.wallet.coldkey, era={"period": int(era_period), "current": int(era_block)},
             nonce=int(nonce))
         return SignedBatch(extrinsic_hash=_hex(extrinsic.extrinsic_hash), nonce=int(nonce), era_block=int(era_block),
                            era_period=int(era_period), payload=extrinsic)
+
+    async def declared_weight(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
+                              era_period: int) -> tuple[int, int | None]:
+        """The batch's declared weight, as the extrinsic that pays it carries it."""
+        return await self._weigh(await self._call(transfers), nonce=nonce, era_block=era_block,
+                                 era_period=era_period)
+
+    async def sign(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
+                   era_period: int) -> SignedBatch:
+        return await self._sign(await self._call(transfers), nonce=nonce, era_block=era_block, era_period=era_period)
 
 
 class ProxySigner(WalletSigner):
@@ -363,6 +417,52 @@ class ProxySigner(WalletSigner):
         return await self.subtensor.compose_call("Proxy", "proxy", {
             "real": self.coldkey, "force_proxy_type": PAYER_PROXY_TYPE, "call": await self._batch(transfers)})
 
+    # -- a proxy with a delay: the batch is announced by its hash, then executed, or its announcement removed
 
-__all__ = ["POOL_REFUSALS", "ProxySigner", "SubtensorPayoutChain", "WalletSigner", "ZERO_ACCOUNT", "normalize_event",
-           "outcome", "ss58"]
+    async def inner_call(self, transfers: Sequence[Transfer]) -> tuple[str, str]:
+        """(the batch's ``batch_all`` SCALE-encoded, its BlakeTwo256), in
+        lower-case hex: the bytes ``Proxy.proxy_announced`` carries, and the
+        hash the runtime computes of them (``CallHasher``), which
+        ``Proxy.announce`` names. Nothing is signed."""
+        batch = await self._batch(transfers)
+        data = getattr(getattr(batch, "data", None), "data", None)
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise PayoutError(f"the batch's encoding could not be read: {data!r}")
+        digest = hashlib.blake2b(bytes(data), digest_size=32).digest()
+        known = getattr(batch, "call_hash", None)
+        if isinstance(known, (bytes, bytearray)) and bytes(known) != digest:
+            raise PayoutError("the batch's hash is not the SDK's own of the same call: nothing is announced")
+        return "0x" + bytes(data).hex(), "0x" + digest.hex()
+
+    async def _announced(self, transfers: Sequence[Transfer]):
+        return await self.subtensor.compose_call("Proxy", "proxy_announced", {
+            "delegate": self.account, "real": self.coldkey, "force_proxy_type": PAYER_PROXY_TYPE,
+            "call": await self._batch(transfers)})
+
+    async def announced_weight(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
+                               era_period: int) -> tuple[int, int | None]:
+        """The declared weight of the batch's execution once announced."""
+        return await self._weigh(await self._announced(transfers), nonce=nonce, era_block=era_block,
+                                 era_period=era_period)
+
+    async def sign_announcement(self, call_hash: str, *, nonce: int, era_block: int, era_period: int) -> SignedBatch:
+        """``Proxy.announce(real: the collector's coldkey, call_hash)``."""
+        call = await self.subtensor.compose_call("Proxy", "announce", {"real": self.coldkey, "call_hash": call_hash})
+        return await self._sign(call, nonce=nonce, era_block=era_block, era_period=era_period)
+
+    async def sign_announced(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
+                             era_period: int) -> SignedBatch:
+        """``Proxy.proxy_announced(delegate: the payer, real: the collector's
+        coldkey, force_proxy_type: Transfer, call: the batch)``."""
+        return await self._sign(await self._announced(transfers), nonce=nonce, era_block=era_block,
+                                era_period=era_period)
+
+    async def sign_withdrawal(self, call_hash: str, *, nonce: int, era_block: int, era_period: int) -> SignedBatch:
+        """``Proxy.remove_announcement(real: the collector's coldkey, call_hash)``."""
+        call = await self.subtensor.compose_call("Proxy", "remove_announcement",
+                                                 {"real": self.coldkey, "call_hash": call_hash})
+        return await self._sign(call, nonce=nonce, era_block=era_block, era_period=era_period)
+
+
+__all__ = ["POOL_REFUSALS", "ProxySigner", "SubtensorPayoutChain", "WalletSigner", "ZERO_ACCOUNT", "hash_hex",
+           "normalize_event", "outcome", "ss58"]

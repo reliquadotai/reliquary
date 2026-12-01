@@ -164,7 +164,7 @@ def _config(**overrides):
 
 def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, day=PASS_DAY, config=None,
           collector=(PAID,), contract_tasks=(), wait_seconds=600.0, confirm="dry run", plan="dry run",
-          receipted=True, unpublished=None):
+          receipted=True, unpublished=None, **extra):
     """One pass. Executing confirms, by default, the total and the plan a dry
     run just printed, and marks what its receipt reports once written: what
     an operator (the CLI) does."""
@@ -180,7 +180,7 @@ def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, da
             contract_tasks=contract_tasks, pass_day=day, terms=TERMS, now=now, execute=execute,
             signer=signer or (FakeSigner() if execute else None), confirm_rao=confirm_rao,
             confirm_plan=confirm_plan, wait_seconds=wait_seconds, poll_seconds=12.0, clock=lambda: clock.t,
-            sleep=sleep, unpublished=unpublished))
+            sleep=sleep, unpublished=unpublished, **extra))
 
     if execute and "dry run" in (confirm, plan):
         preview = run(False, None, None)
@@ -1475,22 +1475,34 @@ def test_a_collector_that_signs_itself_names_no_payer_and_reads_no_proxy(journal
     assert receipt["batches"][0]["payer"] is None and [b["payer"] for b in journal.batches()] == [None]
 
 
-@pytest.mark.parametrize("proxies", [
-    [],                                                                    # no proxy at all
-    [{"delegate": "5Other", "proxy_type": "Transfer", "delay": 0}],        # another account's
-    [{"delegate": PAYER, "proxy_type": "Staking", "delay": 0}],            # cannot transfer
-    [{"delegate": PAYER, "proxy_type": "SmallTransfer", "delay": 0}],      # under 0.5 alpha a transfer
-    [{"delegate": PAYER, "proxy_type": "Any", "delay": 0}],                # not the one it signs through
-    [{"delegate": PAYER, "proxy_type": "Transfer", "delay": 100}],         # needs an announcement first
-    [{"delegate": PAYER, "proxy_type": "Transfer", "delay": None}],        # a delay that cannot be read
-    [{"delegate": PAYER, "proxy_type": "Transfer", "delay": False}],
+_ONE_PROXY = "must hold one proxy on the collector's coldkey, of type Transfer, and no other"
+
+
+@pytest.mark.parametrize("proxies, why", [
+    ([], _ONE_PROXY),                                                                   # no proxy at all
+    ([{"delegate": "5Other", "proxy_type": "Transfer", "delay": 0}], _ONE_PROXY),       # another account's
+    ([{"delegate": PAYER, "proxy_type": "Staking", "delay": 0}], _ONE_PROXY),           # cannot transfer
+    ([{"delegate": PAYER, "proxy_type": "SmallTransfer", "delay": 0}], _ONE_PROXY),     # under 0.5 alpha each
+    ([{"delegate": PAYER, "proxy_type": "Any", "delay": 0}], _ONE_PROXY),               # not the one it signs through
+    ([{"delegate": PAYER, "proxy_type": "Transfer", "delay": None}], _ONE_PROXY),       # a delay that cannot be read
+    ([{"delegate": PAYER, "proxy_type": "Transfer", "delay": False}], _ONE_PROXY),
+    ([{"delegate": PAYER, "proxy_type": "Transfer", "delay": -1}], _ONE_PROXY),
+    # The runtime runs a call under the first proxy that fits: a second one could skip the first one's limits.
+    ([{"delegate": PAYER, "proxy_type": "Transfer", "delay": 0},
+      {"delegate": PAYER, "proxy_type": "Any", "delay": 0}], _ONE_PROXY),
+    ([{"delegate": PAYER, "proxy_type": "Transfer", "delay": 0},
+      {"delegate": PAYER, "proxy_type": "Transfer", "delay": 7200}], _ONE_PROXY),
+    # A proxy with a delay cannot sign Proxy.proxy: its delay is named, and its batches announced.
+    ([{"delegate": PAYER, "proxy_type": "Transfer", "delay": 100}], "holds no Transfer proxy with no delay"),
 ])
-def test_a_payer_without_a_transfer_proxy_and_no_delay_sends_nothing(payer_journal, proxies):
+def test_a_payer_without_its_one_transfer_proxy_and_no_delay_sends_nothing(payer_journal, proxies, why):
     obligations = _ledger({PAID: {"5A": 0.01}})
     chain = ProxyChain(stake_rao=10**12, owners=OWNERS)
     chain.proxies = proxies
     receipt = _proxy_pass(obligations, payer_journal, chain)
-    assert "holds no Transfer proxy with no delay" in receipt["stopped"] and "Proxy.add_proxy" in receipt["stopped"]
+    assert why in receipt["stopped"] and receipt["payer_proxies"] == [p for p in proxies if p["delegate"] == PAYER]
+    assert ("Proxy.add_proxy" in receipt["stopped"]) == (why == _ONE_PROXY)
+    assert ("--payer-delay 100" in receipt["stopped"]) == (why != _ONE_PROXY)
     assert chain.submitted == [] and payer_journal.batches() == []
     assert receipt["planned"]["transfers"] == 1     # what it would have paid is shown, never sent
 
@@ -1753,3 +1765,735 @@ def test_the_wallet_that_signs_is_the_account_named(monkeypatch):
     assert type(proxy) is pc.ProxySigner and (proxy.coldkey, proxy.account) == (COLLECTOR, PAYER)
     with pytest.raises(typer_bad_parameter()):
         cli._wallet_signer(None, wallet_name="5Else", payer=PAYER, **common)
+
+
+# -- a payer whose proxy has a delay: each batch is announced, then executed ---------------------------------------------
+
+DAY_BLOCKS = po.PAYER_DELAY_BLOCKS
+_FAILED = {"module": "System", "event": "ExtrinsicFailed", "attributes": {}}
+
+
+class Step:
+    """What an extrinsic of a payer with a delay carries in the fake chain."""
+
+    def __init__(self, kind, call_hash, transfers=()):
+        self.kind, self.call_hash, self.transfers = kind, call_hash, list(transfers)
+
+
+class DelayChain(ProxyChain):
+    """The same chain when the payer's proxy has a delay: an announcement
+    stands until it is executed or removed; an execution runs only once
+    ``delay`` blocks have passed since it, and consumes it whatever the
+    transfers then did."""
+
+    def __init__(self, *, delay=DAY_BLOCKS, **kwargs):
+        super().__init__(**kwargs)
+        self.delay = delay
+        self.proxies = [{"delegate": PAYER, "proxy_type": "Transfer", "delay": delay}]
+        self.announcements = []
+        self.on_announce = self.on_execute = "include"
+
+    async def payer_announcements(self, block):
+        return [dict(a) for a in self.announcements]
+
+    def _include(self, signed, events, *, moved=0):
+        self.head += 3
+        self.nonce = max(self.nonce, signed.nonce + 1)
+        self.stake -= moved
+        success = None if not events else events[-1] is _SUCCESS
+        self.blocks.setdefault(self.head, []).append(
+            (signed.extrinsic_hash, po.Inclusion(block_number=self.head, block_hash=f"0x{self.head:064x}",
+                                                 success=success, events=tuple(events), fee_rao=125_000,
+                                                 error=None if success else "{'name': 'Unannounced'}")))
+
+    def _run(self, signed):
+        step = signed.payload
+        mine = [a for a in self.announcements if a["call_hash"] == step.call_hash]
+        if step.kind == "announce":
+            if self.on_announce == "fail":
+                return self._include(signed, [_FAILED])
+            self._include(signed, [{"module": "Proxy", "event": "Announced",
+                                    "attributes": {"real": COLLECTOR, "proxy": PAYER, "call_hash": step.call_hash}},
+                                   _SUCCESS])
+            return self.announcements.append({"real": COLLECTOR, "call_hash": step.call_hash, "height": self.head})
+        if step.kind == "withdraw":
+            if not mine:
+                return self._include(signed, [_FAILED])     # NotFound: there is nothing to remove
+            self.announcements = [a for a in self.announcements if a not in mine]
+            return self._include(signed, [_SUCCESS])
+        mature = [a for a in mine if self.head + 3 - a["height"] >= self.delay]
+        if not mature or self.on_execute == "refuse":
+            return self._include(signed, [_FAILED])         # Unannounced, NotProxy: nothing ran, nothing consumed
+        self.announcements = [a for a in self.announcements if a not in mature]
+        if self.on_execute == "revert":
+            return self._include(signed, [_executed({"Err": {"Module": {"index": 7, "error": "0x09000000"}}}),
+                                          _SUCCESS])
+        if self.on_execute == "garbled":
+            return self._include(signed, [])                # included, its events unreadable
+        moved = [{"module": "SubtensorModule", "event": "StakeTransferred",
+                  "attributes": [COLLECTOR, t.coldkey, COLLECTOR_HOT, 81, 81, t.amount_rao]} for t in step.transfers]
+        self._include(signed, moved + [_executed({"Ok": ()}), _SUCCESS],
+                      moved=sum(t.amount_rao for t in step.transfers))
+
+    async def submit(self, signed):
+        self.submitted.append(signed)
+        if self.on_submit == "reject":
+            raise po.PoolRejected("Invalid Transaction")
+        if self.on_submit == "raise_before":
+            raise ConnectionError("dropped before the node had it")
+        self._run(signed)
+        if self.on_submit == "raise_after_include":
+            raise ConnectionError("dropped after the node had it")
+
+
+class FakeDelaySigner(FakeProxySigner):
+    """A payer's key when its proxy has a delay. ``runtime``: what the bytes of
+    a call depend on besides its transfers."""
+
+    runtime = 0
+
+    async def sign(self, transfers, **kwargs):
+        raise AssertionError("a payer whose proxy has a delay never signs Proxy.proxy")
+
+    async def inner_call(self, transfers):
+        body = json.dumps([self.runtime] + [[t.coldkey, t.amount_rao] for t in transfers]).encode()
+        return "0x" + body.hex(), "0x" + hashlib.blake2b(body, digest_size=32).hexdigest()
+
+    async def announced_weight(self, transfers, *, nonce, era_block, era_period):
+        return await self.declared_weight(transfers, nonce=nonce, era_block=era_block, era_period=era_period)
+
+    def _signed(self, kind, call_hash, transfers, nonce, era_block, era_period):
+        body = json.dumps([kind, call_hash, nonce, era_block]).encode()
+        signed = po.SignedBatch(extrinsic_hash="0x" + hashlib.sha256(body).hexdigest(), nonce=nonce,
+                                era_block=era_block, era_period=era_period, payload=Step(kind, call_hash, transfers))
+        self.signed.append(signed)
+        return signed
+
+    async def sign_announcement(self, call_hash, *, nonce, era_block, era_period):
+        return self._signed("announce", call_hash, (), nonce, era_block, era_period)
+
+    async def sign_announced(self, transfers, *, nonce, era_block, era_period):
+        _, call_hash = await self.inner_call(transfers)
+        return self._signed("execute", call_hash, transfers, nonce, era_block, era_period)
+
+    async def sign_withdrawal(self, call_hash, *, nonce, era_block, era_period):
+        return self._signed("withdraw", call_hash, (), nonce, era_block, era_period)
+
+
+def _delay_pass(obligations, journal, chain, **kwargs):
+    kwargs.setdefault("config", _config(payer=PAYER, payer_delay=DAY_BLOCKS))
+    kwargs.setdefault("signer", FakeDelaySigner())
+    return _pass(obligations, journal, chain, **kwargs)
+
+
+def _sent(chain):
+    return [(s.payload.kind, s.nonce) for s in chain.submitted]
+
+
+def _announced(journal, chain, rewards=None):
+    """Obligations, announced by a first pass; the chain is then past the delay."""
+    obligations = _ledger({PAID: rewards or {"5A": 0.01}})
+    receipt = _delay_pass(obligations, journal, chain)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_ANNOUNCED] and receipt["stopped"] is None
+    chain.head += DAY_BLOCKS
+    return obligations
+
+
+def test_a_payer_with_a_delay_announces_each_batch_then_pays_it_once_the_delay_has_passed(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    owed = sum(o.amount_rao for o in obligations)
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    first = _delay_pass(obligations, payer_journal, chain)
+    (batch,) = first["batches"]
+    assert first["stopped"] is None and batch["state"] == po.BATCH_ANNOUNCED and first["payer_delay"] == DAY_BLOCKS
+    (standing,) = chain.announcements
+    # The receipt names the announcement as the chain holds it: anyone can compare the two.
+    assert batch["announcement"]["call_hash"] == standing["call_hash"]
+    assert batch["announcement"]["announced_block"] == standing["height"]
+    assert batch["announcement"]["executable_from_block"] == standing["height"] + DAY_BLOCKS
+    # Announced is not paid: the stake has not moved, the obligations are reserved and count as in flight.
+    assert chain.stake == 10**12 and first["paid"]["rao"] == 0 and first["reported_batch_ids"] == []
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    assert payer_journal.in_flight_rao() == owed
+    # A pass before the delay has passed sends nothing, and plans nothing twice.
+    early = _delay_pass(obligations, payer_journal, chain)
+    assert early["stopped"] is None and early["batches"] == [] and early["planned"]["transfers"] == 0
+    assert [(a["batch_id"], a["status"]) for a in early["announced"]] == [(batch["batch_id"], po.ANNOUNCEMENT_WAITING)]
+    assert early["announced"][0]["transfers"] == batch["transfers"] and early["in_flight_rao"] == owed
+    chain.head = standing["height"] + DAY_BLOCKS - 1
+    assert _delay_pass(obligations, payer_journal, chain)["batches"] == [] and _sent(chain) == [("announce", 0)]
+    chain.head += 1
+    paid = _delay_pass(obligations, payer_journal, chain)
+    (done,) = paid["batches"]
+    assert paid["stopped"] is None and done["state"] == po.BATCH_FINALIZED and done["batch_id"] == batch["batch_id"]
+    assert "its proxied call succeeded" in done["detail"] and "one per transfer" in done["detail"]
+    assert paid["paid"]["rao"] == owed and chain.stake == 10**12 - owed and chain.announcements == []
+    assert paid["paid"]["fee_tao_rao"] == 2 * 125_000          # the announcement's and the execution's
+    assert [e["stage"] for e in done["announcement"]["extrinsics"]] == ["announce"]
+    assert paid["reported_batch_ids"] == [batch["batch_id"]]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RECONCILED}
+    assert _sent(chain) == [("announce", 0), ("execute", 1)] and payer_journal.expected_nonce() == 2
+    again = _delay_pass(obligations, payer_journal, chain)
+    assert again["batches"] == [] and again["announced"] == [] and len(chain.submitted) == 2
+
+
+def test_a_dry_run_shows_what_an_execution_would_do_with_an_announced_batch_and_sends_nothing(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    receipt = _delay_pass(obligations, payer_journal, chain, execute=False)
+    assert [a["status"] for a in receipt["announced"]] == [po.ANNOUNCEMENT_READY] and receipt["stopped"] is None
+    assert _sent(chain) == [("announce", 0)] and payer_journal.batches()[0]["state"] == po.BATCH_ANNOUNCED
+
+
+def test_an_execution_that_never_landed_is_sent_again_and_the_batch_is_paid_once(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    chain.on_submit = "raise_before"
+    dropped = _delay_pass(obligations, payer_journal, chain, wait_seconds=0)
+    assert "not final" in dropped["stopped"] and payer_journal.batches()[0]["state"] == po.BATCH_SUBMITTED
+    assert set(_states(payer_journal, obligations).values()) == {ob.SUBMITTED}
+    chain.on_submit = "include"
+    # Inside its window it may still land: nothing is sent.
+    assert "may still land" in _delay_pass(obligations, payer_journal, chain)["stopped"] and len(chain.submitted) == 2
+    # Past it, it never did. Its announcement stands: the batch is announced again, never due again.
+    chain.head += 200
+    paid = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in paid["recovered"]] == [po.BATCH_UNSENT]
+    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED]
+    assert chain.stake == 10**12 - obligations[0].amount_rao and paid["planned"]["transfers"] == 0
+    # The execution that never landed spent no nonce.
+    assert _sent(chain) == [("announce", 0), ("execute", 1), ("execute", 1)] and payer_journal.expected_nonce() == 2
+    assert [(e["stage"], e["outcome"]) for e in paid["batches"][0]["announcement"]["extrinsics"]] == [
+        ("announce", "landed"), ("execute", "expired")]
+
+
+def test_an_execution_the_chain_refuses_is_removed_before_its_obligations_are_due_again(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    chain.on_execute = "refuse"
+    refused = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in refused["batches"]] == [po.BATCH_REFUSED]
+    assert "removes its announcement" in refused["stopped"] and refused["reported_batch_ids"] == []
+    (batch,) = payer_journal.batches()
+    # Not paid, and not released either: its announcement stands, where any account could still execute it.
+    assert batch["state"] == po.BATCH_ANNOUNCED and "refused its execution" in batch["withdraw"]
+    assert len(chain.announcements) == 1 and set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    chain.on_execute = "include"        # the chain would run it now: it is removed all the same
+    removed = _delay_pass(obligations, payer_journal, chain)
+    assert [a["status"] for a in removed["announced"]] == [po.ANNOUNCEMENT_WITHDRAW]
+    assert [b["state"] for b in removed["batches"]] == [po.BATCH_WITHDRAWN] and removed["stopped"] is None
+    assert chain.announcements == [] and chain.stake == 10**12 and removed["paid"]["rao"] == 0
+    assert removed["reported_batch_ids"] == [batch["batch_id"]]
+    row = payer_journal.rows([obligations[0].obligation_id])[obligations[0].obligation_id]
+    assert row["state"] == ob.DUE and row["attempts"] == 0      # nothing was held against the destination
+    # Due again: the next pass announces them anew, at the nonce after the three spent.
+    again = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in again["batches"]] == [po.BATCH_ANNOUNCED]
+    assert _sent(chain) == [("announce", 0), ("execute", 1), ("withdraw", 2), ("announce", 3)]
+    assert payer_journal.expected_nonce() == 4
+
+
+def test_a_reverted_execution_consumed_its_announcement_and_counts_against_its_destinations(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    chain.on_execute = "revert"
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_FAILED] and chain.announcements == []
+    row = payer_journal.rows([obligations[0].obligation_id])[obligations[0].obligation_id]
+    assert row["state"] == ob.DUE and row["attempts"] == 1 and chain.stake == 10**12
+
+
+def test_a_call_the_runtime_no_longer_composes_is_removed_never_executed(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    upgraded = FakeDelaySigner()
+    upgraded.runtime = 1
+    receipt = _delay_pass(obligations, payer_journal, chain, signer=upgraded)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_WITHDRAWN]
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.stake == 10**12 and chain.announcements == []
+    assert "runtime changed" in payer_journal.batches()[0]["withdraw"]
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE}
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_an_announcement_gone_from_the_chain_waits_on_a_person(payer_journal, landed):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    chain.announcements.clear()     # the collector's coldkey rejected it, or another account executed it
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert "neither executed nor removed it" in receipt["stopped"] and _sent(chain) == [("announce", 0)]
+    assert [a["status"] for a in receipt["announced"]] == [po.ANNOUNCEMENT_GONE]
+    (batch,) = payer_journal.batches()
+    assert batch["state"] == po.BATCH_UNKNOWN and batch["gone_block"] == chain.head
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    assert "wait on a person" in _delay_pass(obligations, payer_journal, chain)["stopped"]
+    payer_journal.settle_by_hand(batch["batch_id"], landed=landed, evidence="block 28300 read")
+    assert set(_states(payer_journal, obligations).values()) == {ob.FINALIZED if landed else ob.DUE}
+    assert _delay_pass(obligations, payer_journal, chain)["planned"]["transfers"] == (0 if landed else 1)
+
+
+def test_a_batch_whose_announcement_may_stand_is_never_settled_as_paying_nothing(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    chain.on_submit = "raise_before"
+    _delay_pass(obligations, payer_journal, chain, wait_seconds=0)      # its execution is signed, and never lands
+    chain.foreign()                                                     # another extrinsic takes its nonce
+    chain.on_submit = "include"
+    assert "wait on a person" in _delay_pass(obligations, payer_journal, chain)["stopped"]
+    (batch,) = payer_journal.batches()
+    assert batch["state"] == po.BATCH_FOREIGN and len(chain.announcements) == 1
+    with pytest.raises(po.PayoutError, match="any account may execute it"):
+        payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="nonce 1 went to a remark")
+    assert set(_states(payer_journal, obligations).values()) == {ob.SUBMITTED}
+    # A person has it removed instead: released only once the removal landed.
+    payer_journal.withdraw(batch["batch_id"], reason="nonce 1 went to a remark; not executed", by_person=True)
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    removed = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in removed["batches"]] == [po.BATCH_WITHDRAWN] and chain.announcements == []
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE} and chain.stake == 10**12
+    # The announcement, the nonce another extrinsic took, the removal.
+    assert _sent(chain) == [("announce", 0), ("execute", 1), ("withdraw", 2)] and payer_journal.expected_nonce() == 3
+    assert payer_journal.decisions()[-1]["kind"] == "withdraw"
+
+
+def test_an_execution_of_unreadable_outcome_is_settled_as_paying_nothing_only_once_read_gone(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    chain.on_execute = "garbled"
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_UNKNOWN] and receipt["stopped"]
+    (batch,) = payer_journal.batches()
+    with pytest.raises(po.PayoutError, match="no pass has read its announcement gone"):
+        payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="ProxyExecuted Err in block 28203")
+    payer_journal.withdraw(batch["batch_id"], reason="ProxyExecuted Err in block 28203", by_person=True)
+    # Nothing is left to remove: the pass reads it gone, sends nothing, and a person may then say it paid nothing.
+    gone = _delay_pass(obligations, payer_journal, chain)
+    assert "neither executed nor removed it" in gone["stopped"] and len(chain.submitted) == 2
+    payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="ProxyExecuted Err in block 28203")
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE}
+    assert payer_journal.expected_nonce() == 2      # the unreadable execution was included: its nonce is spent
+
+
+def test_a_removal_with_nothing_left_to_remove_waits_on_a_person(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    payer_journal.withdraw(batch["batch_id"], reason="a dispute on 5A's work", by_person=True)
+
+    async def raced(block):
+        # The announcement is read standing, then executed by another account before the removal lands.
+        chain.announcements, standing = [], chain.announcements
+        return standing
+
+    chain.payer_announcements = raced
+    receipt = _delay_pass(obligations, payer_journal, chain, execute=True, confirm=0,
+                          plan=po.plan_digest([]))
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_UNKNOWN]
+    assert "no longer there" in receipt["stopped"] and set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+def test_a_person_withdraws_an_announced_batch_and_it_is_removed_not_executed(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    with pytest.raises(po.PayoutError, match="say why"):
+        payer_journal.withdraw(batch["batch_id"], reason=" ", by_person=True)
+    payer_journal.withdraw(batch["batch_id"], reason="a dispute on 5A's work", by_person=True)
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_WITHDRAWN]
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.stake == 10**12
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE}
+    with pytest.raises(po.PayoutError, match="not an announced batch"):
+        payer_journal.withdraw(batch["batch_id"], reason="twice", by_person=True)
+
+
+def test_a_batch_paid_in_one_extrinsic_is_never_withdrawn(journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS, on_submit="drop")
+    _pass(obligations, journal, chain, wait_seconds=1.0)
+    chain.land(chain.submitted[0], events=[], outcome=None)
+    _pass(obligations, journal, chain)
+    (batch,) = journal.needs_person()
+    with pytest.raises(po.PayoutError, match="not an announced batch"):
+        journal.withdraw(batch["batch_id"], reason="no", by_person=True)
+    journal.settle_by_hand(batch["batch_id"], landed=False, evidence="block read: no transfer")    # as before
+    assert set(_states(journal, obligations).values()) == {ob.DUE}
+
+
+def test_two_batches_of_one_call_are_never_announced_together(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    first = _ledger({PAID: {"5A": 0.01}})
+    _delay_pass(first, payer_journal, chain)
+    # The next day's work owes the same destination the same amount: the very same call.
+    later = _ledger({PAID: {"5A": 0.01}}, work=WORK + 20)
+    assert later[0].amount_rao == first[0].amount_rao and later[0].obligation_id != first[0].obligation_id
+    both, next_day = list(first) + list(later), {"day": date(2026, 11, 29), "now": NOW + 86_400}
+    receipt = _delay_pass(both, payer_journal, chain, **next_day)
+    assert "the very call" in receipt["stopped"] and _sent(chain) == [("announce", 0)]
+    assert _states(payer_journal, later) == {} and len(payer_journal.batches()) == 1
+    # Once the first is paid, the second is announced.
+    chain.head += DAY_BLOCKS
+    receipt = _delay_pass(both, payer_journal, chain, **next_day)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_FINALIZED, po.BATCH_ANNOUNCED]
+    assert _sent(chain) == [("announce", 0), ("execute", 1), ("announce", 2)] and len(chain.announcements) == 1
+
+
+def test_an_announcement_the_chain_refuses_announced_nothing(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    chain.on_announce = "fail"
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_BLOCKED]
+    assert "its announcement was refused" in receipt["stopped"] and chain.announcements == []
+    row = payer_journal.rows([obligations[0].obligation_id])[obligations[0].obligation_id]
+    assert row["state"] == ob.DUE and row["attempts"] == 0 and payer_journal.expected_nonce() == 1
+
+
+def test_a_send_that_raised_and_a_pool_that_refuses_leave_an_announced_batch_as_the_chain_has_it(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    chain.on_submit = "raise_after_include"
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_ANNOUNCED] and len(chain.announcements) == 1
+    chain.head += DAY_BLOCKS
+    chain.on_submit = "reject"
+    refused = _delay_pass(obligations, payer_journal, chain)
+    (entry,) = refused["batches"]
+    assert entry["state"] == po.BATCH_UNSENT and entry["refused_by_pool"] and "due again" not in refused["stopped"]
+    assert payer_journal.batches()[0]["state"] == po.BATCH_ANNOUNCED and payer_journal.batches()[0]["withdraw"] is None
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    chain.on_submit = "include"
+    assert [b["state"] for b in _delay_pass(obligations, payer_journal, chain)["batches"]] == [po.BATCH_FINALIZED]
+    # A node that refuses an announcement never had it: nothing stands, its obligations are due again.
+    more = _ledger({PAID: {"5B": 0.02}})
+    chain.on_submit = "reject"
+    refused = _delay_pass(more, payer_journal, chain)
+    assert refused["batches"][0]["state"] == po.BATCH_EXPIRED and "due again" in refused["stopped"]
+    assert set(_states(payer_journal, more).values()) == {ob.DUE} and chain.announcements == []
+
+
+def test_a_pass_that_died_after_announcing_is_settled_by_the_next_one(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    chain.on_submit = "raise_before"
+    first = _delay_pass(obligations, payer_journal, chain, wait_seconds=0)
+    assert "not final" in first["stopped"] and payer_journal.batches()[0]["state"] == po.BATCH_ANNOUNCING
+    chain._run(chain.submitted[0])      # it reached the chain after all
+    chain.on_submit = "include"
+    second = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in second["recovered"]] == [po.BATCH_ANNOUNCED] and second["batches"] == []
+    assert [a["status"] for a in second["announced"]] == [po.ANNOUNCEMENT_WAITING] and len(chain.submitted) == 1
+
+
+def test_obligations_announced_ahead_are_executed_only_once_due(payer_journal, journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    due_at = obligations[0].due_at
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    eve = {"day": date(2026, 11, 27), "now": due_at - 86_400 + 300}
+    # Without a lead, the eve's pass sees nothing due.
+    assert _delay_pass(obligations, payer_journal, chain, **eve)["planned"]["transfers"] == 0
+    ahead = {**eve, "announce_lead_seconds": 86_400.0}
+    receipt = _delay_pass(obligations, payer_journal, chain, **ahead)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_ANNOUNCED]
+    assert receipt["batches"][0]["announcement"]["not_before"] == due_at
+    # Past its delay, but not due yet: it waits.
+    chain.head += DAY_BLOCKS
+    early = _delay_pass(obligations, payer_journal, chain, **{**ahead, "now": due_at - 60})
+    assert [a["status"] for a in early["announced"]] == [po.ANNOUNCEMENT_WAITING] and early["batches"] == []
+    assert "due only at 2026-11-28T12:00:00Z" in early["announced"][0]["detail"]
+    paid = _delay_pass(obligations, payer_journal, chain, announce_lead_seconds=86_400.0)
+    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED]
+    # Work whose day is still open is never announced, whatever the lead; and only a delay announces ahead.
+    open_day = {"day": date(2026, 11, 26), "now": obligations[0].earned_at + 60, "announce_lead_seconds": 5e5}
+    assert ob.state_at(obligations[0], open_day["now"]) == ob.EARNED
+    assert _delay_pass(_ledger({PAID: {"5B": 0.02}}), payer_journal, chain, **open_day)["planned"]["transfers"] == 0
+    with pytest.raises(po.PayoutError, match="only by a payer whose proxy has a delay"):
+        _pass(obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS), announce_lead_seconds=3600.0)
+    with pytest.raises(po.PayoutError, match="announce_lead_seconds"):
+        _delay_pass(obligations, payer_journal, chain, announce_lead_seconds=float("nan"))
+
+
+def _journal(tmp_path, name, payer=None):
+    handle = po.Journal(tmp_path / f"{name}.sqlite")
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal", payer=payer)
+    return handle
+
+
+def test_from_ten_percent_only_a_payer_with_a_days_delay_sends(tmp_path):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    ten = ((0, 0.01), (20_000, 0.10))       # the fake chain's head is past block 20,000
+
+    def stopped(name, run, chain, **kwargs):
+        handle = _journal(tmp_path, name, payer=kwargs.pop("payer", PAYER))
+        try:
+            receipt = run(obligations, handle, chain, payout_tiers=kwargs.pop("tiers", ten), **kwargs)
+            assert receipt["collector_fraction"] == (0.10 if "from 10% on" in (receipt["stopped"] or "") else
+                                                     receipt["collector_fraction"])
+            return receipt["stopped"], chain.submitted
+        finally:
+            handle.close()
+
+    # The collector's coldkey signing itself, a payer with no delay, a delay under a day, a delay not named.
+    why, sent = stopped("direct", _pass, FakeChain(stake_rao=10**12, owners=OWNERS), payer=None)
+    assert "from 10% on" in why and "names no payer" in why and sent == []
+    why, sent = stopped("no-delay", _proxy_pass, ProxyChain(stake_rao=10**12, owners=OWNERS))
+    assert "from 10% on" in why and "the chain shows 0" in why and sent == []
+    short = _config(payer=PAYER, payer_delay=DAY_BLOCKS - 1)
+    why, sent = stopped("short", _delay_pass, DelayChain(stake_rao=10**12, owners=OWNERS, delay=DAY_BLOCKS - 1),
+                        config=short)
+    assert "from 10% on" in why and sent == []
+    why, sent = stopped("unnamed", _delay_pass, DelayChain(stake_rao=10**12, owners=OWNERS),
+                        config=_config(payer=PAYER, payer_delay=100))
+    assert "from 10% on" in why and "names a delay of 100" in why and sent == []
+    # A day's delay, named: it announces.
+    why, sent = stopped("day", _delay_pass, DelayChain(stake_rao=10**12, owners=OWNERS))
+    assert why is None and [s.payload.kind for s in sent] == ["announce"]
+    # Under ten percent, or before the tier's block, a payer with no delay pays as before.
+    for name, tiers in (("one", ((0, 0.01),)), ("later", ((0, 0.01), (10**9, 1.0))), ("none", ())):
+        why, sent = stopped(name, _proxy_pass, ProxyChain(stake_rao=10**12, owners=OWNERS), tiers=tiers)
+        assert why is None and len(sent) == 1
+
+
+@pytest.mark.parametrize("delay, asked, why", [
+    (100, DAY_BLOCKS, f"under the {DAY_BLOCKS} this pass asks for"),
+    (DAY_BLOCKS, 0, f"--payer-delay {DAY_BLOCKS}"),
+])
+def test_a_delay_under_the_one_asked_or_not_named_sends_nothing(payer_journal, delay, asked, why):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS, delay=delay)
+    receipt = _delay_pass(_ledger({PAID: {"5A": 0.01}}), payer_journal, chain,
+                          config=_config(payer=PAYER, payer_delay=asked))
+    assert why in receipt["stopped"] and chain.submitted == [] and receipt["payer_delay"] == delay
+
+
+def test_a_delay_is_a_payers_and_its_signer_must_know_how_to_announce(payer_journal):
+    with pytest.raises(ValueError, match="payer_delay"):
+        _config(payer_delay=DAY_BLOCKS)
+    with pytest.raises(ValueError, match="payer_delay"):
+        _config(payer=PAYER, payer_delay=-1)
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    with pytest.raises(po.PayoutError, match="cannot announce"):
+        _delay_pass(_ledger({PAID: {"5A": 0.01}}), payer_journal, chain, signer=FakeProxySigner())
+    assert chain.submitted == [] and payer_journal.batches() == []
+
+
+def test_a_journal_with_announced_batches_is_not_handed_to_another_payer(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _announced(payer_journal, chain)
+    with pytest.raises(po.PayoutError, match="only it can execute or remove"):
+        payer_journal.change_payer(payer="5Other", nonce=0, reason="rotation")
+    assert payer_journal.payer() == PAYER
+
+
+def test_announcement_status_reads_the_oldest_standing_announcement_of_the_collectors():
+    batch = {"call_hash": "0xAB", "withdraw": None, "not_before": 100.0}
+    known = {"collector_coldkey": COLLECTOR, "head": 8_000, "delay": DAY_BLOCKS, "now": 200.0}
+    mine = {"real": COLLECTOR, "call_hash": "0xab", "height": 800}
+    assert po.announcement_status(batch, [mine], **known)[::2] == (po.ANNOUNCEMENT_READY, 8_000)
+    assert po.announcement_status(batch, [mine], **{**known, "head": 7_999})[0] == po.ANNOUNCEMENT_WAITING
+    assert po.announcement_status(batch, [mine], **{**known, "now": 99.0})[0] == po.ANNOUNCEMENT_WAITING
+    assert po.announcement_status(batch, [mine], **{**known, "delay": None})[0] == po.ANNOUNCEMENT_WAITING
+    assert po.announcement_status(batch, [{**mine, "height": 900}, mine], **known)[2] == 8_000
+    # Another account's announcement of the same hash, or another hash, is not this batch's.
+    for other in ({**mine, "real": "5Other"}, {**mine, "call_hash": "0xac"}):
+        assert po.announcement_status(batch, [other], **known)[0] == po.ANNOUNCEMENT_GONE
+    assert po.announcement_status({**batch, "withdraw": "a dispute"}, [mine], **known)[0] == po.ANNOUNCEMENT_WITHDRAW
+    assert po.announcement_status({**batch, "withdraw": "a dispute"}, [], **known)[0] == po.ANNOUNCEMENT_GONE
+
+
+def test_ledger_pay_names_the_delay_and_shows_what_is_announced(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    _registry_view(monkeypatch)
+    folder = tmp_path / "archives" / PAID
+    folder.mkdir(parents=True)
+    doc = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
+           "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
+    (folder / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    cli, _ = _fake_cli_chain(monkeypatch, chain)
+    journal = tmp_path / "journal.sqlite"
+    handle = po.Journal(journal)
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal", payer=PAYER)
+    obligations = _announced(handle, chain)
+    (batch,) = handle.batches()
+    handle.close()
+    args = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal", str(journal),
+            "--receipts", str(tmp_path / "receipts"), "--archives", str(tmp_path / "archives"),
+            "--assume-collector", PAID, "--as-of", "2026-11-28T12:05:00", "--payer", PAYER]
+    result = CliRunner().invoke(cli.ledger_app, args + ["--payer-delay", str(DAY_BLOCKS)])
+    assert result.exit_code == 0, result.output
+    assert f"with a delay of {DAY_BLOCKS} block(s): batches are announced, then executed" in result.output
+    assert f"announced batch {batch['batch_id']} (1 transfer(s)" in result.output
+    assert f"call {batch['call_hash']}) ready" in result.output
+    (receipt,) = (tmp_path / "receipts").glob("payout-2026-11-28-dry-run-*.json")
+    written = json.loads(receipt.read_text())
+    assert written["payer_delay_min"] == DAY_BLOCKS and written["payer_delay"] == DAY_BLOCKS
+    assert written["collector_fraction"] == 0.0 and written["announce_lead_seconds"] == 0.0
+    assert [a["announcement"]["call_hash"] for a in written["announced"]] == [batch["call_hash"]]
+    # Its delay not named, a proxy with one sends nothing.
+    unnamed = CliRunner().invoke(cli.ledger_app, args)
+    assert unnamed.exit_code == 3 and f"--payer-delay {DAY_BLOCKS}" in unnamed.output
+    # A delay is a payer's; a lead goes with a delay, and an execution announces nothing ahead until approved.
+    no_payer = [a for a in args if a not in ("--payer", PAYER)]
+    assert CliRunner().invoke(cli.ledger_app, no_payer + ["--payer-delay", "7200"]).exit_code == 2
+    assert CliRunner().invoke(cli.ledger_app, args + ["--announce-lead-hours", "24"]).exit_code == 2
+    ahead = CliRunner().invoke(cli.ledger_app, args + ["--payer-delay", "7200", "--announce-lead-hours", "24"])
+    assert ahead.exit_code == 0, ahead.output
+    live = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--payer", PAYER,
+            "--payer-delay", "7200", "--execute", "--wallet-name", "payer", "--announce-lead-hours", "24"]
+    assert CliRunner().invoke(cli.ledger_app, live).exit_code == 2
+    assert obligations and len(chain.submitted) == 1      # nothing was sent by any of these
+
+
+def test_ledger_withdraw_is_a_persons_decision_kept_with_its_reason(tmp_path, payer_journal):
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    payer_journal.close()
+    args = ["withdraw", batch["batch_id"], "--journal", str(payer_journal.path)]
+    assert CliRunner().invoke(cli.ledger_app, args).exit_code == 2                      # no reason given
+    result = CliRunner().invoke(cli.ledger_app, args + ["--reason", "a dispute on 5A's work"])
+    assert result.exit_code == 0 and "removed by the next pass" in result.output
+    assert CliRunner().invoke(cli.ledger_app, ["withdraw", "no-such-batch", "--journal", str(payer_journal.path),
+                                               "--reason", "x"]).exit_code == 2
+    handle = po.Journal(payer_journal.path)
+    try:
+        assert handle.batches()[0]["withdraw"] == "a dispute on 5A's work"
+        assert handle.decisions()[-1]["evidence"] == "a dispute on 5A's work" and len(chain.submitted) == 1
+        receipt = _delay_pass(obligations, handle, chain)
+        assert [b["state"] for b in receipt["batches"]] == [po.BATCH_WITHDRAWN]
+    finally:
+        handle.close()
+
+
+def test_a_journal_written_before_announcements_reads_and_pays_as_before(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite"
+    handle = po.Journal(path)
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal")
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    _pass(obligations, handle, chain)
+    handle.close()
+    # The journal as it was before these columns and the log of extrinsics existed.
+    db = sqlite3.connect(path)
+    db.execute("DROP TABLE payout_extrinsics")
+    for column in ("stage", "call", "call_hash", "delay", "not_before", "announced_block", "withdraw", "gone_block"):
+        db.execute(f"ALTER TABLE payout_batches DROP COLUMN {column}")
+    db.commit()
+    db.close()
+    handle = po.Journal(path)
+    try:
+        (batch,) = handle.batches()
+        assert batch["state"] == po.BATCH_FINALIZED and batch["call_hash"] is None and batch["history"] == []
+        assert handle.expected_nonce() == 1 and handle.announced() == [] and handle.open_calls() == {}
+        more = _ledger({PAID: {"5B": 0.02}})
+        assert [b["state"] for b in _pass(more, handle, chain)["batches"]] == [po.BATCH_FINALIZED]
+        assert handle.expected_nonce() == 2
+    finally:
+        handle.close()
+
+
+def test_an_announcement_this_journal_does_not_hold_as_open_stops_the_pass(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    # The payer's announcements for another account are not this journal's business.
+    chain.announcements.append({"real": "5Other", "call_hash": "0x" + "22" * 32, "height": 21_010})
+    assert _delay_pass(obligations, payer_journal, chain, execute=False)["stray_announcements"] == []
+    # One on the collector's coldkey that no open batch made: the payer's key was used outside this journal,
+    # or an announcement outlived its proxy. Nothing is sent, the batch that is ready included.
+    stray = {"real": COLLECTOR, "call_hash": "0x" + "11" * 32, "height": 21_010}
+    chain.announcements.append(stray)
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert "does not hold as open" in receipt["stopped"] and stray["call_hash"] in receipt["stopped"]
+    assert receipt["stray_announcements"] == [stray] and _sent(chain) == [("announce", 0)]
+    assert [a["status"] for a in receipt["announced"]] == [po.ANNOUNCEMENT_READY]
+    chain.announcements.remove(stray)       # the collector's coldkey rejected it
+    paid = _delay_pass(obligations, payer_journal, chain)
+    assert paid["stopped"] is None and [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED]
+    # With nothing announced and nothing to pay, a payer with a delay is still read: a stray is never missed.
+    chain.announcements.append(stray)
+    assert "does not hold as open" in _delay_pass(obligations, payer_journal, chain)["stopped"]
+
+
+def test_a_batch_that_waits_on_a_person_keeps_its_announcement_known_and_one_settled_wrongly_is_caught(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    chain.on_submit = "raise_before"
+    _delay_pass(obligations, payer_journal, chain, wait_seconds=0)
+    chain.foreign()
+    chain.on_submit = "include"
+    waiting = _delay_pass(obligations, payer_journal, chain)
+    # Its announcement stands and is this journal's: not a stray.
+    assert "wait on a person" in waiting["stopped"] and waiting["stray_announcements"] == []
+    (batch,) = payer_journal.batches()
+    # Settled as landed though it did not: its announcement still stands, and no open batch holds it.
+    payer_journal.settle_by_hand(batch["batch_id"], landed=True, evidence="misread")
+    caught = _delay_pass(obligations, payer_journal, chain)
+    assert "does not hold as open" in caught["stopped"] and len(chain.submitted) == 2
+    assert [a["call_hash"] for a in caught["stray_announcements"]] == [batch["call_hash"]]
+
+
+def test_more_transfers_than_a_batch_holds_are_announced_in_batches_at_the_next_nonce_each(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02, "5C": 0.03}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=2)
+    first = _delay_pass(obligations, payer_journal, chain, config=config)
+    assert [b["state"] for b in first["batches"]] == [po.BATCH_ANNOUNCED] * 2 and first["stopped"] is None
+    assert _sent(chain) == [("announce", 0), ("announce", 1)] and len(chain.announcements) == 2
+    assert [len(b["transfers"]) for b in first["batches"]] == [2, 1]
+    chain.head += DAY_BLOCKS
+    paid = _delay_pass(obligations, payer_journal, chain, config=config)
+    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED] * 2
+    assert _sent(chain)[2:] == [("execute", 2), ("execute", 3)] and chain.announcements == []
+    assert chain.stake == 10**12 - sum(o.amount_rao for o in obligations) and payer_journal.expected_nonce() == 4
+
+
+def test_the_journal_executes_only_a_batch_not_to_be_withdrawn_and_withdraws_only_one_that_is(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    signed = po.SignedBatch(extrinsic_hash="0xaa", nonce=1, era_block=chain.head, era_period=64)
+    with pytest.raises(po.PayoutError, match="to withdraw"):
+        payer_journal.mark_withdrawing(batch["batch_id"], signed)
+    payer_journal.withdraw(batch["batch_id"], reason="a dispute", by_person=True)
+    with pytest.raises(po.PayoutError, match="to execute"):
+        payer_journal.mark_executing(batch["batch_id"], signed)
+    assert payer_journal.batches()[0]["state"] == po.BATCH_ANNOUNCED
+
+
+def test_ledger_pay_reads_the_collectors_share_from_the_tiers_in_the_code(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from reliquary import constants
+
+    _registry_view(monkeypatch)
+    (tmp_path / "archives").mkdir()
+    cli, _ = _fake_cli_chain(monkeypatch, ProxyChain(stake_rao=10**12, owners=OWNERS))
+    journal = tmp_path / "journal.sqlite"
+    handle = po.Journal(journal)
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal", payer=PAYER)
+    handle.close()
+    args = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal", str(journal),
+            "--receipts", str(tmp_path / "receipts"), "--archives", str(tmp_path / "archives"),
+            "--as-of", "2026-11-28T12:05:00", "--payer", PAYER]
+    assert CliRunner().invoke(cli.ledger_app, args).exit_code == 0
+    monkeypatch.setattr(constants, "PAYOUT_TIERS", ((0, 0.10),))
+    result = CliRunner().invoke(cli.ledger_app, args)
+    assert result.exit_code == 3 and "from 10% on" in result.output
+
+
+def test_a_journal_of_another_account_is_not_compared_with_the_payers_announcements(journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+
+    async def never(block):
+        raise AssertionError("the payer's announcements say nothing of a journal another account signs")
+
+    chain.payer_announcements = never
+    receipt = _delay_pass(_ledger({PAID: {"5A": 0.01}}), journal, chain)
+    assert "not by 5Payer" in receipt["stopped"] and "stray_announcements" not in receipt and chain.submitted == []
