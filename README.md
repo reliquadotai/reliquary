@@ -131,3 +131,13 @@ pytest -q --ignore=tests/gpu --ignore=tests/integration/test_grader_e2e.py
 
 [MIT License](LICENSE.md) ·
 [Contributing, security and support](https://github.com/reliquadotai/.github)
+
+
+### Imported environment qualification evidence
+
+Harbor qualification records an explicit `verified` result and its source clock
+`verified_at`. Existing records with no solver evidence remain unknown. Public
+metadata includes bounded exclusion counts grouped by qualification reason;
+raw per-task failure details stay in the qualifier's own record. The platform
+can refresh an existing version from this authenticated producer metadata without
+reimporting a package or treating a source manifest as solver evidence.

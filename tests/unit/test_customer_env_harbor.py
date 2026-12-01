@@ -459,6 +459,7 @@ def test_a_harbor_import_qualifies_on_its_sample_and_publishes_its_tasks(tmp_pat
     store = Store()
     record = HarborQualifier(registry, episodes=Episodes(), store=store, sample=3).run(version, body, solutions)
     assert (record.status, record.kind, record.format, record.uses) == ("qualified", "agentic", "harbor", ["eval"])
+    assert record.verified is True and record.verified_at == record.qualified_at
     assert record.prompt_set["sha256"] == hashlib.sha256(body).hexdigest() == version.rsplit("@", 1)[1]
     assert len(record.examples) == 3 and all(e["passed"] for e in record.examples)
     from reliquary.customer_env import parse_env_id
