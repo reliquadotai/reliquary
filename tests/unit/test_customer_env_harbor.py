@@ -112,7 +112,7 @@ def test_the_tests_archive_is_reproducible(tmp_path):
      "template inside a value"),
     (TOML_BUILT + 'healthcheck = {retries = 3}\n', None, "needs a command"),
     (TOML_BUILT + 'healthcheck = {command = "true", every = 3}\n', None, "unknown fields"),
-    (TOML_BUILT + 'healthcheck = {command = "true", retries = 0}\n', None, "out of range"),
+    (TOML_BUILT + 'healthcheck = {command = "true", retries = -1}\n', None, "out of range"),
     (TOML_BUILT, {"environment/docker-compose.yaml": "services: {}\n"}, "compose"),
     ("not = [toml", None, "does not read"),
     ('artifacts = [{ source = "/shared", service = "api" }]\n' + TOML_BUILT.split("\n", 1)[1], None,
@@ -181,6 +181,38 @@ def test_a_health_check_is_declared_with_harbors_defaults(tmp_path):
     assert line["healthcheck"] == task.healthcheck
     plain = read_task(make_task(tmp_path / "p", "t", TOML_BUILT))
     assert plain.healthcheck is None and "healthcheck" not in declaration(plain, 0, line["image"])
+
+
+GUARD = """services:
+  main:
+    extra_hosts:
+      - "pypi.org:0.0.0.0"
+      - "github.com:0.0.0.0"
+      - "files.pythonhosted.org:::"
+"""
+
+
+def test_a_compose_that_only_guards_egress_gets_the_guarded_profile(tmp_path):
+    online = TOML_BUILT + 'allow_internet = true\n'
+    task = read_task(make_task(tmp_path, "t", online, extra={"environment/docker-compose.yaml": GUARD}))
+    assert task.network == {"profile": "packages-guarded", "agent": True, "grading": True}
+    assert task.image.build.endswith("/environment")
+    hf = GUARD.replace("github.com:0.0.0.0", "huggingface.co:0.0.0.0")  # a host the guarded profile reaches
+    assert read_task(make_task(tmp_path / "h", "t", online, extra={"environment/docker-compose.yaml": hf})).network is None
+    offline = read_task(make_task(tmp_path / "o", "t", TOML_BUILT + 'allow_internet = false\n',
+                                  extra={"environment/docker-compose.yaml": GUARD}))
+    assert offline.network is None
+
+
+@pytest.mark.parametrize("compose", [
+    GUARD.replace("0.0.0.0", "10.0.0.5", 1),                      # a host sent somewhere: not a guard
+    GUARD + "  db:\n    image: postgres:16\n",                    # a second service
+    GUARD.replace("    extra_hosts:", "    ports: [\"80:80\"]\n    extra_hosts:"),
+    "services: [oops]\n",
+])
+def test_any_other_compose_is_refused(tmp_path, compose):
+    with pytest.raises(NotServed, match="compose file"):
+        read_task(make_task(tmp_path, "t", TOML_BUILT, extra={"environment/docker-compose.yaml": compose}))
 
 
 def test_a_task_without_tests_or_image_is_refused(tmp_path):
