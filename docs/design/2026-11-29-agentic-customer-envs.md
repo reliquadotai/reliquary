@@ -109,7 +109,15 @@ Harbor's two verifier modes and its network plan are served as Harbor runs them:
   is online through the gateway's egress proxy, profile `packages` (an allowlist with package index pins), never
   the open internet; the `customer` gateways and the qualifier's local gateway offer it.
 
-Still refused: a GPU, a health check, compose environments and artifacts of compose services. Datasets without
+- A health check (`[environment.healthcheck]`, which datasets use as the task's setup) runs in the agent's box
+  before the agent, as Harbor runs it (zero retries is one attempt).
+- A compose environment that is only Repo2RLEnv's egress guard (the one service `main` sending the hosts serving a
+  repo's published fix to nowhere) gets the profile `packages-guarded` (`packages` less PyPI and GitHub) when that
+  profile reaches none of the guarded hosts, else no network.
+- A variable whose whole value is a template (`${HF_TOKEN}`) is left unset (or set to its literal default): no
+  secret reaches a box.
+
+Still refused: a GPU, other compose environments and artifacts of compose services. Datasets without
 a reference solution are not imported for the public catalog (qualification cannot check a task is solvable).
 
 ## Plan
