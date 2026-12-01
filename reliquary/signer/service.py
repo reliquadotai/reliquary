@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 from fastapi import FastAPI, HTTPException
 
 from reliquary.signer.backend import SignerBackend
+from reliquary.signer.gamma_pay import GammaPayConfig, GammaPayer
 from reliquary.signer.journal import (
     JournalConflict,
     JournalReplay,
@@ -71,14 +73,39 @@ def create_signer_app(
     backend: SignerBackend,
     journal: SignerJournal,
     clock=time.time,
+    gamma_pay: GammaPayConfig | None = None,
 ) -> FastAPI:
+    chain_lock = asyncio.Lock()
+    # Gamma payments run on the signer's own schedule: no route starts or shapes one.
+    gamma_payer = (
+        GammaPayer(config=gamma_pay, backend=backend, journal=journal, chain_lock=chain_lock)
+        if gamma_pay is not None
+        else None
+    )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        task = (
+            asyncio.create_task(gamma_payer.run_forever(), name="gamma-pay")
+            if gamma_payer is not None
+            else None
+        )
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
     app = FastAPI(
         title="Reliquary semantic signer",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
-    chain_lock = asyncio.Lock()
+    app.state.gamma_payer = gamma_payer
 
     def enforce_common(netuid: int) -> None:
         if int(netuid) != int(policy.netuid):
@@ -105,6 +132,13 @@ def create_signer_app(
             signer_hotkey=backend.hotkey_address,
             last_attempt_epoch=journal.last_weight_epoch(),
         )
+
+    @app.get("/v1/gamma/pay/status")
+    async def gamma_pay_status() -> dict:
+        """Read-only: the pinned destination, the limits, the last pass and recent payments."""
+        if gamma_payer is None:
+            return {"config": {"mode": "disabled"}}
+        return gamma_payer.status()
 
     @app.post("/v1/checkpoints/sign")
     async def sign_checkpoint(request: CheckpointSignRequest) -> CheckpointSignResponse:

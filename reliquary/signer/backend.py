@@ -3,14 +3,68 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Callable, Protocol
 
 
 @dataclass(frozen=True)
 class ChainResult:
     accepted: bool
     message: str
+
+
+@dataclass(frozen=True)
+class GammaChainState:
+    """The signer hotkey's gamma on one subnet, read at one finalized block. Amounts in gamma-rao."""
+
+    block_number: int
+    block_hash: str
+    # The url the chain holds for the service hotkey; None when it has no service on the subnet.
+    service_url: str | None
+    # None when the signer hotkey has no deposit on the subnet.
+    balance_rao: int | None
+    # None when the deposit has no daily spend cap; 0 pauses it.
+    daily_spend_cap_rao: int | None
+    # Everything the signer hotkey has spent at the service so far. It only grows.
+    spent_rao: int
+
+
+def _plain(value):
+    return getattr(value, "value", value)
+
+
+def _amount(value, name: str) -> int:
+    value = _plain(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise RuntimeError(f"gamma {name} is unreadable")
+    return int(value)
+
+
+def _service_url(value) -> str | None:
+    value = _plain(value)
+    if value is None:
+        return None
+    url = _plain(value.get("url")) if isinstance(value, dict) else None
+    if isinstance(url, (bytes, bytearray)):
+        url = bytes(url).decode("utf-8", "strict")
+    elif isinstance(url, str) and url.startswith("0x"):
+        url = bytes.fromhex(url[2:]).decode("utf-8", "strict")
+    if not isinstance(url, str) or not url:
+        raise RuntimeError("gamma service entry is unreadable")
+    return url
+
+
+def _extrinsic_hash(extrinsic) -> str:
+    digest = getattr(extrinsic, "extrinsic_hash", None)
+    if isinstance(digest, (bytes, bytearray)) and len(digest) == 32:
+        return "0x" + bytes(digest).hex()
+    if isinstance(digest, str) and len(digest.removeprefix("0x")) == 64:
+        return "0x" + digest.removeprefix("0x").lower()
+    data = getattr(getattr(extrinsic, "data", None), "data", None)
+    if not isinstance(data, (bytes, bytearray)):
+        raise RuntimeError("signed extrinsic has no readable hash")
+    return "0x" + hashlib.blake2b(bytes(data), digest_size=32).hexdigest()
 
 
 async def weights_submission_wait_blocks(
@@ -53,6 +107,19 @@ class SignerBackend(Protocol):
     ) -> ChainResult: ...
 
     async def serve_axon(self, *, netuid: int, ip: str, port: int) -> ChainResult: ...
+
+    async def gamma_state(self, *, netuid: int, service: str) -> GammaChainState: ...
+
+    async def gamma_spend(
+        self,
+        *,
+        netuid: int,
+        service: str,
+        amount_rao: int,
+        era_period: int,
+        era_current: int,
+        on_signed: Callable[[str], None],
+    ) -> ChainResult: ...
 
 
 class BittensorSignerBackend:
@@ -171,5 +238,106 @@ class BittensorSignerBackend:
                 accepted_value = getattr(response, "is_success", False)
             message = str(getattr(response, "message", None) or "")[:500]
             return ChainResult(accepted=bool(accepted_value), message=message)
+        finally:
+            await self._close(subtensor)
+
+    async def gamma_state(self, *, netuid: int, service: str) -> GammaChainState:
+        """One consistent read at the finalized head: service entry, deposit, spent total."""
+        subtensor = await self._subtensor()
+        try:
+            substrate = subtensor.substrate
+            block_hash = await asyncio.wait_for(
+                substrate.get_chain_finalised_head(), timeout=30.0,
+            )
+            block_number = await asyncio.wait_for(
+                substrate.get_block_number(block_hash), timeout=30.0,
+            )
+            deposit, spent, registered = await asyncio.wait_for(
+                asyncio.gather(
+                    substrate.query(
+                        "SubtensorModule", "GammaDeposits",
+                        [int(netuid), self.hotkey_address], block_hash=block_hash,
+                    ),
+                    substrate.query(
+                        "SubtensorModule", "GammaSpent",
+                        [int(netuid), service, self.hotkey_address], block_hash=block_hash,
+                    ),
+                    substrate.query(
+                        "SubtensorModule", "Services",
+                        [int(netuid), service], block_hash=block_hash,
+                    ),
+                ),
+                timeout=60.0,
+            )
+        finally:
+            await self._close(subtensor)
+        deposit = _plain(deposit)
+        if deposit is not None and not isinstance(deposit, dict):
+            raise RuntimeError("gamma deposit is unreadable")
+        cap = None if deposit is None else _plain(deposit.get("daily_spend_cap"))
+        spent = _plain(spent)
+        return GammaChainState(
+            block_number=_amount(block_number, "block number"),
+            block_hash=str(block_hash),
+            service_url=_service_url(registered),
+            balance_rao=None if deposit is None else _amount(deposit.get("balance"), "balance"),
+            daily_spend_cap_rao=None if cap is None else _amount(cap, "daily spend cap"),
+            spent_rao=0 if spent is None else _amount(spent, "spent total"),
+        )
+
+    async def gamma_spend(
+        self,
+        *,
+        netuid: int,
+        service: str,
+        amount_rao: int,
+        era_period: int,
+        era_current: int,
+        on_signed: Callable[[str], None],
+    ) -> ChainResult:
+        """Spend from the signer hotkey's own deposit at ``service``. The hotkey signs; no fee.
+
+        The extrinsic is mortal: it cannot enter a block after ``era_current + era_period``.
+        ``on_signed`` runs once it is signed and before it is sent, with its hash, so that the
+        caller records that it may land. An error after that leaves the outcome unknown.
+        """
+        subtensor = await self._subtensor()
+        try:
+            substrate = subtensor.substrate
+            call = await asyncio.wait_for(
+                substrate.compose_call(
+                    call_module="SubtensorModule",
+                    call_function="spend_gamma",
+                    call_params={
+                        "service": service,
+                        "netuid": int(netuid),
+                        "amount": int(amount_rao),
+                    },
+                ),
+                timeout=60.0,
+            )
+            extrinsic = await asyncio.wait_for(
+                substrate.create_signed_extrinsic(
+                    call=call,
+                    keypair=self.wallet.hotkey,
+                    era={"period": int(era_period), "current": int(era_current)},
+                ),
+                timeout=60.0,
+            )
+            on_signed(_extrinsic_hash(extrinsic))
+            receipt = await asyncio.wait_for(
+                substrate.submit_extrinsic(
+                    extrinsic, wait_for_inclusion=True, wait_for_finalization=False,
+                ),
+                timeout=self.chain_timeout_seconds,
+            )
+            accepted = bool(await asyncio.wait_for(receipt.is_success, timeout=60.0))
+            message = "included"
+            if not accepted:
+                message = str(
+                    await asyncio.wait_for(receipt.error_message, timeout=60.0)
+                    or "included without success"
+                )[:500]
+            return ChainResult(accepted=accepted, message=message)
         finally:
             await self._close(subtensor)
