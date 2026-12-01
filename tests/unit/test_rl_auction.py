@@ -467,3 +467,16 @@ def test_a_token_budget_without_a_ledger_is_fenced(tmp_path):
     assert auctions.stopped() == "ledger_pending"
     assert not book.grant([ask("A", [1])])[0].leases
     book.close()
+
+
+def test_rl_contract_settings():
+    from reliquary.validator.rl_auction import auction_settings, rl_auction_declared
+
+    entry, env = _rl_entry()
+    declared = _auctioned(entry)
+    contract = {**declared.params, "pricing": "contract"}
+    assert rl_auction_declared(contract) and rl_auction_declared(declared.params)
+    settings = auction_settings(contract, {env: 1.0}, batch_groups=4)
+    assert settings["pricing"] == "contract"
+    with pytest.raises(ValueError):
+        auction_settings({**contract, "pricing": "dutch"}, {env: 1.0}, batch_groups=4)

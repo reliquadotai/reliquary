@@ -343,7 +343,7 @@ def build_set(env: str, *, count: int, seed: int, out: str | Path,
         "environment_manifest_sha256": getattr(profile, "environment_manifest_sha256", None),
         "disjointness": disjointness,
     }
-    return _write_set(directory, prompts, grading, card, protocol=protocol)
+    return write_set(directory, prompts, grading, card, protocol=protocol)
 
 
 INTERACTION = "single_turn"
@@ -438,8 +438,8 @@ def _select_from(candidates: list[int], *, sample: int | None, seed: int | None)
     return random.Random(seed).sample(candidates, sample)
 
 
-def _write_set(directory: Path, prompts: list[dict], grading: list[dict], card: dict,
-               *, protocol: dict | None = None, reference_only: bool = False) -> dict:
+def write_set(directory: Path, prompts: list[dict], grading: list[dict], card: dict,
+              *, protocol: dict | None = None, reference_only: bool = False) -> dict:
     from reliquary.eval.protocol import seal_set
 
     prompts_body, grading_body = _jsonl(prompts), _jsonl(grading)
@@ -455,6 +455,9 @@ def _write_set(directory: Path, prompts: list[dict], grading: list[dict], card: 
     (directory / "grading.jsonl").write_bytes(grading_body)
     (directory / "set.json").write_text(json.dumps(card, sort_keys=True, indent=1))
     return card
+
+
+_write_set = write_set
 
 
 def _empty_directory(out: str | Path) -> Path:
@@ -636,7 +639,7 @@ def build_source_set(source: str, *, out: str | Path, split: str | None = None,
         card["bridge"] = {"options": dict(bridge["options"]),
                           "image_lock_sha256": bridge["image_lock_sha256"],
                           "options_sha256": bridged.options_sha256, "env_package": bridged.identity}
-    return _write_set(directory, prompts, grading, card, protocol=protocol,
+    return write_set(directory, prompts, grading, card, protocol=protocol,
                       reference_only=interaction != INTERACTION)
 
 
@@ -731,7 +734,7 @@ def build_episode_set(source: str, *, out: str | Path, interaction: str, count: 
         "episode": {"renderer_id": renderer_id, "renderer_sha256": renderer_sha,
             "tools_sha256": digest(tools), "runtime_image_sha256": next(iter(images)) if len(images) == 1 else None},
         **extra}
-    return _write_set(_empty_directory(out), prompts, grading, card, protocol=protocol)
+    return write_set(_empty_directory(out), prompts, grading, card, protocol=protocol)
 
 
 __all__ = [
@@ -759,4 +762,5 @@ __all__ = [
     "refuse_held_out_overlap",
     "rl_ranges",
     "validated_set_id",
+    "write_set",
 ]

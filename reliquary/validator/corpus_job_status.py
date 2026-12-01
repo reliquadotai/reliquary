@@ -36,8 +36,8 @@ class JobStats:
         self._accepted: collections.deque[float] = collections.deque()
 
     def observe(self, submission_id: str, verdict: dict | None) -> None:
-        if verdict is None:
-            return
+        if verdict is None or verdict.get("tail_twin"):
+            return                            # a contract order's tail twin: paid, never counted as the job's work
         passed = bool(verdict.get("passed"))
         self._unsettled[submission_id] = (passed, int(verdict.get("token_count") or 0))
 

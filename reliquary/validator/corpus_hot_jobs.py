@@ -499,6 +499,11 @@ class CorpusJobSet:
             last = self._status_cache.get(job_id)
             final = {**(last[1] if last else {"job_id": job_id}), "state": "drained",
                      "counts_complete": False}
+        owed = getattr(getattr(wiring, "settler", None), "outstanding_debts", None)
+        owed = owed() if callable(owed) else None
+        if owed is not None:
+            # A contract order's debts never taken from pay, at its end (a balance, schema in docs/mining-orders.md).
+            final = {**final, "outstanding_debts_by_coldkey": owed}
         if self._finals is not None:
             # A durable settlement can become visible before the local totals catch up.
             if final["audited"] > final["settled"]:
@@ -556,7 +561,24 @@ class CorpusJobSet:
                 return None  # cannot tell yet what is still graded or replayed
         if not await self._drained(wiring) or self._routes.admission_pending(job_id):
             return None
+        from reliquary.validator.corpus_service import end_contracts
+
+        # Full and drained: no slot can reopen, so a contract order's contracts end here.
+        await asyncio.to_thread(end_contracts, getattr(self._routes, "routers", {}).get(job_id))
         return status
+
+    async def note_base_progress(self, job_id: str) -> None:
+        """A base order's view follows its ledger, not its last lease request: a slot an audit reopened after
+        the view said ``ended`` shows again (ruling R21)."""
+        from reliquary.validator.corpus_service import _is_base
+
+        wiring = self.served.get(job_id)
+        router = getattr(self._routes, "routers", {}).get(job_id)
+        auction = getattr(router, "auction", None)
+        if wiring is None or not _is_base(auction):
+            return
+        _, state = await router.ledger_state(wiring.job)
+        await asyncio.to_thread(auction.note_progress, state.slots.filled, state.slots.total)
 
     async def _stop_jobs(self, job_id: str) -> None:
         """Cancel this job once, and retain ownership until its workers exit."""

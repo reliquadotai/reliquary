@@ -225,6 +225,26 @@ def test_jobs_export_writes_one_row_per_completion_of_passed_submissions(
     assert "accepted" not in rows[0]
 
 
+def test_jobs_export_excludes_paid_tail_twins_before_deduplication(jobs, records, tmp_path):
+    jobs["math-v1"] = _job_spec()
+    twin_id, delivered_id = "1" * 64, "2" * 64
+    records.verdicts = {
+        twin_id: {"passed": True, "tail_twin": True},
+        delivered_id: {"passed": True},
+    }
+    submission = {
+        "hotkey": "fixture", "prompt_index": 3, "rendered_prompt": "q3",
+        "completions": [{"text": "answer", "tokens": [1, 151645]}],
+    }
+    records.subs = {twin_id: submission, delivered_id: submission}
+    out = tmp_path / "dataset.jsonl"
+
+    result = CliRunner().invoke(app, ["jobs", "export", "math-v1", "--out", str(out), "--dedupe"])
+
+    assert result.exit_code == 0, result.output
+    assert [row["submission_id"] for row in _read_lines(out)] == [delivered_id]
+
+
 @pytest.mark.parametrize("invalidate_after_read", [False, True])
 def test_jobs_export_excludes_invalidated_submissions_before_deduplication(
     jobs, records, tmp_path, monkeypatch, invalidate_after_read,

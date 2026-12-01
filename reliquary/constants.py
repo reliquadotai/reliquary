@@ -807,6 +807,33 @@ def payout_fraction(tiers, epoch_block: int | None) -> float:
 
 PAYOUT_HOTKEY, PAYOUT_TIERS = payout_settings(PAYOUT_HOTKEY, PAYOUT_TIERS)
 
+# The fixed share (docs/design/2026-11-29-base-task-design.md section 8): a reserve of every weight-set, split
+# by the weighted output tokens of the period archives entered in each period (every rail, the collector's
+# included) and replayed on the archives' own schedule. The global clamp never touches it: the tasks are scaled
+# to fit 1 - FIXED_SHARE, what that cuts is listed per hotkey for a manual payout, and a period with no tokens
+# burns its reserve. Code only, like PAYOUT_TIERS: it is on for the weights of every epoch ending at or after
+# FIXED_SHARE_ACTIVATION_BLOCK, a block set by a release at least two tempos ahead. None: off, the weights are
+# exactly what they were.
+FIXED_SHARE = 0.10
+FIXED_SHARE_ACTIVATION_BLOCK: int | None = None
+
+
+def fixed_share_at(activation_block: int | None, epoch_block: int | None, share: float = FIXED_SHARE) -> float:
+    """The fixed share of the weights set for the epoch ending at ``epoch_block``: ``share`` from the
+    activation block on, 0 before it, with no activation block or with no block."""
+    if activation_block is None or epoch_block is None or int(epoch_block) < int(activation_block):
+        return 0.0
+    return float(share)
+
+
+if not 0.0 <= FIXED_SHARE < 1.0:
+    raise ValueError(f"FIXED_SHARE must be in [0, 1), got {FIXED_SHARE!r}")
+if FIXED_SHARE_ACTIVATION_BLOCK is not None and (isinstance(FIXED_SHARE_ACTIVATION_BLOCK, bool)
+                                                 or not isinstance(FIXED_SHARE_ACTIVATION_BLOCK, int)
+                                                 or FIXED_SHARE_ACTIVATION_BLOCK < 0):
+    raise ValueError(f"FIXED_SHARE_ACTIVATION_BLOCK must be None or a block >= 0, got "
+                     f"{FIXED_SHARE_ACTIVATION_BLOCK!r}")
+
 # ────────────────  CONTINUOUS VALIDATION  ────────────────
 
 # How often the validator polls for new state (seconds).

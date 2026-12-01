@@ -32,6 +32,11 @@
   grader outage answers 503 (resend). The lease's ownership and expiry are checked at arrival, before a grading slot
   (``MAX_GRADING``, ``MAX_GRADING_PER_HOTKEY`` per hotkey) is taken; the lease is then held open
   (``RlSubmissions.hold``) so the expiry sweep cannot end it while the group waits.
+* ``POST {prefix}/asks`` ``{miner_hotkey, at, environment, micro_alpha_per_mtoken, capacity, signature}`` (a task
+  priced by contract): the hotkey's standing offer on the env's market ``rl|<environment>``, kept across the RL
+  tasks of the env; capacity 0 withdraws it; a post not newer than the last one kept answers 409 ``stale_ask``.
+* ``POST {prefix}/exit`` ``{miner_hotkey, at, environment, signature}`` (a task priced by contract): the hotkey
+  leaves its contract on the env with notice (``OrderContracts.exit``).
 * ``GET {prefix}/pay?hotkey=`` (mounted when ``pay`` is given, an ``rl_ledger.RlPayLedger``): per-env prices and
   per-hotkey accrued / paid / forfeited (public, like the window board it replaces when mounted on the server).
 """
@@ -56,7 +61,8 @@ from reliquary.protocol.rl_submit import (
     rollouts_digest,
 )
 from reliquary.protocol.signatures import (
-    hotkey_signature_bytes, verify_rl_ask_signature, verify_rl_lease_forfeit_signature, verify_rl_lease_mine_signature, verify_rl_lease_signature,
+    hotkey_signature_bytes, verify_rl_ask_signature, verify_rl_exit_signature, verify_rl_lease_forfeit_signature,
+    verify_rl_lease_mine_signature, verify_rl_lease_signature, verify_rl_standing_ask_signature,
     verify_rl_submit_signature,
 )
 from reliquary.constants import MAX_NEW_TOKENS_PROTOCOL_CAP
@@ -76,6 +82,7 @@ LEASE_STATUS: dict[str, int] = {
     "lease_busy": 503, "registration_unavailable": 503, "internal_error": 500,
     "lease_unknown": 404, "lease_closed": 409, "lease_not_yours": 403, "grading_unavailable": 503,
     "hotkey_required": 401, "submit_busy": 503, "not_auctioned": 404, "ask_invalid": 422, "wrong_task": 403,
+    "not_contract_priced": 404, "environment_not_served": 404, "stale_ask": 409, "exit_refused": 409,
 }
 # Set by the RL front (``rl_front``) on a task path's requests only: ``/rl/<task>``. A miner on a task path signs
 # that path (``/rl/<task>/lease``), so its signature holds for that task alone.
@@ -132,6 +139,26 @@ class RlAskBody(BaseModel):
     environment: str = Field(min_length=1, max_length=128)
     micro_alpha_per_mtoken: int = Field(ge=1, le=10**15, strict=True)
     capacity: int = Field(ge=1, le=10_000, strict=True)
+    signature: str = Field(default="", max_length=256)
+
+
+class RlStandingAskBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    miner_hotkey: str = Field(min_length=1, max_length=64)
+    at: int = Field(ge=0, strict=True)
+    environment: str = Field(min_length=1, max_length=128)
+    micro_alpha_per_mtoken: int = Field(ge=1, le=10**15, strict=True)
+    capacity: int = Field(ge=0, le=10_000, strict=True)          # 0 withdraws the offer
+    signature: str = Field(default="", max_length=256)
+
+
+class RlExitBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    miner_hotkey: str = Field(min_length=1, max_length=64)
+    at: int = Field(ge=0, strict=True)
+    environment: str = Field(min_length=1, max_length=128)
     signature: str = Field(default="", max_length=256)
 
 
@@ -282,6 +309,8 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
                           verify_mine: Callable[..., bool] = verify_rl_lease_mine_signature,
                           verify_forfeit: Callable[..., bool] = verify_rl_lease_forfeit_signature,
                           verify_ask: Callable[..., bool] = verify_rl_ask_signature,
+                          verify_standing_ask: Callable[..., bool] = verify_rl_standing_ask_signature,
+                          verify_exit: Callable[..., bool] = verify_rl_exit_signature,
                           pay=None, max_episode_body_bytes: int | None = None,
                           admit: Callable[[str, int], Awaitable[tuple[str, dict] | None]] | None = None,
                           task_id: str | None = None) -> APIRouter:
@@ -422,8 +451,10 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
 
         def read() -> dict:
             if book.auctions is not None:            # an auctioned task: the allowances its offers won
-                state = {"hotkey": address, "quota": book.quota_of(address, now),
-                         "auction": book.auctions.view(address)}
+                # Unsigned: priced by contract, the view tells only whether the hotkey holds a contract.
+                view = (book.auctions.view(address, own=False) if contract_priced()
+                        else book.auctions.view(address))
+                state = {"hotkey": address, "quota": book.quota_of(address, now), "auction": view}
             else:
                 state = book.quota.state(address, now)
             state.update(in_use=book.in_use(address), max_lag=book.config.max_lag, latest=book.latest_checkpoint,
@@ -541,6 +572,75 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
             logger.error("rl ask failed (%s)", type(exc).__name__)
             return _refusal("internal_error")
 
+    def contract_priced() -> bool:
+        return book.auctions is not None and getattr(book.auctions, "contracts", False)
+
+    asks_path = f"{prefix}/asks"
+
+    def check_standing_ask(request: RlStandingAskBody, hotkey: str, signed: str) -> bool:
+        return verify_standing_ask(hotkey, at=request.at, environment=request.environment,
+                                   micro_alpha_per_mtoken=request.micro_alpha_per_mtoken, capacity=request.capacity,
+                                   signature=request.signature, validator_hotkey=audience, path=signed)
+
+    @router.post(asks_path)
+    async def standing_ask(http: Request) -> JSONResponse:
+        """A hotkey's standing offer on an env's market (a task priced by contract): its bid in every contract
+        window of the market it posts nothing in, on any RL task of the env."""
+        if not contract_priced():
+            return _refusal("not_contract_priced", {})
+        try:
+            signed = route_of(http, asks_path)
+            raw = await _read_within(http, MAX_BODY_BYTES, BODY_TIMEOUT_S)
+            if preauth.locked():
+                return _refusal("lease_busy", {"max_concurrent": MAX_PREAUTH}, retry_s)
+            async with preauth:
+                request, hotkey = await authenticate(raw, RlStandingAskBody, check_standing_ask, signed=signed)
+            alpha = request.micro_alpha_per_mtoken / 1e6
+            # The coldkey read and the standing file's lock may block: off the event loop.
+            why = await asyncio.to_thread(book.auctions.post_standing, request.environment, hotkey, alpha,
+                                          request.capacity, request.at)
+            if why is not None:
+                # ``stale_ask``: not newer than the offer kept for the market (a replay or a late older post).
+                return _refusal(why if why in LEASE_STATUS else "ask_invalid", {"why": why})
+            return _answer({"accepted": True, "reason": "withdrawn" if request.capacity == 0 else "accepted",
+                            "market": f"rl|{request.environment}", "price_alpha_per_mtoken": alpha,
+                            "capacity": request.capacity})
+        except _Refused as refused:
+            return refused.response
+        except Exception as exc:
+            logger.error("rl standing ask failed (%s)", type(exc).__name__)
+            return _refusal("internal_error")
+
+    exit_path = f"{prefix}/exit"
+
+    def check_exit(request: RlExitBody, hotkey: str, signed: str) -> bool:
+        return verify_exit(hotkey, at=request.at, environment=request.environment, signature=request.signature,
+                           validator_hotkey=audience, path=signed)
+
+    @router.post(exit_path)
+    async def exit_contract(http: Request) -> JSONResponse:
+        """A hotkey leaves its contract on one env with notice: no new lease from now, its held ones finish."""
+        if not contract_priced():
+            return _refusal("not_contract_priced", {})
+        try:
+            signed = route_of(http, exit_path)
+            raw = await _read_within(http, MAX_BODY_BYTES, BODY_TIMEOUT_S)
+            if preauth.locked():
+                return _refusal("lease_busy", {"max_concurrent": MAX_PREAUTH}, retry_s)
+            async with preauth:
+                request, hotkey = await authenticate(raw, RlExitBody, check_exit, signed=signed)
+            why = await asyncio.to_thread(book.auctions.exit, request.environment, hotkey)
+            if why is not None:
+                return _refusal(why if why == "environment_not_served" else "exit_refused", {"why": why})
+            view = await asyncio.to_thread(book.auctions.view, hotkey)
+            return _answer({"accepted": True, "environment": request.environment,
+                            "auction": view["environments"].get(request.environment, {})})
+        except _Refused as refused:
+            return refused.response
+        except Exception as exc:
+            logger.error("rl exit failed (%s)", type(exc).__name__)
+            return _refusal("internal_error")
+
     @router.get(f"{prefix}/auction")
     async def auction(hotkey: str = "") -> JSONResponse:
         """Per env: the price of the moment, the ceiling, the budget, the leases out and the groups buffered; with
@@ -550,6 +650,9 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
         address = ss58_address(hotkey) if hotkey else None
         if hotkey and address is None:
             return _refusal("malformed_request", {"errors": [{"loc": ["hotkey"], "type": "ss58_address"}]})
+        if contract_priced():
+            # Unsigned: only whether the hotkey holds a contract and its state; its terms come with its signed calls.
+            return _answer(await asyncio.to_thread(book.auctions.view, address, own=False))
         return _answer(await asyncio.to_thread(book.auctions.view, address))
 
     @router.get(f"{prefix}/lease/commitments")
@@ -674,5 +777,5 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
 
 __all__ = [
     "LEASE_MAX_PER_MINUTE", "LEASE_STATUS", "MINE_MAX_PER_MINUTE", "SUBMIT_MAX_PER_MINUTE", "RlLeaseRequestBody", "RlSubmitRequestBody",
-    "FORWARDED_PREFIX_HEADER", "build_rl_lease_router", "rl_lease_path", "signed_route", "submitted_rollouts",
+    "FORWARDED_PREFIX_HEADER", "RlExitBody", "RlStandingAskBody", "build_rl_lease_router", "rl_lease_path", "signed_route", "submitted_rollouts",
 ]
