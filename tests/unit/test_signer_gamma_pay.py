@@ -1005,3 +1005,39 @@ def test_the_client_returns_a_link_signature_it_has_checked(monkeypatch, tmp_pat
     with pytest.raises(RuntimeError, match="unexpected hotkey"):
         client.sign_gamma_link(link_message(other.ss58_address))
     other_journal.close()
+
+
+def test_the_operator_command_signs_a_link_with_the_same_rule(tmp_path, monkeypatch, capsys):
+    import time
+
+    import bittensor as bt
+
+    wallet = bt.Wallet(name="validator", hotkey="test", path=str(tmp_path))
+    wallet.create_new_hotkey(n_words=12, use_password=False, overwrite=True, suppress=True)
+    own = wallet.hotkey.ss58_address
+    for name, value in {
+        **live_env(MODE="observe", LINK_ACCOUNT=ACCOUNT, LINK_TEMPLATE=TEMPLATE),
+        "BT_WALLET_NAME": "validator", "BT_HOTKEY": "test", "BT_WALLET_PATH": str(tmp_path),
+        "BT_NETWORK": "finney", "RELIQUARY_SIGNER_EXPECTED_HOTKEY": own,
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("RELIQUARY_SIGNER_JOURNAL", raising=False)  # the link needs no journal
+
+    message = link_message(own, at=int(time.time()) - 5)
+    assert _cli(["link", "--message", message]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert (printed["hotkey"], printed["message"]) == (own, message)
+    assert wallet.hotkey.verify(data=message.encode(), signature=bytes.fromhex(printed["signature_hex"]))
+
+    for refused, reason in (
+        (link_message(own, account="another-account", at=int(time.time())), "link_account_denied"),
+        (link_message(SERVICE, at=int(time.time())), "link_hotkey_denied"),
+        (link_message(own, at=int(time.time()) - 3600), "link_message_stale"),
+        (f"Sign in to Example as hotkey {own} at {int(time.time())}", "link_message_malformed"),
+    ):
+        assert _cli(["link", "--message", refused]) == 2
+        assert json.loads(capsys.readouterr().out) == {"error": reason}
+
+    monkeypatch.setenv(PREFIX + "MODE", "disabled")
+    assert _cli(["link", "--message", message]) == 2
+    assert json.loads(capsys.readouterr().out) == {"error": "gamma_link_operation_disabled"}

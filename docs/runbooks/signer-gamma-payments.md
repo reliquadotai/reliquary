@@ -111,6 +111,13 @@ holds the signer's client certificate:
    the message is still valid, then check that the provider lists the hotkey
    under the account.
 
+When the control host cannot be used, step 2 can run on the signer host. The
+command applies the same rule and prints the signature:
+
+```bash
+docker exec reliquary-signer python -m reliquary.signer.gamma_pay link --message '<the message>'
+```
+
 ## Reading its state
 
 Over mTLS, `GET /v1/gamma/pay/status` returns the configuration, the last

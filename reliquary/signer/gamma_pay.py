@@ -477,6 +477,41 @@ class GammaPayer:
             )
 
 
+def _cli_link(message: str) -> int:
+    """Sign a link message with the rule of the API route, from inside the signer container."""
+    config = gamma_pay_config_from_env(os.environ)
+    if config is None:
+        print(json.dumps({"error": "gamma_link_operation_disabled"}))
+        return 2
+    from reliquary.signer.backend import BittensorSignerBackend
+
+    def required(name: str) -> str:
+        value = os.environ.get(name, "").strip()
+        if not value:
+            raise SystemExit(f"{name} is required")
+        return value
+
+    backend = BittensorSignerBackend(
+        wallet_name=required("BT_WALLET_NAME"),
+        hotkey_name=required("BT_HOTKEY"),
+        wallet_path=required("BT_WALLET_PATH"),
+        network=required("BT_NETWORK"),
+        expected_hotkey=required("RELIQUARY_SIGNER_EXPECTED_HOTKEY"),
+    )
+    try:
+        config.check_link_message(message, signer_hotkey=backend.hotkey_address, now=time.time())
+    except LinkRefused as refused:
+        print(json.dumps({"error": refused.reason}))
+        return 2
+    signature = backend.sign_gamma_link(message.encode("utf-8"))
+    print(
+        json.dumps(
+            {"hotkey": backend.hotkey_address, "message": message, "signature_hex": signature.hex()}
+        )
+    )
+    return 0
+
+
 def _cli(argv: list[str] | None = None) -> int:
     """Operator commands, run inside the signer container against its journal."""
     parser = argparse.ArgumentParser(prog="python -m reliquary.signer.gamma_pay")
@@ -488,8 +523,14 @@ def _cli(argv: list[str] | None = None) -> int:
     resolve.add_argument("--payment", type=int, required=True)
     resolve.add_argument("--as", dest="state", choices=("finalized", "failed"), required=True)
     resolve.add_argument("--note", required=True, help="what was checked, for the journal")
+    link = commands.add_parser(
+        "link", help="sign the provider's link message for the pinned account, on the signer host"
+    )
+    link.add_argument("--message", required=True)
     args = parser.parse_args(argv)
 
+    if args.command == "link":
+        return _cli_link(args.message)
     path = os.environ.get("RELIQUARY_SIGNER_JOURNAL", "").strip()
     if not path:
         parser.error("RELIQUARY_SIGNER_JOURNAL is required")
