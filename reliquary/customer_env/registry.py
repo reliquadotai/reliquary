@@ -53,11 +53,26 @@ class Record:
     published_at: float | None = None
     # "harbor" for an imported Harbor dataset (customer_env.harbor): each task names its own image.
     format: str | None = None
+    verified: bool | None = None
+    verified_at: float | None = None
 
     def view(self) -> dict:
         """What the platform reads: everything but the bucket key."""
         out = asdict(self)
         out.pop("object_key")
+        excluded = (self.prompt_set or {}).get("excluded")
+        if isinstance(excluded, dict):
+            reasons = {}
+            for why in excluded.values():
+                key = "reference_failed" if "reference graded" in str(why) else "idle_passed" if "untouched" in str(why) or "idle" in str(why) else "qualification_failed"
+                reasons[key] = reasons.get(key, 0) + 1
+            out["excluded"] = {"count": len(excluded), "reasons": [{"reason": reason, "count": count} for reason, count in sorted(reasons.items())]}
+        elif self.prompt_set is not None and isinstance(self.prompt_set.get("refused"), int):
+            out["excluded"] = {"count": self.prompt_set["refused"], "reasons": []}
+        else:
+            out["excluded"] = None
+        if isinstance(out.get("prompt_set"), dict):
+            out["prompt_set"].pop("excluded", None)
         return out
 
 
@@ -99,6 +114,10 @@ class Registry:
                 setattr(record, key, value)
             if changes.get("status") == "qualified":
                 record.qualified_at = self._clock()
+            if "verified" in changes:
+                if changes["verified"] is not None and not isinstance(changes["verified"], bool):
+                    raise ValueError("verification must be boolean or unknown")
+                record.verified_at = (record.qualified_at if changes.get("status") == "qualified" else self._clock()) if changes["verified"] is not None else None
             return self._put(record)
 
     def get(self, env_id: str) -> Record | None:

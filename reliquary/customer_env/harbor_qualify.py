@@ -133,7 +133,7 @@ class HarborQualifier:
         self._registry.update(env_id, status="qualifying", kind="agentic", format="harbor")
         sample = sample_of(env_id, tasks, solutions, self._sample)
         if not sample:
-            return self._registry.update(env_id, status="refused", reason="examples_failed",
+            return self._registry.update(env_id, status="refused", verified=False, reason="examples_failed",
                                          detail="no task has a reference solution (solution/solve.sh)")
         started = self._clock()
         report, ours = [], 0
@@ -159,7 +159,7 @@ class HarborQualifier:
         if rate < self._pass_rate:
             self._registry.update(env_id, examples=report)
             return self._registry.update(
-                env_id, status="refused", reason="examples_failed",
+                env_id, status="refused", verified=False, reason="examples_failed",
                 detail=f"{rate:.0%} of {len(report)} sampled tasks grade their reference 1 and an idle agent 0 "
                        f"(at least {self._pass_rate:.0%} needed)")
         env = parse_env_id(env_id)
@@ -167,7 +167,7 @@ class HarborQualifier:
         excluded = {r["key"]: _why(r) for r in report if not r["passed"]}
         self._store.create_bytes(subnet_key(env, "tasks.jsonl"), body)
         final = self._registry.update(
-            env_id, status="qualified", reason=None, detail=None, uses=["eval"], examples=report,
+            env_id, status="qualified", verified=True, reason=None, detail=None, uses=["eval"], examples=report,
             prompt_set={"count": len(tasks), "sha256": sha, "refused": 0, "file": "tasks.jsonl",
                         **({"excluded": excluded} if excluded else {})},
             cost={"qualification_seconds": round(seconds, 3), "scoring_ms_per_item": 0.0,
