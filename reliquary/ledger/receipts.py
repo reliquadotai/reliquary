@@ -16,7 +16,9 @@ is configured outside this code.
 
 The index also lists every paid batch's extrinsic hash: a payer journal that
 does not hold one of them is not the journal that paid it
-(``published_batches``, read before a journal is initialised or re-aligned).
+(``published_batches``, read before a journal is initialised or re-aligned,
+and before every pass: a pass stops while an executed receipt that paid is not
+listed).
 """
 
 from __future__ import annotations

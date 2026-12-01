@@ -164,7 +164,7 @@ def _config(**overrides):
 
 def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, day=PASS_DAY, config=None,
           collector=(PAID,), contract_tasks=(), wait_seconds=600.0, confirm="dry run", plan="dry run",
-          receipted=True):
+          receipted=True, unpublished=None):
     """One pass. Executing confirms, by default, the total and the plan a dry
     run just printed, and marks what its receipt reports once written: what
     an operator (the CLI) does."""
@@ -180,7 +180,7 @@ def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, da
             contract_tasks=contract_tasks, pass_day=day, terms=TERMS, now=now, execute=execute,
             signer=signer or (FakeSigner() if execute else None), confirm_rao=confirm_rao,
             confirm_plan=confirm_plan, wait_seconds=wait_seconds, poll_seconds=12.0, clock=lambda: clock.t,
-            sleep=sleep))
+            sleep=sleep, unpublished=unpublished))
 
     if execute and "dry run" in (confirm, plan):
         preview = run(False, None, None)
@@ -605,6 +605,61 @@ def test_ledger_pay_is_a_dry_run_by_default(tmp_path, monkeypatch, contract):
         assert "to pay this plan: --execute --confirm-rao" in ready.output and "--confirm-plan" in ready.output
 
 
+def test_ledger_pay_reads_a_collector_rail_tasks_whole_history_past_the_window(tmp_path, monkeypatch):
+    """What a collector-rail task still owes never leaves the payer's view: work older than --history-days is
+    read, and an amount deferred under the floor waits and adds up with later work, however old. A native
+    task's old work is not read (the weights paid it)."""
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli
+
+    _registry_view(monkeypatch, rails={PAID: 0})
+    later = WORK + 20 * 20                                    # 20 days after WORK: due 2026-12-18 12:00 UTC
+    for task, work in ((PAID, WORK), (PAID, later), (NATIVE, WORK)):
+        folder = tmp_path / "archives" / task
+        folder.mkdir(parents=True, exist_ok=True)
+        doc = {"task_id": task, "job_id": task, "work_period": work, "rewards_by_hotkey": {"5A": 0.01},
+               "cap": 0.5, "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(work) + 600}
+        (folder / f"{work:010d}-{work + 1:010d}.json").write_text(json.dumps(doc))
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+
+    class _Subtensor:
+        async def close(self):
+            return None
+
+    async def fake_subtensor(network):
+        return _Subtensor()
+
+    monkeypatch.setattr(cli, "_subtensor", fake_subtensor)
+    monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: chain)
+    journal = tmp_path / "journal.sqlite"
+    handle = po.Journal(journal)
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal")
+    handle.close()
+    # The pass of 2026-12-20, 24 days after WORK, with the default 16 days of history: 1.476 alpha per
+    # obligation, under a 2 alpha floor alone, over it together.
+    args = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal", str(journal),
+            "--receipts", str(tmp_path / "receipts"), "--archives", str(tmp_path / "archives"),
+            "--min-transfer", "2", "--as-of", "2026-12-20T12:05:00"]
+    result = CliRunner().invoke(cli.ledger_app, args)
+    assert result.exit_code == 0, result.output
+    (path,) = (tmp_path / "receipts").glob("payout-2026-12-20-dry-run-*.json")
+    receipt = json.loads(path.read_text())
+    assert receipt["sources"]["history_days"] == 16 and receipt["sources"]["archives_read"] == 2
+    assert receipt["due"]["obligations"] == 2 and receipt["deferred_below_minimum"]["obligations"] == 0
+    (transfer,) = receipt["planned_transfers"]
+    assert transfer["coldkey"] == "5ColdA" and len(transfer["obligation_ids"]) == 2
+    assert transfer["amount_rao"] == 2 * 1_476_008_239
+    # Alone, the old obligation waits under the floor; it is not dropped.
+    (tmp_path / "archives" / PAID / f"{later:010d}-{later + 1:010d}.json").unlink()
+    alone = CliRunner().invoke(cli.ledger_app, args)
+    assert alone.exit_code == 0, alone.output
+    (newest,) = set((tmp_path / "receipts").glob("payout-2026-12-20-dry-run-*.json")) - {path}
+    deferred = json.loads(newest.read_text())
+    assert deferred["deferred_below_minimum"]["obligations"] == 1 and deferred["planned"]["transfers"] == 0
+    assert chain.submitted == []
+
+
 def test_ledger_pay_executes_only_from_the_registry_with_a_wallet(tmp_path):
     from typer.testing import CliRunner
 
@@ -946,6 +1001,70 @@ def typer_bad_parameter():
     import typer
 
     return typer.BadParameter
+
+
+def test_a_pass_stops_while_an_earlier_paid_batch_is_not_published(journal):
+    """journal-init can tell a journal that is not the one that paid only from the published index: a pass pays
+    again only once every earlier paid batch is in it."""
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    stopped = _pass(obligations, journal, chain, unpublished=["0xabc"])
+    assert "not in the published index" in stopped["stopped"] and chain.submitted == []
+    assert stopped["unpublished_paid_batches"] == ["0xabc"] and journal.batches() == []
+    assert stopped["planned"]["transfers"] == 1       # what it would pay is still shown
+    unchecked = _pass(obligations, journal, chain, execute=False)
+    assert unchecked["unpublished_paid_batches"] is None and unchecked["stopped"] is None
+    paid = _pass(obligations, journal, chain, unpublished=[])
+    assert paid["stopped"] is None and paid["paid"]["transfers"] == 1
+
+
+def test_ledger_pay_reads_the_published_index_against_its_executed_receipts(tmp_path, monkeypatch, journal):
+    from unittest.mock import AsyncMock
+
+    from reliquary.ledger import cli, receipts
+
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    receipt = _pass(obligations, journal, chain)
+    po.write_receipt(receipt, tmp_path / "receipts")
+    paid = {b["extrinsic_hash"] for b in receipt["batches"]}
+    po.write_receipt(_pass(obligations, journal, chain, execute=False), tmp_path / "receipts")   # a dry run: ignored
+
+    def unpublished(published, *, strict):
+        monkeypatch.setattr(receipts, "published_batches", AsyncMock(return_value=published))
+        return asyncio.run(cli.unpublished_paid_batches(tmp_path / "receipts", strict=strict))
+
+    assert unpublished(set(), strict=True) == sorted(paid)
+    assert unpublished(paid, strict=True) == []
+    monkeypatch.setattr(receipts, "published_batches", AsyncMock(side_effect=RuntimeError("no bucket")))
+    with pytest.raises(RuntimeError):
+        asyncio.run(cli.unpublished_paid_batches(tmp_path / "receipts", strict=True))
+    assert asyncio.run(cli.unpublished_paid_batches(tmp_path / "receipts", strict=False)) is None
+    # No executed receipt that paid: nothing to check, the bucket is not read.
+    monkeypatch.setattr(receipts, "published_batches", AsyncMock(side_effect=AssertionError("not read")))
+    assert asyncio.run(cli.unpublished_paid_batches(tmp_path / "none", strict=True)) == []
+
+    # Through the command: a dry run beside that unpublished receipt says the execution would stop.
+    from typer.testing import CliRunner
+
+    _registry_view(monkeypatch, rails={PAID: 0})
+    folder = tmp_path / "archives" / PAID
+    folder.mkdir(parents=True)
+    doc = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5B": 0.01}, "cap": 0.5,
+           "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
+    (folder / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
+    monkeypatch.setattr(cli, "_subtensor", AsyncMock(return_value=SimpleNamespace(close=AsyncMock())))
+    monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: chain)
+    monkeypatch.setattr(receipts, "published_batches", AsyncMock(return_value=set()))
+    journal.close()
+    args = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal",
+            str(journal.path), "--receipts", str(tmp_path / "receipts"), "--archives", str(tmp_path / "archives"),
+            "--as-of", "2026-11-28T12:05:00"]
+    held = CliRunner().invoke(cli.ledger_app, args)
+    assert held.exit_code == 3 and "not in the published index" in held.output, held.output
+    monkeypatch.setattr(receipts, "published_batches", AsyncMock(return_value=paid))
+    ready = CliRunner().invoke(cli.ledger_app, args)
+    assert ready.exit_code == 0 and "--confirm-plan" in ready.output, ready.output
 
 
 # -- an outcome the chain does not tell, or a read that cannot be right, is never settled as unpaid ----------------------
