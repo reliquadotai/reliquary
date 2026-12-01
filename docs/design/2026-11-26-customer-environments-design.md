@@ -1,5 +1,27 @@
 # Customer environments: a private hub, run in the order's own sandboxes
 
+## Catalogue transport and frozen records
+
+`POST /admin/v1/customer-envs/catalog-page` is an authenticated, bounded,
+account-scoped scan. Its body holds `account`, nullable `cursor`, and `limit`
+(1–50). The response has `versions` and nullable `next_cursor`. It includes
+unlisted/disabled versions so consumers can apply explicit changes instead of
+inferring removals from an incomplete list. The legacy public catalogue reader
+remains available. Versions are immutable and retained between scans.
+
+Discovery returns solver-verification evidence with its original clock and
+exclusion counts/reason groups. `Record.execution_view()` is the separate frozen
+validator input: it retains exact exclusions in `record.json`. Qualification and
+catalogue import use this projection. An inconsistent frozen record is refused
+before evaluation-set publication; repair requires a new immutable version,
+never overwriting an existing set or record.
+
+The catalogue import command supports `--hub huggingface|prime_hub`; Prime
+imports also require `--source-url`. Both retain author, revision and license.
+Verified imported Harbor versions currently serve `eval` only; versions without
+reference-solver evidence are discoverable but have no orderable uses. Declared
+task count does not imply every task was sampled or solver-verified.
+
 Status: steps 1, 2 and 4 implemented (`reliquary/orders/graders.py`, `reliquary/customer_env/`), not deployed.
 Step 3 (platform) on its own branch, with order placement for batch, eval and RL. RL on customer envs done
 (GPU smoke). Step 5 (agentic) is open: see
