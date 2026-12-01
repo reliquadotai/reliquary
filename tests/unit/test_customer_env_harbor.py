@@ -192,10 +192,16 @@ GUARD = """services:
 """
 
 
-def test_a_compose_that_only_guards_egress_is_served_offline(tmp_path):
+def test_a_compose_that_only_guards_egress_gets_the_guarded_profile(tmp_path):
     online = TOML_BUILT + 'allow_internet = true\n'
     task = read_task(make_task(tmp_path, "t", online, extra={"environment/docker-compose.yaml": GUARD}))
-    assert task.network is None and task.image.build.endswith("/environment")
+    assert task.network == {"profile": "packages-guarded", "agent": True, "grading": True}
+    assert task.image.build.endswith("/environment")
+    hf = GUARD.replace("github.com:0.0.0.0", "huggingface.co:0.0.0.0")  # a host the guarded profile reaches
+    assert read_task(make_task(tmp_path / "h", "t", online, extra={"environment/docker-compose.yaml": hf})).network is None
+    offline = read_task(make_task(tmp_path / "o", "t", TOML_BUILT + 'allow_internet = false\n',
+                                  extra={"environment/docker-compose.yaml": GUARD}))
+    assert offline.network is None
 
 
 @pytest.mark.parametrize("compose", [

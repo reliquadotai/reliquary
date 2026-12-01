@@ -31,7 +31,8 @@ literal default (``${X:-value}``); its task qualifies only if it works without i
 longer value is refused.
 
 A compose environment that is only an egress guard (``_egress_guard``: the one service ``main`` sending hosts to
-nowhere) is served offline.
+nowhere) is served with the egress profile ``packages-guarded`` (``packages`` less PyPI and GitHub) when that
+profile reaches none of the guarded hosts, else offline.
 
 Refused (``NotServed``, with the reason): a GPU, an environment (or a verifier's) that is another compose file or has a
 health check of its own, tests over the declaration's cap.
@@ -180,24 +181,41 @@ _HEALTHCHECK_DEFAULTS = {"interval_sec": 5.0, "timeout_sec": 30.0, "start_period
 _SINK = {"0.0.0.0", "127.0.0.1", "::", "::1"}
 
 
-def _egress_guard(compose: Path) -> bool:
-    """Whether a compose file is only an egress guard: the one service ``main`` (the task's own image) whose only
-    setting is ``extra_hosts`` sending hosts to nowhere (Repo2RLEnv blackholes the hosts serving a repo's
-    published fix). Such a task runs offline here, which blocks every host the guard does and more."""
+HARBOR_GUARDED_PROFILE = "packages-guarded"
+GUARDED_PROFILE_HOSTS = (
+    "archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com", "snapshot.ubuntu.com", "deb.debian.org",
+    "security.debian.org", "snapshot.debian.org", "dl-cdn.alpinelinux.org", "registry.npmjs.org", "astral.sh",
+    "releases.astral.sh", "static.rust-lang.org", "index.crates.io", "static.crates.io", "proxy.golang.org",
+    "sum.golang.org", "repo.anaconda.com", "conda.anaconda.org", "huggingface.co", "*.huggingface.co", "*.hf.co")
+"""What the gateway's ``packages-guarded`` profile reaches (reliquary-sandbox ``scripts/egress-host-setup.sh``):
+``packages`` less PyPI and GitHub."""
+
+
+def _reaches(host: str, allowed) -> bool:
+    host = host.lower().rstrip(".")
+    return any(host == a or (a.startswith("*.") and host.endswith(a[1:])) for a in allowed)
+
+
+def _egress_guard(compose: Path) -> list[str] | None:
+    """The hosts a compose file blocks when it is only an egress guard: the one service ``main`` (the task's own
+    image) whose only setting is ``extra_hosts`` sending hosts to nowhere (Repo2RLEnv blackholes the hosts serving
+    a repo's published fix); None for any other compose file."""
     import yaml
 
     try:
         doc = yaml.safe_load(compose.read_text())
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
-        return False
+        return None
     services = (doc or {}).get("services") if isinstance(doc, dict) else None
     if set(doc or {}) - {"services"} or not isinstance(services, dict) or set(services) != {"main"}:
-        return False
+        return None
     main = services["main"]
     if not isinstance(main, dict) or set(main) != {"extra_hosts"} or not isinstance(main["extra_hosts"], list):
-        return False
+        return None
     # "host:ip" (the ip may itself hold colons: "host:::1")
-    return all(isinstance(e, str) and ":" in e and e.split(":", 1)[1] in _SINK for e in main["extra_hosts"])
+    if not all(isinstance(e, str) and ":" in e and e.split(":", 1)[1] in _SINK for e in main["extra_hosts"]):
+        return None
+    return [e.split(":", 1)[0] for e in main["extra_hosts"]]
 
 
 def _healthcheck(value) -> dict | None:
@@ -285,9 +303,14 @@ def read_task(task_dir: Path) -> HarborTask:
     env_dir = task_dir / "environment"
     composes = [env_dir / n for n in ("docker-compose.yaml", "docker-compose.yml", "compose.yaml") if (env_dir / n).exists()]
     if composes:
-        if not _egress_guard(composes[0]):
+        guarded = _egress_guard(composes[0])
+        if guarded is None:
             raise NotServed("an environment that is a compose file is not served")
-        network = None  # the guard blocks hosts the agent must not reach; offline blocks them all
+        # The guard's hosts must stay out of reach: the guarded profile when it reaches none of them, else offline.
+        if network is not None and not any(_reaches(h, GUARDED_PROFILE_HOSTS) for h in guarded):
+            network = {**network, "profile": HARBOR_GUARDED_PROFILE}
+        else:
+            network = None
     tests_dir = task_dir / "tests"
     if not (tests_dir / "test.sh").is_file():
         raise NotServed("the task has no tests/test.sh")
