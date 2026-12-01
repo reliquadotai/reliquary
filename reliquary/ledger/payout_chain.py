@@ -14,8 +14,10 @@ provider and a zero time are all refused.
 
 ``WalletSigner`` signs one ``Utility.batch_all`` of
 ``SubtensorModule.transfer_stake`` calls with the collector's coldkey, at the
-nonce and the mortal era it is given. Only ``reliquary ledger pay --execute``
-builds one.
+nonce and the mortal era it is given. ``ProxySigner`` signs the same batch
+inside ``Proxy.proxy``, with the key of a payer that holds a ``Transfer`` proxy
+on the collector's coldkey: the coldkey itself signs nothing. Only
+``reliquary ledger pay --execute`` builds either.
 """
 
 from __future__ import annotations
@@ -23,7 +25,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 
-from reliquary.ledger.payout import ChainReadError, Inclusion, PoolRejected, SignedBatch, Transfer
+from reliquary.ledger.payout import (
+    PAYER_PROXY_TYPE,
+    ChainReadError,
+    Inclusion,
+    PayoutError,
+    PoolRejected,
+    SignedBatch,
+    Transfer,
+)
 
 READ_TIMEOUT_SECONDS = 120.0
 BLOCK_SECONDS = 12.0
@@ -88,9 +98,15 @@ def _account(value) -> str | None:
 
 
 class SubtensorPayoutChain:
-    def __init__(self, subtensor, *, netuid: int, collector_coldkey: str, collector_hotkey: str) -> None:
+    """``payer``: the account that signs when it is not the collector's coldkey
+    (its proxy). Its nonce is the one read, and its extrinsics the ones found
+    by nonce; the stake read stays the collector's."""
+
+    def __init__(self, subtensor, *, netuid: int, collector_coldkey: str, collector_hotkey: str,
+                 payer: str | None = None) -> None:
         self.subtensor, self.netuid = subtensor, int(netuid)
         self.collector_coldkey, self.collector_hotkey = collector_coldkey, collector_hotkey
+        self.signing_account = payer or collector_coldkey
         self._times: dict[int, float] = {}
 
     async def _read(self, coro):
@@ -119,18 +135,42 @@ class SubtensorPayoutChain:
                                                           block_hash=await self._hash(block)))
         return int(stake.rao)
 
-    async def collector_nonce(self, block: int) -> int:
-        account = await self._read(self.subtensor.substrate.query("System", "Account", [self.collector_coldkey],
+    async def payer_nonce(self, block: int) -> int:
+        """The nonce of the account that signs: the collector's coldkey, or its payer."""
+        account = await self._read(self.subtensor.substrate.query("System", "Account", [self.signing_account],
                                                                   block_hash=await self._hash(block)))
         value = getattr(account, "value", account)
         nonce = value.get("nonce") if isinstance(value, Mapping) else None
         providers = value.get("providers") if isinstance(value, Mapping) else None
         if isinstance(nonce, bool) or not isinstance(nonce, int) or nonce < 0 or not isinstance(providers, int) \
                 or providers < 1:
-            # The empty default (nonce 0, no provider) is what a node's error decodes to; a collector that pays
-            # holds TAO for its fees, so its account exists.
-            raise ChainReadError(f"the collector's account reads {value!r} at block {block}: not an existing account")
+            # The empty default (nonce 0, no provider) is what a node's error decodes to; an account that pays
+            # holds TAO for its fees, so it exists.
+            raise ChainReadError(f"the signing account {self.signing_account} reads {value!r} at block {block}: "
+                                 "not an existing account")
         return nonce
+
+    async def collector_proxies(self, block: int) -> list[dict]:
+        """The proxies of the collector's coldkey (``Proxy.Proxies``: the
+        definitions, then the deposit): ``{"delegate", "proxy_type", "delay"}``
+        each, delegates as SS58. A value that is not that pair is refused: a
+        node's error decodes as none at all."""
+        stored = await self._read(self.subtensor.substrate.query("Proxy", "Proxies", [self.collector_coldkey],
+                                                                 block_hash=await self._hash(block)))
+        value = getattr(stored, "value", stored)
+        if not isinstance(value, (list, tuple)) or len(value) != 2 or not isinstance(value[0], (list, tuple)):
+            raise ChainReadError(f"the collector's proxies read {value!r} at block {block}: not (definitions, "
+                                 "deposit)")
+        found = []
+        for definition in value[0]:
+            if not isinstance(definition, Mapping):
+                raise ChainReadError(f"a proxy definition reads {definition!r} at block {block}")
+            kind = definition.get("proxy_type")
+            if isinstance(kind, Mapping) and len(kind) == 1:
+                kind = next(iter(kind))
+            found.append({"delegate": _account(definition.get("delegate")), "proxy_type": kind,
+                          "delay": definition.get("delay")})
+        return found
 
     async def hotkey_owner(self, hotkey: str, block: int) -> str | None:
         return await self._read(self.subtensor.get_hotkey_owner(hotkey, block_hash=await self._hash(block)))
@@ -207,15 +247,16 @@ class SubtensorPayoutChain:
         return None
 
     async def find_nonce(self, nonce: int, first_block: int, last_block: int) -> dict | None:
-        """The extrinsic signed by the collector's coldkey at ``nonce`` in the
-        blocks given (read-only: what took a batch's nonce), or None."""
+        """The extrinsic signed by the signing account (the collector's coldkey,
+        or its payer) at ``nonce`` in the blocks given (read-only: what took a
+        batch's nonce), or None."""
         for number in range(int(first_block), int(last_block) + 1):
             block = await self._block(number)
             for index, extrinsic in enumerate(block.get("extrinsics") or []):
                 value = getattr(extrinsic, "value", None)
                 if not isinstance(value, Mapping) or value.get("nonce") != int(nonce):
                     continue
-                if ss58(value.get("address")) != self.collector_coldkey:
+                if ss58(value.get("address")) != self.signing_account:
                     continue
                 call = value.get("call") if isinstance(value.get("call"), Mapping) else {}
                 return {"block_number": number, "block_hash": str(block["header"]["hash"]), "index": index,
@@ -267,7 +308,8 @@ class WalletSigner:
     def __init__(self, subtensor, wallet, *, netuid: int, collector_hotkey: str) -> None:
         self.subtensor, self.wallet = subtensor, wallet
         self.netuid, self.collector_hotkey = int(netuid), collector_hotkey
-        self.coldkey = str(wallet.coldkeypub.ss58_address)
+        # The coldkey whose stake moves, and the account whose key signs: here the same.
+        self.coldkey = self.account = str(wallet.coldkeypub.ss58_address)
 
     async def _batch(self, transfers: Sequence[Transfer]):
         calls = [await self.subtensor.compose_call("SubtensorModule", "transfer_stake", {
@@ -275,12 +317,16 @@ class WalletSigner:
             "destination_netuid": self.netuid, "alpha_amount": int(t.amount_rao)}) for t in transfers]
         return await self.subtensor.compose_call("Utility", "batch_all", {"calls": calls})
 
+    async def _call(self, transfers: Sequence[Transfer]):
+        """The call that is signed: the batch itself."""
+        return await self._batch(transfers)
+
     async def declared_weight(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
                               era_period: int) -> tuple[int, int | None]:
         """The batch's declared weight, (ref_time, proof_size), from the node's
         fee query of it unsigned: the public key only, nothing is signed."""
         info = await self.subtensor.substrate.get_payment_info(
-            call=await self._batch(transfers), keypair=self.wallet.coldkeypub,
+            call=await self._call(transfers), keypair=self.wallet.coldkeypub,
             era={"period": int(era_period), "current": int(era_block)}, nonce=int(nonce))
         weight = info.get("weight") if isinstance(info, Mapping) else None
         if isinstance(weight, Mapping) and weight.get("ref_time"):
@@ -291,13 +337,32 @@ class WalletSigner:
 
     async def sign(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
                    era_period: int) -> SignedBatch:
-        batch = await self._batch(transfers)
+        call = await self._call(transfers)
         extrinsic = await self.subtensor.substrate.create_signed_extrinsic(
-            call=batch, keypair=self.wallet.coldkey, era={"period": int(era_period), "current": int(era_block)},
+            call=call, keypair=self.wallet.coldkey, era={"period": int(era_period), "current": int(era_block)},
             nonce=int(nonce))
         return SignedBatch(extrinsic_hash=_hex(extrinsic.extrinsic_hash), nonce=int(nonce), era_block=int(era_block),
                            era_period=int(era_period), payload=extrinsic)
 
 
-__all__ = ["POOL_REFUSALS", "SubtensorPayoutChain", "WalletSigner", "ZERO_ACCOUNT", "normalize_event", "outcome",
-           "ss58"]
+class ProxySigner(WalletSigner):
+    """Signs with a payer's key: the wallet of an account that holds a
+    ``Transfer`` proxy on the collector's coldkey. What it signs is
+    ``Proxy.proxy(real: the collector's coldkey, force_proxy_type: Transfer,
+    call: the batch)``: the runtime runs the batch as the collector's coldkey,
+    under that proxy's filter alone (another proxy the payer may hold is not
+    used), and charges the fee and the nonce to the payer."""
+
+    def __init__(self, subtensor, wallet, *, netuid: int, collector_coldkey: str, collector_hotkey: str) -> None:
+        super().__init__(subtensor, wallet, netuid=netuid, collector_hotkey=collector_hotkey)
+        if self.account == collector_coldkey:
+            raise PayoutError("this wallet is the collector's coldkey itself: it signs directly, not as its proxy")
+        self.coldkey = collector_coldkey
+
+    async def _call(self, transfers: Sequence[Transfer]):
+        return await self.subtensor.compose_call("Proxy", "proxy", {
+            "real": self.coldkey, "force_proxy_type": PAYER_PROXY_TYPE, "call": await self._batch(transfers)})
+
+
+__all__ = ["POOL_REFUSALS", "ProxySigner", "SubtensorPayoutChain", "WalletSigner", "ZERO_ACCOUNT", "normalize_event",
+           "outcome", "ss58"]

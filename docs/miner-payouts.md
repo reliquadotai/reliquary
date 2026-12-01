@@ -24,6 +24,7 @@ Each settled period of a collector-rail order owes each hotkey one obligation pe
 ## How you receive it
 
 - The collector sends one `transfer_stake` per coldkey: from the collector's coldkey to the coldkey that owned your hotkey at the end of the period's work. A hotkey sold or swapped later does not move what it earned before.
+- A batch is signed by the collector's coldkey, or by a payer account acting as its proxy (`Proxy.proxy`, proxy type `Transfer`), so that the coldkey can stay offline. Either way the stake leaves the collector's coldkey, and the receipt names the payer.
 - The alpha arrives staked on the collector's hotkey, on this subnet, in your coldkey's name. It is yours: move it to your own hotkey (`btcli stake move`) or unstake it (`btcli stake remove`).
 - If you later unstake part of it, a remainder below the chain's minimum stake is unstaked with it, as for any stake.
 
@@ -39,6 +40,6 @@ To receive: clear the opt-out, or stake once on the collector's hotkey yourself 
 
 ## Receipts
 
-Every executed pass that sends or settles a batch publishes a receipt (JSON) under `reliquary/public/payouts/transfers/<day>/`. An index at `reliquary/public/payouts/index.json` lists every receipt and the hash of every paid batch. A receipt lists each transfer (coldkey, amount, obligation ids), and each batch's extrinsic hash, block, events and fee (in TAO). A batch appears in one receipt; after a crash, it can appear in two, and its id and extrinsic hash identify it.
+Every executed pass that sends or settles a batch publishes a receipt (JSON) under `reliquary/public/payouts/transfers/<day>/`. An index at `reliquary/public/payouts/index.json` lists every receipt and the hash of every paid batch. A receipt lists each transfer (coldkey, amount, obligation ids), and each batch's extrinsic hash, block, events, fee (in TAO) and payer (when a proxy signed). A batch appears in one receipt; after a crash, it can appear in two, and its id and extrinsic hash identify it.
 
-Any transfer can be checked on chain: find that extrinsic's `StakeTransferred` event, whose fields are (origin coldkey, destination coldkey, hotkey, origin netuid, destination netuid, amount). The event's amount is the TAO value of the stake moved, not the alpha: compare the destinations, and read the alpha from the receipt.
+Any transfer can be checked on chain: find that extrinsic's `StakeTransferred` event, whose fields are (origin coldkey, destination coldkey, hotkey, origin netuid, destination netuid, amount). A batch a payer signed is a `Proxy.proxy` extrinsic: its `Proxy.ProxyExecuted` event says `Ok` when the transfers were made. The event's amount is the TAO value of the stake moved, not the alpha: compare the destinations, and read the alpha from the receipt.
