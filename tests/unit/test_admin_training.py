@@ -376,3 +376,81 @@ def test_a_retired_order_takes_no_new_trainer_pod(on):
         "executor_id": "pod-1", "token_sha256": "a" * 64, "model_id": "m", "model_revision": "r" * 40,
         "expires_at": 4_000_000_000, "scope": "trainer", "task_id": "order-train-t1"})
     assert answer.status_code == 409 and answer.json()["detail"] == "training_not_active"
+
+
+def test_private_training_identity_is_frozen_and_available_to_the_authenticated_trainer(on):
+    from reliquary.shared.private_training_wandb import private_wandb_run_id
+    binding = {"entity": "test-team", "project": "private-training",
+               "run_id": private_wandb_run_id("owned-order", "order-train-t1")}
+    request = _order(order_id="owned-order", wandb=binding)
+    created = on("POST", "/admin/v1/training", request)
+    assert created.status_code == 201, created.text
+    assert created.json()["order"]["order_id"] == "owned-order"
+    assert created.json()["order"]["wandb"] == binding
+    entry = on.registry["entries"]["order-train-t1"]
+    # The controller reads this binding (hotfix/private-wandb-on-121a8dc5 covers rl_async_settings).
+    assert entry.params["training_order"]["order_id"] == "owned-order"
+    assert on("POST", "/admin/v1/training", request).status_code == 200
+    changed = {**binding, "project": "different-private-project"}
+    assert on("POST", "/admin/v1/training", {**request, "wandb": changed}).status_code == 409
+    assert entry.params["training_order"]["wandb"] == binding
+
+
+@pytest.mark.parametrize("extra", [
+    {"order_id": "owned-order"},
+    {"wandb": {"entity": "test-team", "project": "private-training", "run_id": "wrong"}},
+    {"order_id": "owned-order", "wandb": {"entity": "test-team", "project": "private-training", "run_id": "wrong"}},
+    {"order_id": "owned-order", "wandb": {"entity": "test-team", "project": "private-training",
+                                         "run_id": "wrong", "api_key": "not-a-real-key"}},
+])
+def test_private_telemetry_must_name_one_exact_order_and_task_before_creation(on, extra):
+    answer = on("POST", "/admin/v1/training", _order(**extra))
+    assert answer.status_code == 422, answer.text
+    assert "order-train-t1" not in on.registry["entries"]
+
+
+def test_legacy_order_digest_does_not_change_when_optional_telemetry_fields_are_absent():
+    from reliquary.protocol.release_contract import canonical_sha256
+
+    request = training.CreateTraining(**_order())
+    legacy = request.model_dump(mode="json", exclude={"order_id", "wandb", "quote_id", "quote_sha256",
+                                                      "billing_basis", "account"})
+    for env in legacy["environments"]:
+        for key in ("max_new_tokens", "thinking"):
+            if env.get(key, 0) is None:
+                env.pop(key)
+    assert training.order_digest(request) == canonical_sha256(legacy)
+
+
+def test_training_profiles_and_outputs_share_hmac_and_registry_scope(on, monkeypatch):
+    profiles = on("GET", "/admin/v1/training/profiles")
+    assert profiles.status_code == 200
+    assert profiles.json()["capabilities"]["private_training_wandb"] == "reliquary/private-training-wandb/v1"
+    assert profiles.json()["training_task_prefix"] == "order-train-"
+    profile = next(p for p in profiles.json()["profiles"] if p["id"] == PROFILE)
+    assert profile["model"] and len(profile["revision"]) == 40
+    assert "reliquary_dapo_math_v1" in profile["environments"]
+    assert on.client.get("/admin/v1/training/profiles").status_code == 401
+    assert on("POST", "/admin/v1/training", _order()).status_code == 201
+    calls = []
+
+    class Store:
+        def outputs(self, task):
+            calls.append(task)
+            return {"schema": "reliquary/training-outputs/v1", "task_id": task}
+
+        def download(self, task, version, filename, **kwargs):
+            calls.append((task, version, filename))
+            if filename != "config.json":
+                raise KeyError(filename)
+            return {"task_id": task, "checkpoint": version, "filename": filename, "expires_at": 999}
+
+    monkeypatch.setattr("reliquary.shared.training_outputs.TrainingOutputsStore", Store)
+    assert on("GET", "/admin/v1/training/order-train-missing/outputs").status_code == 404
+    assert on("GET", "/admin/v1/training/foreign-task/outputs").status_code == 409
+    assert calls == []
+    assert on("GET", "/admin/v1/training/order-train-t1/outputs").json()["task_id"] == "order-train-t1"
+    path = "/admin/v1/training/order-train-t1/checkpoints/5/files/"
+    assert on("GET", path + "config.json").status_code == 200
+    assert on("GET", path + "absent.json").status_code == 404
+    assert on.client.get(path + "config.json").status_code == 401
