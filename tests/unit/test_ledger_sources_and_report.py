@@ -367,6 +367,59 @@ def test_the_cli_builds_a_report_from_a_directory_without_network(tmp_path):
     assert json.loads(again.output)["pass"] == report["pass"]
 
 
+def test_report_keeps_unbudgeted_earned_work_after_the_reconciliation_window(tmp_path):
+    folder = tmp_path / "archives" / TASK
+    folder.mkdir(parents=True)
+    settled = cp.period_end(WORK) + 300
+    archive = folder / f"{WORK:010d}-{WORK + 1:010d}.json"
+    archive.write_text(json.dumps(_doc({"5A": 0.01}, settled_at=settled)))
+    os.utime(archive, (settled, settled))
+    out = tmp_path / "out"
+    result = CliRunner().invoke(ledger_app, [
+        "report", "--archives", str(folder.parent), "--prices", "none", "--rate", str(E),
+        "--no-pending", "--no-chain", "--history-days", "1", "--as-of", "2026-12-28T12:05:00", "--out", str(out)])
+    assert result.exit_code == 0, result.output
+    report = json.loads((out / "report-2026-12-28.json").read_text())
+    assert report["pass"]["obligations"] == 0
+    assert report["states"]["due"]["obligations"] == 1
+    row = json.loads((out / "obligations-2026-12-28.jsonl").read_text())
+    assert row["state"] == "due" and row["work_period"] == WORK
+
+
+def test_report_counts_an_archive_requeue_once_and_keeps_the_latest_dated_debt_balance(tmp_path):
+    folder = tmp_path / TASK
+    folder.mkdir()
+    settled = cp.period_end(WORK) + 300
+    owed = {"coldkey:example": {"alpha": 0.0000007}}
+    deduction = {"coldkey:example": {"alpha": 0.0000003}}
+    old = _doc({"5A": 0.01}, work_period=WORK - 1, settled_at=settled,
+               debts_by_coldkey=deduction, outstanding_debts_by_coldkey=owed,
+               outstanding_debts_observed_at=settled - 1)
+    old_archive = (WORK - 1, WORK + 3, old)
+    requeued = (WORK - 1, WORK + 2, {**old, "replaces_entry_period": WORK + 3})
+    cleared = (WORK, WORK + 1, _doc({"5A": 0.01}, settled_at=settled,
+                                   outstanding_debts_by_coldkey={}, outstanding_debts_observed_at=settled))
+    legacy = (WORK - 2, WORK + 4, _doc({}, work_period=WORK - 2, settled_at=settled,
+                                      outstanding_debts_by_coldkey=owed))
+    unavailable = (WORK, WORK + 5, _doc({}, pricing="contract", settled_at=settled))
+    for work, entry, doc in (old_archive, requeued, cleared, legacy, unavailable):
+        path = folder / f"{work:010d}-{entry:010d}.json"
+        path.write_text(json.dumps(doc))
+        os.utime(path, (settled, settled))
+    result = CliRunner().invoke(ledger_app, [
+        "report", "--archives", str(tmp_path), "--prices", "none", "--rate", str(E),
+        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", "--json"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["contract_debts"] == {
+        "reported_settlement_deductions": {"alpha": 0.0000003, "pool_share": 0.0},
+        "last_observed_balances": [{"task_id": TASK, "observed_at": settled, "alpha": 0.0, "pool_share": 0.0}],
+        "legacy_balance_archives": 1,
+        "unavailable_balance_archives": 1,
+    }
+    assert report["pass"]["obligations"] == 2
+
+
 def test_the_cli_refuses_bad_settings(tmp_path):
     for args in (["--rate", "lots"], ["--prices", "chain"], ["--pay-at", "25:00"], ["--order-budget", "x"]):
         result = CliRunner().invoke(ledger_app, ["report", "--archives", str(tmp_path), "--no-pending",

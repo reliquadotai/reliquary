@@ -1436,12 +1436,19 @@ def outstanding_debts(state: Mapping, *, job_id: str, emission: float,
 
 
 def outstanding_from_file(path: str | os.PathLike | None, *, job_id: str, emission: float,
-                          coldkey_of: Callable[[str], str | None] | None = None) -> dict:
-    """``outstanding_debts`` of the contracts saved at ``path`` (any process may read them); {} without one."""
-    if path is None or not Path(path).exists():
-        return {}
-    return outstanding_debts(json.loads(Path(path).read_text()), job_id=job_id, emission=emission,
-                             coldkey_of=coldkey_of)
+                          coldkey_of: Callable[[str], str | None] | None = None) -> tuple[dict, float] | None:
+    """Read saved contract debts and the time of the state that recorded them."""
+    if path is None:
+        return None
+    try:
+        with Path(path).open() as handle:
+            state = json.load(handle)
+            observed_at = os.fstat(handle.fileno()).st_mtime
+    except FileNotFoundError:
+        return None
+    if not isinstance(state, Mapping) or not isinstance(state.get("debt"), Mapping):
+        return None
+    return outstanding_debts(state, job_id=job_id, emission=emission, coldkey_of=coldkey_of), observed_at
 
 
 def order_demand(*, job_id: str, market: str | None,

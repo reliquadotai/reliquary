@@ -94,11 +94,12 @@ class CorpusPeriodSettler:
                  full_list_every_seconds: float | None = None, executor=None,
                  ready: Callable[[list[str]], Awaitable[set[str]]] | None = None,
                  max_price: float | None = None, max_input_price: float | None = None,
+                 collector_from: int | None = None,
                  hold: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
                  capped: Callable[[dict, Callable[[float], int]], set[str]] | None = None,
                  operator_of: Callable[[str], str | None] | None = None,
                  emission: float | None = None,
-                 outstanding: Callable[[], Mapping[str, dict]] | None = None,
+                 outstanding: Callable[[], tuple[Mapping[str, dict], float] | None] | None = None,
                  base: bool = False) -> None:
         # A job priced by contract (``outstanding`` given: its contracts' debts not taken yet, per operator) lists
         # in its archives the debts taken from pay per operator (its coldkey) and that balance; ``emission`` (the
@@ -117,6 +118,7 @@ class CorpusPeriodSettler:
         self._max_price = None if max_price is None else float(max_price)
         # Pool share one prompt token may pay, beside it; None: prompts unpaid.
         self._max_input_price = None if max_input_price is None else float(max_input_price)
+        self._collector_from = collector_from
         self._task_id = task_id
         self._job_id = job_id
         self._cap = float(cap)
@@ -316,6 +318,8 @@ class CorpusPeriodSettler:
         if "tokens_by_hotkey" in pending:
             # A pending recorded by an older binary has none: its archive omits the key.
             document["tokens_by_hotkey"] = dict(pending["tokens_by_hotkey"])
+        if "payout_rail" in pending:
+            document["payout_rail"] = pending["payout_rail"]
         if "cap" in pending:
             # The cap this period was paid under: the weight setter pays the
             # archive up to it whatever the registry's cap is by then, so
@@ -330,11 +334,14 @@ class CorpusPeriodSettler:
         if pending.get("input_price") is not None:
             document["max_price_input_per_token"] = pending["input_price"]
             document["input_tokens"] = pending["input_tokens"]
+        if "pricing" in pending:
+            document["pricing"] = pending["pricing"]
         if pending.get("debts"):
             document["debts_by_coldkey"] = self._debts_by_coldkey(pending["debts"])
-        if pending.get("outstanding_debts"):
-            # A balance as of this archive (not a flow): the latest archive's supersedes the earlier ones.
+        if "outstanding_debts" in pending:
             document["outstanding_debts_by_coldkey"] = pending["outstanding_debts"]
+            if "outstanding_debts_observed_at" in pending:
+                document["outstanding_debts_observed_at"] = pending["outstanding_debts_observed_at"]
         return document
 
     def _debts_by_coldkey(self, debts: Mapping[str, float]) -> dict:
@@ -354,14 +361,20 @@ class CorpusPeriodSettler:
 
     def outstanding_debts(self) -> dict | None:
         """A job priced by contract: its debts not taken yet, per operator ({} with none); None for any other."""
-        return None if self._outstanding is None else self._outstanding_now()
+        snapshot = self._outstanding_now() if self._outstanding is not None else None
+        return None if snapshot is None else snapshot[0]
 
-    def _outstanding_now(self) -> dict:
+    def _outstanding_now(self) -> tuple[dict, float] | None:
         try:
-            return dict(self._outstanding() or {})
+            assert self._outstanding is not None
+            snapshot = self._outstanding()
+            if snapshot is None:
+                return None
+            debts, observed_at = snapshot
+            return dict(debts), observed_at
         except Exception:
             logger.exception("corpus task %s: outstanding debts unreadable; left out of this archive", self._task_id)
-            return {}
+            return None
 
     @staticmethod
     def _debts(batch) -> dict[str, float]:
@@ -581,12 +594,17 @@ class CorpusPeriodSettler:
                 "period_tokens": earlier + new_tokens,
                 "period_paid": already + paid, "period_price": uniform}}
             if self._outstanding is not None:
+                state["pending"]["pricing"] = "contract"
                 debts = self._debts(batch)
                 if debts:
                     state["pending"]["debts"] = debts
-                outstanding = self._outstanding_now()
-                if outstanding:
-                    state["pending"]["outstanding_debts"] = outstanding
+                snapshot = self._outstanding_now()
+                if snapshot is not None:
+                    debt_balance, observed_at = snapshot
+                    state["pending"]["outstanding_debts"] = debt_balance
+                    state["pending"]["outstanding_debts_observed_at"] = observed_at
+            if self._collector_from is not None:
+                state["pending"]["payout_rail"] = "collector" if period >= self._collector_from else "native"
             if self._max_price is not None:
                 state["pending"].update(max_price=self._max_price, budget=budget)
             if input_price is not None:

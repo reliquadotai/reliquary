@@ -145,6 +145,9 @@ def test_a_contract_orders_outstanding_debts_come_from_its_contracts_or_their_st
     contracts.lease_ended("A", share(0.1), 1.0)
     owed = contracts.outstanding_debts_by_coldkey()
     assert owed["hotkey:A"]["contracts"] == ["j:A:0"]
-    # In the order control's process: its contracts; in a judge apart: their saved state.
-    assert _contract_outstanding(SimpleNamespace(auction=contracts), entry, "j", None)() == owed
-    assert _contract_outstanding(SimpleNamespace(), entry, "j", None)() == owed
+    # The judge retains the saved state's time rather than dating an older balance again.
+    live, observed_at = _contract_outstanding(SimpleNamespace(auction=contracts), entry, "j", None)()
+    saved, saved_at = _contract_outstanding(SimpleNamespace(), entry, "j", None)()
+    assert live == saved == owed
+    assert saved_at == (tmp_path / "j.json").stat().st_mtime
+    assert saved_at <= observed_at

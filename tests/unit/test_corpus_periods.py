@@ -331,4 +331,3 @@ def test_a_requeued_archive_keeps_the_entry_it_was_first_settled_under():
     # One moved by an older script, which wrote no origin: its replaced entry is the origin.
     legacy = moved_document({"entry_period": 12, "replaces_entry_period": 30}, 12, 11)
     assert legacy["origin_entry_period"] == 30
-

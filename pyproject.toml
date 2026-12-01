@@ -41,7 +41,7 @@ dependencies = [
     # The agentic harness miners and validators share (render, parse, loop): one commit
     # of reliquary-sandbox's harness/ distribution. `agentic_swe.HARNESS_DIGEST` pins
     # the spec it must install; another digest refuses SWE and signed jobs.
-    "reliquary-harness[qwen] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@ab63f37b674de973458c698320f28063544e795b#subdirectory=harness",
+    "reliquary-harness[qwen] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@b973efd757b88f4313b8be83e1de8d8b276641e4#subdirectory=harness",
 ]
 
 [project.optional-dependencies]
@@ -73,10 +73,10 @@ stock = [
 ]
 # Signed-episode sandboxes (plan 3): reliquary-sandbox, public, pinned by one commit.
 sandbox = [
-    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@ab63f37b674de973458c698320f28063544e795b",
+    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@b973efd757b88f4313b8be83e1de8d8b276641e4",
 ]
 sandbox-miner = [
-    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@ab63f37b674de973458c698320f28063544e795b",
+    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@b973efd757b88f4313b8be83e1de8d8b276641e4",
     "reliquary[miner-envs]",
 ]
 # The env packages agentic orders pin (reliquary/miner/env_packages.py: the same list), from git so
@@ -92,7 +92,7 @@ miner-envs = [
     "reliquary-automationbench @ git+https://github.com/reliquadotai/reliquary-environments.git@b404a0bb93b289a44ae242c001148f21982812a7#subdirectory=environments/tool_use/reliquary_automationbench ; python_version == '3.12'",
 ]
 sandbox-test = [
-    "reliquary-sandbox[service] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@ab63f37b674de973458c698320f28063544e795b",
+    "reliquary-sandbox[service] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@b973efd757b88f4313b8be83e1de8d8b276641e4",
 ]
 
 [project.scripts]

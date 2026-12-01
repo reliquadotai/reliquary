@@ -303,6 +303,20 @@ def is_tail_twin(*documents: Mapping | None) -> bool:
     return any(bool((document or {}).get("tail_twin")) for document in documents)
 
 
+class SingleTurnExportRecords:
+    """Hide paid tail twins from the single-turn dataset and its deduplication."""
+
+    def __init__(self, records):
+        self._records = records
+
+    def __getattr__(self, name):
+        return getattr(self._records, name)
+
+    async def read_verdict(self, job_id, submission_id):
+        verdict = await self._records.read_verdict(job_id, submission_id)
+        return None if is_tail_twin(verdict) else verdict
+
+
 async def passing_batches(*, job, records, counts: dict, concurrency: int = READ_CONCURRENCY,
                           window: int = READ_WINDOW,
                           on_verdict: Callable[[str, Mapping], Any] | None = None,

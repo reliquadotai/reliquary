@@ -2581,14 +2581,14 @@ def _contract_outstanding(w, entry, job_id: str, operator_of):
     from reliquary.corpus.token_auction import auction_params, state_path_for
 
     declared = auction_params(getattr(entry, "params", None))
-    emission = 0.0 if declared is None else float(declared.miner_alpha_per_period)
-
-    def outstanding() -> dict:
+    def outstanding() -> tuple[dict, float] | None:
         own = getattr(w, "auction", None)
         if callable(getattr(own, "outstanding_debts_by_coldkey", None)):
-            return own.outstanding_debts_by_coldkey()
-        return outstanding_from_file(state_path_for(job_id), job_id=job_id, emission=emission,
-                                     coldkey_of=operator_of)
+            return own.outstanding_debts_by_coldkey(), time.time()
+        if declared is None:
+            return None
+        return outstanding_from_file(state_path_for(job_id), job_id=job_id,
+                                     emission=float(declared.miner_alpha_per_period), coldkey_of=operator_of)
 
     return outstanding
 
@@ -2605,6 +2605,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
     from reliquary.validator.corpus_miner_status import (
         MinerBook, feed, proof_thresholds, read_recent_windows,
     )
+    from reliquary.shared.task_registry import payout_rail_from
     from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler, oldest_of
     from reliquary.validator.corpus_settlement import SETTLE_FULL_LIST_SECONDS, settler_fed
 
@@ -2632,6 +2633,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         grader.on_voided = w.miners.voided
     w.settler = CorpusPeriodSettler(
         task_id=entry.task_id, job_id=job.job_id, cap=cap, records=records,
+        collector_from=payout_rail_from(entry.params),
         archives=R2PeriodArchives(guard=settle_archives),
         oldest_pending=oldest_of(*pending), ready=grader.ready if grader is not None else None,
         on_settled=on_settled, full_list_every_seconds=SETTLE_FULL_LIST_SECONDS, executor=settle_executor,

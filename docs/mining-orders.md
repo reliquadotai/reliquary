@@ -284,18 +284,18 @@ Each posts the exit once, withdraws the standing offer on the market and prints 
 ### Debts in the period archives
 
 A task priced by contract lists two debt sections in each period archive (orders:
-`reliquary/corpus-periods/...`; RL: `reliquary/rl-async-period/v1`). The schema is **to agree with grizz** before
-the J+2 ledger (#595) reads it; pay itself does not change here.
+`reliquary/corpus-periods/...`; RL: `reliquary/rl-async-period/v1`). The J+2 report displays archive deductions
+and dated balances separately. The J+2 payer holds collector-rail contract obligations under
+`contract_debt_unreconciled` until retained balances and recovery can be verified.
 
-- `debts_by_coldkey`: what was taken from that archive's pay (a flow). `{"coldkey:<ss58>": {"alpha", "task_id",
-  "hotkeys": [...]}}` (orders without the emission: `"share"`, `"unit": "pool_share"`). Sum it over the archives of
-  a work period.
-- `outstanding_debts_by_coldkey`: what is still owed and not taken from pay yet, as of that archive (a balance,
-  never summed: the latest archive's supersedes the earlier ones; nothing in it was taken, so it never double counts
-  the first). Orders: `{"coldkey:<ss58>": {"alpha", "job_id", "hotkeys": [...], "contracts": [<contract id>...]}}`;
-  RL: the same with `"task_id"` and `"job_ids"` (one per env). An order's balance at its end is also in its final
-  status (`GET /corpus/jobs/<job_id>/status`). A debt left there (a miner that never delivers again) is for the J+2
-  ledger to impute on held obligations.
+- `debts_by_coldkey` records lease debits before the settlement cap. The report sums the recorded debits
+  once per archive. A cap can reduce a debit's effect on pay. Rows contain `alpha`, or `share` with unit
+  `pool_share` when the emission rate is unavailable, plus the task and hotkeys.
+- `outstanding_debts_by_coldkey` records the remaining contract balance. The report shows the latest dated
+  observation per task. An empty object with `outstanding_debts_observed_at` records a measured zero.
+  An omitted field leaves the balance unknown. Older balances without a timestamp are counted separately.
+  A job's final status can also carry its last observed balance. Contract archives record their pricing mode
+  even when their balance could not be read.
 
 Auction-priced tasks list neither section.
 

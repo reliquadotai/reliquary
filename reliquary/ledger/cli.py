@@ -119,7 +119,7 @@ def report_command(
                                                                      "flagged for a manual decision"),
     order_budget: list[str] = typer.Option([], "--order-budget", help="TASK=ALPHA: a budget for a whole order "
                                                                       "(repeatable)"),
-    history_days: int = typer.Option(16, "--history-days", help="work days read back from the pass day"),
+    history_days: int = typer.Option(16, "--history-days", help="days of settled shares available for chain reconciliation"),
     chain: bool = typer.Option(True, "--chain/--no-chain", help="reconcile with the chain's miner incentive"),
     network: str = typer.Option("archive", "--network", help="the chain endpoint for historical reads"),
     netuid: int = typer.Option(81, "--netuid"),
@@ -190,18 +190,18 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
         pending_from_archives,
     )
     from reliquary.ledger.reconcile import reconcile
-    from reliquary.ledger.report import daily_report
+    from reliquary.ledger.report import contract_debt_summary, daily_report
     from reliquary.validator import corpus_periods as cp
 
     first_work = cp.period_of(day_start(pay_day - timedelta(days=history_days)))
     source = sources.BucketArchives() if archives == "r2" else sources.DirectoryArchives(archives)
-    # Recent work, work settled recently (late parts of older work), and the whole history of any order
-    # with a budget: a budget bounds an order only over all of it.
-    refs = [ref for ref in await source.refs(work_from=first_work, full_tasks=budgets)
+    # This read-only ledger has no payment journal. Every earned obligation still belongs
+    # in its history, even after its pass; the chain comparison alone has a lookback.
+    refs = [ref for ref in await source.refs(work_from=0)
             if ref.settled_at is None or ref.settled_at <= now]
     used = {"archives": archives if archives == "r2" else "directory", "archives_read": len(refs),
-            "first_work_period": first_work, "history_days": history_days, "prices": prices,
-            "full_history_tasks": sorted(budgets)}
+            "first_work_period": 0, "history_days": history_days, "prices": prices,
+            "reconciliation_first_entry": first_work, "full_history_tasks": sorted({ref.task_id for ref in refs})}
 
     ceilings, pay_ceilings, floored, collector_tasks = {}, {}, [], []
     pending_items, pricing = [], {}
@@ -260,7 +260,9 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
                 meta["commit_reveal_period"] if meta["commit_reveal"] else 0)
             fixed_shares, activation, cuts, fixed_note = await fixed_share_terms(
                 refs, start=start, end=end, overflow_dir=overflow_dir)
-            reconciliation = reconcile([*ledger.shares, *fixed_shares], epochs, start=start, end=end,
+            recent_shares = (row for shares in (ledger.shares, fixed_shares) for row in shares
+                             if row[1] >= first_work)
+            reconciliation = reconcile(recent_shares, epochs, start=start, end=end,
                                        lag_epochs=lag, tolerance=tolerance, min_alpha=min_alpha,
                                        earliest_entry=first_work, exclude_tasks=collector_tasks,
                                        exclude_hotkeys=[collector_hotkey] if collector_hotkey else [],
@@ -275,6 +277,8 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
     report = daily_report(ledger, now=now, pay_day=pay_day, terms=terms, rates=policy, pending=pending_items,
                           reconciliation=reconciliation, sources=used, floored_tasks=floored,
                           collector_tasks=collector_tasks)
+    if debts := contract_debt_summary(refs):
+        report["contract_debts"] = debts
     return report, ledger
 
 
@@ -451,14 +455,17 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
     from reliquary.ledger import sources
     from reliquary.ledger.obligations import RATE_FROZEN, RatePolicy, build_ledger, day_start
     from reliquary.ledger.payout import Journal, PayoutConfig, incomplete_receipt, run_pass, write_receipt
+    from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
     from reliquary.validator import corpus_periods as cp
 
     first_work = cp.period_of(day_start(pay_day - timedelta(days=history_days)))
     ceilings, pay_ceilings, rails, registry_present = {}, {}, {}, None
+    contract_tasks: set[str] = set()
     if prices == "registry":
         view = await sources.read_registry_ceilings()
         ceilings, pay_ceilings = view.ceilings, view.pay_ceilings
         rails, registry_present = dict(view.collector_from), view.present
+        contract_tasks.update(view.contract_tasks)
     rails.update({str(task): 0 for task in assume_collector if str(task) not in rails})
     source = sources.BucketArchives() if archives == "r2" else sources.DirectoryArchives(archives)
     refs = [ref for ref in await source.refs(work_from=first_work, full_tasks=rails)
@@ -467,6 +474,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         jobs = {str(ref.document.get("job_id") or ref.task_id): ref.task_id for ref in refs}
         by_job = await asyncio.to_thread(sources.api_ceilings, api or sources.DEFAULT_API, list(jobs))
         ceilings = {jobs[job]: found for job, found in by_job.items()}
+    contract_tasks.update(ref.task_id for ref in refs if ref.document.get("pricing") == "contract"
+                          or SETTLEMENT_DEBTS in ref.document or OUTSTANDING_DEBTS in ref.document)
     # The rate frozen in each order's ceiling, and no fallback: an archive priced under no known ceiling owes
     # nothing the payer may pay (an anomaly), and the payer holds anything not valued at its frozen rate.
     policy = RatePolicy(mode=RATE_FROZEN)
@@ -484,7 +493,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                                  collector_hotkey=collector_hotkey) if execute else None)
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
-                                     collector_tasks=rails, pass_day=pay_day, terms=terms, now=now,
+                                     collector_tasks=rails, contract_tasks=contract_tasks,
+                                     pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds)
         except (Exception, asyncio.CancelledError) as exc:

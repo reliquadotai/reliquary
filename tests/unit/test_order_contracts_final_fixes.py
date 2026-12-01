@@ -2,6 +2,7 @@
 commitment, coldkey caps over a market, distinct-operator twins, the sealed own view and the outstanding debts."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -407,3 +408,13 @@ def test_free_slots_are_shared_not_owed_by_each_contract():
     ops = standing._read()["ops"]
     owed = sum(ops.get(op, {}).get("c", 0.0) for op in ("hotkey:A", "hotkey:B"))
     assert owed == pytest.approx(2 * rate * PACE_SECONDS)
+
+
+def test_saved_debt_snapshot_keeps_the_states_timestamp(tmp_path):
+    state = tmp_path / "saved.json"
+    assert oc.outstanding_from_file(state, job_id="order", emission=1000) is None
+    state.write_text('{}')
+    assert oc.outstanding_from_file(state, job_id="order", emission=1000) is None
+    state.write_text('{"debt":{}}')
+    os.utime(state, (100, 100))
+    assert oc.outstanding_from_file(state, job_id="order", emission=1000) == ({}, 100)

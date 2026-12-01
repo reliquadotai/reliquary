@@ -4,7 +4,7 @@ agentic-customer-envs.md, "Qualification for an agentic version").
 ``LocalGatewayEpisodes.run(image, declared, script)`` serves the one task on reliquary-sandbox's own local gateway
 (the real app, grader and signing; boxes on this host's Docker under runsc) as a gateway serves it in production,
 the version's files written as a qualified version's would be, and plays the example as the agent: its ``script``
-in one ``bash`` call, then finish. The score is the signed final record's reward. A run that ends ``aborted`` (or
+(one ``bash`` call, or one per command of a list), then finish. The score is the signed final record's reward. A run that ends ``aborted`` (or
 any failure of ours) raises ``RewardInfrastructureError``: qualification retries it, never bills it.
 
 The gateway entry reads its versions from ``RELIQUARY_SANDBOX_EPISODE_CUSTOMER_DIR``, a process-wide setting: runs
@@ -44,14 +44,19 @@ def write_version(root: Path, env_id: str, image: str | None, tasks: list[dict])
     return f"{env.account}/{env.name}@{env.sha256}"
 
 
+EARNED = ("box_failed", "budget_exhausted", "expired")
+"""Final statuses the example's own script caused: its box failed under it, or it ran past the session's
+budgets or lifetime (a reference too long for the task's declared limits). A 0 it earned, not ours."""
+
+
 def score_of(final: dict) -> ScoreResult:
-    """The example's score from the signed final record: graded is its reward; the box failing under the agent's
-    script is a 0 the example earned; anything else is ours."""
+    """The example's score from the signed final record: graded is its reward; an ``EARNED`` status is a 0 the
+    example earned; anything else is ours."""
     status = final.get("status")
     if status == "graded" and isinstance(final.get("reward"), float):
         return ScoreResult(final["reward"])
-    if status == "box_failed":
-        return ScoreResult(0.0, "box_failed")
+    if status in EARNED:
+        return ScoreResult(0.0, f"{status}: {final.get('reason') or ''}".rstrip(": ")[:200])
     raise RewardInfrastructureError(f"episode_{status}: {final.get('reason') or final.get('detail') or ''}"[:300])
 
 
@@ -75,8 +80,10 @@ class LocalGatewayEpisodes:
         self._run_episode = run_episode or self._run_on_local_gateway
         self._options = gateway_options
 
-    def run(self, image: str, declared: dict, script: str, *, env_id: str) -> ScoreResult:
+    def run(self, image: str, declared: dict, script: str | list[str], *, env_id: str) -> ScoreResult:
         self._pull(image)
+        if declared.get("verifier_image"):  # a Harbor task grading in an image of its own
+            self._pull(declared["verifier_image"])
         with _RUN_LOCK, tempfile.TemporaryDirectory(prefix="customer-episode-", dir=self._workdir) as tmp:
             root = Path(tmp) / "versions"
             split = write_version(root, env_id, None if declared.get("format") == "harbor" else image,
@@ -98,16 +105,24 @@ class LocalGatewayEpisodes:
         return score_of(final)
 
     @staticmethod
-    def _run_on_local_gateway(workdir: Path, *, split: str, image: str, script: str, options: dict) -> dict:
+    def _run_on_local_gateway(workdir: Path, *, split: str, image: str, script: str | list[str],
+                              options: dict) -> dict:
         import asyncio
 
         from reliquary_sandbox_service.episodes.local_gateway import local_gateway, run_scripted_episode
 
+        from reliquary_sandbox.episode_client import EpisodeClosed
+
         with local_gateway(workdir, envs={CUSTOMER_GATEWAY_ENV: GATEWAY_ENTRY}, images=[image],
                            **options) as gateway:
-            episode = asyncio.run(run_scripted_episode(
-                gateway, env=CUSTOMER_GATEWAY_ENV, split=split, index=0,
-                calls=[("bash", {"command": script})]))
+            try:
+                episode = asyncio.run(run_scripted_episode(
+                    gateway, env=CUSTOMER_GATEWAY_ENV, split=split, index=0,
+                    calls=[("bash", {"command": c}) for c in ([script] if isinstance(script, str) else script)]))
+            except EpisodeClosed as closed:  # ended before the script did: its signed final record says why
+                if closed.final is None:
+                    raise
+                return dict(closed.final.get("body") or closed.final)
         return dict(episode.final)
 
 

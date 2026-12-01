@@ -53,7 +53,7 @@ NOTE = (
     "the weights through an EMA over about 6 periods and is paid through Yuma consensus, so "
     "what a hotkey receives also depends on the other validators' weights and on when the "
     "period settles (settlement_lag_seconds). Alpha amounts use miner_alpha_per_period; no "
-    "fiat conversion is made."
+    "fiat conversion is made. Historical alpha estimates use the current miner emission rate."
 )
 
 

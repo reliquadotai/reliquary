@@ -63,9 +63,9 @@ def verdict(sid, hotkey, tokens, received, passed=True):
             "passed": passed, "received_at": received, "audited_at": received + 9000}
 
 
-def settler(records, archives, now, oldest=None, cap=0.1):
+def settler(records, archives, now, oldest=None, cap=0.1, collector_from=None):
     return CorpusPeriodSettler(task_id="eval-x", job_id="eval-x", cap=cap, records=records,
-                               archives=archives, oldest_pending=lambda: oldest,
+                               archives=archives, oldest_pending=lambda: oldest, collector_from=collector_from,
                                genesis=lambda: GENESIS, clock=lambda: now)
 
 
@@ -146,6 +146,17 @@ def test_a_crash_after_choosing_pays_once():
     # at 16 instead, whole, rather than at 10 with most of its pay decayed away.
     assert asyncio.run(settler(records, archives, at(15)).settle_once()) == 2
     assert set(archives.docs) == {(2, 16)} and records.state["pending"] is None
+
+
+@pytest.mark.parametrize(("start", "expected"), [(None, None), (2, "collector"), (3, "native")])
+def test_period_rail_survives_a_publication_restart(start, expected):
+    records, archives = Records(), Archives(fail_once=True)
+    records.verdicts = {"a": verdict("a", "a", 10, at(2))}
+    with pytest.raises(ConnectionError):
+        asyncio.run(settler(records, archives, at(9), collector_from=start).settle_once())
+    assert records.state["pending"].get("payout_rail") == expected
+    asyncio.run(settler(records, archives, at(15)).settle_once())
+    assert archives.docs[(2, 16)].get("payout_rail") == expected
 
 
 def test_a_crash_after_the_write_does_not_write_again():
@@ -309,7 +320,7 @@ def test_archive_keys_sort_and_parse():
 
 
 def _debt_settler(records, archives, **kw):
-    kw.setdefault("outstanding", lambda: {})          # a job priced by contract
+    kw.setdefault("outstanding", lambda: ({}, at(9)))          # a job priced by contract
     return CorpusPeriodSettler(task_id="eval-x", job_id="eval-x", cap=0.1, records=records, archives=archives,
                                oldest_pending=lambda: None, genesis=lambda: GENESIS, clock=lambda: at(9), **kw)
 
@@ -338,11 +349,21 @@ def test_archive_lists_pool_share_without_an_emission():
         "hotkey:h1": {"share": pytest.approx(0.01), "unit": "pool_share", "task_id": "eval-x", "hotkeys": ["h1"]}}
 
 
-def test_archive_without_debts_has_no_section():
+@pytest.mark.parametrize("observed", [{}, None])
+def test_archive_distinguishes_zero_debt_from_an_unavailable_balance(observed):
     records, archives = Records(), Archives()
     records.verdicts = {"a": _leased("a", "h1", 100, 0.0), "b": verdict("b", "h2", 50, at(3))}
-    asyncio.run(_debt_settler(records, archives, emission=1000.0).settle_once())
-    assert "debts_by_coldkey" not in next(iter(archives.docs.values()))
+    snapshot = None if observed is None else (observed, at(8))
+    asyncio.run(_debt_settler(records, archives, emission=1000.0, outstanding=lambda: snapshot).settle_once())
+    doc = next(iter(archives.docs.values()))
+    assert "debts_by_coldkey" not in doc
+    assert doc["pricing"] == "contract"
+    if observed is None:
+        assert "outstanding_debts_by_coldkey" not in doc
+        assert "outstanding_debts_observed_at" not in doc
+    else:
+        assert doc["outstanding_debts_by_coldkey"] == {}
+        assert doc["outstanding_debts_observed_at"] == at(8)
 
 
 def test_an_auction_job_archive_lists_no_debts():
@@ -358,7 +379,7 @@ def test_archive_lists_outstanding_debts_apart_from_debts_taken():
     records.verdicts = {"a": _leased("a", "h1", 100, 0.01)}
     owed = {"coldkey:ck": {"alpha": 7.0, "job_id": "eval-x", "hotkeys": ["h9"], "contracts": ["eval-x:h9:0"]}}
     asyncio.run(_debt_settler(records, archives, emission=1000.0, operator_of={"h1": "ck"}.get,
-                              outstanding=lambda: owed).settle_once())
+                              outstanding=lambda: (owed, at(8))).settle_once())
     doc = next(iter(archives.docs.values()))
     assert doc["outstanding_debts_by_coldkey"] == owed
     assert doc["debts_by_coldkey"] == {"coldkey:ck": {"alpha": pytest.approx(10.0), "task_id": "eval-x",

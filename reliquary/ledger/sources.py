@@ -176,21 +176,26 @@ class RegistryView:
     collector_from: dict[str, int] = field(default_factory=dict)
     # Whether the registry object was there at all (absent reads as no task).
     present: bool = True
+    contract_tasks: tuple[str, ...] = ()
 
 
 def registry_ceilings(declared: Mapping) -> RegistryView:
     """The ``RegistryView`` of the registry's entries."""
+    from reliquary.corpus.token_auction import PRICING_CONTRACT
     from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail, payout_rail_from
 
     ceilings: dict[str, list[Ceiling]] = {}
     pay_ceilings: dict[str, float] = {}
     floored: list[str] = []
     collector: list[str] = []
+    contracts: list[str] = []
     collector_from: dict[str, int] = {}
     for task_id, entry in (declared or {}).items():
         params = getattr(entry, "params", None)
         if not isinstance(params, Mapping) or not cp.is_period_task(entry):
             continue
+        if params.get("pricing") == PRICING_CONTRACT:
+            contracts.append(str(task_id))
         view = cp.price_view(params)
         if view is not None and view.get("miner_alpha_per_period") is not None:
             pricing = PRICING_AUCTION if params.get("pricing") == PRICING_AUCTION else PRICING_FIXED
@@ -205,7 +210,7 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
             collector_from[str(task_id)] = int(payout_rail_from(params))
     return RegistryView(ceilings=ceilings, pay_ceilings=pay_ceilings, floored=sorted(floored),
                         collector_tasks=sorted(collector), collector_from=collector_from,
-                        present=bool(declared))
+                        present=bool(declared), contract_tasks=tuple(sorted(contracts)))
 
 
 async def read_registry_ceilings(**client_kwargs) -> RegistryView:
