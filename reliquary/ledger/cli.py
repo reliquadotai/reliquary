@@ -346,7 +346,9 @@ def pay_command(
                                                                          "stake moves on it"),
     journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal", help="the payer's one journal (SQLite); keep it, "
                                                                     "and back it up: it is what was paid"),
-    receipts: Path = typer.Option(DEFAULT_RECEIPTS, "--receipts", help="directory each pass's receipt is written to"),
+    receipts: Path = typer.Option(DEFAULT_RECEIPTS, "--receipts", help="directory each pass's receipt is written to; "
+                                                                       "a pass stops while one of them lists a paid "
+                                                                       "batch the published index does not"),
     pay_day: str = typer.Option(None, "--pay-day", help="dry run only: UTC day of the pass; default: the last "
                                                         "pass at or before now"),
     as_of: str = typer.Option(None, "--as-of", help="dry run only: ISO time the pass is seen at; default: now"),
@@ -392,7 +394,8 @@ def pay_command(
 
     Only tasks on the collector rail (payout_rail: collector in the registry) are ever paid, from the rail's
     first work period on, at their frozen rate. An execution pays at the approved terms only, at the clock's
-    time, from the bucket's archives, and only once the journal is initialised (journal-init)."""
+    time, from the bucket's archives, only once the journal is initialised (journal-init), and only once every
+    earlier executed receipt that paid is published (publish --execute)."""
     from reliquary.ledger.obligations import RAO_PER_ALPHA, PayTerms, pass_day
 
     if prices not in ("registry", "api", "none"):
@@ -493,6 +496,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         chain = _payout_chain(subtensor, netuid=netuid, collector_coldkey=collector_coldkey,
                               collector_hotkey=collector_hotkey)
         journal = Journal(journal_path, read_only=not execute)
+        unpublished = await unpublished_paid_batches(receipts, strict=execute)
         signer = (_wallet_signer(subtensor, wallet_name=wallet_name, wallet_path=wallet_path, netuid=netuid,
                                  collector_hotkey=collector_hotkey) if execute else None)
         try:
@@ -500,7 +504,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                                      collector_tasks=rails, contract_tasks=contract_tasks,
                                      pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
-                                     confirm_plan=confirm_plan, wait_seconds=wait_seconds)
+                                     confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished)
         except (Exception, asyncio.CancelledError) as exc:
             # Whatever the journal settled before the error goes in a receipt now, marked incomplete.
             if execute:
@@ -525,6 +529,25 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
 
         await close_subtensor(subtensor)
     return receipt, path
+
+
+async def unpublished_paid_batches(receipts: Path, *, strict: bool) -> list[str] | None:
+    """The paid batches the executed receipts in ``receipts`` list and the
+    bucket's public index does not. ``strict`` (an execution): an index that
+    cannot be read raises; otherwise (a dry run, possibly without the bucket)
+    None, not checked."""
+    from reliquary.ledger.receipts import local_paid_hashes, published_batches
+
+    local = local_paid_hashes(receipts)
+    if not local:
+        return []
+    try:
+        published = await published_batches()
+    except Exception:
+        if strict:
+            raise
+        return None
+    return sorted(local - published)
 
 
 @ledger_app.command("journal-init")
@@ -759,4 +782,5 @@ def _load_first_seen(path: Path | None) -> dict[str, float]:
     return {str(k): float(v) for k, v in json.loads(path.read_text()).items()}
 
 
-__all__ = ["collect_journal_init", "collect_payout", "collect_report", "ledger_app", "render_payout"]
+__all__ = ["collect_journal_init", "collect_payout", "collect_report", "ledger_app", "render_payout",
+           "unpublished_paid_batches"]
