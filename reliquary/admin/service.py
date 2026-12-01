@@ -493,7 +493,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                      upload_tokenizer=None, subnet_pool=None, tao_usd=None,
                      sandbox_machine_prefix: str | None = None, sandbox_machines=None,
                      order_sessions=None, training_runtime_store=None, rl_spend_reader=None,
-                     pod_checkpoint_store=None, training_outputs_store=None) -> FastAPI:
+                     pod_checkpoint_store=None, training_outputs_store=None, customer_envs=None) -> FastAPI:
     """The admin app. ``deliveries`` is the platform bucket's sink (None turns
     the export and grade routes off); ``records`` the subnet's record store;
     ``eval_store`` the subnet bucket holding the eval sets' grading files; ``order_sessions``
@@ -586,6 +586,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=401, detail=refusal)
 
     router = APIRouter(prefix="/admin/v1", dependencies=[Depends(signed)])
+    # Hotfix overlay: the customer env index (catalog versions) on this admin, without the order paths of main.
+    from reliquary.customer_env import admin as customer_env_admin
+
+    customer_envs_served = customer_envs if customer_envs is not None else customer_env_admin.from_environment()
 
     def in_scope(name: str) -> None:
         if not name.startswith(task_prefix):
@@ -2184,6 +2188,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         except Exception as exc:
             logger.warning("upload %s could not be ingested", body.object_key, exc_info=True)
             raise HTTPException(status_code=503, detail="upload_unavailable") from exc
+
+    customer_env_admin.add_routes(router, customer_envs_served, deliveries=deliveries, eval_store=eval_store,
+                                  load_tokenizer=upload_tokenizer)
 
     @router.get("/architectures")
     async def architectures() -> dict:
