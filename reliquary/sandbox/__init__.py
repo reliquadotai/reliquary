@@ -14,16 +14,18 @@ from collections.abc import Mapping
 SANDBOX_DISTRIBUTION = "reliquary-sandbox"
 # The reliquary-sandbox commit this build verifies and drives. A job's contract pins
 # its own (`episode.sandbox.sandbox_commit`); both must agree.
-SANDBOX_COMMIT = "b973efd757b88f4313b8be83e1de8d8b276641e4"  # d2cef97 + Harbor health checks
+SANDBOX_COMMIT = "ea5654fe57a8a02294454102d5ca60ac7d1ae986"  # b973efd + Harbor health checks of zero retries, the guarded egress profile
 # Earlier releases this one serves identically: the same option digests, bridged env
 # identities and task fingerprints for every task without a network or sidecars (d680d5e
 # changes only the harness/ distribution of 7743b57; 68e819a adds only the customer entry and
 # the approval of its images, ab63f37 its Harbor tasks, d2cef97 a task's optional grading image,
 # Harbor's verifier modes and network plan, and the local gateway's budgets; d2cef97's successor a Harbor
-# task's optional health check). A job pinning one
+# task's optional health check, and its successor a health check of zero retries, the egress profile
+# packages-guarded and Hugging Face on packages). A job pinning one
 # keeps running across the release, and an install still at one is accepted.
 COMPATIBLE_SANDBOX_COMMITS = frozenset({
     SANDBOX_COMMIT,
+    "b973efd757b88f4313b8be83e1de8d8b276641e4",
     "d2cef979fcc991d5978d94230003dfef926cae0c",
     "ab63f37b674de973458c698320f28063544e795b",
     "68e819a6caba5c3246d9db8a79aacfc8ab8dad52",
