@@ -6,7 +6,9 @@ as declarations), then plays its sample on its own gateway as ``harbor_qualify``
 The admin trusts the builder's episodes (they ran on our machine, signed by our admin secret) but checks everything
 it can before the version is orderable:
 
-* the declarations read as Harbor lines, and the version is the sha256 of ``tasks.jsonl``;
+* the declarations read as Harbor lines, and the version is the sha256 of ``tasks.jsonl``: the builder writes it
+  to the subnet bucket first, at the version's own key (the admin's request bodies are small), and the admin reads
+  it back there;
 * every image a task names (and its verifier's) is one of our mirrored images, present in the registry;
 * the report covers sampled tasks of this version only, and at least ``PASS_RATE`` of it passed: a verified
   version's passing rows graded their reference 1 and an idle agent 0, an unverified one's (a dataset without
@@ -17,7 +19,8 @@ The sampled tasks that failed are listed in the record (``prompt_set.excluded``)
 verified version serves evaluations; an unverified one is listed but not orderable until agentic RL serves it
 (``uses`` empty, ``prompt_set.verified`` false).
 
-    python -m reliquary.customer_env.catalog_import <out dir> --dataset owner/name [--license X] --admin-url URL
+    python -m reliquary.customer_env.catalog_import <out dir> --dataset owner/name --license X --admin-url URL
+    (the subnet bucket's credentials as for ``eval.storage.SubnetEvalStore``)
 """
 from __future__ import annotations
 
@@ -54,7 +57,7 @@ class CatalogVersion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account: str = Field(default=CATALOG_ACCOUNT, min_length=1, max_length=128)
     name: str = Field(min_length=1, max_length=63)
-    tasks_jsonl: str = Field(min_length=1, max_length=256 * 1024 * 1024)
+    tasks_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     report: list[dict[str, Any]] = Field(min_length=1, max_length=200)
     verified: bool
     license: str = Field(min_length=1, max_length=100)
@@ -102,11 +105,20 @@ def _reason(row: dict, verified: bool) -> str:
 
 def register(registry: Registry, store, body: CatalogVersion, *, image_exists: Callable[[str], bool]) -> Record:
     """Checks the version and registers it qualified, public and listed (idempotent: a version already there is
-    returned as it is). ``store.create_bytes(key, body)`` writes the subnet bucket; CatalogRefused when the
-    version cannot be registered."""
+    returned as it is). ``store`` is the subnet bucket (``get_bytes``, ``create_bytes``), where the builder wrote the
+    version's ``tasks.jsonl``; CatalogRefused when the version cannot be registered."""
     from reliquary.customer_env.package import PackageInvalid, _license, _source
 
-    data = body.tasks_jsonl.encode()
+    version = make_env_id(body.account, body.name, body.tasks_sha256)
+    existing = registry.get(str(version))
+    if existing is not None and existing.status == "qualified":
+        return existing
+    key = subnet_key(version, "tasks.jsonl")
+    data = store.get_bytes(key)
+    if data is None:
+        raise CatalogRefused(f"write tasks.jsonl to the subnet bucket at {key} first")
+    if hashlib.sha256(data).hexdigest() != body.tasks_sha256:
+        raise CatalogRefused(f"{key} does not hash to the version's sha256")
     try:
         tasks = read_declarations(data)
         license_, source = _license(body.license, "license"), _source(body.source)
@@ -114,11 +126,7 @@ def register(registry: Registry, store, body: CatalogVersion, *, image_exists: C
         raise CatalogRefused(str(exc)[:500]) from None
     if any(t.get("format") != "harbor" for t in tasks):
         raise CatalogRefused("a catalog version holds Harbor declarations only")
-    sha = hashlib.sha256(data).hexdigest()
-    version = make_env_id(body.account, body.name, sha)
-    existing = registry.get(str(version))
-    if existing is not None and existing.status == "qualified":
-        return existing
+    sha = body.tasks_sha256
     images = images_of(tasks)
     foreign = sorted(i for i in images if not i.startswith(HARBOR_IMAGE_PREFIX) or not _DIGEST.fullmatch(i))
     if foreign:
@@ -128,7 +136,6 @@ def register(registry: Registry, store, body: CatalogVersion, *, image_exists: C
         raise CatalogRefused(f"{len(missing)} of {len(images)} images are not in our registry: {missing[:3]}")
     report, excluded = _checked_report(body.report, {t["key"] for t in tasks}, body.verified)
 
-    store.create_bytes(subnet_key(version, "tasks.jsonl"), data)
     if existing is None:
         registry.submit(version, f"catalog-imports/{body.account}/{body.name}/{sha}")
     registry.update(
@@ -160,6 +167,15 @@ def registry_image_exists(base_url: str, user: str | None, password: str | None,
     return exists
 
 
+def upload_tasks(store, version, data: bytes) -> str:
+    """Writes a version's ``tasks.jsonl`` to the subnet bucket (async ``create_bytes``, create-only) at its key."""
+    import asyncio
+
+    key = subnet_key(version, "tasks.jsonl")
+    asyncio.run(store.create_bytes(key, data))
+    return key
+
+
 def report_of(out: Path) -> tuple[list[dict], bool]:
     """The builder's per-task results (``one/<key>.json``) as a report, and whether the version is verified."""
     rows = [json.loads(p.read_text()) for p in sorted((out / "one").glob("*.json"))]
@@ -173,6 +189,7 @@ def report_of(out: Path) -> tuple[list[dict], bool]:
 
 def main(argv: list[str] | None = None) -> int:  # pragma: no cover - the builder's command
     from reliquary.eval.operator import AdminClient
+    from reliquary.eval.storage import SubnetEvalStore
 
     parser = argparse.ArgumentParser(prog="python -m reliquary.customer_env.catalog_import", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -188,8 +205,11 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - the builde
     report, verified = report_of(ns.out)
     source = {"hub": "huggingface", "owner": owner, "name": dataset, "url": f"https://huggingface.co/datasets/{ns.dataset}",
               "license": ns.license, **({"revision": ns.revision} if ns.revision else {})}
-    body = {"name": name, "tasks_jsonl": (ns.out / "declarations.jsonl").read_text(), "report": report,
+    body = {"name": name, "report": report,
             "verified": verified, "license": ns.license, "source": source}
+    data = (ns.out / "declarations.jsonl").read_bytes()
+    body["tasks_sha256"] = hashlib.sha256(data).hexdigest()
+    upload_tasks(SubnetEvalStore(), make_env_id(CATALOG_ACCOUNT, name, body["tasks_sha256"]), data)
     secret = os.environ["RELIQUARY_ADMIN_SECRET"].encode()
     answer = AdminClient(ns.admin_url, secret, timeout=600).json("POST", "/admin/v1/customer-envs/catalog-versions", body)
     print(json.dumps({k: answer.get(k) for k in ("env_id", "status", "uses", "public", "listed")}))
@@ -201,4 +221,4 @@ if __name__ == "__main__":  # pragma: no cover
 
 
 __all__ = ["CATALOG_ACCOUNT", "CatalogRefused", "CatalogVersion", "images_of", "register", "registry_image_exists",
-           "report_of"]
+           "report_of", "upload_tasks"]

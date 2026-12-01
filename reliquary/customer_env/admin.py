@@ -97,6 +97,9 @@ class _SyncStore:
         create = getattr(self._store, "create_bytes", None) or self._store.put_bytes
         return asyncio.run_coroutine_threadsafe(create(key, body), self._loop).result(300)
 
+    def get_bytes(self, key: str) -> bytes | None:
+        return asyncio.run_coroutine_threadsafe(self._store.get_bytes(key), self._loop).result(300)
+
 
 @dataclass
 class CustomerEnvs:
