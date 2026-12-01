@@ -18,6 +18,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from reliquary.customer_env import ACCOUNT_RE, NAME_RE, env_id, parse_env_id
+from reliquary.customer_env.catalog_import import CatalogVersion
 from reliquary.customer_env.registry import Registry, resolve
 
 logger = logging.getLogger(__name__)
@@ -110,11 +111,14 @@ class CustomerEnvs:
 def from_environment() -> CustomerEnvs | None:
     """``RELIQUARY_CUSTOMER_ENV_DB``, ``RELIQUARY_BUILDER_URL`` and ``RELIQUARY_REWARD_HOST_URL`` (with the
     client certificate of ``scoring.from_environment``), or None: the routes then answer 503.
-    ``RELIQUARY_REWARD_HOST_EPISODES=1``: the reward host plays agentic examples (``host --episodes``)."""
+    ``RELIQUARY_REWARD_HOST_EPISODES=1``: the reward host plays agentic examples (``host --episodes``).
+    With the database alone, the index serves (catalog versions, reads, visibility) but nothing qualifies here."""
     db, builder_url = os.environ.get("RELIQUARY_CUSTOMER_ENV_DB"), os.environ.get("RELIQUARY_BUILDER_URL")
     reward_url = os.environ.get("RELIQUARY_REWARD_HOST_URL")
-    if not (db and builder_url and reward_url):
+    if not db:
         return None
+    if not (builder_url and reward_url):
+        return CustomerEnvs(Registry(db), None)
     from reliquary.customer_env.host import RemoteBuilder, RemoteEpisodes, RemoteRewardClient
     from reliquary.customer_env.qualify import Qualifier
 
@@ -157,6 +161,8 @@ def add_routes(router: APIRouter, envs: CustomerEnvs | None, *, deliveries, eval
         return envs
 
     def start(env: str) -> None:
+        if envs is None or envs.make_qualifier is None:
+            raise HTTPException(503, "customer_envs_no_builder: versions qualify on a builder and reward host")
         if env in running and not running[env].done():
             return
         loop = asyncio.get_running_loop()
@@ -220,6 +226,29 @@ def add_routes(router: APIRouter, envs: CustomerEnvs | None, *, deliveries, eval
             running[record.env_id] = asyncio.create_task(
                 asyncio.to_thread(qualifier.run, record.env_id, data, dict(body.solutions)))
         return {"env_id": record.env_id, "status": envs_.registry.get(record.env_id).status}
+
+    @router.post("/customer-envs/catalog-versions")
+    async def catalog_version(body: CatalogVersion) -> dict:
+        """A Harbor dataset the builder imported and qualified, registered public and listed for the catalog
+        account (``customer_env.catalog_import``); idempotent on its declarations."""
+        from reliquary.customer_env.catalog_import import CatalogRefused, register, registry_image_exists
+
+        if envs is None:
+            raise HTTPException(503, "customer_envs_unavailable")
+        if eval_store is None:
+            raise HTTPException(503, "subnet_bucket_unavailable")
+        if not ACCOUNT_RE.match(body.account) or not NAME_RE.match(body.name):
+            raise HTTPException(422, "account or name is not of the allowed form")
+        image_exists = registry_image_exists(
+            os.environ.get("RELIQUARY_IMAGE_REGISTRY_URL", "https://registry.reliqua.ai"),
+            os.environ.get("RELIQUARY_IMAGE_REGISTRY_USER"), os.environ.get("RELIQUARY_IMAGE_REGISTRY_PASSWORD"))
+        loop = asyncio.get_running_loop()
+        try:
+            record = await asyncio.to_thread(register, envs.registry, _SyncStore(eval_store, loop), body,
+                                             image_exists=image_exists)
+        except CatalogRefused as exc:
+            raise HTTPException(422, f"catalog_version_refused: {exc}"[:500]) from None
+        return record.view()
 
     @router.get("/customer-envs/accounts/{account}")
     async def for_account(account: str) -> dict:
