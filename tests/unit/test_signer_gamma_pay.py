@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import pytest
 from fastapi.testclient import TestClient
 
-from reliquary.signer.backend import ChainResult, GammaChainState
+from reliquary.signer.backend import GAMMA_REFILL_BLOCKS, ChainResult, GammaChainState
 from reliquary.signer.gamma_pay import (
     DAY_BLOCKS,
     ERA_PERIOD,
@@ -64,6 +64,9 @@ class FakeChain:
     block: int = 1_000_000
     balance: int | None = 500 * GAMMA_RAO
     cap: int | None = None
+    # What the cap allowed at ``bucket_block``, as the chain keeps it. None is a full bucket.
+    bucket: int | None = None
+    bucket_block: int = 1_000_000
     spent: int = 0
     url: str | None = URL
     # land: included. lost: answer lost, never lands. late: answer lost, lands later.
@@ -81,8 +84,17 @@ class FakeChain:
             service_url=self.url,
             balance_rao=self.balance,
             daily_spend_cap_rao=self.cap,
+            spend_allowance_rao=self.allowance(),
             spent_rao=self.spent,
         )
+
+    def allowance(self) -> int | None:
+        """What the cap allows at the current block, by the chain's own rule."""
+        if self.cap is None:
+            return None
+        allowed = self.cap if self.bucket is None else self.bucket
+        refill = self.cap * max(0, self.block - self.bucket_block) // GAMMA_REFILL_BLOCKS
+        return min(self.cap, allowed + refill)
 
     async def gamma_spend(
         self, *, netuid, service, amount_rao, era_period, era_current, on_signed
@@ -91,6 +103,8 @@ class FakeChain:
             dict(netuid=netuid, service=service, amount_rao=amount_rao,
                  era_period=era_period, era_current=era_current)
         )
+        # The chain refuses a spend above the allowance: the payer must never ask for one.
+        assert self.cap is None or amount_rao <= self.allowance()
         if self.behaviour == "unsigned":
             raise ConnectionError("node unreachable")
         if self.behaviour == "silent":
@@ -104,6 +118,8 @@ class FakeChain:
         raise TimeoutError("inclusion response lost")
 
     def apply(self, amount_rao: int) -> None:
+        if self.cap is not None:
+            self.bucket, self.bucket_block = self.allowance() - amount_rao, self.block
         self.balance -= amount_rao
         self.spent += amount_rao
 
@@ -201,10 +217,19 @@ def test_amounts_are_exact_gamma_rao():
 def chain_state(**changes) -> GammaChainState:
     values = dict(
         block_number=1_000_000, block_hash="0x" + "11" * 32, service_url=URL,
-        balance_rao=gamma("500"), daily_spend_cap_rao=None, spent_rao=0,
+        balance_rao=gamma("500"), daily_spend_cap_rao=None, spend_allowance_rao=None,
+        spent_rao=0,
     )
     values.update(changes)
     return GammaChainState(**values)
+
+
+def capped_state(cap: str, allowance: str | None = None) -> GammaChainState:
+    """A deposit with a daily spend cap, and what it allows now (all of it by default)."""
+    return chain_state(
+        daily_spend_cap_rao=gamma(cap),
+        spend_allowance_rao=gamma(cap if allowance is None else allowance),
+    )
 
 
 def test_the_plan_takes_the_smallest_of_every_limit():
@@ -213,8 +238,11 @@ def test_the_plan_takes_the_smallest_of_every_limit():
     assert plan_payment(config(), chain_state(balance_rao=gamma("40")), 0).amount_rao == gamma("40")
     kept = plan_payment(config(keep_rao=gamma("10")), chain_state(balance_rao=gamma("40")), 0)
     assert kept.amount_rao == gamma("30")
-    capped = plan_payment(config(), chain_state(daily_spend_cap_rao=gamma("50")), 0)
-    assert capped.amount_rao == gamma("50")
+    assert plan_payment(config(), capped_state("50"), 0).amount_rao == gamma("50")
+    # The cap is above every limit of the signer, but its bucket allows 25 now.
+    assert plan_payment(config(), capped_state("600", "25"), 0).amount_rao == gamma("25")
+    assert plan_payment(config(), capped_state("600", "1"), 0).amount_rao == gamma("1")
+    assert plan_payment(config(), capped_state("600"), 0).amount_rao == gamma("200")
 
 
 @pytest.mark.parametrize(
@@ -226,8 +254,10 @@ def test_the_plan_takes_the_smallest_of_every_limit():
         (chain_state(balance_rao=gamma("0.5")), 0, "deposit_below_minimum"),
         (chain_state(), gamma("299.5"), "daily_ceiling_reached"),
         (chain_state(), gamma("300"), "daily_ceiling_reached"),
-        (chain_state(daily_spend_cap_rao=0), 0, "daily_ceiling_reached"),
-        (chain_state(daily_spend_cap_rao=gamma("50")), gamma("50"), "daily_ceiling_reached"),
+        (capped_state("0"), 0, "daily_ceiling_reached"),
+        (capped_state("50"), gamma("50"), "daily_ceiling_reached"),
+        (capped_state("600", "0.999999999"), 0, "deposit_cap_reached"),
+        (capped_state("600", "0"), 0, "deposit_cap_reached"),
     ],
 )
 def test_the_plan_pays_nothing_when_a_condition_fails(state, used, reason):
@@ -427,6 +457,23 @@ async def test_the_chain_cap_lowers_the_ceiling(journal):
     assert chain.spend_calls[-1]["amount_rao"] == gamma("50")
     chain.block += 5
     assert await runner.run_once() == "daily_ceiling_reached"
+
+
+async def test_a_payment_fits_what_the_chain_cap_allows_now(journal):
+    # 600 a day on the chain, of which 25 are allowed now: the signer's own limits allow 200.
+    chain = FakeChain(cap=gamma("600"), bucket=gamma("25"))
+    runner = payer(chain, journal)
+    assert await runner.run_once() == "submitted"
+    assert chain.spend_calls[-1]["amount_rao"] == gamma("25")
+    # Five blocks refill 0.41 gamma, below the smallest payment: nothing is signed.
+    chain.block += 5
+    assert await runner.run_once() == "deposit_cap_reached"
+    assert len(chain.spend_calls) == 1
+    # An hour of blocks later the bucket holds 30.41 gamma, and that is what is paid.
+    chain.block += 360
+    assert await runner.run_once() == "submitted"
+    assert chain.spend_calls[-1]["amount_rao"] == gamma("600") * 365 // GAMMA_REFILL_BLOCKS
+    assert chain.spend_calls[-1]["amount_rao"] == 30_416_666_666
 
 
 async def test_the_pinned_service_cannot_change_under_an_open_payment(journal):
@@ -706,7 +753,8 @@ async def test_the_backend_reads_everything_at_one_finalized_block(wallet_backen
     state = await backend.gamma_state(netuid=51, service=SERVICE)
     assert state == GammaChainState(
         block_number=9_625_814, block_hash="0x" + "22" * 32, service_url=URL,
-        balance_rao=432_599_050_926, daily_spend_cap_rao=None, spent_rao=0,
+        balance_rao=432_599_050_926, daily_spend_cap_rao=None, spend_allowance_rao=None,
+        spent_rao=0,
     )
     head = "0x" + "22" * 32
     assert substrate.events == [
@@ -721,16 +769,69 @@ async def test_the_backend_reads_everything_at_one_finalized_block(wallet_backen
     assert (empty.balance_rao, empty.service_url, empty.spent_rao) == (None, None, 0)
 
     substrate.storage.update(
-        GammaDeposits={"coldkey": "5Cold", "balance": 7, "daily_spend_cap": 0},
+        GammaDeposits={
+            "coldkey": "5Cold", "balance": 7, "daily_spend_cap": {"cap": 0, "bucket": (0, 9_625_000)},
+        },
         Services={"url": "0x" + URL.encode().hex()},
     )
-    capped = await backend.gamma_state(netuid=51, service=SERVICE)
-    assert (capped.daily_spend_cap_rao, capped.service_url) == (0, URL)
+    paused = await backend.gamma_state(netuid=51, service=SERVICE)
+    assert (paused.daily_spend_cap_rao, paused.spend_allowance_rao, paused.service_url) == (0, 0, URL)
 
     for broken in ({"balance": "12"}, {"balance": -1}, {"balance": True}, "deposit"):
         substrate.storage["GammaDeposits"] = broken
         with pytest.raises(RuntimeError, match="unreadable"):
             await backend.gamma_state(netuid=51, service=SERVICE)
+
+
+@pytest.mark.parametrize(
+    ("cap", "allowance"),
+    [
+        # A deposit as Finney returns it: 0.25 gamma a day, emptied long ago, refilled since.
+        ({"cap": 250_000_000, "bucket": [0, 9_498_538]}, 250_000_000),
+        # 600 a day with 100 left 720 blocks ago: a tenth of the cap came back.
+        ({"cap": gamma("600"), "bucket": (gamma("100"), 9_625_814 - 720)}, gamma("160")),
+        # Spent in full at this very block, then one block later.
+        ({"cap": gamma("600"), "bucket": (0, 9_625_814)}, 0),
+        ({"cap": gamma("600"), "bucket": (0, 9_625_813)}, 83_333_333),
+        # A bucket never above the cap, and never refilled from a block that is not past.
+        ({"cap": gamma("600"), "bucket": (gamma("600"), 9_000_000)}, gamma("600")),
+        ({"cap": gamma("600"), "bucket": (gamma("7"), 9_625_900)}, gamma("7")),
+        # Values still wrapped by the chain client.
+        ({"cap": FakeScale(gamma("5")), "bucket": FakeScale((FakeScale(gamma("2")), 9_625_814))},
+         gamma("2")),
+    ],
+)
+async def test_the_backend_reads_what_a_daily_spend_cap_allows(wallet_backend, cap, allowance):
+    backend, substrate = wallet_backend
+    substrate.storage["GammaDeposits"] = {"coldkey": "5Cold", "balance": 7, "daily_spend_cap": cap}
+    state = await backend.gamma_state(netuid=51, service=SERVICE)
+    assert state.block_number == 9_625_814
+    assert state.daily_spend_cap_rao == getattr(cap["cap"], "value", cap["cap"])
+    assert state.spend_allowance_rao == allowance
+
+
+@pytest.mark.parametrize(
+    "cap",
+    [
+        600_000_000_000,
+        0,
+        {"cap": 5},
+        {"bucket": (0, 1)},
+        {"cap": 5, "bucket": (1,)},
+        {"cap": 5, "bucket": (1, 2, 3)},
+        {"cap": 5, "bucket": "12"},
+        {"cap": -1, "bucket": (0, 1)},
+        {"cap": True, "bucket": (0, 1)},
+        {"cap": 5, "bucket": (-1, 1)},
+        {"cap": 5, "bucket": (1, "9")},
+        "600",
+    ],
+)
+async def test_the_backend_stops_on_a_cap_it_cannot_read(wallet_backend, cap):
+    backend, substrate = wallet_backend
+    substrate.storage["GammaDeposits"] = {"coldkey": "5Cold", "balance": 7, "daily_spend_cap": cap}
+    with pytest.raises(RuntimeError, match="gamma daily spend cap is unreadable"):
+        await backend.gamma_state(netuid=51, service=SERVICE)
 
 
 async def test_the_backend_signs_a_mortal_spend_with_the_hotkey_and_reports_before_sending(
