@@ -30,7 +30,10 @@ No secret reaches a box: a variable whose whole value is a template (``${HF_TOKE
 literal default (``${X:-value}``); its task qualifies only if it works without it (public data). A template inside a
 longer value is refused.
 
-Refused (``NotServed``, with the reason): a GPU, an environment (or a verifier's) that is a compose file or has a
+A compose environment that is only an egress guard (``_egress_guard``: the one service ``main`` sending hosts to
+nowhere) is served offline.
+
+Refused (``NotServed``, with the reason): a GPU, an environment (or a verifier's) that is another compose file or has a
 health check of its own, tests over the declaration's cap.
 
 ``declaration(task, image)`` is the frozen line, once its image is in our registry; ``harbor_record`` the
@@ -174,6 +177,29 @@ _HEALTHCHECK_DEFAULTS = {"interval_sec": 5.0, "timeout_sec": 30.0, "start_period
                          "start_interval_sec": 5.0, "retries": 3}
 
 
+_SINK = {"0.0.0.0", "127.0.0.1", "::", "::1"}
+
+
+def _egress_guard(compose: Path) -> bool:
+    """Whether a compose file is only an egress guard: the one service ``main`` (the task's own image) whose only
+    setting is ``extra_hosts`` sending hosts to nowhere (Repo2RLEnv blackholes the hosts serving a repo's
+    published fix). Such a task runs offline here, which blocks every host the guard does and more."""
+    import yaml
+
+    try:
+        doc = yaml.safe_load(compose.read_text())
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    services = (doc or {}).get("services") if isinstance(doc, dict) else None
+    if set(doc or {}) - {"services"} or not isinstance(services, dict) or set(services) != {"main"}:
+        return False
+    main = services["main"]
+    if not isinstance(main, dict) or set(main) != {"extra_hosts"} or not isinstance(main["extra_hosts"], list):
+        return False
+    # "host:ip" (the ip may itself hold colons: "host:::1")
+    return all(isinstance(e, str) and ":" in e and e.split(":", 1)[1] in _SINK for e in main["extra_hosts"])
+
+
 def _healthcheck(value) -> dict | None:
     """Harbor's ``HealthcheckConfig`` with its defaults, numbers bounded as the gateway checks them."""
     if value is None:
@@ -257,8 +283,11 @@ def read_task(task_dir: Path) -> HarborTask:
     healthcheck = _healthcheck(environment.get("healthcheck"))
     network = task_network(environment, agent, verifier)
     env_dir = task_dir / "environment"
-    if any((env_dir / name).exists() for name in ("docker-compose.yaml", "docker-compose.yml", "compose.yaml")):
-        raise NotServed("an environment that is a compose file is not served")
+    composes = [env_dir / n for n in ("docker-compose.yaml", "docker-compose.yml", "compose.yaml") if (env_dir / n).exists()]
+    if composes:
+        if not _egress_guard(composes[0]):
+            raise NotServed("an environment that is a compose file is not served")
+        network = None  # the guard blocks hosts the agent must not reach; offline blocks them all
     tests_dir = task_dir / "tests"
     if not (tests_dir / "test.sh").is_file():
         raise NotServed("the task has no tests/test.sh")

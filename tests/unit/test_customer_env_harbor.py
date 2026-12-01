@@ -183,6 +183,32 @@ def test_a_health_check_is_declared_with_harbors_defaults(tmp_path):
     assert plain.healthcheck is None and "healthcheck" not in declaration(plain, 0, line["image"])
 
 
+GUARD = """services:
+  main:
+    extra_hosts:
+      - "pypi.org:0.0.0.0"
+      - "github.com:0.0.0.0"
+      - "files.pythonhosted.org:::"
+"""
+
+
+def test_a_compose_that_only_guards_egress_is_served_offline(tmp_path):
+    online = TOML_BUILT + 'allow_internet = true\n'
+    task = read_task(make_task(tmp_path, "t", online, extra={"environment/docker-compose.yaml": GUARD}))
+    assert task.network is None and task.image.build.endswith("/environment")
+
+
+@pytest.mark.parametrize("compose", [
+    GUARD.replace("0.0.0.0", "10.0.0.5", 1),                      # a host sent somewhere: not a guard
+    GUARD + "  db:\n    image: postgres:16\n",                    # a second service
+    GUARD.replace("    extra_hosts:", "    ports: [\"80:80\"]\n    extra_hosts:"),
+    "services: [oops]\n",
+])
+def test_any_other_compose_is_refused(tmp_path, compose):
+    with pytest.raises(NotServed, match="compose file"):
+        read_task(make_task(tmp_path, "t", TOML_BUILT, extra={"environment/docker-compose.yaml": compose}))
+
+
 def test_a_task_without_tests_or_image_is_refused(tmp_path):
     task = make_task(tmp_path, "no-image", TOML_BUILT, dockerfile=None)
     with pytest.raises(NotServed, match="names no image"):
