@@ -827,12 +827,6 @@ def test_the_dump_is_not_counted_as_training_time(tmp_path, monkeypatch):
     fake_wandb = MagicMock()
     monkeypatch.setitem(__import__("sys").modules, "wandb", fake_wandb)
     monkeypatch.setattr(telemetry, "_enabled", True)
-
-
-def test_completed_metrics_follow_publication_without_wandb_and_finalization_waits(monkeypatch):
-    from reliquary.validator import telemetry
-
-    monkeypatch.setattr(telemetry, "_enabled", False)
     monkeypatch.setattr(telemetry, "_held", None)
     model, book = _Model(), Book(latest=3)
     buffer = TrainingBuffer(book)
@@ -924,6 +918,14 @@ def test_a_failed_dump_leaves_no_partial_file_and_the_step_goes_on(tmp_path, mon
     assert any("batch dump" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
 
 
+def test_completed_metrics_follow_publication_without_wandb_and_finalization_waits(monkeypatch):
+    from reliquary.validator import telemetry
+
+    monkeypatch.setattr(telemetry, "_enabled", False)
+    monkeypatch.setattr(telemetry, "_held", None)
+    model, book = _Model(), Book(latest=3)
+    buffer = TrainingBuffer(book)
+    buffer.push(submitted(model, "a"))
     buffer.push(submitted(model, "b"))
     events = []
 
