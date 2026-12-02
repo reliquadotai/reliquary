@@ -298,3 +298,9 @@ def test_with_wandb_the_flush_logs_no_extra_line(monkeypatch, caplog):
     telemetry.hold()
     telemetry.flush({"async/train_s": 1.0}, 1)
     assert not [r for r in caplog.records if r.getMessage().startswith("telemetry step=")]
+
+
+def test_held_metrics_are_available_to_checkpoint_outputs_without_wandb():
+    telemetry.hold()
+    telemetry.log_training_step({"train/entropy": 0.8}, step=1)
+    assert telemetry.flush({"async/step_s": 2.0}, 1) == {"train/entropy": 0.8, "async/step_s": 2.0}

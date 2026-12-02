@@ -83,6 +83,9 @@ class CreateTraining(BaseModel):
     billing_basis: Literal["matched_token_ceiling_and_trainer_time_v1"] | None = None
     # The platform account ordering it: required to name its own customer envs.
     account: str | None = Field(default=None, min_length=1, max_length=128)
+    # Optional private telemetry identity; the platform supplies both together.
+    order_id: str | None = Field(default=None, min_length=1, max_length=128)
+    wandb: dict[str, str] | None = None
 
     @model_validator(mode="after")
     def _shares(self) -> CreateTraining:
@@ -94,6 +97,8 @@ class CreateTraining(BaseModel):
         bound = (self.quote_id, self.quote_sha256, self.billing_basis)
         if any(value is not None for value in bound) and any(value is None for value in bound):
             raise ValueError("quote_id, quote_sha256 and billing_basis must be supplied together")
+        if (self.order_id is None) != (self.wandb is None):
+            raise ValueError("private training telemetry requires both order_id and wandb")
         return self
 
 
@@ -152,7 +157,7 @@ def order_digest(body: CreateTraining) -> str:
     from reliquary.protocol.release_contract import canonical_sha256
 
     document = body.model_dump(mode="json")
-    for key in ("quote_id", "quote_sha256", "billing_basis", "account"):
+    for key in ("quote_id", "quote_sha256", "billing_basis", "account", "order_id", "wandb"):
         if document[key] is None:
             document.pop(key)  # Existing declarations retain their original replay digest.
     for env in document["environments"]:
@@ -238,6 +243,11 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
         order["max_tokens"] = body.limits.max_tokens
     if body.quote_id is not None:
         order.update(quote_id=body.quote_id, quote_sha256=body.quote_sha256, billing_basis=body.billing_basis)
+    if body.order_id is not None:
+        from reliquary.shared.private_training_wandb import validate_private_wandb_binding
+
+        binding = validate_private_wandb_binding(body.order_id, entry.task_id, body.wandb)
+        order.update(order_id=body.order_id, wandb=binding)
     return replace(entry, params={**entry.params, **price_params, PRICING_PARAM: PRICING_AUCTION,
                                   LAG_TARGET_PARAM: body.lag_target, BATCH_GROUPS_PARAM: body.batch_groups,
                                   TRAINING_PARAM: order})
@@ -277,4 +287,25 @@ def training_view(entry) -> dict:
 
 
 __all__ = ["CreateTraining", "TRAINING_ORDERS_ENV", "order_digest", "training_enabled", "training_entry", "training_refusal",
-           "training_capabilities", "trainable_environments", "training_spend", "training_task_id", "training_view"]
+           "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
+           "training_view"]
+
+
+def training_profiles(*, task_prefix: str | None = None) -> dict:
+    """Exact pinned async RL profiles and their currently live training environments."""
+    from reliquary.env_catalog import entry as catalog_entry
+    from reliquary.protocol.profiles import DRAW_GUMBEL_MAX, PROFILES
+    from reliquary.shared.private_training_wandb import PRIVATE_TRAINING_WANDB_SCHEMA
+
+    profiles = []
+    for profile_id, profile in PROFILES.items():
+        if profile.sampling.draw != DRAW_GUMBEL_MAX:
+            continue
+        environments = [name for name in profile.environments
+                        if (entry := catalog_entry(name)) is not None and any(r.live for r in entry.rows_of("rl"))]
+        if environments:
+            profiles.append({"id": profile_id, "model": profile.model_id, "revision": profile.model_revision,
+                             "environments": environments})
+    return {"schema": "reliquary/training-profiles/v1", "profiles": profiles,
+            "capabilities": {"private_training_wandb": PRIVATE_TRAINING_WANDB_SCHEMA},
+            **({"training_task_prefix": task_prefix + TRAINING_ID_INFIX} if task_prefix is not None else {})}
