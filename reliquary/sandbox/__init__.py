@@ -17,7 +17,7 @@ SANDBOX_DISTRIBUTION = "reliquary-sandbox"
 SANDBOX_COMMIT = "370802b873298dea38a2a192a57b36f3b3eab7d8"  # the client of reliquary-sandbox 8e23117 (ea5654fe + Cathedral's clock)
 # The gateway (reliquary-sandbox-gateway, private) the tests run as a local gateway: it depends on the client at
 # SANDBOX_COMMIT. Never a dependency of a miner or a validator.
-SANDBOX_GATEWAY_COMMIT = "49c0d21c33ec1ec832ee94272150e05c8dc96233"
+SANDBOX_GATEWAY_COMMIT = "1223eef48704720bae61d606b4edc2e932294142"
 # Earlier releases this one serves identically: the same option digests, bridged env
 # identities and task fingerprints for every task without a network or sidecars (d680d5e
 # changes only the harness/ distribution of 7743b57; 68e819a adds only the customer entry and
