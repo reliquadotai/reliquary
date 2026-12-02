@@ -9,15 +9,17 @@ shard that ends is followed by the next one without a person. A shard not publis
 from __future__ import annotations
 
 import json
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 PLAN_KEY = "reliquary/base/plan.json"
 PLAN_SCHEMA = "reliquary/base-plan/v1"
 # Every pass of the admin's supply loop.
 SUPPLY_SECONDS = 300.0
 MAX_SHARDS = 10_000
+# A shard id becomes a job id (``order-gen-<set id>``, at most 128 characters).
+ShardId = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,99}$")]
 
 
 class BaseSampling(BaseModel):
@@ -39,7 +41,7 @@ class BasePlan(BaseModel):
     thinking: bool = True
     draw: Literal["gumbel_max"] = "gumbel_max"
     audit_q: float | None = Field(default=None, gt=0.0, lt=1.0)
-    shards: list[str] = Field(min_length=1, max_length=MAX_SHARDS)
+    shards: list[ShardId] = Field(min_length=1, max_length=MAX_SHARDS)
     paused: bool = False
 
     def order_body(self, job_id: str, set_id: str, card: dict) -> dict:
@@ -85,13 +87,24 @@ async def read_card(eval_store, set_id: str) -> dict | None:
     return None if body is None else json.loads(body)
 
 
+def pending_shards(plan: BasePlan, named_jobs, gen_prefix: str) -> list[str]:
+    """The plan's shards no registry entry names yet (an order created, running or ended), in order."""
+    return [s for s in plan.shards if job_id_for(s, gen_prefix) not in named_jobs]
+
+
 def next_shard(plan: BasePlan, named_jobs, gen_prefix: str) -> str | None:
-    """The first shard of the plan no registry entry names yet (an order created, running or ended)."""
-    for set_id in plan.shards:
-        if job_id_for(set_id, gen_prefix) not in named_jobs:
-            return set_id
-    return None
+    """The first shard of the plan no registry entry names yet."""
+    pending = pending_shards(plan, named_jobs, gen_prefix)
+    return pending[0] if pending else None
 
 
-__all__ = ["BasePlan", "BaseSampling", "PLAN_KEY", "SUPPLY_SECONDS", "job_id_for", "next_shard", "read_card",
-           "read_plan", "write_plan"]
+async def read_plan_etag(**client_kwargs) -> str | None:
+    """The stored plan's etag, whatever its content (a plan that no longer parses can still be replaced)."""
+    from reliquary.infrastructure.corpus_job_store import _get
+
+    _, etag = await _get(PLAN_KEY, **dict(client_kwargs))
+    return etag
+
+
+__all__ = ["BasePlan", "BaseSampling", "PLAN_KEY", "SUPPLY_SECONDS", "job_id_for", "next_shard", "pending_shards",
+           "read_card", "read_plan", "read_plan_etag", "write_plan"]

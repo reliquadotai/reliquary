@@ -236,6 +236,9 @@ is created with, and the shards in the order they run.
   names yet, as `order-gen-<set id>`, with all its prompts at its card's `n`. A shard ended and retired is followed
   by the next one with nobody involved.
 - A shard not yet published (`reliquary eval publish-set`) holds the walk there: the plan runs in its order.
+- A shard whose order cannot be created as the plan says (a job or order record left under other terms by an
+  earlier attempt, refused 409) is skipped with an error in the admin log, and the next shard runs: restore its
+  order by hand or drop it from the plan. Shard ids are `[a-z0-9][a-z0-9._-]*`, at most 100 characters.
 - `"paused": true`, or an exhausted plan, creates nothing. A base order created by hand is left alone: the plan
   waits for it to end. `RELIQUARY_BASE_SUPPLY=0` turns the loop off.
 - `GET /admin/v1/base` answers the active base order (job, task, model, revision) and the plan's progress. The

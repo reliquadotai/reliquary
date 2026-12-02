@@ -1710,6 +1710,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     async def base_supply_once() -> str | None:
         """Create the next shard's base order when the plan has one and no base order is active; its job id."""
+        from pydantic import ValidationError
+
         from reliquary.admin import base_supply as supply
         from reliquary.eval.prompt_source import gen_job_prefix
         from reliquary.validator.corpus_autoclose import open_base_order
@@ -1721,22 +1723,33 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if open_base_order(entries) is not None:
             return None
         prefix = gen_job_prefix(task_prefix)
-        set_id = supply.next_shard(plan, {e.job_id for e in entries.values()}, prefix)
-        if set_id is None:
+        pending = supply.pending_shards(plan, {e.job_id for e in entries.values()}, prefix)
+        if not pending:
             logger.warning("admin: the base plan is exhausted: no base order runs until shards are added")
             return None
-        card = await supply.read_card(eval_store, set_id)
-        if card is None:
-            logger.warning("admin: base shard %s is not published: the base supply waits for it", set_id)
-            return None
-        job_id = supply.job_id_for(set_id, prefix)
-        try:
-            await create_job(CreateJob(**plan.order_body(job_id, set_id, card)), Response())
-        except HTTPException as exc:
-            logger.warning("admin: base order %s refused (%s): %s", job_id, exc.status_code, exc.detail)
-            return None
-        logger.info("admin: base supply created %s on shard %s", job_id, set_id)
-        return job_id
+        for set_id in pending:
+            card = await supply.read_card(eval_store, set_id)
+            if card is None:
+                logger.warning("admin: base shard %s is not published: the base supply waits for it", set_id)
+                return None
+            job_id = supply.job_id_for(set_id, prefix)
+            try:
+                await create_job(CreateJob(**plan.order_body(job_id, set_id, card)), Response())
+            except HTTPException as exc:
+                if exc.status_code == 409:
+                    # A job or order record left by an earlier attempt under other terms (a changed plan, a
+                    # lost race): this shard cannot be created as the plan says. The next one runs instead.
+                    logger.error("admin: base shard %s skipped: %s (restore its order or drop it from the plan)",
+                                 set_id, exc.detail)
+                    continue
+                logger.warning("admin: base order %s refused (%s): %s", job_id, exc.status_code, exc.detail)
+                return None
+            except (ValidationError, ValueError) as exc:
+                logger.error("admin: base shard %s cannot make an order: %s", set_id, exc)
+                continue
+            logger.info("admin: base supply created %s on shard %s", job_id, set_id)
+            return job_id
+        return None
 
     async def base_supply_forever() -> None:
         from reliquary.admin.base_supply import SUPPLY_SECONDS
@@ -1778,7 +1791,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if len(set(plan.shards)) != len(plan.shards):
             raise HTTPException(status_code=422, detail="a shard appears twice in the plan")
-        _, etag = await supply.read_plan()
+        etag = await supply.read_plan_etag()
         try:
             await supply.write_plan(plan, etag)
         except job_store.CorpusStoreConflict as exc:

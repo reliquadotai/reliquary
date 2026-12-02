@@ -88,7 +88,8 @@ def test_a_paused_plan_creates_nothing(admin, pins):  # noqa: F811
 
 
 def test_a_bad_plan_is_refused(admin):  # noqa: F811
-    for bad in (_plan(shards=[FIRST, FIRST]), _plan(revision="main"), _plan(shards=[]), _plan(cap=0.1)):
+    for bad in (_plan(shards=[FIRST, FIRST]), _plan(revision="main"), _plan(shards=[]), _plan(cap=0.1),
+                _plan(shards=[""]), _plan(shards=["x" * 101]), _plan(shards=["Base/s7"])):
         assert admin("PUT", "/admin/v1/base/plan", bad).status_code == 422, bad
 
 
@@ -100,3 +101,22 @@ def test_an_operator_base_order_is_left_alone(admin, pins):  # noqa: F811
     assert admin("PUT", "/admin/v1/base/plan", _plan()).status_code == 200
     assert _supply(admin) is None                                     # another base order is active
     assert admin("GET", "/admin/v1/base").json()["active"]["job_id"] == "order-gen-base-1"
+
+
+def test_a_shard_left_half_created_under_other_terms_is_skipped(admin, pins):  # noqa: F811
+    _publish(FIRST, n=4)
+    _publish(SECOND, n=1)
+    assert admin("PUT", "/admin/v1/base/plan", _plan()).status_code == 200
+    assert _supply(admin) == f"order-gen-{FIRST}"
+    del admin.registry["entries"][f"order-gen-{FIRST}"]               # its registry write was lost
+    assert admin("PUT", "/admin/v1/base/plan", _plan(max_new_tokens=8192)).status_code == 200
+    assert _supply(admin) == f"order-gen-{SECOND}"                    # the first cannot be made as the plan says
+
+
+def test_a_corrupt_stored_plan_can_be_replaced(admin, pins):  # noqa: F811
+    from reliquary.admin import base_supply as supply
+    from reliquary.infrastructure.corpus_job_store import _put
+
+    asyncio.run(_put(supply.PLAN_KEY, b'{"model": "x", "unknown": 1}', None))
+    assert admin("PUT", "/admin/v1/base/plan", _plan()).status_code == 200
+    assert admin("GET", "/admin/v1/base").json()["plan"]["shards"] == 2
