@@ -17,7 +17,7 @@ SANDBOX_DISTRIBUTION = "reliquary-sandbox"
 SANDBOX_COMMIT = "4ed09e976f960966c8526faaa0017fed46bfcc1f"  # 370802b + the step tool (reliquary-tools/2) and openenv-step@1
 # The gateway (reliquary-sandbox-gateway, private) the tests run as a local gateway: it depends on the client at
 # SANDBOX_COMMIT. Never a dependency of a miner or a validator.
-SANDBOX_GATEWAY_COMMIT = "347f8d75d98ff9c1389cdea2f7d2de3c36a7783b"
+SANDBOX_GATEWAY_COMMIT = "9a403c06fe23dd275ae8d9edbdc8a53c24e05040"
 # Earlier releases this one serves identically: the same option digests, bridged env
 # identities and task fingerprints for every task without a network or sidecars (d680d5e
 # changes only the harness/ distribution of 7743b57; 68e819a adds only the customer entry and
