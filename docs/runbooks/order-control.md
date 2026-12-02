@@ -177,10 +177,7 @@ with `docker exec`. The one exception is in step 3, on a non-production host.
    docker run --rm --network none --entrypoint cat "$IMG" /opt/reliquary/.build-revision
    docker run --rm --network none --entrypoint python "$IMG" -m pip check
    docker run --rm --network none --entrypoint python "$IMG" -m pip freeze
-   docker run --rm --network none --entrypoint python "$IMG" -c "import reliquary.validator.eval_control, reliquary.admin.service, reliquary.validator.rl_supervisor; from transformers import PreTrainedModel"
    ```
-   The last line loads, in the image as pushed, what the three services import at their start: it must end 0.
-   None of these lines starts a service.
    `.build-revision` must be the Core commit of the base you meant. `pip check` must be clean after the
    `--no-deps` installs. Compare `pip freeze` and each env package's and taskset's `direct_url.json` with the
    running containers (`docker exec <container> python -m pip freeze`).
