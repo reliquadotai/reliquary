@@ -75,3 +75,36 @@ def test_the_validator_loads_the_versions_env_through_the_hub(monkeypatch):
     assert len(environment) == 4 and built == [(catalogue, IDENTITY, True)]
     with pytest.raises(ValueError, match="manifest"):
         load_episode_environment("smol", {**block, "version": "0" * 64}, build_source=build)
+
+
+def _episode(split, *, sandbox_env="customer", tools=("bash", "edit"), env_package=IDENTITY):
+    return {"kind": "signed-sandbox-episode/v1", "sandbox_env": sandbox_env, "split": split,
+            "env_package": env_package, "tools": list(tools), "max_turns": 32, "max_tokens_per_turn": 4096,
+            "max_episode_tokens": 32768,
+            "budgets": {"max_calls": 64, "per_call_timeout_s": 300, "cpu_s": 1800, "wall_s": 3600,
+                        "memory_bytes": 4 * 1024**3, "pids": 512, "disk_bytes": 4 * 1024**3}}
+
+
+def test_an_rl_block_on_a_version_passes_the_orders_rules():
+    from reliquary.validator.rl_async_episodes import validate_episode_block
+
+    body, version, catalogue, episode = _version()
+    block = {"episode": _episode(episode["split"]), "catalogue": catalogue}
+    assert validate_episode_block("v_smol", block)["catalogue"] == catalogue
+    stepped = {"episode": _episode(episode["split"], tools=("step",)), "catalogue": catalogue}
+    assert validate_episode_block("v_smol", stepped)["episode"]["tools"] == ["step"]
+
+
+def test_step_and_a_version_split_are_the_customer_entrys_only():
+    from reliquary.validator.rl_async_episodes import validate_episode_block
+
+    body, version, catalogue, episode = _version()
+    with pytest.raises(ValueError, match="step"):
+        validate_episode_block("swe", {"episode": _episode("train", sandbox_env="swe", tools=("step",),
+                                                            env_package="reliquary-swe==0.3.0")})
+    with pytest.raises(ValueError, match="sandbox identifier"):
+        validate_episode_block("swe", {"episode": _episode(episode["split"], sandbox_env="swe",
+                                                            env_package="reliquary-swe==0.3.0")})
+    with pytest.raises(ValueError, match="step"):
+        validate_episode_block("v_smol", {"episode": _episode(episode["split"], tools=("bash", "step")),
+                                          "catalogue": catalogue})
