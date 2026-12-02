@@ -86,9 +86,13 @@ RUN E="git+https://github.com/reliquadotai/reliquary-environments.git" \
 
 # The Verifiers tasksets single-turn eval sets are graded with (built against these),
 # in their own directory at the END of sys.path: the venv's versions always win.
+# transformers is held at pyproject's pin here. Left free, pip takes the newest release into
+# this directory, with what that release requires and the venv lacks (kernels). Being last on
+# sys.path does not hide a package the venv does not have: the venv's transformers loads
+# kernels when it finds it, and the service then fails at import.
 ARG TASKSETS_REPO=git+https://github.com/PrimeIntellect-ai/research-environments.git@f2e0d70968f9d89421c8035091febee8e9ac3975
 RUN R="${TASKSETS_REPO}#subdirectory=environments" \
- && pip install --target /opt/evalsets-site \
+ && pip install --target /opt/evalsets-site "transformers==5.10.4" \
       "aime24 @ ${R}/math/aime24" "aime25 @ ${R}/math/aime25" "aime26 @ ${R}/math/aime26" \
       "math500 @ ${R}/math/math500" "apex-shortlist @ ${R}/math/apex_shortlist" "gpqa @ ${R}/science/gpqa" \
       "ifbench @ ${R}/if/ifbench" "mmlu-pro @ ${R}/knowledge/mmlu_pro" \
@@ -148,6 +152,12 @@ for name in ("aime24", "aime25", "aime26", "math500", "apex_shortlist", "gpqa", 
     importlib.import_module(name)
 assert "/opt/evalsets-site" in sys.path
 assert not importlib.util.find_spec("verifiers").origin.startswith("/opt/evalsets-site/")
+# What the service imports when it starts, in that order. Importing `transformers` alone does not
+# take this path: a package found only in /opt/evalsets-site is loaded with the model classes.
+for name in ("reliquary.protocol.signatures", "reliquary.protocol.tokens", "reliquary.shared.hf_compat",
+             "reliquary.validator.eval_control"):
+    importlib.import_module(name)
+from transformers import PretrainedConfig, PreTrainedModel  # noqa: F401
 print("ORDER_CONTROL_EPISODES_OK")
 PY
 

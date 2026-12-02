@@ -55,3 +55,24 @@ def test_validator_image_installs_fla_with_the_project_transformers_pin():
              if line.startswith("RUN pip install") and "flash-linear-attention==" in line]
     assert len(steps) == 1
     assert f'"{pins[0]}"' in steps[0]
+
+
+def test_order_control_image_installs_the_tasksets_with_the_project_transformers_pin():
+    """The tasksets go to their own directory, last on ``sys.path``, with their dependencies. With transformers
+    left free there, pip brings the newest release and what it requires; a package the venv lacks is then
+    importable, the venv's transformers loads it, and ``corpus order-control`` fails at import. The step must
+    name the same pin as pyproject, and the build must import what the service imports when it starts."""
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    pins = re.findall(r'"(transformers==[^"]+)"', (root / "pyproject.toml").read_text())
+    assert len(pins) == 1
+    recipe = (root / "docker" / "Dockerfile.order-control").read_text()
+    steps = [line for line in recipe.splitlines() if "pip install --target /opt/evalsets-site" in line
+             and "--no-deps" not in line]
+    assert len(steps) == 1
+    assert f'"{pins[0]}"' in steps[0]
+    for module in ("reliquary.protocol.signatures", "reliquary.protocol.tokens", "reliquary.shared.hf_compat",
+                   "reliquary.validator.eval_control"):
+        assert f'"{module}"' in recipe
+    assert "from transformers import PretrainedConfig, PreTrainedModel" in recipe
