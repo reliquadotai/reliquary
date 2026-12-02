@@ -168,7 +168,11 @@ SUPPORTED_V2_CAPABILITIES = frozenset({
 EPISODE_CAPABILITY = "signed-sandbox-episode/v1"
 EPISODE_BUDGET_FIELDS = ("max_calls", "per_call_timeout_s", "cpu_s", "wall_s", "memory_bytes", "pids",
                          "disk_bytes")
-EPISODE_TOOLS = frozenset({"bash", "edit"})
+EPISODE_TOOLS = frozenset({"bash", "edit", "step"})
+# The gateways' entry serving a version's frozen tasks: its split is the version (`account/name@sha256`), and it
+# alone may offer `step` (an env server's actions).
+CUSTOMER_SANDBOX_ENV = "customer"
+_CUSTOMER_SPLIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}/[a-z0-9][a-z0-9-]{0,62}@[0-9a-f]{64}\Z")
 # One episode is one corpus trajectory: its tokens stay under the corpus trajectory cap.
 MAX_EPISODE_TOKENS = MAX_TRAJECTORY_TOKENS
 # An async RL episode is never a corpus trajectory: its cap is the RL rollout cap (the v10 math cap).
@@ -203,8 +207,10 @@ def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPI
             raise ServiceContractError(str(exc)) from None
     if episode["kind"] != EPISODE_CAPABILITY:
         raise ServiceContractError(f"{name}.episode.kind must be {EPISODE_CAPABILITY}")
+    customer = episode["sandbox_env"] == CUSTOMER_SANDBOX_ENV
     for field_name in ("sandbox_env", "split"):
-        if not isinstance(episode[field_name], str) or not _SANDBOX_NAME.fullmatch(episode[field_name]):
+        pattern = _CUSTOMER_SPLIT if customer and field_name == "split" else _SANDBOX_NAME
+        if not isinstance(episode[field_name], str) or not pattern.fullmatch(episode[field_name]):
             raise ServiceContractError(f"{name}.episode.{field_name}: sandbox identifier required")
     if not isinstance(episode["env_package"], str) or not _ENV_PACKAGE.fullmatch(episode["env_package"]):
         raise ServiceContractError(f"{name}.episode.env_package must be name==version")
@@ -213,6 +219,8 @@ def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPI
             or tools != sorted(set(tools)) or not set(tools) <= EPISODE_TOOLS):
         raise ServiceContractError(
             f"{name}.episode.tools: a sorted, unique, non-empty subset of {sorted(EPISODE_TOOLS)}")
+    if "step" in tools and (not customer or tools != ["step"]):
+        raise ServiceContractError(f"{name}.episode.tools: step is an env server's, alone, on the customer entry")
     from reliquary.protocol.submission import MAX_SIGNED_EPISODE_TURNS
 
     _integer(episode["max_turns"], f"{name}.episode.max_turns", 1, MAX_SIGNED_EPISODE_TURNS)

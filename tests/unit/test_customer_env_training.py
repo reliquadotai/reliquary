@@ -175,3 +175,51 @@ def test_a_validator_finds_the_image_in_the_versions_bucket_record():
     assert image_for(ENV) == "img@sha256:" + "c" * 64
     with pytest.raises(LookupError):
         bucket_image_for({key: json.dumps({"status": "disabled"}).encode()}.get)(ENV)
+
+
+AGENTIC = str(env_id("reliquary-catalog", "smoldataenvs-harbor-train", "c" * 64))
+GATEWAY = "reliquary-sandbox-gateway==0.1.0+g0123456789abcdef"
+
+
+def agentic(fmt="harbor"):
+    def resolve(env, account):
+        return {"env_id": env, "kind": "agentic", "format": fmt, "status": "qualified", "uses": ["rl", "batch"]}
+    return resolve
+
+
+def agentic_body(**over):
+    return body(environments=[{"name": "reliquary_dapo_math_v1", "share_bps": 5000},
+                              {"name": AGENTIC, "share_bps": 5000, "max_new_tokens": 4096, "max_turns": 24}],
+                **over)
+
+
+def test_an_agentic_version_trains_as_an_episode_env_of_the_task():
+    from reliquary.customer_env.rl_episodes import version_alias
+    from reliquary.validator.rl_async_episodes import validate_episode_block
+
+    entry = training_entry(agentic_body(), task_prefix="order-", created_at=1000, price_params=prices(),
+                           customer_env=agentic(), customer_identity=lambda: GATEWAY)
+    alias = version_alias(AGENTIC)
+    assert entry.env_split[alias] == 0.5 and AGENTIC not in entry.env_split
+    block = entry.params["rl_episode_envs"][alias]
+    assert block["catalogue"] == {"customer": {"env_id": AGENTIC, "tasks_sha256": "c" * 64}}
+    assert block["episode"]["split"] == "reliquary-catalog/smoldataenvs-harbor-train@" + "c" * 64
+    assert block["episode"]["tools"] == ["bash", "edit"] and block["episode"]["max_turns"] == 24
+    assert block["episode"]["env_package"] == GATEWAY and "harness" not in block["episode"]
+    assert validate_episode_block(alias, block)["catalogue"] == block["catalogue"]
+
+
+def test_an_openenv_version_trains_with_step_and_its_harness():
+    from reliquary.customer_env.rl_episodes import version_alias
+
+    entry = training_entry(agentic_body(), task_prefix="order-", created_at=1000, price_params=prices(),
+                           customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY)
+    episode = entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]
+    assert episode["tools"] == ["step"] and episode["harness"]["id"] == "openenv-step"
+
+
+def test_an_agentic_version_needs_its_max_turns():
+    order = body(environments=[{"name": AGENTIC, "share_bps": 10000, "max_new_tokens": 4096}])
+    with pytest.raises(ValueError, match="max_turns"):
+        training_entry(order, task_prefix="order-", created_at=1000, price_params=prices(),
+                       customer_env=agentic(), customer_identity=lambda: GATEWAY)
