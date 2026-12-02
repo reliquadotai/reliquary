@@ -115,7 +115,10 @@ def validate_episode_block(name: str, block: Any) -> dict:
         from reliquary.protocol.rl_prompt_ranges import parse_prompt_rows
 
         rows = parse_prompt_rows(copy["rows"], f"{name}.rows")
-    _refuse_outside_rl_rows(name, copy["episode"], rows)
+    if "customer" not in (copy.get("catalogue") or {}):
+        # A version's frozen tasks train when its owner opened it to RL (the admin's index, checked at the order);
+        # every other env's rows are the catalog's RL rows.
+        _refuse_outside_rl_rows(name, copy["episode"], rows)
     return copy
 
 

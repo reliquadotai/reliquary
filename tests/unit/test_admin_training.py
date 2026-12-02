@@ -418,7 +418,7 @@ def test_legacy_order_digest_does_not_change_when_optional_telemetry_fields_are_
     legacy = request.model_dump(mode="json", exclude={"order_id", "wandb", "quote_id", "quote_sha256",
                                                       "billing_basis", "account"})
     for env in legacy["environments"]:
-        for key in ("max_new_tokens", "thinking"):
+        for key in ("max_new_tokens", "thinking", "max_turns"):
             if env[key] is None:
                 env.pop(key)
     assert training.order_digest(request) == canonical_sha256(legacy)

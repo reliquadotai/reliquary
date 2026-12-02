@@ -59,6 +59,8 @@ class TrainingEnvironment(BaseModel):
     # A customer env's settings, carried in the task's contract (a profile env keeps the profile's).
     max_new_tokens: int | None = Field(default=None, ge=16, le=131072)
     thinking: bool | None = None
+    # An agentic version's episodes: the turns one may take (its max_new_tokens is then the per-turn cap).
+    max_turns: int | None = Field(default=None, ge=1, le=512)
 
 
 class TrainingLimits(BaseModel):
@@ -161,7 +163,7 @@ def order_digest(body: CreateTraining) -> str:
         if document[key] is None:
             document.pop(key)  # Existing declarations retain their original replay digest.
     for env in document["environments"]:
-        for key in ("max_new_tokens", "thinking"):
+        for key in ("max_new_tokens", "thinking", "max_turns"):
             if env[key] is None:
                 env.pop(key)
     return canonical_sha256(document)
@@ -202,8 +204,16 @@ def customer_contract_entry(body: CreateTraining, *, task_id: str, cap: float, s
                    profile_sha256=canonical_sha256(contract), env_split=dict(split))
 
 
+def _gateway_identity() -> str:
+    """The identity the gateways' customer entry writes into record 0 (the env hub pins it on the admin)."""
+    from reliquary.customer_env.hub import require
+
+    return require().gateway_env_package()
+
+
 def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapping[str, Any],
-                   created_at: float, customer_env=None, model_architecture: str | None = None):
+                   created_at: float, customer_env=None, model_architecture: str | None = None,
+                   customer_identity=None):
     """The registry entry of a training order (``price_params``: the ceiling in the task's alpha, as an order's,
     with the USD rate it was converted at). ValueError on an order the registry would refuse."""
     from dataclasses import replace
@@ -216,20 +226,37 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
     refusal = training_refusal(body, customer_env=customer_env)
     if refusal is not None:
         raise ValueError(refusal)
+    from reliquary.customer_env.rl_episodes import episode_block, is_agentic, version_alias
     from reliquary.protocol.profiles import PROFILES
 
     shares = {e.name: e.share_bps / 10000 for e in body.environments}
     profile = PROFILES[body.profile_id]
     customer = [e for e in body.environments if e.name not in profile.environments]
-    split = {name: shares.get(name, 0.0) for name in (*profile.environments, *(e.name for e in customer))}
+    # An agentic version trains as an episode env of the task (its frozen tasks on the gateways), under an alias;
+    # a single-turn one as a profile env its contract carries.
+    agentic, episode_envs = {}, {}
+    for env in customer:
+        record = customer_env(env.name, body.account)
+        if is_agentic(record):
+            if env.max_turns is None:
+                raise ValueError(f"customer env {env.name!r} is agentic: the order gives its max_turns")
+            alias = version_alias(env.name)
+            agentic[env.name] = alias
+            episode_envs[alias] = episode_block(record, identity=(customer_identity or _gateway_identity)(),
+                                                max_turns=env.max_turns, max_tokens_per_turn=env.max_new_tokens)
+    single = [e for e in customer if e.name not in agentic]
+    split = {name: shares.get(name, 0.0) for name in (*profile.environments, *(e.name for e in single))}
+    split.update({alias: shares[name] for name, alias in agentic.items()})
     cap = DEFAULT_TRAINING_CAP if body.cap is None else float(body.cap)
-    if customer:
-        entry = customer_contract_entry(body, task_id=training_task_id(body, task_prefix), cap=cap, split=split,
+    if single:
+        trimmed = body.model_copy(update={"environments": [e for e in body.environments if e.name not in agentic]})
+        entry = customer_contract_entry(trimmed, task_id=training_task_id(body, task_prefix), cap=cap, split=split,
                                         model_architecture=model_architecture)
     else:
         entry = build_task_entry(task_id=training_task_id(body, task_prefix), profile_id=body.profile_id, cap=cap,
-                                 overrides={}, env_split=split)
-    entry = with_rl_async_params(entry, planned_tokens_per_period=DEFAULT_PLANNED_TOKENS_PER_PERIOD)
+                                 overrides={}, env_split=split, episode_envs=tuple(episode_envs))
+    entry = with_rl_async_params(entry, planned_tokens_per_period=DEFAULT_PLANNED_TOKENS_PER_PERIOD,
+                                 episode_envs=episode_envs or None)
     from reliquary.validator.corpus_periods import MAX_PRICE_ALPHA_USD_PARAM
 
     if price_params.get(MAX_PRICE_ALPHA_USD_PARAM) is None:
