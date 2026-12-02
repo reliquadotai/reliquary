@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from reliquary.customer_env import is_customer_env, parse_env_id
-from reliquary.customer_env.runner import RewardInfrastructureError, ScoreResult
+from reliquary.customer_env.remote import RewardInfrastructureError, ScoreResult
 
 MAX_REFERENCE_CHARS = 512
 
@@ -104,7 +104,7 @@ def from_environment() -> CustomerScorer | None:
     url, db = os.environ.get("RELIQUARY_REWARD_HOST_URL"), os.environ.get("RELIQUARY_CUSTOMER_ENV_DB")
     if not url:
         return None
-    from reliquary.customer_env.host import RemoteRewardClient
+    from reliquary.customer_env.remote import RemoteRewardClient
 
     cert = (os.environ.get("RELIQUARY_REWARD_HOST_CLIENT_CERT"), os.environ.get("RELIQUARY_REWARD_HOST_CLIENT_KEY"))
     ca = os.environ.get("RELIQUARY_REWARD_HOST_CA")

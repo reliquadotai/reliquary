@@ -31,7 +31,7 @@ from reliquary.shared.dist_commit import dist_commit
 logger = logging.getLogger(__name__)
 
 ENVIRONMENTS_REPO = "https://github.com/reliquadotai/reliquary-environments.git"
-SANDBOX_REPO = "https://github.com/reliquadotai/reliquary-sandbox.git"
+SANDBOX_REPO = "https://github.com/reliquadotai/reliquary-sandbox-client.git"
 # The env packages are built for the gateways' Python (their Requires-Python is >=3.12,<3.13).
 ENV_PYTHON = (3, 12)
 SYNCED_ENV_VAR = "RELIQUARY_MINER_ENVS_CHECKED"

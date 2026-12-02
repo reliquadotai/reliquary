@@ -3,8 +3,8 @@
 Everything under `reliquary.sandbox` imports `reliquary_sandbox` (attest, observation,
 episode client), which comes from the optional extras `reliquary[sandbox]` (validator)
 and `reliquary[sandbox-miner]` (miner, with the verifiers bridge). Replay jobs never
-import it. reliquary-sandbox is public (github.com/reliquadotai/reliquary-sandbox),
-installed at exactly `SANDBOX_COMMIT`.
+import it. reliquary-sandbox is public (github.com/reliquadotai/reliquary-sandbox-client: the client half of
+the sandbox, the gateway service being private), installed at exactly `SANDBOX_COMMIT`.
 """
 
 from __future__ import annotations
@@ -14,7 +14,10 @@ from collections.abc import Mapping
 SANDBOX_DISTRIBUTION = "reliquary-sandbox"
 # The reliquary-sandbox commit this build verifies and drives. A job's contract pins
 # its own (`episode.sandbox.sandbox_commit`); both must agree.
-SANDBOX_COMMIT = "ea5654fe57a8a02294454102d5ca60ac7d1ae986"  # b973efd + Harbor health checks of zero retries, the guarded egress profile
+SANDBOX_COMMIT = "370802b873298dea38a2a192a57b36f3b3eab7d8"  # the client of reliquary-sandbox 8e23117 (ea5654fe + Cathedral's clock)
+# The gateway (reliquary-sandbox-gateway, private) the tests run as a local gateway: it depends on the client at
+# SANDBOX_COMMIT. Never a dependency of a miner or a validator.
+SANDBOX_GATEWAY_COMMIT = "1223eef48704720bae61d606b4edc2e932294142"
 # Earlier releases this one serves identically: the same option digests, bridged env
 # identities and task fingerprints for every task without a network or sidecars (d680d5e
 # changes only the harness/ distribution of 7743b57; 68e819a adds only the customer entry and
@@ -22,9 +25,12 @@ SANDBOX_COMMIT = "ea5654fe57a8a02294454102d5ca60ac7d1ae986"  # b973efd + Harbor 
 # Harbor's verifier modes and network plan, and the local gateway's budgets; d2cef97's successor a Harbor
 # task's optional health check, and its successor a health check of zero retries, the egress profile
 # packages-guarded and Hugging Face on packages). A job pinning one
-# keeps running across the release, and an install still at one is accepted.
+# keeps running across the release, and an install still at one is accepted. ea5654fe is the last
+# commit before the client split: the client's modules at SANDBOX_COMMIT are its modules, plus the gateway
+# runtime's Cathedral fix and the owner lookup of a package two distributions share.
 COMPATIBLE_SANDBOX_COMMITS = frozenset({
     SANDBOX_COMMIT,
+    "ea5654fe57a8a02294454102d5ca60ac7d1ae986",
     "b973efd757b88f4313b8be83e1de8d8b276641e4",
     "d2cef979fcc991d5978d94230003dfef926cae0c",
     "ab63f37b674de973458c698320f28063544e795b",

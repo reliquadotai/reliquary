@@ -6,7 +6,7 @@ import pytest
 from reliquary.customer_env import env_id
 from reliquary.customer_env.registry import subnet_key
 from reliquary.customer_env.rl import CustomerEnvironment, load_rows
-from reliquary.customer_env.runner import RewardInfrastructureError, ScoreResult
+from reliquary.customer_env.remote import RewardInfrastructureError, ScoreResult
 from reliquary.customer_env.scoring import CustomerScorer
 from reliquary.environment.grader_client import GraderInfrastructureError
 

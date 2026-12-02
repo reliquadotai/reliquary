@@ -515,8 +515,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     runtime observations and immutable final usage/checkpoint reads. Paid admission stays closed.
     ``rl_spend_reader(run)`` returns a training task's spend summary or None (default: ``rl_spend.read_spend``).
     ``pod_checkpoint_store`` holds the final models of orders run on rented pods (default: the private bucket).
-    ``customer_envs`` (``customer_env.admin.CustomerEnvs``; default: ``customer_env.admin.from_environment``)
-    serves the customer env routes; unconfigured, they answer 503."""
+    ``customer_envs`` (the env hub's index; default: its ``from_environment``, ``customer_env.hub``) serves the
+    customer env routes; unconfigured, they answer 503. Without the hub installed there is no such route."""
     from reliquary.infrastructure import corpus_executor_store as executors
     from reliquary.infrastructure import corpus_job_store as job_store
     from reliquary.infrastructure import task_registry_store as registry_store
@@ -596,9 +596,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=401, detail=refusal)
 
     router = APIRouter(prefix="/admin/v1", dependencies=[Depends(signed)])
-    from reliquary.customer_env import admin as customer_env_admin
+    from reliquary.customer_env.hub import hub as customer_env_hub
 
-    customer_envs_served = customer_envs if customer_envs is not None else customer_env_admin.from_environment()
+    customer_env_admin = customer_env_hub()  # reliquary-envhub, on our admin host; else no customer env route
+    customer_envs_served = customer_envs if customer_envs is not None else (
+        customer_env_admin.from_environment() if customer_env_admin is not None else None)
 
     def in_scope(name: str) -> None:
         if not name.startswith(task_prefix):
@@ -1796,7 +1798,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
             if (answer := await replayed()) is not None:
                 return answer
-            customer_env = customer_env_admin.order_resolver(customer_envs_served)
+            customer_env = (customer_env_admin.order_resolver(customer_envs_served)
+                            if customer_env_admin is not None else None)
             refusal = training_refusal(body, customer_env=customer_env)
             if refusal is not None:
                 raise HTTPException(status_code=422, detail=refusal)
@@ -2285,8 +2288,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             logger.warning("upload %s could not be ingested", body.object_key, exc_info=True)
             raise HTTPException(status_code=503, detail="upload_unavailable") from exc
 
-    customer_env_admin.add_routes(router, customer_envs_served, deliveries=deliveries, eval_store=eval_store,
-                                  load_tokenizer=upload_tokenizer)
+    if customer_env_admin is not None:
+        customer_env_admin.add_routes(router, customer_envs_served, deliveries=deliveries, eval_store=eval_store,
+                                      load_tokenizer=upload_tokenizer)
 
     @router.get("/architectures")
     async def architectures() -> dict:

@@ -22,7 +22,8 @@ starts: `miner-overrides.txt` replaces vLLM's bound with verifiers', which uv ap
 commits (the validator checks the commit pip records): SWE-bench Verified (`reliquary-swe`), TMax
 (`reliquary-terminal`), SWE-bench Pro
 (`reliquary-swebench-pro`), DeepSWE (`reliquary-deepswe`), Terminal-Bench 2.1 (`reliquary-terminal-bench`),
-AutomationBench (`reliquary-automationbench`), with the reliquary-sandbox bridge and the reliquary-harness.
+AutomationBench (`reliquary-automationbench`), with the verifiers bridge of reliquary-sandbox (from the
+reliquary-sandbox-client repository) and the reliquary-harness.
 pip does not reinstall a git package whose commit moved under the same version, so
 `reliquary miner-envs --sync` reinstalls the ones that are missing or stale (with uv when it is on the PATH,
 applying the same mcp override). Single-turn orders (LiveCodeBench,

@@ -523,10 +523,10 @@ def build_source_set(source: str, *, out: str | Path, split: str | None = None,
         if bridge is not None:
             raise ValueError("a customer version is read from its frozen tasks, not through a bridge")
         if open_bridged is None:
-            from reliquary.customer_env.episode_source import open_source as open_customer
+            from reliquary.customer_env.hub import require
 
             def open_bridged(env_id, _split, _bridge):
-                return open_customer(env_id)
+                return require().open_source(env_id)
 
         bridged = open_bridged(source, split, None)
         if split is not None and split != bridged.split:

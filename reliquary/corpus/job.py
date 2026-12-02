@@ -141,7 +141,7 @@ SWE_PACKAGE = "reliquary-swe"
 BRIDGED_EVAL_PACKAGES = frozenset(name for name, env in ENV_CATALOG.items() if env.bridged)
 # A customer's agentic version (docs/design/2026-11-29-agentic-customer-envs.md): its package is never installed
 # here. The episode names it in `episode.customer` ({env_id, tasks_sha256, image}); its tasks are read from its
-# frozen files (`customer_env.episode_source`), the gateway serves it as the env "customer" at the split
+# frozen files (the env hub's `open_source`, `customer_env.hub`), the gateway serves it as the env "customer" at the split
 # `<account>/<name>@<sha256>`, and `episode.env.version` is the sha256 of its tasks.
 CUSTOMER_PACKAGE = "customer"
 EPISODE_ENV_PACKAGES = frozenset({SWE_PACKAGE, SUITE_PACKAGE, CUSTOMER_PACKAGE}) | BRIDGED_EVAL_PACKAGES

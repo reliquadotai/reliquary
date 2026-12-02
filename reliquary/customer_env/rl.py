@@ -156,7 +156,7 @@ def _default_scorer():
 def score_customer_answers(problem: dict, completions: list[str], reward_materials=None, *,
                            scorer=None) -> list[float]:
     """The reward host's scores for one problem's completions, or ``GraderInfrastructureError``."""
-    from reliquary.customer_env.runner import RewardInfrastructureError
+    from reliquary.customer_env.remote import RewardInfrastructureError
     from reliquary.environment.grader_client import GraderInfrastructureError
     from reliquary.eval.grading import answer_text
 
