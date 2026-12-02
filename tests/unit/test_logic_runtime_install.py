@@ -55,3 +55,27 @@ def test_validator_image_installs_fla_with_the_project_transformers_pin():
              if line.startswith("RUN pip install") and "flash-linear-attention==" in line]
     assert len(steps) == 1
     assert f'"{pins[0]}"' in steps[0]
+
+
+def test_order_control_image_checks_at_build_what_its_services_import_at_start():
+    """The tasksets install with their dependencies into a directory on ``sys.path``, so a package the venv
+    lacks becomes importable and can break what a service loads when it starts: the image built, passed
+    ``order-control-check`` and exited at start. After the last install into that directory, the recipe must
+    import the module each of its three services starts from, and the transformers model classes."""
+    root = Path(__file__).resolve().parents[2]
+    lines = (root / "docker" / "Dockerfile.order-control").read_text().splitlines()
+    installs = [i for i, line in enumerate(lines) if "pip install --target /opt/evalsets-site" in line]
+    done = [i for i, line in enumerate(lines) if "ORDER_CONTROL_START_IMPORTS_OK" in line]
+    assert installs and len(done) == 1
+    start = max(i for i in range(done[0]) if lines[i].startswith("RUN "))
+    assert start > installs[-1]
+    step = "\n".join(lines[start:done[0]])
+    for module in ("reliquary.validator.eval_control", "reliquary.admin.service",
+                   "reliquary.validator.rl_supervisor"):
+        assert f'"{module}"' in step
+    classes = [line for line in step.splitlines() if line.startswith("from transformers import ")]
+    assert len(classes) == 1 and "PreTrainedModel" in classes[0]
+    cli = (root / "reliquary" / "cli" / "main.py").read_text()
+    for started in ("from reliquary.validator import eval_control", "from reliquary.admin.service import",
+                    "from reliquary.validator import rl_supervisor"):
+        assert started in cli
