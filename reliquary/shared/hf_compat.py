@@ -5,6 +5,18 @@ from typing import Any
 from transformers import PretrainedConfig, PreTrainedModel
 
 
+def bind_transformers_names() -> None:
+    """Resolve on the calling thread the transformers names this code first uses on other threads.
+
+    transformers binds a name the first time it is read, importing its submodules then. Two threads that
+    each read a first name at the same time (a tokenizer loading on a worker thread while another thread
+    imports this module) take those import locks in opposite orders; Python breaks the deadlock by handing
+    one of them a module that is still initialising, and its import fails (``cannot import name
+    'PretrainedConfig' from 'transformers'``). The same import succeeds when tried again. A process that
+    loads tokenizers on worker threads calls this once, before it starts any thread."""
+    from transformers import AutoTokenizer  # noqa: F401  (this module's import binds the two others)
+
+
 def resolve_hidden_size(model: PreTrainedModel) -> int:
     """Return model hidden size across HF variants (Gemma/Qwen/etc.)."""
     cfg = getattr(model, "config", None)
