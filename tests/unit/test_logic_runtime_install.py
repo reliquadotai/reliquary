@@ -40,3 +40,18 @@ def test_cpu_role_images_do_not_install_optional_logic_stack():
     root = Path(__file__).resolve().parents[2]
     for role in ("cpu-executor", "signer"):
         assert "install_logic_runtime" not in (root / "docker" / f"Dockerfile.{role}").read_text()
+
+
+def test_validator_image_installs_fla_with_the_project_transformers_pin():
+    """The flash-linear-attention step runs before the project is installed. With transformers left free there,
+    pip takes the newest release and its extra requirements outlive the downgrade to the project's pin, which
+    fails the installer's ``pip check``. The step must name the same pin as pyproject."""
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    pins = re.findall(r'"(transformers==[^"]+)"', (root / "pyproject.toml").read_text())
+    assert len(pins) == 1
+    steps = [line for line in (root / "Dockerfile").read_text().splitlines()
+             if line.startswith("RUN pip install") and "flash-linear-attention==" in line]
+    assert len(steps) == 1
+    assert f'"{pins[0]}"' in steps[0]
