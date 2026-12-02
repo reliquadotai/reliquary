@@ -189,14 +189,15 @@ reliquary eval publish-set /data/base-stock-s7/base-s7-verifiable-0000
 
 ### Creating the order
 
-Through the admin (`POST /admin/v1/jobs`, section 3): a pinned forced-draw generation order on the published shard,
-with `"pricing": "base"`. It is created already priced base, so no `tasks set-cap` step follows:
+Normally by the base plan (next subsection): the admin creates each shard's order itself. By hand, through the
+admin (`POST /admin/v1/jobs`, section 3): a pinned forced-draw generation order on the published shard, with
+`"pricing": "base"`. It is created already priced base, so no `tasks set-cap` step follows:
 
 ```json
 {"job_id": "order-gen-base-s7-verifiable-0000", "model": "<teacher repo>", "revision": "<40-hex>",
  "eval_set_id": "base-s7-verifiable-0000", "env": "base",
  "prompt_start": 0, "prompt_count": <card count>, "samples_per_prompt": <card n>,
- "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 0, "min_p": 0.0},
+ "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
  "max_new_tokens": 16384, "thinking": true, "draw": "gumbel_max", "pricing": "base"}
 ```
 
@@ -219,6 +220,29 @@ every slot is filled (refreshed from the ledger at every autoclose pass, so a sl
 again). Once it is also drained (every submission audited and settled), the order control ends the
 order and retires its task by itself (`corpus_autoclose`, every 600 s). Then create the next shard's order the
 same way.
+
+### The base plan: one shard after the other
+
+`PUT /admin/v1/base/plan` stores the plan in the subnet bucket (`reliquary/base/plan.json`): the order every shard
+is created with, and the shards in the order they run.
+
+```json
+{"model": "Qwen/Qwen3.8-27B", "revision": "<40-hex>", "max_new_tokens": 16384, "thinking": true,
+ "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+ "shards": ["base-s7-verifiable-0000", "base-s7-open-0000", "base-s7-verifiable-0001"]}
+```
+
+- Every 300 s, when no base order is active, the admin creates the first shard of the plan that no registry entry
+  names yet, as `order-gen-<set id>`, with all its prompts at its card's `n`. A shard ended and retired is followed
+  by the next one with nobody involved.
+- A shard not yet published (`reliquary eval publish-set`) holds the walk there: the plan runs in its order.
+- `"paused": true`, or an exhausted plan, creates nothing. A base order created by hand is left alone: the plan
+  waits for it to end. `RELIQUARY_BASE_SUPPLY=0` turns the loop off.
+- `GET /admin/v1/base` answers the active base order (job, task, model, revision) and the plan's progress. The
+  platform reads it to keep one audit card on the base model while a base order is active.
+- Sampling: Qwen3.8-27B's own (temperature 1.0, top-k 20, top-p 0.95) at its default effort. Measured
+  2026-12-02 on the production miner and audit paths: BF16 128/128 samples pass (match at least 0.986); the FP8
+  checkpoint fails (74/128 against a BF16 audit), so the base model is the BF16 checkpoint.
 
 ## 8. Not yet
 

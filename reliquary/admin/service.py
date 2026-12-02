@@ -44,6 +44,8 @@ _SUM_TOLERANCE = 1e-9
 DEFAULT_TASK_PREFIX = "order-"
 # ``auction``: order jobs with a token ceiling are priced by auction (``corpus.token_auction``).
 ORDER_PRICING_ENV = "RELIQUARY_ORDER_PRICING"
+# "0" turns the base supply loop off (``base_supply``); on, it does nothing until a base plan is written.
+BASE_SUPPLY_ENV = "RELIQUARY_BASE_SUPPLY"
 # No admin request is larger; the bound is checked before the body is read.
 MAX_BODY_BYTES = 1024 * 1024
 DEFAULT_EVAL_CAP = 0.02
@@ -1693,6 +1695,96 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         price = price_of(entry)
         return created if price is None else {**created, "max_price": price}
 
+    async def active_base() -> dict | None:
+        """The active base order (one at a time) with its pinned model, for the platform's audit card."""
+        from reliquary.validator.corpus_autoclose import open_base_order
+
+        entries, _ = await registry_store.read_registry(strict=False)
+        entry = open_base_order(entries)
+        if entry is None:
+            return None
+        job, _ = await job_store.read_job(entry.job_id)
+        return {"job_id": entry.job_id, "task_id": entry.task_id,
+                "model": None if job is None else job.checkpoint_repo,
+                "revision": None if job is None else job.checkpoint_revision}
+
+    async def base_supply_once() -> str | None:
+        """Create the next shard's base order when the plan has one and no base order is active; its job id."""
+        from reliquary.admin import base_supply as supply
+        from reliquary.eval.prompt_source import gen_job_prefix
+        from reliquary.validator.corpus_autoclose import open_base_order
+
+        plan, _ = await supply.read_plan()
+        if plan is None or plan.paused:
+            return None
+        entries, _ = await registry_store.read_registry(strict=False)
+        if open_base_order(entries) is not None:
+            return None
+        prefix = gen_job_prefix(task_prefix)
+        set_id = supply.next_shard(plan, {e.job_id for e in entries.values()}, prefix)
+        if set_id is None:
+            logger.warning("admin: the base plan is exhausted: no base order runs until shards are added")
+            return None
+        card = await supply.read_card(eval_store, set_id)
+        if card is None:
+            logger.warning("admin: base shard %s is not published: the base supply waits for it", set_id)
+            return None
+        job_id = supply.job_id_for(set_id, prefix)
+        try:
+            await create_job(CreateJob(**plan.order_body(job_id, set_id, card)), Response())
+        except HTTPException as exc:
+            logger.warning("admin: base order %s refused (%s): %s", job_id, exc.status_code, exc.detail)
+            return None
+        logger.info("admin: base supply created %s on shard %s", job_id, set_id)
+        return job_id
+
+    async def base_supply_forever() -> None:
+        from reliquary.admin.base_supply import SUPPLY_SECONDS
+
+        while True:
+            try:
+                await base_supply_once()
+            except Exception:
+                logger.exception("admin: base supply failed; retrying")
+            await asyncio.sleep(SUPPLY_SECONDS)
+
+    @router.get("/base")
+    async def base_status() -> dict:
+        """The active base order and the plan's progress (the platform rents the base model's audit card)."""
+        from reliquary.admin import base_supply as supply
+        from reliquary.eval.prompt_source import gen_job_prefix
+
+        plan, _ = await supply.read_plan()
+        entries, _ = await registry_store.read_registry(strict=False)
+        named = {e.job_id for e in entries.values()}
+        prefix = gen_job_prefix(task_prefix)
+        return {"active": await active_base(),
+                "plan": None if plan is None else {
+                    "model": plan.model, "revision": plan.revision, "paused": plan.paused,
+                    "shards": len(plan.shards),
+                    "started": sum(supply.job_id_for(s, prefix) in named for s in plan.shards),
+                    "next": supply.next_shard(plan, named, prefix)}}
+
+    @router.put("/base/plan")
+    async def put_base_plan(body: dict) -> dict:
+        """Replace the base plan (compare-and-swap on the stored one); the supply loop follows it."""
+        from pydantic import ValidationError
+
+        from reliquary.admin import base_supply as supply
+
+        try:
+            plan = supply.BasePlan(**{k: v for k, v in body.items() if k != "schema"})
+        except (ValidationError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if len(set(plan.shards)) != len(plan.shards):
+            raise HTTPException(status_code=422, detail="a shard appears twice in the plan")
+        _, etag = await supply.read_plan()
+        try:
+            await supply.write_plan(plan, etag)
+        except job_store.CorpusStoreConflict as exc:
+            raise HTTPException(status_code=409, detail="base_plan_raced") from exc
+        return {"shards": len(plan.shards), "paused": plan.paused}
+
     async def corpus_entry(task_id: str):
         """The task, refused unless it is a corpus task (never ``default``, never RL)."""
         from reliquary.shared.task_id import DEFAULT_TASK_ID
@@ -2768,11 +2860,16 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if evaluation_sessions is not None:
             await evaluation_sessions.start()
         resizing = asyncio.create_task(resize_forever()) if sizing_enabled() else None
+        # Inert until a base plan is written (PUT /admin/v1/base/plan).
+        supplying = (asyncio.create_task(base_supply_forever())
+                     if os.environ.get(BASE_SUPPLY_ENV, "1") != "0" else None)
         try:
             yield
         finally:
             if resizing is not None:
                 resizing.cancel()
+            if supplying is not None:
+                supplying.cancel()
             if evaluation_sessions is not None:
                 await evaluation_sessions.stop()
 
@@ -2782,6 +2879,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     app.state.gradings = gradings
     app.state.task_prefix = task_prefix
     app.state.resize_order_caps = resize_order_caps
+    app.state.base_supply_once = base_supply_once
     app.add_middleware(BodyLimit, limit=MAX_BODY_BYTES)
     return app
 
