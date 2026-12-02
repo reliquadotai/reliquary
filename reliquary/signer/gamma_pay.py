@@ -253,7 +253,14 @@ def plan_payment(config: GammaPayConfig, state: GammaChainState, used_rao: int) 
         return PaymentPlan(None, "deposit_below_minimum")
     if budget < config.min_spend_rao:
         return PaymentPlan(None, "daily_ceiling_reached")
-    return PaymentPlan(min(available, config.max_per_spend_rao, budget), "pay")
+    amount = min(available, config.max_per_spend_rao, budget)
+    if state.spend_allowance_rao is not None:
+        # The chain refuses a spend above what the deposit's cap allows at this block. That
+        # allowance refills with every block, so a later pass pays the rest.
+        if state.spend_allowance_rao < config.min_spend_rao:
+            return PaymentPlan(None, "deposit_cap_reached")
+        amount = min(amount, state.spend_allowance_rao)
+    return PaymentPlan(amount, "pay")
 
 
 def resolve_open_payment(

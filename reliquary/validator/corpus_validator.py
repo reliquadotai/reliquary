@@ -396,7 +396,7 @@ def wire_job_judge(w, *, records, judge_records, judge_threads, archives, proof,
     from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
     from reliquary.validator import corpus_periods as cp
     from reliquary.shared.task_registry import payout_rail_from
-    from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler, frozen_weight_args, oldest_of
+    from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler, oldest_of
 
     grader = getattr(w, "grader", None)
     sources = [lambda: w.auditor.oldest_pending_received_at()]
@@ -410,8 +410,7 @@ def wire_job_judge(w, *, records, judge_records, judge_threads, archives, proof,
         executor=judge_threads.codec,
         ready=grader.ready if grader is not None else None,
         max_price=cp.max_price(w.entry.params),
-        max_input_price=cp.max_input_price(w.entry.params),
-        **frozen_weight_args(w.job))
+        max_input_price=cp.max_input_price(w.entry.params))
     w.auditor = CorpusAuditor(job_id=w.job.job_id, records=judge_records, model=model,
                               tokenizer=tokenizer, proof=proof, params=params,
                               miner_states=MinerStates(judge_records, w.job.job_id),

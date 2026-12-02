@@ -31,9 +31,7 @@ def _settled() -> dict:
                         "3" * 64: _v("C", 900, ok=False), "4" * 64: _v("A", 7)})
     archives = _Archives()
     asyncio.run(_settler(records, archives).settle_once())
-    # Keys added on purpose since: `tokens_by_hotkey` (2026-11-29), stripped here; a validator-wired settler
-    # also writes `token_weight` and `weighted_tokens_by_hotkey` (R24, pinned by WIRED_ARCHIVE_GOLDEN in
-    # test_corpus_period_settlement.py), which this unwired settler does not. The rest is pinned.
+    # The per-hotkey token counts (2026-11-29) are the one key added since: the rest is pinned.
     assert all("tokens_by_hotkey" in doc for doc in archives.written.values())
     written = {work: {k: v for k, v in doc.items() if k != "tokens_by_hotkey"}
                for work, doc in archives.written.items()}

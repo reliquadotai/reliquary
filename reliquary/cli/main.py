@@ -2975,48 +2975,6 @@ def eval_run(
     typer.echo(json.dumps(result) if result is not None else "no evaluation task to claim")
 
 
-token_weights_app = typer.Typer(name="token-weights", help="The token weight table of the fixed share")
-app.add_typer(token_weights_app)
-
-
-@token_weights_app.command("set-fallback")
-def token_weights_set_fallback(
-    checkpoint: str = typer.Argument(..., help="repo@<40-hex commit sha>, as the job pins it"),
-) -> None:
-    """Write CHECKPOINT's formula fallback to the published table, unless the table already weighs it.
-
-    For a job the admin order route did not create (``reliquary jobs create``, internal jobs, CLI base orders):
-    without a table entry its archives freeze no weight and its tokens never count in the fixed share. The
-    fallback is given to a dense class only: the parameters in its safetensors headers / 27e9, capped at 1.0. Any
-    other class is listed needs_measure with no weight. A measure (scripts/token_weight_bench.py --publish)
-    replaces either."""
-    from reliquary.admin.token_weight_fallback import hub_estimate
-    from reliquary.infrastructure.task_registry_store import ensure_token_weight, read_token_weights
-    from reliquary.shared.task_registry import RegistryError
-    from reliquary.shared.token_weights import split_checkpoint
-
-    try:
-        split_checkpoint(checkpoint)
-    except RegistryError as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-    async def write():
-        weight = await ensure_token_weight(checkpoint, estimate=hub_estimate())
-        return weight, await read_token_weights()
-
-    try:
-        weight, table = asyncio.run(write())
-    except (OSError, ValueError, RegistryError) as exc:
-        typer.echo(f"error: {checkpoint}: no fallback written: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-    if weight is None:
-        typer.echo(f"{checkpoint}: no weight, needs_measure (table v{table.version}): its class gets no fallback; "
-                   "measure it with scripts/token_weight_bench.py --publish")
-        return
-    kind = "fallback" if checkpoint in table.fallback else "measured"
-    typer.echo(f"{checkpoint}: weight {weight:.2f} (table v{table.version}, {kind})")
-
-
 base_stock_app = typer.Typer(name="base-stock", help="The base task's prompt stock")
 app.add_typer(base_stock_app)
 
