@@ -529,7 +529,7 @@ async def ingest(*, object_key: str, sha256: str | None, model: str, revision: s
                     max_prompt_tokens=max_prompt_tokens, grader=grader)
     result_key = f"{RESULT_PREFIX}/{uid}/result.json"
     # The table first: a compilation leaves it only after its result is stored, so a request
-    # that finds neither the compilation nor the result starts the only one.
+    # that arrives while one runs joins it, and one that arrives after it finds the result.
     running = None if readings is None else readings.get(uid)
     if running is None:
         existing = await eval_store.get_bytes(result_key)
@@ -543,6 +543,8 @@ async def ingest(*, object_key: str, sha256: str | None, model: str, revision: s
             raise UploadRefused("sha256_mismatch", "the object does not hash to the given sha256")
         if readings is not None:
             # Another request may have started the compilation while this one read its object.
+            # One that also ended within that read is not seen: this request compiles the file
+            # again, to the same bytes (a small file only: its compilation outran a read).
             running = readings.get(uid)
         if running is None:
             compiling = _compile_and_store(
