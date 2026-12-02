@@ -11,14 +11,25 @@ from reliquary import sandbox
 ROOT = Path(__file__).resolve().parents[2]
 
 
+CLIENT = "git+https://github.com/reliquadotai/reliquary-sandbox-client.git@"
+GATEWAY = "git+https://github.com/reliquadotai/reliquary-sandbox.git@"
+
+
 def test_every_sandbox_extra_pins_the_same_commit_as_the_code():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    extras = project["optional-dependencies"]
+    for name in ("sandbox", "sandbox-miner"):
+        assert extras[name][0] == f"reliquary-sandbox[verifiers] @ {CLIENT}{sandbox.SANDBOX_COMMIT}"
+    harness = next(d for d in project["dependencies"] if d.startswith("reliquary-harness"))
+    assert f"{CLIENT}{sandbox.SANDBOX_COMMIT}#subdirectory=harness" in harness
+    assert extras["sandbox-test"][0] == f"reliquary-sandbox-gateway[service] @ {GATEWAY}{sandbox.SANDBOX_GATEWAY_COMMIT}"
+
+
+def test_only_the_test_extra_brings_the_gateway():
     extras = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
-    pins = set()
-    for name in ("sandbox", "sandbox-miner", "sandbox-test"):
-        spec = extras[name][0]
-        assert spec.startswith("reliquary-sandbox")
-        pins.add(re.search(r"@([0-9a-f]{40})$", spec).group(1))
-    assert pins == {sandbox.SANDBOX_COMMIT}
+    for name, specs in extras.items():
+        if name != "sandbox-test":
+            assert not any("reliquary-sandbox-gateway" in s or GATEWAY in s for s in specs), name
 
 
 def test_the_miner_extra_brings_the_verifiers_bridge():

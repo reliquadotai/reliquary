@@ -132,7 +132,15 @@ jobs:
           python-version: "3.12.15"
           cache: pip
       - name: Install pinned sandbox test runtime
+        env:
+          # The gateway (reliquary-sandbox, the sandbox-test extra) is private: a read-only token.
+          SANDBOX_READ_TOKEN: ${{ secrets.SANDBOX_READ_TOKEN }}
         run: |
+          if [ -n "$SANDBOX_READ_TOKEN" ]; then
+            git config --global \
+              url."https://x-access-token:${SANDBOX_READ_TOKEN}@github.com/reliquadotai/reliquary-sandbox.git".insteadOf \
+              "https://github.com/reliquadotai/reliquary-sandbox.git"
+          fi
           python -m pip install --upgrade pip
           python -m pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e ".[dev,sandbox-test,sandbox-miner]"

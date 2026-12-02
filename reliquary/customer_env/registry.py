@@ -51,7 +51,7 @@ class Record:
     public: bool = False
     listed: bool = False
     published_at: float | None = None
-    # "harbor" for an imported Harbor dataset (customer_env.harbor): each task names its own image.
+    # "harbor" for an imported Harbor dataset (the env hub's Harbor adapter): each task names its own image.
     format: str | None = None
 
     def view(self) -> dict:

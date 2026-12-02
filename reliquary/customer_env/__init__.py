@@ -1,5 +1,9 @@
-"""Customer environments: a customer's verifiers v1 package, built into an image that runs only in the
-sandboxes of the order using it (docs/design/2026-11-26-customer-environments-design.md).
+"""Environment versions (a customer's package, or a dataset imported into our catalog): their contract.
+
+What stays here is what miners and validators read: version ids, the record and frozen tasks of a version
+(``registry``, ``contract``), its rows for RL and orders (``rl``, ``orders``), its scores from the reward host
+(``scoring``, ``remote``) and the runner that runs inside a version's box (``worker``, ``episode``). Importing,
+building and qualifying versions is the env hub's (reliquary-envhub, private), plugged in by ``hub``.
 
 Nothing here imports a customer's code: validators and the admin host read frozen prompts and receive scores.
 """

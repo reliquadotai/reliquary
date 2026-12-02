@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import zlib
 from pathlib import Path
 
 import pytest
+
+# A miner command a test runs must never install or uninstall packages in the test environment (`reliquary
+# miner-envs --sync` at the miner's start): the start check counts as done.
+os.environ.setdefault("RELIQUARY_MINER_ENVS_CHECKED", "1")
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

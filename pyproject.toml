@@ -39,9 +39,9 @@ dependencies = [
     "uvicorn[standard]>=0.52,<0.53",
     "bitsandbytes>=0.43.0",
     # The agentic harness miners and validators share (render, parse, loop): one commit
-    # of reliquary-sandbox's harness/ distribution. `agentic_swe.HARNESS_DIGEST` pins
+    # of reliquary-sandbox-client's harness/ distribution. `agentic_swe.HARNESS_DIGEST` pins
     # the spec it must install; another digest refuses SWE and signed jobs.
-    "reliquary-harness[qwen] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@ea5654fe57a8a02294454102d5ca60ac7d1ae986#subdirectory=harness",
+    "reliquary-harness[qwen] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@370802b873298dea38a2a192a57b36f3b3eab7d8#subdirectory=harness",
 ]
 
 [project.optional-dependencies]
@@ -71,12 +71,14 @@ wandb = [
 stock = [
     "datasketch>=1.6",
 ]
-# Signed-episode sandboxes (plan 3): reliquary-sandbox, public, pinned by one commit.
+# Signed-episode sandboxes: the distribution reliquary-sandbox, from the public reliquary-sandbox-client repository,
+# pinned by one commit. The gateway service (reliquary-sandbox-gateway) is private and never a dependency of a
+# miner or validator.
 sandbox = [
-    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@ea5654fe57a8a02294454102d5ca60ac7d1ae986",
+    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@370802b873298dea38a2a192a57b36f3b3eab7d8",
 ]
 sandbox-miner = [
-    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@ea5654fe57a8a02294454102d5ca60ac7d1ae986",
+    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@370802b873298dea38a2a192a57b36f3b3eab7d8",
     "reliquary[miner-envs]",
 ]
 # The env packages agentic orders pin (reliquary/miner/env_packages.py: the same list), from git so
@@ -91,8 +93,10 @@ miner-envs = [
     "reliquary-terminal-bench @ git+https://github.com/reliquadotai/reliquary-environments.git@a7718445c156a36eec2835c43d5fb6c86c045a5e#subdirectory=environments/code/reliquary_terminal_bench ; python_version == '3.12'",
     "reliquary-automationbench @ git+https://github.com/reliquadotai/reliquary-environments.git@b404a0bb93b289a44ae242c001148f21982812a7#subdirectory=environments/tool_use/reliquary_automationbench ; python_version == '3.12'",
 ]
+# The gateway service (distribution reliquary-sandbox-gateway), for the tests that run a local gateway (CI and our
+# hosts only: the repository is private, read with a token). `reliquary.sandbox.SANDBOX_GATEWAY_COMMIT` is the same commit.
 sandbox-test = [
-    "reliquary-sandbox[service] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@ea5654fe57a8a02294454102d5ca60ac7d1ae986",
+    "reliquary-sandbox-gateway[service] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@fcd81bcecc2067c770e54609ebdb72df0d2ad898",
 ]
 
 [project.scripts]

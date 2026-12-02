@@ -1,0 +1,120 @@
+"""The envelope contract, and how versions registered before it read as envelopes."""
+
+import dataclasses
+import hashlib
+import json
+
+import pytest
+
+from reliquary.customer_env import env_id
+from reliquary.customer_env.contract import (
+    ENVELOPE_VERSION,
+    Envelope,
+    EnvelopeInvalid,
+    OpenEnvProtocol,
+    Requirements,
+    from_record,
+    validate,
+)
+
+IMAGE = "registry.reliqua.ai/harbor/ds/env-0123456789abcdef@sha256:" + "a" * 64
+VERIFIER = "registry.reliqua.ai/harbor/ds/verifier-0123456789abcdef@sha256:" + "b" * 64
+
+
+def _task(key, **extra):
+    return {"format": "harbor", "key": key, "image": IMAGE, "messages": [{"role": "user", "content": "do it"}],
+            "resources": {"cpu": 2.0, "memory": 4.0, "gpu": None, "disk": None},
+            "timeout": {"setup": None, "agent": 900.0, "finalize": None, "scoring": 120.0}, **extra}
+
+
+def _version(tasks, **record):
+    body = b"".join(json.dumps(t, sort_keys=True, separators=(",", ":")).encode() + b"\n" for t in tasks)
+    sha = hashlib.sha256(body).hexdigest()
+    version = str(env_id("reliquary-catalog", "ds", sha))
+    base = {"env_id": version, "status": "qualified", "kind": "agentic", "format": "harbor", "uses": ["eval"],
+            "license": "apache-2.0", "source": {"hub": "huggingface", "owner": "o", "name": "ds"},
+            "image_digest": None,
+            "prompt_set": {"count": len(tasks), "sha256": sha, "refused": 0, "file": "tasks.jsonl",
+                           "verified": True, "excluded": {"t9": "qualification: an idle agent graded 1.0"}}}
+    return {**base, **record}, body
+
+
+def test_a_catalog_harbor_record_reads_as_its_envelope():
+    tasks = [_task("t1"), _task("t2", network={"profile": "packages-guarded", "agent": True, "grading": True},
+                                verifier_image=VERIFIER)]
+    record, body = _version(tasks)
+    envelope = from_record(record, body)
+    assert envelope.version == ENVELOPE_VERSION and envelope.format == "harbor"
+    assert envelope.task_count == 2 and envelope.excluded == 1
+    assert envelope.images == (VERIFIER, IMAGE) or set(envelope.images) == {IMAGE, VERIFIER}
+    assert envelope.requirements == Requirements(tier="terminal", network=("packages-guarded",), agent_online=True,
+                                                 cpus=2.0, memory_gb=4.0, gpus=0, max_duration_s=1020.0)
+    assert envelope.verified and envelope.uses == ("eval",) and envelope.grader == "tests"
+    assert envelope.sha256() == from_record(record, body).sha256()
+
+
+def test_an_unverified_catalog_record_is_not_sold_for_evals():
+    record, body = _version([_task("t1")], uses=[])
+    record["prompt_set"]["verified"] = False
+    envelope = from_record(record, body)
+    assert not envelope.verified and envelope.uses == ()
+
+
+def test_tasks_other_than_the_qualified_ones_are_refused():
+    record, body = _version([_task("t1")])
+    with pytest.raises(EnvelopeInvalid, match="not the qualified one"):
+        from_record(record, body + b"\n{}")
+    with pytest.raises(EnvelopeInvalid, match="not a qualified version"):
+        from_record({**record, "status": "queued"}, body)
+
+
+def test_a_gpu_task_asks_for_the_gpu_tier():
+    record, body = _version([_task("t1", resources={"cpu": 4.0, "memory": 16.0, "gpu": 1})])
+    assert from_record(record, body).requirements.tier == "gpu"
+
+
+@pytest.fixture
+def server():
+    record, body = _version([_task("t1")])
+    base = from_record(record, body)
+    image = "registry.reliqua.ai/envs/port-sim@sha256:" + "c" * 64
+    return dataclasses.replace(
+        base, format="openenv", images=(image,), grader="server", interaction="tools",
+        requirements=Requirements(tier="env-server", cpus=1.0, memory_gb=2.0),
+        protocol=OpenEnvProtocol(image=image, action_schema={"type": "object"}))
+
+
+def test_an_env_server_carries_its_openenv_protocol(server):
+    assert validate(server) is server
+    with pytest.raises(EnvelopeInvalid, match="OpenEnv protocol"):
+        validate(dataclasses.replace(server, protocol=None))
+    with pytest.raises(EnvelopeInvalid, match="/ws session"):
+        validate(dataclasses.replace(server, protocol=dataclasses.replace(server.protocol, path="/step")))
+    with pytest.raises(EnvelopeInvalid, match="server's image"):
+        validate(dataclasses.replace(server, protocol=dataclasses.replace(server.protocol, image=IMAGE)))
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"images": ("docker.io/library/python:3.12",)}, "pinned by digest"),
+    ({"uses": ("eval",), "verified": False}, "only a verified version"),
+    ({"license": ""}, "licence"),
+    ({"format": "gym"}, "format"),
+    ({"tasks_sha256": "0" * 64}, "sha256"),
+])
+def test_contract_rules(change, why):
+    record, body = _version([_task("t1")])
+    envelope: Envelope = from_record(record, body)
+    with pytest.raises(EnvelopeInvalid, match=why):
+        validate(dataclasses.replace(envelope, **change))
+
+
+def test_requirements_rules():
+    record, body = _version([_task("t1")])
+    envelope = from_record(record, body)
+    for requirements, why in [(Requirements(tier="terminal", network=("open",)), "network profiles"),
+                              (Requirements(tier="terminal", agent_online=True), "egress profile"),
+                              (Requirements(tier="terminal", gpus=1), "GPU"),
+                              (Requirements(tier="terminal", services=2), "sidecars"),
+                              (Requirements(tier="cluster"), "tier")]:
+        with pytest.raises(EnvelopeInvalid, match=why):
+            validate(dataclasses.replace(envelope, requirements=requirements))
