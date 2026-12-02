@@ -87,6 +87,9 @@ class FakeChain:
     async def block_at(self, at):
         return int((at - T0) // 12)
 
+    async def block_time(self, block):
+        return getattr(self, "times", {}).get(block, T0 + 12 * block)
+
     async def find_extrinsic(self, extrinsic_hash, first_block, last_block):
         self.calls.append("find_extrinsic")
         if self.unreadable_blocks:

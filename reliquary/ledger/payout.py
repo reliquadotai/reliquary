@@ -459,6 +459,10 @@ class PayoutChain(Protocol):
 
     async def block_at(self, at: float) -> int: ...
 
+    async def block_time(self, block: int) -> float:
+        """The time block ``block`` was produced at, in seconds since the epoch."""
+        ...
+
     async def find_extrinsic(self, extrinsic_hash: str, first_block: int, last_block: int) -> Inclusion | None: ...
 
     async def alpha_price_rao(self, block: int) -> int: ...
@@ -738,6 +742,31 @@ class Journal:
         return int(self.db.execute(f"SELECT COALESCE(SUM(burn_rao), 0) FROM payout_batches WHERE kind=? AND "
                                    f"pass_day=? AND state IN ({marks})",
                                    (KIND_BURN, day.isoformat(), *BURN_COUNTED)).fetchone()[0])
+
+    def record_burn(self, batch_id: str, day: date, inclusion: Inclusion, *, extrinsic_hash: str,
+                    burned_rao: int, detail: str) -> None:
+        """A burn of the collector's stake that this journal did not send (the
+        collector's coldkey signed it, when a payer signs the payouts), as
+        read on the chain: final at once, counted against UTC ``day``'s cap,
+        and with no nonce: it spent none of this journal's signing account.
+        An extrinsic the journal already holds is refused."""
+        if isinstance(burned_rao, bool) or not isinstance(burned_rao, int) or burned_rao <= 0:
+            raise PayoutError(f"a recorded burn needs a positive whole amount of rao, got {burned_rao!r}")
+        digest = str(extrinsic_hash).lower()
+        if digest in self.known_hashes():
+            raise PayoutError(f"extrinsic {extrinsic_hash} is in the journal already")
+        if not self.meta():
+            raise PayoutError("this journal is not initialised")
+        now = self.clock()
+        with self._transaction() as db:
+            db.execute("INSERT INTO payout_batches(batch_id, pass_day, state, transfers, created_at, updated_at, kind, "
+                       "burn_rao, extrinsic_hash, block_number, block_hash, fee_rao, events, detail) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (batch_id, day.isoformat(), BATCH_FINALIZED, "[]", now, now, KIND_BURN, burned_rao, digest,
+                        inclusion.block_number, inclusion.block_hash, inclusion.fee_rao,
+                        json.dumps(list(inclusion.events), sort_keys=True, default=str), detail))
+            self._decide(db, "record-burn", batch_id, f"{burned_rao} rao burned in block {inclusion.block_number}",
+                         detail)
 
     def reserve_burn(self, batch_id: str, day: date, amount_rao: int) -> None:
         """A burn of ``amount_rao`` of the collector's stake, prepared (not

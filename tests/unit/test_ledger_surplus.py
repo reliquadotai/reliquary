@@ -683,3 +683,142 @@ def test_the_index_says_how_many_transfers_were_paid_and_an_execution_must_read_
     assert asyncio.run(cli._published_transfers(strict=False)) is None    # a dry run goes on, unchecked
     with pytest.raises(ConnectionError):
         asyncio.run(cli._published_transfers(strict=True))                # an execution does not
+
+
+# -- a burn the collector's coldkey signed outside the journal, recorded from the chain -------------------------------
+
+BURN_HASH = "0x" + "ab" * 32
+
+
+def _signed_outside(chain, amount=3 * ALPHA, *, at=NOW, **land):
+    """A burn_alpha of the collector's stake landed on the chain by its coldkey, outside any journal. Returns
+    its block. The coldkey's nonce is its own: the journal's signing account keeps its."""
+    nonce = chain.nonce
+    signed = po.SignedBatch(extrinsic_hash=BURN_HASH, nonce=99, era_block=chain.head, era_period=64,
+                            payload={"burn_rao": amount})
+    FakeChain.land(chain, signed, **land)      # signed by the coldkey itself: no proxy call around it
+    chain.nonce = nonce
+    chain.times = {chain.head: at}
+    return chain.head
+
+
+def _record(journal, chain, block, *, execute=True, config=None, extrinsic_hash=BURN_HASH):
+    return asyncio.run(sp.record_burn(journal=journal, chain=chain, config=config or _config(payer=PAYER),
+                                      extrinsic_hash=extrinsic_hash, block=block, now=NOW, execute=execute))
+
+
+def test_a_burn_signed_outside_the_journal_is_recorded_from_the_chain_once(tmp_path):
+    handle = _payer_journal(tmp_path)
+    try:
+        chain = ProxyChain(stake_rao=20 * ALPHA, owners=OWNERS)
+        block = _signed_outside(chain)
+        preview = _record(handle, chain, block, execute=False)
+        assert preview["stopped"] is None and preview["burned"]["rao"] == 3 * ALPHA and handle.batches() == []
+        receipt = _record(handle, chain, block)
+        (batch,) = handle.batches()
+        # Final at once, as the chain shows it; no nonce of the journal's signing account.
+        assert (batch["kind"], batch["state"], batch["burn_rao"]) == (po.KIND_BURN, po.BATCH_FINALIZED, 3 * ALPHA)
+        assert batch["nonce"] is None and batch["extrinsic_hash"] == BURN_HASH and handle.expected_nonce() == 0
+        assert receipt["burned"] == {"burns": 1, "rao": 3 * ALPHA, "alpha": 3.0, "fee_tao_rao": 90_000,
+                                     "fee_tao": 90_000 / ALPHA}
+        assert receipt["reported_batch_ids"] == [batch["batch_id"]] and receipt["pass_day"] == "2026-11-28"
+        assert handle.burned_on(date(2026, 11, 28)) == 3 * ALPHA and handle.decisions()[-1]["kind"] == "record-burn"
+        # It is entered once: the same extrinsic again is refused, by the pass and by the journal.
+        again = _record(handle, chain, block)
+        assert "in the journal already" in again["stopped"] and len(handle.batches()) == 1
+        with pytest.raises(po.PayoutError, match="in the journal already"):
+            handle.record_burn("twice", date(2026, 11, 28), po.Inclusion(block_number=block, block_hash="0x0", success=True),
+                               extrinsic_hash=BURN_HASH.upper().replace("0X", "0x"), burned_rao=1, detail="x")
+    finally:
+        handle.close()
+
+
+def test_a_recorded_burn_counts_against_its_days_cap(journal):
+    chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS)
+    block = _signed_outside(chain, 2 * ALPHA)
+    _record(journal, chain, block, config=_config())
+    preview = _burn(journal, chain, execute=False)
+    assert preview["burned_today_rao"] == 2 * ALPHA and preview["planned_rao"] == 3 * ALPHA     # the cap is 5
+    # Recorded under the day of its block, not the day it is entered.
+    other = date(2026, 11, 27)
+    assert journal.burned_on(other) == 0
+
+
+_BURNED = {"module": "SubtensorModule", "event": "AlphaBurned"}
+_OK = {"module": "System", "event": "ExtrinsicSuccess", "attributes": {}}
+
+
+@pytest.mark.parametrize("land, why", [
+    ({"success": False}, "did not succeed"),
+    ({"events": [], "outcome": None}, "did not succeed"),
+    ({"events": [_OK]}, "0 AlphaBurned event(s)"),
+    ({"events": [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT, ALPHA, 81]}] * 2 + [_OK]}, "2 AlphaBurned"),
+    ({"events": [{**_BURNED, "attributes": ["5Other", COLLECTOR_HOT, ALPHA, 81]}, _OK]}, "not the collector's"),
+    ({"events": [{**_BURNED, "attributes": [COLLECTOR, "5OtherHot", ALPHA, 81]}, _OK]}, "not the collector's"),
+    ({"events": [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT, ALPHA, 82]}, _OK]}, "on subnet 82"),
+    ({"events": [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT, 0, 81]}, _OK]}, "of a positive amount"),
+    ({"events": [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT]}, _OK]}, "could not be read"),
+])
+def test_only_a_burn_of_the_collectors_stake_that_the_chain_shows_is_recorded(tmp_path, land, why):
+    handle = _payer_journal(tmp_path)
+    try:
+        chain = ProxyChain(stake_rao=20 * ALPHA, owners=OWNERS)
+        block = _signed_outside(chain, **land)
+        receipt = _record(handle, chain, block)
+        assert why in receipt["stopped"] and "Nothing is recorded" in receipt["stopped"]
+        assert handle.batches() == [] and receipt["burned"]["rao"] == 0
+    finally:
+        handle.close()
+
+
+def test_a_burn_is_recorded_only_from_the_finalized_block_named_into_the_journal_it_belongs_to(tmp_path, journal):
+    handle = _payer_journal(tmp_path)
+    try:
+        chain = ProxyChain(stake_rao=20 * ALPHA, owners=OWNERS)
+        block = _signed_outside(chain)
+        assert "does not hold extrinsic" in _record(handle, chain, block - 1)["stopped"]
+        assert "does not hold extrinsic" in _record(handle, chain, block, extrinsic_hash="0x" + "cd" * 32)["stopped"]
+        assert "is not final yet" in _record(handle, chain, block + 1)["stopped"]
+        # A journal another account signs, or one never initialised, records nothing.
+        assert "not by 5Payer" in _record(journal, chain, block)["stopped"]
+        empty = po.Journal(tmp_path / "empty.sqlite")
+        try:
+            assert "not initialised" in _record(empty, chain, block)["stopped"]
+        finally:
+            empty.close()
+        assert handle.batches() == [] and journal.batches() == []
+        with pytest.raises(po.PayoutError, match="open for writing"):
+            _record(handle.snapshot(), chain, block)
+    finally:
+        handle.close()
+
+
+def test_burn_record_is_a_dry_run_by_default_and_writes_a_burn_receipt(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    chain = ProxyChain(stake_rao=20 * ALPHA, owners=OWNERS)
+    block = _signed_outside(chain)
+    cli = _quiet_chain(monkeypatch, chain)
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    path = tmp_path / "payer.sqlite"
+    _payer_journal(tmp_path).close()
+    args = ["burn-record", BURN_HASH, "--block", str(block), "--collector-coldkey", COLLECTOR, "--collector-hotkey",
+            COLLECTOR_HOT, "--payer", PAYER, "--journal", str(path), "--receipts", str(tmp_path / "r")]
+    dry = CliRunner().invoke(cli.ledger_app, args)
+    assert dry.exit_code == 0 and "dry run: nothing written" in dry.output, dry.output
+    done = CliRunner().invoke(cli.ledger_app, args + ["--execute"])
+    assert done.exit_code == 0 and f"{3 * ALPHA} rao" in done.output, done.output
+    (receipt,) = (tmp_path / "r").glob("burn-2026-11-28-execute-*.json")
+    written = json.loads(receipt.read_text())
+    assert written["schema"] == sp.SURPLUS_RECEIPT_SCHEMA and written["burned"]["rao"] == 3 * ALPHA
+    assert CliRunner().invoke(cli.ledger_app, args + ["--execute"]).exit_code == 3      # entered once
+    assert CliRunner().invoke(cli.ledger_app, args[:2] + ["--block", "0"] + args[4:]).exit_code == 2
+
+
+def test_a_recorded_burn_is_counted_on_the_day_of_its_block_not_the_day_it_is_entered(journal):
+    chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS)
+    block = _signed_outside(chain, 2 * ALPHA, at=NOW - 86_400)
+    receipt = _record(journal, chain, block, config=_config())
+    assert receipt["pass_day"] == "2026-11-27" and journal.burned_on(date(2026, 11, 27)) == 2 * ALPHA
+    preview = _burn(journal, chain, execute=False)
+    assert preview["burned_today_rao"] == 0 and preview["planned_rao"] == 5 * ALPHA

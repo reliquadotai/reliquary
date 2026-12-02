@@ -252,6 +252,10 @@ class SubtensorPayoutChain:
             self._times[block] = moment
         return self._times[block]
 
+    async def block_time(self, block: int) -> float:
+        """The time block ``block`` was produced at; a zero time is refused."""
+        return await self._time(int(block))
+
     async def block_at(self, at: float) -> int:
         """The last block whose time is at or before ``at``."""
         head = await self.finalized_block()

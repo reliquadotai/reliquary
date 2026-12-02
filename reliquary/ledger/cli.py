@@ -801,6 +801,75 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
     return receipt, path
 
 
+@ledger_app.command("burn-record")
+def burn_record_command(
+    extrinsic_hash: str = typer.Argument(..., help="the hash of the burn's extrinsic (0x...)"),
+    block: int = typer.Option(..., "--block", help="the finalized block that holds it"),
+    collector_coldkey: str = typer.Option(..., "--collector-coldkey", help="the collector's coldkey (SS58)"),
+    collector_hotkey: str = typer.Option(..., "--collector-hotkey", help="the collector's hotkey (SS58)"),
+    payer: str = typer.Option(None, "--payer", help="the payer account the journal belongs to, as given to pay"),
+    journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal", help="the payer's one journal"),
+    receipts: Path = typer.Option(DEFAULT_RECEIPTS, "--receipts", help="directory the receipt is written to"),
+    network: str = typer.Option("archive", "--network", help="the chain endpoint"),
+    netuid: int = typer.Option(81, "--netuid"),
+    execute: bool = typer.Option(False, "--execute", help="write it in the journal (default: a dry run)"),
+) -> None:
+    """Enter in the journal a burn the collector's coldkey signed outside it, as read on the chain.
+
+    With a payer, burn-surplus only prints the amount: the collector's coldkey signs burn_alpha itself. This
+    gives that burn its receipt and counts it against its day's cap. Nothing is signed: the extrinsic must be in
+    the finalized block named, have succeeded, and show one AlphaBurned of the collector's own stake. A dry run
+    by default."""
+    if payer is not None and payer in (collector_coldkey, collector_hotkey):
+        raise typer.BadParameter("--payer is an account other than the collector's")
+    if block < 1:
+        raise typer.BadParameter("--block is the number of the finalized block that holds the extrinsic")
+    receipt, path = asyncio.run(collect_burn_record(
+        extrinsic_hash=extrinsic_hash, block=block, collector_coldkey=collector_coldkey,
+        collector_hotkey=collector_hotkey, payer=payer, journal_path=journal.expanduser(),
+        receipts=receipts.expanduser(), network=network, netuid=netuid, execute=execute))
+    typer.echo(f"{receipt['mode'].upper()} record of burn {receipt['recorded_extrinsic']} in block "
+               f"{receipt['recorded_block']}")
+    for batch in receipt["batches"]:
+        typer.echo(f"  {batch['batch_id']}: {batch['burn_rao']} rao ({batch['burn_rao'] / 1e9:.9f} alpha) on "
+                   f"{receipt['pass_day']} (UTC), {receipt['burned_today_rao']} rao counted that day: {batch['detail']}")
+    typer.echo(f"receipt: {path}")
+    if receipt.get("stopped"):
+        typer.echo(f"  STOPPED: {receipt['stopped']}")
+        raise typer.Exit(code=3)
+    if not execute:
+        typer.echo("  dry run: nothing written (add --execute to record it)")
+
+
+async def collect_burn_record(*, extrinsic_hash: str, block: int, collector_coldkey: str, collector_hotkey: str,
+                              payer: str | None, journal_path: Path, receipts: Path, network: str, netuid: int,
+                              execute: bool):
+    """Read the burn on the chain and, with ``execute``, enter it in the journal; returns (receipt, path)."""
+    from reliquary.ledger.payout import Journal, PayoutConfig, write_receipt
+    from reliquary.ledger.surplus import record_burn
+
+    handle = Journal(journal_path, read_only=not execute)
+    subtensor = None
+    try:
+        subtensor = await _subtensor(network)
+        config = PayoutConfig(netuid=netuid, collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
+                              payer=payer)
+        chain = _payout_chain(subtensor, netuid=netuid, collector_coldkey=collector_coldkey,
+                              collector_hotkey=collector_hotkey, payer=payer)
+        receipt = await record_burn(journal=handle, chain=chain, config=config, extrinsic_hash=extrinsic_hash,
+                                    block=block, now=time.time(), execute=execute)
+        path = write_receipt(receipt, receipts, prefix="burn")
+        if execute:
+            handle.mark_receipted(receipt["reported_batch_ids"])
+    finally:
+        handle.close()
+        if subtensor is not None:
+            from reliquary.infrastructure.chain import close_subtensor
+
+            await close_subtensor(subtensor)
+    return receipt, path
+
+
 async def _published_transfers(*, strict: bool) -> int | None:
     """How many transfers the public index says the collector paid. ``strict``
     (an execution): an index that cannot be read raises; otherwise (a dry
@@ -1213,5 +1282,5 @@ def _load_first_seen(path: Path | None) -> dict[str, float]:
     return {str(k): float(v) for k, v in json.loads(path.read_text()).items()}
 
 
-__all__ = ["collect_burn", "collect_journal_init", "collect_payout", "collect_report", "ledger_app", "render_burn",
-           "render_payout", "unpublished_paid_batches"]
+__all__ = ["collect_burn", "collect_burn_record", "collect_journal_init", "collect_payout", "collect_report",
+           "ledger_app", "render_burn", "render_payout", "unpublished_paid_batches"]

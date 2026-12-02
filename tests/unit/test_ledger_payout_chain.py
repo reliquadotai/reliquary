@@ -528,3 +528,12 @@ def test_a_burn_is_one_burn_alpha_signed_by_the_collectors_coldkey_and_a_payer_c
     with pytest.raises(po.PayoutError, match="a payer cannot burn"):
         asyncio.run(proxy.sign_burn(123, nonce=7, era_block=1000, era_period=64))
     assert composed == []
+
+
+def test_a_blocks_time_is_read_at_its_hash_and_a_zero_time_is_refused():
+    substrate = _Substrate()
+    assert asyncio.run(_chain(substrate).block_time(42)) == 1_795_000_000.0
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(_chain(_Substrate(), moment=0.0).block_time(42))
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(_chain(_Substrate(hashes={42: None})).block_time(42))

@@ -79,9 +79,14 @@ reliquary ledger burn-surplus --collector-coldkey <collector coldkey> --collecto
 The dry run prints the stake, what is owed, awaiting audit and in flight (an announced batch is in flight until it is paid), the surplus, and the amount the cap leaves.
 
 - **The collector's wallet signs here**, when its coldkey also signs the payouts: `--execute --confirm-rao <amount> --wallet-name <wallet>`. The burn is a batch of the journal, counted against the day's cap, with its own receipt. The cap counts the amount asked of each burn, not the amount the chain then burned: the chain burns at most what is asked, so a day's burns never exceed the cap, and may fall short of it.
-- **With a payer**, the coldkey is not in this command: add `--payer <payer>` (and `--payer-delay`, as given to `pay`) so that the payer's journal is read. `--execute` is refused. The collector's coldkey then signs `SubtensorModule.burn_alpha(hotkey, amount, netuid)` of the amount printed. Such a burn is not in the journal: it has no receipt from this tool and does not count against `--cap`.
+- **With a payer**, the coldkey is not in this command: add `--payer <payer>` (and `--payer-delay`, as given to `pay`) so that the payer's journal is read. `--execute` is refused. The collector's coldkey then signs `SubtensorModule.burn_alpha(hotkey, amount, netuid)` of the amount printed, and the burn is entered in the journal from the chain (below): it then has its receipt and counts against its day's cap.
   - Run the dry run again right before each signature, and sign the amount it prints then: the stake and what is owed move every tempo.
   - Never sign the same call twice. Nothing on the chain ties a burn to a plan: a second signature burns the same amount again, out of the reserve and of what is owed.
+  - Record it as soon as it is final, before any other burn:
+    ```
+    reliquary ledger burn-record <extrinsic hash> --block <block> --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> --payer <payer> [--execute]
+    ```
+    Nothing is signed. The extrinsic must be in that finalized block, have succeeded, and show one `AlphaBurned` of the collector's own stake on its hotkey and subnet; the amount recorded is the one that event shows, under the UTC day of the block. An extrinsic is entered once. The cap cannot stop a signature made outside this tool: it is the dry run before it that says what the day's cap leaves, counting every burn recorded.
 
 Publish receipts after each execution.
 
