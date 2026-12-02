@@ -53,6 +53,7 @@ class _Renderer:
 
 
 def test_signed_images_come_from_the_call_records_in_order_and_only_for_an_image_harness():
+    pytest.importorskip("reliquary_harness.images", reason="a sandbox client with image observations")
     from reliquary.shared.vision_inputs import signed_images
 
     calls = [_Call(json.dumps({"a": _uri("red")})), _Call("no image"),
@@ -110,3 +111,19 @@ def test_the_async_trainer_carries_a_groups_images_onto_its_rollouts():
                            images=((_uri("red"),), ()))
     rollouts = training_group(group, slot0=0, index=0, uniforms=[[0.5], [0.5]]).rollouts
     assert rollouts[0].commit["images"] == [_uri("red")] and "images" not in rollouts[1].commit
+
+
+class _Spec:
+    @staticmethod
+    def user_prompt(text):
+        return text
+
+
+def test_an_episodes_images_start_with_its_task_prompts():
+    pytest.importorskip("reliquary_harness.images", reason="a sandbox client with image observations")
+    from reliquary.shared.vision_inputs import signed_images
+
+    renderer = _Renderer(True)
+    renderer.spec = _Spec()
+    prompt = 'Do it.\nInitial observation:\n{"screen":"' + _uri("red") + '"}'
+    assert signed_images([_Call(json.dumps({"a": _uri("blue")}))], renderer, prompt) == [_uri("red"), _uri("blue")]

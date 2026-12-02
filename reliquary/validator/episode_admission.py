@@ -166,7 +166,9 @@ class EpisodeGroupChecker:
                 return refusal
             from reliquary.shared.vision_inputs import signed_images
 
-            images = signed_images(episode.calls, self._renderer)
+            images = signed_images(episode.calls, self._renderer,
+                                   self._source.prompt(int(request.prompt_idx))
+                                   if getattr(self._renderer, "_images", False) else None)
             if images:  # the proof's forward pass reads the signed images, never ones a miner sent
                 episode.commit["images"] = images
             elif "images" in episode.commit:

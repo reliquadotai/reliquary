@@ -34,14 +34,16 @@ def vision_inputs(tokens: Sequence[int], images: Sequence[str], processor: Any, 
     return {k: v.to(device) for k, v in inputs.items()} if device is not None else inputs
 
 
-def signed_images(calls, renderer) -> list[str]:
-    """The images of an episode, in prompt order, from its signed call records: what the harness rendered into its
-    prompts (``reliquary_harness.images.split_images`` of each output). Empty for a harness that shows no images."""
+def signed_images(calls, renderer, prompt: str | None = None) -> list[str]:
+    """The images of an episode, in prompt order: its task prompt's (``prompt``, the frozen task's own text,
+    ``reliquary_harness.images.prompt_images``), then its signed call records' (``split_images`` of each output).
+    Empty for a harness that shows no images."""
     if not getattr(renderer, "_images", False):
         return []
-    from reliquary_harness.images import split_images
+    from reliquary_harness.images import prompt_images, split_images
 
-    return [uri for call in calls for uri in split_images(call.output)[1]]
+    first = prompt_images(renderer.spec.user_prompt(prompt))[1] if prompt else []
+    return first + [uri for call in calls for uri in split_images(call.output)[1]]
 
 
 def _vision_of(model: Any):

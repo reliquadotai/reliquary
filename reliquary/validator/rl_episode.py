@@ -174,7 +174,8 @@ class LeaseEpisodeChecker:
         exhausted = tuple(result.final.status == STATUS_BUDGET_EXHAUSTED for result in verified)
         from reliquary.shared.vision_inputs import signed_images
 
-        images = tuple(tuple(signed_images(result.calls, renderer)) for result in verified)
+        task = self.source.prompt(int(lease.prompt_idx)) if getattr(renderer, "_images", False) else None
+        images = tuple(tuple(signed_images(result.calls, renderer, task)) for result in verified)
         rewards = tuple(0.0 if cut or rollout.episode["stop"] == STOP_FORMAT_ERROR else float(result.final.reward)
                         for rollout, result, cut in zip(rollouts, verified, exhausted))
         return Graded(prompt, rewards, exhausted, spans=tuple(r.spans for r in rollouts),
