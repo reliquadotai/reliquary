@@ -155,3 +155,17 @@ def test_plain_tests_are_tests():
     record, body = _version([task])
     envelope = from_record(record, body)
     assert envelope.grader == "tests" and envelope.requirements.external_apis == ()
+
+
+def test_an_openenv_record_reads_as_an_env_server_envelope():
+    image = "registry.reliqua.ai/envs/counter@sha256:" + "f" * 64
+    tasks = [{"format": "openenv", "key": f"seed-{i}", "index": i, "image": image, "port": 8000,
+              "reset": {"seed": i}, "action_schema": {"type": "object", "properties": {"amount": {}}},
+              "limits": {"memory_bytes": 2 * 1024**3, "wall_s": 1800}} for i in range(2)]
+    record, body = _version(tasks, format="openenv", uses=[])
+    record["prompt_set"]["verified"] = False
+    envelope = from_record(record, body)
+    assert envelope.format == "openenv" and envelope.grader == "server" and envelope.interaction == "tools"
+    assert envelope.requirements.tier == "env-server" and envelope.requirements.memory_gb == 2.0
+    assert envelope.protocol.image == image and envelope.protocol.path == "/ws"
+    assert "amount" in envelope.protocol.action_schema["properties"]

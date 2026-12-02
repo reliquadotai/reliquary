@@ -213,6 +213,15 @@ def harbor_requirements(tasks: list[dict]) -> Requirements:
         external_apis=tuple(sorted(set().union(*(judge_apis(t)[1] for t in tasks)))))
 
 
+def openenv_requirements(tasks: list[dict]) -> Requirements:
+    """What a version of OpenEnv declarations needs: an env server per episode, with its tasks' declared limits."""
+    limits = [t.get("limits") or {} for t in tasks]
+    memory = _max(m.get("memory_bytes") for m in limits)
+    return Requirements(tier="env-server", cpus=_max(m.get("cpus") for m in limits),
+                        memory_gb=memory / 1024**3 if memory else None,
+                        max_duration_s=_max(m.get("wall_s") for m in limits))
+
+
 def _images(tasks: list[dict], record: Mapping[str, Any]) -> tuple[str, ...]:
     images = {t[k] for t in tasks for k in ("image", "verifier_image") if t.get(k)}
     if record.get("image_digest"):
@@ -234,7 +243,14 @@ def from_record(record: Mapping[str, Any], tasks_body: bytes) -> Envelope:
     tasks = [json.loads(line) for line in tasks_body.splitlines() if line.strip()]
     agentic = record.get("kind") == "agentic"
     harbor = record.get("format") == "harbor"
-    if harbor:
+    openenv = record.get("format") == "openenv"
+    protocol = None
+    if openenv:
+        requirements, grader = openenv_requirements(tasks), "server"
+        first = tasks[0] if tasks else {}
+        protocol = OpenEnvProtocol(image=str(first.get("image", "")), port=int(first.get("port") or 8000),
+                                   action_schema=first.get("action_schema") or {})
+    elif harbor:
         requirements, grader = harbor_requirements(tasks), harbor_grader(tasks)
     elif agentic:
         requirements, grader = Requirements(tier="terminal"), "python"
@@ -242,15 +258,18 @@ def from_record(record: Mapping[str, Any], tasks_body: bytes) -> Envelope:
         requirements, grader = Requirements(tier="none"), "python"
     excluded = prompt_set.get("excluded")
     return validate(Envelope(
-        env_id=env_id, format="harbor" if harbor else "verifiers", tasks_sha256=tasks_sha256,
+        env_id=env_id, format="openenv" if openenv else "harbor" if harbor else "verifiers",
+        tasks_sha256=tasks_sha256,
         task_count=len(tasks), images=_images(tasks, record),
-        requirements=requirements, interaction="terminal" if agentic else "single-turn", grader=grader,
+        requirements=requirements,
+        interaction="tools" if openenv else "terminal" if agentic else "single-turn", grader=grader,
         license=record.get("license") or LICENSE_UNKNOWN, source=record.get("source"),
         verified=bool(prompt_set.get("verified", "eval" in (record.get("uses") or ()))),
         uses=tuple(record.get("uses") or ()),
-        excluded=len(excluded) if isinstance(excluded, (list, dict)) else int(excluded or 0)))
+        excluded=len(excluded) if isinstance(excluded, (list, dict)) else int(excluded or 0), protocol=protocol))
 
 
 __all__ = ["ENVELOPE_VERSION", "FORMATS", "GRADERS", "IMAGE_PREFIXES", "INTERACTIONS", "LLM_API_HOSTS", "NETWORK_PROFILES",
            "RECORD_CONTRACT", "TIERS", "Envelope", "EnvelopeInvalid", "OpenEnvProtocol", "Requirements",
-           "canonical", "from_record", "harbor_grader", "harbor_requirements", "judge_apis", "validate"]
+           "canonical", "from_record", "harbor_grader", "harbor_requirements", "judge_apis", "openenv_requirements",
+           "validate"]
