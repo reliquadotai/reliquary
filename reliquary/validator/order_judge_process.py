@@ -387,6 +387,11 @@ def judge_main(config: OrderJudgeConfig) -> None:
     unmute_reliquary_loggers()
     if config.child_init:
         _call(config.child_init)
+    # Before the loop and its threads: two orders wired together load their tokenizers on worker threads
+    # while this thread imports the proof code, and one of those first imports then fails.
+    from reliquary.shared.hf_compat import bind_transformers_names
+
+    bind_transformers_names()
     asyncio.run(_run_child(run_order_judge(config)))
 
 
