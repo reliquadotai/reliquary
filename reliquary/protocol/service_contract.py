@@ -349,9 +349,45 @@ _BRIDGE_DEFAULT_TOOLS = ("bash", "edit")
 _BRIDGE_DEFAULT_SPLITS = ("rl",)
 
 
+CUSTOMER_CATALOGUE_TOOLS = (["bash"], ["bash", "edit"], ["step"])
+_CUSTOMER_IDENTITY = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*==[^=+\s]+\+g[0-9a-f]{16}\Z")
+
+
+def validate_customer_catalogue(name: str, catalogue: Any, episode: Mapping[str, Any]) -> None:
+    """The catalogue of an episode env that is a version's frozen tasks (``customer_env.frozen``): the version
+    (``customer.env_id``, ``customer.tasks_sha256``, and its image when its tasks name none). Miners read its
+    tasks from the controller, the gateway serves them through its customer entry; no package is installed."""
+    from reliquary.customer_env import parse_env_id
+
+    _object(catalogue, {"customer"}, f"{name}.catalogue")
+    customer = catalogue["customer"]
+    fields = {"env_id", "tasks_sha256", "image"} if isinstance(customer, dict) and "image" in customer else {
+        "env_id", "tasks_sha256"}
+    _object(customer, fields, f"{name}.catalogue.customer")
+    try:
+        version = parse_env_id(customer["env_id"])
+    except ValueError as exc:
+        raise ServiceContractError(f"{name}.catalogue.customer.env_id: {exc}") from None
+    if customer["tasks_sha256"] != version.sha256:
+        raise ServiceContractError(f"{name}: catalogue.customer.tasks_sha256 must be the version's own sha256")
+    if "image" in customer and (not isinstance(customer["image"], str) or "@sha256:" not in customer["image"]):
+        raise ServiceContractError(f"{name}.catalogue.customer.image must be pinned by digest")
+    if episode.get("split") != f"{version.account}/{version.name}@{version.sha256}":
+        raise ServiceContractError(f"{name}: episode.split must be the version's split account/name@sha256")
+    env_package = episode.get("env_package")
+    if not isinstance(env_package, str) or not _CUSTOMER_IDENTITY.match(env_package):
+        raise ServiceContractError(f"{name}: episode.env_package must be the customer entry's identity "
+                                   f"(name==version+g<16 hex>)")
+    if episode.get("tools") not in CUSTOMER_CATALOGUE_TOOLS:
+        raise ServiceContractError(f"{name}: episode.tools must be one of {CUSTOMER_CATALOGUE_TOOLS}")
+
+
 def validate_catalogue(name: str, catalogue: Any, episode: Mapping[str, Any]) -> None:
     """The public catalogue of a bridged episode env: what miners and validators build its task source from.
-    ``conformance_sha256`` is optional here (an env added to a running run must carry it)."""
+    ``conformance_sha256`` is optional here (an env added to a running run must carry it). A version's frozen
+    tasks (``{"customer": ...}``) are checked by ``validate_customer_catalogue``."""
+    if isinstance(catalogue, dict) and "customer" in catalogue:
+        return validate_customer_catalogue(name, catalogue, episode)
     fields = set(CATALOGUE_FIELDS)
     if isinstance(catalogue, dict) and "conformance_sha256" in catalogue:
         fields.add("conformance_sha256")

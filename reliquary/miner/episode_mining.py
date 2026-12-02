@@ -178,6 +178,7 @@ class EpisodeTaskPrompts:
         if load is None:
             from reliquary.environment import load_environment as load
         self._load, self._build_source = load, build_source
+        self._build_customer = None   # tests: (catalogue, env_package=, validator=) -> a frozen task source
         self._names = tuple(environments)
         for name in self._names:
             spec = find_environment_spec(name)
@@ -196,7 +197,12 @@ class EpisodeTaskPrompts:
         import hashlib
         import json as _json
 
-        from reliquary.environment.bridged_episode import BridgedEnvConfig, BridgedEpisodeSource
+        from reliquary.environment.bridged_episode import (
+            BridgedEnvConfig,
+            BridgedEpisodeSource,
+            customer_source,
+            is_customer_catalogue,
+        )
         from reliquary.environment.registry import find_environment_spec
         from reliquary.protocol.service_catalogue import announced_contract
 
@@ -221,8 +227,13 @@ class EpisodeTaskPrompts:
             policy = contract.episode_policy(name)
             if policy is None:
                 raise ValueError(f"{name} is not a signed-episode environment of the announced order")
-            config = BridgedEnvConfig.from_catalogue(name, catalogue)
-            source = (self._build_source or BridgedEpisodeSource)(config)
+            if is_customer_catalogue(catalogue):
+                # A version's frozen tasks: read from the controller, no package of the version installed here.
+                source = (self._build_customer or customer_source)(catalogue, env_package=policy.env_package,
+                                                                   validator=False)
+            else:
+                config = BridgedEnvConfig.from_catalogue(name, catalogue)
+                source = (self._build_source or BridgedEpisodeSource)(config)
             if source.identity != policy.env_package:
                 raise ValueError(f"{name}: {source.identity} is installed, the order pins {policy.env_package}")
             rows = len(source)                             # its taskset, loaded here (off the loop)

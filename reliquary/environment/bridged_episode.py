@@ -245,5 +245,37 @@ if __name__ == "__main__":
     main()
 
 
+def is_customer_catalogue(catalogue: Mapping[str, Any] | None) -> bool:
+    return isinstance(catalogue, Mapping) and "customer" in catalogue
+
+
+def customer_source(catalogue: Mapping[str, Any], *, env_package: str, validator: bool, read_tasks=None):
+    """The task source of an episode env that is a version's frozen tasks (``{"customer": ...}``). A validator
+    reads it through the env hub (it resolves each task as the gateway serves it); a miner builds it from the
+    tasks its controller serves (``read_tasks(env_id) -> bytes``; default: ``RELIQUARY_CUSTOMER_ENV_ROWS_URL``).
+    Neither imports the version's code."""
+    import os
+
+    from reliquary.customer_env.frozen import FrozenTaskSource, tasks_from_controller
+
+    customer = catalogue["customer"]
+    env_id = customer["env_id"]
+    if validator:
+        from reliquary.customer_env.hub import require
+
+        return require().open_source(env_id, env_package=env_package)
+    if read_tasks is None:
+        from reliquary.customer_env.rl import ROWS_URL_ENV
+
+        url = os.environ.get(ROWS_URL_ENV)
+        if not url:
+            raise ValueError(f"{env_id}: a miner reads a version's tasks from its controller ({ROWS_URL_ENV})")
+
+        def read_tasks(version):
+            return tasks_from_controller(url, version)
+    return FrozenTaskSource(env_id, read_tasks(env_id), identity=env_package, image=customer.get("image"))
+
+
 __all__ = ["BridgedEnvConfig", "BridgedEpisodeSource", "bridged_manifest_sha256", "build_environment",
-           "catalogue_spec", "describe", "image_lock_sha256", "loaded_identity_problem"]
+           "catalogue_spec", "customer_source", "describe", "image_lock_sha256", "is_customer_catalogue",
+           "loaded_identity_problem"]
