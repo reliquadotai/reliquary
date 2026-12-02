@@ -3318,6 +3318,10 @@ async def run_eval_control(*, netuid: int, http_host: str, http_port: int,
         verify_corpus_signature,
         verify_corpus_skip_signature,
     )
+    from reliquary.shared.hf_compat import bind_transformers_names
+
+    # Before any order is wired: their tokenizers load on worker threads.
+    bind_transformers_names()
     registered = None
     if registration_gate:
         from reliquary.validator.corpus_registration import (
