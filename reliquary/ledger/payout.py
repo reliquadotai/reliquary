@@ -803,6 +803,10 @@ class Journal:
         if batch["state"] == BATCH_MISMATCH and not landed:
             raise PayoutError(f"batch {batch_id} landed (its events are on chain): settle it as landed once its "
                               "destinations are checked")
+        if landed and batch.get("stage") == STAGE_ANNOUNCE:
+            raise PayoutError(f"batch {batch_id} stopped at its announcement: an announcement pays nothing, so the "
+                              "batch cannot have landed. Withdraw it (reliquary ledger withdraw): the next pass "
+                              "removes its announcement if one stands, or reads it gone")
         if not landed and batch.get("call_hash") is not None and batch.get("gone_block") is None:
             raise PayoutError(f"batch {batch_id} was announced, and no pass has read its announcement gone from the "
                               "chain: while it stands, any account may execute it. Withdraw it (reliquary ledger "

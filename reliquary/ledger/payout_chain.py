@@ -70,14 +70,23 @@ def ss58(value, ss58_format: int = 42):
     return value
 
 
+# The attributes of an event that are 32-byte hashes, not accounts: their names where the event names its
+# fields, and their positions where it comes as a list. An account and a hash decode alike.
+_HASH_FIELDS = {("Proxy", "Announced"): {"call_hash": 2}}
+
+
 def normalize_event(event: Mapping) -> dict:
-    """``{"module", "event", "attributes"}`` of one decoded event, accounts as SS58."""
+    """``{"module", "event", "attributes"}`` of one decoded event, accounts as
+    SS58. A value that is a hash (``_HASH_FIELDS``: the call an announcement
+    names) stays one, in lower-case hex: a receipt shows it as the chain's
+    ``Proxy.Announcements`` does."""
     data = event.get("event") if isinstance(event.get("event"), Mapping) else event
+    hashes = _HASH_FIELDS.get((data.get("module_id"), data.get("event_id")), {})
     attributes = data.get("attributes")
     if isinstance(attributes, Mapping):
-        attributes = {k: ss58(v) for k, v in attributes.items()}
+        attributes = {k: (hash_hex(v) or v) if k in hashes else ss58(v) for k, v in attributes.items()}
     elif isinstance(attributes, (list, tuple)):
-        attributes = [ss58(v) for v in attributes]
+        attributes = [(hash_hex(v) or v) if i in hashes.values() else ss58(v) for i, v in enumerate(attributes)]
     return {"module": data.get("module_id"), "event": data.get("event_id"), "attributes": attributes}
 
 

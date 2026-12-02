@@ -2567,3 +2567,26 @@ def test_a_pass_does_not_wait_for_the_delay_of_a_batch_that_is_not_due_yet(payer
     assert early["batches"] == [] and chain.head == standing["height"] + DAY_BLOCKS - 8
     assert [b["state"] for b in _delay_pass(obligations, payer_journal, chain,
                                             announce_lead_seconds=86_400.0)["batches"]] == [po.BATCH_FINALIZED]
+
+
+def test_a_batch_stopped_at_its_announcement_is_neither_paid_nor_released_by_hand(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    chain.on_submit = "raise_before"
+    _delay_pass(obligations, payer_journal, chain, wait_seconds=0)      # its announcement is signed, never lands
+    chain.foreign()                                                     # another extrinsic takes its nonce
+    chain.on_submit = "include"
+    assert "wait on a person" in _delay_pass(obligations, payer_journal, chain)["stopped"]
+    (batch,) = payer_journal.batches()
+    assert (batch["state"], batch["stage"]) == (po.BATCH_FOREIGN, po.STAGE_ANNOUNCE)
+    # An announcement pays nothing: the batch cannot be marked paid. Nor released before the chain is read.
+    with pytest.raises(po.PayoutError, match="an announcement pays nothing"):
+        payer_journal.settle_by_hand(batch["batch_id"], landed=True, evidence="the announcement is in block 21004")
+    with pytest.raises(po.PayoutError, match="any account may execute it"):
+        payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="nothing was announced")
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    payer_journal.withdraw(batch["batch_id"], reason="nonce 0 went to a remark", by_person=True)
+    assert "neither executed nor removed it" in _delay_pass(obligations, payer_journal, chain)["stopped"]
+    payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="read gone: nothing was announced")
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE} and _sent(chain) == [("announce", 0)]
+    assert payer_journal.expected_nonce() == 1      # the nonce the other extrinsic took

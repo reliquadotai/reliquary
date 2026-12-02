@@ -480,3 +480,20 @@ def test_the_proxy_signer_announces_a_batch_by_its_hash_then_executes_or_removes
     subtensor.compose_call = lambda *a, **k: asyncio.sleep(0, result=("Utility", "batch_all"))
     with pytest.raises(po.PayoutError, match="could not be read"):
         asyncio.run(signer.inner_call(transfers))
+
+
+def test_an_announcements_call_hash_stays_a_hash_in_its_event_and_accounts_stay_accounts():
+    raw = bytes.fromhex(CALL_HASH[2:])
+    public = bytes.fromhex(COLLECTOR_PUBLIC[2:])
+    named = {"event": {"module_id": "Proxy", "event_id": "Announced",
+                       "attributes": {"real": tuple(public), "proxy": PAYER, "call_hash": (tuple(raw),)}}}
+    assert pc.normalize_event(named) == {"module": "Proxy", "event": "Announced", "attributes": {
+        "real": COLLECTOR, "proxy": PAYER, "call_hash": CALL_HASH}}
+    listed = {"module_id": "Proxy", "event_id": "Announced", "attributes": [COLLECTOR_PUBLIC, PAYER, "0x" + raw.hex()]}
+    assert pc.normalize_event(listed)["attributes"] == [COLLECTOR, PAYER, CALL_HASH]
+    # Elsewhere 32 bytes are an account, as before; a hash that cannot be read is kept as decoded.
+    moved = {"module_id": "SubtensorModule", "event_id": "StakeTransferred",
+             "attributes": [COLLECTOR_PUBLIC, tuple(public), COLLECTOR_HOT, 81, 81, 5]}
+    assert pc.normalize_event(moved)["attributes"][:2] == [COLLECTOR, COLLECTOR]
+    odd = {"module_id": "Proxy", "event_id": "Announced", "attributes": {"real": COLLECTOR, "call_hash": "0x12"}}
+    assert pc.normalize_event(odd)["attributes"]["call_hash"] == "0x12"
