@@ -752,6 +752,12 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
         # certifies that no transfer rail had started; an archive part cannot certify closure.
         if view is None or rails:
             cannot_know.append(LIABILITY_HISTORY_UNVERIFIED)
+        # A second witness that no collector rail ever ran, besides the registry: the public index of
+        # receipts lists no transfer. An execution that cannot read it burns nothing.
+        published = await _published_transfers(strict=execute)
+        if published:
+            cannot_know.append(f"the published receipts list {published} transfer(s) the collector paid: a "
+                               "collector rail has run")
 
         async def still_native():
             from reliquary.ledger.sources import read_registry_ceilings
@@ -781,7 +787,8 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
             raise
         used.pop("settled", None)
         receipt["sources"] = {**used, "unsettled_days": unsettled_days, "as_of_supplied": as_of_supplied,
-                              "journal": str(journal_path), "paid_tasks": sorted(paid_tasks)}
+                              "journal": str(journal_path), "paid_tasks": sorted(paid_tasks),
+                              "published_transfers": published}
         path = write_receipt(receipt, receipts, prefix="burn")
         if execute:
             journal.mark_receipted(receipt["reported_batch_ids"])
@@ -792,6 +799,20 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
 
             await close_subtensor(subtensor)
     return receipt, path
+
+
+async def _published_transfers(*, strict: bool) -> int | None:
+    """How many transfers the public index says the collector paid. ``strict``
+    (an execution): an index that cannot be read raises; otherwise (a dry
+    run, possibly without the bucket) None, not checked."""
+    from reliquary.ledger.receipts import published_transfers
+
+    try:
+        return await published_transfers()
+    except Exception:
+        if strict:
+            raise
+        return None
 
 
 def render_burn(receipt, *, capped: bool) -> str:

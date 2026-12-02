@@ -391,8 +391,12 @@ def _quiet_chain(monkeypatch, chain):
     async def fake_subtensor(network):
         return _Subtensor()
 
+    async def none_published(*, strict):
+        return 0
+
     monkeypatch.setattr(cli, "_subtensor", fake_subtensor)
     monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: chain)
+    monkeypatch.setattr(cli, "_published_transfers", none_published)
     return cli
 
 
@@ -639,3 +643,43 @@ def test_an_extrinsic_signed_between_the_check_and_the_burn_stops_it(journal):
     chain = Raced(stake_rao=20 * ALPHA, owners=OWNERS)
     receipt = _run(journal, chain, _config(), execute=True, signer=FakeSigner(), confirm_rao=5 * ALPHA)
     assert "another extrinsic was signed" in receipt["stopped"] and chain.submitted == [] and journal.batches() == []
+
+
+def test_published_transfers_stop_the_burn_though_the_registry_is_all_native(tmp_path, monkeypatch, journal):
+    journal.close()
+    cli = _quiet_chain(monkeypatch, FakeChain(stake_rao=8 * ALPHA, owners=OWNERS))
+    _view(monkeypatch)
+    archives = _archives(tmp_path, {})
+    receipt, _ = _collect(tmp_path, journal.path, archives)
+    assert receipt["stopped"] is None and receipt["planned_rao"] == 5 * ALPHA
+    assert receipt["sources"]["published_transfers"] == 0
+
+    async def two_paid(*, strict):
+        return 2
+
+    monkeypatch.setattr(cli, "_published_transfers", two_paid)
+    receipt, _ = _collect(tmp_path, journal.path, archives)
+    assert "a collector rail has run" in receipt["stopped"] and receipt["planned_rao"] == 0
+    assert receipt["surplus_rao"] == 0 and receipt["sources"]["published_transfers"] == 2
+
+
+def test_the_index_says_how_many_transfers_were_paid_and_an_execution_must_read_it(monkeypatch):
+    from reliquary.ledger import cli, receipts
+    from tests.unit.test_ledger_payout import _published
+
+    bucket = _published(monkeypatch)
+    assert asyncio.run(receipts.published_transfers()) == 0             # no index yet
+    index = {"receipts": [{"key": "a", "transfers": 2, "paid_batches": ["0x01"]}, {"key": "b", "transfers": None},
+                          {"key": "c", "burned_rao": 5, "transfers": 0}, {"key": "d", "transfers": 1}]}
+    bucket.objects[receipts.INDEX_KEY] = (json.dumps(index).encode(), '"1"')
+    assert asyncio.run(receipts.published_transfers()) == 3
+    assert asyncio.run(receipts.published_batches()) == {"0x01"}
+    assert asyncio.run(cli._published_transfers(strict=True)) == 3
+
+    async def broken():
+        raise ConnectionError("the bucket is away")
+
+    monkeypatch.setattr(receipts, "published_transfers", broken)
+    assert asyncio.run(cli._published_transfers(strict=False)) is None    # a dry run goes on, unchecked
+    with pytest.raises(ConnectionError):
+        asyncio.run(cli._published_transfers(strict=True))                # an execution does not
