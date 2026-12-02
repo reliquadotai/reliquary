@@ -65,7 +65,7 @@ class FakeChain:
     async def collector_stake_rao(self, block):
         return self.stake
 
-    async def collector_nonce(self, block):
+    async def payer_nonce(self, block):
         if self.bad_nonce_reads:
             self.bad_nonce_reads -= 1
             return 0
@@ -1388,3 +1388,368 @@ def test_transfer_corroborates_archived_rail_and_identity(journal, overrides, pa
     assert len(chain.submitted) == int(payable)
     _pass(obligations, journal, chain, collector={PAID: WORK})
     assert len(chain.submitted) == int(payable)
+
+
+# -- a payer that signs as the collector's proxy -------------------------------------------------------------------------
+
+PAYER = "5Payer"
+_MOVED = {"module": "SubtensorModule", "event": "StakeTransferred",
+          "attributes": [COLLECTOR, "5ColdA", COLLECTOR_HOT, 81, 81, 1]}
+_SUCCESS = {"module": "System", "event": "ExtrinsicSuccess", "attributes": {}}
+
+
+def _executed(result):
+    return {"module": "Proxy", "event": "ProxyExecuted", "attributes": {"result": result}}
+
+
+class ProxyChain(FakeChain):
+    """The same chain when a payer signs ``Proxy.proxy``: a proxy call that ran
+    its inner call succeeds whatever that call did, and one
+    ``Proxy.ProxyExecuted`` event says which. ``on_submit="block"``: the proxy
+    call itself is refused, before the inner call runs."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.proxies = [{"delegate": PAYER, "proxy_type": "Transfer", "delay": 0}]
+
+    async def collector_proxies(self, block):
+        return self.proxies
+
+    async def submit(self, signed):
+        if self.on_submit != "block":
+            return await super().submit(signed)
+        self.submitted.append(signed)
+        self.land(signed, success=False, events=[{"module": "System", "event": "ExtrinsicFailed", "attributes": {}}])
+
+    def land(self, signed, *, success=True, events=None, outcome="from success"):
+        if events is not None:
+            return super().land(signed, success=success, events=events, outcome=outcome)
+        moved = [{"module": "SubtensorModule", "event": "StakeTransferred",
+                  "attributes": [COLLECTOR, t.coldkey, COLLECTOR_HOT, 81, 81, t.amount_rao]} for t in signed.payload]
+        result = {"Ok": ()} if success else {"Err": {"Module": {"index": 7, "error": "0x09000000"}}}
+        super().land(signed, success=success, outcome=True,
+                     events=(moved if success else []) + [_executed(result), _SUCCESS])
+
+
+class FakeProxySigner(FakeSigner):
+    account = PAYER       # the key that signs; ``coldkey`` stays the collector's, whose stake moves
+
+
+@pytest.fixture()
+def payer_journal(tmp_path):
+    handle = po.Journal(tmp_path / "payer.sqlite")
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal", payer=PAYER)
+    yield handle
+    handle.close()
+
+
+def _proxy_pass(obligations, journal, chain, **kwargs):
+    kwargs.setdefault("config", _config(payer=PAYER))
+    kwargs.setdefault("signer", FakeProxySigner())
+    return _pass(obligations, journal, chain, **kwargs)
+
+
+def test_a_payer_pays_through_its_proxy_each_obligation_once(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS)
+    first = _proxy_pass(obligations, payer_journal, chain)
+    paid = sum(o.amount_rao for o in obligations)
+    assert first["stopped"] is None and first["payer"] == PAYER
+    assert first["payer_proxies"] == [{"delegate": PAYER, "proxy_type": "Transfer", "delay": 0}]
+    (batch,) = first["batches"]
+    assert batch["state"] == po.BATCH_FINALIZED and batch["payer"] == PAYER
+    assert "its proxied call succeeded" in batch["detail"] and "one per transfer" in batch["detail"]
+    # The stake left the collector's coldkey; the journal notes who signed.
+    assert first["paid"]["rao"] == paid and chain.stake == 10**12 - paid
+    assert set(_states(payer_journal, obligations).values()) == {ob.RECONCILED}
+    assert [b["payer"] for b in payer_journal.batches()] == [PAYER]
+    again = _proxy_pass(obligations, payer_journal, chain)
+    assert len(chain.submitted) == 1 and again["planned"]["transfers"] == 0
+
+
+def test_a_collector_that_signs_itself_names_no_payer_and_reads_no_proxy(journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)      # has no collector_proxies: it is never asked
+    receipt = _pass(obligations, journal, chain)
+    assert receipt["payer"] is None and "payer_proxies" not in receipt
+    assert receipt["batches"][0]["payer"] is None and [b["payer"] for b in journal.batches()] == [None]
+
+
+@pytest.mark.parametrize("proxies", [
+    [],                                                                    # no proxy at all
+    [{"delegate": "5Other", "proxy_type": "Transfer", "delay": 0}],        # another account's
+    [{"delegate": PAYER, "proxy_type": "Staking", "delay": 0}],            # cannot transfer
+    [{"delegate": PAYER, "proxy_type": "SmallTransfer", "delay": 0}],      # under 0.5 alpha a transfer
+    [{"delegate": PAYER, "proxy_type": "Any", "delay": 0}],                # not the one it signs through
+    [{"delegate": PAYER, "proxy_type": "Transfer", "delay": 100}],         # needs an announcement first
+    [{"delegate": PAYER, "proxy_type": "Transfer", "delay": None}],        # a delay that cannot be read
+    [{"delegate": PAYER, "proxy_type": "Transfer", "delay": False}],
+])
+def test_a_payer_without_a_transfer_proxy_and_no_delay_sends_nothing(payer_journal, proxies):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS)
+    chain.proxies = proxies
+    receipt = _proxy_pass(obligations, payer_journal, chain)
+    assert "holds no Transfer proxy with no delay" in receipt["stopped"] and "Proxy.add_proxy" in receipt["stopped"]
+    assert chain.submitted == [] and payer_journal.batches() == []
+    assert receipt["planned"]["transfers"] == 1     # what it would have paid is shown, never sent
+
+
+def test_a_payer_that_is_the_subnet_owners_coldkey_sends_nothing(payer_journal):
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS)
+    chain.subnet = (PAYER, "5OwnerHot")
+    receipt = _proxy_pass(_ledger({PAID: {"5A": 0.01}}), payer_journal, chain)
+    assert "the payer is the subnet owner's coldkey" in receipt["stopped"] and chain.submitted == []
+
+
+@pytest.mark.parametrize("payer", ["", COLLECTOR, COLLECTOR_HOT, 5])
+def test_a_payer_is_an_account_other_than_the_collectors(tmp_path, payer):
+    with pytest.raises(ValueError):
+        _config(payer=payer)
+    if isinstance(payer, str) and payer != COLLECTOR_HOT:
+        handle = po.Journal(tmp_path / "j.sqlite")
+        with pytest.raises(po.PayoutError):
+            handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="first", payer=payer)
+        handle.close()
+
+
+def test_a_proxied_call_that_failed_counts_against_its_destinations_like_a_failed_batch(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS)
+    chain.refuse = {"5ColdB"}
+    first = _proxy_pass(obligations, payer_journal, chain)
+    # The proxy call succeeded and its inner batch_all reverted: nothing moved, both are due again.
+    assert first["batches"][0]["state"] == po.BATCH_FAILED
+    assert "its proxied call failed and moved no stake" in first["batches"][0]["detail"]
+    assert chain.stake == 10**12 and set(_states(payer_journal, obligations).values()) == {ob.DUE}
+    assert payer_journal.coldkey_attempts() == {"5ColdA": 1, "5ColdB": 1}
+    second = _proxy_pass(obligations, payer_journal, chain)
+    # As when the coldkey signs: each goes alone, 5A is paid and 5B fails again by itself.
+    assert sorted((len(b["transfers"]), b["state"]) for b in second["batches"]) == [
+        (1, po.BATCH_FAILED), (1, po.BATCH_FINALIZED)]
+    assert [s.nonce for s in chain.submitted] == [0, 1, 2]
+
+
+def test_a_refused_proxy_call_pays_nothing_counts_no_attempt_and_stops_the_pass(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS, on_submit="block")
+    receipt = _proxy_pass(obligations, payer_journal, chain, config=_config(payer=PAYER, batch_size=1))
+    # The proxy was removed after the pass checked it: the call is refused before any transfer runs.
+    (batch,) = receipt["batches"]
+    assert batch["state"] == po.BATCH_BLOCKED and "before any transfer ran" in receipt["stopped"]
+    assert len(chain.submitted) == 1 and chain.stake == 10**12      # the second batch was never sent
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE}
+    assert payer_journal.coldkey_attempts() == {}                   # no destination is to blame
+    assert payer_journal.expected_nonce() == 1                      # its nonce was spent all the same
+    assert receipt["paid"]["transfers"] == 0 and receipt["reported_batch_ids"] == [batch["batch_id"]]
+    chain.on_submit = "include"
+    paid = _proxy_pass(obligations, payer_journal, chain)
+    assert paid["stopped"] is None and paid["paid"]["transfers"] == 2
+    assert [s.nonce for s in chain.submitted] == [0, 1] and len(paid["batches"][0]["transfers"]) == 2
+
+
+@pytest.mark.parametrize("events", [
+    [_MOVED, _SUCCESS],                                                 # no ProxyExecuted event
+    [_MOVED, _executed({"Ok": ()}), _executed({"Ok": ()}), _SUCCESS],   # two of them
+    [_MOVED, _executed({"Maybe": 1}), _SUCCESS],                        # a result that reads as neither
+    [_MOVED, _executed(None), _SUCCESS],
+    [_MOVED, _executed({"Err": "BadOrigin"}), _SUCCESS],                # failed, yet stake moved
+    [_SUCCESS],                                                         # what an events read that errored may give
+])
+def test_a_proxied_batch_whose_inner_result_is_not_plain_waits_on_a_person(payer_journal, events):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS, on_submit="drop")
+    _proxy_pass(obligations, payer_journal, chain, wait_seconds=1.0)
+    (signed,) = chain.submitted
+    chain.land(signed, events=events, outcome=True)
+    receipt = _proxy_pass(obligations, payer_journal, chain)
+    assert receipt["recovered"][0]["state"] == po.BATCH_UNKNOWN and receipt["stopped"]
+    assert set(_states(payer_journal, obligations).values()) == {ob.SUBMITTED} and len(chain.submitted) == 1
+    assert receipt["planned"]["transfers"] == 0
+
+
+def test_a_proxys_inner_result_is_read_from_its_event_in_each_decoded_shape():
+    events = [_executed({"Ok": ()}), _executed({"Err": {"Module": {"index": 7, "error": "0x09000000"}}}),
+              {"module": "Proxy", "event": "ProxyExecuted", "attributes": [{"Ok": []}]},
+              _executed("Ok"), _executed(("Err", "BadOrigin")), _executed({"Ok": (), "Err": ()}), _executed(7),
+              {"module": "Proxy", "event": "ProxyExecuted", "attributes": None},
+              {"module": "Proxy", "event": "ProxyAdded", "attributes": {"result": {"Ok": ()}}}, _SUCCESS]
+    assert [ok for ok, _ in po.proxy_results(events)] == [True, False, True, True, False, None, None, None]
+
+
+def test_a_journal_signed_by_another_account_is_settled_on_nothing_and_sends_nothing(journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS, on_submit="drop")
+    _pass(obligations, journal, chain, wait_seconds=1.0)        # the collector's coldkey signed; fate unknown
+    (signed,) = chain.submitted
+    FakeChain.land(chain, signed)                               # and it paid
+    chain.head += 200                                           # past its window
+    chain.bad_nonce_reads = 9      # another account's nonce reads 0, the batch's: read so, it would look expired
+    receipt = _proxy_pass(obligations, journal, chain)
+    assert "signed by the collector coldkey itself, not by 5Payer:" in receipt["stopped"]
+    assert receipt["recovered"] == [] and [b["state"] for b in journal.batches()] == [po.BATCH_SUBMITTED]
+    assert set(_states(journal, obligations).values()) == {ob.SUBMITTED} and len(chain.submitted) == 1
+    # Read with the account that signed it, it is found paid, and nothing is paid twice.
+    chain.bad_nonce_reads = 0
+    settled = _pass(obligations, journal, chain)
+    assert settled["recovered"][0]["state"] == po.BATCH_FINALIZED and len(chain.submitted) == 1
+
+
+def test_a_signer_that_is_not_the_account_the_pass_names_is_refused(journal, payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS)
+    with pytest.raises(po.PayoutError):
+        _pass(obligations, journal, chain, signer=FakeProxySigner())         # a payer's key, no payer named
+    with pytest.raises(po.PayoutError):
+        _proxy_pass(obligations, payer_journal, chain, signer=FakeSigner())  # the coldkey's, a payer named
+    assert chain.submitted == []
+
+
+def test_handing_the_journal_to_another_payer_is_a_persons_decision_with_its_own_nonce_count(payer_journal):
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS)
+    _proxy_pass(_ledger({PAID: {"5A": 0.01}}), payer_journal, chain)
+    assert payer_journal.expected_nonce() == 1
+    for bad in ({"payer": "5Payer2", "nonce": 0, "reason": " "}, {"payer": PAYER, "nonce": 1, "reason": "the same"},
+                {"payer": COLLECTOR, "nonce": 0, "reason": "the coldkey is no payer of itself"}):
+        with pytest.raises(po.PayoutError):
+            payer_journal.change_payer(**bad)
+    assert payer_journal.change_payer(payer="5Payer2", nonce=0, reason="the key moves to the signing host") == PAYER
+    # The first payer's nonce 0 is not this one's: the count starts at the new account's nonce.
+    assert payer_journal.payer() == "5Payer2" and payer_journal.expected_nonce() == 0
+    assert [d["kind"] for d in payer_journal.decisions()] == ["initialise", "change-payer"]
+    later = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    stale = _proxy_pass(later, payer_journal, chain)
+    assert "signed by 5Payer2, not by 5Payer:" in stale["stopped"] and len(chain.submitted) == 1
+    chain.nonce, chain.proxies = 0, [{"delegate": "5Payer2", "proxy_type": "Transfer", "delay": 0}]
+    second = FakeProxySigner()
+    second.account = "5Payer2"
+    paid = _proxy_pass(later, payer_journal, chain, config=_config(payer="5Payer2"), signer=second)
+    assert paid["stopped"] is None and paid["paid"]["transfers"] == 1 and paid["batches"][0]["payer"] == "5Payer2"
+    assert [(b["payer"], b["nonce"]) for b in payer_journal.batches()] == [(PAYER, 0), ("5Payer2", 0)]
+    assert payer_journal.expected_nonce() == 1
+    # And back to the collector's coldkey itself, at its own nonce.
+    assert payer_journal.change_payer(payer=None, nonce=7, reason="the coldkey signs again") == "5Payer2"
+    assert payer_journal.payer() is None and payer_journal.expected_nonce() == 7
+
+
+def test_the_payer_is_not_changed_while_a_batchs_fate_is_unknown(tmp_path, payer_journal):
+    chain = ProxyChain(stake_rao=10**12, owners=OWNERS, on_submit="drop")
+    _proxy_pass(_ledger({PAID: {"5A": 0.01}}), payer_journal, chain, wait_seconds=1.0)
+    with pytest.raises(po.PayoutError):
+        payer_journal.change_payer(payer="5Payer2", nonce=0, reason="moved")
+    fresh = po.Journal(tmp_path / "fresh.sqlite")
+    with pytest.raises(po.PayoutError):
+        fresh.change_payer(payer="5Payer2", nonce=0, reason="moved")      # never initialised
+    fresh.close()
+
+
+def test_a_journal_written_before_payers_reads_as_signed_by_the_coldkey(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite"
+    old = sqlite3.connect(path)
+    old.executescript(po._TABLES)        # as first released: no payer column, no payer in its meta
+    old.execute("INSERT INTO payout_batches(batch_id, pass_day, state, transfers, nonce, created_at, updated_at) "
+                "VALUES('b1', '2026-11-28', ?, '[]', 3, 0, 0)", (po.BATCH_FINALIZED,))
+    for key, value in (("collector_coldkey", COLLECTOR), ("netuid", "81"), ("base_nonce", "0")):
+        old.execute("INSERT INTO payout_meta(key, value) VALUES(?, ?)", (key, value))
+    old.commit()
+    old.close()
+    handle = po.Journal(path)
+    assert handle.payer() is None and handle.batch("b1")["payer"] is None and handle.expected_nonce() == 4
+    assert po.journal_mismatch(handle, _config()) is None
+    assert "not by 5Payer:" in po.journal_mismatch(handle, _config(payer=PAYER))
+    handle.close()
+
+
+def _fake_cli_chain(monkeypatch, chain):
+    from reliquary.ledger import cli
+
+    class _Subtensor:
+        async def close(self):
+            return None
+
+    async def fake_subtensor(network):
+        return _Subtensor()
+
+    asked = []
+    monkeypatch.setattr(cli, "_subtensor", fake_subtensor)
+    monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: asked.append(kwargs) or chain)
+    return cli, asked
+
+
+def test_ledger_pay_names_the_payer_to_the_chain_the_journal_and_the_receipt(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    _registry_view(monkeypatch)
+    folder = tmp_path / "archives" / PAID
+    folder.mkdir(parents=True)
+    doc = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
+           "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
+    (folder / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
+    cli, asked = _fake_cli_chain(monkeypatch, ProxyChain(stake_rao=10**12, owners=OWNERS))
+    journal = tmp_path / "journal.sqlite"
+    assert "initialised at payer 5Payer's nonce 0" in asyncio.run(cli.collect_journal_init(
+        collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT, reason="a first journal", resync=False,
+        journal_path=journal, receipts=tmp_path / "receipts", network="test", netuid=81, published=set(),
+        payer=PAYER))
+    args = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal", str(journal),
+            "--receipts", str(tmp_path / "receipts"), "--archives", str(tmp_path / "archives"),
+            "--assume-collector", PAID, "--as-of", "2026-11-28T12:05:00"]
+    result = CliRunner().invoke(cli.ledger_app, args + ["--payer", PAYER])
+    assert result.exit_code == 0, result.output
+    assert "signed by payer 5Payer, as a proxy of the collector's coldkey" in result.output
+    assert "to pay this plan: --execute --confirm-rao" in result.output
+    assert [kwargs["payer"] for kwargs in asked] == [PAYER, PAYER]
+    (receipt,) = (tmp_path / "receipts").glob("payout-2026-11-28-dry-run-*.json")
+    assert json.loads(receipt.read_text())["payer"] == PAYER
+    # Without the payer named, the journal is another account's: the pass stops.
+    direct = CliRunner().invoke(cli.ledger_app, args)
+    assert direct.exit_code == 3 and "signed by 5Payer, not by the collector coldkey itself" in direct.output
+    # A payer is never the collector's own key.
+    for own in (COLLECTOR, COLLECTOR_HOT):
+        assert CliRunner().invoke(cli.ledger_app, args + ["--payer", own]).exit_code == 2
+
+
+def test_journal_init_keeps_or_hands_over_the_payer_only_when_told(tmp_path, monkeypatch, payer_journal):
+    cli, asked = _fake_cli_chain(monkeypatch, ProxyChain(stake_rao=10**12, owners=OWNERS))
+    payer_journal.close()
+
+    def init(*, resync=False, **kwargs):
+        return asyncio.run(cli.collect_journal_init(
+            collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT, reason="checked", resync=resync,
+            journal_path=payer_journal.path, receipts=tmp_path / "none", network="test", netuid=81,
+            published=set(), **kwargs))
+
+    # A re-alignment names the journal's own payer: another one, or none, is refused.
+    for other in ({"payer": "5Payer2"}, {}):
+        with pytest.raises(typer_bad_parameter()):
+            init(resync=True, **other)
+    assert "re-aligned" in init(resync=True, payer=PAYER)
+    assert "handed over from 5Payer to 5Payer2" in init(change_payer=True, payer="5Payer2")
+    assert "handed over from 5Payer2 to the collector coldkey" in init(change_payer=True)
+    assert asked[-1]["payer"] is None
+    handle = po.Journal(payer_journal.path, read_only=True)
+    assert handle.payer() is None and [d["kind"] for d in handle.decisions()] == [
+        "initialise", "resync", "change-payer", "change-payer"]
+    handle.close()
+
+
+def test_the_wallet_that_signs_is_the_account_named(monkeypatch):
+    import sys
+
+    from reliquary.ledger import cli
+    from reliquary.ledger import payout_chain as pc
+
+    class Wallet:
+        def __init__(self, name, path=None):
+            self.coldkeypub = SimpleNamespace(ss58_address=name)
+
+    monkeypatch.setitem(sys.modules, "bittensor", SimpleNamespace(Wallet=Wallet))
+    common = {"wallet_path": None, "netuid": 81, "collector_coldkey": COLLECTOR, "collector_hotkey": COLLECTOR_HOT}
+    direct = cli._wallet_signer(None, wallet_name=COLLECTOR, **common)
+    assert type(direct) is pc.WalletSigner and (direct.coldkey, direct.account) == (COLLECTOR, COLLECTOR)
+    proxy = cli._wallet_signer(None, wallet_name=PAYER, payer=PAYER, **common)
+    assert type(proxy) is pc.ProxySigner and (proxy.coldkey, proxy.account) == (COLLECTOR, PAYER)
+    with pytest.raises(typer_bad_parameter()):
+        cli._wallet_signer(None, wallet_name="5Else", payer=PAYER, **common)

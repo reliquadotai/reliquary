@@ -380,13 +380,21 @@ def pay_command(
                                                                 "dry run printed it; any other total sends nothing"),
     confirm_plan: str = typer.Option(None, "--confirm-plan", help="with --execute: the plan digest the dry run "
                                                                   "printed; any other plan sends nothing"),
-    wallet_name: str = typer.Option(None, "--wallet-name", help="with --execute: the collector's wallet"),
+    payer: str = typer.Option(None, "--payer", help="the account that signs when it is not the collector's "
+                                                    "coldkey (SS58): one that holds a Transfer proxy on it, with "
+                                                    "no delay. Default: the collector's coldkey signs"),
+    wallet_name: str = typer.Option(None, "--wallet-name", help="with --execute: the wallet that signs (the "
+                                                                "collector's, or with --payer the payer's)"),
     wallet_path: str = typer.Option(None, "--wallet-path", help="with --execute: where the wallet lives"),
     wait_seconds: float = typer.Option(600.0, "--wait-seconds", help="how long to wait for a batch to be final"),
 ) -> None:
     """Pay the obligations due at a pass from the collector's stake (transfer_stake), each once.
 
     A dry run by default: it plans, settles nothing, signs nothing, and writes only its receipt.
+
+    With --payer, the batches are signed by that account as a proxy of the collector's coldkey (Proxy.proxy,
+    type Transfer): the coldkey can stay offline. The stake still leaves the collector's coldkey; the fee and
+    the nonce are the payer's.
 
     Only tasks on the collector rail (payout_rail: collector in the registry) are ever paid, from the rail's
     first work period on, at their frozen rate. An execution pays at the approved terms only, at the clock's
@@ -416,7 +424,11 @@ def pay_command(
         if assume_collector:
             raise typer.BadParameter("--assume-collector is for a dry run only")
         if not wallet_name:
-            raise typer.BadParameter("--execute needs --wallet-name (the collector's coldkey signs)")
+            raise typer.BadParameter("--execute needs --wallet-name (the collector's coldkey signs, or with "
+                                     "--payer the payer's)")
+    if payer is not None and payer in (collector_coldkey, collector_hotkey):
+        raise typer.BadParameter("--payer is an account other than the collector's: leave it out when the "
+                                 "collector's coldkey signs")
     now = _parse_instant(as_of)
     terms = PayTerms(lag_days=lag_days, pay_at_seconds=_parse_clock(pay_at), hold_seconds=hold_hours * 3600)
     day = date.fromisoformat(pay_day) if pay_day else pass_day(now, terms)
@@ -431,7 +443,7 @@ def pay_command(
     receipt, path = asyncio.run(collect_payout(
         now=now, as_of_supplied=bool(as_of), pay_day=day, terms=terms, archives=archives, prices=prices, api=api,
         history_days=history_days, network=network, netuid=netuid,
-        collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
+        collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey, payer=payer,
         journal_path=journal.expanduser(), receipts=receipts.expanduser(), batch_size=batch_size,
         era_period=era_period, confirm_rao=confirm_rao, confirm_plan=confirm_plan,
         reserve_rao=math.floor(reserve * RAO_PER_ALPHA),
@@ -450,7 +462,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                          min_transfer_rao: int | None, assume_collector: list[str], execute: bool,
                          wallet_name: str | None, wallet_path: str | None, wait_seconds: float,
                          confirm_rao: int | None = None, confirm_plan: str | None = None,
-                         as_of_supplied: bool = False):
+                         as_of_supplied: bool = False, payer: str | None = None):
     """Build the ledger (read-only), then run one pass; returns (receipt, receipt path).
 
     Collector-rail tasks are read whole (what is still owed never leaves view); other tasks over the last
@@ -488,13 +500,14 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
     try:
         config = PayoutConfig(netuid=netuid, collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
                               min_transfer_rao=min_transfer_rao, batch_size=batch_size, reserve_rao=reserve_rao,
-                              era_period=era_period)
+                              era_period=era_period, payer=payer)
         chain = _payout_chain(subtensor, netuid=netuid, collector_coldkey=collector_coldkey,
-                              collector_hotkey=collector_hotkey)
+                              collector_hotkey=collector_hotkey, payer=payer)
         journal = Journal(journal_path, read_only=not execute)
         unpublished = await unpublished_paid_batches(receipts, strict=execute)
         signer = (_wallet_signer(subtensor, wallet_name=wallet_name, wallet_path=wallet_path, netuid=netuid,
-                                 collector_hotkey=collector_hotkey) if execute else None)
+                                 collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
+                                 payer=payer) if execute else None)
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
                                      collector_tasks=rails, contract_tasks=contract_tasks,
@@ -552,28 +565,42 @@ def journal_init_command(
     collector_hotkey: str = typer.Option(..., "--collector-hotkey", help="the collector's hotkey (SS58)"),
     reason: str = typer.Option(..., "--reason", help="why the journal starts, or is re-aligned, here: kept in it"),
     resync: bool = typer.Option(False, "--resync", help="re-align an initialised journal to the chain's nonce, "
-                                                        "once what the collector's key signed outside it is "
+                                                        "once what the signing key signed outside it is "
                                                         "checked"),
+    payer: str = typer.Option(None, "--payer", help="the account that signs when it is not the collector's "
+                                                    "coldkey (SS58): its Transfer proxy. Default: the collector's "
+                                                    "coldkey signs"),
+    change_payer: bool = typer.Option(False, "--change-payer", help="hand an initialised journal over to the "
+                                                                    "account --payer names (or, without --payer, "
+                                                                    "back to the collector's coldkey), at that "
+                                                                    "account's nonce on chain"),
     journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal"),
     receipts: Path = typer.Option(DEFAULT_RECEIPTS, "--receipts", help="the local receipts, checked against the "
                                                                        "journal"),
     network: str = typer.Option("archive", "--network"),
     netuid: int = typer.Option(81, "--netuid"),
 ) -> None:
-    """Start the payer's journal at the collector's nonce on chain, or re-align it (--resync).
+    """Start the payer's journal at the signing account's nonce on chain, re-align it (--resync), or hand it
+    over to another signing account (--change-payer).
 
     Refused while the bucket's published receipts, or the local ones, list a paid batch the journal does not
     hold: that journal is not the one that paid it (restore the one that did). It reads the chain and the
     bucket, and writes only the journal."""
+    if resync and change_payer:
+        raise typer.BadParameter("--resync keeps the signing account, --change-payer replaces it: one at a time")
+    if payer is not None and payer in (collector_coldkey, collector_hotkey):
+        raise typer.BadParameter("--payer is an account other than the collector's: leave it out when the "
+                                 "collector's coldkey signs")
     result = asyncio.run(collect_journal_init(
         collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey, reason=reason, resync=resync,
-        journal_path=journal.expanduser(), receipts=receipts.expanduser(), network=network, netuid=netuid))
+        journal_path=journal.expanduser(), receipts=receipts.expanduser(), network=network, netuid=netuid,
+        payer=payer, change_payer=change_payer))
     typer.echo(result)
 
 
 async def collect_journal_init(*, collector_coldkey: str, collector_hotkey: str, reason: str, resync: bool,
                                journal_path: Path, receipts: Path, network: str, netuid: int,
-                               published=None) -> str:
+                               published=None, payer: str | None = None, change_payer: bool = False) -> str:
     from reliquary.ledger.payout import Journal, PayoutError
     from reliquary.ledger.receipts import local_paid_hashes, published_batches
 
@@ -582,9 +609,9 @@ async def collect_journal_init(*, collector_coldkey: str, collector_hotkey: str,
     subtensor = await _subtensor(network)
     try:
         chain = _payout_chain(subtensor, netuid=netuid, collector_coldkey=collector_coldkey,
-                              collector_hotkey=collector_hotkey)
+                              collector_hotkey=collector_hotkey, payer=payer)
         head = await chain.finalized_block()
-        nonce = await chain.collector_nonce(head)
+        nonce = await chain.payer_nonce(head)
     finally:
         from reliquary.infrastructure.chain import close_subtensor
 
@@ -596,12 +623,22 @@ async def collect_journal_init(*, collector_coldkey: str, collector_hotkey: str,
             raise typer.BadParameter(
                 f"{len(unknown)} paid batch(es) in the published or local receipts are not in {journal_path} "
                 f"(first: {unknown[0]}): it is not the journal that paid them. Restore the one that did")
+        signs = "the collector's" if payer is None else f"payer {payer}'s"
         try:
+            if change_payer:
+                before = journal.change_payer(payer=payer, nonce=nonce, reason=reason)
+                return (f"journal {journal_path} handed over from {before or 'the collector coldkey'} to "
+                        f"{payer or 'the collector coldkey'}: expects nonce {nonce} at block {head}")
             if resync:
+                if journal.meta() and journal.payer() != payer:
+                    raise PayoutError(f"this journal's batches are signed by "
+                                      f"{journal.payer() or 'the collector coldkey itself'}: name that account "
+                                      "(--payer), or replace it with --change-payer")
                 before = journal.resync(nonce=nonce, reason=reason)
                 return f"journal {journal_path} re-aligned: expects nonce {nonce} (was {before}) at block {head}"
-            journal.initialise(collector_coldkey=collector_coldkey, netuid=netuid, nonce=nonce, reason=reason)
-            return f"journal {journal_path} initialised at the collector's nonce {nonce} (block {head})"
+            journal.initialise(collector_coldkey=collector_coldkey, netuid=netuid, nonce=nonce, reason=reason,
+                               payer=payer)
+            return f"journal {journal_path} initialised at {signs} nonce {nonce} (block {head})"
         except PayoutError as exc:
             raise typer.BadParameter(str(exc)) from exc
     finally:
@@ -661,13 +698,16 @@ def find_nonce_command(
     to_block: int = typer.Option(..., "--to-block"),
     network: str = typer.Option("archive", "--network"),
     netuid: int = typer.Option(81, "--netuid"),
+    payer: str = typer.Option(None, "--payer", help="the account that signs when it is not the collector's "
+                                                    "coldkey: its extrinsics are the ones searched"),
 ) -> None:
-    """Which extrinsic the collector's coldkey signed at a nonce, in a range of blocks. Read-only."""
+    """Which extrinsic the signing account (the collector's coldkey, or --payer) signed at a nonce, in a range
+    of blocks. Read-only."""
     async def find():
         subtensor = await _subtensor(network)
         try:
             chain = _payout_chain(subtensor, netuid=netuid, collector_coldkey=collector_coldkey,
-                                  collector_hotkey=collector_coldkey)
+                                  collector_hotkey=collector_coldkey, payer=payer)
             return await chain.find_nonce(nonce, from_block, to_block)
         finally:
             from reliquary.infrastructure.chain import close_subtensor
@@ -676,7 +716,7 @@ def find_nonce_command(
 
     found = asyncio.run(find())
     typer.echo(json.dumps(found, indent=1, sort_keys=True) if found else
-               f"no extrinsic of {collector_coldkey} at nonce {nonce} in blocks {from_block}-{to_block}")
+               f"no extrinsic of {payer or collector_coldkey} at nonce {nonce} in blocks {from_block}-{to_block}")
 
 
 @ledger_app.command("publish")
@@ -709,6 +749,8 @@ def render_payout(receipt) -> str:
 
     lines = [f"{receipt['mode'].upper()} pass of {receipt['pass_day']} (collector {receipt['collector_coldkey']})"
              + (" INCOMPLETE" if receipt.get("incomplete") else "")]
+    if receipt.get("payer"):
+        lines.append(f"  signed by payer {receipt['payer']}, as a proxy of the collector's coldkey")
     if "collector_stake_rao" in receipt:
         nonce = receipt.get("nonce") or {}
         lines.append(f"  stake {alpha(receipt['collector_stake_rao'])} alpha at block {receipt['finalized_block']}, "
@@ -755,13 +797,22 @@ def _payout_chain(subtensor, **kwargs):
     return SubtensorPayoutChain(subtensor, **kwargs)
 
 
-def _wallet_signer(subtensor, *, wallet_name: str, wallet_path: str | None, netuid: int, collector_hotkey: str):
+def _wallet_signer(subtensor, *, wallet_name: str, wallet_path: str | None, netuid: int, collector_hotkey: str,
+                   collector_coldkey: str | None = None, payer: str | None = None):
+    """The signer of an execution: the collector's wallet, or with ``payer`` the wallet of that account, which
+    signs as the collector's proxy. A wallet that is not the account named is refused before anything is read."""
     import bittensor as bt
 
-    from reliquary.ledger.payout_chain import WalletSigner
+    from reliquary.ledger.payout_chain import ProxySigner, WalletSigner
 
     wallet = bt.Wallet(name=wallet_name, path=wallet_path) if wallet_path else bt.Wallet(name=wallet_name)
-    return WalletSigner(subtensor, wallet, netuid=netuid, collector_hotkey=collector_hotkey)
+    if payer is None:
+        return WalletSigner(subtensor, wallet, netuid=netuid, collector_hotkey=collector_hotkey)
+    if str(wallet.coldkeypub.ss58_address) != payer:
+        raise typer.BadParameter(f"wallet {wallet_name!r} is not the payer {payer}: --wallet-name is the wallet "
+                                 "of the account --payer names")
+    return ProxySigner(subtensor, wallet, netuid=netuid, collector_coldkey=collector_coldkey,
+                       collector_hotkey=collector_hotkey)
 
 
 def _with_first_seen(item, first_seen: dict[str, float]):

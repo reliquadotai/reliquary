@@ -37,6 +37,20 @@ journal expects: another extrinsic was signed with the collector's key, or this
 journal is not the one that paid. A person checks, then re-aligns it
 (``resync``), with the reason.
 
+Who signs: the collector's coldkey, or a payer account that holds a
+``Transfer`` proxy on it with no delay (``PayoutConfig.payer``), so that the
+coldkey can stay offline. A payer signs ``Proxy.proxy`` around the same
+``batch_all``: the stake still leaves the collector's coldkey, and the fee and
+the nonce are the payer's. Wherever this module says the collector's nonce or
+key, read the signing account's. The journal belongs to one signing account
+and follows its nonce; another takes it over only by a person's decision
+(``change_payer``). A proxied batch's outcome is the inner call's, read from
+its one ``Proxy.ProxyExecuted`` event: ``Ok`` paid, ``Err`` with no stake
+moved failed (due again), anything else waits on a person. The proxy call
+itself refused (the payer is not, or no longer, the collector's proxy) paid
+nothing: its obligations are due again, no attempt is counted against a
+destination, and the pass stops (``blocked``).
+
 A pass first settles every batch whose fate it does not know, from the chain:
 
 - the collector's nonce at the finalized head has not passed the batch's: no
@@ -134,21 +148,27 @@ DEFAULT_ERA_PERIOD = 64
 # clears it. A coldkey whose transfer failed before goes alone.
 MAX_ATTEMPTS = 3
 MODE_DRY_RUN, MODE_EXECUTE = "dry-run", "execute"
+# The proxy a payer other than the collector's coldkey must hold on it, with no delay: transfer_stake, the
+# balance transfers and Utility.batch_all, nothing else (subtensor runtime/src/proxy_filters at spec 497).
+# SmallTransfer admits only transfers under 0.5 alpha each, below the floor a destination is paid from.
+PAYER_PROXY_TYPE = "Transfer"
 
 # A batch's states. ``prepared``: reserved, not signed yet (never sent); ``submitted``: its hash is kept and it
 # may be on the chain; then ``finalized`` (paid as planned), ``failed`` (included, reverted), ``expired`` (never
-# included, its window over), and, until a person settles them, ``foreign`` (its nonce went to another
-# extrinsic), ``unknown`` (included, its outcome unreadable) and ``mismatch`` (paid, not as planned). A person's
-# decision makes ``foreign`` and ``unknown`` ``finalized`` (they landed) or ``void`` (they paid nothing).
+# included, its window over), ``blocked`` (a payer's proxy call refused before any transfer ran) and, until a
+# person settles them, ``foreign`` (its nonce went to another extrinsic), ``unknown`` (included, its outcome
+# unreadable) and ``mismatch`` (paid, not as planned). A person's decision makes ``foreign`` and ``unknown``
+# ``finalized`` (they landed) or ``void`` (they paid nothing).
 BATCH_PREPARED, BATCH_SUBMITTED = "prepared", "submitted"
-BATCH_FINALIZED, BATCH_FAILED, BATCH_EXPIRED = "finalized", "failed", "expired"
+BATCH_FINALIZED, BATCH_FAILED, BATCH_EXPIRED, BATCH_BLOCKED = "finalized", "failed", "expired", "blocked"
 BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH, BATCH_VOID = "foreign", "unknown", "mismatch", "void"
 # Resolutions, never stored: still inside its window and not final; or the chain could not be read.
 BATCH_PENDING, BATCH_UNREADABLE = "pending", "unreadable"
 UNRESOLVED = (BATCH_PREPARED, BATCH_SUBMITTED)
 NEEDS_PERSON = (BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH)
 # Batches whose nonce is spent on chain, by their own extrinsic or (``foreign``, ``void``) another's.
-NONCE_SPENT = (BATCH_FINALIZED, BATCH_FAILED, BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH, BATCH_VOID)
+NONCE_SPENT = (BATCH_FINALIZED, BATCH_FAILED, BATCH_BLOCKED, BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH,
+               BATCH_VOID)
 # Batches that moved the collector's stake.
 PAID = (BATCH_FINALIZED, BATCH_MISMATCH)
 # What an obligation's journal row says once it has left ``due``.
@@ -173,6 +193,8 @@ CREATE TABLE IF NOT EXISTS payout_decisions(
 # them gets them all in one transaction (a read-only journal: in its in-memory snapshot).
 _ADDED_COLUMNS = (
     ("payout_batches", "receipted", "INTEGER NOT NULL DEFAULT 0"),
+    # The account that signed the batch when it is not the collector's coldkey (its proxy); NULL otherwise.
+    ("payout_batches", "payer", "TEXT"),
 )
 
 
@@ -203,6 +225,14 @@ class PayoutConfig:
     reserve_rao: int = 0
     era_period: int = DEFAULT_ERA_PERIOD
     price_margin: float = DEFAULT_PRICE_MARGIN
+    # The account that signs when it is not the collector's coldkey: its ``PAYER_PROXY_TYPE`` proxy, with no
+    # delay. None: the collector's coldkey signs.
+    payer: str | None = None
+
+    @property
+    def signing_account(self) -> str:
+        """The account whose key signs a batch, and whose nonce the journal follows."""
+        return self.payer or self.collector_coldkey
 
     def __post_init__(self) -> None:
         for name in ("netuid", "batch_size", "reserve_rao", "era_period"):
@@ -222,12 +252,16 @@ class PayoutConfig:
             raise ValueError(f"price_margin must be a number from 0 to 10, got {margin!r}")  # NaN fails too
         if not self.collector_coldkey or not self.collector_hotkey:
             raise ValueError("the collector's coldkey and hotkey are both needed")
+        if self.payer is not None and (not isinstance(self.payer, str) or not self.payer
+                                       or self.payer in (self.collector_coldkey, self.collector_hotkey)):
+            raise ValueError("payer is None (the collector's coldkey signs) or another account: its proxy, "
+                             f"got {self.payer!r}")
 
     def to_dict(self) -> dict:
         return {"netuid": self.netuid, "collector_coldkey": self.collector_coldkey,
                 "collector_hotkey": self.collector_hotkey, "min_transfer_given_rao": self.min_transfer_rao,
                 "batch_size": self.batch_size, "reserve_rao": self.reserve_rao, "era_period": self.era_period,
-                "price_margin": self.price_margin}
+                "price_margin": self.price_margin, "payer": self.payer}
 
 
 def alpha_worth(tao_rao: int, price_rao: int, margin: float) -> int:
@@ -302,7 +336,14 @@ class PayoutChain(Protocol):
 
     async def collector_stake_rao(self, block: int) -> int: ...
 
-    async def collector_nonce(self, block: int) -> int: ...
+    async def payer_nonce(self, block: int) -> int:
+        """The nonce of the account that signs: the collector's coldkey, or its payer."""
+        ...
+
+    async def collector_proxies(self, block: int) -> Sequence[Mapping]:
+        """The proxies of the collector's coldkey: ``{"delegate", "proxy_type",
+        "delay"}`` each. Read only when a payer signs."""
+        ...
 
     async def hotkey_owner(self, hotkey: str, block: int) -> str | None: ...
 
@@ -320,7 +361,10 @@ class PayoutChain(Protocol):
 
 
 class Signer(Protocol):
+    # The collector's coldkey, whose stake the batch moves; and the account whose key signs it: the same
+    # one, or its payer (``account`` may be absent on a signer that is the coldkey itself).
     coldkey: str
+    account: str
 
     async def sign(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
                    era_period: int) -> SignedBatch: ...
@@ -416,18 +460,59 @@ class Journal:
     def meta(self) -> dict[str, str]:
         return {key: value for key, value in self.db.execute("SELECT key, value FROM payout_meta")}
 
-    def initialise(self, *, collector_coldkey: str, netuid: int, nonce: int, reason: str) -> None:
-        """Start a journal at the collector's nonce on chain: the only way a
-        journal comes to pay. ``reason`` is kept (a first journal, say)."""
+    def initialise(self, *, collector_coldkey: str, netuid: int, nonce: int, reason: str,
+                   payer: str | None = None) -> None:
+        """Start a journal at the signing account's nonce on chain: the only way
+        a journal comes to pay. ``payer`` is that account when it is not the
+        collector's coldkey. ``reason`` is kept (a first journal, say)."""
         if self.meta():
             raise PayoutError("this journal is initialised already: re-align it with resync")
         if not str(reason).strip():
             raise PayoutError("say why this journal starts here")
+        if payer is not None and (not str(payer) or str(payer) == str(collector_coldkey)):
+            raise PayoutError("a payer is an account other than the collector's coldkey")
         with self._transaction() as db:
             for key, value in (("collector_coldkey", str(collector_coldkey)), ("netuid", str(int(netuid))),
                                ("base_nonce", str(int(nonce))), ("initialised_at", repr(float(self.clock())))):
                 db.execute("INSERT INTO payout_meta(key, value) VALUES(?, ?)", (key, value))
-            self._decide(db, "initialise", str(collector_coldkey), f"nonce {int(nonce)}", str(reason))
+            if payer is not None:
+                db.execute("INSERT INTO payout_meta(key, value) VALUES('payer', ?)", (str(payer),))
+            self._decide(db, "initialise", str(collector_coldkey),
+                         f"nonce {int(nonce)}" + ("" if payer is None else f" of payer {payer}"), str(reason))
+
+    def payer(self) -> str | None:
+        """The account this journal's batches are signed by when it is not the
+        collector's coldkey; None when the coldkey signs."""
+        return self.meta().get("payer") or None
+
+    def change_payer(self, *, payer: str | None, nonce: int, reason: str) -> str | None:
+        """A person's decision: another account signs from now on (``payer``,
+        or None for the collector's coldkey itself), and its nonce on chain is
+        ``nonce``. Refused while a batch's fate is unknown: it is the account
+        that signed it that tells. Returns the payer before."""
+        meta = self.meta()
+        if not meta:
+            raise PayoutError("this journal is not initialised")
+        if not str(reason).strip():
+            raise PayoutError("say why another account signs, and what was checked on the chain")
+        if self.unresolved():
+            raise PayoutError("batches of unknown fate: run a pass with the account that signed them to settle "
+                              "them first")
+        before = meta.get("payer") or None
+        payer = None if payer is None else str(payer)
+        if payer == before:
+            raise PayoutError(f"this journal's payer is {before or 'the collector coldkey'} already")
+        if payer is not None and (not payer or payer == meta["collector_coldkey"]):
+            raise PayoutError("a payer is an account other than the collector's coldkey")
+        with self._transaction() as db:
+            db.execute("DELETE FROM payout_meta WHERE key='payer'")
+            if payer is not None:
+                db.execute("INSERT INTO payout_meta(key, value) VALUES('payer', ?)", (payer,))
+            db.execute("UPDATE payout_meta SET value=? WHERE key='base_nonce'", (str(int(nonce)),))
+            self._decide(db, "change-payer", meta["collector_coldkey"],
+                         f"{before or 'the collector coldkey'} -> {payer or 'the collector coldkey'}, "
+                         f"nonce {int(nonce)}", str(reason))
+        return before
 
     def resync(self, *, nonce: int, reason: str) -> int:
         """A person's decision, after checking what the collector's key signed
@@ -449,14 +534,17 @@ class Journal:
         return expected
 
     def expected_nonce(self) -> int | None:
-        """The collector's nonce on chain once every batch this journal knows
-        is settled: None for a journal never initialised."""
+        """The signing account's nonce on chain once every batch this journal
+        knows is settled: None for a journal never initialised. Only batches
+        that account signed count: another payer's nonces are another count."""
         meta = self.meta()
         if "base_nonce" not in meta:
             return None
         marks = ",".join("?" * len(NONCE_SPENT))
-        spent = self.db.execute(f"SELECT MAX(nonce) FROM payout_batches WHERE nonce IS NOT NULL AND state IN "
-                                f"({marks})", NONCE_SPENT).fetchone()[0]
+        payer = meta.get("payer") or None
+        mine, args = ("payer IS NULL", ()) if payer is None else ("payer = ?", (payer,))
+        spent = self.db.execute(f"SELECT MAX(nonce) FROM payout_batches WHERE nonce IS NOT NULL AND {mine} AND "
+                                f"state IN ({marks})", (*args, *NONCE_SPENT)).fetchone()[0]
         return max(int(meta["base_nonce"]), 0 if spent is None else int(spent) + 1)
 
     def decisions(self) -> list[dict]:
@@ -585,7 +673,7 @@ class Journal:
     def batches(self, where: str = "1", args: Sequence = ()) -> list[dict]:
         columns = ("batch_id", "pass_day", "state", "transfers", "nonce", "era_block", "era_period",
                    "extrinsic_hash", "block_number", "block_hash", "fee_rao", "events", "detail", "created_at",
-                   "receipted")
+                   "receipted", "payer")
         out = []
         for row in self.db.execute(f"SELECT {', '.join(columns)} FROM payout_batches WHERE {where} "
                                    f"ORDER BY created_at, batch_id", tuple(args)):
@@ -624,13 +712,16 @@ class Journal:
                         json.dumps([t.to_dict() for t in transfers], sort_keys=True), now, now))
 
     def mark_submitted(self, batch_id: str, signed: SignedBatch) -> None:
-        """Before the batch is sent: what will let a later pass find it."""
+        """Before the batch is sent: what will let a later pass find it, and
+        the payer that signed it (how its outcome is read, and whose nonce it
+        spent)."""
         now = self.clock()
+        payer = self.payer()
         with self._transaction() as db:
             changed = db.execute("UPDATE payout_batches SET state=?, nonce=?, era_block=?, era_period=?, "
-                                 "extrinsic_hash=?, updated_at=? WHERE batch_id=? AND state=?",
+                                 "extrinsic_hash=?, payer=?, updated_at=? WHERE batch_id=? AND state=?",
                                  (BATCH_SUBMITTED, signed.nonce, signed.era_block, signed.era_period,
-                                  signed.extrinsic_hash, now, batch_id, BATCH_PREPARED)).rowcount
+                                  signed.extrinsic_hash, payer, now, batch_id, BATCH_PREPARED)).rowcount
             if changed != 1:
                 raise PayoutError(f"batch {batch_id} is not prepared")
             db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=?",
@@ -655,9 +746,10 @@ class Journal:
                        (RECONCILED if reconciled else FINALIZED, now, batch_id))
 
     def mark_released(self, batch_id: str, state: str, detail: str, inclusion: Inclusion | None = None) -> None:
-        """The batch paid nothing (failed, expired or never sent): its
+        """The batch paid nothing (failed, blocked, expired or never sent): its
         obligations are due again, their destinations and amounts kept. Only
-        a failure on chain counts as a failed attempt."""
+        a failure of the transfers on chain counts as a failed attempt: a
+        payer's proxy call refused (``blocked``) says nothing of a destination."""
         now = self.clock()
         with self._transaction() as db:
             self._land(db, batch_id, state, inclusion, detail, now)
@@ -799,22 +891,51 @@ def failed_on_chain(inclusion: Inclusion) -> bool:
     return any(e.get("module") == "System" and e.get("event") == "ExtrinsicFailed" for e in inclusion.events)
 
 
+def _dispatch_ok(result) -> bool | None:
+    """A decoded ``DispatchResult``: True for ``Ok``, False for ``Err``, None
+    when it reads as neither."""
+    if isinstance(result, Mapping) and len(result) == 1:
+        return {"Ok": True, "Err": False}.get(next(iter(result)))
+    if isinstance(result, (list, tuple)) and result and isinstance(result[0], str):
+        return {"Ok": True, "Err": False}.get(result[0])
+    if isinstance(result, str):
+        return {"Ok": True, "Err": False}.get(result)
+    return None
+
+
+def proxy_results(events: Sequence[Mapping]) -> list[tuple[bool | None, object]]:
+    """Each ``Proxy.ProxyExecuted`` event's inner result: (True for ``Ok``,
+    False for ``Err``, None when unreadable; the result as decoded). A proxy
+    call that ran its inner call succeeds whatever that call did: this event
+    alone says whether the transfers were made."""
+    found = []
+    for event in events:
+        if event.get("module") != "Proxy" or event.get("event") != "ProxyExecuted":
+            continue
+        fields = _event_fields(event, ("result",))
+        result = None if fields is None else fields[0]
+        found.append((_dispatch_ok(result), result))
+    return found
+
+
 # -- one pass ---------------------------------------------------------------------------------------------------------
 
 
 async def resolve_batch(batch: Mapping, chain: PayoutChain) -> tuple[str, Inclusion | None, str]:
     """A batch whose fate is unknown, from the chain: ``finalized``, ``failed``,
-    ``expired``, ``foreign``, ``unknown``; or, settling nothing, ``pending``
-    (inside its window) or ``unreadable``."""
+    ``blocked``, ``expired``, ``foreign``, ``unknown``; or, settling nothing,
+    ``pending`` (inside its window) or ``unreadable``. ``chain`` reads the
+    nonce of the account that signed the batch."""
     if batch.get("extrinsic_hash") is None:
         # The hash is kept before anything is sent: without one, nothing was.
         return BATCH_EXPIRED, None, "never sent"
     nonce = int(batch["nonce"])
     era = int(batch["era_block"])
     last = era + int(batch["era_period"])
+    proxied = batch.get("payer") is not None
     try:
         head = await chain.finalized_block()
-        spent = await chain.collector_nonce(head)
+        spent = await chain.payer_nonce(head)
         if spent < nonce:
             # The batch was signed at the nonce the chain had then: it can only have grown since.
             return BATCH_UNREADABLE, None, (f"the collector's nonce reads {spent} at finalized block {head}, below "
@@ -829,9 +950,25 @@ async def resolve_batch(batch: Mapping, chain: PayoutChain) -> tuple[str, Inclus
     if found is None:
         return BATCH_FOREIGN, None, (f"nonce {nonce} was spent by an extrinsic other than {batch['extrinsic_hash']}: "
                                      f"blocks {era} to {min(head, last)} do not hold it")
-    if found.success is True:
+    if found.success is True and not proxied:
         return BATCH_FINALIZED, found, f"included in block {found.block_number}"
+    if found.success is True:
+        # A proxy call succeeds once it has run its inner call, whatever that call did.
+        results = proxy_results(found.events)
+        if len(results) == 1 and results[0][0] is True:
+            return BATCH_FINALIZED, found, f"included in block {found.block_number}, its proxied call succeeded"
+        if len(results) == 1 and results[0][0] is False and not moved_stake(found):
+            return BATCH_FAILED, found, (f"included in block {found.block_number}, its proxied call failed and "
+                                         f"moved no stake: {results[0][1]!r}")
+        return BATCH_UNKNOWN, found, (f"included in block {found.block_number}, but its {len(results)} "
+                                      "ProxyExecuted event(s) do not say whether the proxied call paid: a person "
+                                      "must read the block")
     if found.success is False and failed_on_chain(found) and not moved_stake(found):
+        if proxied:
+            return BATCH_BLOCKED, found, (f"refused in block {found.block_number} before any transfer ran: "
+                                          f"{found.error}. The payer's proxy call itself failed: check that it "
+                                          f"still holds a {PAYER_PROXY_TYPE} proxy on the collector's coldkey, "
+                                          "with no delay")
         return BATCH_FAILED, found, f"failed in block {found.block_number}: {found.error}"
     return BATCH_UNKNOWN, found, (f"included in block {found.block_number}, but its events do not say whether it "
                                   "paid: a person must read the block")
@@ -848,7 +985,7 @@ def _settle(journal: Journal, batch: Mapping, state: str, inclusion: Inclusion |
             state = BATCH_MISMATCH
             detail = f"{detail}: paid, not as planned; a person must check where the stake went"
         journal.mark_paid(batch["batch_id"], inclusion, reconciled=reconciled, detail=detail)
-    elif state in (BATCH_FAILED, BATCH_EXPIRED):
+    elif state in (BATCH_FAILED, BATCH_BLOCKED, BATCH_EXPIRED):
         journal.mark_released(batch["batch_id"], state, detail, inclusion)
     elif state == BATCH_FOREIGN:
         journal.mark_foreign(batch["batch_id"], detail)
@@ -859,6 +996,7 @@ def _settle(journal: Journal, batch: Mapping, state: str, inclusion: Inclusion |
 
 def _batch_receipt(batch: Mapping, state: str, inclusion: Inclusion | None, detail: str) -> dict:
     return {"batch_id": batch["batch_id"], "state": state, "nonce": batch.get("nonce"),
+            "payer": batch.get("payer"),
             "extrinsic_hash": batch.get("extrinsic_hash"), "era_block": batch.get("era_block"),
             "era_period": batch.get("era_period"),
             "block_number": None if inclusion is None else inclusion.block_number,
@@ -871,6 +1009,7 @@ def _batch_receipt(batch: Mapping, state: str, inclusion: Inclusion | None, deta
 def _row_receipt(row: Mapping) -> dict:
     """A journal batch as a receipt lists it."""
     return {"batch_id": row["batch_id"], "state": row["state"], "nonce": row.get("nonce"),
+            "payer": row.get("payer"),
             "extrinsic_hash": row.get("extrinsic_hash"), "era_block": row.get("era_block"),
             "era_period": row.get("era_period"), "block_number": row.get("block_number"),
             "block_hash": row.get("block_hash"), "fee_tao_rao": row.get("fee_rao"), "events": row.get("events"),
@@ -962,12 +1101,32 @@ def _stop(receipt: dict, why: str) -> None:
         receipt["stopped"] = why
 
 
+def journal_mismatch(journal: Journal, config: PayoutConfig) -> str | None:
+    """Why an initialised journal is not this pass's: kept for another
+    collector or subnet, or signed by another account. None when it is this
+    pass's, or not initialised yet."""
+    meta = journal.meta()
+    if not meta:
+        return None
+    if meta.get("collector_coldkey") != config.collector_coldkey or meta.get("netuid") != str(config.netuid):
+        return (f"the journal belongs to collector {meta.get('collector_coldkey')} on subnet "
+                f"{meta.get('netuid')}, not {config.collector_coldkey} on {config.netuid}")
+    kept = meta.get("payer") or None
+    if kept != config.payer:
+        return (f"the journal's batches are signed by {kept or 'the collector coldkey itself'}, not by "
+                f"{config.payer or 'the collector coldkey itself'}: nothing is settled or sent. Name the account "
+                "that signs (--payer), or hand the journal over to another with reliquary ledger journal-init "
+                "--change-payer --reason ...")
+    return None
+
+
 async def check_journal(journal: Journal, chain: PayoutChain, config: PayoutConfig, receipt: dict, *,
                         pending: int, unreadable: int) -> tuple[int, int | None]:
     """What stops every send: a batch waiting on a person, one the chain could
-    not tell, a journal never initialised or kept for another collector, and
-    a collector's nonce that is not the one the journal expects. Returns (the
-    finalized head, the nonce the journal expects)."""
+    not tell, a journal never initialised or kept for another collector or
+    signing account, and a signing account's nonce that is not the one the
+    journal expects. Returns (the finalized head, the nonce the journal
+    expects)."""
     waiting = journal.needs_person()
     if waiting:
         _stop(receipt, f"batch(es) {', '.join(b['batch_id'] + ' (' + b['state'] + ')' for b in waiting)} wait on "
@@ -977,21 +1136,22 @@ async def check_journal(journal: Journal, chain: PayoutChain, config: PayoutConf
         _stop(receipt, f"{unreadable} batch(es) could not be read from the chain: nothing is settled or sent; "
                        "run again")
     meta = journal.meta()
+    mismatch = journal_mismatch(journal, config)
+    who = "collector" if config.payer is None else "payer"
     head = await chain.finalized_block()
-    spent = await chain.collector_nonce(head)
+    spent = await chain.payer_nonce(head)
     expected = journal.expected_nonce()
     receipt["nonce"] = {"chain": spent, "journal": expected, "at_block": head}
     if not meta:
         _stop(receipt, f"the journal {journal.path} is not initialised" + ("" if journal.exists else " (no such file)")
                        + ": it knows nothing of what was paid. Initialise it once, at the chain's nonce, with "
                          "reliquary ledger journal-init; restore the journal that paid instead, if there is one")
-    elif meta.get("collector_coldkey") != config.collector_coldkey or meta.get("netuid") != str(config.netuid):
-        _stop(receipt, f"the journal belongs to collector {meta.get('collector_coldkey')} on subnet "
-                       f"{meta.get('netuid')}, not {config.collector_coldkey} on {config.netuid}")
+    elif mismatch is not None:
+        _stop(receipt, mismatch)
     elif not pending and spent != expected:
-        _stop(receipt, f"the collector's nonce is {spent} at block {head}; this journal expects {expected}: the "
-                       "collector's key signed an extrinsic this journal did not, or this journal is not the one "
-                       "that paid (restored, copied or new). Nothing is sent. Check the collector's extrinsics "
+        _stop(receipt, f"the {who}'s nonce is {spent} at block {head}; this journal expects {expected}: the "
+                       f"{who}'s key signed an extrinsic this journal did not, or this journal is not the one "
+                       f"that paid (restored, copied or new). Nothing is sent. Check the {who}'s extrinsics "
                        "(reliquary ledger find-nonce), then re-align with reliquary ledger journal-init --resync "
                        "--reason ...")
     if pending:
@@ -1001,9 +1161,10 @@ async def check_journal(journal: Journal, chain: PayoutChain, config: PayoutConf
 
 
 async def check_collector(chain: PayoutChain, config: PayoutConfig, receipt: dict, head: int) -> str:
-    """The collector is not the subnet owner's (coldkey or hotkey) and its
-    coldkey holds its hotkey; otherwise nothing is sent. Returns the subnet
-    owner's coldkey."""
+    """The collector is not the subnet owner's (coldkey or hotkey), its
+    coldkey holds its hotkey, and a payer, when one signs, holds the proxy it
+    signs through on that coldkey, with no delay; otherwise nothing is sent.
+    Returns the subnet owner's coldkey."""
     owner_coldkey, owner_hotkey = await chain.subnet_owner(head)
     hotkey_holder = await chain.hotkey_owner(config.collector_hotkey, head)
     receipt["subnet_owner"] = {"coldkey": owner_coldkey, "hotkey": owner_hotkey}
@@ -1012,6 +1173,17 @@ async def check_collector(chain: PayoutChain, config: PayoutConfig, receipt: dic
                        "own")
     elif hotkey_holder != config.collector_coldkey:
         _stop(receipt, f"the collector's hotkey belongs to {hotkey_holder}, not to the collector's coldkey")
+    if config.payer is not None:
+        held = [dict(p) for p in await chain.collector_proxies(head) if str(p.get("delegate")) == config.payer]
+        receipt["payer_proxies"] = held
+        if config.payer == owner_coldkey:
+            _stop(receipt, "the payer is the subnet owner's coldkey: the payer must be a key of its own")
+        elif not any(str(p.get("proxy_type")) == PAYER_PROXY_TYPE and type(p.get("delay")) is int
+                     and p["delay"] == 0 for p in held):
+            has = ", ".join(f"{p.get('proxy_type')} (delay {p.get('delay')})" for p in held) or "none"
+            _stop(receipt, f"the payer {config.payer} holds no {PAYER_PROXY_TYPE} proxy with no delay on the "
+                           f"collector's coldkey at block {head} (it holds: {has}). The coldkey's holder signs "
+                           f"Proxy.add_proxy(delegate {config.payer}, type {PAYER_PROXY_TYPE}, delay 0)")
     return owner_coldkey
 
 
@@ -1096,6 +1268,9 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             raise PayoutError("executing a pass needs a signer")
         if signer.coldkey != config.collector_coldkey:
             raise PayoutError("the signer's coldkey is not the collector's")
+        if getattr(signer, "account", signer.coldkey) != config.signing_account:
+            raise PayoutError("the signer's key is not the account this pass names to sign (the collector's "
+                              "coldkey, or its payer)")
         if journal.read_only:
             raise PayoutError("executing a pass needs the journal open for writing")
     obligations = list(obligations)
@@ -1108,7 +1283,14 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                      "recovered": [], "batches": [], "stopped": None}
 
     # 1. What is not known yet, from the chain; then the journal against the chain; then the collector.
-    pending, unreadable = await recover(journal, chain, config, receipt, execute=execute)
+    # A journal kept for another collector or signing account is settled on nothing: this pass reads another
+    # account's nonce, which says nothing of that journal's batches.
+    mismatch = journal_mismatch(journal, config)
+    if mismatch is None:
+        pending, unreadable = await recover(journal, chain, config, receipt, execute=execute)
+    else:
+        _stop(receipt, mismatch)
+        pending = unreadable = 0
     head, expected = await check_journal(journal, chain, config, receipt, pending=pending, unreadable=unreadable)
     owner_coldkey = await check_collector(chain, config, receipt, head)
     check_published(receipt, unpublished)
@@ -1190,10 +1372,11 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     receipt["max_extrinsic_weight"] = None if limit is None else list(limit)
     while shared or solo:
         tip = await chain.finalized_block()
-        nonce = await chain.collector_nonce(tip)
+        nonce = await chain.payer_nonce(tip)
         if nonce != expected:
-            receipt["stopped"] = (f"the collector's nonce is {nonce} at block {tip}; this journal expects {expected}: "
-                                  "another extrinsic was signed with the collector's key. Nothing more is sent")
+            who = "collector" if config.payer is None else "payer"
+            receipt["stopped"] = (f"the {who}'s nonce is {nonce} at block {tip}; this journal expects {expected}: "
+                                  f"another extrinsic was signed with the {who}'s key. Nothing more is sent")
             break
         if shared:
             group, weight = await fit_batch(shared[:config.batch_size], signer, limit, nonce=nonce, era_block=tip,
@@ -1215,6 +1398,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             expected = nonce + 1
         if entry["state"] in NEEDS_PERSON:
             receipt["stopped"] = entry["detail"]
+            break
+        if entry["state"] == BATCH_BLOCKED:
+            receipt["stopped"] = (f"batch {batch_id} was {entry['detail']}. Its obligations are due again; nothing "
+                                  "more is sent this pass")
             break
         if entry.get("refused_by_pool"):
             receipt["stopped"] = (f"batch {batch_id} was {entry['detail']}; its obligations are due again. Nothing "
@@ -1292,6 +1479,7 @@ def write_receipt(receipt: Mapping, directory: str | Path) -> Path:
 
 
 __all__ = [
+    "BATCH_BLOCKED",
     "BATCH_EXPIRED",
     "BATCH_FAILED",
     "BATCH_FINALIZED",
@@ -1311,6 +1499,7 @@ __all__ = [
     "MODE_EXECUTE",
     "MAX_BATCH_SIZE",
     "NEEDS_PERSON",
+    "PAYER_PROXY_TYPE",
     "PAYOUT_RECEIPT_SCHEMA",
     "PoolRejected",
     "PayoutChain",
@@ -1329,8 +1518,10 @@ __all__ = [
     "destinations",
     "fit_batch",
     "incomplete_receipt",
+    "journal_mismatch",
     "plan_digest",
     "plan_transfers",
+    "proxy_results",
     "reconcile_events",
     "recover",
     "resolve_batch",

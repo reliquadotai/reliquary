@@ -15,11 +15,14 @@ from reliquary.ledger import payout as po
 from reliquary.ledger import payout_chain as pc
 
 COLLECTOR, COLLECTOR_HOT = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+COLLECTOR_PUBLIC = "0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d"
+PAYER = "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
 
 
 class _Substrate:
-    def __init__(self, *, hashes=None, account=None, owner=COLLECTOR, owner_hotkey=None, blocks=None, events=()):
-        self.hashes = {} if hashes is None else hashes
+    def __init__(self, *, hashes=None, account=None, owner=COLLECTOR, owner_hotkey=None, blocks=None, events=(),
+                 proxies=([], 0)):
+        self.hashes, self.proxies, self.asked = ({} if hashes is None else hashes), proxies, []
         self.account = {"nonce": 7, "consumers": 0, "providers": 1, "sufficients": 0, "data": {}} \
             if account is None else account
         self.owner, self.owner_hotkey, self.blocks, self.events = owner, owner_hotkey, blocks or {}, events
@@ -36,6 +39,9 @@ class _Substrate:
 
     async def query(self, module, storage, params, block_hash=None):
         self.queries.append((module, storage, block_hash))
+        self.asked.append((storage, list(params)))
+        if storage == "Proxies":
+            return SimpleNamespace(value=self.proxies)
         if storage == "Account":
             return SimpleNamespace(value=self.account)
         if storage == "SubnetOwner":
@@ -53,6 +59,7 @@ class _Subtensor:
         self.substrate, self.moment, self.calls = substrate, moment, []
 
     async def get_stake(self, coldkey, hotkey, netuid, block_hash=None):
+        self.stake_of = coldkey
         self.calls.append(("get_stake", block_hash))
         return SimpleNamespace(rao=5)
 
@@ -72,7 +79,7 @@ def _chain(substrate, **kwargs):
 def test_every_read_is_made_at_the_blocks_hash():
     substrate = _Substrate()
     chain = _chain(substrate)
-    assert asyncio.run(chain.collector_nonce(42)) == 7
+    assert asyncio.run(chain.payer_nonce(42)) == 7
     assert asyncio.run(chain.collector_stake_rao(42)) == 5 and asyncio.run(chain.hotkey_owner(COLLECTOR_HOT, 42))
     assert substrate.queries == [("System", "Account", f"0x{42:064x}")]
     assert chain.subtensor.calls == [("get_stake", f"0x{42:064x}"), ("get_hotkey_owner", f"0x{42:064x}")]
@@ -80,7 +87,7 @@ def test_every_read_is_made_at_the_blocks_hash():
 
 def test_a_block_the_node_has_no_hash_for_is_refused_not_read_at_its_best_state():
     chain = _chain(_Substrate(hashes={42: None}))
-    for read in (chain.collector_nonce(42), chain.collector_stake_rao(42), chain.hotkey_owner(COLLECTOR_HOT, 42),
+    for read in (chain.payer_nonce(42), chain.collector_stake_rao(42), chain.hotkey_owner(COLLECTOR_HOT, 42),
                  chain.subnet_owner(42)):
         with pytest.raises(po.ChainReadError):
             asyncio.run(read)
@@ -93,7 +100,7 @@ def test_a_block_the_node_has_no_hash_for_is_refused_not_read_at_its_best_state(
 ])
 def test_an_account_read_that_decodes_as_the_empty_default_is_refused(account):
     with pytest.raises(po.ChainReadError):
-        asyncio.run(_chain(_Substrate(account=account)).collector_nonce(1))
+        asyncio.run(_chain(_Substrate(account=account)).payer_nonce(1))
 
 
 def test_the_subnet_owner_must_read_set_and_its_hotkey_may_be_unset():
@@ -270,3 +277,91 @@ def test_the_signer_weighs_a_batch_with_the_public_key_only():
         183_420_000_000, 9_000)
     assert asked == {"call": ("Utility", "batch_all", 2), "keypair": wallet.coldkeypub,
                      "era": {"period": 64, "current": 1000}, "nonce": 4}
+
+
+# -- a payer that signs as the collector's proxy -------------------------------------------------------------------------
+
+
+def _payer_chain(substrate):
+    return pc.SubtensorPayoutChain(_Subtensor(substrate), netuid=81, collector_coldkey=COLLECTOR,
+                                   collector_hotkey=COLLECTOR_HOT, payer=PAYER)
+
+
+def test_a_payers_nonce_and_extrinsics_are_the_ones_read_and_the_stake_stays_the_collectors():
+    by_collector = SimpleNamespace(value={"address": COLLECTOR, "nonce": 3}, extrinsic_hash=b"\x01")
+    by_payer = SimpleNamespace(value={"address": PAYER, "nonce": 3,
+                                      "call": {"call_module": "Proxy", "call_function": "proxy"}},
+                               extrinsic_hash=b"\x02")
+    substrate = _Substrate(blocks={10: {"extrinsics": [by_collector, by_payer], "header": {"hash": "0x10"}}})
+    chain = _payer_chain(substrate)
+    assert asyncio.run(chain.payer_nonce(42)) == 7 and substrate.asked == [("Account", [PAYER])]
+    assert asyncio.run(chain.collector_stake_rao(42)) == 5 and chain.subtensor.stake_of == COLLECTOR
+    assert asyncio.run(chain.find_nonce(3, 10, 10)) == {
+        "block_number": 10, "block_hash": "0x10", "index": 1, "extrinsic_hash": "0x02", "call": "Proxy.proxy"}
+    # With no payer, the collector's coldkey is the account that signs.
+    direct = _Substrate()
+    assert asyncio.run(_chain(direct).payer_nonce(42)) == 7 and direct.asked == [("Account", [COLLECTOR])]
+
+
+def test_the_collectors_proxies_are_read_at_the_blocks_hash_with_delegates_as_ss58():
+    stored = ([{"delegate": PAYER, "proxy_type": "Transfer", "delay": 0},
+               {"delegate": COLLECTOR_PUBLIC, "proxy_type": {"Staking": ()}, "delay": 5}], 126_000_000)
+    substrate = _Substrate(proxies=stored)
+    assert asyncio.run(_payer_chain(substrate).collector_proxies(42)) == [
+        {"delegate": PAYER, "proxy_type": "Transfer", "delay": 0},
+        {"delegate": COLLECTOR, "proxy_type": "Staking", "delay": 5}]
+    assert substrate.queries == [("Proxy", "Proxies", f"0x{42:064x}")] and substrate.asked == [("Proxies", [COLLECTOR])]
+    assert asyncio.run(_chain(_Substrate(proxies=[[], 0])).collector_proxies(1)) == []
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(_chain(_Substrate(hashes={42: None})).collector_proxies(42))
+
+
+@pytest.mark.parametrize("stored", [None, [], "none", ([{"delegate": PAYER}],), (["not a definition"], 0), ({}, 0)])
+def test_proxies_that_do_not_read_as_definitions_and_a_deposit_are_refused(stored):
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(_chain(_Substrate(proxies=stored)).collector_proxies(1))
+
+
+def test_the_proxy_signer_wraps_the_same_batch_in_one_proxy_call_as_the_collectors_coldkey():
+    composed, asked = [], {}
+
+    class Subtensor:
+        def __init__(self):
+            self.substrate = self
+
+        async def compose_call(self, module, function, params):
+            composed.append((module, function, params))
+            return (module, function)
+
+        async def create_signed_extrinsic(self, *, call, keypair, era, nonce):
+            composed.append(("signed", call, keypair, era, nonce))
+            return SimpleNamespace(extrinsic_hash=bytes.fromhex("ef"))
+
+        async def get_payment_info(self, *, call, keypair, era, nonce):
+            asked.update(call=call, keypair=keypair)
+            return {"weight": {"ref_time": 200_000_000_000, "proof_size": 9_500}}
+
+    wallet = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address=PAYER), coldkey="the payer's key")
+    signer = pc.ProxySigner(Subtensor(), wallet, netuid=81, collector_coldkey=COLLECTOR,
+                            collector_hotkey=COLLECTOR_HOT)
+    # The stake that moves is the collector's; the key that signs is the payer's.
+    assert (signer.coldkey, signer.account) == (COLLECTOR, PAYER)
+    transfers = [po.Transfer(coldkey="5A", amount_rao=10, obligation_ids=("x",)),
+                 po.Transfer(coldkey="5B", amount_rao=20, obligation_ids=("y",))]
+    signed = asyncio.run(signer.sign(transfers, nonce=4, era_block=1000, era_period=64))
+    assert signed.extrinsic_hash == "0xef" and signed.nonce == 4
+    assert [c[:2] for c in composed[:3]] == [("SubtensorModule", "transfer_stake")] * 2 + [("Utility", "batch_all")]
+    assert all(c[2]["hotkey"] == COLLECTOR_HOT and c[2]["origin_netuid"] == c[2]["destination_netuid"] == 81
+               for c in composed[:2])
+    assert composed[3] == ("Proxy", "proxy", {"real": COLLECTOR, "force_proxy_type": "Transfer",
+                                              "call": ("Utility", "batch_all")})
+    assert composed[4] == ("signed", ("Proxy", "proxy"), "the payer's key", {"period": 64, "current": 1000}, 4)
+    # The weight a batch is cut to is the whole proxy call's, asked with the payer's public key only.
+    assert asyncio.run(signer.declared_weight(transfers, nonce=4, era_block=1000, era_period=64)) == (
+        200_000_000_000, 9_500)
+    assert asked == {"call": ("Proxy", "proxy"), "keypair": wallet.coldkeypub}
+    # The collector's own wallet signs directly, never as its own proxy.
+    own = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address=COLLECTOR), coldkey="k")
+    with pytest.raises(po.PayoutError):
+        pc.ProxySigner(Subtensor(), own, netuid=81, collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT)
+    assert pc.WalletSigner(Subtensor(), own, netuid=81, collector_hotkey=COLLECTOR_HOT).account == COLLECTOR
