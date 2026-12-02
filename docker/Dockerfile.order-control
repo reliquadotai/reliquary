@@ -86,6 +86,11 @@ RUN E="git+https://github.com/reliquadotai/reliquary-environments.git" \
 
 # The Verifiers tasksets single-turn eval sets are graded with (built against these),
 # in their own directory at the END of sys.path: the venv's versions always win.
+# Their dependencies resolve at build time and land there too, so a package the venv does not
+# carry becomes importable by every process of this image. `kernels` is one: a transformers
+# release later than the venv's requires it, and the venv's transformers, which loads it when
+# it is importable, fails on it at the first `from transformers import PreTrainedModel`. It is
+# removed: the tasksets load without it (checked below).
 ARG TASKSETS_REPO=git+https://github.com/PrimeIntellect-ai/research-environments.git@f2e0d70968f9d89421c8035091febee8e9ac3975
 RUN R="${TASKSETS_REPO}#subdirectory=environments" \
  && pip install --target /opt/evalsets-site \
@@ -93,6 +98,7 @@ RUN R="${TASKSETS_REPO}#subdirectory=environments" \
       "math500 @ ${R}/math/math500" "apex-shortlist @ ${R}/math/apex_shortlist" "gpqa @ ${R}/science/gpqa" \
       "ifbench @ ${R}/if/ifbench" "mmlu-pro @ ${R}/knowledge/mmlu_pro" \
       "livecodebench @ ${R}/code/livecodebench" \
+ && rm -rf /opt/evalsets-site/kernels /opt/evalsets-site/kernels-*.dist-info \
  && echo /opt/evalsets-site > "$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/zzz-evalsets.pth"
 # Reliquary's own single-turn tasksets (tasksets/): HMMT Feb 2026, GraphWalks, OpenAI MRCR,
 # HLE-Diamond deterministic subset, SciCode (graded by the SciCode grading service). Non-editable
@@ -110,6 +116,21 @@ RUN pip install --target /opt/evalsets-site --no-deps \
 # catalog digest orders are qualified on, and every env a training order may
 # name is built in or installed at the artifact the registry pins.
 RUN reliquary corpus order-control-check
+
+# Fails the build unless what the three services of this image import when they start loads
+# with /opt/evalsets-site on the path: the order control, the admin, `reliquary rl supervise`.
+# The check above imports `transformers` alone, which stays lazy; a package of that directory
+# that the venv lacks can break what a service loads next, and it then exits at start.
+RUN python - <<'PY'
+import importlib
+for name in ("reliquary.shared.hf_compat", "reliquary.protocol.signatures",
+             "reliquary.validator.eval_control", "reliquary.validator.corpus_validator",
+             "reliquary.validator.order_judge", "reliquary.admin.service",
+             "reliquary.validator.rl_supervisor"):
+    importlib.import_module(name)
+from transformers import AutoTokenizer, PretrainedConfig, PreTrainedModel  # noqa: F401
+print("ORDER_CONTROL_START_IMPORTS_OK")
+PY
 
 # Fails the build unless an episode job could be served: the pinned sandbox, harness and
 # renderers, each env's bridged identity, the suite env's artifact, every env package at the
