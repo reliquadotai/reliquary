@@ -18,7 +18,8 @@ def managed(tmp_path):
     ledger = RlPayLedger(book, submissions, None, LedgerConfig(task_id="order-train-test", cap=.5))
     entry = SimpleNamespace(task_id="order-train-test", params={"training_order": {
         "order_sha256": "b" * 64, "deadline_at": clock() + 3600, "max_steps": 200}})
-    settings = SimpleNamespace(task_id=entry.task_id, run="run-test", targets={ENV: 1}, pay_outage_fill=False)
+    settings = SimpleNamespace(task_id=entry.task_id, run="run-test", targets={ENV: 1}, pay_outage_fill=False,
+                               order_id=None, wandb=None)   # as RlAsyncSettings: no private telemetry bound
     rl = SimpleNamespace(settings=settings, book=book, buffer=submissions.buffer, submissions=submissions,
                          ledger=ledger, board=None)
     monotonic = Clock(0)

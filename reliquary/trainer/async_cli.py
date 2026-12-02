@@ -407,6 +407,7 @@ def run_async_train_worker() -> None:
                                state_dir=settings["state_dir"], reexec=_restart if dist_ctx is None else None)
         telemetry.init(settings["validator_hotkey"], {
             "task_id": task["task_id"], "run": task["run"], "targets": task["targets"], "backend": backend,
+            "order_id": task.get("order_id"), "wandb": task.get("wandb"),
             "batch_groups": settings["batch_groups"], "steps_per_checkpoint": settings["steps_per_checkpoint"],
             "gpus": dist_ctx.world_size if dist_ctx is not None else 1}, role="trainer", version=str(task["run"]))
         state_dir: Path = settings["state_dir"]
@@ -503,7 +504,7 @@ def run_async_train_worker() -> None:
         trainer = AsyncTrainer(
             model, config=config, buffer=link, submissions=link, book=link, publisher=publisher,
             state_fn=state_fn, backup=backup, backup_save=backup_save,
-            train_step_fn=step_fn, audits=audits,
+            train_step_fn=step_fn, audits=audits, final_checkpoint=task.get("max_steps"),
             global_step_hint=None if version is None else version * settings["steps_per_checkpoint"],
             drain_requested=None if runtime is None else runtime.drain_requested)
         live["trainer"] = trainer
