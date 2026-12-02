@@ -1604,3 +1604,90 @@ def test_heavy_cpu_in_the_front_does_not_slow_a_judge_pass(bucket, monkeypatch, 
         assert loaded < max(3.0 * idle, idle + 2.0)
 
     asyncio.run(go())
+
+
+def test_two_orders_on_two_models_load_one_tokenizer_at_a_time():
+    """A tokenizer's classes are resolved at their first use, and threads that resolve names of transformers for
+    the first time together can fail. The wirings' loads never overlap, and two orders on one model load it once."""
+    from reliquary.validator.order_judge_process import OrderJudgeHost
+
+    jobs = {"order-gen-a": ("org/A", "r1"), "order-gen-b": ("org/B", "r2"), "order-gen-c": ("org/A", "r1")}
+    guard, loading, most, loads = threading.Lock(), [0], [0], []
+
+    def tokenizer_for(repo, revision):
+        with guard:
+            loading[0] += 1
+            most[0] = max(most[0], loading[0])
+            loads.append((repo, revision))
+        time.sleep(0.05)
+        with guard:
+            loading[0] -= 1
+        return object(), 16
+
+    class Store:
+        async def read_job(self, job_id):
+            repo, revision = jobs[job_id]
+            return SimpleNamespace(episode=None, checkpoint_repo=repo, checkpoint_revision=revision), "etag"
+
+    async def go():
+        host = OrderJudgeHost(records=None, store=Store(), client=None, feed=None, tokenizer_for=tokenizer_for)
+        host.entries = {job_id: ("v1", SimpleNamespace(contract={})) for job_id in jobs}
+        # Each wiring stops after its tokenizer, on a contract no profile reads: its own failure path.
+        await asyncio.gather(*(host._wire(job_id, 1.0) for job_id in jobs))
+        return host
+
+    host = asyncio.run(go())
+    assert most[0] == 1
+    assert sorted(loads) == [("org/A", "r1"), ("org/B", "r2")]
+    assert set(host._tokenizers) == {("org/A", "r1"), ("org/B", "r2")}
+
+
+def test_a_judge_resolves_the_model_classes_before_its_threads_use_them():
+    """A judge is a fresh interpreter that has imported nothing of transformers when its first orders are wired:
+    a worker thread then loads a tokenizer while the loop thread imports ``hf_compat``, and the first of them to
+    resolve a name of transformers alongside another fails (``cannot import name ... from 'transformers'``).
+    After ``import_model_classes``, every name they use is resolved, and the same threads all pass."""
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent("""
+        import sys, threading
+        from reliquary.validator.order_judge_process import import_model_classes
+
+        import_model_classes()
+        resolved = vars(sys.modules["transformers"])
+        missing = [name for name in ("AutoTokenizer", "PretrainedConfig", "PreTrainedModel") if name not in resolved]
+        assert not missing, f"left to a thread's first use: {missing}"
+
+        errors = []
+        gate = threading.Barrier(3)
+
+        def tokenizer():
+            gate.wait()
+            try:
+                from reliquary.shared.modeling import load_tokenizer  # noqa: F401
+                from transformers import AutoTokenizer  # noqa: F401
+            except BaseException as exc:
+                errors.append(repr(exc))
+
+        def wiring():
+            gate.wait()
+            try:
+                import reliquary.shared.hf_compat  # noqa: F401
+            except BaseException as exc:
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=tokenizer), threading.Thread(target=tokenizer),
+                   threading.Thread(target=wiring)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not errors, errors
+        print("ok")
+        """)
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600,
+                          cwd=Path(__file__).resolve().parents[2], env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
+    assert done.returncode == 0, done.stderr[-3000:]
+    assert done.stdout.strip().splitlines()[-1] == "ok"
