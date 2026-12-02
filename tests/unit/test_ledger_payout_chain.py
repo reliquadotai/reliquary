@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -21,8 +22,9 @@ PAYER = "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
 
 class _Substrate:
     def __init__(self, *, hashes=None, account=None, owner=COLLECTOR, owner_hotkey=None, blocks=None, events=(),
-                 proxies=([], 0)):
+                 proxies=([], 0), announcements=([], 0)):
         self.hashes, self.proxies, self.asked = ({} if hashes is None else hashes), proxies, []
+        self.announcements = announcements
         self.account = {"nonce": 7, "consumers": 0, "providers": 1, "sufficients": 0, "data": {}} \
             if account is None else account
         self.owner, self.owner_hotkey, self.blocks, self.events = owner, owner_hotkey, blocks or {}, events
@@ -42,6 +44,8 @@ class _Substrate:
         self.asked.append((storage, list(params)))
         if storage == "Proxies":
             return SimpleNamespace(value=self.proxies)
+        if storage == "Announcements":
+            return SimpleNamespace(value=self.announcements)
         if storage == "Account":
             return SimpleNamespace(value=self.account)
         if storage == "SubnetOwner":
@@ -365,3 +369,131 @@ def test_the_proxy_signer_wraps_the_same_batch_in_one_proxy_call_as_the_collecto
     with pytest.raises(po.PayoutError):
         pc.ProxySigner(Subtensor(), own, netuid=81, collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT)
     assert pc.WalletSigner(Subtensor(), own, netuid=81, collector_hotkey=COLLECTOR_HOT).account == COLLECTOR
+
+
+# -- a payer whose proxy has a delay ----------------------------------------------------------------------------------
+
+CALL_HASH = "0x" + "ab" * 32
+
+
+def test_the_payers_announcements_are_read_at_the_blocks_hash_after_its_account():
+    as_bytes = tuple(bytes.fromhex("cd" * 32))
+    stored = ([{"real": COLLECTOR_PUBLIC, "call_hash": CALL_HASH.upper().replace("0X", "0x"), "height": 40},
+               {"real": COLLECTOR, "call_hash": (as_bytes,), "height": 41}], 104_000_000)
+    substrate = _Substrate(announcements=stored)
+    assert asyncio.run(_payer_chain(substrate).payer_announcements(42)) == [
+        {"real": COLLECTOR, "call_hash": CALL_HASH, "height": 40},
+        {"real": COLLECTOR, "call_hash": "0x" + "cd" * 32, "height": 41}]
+    # The announcements are the payer's, read at the block's hash, after its account at the same block.
+    assert substrate.asked == [("Account", [PAYER]), ("Announcements", [PAYER])]
+    assert {q[2] for q in substrate.queries} == {f"0x{42:064x}"}
+    assert asyncio.run(_payer_chain(_Substrate()).payer_announcements(42)) == []
+
+
+def test_no_announcement_at_all_is_not_trusted_from_a_node_whose_account_read_is_a_default():
+    # None at all is also what a node's error decodes to: the account read at that block refuses it first.
+    empty = {"nonce": 0, "consumers": 0, "providers": 0, "sufficients": 0, "data": {}}
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(_payer_chain(_Substrate(account=empty)).payer_announcements(42))
+
+
+@pytest.mark.parametrize("stored", [
+    None, [], "none", ([{"real": COLLECTOR}],), (["not an announcement"], 0), ({}, 0),
+    ([{"real": COLLECTOR, "call_hash": "0xab", "height": 40}], 0),                  # not a 32-byte hash
+    ([{"real": COLLECTOR, "call_hash": CALL_HASH, "height": None}], 0),
+    ([{"real": COLLECTOR, "call_hash": CALL_HASH, "height": True}], 0),
+    ([{"real": COLLECTOR, "call_hash": CALL_HASH, "height": 0}], 0),
+    ([{"real": COLLECTOR, "call_hash": CALL_HASH, "height": 43}], 0),               # after the block read at
+    ([{"real": pc.ZERO_ACCOUNT, "call_hash": CALL_HASH, "height": 40}], 0),
+])
+def test_announcements_that_do_not_read_as_such_are_refused(stored):
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(_payer_chain(_Substrate(announcements=stored)).payer_announcements(42))
+
+
+def test_a_hash_is_read_from_each_decoded_shape_or_not_at_all():
+    raw = bytes(range(32))
+    for shape in (raw, bytearray(raw), "0x" + raw.hex(), raw.hex().upper(), tuple(raw), [list(raw)],
+                  SimpleNamespace(value=((tuple(raw),),))):
+        assert pc.hash_hex(shape) == "0x" + raw.hex()
+    for shape in (None, 5, "0x12", raw[:31], tuple(raw[:31]), (256,) * 32, (True,) * 32, "zz" * 32):
+        assert pc.hash_hex(shape) is None
+
+
+def test_the_proxy_signer_announces_a_batch_by_its_hash_then_executes_or_removes_it():
+    composed, weighed = [], {}
+    encoded = b"\x0b\x02the batch"
+
+    class Subtensor:
+        sdk_hash = hashlib.blake2b(encoded, digest_size=32).digest()
+
+        def __init__(self):
+            self.substrate = self
+
+        async def compose_call(self, module, function, params):
+            composed.append((module, function, params))
+            if function == "batch_all":
+                return SimpleNamespace(data=SimpleNamespace(data=bytearray(encoded)), call_hash=self.sdk_hash,
+                                       name="batch")
+            return (module, function)
+
+        async def create_signed_extrinsic(self, *, call, keypair, era, nonce):
+            composed.append(("signed", call, keypair, era, nonce))
+            return SimpleNamespace(extrinsic_hash=bytes.fromhex("ef"))
+
+        async def get_payment_info(self, *, call, keypair, era, nonce):
+            weighed.update(call=call, keypair=keypair)
+            return {"weight": {"ref_time": 210_000_000_000, "proof_size": 9_900}}
+
+    wallet = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address=PAYER), coldkey="the payer's key")
+    subtensor = Subtensor()
+    signer = pc.ProxySigner(subtensor, wallet, netuid=81, collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT)
+    transfers = [po.Transfer(coldkey="5A", amount_rao=10, obligation_ids=("x",))]
+    # The hash announced is the runtime's of the batch alone: BlakeTwo256 of its encoding. Nothing is signed.
+    call, call_hash = asyncio.run(signer.inner_call(transfers))
+    assert call == "0x" + encoded.hex() and call_hash == "0x" + hashlib.blake2b(encoded, digest_size=32).hexdigest()
+    assert not any(c[0] == "signed" for c in composed)
+    era = {"nonce": 4, "era_block": 1000, "era_period": 64}
+    del composed[:]
+    asyncio.run(signer.sign_announcement(call_hash, **era))
+    assert composed == [("Proxy", "announce", {"real": COLLECTOR, "call_hash": call_hash}),
+                        ("signed", ("Proxy", "announce"), "the payer's key", {"period": 64, "current": 1000}, 4)]
+    del composed[:]
+    asyncio.run(signer.sign_announced(transfers, **era))
+    assert [c[:2] for c in composed[:2]] == [("SubtensorModule", "transfer_stake"), ("Utility", "batch_all")]
+    module, function, params = composed[2]
+    # Executed as the payer's own announcement, under its Transfer proxy alone, with the batch itself.
+    assert (module, function) == ("Proxy", "proxy_announced") and params["call"].name == "batch"
+    assert {k: v for k, v in params.items() if k != "call"} == {
+        "delegate": PAYER, "real": COLLECTOR, "force_proxy_type": "Transfer"}
+    assert composed[3][:2] == ("signed", ("Proxy", "proxy_announced"))
+    del composed[:]
+    asyncio.run(signer.sign_withdrawal(call_hash, **era))
+    assert composed[0] == ("Proxy", "remove_announcement", {"real": COLLECTOR, "call_hash": call_hash})
+    # A batch is cut to the weight of its execution, asked with the public key only.
+    assert asyncio.run(signer.announced_weight(transfers, **era)) == (210_000_000_000, 9_900)
+    assert weighed == {"call": ("Proxy", "proxy_announced"), "keypair": wallet.coldkeypub}
+    # A hash that is not the SDK's own of the same call, or an encoding that cannot be read, announces nothing.
+    subtensor.sdk_hash = b"\x00" * 32
+    with pytest.raises(po.PayoutError, match="not the SDK's own"):
+        asyncio.run(signer.inner_call(transfers))
+    subtensor.compose_call = lambda *a, **k: asyncio.sleep(0, result=("Utility", "batch_all"))
+    with pytest.raises(po.PayoutError, match="could not be read"):
+        asyncio.run(signer.inner_call(transfers))
+
+
+def test_an_announcements_call_hash_stays_a_hash_in_its_event_and_accounts_stay_accounts():
+    raw = bytes.fromhex(CALL_HASH[2:])
+    public = bytes.fromhex(COLLECTOR_PUBLIC[2:])
+    named = {"event": {"module_id": "Proxy", "event_id": "Announced",
+                       "attributes": {"real": tuple(public), "proxy": PAYER, "call_hash": (tuple(raw),)}}}
+    assert pc.normalize_event(named) == {"module": "Proxy", "event": "Announced", "attributes": {
+        "real": COLLECTOR, "proxy": PAYER, "call_hash": CALL_HASH}}
+    listed = {"module_id": "Proxy", "event_id": "Announced", "attributes": [COLLECTOR_PUBLIC, PAYER, "0x" + raw.hex()]}
+    assert pc.normalize_event(listed)["attributes"] == [COLLECTOR, PAYER, CALL_HASH]
+    # Elsewhere 32 bytes are an account, as before; a hash that cannot be read is kept as decoded.
+    moved = {"module_id": "SubtensorModule", "event_id": "StakeTransferred",
+             "attributes": [COLLECTOR_PUBLIC, tuple(public), COLLECTOR_HOT, 81, 81, 5]}
+    assert pc.normalize_event(moved)["attributes"][:2] == [COLLECTOR, COLLECTOR]
+    odd = {"module_id": "Proxy", "event_id": "Announced", "attributes": {"real": COLLECTOR, "call_hash": "0x12"}}
+    assert pc.normalize_event(odd)["attributes"]["call_hash"] == "0x12"
