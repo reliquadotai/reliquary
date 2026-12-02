@@ -1707,14 +1707,20 @@ def _rollout_loss(
 # only); ~2.6× faster on a realistic length mix. See the equivalence tests.
 # ---------------------------------------------------------------------------
 
-def _pack_by_token_budget(lengths: list[int], budget: int) -> list[list[int]]:
+def _rollout_images(rollout) -> list[str] | None:
+    """A rollout's signed images (``SubmittedGroup.images``, carried on its commit), None for a text rollout."""
+    return ((getattr(rollout, "commit", None) or {}).get("images") or None) if rollout is not None else None
+
+
+def _pack_by_token_budget(lengths: list[int], budget: int, alone: frozenset[int] = frozenset()) -> list[list[int]]:
     """Greedy length-sorted bin packing. Each bin's padded cost (n_seqs ×
     longest_seq) stays ≤ budget; a sequence longer than budget bins alone (=
     the legacy one-at-a-time path), so peak memory never exceeds one such bin.
-    Returns lists of indices into ``lengths``.
+    Returns lists of indices into ``lengths``. ``alone``: indices that bin by
+    themselves (rollouts with images: their forward reads their own pixels).
     """
-    order = sorted(range(len(lengths)), key=lambda i: lengths[i], reverse=True)
-    bins: list[list[int]] = []
+    order = sorted((i for i in range(len(lengths)) if i not in alone), key=lambda i: lengths[i], reverse=True)
+    bins: list[list[int]] = [[i] for i in sorted(alone)]
     cur: list[int] = []
     cur_max = 0
     for i in order:
@@ -1739,6 +1745,7 @@ def _batched_completion_logprobs(
     *,
     draws: list | None = None,
     targets: torch.Tensor | None = None,
+    vision: dict | None = None,
 ):
     """Selected next-token logprobs over every rollout's completion tokens in a
     right-padded batch, concatenated in row order. Same per-token values as
@@ -1749,7 +1756,9 @@ def _batched_completion_logprobs(
     ``targets`` [N] scores other tokens than the batch's own (the substituted
     v* under a reference forward). ``draws`` [N] (public uniform or None) scores
     v* picked from this forward's logits and returns ``(logprobs, seg, _DrawRows)``.
+    ``vision``: a one-row batch's vision inputs (``shared.vision_inputs``), its signed images.
     """
+    extra = vision or {}
     device = input_ids.device
     b_rows: list[int] = []
     p_rows: list[int] = []
@@ -1771,9 +1780,9 @@ def _batched_completion_logprobs(
     base, lm_head = _base_model_and_lm_head(model)
     if base is not None and lm_head is not None:
         try:
-            out = base(input_ids, attention_mask=attention_mask, use_cache=False)
+            out = base(input_ids, attention_mask=attention_mask, use_cache=False, **extra)
         except TypeError:
-            out = base(input_ids, use_cache=False)  # doubles without a mask kwarg
+            out = base(input_ids, use_cache=False, **extra)  # doubles without a mask kwarg
         hidden = _last_hidden_state(out)
         if hidden is not None:
             if draws is None:
@@ -1782,7 +1791,7 @@ def _batched_completion_logprobs(
                 hidden[b_idx, p_idx], targets, lm_head, draws=draws,
             )
             return logprobs, seg, draw_rows
-    logits = model(input_ids, attention_mask=attention_mask, use_cache=False).logits
+    logits = model(input_ids, attention_mask=attention_mask, use_cache=False, **extra).logits
     if draws is None:
         return _selected_logprobs(logits[b_idx, p_idx], targets), seg
     from reliquary.validator.verifier import lm_head_fp32
@@ -2121,6 +2130,15 @@ def _microbatch_grad(
     """
     B = len(batch)
     T = max(len(it[0]) for it in batch)
+    # A rollout with images trains alone (``_pack_by_token_budget``), its forwards reading its signed images.
+    vision = None
+    images = [(_rollout_images(it[9]) if len(it) > 9 else None) for it in batch]
+    if any(images):
+        if B != 1:
+            raise ValueError("a rollout with images trains in a micro-batch of its own")
+        from reliquary.shared.vision_inputs import commit_vision
+
+        vision = commit_vision({"tokens": list(batch[0][0]), "images": images[0]}, model, device=device)
     input_ids = torch.zeros(B, T, dtype=torch.long, device=device)
     attn = torch.zeros(B, T, dtype=torch.long, device=device)
     plens, lens, olds, advs, scales, keeps, volds, positions = (
@@ -2159,13 +2177,13 @@ def _microbatch_grad(
         draw_rows = scored = None
         if draws is None:
             new_lp, seg = _batched_completion_logprobs(
-                model, input_ids, attn, plens, lens, positions
+                model, input_ids, attn, plens, lens, positions, vision=vision,
             )
         else:
             # The policy term scores v*, picked from this forward's own logits;
             # the reference and behavior forwards score the same tokens.
             new_lp, seg, draw_rows = _batched_completion_logprobs(
-                model, input_ids, attn, plens, lens, positions, draws=draws,
+                model, input_ids, attn, plens, lens, positions, draws=draws, vision=vision,
             )
             scored = draw_rows.targets
         with torch.no_grad():
@@ -2174,7 +2192,7 @@ def _microbatch_grad(
             if need_ref_forward:
                 ref_lp, _ = _batched_completion_logprobs(
                     ref_model, input_ids, attn, plens, lens, positions,
-                    targets=scored,
+                    targets=scored, vision=vision,
                 )
             if need_pi_forward:
                 if share:
@@ -2182,7 +2200,7 @@ def _microbatch_grad(
                 else:
                     behavior_lp, behavior_seg = _batched_completion_logprobs(
                         behavior_model, input_ids, attn, plens, lens, positions,
-                        targets=scored,
+                        targets=scored, vision=vision,
                     )
                     if behavior_seg != seg:
                         raise ValueError(
@@ -2536,7 +2554,8 @@ def _accumulate_grouped_grads(
     lengths = [len(it[0]) for it in items]
     total_ppo = total_kl = 0.0
     n_processed = 0
-    bins = _pack_by_token_budget(lengths, budget)
+    bins = _pack_by_token_budget(lengths, budget,
+                                 frozenset(k for k, it in enumerate(items) if len(it) > 9 and _rollout_images(it[9])))
     loss_scale = 1.0
     padding_passes = 0
     if _DIST is not None:

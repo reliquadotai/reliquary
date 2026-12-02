@@ -58,7 +58,8 @@ def rollout_draw_diagnostics(model: Any, group: SubmittedGroup, index: int):
     start, end = (int(span[0]), int(span[1])) if span is not None else (0, 0)
     uniforms = group.draw_uniforms(index)
     drawn = [(t, p) for t, p in enumerate(group.model_positions(index)) if not start <= p < end]
-    _hidden, logits = verifier.proof_forward_rows(model, prompt + completion)
+    images = list(group.images[index]) if group.images else None
+    _hidden, logits = verifier.proof_forward_rows(model, prompt + completion, images=images)
     return verifier._gpu_seed_consistency_diagnostics(
         logits, [completion[p] for _, p in drawn], [uniforms[t] for t, _ in drawn],
         position_offsets=[t for t, _ in drawn], logit_positions=[len(prompt) + p - 1 for _, p in drawn])

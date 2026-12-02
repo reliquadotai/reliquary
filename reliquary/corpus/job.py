@@ -266,6 +266,7 @@ _SANDBOX_BUDGET_BOUNDS = {"max_calls": 512, "per_call_timeout_s": 600, "cpu_s": 
 _SANDBOX_TOOL_SETS = (["bash"], ["bash", "edit"], ["step"])
 STEP_TOOLS = ("step",)
 STEP_HARNESS = "openenv-step"
+STEP_HARNESSES = (STEP_HARNESS, "openenv-step-vl")  # the second shows image observations to a vision model
 # record 0's env_package for an env served through the verifiers bridge:
 # `<distribution>==<version>+g<first 16 hex of the code digest>.vfb<bridge version>`.
 _ENV_PACKAGE_SUFFIX_RE = re.compile(r"\A[^=+\s]+\+g[0-9a-f]{16}\.vfb[1-9][0-9]*\Z")
@@ -865,8 +866,9 @@ def _parse_episode(raw: Any, eval_job: bool = False) -> EpisodeSpec:
     elif "bridge" in raw:
         raise JobError(f"episode.bridge is only for {sorted(BRIDGED_EVAL_PACKAGES)}")
     if sandbox is not None and (tuple(sandbox.tools) == STEP_TOOLS) != (
-            harness_spec is not None and harness_spec.get("id") == STEP_HARNESS):
-        raise JobError(f"an episode offering step is played by harness {STEP_HARNESS}, and only such an episode")
+            harness_spec is not None and harness_spec.get("id") in STEP_HARNESSES):
+        raise JobError(f"an episode offering step is played by harness {STEP_HARNESS} (or its vision variant), "
+                       "and only such an episode")
     customer = None
     if customer_episode:
         if not eval_job or execution != EXECUTION_SIGNED_SANDBOX:

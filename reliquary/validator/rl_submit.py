@@ -138,6 +138,7 @@ class Graded:
     truncated: tuple[bool, ...] = ()
     reject: str | None = None
     spans: tuple[tuple[tuple[int, int], ...], ...] | None = None       # episodes: each rollout's model spans
+    images: tuple[tuple[str, ...], ...] | None = None    # episodes with images: each rollout's signed images
 
 
 @dataclass(frozen=True)
@@ -536,7 +537,7 @@ class RlSubmissions:
         group = SubmittedGroup(lease_id, hotkey, lease.environment, lease.prompt_idx, lease.checkpoint, lease.nonce,
                                arrived_at, graded.rewards, graded.truncated, graded.prompt_tokens,
                                tuple(r.tokens for r in rollouts), tuple(r.force_span for r in rollouts),
-                               graded.spans)
+                               graded.spans, graded.images)
         db = self.book.db
         tokens = sum(group.model_tokens(i) for i in range(len(rollouts)))
         with self.book.transaction():

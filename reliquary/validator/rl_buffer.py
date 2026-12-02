@@ -59,6 +59,9 @@ class SubmittedGroup:
     completions: tuple[tuple[int, ...], ...]
     force_spans: tuple[tuple[int, int] | None, ...]
     spans: tuple[tuple[tuple[int, int], ...], ...] | None = None
+    images: tuple[tuple[str, ...], ...] | None = None
+    """Episodes of a harness that shows images: rollout i's images, read from its signed records in prompt order
+    (never sent by the miner): the forward passes that read the rollout (audit, trainer) take them."""
 
     def model_positions(self, rollout_index: int) -> list[int]:
         """Rollout ``rollout_index``'s model-token positions (completion-relative) in draw order."""
@@ -71,7 +74,10 @@ class SubmittedGroup:
         return len(self.model_positions(rollout_index))
 
     def pack(self) -> bytes:
-        return zlib.compress(json.dumps(asdict(self), separators=(",", ":")).encode(), 6)
+        body = asdict(self)
+        if body["images"] is None:  # a text group packs as before images existed (readers on either release)
+            del body["images"]
+        return zlib.compress(json.dumps(body, separators=(",", ":")).encode(), 6)
 
     def draw_uniforms(self, rollout_index: int) -> list[float]:
         """The forced draw's public uniforms of rollout ``rollout_index``, one per model position, recomputed
@@ -89,6 +95,8 @@ class SubmittedGroup:
         spans = body.get("spans")
         if spans is not None:
             body["spans"] = tuple(tuple(tuple(p) for p in rollout) for rollout in spans)
+        if body.get("images") is not None:
+            body["images"] = tuple(tuple(i) for i in body["images"])
         return cls(**{**body, "rewards": tuple(body["rewards"]), "truncated": tuple(body["truncated"]),
                       "prompt_tokens": tuple(body["prompt_tokens"]),
                       "completions": tuple(tuple(c) for c in body["completions"]),

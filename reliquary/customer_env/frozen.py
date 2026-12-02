@@ -122,7 +122,12 @@ class FrozenTaskSource:
 
     @property
     def harness(self) -> tuple[str, str] | None:
-        return HARNESS.get(self.format)
+        """The harness that plays the version: an env server's tasks whose prompts hold screenshots play under the
+        vision variant (``openenv-step-vl``), which shows them as images."""
+        harness = HARNESS.get(self.format)
+        if harness is not None and any("data:image/" in self.prompt(i) for i in range(min(len(self), 8))):
+            return (harness[0] + "-vl", harness[1])
+        return harness
 
 
 def tasks_body_and_sha(env_id: str, read) -> tuple[bytes, str]:

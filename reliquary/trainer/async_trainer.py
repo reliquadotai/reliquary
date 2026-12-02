@@ -343,6 +343,8 @@ def training_group(group: SubmittedGroup, *, slot0: int, index: int,
             _async_slot=slot0 + i, _async_group=index)
         if spans is not None:
             rollout._validated_assistant_spans = spans
+        if group.images and group.images[i]:
+            rollout.commit["images"] = list(group.images[i])
         if span is not None:
             rollout._validated_force_span = (p + int(span[0]), p + int(span[1]))
         rollouts.append(rollout)
