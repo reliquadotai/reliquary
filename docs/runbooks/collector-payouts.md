@@ -86,7 +86,7 @@ The dry run prints the stake, what is owed, awaiting audit and in flight (an ann
     ```
     reliquary ledger burn-record <extrinsic hash> --block <block> --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> --payer <payer> [--execute]
     ```
-    Nothing is signed. The extrinsic must be in that finalized block, have succeeded, and show one `AlphaBurned` of the collector's own stake on its hotkey and subnet; the amount recorded is the one that event shows, under the UTC day of the block. An extrinsic is entered once. The cap cannot stop a signature made outside this tool: it is the dry run before it that says what the day's cap leaves, counting every burn recorded.
+    Nothing is signed. The extrinsic must be in that finalized block, have succeeded, and show one `AlphaBurned` of the collector's own stake on its hotkey and subnet, and nothing else on the subnet: one that burned and also moved stake is refused. The amount recorded is the one that event shows, under the UTC day of the block, and the receipt names who signed the extrinsic and the call it carried. An extrinsic is entered once. The cap cannot stop a signature made outside this tool: it is the dry run before it that says what the day's cap leaves, counting every burn recorded.
 
 Publish receipts after each execution.
 

@@ -832,7 +832,8 @@ def burn_record_command(
                f"{receipt['recorded_block']}")
     for batch in receipt["batches"]:
         typer.echo(f"  {batch['batch_id']}: {batch['burn_rao']} rao ({batch['burn_rao'] / 1e9:.9f} alpha) on "
-                   f"{receipt['pass_day']} (UTC), {receipt['burned_today_rao']} rao counted that day: {batch['detail']}")
+                   f"{receipt['pass_day']} (UTC), {receipt['burned_today_rao']} rao counted that day; "
+                   f"{batch['call']} signed by {batch['signed_by']}: {batch['detail']}")
     typer.echo(f"receipt: {path}")
     if receipt.get("stopped"):
         typer.echo(f"  STOPPED: {receipt['stopped']}")

@@ -719,6 +719,10 @@ def test_a_burn_signed_outside_the_journal_is_recorded_from_the_chain_once(tmp_p
         # Final at once, as the chain shows it; no nonce of the journal's signing account.
         assert (batch["kind"], batch["state"], batch["burn_rao"]) == (po.KIND_BURN, po.BATCH_FINALIZED, 3 * ALPHA)
         assert batch["nonce"] is None and batch["extrinsic_hash"] == BURN_HASH and handle.expected_nonce() == 0
+        # The receipt and the journal say who signed it and what it called.
+        (entry,) = receipt["batches"]
+        assert (entry["signed_by"], entry["call"]) == (COLLECTOR, "SubtensorModule.burn_alpha")
+        assert f"SubtensorModule.burn_alpha signed by {COLLECTOR} (the collector's coldkey)" in batch["detail"]
         assert receipt["burned"] == {"burns": 1, "rao": 3 * ALPHA, "alpha": 3.0, "fee_tao_rao": 90_000,
                                      "fee_tao": 90_000 / ALPHA}
         assert receipt["reported_batch_ids"] == [batch["batch_id"]] and receipt["pass_day"] == "2026-11-28"
@@ -758,6 +762,13 @@ _OK = {"module": "System", "event": "ExtrinsicSuccess", "attributes": {}}
     ({"events": [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT, ALPHA, 82]}, _OK]}, "on subnet 82"),
     ({"events": [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT, 0, 81]}, _OK]}, "of a positive amount"),
     ({"events": [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT]}, _OK]}, "could not be read"),
+    # An extrinsic that burned and also moved stake is not a burn alone.
+    ({"events": [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT, ALPHA, 81]},
+                 {"module": "SubtensorModule", "event": "StakeTransferred",
+                  "attributes": [COLLECTOR, "5Else", COLLECTOR_HOT, 81, 81, ALPHA]}, _OK]},
+     "did more than burn: it also shows SubtensorModule.StakeTransferred"),
+    ({"events": [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT, ALPHA, 81]},
+                 {"module": "SubtensorModule", "event": "StakeMoved", "attributes": []}, _OK]}, "did more than burn"),
 ])
 def test_only_a_burn_of_the_collectors_stake_that_the_chain_shows_is_recorded(tmp_path, land, why):
     handle = _payer_journal(tmp_path)
@@ -822,3 +833,23 @@ def test_a_recorded_burn_is_counted_on_the_day_of_its_block_not_the_day_it_is_en
     assert receipt["pass_day"] == "2026-11-27" and journal.burned_on(date(2026, 11, 27)) == 2 * ALPHA
     preview = _burn(journal, chain, execute=False)
     assert preview["burned_today_rao"] == 0 and preview["planned_rao"] == 5 * ALPHA
+
+
+def test_a_burn_a_delegate_signed_is_recorded_as_such_and_one_of_unreadable_origin_is_not(tmp_path):
+    handle = _payer_journal(tmp_path)
+    try:
+        chain = ProxyChain(stake_rao=20 * ALPHA, owners=OWNERS)
+        events = [{**_BURNED, "attributes": [COLLECTOR, COLLECTOR_HOT, ALPHA, 81]},
+                  {"module": "Proxy", "event": "ProxyExecuted", "attributes": {"result": {"Ok": ()}}},
+                  {"module": "Utility", "event": "BatchCompleted", "attributes": {}}, _OK]
+        block = _signed_outside(chain, events=events)
+        chain.origins = {BURN_HASH: None}
+        assert "signer and the call" in _record(handle, chain, block)["stopped"] and handle.batches() == []
+        chain.origins = {BURN_HASH: {"signer": "5Delegate", "call": "Proxy.proxy", "nonce": 4}}
+        receipt = _record(handle, chain, block)
+        (entry,) = receipt["batches"]
+        assert receipt["stopped"] is None and (entry["signed_by"], entry["call"]) == ("5Delegate", "Proxy.proxy")
+        assert "not the collector's coldkey: a delegate of it" in handle.batches()[0]["detail"]
+        assert receipt["burned"]["rao"] == ALPHA
+    finally:
+        handle.close()

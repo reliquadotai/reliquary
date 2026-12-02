@@ -90,6 +90,12 @@ class FakeChain:
     async def block_time(self, block):
         return getattr(self, "times", {}).get(block, T0 + 12 * block)
 
+    async def extrinsic_origin(self, extrinsic_hash, block):
+        if not any(digest == extrinsic_hash for digest, _ in self.blocks.get(block, [])):
+            return None
+        return getattr(self, "origins", {}).get(
+            extrinsic_hash, {"signer": COLLECTOR, "call": "SubtensorModule.burn_alpha", "nonce": 99})
+
     async def find_extrinsic(self, extrinsic_hash, first_block, last_block):
         self.calls.append("find_extrinsic")
         if self.unreadable_blocks:
