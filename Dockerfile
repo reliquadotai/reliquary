@@ -42,7 +42,11 @@ RUN wget -q "${FA_URL}" -P /tmp/ \
 # silently falls back to the torch scan for the whole layer (measured 3.77x
 # slower forward at 15.7k tokens; the old "fla alone is enough" assumption ran
 # production on the fallback for weeks). Prebuilt wheel: no nvcc needed.
-RUN pip install flash-linear-attention==0.5.0
+# transformers is held at pyproject's pin here. Left free, pip takes the newest
+# release for this step; `pip install -e .` below puts the pinned one back, but
+# what the newer release required stays installed (kernels, which wants a newer
+# huggingface-hub), and `pip check` then fails when the Logic runtime installs.
+RUN pip install flash-linear-attention==0.5.0 "transformers==5.10.4"
 ARG CC1D_URL=https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.5.2/causal_conv1d-1.5.2+cu12torch2.7cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
 RUN wget -q "${CC1D_URL}" -P /tmp/ \
  && pip install /tmp/causal_conv1d-*.whl \
