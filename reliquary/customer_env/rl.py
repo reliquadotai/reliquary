@@ -72,12 +72,27 @@ def rows_body(env_id: str, *, read=_bucket_get) -> tuple[bytes, str]:
 
 
 def mount_rows_routes(router) -> None:
-    """``GET /rl/customer-envs``: the task's customer envs; ``GET /rl/customer-envs/rows?env=``: one's rows."""
+    """``GET /rl/customer-envs``: the task's customer envs; ``GET /rl/customer-envs/rows?env=``: one's rows;
+    ``GET /rl/customer-envs/tasks?env=``: an agentic one's frozen tasks."""
     from fastapi.responses import JSONResponse, Response
 
     @router.get("/rl/customer-envs")
     async def customer_envs():
         return {"environments": task_environments()}
+
+    @router.get("/rl/customer-envs/tasks")
+    async def customer_env_tasks(env: str = ""):
+        """An agentic version's frozen tasks (``customer_env.frozen``), for the miners of a run that names it."""
+        from reliquary.customer_env.frozen import TASKS_HEADER, FrozenTasksUnavailable, tasks_body_and_sha
+
+        if env not in task_environments():
+            return JSONResponse(status_code=404, content={"reason": "unknown_environment"})
+        try:
+            body, sha = await asyncio.to_thread(tasks_body_and_sha, env, _bucket_get)
+        except FrozenTasksUnavailable as exc:
+            return JSONResponse(status_code=503, content={"reason": str(exc)[:300]})
+        return Response(content=body, media_type="application/x-ndjson",
+                        headers={TASKS_HEADER: sha, "Cache-Control": "max-age=300"})
 
     @router.get("/rl/customer-envs/rows")
     async def customer_env_rows(env: str = ""):

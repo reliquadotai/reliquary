@@ -267,13 +267,17 @@ def load_episode_environment(name: str, block: Mapping[str, Any], *, build_sourc
         episode_prompt_rows(name, block, len(environment))
         return environment
     from reliquary.environment.bridged_episode import (
-        BridgedEnvConfig, BridgedEpisodeSource, catalogue_spec,
+        BridgedEnvConfig, BridgedEpisodeSource, catalogue_spec, customer_source, is_customer_catalogue,
     )
     from reliquary.environment.registry import register_catalogue_spec
 
-    config = BridgedEnvConfig.from_catalogue(name, catalogue)
-    source = (build_source or BridgedEpisodeSource)(config)
     pinned = block["episode"]["env_package"]
+    if is_customer_catalogue(catalogue):
+        # A version's frozen tasks, served by the gateways' customer entry: read through the env hub.
+        source = (build_source or customer_source)(catalogue, env_package=pinned, validator=True)
+    else:
+        config = BridgedEnvConfig.from_catalogue(name, catalogue)
+        source = (build_source or BridgedEpisodeSource)(config)
     if source.identity != pinned:
         raise ValueError(f"{name}: {source.identity} is installed, the task pins {pinned}")
     manifest = source.manifest_sha256()

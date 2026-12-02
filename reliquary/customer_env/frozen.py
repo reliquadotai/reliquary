@@ -1,0 +1,135 @@
+"""A version's frozen agentic tasks as miners and validators read them, with none of the version's code.
+
+``tasks.jsonl`` (one declaration per line, the version's sha256) is in the subnet bucket; a miner, which has no
+bucket access, gets it from its task's controller (``GET /rl/customer-envs/tasks?env=``), checked against the
+sha256 the controller sends and the version's own id. ``FrozenTaskSource`` gives what an agentic episode needs
+before the gateway serves it: the task's prompt, key and image, the tools its format offers and the harness that
+plays them. The gateway (reliquary-sandbox ``customer*``) serves each task from the same file.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from reliquary.customer_env import parse_env_id
+from reliquary.customer_env.registry import subnet_key
+
+TASKS_HEADER = "X-Tasks-Sha256"
+TOOLS = {"harbor": ("bash", "edit"), "verifiers": ("bash", "edit"), "openenv": ("step",)}
+HARNESS = {"openenv": ("openenv-step", "1")}
+"""The harness a format's episodes are played with (absent: the bash compatibility harness)."""
+
+
+def _canonical(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def customer_manifest_sha256(*, env_id: str, identity: str, image: str | None, tasks_sha256: str, rows: int) -> str:
+    """The manifest digest of a version's episode env, as every side computes it (the order pins it): the
+    version, the gateway entry's identity, the version's image (None: each task names its own) and its tasks."""
+    return hashlib.sha256(_canonical({"env_id": env_id, "identity": identity, "image": image,
+                                      "tasks_sha256": tasks_sha256, "rows": int(rows)})).hexdigest()
+
+
+class FrozenTasksUnavailable(RuntimeError):
+    """The version's frozen tasks cannot be read, or are not the version's."""
+
+
+def _checked(env_id: str, body: bytes, sha256: str | None = None) -> bytes:
+    actual = hashlib.sha256(body).hexdigest()
+    if actual != parse_env_id(env_id).sha256 or (sha256 is not None and sha256 != actual):
+        raise FrozenTasksUnavailable(f"{env_id}: the tasks served are not the version's")
+    return body
+
+
+def read_tasks(env_id: str, read) -> bytes:
+    """The version's ``tasks.jsonl`` from the subnet bucket (``read(key) -> bytes | None``), checked."""
+    body = read(subnet_key(parse_env_id(env_id), "tasks.jsonl"))
+    if body is None:
+        raise FrozenTasksUnavailable(f"{env_id}: its frozen tasks are not in the subnet bucket")
+    return _checked(env_id, body)
+
+
+def tasks_from_controller(base_url: str, env_id: str, *, get=None) -> bytes:
+    """A miner's copy, from its task's controller, checked against the version's id and the served digest."""
+    if get is None:
+        import httpx
+
+        def get(url, params):
+            return httpx.get(url, params=params, timeout=300.0)
+
+    response = get(f"{base_url.rstrip('/')}/rl/customer-envs/tasks", {"env": env_id})
+    if response.status_code != 200:
+        raise FrozenTasksUnavailable(f"{env_id}: the controller serves no tasks ({response.status_code})")
+    return _checked(env_id, response.content, response.headers.get(TASKS_HEADER))
+
+
+class FrozenTaskSource:
+    """One version's frozen agentic tasks, by position."""
+
+    def __init__(self, env_id: str, tasks_body: bytes, *, identity: str | None = None,
+                 image: str | None = None) -> None:
+        _checked(env_id, tasks_body)
+        self.identity, self.image = identity, image
+        env = parse_env_id(env_id)
+        self.env_id = env_id
+        self.split = f"{env.account}/{env.name}@{env.sha256}"
+        self.tasks_sha256 = env.sha256
+        self._tasks = [json.loads(line) for line in tasks_body.splitlines() if line.strip()]
+        formats = {t.get("format") or "verifiers" for t in self._tasks}
+        if len(formats) != 1 or not self._tasks:
+            raise FrozenTasksUnavailable(f"{env_id}: a version holds tasks of one format")
+        self.format = formats.pop()
+        if self.format not in TOOLS:
+            raise FrozenTasksUnavailable(f"{env_id}: format {self.format!r} has no agentic episode")
+
+    def __len__(self) -> int:
+        return len(self._tasks)
+
+    def _declared(self, index: int) -> dict[str, Any]:
+        index = int(index)
+        if not 0 <= index < len(self._tasks):
+            raise IndexError(f"{self.env_id} has no task {index}")
+        return self._tasks[index]
+
+    def prompt(self, index: int) -> str:
+        turns = self._declared(index).get("messages")
+        if (not isinstance(turns, list) or len(turns) != 1 or turns[0].get("role") != "user"
+                or not isinstance(turns[0].get("content"), str)):
+            raise FrozenTasksUnavailable(f"{self.env_id}: task {index}'s prompt is not one user turn")
+        return turns[0]["content"]
+
+    def instance_id(self, index: int) -> str:
+        return str(self._declared(index)["key"])
+
+    def task_image(self, index: int) -> str | None:
+        """The task's image, or the version's when its tasks name none (a verifiers package version)."""
+        return self._declared(index).get("image") or self.image
+
+    def installed_identity(self) -> str | None:
+        return self.identity
+
+    def manifest_sha256(self) -> str:
+        if self.identity is None:
+            raise FrozenTasksUnavailable(f"{self.env_id}: a manifest needs the gateway entry's identity")
+        return customer_manifest_sha256(env_id=self.env_id, identity=self.identity, image=self.image,
+                                        tasks_sha256=self.tasks_sha256, rows=len(self))
+
+    @property
+    def tools(self) -> tuple[str, ...]:
+        return TOOLS[self.format]
+
+    @property
+    def harness(self) -> tuple[str, str] | None:
+        return HARNESS.get(self.format)
+
+
+def tasks_body_and_sha(env_id: str, read) -> tuple[bytes, str]:
+    body = read_tasks(env_id, read)
+    return body, hashlib.sha256(body).hexdigest()
+
+
+__all__ = ["HARNESS", "TASKS_HEADER", "TOOLS", "FrozenTaskSource", "FrozenTasksUnavailable", "customer_manifest_sha256",
+           "read_tasks",
+           "tasks_body_and_sha", "tasks_from_controller"]

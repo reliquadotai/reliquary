@@ -511,6 +511,9 @@ def activation_problem(name: str, added: Mapping[str, Any], attestation: Any, *,
         loaded_identity_problem,
     )
 
+    if isinstance(added.get("catalogue"), dict) and "customer" in added["catalogue"]:
+        # A version's frozen tasks join a run at its launch; adding one to a running run is not served yet.
+        return "a version's frozen tasks are an env of the order, not added to a running run", None
     problem = before_import_problem(added, allowed, order, boot=boot, current=current)
     if problem is not None:                         # refused before anything of the package is imported
         return problem, None
