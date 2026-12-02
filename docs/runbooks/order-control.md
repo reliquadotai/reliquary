@@ -96,9 +96,9 @@ git rev-parse --verify '<commit>^{commit}' &&
 The build needs network to github.com (the `git+` installs); `ENVS`, `TELECOM_ENVS` and `SBX` are build args. Keep
 the build and the push joined by `&&`: run as two commands, a failed build leaves the tag on the image an earlier
 build gave it, and the push publishes that image, prints its digest and ends 0. Joined, the push having run is the
-proof that the guard passed and that the build passed its two checks, `reliquary corpus order-control-check` and
-the episodes check (which prints `ORDER_CONTROL_EPISODES_OK`): each is a `RUN` step, and a step that fails fails
-the build. With `--load`, the image it pushes is the one this build made. So pipe nothing out of the build before
+proof that the guard passed and that the build passed its three checks, `reliquary corpus order-control-check`,
+the start imports check (which prints `ORDER_CONTROL_START_IMPORTS_OK`) and the episodes check (which prints
+`ORDER_CONTROL_EPISODES_OK`): each is a `RUN` step, and a step that fails fails the build. With `--load`, the image it pushes is the one this build made. So pipe nothing out of the build before
 that `&&`: in `docker build ... 2>&1 | tee build.log && docker push ...` the `&&` reads the status of `tee`, and a
 failed build still pushes. To keep a copy that way, run `set -o pipefail` first (bash or zsh), which makes the
 pipeline fail with the build. `--progress=plain` prints the output of each step and leaves it on the screen, where
@@ -138,7 +138,16 @@ reliquary-environments commit the agentic eval sets pin (`ENVS`, checked against
 AutomationBench orders are suite episodes this control replays: `reliquary-automationbench` at
 `AUTOMATIONBENCH_ENVS`, checked against its registry artifact. Every env package is at the commit
 `reliquary/miner/env_packages.py` pins for miners. The Verifiers tasksets single-turn sets are graded with go to
-`/opt/evalsets-site`, at the end of `sys.path`. A second build check fails unless all of these load at their pins.
+`/opt/evalsets-site`, at the end of `sys.path`. The episodes check fails unless all of these load at their pins.
+
+That directory also receives the tasksets' own dependencies, resolved when the image is built. The venv's version
+of a package wins, but a package the venv lacks becomes importable by every process of the image, and a library of
+the venv that loads it when present can then fail. On 2026-12-02 an image built that day carried `kernels` there,
+required by a transformers release later than the venv's: the venv's transformers failed on it at
+`from transformers import PreTrainedModel`, and the order control exited five seconds after its start, while
+`order-control-check`, which imports `transformers` alone, had passed. The Dockerfile now removes `kernels` from
+that directory, and the start imports check loads what the order control, the admin and `reliquary rl supervise`
+import when they start. It loads modules; it starts no service.
 
 ## Before switching the admin or the order control
 
@@ -160,10 +169,10 @@ as one-shot containers that replace its entrypoint with `python` or `cat`, start
 with `docker exec`. The one exception is in step 3, on a non-production host.
 
 1. **The build's checks.** The push ran: the Image block's `&&` runs it only after its guard (a clean clone at
-   `<commit>`) and a build that passed both checks, `reliquary corpus order-control-check` (its report,
-   `rl_environments` included, is in the build's output) and the episodes check, which prints
-   `ORDER_CONTROL_EPISODES_OK` (a step taken from the build cache prints `CACHED` instead: it passed in the build
-   that cached it). Then, in the pushed image:
+   `<commit>`) and a build that passed its three checks: `reliquary corpus order-control-check` (its report,
+   `rl_environments` included, is in the build's output), the start imports check, which prints
+   `ORDER_CONTROL_START_IMPORTS_OK`, and the episodes check, which prints `ORDER_CONTROL_EPISODES_OK` (a step taken
+   from the build cache prints `CACHED` instead: it passed in the build that cached it). Then, in the pushed image:
    ```bash
    docker run --rm --network none --entrypoint cat "$IMG" /opt/reliquary/.build-revision
    docker run --rm --network none --entrypoint python "$IMG" -m pip check
