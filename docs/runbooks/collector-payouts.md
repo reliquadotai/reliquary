@@ -1,39 +1,157 @@
-# Collector payouts: running the payer
+# Collector, surplus burn and J+2 payouts: owner runbook
 
-For whoever runs `reliquary ledger pay`. It covers who signs a pass and how a day goes when the payer's proxy has a delay. What miners are told is in [`docs/miner-payouts.md`](../miner-payouts.md). The collector's keys, the tiers and the surplus burn are not covered here yet.
+For the subnet owner and whoever runs `reliquary ledger`. The steps below set up the collector, route the unpaid miner share to it in tiers, burn its surplus, and pay collector-rail orders at J+2. What miners are told is in [`docs/miner-payouts.md`](../miner-payouts.md). No step puts a secret in a file or on a command line: a wallet asks for its password when it signs.
 
-Every real transfer is the owner's go: a dry run first, then `--execute` with `--confirm-rao` and `--confirm-plan` set to the total and the plan digest the dry run printed. Anything else sends nothing.
+Every real transfer or burn is the owner's go: a dry run first, then `--execute` with `--confirm-rao` set to the exact amount the dry run printed (and, for a payout, `--confirm-plan` set to the plan digest it printed). Anything else sends nothing.
 
-## Who signs
+## What runs where
 
-- **The collector's coldkey**, with no `--payer`: its wallet signs each batch.
-- **A payer account**, with `--payer <account>`: it holds one `Transfer` proxy on the collector's coldkey, and no other proxy there. The coldkey can stay offline; the stake still leaves it. The journal belongs to the payer (`journal-init --payer`), and follows the payer's nonce.
-- **A payer whose proxy has a delay**, with `--payer-delay <blocks>` as well: it announces each batch, and executes it once the delay has passed. From 10 % of the unpaid share routed to the collector on, a pass sends nothing unless that delay is at least 7,200 blocks (24 h), named with `--payer-delay 7200`.
+- **Routing**: the weight setter gives the collector a fraction of the unpaid share. The collector hotkey and the tier schedule are code constants in `reliquary/constants.py` (`PAYOUT_HOTKEY`, `PAYOUT_TIERS`: each tier a fraction and the chain block it takes effect from). A tier is a release; every validator holding it switches at the same block (section 3).
+- **Payer, burner, receipts**: `reliquary ledger pay | burn-surplus | publish | collector-status | journal-init | settle | withdraw | clear-held | find-nonce` run on one machine.
+  - There is one journal, `~/.reliquary/payout/journal.sqlite`, and the receipts go to `~/.reliquary/payout/receipts/`.
+  - Back up `~/.reliquary/payout/`: the journal is the record of what was paid and burned. Never copy it to run a second payer: a second journal would not know what the first paid. A restored or copied journal stops at its first pass (see "Restoring the journal").
+- **Reads**: an archive node (`--network archive`, for blocks days back), and the bucket, read-only, for the registry and the period archives.
+- **Writes to the bucket**: only `publish --execute`, under `reliquary/public/payouts/`. Give it credentials that can write that prefix and nothing else, set only for the publish command.
 
-The payer needs free TAO for its fees and, with a delay, for the deposit the chain reserves per announcement and returns when it is executed or removed.
+## Who signs what
 
-## A day with a delay
+| Key | Signs | When |
+|---|---|---|
+| The collector's coldkey | the hotkey's registration; the payer's proxy (`Proxy.add_proxy`, `remove_proxy`); a rejection (`Proxy.reject_announcement`); a surplus burn (`burn_alpha`) | at setup, then rarely: it can stay offline, on a hardware wallet |
+| The payer's key | the payouts, as a `Transfer` proxy of the collector's coldkey | every day |
+| The collector's hotkey | nothing | it only has to be registered |
 
-1. **The pass of D+2, 12:00 UTC, announces.** Run the dry run, then `--execute --confirm-rao ... --confirm-plan ...`. This is where the go is given: the amounts and destinations are fixed in the announcement. The receipt lists each batch's `announcement.call_hash`; the payer's entry in `Proxy.Announcements` holds the same hash.
+- A payer is named with `--payer <account>`. It holds one `Transfer` proxy on the collector's coldkey, and no other proxy there: a pass stops otherwise. Without `--payer`, the collector's own wallet signs each batch.
+- A payer whose proxy has a delay is named with `--payer-delay <blocks>` as well: it announces each batch, and executes it once the delay has passed. From 10 % of the unpaid share routed to the collector on, a pass sends nothing unless that delay is at least 7,200 blocks (24 h).
+- No proxy of the payer's type can burn: `burn_alpha` is signed by the collector's coldkey only (section 4).
+- The journal belongs to the account that signs the payouts (`journal-init --payer`), and follows its nonce.
+
+## 1. The collector's keys
+
+1. Create a new coldkey and a hotkey under it. Write the mnemonic down offline, or keep the coldkey on a hardware wallet.
+2. Never use the owner's coldkey or the subnet owner hotkey: the chain treats every hotkey of the subnet owner's coldkey, and the owner hotkey, as the owner's and keeps their incentive. The weight setter refuses such a hotkey and burns its part; `pay` and `burn-surplus` refuse such a collector.
+3. Send a little free TAO to the collector's coldkey: it pays the registration, the proxy's deposit and its fees, and keeps the account alive. Send some to the payer too: it pays the fees of every pass and, with a delay, the deposit the chain reserves per announcement and returns when it is executed or removed.
+4. Do not set an auto-stake destination on the collector's coldkey: the chain would credit the collector's incentive there, while the payer and the burner read only the collector's position on its own hotkey.
+5. With a payer, the collector's coldkey signs `Proxy.add_proxy(delegate: <payer>, proxy_type: Transfer, delay: <blocks>)`. Only change that delay, or give a proxy back to a key, once that key has no announcement left: an announcement outlives the proxy it was made under and is executable again under the next one.
+6. Initialise the journal at the signing account's nonce, once, before any execution:
+   ```
+   reliquary ledger journal-init --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> [--payer <payer>] --reason "first journal"
+   ```
+   It refuses if the bucket's published receipts, or the local ones, list a paid batch this journal does not hold.
+
+## 2. Register the hotkey on the subnet, when tier 1 is ready
+
+1. Prepare the tier-1 release first (section 3): the new UID is immune only for the subnet's immunity period, and earns nothing until tier 1 takes effect.
+2. Register the collector's hotkey on netuid 81, signed by the collector's coldkey. It costs the registration burn (check it first). The subnet is full, so registering evicts the weakest UID that is not immune.
+3. Check it:
+   ```
+   reliquary ledger collector-status --collector-hotkey <collector hotkey> --collector-coldkey <collector coldkey>
+   ```
+   It prints the UID, the coldkey (flagged if it, or the hotkey, is the owner's), whether stake transfers are open, the commit-reveal setting, and the block its immunity ends at.
+
+## 3. Route the unpaid share, tier by tier
+
+The tiers are 1 %, 10 %, 50 % and 100 %. Validators with a permit must route alike: in an epoch where they disagree, Yuma clips the minority. So a tier takes effect at a chain block carried in the release, not when each validator restarts:
+
+1. **Before**: note MinerBurned, the share of the miners' incentive the owner's hotkeys kept at the last tempo:
+   ```
+   reliquary ledger collector-status --collector-hotkey <collector hotkey>
+   ```
+2. **Release**: a pull request adds `(<activation block>, f)` to `PAYOUT_TIERS` in `reliquary/constants.py` and updates the expected schedule its test pins (`EXPECTED_PAYOUT_TIERS`), and nothing else. Choose the activation block at least two tempos (720 blocks) after the merge, so the image is built and every validator holds it first.
+3. **Before the activation block**: restart on the release every weight setter that does not update by itself, and check that every validator with a permit runs it. Never advance a tier while one lags.
+4. **After the activation block**, from the tempo commit-reveal allows (collector-status prints it):
+   ```
+   reliquary ledger collector-status --collector-hotkey <collector hotkey> --before <MinerBurned before> --fraction <f> --from-fraction <previous f>
+   ```
+   Shares are written 0 to 1 (1 % is 0.01). `AS EXPECTED` means the collector's part of the unpaid share is about `f`.
+5. **If it did not**: a validator is not running the release (read its weights), or the hotkey has no UID. To roll back, release a tier with a later block and fraction 0. Never roll back to 0 while a collector-rail order is live: its miners are paid only by the collector.
+
+Before going above 1 %, publish the collector's hotkey and its policy: what it keeps, what it burns (only its own stake: `burn_alpha` never reaches the alpha miners hold on its hotkey), what it pays, and its receipts. Before 10 %, the payer's proxy has its delay (section 5).
+
+## 4. Burn the surplus
+
+A burn is available while no collector rail has ever run. Two witnesses say so, and either one stops the burn: the canonical registry contains only native rails (read again after the finalized balance), and the public index of receipts lists no transfer the collector paid. An execution that cannot read the index burns nothing. Once a collector rail has started, the command keeps the whole balance: no rule yet bounds everything the collector may still owe, or proves a period closed.
+
+```
+reliquary ledger burn-surplus --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> --cap <alpha per day>
+```
+
+The dry run prints the stake, what is owed, awaiting audit and in flight (an announced batch is in flight until it is paid), the surplus, and the amount the cap leaves.
+
+- **The collector's wallet signs here**, when its coldkey also signs the payouts: `--execute --confirm-rao <amount> --wallet-name <wallet>`. The burn is a batch of the journal, counted against the day's cap, with its own receipt. The cap counts the amount asked of each burn, not the amount the chain then burned: the chain burns at most what is asked, so a day's burns never exceed the cap, and may fall short of it.
+- **With a payer**, the coldkey is not in this command: add `--payer <payer>` (and `--payer-delay`, as given to `pay`) so that the payer's journal is read. `--execute` is refused. The collector's coldkey then signs `SubtensorModule.burn_alpha(hotkey, amount, netuid)` of the amount printed. Such a burn is not in the journal: it has no receipt from this tool and does not count against `--cap`.
+  - Run the dry run again right before each signature, and sign the amount it prints then: the stake and what is owed move every tempo.
+  - Never sign the same call twice. Nothing on the chain ties a burn to a plan: a second signature burns the same amount again, out of the reserve and of what is owed.
+
+Publish receipts after each execution.
+
+## 5. Pay collector-rail orders at J+2
+
+Before the first collector-rail order:
+
+- every validator with a permit runs the weight setter that gives collector-rail work no weight (`jobs create --payout-rail collector` asks for `--fleet-skips-collector-rail`): otherwise the order is paid twice;
+- a testnet pass with at least two destinations through the real chain and signer: the stored extrinsic hashes are found on chain and the events reconcile. With a delay, also one rejection by the collector's coldkey, one removal of the proxy, and one withdrawal.
+
+### A day with no delay
+
+1. After 12:00 UTC, a dry run:
+   ```
+   reliquary ledger pay --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> [--payer <payer>]
+   ```
+   It prints the pass's total in rao and its plan digest, what is due, and what waits (under the floor, unfunded, ownerless) or is held for a person (a rate not frozen, an amount changed since first sent, the subnet owner's coldkey, a coldkey the chain refused three times, a contract order whose debts are not reconciled).
+2. On the owner's go, the same command with `--execute --confirm-rao <total> --confirm-plan <digest> --wallet-name <wallet of the account that signs>`.
+3. Then `reliquary ledger publish --execute`: a pass stops while a paid batch of an earlier one is not in the public index.
+
+### A day with a delay
+
+1. **The pass of D+2, 12:00 UTC, announces.** The dry run, then `--execute --confirm-rao ... --confirm-plan ...`, with `--payer-delay 7200`. This is where the go is given: the amounts and destinations are fixed in the announcement. The receipt lists each batch's `announcement.call_hash`; the payer's entry in `Proxy.Announcements` holds the same hash.
 2. **The next day's pass executes.** `--execute` alone, with no confirmation, executes every announced batch that is past its delay and due: its plan was confirmed when it was announced. The same pass then announces what became due, which does need its confirmation.
 3. **A pass waits at most `--wait-seconds` (600) for the end of a delay.** An announcement lands a little after its pass began, so the next day's pass, run at the same time, finds it a few blocks short and waits. If it is short by more than that, the batch is left to the next pass: with one pass a day the transfer would land a day late, so schedule a second pass later the same day.
-4. **Publish the receipts** (`reliquary ledger publish --execute`) after each pass that sent anything: a pass stops while a paid batch of an earlier one is not in the public index.
+4. Publish the receipts after each pass that sent anything.
 
-## Stopping a batch before it is paid
+### Stopping a batch before it is paid
 
 - `reliquary ledger withdraw <batch> --reason ...`: the next pass that executes removes the announcement (`Proxy.remove_announcement`, signed by the payer); the batch's obligations are due again once that landed, and are announced anew.
 - The collector's coldkey can reject an announcement itself (`Proxy.reject_announcement`). The pass then finds it gone and stops: read the chain, then `reliquary ledger settle <batch> --not-landed --evidence ...`.
 
-## When a pass stops
+### The defaults are the approved ones
 
-- **An execution the node refuses into its pool** leaves the batch announced. Every pass tries it again first and stops before announcing anything new, until the cause is fixed or the batch is withdrawn.
-- **An execution the chain refuses** (the proxy was removed, the announcement no longer fits) marks the batch to be withdrawn: the next pass removes its announcement.
-- **An announcement gone from the chain** that the journal neither executed nor removed waits on a person: it was rejected, or another account executed it. `settle --landed` if the transfers were made, `--not-landed` if not.
-- **An announcement the journal does not know**, standing on the collector's coldkey under the payer's name: the payer's key was used outside the journal, or the announcement outlived a proxy. Nothing is sent while one is left. The collector's coldkey rejects it.
-- **A batch stopped at its announcement** cannot be settled as landed: an announcement pays nothing. Withdraw it.
+- obligations due J+2 at 12:00 UTC, in alpha at each order's frozen rate, from the rail's first work period; with a delay, fixed and announced then, and landed at the pass of J+3;
+- paid to the coldkey that owned the hotkey at the end of the work period;
+- the floor per destination: the chain's minimum stake, 0.002 TAO (`DefaultMinStake`), in alpha at the subnet's price at the pass, raised by 25 %. `--min-transfer` may replace it, but no floor goes below the chain's transfer minimum, 0.0001 TAO (`DefaultMinTransfer`), at the same price and margin;
+- batches of at most 16 transfers, never more than 28. Each batch is also cut to 90 % of what one extrinsic may weigh: under `Proxy.proxy_announced`, 16 transfers declare about 56 % of that limit at runtime spec 497 and 28 about 99 %, so a batch is cut at 25;
+- reserve 0.
 
-Only change the delay of the payer's proxy, or give a proxy back to a key, once that key has no announcement left: an announcement outlives the proxy it was made under and is executable again under the next one.
+## When a command stops (exit code 3)
 
-## Batch size
+It says why, and sends nothing:
 
-A batch holds 16 transfers by default. Under `Proxy.proxy_announced`, 16 transfers declare about 56 % of what one extrinsic may weigh at runtime spec 497, and 28 about 99 %. A batch is cut to 90 % of the limit, which is 25 transfers.
+- **A batch or burn sent earlier may still land.** Wait, and run again later.
+- **The node refused a batch or burn into its pool** (for example, no TAO left for fees). It was never sent: its obligations are due again at once, and no attempt is counted. An announced batch's execution refused this way leaves the batch announced: every pass tries it again first and stops before announcing anything new, until the cause is fixed or the batch is withdrawn.
+- **The chain refused an execution** (the proxy was removed, the announcement no longer fits): the batch is marked to be withdrawn, and the next pass removes its announcement.
+- **The chain could not be read.** Run again; nothing was settled on the bad read.
+- **The signing account's nonce is not the one the journal expects.** Its key signed something the journal did not (or the journal is not the one that paid). Find what took the nonce, read-only:
+  ```
+  reliquary ledger find-nonce --collector-coldkey <collector coldkey> [--payer <payer>] --nonce <nonce> --from-block <block> --to-block <block>
+  ```
+  Once every such extrinsic is accounted for, re-align: `reliquary ledger journal-init ... --resync --reason "<what was checked>"`.
+- **A batch waits on a person** (its nonce went to another extrinsic, its outcome is unreadable, it landed not as planned, or its announcement is gone from the chain though the journal neither executed nor removed it). Read its block on chain, then decide, with no default:
+  ```
+  reliquary ledger settle <batch id> --landed --evidence "<extrinsic, block, events>"
+  reliquary ledger settle <batch id> --not-landed --evidence "<extrinsic, block, events>"
+  ```
+  `--landed` marks its obligations paid (or its burn counted); `--not-landed` makes them due again. A batch that landed not as planned can only be settled `--landed`. An announced batch is settled `--not-landed` only once a pass has read its announcement gone; one stopped at its announcement cannot be settled `--landed`: withdraw it.
+- **An announcement the journal does not know** stands on the collector's coldkey under the payer's name: the payer's key was used outside the journal, or the announcement outlived a proxy. Nothing is sent while one is left. The collector's coldkey rejects it.
+- **A coldkey held after three refused transfers.** Once that is fixed: `reliquary ledger clear-held --coldkey <coldkey> --evidence "<why it can be paid now>"`.
+
+Never sign anything else with the account that signs the payouts: every pass stops until the journal is re-aligned.
+
+## Restoring the journal
+
+A journal restored from a backup does not know the batches sent since: the next pass stops on the nonce. Before re-aligning it:
+
+1. Publish any local receipts not yet published.
+2. Compare the published index with the restored journal: `journal-init --resync` refuses while a published or local receipt lists a paid batch the journal does not hold.
+3. Account for every extrinsic of the signing account since the journal's last batch with `find-nonce`.
+
+A journal lost with no backup is not replaced by a new one: `journal-init` refuses while receipts list paid batches it does not hold.

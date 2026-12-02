@@ -29,12 +29,13 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from reliquary.ledger.payout import MODE_EXECUTE, PAID, PAYOUT_RECEIPT_SCHEMA
+from reliquary.ledger.surplus import SURPLUS_RECEIPT_SCHEMA
 
 PUBLIC_PREFIX = "reliquary/public/payouts/"
 INDEX_KEY = f"{PUBLIC_PREFIX}index.json"
 INDEX_SCHEMA = "reliquary/payout-receipt-index/v1"
 # A receipt's schema, and the folder its kind is published under.
-RECEIPT_KINDS = {PAYOUT_RECEIPT_SCHEMA: "transfers"}
+RECEIPT_KINDS = {PAYOUT_RECEIPT_SCHEMA: "transfers", SURPLUS_RECEIPT_SCHEMA: "burns"}
 INDEX_ATTEMPTS = 5
 
 _ABSENT = {"NoSuchKey", "404", "NotFound"}
@@ -73,10 +74,14 @@ def paid_hashes(receipt: Mapping) -> list[str]:
 
 
 def index_entry(receipt: Mapping, key: str) -> dict:
-    paid = receipt.get("paid") or {}
-    return {"key": key, "schema": receipt.get("schema"), "pass_day": receipt.get("pass_day"),
-            "as_of": receipt.get("as_of"), "rao": paid.get("rao"), "transfers": paid.get("transfers"),
-            "stopped": receipt.get("stopped"), "paid_batches": paid_hashes(receipt)}
+    """A receipt's line in the index: what it paid and burned (every receipt
+    totals both kinds of batch it lists), and the hashes of its batches that
+    landed."""
+    paid, burned = receipt.get("paid") or {}, receipt.get("burned") or {}
+    return {"key": key, "schema": receipt.get("schema"), "kind": RECEIPT_KINDS.get(receipt.get("schema")),
+            "pass_day": receipt.get("pass_day"), "as_of": receipt.get("as_of"), "rao": paid.get("rao"),
+            "transfers": paid.get("transfers"), "burned_rao": burned.get("rao"), "stopped": receipt.get("stopped"),
+            "paid_batches": paid_hashes(receipt)}
 
 
 def local_paid_hashes(directory: str | Path) -> set[str]:
@@ -94,9 +99,9 @@ def local_paid_hashes(directory: str | Path) -> set[str]:
     return found
 
 
-async def published_batches(*, bucket: str | None = None, **client_kwargs) -> set[str]:
-    """Every paid batch's extrinsic hash the bucket's index lists (none when
-    there is no index yet). Read-only."""
+async def read_index(*, bucket: str | None = None, **client_kwargs) -> dict:
+    """The bucket's index of published receipts (no receipt when there is no
+    index yet). Read-only."""
     from botocore.exceptions import ClientError
 
     from reliquary.infrastructure import storage
@@ -105,12 +110,25 @@ async def published_batches(*, bucket: str | None = None, **client_kwargs) -> se
     async with storage.get_s3_client(**client_kwargs) as client:
         try:
             response = await client.get_object(Bucket=bucket, Key=INDEX_KEY)
-            index = json.loads(await response["Body"].read())
+            return json.loads(await response["Body"].read())
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code", "") not in _ABSENT:
                 raise
-            return set()
+            return {"receipts": []}
+
+
+async def published_batches(*, bucket: str | None = None, **client_kwargs) -> set[str]:
+    """Every paid batch's extrinsic hash the bucket's index lists (none when
+    there is no index yet). Read-only."""
+    index = await read_index(bucket=bucket, **client_kwargs)
     return {str(h).lower() for entry in index.get("receipts", []) for h in entry.get("paid_batches") or []}
+
+
+async def published_transfers(*, bucket: str | None = None, **client_kwargs) -> int:
+    """How many transfers the receipts in the bucket's index paid, in all (0
+    when there is no index yet): above 0, the collector has paid a rail."""
+    index = await read_index(bucket=bucket, **client_kwargs)
+    return sum(int(entry.get("transfers") or 0) for entry in index.get("receipts", []))
 
 
 def merge_index(index: Mapping | None, entries: Iterable[Mapping]) -> dict:
@@ -203,4 +221,5 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
 
 
 __all__ = ["INDEX_KEY", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "index_entry", "local_paid_hashes",
-           "merge_index", "paid_hashes", "publish", "published_batches", "receipt_batches", "receipt_key"]
+           "merge_index", "paid_hashes", "publish", "published_batches", "published_transfers", "read_index",
+           "receipt_batches", "receipt_key"]
