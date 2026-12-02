@@ -15,9 +15,13 @@ are read as they are by ``from_record``: their record and tasks never change.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import io
 import json
 import re
+import tarfile
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -37,6 +41,13 @@ NETWORK_PROFILES = ("packages", "packages-guarded")
 IMAGE_PREFIXES = ("registry.reliqua.ai/harbor/", "registry.reliqua.ai/customer-envs/", "registry.reliqua.ai/envs/")
 LICENSE_UNKNOWN = "unknown"
 
+# Hosts of LLM APIs a grader may call: a version graded through one needs that API (a key, its egress, its cost).
+LLM_API_HOSTS = ("api.openai.com", "api.anthropic.com", "router.huggingface.co", "api-inference.huggingface.co",
+                 "openrouter.ai", "generativelanguage.googleapis.com", "api.together.xyz", "api.fireworks.ai",
+                 "api.mistral.ai", "api.groq.com", "api.deepseek.com")
+_JUDGE_NAME = re.compile(r"(?:^|_)(?:JUDGE|GRADER_MODEL|EVAL_MODEL)(?:_|$)")
+_URL_HOST = re.compile(r"https?://([a-z0-9.-]+)", re.I)
+_MAX_SCANNED_BYTES = 4 * 1024 * 1024
 _DIGEST = re.compile(r"\A[a-z0-9][a-z0-9./:_-]{0,254}@sha256:[0-9a-f]{64}\Z")
 _SHA256 = re.compile(r"\A[0-9a-f]{64}\Z")
 
@@ -61,6 +72,8 @@ class Requirements:
     """The longest episode: agent time plus grading time."""
     services: int = 0
     """Sidecar containers next to the agent's box (compose)."""
+    external_apis: tuple[str, ...] = ()
+    """Hosts of external APIs the grader calls (an LLM judge): a key and its egress, billed per use."""
 
 
 @dataclass(frozen=True)
@@ -144,9 +157,44 @@ def validate(envelope: Envelope) -> Envelope:
     return envelope
 
 
+def _hosts(text: str) -> set[str]:
+    return {h.lower() for h in _URL_HOST.findall(text) if h.lower() in LLM_API_HOSTS} | {
+        h for h in LLM_API_HOSTS if h in text}
+
+
+def _tests_text(task: dict) -> str:
+    """The text of a Harbor task's tests (its ``tests_tgz_b64``), bounded; empty when unreadable."""
+    try:
+        raw = base64.b64decode(task.get("tests_tgz_b64") or "", validate=True)
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            parts, left = [], _MAX_SCANNED_BYTES
+            for member in tar.getmembers():
+                if member.isfile() and left > 0:
+                    data = tar.extractfile(member).read(left)
+                    left -= len(data)
+                    parts.append(data.decode("utf-8", "replace"))
+            return "\n".join(parts)
+    except (binascii.Error, tarfile.TarError, OSError, ValueError):
+        return ""
+
+
+def judge_apis(task: dict) -> tuple[bool, set[str]]:
+    """Whether a Harbor task is graded by an LLM judge, and the API hosts its grading names: a judge setting in its
+    environment (``GA_JUDGE_URL``, ``JUDGE_MODEL``...) or an LLM API host its tests or environment call."""
+    env = {**(task.get("env") or {}), **(task.get("verifier_env") or {})}
+    named = any(_JUDGE_NAME.search(str(k).upper()) for k in env)
+    hosts = _hosts(" ".join(str(v) for v in env.values())) | _hosts(_tests_text(task))
+    return named or bool(hosts), hosts
+
+
 def _max(values: Iterable[float | None]) -> float | None:
     known = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
     return max(known) if known else None
+
+
+def harbor_grader(tasks: list[dict]) -> str:
+    """``llm-judge`` when any task is graded by an LLM judge, else ``tests``."""
+    return "llm-judge" if any(judge_apis(t)[0] for t in tasks) else "tests"
 
 
 def harbor_requirements(tasks: list[dict]) -> Requirements:
@@ -161,7 +209,8 @@ def harbor_requirements(tasks: list[dict]) -> Requirements:
         network=tuple(sorted({n["profile"] for n in networks})),
         agent_online=any(n.get("agent") for n in networks),
         cpus=_max(r.get("cpu") for r in resources), memory_gb=_max(r.get("memory") for r in resources),
-        gpus=gpus, max_duration_s=_max(durations) or None)
+        gpus=gpus, max_duration_s=_max(durations) or None,
+        external_apis=tuple(sorted(set().union(*(judge_apis(t)[1] for t in tasks)))))
 
 
 def _images(tasks: list[dict], record: Mapping[str, Any]) -> tuple[str, ...]:
@@ -186,7 +235,7 @@ def from_record(record: Mapping[str, Any], tasks_body: bytes) -> Envelope:
     agentic = record.get("kind") == "agentic"
     harbor = record.get("format") == "harbor"
     if harbor:
-        requirements, grader = harbor_requirements(tasks), "tests"
+        requirements, grader = harbor_requirements(tasks), harbor_grader(tasks)
     elif agentic:
         requirements, grader = Requirements(tier="terminal"), "python"
     else:
@@ -202,6 +251,6 @@ def from_record(record: Mapping[str, Any], tasks_body: bytes) -> Envelope:
         excluded=len(excluded) if isinstance(excluded, (list, dict)) else int(excluded or 0)))
 
 
-__all__ = ["ENVELOPE_VERSION", "FORMATS", "GRADERS", "IMAGE_PREFIXES", "INTERACTIONS", "NETWORK_PROFILES",
+__all__ = ["ENVELOPE_VERSION", "FORMATS", "GRADERS", "IMAGE_PREFIXES", "INTERACTIONS", "LLM_API_HOSTS", "NETWORK_PROFILES",
            "RECORD_CONTRACT", "TIERS", "Envelope", "EnvelopeInvalid", "OpenEnvProtocol", "Requirements",
-           "canonical", "from_record", "harbor_requirements", "validate"]
+           "canonical", "from_record", "harbor_grader", "harbor_requirements", "judge_apis", "validate"]

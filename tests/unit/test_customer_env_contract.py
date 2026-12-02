@@ -118,3 +118,40 @@ def test_requirements_rules():
                               (Requirements(tier="cluster"), "tier")]:
         with pytest.raises(EnvelopeInvalid, match=why):
             validate(dataclasses.replace(envelope, requirements=requirements))
+
+
+def _tgz(files: dict[str, str]) -> str:
+    import base64
+    import io
+    import tarfile
+
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def test_a_judge_setting_marks_the_version_judged_and_names_its_api():
+    judged = _task("t2", verifier_env={"GA_JUDGE_URL": "https://router.huggingface.co/v1", "GA_JUDGE_MODEL": "m"})
+    record, body = _version([_task("t1"), judged])
+    envelope = from_record(record, body)
+    assert envelope.grader == "llm-judge"
+    assert envelope.requirements.external_apis == ("router.huggingface.co",)
+
+
+def test_tests_that_call_an_llm_api_are_a_judge():
+    task = _task("t1", tests_tgz_b64=_tgz({"test.sh": "curl https://api.openai.com/v1/chat/completions -d @x"}))
+    record, body = _version([task])
+    assert from_record(record, body).grader == "llm-judge"
+
+
+def test_plain_tests_are_tests():
+    task = _task("t1", tests_tgz_b64=_tgz({"test.sh": "pytest -q /tests && echo 1 > /logs/verifier/reward.txt"}),
+                 env={"PYTHONPATH": "/app"})
+    record, body = _version([task])
+    envelope = from_record(record, body)
+    assert envelope.grader == "tests" and envelope.requirements.external_apis == ()
