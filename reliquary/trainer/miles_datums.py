@@ -32,6 +32,10 @@ def _draw_positions(rollout) -> list[tuple[int, int]]:
 def rollout_datum(rollout, advantage: float, group_index: int):
     import tinker.types as T
 
+    if (rollout.commit or {}).get("images"):
+        # Not measured on Miles' Megatron model: a rollout's images would be dropped and its loss read blind.
+        raise ValueError("the Miles backend does not train rollouts with images yet: use the fsdp2 backend")
+
     tokens = [int(t) for t in rollout.commit["tokens"]]
     p = int(rollout.commit["rollout"]["prompt_length"])
     width = len(tokens) - 1

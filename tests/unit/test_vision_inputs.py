@@ -90,3 +90,23 @@ def test_a_group_packs_its_images_and_a_text_group_packs_as_before():
     assert "images" not in json.loads(zlib.decompress(text.pack())) and SubmittedGroup.unpack(text.pack()) == text
     seen = SubmittedGroup(**base, images=((_uri("red"),),))
     assert SubmittedGroup.unpack(seen.pack()) == seen
+
+
+def test_a_rollout_with_images_trains_in_a_micro_batch_of_its_own():
+    from reliquary.validator.training import _pack_by_token_budget
+
+    bins = _pack_by_token_budget([10, 10, 10, 10], 40, frozenset({1}))
+    assert [1] in bins and sorted(i for b in bins for i in b) == [0, 1, 2, 3]
+    assert all(len(b) == 1 for b in bins if 1 in b)
+
+
+def test_the_async_trainer_carries_a_groups_images_onto_its_rollouts():
+    from reliquary.trainer.async_trainer import training_group
+    from reliquary.validator.rl_buffer import SubmittedGroup
+
+    group = SubmittedGroup(lease_id="l", hotkey="h", environment="e", prompt_idx=0, checkpoint=1, nonce="ab",
+                           arrived_at=0.0, rewards=(1.0, 0.0), truncated=(False, False), prompt_tokens=(1,),
+                           completions=((2, 3), (4, 5)), force_spans=(None, None), spans=(((0, 1),), ((0, 1),)),
+                           images=((_uri("red"),), ()))
+    rollouts = training_group(group, slot0=0, index=0, uniforms=[[0.5], [0.5]]).rollouts
+    assert rollouts[0].commit["images"] == [_uri("red")] and "images" not in rollouts[1].commit
