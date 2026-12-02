@@ -2247,6 +2247,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             response.status_code = 202
             return {"state": "running", "delivery_id": delivery_id}
 
+    # upload id -> its compilation in progress: requests for the same upload wait for one, and
+    # it runs to its stored result when the caller stops waiting (``orders.uploads.ingest``).
+    upload_readings: dict[str, asyncio.Future] = {}
+
     @router.post("/uploads")
     async def ingest_upload(body: IngestUpload) -> dict:
         """A customer's batch file (OpenAI Batch JSONL in the platform bucket) as frozen
@@ -2275,7 +2279,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 revision=body.revision, purpose=body.purpose,
                 max_prompt_tokens=body.max_prompt_tokens, grader=body.grader,
                 read_object=deliveries.get_bytes, load_tokenizer=load_tokenizer,
-                eval_store=eval_store, errors_sink=errors_sink)
+                eval_store=eval_store, errors_sink=errors_sink, readings=upload_readings)
         except uploads.UploadRefused as exc:
             raise HTTPException(status_code=422, detail=str(exc)[:500]) from exc
         except SetConflict as exc:
