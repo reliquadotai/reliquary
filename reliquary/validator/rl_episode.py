@@ -172,9 +172,13 @@ class LeaseEpisodeChecker:
         # Scored 0 and kept in the group: an episode the machine closed on its budget (counted as cut, like a
         # single-turn rollout at its cap) and one the model's first malformed turn ended (format_error).
         exhausted = tuple(result.final.status == STATUS_BUDGET_EXHAUSTED for result in verified)
+        from reliquary.shared.vision_inputs import signed_images
+
+        images = tuple(tuple(signed_images(result.calls, renderer)) for result in verified)
         rewards = tuple(0.0 if cut or rollout.episode["stop"] == STOP_FORMAT_ERROR else float(result.final.reward)
                         for rollout, result, cut in zip(rollouts, verified, exhausted))
-        return Graded(prompt, rewards, exhausted, spans=tuple(r.spans for r in rollouts)), None
+        return Graded(prompt, rewards, exhausted, spans=tuple(r.spans for r in rollouts),
+                      images=images if any(images) else None), None
 
 
 __all__ = ["LeaseEpisodeChecker"]

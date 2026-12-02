@@ -164,6 +164,13 @@ class EpisodeGroupChecker:
             refusal = self._shape(index, episode, prompt_ids)
             if refusal is not None:
                 return refusal
+            from reliquary.shared.vision_inputs import signed_images
+
+            images = signed_images(episode.calls, self._renderer)
+            if images:  # the proof's forward pass reads the signed images, never ones a miner sent
+                episode.commit["images"] = images
+            elif "images" in episode.commit:
+                episode.commit.pop("images")
             rewards.append(float(episode.final.reward))
             spans_out.append(tuple(episode.spans))
             model_tokens += sum(end - start for start, end in episode.spans)

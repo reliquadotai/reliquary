@@ -40,3 +40,53 @@ def test_the_verifier_rebuilds_the_engines_pixels_from_the_signed_images():
     assert int(inputs["mm_token_type_ids"].sum()) == ids.count(turns.image_pad_id)
     with pytest.raises(ValueError, match="placeholders"):
         vision_inputs(ids, turns.images[:1], turns.renderer._processor, turns.image_pad_id)
+
+
+class _Call:
+    def __init__(self, output):
+        self.output = output
+
+
+class _Renderer:
+    def __init__(self, images):
+        self._images = images
+
+
+def test_signed_images_come_from_the_call_records_in_order_and_only_for_an_image_harness():
+    from reliquary.shared.vision_inputs import signed_images
+
+    calls = [_Call(json.dumps({"a": _uri("red")})), _Call("no image"),
+             _Call(json.dumps({"b": {"type": "image", "data": _uri("blue").split(",", 1)[1], "mime": "image/png"},
+                                "c": _uri("green")}))]
+    images = signed_images(calls, _Renderer(True))
+    assert len(images) == 3 and images[0] == _uri("red") and images[2] == _uri("green")
+    assert signed_images(calls, _Renderer(False)) == []
+
+
+def test_a_text_audit_request_binds_as_before_images_existed():
+    from reliquary.eval.protocol import digest
+    from reliquary.validator.remote_rl_audit import RlAuditRequest
+
+    base = dict(worker_id="w", version=1, lease_id="l", environment="e", prompt_idx=0, checkpoint=1,
+                nonce="ab", prompt_tokens=[1, 2], completions=[[3]], force_spans=[None])
+    text = RlAuditRequest(**base)
+    assert "images" not in text.bound() and text.group().images is None
+    with_images = RlAuditRequest(**base, images=[[_uri("red")]])
+    assert with_images.group().images == ((_uri("red"),),)
+    assert digest(with_images.bound()) != digest(text.bound())
+    with pytest.raises(ValueError):
+        RlAuditRequest(**base, images=[[], []])
+
+
+def test_a_group_packs_its_images_and_a_text_group_packs_as_before():
+    import zlib
+
+    from reliquary.validator.rl_buffer import SubmittedGroup
+
+    base = dict(lease_id="l", hotkey="h", environment="e", prompt_idx=0, checkpoint=1, nonce="ab", arrived_at=0.0,
+                rewards=(1.0,), truncated=(False,), prompt_tokens=(1,), completions=((2, 3),), force_spans=(None,),
+                spans=(((0, 1),),))
+    text = SubmittedGroup(**base)
+    assert "images" not in json.loads(zlib.decompress(text.pack())) and SubmittedGroup.unpack(text.pack()) == text
+    seen = SubmittedGroup(**base, images=((_uri("red"),),))
+    assert SubmittedGroup.unpack(seen.pack()) == seen

@@ -34,4 +34,37 @@ def vision_inputs(tokens: Sequence[int], images: Sequence[str], processor: Any, 
     return {k: v.to(device) for k, v in inputs.items()} if device is not None else inputs
 
 
-__all__ = ["vision_inputs"]
+def signed_images(calls, renderer) -> list[str]:
+    """The images of an episode, in prompt order, from its signed call records: what the harness rendered into its
+    prompts (``reliquary_harness.images.split_images`` of each output). Empty for a harness that shows no images."""
+    if not getattr(renderer, "_images", False):
+        return []
+    from reliquary_harness.images import split_images
+
+    return [uri for call in calls for uri in split_images(call.output)[1]]
+
+
+def _vision_of(model: Any):
+    """The checkpoint's processor and image placeholder id, loaded once per model."""
+    cached = getattr(model, "_reliquary_vision", None)
+    if cached is None:
+        from transformers import AutoProcessor
+
+        source = model.config._name_or_path
+        processor = AutoProcessor.from_pretrained(source)
+        cached = (processor, int(processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")))
+        model._reliquary_vision = cached
+    return cached
+
+
+def commit_vision(commit: dict, model: Any, *, device: Any = None) -> dict[str, Any] | None:
+    """The vision inputs a rollout's forward pass takes: from the signed images admission attached (``images``),
+    None for a text rollout."""
+    images = commit.get("images")
+    if not images:
+        return None
+    processor, pad = _vision_of(model)
+    return vision_inputs(commit["tokens"], images, processor, pad, device=device)
+
+
+__all__ = ["commit_vision", "signed_images", "vision_inputs"]

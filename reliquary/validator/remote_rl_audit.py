@@ -71,11 +71,14 @@ class RlAuditRequest(WireModel):
     prompt_tokens: list[TokenId] = Field(min_length=1, max_length=MAX_TOKENS)
     completions: list[list[TokenId]] = Field(min_length=1, max_length=MAX_AUDIT_ROLLOUTS)
     force_spans: list[Span | None]
+    images: list[list[str]] | None = None  # episodes with images: each rollout's signed images (data URIs)
 
     @model_validator(mode="after")
     def bounded(self):
         if len(self.force_spans) != len(self.completions):
             raise ValueError("one force span (or null) per completion")
+        if self.images is not None and len(self.images) != len(self.completions):
+            raise ValueError("one image list per completion")
         if any(len(self.prompt_tokens) + len(c) > MAX_TOKENS for c in self.completions):
             raise ValueError("a rollout exceeds the token bound")
         if any(s is not None and not s[0] <= s[1] <= len(c) for s, c in zip(self.force_spans, self.completions)):
@@ -88,7 +91,13 @@ class RlAuditRequest(WireModel):
                    environment=group.environment, prompt_idx=int(group.prompt_idx), checkpoint=int(group.checkpoint),
                    nonce=group.nonce, prompt_tokens=list(group.prompt_tokens),
                    completions=[list(c) for c in group.completions],
-                   force_spans=[None if s is None else [int(s[0]), int(s[1])] for s in group.force_spans])
+                   force_spans=[None if s is None else [int(s[0]), int(s[1])] for s in group.force_spans],
+                   images=None if not group.images else [list(i) for i in group.images])
+
+    def bound(self) -> dict:
+        """What a response is bound to (``request_sha256``): a text request digests as before images existed, so a
+        controller and a worker on either side of this release still agree."""
+        return self.model_dump(exclude={"images"} if self.images is None else None)
 
     def group(self) -> SubmittedGroup:
         """The group the audit forward reads (pay and grading fields play no part in it)."""
@@ -98,7 +107,8 @@ class RlAuditRequest(WireModel):
                               arrived_at=0.0, rewards=(0.0,) * n, truncated=(False,) * n,
                               prompt_tokens=tuple(self.prompt_tokens),
                               completions=tuple(tuple(c) for c in self.completions),
-                              force_spans=tuple(None if s is None else tuple(s) for s in self.force_spans))
+                              force_spans=tuple(None if s is None else tuple(s) for s in self.force_spans),
+                              images=None if self.images is None else tuple(tuple(i) for i in self.images))
 
 
 class RlAuditResponse(WireModel):
@@ -194,7 +204,7 @@ def mount_rl_audit(app, backend: RlAuditBackend, *, worker_id: str, read) -> Non
             raise HTTPException(503, "rl audit failed") from exc
         return respond(RlAuditResponse(
             worker_id=worker_id, version=value.version, lease_id=value.lease_id,
-            request_sha256=digest(value.model_dump()), passed=result.passed, failure_class=result.failure_class,
+            request_sha256=digest(value.bound()), passed=result.passed, failure_class=result.failure_class,
             rollout_match=[float(m) for m in result.rollout_match], suspect=bool(result.suspect)))
 
 
@@ -299,7 +309,7 @@ class RemoteAuditModel:
                 raise
             result = self._post("/v1/rl/audit", request, RlAuditResponse)
         if (result.lease_id, result.version, result.request_sha256) != (
-                request.lease_id, request.version, digest(request.model_dump())):
+                request.lease_id, request.version, digest(request.bound())):
             raise RuntimeError("rl audit response is not bound to the request")
         if len(result.rollout_match) not in (0, len(group.completions)):
             raise RuntimeError("rl audit response has the wrong number of rollouts")

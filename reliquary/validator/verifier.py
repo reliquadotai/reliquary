@@ -857,17 +857,19 @@ def forward_rows_for_batch(
     device = next(model.parameters()).device
     materialize = _lm_head_vocab_size(getattr(model, "lm_head", None)) is None
     rows: dict[int, tuple[Any, Any]] = {}
-    # A rollout with images (``vision``: its pixel inputs, ``shared.vision_inputs``) is verified alone: its vision
+    # A rollout with images (``images``: the signed ones admission attached, ``shared.vision_inputs``) is verified alone: its vision
     # tower reads its own images where its placeholders are.
-    seen = [index for index, commit in enumerate(commits) if commit.get("vision") is not None]
+    from reliquary.shared.vision_inputs import commit_vision
+
+    seen = [index for index, commit in enumerate(commits) if commit.get("images")]
     for index in seen:
         tokens = torch.tensor([commits[index]["tokens"]], dtype=torch.long, device=device)
-        vision = {k: v.to(device) for k, v in commits[index]["vision"].items()}
+        vision = commit_vision(commits[index], model, device=device)
         hidden, logits = forward_single_layer_for_batch(model, tokens, None, LAYER_INDEX,
                                                         materialize_logits=materialize, vision=vision)
         rows[index] = (hidden[0], None if logits is None else logits[0])
-    text_only = [commit for commit in commits if commit.get("vision") is None]
-    positions = [index for index, commit in enumerate(commits) if commit.get("vision") is None]
+    text_only = [commit for commit in commits if not commit.get("images")]
+    positions = [index for index, commit in enumerate(commits) if not commit.get("images")]
     for group in plan_verification_passes(text_only, token_budget=budget, pad=pad):
         group = [positions[i] for i in group]
         lengths = [len(commits[index]["tokens"]) for index in group]
@@ -928,10 +930,12 @@ def verify_commitment_proofs_batch(
 
 
 def proof_forward_rows(model: Any, tokens: list[int], *, forward: tuple[Any, Any] | None = None,
-                       device: Any = None) -> tuple[torch.Tensor, Any]:
+                       device: Any = None, images: list[str] | None = None) -> tuple[torch.Tensor, Any]:
     """The proof path's forward of one sequence: (hidden [seq_len, hidden], logit rows [seq_len, vocab]).
 
     Batch 1 on the model's device unless ``forward`` hands this sequence's rows out of a batched pass.
+    ``images``: the sequence's signed images (data URIs, prompt order), read by the vision tower where its
+    placeholders are (``shared.vision_inputs``); None for a text sequence.
     The logit rows are projected lazily through ``lm_head`` (in fp32 when the profile's
     ``sampling.lm_head_fp32`` says so); a model without a separable head returns its materialised logits."""
     from reliquary.shared.forward import forward_single_layer
@@ -949,10 +953,15 @@ def proof_forward_rows(model: Any, tokens: list[int], *, forward: tuple[Any, Any
         if device is None:
             device = next(model.parameters()).device
         input_ids = torch.tensor([list(tokens)], device=device)
+        vision = None
+        if images:
+            from reliquary.shared.vision_inputs import commit_vision
+
+            vision = commit_vision({"tokens": list(tokens), "images": list(images)}, model, device=device)
         with torch.no_grad():
             hidden_rows, logits_rows = forward_single_layer(
                 model, input_ids, None, LAYER_INDEX,
-                materialize_logits=not can_project_rows,
+                materialize_logits=not can_project_rows, vision=vision,
             )
         hidden_states_gpu = hidden_rows[0]
         logits_batch = None if logits_rows is None else logits_rows[0]
