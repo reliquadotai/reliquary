@@ -86,6 +86,18 @@ def entry_from_wire(document: Mapping):
     return TaskEntry(**document)
 
 
+def import_model_classes() -> None:
+    """Import, on the calling thread, the names of ``transformers`` this process's threads use.
+
+    A judge is a fresh interpreter, and ``transformers`` resolves each of its names at first use. An order's
+    wiring loads its tokenizer on a worker thread while the loop thread imports the audit wiring, which imports
+    ``hf_compat``. Two threads then resolve different names of ``transformers`` for the first time together, and
+    one of them fails with ``cannot import name ... from 'transformers'``: the order is left unwired until its
+    retry. With the names resolved here first, no thread resolves one cold."""
+    import reliquary.shared.hf_compat  # noqa: F401 - PretrainedConfig, PreTrainedModel
+    from transformers import AutoTokenizer  # noqa: F401
+
+
 class OrderJudgeHost:
     """The orders judged here, kept equal to what the front's sync asks for."""
 
@@ -105,6 +117,7 @@ class OrderJudgeHost:
         self.served: dict[str, Any] = {}
         self.entries: dict[str, tuple[str, Any]] = {}
         self._tokenizers: dict[tuple[str, str], tuple[Any, int]] = {}
+        self._tokenizer_loading = asyncio.Lock()
         self._wiring: dict[str, asyncio.Task] = {}
         self._job_tasks: dict[str, list[asyncio.Task]] = {}
         self._stopping: dict[str, asyncio.Task] = {}
@@ -177,8 +190,11 @@ class OrderJudgeHost:
             if job.episode is not None:
                 raise RuntimeError(f"episode order {job_id} in the judge process")
             key = (job.checkpoint_repo, job.checkpoint_revision)
-            if key not in self._tokenizers:
-                self._tokenizers[key] = await asyncio.to_thread(self._tokenizer_for, *key)
+            # One load at a time: a tokenizer's own classes are resolved at first use too (import_model_classes),
+            # and two orders on one model load it once.
+            async with self._tokenizer_loading:
+                if key not in self._tokenizers:
+                    self._tokenizers[key] = await asyncio.to_thread(self._tokenizer_for, *key)
             tokenizer, vocab_size = self._tokenizers[key]
             proof = toploc_proof(profile_from_contract(entry.contract))
             params, miner_states, _, beacon, round_at = build_corpus_audit_wiring(
@@ -353,6 +369,7 @@ async def run_order_judge(config: OrderJudgeConfig) -> None:
     from reliquary.validator.corpus_judge_threads import JudgeThreads
     from reliquary.validator.eval_control import ORDER_POOL_CONNECTIONS
 
+    import_model_classes()                          # before any order is wired
     run_dir = Path(config.run_dir)
     lock = _exclusive(run_dir)
     threads = JudgeThreads()
@@ -390,4 +407,5 @@ def judge_main(config: OrderJudgeConfig) -> None:
     asyncio.run(_run_child(run_order_judge(config)))
 
 
-__all__ = ["CountedStates", "OrderJudgeHost", "build_order_judge_app", "judge_main", "run_order_judge"]
+__all__ = ["CountedStates", "OrderJudgeHost", "build_order_judge_app", "import_model_classes", "judge_main",
+           "run_order_judge"]
