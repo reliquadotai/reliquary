@@ -38,9 +38,10 @@ FIRST_SEEN_FILE = "pending_first_seen.json"
 DEFAULT_JOURNAL = "~/.reliquary/payout/journal.sqlite"
 DEFAULT_RECEIPTS = "~/.reliquary/payout/receipts"
 # The approved terms of a pass (J+2, 12:00 UTC, no extra hold): the only ones an execution pays at.
-# ``announce_lead_hours``: how long before it is due a payer whose proxy has a delay announces a batch. 0: it
-# is announced at the pass it is due at (the amounts are fixed then, as with no delay) and lands a delay later.
-# 24 would announce it at the pass of J+1, to land at J+2: a choice on the terms, not made yet.
+# ``announce_lead_hours``: how long before it is due a payer whose proxy has a delay announces a batch. 0, the
+# approved value: a batch is announced at the pass it is due at, J+2, its amounts fixed then as they are with
+# no delay, and lands at the pass of J+3. Announcing a day ahead would land it at J+2 but fix the amounts a day
+# earlier: a day less of unpaid work to take a contract debt from.
 APPROVED_TERMS = {"lag_days": 2, "pay_at": "12:00", "hold_hours": 0.0, "announce_lead_hours": 0.0}
 
 
