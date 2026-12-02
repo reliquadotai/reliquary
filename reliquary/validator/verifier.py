@@ -857,7 +857,19 @@ def forward_rows_for_batch(
     device = next(model.parameters()).device
     materialize = _lm_head_vocab_size(getattr(model, "lm_head", None)) is None
     rows: dict[int, tuple[Any, Any]] = {}
-    for group in plan_verification_passes(commits, token_budget=budget, pad=pad):
+    # A rollout with images (``vision``: its pixel inputs, ``shared.vision_inputs``) is verified alone: its vision
+    # tower reads its own images where its placeholders are.
+    seen = [index for index, commit in enumerate(commits) if commit.get("vision") is not None]
+    for index in seen:
+        tokens = torch.tensor([commits[index]["tokens"]], dtype=torch.long, device=device)
+        vision = {k: v.to(device) for k, v in commits[index]["vision"].items()}
+        hidden, logits = forward_single_layer_for_batch(model, tokens, None, LAYER_INDEX,
+                                                        materialize_logits=materialize, vision=vision)
+        rows[index] = (hidden[0], None if logits is None else logits[0])
+    text_only = [commit for commit in commits if commit.get("vision") is None]
+    positions = [index for index, commit in enumerate(commits) if commit.get("vision") is None]
+    for group in plan_verification_passes(text_only, token_budget=budget, pad=pad):
+        group = [positions[i] for i in group]
         lengths = [len(commits[index]["tokens"]) for index in group]
         width = max(lengths)
         # Padded with zeros rather than a token of the rollout's own: a causal position never

@@ -27,6 +27,7 @@ def forward_single_layer(
     layer_index: int,
     *,
     materialize_logits: bool = True,
+    vision: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run a forward pass returning hidden states at *one* layer plus logits.
 
@@ -49,6 +50,10 @@ def forward_single_layer(
             the fallback below gets logits from the model itself and always
             returns them.
 
+        vision: the images of a rollout whose tokens hold image placeholders, as the model's processor
+            gives them (``pixel_values``, ``image_grid_thw``): the vision tower reads them where the
+            placeholders are, as the engine that generated the rollout did. None: a text-only pass.
+
     Returns:
         (hidden_states, logits) where hidden_states has shape
         [batch, seq_len, hidden_dim] and logits has shape
@@ -64,6 +69,7 @@ def forward_single_layer(
             input_ids,
             attention_mask=attention_mask,
             use_cache=False,
+            **(vision or {}),
         )
         h = getattr(base_out, "last_hidden_state", None)
         if h is None:
@@ -89,5 +95,6 @@ def forward_single_layer(
         attention_mask=attention_mask,
         output_hidden_states=True,
         use_cache=False,
+        **(vision or {}),
     )
     return outs.hidden_states[layer_index], outs.logits
