@@ -81,8 +81,9 @@ def test_a_contract_at_the_previous_harness_release_is_still_served():
     what the earlier specs render: a job pinning one of them at 7d559fd keeps running."""
     for key, previous in agentic_swe.PREVIOUS_HARNESS_DIGESTS.items():
         harness_id, version = key.split("@")
-        assert previous != agentic_swe.HARNESS_DIGESTS[key]
-        assert agentic_swe.harness_pin_refusal(
-            {"id": harness_id, "version": version, "digest": previous}, variants=True) is None
+        for digest in previous:
+            assert digest != agentic_swe.HARNESS_DIGESTS[key]
+            assert agentic_swe.harness_pin_refusal(
+                {"id": harness_id, "version": version, "digest": digest}, variants=True) is None
     assert agentic_swe.harness_pin_refusal(
         {"id": "terminus-2", "version": "1", "digest": "0" * 64}, variants=False) is not None
