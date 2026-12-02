@@ -133,12 +133,14 @@ jobs:
           cache: pip
       - name: Install pinned sandbox test runtime
         env:
-          # The gateway (reliquary-sandbox, the sandbox-test extra) is private: a read-only token.
-          SANDBOX_READ_TOKEN: ${{ secrets.SANDBOX_READ_TOKEN }}
+          # The gateway (reliquary-sandbox, the sandbox-test extra) is private: its read-only deploy key.
+          SANDBOX_DEPLOY_KEY: ${{ secrets.SANDBOX_DEPLOY_KEY }}
         run: |
-          if [ -n "$SANDBOX_READ_TOKEN" ]; then
-            git config --global \
-              url."https://x-access-token:${SANDBOX_READ_TOKEN}@github.com/reliquadotai/reliquary-sandbox.git".insteadOf \
+          if [ -n "$SANDBOX_DEPLOY_KEY" ]; then
+            mkdir -p ~/.ssh && printf '%s\n' "$SANDBOX_DEPLOY_KEY" > ~/.ssh/sandbox && chmod 600 ~/.ssh/sandbox
+            ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+            git config --global core.sshCommand "ssh -i ~/.ssh/sandbox -o IdentitiesOnly=yes"
+            git config --global url."git@github.com:reliquadotai/reliquary-sandbox.git".insteadOf \
               "https://github.com/reliquadotai/reliquary-sandbox.git"
           fi
           python -m pip install --upgrade pip
