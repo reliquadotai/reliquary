@@ -20,7 +20,8 @@ from types import SimpleNamespace
 
 from reliquary_harness import qwen as _harness_qwen
 from reliquary_harness.spec import (
-    BASH_SURFACE_V1, CLAUDE_CODE_V1, CODEX_V1, MINI_SWE_V2, OPENHANDS_XML_V1, TERMINUS_2_V1, VERIFIERS_COMMIT,
+    BASH_SURFACE_V1, CLAUDE_CODE_V1, CODEX_V1, MINI_SWE_V2, OPENENV_STEP_V1, OPENHANDS_XML_V1, TERMINUS_2_V1,
+    VERIFIERS_COMMIT,
     get_spec,
 )
 from reliquary_harness.spec import BASH_VF_B2E4E81 as HARNESS
@@ -29,11 +30,24 @@ from reliquary_harness.variant import variant_count, variant_index
 from reliquary.environment.agentic.types import EpisodeTask
 from reliquary.shared.dist_commit import dist_commit as _dist_commit
 
-HARNESS_DIGEST = "d5ac836122c87977e54e3c526be1d147e12984a196acabc69b8ac2be7769347a"
+HARNESS_DIGEST = "7c1b83934f8aaaf40a0153a2a2d6491d70a47fcb0557e6ed3ec179ebcbc8a671"
 """The bash harness this build renders, checks and mines with (`HARNESS.digest`): an
 installed reliquary-harness with another digest is not this build's harness."""
 HARNESS_DIGESTS = {
     HARNESS.key: HARNESS_DIGEST,
+    BASH_SURFACE_V1.key: "2d85f6f558aee5562ecd8ab87a30ffeb25f3964e1f8efc3074b8b58d5f0d4d6a",
+    MINI_SWE_V2.key: "07a3307889c7bdf3515188a639c4d8b0595e404c9f0b33e1fb9d10515c033b6c",
+    OPENHANDS_XML_V1.key: "0cc510fdb4d7e5cb39e98f2eda76fdae17a231dff129df0ff498aa9e0927a955",
+    CLAUDE_CODE_V1.key: "dc3d44fef42ef71d59796e4580fe0ad3c6be84b5afc90230e301f299503ca2d2",
+    CODEX_V1.key: "f7db03395895adc9f0ce989acc351327741e0ccbfe1aea6efd485596c3f587d5",
+    TERMINUS_2_V1.key: "c431b5888a579fc5dc1de45d1d85178be22d0b40ca7d8d6b1d95f58b913e8a18",
+    OPENENV_STEP_V1.key: "51198ec20b9e5243dfad1a1bae174b2accb2a530318991eef152e7e1af2cac27",
+}
+"""Every harness spec this build serves, by `id@version`, at the digest it was built against.
+A job or an RL episode env names one with `{id, version, digest}`; one naming none is
+`bash-vf-b2e4e81@1`."""
+PREVIOUS_HARNESS_DIGESTS = {
+    HARNESS.key: "d5ac836122c87977e54e3c526be1d147e12984a196acabc69b8ac2be7769347a",
     BASH_SURFACE_V1.key: "8ac9c9d3706d0c35f964db4ac9d2513f2f552adb4777c15fc5b28eaf1d886d54",
     MINI_SWE_V2.key: "5c42a7a5c8307d40517011673142b00eab05673f050a06b9d62e5b863123f084",
     OPENHANDS_XML_V1.key: "2ceb7a5c2ffa60bd0f056564b11305225a3bbabab470bee26f7938ff99165c8c",
@@ -41,21 +55,9 @@ HARNESS_DIGESTS = {
     CODEX_V1.key: "d61eb71c02916ecbbdc6e182c9a35f9c86db1711081c42129b21522362e7d315",
     TERMINUS_2_V1.key: "b2d034bfaaaf69ce2501cc2aa93c62b52677ed1eeae5a12755d2849394145632",
 }
-"""Every harness spec this build serves, by `id@version`, at the digest it was built against.
-A job or an RL episode env names one with `{id, version, digest}`; one naming none is
-`bash-vf-b2e4e81@1`."""
-PREVIOUS_HARNESS_DIGESTS = {
-    HARNESS.key: "9a6b27dd764cffee512f77f430747c40c220fd6492b30696b8c89e2fb20f9fca",
-    BASH_SURFACE_V1.key: "4943b1efec1c88691a727f819538b00ef321e6eb8c274e79d2d1ddca3306c4be",
-    MINI_SWE_V2.key: "cecffb2631c01e2dd415a4e9cb76d79717d1a0b67bd0187422a658ef9173f15d",
-    OPENHANDS_XML_V1.key: "0b1a9b92ccb3b43e8954a15afa5ab6c5f14e57190a734118f817ce7da848ff4d",
-    CLAUDE_CODE_V1.key: "2763bcd5c36ac027e9d5e24cad80c9c606fbbb26e07bcb2f192ecb9ba464e40d",
-    CODEX_V1.key: "00d2979c6a783bb71ffb0c553881155cb61f8868ea20d61f7cc0cd75fd99a61b",
-}
-"""The same specs at reliquary-harness 7d559fd. d680d5e added `terminus.py` (and an optional
-`prompt_ids` to `tool_calls`) without changing what these specs render or parse, but a digest
-covers every implementation module, so each one moved: a contract pinning the earlier digest
-(jobs created before this release) is still served, with the same tokens."""
+"""The same specs at reliquary-sandbox-client 370802b (the release before openenv-step@1). Adding a spec changes
+`spec.py`, which every digest covers, without changing what these specs render or parse: a contract pinning the
+earlier digest (jobs created before this release) is still served, with the same tokens."""
 
 SUPPORTED_RENDERER = HARNESS.renderer
 RENDERERS_VERSION = SUPPORTED_RENDERER.rsplit("@", 1)[1]

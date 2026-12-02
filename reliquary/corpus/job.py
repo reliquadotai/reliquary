@@ -261,8 +261,11 @@ _SANDBOX_BUDGET_BOUNDS = {"max_calls": 512, "per_call_timeout_s": 600, "cpu_s": 
                           "wall_s": 14400, "memory_bytes": 8 * 1024**3, "pids": 1024,
                           "disk_bytes": 10 * 1024**3}
 # verifiers' bash harness always offers bash; edit is optional. Record 0 signs the
-# tools sorted and unique, so these are the only spellings it can carry.
-_SANDBOX_TOOL_SETS = (["bash"], ["bash", "edit"])
+# tools sorted and unique, so these are the only spellings it can carry. `step` alone is an env server's
+# episode (an OpenEnv customer version, tools version reliquary-tools/2), played by harness openenv-step@1.
+_SANDBOX_TOOL_SETS = (["bash"], ["bash", "edit"], ["step"])
+STEP_TOOLS = ("step",)
+STEP_HARNESS = "openenv-step"
 # record 0's env_package for an env served through the verifiers bridge:
 # `<distribution>==<version>+g<first 16 hex of the code digest>.vfb<bridge version>`.
 _ENV_PACKAGE_SUFFIX_RE = re.compile(r"\A[^=+\s]+\+g[0-9a-f]{16}\.vfb[1-9][0-9]*\Z")
@@ -751,7 +754,9 @@ def _parse_sandbox(raw: Any, package: str, cpu_ceiling: int | None = None) -> Sa
                        "the env_package record 0 carries")
     tools = raw["tools"]
     if tools not in _SANDBOX_TOOL_SETS:
-        raise JobError("episode.sandbox.tools must be ['bash'] or ['bash', 'edit']")
+        raise JobError("episode.sandbox.tools must be ['bash'], ['bash', 'edit'] or ['step']")
+    if tools == ["step"] and package != CUSTOMER_PACKAGE:
+        raise JobError("episode.sandbox.tools ['step'] is an env server's: a customer version's only")
     commit = raw["sandbox_commit"]
     if not isinstance(commit, str) or not _COMMIT_RE.match(commit):
         raise JobError("episode.sandbox.sandbox_commit must be a 40-hex commit")
@@ -859,6 +864,9 @@ def _parse_episode(raw: Any, eval_job: bool = False) -> EpisodeSpec:
         bridge = _parse_bridge(raw["bridge"])
     elif "bridge" in raw:
         raise JobError(f"episode.bridge is only for {sorted(BRIDGED_EVAL_PACKAGES)}")
+    if sandbox is not None and (tuple(sandbox.tools) == STEP_TOOLS) != (
+            harness_spec is not None and harness_spec.get("id") == STEP_HARNESS):
+        raise JobError(f"an episode offering step is played by harness {STEP_HARNESS}, and only such an episode")
     customer = None
     if customer_episode:
         if not eval_job or execution != EXECUTION_SIGNED_SANDBOX:
