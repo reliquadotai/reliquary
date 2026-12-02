@@ -56,7 +56,8 @@ cannot sign ``Proxy.proxy``: the chain makes it announce a call's hash, then
 wait. A batch is then two extrinsics of the payer: ``Proxy.announce`` of the
 hash of its ``batch_all`` (the journal keeps the call's exact bytes), and,
 once the delay has passed and its obligations are due,
-``Proxy.proxy_announced`` of those bytes. In between the batch is
+``Proxy.proxy_announced`` of those bytes (a pass that finds it a few blocks
+short of its delay waits for them). In between the batch is
 ``announced``: its obligations stay reserved, nothing of it is in flight, later
 batches go on, and the collector's coldkey may reject it. An announcement
 stands on the chain until it is executed or removed, and any account may
@@ -184,6 +185,7 @@ PAYER_PROXY_TYPE = "Transfer"
 # reject the announcement or remove the proxy.
 DELAYED_FROM_FRACTION = 0.10
 PAYER_DELAY_BLOCKS = 7_200
+BLOCK_SECONDS = 12.0
 
 # A batch's states. ``prepared``: reserved, not signed yet (never sent); ``submitted``: its hash is kept and it
 # may be on the chain; then ``finalized`` (paid as planned), ``failed`` (included, reverted), ``expired`` (never
@@ -1351,6 +1353,20 @@ def announcement_status(batch: Mapping, on_chain: Sequence[Mapping], *, collecto
     return ANNOUNCEMENT_READY, f"announced in block {announced}, executable since block {matures}", matures
 
 
+async def wait_for_block(chain: PayoutChain, block: int, *, wait_seconds: float, poll_seconds: float, clock,
+                         sleep) -> int | None:
+    """The finalized head once it has reached ``block``; None when it has not
+    within ``wait_seconds``."""
+    deadline = clock() + wait_seconds
+    while True:
+        head = await chain.finalized_block()
+        if head >= int(block):
+            return head
+        if clock() >= deadline:
+            return None
+        await sleep(poll_seconds)
+
+
 def _settle(journal: Journal, batch: Mapping, state: str, inclusion: Inclusion | None, detail: str,
             config: PayoutConfig) -> dict:
     """Write a resolution down; what the receipt says of it."""
@@ -1846,6 +1862,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             receipt["announced"].append({
                 "batch_id": batch["batch_id"], "status": status, "detail": why, "payer": batch.get("payer"),
                 "announcement": {**_announcement(batch), "executable_from_block": executable},
+                "blocks_left": None if executable is None else max(0, executable - head),
                 "transfers": list(batch["transfers"])})
     if receipt["stopped"] is not None or not execute:
         return _close(receipt)
@@ -1894,9 +1911,25 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     # 5. Announced batches, oldest first: remove the announcement of one that is not to be executed; execute
     # one that is past its delay and due, with the bytes announced.
     for item in receipt["announced"]:
+        batch = journal.batch(item["batch_id"])
+        due = batch.get("not_before") is None or now >= float(batch["not_before"])
+        if (item["status"] == ANNOUNCEMENT_WAITING and due and item["blocks_left"]
+                and item["blocks_left"] * BLOCK_SECONDS <= wait_seconds):
+            # A pass run a day after the one that announced it finds the batch a few blocks short of its
+            # delay (it was included after that pass began): it waits for those blocks, then reads again.
+            reached = await wait_for_block(chain, item["announcement"]["executable_from_block"], **send)
+            if reached is None:
+                continue
+            status, why, _ = announcement_status(batch, await chain.payer_announcements(reached),
+                                                 collector_coldkey=config.collector_coldkey, head=reached,
+                                                 delay=chain_delay, now=now)
+            item.update({"status": status, "detail": why, "blocks_left": 0})
+            if status == ANNOUNCEMENT_GONE:
+                journal.mark_gone(batch["batch_id"], reached, why)
+                receipt["stopped"] = f"batch {batch['batch_id']}: {why}"
+                break
         if item["status"] not in (ANNOUNCEMENT_READY, ANNOUNCEMENT_WITHDRAW):
             continue
-        batch = journal.batch(item["batch_id"])
         where = await next_nonce()
         if where is None:
             break
@@ -2113,5 +2146,6 @@ __all__ = [
     "send_batch",
     "stake_after",
     "transfer_floor",
+    "wait_for_block",
     "write_receipt",
 ]

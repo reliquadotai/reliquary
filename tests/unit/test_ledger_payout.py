@@ -164,7 +164,7 @@ def _config(**overrides):
 
 def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, day=PASS_DAY, config=None,
           collector=(PAID,), contract_tasks=(), wait_seconds=600.0, confirm="dry run", plan="dry run",
-          receipted=True, unpublished=None, **extra):
+          receipted=True, unpublished=None, stalled=False, **extra):
     """One pass. Executing confirms, by default, the total and the plan a dry
     run just printed, and marks what its receipt reports once written: what
     an operator (the CLI) does."""
@@ -172,7 +172,7 @@ def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, da
 
     async def sleep(seconds):
         clock.t += seconds
-        chain.head += 5     # time passes on the chain too
+        chain.head += 0 if stalled else 5     # time passes on the chain too
 
     def run(execute, confirm_rao, confirm_plan):
         return asyncio.run(po.run_pass(
@@ -1920,8 +1920,10 @@ def test_a_payer_with_a_delay_announces_each_batch_then_pays_it_once_the_delay_h
     assert early["stopped"] is None and early["batches"] == [] and early["planned"]["transfers"] == 0
     assert [(a["batch_id"], a["status"]) for a in early["announced"]] == [(batch["batch_id"], po.ANNOUNCEMENT_WAITING)]
     assert early["announced"][0]["transfers"] == batch["transfers"] and early["in_flight_rao"] == owed
+    # One block short of the delay, and no time to wait for it: nothing is sent.
     chain.head = standing["height"] + DAY_BLOCKS - 1
-    assert _delay_pass(obligations, payer_journal, chain)["batches"] == [] and _sent(chain) == [("announce", 0)]
+    short = _delay_pass(obligations, payer_journal, chain, wait_seconds=0)
+    assert short["batches"] == [] and short["announced"][0]["blocks_left"] == 1 and _sent(chain) == [("announce", 0)]
     chain.head += 1
     paid = _delay_pass(obligations, payer_journal, chain)
     (done,) = paid["batches"]
@@ -2333,15 +2335,20 @@ def test_ledger_pay_names_the_delay_and_shows_what_is_announced(tmp_path, monkey
     # Its delay not named, a proxy with one sends nothing.
     unnamed = CliRunner().invoke(cli.ledger_app, args)
     assert unnamed.exit_code == 3 and f"--payer-delay {DAY_BLOCKS}" in unnamed.output
-    # A delay is a payer's; a lead goes with a delay, and an execution announces nothing ahead until approved.
+    # A delay is a payer's, and a lead goes with a delay; a dry run may preview another lead, an execution not.
     no_payer = [a for a in args if a not in ("--payer", PAYER)]
     assert CliRunner().invoke(cli.ledger_app, no_payer + ["--payer-delay", "7200"]).exit_code == 2
     assert CliRunner().invoke(cli.ledger_app, args + ["--announce-lead-hours", "24"]).exit_code == 2
-    ahead = CliRunner().invoke(cli.ledger_app, args + ["--payer-delay", "7200", "--announce-lead-hours", "24"])
-    assert ahead.exit_code == 0, ahead.output
+    other = CliRunner().invoke(cli.ledger_app, args + ["--payer-delay", "7200", "--announce-lead-hours", "24"])
+    assert other.exit_code == 0, other.output
+    assert sorted(json.loads(path.read_text())["announce_lead_seconds"]
+                  for path in (tmp_path / "receipts").glob("payout-*.json")
+                  if json.loads(path.read_text())["stopped"] is None) == [0.0, 86_400.0]
     live = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--payer", PAYER,
-            "--payer-delay", "7200", "--execute", "--wallet-name", "payer", "--announce-lead-hours", "24"]
-    assert CliRunner().invoke(cli.ledger_app, live).exit_code == 2
+            "--execute", "--wallet-name", "payer"]
+    for unapproved in (["--payer-delay", "7200", "--announce-lead-hours", "24"],
+                       ["--payer-delay", "7200", "--announce-lead-hours", "12"], ["--announce-lead-hours", "24"]):
+        assert CliRunner().invoke(cli.ledger_app, live + unapproved).exit_code == 2
     assert obligations and len(chain.submitted) == 1      # nothing was sent by any of these
 
 
@@ -2497,3 +2504,66 @@ def test_a_journal_of_another_account_is_not_compared_with_the_payers_announceme
     chain.payer_announcements = never
     receipt = _delay_pass(_ledger({PAID: {"5A": 0.01}}), journal, chain)
     assert "not by 5Payer" in receipt["stopped"] and "stray_announcements" not in receipt and chain.submitted == []
+
+
+def test_a_pass_run_a_day_after_the_announcement_waits_for_the_last_blocks_of_the_delay(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _delay_pass(obligations, payer_journal, chain)
+    (standing,) = chain.announcements
+    # The announcement was included a little after its pass began: a day later it is a few blocks short.
+    chain.head = standing["height"] + DAY_BLOCKS - 8
+    preview = _delay_pass(obligations, payer_journal, chain, execute=False)
+    assert [(a["status"], a["blocks_left"]) for a in preview["announced"]] == [(po.ANNOUNCEMENT_WAITING, 8)]
+    assert chain.head == standing["height"] + DAY_BLOCKS - 8      # a dry run waits for nothing
+    paid = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED] and paid["stopped"] is None
+    assert [a["status"] for a in paid["announced"]] == [po.ANNOUNCEMENT_READY]
+    assert paid["batches"][0]["block_number"] >= standing["height"] + DAY_BLOCKS
+
+
+def test_a_pass_does_not_wait_past_its_patience_nor_for_a_batch_that_is_not_due(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _delay_pass(obligations, payer_journal, chain)
+    (standing,) = chain.announcements
+    # 51 blocks are more than the 600 s a pass waits: left for a later pass, the chain not even polled.
+    chain.head = standing["height"] + DAY_BLOCKS - 51
+    far = _delay_pass(obligations, payer_journal, chain)
+    assert far["batches"] == [] and far["stopped"] is None and chain.head == standing["height"] + DAY_BLOCKS - 51
+    # Within its patience, but the head does not get there in time: nothing is sent, nothing is stopped.
+    chain.head = standing["height"] + DAY_BLOCKS - 50
+    slow = _delay_pass(obligations, payer_journal, chain, wait_seconds=600.0, execute=True, stalled=True)
+    assert slow["batches"] == [] and slow["stopped"] is None and _sent(chain) == [("announce", 0)]
+
+
+def test_an_announcement_rejected_while_a_pass_waits_for_it_is_read_gone(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _delay_pass(obligations, payer_journal, chain)
+    (standing,) = chain.announcements
+    chain.head = standing["height"] + DAY_BLOCKS - 8
+    reads = []
+
+    async def rejected_meanwhile(block):
+        reads.append(block)
+        return [dict(standing)] if len(reads) <= 2 else []      # the dry run's read, the pass's, then gone
+
+    chain.payer_announcements = rejected_meanwhile
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert "neither executed nor removed it" in receipt["stopped"] and _sent(chain) == [("announce", 0)]
+    assert payer_journal.batches()[0]["state"] == po.BATCH_UNKNOWN and reads[-1] >= standing["height"] + DAY_BLOCKS
+
+
+def test_a_pass_does_not_wait_for_the_delay_of_a_batch_that_is_not_due_yet(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    due_at = obligations[0].due_at
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    ahead = {"day": date(2026, 11, 27), "now": due_at - 86_400 + 300, "announce_lead_seconds": 86_400.0}
+    _delay_pass(obligations, payer_journal, chain, **ahead)
+    (standing,) = chain.announcements
+    chain.head = standing["height"] + DAY_BLOCKS - 8
+    early = _delay_pass(obligations, payer_journal, chain, **{**ahead, "now": due_at - 60})
+    assert early["batches"] == [] and chain.head == standing["height"] + DAY_BLOCKS - 8
+    assert [b["state"] for b in _delay_pass(obligations, payer_journal, chain,
+                                            announce_lead_seconds=86_400.0)["batches"]] == [po.BATCH_FINALIZED]

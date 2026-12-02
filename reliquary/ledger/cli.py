@@ -37,8 +37,10 @@ FIRST_SEEN_FILE = "pending_first_seen.json"
 # Where the payer keeps its one journal and its receipts on the machine it runs on (the owner's, for the pilot).
 DEFAULT_JOURNAL = "~/.reliquary/payout/journal.sqlite"
 DEFAULT_RECEIPTS = "~/.reliquary/payout/receipts"
-# The approved terms of a pass (J+2, 12:00 UTC, no extra hold, nothing announced before it is due): the only
-# ones an execution pays at.
+# The approved terms of a pass (J+2, 12:00 UTC, no extra hold): the only ones an execution pays at.
+# ``announce_lead_hours``: how long before it is due a payer whose proxy has a delay announces a batch. 0: it
+# is announced at the pass it is due at (the amounts are fixed then, as with no delay) and lands a delay later.
+# 24 would announce it at the pass of J+1, to land at J+2: a choice on the terms, not made yet.
 APPROVED_TERMS = {"lag_days": 2, "pay_at": "12:00", "hold_hours": 0.0, "announce_lead_hours": 0.0}
 
 
@@ -393,10 +395,11 @@ def pay_command(
                                                              "at once. Above 0 (7200 is 24 h): each batch is "
                                                              "announced, then executed by a later pass once the "
                                                              "delay has passed"),
-    announce_lead_hours: float = typer.Option(0.0, "--announce-lead-hours",
+    announce_lead_hours: float = typer.Option(None, "--announce-lead-hours",
                                               help="with --payer-delay: announce what will be due within this "
-                                                   "many hours, so that it is executed when due rather than a "
-                                                   "delay later; dry run only, other than 0"),
+                                                   "many hours, so that it lands when due rather than a delay "
+                                                   "later. Default: the approved terms' (0); dry run only, "
+                                                   "other than the default"),
     wallet_name: str = typer.Option(None, "--wallet-name", help="with --execute: the wallet that signs (the "
                                                                 "collector's, or with --payer the payer's)"),
     wallet_path: str = typer.Option(None, "--wallet-path", help="with --execute: where the wallet lives"),
@@ -412,9 +415,10 @@ def pay_command(
 
     With --payer-delay, the payer's proxy has a delay: a pass announces each batch (Proxy.announce of its hash),
     and a later pass, once the delay has passed, executes it (Proxy.proxy_announced). In between, the
-    collector's coldkey can reject it, and reliquary ledger withdraw has the payer remove it. Run a pass again
-    after the delay to execute: it needs no confirmation, the plan was confirmed when it was announced. From
-    10 % of the unpaid share routed to the collector on, only a payer with a delay of 7200 blocks or more pays.
+    collector's coldkey can reject it, and reliquary ledger withdraw has the payer remove it. The next day's
+    pass executes it: it waits, up to --wait-seconds, for the last blocks of the delay, and needs no
+    confirmation, the plan was confirmed when it was announced. From 10 % of the unpaid share routed to the
+    collector on, only a payer with a delay of 7200 blocks or more pays.
 
     Only tasks on the collector rail (payout_rail: collector in the registry) are ever paid, from the rail's
     first work period on, at their frozen rate. An execution pays at the approved terms only, at the clock's
@@ -428,6 +432,9 @@ def pay_command(
         raise typer.BadParameter("--confirm-rao goes with --execute")
     if confirm_plan is not None and not execute:
         raise typer.BadParameter("--confirm-plan goes with --execute")
+    approved_lead = APPROVED_TERMS["announce_lead_hours"] if payer_delay else 0.0
+    if announce_lead_hours is None:
+        announce_lead_hours = approved_lead
     if execute:
         # What an execution pays is pinned: what a dry run may vary to preview, it may not.
         if prices != "registry":
@@ -438,8 +445,7 @@ def pay_command(
         if as_of or pay_day:
             raise typer.BadParameter("--execute pays as of now: --as-of and --pay-day are for a dry run")
         if (lag_days, pay_at, hold_hours, announce_lead_hours) != (
-                APPROVED_TERMS["lag_days"], APPROVED_TERMS["pay_at"], APPROVED_TERMS["hold_hours"],
-                APPROVED_TERMS["announce_lead_hours"]):
+                APPROVED_TERMS["lag_days"], APPROVED_TERMS["pay_at"], APPROVED_TERMS["hold_hours"], approved_lead):
             raise typer.BadParameter("--execute pays at the approved terms (J+2 at 12:00 UTC, no hold, nothing "
                                      "announced before it is due): --lag-days, --pay-at, --hold-hours and "
                                      "--announce-lead-hours are for a dry run")

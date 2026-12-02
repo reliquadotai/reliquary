@@ -20,7 +20,7 @@ Each settled period of a collector-rail order owes each hotkey one obligation pe
 - A period that is not settled owes nothing yet. It waits for its audit and is never cancelled. Past 7 days, a person looks at it.
 - If one coldkey is owed less than the floor in a pass, the amount waits and adds up until a later pass. The floor is the chain's minimum stake, 0.002 TAO (`DefaultMinStake`), in alpha at the subnet's price at the pass, raised by 25 % for the price to move before the transfer lands. It is never below the chain's transfer minimum, 0.0001 TAO (`DefaultMinTransfer`): the chain refuses a transfer worth less. Each receipt records the floor, in alpha and in TAO, the price and where it was read.
 - If the collector's stake is short, the oldest obligations are paid first, and nothing younger is paid before them.
-- When the payer signs through a proxy with a delay (see below), the pass announces the batch on chain instead of sending it, and the transfer lands at the first pass after the delay: 7,200 blocks, about 24 hours.
+- When the payer signs through a proxy with a delay (see below), the pass announces the batch on chain instead of sending it, and the next day's pass executes it once the delay has passed: 7,200 blocks, about 24 hours, so a few minutes after 12:00 UTC.
 
 ## How you receive it
 
