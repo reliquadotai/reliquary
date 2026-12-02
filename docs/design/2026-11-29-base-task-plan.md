@@ -3,7 +3,7 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A permanent, zero-price `base` order that generates distillation data on Qwen3.8-27B FP8 whenever miners
-have nothing better, plus (Part B, later) the fixed 10 % emission share split by weighted tokens.
+have nothing better, plus (Part B, later) the fixed 10 % emission share split by tokens (plain token count since ruling R34).
 
 **Architecture:** Part A adds a third pricing mode, `base`, beside `auction` and `contract`. A `BaseOrder` class has
 the same duck-typed interface as `TokenAuction`/`OrderContracts`. Base leases can be dropped for free, are paced on
@@ -300,6 +300,9 @@ Start only after `ledger/j2-payout` (#597, containing #595) is the base. #598 is
 
 ### Task 9: Token weight table
 
+> Superseded by ruling R34 (2026-11-30): V1 splits the fixed share by plain token count, so the table, its bench
+> and its fallback were built and then removed. A per-model rule comes later.
+
 - Registry key `token_weights: {checkpoint_repo@revision: float}`, versioned and published; reference
   Qwen3.8-27B FP8 = 1.0, values rounded to 0.05.
 - `scripts/token_weight_bench.py <checkpoint>`: vLLM, saturating batch, 512-token prompts, 2,048-token outputs;
@@ -308,6 +311,9 @@ Start only after `ledger/j2-payout` (#597, containing #595) is the base. #598 is
 - Tests: fallback used and logged for an unmeasured checkpoint, rounding, the table round-trips.
 
 ### Task 10: The 10 % term in the weight setter
+
+> Ruling R34 (2026-11-30): the split is by `tokens_by_hotkey` alone (no `token_weight` factor); an archive without
+> it counts nothing. The rest of this task stands.
 
 - In `WeightOnlyValidator._period_weights`/`_replay_ema`, each epoch gets a fixed reserve
   `FIXED_SHARE = 0.10`, split by `tokens_by_hotkey × token_weight` over the archives whose hold ended in that

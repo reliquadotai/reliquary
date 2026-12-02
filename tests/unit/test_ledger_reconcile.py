@@ -22,7 +22,6 @@ TASK = "order-gen-recon"
 CEILINGS = {TASK: [ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8,
                               pricing=ob.PRICING_FIXED)]}
 FIRST = 23_700
-CHECKPOINT = ("Org/Model-9B", "e" * 40)
 
 
 class _Archives:
@@ -50,14 +49,10 @@ def _refs():
         tokens = {hk: int(v * 10**8) for hk, v in rewards.items()}
         tokens["5D"] = 50_000 if i % 4 else 0          # base-like work: tokens, no reward
         doc = {"task_id": TASK, "work_period": work, "rewards_by_hotkey": rewards, "cap": 0.02,
-               "budget": 0.02, "max_price_per_token": 1e-8, "tokens": 10**6, "tokens_by_hotkey": tokens}
-        # Frozen at settlement (R24); every fifth one predates the key, one had no table entry then (R22/R23).
+               "budget": 0.02, "max_price_per_token": 1e-8, "tokens": 10**6}
+        # Every fifth one predates tokens_by_hotkey: it counts nothing in the fixed share.
         if i % 5 != 4:
-            weight = None if i == 7 else 0.35
-            doc["token_weight"] = {"checkpoint": f"{CHECKPOINT[0]}@{CHECKPOINT[1]}", "weight": weight,
-                                   "table_version": 2}
-            if weight is not None:
-                doc["weighted_tokens_by_hotkey"] = {hk: v * weight for hk, v in tokens.items()}
+            doc["tokens_by_hotkey"] = tokens
         refs.append(ob.ArchiveRef(task_id=TASK, work_period=work, entry_period=work + 1 + (i % 2),
                                   document=doc, settled_at=cp.period_end(work) + 500))
     return refs
@@ -69,18 +64,9 @@ def _entry(cap=0.02):
 
 
 def _fixed_split(refs, period, share, entry=None):
-    from reliquary.shared.token_weights import TokenWeights, with_weight
-
-    table = with_weight(TokenWeights(), "Qwen/Qwen3.8-27B-FP8@" + "a" * 40, 1.0, reference=True)
-    table = with_weight(table, f"{CHECKPOINT[0]}@{CHECKPOINT[1]}", 0.35)
-
-    async def jobs(job_id):
-        return SimpleNamespace(checkpoint_repo=CHECKPOINT[0], checkpoint_revision=CHECKPOINT[1])
-
     now = cp.period_end(period - 1, GENESIS) + 60
-    return asyncio.run(WeightOnlyValidator._fixed_share_split({TASK: entry or _entry()}, share=share, table=table,
-                                                              archives=_Archives(refs), jobs=jobs, now=now,
-                                                              genesis=GENESIS))
+    return asyncio.run(WeightOnlyValidator._fixed_share_split({TASK: entry or _entry()}, share=share,
+                                                              archives=_Archives(refs), now=now, genesis=GENESIS))
 
 
 MINERS = ("5A", "5B", "5C", "5D")
@@ -308,10 +294,7 @@ def _big_refs():
         rewards = {"5A": 0.5, "5B": 0.45 if i < 20 else 0.42}
         tokens = {"5A": 1000, "5B": 3000, "5D": 500}
         doc = {"task_id": TASK, "work_period": work, "rewards_by_hotkey": rewards, "cap": 1.0, "budget": 1.0,
-               "max_price_per_token": 1e-3, "tokens": 4500, "tokens_by_hotkey": tokens,
-               "token_weight": {"checkpoint": f"{CHECKPOINT[0]}@{CHECKPOINT[1]}", "weight": 0.35,
-                                "table_version": 2},
-               "weighted_tokens_by_hotkey": {hk: v * 0.35 for hk, v in tokens.items()}}
+               "max_price_per_token": 1e-3, "tokens": 4500, "tokens_by_hotkey": tokens}
         refs.append(ob.ArchiveRef(task_id=TASK, work_period=work, entry_period=work + 1, document=doc,
                                   settled_at=cp.period_end(work) + 500))
     return refs
@@ -396,16 +379,11 @@ def test_ledger_report_chain_reconciles_the_fixed_share(tmp_path, monkeypatch):
     _write_archives(tmp_path / "archives", refs)
     monkeypatch.setattr(C, "FIXED_SHARE_ACTIVATION_BLOCK", 1)
     monkeypatch.setattr(task_registry_store, "read_registry", AsyncMock(return_value=({TASK: _entry()}, "e")))
-
-    # Read once: every fifth archive predates the frozen weights.
-    monkeypatch.setattr(task_registry_store, "read_token_weights", AsyncMock(return_value=_table()))
     monkeypatch.setattr(cli, "_subtensor", AsyncMock(return_value=object()))
     monkeypatch.setattr(sources, "read_epoch_pays", AsyncMock(return_value=(
         epochs, {"commit_reveal": True, "commit_reveal_period": 1})))
     monkeypatch.setattr(sources, "chain_alpha_per_period", AsyncMock(return_value=E))
     monkeypatch.setattr("reliquary.infrastructure.chain.close_subtensor", AsyncMock(return_value=None))
-    monkeypatch.setattr("reliquary.infrastructure.corpus_job_store.read_job", AsyncMock(return_value=(
-        SimpleNamespace(checkpoint_repo=CHECKPOINT[0], checkpoint_revision=CHECKPOINT[1]), None)))
     last = datetime.fromtimestamp(epochs[-1].at, tz=timezone.utc).date() + timedelta(days=1)
     from reliquary.ledger.obligations import PayTerms
 
@@ -431,11 +409,25 @@ def test_ledger_report_chain_reconciles_the_fixed_share(tmp_path, monkeypatch):
     assert off["reconciliation"]["fixed_share"]["activation_block"] is None
 
 
-def _table():
-    from reliquary.shared.token_weights import TokenWeights, with_weight
+def test_the_ledgers_fixed_share_is_the_token_ratio_across_models(tmp_path):
+    """``ledger report --chain`` models each period's fixed share as the plain token ratio over every task, whatever
+    its model (R34): the same split the weight setter pays."""
+    from reliquary.ledger import cli
 
-    table = with_weight(TokenWeights(), "Qwen/Qwen3.8-27B-FP8@" + "a" * 40, 1.0, reference=True)
-    return with_weight(table, f"{CHECKPOINT[0]}@{CHECKPOINT[1]}", 0.35)
+    entered = FIRST + 5
+    refs = [ob.ArchiveRef(task_id=task, work_period=entered - 1, entry_period=entered, document=doc,
+                          settled_at=cp.period_end(entered - 1) + 500)
+            for task, doc in (("big-27b", {"rewards_by_hotkey": {"5A": 0.01}, "tokens_by_hotkey": {"5A": 300}}),
+                              ("small-9b", {"rewards_by_hotkey": {}, "tokens_by_hotkey": {"5A": 100, "5B": 600}}),
+                              ("old", {"rewards_by_hotkey": {"5C": 0.5}}))]
+    declared = {task: SimpleNamespace(job_id=f"job-{task}", params=_entry().params) for task in
+                ("big-27b", "small-9b", "old")}
+    shares, activation, cuts, note = asyncio.run(cli.fixed_share_terms(
+        refs, start=cp.period_end(entered), end=cp.period_end(entered + 2), declared=declared, activation=1,
+        share=0.10))
+    assert activation == 1 and cuts is None and note["entry_periods"] == 1
+    assert sorted(shares) == [(rc.FIXED_SHARE_TASK, entered, "5A", pytest.approx(0.10 * 400 / 1000)),
+                              (rc.FIXED_SHARE_TASK, entered, "5B", pytest.approx(0.10 * 600 / 1000))]
 
 
 def test_the_epoch_a_weight_set_pays_is_keyed_by_number_not_list_position():

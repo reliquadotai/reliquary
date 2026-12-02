@@ -296,15 +296,14 @@ class _RefArchives:
 
 
 async def fixed_share_terms(refs, *, start: float, end: float, overflow_dir: Path | None = None,
-                            declared=None, read_table=None, activation: int | None = None,
+                            declared=None, activation: int | None = None,
                             share: float | None = None):
     """The fixed share for the reconciliation: (its shares, its activation block, the clamp's cuts, a note).
 
     The split is the weight setter's own (``WeightOnlyValidator._fixed_share_split``) over the report's archives,
     for every entry period the window's weight-sets replay. The cuts come from ``overflow_dir`` (the designated
     validator's lists, ``reconcile.load_overflow``); without it the clamp is left out, and the note says so.
-    Defaults: the registry, the published table (read only for an archive without frozen weights), and
-    ``constants.FIXED_SHARE`` / ``FIXED_SHARE_ACTIVATION_BLOCK``."""
+    Defaults: the registry and ``constants.FIXED_SHARE`` / ``FIXED_SHARE_ACTIVATION_BLOCK``."""
     from reliquary import constants
     from reliquary.ledger.reconcile import MAX_LAG_FIT, fixed_share_shares, load_overflow
     from reliquary.validator import corpus_periods as cp
@@ -318,12 +317,9 @@ async def fixed_share_terms(refs, *, start: float, end: float, overflow_dir: Pat
         from reliquary.infrastructure.task_registry_store import read_registry
 
         declared, _ = await read_registry(strict=False)
-    if read_table is None:
-        from reliquary.infrastructure.task_registry_store import read_token_weights as read_table
     current = cp.period_of(end)
     depth = current - cp.period_of(start) + MAX_LAG_FIT + 1 + cp.REPLAY_DEPTH
-    split = await WeightOnlyValidator._fixed_share_split(declared, share=share, table=read_table,
-                                                         archives=_RefArchives(refs), now=end,
+    split = await WeightOnlyValidator._fixed_share_split(declared, share=share, archives=_RefArchives(refs), now=end,
                                                          genesis=cp.PERIOD_EPOCH, depth=depth)
     note = {"activation_block": activation, "share": share, "entry_periods": len(split)}
     if overflow_dir is None:

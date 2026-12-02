@@ -124,6 +124,10 @@ About 5.5M unique prompts, about 47 % verifiable:
 
 ## 8. The fixed 10 % share
 
+> **Ruling R34 (2026-11-30) supersedes the checkpoint weighting for V1.** The 10 % is split by plain output tokens
+> (each archive's `tokens_by_hotkey`), every model alike, with no weight table, no bench and no fallback. A per-model
+> rule comes later. The weighting bullets below describe that later rule, not V1.
+
 - Every epoch, 10 % of the miners' emission is split across hotkeys in proportion to their validated weighted
   output tokens in that epoch, over all tasks (customer orders, RL, base task).
 - Weighted token = output tokens × the weight of the job's checkpoint (the checkpoint a job pins fixes its

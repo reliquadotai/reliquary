@@ -808,8 +808,8 @@ def payout_fraction(tiers, epoch_block: int | None) -> float:
 PAYOUT_HOTKEY, PAYOUT_TIERS = payout_settings(PAYOUT_HOTKEY, PAYOUT_TIERS)
 
 # The fixed share (docs/design/2026-11-29-base-task-design.md section 8): a reserve of every weight-set, split
-# by the weighted output tokens of the period archives entered in each period (every rail, the collector's
-# included) and replayed on the archives' own schedule. The global clamp never touches it: the tasks are scaled
+# by the output tokens of the period archives entered in each period, every model alike for now (R34), every rail
+# (the collector's and the base's included), and replayed on the archives' own schedule. The global clamp never touches it: the tasks are scaled
 # to fit 1 - FIXED_SHARE, what that cuts is listed per hotkey for a manual payout, and a period with no tokens
 # burns its reserve. Code only, like PAYOUT_TIERS: it is on for the weights of every epoch ending at or after
 # FIXED_SHARE_ACTIVATION_BLOCK, a block set by a release at least two tempos ahead. None: off, the weights are

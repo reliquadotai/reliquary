@@ -1,6 +1,6 @@
-"""The fixed share (design 2026-11-29 section 8): a reserve of every weight-set, split by the weighted output
-tokens of the period archives entered in each period, every rail included, and replayed on the archives' own
-schedule. The clamp scales the tasks to 1 - FIXED_SHARE and lists its cut for the manual payout; a period with no
+"""The fixed share (design 2026-11-29 section 8): a reserve of every weight-set, split by the output tokens
+(``tokens_by_hotkey``) of the period archives entered in each period, every model alike (R34), every rail included,
+and replayed on the archives' own schedule. The clamp scales the tasks to 1 - FIXED_SHARE and lists its cut for the manual payout; a period with no
 tokens burns its share; the collector routes part of 1 - FIXED_SHARE - the tasks' total. Off (no activation
 block), the vector is today's, float for float."""
 
@@ -15,7 +15,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from reliquary.shared.token_weights import TokenWeights, with_weight
 from reliquary.validator import corpus_periods as cp
 from reliquary.validator.weight_only import WeightOnlyValidator
 from tests.unit.test_weight_only_payout_routing import COLLECTOR, _FakeWallet, _meta
@@ -23,13 +22,6 @@ from tests.unit.test_weight_only_payout_routing import COLLECTOR, _FakeWallet, _
 GENESIS = cp.PERIOD_EPOCH
 CURRENT = 40_000
 NOW = cp.period_end(CURRENT - 1, GENESIS) + 60
-REF = "Qwen/Qwen3.8-27B-FP8@" + "a" * 40
-SMALL = "Qwen/Qwen3.5-9B@" + "b" * 40
-UNWEIGHED = "Org/New@" + "c" * 40
-TABLE = with_weight(with_weight(TokenWeights(), REF, 1.0, reference=True), SMALL, 0.4)
-JOBS = {"job-big": SimpleNamespace(checkpoint_repo=REF.split("@")[0], checkpoint_revision="a" * 40),
-        "job-small": SimpleNamespace(checkpoint_repo=SMALL.split("@")[0], checkpoint_revision="b" * 40),
-        "job-new": SimpleNamespace(checkpoint_repo=UNWEIGHED.split("@")[0], checkpoint_revision="c" * 40)}
 
 
 def _task(job_id, **params):
@@ -51,35 +43,35 @@ class _Archives:
         return self.docs.get((task_id, work, entry))
 
 
-async def _jobs(job_id):
-    return JOBS.get(job_id)
+async def _split(declared, docs, *, share=0.10):
+    return await WeightOnlyValidator._fixed_share_split(declared, share=share, archives=_Archives(docs), now=NOW,
+                                                        genesis=GENESIS)
 
 
-async def _split(declared, docs, *, share=0.10, table=TABLE):
-    return await WeightOnlyValidator._fixed_share_split(declared, share=share, table=table, archives=_Archives(docs),
-                                                        jobs=_jobs, now=NOW, genesis=GENESIS)
-
-
-async def test_the_split_weighs_each_hotkeys_tokens_by_its_jobs_checkpoint():
-    declared = {"big": _task("job-big"), "small": _task("job-small")}
+async def test_the_split_is_the_token_ratio_across_tasks_of_different_models():
+    # Three tasks on three models (a 27B, a 9B, a new one): a token counts the same on each (R34).
+    declared = {"big": _task("job-big"), "small": _task("job-small"), "new": _task("job-new")}
     docs = {("big", CURRENT - 2, CURRENT - 1): {"rewards_by_hotkey": {"a": 0.1}, "tokens_by_hotkey": {"a": 100}},
-            ("small", CURRENT - 2, CURRENT - 1): {"rewards_by_hotkey": {}, "tokens_by_hotkey": {"a": 50, "b": 250}}}
+            ("small", CURRENT - 2, CURRENT - 1): {"rewards_by_hotkey": {}, "tokens_by_hotkey": {"a": 50, "b": 250}},
+            ("new", CURRENT - 2, CURRENT - 1): {"tokens_by_hotkey": {"c": 100}}}
     split = await _split(declared, docs)
-    # a: 100 x 1.0 + 50 x 0.4 = 120; b: 250 x 0.4 = 100.
     assert split == [{"entry_period": CURRENT - 1,
-                      "rewards_by_hotkey": {"a": pytest.approx(0.10 * 120 / 220), "b": pytest.approx(0.10 * 100 / 220)}}]
+                      "rewards_by_hotkey": {"a": pytest.approx(0.10 * 150 / 500), "b": pytest.approx(0.10 * 250 / 500),
+                                            "c": pytest.approx(0.10 * 100 / 500)}}]
 
 
-async def test_a_checkpoint_the_table_does_not_weigh_is_left_out_and_logged():
-    declared = {"big": _task("job-big"), "new": _task("job-new"), "nojob": _task(None)}
-    docs = {("big", 1, CURRENT): {"tokens_by_hotkey": {"a": 10}},
-            ("new", 1, CURRENT): {"tokens_by_hotkey": {"b": 10**9}},
-            ("nojob", 1, CURRENT): {"tokens_by_hotkey": {"c": 10**9}}}
-    with patch("reliquary.validator.weight_only.logger") as logger:
-        split = await _split(declared, docs)
-    assert split == [{"entry_period": CURRENT, "rewards_by_hotkey": {"a": pytest.approx(0.10)}}]
-    logged = " ".join(str(c.args[0]) % c.args[1:] for c in logger.error.call_args_list)
-    assert UNWEIGHED in logged and "nojob" in logged
+async def test_an_archive_without_tokens_by_hotkey_counts_nothing():
+    declared = {"big": _task("job-big"), "nojob": _task(None)}
+    # An archive from before the key, even one carrying the dropped weight keys, counts nothing.
+    docs = {("big", 1, CURRENT): {"rewards_by_hotkey": {"a": 0.2},
+                                  "token_weight": {"checkpoint": "Org/M@" + "a" * 40, "weight": 1.0},
+                                  "weighted_tokens_by_hotkey": {"a": 100}},
+            ("big", 2, CURRENT): {"tokens_by_hotkey": {"b": 10}},
+            ("nojob", 1, CURRENT): {"tokens_by_hotkey": {"c": 30}},
+            ("big", 3, CURRENT - 1): {"rewards_by_hotkey": {"a": 0.2}}}
+    split = await _split(declared, docs)
+    assert split == [{"entry_period": CURRENT, "rewards_by_hotkey": {"b": pytest.approx(0.025),
+                                                                     "c": pytest.approx(0.075)}}]
 
 
 async def test_collector_rail_tokens_count():
@@ -198,8 +190,7 @@ async def test_unpaid_share_with_fixed_share():
 PERIODS = {"t1": {"alice": 0.7, "5FReader": 0.6}}
 
 
-async def _submitted(monkeypatch, *, activation, epoch=1_000, payout=None, tiers=(), docs=None, table=TABLE,
-                     table_reader=None):
+async def _submitted(monkeypatch, *, activation, epoch=1_000, payout=None, tiers=(), docs=None):
     """The vector ``submit_once`` sets with the fixed share's activation block at ``activation``. ``docs``: the
     period archives the real split reads (None: the split is empty)."""
     import reliquary.constants as C
@@ -215,9 +206,6 @@ async def _submitted(monkeypatch, *, activation, epoch=1_000, payout=None, tiers
     async def periods(declared, **kw):
         return sys.modules[__name__].PERIODS
 
-    async def no_table(**kw):
-        raise AssertionError("off, the token weight table is never read")
-
     monkeypatch.setattr(C, "FIXED_SHARE_ACTIVATION_BLOCK", activation)
     monkeypatch.setattr(C, "UID_BURN", None)
     monkeypatch.setattr(C, "PAYOUT_HOTKEY", payout)
@@ -229,21 +217,15 @@ async def _submitted(monkeypatch, *, activation, epoch=1_000, payout=None, tiers
     monkeypatch.setattr(wov_mod.chain, "get_metagraph", AsyncMock(return_value=_meta()))
     monkeypatch.setattr(wov_mod.chain, "set_weights", capture)
     monkeypatch.setattr(wov_mod.chain, "miner_alpha_per_block", AsyncMock(return_value={"miner_alpha_per_block": 1.0}))
-    from reliquary.infrastructure import task_registry_store
-
-    monkeypatch.setattr(task_registry_store, "read_token_weights",
-                        no_table if activation is None or epoch < activation
-                        else table_reader or AsyncMock(return_value=table))
     monkeypatch.setattr("reliquary.validator.corpus_period_settlement._drand_genesis", lambda: GENESIS)
     wov = WeightOnlyValidator(wallet=_FakeWallet(), netuid=81)
     monkeypatch.setattr(wov, "_period_weights", periods, raising=False)
     if docs is None:
         monkeypatch.setattr(wov, "_fixed_share_split", AsyncMock(return_value=[]), raising=False)
     else:
-        from reliquary.infrastructure import corpus_job_store, corpus_period_store
+        from reliquary.infrastructure import corpus_period_store
 
         monkeypatch.setattr(corpus_period_store, "R2PeriodArchives", lambda: _Archives(docs))
-        monkeypatch.setattr(corpus_job_store, "read_job", AsyncMock(side_effect=lambda job_id: (JOBS.get(job_id), None)))
         monkeypatch.setattr(wov_mod, "time", SimpleNamespace(time=lambda: NOW))
     wov._active_submit_epoch = epoch
     assert await wov.submit_once() is True
@@ -304,17 +286,11 @@ async def test_off_with_a_collector_tier_the_vector_is_598s_bit_for_bit(monkeypa
         assert [struct.pack("<d", got[u]) for u in got] == [struct.pack("<d", expected[u]) for u in expected]
 
 
-def _frozen(tokens, weight, checkpoint=SMALL, version=2):
-    return {"tokens_by_hotkey": dict(tokens),
-            "token_weight": {"checkpoint": checkpoint, "weight": weight, "table_version": version},
-            **({} if weight is None else {"weighted_tokens_by_hotkey": {hk: v * weight for hk, v in tokens.items()}})}
-
-
 async def test_on_submit_once_pays_the_split_of_the_archives(monkeypatch, tmp_path):
     monkeypatch.setenv("RELIQUARY_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(sys.modules[__name__], "PERIODS", {"t1": {"alice": 0.3}})
-    docs = {("t1", 9, CURRENT): _frozen({"alice": 100, "5FReader": 300}, 0.4),
-            ("t1", 8, CURRENT - 1): _frozen({"5FReader": 50}, 0.4)}
+    docs = {("t1", 9, CURRENT): {"tokens_by_hotkey": {"alice": 100, "5FReader": 300}},
+            ("t1", 8, CURRENT - 1): {"tokens_by_hotkey": {"5FReader": 50}}}
     got = await _submitted(monkeypatch, activation=1_000, epoch=1_000, payout=COLLECTOR, tiers=((1_000, 0.5),),
                            docs=docs)
     a = cp.PERIOD_ALPHA
@@ -327,37 +303,6 @@ async def test_on_submit_once_pays_the_split_of_the_archives(monkeypatch, tmp_pa
     assert sum(got.values()) == pytest.approx(1.0, abs=1e-15)
 
 
-async def test_a_later_table_change_does_not_alter_a_frozen_archives_split():
-    declared = {"small": _task("job-small"), "big": _task("job-big")}
-    docs = {("small", 1, CURRENT): _frozen({"a": 100}, 0.4), ("big", 1, CURRENT): _frozen({"b": 40}, 1.0, REF),
-            ("big", 2, CURRENT - 1): _frozen({"c": 10**6}, None, REF)}
-
-    async def no_jobs(job_id):
-        raise AssertionError("a frozen archive never reads its job")
-
-    async def split(table):
-        return await WeightOnlyValidator._fixed_share_split(declared, share=0.10, table=table,
-                                                            archives=_Archives(docs), jobs=no_jobs, now=NOW,
-                                                            genesis=GENESIS)
-
-    before = await split(TABLE)
-    remeasured = with_weight(TABLE, SMALL, 0.9)
-    assert await split(remeasured) == before == await split(TokenWeights())
-    # a: 100 x 0.4 = 40, b: 40 x 1.0 = 40; c had no weight at settlement and counts nothing.
-    assert before == [{"entry_period": CURRENT, "rewards_by_hotkey": {"a": pytest.approx(0.05),
-                                                                      "b": pytest.approx(0.05)}}]
-
-
-async def test_an_archive_from_before_frozen_weights_is_weighed_now_and_logged():
-    declared = {"small": _task("job-small")}
-    docs = {("small", 1, CURRENT): {"tokens_by_hotkey": {"a": 10}}}
-    with patch("reliquary.validator.weight_only.logger") as logger:
-        split = await _split(declared, docs)
-    assert split == [{"entry_period": CURRENT, "rewards_by_hotkey": {"a": pytest.approx(0.10)}}]
-    warned = " ".join(str(c.args[0]) % c.args[1:] for c in logger.warning.call_args_list)
-    assert "before frozen weights" in warned
-
-
 def test_the_shipped_fixed_share_is_off_and_ten_percent():
     import reliquary.constants as C
 
@@ -367,40 +312,7 @@ def test_the_shipped_fixed_share_is_off_and_ten_percent():
     assert C.fixed_share_at(1_000, None) == 0.0
 
 
-# -- the fix wave: lazy table, no epoch, markers ------------------------------------------
-
-
-async def test_the_table_is_read_only_for_an_archive_without_frozen_weights():
-    declared = {"small": _task("job-small"), "big": _task("job-big")}
-    frozen = {("small", 1, CURRENT): _frozen({"a": 100}, 0.4)}
-    reads = []
-
-    async def reader():
-        reads.append(1)
-        return TABLE
-
-    split = await WeightOnlyValidator._fixed_share_split(declared, share=0.10, table=reader,
-                                                         archives=_Archives(frozen), jobs=_jobs, now=NOW,
-                                                         genesis=GENESIS)
-    assert reads == [] and split[0]["rewards_by_hotkey"] == {"a": pytest.approx(0.10)}
-    # Two tasks with archives from before the key: one read.
-    legacy = {**frozen, ("small", 2, CURRENT): {"tokens_by_hotkey": {"b": 100}},
-              ("big", 2, CURRENT): {"tokens_by_hotkey": {"c": 40}}}
-    await WeightOnlyValidator._fixed_share_split(declared, share=0.10, table=reader, archives=_Archives(legacy),
-                                                 jobs=_jobs, now=NOW, genesis=GENESIS)
-    assert reads == [1]
-
-
-async def test_on_with_frozen_archives_the_weight_setter_never_reads_the_table(monkeypatch, tmp_path):
-    monkeypatch.setenv("RELIQUARY_STATE_DIR", str(tmp_path))
-    monkeypatch.setattr(sys.modules[__name__], "PERIODS", {"t1": {"alice": 0.3}})
-    docs = {("t1", 9, CURRENT): _frozen({"alice": 100, "5FReader": 300}, 0.4)}
-
-    async def unreadable(**kw):
-        raise OSError("the table is unreachable")
-
-    got = await _submitted(monkeypatch, activation=1_000, epoch=1_000, docs=docs, table_reader=unreadable)
-    assert got[237] == pytest.approx(0.10 * 0.75 * cp.PERIOD_ALPHA)
+# -- no epoch, markers ------------------------------------------------------------------
 
 
 async def test_no_epoch_id_with_an_activation_block_abstains(monkeypatch):
