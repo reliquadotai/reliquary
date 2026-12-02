@@ -60,6 +60,8 @@ from datetime import date
 
 from reliquary.ledger.obligations import DUE, RAO_PER_ALPHA, Obligation, amount_rao, utc_day
 from reliquary.ledger.payout import (
+    BATCH_FINALIZED,
+    KIND_BURN,
     MODE_DRY_RUN,
     MODE_EXECUTE,
     NEEDS_PERSON,
@@ -73,6 +75,8 @@ from reliquary.ledger.payout import (
     check_journal,
     close_receipt,
     collector_rails,
+    journal_mismatch,
+    reconcile_burn,
     recover,
     send_batch,
     stake_after,
@@ -235,4 +239,91 @@ async def _burn(obligations, *, journal: Journal, chain: PayoutChain, config: Pa
     return close_receipt(receipt, await stake_after(chain))
 
 
-__all__ = ["DEFAULT_UNSETTLED_DAYS", "SURPLUS_RECEIPT_SCHEMA", "owed_rao", "run_burn", "unsettled_rao"]
+async def record_burn(*, journal: Journal, chain: PayoutChain, config: PayoutConfig, extrinsic_hash: str, block: int,
+                      now: float, execute: bool = False) -> dict:
+    """Enter in the journal a burn the collector's coldkey signed outside it,
+    so that it has a receipt and counts against its day's cap: the case of a
+    payer, whose journal cannot burn.
+
+    The burn is read on the chain, never taken on a word: the extrinsic of
+    this hash in finalized block ``block`` must have succeeded with exactly
+    one ``AlphaBurned`` of the collector's coldkey, on its hotkey and subnet,
+    and no other event of the subnet pallet: an extrinsic that burned and
+    also moved stake is not a burn alone, and is refused. What is recorded
+    is the amount that event shows, under the UTC day of the block, with who
+    signed the extrinsic and the call it carried (a delegate of the coldkey
+    may have: the receipt says so). Nothing is signed. A dry run by default:
+    it reads and writes nothing. Returns the receipt."""
+    receipt: dict = {"schema": SURPLUS_RECEIPT_SCHEMA, "mode": MODE_EXECUTE if execute else MODE_DRY_RUN,
+                     "as_of": float(now), **config.to_dict(), "recorded_extrinsic": str(extrinsic_hash).lower(),
+                     "recorded_block": int(block), "unreported": [_row_receipt(b) for b in journal.unreported()],
+                     "recovered": [], "batches": [], "stopped": None, "pass_day": utc_day(now).isoformat()}
+
+    def stop(why: str) -> dict:
+        receipt["stopped"] = f"{why}. Nothing is recorded"
+        return close_receipt(receipt)
+
+    if execute and journal.read_only:
+        raise PayoutError("recording a burn needs the journal open for writing")
+    if not journal.meta():
+        return stop("the journal is not initialised")
+    mismatch = journal_mismatch(journal, config)
+    if mismatch is not None:
+        return stop(mismatch)
+    if str(extrinsic_hash).lower() in journal.known_hashes():
+        return stop(f"extrinsic {extrinsic_hash} is in the journal already")
+    head = await chain.finalized_block()
+    receipt["finalized_block"] = head
+    if int(block) > head:
+        return stop(f"block {block} is not final yet (finalized block {head})")
+    found = await chain.find_extrinsic(str(extrinsic_hash), int(block), int(block))
+    if found is None:
+        return stop(f"block {block} does not hold extrinsic {extrinsic_hash}")
+    if found.success is not True:
+        return stop(f"the extrinsic did not succeed in block {block}: {found.error or 'its outcome is unreadable'}")
+    others = sorted({f"{e.get('module')}.{e.get('event')}" for e in found.events
+                     if e.get("module") == "SubtensorModule" and e.get("event") != "AlphaBurned"})
+    if others:
+        return stop(f"the extrinsic did more than burn: it also shows {', '.join(others)}. A burn is recorded only "
+                    "when it is the one thing its extrinsic did on the subnet")
+    origin = await chain.extrinsic_origin(str(extrinsic_hash), int(block))
+    if origin is None or not origin.get("signer") or not origin.get("call"):
+        return stop(f"the signer and the call of extrinsic {extrinsic_hash} could not be read in block {block}")
+    burned = [e for e in found.events if e.get("module") == "SubtensorModule" and e.get("event") == "AlphaBurned"]
+    amounts = []
+    for event in burned:
+        attributes = event.get("attributes")
+        fields = ([attributes.get(n) for n in ("coldkey", "hotkey", "amount", "netuid")]
+                  if isinstance(attributes, Mapping) else list(attributes or [])[:4])
+        try:
+            amounts.append(int(fields[2]))
+        except (IndexError, TypeError, ValueError):
+            return stop(f"an AlphaBurned event could not be read: {attributes!r}")
+    if len(amounts) != 1 or amounts[0] <= 0:
+        return stop(f"the extrinsic shows {len(amounts)} AlphaBurned event(s) of a positive amount, one expected")
+    ok, why = reconcile_burn({"burn_rao": amounts[0]}, found, collector_coldkey=config.collector_coldkey,
+                             collector_hotkey=config.collector_hotkey, netuid=config.netuid)
+    if not ok:
+        return stop(why)
+    day = utc_day(await chain.block_time(int(block)))
+    batch_id = f"burn-{day.isoformat()}-recorded-{str(extrinsic_hash).lower()[2:14]}"
+    whose = ("the collector's coldkey" if origin["signer"] == config.collector_coldkey
+             else "not the collector's coldkey: a delegate of it")
+    detail = (f"recorded from block {found.block_number}: {origin['call']} signed by {origin['signer']} ({whose}), "
+              f"outside this journal; {why}")
+    entry = {"batch_id": batch_id, "kind": KIND_BURN, "burn_rao": amounts[0], "state": BATCH_FINALIZED, "nonce": None,
+             "payer": None, "stage": None, "extrinsic_hash": str(extrinsic_hash).lower(), "era_block": None,
+             "era_period": None, "block_number": found.block_number, "block_hash": found.block_hash,
+             "fee_tao_rao": found.fee_rao, "events": list(found.events), "announcement": None, "transfers": [],
+             "signed_by": origin["signer"], "call": origin["call"],
+             "detail": detail if execute else f"(would record) {detail}"}
+    receipt.update({"pass_day": day.isoformat(), "burned_today_rao": journal.burned_on(day) + amounts[0]})
+    if execute:
+        journal.record_burn(batch_id, day, found, extrinsic_hash=str(extrinsic_hash), burned_rao=amounts[0],
+                            detail=detail)
+    receipt["batches"].append(entry)
+    return close_receipt(receipt)
+
+
+__all__ = ["DEFAULT_UNSETTLED_DAYS", "SURPLUS_RECEIPT_SCHEMA", "owed_rao", "record_burn", "run_burn",
+           "unsettled_rao"]

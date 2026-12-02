@@ -252,6 +252,10 @@ class SubtensorPayoutChain:
             self._times[block] = moment
         return self._times[block]
 
+    async def block_time(self, block: int) -> float:
+        """The time block ``block`` was produced at; a zero time is refused."""
+        return await self._time(int(block))
+
     async def block_at(self, at: float) -> int:
         """The last block whose time is at or before ``at``."""
         head = await self.finalized_block()
@@ -300,6 +304,27 @@ class SubtensorPayoutChain:
                 error = str(await self._read(receipt.error_message)) if success is False else None
                 return Inclusion(block_number=number, block_hash=str(block_hash), success=success, events=events,
                                  fee_rao=None if fee is None else int(fee), error=error)
+        return None
+
+    async def extrinsic_origin(self, extrinsic_hash: str, block: int) -> dict | None:
+        """Who signed the extrinsic of this hash in block ``block``, and the
+        call it carries (``Module.function``, the outermost one), with its
+        nonce; None when the block does not hold it. One whose signer or call
+        cannot be read is refused."""
+        want = _hex(extrinsic_hash)
+        data = await self._block(int(block))
+        for extrinsic in data.get("extrinsics") or []:
+            got = getattr(extrinsic, "extrinsic_hash", None)
+            if got is None or _hex(got) != want:
+                continue
+            value = getattr(extrinsic, "value", None)
+            call = value.get("call") if isinstance(value, Mapping) else None
+            signer = ss58(value.get("address")) if isinstance(value, Mapping) else None
+            if not isinstance(call, Mapping) or not call.get("call_module") or not call.get("call_function") \
+                    or not isinstance(signer, str) or not signer:
+                raise ChainReadError(f"extrinsic {want} in block {block} has no signer and call that can be read")
+            return {"signer": signer, "call": f"{call['call_module']}.{call['call_function']}",
+                    "nonce": value.get("nonce")}
         return None
 
     async def find_nonce(self, nonce: int, first_block: int, last_block: int) -> dict | None:

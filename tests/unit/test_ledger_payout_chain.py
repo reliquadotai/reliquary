@@ -528,3 +528,29 @@ def test_a_burn_is_one_burn_alpha_signed_by_the_collectors_coldkey_and_a_payer_c
     with pytest.raises(po.PayoutError, match="a payer cannot burn"):
         asyncio.run(proxy.sign_burn(123, nonce=7, era_block=1000, era_period=64))
     assert composed == []
+
+
+def test_a_blocks_time_is_read_at_its_hash_and_a_zero_time_is_refused():
+    substrate = _Substrate()
+    assert asyncio.run(_chain(substrate).block_time(42)) == 1_795_000_000.0
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(_chain(_Substrate(), moment=0.0).block_time(42))
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(_chain(_Substrate(hashes={42: None})).block_time(42))
+
+
+def test_an_extrinsics_signer_and_call_are_read_from_its_block_or_refused():
+    burn = SimpleNamespace(value={"address": COLLECTOR_PUBLIC, "nonce": 12,
+                                  "call": {"call_module": "SubtensorModule", "call_function": "burn_alpha"}},
+                           extrinsic_hash=b"\x02")
+    inherent = SimpleNamespace(value={"call": {"call_module": "Timestamp", "call_function": "set"}},
+                               extrinsic_hash=b"\x03")
+    blocks = {11: {"extrinsics": [inherent, burn], "header": {"hash": "0x11"}}, 12: {"extrinsics": [], "header": {}}}
+    chain = _chain(_Substrate(blocks=blocks))
+    assert asyncio.run(chain.extrinsic_origin("0x02", 11)) == {
+        "signer": COLLECTOR, "call": "SubtensorModule.burn_alpha", "nonce": 12}
+    assert asyncio.run(chain.extrinsic_origin("0x02", 12)) is None
+    with pytest.raises(po.ChainReadError, match="no signer and call"):
+        asyncio.run(chain.extrinsic_origin("0x03", 11))       # unsigned: nobody's burn
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(chain.extrinsic_origin("0x02", 13))       # a block that cannot be fetched
