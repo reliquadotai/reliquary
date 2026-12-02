@@ -497,3 +497,34 @@ def test_an_announcements_call_hash_stays_a_hash_in_its_event_and_accounts_stay_
     assert pc.normalize_event(moved)["attributes"][:2] == [COLLECTOR, COLLECTOR]
     odd = {"module_id": "Proxy", "event_id": "Announced", "attributes": {"real": COLLECTOR, "call_hash": "0x12"}}
     assert pc.normalize_event(odd)["attributes"]["call_hash"] == "0x12"
+
+
+def test_a_burn_is_one_burn_alpha_signed_by_the_collectors_coldkey_and_a_payer_cannot_sign_one():
+    composed = []
+
+    class Subtensor:
+        def __init__(self):
+            self.substrate = self
+
+        async def compose_call(self, module, function, params):
+            composed.append((module, function, params))
+            return (module, function)
+
+        async def create_signed_extrinsic(self, *, call, keypair, era, nonce):
+            composed.append(("signed", call, keypair, era, nonce))
+            return SimpleNamespace(extrinsic_hash=bytes.fromhex("ab"))
+
+    own = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address=COLLECTOR), coldkey="the collector's key")
+    signer = pc.WalletSigner(Subtensor(), own, netuid=81, collector_hotkey=COLLECTOR_HOT)
+    signed = asyncio.run(signer.sign_burn(123, nonce=7, era_block=1000, era_period=64))
+    assert (signed.extrinsic_hash, signed.nonce) == ("0xab", 7)
+    assert composed == [("SubtensorModule", "burn_alpha", {"hotkey": COLLECTOR_HOT, "amount": 123, "netuid": 81}),
+                        ("signed", ("SubtensorModule", "burn_alpha"), "the collector's key",
+                         {"period": 64, "current": 1000}, 7)]
+    # burn_alpha burns the signer's own stake and a Transfer proxy does not allow it: a payer signs none.
+    del composed[:]
+    payer = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address=PAYER), coldkey="the payer's key")
+    proxy = pc.ProxySigner(Subtensor(), payer, netuid=81, collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT)
+    with pytest.raises(po.PayoutError, match="a payer cannot burn"):
+        asyncio.run(proxy.sign_burn(123, nonce=7, era_block=1000, era_period=64))
+    assert composed == []

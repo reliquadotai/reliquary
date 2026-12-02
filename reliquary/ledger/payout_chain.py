@@ -403,6 +403,14 @@ class WalletSigner:
         return await self._weigh(await self._call(transfers), nonce=nonce, era_block=era_block,
                                  era_period=era_period)
 
+    async def sign_burn(self, amount_rao: int, *, nonce: int, era_block: int, era_period: int) -> SignedBatch:
+        """One ``SubtensorModule.burn_alpha`` of the collector's stake on its
+        hotkey, signed by the collector's coldkey: the only key that can."""
+        call = await self.subtensor.compose_call("SubtensorModule", "burn_alpha", {
+            "hotkey": self.collector_hotkey, "amount": int(amount_rao), "netuid": self.netuid})
+        return await self._sign(call, nonce=nonce, era_block=era_block, era_period=era_period)
+
+
     async def sign(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
                    era_period: int) -> SignedBatch:
         return await self._sign(await self._call(transfers), nonce=nonce, era_block=era_block, era_period=era_period)
@@ -425,6 +433,10 @@ class ProxySigner(WalletSigner):
     async def _call(self, transfers: Sequence[Transfer]):
         return await self.subtensor.compose_call("Proxy", "proxy", {
             "real": self.coldkey, "force_proxy_type": PAYER_PROXY_TYPE, "call": await self._batch(transfers)})
+
+    async def sign_burn(self, amount_rao: int, *, nonce: int, era_block: int, era_period: int) -> SignedBatch:
+        raise PayoutError("a payer cannot burn: burn_alpha is not allowed under a Transfer proxy, and would burn "
+                          "the payer's own stake. The collector's coldkey signs a burn")
 
     # -- a proxy with a delay: the batch is announced by its hash, then executed, or its announcement removed
 
