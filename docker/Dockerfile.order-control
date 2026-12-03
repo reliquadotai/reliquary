@@ -58,8 +58,8 @@ RUN E="git+https://github.com/reliquadotai/reliquary-environments.git@${ENVS}" \
 # is; AutomationBench's pydantic>=2.11,<3) are already installed, and the check below imports each.
 ARG DEEPSWE_ENVS=faaefd675e6f6583e6e1ce3f3a3eca109fe8e766
 ARG DEEPSWE_ENV_PACKAGE=reliquary-deepswe==0.1.0+g48decd56127255d7.vfb2
-ARG SWEPRO_ENVS=d2cf12b1c144515397fae634f5e848f7df55c180
-ARG SWEPRO_ENV_PACKAGE=reliquary-swebench-pro==0.1.0+g9612511bc54064f7.vfb2
+ARG SWEPRO_ENVS=db1727ab09bddf17e84213c10e05ad04c0aff39a
+ARG SWEPRO_ENV_PACKAGE=reliquary-swebench-pro==0.1.0+gba179b6529015341.vfb2
 ARG AUTOMATIONBENCH_ENVS=b404a0bb93b289a44ae242c001148f21982812a7
 RUN E="git+https://github.com/reliquadotai/reliquary-environments.git" \
  && pip install --no-deps \
