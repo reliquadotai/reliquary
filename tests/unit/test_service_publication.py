@@ -857,31 +857,49 @@ def test_remote_check_disables_when_a_remote_page_is_missing_forged_or_differs(t
     assert pub.disabled
 
 
-def test_close_keeps_waiting_for_a_thread_call_that_outlives_the_timeout(tmp_path):
-    import time
+def test_close_keeps_waiting_for_a_thread_call_that_outlives_the_timeout(tmp_path, caplog):
+    import threading
     rt = runtime(tmp_path)
     explore(rt)
     pub, _ = publisher(rt, [])
     finished = []
     real = rt.plan_segment
+    entered, release = threading.Event(), threading.Event()
 
     def slow(**kw):
-        time.sleep(0.4)
+        entered.set()
+        assert release.wait(5)
         out = real(**kw)
         finished.append(1)
         return out
     rt.plan_segment = slow
 
+    def timeouts():
+        return sum("still busy" in record.getMessage() for record in caplog.records)
+
     async def scenario():
         task = asyncio.create_task(pub.flush())
-        await asyncio.sleep(0.05)
-        await pub.close(timeout=0.05)
-        seen = list(finished)
-        task.cancel()
-        with pytest.raises(BaseException):
-            await task
-        return seen
-    assert asyncio.run(scenario()) == [1]    # close() returned only after the running call ended
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            closing = asyncio.create_task(pub.close(timeout=0.01))
+            # The call is held, so close() reaches its timeout, says so and goes on waiting, each time.
+            for _ in range(500):
+                if timeouts() >= 3:
+                    break
+                await asyncio.sleep(0.01)
+            assert timeouts() >= 3 and not closing.done()
+            release.set()
+            await asyncio.wait_for(closing, 5)
+            return list(finished)
+        finally:
+            # The flush may have ended by now, closed or not: the lock close() waits on is not fair, so
+            # its later calls can run before close() seals it. What it does after the call is not the point.
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    # On the publisher's own logger: importing bittensor mutes the loggers that exist by then.
+    with caplog.at_level("ERROR", logger=publication.logger.name):
+        assert asyncio.run(scenario()) == [1]    # close() returned only after the running call ended
 
 
 def test_verify_index_refuses_a_head_holding_a_whole_page(monkeypatch):
