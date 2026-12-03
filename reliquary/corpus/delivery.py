@@ -40,8 +40,10 @@ READ_WINDOW = 64
 # answer (a timeout, a broken connection) is tried again; one it answered is not.
 # 2026-12-02: one read timeout, on one record among 145,204, ended an export 95 minutes in. The next request
 # started it again from its first record, and the delivery took five hours.
-READ_ATTEMPTS = 4
-READ_RETRY_DELAYS_SECONDS = (1.0, 4.0, 15.0)
+# Eighty seconds of pauses in all, beside each try's own timeout: an export of hours can wait that long for a
+# bucket that comes back. One that stays silent longer still fails the export.
+READ_ATTEMPTS = 5
+READ_RETRY_DELAYS_SECONDS = (1.0, 4.0, 15.0, 60.0)
 # Room left in a shard for the Parquet footer and page headers.
 SHARD_OVERHEAD_BYTES = 1024 * 1024
 # The private dataset library's JSONL limits, including JavaScript string length.
@@ -306,15 +308,20 @@ async def _bounded(calls, gate: asyncio.Semaphore) -> list:
 
 
 def _unanswered(exc: BaseException) -> bool:
-    """Whether a read of the bucket failed without its answer: a timeout or a broken connection. A refusal
-    (botocore's ``ClientError``), an absent key and a document that does not parse are answers."""
-    from botocore.exceptions import BotoCoreError
+    """Whether a read of the bucket failed without its answer: a timeout, a connection that could not be made
+    or broke, a body cut short. A refusal (botocore's ``ClientError``), an absent key, a document that does not
+    parse, missing credentials and a local file error are not: trying again would change nothing."""
+    from botocore.exceptions import ConnectionError as NoConnection
+    from botocore.exceptions import HTTPClientError, IncompleteReadError
 
     try:
-        from aiohttp import ClientError as transport_error
+        from aiohttp import ClientConnectionError, ClientPayloadError
     except ImportError:  # no S3 transport here: a local store
-        transport_error = ()
-    return isinstance(exc, (BotoCoreError, OSError, transport_error))
+        transport: tuple = ()
+    else:
+        transport = (ClientConnectionError, ClientPayloadError)
+    return isinstance(exc, (HTTPClientError, NoConnection, IncompleteReadError, ConnectionError,
+                            TimeoutError, *transport))
 
 
 class RetryingReads:
@@ -338,7 +345,8 @@ class RetryingReads:
                 except Exception as exc:
                     if attempt >= READ_ATTEMPTS or not _unanswered(exc):
                         raise
-                    # The exception's text names the bucket's endpoint: its kind is enough in a log.
+                    # One line per unanswered read, so a short one: the read and the kind of failure. The
+                    # exception's text (the object's URL) comes with the failure itself if the tries run out.
                     logger.warning("corpus export: %s was not answered (%s), try %d of %d", name,
                                    type(exc).__name__, attempt, READ_ATTEMPTS)
                     delays = READ_RETRY_DELAYS_SECONDS

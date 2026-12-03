@@ -197,6 +197,12 @@ def _refusal():
     return ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "GetObject")
 
 
+def _no_credentials():
+    from botocore.exceptions import NoCredentialsError
+
+    return NoCredentialsError()
+
+
 class _Unanswered(_Records):
     """A store that fails the named reads a number of times before it answers them."""
 
@@ -254,14 +260,40 @@ def test_an_export_fails_on_a_read_the_bucket_never_answers(tmp_path, monkeypatc
     assert not (tmp_path / "bucket" / "deliveries" / "d1" / "manifest.json").exists()
 
 
-@pytest.mark.parametrize("error", [_refusal, lambda: ValueError("not JSON")],
-                         ids=["a refusal", "a document that does not parse"])
-def test_a_read_the_bucket_answered_is_not_tried_again(tmp_path, monkeypatch, error):
+@pytest.mark.parametrize(
+    "error", [_refusal, lambda: ValueError("not JSON"), _no_credentials, lambda: PermissionError("a local file")],
+    ids=["a refusal", "a document that does not parse", "missing credentials", "a local file error"])
+def test_a_read_that_failed_otherwise_is_not_tried_again(tmp_path, monkeypatch, error):
     monkeypatch.setattr(delivery, "READ_RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0))
     records = _Unanswered({("read_submission", _sid(9)): 1}, error=error, n=30, missing=())
     with pytest.raises(type(error())):
         _export(tmp_path, records)
     assert records.calls["read_submission", _sid(9)] == 1
+
+
+def test_what_counts_as_a_read_the_bucket_did_not_answer():
+    import aiohttp
+    from aiobotocore.response import AioReadTimeoutError
+    from botocore import exceptions as boto
+
+    unanswered = [
+        AioReadTimeoutError(endpoint_url="https://bucket.example/k"),   # what ended the export of 2026-12-02
+        boto.ConnectTimeoutError(endpoint_url="https://bucket.example"),
+        boto.EndpointConnectionError(endpoint_url="https://bucket.example"),
+        boto.ConnectionClosedError(endpoint_url="https://bucket.example"),
+        boto.ResponseStreamingError(error="the stream broke"),
+        boto.IncompleteReadError(actual_bytes=1, expected_bytes=2),
+        aiohttp.ClientPayloadError("the body was cut short"),
+        aiohttp.ServerDisconnectedError(),
+        ConnectionResetError("reset"), TimeoutError("no answer"),
+    ]
+    answered_or_ours = [
+        _refusal(), _no_credentials(), boto.ParamValidationError(report="a bad call"),
+        aiohttp.ClientResponseError(None, ()), ValueError("not JSON"), KeyError("a field"),
+        PermissionError("a local file"), FileNotFoundError("a local file"),
+    ]
+    assert [type(e).__name__ for e in unanswered if not delivery._unanswered(e)] == []
+    assert [type(e).__name__ for e in answered_or_ours if delivery._unanswered(e)] == []
 
 
 def test_only_the_reads_of_a_store_are_tried_again():
