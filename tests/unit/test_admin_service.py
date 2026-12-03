@@ -8,6 +8,7 @@ import dataclasses
 import asyncio
 import hashlib
 import json
+import logging
 import secrets
 import time
 
@@ -645,6 +646,37 @@ def test_concurrent_requests_start_one_export_for_a_delivery(admin, monkeypatch)
         time.sleep(0.01)
     assert response.status_code == 200
     assert started == ["order-concurrent"]
+
+
+def test_a_failed_export_leaves_its_reason_in_the_log_and_the_next_request_starts_again(
+        admin, monkeypatch, caplog):
+    from reliquary.corpus import delivery
+
+    assert admin("POST", "/admin/v1/jobs", _job()).status_code == 201
+    started = []
+
+    async def failing_export(**kwargs):
+        started.append(kwargs["delivery_id"])
+        raise TimeoutError("the bucket did not answer")
+
+    monkeypatch.setattr(delivery, "export_delivery", failing_export)
+    path, body = "/admin/v1/jobs/math-a/deliveries", {"delivery_id": "order-failed"}
+    assert admin("POST", path, body).status_code == 202
+    # The module's own logger: importing bittensor may have silenced the root's handlers.
+    with caplog.at_level(logging.ERROR, logger="reliquary.admin.service"):
+        for _ in range(100):
+            response = admin("POST", path, body)
+            if response.status_code != 202:
+                break
+            time.sleep(0.01)
+    assert response.status_code == 500
+    assert response.json()["detail"] == "delivery failed: the bucket did not answer"
+    logged = [r for r in caplog.records if r.name == "reliquary.admin.service"
+              and r.getMessage() == "delivery order-failed of job math-a failed"]
+    assert len(logged) == 1 and isinstance(logged[0].exc_info[1], TimeoutError)
+    # Nothing is kept of the failed export: the same request starts another one.
+    assert admin("POST", path, body).status_code == 202
+    assert started == ["order-failed", "order-failed"]
 
 
 def test_a_v3_delivery_runs_on_the_same_route_with_its_options(admin):

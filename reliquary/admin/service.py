@@ -2200,6 +2200,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             if running is not None and running.done():
                 exports.pop(delivery_id)
                 if running.exception() is not None:
+                    # Kept in the log: the caller's next request starts the export again, and the
+                    # reason of this one is then held nowhere.
+                    logger.error("delivery %s of job %s failed", delivery_id, job_id,
+                                 exc_info=running.exception())
                     raise HTTPException(status_code=500,
                                         detail=f"delivery failed: {running.exception()}")
                 manifest = running.result()
