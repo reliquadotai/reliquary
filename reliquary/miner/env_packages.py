@@ -77,7 +77,7 @@ ENV_PACKAGES = (
          "SWE-bench Verified orders"),
     _env("reliquary-terminal", "15ad131b473f59f46b62d363bfacf430f4931f39", "code/reliquary_terminal",
          "TMax orders"),
-    _env("reliquary-swebench-pro", "d2cf12b1c144515397fae634f5e848f7df55c180",
+    _env("reliquary-swebench-pro", "db1727ab09bddf17e84213c10e05ad04c0aff39a",
          "code/reliquary_swebench_pro", "SWE-bench Pro orders"),
     _env("reliquary-deepswe", "faaefd675e6f6583e6e1ce3f3a3eca109fe8e766", "code/reliquary_deepswe",
          "DeepSWE orders"),

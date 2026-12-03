@@ -44,6 +44,8 @@ split's images, ~1 TB compressed, do not fit one gateway). Identity
 `cf93c6cea43146ba102828a146e9b2cf0322970f2ec14da628a321cbac8fd722`; its 100 images weigh ~150 GB
 compressed.
 
+Sealed again on 2026-12-03 as `reliquary-swebench-pro-eval-r0-n576-k100-s7-gba179b65`: reliquary-environments PR #46 (`db1727ab`, the task's parser loaded before the scoring guard) moves the identity to `reliquary-swebench-pro==0.1.0+gba179b6529015341.vfb2`. Same image lock, options and 100 rows; the admin refuses an episode whose `env_package` is not the set's, so the old id is withdrawn.
+
 ## 2. NL2Repo-Bench (`reliquary-nl2repo`)
 
 - 104 tasks at `multimodal-art-projection/NL2RepoBench@781a1da1` (**no upstream license**: the
