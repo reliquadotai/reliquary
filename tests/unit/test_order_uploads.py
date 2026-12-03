@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import threading
 import time
 
 import pytest
@@ -223,8 +224,10 @@ def test_an_upload_set_serves_through_the_eval_set_path_as_token_ids():
 class _Store:
     def __init__(self):
         self.objects = {}
+        self.gets = []
 
     async def get_bytes(self, key):
+        self.gets.append(key)
         return self.objects.get(key)
 
     async def create_bytes(self, key, body):
@@ -257,14 +260,17 @@ def admin(tmp_path):
                            evaluation_sessions=object(), upload_tokenizer=load_tokenizer)
     client = TestClient(app)
 
-    def call(body):
+    def signed(body):
         data = json.dumps(body).encode()
         stamp, nonce = str(int(time.time())), secrets.token_hex(16)
-        headers = {TIMESTAMP_HEADER: stamp, NONCE_HEADER: nonce, "content-type": "application/json",
-                   SIGNATURE_HEADER: sign_request(secret, stamp, nonce, "POST", "/admin/v1/uploads", data)}
+        return data, {TIMESTAMP_HEADER: stamp, NONCE_HEADER: nonce, "content-type": "application/json",
+                      SIGNATURE_HEADER: sign_request(secret, stamp, nonce, "POST", "/admin/v1/uploads", data)}
+
+    def call(body):
+        data, headers = signed(body)
         return client.post("/admin/v1/uploads", content=data, headers=headers)
 
-    call.store, call.platform, call.loads = store, platform, loads
+    call.store, call.platform, call.loads, call.app, call.signed = store, platform, loads, app, signed
     return call
 
 
@@ -354,6 +360,164 @@ def test_the_route_binds_http_error_writes_to_each_input(admin, monkeypatch):
     assert admin(first).status_code == 200
     assert admin(second).status_code == 200
     assert written == [first["object_key"], second["object_key"]]
+
+
+class _Gate:
+    """A tokenizer load that waits, in its thread, until the test lets it go."""
+
+    def __init__(self):
+        self.loads, self.fail = 0, None
+        self.started, self.release = threading.Event(), threading.Event()
+
+    def __call__(self, model, revision):
+        self.loads += 1
+        self.started.set()
+        assert self.release.wait(10)
+        if self.fail is not None:
+            raise self.fail
+        return TOK, VOCAB
+
+
+def _ask(store, body, gate, readings, key="batch-inputs/u1/file.jsonl"):
+    """One request for ``body`` as the admin route makes it, with the route's table."""
+    from types import SimpleNamespace
+
+    from reliquary.orders import uploads
+
+    async def read_object(_key):
+        return body
+
+    return uploads.ingest(
+        object_key=key, sha256=hashlib.sha256(body).hexdigest(), model=MODEL, revision=REVISION,
+        purpose="batch", max_prompt_tokens=None, grader=None, read_object=read_object,
+        load_tokenizer=gate, eval_store=store, errors_sink=SimpleNamespace(put_bytes=store.create_bytes),
+        readings=readings)
+
+
+def _results(store):
+    from reliquary.orders import uploads
+
+    return [k for k in store.objects if k.startswith(uploads.RESULT_PREFIX)]
+
+
+def test_requests_for_one_upload_at_once_wait_for_one_compilation(monkeypatch):
+    import asyncio
+
+    from reliquary.orders import uploads
+
+    compiled, compile_once = [], uploads.compile_upload
+    monkeypatch.setattr(uploads, "compile_upload",
+                        lambda body, **kw: (compiled.append(len(body)), compile_once(body, **kw))[1])
+    store, gate, readings = _Store(), _Gate(), {}
+    body = jsonl(completion("a", "x"), completion("b", "y", top_k=3))
+
+    async def scenario():
+        first = asyncio.ensure_future(_ask(store, body, gate, readings))
+        assert await asyncio.to_thread(gate.started.wait, 10)
+        # The same file under another key, while the first compiles: it waits for that one.
+        second = asyncio.ensure_future(_ask(store, body, gate, readings, key="batch-inputs/u1/again.jsonl"))
+        await asyncio.sleep(0)
+        assert len(readings) == 1 and not second.done()
+        gate.release.set()
+        return await asyncio.gather(first, second)
+
+    one, two = asyncio.run(scenario())
+    assert two == {**one, "object_key": "batch-inputs/u1/again.jsonl"}
+    assert gate.loads == 1 and len(compiled) == 1 and readings == {}
+    # Only the first looked for a stored result: the second never left the table.
+    assert store.gets == _results(store) and len(store.gets) == 1
+
+
+def test_a_request_that_goes_away_leaves_its_compilation_to_store_its_result():
+    import asyncio
+
+    store, gate, readings = _Store(), _Gate(), {}
+    body = jsonl(completion("a", "x"))
+
+    async def scenario():
+        request = asyncio.ensure_future(_ask(store, body, gate, readings))
+        assert await asyncio.to_thread(gate.started.wait, 10)
+        (compilation,) = readings.values()
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert not compilation.done() and _results(store) == []
+        gate.release.set()
+        result = await compilation
+        assert readings == {}
+        return result, await _ask(store, body, gate, readings)
+
+    result, again = asyncio.run(scenario())
+    (stored,) = _results(store)
+    assert json.loads(store.objects[stored]) == again == json.loads(json.dumps(result))
+    assert gate.loads == 1
+
+
+def test_a_failed_compilation_reaches_every_waiting_request_and_is_not_kept():
+    import asyncio
+
+    store, gate, readings = _Store(), _Gate(), {}
+    body = jsonl(completion("a", "x"))
+    gate.fail = ValueError("the model's files cannot be read")
+
+    async def scenario():
+        first = asyncio.ensure_future(_ask(store, body, gate, readings))
+        assert await asyncio.to_thread(gate.started.wait, 10)
+        second = asyncio.ensure_future(_ask(store, body, gate, readings))
+        await asyncio.sleep(0)
+        gate.release.set()
+        failures = await asyncio.gather(first, second, return_exceptions=True)
+        assert failures == [gate.fail, gate.fail] and readings == {} and _results(store) == []
+        gate.fail = None
+        return await _ask(store, body, gate, readings)
+
+    answer = asyncio.run(scenario())
+    assert answer["lines"] == 1 and gate.loads == 2 and len(_results(store)) == 1
+
+
+def test_the_route_compiles_once_for_two_requests_at_once(admin, monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from reliquary.orders import uploads
+
+    started, release, compiled, entered = threading.Event(), threading.Event(), [], []
+    compile_once, ingest = uploads.compile_upload, uploads.ingest
+
+    def held(body, **kw):
+        compiled.append(len(body))
+        started.set()
+        assert release.wait(10)
+        return compile_once(body, **kw)
+
+    async def counted(**kw):
+        entered.append(kw["object_key"])
+        if len(entered) == 2:
+            # The second request is in: the first compilation ends only after it waits, or reads.
+            release.set()
+        return await ingest(**kw)
+
+    monkeypatch.setattr(uploads, "compile_upload", held)
+    monkeypatch.setattr(uploads, "ingest", counted)
+    request = _put(admin, jsonl(completion("a", "x"), completion("b", "y", top_k=3)))
+
+    async def both():
+        transport = httpx.ASGITransport(app=admin.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://admin") as client:
+            def post():
+                data, headers = admin.signed(request)
+                return client.post("/admin/v1/uploads", content=data, headers=headers)
+
+            first = asyncio.ensure_future(post())
+            assert await asyncio.to_thread(started.wait, 10)
+            second = await post()
+            return await first, second
+
+    first, second = asyncio.run(both())
+    assert first.status_code == second.status_code == 200, (first.text, second.text)
+    assert first.json() == second.json() and len(entered) == 2
+    assert len(compiled) == 1 and len(admin.loads) == 1
 
 
 

@@ -499,7 +499,8 @@ ERRORS_PREFIX = "batch-uploads"
 
 async def ingest(*, object_key: str, sha256: str | None, model: str, revision: str, purpose: str,
                  max_prompt_tokens: int | None, grader: str | None, read_object,
-                 load_tokenizer, eval_store, errors_sink) -> dict:
+                 load_tokenizer, eval_store, errors_sink,
+                 readings: dict | None = None) -> dict:
     """Compile the platform object ``object_key`` (checked against ``sha256``) into prompt
     sets written to ``eval_store`` (``eval.storage.subnet_key``), its error lines to
     ``errors_sink``. The same request again returns the first answer.
@@ -507,10 +508,16 @@ async def ingest(*, object_key: str, sha256: str | None, model: str, revision: s
     ``read_object(key) -> bytes | None``; ``load_tokenizer(model, revision) -> (tokenizer,
     vocab_size)``, blocking (run in a thread). Raises ``UploadRefused``, or what
     ``load_tokenizer`` raises (ValueError: the model can never be read). Without ``sha256`` (an
-    object the platform could not hash, written once under its own key), it is the object's own."""
-    import asyncio
+    object the platform could not hash, written once under its own key), it is the object's own.
 
-    from reliquary.eval.storage import subnet_key
+    ``readings`` is the caller's table of the compilations in progress, by ``upload_id``. With
+    it, requests for the same upload that arrive while one compiles wait for that compilation
+    instead of starting their own, and a request that goes away does not stop it: it runs to
+    its end and stores its result, which the next request finds. A failure reaches every
+    request that waits for it and is not kept: the next request compiles again. Each request
+    checks its own object before it starts a compilation, so one that joins is never refused
+    for another request's object."""
+    import asyncio
 
     body = None
     if sha256 is None:
@@ -521,16 +528,55 @@ async def ingest(*, object_key: str, sha256: str | None, model: str, revision: s
     uid = upload_id(sha256=sha256, model=model, revision=revision, purpose=purpose,
                     max_prompt_tokens=max_prompt_tokens, grader=grader)
     result_key = f"{RESULT_PREFIX}/{uid}/result.json"
+    # The table first: a compilation leaves it only after its result is stored, so a request
+    # that arrives while one runs joins it, and one that arrives after it finds the result.
+    running = None if readings is None else readings.get(uid)
+    if running is None:
+        existing = await eval_store.get_bytes(result_key)
+        if existing is not None:
+            return {**json.loads(existing), "object_key": object_key}
+        if body is None:
+            body = await read_object(object_key)
+        if body is None:
+            raise UploadRefused("object_unknown", f"no object {object_key!r} in the platform bucket")
+        if hashlib.sha256(body).hexdigest() != sha256:
+            raise UploadRefused("sha256_mismatch", "the object does not hash to the given sha256")
+        if readings is not None:
+            # Another request may have started the compilation while this one read its object.
+            # One that also ended within that read is not seen: this request compiles the file
+            # again, to the same bytes (a small file only: its compilation outran a read).
+            running = readings.get(uid)
+        if running is None:
+            compiling = _compile_and_store(
+                body, uid=uid, result_key=result_key, object_key=object_key, sha256=sha256,
+                model=model, revision=revision, purpose=purpose,
+                max_prompt_tokens=max_prompt_tokens, grader=grader, load_tokenizer=load_tokenizer,
+                eval_store=eval_store, errors_sink=errors_sink)
+            if readings is None:
+                return await compiling
+            running = readings[uid] = asyncio.ensure_future(compiling)
+
+            def forget(done, uid=uid):
+                if readings.get(uid) is done:
+                    del readings[uid]
+                # Read here: a failure no request waits for any more is not an unhandled one.
+                done.cancelled() or done.exception()
+
+            running.add_done_callback(forget)
+    body = None  # a request that waits does not hold its copy of the file
+    return {**await asyncio.shield(running), "object_key": object_key}
+
+
+async def _compile_and_store(body: bytes, *, uid: str, result_key: str, object_key: str,
+                             sha256: str, model: str, revision: str, purpose: str,
+                             max_prompt_tokens: int | None, grader: str | None,
+                             load_tokenizer, eval_store, errors_sink) -> dict:
+    """The compilation of one upload (``ingest``): its sets, its error lines, then its result."""
+    import asyncio
+
+    from reliquary.eval.storage import subnet_key
+
     create = getattr(eval_store, "create_bytes", None) or eval_store.put_bytes
-    existing = await eval_store.get_bytes(result_key)
-    if existing is not None:
-        return {**json.loads(existing), "object_key": object_key}
-    if body is None:
-        body = await read_object(object_key)
-    if body is None:
-        raise UploadRefused("object_unknown", f"no object {object_key!r} in the platform bucket")
-    if hashlib.sha256(body).hexdigest() != sha256:
-        raise UploadRefused("sha256_mismatch", "the object does not hash to the given sha256")
     tokenizer, vocab_size = await asyncio.to_thread(load_tokenizer, model, revision)
     compiled = await asyncio.to_thread(
         compile_upload, body, tokenizer=tokenizer, vocab_size=int(vocab_size), model=model,
