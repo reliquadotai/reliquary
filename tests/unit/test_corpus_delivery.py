@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import hashlib
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
 import pyarrow.parquet as pq
 import pytest
 
+from reliquary.corpus import delivery
 from reliquary.corpus.delivery import (
     HTTPDeliverySink,
     LocalDirectorySink,
     R2DeliverySink,
+    RetryingReads,
     delivery_rows,
     export_delivery,
     instruction_source_for_job,
@@ -179,6 +183,121 @@ def test_an_empty_job_delivers_a_manifest_and_no_shard(tmp_path):
     records = _Records(n=0)
     _, result = _export(tmp_path, records)
     assert result["rows"] == 0 and result["shards"] == []
+
+
+def _read_timeout():
+    from botocore.exceptions import ReadTimeoutError
+
+    return ReadTimeoutError(endpoint_url="https://bucket.example/corpus/jobs/math-v1/submissions/x.json")
+
+
+def _refusal():
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "GetObject")
+
+
+class _Unanswered(_Records):
+    """A store that fails the named reads a number of times before it answers them."""
+
+    def __init__(self, failures, error=_read_timeout, **kw):
+        super().__init__(**kw)
+        self.failures, self.error = dict(failures), error
+        self.calls = collections.Counter()
+
+    def _try(self, read, sid=None):
+        self.calls[read, sid] += 1
+        if self.failures.get((read, sid), 0) > 0:
+            self.failures[read, sid] -= 1
+            raise self.error()
+
+    async def list_verdict_ids(self, job_id):
+        self._try("list_verdict_ids")
+        return await super().list_verdict_ids(job_id)
+
+    async def read_verdict(self, job_id, sid):
+        self._try("read_verdict", sid)
+        return await super().read_verdict(job_id, sid)
+
+    async def read_submission(self, job_id, sid):
+        self._try("read_submission", sid)
+        return await super().read_submission(job_id, sid)
+
+
+def test_an_export_goes_on_through_reads_the_bucket_did_not_answer(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(delivery, "READ_RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0))
+    _, clean = _export(tmp_path / "clean", _Records(n=30, missing=()))
+    records = _Unanswered({("list_verdict_ids", None): 1, ("read_verdict", _sid(7)): 2,
+                           ("read_submission", _sid(9)): delivery.READ_ATTEMPTS - 1}, n=30, missing=())
+    with caplog.at_level(logging.WARNING, logger="reliquary.corpus.delivery"):
+        _, result = _export(tmp_path / "retried", records)
+    # The same delivery, shard hashes included: nothing was skipped or read twice into it.
+    assert result == clean and result["rows"] == 40
+    assert records.calls["list_verdict_ids", None] == 2
+    assert records.calls["read_verdict", _sid(7)] == 3
+    assert records.calls["read_submission", _sid(9)] == delivery.READ_ATTEMPTS
+    assert records.calls["read_submission", _sid(10)] == 1
+    warnings = [r.getMessage() for r in caplog.records if "was not answered" in r.getMessage()]
+    assert len(warnings) == 1 + 2 + delivery.READ_ATTEMPTS - 1
+    # A log line names the read and the kind of failure, never the bucket's endpoint.
+    assert all("ReadTimeoutError" in w and "bucket.example" not in w for w in warnings)
+
+
+def test_an_export_fails_on_a_read_the_bucket_never_answers(tmp_path, monkeypatch):
+    from botocore.exceptions import ReadTimeoutError
+
+    monkeypatch.setattr(delivery, "READ_RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0))
+    records = _Unanswered({("read_submission", _sid(9)): 1000}, n=30, missing=())
+    with pytest.raises(ReadTimeoutError):
+        _export(tmp_path, records)
+    assert records.calls["read_submission", _sid(9)] == delivery.READ_ATTEMPTS
+    assert not (tmp_path / "bucket" / "deliveries" / "d1" / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("error", [_refusal, lambda: ValueError("not JSON")],
+                         ids=["a refusal", "a document that does not parse"])
+def test_a_read_the_bucket_answered_is_not_tried_again(tmp_path, monkeypatch, error):
+    monkeypatch.setattr(delivery, "READ_RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0))
+    records = _Unanswered({("read_submission", _sid(9)): 1}, error=error, n=30, missing=())
+    with pytest.raises(type(error())):
+        _export(tmp_path, records)
+    assert records.calls["read_submission", _sid(9)] == 1
+
+
+def test_only_the_reads_of_a_store_are_tried_again():
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    class _Store:
+        attempts = writes = 0
+        voided = {"kept as it is"}
+
+        async def read_verdict(self, job_id, sid):
+            type(self).attempts += 1
+            if self.attempts < 3:
+                raise ConnectionResetError("the connection broke")
+            return {"passed": True}
+
+        async def write_submission(self, job_id, sid, record):
+            type(self).writes += 1
+            raise _read_timeout()
+
+        def read_local(self):
+            return "not a coroutine"
+
+    store = _Store()
+    reads = RetryingReads(store, sleep=sleep)
+    assert asyncio.run(reads.read_verdict("math-v1", _sid(1))) == {"passed": True}
+    assert _Store.attempts == 3 and waits == list(delivery.READ_RETRY_DELAYS_SECONDS[:2])
+    # A write keeps the store's own behaviour: one try, no pause.
+    with pytest.raises(Exception, match="Read timeout"):
+        asyncio.run(reads.write_submission("math-v1", _sid(1), {}))
+    assert _Store.writes == 1 and len(waits) == 2
+    assert reads.voided is store.voided and reads.read_local() == "not a coroutine"
+    # A store without an optional read still says so.
+    assert getattr(reads, "read_delivery_stamp", None) is None
 
 
 INSTRUCTION_JOB = SimpleNamespace(
