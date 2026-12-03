@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -35,6 +36,14 @@ READ_CONCURRENCY = 16
 # Verdict ids handled per window: what bounds the records held in memory
 # (a record of 8 completions near 32k tokens is ~1 MB).
 READ_WINDOW = 64
+# Tries of one read of the bucket during an export, and the pauses between them. A read the bucket did not
+# answer (a timeout, a broken connection) is tried again; one it answered is not.
+# 2026-12-02: one read timeout, on one record among 145,204, ended an export 95 minutes in. The next request
+# started it again from its first record, and the delivery took five hours.
+# Eighty seconds of pauses in all, beside each try's own timeout: an export of hours can wait that long for a
+# bucket that comes back. One that stays silent longer still fails the export.
+READ_ATTEMPTS = 5
+READ_RETRY_DELAYS_SECONDS = (1.0, 4.0, 15.0, 60.0)
 # Room left in a shard for the Parquet footer and page headers.
 SHARD_OVERHEAD_BYTES = 1024 * 1024
 # The private dataset library's JSONL limits, including JavaScript string length.
@@ -296,6 +305,54 @@ async def _bounded(calls, gate: asyncio.Semaphore) -> list:
             return await call
 
     return await asyncio.gather(*(one(c) for c in calls))
+
+
+def _unanswered(exc: BaseException) -> bool:
+    """Whether a read of the bucket failed without its answer: a timeout, a connection that could not be made
+    or broke, a body cut short. A refusal (botocore's ``ClientError``), an absent key, a document that does not
+    parse, missing credentials and a local file error are not: trying again would change nothing."""
+    from botocore.exceptions import ConnectionError as NoConnection
+    from botocore.exceptions import HTTPClientError, IncompleteReadError
+
+    try:
+        from aiohttp import ClientConnectionError, ClientPayloadError
+    except ImportError:  # no S3 transport here: a local store
+        transport: tuple = ()
+    else:
+        transport = (ClientConnectionError, ClientPayloadError)
+    return isinstance(exc, (HTTPClientError, NoConnection, IncompleteReadError, ConnectionError,
+                            TimeoutError, *transport))
+
+
+class RetryingReads:
+    """A record store whose reads (``read_*``, ``list_*``) are tried again when the bucket did not answer:
+    ``READ_ATTEMPTS`` times in all, ``READ_RETRY_DELAYS_SECONDS`` apart. An export reads every record of its
+    job through it, so one unanswered read does not end it. Everything else is the store's own."""
+
+    def __init__(self, records, *, sleep: Callable[[float], Any] = asyncio.sleep):
+        self._records = records
+        self._sleep = sleep
+
+    def __getattr__(self, name):
+        attr = getattr(self._records, name)
+        if not name.startswith(("read_", "list_")) or not inspect.iscoroutinefunction(attr):
+            return attr
+
+        async def read(*args, **kwargs):
+            for attempt in range(1, READ_ATTEMPTS + 1):
+                try:
+                    return await attr(*args, **kwargs)
+                except Exception as exc:
+                    if attempt >= READ_ATTEMPTS or not _unanswered(exc):
+                        raise
+                    # One line per unanswered read, so a short one: the read and the kind of failure. The
+                    # exception's text (the object's URL) comes with the failure itself if the tries run out.
+                    logger.warning("corpus export: %s was not answered (%s), try %d of %d", name,
+                                   type(exc).__name__, attempt, READ_ATTEMPTS)
+                    delays = READ_RETRY_DELAYS_SECONDS
+                    await self._sleep(delays[min(attempt, len(delays)) - 1] if delays else 0.0)
+
+        return read
 
 
 def is_tail_twin(*documents: Mapping | None) -> bool:
@@ -1036,6 +1093,8 @@ async def export_delivery(*, job, records, sink, delivery_id: str, grade=None,
     An episode job is delivered as episode rows (``episode_rows``): it needs
     its pinned ``renderer``, its task ``source`` and the registry's
     ``quarantined`` grade executors."""
+    # Every read below goes through it: the v3 delivery, the rows of a v2 one, the delivery stamps.
+    records = RetryingReads(records)
     episode = getattr(job, "episode", None) is not None
     if schema_version == 3:
         if episode:
@@ -1713,6 +1772,7 @@ __all__ = [
     "HTTPDeliverySink",
     "R2DeliverySink",
     "ROW_FIELDS",
+    "RetryingReads",
     "SHARD_MAX_BYTES",
     "delivery_rows",
     "episode_row",
