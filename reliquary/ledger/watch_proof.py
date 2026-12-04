@@ -1,0 +1,207 @@
+"""Whether the announcement watch is watching, as a payout pass reads it before it announces.
+
+A payout of a payer with a delay stands on the chain as a hash for 7,200 blocks before anyone can
+execute it. That delay protects only while somebody looks. The announcement watch
+(``reliquary/ledger/watch.py``, ``.github/workflows/payout-watch.yml``) looks every hour, from
+GitHub's runners. A run of it that read the chain's head and everything else it had to, and wrote
+its report, ends with a step named ``Observed: collector <SS58> payer <SS58 or none> block <head>``
+(``scripts/payout_watch_report.py``).
+
+A pass announces nothing unless the newest such observation is less than ``MAX_AGE_SECONDS`` old
+and names the pass's own collector and payer (``refusal``). It removes announcements and executes
+announced batches whatever the watch says.
+
+The observation is read on GitHub's public API, with no token (``read``):
+
+- only runs of the workflow's own file on ``main`` that its schedule or a person started, in this
+  repository. A pull request's run of that file runs other code, and its branch may be called
+  ``main`` in a fork: it never counts;
+- the steps of each run's last attempt, so a run that was run again counts for what it then observed;
+- the observation's time is when its step ended.
+
+What cannot be read is no observation: the pass then announces nothing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+
+REPOSITORY = "reliquadotai/reliquary"
+WORKFLOW = "payout-watch.yml"
+WORKFLOW_PATH = f".github/workflows/{WORKFLOW}"
+BRANCH = "main"
+# What starts the watch on main: its schedule, or a person with write access to this repository.
+EVENTS = ("schedule", "workflow_dispatch")
+# An observation older than this proves nothing about now. The watch runs every hour.
+MAX_AGE_SECONDS = 3 * 3600
+# How far after the pass's clock an observation may be dated: GitHub's clock and the host's differ by seconds.
+MAX_AHEAD_SECONDS = 300
+# The step's whole name, as scripts/payout_watch_report.py writes it (``observed_name``).
+OBSERVED_NAME = re.compile(r"Observed: collector (?P<collector>\S+) payer (?P<payer>\S+) block (?P<block>\d+)")
+API = "https://api.github.com"
+RUNS_URL = (f"{API}/repos/{REPOSITORY}/actions/workflows/{WORKFLOW}/runs"
+            f"?branch={BRANCH}&status=completed&per_page=20")
+HTTP_TIMEOUT_SECONDS = 20.0
+USER_AGENT = "reliquary-ledger"
+
+
+def jobs_url(run_id: int) -> str:
+    return f"{API}/repos/{REPOSITORY}/actions/runs/{int(run_id)}/jobs?filter=latest&per_page=100"
+
+
+def _instant(text) -> float | None:
+    """An ISO-8601 time as GitHub writes it (``2026-12-04T17:15:22Z``), in seconds; None: not one."""
+    try:
+        when = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when.timestamp() if when.tzinfo is not None else None
+
+
+def _utc(instant: float) -> str:
+    return datetime.fromtimestamp(instant, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def counted(run: Mapping) -> bool:
+    """Whether a finished run is the watch as it was reviewed: this repository's own ``main``, the
+    workflow's own file, started by its schedule or by a person."""
+    return (isinstance(run.get("id"), int) and not isinstance(run.get("id"), bool)
+            and run.get("status") == "completed"
+            and run.get("head_branch") == BRANCH
+            and run.get("event") in EVENTS
+            and run.get("path") == WORKFLOW_PATH
+            and (run.get("repository") or {}).get("full_name") == REPOSITORY
+            and (run.get("head_repository") or {}).get("full_name") == REPOSITORY)
+
+
+def observation(run: Mapping, jobs: Sequence[Mapping]) -> dict | None:
+    """What the last attempt of ``run`` observed, from its jobs' steps: when its ``Observed`` step
+    ended (``at``), the collector and the payer watched (None: no payer) and the finalized block.
+    None: no step of that name succeeded, or it has no time."""
+    found = None
+    for job in jobs or ():
+        for step in job.get("steps") or ():
+            named = OBSERVED_NAME.fullmatch(str(step.get("name") or ""))
+            at = _instant(step.get("completed_at"))
+            if named is None or step.get("conclusion") != "success" or at is None:
+                continue
+            if found is None or at > found["at"]:
+                payer = named["payer"]
+                found = {"at": at, "at_utc": _utc(at), "collector": named["collector"],
+                         "payer": None if payer == "none" else payer, "block": int(named["block"]),
+                         "run_id": run["id"], "run_attempt": run.get("run_attempt"), "event": run.get("event"),
+                         "head_sha": run.get("head_sha"), "run_url": run.get("html_url")}
+    return found
+
+
+def newest_observation(runs: Sequence[Mapping], jobs_of: Callable[[int], Sequence[Mapping]], *,
+                       since: float) -> dict | None:
+    """The newest observation among the runs that count and ended at ``since`` or later; None: none
+    of them observed. A run that ended earlier holds no step that young: its steps are not read."""
+    ended = {run["id"]: _instant(run.get("updated_at")) for run in runs if counted(run)}
+    recent = sorted((run for run in runs if counted(run) and ended[run["id"]] is not None
+                     and ended[run["id"]] >= since), key=lambda run: ended[run["id"]], reverse=True)
+    newest = None
+    for run in recent:
+        if newest is not None and ended[run["id"]] <= newest["at"]:
+            break       # every step of this run, and of the older ones, ended before the one found
+        seen = observation(run, jobs_of(run["id"]))
+        if seen is not None and (newest is None or seen["at"] > newest["at"]):
+            newest = seen
+    return newest
+
+
+def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, now: float,
+            max_age: float = MAX_AGE_SECONDS) -> str | None:
+    """Why a pass announces nothing under ``reading`` (what ``read`` returned) at ``now``; None: it
+    may announce. The watch must have observed less than ``max_age`` ago, for this collector and
+    this payer."""
+    hours = f"{max_age / 3600:g} hours"
+    if reading is None:
+        return "the announcement watch's last observation was not read"
+    if reading.get("error"):
+        return f"the announcement watch's runs could not be read on GitHub: {reading['error']}"
+    seen = reading.get("observation")
+    if not seen:
+        return (f"no run of the announcement watch on {BRANCH} observed the chain completely and wrote its "
+                f"report in the last {hours}")
+    said = f"observed at {seen['at_utc']} (block {seen['block']}, run {seen['run_id']})"
+    if seen["collector"] != collector_coldkey or seen["payer"] != payer or payer is None:
+        return (f"the announcement watch last {said} collector {seen['collector']} and payer "
+                f"{seen['payer'] or 'none'}, not this pass's collector {collector_coldkey} and payer "
+                f"{payer or 'none'}")
+    age = float(now) - float(seen["at"])
+    if age >= max_age:
+        return f"the announcement watch last {said}: {age / 3600:.2f} hours ago, not less than {hours}"
+    if age < -MAX_AHEAD_SECONDS:
+        return (f"the announcement watch last {said}, {-age:.0f} s after this pass's clock ({_utc(now)}): one "
+                "of the two clocks is wrong")
+    return None
+
+
+def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS):
+    """GET a JSON document of GitHub's public API, with no token."""
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                                   "X-GitHub-Api-Version": "2022-11-28",
+                                                   "User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - a constant https address
+        return json.loads(response.read())
+
+
+def read_sync(now: float, *, fetch: Callable[[str], object] = http_json,
+              max_age: float = MAX_AGE_SECONDS) -> dict:
+    """The watch's newest observation of the last ``max_age``, read on GitHub at ``now``:
+    ``{"read_at", "source", "observation", "error"}``. It never raises: what could not be read is
+    said in ``error``, and is no observation."""
+    reading: dict = {"read_at": float(now), "source": RUNS_URL, "observation": None, "error": None}
+    try:
+        listed = fetch(RUNS_URL)
+        runs = listed.get("workflow_runs") if isinstance(listed, Mapping) else None
+        if not isinstance(runs, list):
+            raise ValueError("the answer lists no runs")
+
+        def jobs_of(run_id: int) -> Sequence[Mapping]:
+            answer = fetch(jobs_url(run_id))
+            jobs = answer.get("jobs") if isinstance(answer, Mapping) else None
+            if not isinstance(jobs, list):
+                raise ValueError(f"the answer lists no jobs for run {run_id}")
+            return jobs
+
+        reading["observation"] = newest_observation([run for run in runs if isinstance(run, Mapping)], jobs_of,
+                                                    since=float(now) - max_age)
+    except urllib.error.HTTPError as exc:
+        reading["error"] = f"HTTP {exc.code} {exc.reason}"
+    except Exception as exc:  # noqa: BLE001 - whatever stops the reading is said, and nothing is announced
+        reading["error"] = f"{type(exc).__name__}: {exc}"
+    return reading
+
+
+async def read(now: float, **kwargs) -> dict:
+    """``read_sync``, off the event loop."""
+    return await asyncio.to_thread(read_sync, now, **kwargs)
+
+
+__all__ = [
+    "BRANCH",
+    "EVENTS",
+    "MAX_AGE_SECONDS",
+    "MAX_AHEAD_SECONDS",
+    "OBSERVED_NAME",
+    "REPOSITORY",
+    "RUNS_URL",
+    "WORKFLOW",
+    "WORKFLOW_PATH",
+    "counted",
+    "jobs_url",
+    "newest_observation",
+    "observation",
+    "read",
+    "read_sync",
+    "refusal",
+]

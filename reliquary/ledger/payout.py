@@ -80,6 +80,11 @@ journal's: an announcement outlives the removal of the proxy it was made
 under, and is executable again under the next one the payer is given. From ``DELAYED_FROM_FRACTION`` of the unpaid share routed
 to the collector on, only such a payer pays, with a delay of at least
 ``PAYER_DELAY_BLOCKS``: its key alone then moves nothing without that notice.
+That notice counts only while somebody reads it: a pass announces nothing
+unless the announcement watch's newest complete observation is less than
+three hours old and names its own collector and payer
+(``reliquary.ledger.watch_proof``). Removals and executions ask nothing of
+the watch.
 
 A pass first settles every batch whose fate it does not know, from the chain:
 
@@ -147,6 +152,7 @@ from pathlib import Path
 from typing import Protocol
 
 from reliquary.constants import payout_fraction
+from reliquary.ledger import watch_proof
 from reliquary.ledger.obligations import (
     DUE,
     FINALIZED,
@@ -2065,8 +2071,17 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 clock=time.time, sleep=asyncio.sleep, unpublished: Collection[str] | None = None,
                 payout_tiers: Sequence[tuple[int, float]] = (), announce_lead_seconds: float = 0.0,
                 auto_confirm_rao: int | None = None,
-                published_announcements: Collection[tuple[str, int]] | None = None) -> dict:
-    """``published_announcements``: the announcements the public index lists,
+                published_announcements: Collection[tuple[str, int]] | None = None,
+                watch: Mapping | None = None) -> dict:
+    """``watch``: what the announcement watch last observed, as read on GitHub
+    just before the pass (``watch_proof.read``). A payer whose proxy has a
+    delay announces a batch only while that observation is less than
+    ``watch_proof.MAX_AGE_SECONDS`` old, by the time passed since it was
+    read, and names this pass's collector and payer. Otherwise the pass
+    stops before that announcement: nothing more is announced, and what it
+    removed or executed before stands. None, it was not read: nothing is
+    announced.
+    ``published_announcements``: the announcements the public index lists,
     as (call hash, block) (``receipts.published_announcements``). An announced
     batch is executed only when its own is among them: what it pays was then
     public while it stood. One that is not is left on the chain, where its
@@ -2107,6 +2122,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         if journal.read_only:
             raise PayoutError("executing a pass needs the journal open for writing")
     obligations = list(obligations)
+    began = clock()
     rails = collector_rails(collector_tasks)
     at = pay_instant(pass_day, terms)
     receipt: dict = {"schema": PAYOUT_RECEIPT_SCHEMA, "mode": MODE_EXECUTE if execute else MODE_DRY_RUN,
@@ -2237,9 +2253,28 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         # under its ceiling). None: nothing was planned, or nothing was confirmed.
         "auto_confirm_rao": auto_confirm_rao, "confirmed_by": None})
 
+    delayed = config.payer_delay > 0
+
+    def unwatched() -> str | None:
+        """Why nothing is announced now; None: the watch is watching. The receipt keeps what was
+        read and how it was judged. The observation's age counts from when it was read, plus the
+        time this pass has taken since."""
+        read_at = None if watch is None else watch.get("read_at")
+        judged_at = (float(now) if read_at is None else float(read_at)) + (clock() - began)
+        why = watch_proof.refusal(watch, collector_coldkey=config.collector_coldkey, payer=config.payer,
+                                  now=judged_at)
+        receipt["watch"] = {"read_at": read_at, "source": None if watch is None else watch.get("source"),
+                            "observation": None if watch is None else watch.get("observation"),
+                            "error": None if watch is None else watch.get("error"),
+                            "max_age_seconds": watch_proof.MAX_AGE_SECONDS, "judged_at": judged_at, "refusal": why}
+        return why
+
+    # Only a payer with a delay announces: any other asks nothing of the watch.
+    receipt["watch"] = None
+    if delayed:
+        unwatched()
     if receipt["stopped"] is not None or not execute:
         return _close(receipt)
-    delayed = config.payer_delay > 0
     if (delayed or receipt["announced"]) and not all(hasattr(signer, name) for name in _ANNOUNCING):
         raise PayoutError("this signer cannot announce a batch, execute an announced one or remove an announcement")
 
@@ -2379,6 +2414,18 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     receipt["max_extrinsic_weight"] = None if limit is None else list(limit)
     measure = getattr(signer, "announced_weight", None) if delayed else None
     while shared or solo:
+        why = unwatched() if delayed else None
+        if why is not None:
+            left = shared + solo
+            receipt["stopped"] = (f"nothing more is announced: {why}. An announcement stands "
+                                  f"{PAYER_DELAY_BLOCKS} blocks so that it can be read and refused: a pass makes "
+                                  f"one only while the watch's newest complete observation is less than "
+                                  f"{watch_proof.MAX_AGE_SECONDS // 3600} hours old and names this pass's "
+                                  f"collector and payer. {len(left)} transfer(s), "
+                                  f"{sum(t.amount_rao for t in left)} rao, are not announced; their obligations "
+                                  f"stay due. Read the last runs of .github/workflows/{watch_proof.WORKFLOW} and "
+                                  "its variables, run it by hand, then run the pass again")
+            break
         where = await next_nonce()
         if where is None:
             break
