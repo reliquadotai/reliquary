@@ -4089,8 +4089,14 @@ def test_a_head_before_the_announcement_proves_nothing_and_says_so(tmp_path, mon
 
 
 def _went_back(low, high):
-    return (f"finalized block {low} was read for its proof after finalized block {high} in the same call: the head "
-            "read went back: its announcements are listed with no proof")
+    return (f"finalized block {low} was read after finalized block {high} in the same call: the head read went "
+            "back: its announcements are listed with no proof")
+
+
+def _held_back(low, high):
+    return (f"finalized block {low} was read after finalized block {high} in the same call: the head read went "
+            "back: a receipt that shows an announced call's transfers is published within 600 blocks of its "
+            "announcement, or once it has left the chain")
 
 
 def test_a_head_read_at_600_blocks_then_at_599_proves_nothing_and_both_heights_are_said(tmp_path, monkeypatch,
@@ -4098,22 +4104,11 @@ def test_a_head_read_at_600_blocks_then_at_599_proves_nothing_and_both_heights_a
     from reliquary.ledger import receipts as rc
 
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
-    _, _, (_, older), (_, younger) = _two_announced(payer_journal, chain)
-    chain.head = older[1] + 100
-    rebuilt = po.rebuild_announcement_receipts(payer_journal, tmp_path / "r", published=set(), head=chain.head)
-    # The younger announcement's receipt is published first, the older one's second.
-    folder = tmp_path / "ordered"
-    folder.mkdir()
-    for path in rebuilt:
-        (announced,) = rc.announced_batches(json.loads(path.read_text()))
-        name = "a.json" if announced["announced_block"] == younger[1] else "b.json"
-        (folder / name).write_bytes(path.read_bytes())
-    paths = [folder / "a.json", folder / "b.json"]
-    assert all(path.exists() for path in paths)
+    paths, older, younger = _in_order(tmp_path, payer_journal, chain, ("younger", "older"))
     bucket = _published(monkeypatch)
     view = _view(chain)
     # The chain is read 600 blocks after the older announcement before the first receipt is written, and 599
-    # blocks after it from then on: before the second is written, and for the proofs.
+    # blocks after it from then on: before the second would be written, and for the proof.
     chain.head = older[1] + 600
 
     def went_back(stored):
@@ -4121,20 +4116,66 @@ def test_a_head_read_at_600_blocks_then_at_599_proves_nothing_and_both_heights_a
             chain.head = older[1] + 599
 
     bucket.after_put = went_back
-    results = asyncio.run(rc.publish(paths, execute=True, view=view))
-    assert [(r["action"], r["proof"]) for r in results] == [("written", "missing")] * 2
-    assert [r["detail"] for r in results] == [_went_back(older[1] + 599, older[1] + 600)] * 2
-    assert all("listed_block" not in r for r in results)
-    assert {line["listed_block"] for lines in _proofs(bucket).values() for line in lines} == {None}
-    # Nothing is executable: a head read at 599 after one read at 600 would have listed the older one in time.
+    first, second = asyncio.run(rc.publish(paths, execute=True, view=view))
+    # The older one's receipt is not written at a head below one already read: its transfers stay out of the
+    # bucket and of the index.
+    assert (second["action"], second["detail"]) == ("held", _held_back(older[1] + 599, older[1] + 600))
+    assert second["key"] not in bucket.objects and list(_proofs(bucket)) == [paths[0].name]
+    # The younger one's was written before the head went back; a head read below it proves nothing.
+    assert (first["action"], first["proof"], first["detail"]) == ("written", "missing",
+                                                                 _went_back(older[1] + 599, older[1] + 600))
+    assert "listed_block" not in first and _proofs(bucket)[paths[0].name][0]["listed_block"] is None
     assert asyncio.run(rc.published_announcements()) == set() and len(view.calls) == 3
-    # A later call reads the chain where it is: the older one's proof is late, the younger one's in time.
+    # A later call reads the chain where it is. The younger one's proof is in time. The older announcement is
+    # 600 blocks old with no receipt listing it: its receipt stays held, and a pass removes it.
     bucket.after_put = None
     chain.head = older[1] + 600
-    again = asyncio.run(rc.publish(paths, execute=True, view=view))
-    assert [(r["action"], r["proof"], r["listed_block"]) for r in again] == [
-        ("already_published", "in_time", older[1] + 600), ("already_published", "late", older[1] + 600)]
+    first, second = asyncio.run(rc.publish(paths, execute=True, view=view))
+    assert (first["action"], first["proof"], first["listed_block"]) == ("already_published", "in_time", older[1] + 600)
+    assert second["action"] == "held" and f"still stands at finalized block {older[1] + 600}" in second["detail"]
     assert asyncio.run(rc.published_announcements()) == {younger}
+
+
+@pytest.mark.parametrize("back", [10, 1, 0])
+def test_a_receipt_is_not_written_at_a_head_below_the_highest_one_read_in_the_call(tmp_path, monkeypatch,
+                                                                                   payer_journal, back):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    paths, older, younger = _in_order(tmp_path, payer_journal, chain, ("younger", "older"))
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+    chain.head = high = older[1] + 50
+    stored_as = []
+
+    def moved(stored):
+        if stored != rc.INDEX_KEY:
+            stored_as.append(stored)
+            chain.head = high - back
+
+    bucket.after_put = moved
+    first, second = asyncio.run(rc.publish(paths, execute=True, view=view))
+    if back:
+        # Read below the head read for the first receipt: held, with both heights; neither its bytes nor a
+        # line for it are written. The first one's proof is read below too, and is not written.
+        assert (second["action"], second["detail"]) == ("held", _held_back(high - back, high))
+        assert stored_as == [first["key"]] and second["key"] not in bucket.objects
+        assert list(_proofs(bucket)) == [paths[0].name]
+        assert (first["action"], first["proof"]) == ("written", "missing")
+        assert asyncio.run(rc.published_announcements()) == set() and len(view.calls) == 3
+        # A later call, the chain read where it is, publishes it and proves both.
+        bucket.after_put = None
+        chain.head = high + 5
+        first, second = asyncio.run(rc.publish(paths, execute=True, view=view))
+        assert (first["action"], first["proof"], first["listed_block"]) == ("already_published", "in_time", high + 5)
+        assert (second["action"], second["proof"], second["listed_block"]) == ("written", "in_time", high + 5)
+        assert second["key"] in bucket.objects
+    else:
+        # The same head as before: written, as ever.
+        assert [(r["action"], r["proof"], r["listed_block"]) for r in (first, second)] == [
+            ("written", "in_time", high)] * 2
+        assert len(stored_as) == 2 and len(view.calls) == 3
+    assert asyncio.run(rc.published_announcements()) == {older, younger}
 
 
 def _in_order(tmp_path, journal, chain, order):
