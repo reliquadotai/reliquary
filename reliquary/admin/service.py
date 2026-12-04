@@ -627,12 +627,16 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         from reliquary.validator.corpus_job_status import stored_job_counts
 
         known = job_id in final_jobs
+        # When this count began: it holds everything stored before then. A caller that is served the last
+        # counts (job_counts, past COUNTS_WAIT_SECONDS) reads from it how old they are.
+        counted_at = int(time.time())
         # Read before the listing: a job retired by then admits nothing the listing could miss.
         entries = await entries_naming(job_id)
         retired = bool(entries) and all(e.status == "retired" for e in entries)
         counts = await stored_job_counts(records, job_id, with_final=not known,
                                          verdict_passed=verdict_outcomes.setdefault(job_id, {}))
         counts["retired"] = retired
+        counts["counted_at"] = counted_at
         # Kept for good only once its tasks are retired: a job still admitting is only quiet for now (2026-11-12:
         # a 12 h network cut left an open order with every record settled; its 544-record counts were kept as
         # drained and final while it went on to 7,543, and its delivery waited on them).

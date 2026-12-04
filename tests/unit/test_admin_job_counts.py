@@ -57,6 +57,23 @@ def test_a_slow_count_answers_the_last_counts_and_lands_for_the_next_call(admin,
     assert counts["calls"] >= calls
 
 
+def test_the_counts_say_when_they_were_taken(admin, pins, counts):  # noqa: F811
+    """A caller that must act on fresh counts (the platform, before it ends a full job that stands still)
+    reads ``counted_at``: the last counts, served once the wait has passed, keep the time of their own count."""
+    assert admin("POST", "/admin/v1/jobs", _order()).status_code == 201
+    before = int(time.time())
+    first = _status(admin)
+    assert before <= first["counted_at"] <= int(time.time())
+    counts["answer"], counts["delay"] = _counts(9), 1.0
+    time.sleep(1.1)                                           # the next count begins a second later at least
+    stale = _status(admin)                                    # slow: the last counts, with their own time
+    assert (stale["verdicts"], stale["counted_at"]) == (4, first["counted_at"])
+    counts["delay"] = 0.0
+    time.sleep(1.2)
+    fresh = _status(admin)
+    assert fresh["verdicts"] == 9 and fresh["counted_at"] > first["counted_at"]
+
+
 def test_a_first_slow_count_is_awaited(admin, pins, counts):  # noqa: F811
     assert admin("POST", "/admin/v1/jobs", _order()).status_code == 201
     counts["answer"], counts["delay"] = _counts(7), 0.5
