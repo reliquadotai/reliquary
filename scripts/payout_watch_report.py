@@ -55,8 +55,9 @@ def body(watch: dict, code: int, run_url: str) -> str:
                       "collector's coldkey signs `Proxy.reject_announcement` (or removes the payer's proxy) before "
                       "then. See docs/runbooks/collector-payouts.md, \"The announcement watch\"."]
     elif code == 64:
-        lines += ["", "The watch did not run. With a payer, its receipts' address and its ceiling are set with it: "
-                      "PAYOUT_WATCH_PAYER, PAYOUT_WATCH_RECEIPTS_URL and PAYOUT_WATCH_MAX_OPEN, as "
+        lines += ["", "The watch did not run. With a payer, its receipts' address, its ceiling and the bucket key "
+                      "it recomputes the plan with are set with it: PAYOUT_WATCH_PAYER, PAYOUT_WATCH_RECEIPTS_URL, "
+                      "PAYOUT_WATCH_MAX_OPEN, PAYOUT_WATCH_R2_ACCOUNT_ID and the two PAYOUT_WATCH_R2_* secrets, as "
                       "docs/runbooks/collector-payouts.md, \"The announcement watch\", says."]
     lines += ["", f"<!-- payout-watch:{_digest(watch)} -->"]
     return "\n".join(lines)

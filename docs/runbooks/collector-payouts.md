@@ -184,7 +184,28 @@ An alert is:
 - an announcement still standing 1,800 blocks after its delay: the day's passes did not execute it, and any account may;
 - more alpha announced and open at once than `--max-open`;
 - any proxy of the collector's coldkey other than the payer's one `Transfer` proxy with at least 7,200 blocks of delay, and with no payer configured, any proxy at all;
-- a receipt that does not add up (`reliquary.ledger.verify`, without the chain).
+- a receipt that does not add up (`reliquary.ledger.verify`, without the chain);
+- with a payer, a published batch whose transfers are not what the J+2 rules owe, against a plan the watch recomputes itself (below);
+- with a payer, what is owed and in no batch six hours after it was due: an alert of its own, not a reason to reject anything.
+
+**The plan it recomputes** (`reliquary/ledger/plan_check.py`). With a payer, the watch reads the period archives and the task registry itself, with a bucket key that can only read them, and builds the obligations with the ledger's own code (`build_ledger`, at the frozen rate only, as the pass does). At an archive node (`--archive-network`), it reads each hotkey's owner at the end of its work period. From the receipts it takes only each batch's transfers, never what the payer wrote of its plan (`planned_transfers`, `plan_digest`). A transfer conforms when each obligation it names:
+
+1. is listed by the recomputed ledger;
+2. is on the collector rail from the rail's first period, its archive marked no other rail, its order not under contract;
+3. is valued at its frozen rate;
+4. is due by the time the batch can be executed;
+5. is owed to that coldkey (its hotkey's owner at the end of the period).
+
+The transfer itself must also:
+
+6. pay their sum to the rao;
+7. go neither to the subnet owner's coldkey nor to the collector's;
+8. pay each obligation once: in no other transfer, no other standing batch, no paid batch;
+9. name at least one obligation and a positive amount.
+
+Anything else is an alert naming the transfer, the obligation, both values, and the block before which to reject. Something owed and in no batch, six hours after it was due, is an alert too, and does not mean anything should be rejected. What the pass holds for a person (a hotkey with no owner then, the subnet owner's coldkey), or what waits under the floor, is a note. A plan that cannot be recomputed (bucket, registry, archive node) reports "CANNOT READ" and checks nothing; that run does not count as an observation.
+
+The archives and the registry say the conditions as they are now. An archive settled again, or a ceiling changed after an announcement, shows as a difference, which is what should happen. Per-order frozen conditions, kept for each period, are for the pass to write and the watch to read once they exist.
 
 **Where it runs.** `.github/workflows/payout-watch.yml`, hourly at minute 23, on GitHub's runners, only in this repository (not in a fork). It needs no secret: a public node, the public receipts, and the workflow's own token to write issues. The collector's addresses are the pinned constants. Its actions are pinned by commit, and its dependencies by hash (`scripts/payout_watch_requirements.txt`, installed with `--require-hashes --no-deps --only-binary :all:`); it runs from the checkout with no build step: what reports "clear" is what was reviewed. A new `bittensor` in `pyproject.toml` needs that file regenerated (the command is in its header; a unit test checks the two agree).
 
@@ -192,10 +213,10 @@ With no repository variable set it runs with no payer. Once the payer exists, th
 
 1. the payer's key holds TAO (an account that does not exist cannot be read);
 2. the receipts' index is published (`publish --execute`);
-3. `PAYOUT_WATCH_PAYER`, `PAYOUT_WATCH_RECEIPTS_URL` and `PAYOUT_WATCH_MAX_OPEN` are set (Settings > Secrets and variables > Actions > Variables), then the watch is run once by hand (`gh workflow run payout-watch.yml`) and reads clear;
+3. `PAYOUT_WATCH_PAYER`, `PAYOUT_WATCH_RECEIPTS_URL`, `PAYOUT_WATCH_MAX_OPEN` and `PAYOUT_WATCH_R2_ACCOUNT_ID` are set (Settings > Secrets and variables > Actions > Variables), with the secrets `PAYOUT_WATCH_R2_ACCESS_KEY_ID` and `PAYOUT_WATCH_R2_SECRET_ACCESS_KEY`. These are a bucket key that can only `GET` and `LIST` `reliquary/corpus-periods/` and `GET` `reliquary/tasks/registry.json`, distinct from the pass's own key. Then the watch is run once by hand (`gh workflow run payout-watch.yml`) and reads clear;
 4. the collector's coldkey adds the payer's proxy.
 
-The payer set without the other two is refused: the run fails with "MISCONFIGURED" in the issue. A proxy added before step 3 is an alert, as any proxy is with no payer.
+The payer set without its receipts or its ceiling is refused: the run fails with "MISCONFIGURED" in the issue. Without the bucket key, the plan cannot be recomputed: "CANNOT READ". A proxy added before step 3 is an alert, as any proxy is with no payer.
 
 **Where the alert goes.** One open issue labelled `payout-watch` (`scripts/payout_watch_report.py`): opened at the first alert, commented when what it says changes, and once with "Clear" when nothing is wrong again; a person closes it. While something is wrong every run fails, and GitHub notifies as for any failed run. Who receives it is GitHub's notification settings: the repository's watchers, and for a scheduled run the account that last changed its schedule. The subnet owner decides who must watch; a chat webhook would need a secret, and is not set up.
 
@@ -203,7 +224,7 @@ The payer set without the other two is refused: the run fails with "MISCONFIGURE
 
 **What it does not cover.**
 
-- It checks that what is announced is what is published, not that the published plan is right: the obligations, rates and miners behind a batch are the J+2 rules', checked by whoever recomputes them from the public archives.
+- It recomputes the plan with the ledger's own code: an error in that code, which the pass shares, gets through, and only a recomputation by other code would catch it. That the archives say what the work was is for the settler and the audits.
 - It reads one node. A node that hides an announcement hides it from the watch.
 - It runs when GitHub runs it. A schedule can be late by minutes, sometimes more; the delay leaves about 23 runs before an announcement can be executed. A second workflow, `.github/workflows/payout-watch-heartbeat.yml` (`scripts/payout_watch_heartbeat.py`), reports in the same issue when no run of the watch has made a complete observation and written its report for three hours, or for three finished runs in a row: the watch disabled by hand or stopped by GitHub, a stuck run, or runs that do not observe completely (a failed checkout or install, a crash, a run out of time, a read left incomplete, a report not written). It counts a run by its `Observed` step, timed when that step ends, which runs only once the watch has read the chain's head and all the rest and the issue says what it must; a run red with an anomaly found counts, a run that read only part of what it had to does not. Only runs on `main` count: a run started by hand from another branch runs other code, and is neither an observation nor a miss. Runs are ordered by when their last attempt ended, so an old run re-run now is placed now. The step is named `Observed: collector <SS58> payer <SS58 or none> block <finalized head>`: with the run's branch and the step's end time, read from the run's jobs with no secret, it is what a guard in the payout pass can require before any new announcement (a complete observation on `main`, less than three hours old, of the collector and payer it is configured with). A crash of the watch itself is reported as "CANNOT READ", not as an alert. Run the watch once by hand right after the merge, or the heartbeat's first look may find no run yet.
 - Out of its reach: GitHub Actions not running at all, where both workflows are silent; and the repository's issues that cannot be written (issues turned off, the token without `issues: write`), where both runs only fail, red, with no issue. Proposed, not built: the payer's pass would refuse to announce when the watch's last run, read from GitHub's public API with no token, is older than a few hours; that way, no watch means no new announcement.
