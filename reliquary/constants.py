@@ -815,7 +815,8 @@ PAYOUT_HOTKEY, PAYOUT_TIERS = payout_settings(PAYOUT_HOTKEY, PAYOUT_TIERS)
 # FIXED_SHARE_ACTIVATION_BLOCK, a block set by a release at least two tempos ahead. None: off, the weights are
 # exactly what they were.
 FIXED_SHARE = 0.10
-FIXED_SHARE_ACTIVATION_BLOCK: int | None = None
+# On from block 9,645,900 (set 2026-12-04 at block 9,645,453: about 1.5 h ahead).
+FIXED_SHARE_ACTIVATION_BLOCK: int | None = 9_645_900
 
 
 def fixed_share_at(activation_block: int | None, epoch_block: int | None, share: float = FIXED_SHARE) -> float:
