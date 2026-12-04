@@ -272,6 +272,94 @@ def test_the_rate_is_the_ceiling_the_archive_was_paid_under_and_nothing_else_by_
         150.0, ob.RATE_FROZEN_LATEST)
 
 
+def test_an_archive_at_the_ceilings_output_price_and_another_input_price_is_not_valued_under_it():
+    IN = PRICE / 4
+    both = ob.Ceiling(miner_alpha_per_period=150.0, max_price_pool_share_per_token=PRICE,
+                      max_price_input_pool_share_per_token=IN, pricing=ob.PRICING_FIXED)
+    output_only = ob.Ceiling(miner_alpha_per_period=150.0, max_price_pool_share_per_token=PRICE,
+                             pricing=ob.PRICING_FIXED)
+    frozen = ob.RatePolicy()
+
+    def doc(**prices):
+        return _doc({"5A": 0.02}, price=PRICE, **prices)
+
+    # Both prices are the ceiling's: valued at its frozen rate, and it is named.
+    assert ob.valued_under(doc(max_price_input_per_token=IN), [both], frozen) == (150.0, ob.RATE_FROZEN, both)
+    assert ob.valued_under(doc(), [output_only], frozen) == (150.0, ob.RATE_FROZEN, output_only)
+    # Only the input price changes: the same output price, and the archive was not settled under this ceiling.
+    for archive, ceiling in ((doc(max_price_input_per_token=IN * 2), both),      # another input price
+                             (doc(), both),                                      # none, where the ceiling has one
+                             (doc(max_price_input_per_token=IN), output_only),   # one, where the ceiling has none
+                             (doc(max_price_input_per_token="a lot"), both),
+                             (doc(max_price_input_per_token=0.0), output_only)):
+        assert not ob.settled_under(archive, ceiling)
+        assert ob.valued_under(archive, [ceiling], frozen) == (None, "unvalued", None)
+        # A fallback, where one is allowed, says it is one: never ``frozen``.
+        assert ob.valued_under(archive, [ceiling], ob.RatePolicy(fallbacks=("latest",))) == (
+            150.0, ob.RATE_FROZEN_LATEST, ceiling)
+    # The output price still counts, whatever the input price.
+    assert not ob.settled_under(_doc({}, price=PRICE * 2, max_price_input_per_token=IN), both)
+    assert not ob.settled_under(_doc({}, price=None), output_only)
+    # Among several ceilings, the one whose two prices the archive records, not the latest at its output price.
+    older = ob.Ceiling(miner_alpha_per_period=140.0, max_price_pool_share_per_token=PRICE, set_at=1.0,
+                       max_price_input_pool_share_per_token=IN, pricing=ob.PRICING_FIXED)
+    newer = ob.Ceiling(miner_alpha_per_period=150.0, max_price_pool_share_per_token=PRICE, set_at=2.0,
+                       max_price_input_pool_share_per_token=IN * 2, pricing=ob.PRICING_FIXED)
+    assert ob.valued_under(doc(max_price_input_per_token=IN), [older, newer], frozen) == (140.0, ob.RATE_FROZEN, older)
+    assert ob.valued_under(doc(max_price_input_per_token=IN * 2), [older, newer], frozen)[2] is newer
+    assert ob.valued_under(doc(max_price_input_per_token=IN * 3), [older, newer], frozen) == (None, "unvalued", None)
+    # The ledger owes nothing for such an archive, and says why.
+    ledger = _ledger([_ref(doc(max_price_input_per_token=IN * 2))], ceilings={TASK: [both]})
+    assert ledger.obligations == () and [a["kind"] for a in ledger.anomalies] == ["unvalued"]
+    assert "output and input" in ledger.anomalies[0]["detail"]
+    (owed,) = _ledger([_ref(doc(max_price_input_per_token=IN))], ceilings={TASK: [both]}).obligations
+    assert owed.rate_source == ob.RATE_FROZEN and owed.price_ceiling is both
+
+
+def test_an_auction_period_records_no_input_price_and_is_valued_under_its_auctions_ceiling():
+    IN = PRICE / 4
+    auction = ob.Ceiling(miner_alpha_per_period=150.0, max_price_pool_share_per_token=PRICE,
+                         max_price_input_pool_share_per_token=IN, pricing=ob.PRICING_AUCTION)
+    frozen = ob.RatePolicy()
+    # A job priced by auction never prices prompt tokens: its archives record no input price.
+    assert ob.valued_under(_doc({}, price=PRICE), [auction], frozen) == (150.0, ob.RATE_FROZEN, auction)
+    # One that records an input price records the ceiling's, or was not settled under it.
+    assert ob.valued_under(_doc({}, price=PRICE, max_price_input_per_token=IN), [auction], frozen)[2] is auction
+    assert ob.valued_under(_doc({}, price=PRICE, max_price_input_per_token=IN * 2), [auction], frozen) == (
+        None, "unvalued", None)
+    # Pricing not known for sure (a ceiling read with no pricing) is not an auction's.
+    unknown = ob.Ceiling(miner_alpha_per_period=150.0, max_price_pool_share_per_token=PRICE,
+                         max_price_input_pool_share_per_token=IN)
+    assert ob.valued_under(_doc({}, price=PRICE), [unknown], frozen) == (None, "unvalued", None)
+
+
+def test_each_obligation_names_the_ceiling_whose_rate_values_it():
+    older = ob.Ceiling(miner_alpha_per_period=140.0, max_price_pool_share_per_token=PRICE / 2, set_at=1.0)
+    newer = ob.Ceiling(miner_alpha_per_period=150.0, max_price_pool_share_per_token=PRICE, set_at=2.0)
+    both, frozen = [older, newer], ob.RatePolicy()
+    assert ob.valued_under(_doc({}, price=PRICE / 2), both, frozen) == (140.0, ob.RATE_FROZEN, older)
+    assert ob.valued_under(_doc({}, price=PRICE), both, frozen) == (150.0, ob.RATE_FROZEN, newer)
+    assert ob.valued_under(_doc({}, price=PRICE * 3), both, frozen) == (None, "unvalued", None)
+    # The fallback's rate is the latest ceiling's, and names it; a rate given or read on the chain is no ceiling's.
+    assert ob.valued_under(_doc({}, price=PRICE * 3), both, ob.RatePolicy(fallbacks=("latest",))) == (
+        150.0, ob.RATE_FROZEN_LATEST, newer)
+    for policy in (ob.RatePolicy(mode=ob.RATE_FIXED, alpha_per_period=100.0),
+                   ob.RatePolicy(mode=ob.RATE_CHAIN, alpha_per_period=100.0),
+                   ob.RatePolicy(alpha_per_period=100.0, fallbacks=("chain",))):
+        rate, source, ceiling = ob.valued_under(_doc({}, price=PRICE * 3), both, policy)
+        assert (rate, ceiling) == (100.0, None) and source in (ob.RATE_FIXED, ob.RATE_CHAIN)
+    # Each obligation carries it, and says it: the terms a payout is made under, beside its amount.
+    refs = [_ref(_doc({"5A": 0.02, "5B": 0.01}, price=PRICE)),
+            _ref(_doc({"5A": 0.01}, price=PRICE / 2), work=WORK + 1, entry=WORK + 2)]
+    by_period = {o.work_period: o for o in _ledger(refs, ceilings={TASK: both}).obligations}
+    assert by_period[WORK].price_ceiling == newer and by_period[WORK + 1].price_ceiling == older
+    assert by_period[WORK].to_dict()["price_ceiling"] == newer.to_dict()
+    assert by_period[WORK + 1].to_dict()["price_ceiling"]["miner_alpha_per_period"] == 140.0
+    assert all(o.alpha_per_share == o.price_ceiling.miner_alpha_per_period for o in by_period.values())
+    given = _ledger(refs[:1], rates=ob.RatePolicy(mode=ob.RATE_FIXED, alpha_per_period=100.0)).obligations[0]
+    assert given.price_ceiling is None and given.to_dict()["price_ceiling"] is None
+
+
 def test_a_re_priced_order_leaves_its_earlier_archives_unvalued_not_revalued():
     repriced = ob.Ceiling(miner_alpha_per_period=4.8, max_price_pool_share_per_token=PRICE * 7)
     strict = ob.build_ledger([_ref(_doc({"5A": 0.01}))], ceilings={TASK: [repriced]})
