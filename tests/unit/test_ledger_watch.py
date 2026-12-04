@@ -304,14 +304,17 @@ def _argv(**changes):
     return [part for name, value in values.items() if value is not None for part in (name, value)]
 
 
-@pytest.mark.parametrize("result, code", [
-    (w.Watch(head=1), w.EXIT_OK),
-    (w.Watch(head=1, alerts=["x"]), w.EXIT_ALERT),
-    (w.Watch(unread=["y"]), w.EXIT_UNREAD),
-    # Something found wrong is said first, whatever else could not be read.
-    (w.Watch(alerts=["x"], unread=["y"]), w.EXIT_ALERT),
+@pytest.mark.parametrize("result, code, complete", [
+    (w.Watch(head=1), w.EXIT_OK, True),
+    (w.Watch(head=1, alerts=["x"]), w.EXIT_ALERT, True),
+    (w.Watch(unread=["y"]), w.EXIT_UNREAD, False),
+    # The head read, not the rest: an incomplete observation.
+    (w.Watch(head=1, unread=["y"]), w.EXIT_UNREAD, False),
+    # Something found wrong is said first, whatever else could not be read; still incomplete.
+    (w.Watch(alerts=["x"], unread=["y"]), w.EXIT_ALERT, False),
+    (w.Watch(head=1, alerts=["x"], unread=["y"]), w.EXIT_ALERT, False),
 ])
-def test_the_command_exits_with_what_it_found(result, code, capsys):
+def test_the_command_exits_with_what_it_found(result, code, complete, capsys):
     async def run(args):
         assert (args.payer, args.network, args.netuid, args.max_open) == (ADDRESSES[0], "finney", 81, 50.0)
         return result
@@ -319,6 +322,8 @@ def test_the_command_exits_with_what_it_found(result, code, capsys):
     assert w.main([*_argv(), "--json"], run=run) == code
     printed = json.loads(capsys.readouterr().out)
     assert printed["code"] == code and printed["ok"] == (code == w.EXIT_OK)
+    # What the report counts as an observation, read from what the command prints (the heartbeat's input).
+    assert _report().complete(printed, code) is complete
 
 
 @pytest.mark.parametrize("changes", [
@@ -430,8 +435,14 @@ def test_a_run_whose_watch_printed_nothing_cannot_read_whatever_its_code(code, t
 
 
 @pytest.mark.parametrize("result, code, observed", [
+    # A complete observation, whatever it found.
     ({"head": 12}, "0", "true"),
     ({"head": 12, "alerts": ["the payer holds 2 proxies"]}, "1", "true"),
+    # Incomplete: the head read, not the rest. Reported, never counted as an observation.
+    ({"head": 12, "unread": ["the chain could not be read (the payer's announcements): timeout"]}, "2", "false"),
+    ({"head": 12, "unread": ["the receipts' index could not be read: HTTP 404"]}, "2", "false"),
+    ({"head": 12, "alerts": ["the payer holds 2 proxies"], "unread": ["the receipts' index could not be read: HTTP 404"]},
+     "1", "false"),
     ({"head": None, "unread": ["the chain could not be read (head): timeout"]}, "2", "false"),
     ({"head": None, "alerts": ["the watch is not configured to run: --max-open is required"]}, "64", "false"),
 ])

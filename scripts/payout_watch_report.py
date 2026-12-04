@@ -11,8 +11,10 @@ the alerts:
 A run that printed no result (an install that failed, a crash before the watch printed) is "cannot read",
 whatever its exit code: a crash exits 1, and is not an alert the watch found. The script exits 0 once the issue says
 what it must, and 1 only when it cannot write it: the workflow fails the run in a later step while something is
-wrong. Under GitHub Actions it also writes ``observed=true`` to the step's outputs when the watch read the chain's
-head and the issue is written: the ``Observed`` step the heartbeat counts (scripts/payout_watch_heartbeat.py).
+wrong. Under GitHub Actions it also writes ``observed=true`` to the step's outputs once the issue is written, and only
+for a complete observation: the watch read the chain's head and everything it had to read (code 0, or 1 with an
+anomaly found), nothing left unread. That is the ``Observed`` step the heartbeat counts
+(scripts/payout_watch_heartbeat.py); an incomplete read, a refusal to run or no result never counts.
 
 ``python scripts/payout_watch_report.py <watch.json> <exit code> <run url>``
 """
@@ -75,6 +77,12 @@ def plan(watch: dict, code: int, run_url: str, issue: dict | None) -> list[tuple
     return [("comment", issue["number"], text)]
 
 
+def complete(watch: dict, code: int) -> bool:
+    """Whether a run observed everything it had to: the chain's head, and nothing left unread. An anomaly found counts
+    (code 1); an incomplete read (2, or 1 with something unread), a refusal to run (64) or no result does not."""
+    return code in (0, 1) and watch.get("head") is not None and not watch.get("unread")
+
+
 def _gh(*args: str) -> str:
     return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
 
@@ -104,7 +112,7 @@ def main(argv: list[str]) -> int:
     # Written only once the issue says what it must: what the heartbeat counts as a run that watched.
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
-            outputs.write(f"observed={'true' if watch.get('head') is not None else 'false'}\n")
+            outputs.write(f"observed={'true' if complete(watch, code) else 'false'}\n")
     return 0
 
 
