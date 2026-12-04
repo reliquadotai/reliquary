@@ -49,7 +49,10 @@ the figure, and read back afterwards.
 - **Bounded amounts.** A batch is at most `MAX_PER_BATCH`. The batches
   announced within a day of blocks (7,200) total at most `MAX_PER_DAY`. A
   batch counts from the moment it is recorded, before its announcement is
-  signed, until its removal is signed or it is closed. Both ceilings also
+  signed, for 7,200 blocks, withdrawn or not: a removal signed may never be
+  sent, and any account may execute a matured announcement. A batch closed
+  because the chain no longer lists it stops counting; with a delay of at
+  least 7,200 blocks it cannot have been executed inside its day. Both ceilings also
   bound executions: lowering one below a batch already announced stops that
   batch, which can still be removed.
 - **Never executed once withdrawn.** The removal of a batch is recorded before
@@ -135,7 +138,7 @@ at most nine decimals. A malformed value stops the service at start.
 | `MAX_PER_DAY` | Ceiling of the batches announced over a day of blocks | `0`: no transfer is signed |
 | `MAX_PER_BATCH` | Ceiling of one batch | `MAX_PER_DAY` |
 | `MAX_TRANSFERS` | Transfers in one batch, 1 to 28 | `16` |
-| `MIN_DELAY_BLOCKS` | Least delay of the payer's proxy | `7200` |
+| `MIN_DELAY_BLOCKS` | Least delay of the payer's proxy, never under 7,200 (the ceiling's window) | `7200` |
 
 `BT_NETWORK`, `BT_WALLET_PATH` and `BT_WALLET_NAME` are read as by the signer.
 
@@ -167,7 +170,7 @@ its state:
 | --- | --- |
 | `recorded` | Written, about to be signed. It counts against the ceiling. |
 | `signed` | Its announcement was signed. It counts, and may be executed. |
-| `withdrawn` | Its removal was signed. It no longer counts and is never executed. |
+| `withdrawn` | Its removal was signed. This signer never executes it; it still counts until its day is over, since a removal signed is not a removal sent and anyone may execute a matured announcement. |
 | `unsigned` | Nothing was signed for it. It does not count. |
 | `closed` | The same call was announced again after this one could no longer land. It does not count and is never executed. |
 
@@ -183,7 +186,7 @@ themselves. The hash and the transfers are the service's own composition.
 | --- | --- |
 | `payout_operation_disabled` | The service's `MODE`. |
 | `netuid_denied`, `destination_denied`, `too_many_transfers` | The command's collector, subnet and `--batch-size` against the service's settings. |
-| `batch_ceiling_exceeded`, `day_ceiling_exceeded` | The plan against `MAX_PER_BATCH` and `MAX_PER_DAY`. The day's room comes back 7,200 blocks after an announcement, or when it is withdrawn. |
+| `batch_ceiling_exceeded`, `day_ceiling_exceeded` | The plan against `MAX_PER_BATCH` and `MAX_PER_DAY`. The day's room comes back 7,200 blocks after an announcement, withdrawn or not. |
 | `payer_proxy_not_as_required` | The collector's proxies on the chain: the payer holds one, of type `Transfer`, with the delay, and no other. |
 | `already_announced` | The chain lists this call for the payer: it is executed or removed, not announced again. |
 | `announcement_in_flight` | An earlier announcement of this call may still be included: ask again once its era is over. |

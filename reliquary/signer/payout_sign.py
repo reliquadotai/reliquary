@@ -95,6 +95,10 @@ class PayoutSignConfig:
     max_transfers: int
     mode: str = "live"
 
+    def __post_init__(self) -> None:
+        if self.min_delay_blocks < DAY_BLOCKS:
+            raise ValueError(f"min_delay_blocks is at least the ceiling's window, {DAY_BLOCKS} blocks")
+
     def public(self) -> dict:
         return {
             "mode": self.mode,
@@ -170,7 +174,9 @@ def payout_sign_config_from_env(env: Mapping[str, str]) -> PayoutSignConfig | No
         collector_hotkey=collector_hotkey,
         payer=payer,
         key_name=key_name,
-        min_delay_blocks=number("MIN_DELAY_BLOCKS", str(DAY_BLOCKS), 1, 10 * DAY_BLOCKS),
+        # Never under the ceiling's window: an announcement the chain no longer lists, recorded
+        # inside the window, can then only have never landed or been removed, not executed.
+        min_delay_blocks=number("MIN_DELAY_BLOCKS", str(DAY_BLOCKS), DAY_BLOCKS, 10 * DAY_BLOCKS),
         max_per_day_rao=max_per_day,
         max_per_batch_rao=max_per_batch,
         max_transfers=number("MAX_TRANSFERS", "16", 1, MAX_PAYOUT_TRANSFERS),

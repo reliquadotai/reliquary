@@ -437,7 +437,7 @@ class SignerJournal:
     def _payout_window_used(self, after_block: int, *, besides: int | None = None) -> int:
         rows = self._connection.execute(
             "SELECT announcement_id, total_rao FROM payout_announcements "
-            "WHERE state IN ('recorded', 'signed') AND block_number > ?",
+            "WHERE state IN ('recorded', 'signed', 'withdrawn') AND block_number > ?",
             (int(after_block),),
         ).fetchall()
         return sum(int(row[1]) for row in rows if besides is None or int(row[0]) != besides)
@@ -567,7 +567,9 @@ class SignerJournal:
         """Mark every announcement of this call withdrawn, before its removal is signed.
 
         Returns how many rows name the call, withdrawn already or not: 0 is a call this signer
-        never announced. A withdrawn announcement is never executed and no longer counts.
+        never announced. A withdrawn announcement is never executed by this signer, but it keeps
+        counting for its day: its removal may never be sent, and once the delay has passed any
+        account may execute an announcement still on the chain.
         """
         with self._lock:
             self._connection.execute(
@@ -583,7 +585,8 @@ class SignerJournal:
         return int(row[0])
 
     def payout_window_used_rao(self, *, after_block: int) -> int:
-        """Alpha-rao of the announcements recorded after ``after_block`` and not withdrawn."""
+        """Alpha-rao of the announcements recorded after ``after_block`` that may be on the chain:
+        recorded, signed, or withdrawn (a removal signed is not a removal sent)."""
         with self._lock:
             return self._payout_window_used(int(after_block))
 
