@@ -1252,3 +1252,43 @@ def test_two_receipts_that_attribute_one_announcements_transfers_differently_blo
             same["batches"][0]["state"] = state
         result = case.watch(receipts={**case.receipts, again: same}, late_seconds=0)
         assert result.verdict() == "allowed" and not result.alerts, result.alerts
+
+
+@pytest.mark.parametrize("after", ["executed", "withdrawn"])
+def test_receipts_that_disagree_on_an_announcement_gone_from_the_chain_still_block(payer_journal, after):
+    # Its announcement no longer stands, executed or withdrawn, and two receipts of it name the obligations of its
+    # transfers differently: what was paid is not said once. The watch once compared only standing announcements,
+    # and said "allowed".
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    if after == "executed":
+        receipts, done = case.execute(payer_journal)
+        assert not case.chain.announcements
+        # Executed and published the same way twice: one claim, nothing said.
+        assert case.watch(receipts=receipts).verdict() == "allowed"
+    else:
+        receipts, done = dict(case.receipts), case.batch
+        case.chain.announcements, case.chain.head = [], case.chain.head + w.GRACE_BLOCKS
+    divergent = copy.deepcopy(receipts[key])
+    first, second = divergent["batches"][0]["transfers"][:2]
+    first["obligation_ids"], second["obligation_ids"] = second["obligation_ids"], first["obligation_ids"]
+    again = key.replace("announce.json", "announce-again.json")
+    for later in (60, -60):
+        divergent["as_of"] = receipts[key]["as_of"] + later
+        result = case.watch(receipts={**receipts, again: divergent}, late_seconds=0)
+        assert result.verdict() == "blocked (receipts)", result.alerts
+        said = _one(result.alerts, "different sets of transfers and obligations")
+        assert f"announcement {done['announcement']['call_hash']}" in said
+        assert f"none of the {len(case.ids)} obligation(s) they name counts as covered or paid" in said
+        # Counted neither paid nor covered: owed again, late.
+        owed = result.alerts + result.notes
+        assert all(any(oid in text and ("owed and in no batch" in text or "not paid" in text) for text in owed)
+                   for oid in case.ids), owed
+    # One call announced at another block is another announcement: a receipt that names other obligations for it there
+    # is not a second claim on this one.
+    elsewhere = copy.deepcopy(divergent)
+    elsewhere["as_of"] = receipts[key]["as_of"] + 60
+    for batch in elsewhere["batches"]:
+        batch["announcement"]["announced_block"] += 1
+    result = case.watch(receipts={**receipts, again: elsewhere}, late_seconds=0)
+    assert not [text for text in result.alerts if "different sets of transfers and obligations" in text], result.alerts

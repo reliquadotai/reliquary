@@ -164,6 +164,17 @@ def _says(batch: Mapping) -> tuple:
                  if isinstance(t, Mapping) else repr(t) for t in batch.get("transfers") or [])
 
 
+def published_claims(published: Mapping[str, Sequence[Mapping]]) -> dict[tuple[str, object], dict[tuple, dict]]:
+    """Every announcement the receipts publish, by its call hash and block, with each distinct claim on it once
+    (``_says``): standing, withdrawn or executed, a receipt that says the same as another is the same claim."""
+    found: dict[tuple[str, object], dict[tuple, dict]] = {}
+    for call_hash, batches in published.items():
+        for batch in batches:
+            block = (batch.get("announcement") or {}).get("announced_block")
+            found.setdefault((call_hash, block), {}).setdefault(_says(batch), batch)
+    return found
+
+
 def _transfers(batch: Mapping) -> list[tuple[str, int]] | None:
     """A published batch's transfers as ``(coldkey, alpha-rao)``; None when one is not readable."""
     transfers = []
@@ -238,8 +249,20 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
     # What the standing batches name, each by its call: an obligation named by two is paid twice.
     standing = {str(a.get("call_hash") or "").lower() for a in announcements if a.get("real") == collector_coldkey}
     named: dict[str, set[str]] = {}
-    # Obligations that receipts of one announcement attribute differently: none of them counts as covered.
+    # Receipts that publish different claims on one announcement, whether it still stands, was withdrawn or was
+    # executed: one execution pays one call, so neither says what was paid. Blocking until a receipt is corrected, at
+    # every pass; none of the obligations they name counts as covered or paid when what is owed is checked (a standing
+    # batch that names one an execution paid is still said to pay it again).
     contested: set[str] = set()
+    for (call_hash, block), claims in sorted(published_claims(published or {}).items(), key=str):
+        if len(claims) > 1:
+            disputed = {oid for batch in claims.values() for oid in named_obligations(batch)}
+            contested |= disputed
+            shown = "; ".join(f"batch {b.get('batch_id')} of {b['_receipt']}" for b in claims.values())
+            watch.alert(f"announcement {call_hash} (block {block}): its receipts publish {len(claims)} different sets "
+                        f"of transfers and obligations for it ({shown}). One execution pays one call: none of the "
+                        f"{len(disputed)} obligation(s) they name counts as covered or paid until a receipt is "
+                        "corrected", RECEIPTS)
     for call_hash in standing:
         for batch in (published or {}).get(call_hash) or []:
             for oid in named_obligations(batch):
@@ -289,19 +312,10 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
             watch.alert(f"{name}, batch {batch.get('batch_id')} of {batch['_receipt']}: the receipts publish this call "
                         f"as announced at block(s) {blocks}, not at {height}: an announcement of it no receipt names",
                         UNKNOWN_ANNOUNCEMENT)
-        # Every receipt of this announcement, each distinct claim once: published again, or with a later state, a
-        # receipt says the same transfers and obligations. Two that do not are two claims on one call: each is
-        # reconciled, and the obligations they name stay owed until a receipt is corrected.
+        # Every distinct claim of this announcement's receipts is reconciled (two that differ were said above).
         claims: dict[tuple, dict] = {}
         for batch in same_block or batches[-1:]:
             claims.setdefault(_says(batch), batch)
-        if len(claims) > 1:
-            disputed = {oid for batch in claims.values() for oid in named_obligations(batch)}
-            contested |= disputed
-            shown = "; ".join(f"batch {b.get('batch_id')} of {b['_receipt']}" for b in claims.values())
-            watch.alert(f"{name}: its receipts publish {len(claims)} different sets of transfers and obligations for "
-                        f"it ({shown}). One execution pays one call: none of the {len(disputed)} obligation(s) they "
-                        "name counts as covered until a receipt is corrected", RECEIPTS)
         delay, opened, late_said = proxy_delay, None, False
         for batch in claims.values():
             label = f"{name}, batch {batch.get('batch_id')} of {batch['_receipt']}"
@@ -344,7 +358,7 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
                 watch.notes.append(f"{label}: published as {batch.get('state')!r}")
         watch.open_rao += opened or 0
     if plan is not None and receipts is not None:
-        late_alerts, late_notes = late(plan, covered=set(plan.paid) | (set(named) - contested),
+        late_alerts, late_notes = late(plan, covered=(set(plan.paid) | set(named)) - contested,
                                        late_seconds=late_seconds)
         # The paid batches' reconciliation blocks; a debt late alone does not: the pass may announce what settles it.
         for text in plan.alerts:
