@@ -91,6 +91,16 @@ jobs:
       - name: ${{ steps.report.outputs.observed_name || 'Observed' }}
         if: ${{ always() && steps.report.outcome == 'success' && steps.report.outputs.observed == 'true' }}
         run: echo "the watch observed the chain completely and its report is written"
+      # What that observation leaves the payout pass free to do, readable without a token beside it:
+      # "New announcements: allowed", or "New announcements: blocked (<classes>)" with what blocks it (an unexpected
+      # proxy, an unknown or duplicated announcement, a reconciliation, the open ceiling, the receipts). Named by the
+      # report (scripts/payout_watch_report.py, verdict_name) and only beside the Observed step: without it, the pass
+      # announces nothing. A debt late alone does not block: the pass may announce what settles it.
+      - name: ${{ steps.report.outputs.verdict_name || 'New announcements' }}
+        if: >-
+          ${{ always() && steps.report.outcome == 'success' && steps.report.outputs.observed == 'true'
+          && steps.report.outputs.verdict_name != '' }}
+        run: echo "what the payout pass may announce next, from this observation"
       # Red while something is wrong, so GitHub notifies as for any failed run.
       - name: Fail while something is wrong
         if: ${{ always() && steps.watch.outputs.code != '0' }}

@@ -233,6 +233,17 @@ Without a payer, settings 2 to 4 are not read. Until step 5, a payer's proxy alr
 
 **Saying no** is not the watch's: until the delay has passed, the collector's coldkey signs `Proxy.reject_announcement(payer, call_hash)`, or removes the payer's proxy (`Proxy.remove_proxy`). Both are a person's gesture with the collector's key.
 
+**What it leaves the pass free to announce.** Beside its `Observed` step, a run that observed completely has a second step, named by the report: `New announcements: allowed`, or `New announcements: blocked (<classes>)` with the classes of what blocks the payout pass from announcing new batches, sorted, each once (`scripts/payout_watch_report.py`, `verdict_name`; `reliquary/ledger/watch.py`, `BLOCKING_CLASSES`):
+
+- `unexpected proxy`: any proxy of the collector's coldkey but the payer's one `Transfer` proxy with its delay, or any proxy at all before the payer is set;
+- `duplicate announcement`: one call announced more than once;
+- `unknown announcement`: an announcement for another account, one no receipt names once the grace is over, or one the receipts place at another block;
+- `reconciliation`: a standing batch whose transfers the recomputed plan does not bear out, whose transfers cannot be read or do not compose to its announced hash, and any paid batch the chain or the plan does not bear out;
+- `open cap`: more alpha announced and open at once than `PAYOUT_WATCH_MAX_OPEN`;
+- `receipts`: receipts that disagree with themselves or with their index.
+
+A debt late alone, and a batch every check bore out that is only late in its execution, are alerts that do not block: the pass may announce what settles them. The run stays red for any alert; what the pass reads is this step, never the run's conclusion. A run with no complete observation has neither step, and a result whose alerts the watch did not classify gets no verdict step: either way, the pass announces nothing.
+
 **What it does not cover.**
 
 - It recomputes the plan with the ledger's own code: an error in that code, which the pass shares, gets through, and only a recomputation by other code would catch it. That the archives say what the work was is for the settler and the audits.

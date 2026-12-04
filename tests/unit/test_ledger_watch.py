@@ -185,6 +185,96 @@ def test_a_plan_that_cannot_be_read_is_reported_never_silent(payer_journal, publ
     assert result.announcements == 1 and any(standing["call_hash"] in n for n in result.notes)
 
 
+# --- what an observation leaves the payer's pass free to announce ----------------------------------------------------
+
+def _alerts_of_each_kind():
+    """Each change to a standing, published batch, with the verdict the watch gives the payer's pass."""
+    def proxies(*held):
+        def change(chain, index, receipts, standing, owed):
+            chain.proxies = list(held)
+        return change
+
+    def listed_twice(chain, index, receipts, standing, owed):
+        chain.announcements.append(dict(standing))
+
+    def for_another_account(chain, index, receipts, standing, owed):
+        chain.announcements = [{**standing, "real": "5SomeoneElse"}]
+
+    def in_no_receipt(chain, index, receipts, standing, owed):
+        chain.announcements.append({"real": COLLECTOR, "call_hash": "0x" + "ab" * 32, "height": chain.head})
+        chain.head += w.GRACE_BLOCKS
+
+    def at_another_block(chain, index, receipts, standing, owed):
+        standing["height"] += 1
+        chain.head = standing["height"] + w.GRACE_BLOCKS
+
+    def recipients_swapped(chain, index, receipts, standing, owed):
+        (receipt,) = receipts.values()
+        first, second = next(b for b in receipt["batches"] if b.get("announcement"))["transfers"][:2]
+        first["coldkey"], second["coldkey"] = second["coldkey"], first["coldkey"]
+
+    def transfers_unreadable(chain, index, receipts, standing, owed):
+        (receipt,) = receipts.values()
+        next(b for b in receipt["batches"] if b.get("announcement"))["transfers"][0]["amount_rao"] = "a lot"
+
+    def receipt_does_not_add_up(chain, index, receipts, standing, owed):
+        (receipt,) = receipts.values()
+        receipt["paid"]["rao"] += 1
+
+    def late_in_its_execution(chain, index, receipts, standing, owed):
+        chain.head = standing["height"] + DAY + w.LATE_BLOCKS
+
+    other = {"delegate": "5Other", "proxy_type": "Any", "delay": 0}
+    payer = {"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY}
+    return [
+        ("clear", None, {}, "allowed"),
+        ("another delegate's proxy", proxies(payer, other), {}, "blocked (unexpected proxy)"),
+        ("the payer's proxy too short", proxies({**payer, "delay": DAY - 1}), {}, "blocked (unexpected proxy)"),
+        ("two proxies of the payer", proxies(payer, {**payer, "delay": 0}), {}, "blocked (unexpected proxy)"),
+        ("listed twice", listed_twice, {}, "blocked (duplicate announcement)"),
+        ("for another account", for_another_account, {}, "blocked (unknown announcement)"),
+        ("in no receipt", in_no_receipt, {}, "blocked (unknown announcement)"),
+        ("published at another block", at_another_block, {}, "blocked (unknown announcement)"),
+        ("transfers that compose to another call", recipients_swapped, {}, "blocked (reconciliation)"),
+        ("receipts that do not add up", receipt_does_not_add_up, {}, "blocked (receipts)"),
+        # Unreadable, for the receipts' own check too.
+        ("transfers that cannot be read", transfers_unreadable, {}, "blocked (receipts, reconciliation)"),
+        ("above the open ceiling", None, {"max_open_rao": "owed - 1"}, "blocked (open cap)"),
+        # Two classes, in their order: listed twice, so twice as much open as allowed.
+        ("listed twice and above the ceiling", listed_twice, {"max_open_rao": "owed"},
+         "blocked (duplicate announcement, open cap)"),
+        # A batch every check bore out, only late in its execution: an alert that does not block.
+        ("late in its execution", late_in_its_execution, {}, "allowed"),
+    ]
+
+
+@pytest.mark.parametrize("name, change, kwargs, verdict", _alerts_of_each_kind(),
+                         ids=[case[0] for case in _alerts_of_each_kind()])
+def test_each_alert_says_whether_it_blocks_new_announcements(payer_journal, name, change, kwargs, verdict):
+    chain, index, receipts, standing, owed = _standing(payer_journal)
+    if change is not None:
+        change(chain, index, receipts, standing, owed)
+    kwargs = {key: eval(value, {"owed": owed}) for key, value in kwargs.items()}  # noqa: S307 - the test's own
+    result = _watch(chain, _fetch(index, receipts), **kwargs)
+    assert not result.unread, result.unread
+    assert (result.code == w.EXIT_OK) == (name == "clear"), result.alerts
+    assert result.verdict() == verdict, result.alerts
+    assert result.to_dict()["new_announcements"] == verdict
+
+
+def test_an_alert_said_without_its_class_leaves_no_verdict():
+    result = w.Watch(head=1)
+    result.alert("owed and in no batch: 1 alpha", None)
+    assert result.verdict() == "allowed"
+    result.alerts.append("something said without its class")
+    assert result.verdict() is None and result.to_dict()["new_announcements"] is None
+    # A class that blocks says so, whatever else was said.
+    result.alert("the payer holds 2 proxies", w.UNEXPECTED_PROXY)
+    assert result.verdict() == "blocked (unexpected proxy)"
+    with pytest.raises(ValueError, match="not a class that blocks"):
+        result.alert("x", "something else")
+
+
 @pytest.mark.parametrize("failure", ["raises", "hangs"])
 def test_a_silent_node_is_reported_never_silent(payer_journal, failure):
     chain, index, receipts, _, _ = _standing(payer_journal)
@@ -232,6 +322,9 @@ def test_with_its_receipts_unread_an_announcement_left_standing_is_an_alert(paye
     chain.head += 1
     result = _watch(chain, _nothing_published)
     assert result.code == w.EXIT_ALERT and any("still standing" in a for a in result.alerts)
+    # Late in its execution only, which does not block; with its receipts unread, the observation is incomplete
+    # anyway, and has no verdict step.
+    assert result.verdict() == "allowed" and result.unread
 
 
 def test_with_no_payer_only_the_collectors_proxies_are_read_and_any_is_an_alert(payer_journal):
@@ -470,6 +563,90 @@ def test_the_report_says_whether_the_watch_observed_once_the_issue_is_written(re
     assert outputs.read_text() == (f"observed=true\nobserved_name={observed}\n" if observed else "observed=false\n")
 
 
+VERDICTS = [
+    ("allowed", "New announcements: allowed"),
+    ("blocked (open cap)", "New announcements: blocked (open cap)"),
+    ("blocked (duplicate announcement, open cap, receipts, reconciliation, unexpected proxy, unknown announcement)",
+     "New announcements: blocked (duplicate announcement, open cap, receipts, reconciliation, unexpected proxy, "
+     "unknown announcement)"),
+    # Anything else names no step: the pass then announces nothing.
+    (None, None), (1, None), ("", None), ("allowed ", None), ("Allowed", None), ("blocked ()", None),
+    ("blocked", None), ("blocked (open cap, duplicate announcement)", None), ("blocked (open cap, open cap)", None),
+    ("blocked (a debt late)", None), ("blocked (open cap)\nobserved=true", None),
+    # The classes right, the form not.
+    ("blocked (open cap]", None), ("blockedX(open cap)", None), ("blocked  (open cap)", None),
+]
+
+
+@pytest.mark.parametrize("said, name", VERDICTS)
+def test_the_verdict_step_is_named_only_with_a_verdict_of_the_contracts_form(said, name):
+    report = _report()
+    assert report.verdict_name({"head": 12, **WATCHED, "new_announcements": said}) == name
+    if name is not None:
+        assert report.VERDICT_NAME.fullmatch(name)
+
+
+def test_the_report_and_the_watch_hold_the_same_classes_in_the_same_order():
+    assert _report().VERDICT_CLASSES == w.BLOCKING_CLASSES == tuple(sorted(w.BLOCKING_CLASSES))
+    assert len(set(w.BLOCKING_CLASSES)) == 6
+
+
+@pytest.mark.parametrize("result, code, verdict", [
+    # A complete observation: the verdict step beside the Observed step, blocked or not.
+    ({"head": 12, **WATCHED, "new_announcements": "allowed"}, "0", "New announcements: allowed"),
+    ({"head": 12, **WATCHED, "alerts": ["owed and in no batch: 1 alpha"], "new_announcements": "allowed"}, "1",
+     "New announcements: allowed"),
+    ({"head": 12, **WATCHED, "alerts": ["the payer holds 2 proxies"],
+      "new_announcements": "blocked (unexpected proxy)"}, "1", "New announcements: blocked (unexpected proxy)"),
+    # No verdict, or one not of the contract's form: observed, and no verdict step.
+    ({"head": 12, **WATCHED, "alerts": ["x"], "new_announcements": None}, "1", None),
+    ({"head": 12, **WATCHED}, "0", None),
+    ({"head": 12, **WATCHED, "new_announcements": "blocked (late)"}, "1", None),
+])
+def test_the_report_names_the_verdict_step_beside_a_complete_observation(result, code, verdict, tmp_path,
+                                                                        monkeypatch):
+    report, calls = _report(), []
+    _gh_recorder(report, monkeypatch, calls)
+    path, outputs = tmp_path / "watch.json", tmp_path / "outputs"
+    path.write_text(json.dumps(result))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    assert report.main([str(path), code, RUN]) == 0
+    observed = f"observed=true\nobserved_name=Observed: collector {ADDRESSES[1]} payer {ADDRESSES[0]} block 12\n"
+    assert outputs.read_text() == observed + (f"verdict_name={verdict}\n" if verdict else "")
+
+
+@pytest.mark.parametrize("result, code", [
+    # An incomplete read gives no verdict step, whatever verdict it carries: an announcement late with its receipts
+    # unread is an alert that does not block, but nothing else was checked.
+    ({"head": 12, **WATCHED, "alerts": ["announcement 0x01 (block 1): executable since block 7201 and still standing"],
+      "unread": ["the published receipts could not be read"], "new_announcements": "allowed"}, "1"),
+    ({"head": None, **WATCHED, "new_announcements": "allowed"}, "2"),
+    ({"head": 12, "collector_coldkey": ADDRESSES[1], "payer": "x y", "new_announcements": "allowed"}, "0"),
+])
+def test_an_incomplete_observation_has_no_verdict_step(result, code, tmp_path, monkeypatch):
+    report, calls = _report(), []
+    _gh_recorder(report, monkeypatch, calls)
+    path, outputs = tmp_path / "watch.json", tmp_path / "outputs"
+    path.write_text(json.dumps(result))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    assert report.main([str(path), code, RUN]) == 0
+    assert outputs.read_text() == "observed=false\n"
+
+
+def test_the_command_prints_the_verdict_the_report_names(capsys):
+    async def run(args):
+        result = w.Watch(head=12)
+        result.alert("owed and in no batch: 1 alpha", None)
+        result.alert("3 alpha announced and open at once, above the 2 alpha this watch allows", w.OPEN_CAP)
+        return result
+
+    assert w.main([*_argv(), "--json"], run=run) == w.EXIT_ALERT
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["new_announcements"] == "blocked (open cap)"
+    named = {**printed, "collector_coldkey": ADDRESSES[1], "payer": ADDRESSES[0]}
+    assert _report().verdict_name(named) == "New announcements: blocked (open cap)"
+
+
 def test_a_report_that_cannot_write_its_issue_fails_and_says_nothing_observed(tmp_path, monkeypatch):
     report = _report()
 
@@ -483,6 +660,24 @@ def test_a_report_that_cannot_write_its_issue_fails_and_says_nothing_observed(tm
     with pytest.raises(subprocess.CalledProcessError):
         report.main([str(path), "1", RUN])
     assert not outputs.exists()
+
+
+def test_the_verdict_step_stands_beside_the_observed_step_under_its_condition():
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    steps = yaml.safe_load((root / ".github" / "workflows" / "payout-watch.yml").read_text())["jobs"]["watch"]["steps"]
+    names = [str(step.get("name")) for step in steps]
+    observed = names.index("${{ steps.report.outputs.observed_name || 'Observed' }}")
+    verdict = steps[observed + 1]
+    assert verdict["name"] == "${{ steps.report.outputs.verdict_name || 'New announcements' }}"
+    condition = " ".join(verdict["if"].split())
+    assert condition == ("${{ always() && steps.report.outcome == 'success' && steps.report.outputs.observed == 'true' "
+                         "&& steps.report.outputs.verdict_name != '' }}")
+    # Unnamed by the report, the step is skipped, and its bare name is no verdict.
+    assert not _report().VERDICT_NAME.fullmatch("New announcements")
 
 
 # --- what the workflows run is what was reviewed ------------------------------------------------------------------

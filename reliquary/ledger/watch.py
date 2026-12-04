@@ -34,6 +34,12 @@ an alert: nothing should hold one yet. Each read stands alone: when the payer's 
 the receipts cannot be read, the collector's proxies are still checked, and an announcement for
 another account than the collector stays an alert.
 
+Each alert also says whether the payer's pass may announce new batches (``Watch.verdict``, published by
+the report as the run's step ``New announcements: allowed`` or ``New announcements: blocked (<classes>)``):
+an unexpected proxy, an unknown or duplicated announcement, a difference in a reconciliation, the open
+ceiling passed or receipts that disagree with themselves block it (``BLOCKING_CLASSES``); a debt late alone,
+or a checked batch only late in its execution, leaves the pass free to announce what settles it.
+
 A read that fails is reported too: a watch that cannot see says so, and never passes for a quiet
 day. It vetoes nothing: stopping an announcement is the collector's coldkey's
 ``Proxy.reject_announcement``, or removing the payer's proxy, both signed by a person.
@@ -79,6 +85,18 @@ Composer = Callable[[Sequence[tuple[str, int]]], Awaitable[str]]
 PlanReader = Callable[..., Awaitable[Plan]]
 
 
+# What stops the payer's pass from announcing new batches, each alert by its class: the closed set the step
+# "New announcements: blocked (<classes>)" names (scripts/payout_watch_report.py, ``VERDICT_CLASSES``), in its order.
+UNEXPECTED_PROXY = "unexpected proxy"
+DUPLICATE_ANNOUNCEMENT = "duplicate announcement"
+UNKNOWN_ANNOUNCEMENT = "unknown announcement"
+RECONCILIATION = "reconciliation"
+OPEN_CAP = "open cap"
+RECEIPTS = "receipts"
+BLOCKING_CLASSES = tuple(sorted((UNEXPECTED_PROXY, DUPLICATE_ANNOUNCEMENT, UNKNOWN_ANNOUNCEMENT, RECONCILIATION,
+                                 OPEN_CAP, RECEIPTS)))
+
+
 @dataclass
 class Watch:
     head: int | None = None
@@ -87,16 +105,39 @@ class Watch:
     alerts: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     unread: list[str] = field(default_factory=list)
+    # The classes of the alerts that block new announcements, and the alerts that do not: a debt late alone, a checked
+    # batch only late in its execution. An alert in neither leaves no verdict.
+    blocked_by: set[str] = field(default_factory=set)
+    overdue: list[str] = field(default_factory=list)
+
+    def alert(self, text: str, blocks: str | None) -> None:
+        """Says ``text``; ``blocks``, one of ``BLOCKING_CLASSES``, stops new announcements, None does not."""
+        if blocks is not None and blocks not in BLOCKING_CLASSES:
+            raise ValueError(f"{blocks!r} is not a class that blocks new announcements")
+        self.alerts.append(text)
+        if blocks is None:
+            self.overdue.append(text)
+        else:
+            self.blocked_by.add(blocks)
 
     @property
     def code(self) -> int:
         # Something found wrong is said first; what could not be read is listed with it.
         return EXIT_ALERT if self.alerts else EXIT_UNREAD if self.unread else EXIT_OK
 
+    def verdict(self) -> str | None:
+        """What the payer's pass may do next: ``allowed``, or ``blocked (<classes>)`` with the classes of what
+        blocks it, in ``BLOCKING_CLASSES``'s order. None when an alert was said without its class: no verdict, and
+        the pass announces nothing. It means something only beside a complete observation."""
+        if self.blocked_by:
+            return f"blocked ({', '.join(c for c in BLOCKING_CLASSES if c in self.blocked_by)})"
+        return "allowed" if sorted(self.alerts) == sorted(self.overdue) else None
+
     def to_dict(self) -> dict:
         return {"ok": self.code == EXIT_OK, "code": self.code, "head": self.head,
                 "announcements": self.announcements, "open_alpha": self.open_rao / RAO_PER_ALPHA,
-                "alerts": list(self.alerts), "unread": list(self.unread), "notes": list(self.notes)}
+                "alerts": list(self.alerts), "unread": list(self.unread), "notes": list(self.notes),
+                "new_announcements": self.verdict()}
 
 
 def _alpha(rao: int) -> str:
@@ -169,7 +210,9 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
     checked against what the rules owe, and what is owed in no batch is said."""
     watch = Watch(head=head, announcements=len(announcements))
     if proxies is not None:
-        watch.alerts, watch.notes = check_proxies(proxies, payer=payer, min_delay=min_delay)
+        alerts, watch.notes = check_proxies(proxies, payer=payer, min_delay=min_delay)
+        for text in alerts:
+            watch.alert(text, UNEXPECTED_PROXY)
     published = None if receipts is None else published_announcements(receipts)
     # The delay an announcement waits: the payer's proxy's, read on the chain, else the least allowed. Never the one a
     # receipt publishes: that is the payer's word.
@@ -198,21 +241,24 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
                     f"paid up to {blocks} times" if blocks > 1 else
                     "they were listed in one block, so one execution removes them all and pays once; the payer "
                     "never announces a call twice")
-            watch.alerts.append(
+            watch.alert(
                 f"announcement {call_hash} is listed {len(heights)} times (blocks {sorted(heights)}): {paid}. "
                 "Proxy.reject_announcement with this hash, from the collector's coldkey, removes every copy, the "
-                f"intended one included; the first can be executed from block {min(heights) + proxy_delay}")
+                f"intended one included; the first can be executed from block {min(heights) + proxy_delay}",
+                DUPLICATE_ANNOUNCEMENT)
     for announcement in announcements:
         call_hash = str(announcement.get("call_hash") or "").lower()
         height = int(announcement.get("height") or 0)
         age, name = head - height, f"announcement {call_hash} (block {announcement.get('height')})"
         if announcement.get("real") != collector_coldkey:
-            watch.alerts.append(f"{name} is for {announcement.get('real')}, not the collector's coldkey")
+            watch.alert(f"{name} is for {announcement.get('real')}, not the collector's coldkey", UNKNOWN_ANNOUNCEMENT)
             continue
         if published is None:
             if head >= height + proxy_delay + late_blocks:
-                watch.alerts.append(f"{name}: executable since block {height + proxy_delay} and still standing: the "
-                                    "payer's passes are not running, and any account may execute it")
+                # Late in its execution only. Never beside a complete observation with a payer: its receipts are
+                # unread.
+                watch.alert(f"{name}: executable since block {height + proxy_delay} and still standing: the payer's "
+                            "passes are not running, and any account may execute it", None)
             else:
                 watch.notes.append(f"{name} stands, unchecked: the receipts could not be read")
             continue
@@ -221,31 +267,32 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
             if age < grace_blocks:
                 watch.notes.append(f"{name} is {age} blocks old and not published yet")
             else:
-                watch.alerts.append(
+                watch.alert(
                     f"{name} is in no published receipt, {age} blocks after it was made. It can be executed from "
                     f"block {height + min_delay}: until then the collector's coldkey can reject it "
-                    "(Proxy.reject_announcement) or remove the payer's proxy")
+                    "(Proxy.reject_announcement) or remove the payer's proxy", UNKNOWN_ANNOUNCEMENT)
             continue
         same_block = [b for b in batches if (b.get("announcement") or {}).get("announced_block") == height]
         batch = (same_block or batches)[-1]
         label = f"{name}, batch {batch.get('batch_id')} of {batch['_receipt']}"
         if not same_block and age >= grace_blocks:
             blocks = sorted({(b.get("announcement") or {}).get("announced_block") for b in batches}, key=str)
-            watch.alerts.append(f"{label}: the receipts publish this call as announced at block(s) {blocks}, "
-                                f"not at {height}: an announcement of it no receipt names")
+            watch.alert(f"{label}: the receipts publish this call as announced at block(s) {blocks}, not at {height}: "
+                        "an announcement of it no receipt names", UNKNOWN_ANNOUNCEMENT)
         delay = proxy_delay
         # Reconciled while it stands, whatever its receipt says: a receipt that says paid is the payer's word, and an
         # execution would have removed the announcement.
         if plan is not None:
             elsewhere = {oid: f"the batch announced as {other}" for oid, calls in named.items()
                          for other in sorted(calls) if other != call_hash}
-            watch.alerts += [f"{label}: {problem}. Reject it from the collector's coldkey before block "
-                             f"{height + delay}" for problem in check_batch(
-                                 batch.get("transfers") or [], plan=plan, announced_block=height,
-                                 collector_coldkey=collector_coldkey, paid=plan.paid, elsewhere=elsewhere)]
+            for problem in check_batch(batch.get("transfers") or [], plan=plan, announced_block=height,
+                                       collector_coldkey=collector_coldkey, paid=plan.paid, elsewhere=elsewhere):
+                watch.alert(f"{label}: {problem}. Reject it from the collector's coldkey before block {height + delay}",
+                            RECONCILIATION)
         transfers = _transfers(batch)
         if transfers is None:
-            watch.alerts.append(f"{label}: its published transfers are not readable, so what it pays is unknown")
+            watch.alert(f"{label}: its published transfers are not readable, so what it pays is unknown",
+                        RECONCILIATION)
             continue
         try:
             composed = str(await compose(transfers)).lower()
@@ -253,26 +300,31 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
             watch.unread.append(f"{label}: its call could not be composed from its transfers: {exc}")
             continue
         if composed != call_hash:
-            watch.alerts.append(
+            watch.alert(
                 f"{label}: its published transfers compose to {composed}, not to the announced hash: what would be "
                 "executed is not what was published. Reject it from the collector's coldkey before block "
-                f"{height + min_delay}")
+                f"{height + min_delay}", RECONCILIATION)
             continue
         watch.open_rao += sum(amount for _, amount in transfers)
         if batch.get("state") in PAID:
             watch.notes.append(f"{label}: shown paid, and its announcement still stands: reconciled as standing")
         if head >= height + delay + late_blocks:
-            watch.alerts.append(f"{label}: executable since block {height + delay} and still not executed: "
-                                "the payer's passes are not running, and any account may execute it")
+            # A batch every check above bore out, only late in its execution: the next pass executes it.
+            watch.alert(f"{label}: executable since block {height + delay} and still not executed: the payer's "
+                        "passes are not running, and any account may execute it", None)
         elif batch.get("state") not in (BATCH_ANNOUNCED, *PAID):
             watch.notes.append(f"{label}: published as {batch.get('state')!r}")
     if plan is not None and receipts is not None:
         late_alerts, late_notes = late(plan, covered=set(plan.paid) | set(named), late_seconds=late_seconds)
-        watch.alerts += plan.alerts + late_alerts
+        # The paid batches' reconciliation blocks; a debt late alone does not: the pass may announce what settles it.
+        for text in plan.alerts:
+            watch.alert(text, RECONCILIATION)
+        for text in late_alerts:
+            watch.alert(text, None)
         watch.notes += plan.notes + late_notes
     if max_open_rao is not None and watch.open_rao > max_open_rao:
-        watch.alerts.append(f"{_alpha(watch.open_rao)} announced and open at once, above the "
-                            f"{_alpha(max_open_rao)} this watch allows")
+        watch.alert(f"{_alpha(watch.open_rao)} announced and open at once, above the {_alpha(max_open_rao)} this watch "
+                    "allows", OPEN_CAP)
     return watch
 
 
@@ -349,7 +401,8 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
     result.unread = unread + result.unread
     if receipts is not None:
         verdict = await verify(index, receipts)
-        result.alerts += [f"receipts: {problem}" for problem in verdict.problems]
+        for problem in verdict.problems:
+            result.alert(f"receipts: {problem}", RECEIPTS)
     return result
 
 

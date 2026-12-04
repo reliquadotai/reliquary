@@ -297,6 +297,38 @@ def test_a_ceiling_changed_after_the_announcement_is_an_alert(payer_journal):
         case.plan(registry=_registry(price=2e-8))
 
 
+@pytest.mark.parametrize("scenario, verdict", [
+    # Late alone: the pass's own receipt, its batch no longer standing and never executed. The pass may announce what
+    # settles it.
+    ("late alone", "allowed"),
+    # A paid batch the plan does not bear out blocks them, late debts or not. (The test's synthetic receipt is not a
+    # whole receipt: the receipts' own check says so too.)
+    ("paid, not borne out", "blocked (receipts, reconciliation)"),
+    # So does a standing batch the archives no longer value as it was announced.
+    ("standing, valued anew", "blocked (reconciliation)"),
+])
+def test_a_debt_late_alone_leaves_new_announcements_allowed_and_a_reconciliation_blocks_them(payer_journal, scenario,
+                                                                                            verdict):
+    if scenario == "late alone":
+        case = Case(payer_journal)
+        case.chain.announcements, case.chain.head = [], case.chain.head + w.GRACE_BLOCKS
+        result = case.watch(late_seconds=0)
+        assert len(result.alerts) == 2 and all(a.startswith("owed and in no batch") for a in result.alerts)
+    elif scenario == "paid, not borne out":
+        case = Case(payer_journal)
+        mine, other = case.transfers
+        receipts = _synthetic(case, [{**mine, "obligation_ids": mine["obligation_ids"] + other["obligation_ids"]}])
+        case.chain.announcements, case.chain.head = [], case.chain.head + w.GRACE_BLOCKS
+        result = case.watch(receipts=receipts, late_seconds=0)
+        assert any("does not bear out what it says it paid" in a for a in result.alerts)
+    else:
+        case = Case(payer_journal, {PAID: {"5A": 0.01}})
+        changed = copy.deepcopy(case.refs)
+        changed[0].document["rewards_by_hotkey"]["5A"] = 0.02
+        result = case.watch(archives=Archives(changed))
+        assert any("for obligations the archives value at" in a for a in result.alerts)
+    assert result.verdict() == verdict, result.alerts
+
 # --- destinations -------------------------------------------------------------------------------------------------
 
 def test_a_transfer_to_another_coldkey_is_an_alert(payer_journal):
