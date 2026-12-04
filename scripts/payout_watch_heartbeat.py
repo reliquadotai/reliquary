@@ -9,7 +9,8 @@ runs are taken newest first by when their last attempt ended (``updatedAt``), so
 not when it was first created. For each, the steps of its last attempt (``gh run view --json jobs``), until one that
 observed (its ``Observed`` step succeeded) within the window: the run created (``createdAt``) and its step ended both
 less than ``MAX_AGE`` ago. A re-run keeps its run's creation time and commit: re-running an old run runs old code, and
-its observation renews nothing, though it is no miss either. That step runs only after a complete observation whose
+its observation renews nothing, and it is no miss either, observed or not. A step with no readable end time does not
+count. That step runs only after a complete observation whose
 report was written to the issue (scripts/payout_watch_report.py, ``complete``): the chain's head and everything else
 read, whatever the watch found.
 A run red with an anomaly found observed; a run whose checkout, install or watch failed, that ran out of time, that
@@ -75,6 +76,15 @@ def observation(jobs: list[dict]) -> dict | None:
     return None
 
 
+def _time(text) -> datetime | None:
+    """A time GitHub wrote, with its zone; None when there is none or it cannot be read."""
+    try:
+        when = _when(text) if isinstance(text, str) and text else None
+    except ValueError:
+        return None
+    return when if when is not None and when.tzinfo is not None else None
+
+
 def _ended(run: dict) -> datetime:
     return _when(run.get("updatedAt") or run["createdAt"])
 
@@ -101,15 +111,20 @@ def heartbeat(runs: list[dict], now: datetime, jobs_of: Callable[[int], list[dic
             # Past the window and an observation already read: no older run was created within it.
             if newest is not None and now - _ended(run) > max_age:
                 break
+            created = now - _when(run["createdAt"]) <= max_age
             seen = observation(jobs_of(run["databaseId"]))
             if seen is None:
-                misses += 1
+                # A run created before the window (an old run re-run) runs old code: no miss either, observed or not.
+                if created:
+                    misses += 1
                 continue
-            # When the step finished; a step with no time falls back to its run's creation, earlier.
-            at = seen["at"] or run["createdAt"]
-            newest = newest or (at, seen, run)
-            if now - _when(run["createdAt"]) <= max_age and now - _when(at) <= max_age:
-                fresh = (at, seen, run)
+            # When the step finished. A step with no readable end time does not count, and is no miss.
+            ended = _time(seen["at"])
+            if ended is None:
+                continue
+            newest = newest or (seen["at"], seen, run)
+            if created and now - ended <= max_age:
+                fresh = (seen["at"], seen, run)
                 break
     except Exception as error:  # noqa: BLE001 - whatever stops the reading is said, never silent
         return 2, {"head": None, "unread": [f"the heartbeat could not read the watch's runs: {error}"]}

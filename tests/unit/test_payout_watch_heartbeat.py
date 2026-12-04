@@ -134,12 +134,20 @@ def test_an_observation_counts_while_its_run_was_created_and_its_report_written_
     assert beat([late], datetime(2026, 12, 6, 11, 49, tzinfo=timezone.utc))[0] == 0
     code, result = beat([late], datetime(2026, 12, 6, 11, 51, tzinfo=timezone.utc))
     assert code == 2 and "since 2026-12-06T09:05:00Z" in result["unread"][0]
-    # An Observed step with no end time is timed at its run's creation.
-    untimed = run("2026-12-06T09:00:00Z")
-    untimed["_jobs"][0]["steps"][-1]["completedAt"] = ""
-    code, result = beat([untimed], datetime(2026, 12, 6, 11, 59, tzinfo=timezone.utc))
-    assert code == 0 and "last observed at 2026-12-06T09:00:00Z" in result["notes"][0]
-    assert beat([untimed], datetime(2026, 12, 6, 12, 1, tzinfo=timezone.utc))[0] == 2
+
+
+
+@pytest.mark.parametrize("completed", ["", None, "not a time", "2026-12-06T11:05:00"])
+def test_an_observed_step_without_a_readable_end_time_does_not_count(completed):
+    # No end time, one that cannot be read, or one without its zone: the observation does not count, and is no miss.
+    untimed = run("2026-12-06T11:00:00Z")
+    untimed["_jobs"][0]["steps"][-1]["completedAt"] = completed
+    code, result = beat([untimed])
+    assert code == 2 and "in any finished run on record" in result["unread"][0]
+    # Above an observation that counts, it changes nothing: that one is named, with no miss after it.
+    code, result = beat([untimed, run("2026-12-06T10:00:00Z")])
+    assert code == 0 and "last observed at 2026-12-06T10:02:00Z" in result["notes"][0]
+    assert "did not" not in result["notes"][0]
 
 
 @pytest.mark.parametrize("runs, said", [
@@ -213,11 +221,16 @@ def test_a_re_run_of_an_old_run_is_placed_when_it_ended_and_renews_nothing():
     recent = run("2026-12-06T10:00:00Z", ended="2026-12-06T11:39:00Z")
     code, result = beat([recent, run("2026-12-06T07:00:00Z")])
     assert code == 0 and "last observed at 2026-12-06T11:39:00Z" in result["notes"][0]
-    # Three old runs re-run after the last observation, all failing: by when they ended they come after it, three
-    # misses; by when they were created they would sort before it and hide them.
+    # Three old runs re-run after the last observation, all failing: they ran old code, so they are no misses either,
+    # and the observation below them still counts.
     reruns = [run(f"2026-12-0{d}T03:00:00Z", conclusion="failure", stage="install", ended=f"2026-12-06T11:{m}:00Z")
               for d, m in ((2, 30), (3, 40), (4, 50))]
     code, result = beat([*reruns, run("2026-12-06T11:00:00Z")])
+    assert code == 0 and "last observed at 2026-12-06T11:02:00Z" in result["notes"][0]
+    assert "did not" not in result["notes"][0]
+    # Runs created within the window that end after it without observing still count, three of them as an alert.
+    failing = [run(f"2026-12-06T11:{m}:00Z", conclusion="failure", stage="install") for m in (20, 30, 40)]
+    code, result = beat([*failing, run("2026-12-06T11:00:00Z")])
     assert code == 2 and "since 2026-12-06T11:02:00Z" in result["unread"][0]
 
 
