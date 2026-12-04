@@ -16,6 +16,10 @@ The observation is read on GitHub's public API, with no token (``read``):
 - only runs of the workflow's own file on ``main`` that its schedule or a person started, in this
   repository. A pull request's run of that file runs other code, and its branch may be called
   ``main`` in a fork: it never counts;
+- one list of runs per such event, as the heartbeat reads them
+  (``scripts/payout_watch_heartbeat.py``): in one list, twenty runs of other events would fill the
+  page before the filter here, and push an observation out of it. Every list must be read: with one
+  missing, the newest observation is not known;
 - the steps of each run's last attempt, so a run that was run again counts for what it then observed;
 - the observation's time is when its step ended.
 
@@ -45,10 +49,19 @@ MAX_AHEAD_SECONDS = 300
 # The step's whole name, as scripts/payout_watch_report.py writes it (``observed_name``).
 OBSERVED_NAME = re.compile(r"Observed: collector (?P<collector>\S+) payer (?P<payer>\S+) block (?P<block>\d+)")
 API = "https://api.github.com"
-RUNS_URL = (f"{API}/repos/{REPOSITORY}/actions/workflows/{WORKFLOW}/runs"
-            f"?branch={BRANCH}&status=completed&per_page=20")
+# Finished runs a list holds. The schedule's list then goes back twenty hours, for a window of three.
+PER_PAGE = 20
 HTTP_TIMEOUT_SECONDS = 20.0
 USER_AGENT = "reliquary-ledger"
+
+
+def runs_url(event: str) -> str:
+    """The newest finished runs of the watch on ``main`` that ``event`` started."""
+    return (f"{API}/repos/{REPOSITORY}/actions/workflows/{WORKFLOW}/runs"
+            f"?branch={BRANCH}&event={event}&status=completed&per_page={PER_PAGE}")
+
+
+RUNS_URLS = tuple(runs_url(event) for event in EVENTS)
 
 
 def jobs_url(run_id: int) -> str:
@@ -154,17 +167,24 @@ def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS):
         return json.loads(response.read())
 
 
-def read_sync(now: float, *, fetch: Callable[[str], object] = http_json,
+def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
               max_age: float = MAX_AGE_SECONDS) -> dict:
     """The watch's newest observation of the last ``max_age``, read on GitHub at ``now``:
     ``{"read_at", "source", "observation", "error"}``. It never raises: what could not be read is
-    said in ``error``, and is no observation."""
-    reading: dict = {"read_at": float(now), "source": RUNS_URL, "observation": None, "error": None}
+    said in ``error``, and is no observation, whatever the lists that were read hold."""
+    fetch = http_json if fetch is None else fetch
+    reading: dict = {"read_at": float(now), "source": list(RUNS_URLS), "observation": None, "error": None}
     try:
-        listed = fetch(RUNS_URL)
-        runs = listed.get("workflow_runs") if isinstance(listed, Mapping) else None
-        if not isinstance(runs, list):
-            raise ValueError("the answer lists no runs")
+        runs, listed = [], set()
+        for event, url in zip(EVENTS, RUNS_URLS):
+            answer = fetch(url)
+            page = answer.get("workflow_runs") if isinstance(answer, Mapping) else None
+            if not isinstance(page, list):
+                raise ValueError(f"the answer lists no runs for the event {event}")
+            for run in page:
+                if isinstance(run, Mapping) and run.get("id") not in listed:
+                    listed.add(run.get("id"))
+                    runs.append(run)
 
         def jobs_of(run_id: int) -> Sequence[Mapping]:
             answer = fetch(jobs_url(run_id))
@@ -173,8 +193,7 @@ def read_sync(now: float, *, fetch: Callable[[str], object] = http_json,
                 raise ValueError(f"the answer lists no jobs for run {run_id}")
             return jobs
 
-        reading["observation"] = newest_observation([run for run in runs if isinstance(run, Mapping)], jobs_of,
-                                                    since=float(now) - max_age)
+        reading["observation"] = newest_observation(runs, jobs_of, since=float(now) - max_age)
     except urllib.error.HTTPError as exc:
         reading["error"] = f"HTTP {exc.code} {exc.reason}"
     except Exception as exc:  # noqa: BLE001 - whatever stops the reading is said, and nothing is announced
@@ -193,8 +212,9 @@ __all__ = [
     "MAX_AGE_SECONDS",
     "MAX_AHEAD_SECONDS",
     "OBSERVED_NAME",
+    "PER_PAGE",
     "REPOSITORY",
-    "RUNS_URL",
+    "RUNS_URLS",
     "WORKFLOW",
     "WORKFLOW_PATH",
     "counted",
@@ -204,4 +224,5 @@ __all__ = [
     "read",
     "read_sync",
     "refusal",
+    "runs_url",
 ]

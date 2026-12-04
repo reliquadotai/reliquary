@@ -1,0 +1,395 @@
+"""A payout pass reads on GitHub whether the announcement watch is watching, before it announces."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from reliquary.ledger import watch_proof as wp
+
+ROOT = Path(__file__).resolve().parents[2]
+NOW = 1_796_472_300.0
+COLLECTOR, PAYER = "5Collector", "5Payer"
+HOUR = 3600.0
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run(run_id=1, *, ended=NOW - 600, **changes):
+    """A finished run of the watch as GitHub's API lists it: main's own file, started by the schedule."""
+    run = {"id": run_id, "status": "completed", "conclusion": "success", "head_branch": "main", "event": "schedule",
+           "path": ".github/workflows/payout-watch.yml", "run_attempt": 1, "head_sha": "ab" * 20,
+           "html_url": f"https://github.com/reliquadotai/reliquary/actions/runs/{run_id}",
+           "created_at": wp._utc(ended - 120), "updated_at": wp._utc(ended),
+           "repository": {"full_name": "reliquadotai/reliquary"},
+           "head_repository": {"full_name": "reliquadotai/reliquary"}}
+    run.update(changes)
+    return run
+
+
+def _name(collector=COLLECTOR, payer=PAYER, block=9_650_000):
+    return f"Observed: collector {collector} payer {payer or 'none'} block {block}"
+
+
+def _jobs(at=NOW - 660, *, name=None, conclusion="success"):
+    """A run's jobs as GitHub's API lists them: the watch's steps, the last one named by the report."""
+    return [{"name": "watch", "steps": [
+        {"name": "Run actions/checkout", "conclusion": "success", "completed_at": wp._utc(NOW - 3 * HOUR)},
+        {"name": _name() if name is None else name, "conclusion": conclusion,
+         "completed_at": None if at is None else wp._utc(at)}]}]
+
+
+# -- which runs count ------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("changes", [
+    {},
+    {"event": "workflow_dispatch"},
+    {"conclusion": "failure"},          # red with an anomaly found: it still observed
+    {"run_attempt": 3},
+])
+def test_a_finished_run_of_mains_own_watch_started_by_its_schedule_or_a_person_counts(changes):
+    assert wp.counted(_run(**changes))
+
+
+@pytest.mark.parametrize("changes", [
+    {"event": "pull_request"},
+    {"event": "pull_request_target"},
+    {"event": "push"},
+    {"event": None},
+    {"head_branch": "feat/another-watch"},
+    {"path": ".github/workflows/another.yml"},
+    {"path": ".github/workflows/payout-watch.yml@refs/pull/1/merge"},
+    {"status": "in_progress"},
+    {"status": "queued"},
+    {"head_repository": {"full_name": "someone/reliquary"}},     # a fork, whose branch may be called main
+    {"head_repository": None},
+    {"repository": {"full_name": "someone/reliquary"}},
+    {"repository": None},
+    {"id": "1"},
+    {"id": True},
+    {"id": None},
+])
+def test_any_other_run_does_not_count(changes):
+    assert not wp.counted(_run(**changes))
+
+
+# -- what a run observed ---------------------------------------------------------------------------------------------
+
+
+def test_an_observation_is_the_succeeded_observed_step_with_its_time_and_what_it_names():
+    run = _run(41, event="workflow_dispatch", run_attempt=2)
+    assert wp.observation(run, _jobs()) == {
+        "at": NOW - 660, "at_utc": wp._utc(NOW - 660), "collector": COLLECTOR, "payer": PAYER, "block": 9_650_000,
+        "run_id": 41, "run_attempt": 2, "event": "workflow_dispatch", "head_sha": "ab" * 20,
+        "run_url": "https://github.com/reliquadotai/reliquary/actions/runs/41"}
+    # The watch that knows no payer yet says so: no payer was watched.
+    assert wp.observation(run, _jobs(name=_name(payer=None)))["payer"] is None
+
+
+@pytest.mark.parametrize("jobs", [
+    [],
+    None,
+    [{"name": "watch"}],
+    _jobs(conclusion="failure"),
+    _jobs(conclusion="skipped"),
+    _jobs(conclusion=None),
+    _jobs(at=None),                                              # a step with no time proves no age
+    _jobs(name="Observed"),                                      # the report did not name what was watched
+    _jobs(name=_name() + " and more"),
+    _jobs(name="not " + _name()),
+    _jobs(name=_name(block="soon")),
+    _jobs(name="Observed: collector 5Collector payer block 9650000"),
+    [{"name": "watch", "steps": [{"name": _name(), "conclusion": "success", "completed_at": "2026-12-05T10:00:00"}]}],
+    [{"name": "watch", "steps": [{"name": _name(), "conclusion": "success", "completed_at": "yesterday"}]}],
+])
+def test_a_run_whose_observed_step_did_not_succeed_or_has_no_name_or_time_observed_nothing(jobs):
+    assert wp.observation(_run(), jobs) is None
+
+
+def test_a_runs_newest_observed_step_is_its_observation():
+    jobs = _jobs(at=NOW - 900) + _jobs(at=NOW - 700, name=_name(block=9_650_010)) + _jobs(at=NOW - 800)
+    seen = wp.observation(_run(), jobs)
+    assert (seen["at"], seen["block"]) == (NOW - 700, 9_650_010)
+
+
+# -- the newest observation ------------------------------------------------------------------------------------------
+
+
+def _reader(jobs_by_run):
+    asked = []
+
+    def jobs_of(run_id):
+        asked.append(run_id)
+        return jobs_by_run[run_id]
+
+    return jobs_of, asked
+
+
+def test_the_newest_observation_is_the_one_whose_step_ended_last():
+    runs = [_run(1, ended=NOW - 4000), _run(2, ended=NOW - 600), _run(3, ended=NOW - 100)]
+    jobs_of, asked = _reader({1: _jobs(at=NOW - 4100), 2: _jobs(at=NOW - 660, name=_name(block=7)),
+                              3: _jobs(conclusion="skipped")})
+    seen = wp.newest_observation(runs, jobs_of, since=NOW - 3 * HOUR)
+    assert (seen["run_id"], seen["at"], seen["block"]) == (2, NOW - 660, 7)
+    # Read newest first by when each run ended, and no further than the first that observed: every step of an
+    # older run ended before it.
+    assert asked == [3, 2]
+
+
+def test_a_run_that_ended_later_does_not_hide_a_younger_observation_of_a_run_that_ended_earlier():
+    # Run 2 ended last, long after its own observation; run 1 ended before it and observed after it.
+    runs = [_run(1, ended=NOW - 300), _run(2, ended=NOW - 100)]
+    jobs_of, asked = _reader({1: _jobs(at=NOW - 330), 2: _jobs(at=NOW - 900)})
+    seen = wp.newest_observation(runs, jobs_of, since=NOW - 3 * HOUR)
+    assert (seen["run_id"], seen["at"]) == (1, NOW - 330) and asked == [2, 1]
+
+
+def test_a_run_that_ended_before_the_window_is_not_read():
+    runs = [_run(1, ended=NOW - 3 * HOUR - 1), _run(2, ended=NOW - 3 * HOUR)]
+    jobs_of, asked = _reader({1: _jobs(at=NOW - 3 * HOUR - 60), 2: _jobs(at=NOW - 3 * HOUR - 30)})
+    assert wp.newest_observation(runs, jobs_of, since=NOW - 3 * HOUR)["run_id"] == 2 and asked == [2]
+    assert wp.newest_observation(runs[:1], jobs_of, since=NOW - 3 * HOUR) is None and asked == [2]
+
+
+def test_an_old_run_that_was_run_again_counts_for_when_it_then_ended():
+    again = _run(1, ended=NOW - 300, created_at=wp._utc(NOW - 40 * HOUR), run_attempt=2)
+    jobs_of, asked = _reader({1: _jobs(at=NOW - 330), 2: _jobs(at=NOW - 2000)})
+    seen = wp.newest_observation([_run(2, ended=NOW - 1900), again], jobs_of, since=NOW - 3 * HOUR)
+    assert (seen["run_id"], seen["run_attempt"], seen["at"]) == (1, 2, NOW - 330) and asked == [1]
+
+
+def test_runs_that_do_not_count_and_runs_with_no_end_are_never_read():
+    runs = [_run(1, event="pull_request"), _run(2, head_branch="feat/x"), _run(3, updated_at="soon"),
+            _run(4, updated_at=None), _run(5, head_repository={"full_name": "someone/reliquary"})]
+    jobs_of, asked = _reader({})
+    assert wp.newest_observation(runs, jobs_of, since=NOW - 3 * HOUR) is None and asked == []
+
+
+def test_a_later_run_that_did_not_observe_does_not_hide_an_earlier_one_that_did():
+    runs = [_run(1, ended=NOW - 5000), _run(2, ended=NOW - 1500), _run(3, ended=NOW - 20)]
+    jobs_of, asked = _reader({1: _jobs(at=NOW - 5100), 2: _jobs(conclusion="failure"), 3: _jobs(conclusion="skipped")})
+    assert wp.newest_observation(runs, jobs_of, since=NOW - 3 * HOUR)["run_id"] == 1 and asked == [3, 2, 1]
+
+
+# -- whether a pass may announce -------------------------------------------------------------------------------------
+
+
+def _reading(age=600.0, *, error=None, **said):
+    seen = wp.observation(_run(77), _jobs(at=NOW - age))
+    seen.update(said)
+    return {"read_at": NOW, "source": list(wp.RUNS_URLS), "observation": seen, "error": error}
+
+
+def _refusal(reading, **kwargs):
+    kwargs.setdefault("now", NOW)
+    return wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER, **kwargs)
+
+
+def test_a_recent_observation_of_the_passs_collector_and_payer_lets_it_announce():
+    assert _refusal(_reading()) is None
+    # Less than three hours, to the second; and as old as the time passed since it was read.
+    assert _refusal(_reading(age=3 * HOUR - 1)) is None
+    assert _refusal(_reading(age=3 * HOUR - 1), now=NOW + 1) is not None
+    # GitHub's clock and the host's differ by seconds: an observation dated a little after the pass's clock counts.
+    assert _refusal(_reading(age=-300.0)) is None
+
+
+@pytest.mark.parametrize(("reading", "why"), [
+    (None, "the announcement watch's last observation was not read"),
+    ({"read_at": NOW, "observation": None, "error": "HTTP 403 rate limit exceeded"},
+     "the announcement watch's runs could not be read on GitHub: HTTP 403 rate limit exceeded"),
+    # What could not be read is no observation, whatever was read beside it.
+    (_reading(error="HTTP 502 Bad Gateway"),
+     "the announcement watch's runs could not be read on GitHub: HTTP 502 Bad Gateway"),
+    ({"read_at": NOW, "observation": None, "error": None},
+     "no run of the announcement watch on main observed the chain completely and wrote its report in the last 3 "
+     "hours"),
+    ({}, "no run of the announcement watch on main observed"),
+    (_reading(age=3 * HOUR), "3.00 hours ago, not less than 3 hours"),
+    (_reading(age=26 * HOUR), "26.00 hours ago, not less than 3 hours"),
+    (_reading(age=-301.0), "301 s after this pass's clock"),
+    (_reading(payer="5AnotherPayer"),
+     "collector 5Collector and payer 5AnotherPayer, not this pass's collector 5Collector and payer 5Payer"),
+    (_reading(payer=None), "collector 5Collector and payer none, not this pass's collector 5Collector and payer 5Payer"),
+    (_reading(collector="5AnotherCollector"),
+     "collector 5AnotherCollector and payer 5Payer, not this pass's collector 5Collector and payer 5Payer"),
+])
+def test_anything_else_is_a_refusal_that_says_why(reading, why):
+    said = _refusal(reading)
+    assert said is not None and why in said
+
+
+def test_a_refusal_names_the_observation_it_judged():
+    said = _refusal(_reading(age=4 * HOUR, block=9_649_000))
+    assert f"observed at {wp._utc(NOW - 4 * HOUR)} (block 9649000, run 77)" in said
+
+
+def test_a_pass_with_no_payer_is_never_told_the_watch_watches_it():
+    # Only a payer with a delay announces, so only such a pass asks: one that named no payer is refused.
+    assert wp.refusal(_reading(payer=None), collector_coldkey=COLLECTOR, payer=None, now=NOW) is not None
+
+
+def test_the_window_can_be_narrowed():
+    assert _refusal(_reading(age=1800.0), max_age=1800.0).endswith("0.50 hours ago, not less than 0.5 hours")
+    assert _refusal(_reading(age=1799.0), max_age=1800.0) is None
+
+
+# -- the reading on GitHub -------------------------------------------------------------------------------------------
+
+
+def _github(answers):
+    """A fetcher that answers each address from ``answers`` (an exception is raised) and records what was asked."""
+    asked = []
+
+    def fetch(url):
+        asked.append(url)
+        answer = answers[url]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return fetch, asked
+
+
+SCHEDULED, BY_HAND = wp.RUNS_URLS
+
+
+def test_the_runs_are_asked_one_list_per_event_on_main_finished_ones_only():
+    base = "https://api.github.com/repos/reliquadotai/reliquary/actions/workflows/payout-watch.yml/runs"
+    assert wp.RUNS_URLS == (f"{base}?branch=main&event=schedule&status=completed&per_page=20",
+                            f"{base}?branch=main&event=workflow_dispatch&status=completed&per_page=20")
+    assert wp.EVENTS == ("schedule", "workflow_dispatch")
+    # The steps of a run's last attempt: a run that was run again counts for what it then observed.
+    assert wp.jobs_url(41) == ("https://api.github.com/repos/reliquadotai/reliquary/actions/runs/41/jobs"
+                               "?filter=latest&per_page=100")
+
+
+def test_a_reading_holds_the_newest_observation_of_both_lists():
+    by_hand = _run(9, ended=NOW - 200, event="workflow_dispatch")
+    fetch, asked = _github({
+        SCHEDULED: {"total_count": 2, "workflow_runs": [_run(8, ended=NOW - 900), _run(7, ended=NOW - 4500)]},
+        BY_HAND: {"total_count": 1, "workflow_runs": [by_hand]},
+        wp.jobs_url(9): {"jobs": _jobs(at=NOW - 230, name=_name(block=9_650_300))},
+        wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
+    reading = wp.read_sync(NOW, fetch=fetch)
+    assert reading["error"] is None and reading["read_at"] == NOW and reading["source"] == [SCHEDULED, BY_HAND]
+    assert (reading["observation"]["run_id"], reading["observation"]["event"], reading["observation"]["block"]) == (
+        9, "workflow_dispatch", 9_650_300)
+    assert asked == [SCHEDULED, BY_HAND, wp.jobs_url(9)]
+    assert wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER, now=NOW) is None
+
+
+def test_a_run_listed_twice_is_read_once_and_what_is_not_a_run_is_skipped():
+    run = _run(8, ended=NOW - 900)
+    fetch, asked = _github({SCHEDULED: {"workflow_runs": [run, "not a run", None]},
+                            BY_HAND: {"workflow_runs": [dict(run)]},
+                            wp.jobs_url(8): {"jobs": _jobs(conclusion="failure")}})
+    reading = wp.read_sync(NOW, fetch=fetch)
+    assert reading == {"read_at": NOW, "source": [SCHEDULED, BY_HAND], "observation": None, "error": None}
+    assert asked == [SCHEDULED, BY_HAND, wp.jobs_url(8)]
+
+
+def _fresh(event="schedule"):
+    return {"workflow_runs": [_run(8, ended=NOW - 900, event=event)]}
+
+
+@pytest.mark.parametrize(("answers", "error"), [
+    # The other list holds a fresh observation: with one list missing the newest observation is not known.
+    ({SCHEDULED: _fresh(), BY_HAND: urllib.error.HTTPError(BY_HAND, 403, "rate limit exceeded", None, None)},
+     "HTTP 403 rate limit exceeded"),
+    ({SCHEDULED: urllib.error.HTTPError(SCHEDULED, 404, "Not Found", None, None), BY_HAND: _fresh()},
+     "HTTP 404 Not Found"),
+    ({SCHEDULED: _fresh(), BY_HAND: []}, "ValueError: the answer lists no runs for the event workflow_dispatch"),
+    ({SCHEDULED: {"message": "Not Found"}, BY_HAND: _fresh()},
+     "ValueError: the answer lists no runs for the event schedule"),
+    ({SCHEDULED: {"workflow_runs": None}, BY_HAND: _fresh()},
+     "ValueError: the answer lists no runs for the event schedule"),
+    ({SCHEDULED: _fresh(), BY_HAND: OSError("the network is unreachable")}, "OSError: the network is unreachable"),
+    ({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []}, wp.jobs_url(8): {"message": "Not Found"}},
+     "ValueError: the answer lists no jobs for run 8"),
+    ({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
+      wp.jobs_url(8): urllib.error.HTTPError(wp.jobs_url(8), 502, "Bad Gateway", None, None)}, "HTTP 502 Bad Gateway"),
+    ({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []}, wp.jobs_url(8): TimeoutError("timed out")},
+     "TimeoutError: timed out"),
+])
+def test_what_could_not_be_read_is_said_and_is_no_observation(answers, error):
+    answers.setdefault(wp.jobs_url(8), {"jobs": _jobs(at=NOW - 930)})
+    fetch, _ = _github(answers)
+    reading = wp.read_sync(NOW, fetch=fetch)
+    assert reading["observation"] is None and reading["error"] == error
+    assert "could not be read on GitHub" in wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER, now=NOW)
+
+
+def test_only_runs_of_the_window_are_read_and_the_window_is_the_readers():
+    fetch, asked = _github({SCHEDULED: {"workflow_runs": [_run(8, ended=NOW - 2 * HOUR)]},
+                            BY_HAND: {"workflow_runs": []}, wp.jobs_url(8): {"jobs": _jobs(at=NOW - 2 * HOUR - 30)}})
+    assert wp.read_sync(NOW, fetch=fetch)["observation"]["run_id"] == 8
+    assert wp.read_sync(NOW, fetch=fetch, max_age=HOUR)["observation"] is None
+    assert asked == [SCHEDULED, BY_HAND, wp.jobs_url(8), SCHEDULED, BY_HAND]
+
+
+def test_a_test_reads_nothing_on_github():
+    # tests/unit/conftest.py: the module's own fetcher is unreachable in a test, and the reading says so.
+    reading = asyncio.run(wp.read(NOW))
+    assert reading["observation"] is None and reading["error"] == "OSError: a test reads nothing on GitHub"
+
+
+def test_github_is_asked_with_no_token_and_a_generic_client_name(monkeypatch, real_watch_http):
+    asked = []
+
+    def urlopen(request, timeout):
+        asked.append((request, timeout))
+        return io.BytesIO(json.dumps({"workflow_runs": []}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    reading = asyncio.run(wp.read(NOW))
+    assert reading == {"read_at": NOW, "source": [SCHEDULED, BY_HAND], "observation": None, "error": None}
+    assert [request.full_url for request, _ in asked] == [SCHEDULED, BY_HAND]
+    for request, timeout in asked:
+        headers = {name.lower(): value for name, value in request.header_items()}
+        assert headers == {"accept": "application/vnd.github+json", "x-github-api-version": "2022-11-28",
+                           "user-agent": "reliquary-ledger"}
+        assert request.get_method() == "GET" and timeout == wp.HTTP_TIMEOUT_SECONDS
+
+
+# -- the contract with the watch's own scripts and workflow ----------------------------------------------------------
+
+
+def test_the_reports_step_name_is_the_one_read_here():
+    report = _load("payout_watch_report")
+    watched = {"collector_coldkey": "5F3sa2TJAWMqDhXG6jhV4N8ko9SxwGy8TpaNS1repo5EYjQX",
+               "payer": "5CiWjNaE54U8A47g4LbP4PzYkf7VxmMuKftNw7foqfyX2zP8", "head": 9_650_024}
+    seen = wp.observation(_run(), _jobs(name=report.observed_name(watched)))
+    assert (seen["collector"], seen["payer"], seen["block"]) == (
+        watched["collector_coldkey"], watched["payer"], 9_650_024)
+    assert wp.observation(_run(), _jobs(name=report.observed_name({**watched, "payer": None})))["payer"] is None
+
+
+def test_the_heartbeat_and_the_pass_count_the_same_runs_the_same_step_and_the_same_age():
+    heartbeat = _load("payout_watch_heartbeat")
+    assert heartbeat.OBSERVED_NAME.pattern == wp.OBSERVED_NAME.pattern
+    assert heartbeat.BRANCH == wp.BRANCH
+    # The heartbeat names the events it counts once it reads one list per event; they are then the ones counted here.
+    assert tuple(getattr(heartbeat, "EVENTS", wp.EVENTS)) == wp.EVENTS
+    assert heartbeat.MAX_AGE.total_seconds() == wp.MAX_AGE_SECONDS == 3 * HOUR
+
+
+def test_the_watchs_workflow_is_the_file_read_here_and_names_its_step_from_the_report():
+    workflow = (ROOT / wp.WORKFLOW_PATH).read_text(encoding="utf-8")
+    assert "- name: ${{ steps.report.outputs.observed_name || 'Observed' }}" in workflow
+    assert "steps.report.outputs.observed == 'true'" in workflow
+    # What starts it on main: its schedule, or a person.
+    assert "\n  schedule:\n" in workflow and "\n  workflow_dispatch:" in workflow
