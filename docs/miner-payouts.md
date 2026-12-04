@@ -4,6 +4,8 @@ Most orders pay through the weights: a settled period enters the weights, and Yu
 
 An order created on the collector rail (`payout_rail: collector` in the task registry) is paid another way. Its work is verified and settled per period like any other order's. The weights give it no share. Instead, the subnet's collector pays each hotkey what it earned, two UTC days later, by moving alpha stake to the hotkey owner's coldkey. An order chooses its rail when it is created, and never changes it.
 
+What the collector is, what it receives, burns and keeps, why the pay comes two days later, what runs by itself and how anyone checks it: [`collector.md`](collector.md).
+
 ## What is owed
 
 Each settled period of a collector-rail order owes each hotkey one obligation per unit type:
