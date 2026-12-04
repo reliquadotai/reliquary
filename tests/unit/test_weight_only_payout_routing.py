@@ -284,16 +284,18 @@ def test_the_shipped_schedule_is_the_one_this_release_means():
         EXPECTED_PAYOUT_HOTKEY, EXPECTED_PAYOUT_COLDKEY, EXPECTED_PAYOUT_TIERS)
 
 
-def test_tier_1_routes_one_percent_from_its_block_and_nothing_while_a_placeholder_remains():
+def test_each_tier_routes_its_fraction_from_its_block_and_nothing_while_a_placeholder_remains():
     import reliquary.constants as C
 
-    (block, fraction), = C.PAYOUT_TIERS
-    assert fraction == 0.01
-    assert C.payout_fraction(C.PAYOUT_TIERS, block - 1) == 0.0
-    assert C.payout_fraction(C.PAYOUT_TIERS, block) == 0.01
+    previous = 0.0
+    for block, fraction in C.PAYOUT_TIERS:
+        assert C.payout_fraction(C.PAYOUT_TIERS, block - 1) == previous
+        assert C.payout_fraction(C.PAYOUT_TIERS, block) == fraction
+        previous = fraction
     # Merged with either placeholder, the release is inert: the all-zero account owns no UID, and the block
     # is decades of 12-second blocks away. A real release replaces both at once.
-    placeholders = (C.PAYOUT_HOTKEY == PLACEHOLDER_HOTKEY, block == PLACEHOLDER_BLOCK)
+    first_block = C.PAYOUT_TIERS[0][0]
+    placeholders = (C.PAYOUT_HOTKEY == PLACEHOLDER_HOTKEY, first_block == PLACEHOLDER_BLOCK)
     assert placeholders in ((True, True), (False, False))
 
 
@@ -336,17 +338,33 @@ def _shipped_meta(*, collector_uid=77, collector_cold=None):
     return meta
 
 
-@pytest.mark.parametrize(("offset", "meta_kwargs", "expected"), [
-    (0, {}, {10: 0.4, 77: 0.006, 42: 0.594}),                       # from its block: 1 % of the unpaid 0.6
-    (-1, {}, {10: 0.4, 42: 0.6}),                                   # the epoch before: nothing routes
-    (0, {"collector_uid": None}, {10: 0.4, 42: 0.6}),               # no UID yet: its part burns
-    (0, {"collector_cold": "someone-else"}, {10: 0.4, 42: 0.6}),    # registered first by another coldkey
-    (0, {"collector_cold": OWNER_COLD}, {10: 0.4, 42: 0.6}),        # held by the subnet owner's coldkey
-])
-async def test_the_shipped_tier_routes_only_to_the_hotkey_its_pinned_coldkey_holds(offset, meta_kwargs, expected):
+def _shipped_expected(fraction):
+    """Tasks pay 0.4: the collector takes ``fraction`` of the unpaid 0.6, the burn the rest."""
+    expected = {10: 0.4, 77: 0.6 * fraction, 42: 0.6 * (1.0 - fraction)}
+    return {uid: w for uid, w in expected.items() if w > 0.0}
+
+
+async def test_the_shipped_schedule_routes_each_tier_from_its_block_to_the_pinned_collector():
     import reliquary.constants as C
 
-    (block, _), = C.PAYOUT_TIERS
-    vector = await _vector({"alice": 0.4}, hotkey=C.PAYOUT_HOTKEY, tiers=C.PAYOUT_TIERS, epoch=block + offset,
-                           coldkey=C.PAYOUT_COLDKEY, meta=_shipped_meta(**meta_kwargs))
-    assert vector == pytest.approx(expected)
+    previous = 0.0
+    for block, fraction in C.PAYOUT_TIERS:
+        for epoch, expected in ((block - 1, previous), (block, fraction)):
+            vector = await _vector({"alice": 0.4}, hotkey=C.PAYOUT_HOTKEY, tiers=C.PAYOUT_TIERS, epoch=epoch,
+                                   coldkey=C.PAYOUT_COLDKEY, meta=_shipped_meta())
+            assert vector == pytest.approx(_shipped_expected(expected)), (epoch, expected)
+        previous = fraction
+
+
+@pytest.mark.parametrize("meta_kwargs", [
+    {"collector_uid": None},                 # no UID yet
+    {"collector_cold": "someone-else"},      # registered first by another coldkey
+    {"collector_cold": OWNER_COLD},          # held by the subnet owner's coldkey
+])
+async def test_the_shipped_schedule_burns_whatever_does_not_hold_the_pinned_hotkey(meta_kwargs):
+    import reliquary.constants as C
+
+    for block, _ in C.PAYOUT_TIERS:
+        vector = await _vector({"alice": 0.4}, hotkey=C.PAYOUT_HOTKEY, tiers=C.PAYOUT_TIERS, epoch=block,
+                               coldkey=C.PAYOUT_COLDKEY, meta=_shipped_meta(**meta_kwargs))
+        assert vector == pytest.approx({10: 0.4, 42: 0.6})
