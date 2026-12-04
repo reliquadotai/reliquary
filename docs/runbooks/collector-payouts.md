@@ -71,13 +71,27 @@ The collector's hotkey and its policy are published in [`docs/collector.md`](../
 
 ## 4. Burn the surplus
 
-A burn is available while no collector rail has ever run. Two witnesses say so, and either one stops the burn: the canonical registry contains only native rails (read again after the finalized balance), and the public index of receipts lists no transfer the collector paid. An execution that cannot read the index burns nothing. Once a collector rail has started, the command keeps the whole balance: no rule yet bounds everything the collector may still owe, or proves a period closed.
+For each task on the collector rail the command keeps the larger of two amounts:
+
+- what the task is owed in detail: its obligations not yet paid, and its work still awaiting its audit over the last `--unsettled-days` (7), at its pay ceiling;
+- the bound of its work periods: every period from the rail's first to `--ahead-days` (2) past now, at the most a period may ever pay, less what the journal shows paid for that period by a transfer whose events matched its plan. The most a period may pay is the task's cap at its frozen rate; for an order whose cap is sized, the cap the order asked for.
+
+The bound holds what no archive can rule out: a late part of a period that is settled already. It goes down only when a payment is reconciled on the chain, period by period. A period paid less than its ceiling keeps the difference, and a task keeps counting periods after its order has ended: no rule yet says a period, or an order, is closed.
+
+Nothing is burned when:
+
+- a task on the collector rail has no cap or no frozen rate: nothing bounds it;
+- the registry, read again after the finalized balance (by a dry run too), no longer declares the same rails, first periods, ceilings and rates;
+- the public index of receipts lists transfers the collector paid while the registry shows no task on the collector rail, or an execution cannot read that index;
+- a task the journal paid is no longer on the rail, or one of its archives cannot be valued.
+
+The bound is what the registry declares when the burn is computed. A cap raised afterwards is a new commitment, funded by what the collector receives from then on.
 
 ```
 reliquary ledger burn-surplus --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> --cap <alpha per day>
 ```
 
-The dry run prints the stake, what is owed, awaiting audit and in flight (an announced batch is in flight until it is paid), the surplus, and the amount the cap leaves.
+The dry run prints the stake, what is owed, awaiting audit and in flight (an announced batch is in flight until it is paid), the bound of the rails' periods, what is kept for each task and why, the surplus, and the amount the cap leaves. An announced batch counts twice until it is paid: in flight, and in its periods' bound.
 
 - **The collector's wallet signs here**, when its coldkey also signs the payouts: `--execute --confirm-rao <amount> --wallet-name <wallet>`. The burn is a batch of the journal, counted against the day's cap, with its own receipt. The cap counts the amount asked of each burn, not the amount the chain then burned: the chain burns at most what is asked, so a day's burns never exceed the cap, and may fall short of it.
 - **With a payer**, the coldkey is not in this command: add `--payer <payer>` (and `--payer-delay`, as given to `pay`) so that the payer's journal is read. `--execute` is refused. The collector's coldkey then signs `SubtensorModule.burn_alpha(hotkey, amount, netuid)` of the amount printed, and the burn is entered in the journal from the chain (below): it then has its receipt and counts against its day's cap.

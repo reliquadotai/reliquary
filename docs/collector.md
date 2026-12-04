@@ -44,10 +44,11 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 ## What it burns, and what it keeps
 
 - What the collector holds beyond what it owes is surplus. What it owes counts the obligations due, the work still awaiting its audit and the batches in flight.
+- For each order on the collector rail it also keeps a bound: every work period since the order's first, at the most a period may pay, less what was paid for it. The larger of the bound and of what the order is owed in detail is kept. A late part of an old period is then funded whenever it comes.
 - The surplus is burned from the collector's own stake (`burn_alpha`), within a daily cap, and each burn has a receipt. A burn never reaches the alpha a miner holds on the collector's hotkey.
 - A burn is signed by the collector's coldkey: the payer's proxy cannot burn. It is the one step of the loop that a person signs.
 - The collector keeps no reserve of its own. Its stake is not unstaked, sold or sent to anyone but the miners it owes.
-- A limit today: once an order exists on the collector rail, the tool that computes the surplus keeps the whole balance, because no rule yet bounds everything the collector may still owe. Until that rule exists the surplus stays on the collector, unburned and unspent.
+- A limit today: the bound goes down only when a payment is reconciled on the chain. A period that paid less than its ceiling keeps the difference, and an order that has ended keeps counting its periods, because no rule yet says an order is closed. That part stays on the collector, unburned and unspent.
 
 ## Why a collector
 
