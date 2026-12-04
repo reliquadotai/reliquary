@@ -36,7 +36,7 @@ Each tempo every validator builds the same weights from the settled periods: wha
 Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. It names its price ceiling then, and never changes that either: the price per token, how the order is priced, and the miner emission the price was converted at stay those of its declaration. Another price is another order. Its cap can change. The weights give such an order no share; the collector pays it instead:
 
 - to each hotkey, what its verified work earned in each settled period, at the rate frozen when the order was declared;
-- fixed two UTC days after the work, at the pass of 12:00 UTC, and announced on chain; the transfer, one `transfer_stake` per coldkey, lands at the pass of the next day, once the payer's delay has passed;
+- fixed two UTC days after the work, normally due at 12:00 UTC and announced at a subsequent pass, on chain; the transfer, one `transfer_stake` per coldkey, lands at a pass of the next day, once the payer's delay has passed;
 - with a receipt for every batch.
 
 The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses) are in [`miner-payouts.md`](miner-payouts.md).
@@ -54,13 +54,13 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 1. **An order is paid what it is worth, once.** The weights pay a share of a pool: one vector for the whole subnet, set once per tempo, smoothed over periods and settled by consensus. An order priced per verified token needs an amount: a rate times the tokens that passed, frozen when the order is priced and paid one time. The collector rail pays exactly that.
 2. **The unpaid share becomes the orders' budget.** Until now the part of the miners' emission that no order earned was destroyed every tempo. On the collector it is stake that pays priced orders: the more orders run, the more of it reaches miners and the less is burned.
 3. **The subnet's share of TAO emission.** The chain withholds the miner incentive that validators send to the subnet owner's hotkeys, records the proportion (`MinerBurned`), and scales the subnet's share of TAO emission by one minus it. At block 9,648,594 that proportion was 92.8 % on subnet 81, and its TAO emission was 68 rao per block. Routed to the collector, the unpaid share is no longer withheld. This page is what that routing answers to: every alpha the collector receives is paid to a miner for verified work or burned, with a receipt.
-4. **One pass a day pays everything.** A pass reads the settled periods, and sends one transfer per coldkey in batches of 16. Its cost grows with the number of coldkeys paid that day, not with the number of orders, periods or tokens, and it needs no validator.
+4. **A daily plan groups payments by coldkey.** A pass reads the settled periods, and sends one transfer per coldkey in batches of 16. Its cost grows with the number of coldkeys paid that day, not with the number of orders, periods or tokens, and it needs no validator.
 
 ## Why two days
 
-- **The check finishes after the work.** A period owes nothing until it is settled, and it is settled once its audit is. Two days leave the audit time to finish before the pass, so that a day's work is paid once and in full. Work settled later is paid at the first pass after it settles.
+- **The check finishes after the work.** A period owes nothing until it is settled, and it is settled once its audit is. Two days leave the audit time to finish before the obligations become due, so that a day's work is paid once and in full. Work settled later is announced at the first pass after it settles.
 - **A charge can only be taken from pay not yet sent.** A contract charges a lease that was taken and not delivered. The two unpaid days are the pay such a charge can be taken from. No charge is netted yet: today the payer holds the obligations of a contract order until its debts are reconciled ([`mining-orders.md`](mining-orders.md), "Debts in the period archives").
-- **Amounts are public before they move.** At the pass of D+2 the payer announces each batch on chain, by the hash of its call, and the receipt of that pass, once published, lists every transfer of the batch. The transfer executes at the pass of D+3, 7,200 blocks later. In between, anyone can read both, and the collector's coldkey can reject the announcement. The payer's key alone moves nothing without a day's notice on chain.
+- **Amounts are public before they move.** At a pass of D+2 the payer announces each batch on chain, by the hash of its call, and the receipt of that pass, once published, lists every transfer of the batch. The transfer executes at a pass of D+3, at least 7,200 blocks later. In between, anyone can read both, and the collector's coldkey can reject the announcement. The payer's key alone moves nothing without a day's notice on chain.
 
 ## What runs by itself
 
