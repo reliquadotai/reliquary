@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import importlib.util
 import io
 import json
@@ -16,6 +17,11 @@ from reliquary.ledger import watch_proof as wp
 
 ROOT = Path(__file__).resolve().parents[2]
 NOW = 1_796_472_300.0
+
+
+def _date(at=NOW):
+    """An answer's ``Date`` header, as GitHub writes it."""
+    return email.utils.formatdate(at, usegmt=True)
 COLLECTOR, PAYER = "5Collector", "5Payer"
 HOUR = 3600.0
 
@@ -213,11 +219,10 @@ def test_a_later_run_that_did_not_observe_does_not_hide_an_earlier_one_that_did(
 def _reading(age=600.0, *, error=None, **said):
     seen = wp.observation(_run(77), _jobs(at=NOW - age))
     seen.update(said)
-    return {"read_at": NOW, "source": list(wp.RUNS_URLS), "observation": seen, "error": error}
+    return {"read_at": NOW, "github_at": NOW, "source": list(wp.RUNS_URLS), "observation": seen, "error": error}
 
 
 def _refusal(reading, **kwargs):
-    kwargs.setdefault("now", NOW)
     return wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER, **kwargs)
 
 
@@ -225,9 +230,45 @@ def test_a_recent_observation_of_the_passs_collector_and_payer_lets_it_announce(
     assert _refusal(_reading()) is None
     # Less than three hours, to the second; and as old as the time passed since it was read.
     assert _refusal(_reading(age=3 * HOUR - 1)) is None
-    assert _refusal(_reading(age=3 * HOUR - 1), now=NOW + 1) is not None
-    # GitHub's clock and the host's differ by seconds: an observation dated a little after the pass's clock counts.
+    assert _refusal(_reading(age=3 * HOUR - 1), elapsed=1.0) is not None
+    # Both times are GitHub's and agree to seconds: an observation dated a little after its answers' Date counts.
     assert _refusal(_reading(age=-300.0)) is None
+    # A clock that went back while the pass ran takes nothing off the age.
+    assert _refusal(_reading(age=3 * HOUR), elapsed=-5.0) is not None
+
+
+def test_the_age_is_counted_on_githubs_clock_not_on_the_hosts():
+    # The host reads NOW. GitHub's answers are dated 200 s later: an observation 100 s short of three hours old
+    # for the host is 100 s past them for GitHub, and nothing is announced.
+    late = {**_reading(age=3 * HOUR - 100), "github_at": NOW + 200}
+    assert "3.03 hours ago, not less than 3 hours" in _refusal(late)
+    # Dated 200 s earlier: one 100 s past three hours for the host is 100 s short of them for GitHub.
+    assert _refusal({**_reading(age=3 * HOUR + 100), "github_at": NOW - 200}) is None
+    # The time the pass took since is added to GitHub's clock.
+    assert _refusal({**_reading(age=3 * HOUR + 100), "github_at": NOW - 200}, elapsed=99.0) is None
+    assert _refusal({**_reading(age=3 * HOUR + 100), "github_at": NOW - 200}, elapsed=100.0) is not None
+
+
+@pytest.mark.parametrize("skew", [300.0, -300.0, 0.0])
+def test_githubs_clock_and_the_hosts_may_differ_by_five_minutes(skew):
+    assert _refusal({**_reading(), "github_at": NOW + skew}) is None
+
+
+@pytest.mark.parametrize(("changes", "why"), [
+    ({"github_at": NOW + 301}, f"GitHub's clock ({wp._utc(NOW + 301)}) and this host's ({wp._utc(NOW)}) differ by "
+                               "301 s, more than 300 s: one of the two clocks is wrong"),
+    ({"github_at": NOW - 301}, "differ by 301 s, more than 300 s: one of the two clocks is wrong"),
+    ({"github_at": NOW, "read_at": None}, "and this host's (unknown) differ, more than 300 s"),
+    ({"github_at": NOW, "read_at": "now"}, "and this host's (unknown) differ, more than 300 s"),
+    ({"github_at": None}, "were read with no Date from GitHub: the age of its observation is not known"),
+    ({"github_at": "Fri, 04 Dec 2026 21:02:15 GMT"}, "were read with no Date from GitHub"),
+    ({"github_at": True}, "were read with no Date from GitHub"),
+])
+def test_a_reading_with_no_github_clock_or_one_far_from_the_hosts_announces_nothing(changes, why):
+    assert why in _refusal({**_reading(), **changes})
+    reading = _reading()
+    del reading["github_at"]
+    assert "were read with no Date from GitHub" in _refusal(reading)
 
 
 @pytest.mark.parametrize(("reading", "why"), [
@@ -237,13 +278,13 @@ def test_a_recent_observation_of_the_passs_collector_and_payer_lets_it_announce(
     # What could not be read is no observation, whatever was read beside it.
     (_reading(error="HTTP 502 Bad Gateway"),
      "the announcement watch's runs could not be read on GitHub: HTTP 502 Bad Gateway"),
-    ({"read_at": NOW, "observation": None, "error": None},
+    ({"read_at": NOW, "github_at": NOW, "observation": None, "error": None},
      "no run of the announcement watch created on main in the last 3 hours observed the chain completely and "
      "wrote its report"),
-    ({}, "no run of the announcement watch created on main in the last 3 hours observed"),
+    ({}, "the announcement watch's runs were read with no Date from GitHub"),
     (_reading(age=3 * HOUR), "3.00 hours ago, not less than 3 hours"),
     (_reading(age=26 * HOUR), "26.00 hours ago, not less than 3 hours"),
-    (_reading(age=-301.0), "301 s after this pass's clock"),
+    (_reading(age=-301.0), f"301 s after GitHub's own clock ({wp._utc(NOW)}): its answers do not agree"),
     (_reading(payer="5AnotherPayer"),
      "collector 5Collector and payer 5AnotherPayer, not this pass's collector 5Collector and payer 5Payer"),
     (_reading(payer=None), "collector 5Collector and payer none, not this pass's collector 5Collector and payer 5Payer"),
@@ -262,7 +303,7 @@ def test_a_refusal_names_the_observation_it_judged():
 
 def test_a_pass_with_no_payer_is_never_told_the_watch_watches_it():
     # Only a payer with a delay announces, so only such a pass asks: one that named no payer is refused.
-    assert wp.refusal(_reading(payer=None), collector_coldkey=COLLECTOR, payer=None, now=NOW) is not None
+    assert wp.refusal(_reading(payer=None), collector_coldkey=COLLECTOR, payer=None) is not None
 
 
 def test_the_window_can_be_narrowed():
@@ -273,8 +314,10 @@ def test_the_window_can_be_narrowed():
 # -- the reading on GitHub -------------------------------------------------------------------------------------------
 
 
-def _github(answers):
-    """A fetcher that answers each address from ``answers`` (an exception is raised) and records what was asked."""
+def _github(answers, *, date=_date(), age=None):
+    """A fetcher that answers each address from ``answers`` (an exception is raised) and records what was asked.
+    Each answer comes with a ``Date`` header (``date``, GitHub's clock at NOW unless said) and an ``Age`` one
+    (``age``); an answer given as a tuple says its own."""
     asked = []
 
     def fetch(url):
@@ -282,7 +325,9 @@ def _github(answers):
         answer = answers[url]
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        if isinstance(answer, tuple):
+            return answer
+        return answer, date, age
 
     return fetch, asked
 
@@ -309,10 +354,75 @@ def test_a_reading_holds_the_newest_observation_of_both_lists():
         wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
     reading = wp.read_sync(NOW, fetch=fetch)
     assert reading["error"] is None and reading["read_at"] == NOW and reading["source"] == [SCHEDULED, BY_HAND]
+    assert reading["github_at"] == NOW
     assert (reading["observation"]["run_id"], reading["observation"]["event"], reading["observation"]["block"]) == (
         9, "workflow_dispatch", 9_650_300)
     assert asked == [SCHEDULED, BY_HAND, wp.jobs_url(9)]
-    assert wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER, now=NOW) is None
+    assert wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER) is None
+
+
+def test_githubs_clock_is_the_latest_date_of_its_answers_and_the_window_is_counted_from_the_lists():
+    answers = {SCHEDULED: ({"workflow_runs": [_run(8, ended=NOW - 900)]}, _date(NOW + 40), None),
+               BY_HAND: ({"workflow_runs": []}, _date(NOW + 41), "0"),
+               wp.jobs_url(8): ({"jobs": _jobs(at=NOW - 930)}, _date(NOW + 43), None)}
+    fetch, _ = _github(answers)
+    reading = wp.read_sync(NOW, fetch=fetch)
+    assert (reading["read_at"], reading["github_at"], reading["error"]) == (NOW, NOW + 43, None)
+    assert reading["observation"]["run_id"] == 8
+    # The window goes back three hours from the Date of the lists, not from the host's clock: a run created
+    # inside the host's window and before GitHub's is not read.
+    created = NOW + 41 - 3 * HOUR
+    for at, read in ((created, True), (created - 1, False)):
+        answers[SCHEDULED] = ({"workflow_runs": [_run(8, ended=NOW - 900, created_at=wp._utc(at))]},
+                              _date(NOW + 40), None)
+        fetch, asked = _github(answers)
+        assert (wp.read_sync(NOW, fetch=fetch)["observation"] is not None) is read
+        assert asked == [SCHEDULED, BY_HAND] + ([wp.jobs_url(8)] if read else [])
+
+
+@pytest.mark.parametrize(("date", "age", "error"), [
+    (None, None, "ValueError: GitHub's answer carries no Date that reads as a time (None)"),
+    ("", None, "ValueError: GitHub's answer carries no Date that reads as a time ('')"),
+    ("yesterday", None, "ValueError: GitHub's answer carries no Date that reads as a time ('yesterday')"),
+    ("2026-12-04T21:02:15Z", None,
+     "ValueError: GitHub's answer carries no Date that reads as a time ('2026-12-04T21:02:15Z')"),
+    ("Fri, 04 Dec 2026 21:02:15 -0000", None,
+     "ValueError: GitHub's answer carries no Date that reads as a time ('Fri, 04 Dec 2026 21:02:15 -0000')"),
+    (1_796_472_300, None, "ValueError: GitHub's answer carries no Date that reads as a time (1796472300)"),
+    # An answer a cache held is dated when GitHub gave it to the cache, not now.
+    (_date(), "37", "ValueError: GitHub's answer was held by a cache (Age '37'): it is neither fresh nor asked again"),
+    (_date(), "soon", "ValueError: GitHub's answer was held by a cache (Age 'soon'): it is neither fresh nor asked "
+                      "again"),
+    (_date(), "", "ValueError: GitHub's answer was held by a cache (Age ''): it is neither fresh nor asked again"),
+])
+def test_an_answer_with_no_date_or_held_by_a_cache_is_no_reading(date, age, error):
+    answers = {SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []}, wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}}
+    fetch, _ = _github(answers, date=date, age=age)
+    reading = wp.read_sync(NOW, fetch=fetch)
+    assert (reading["observation"], reading["github_at"], reading["error"]) == (None, None, error)
+    assert "could not be read on GitHub" in _refusal(reading)
+    # One such answer among good ones is enough, whichever it is.
+    for url in answers:
+        fetch, _ = _github({**answers, url: (answers[url], date, age)})
+        reading = wp.read_sync(NOW, fetch=fetch)
+        assert (reading["observation"], reading["github_at"], reading["error"]) == (None, None, error)
+
+
+@pytest.mark.parametrize("age", [None, "0", " 0 ", 0])
+def test_an_answer_github_gave_or_was_asked_again_for_is_read(age):
+    fetch, _ = _github({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
+                        wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}}, age=age)
+    reading = wp.read_sync(NOW, fetch=fetch)
+    assert reading["error"] is None and reading["observation"]["run_id"] == 8 and reading["github_at"] == NOW
+
+
+def test_an_answer_that_is_not_a_document_with_its_headers_is_no_reading():
+    def fetch(url):
+        return {"workflow_runs": []}
+
+    reading = wp.read_sync(NOW, fetch=fetch)
+    assert reading["observation"] is None and reading["github_at"] is None
+    assert reading["error"].startswith("ValueError:")
 
 
 def test_a_run_listed_twice_is_read_once_and_what_is_not_a_run_is_skipped():
@@ -321,7 +431,8 @@ def test_a_run_listed_twice_is_read_once_and_what_is_not_a_run_is_skipped():
                             BY_HAND: {"workflow_runs": [dict(run)]},
                             wp.jobs_url(8): {"jobs": _jobs(conclusion="failure")}})
     reading = wp.read_sync(NOW, fetch=fetch)
-    assert reading == {"read_at": NOW, "source": [SCHEDULED, BY_HAND], "observation": None, "error": None}
+    assert reading == {"read_at": NOW, "github_at": NOW, "source": [SCHEDULED, BY_HAND], "observation": None,
+                       "error": None}
     assert asked == [SCHEDULED, BY_HAND, wp.jobs_url(8)]
 
 
@@ -353,7 +464,7 @@ def test_what_could_not_be_read_is_said_and_is_no_observation(answers, error):
     fetch, _ = _github(answers)
     reading = wp.read_sync(NOW, fetch=fetch)
     assert reading["observation"] is None and reading["error"] == error
-    assert "could not be read on GitHub" in wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER, now=NOW)
+    assert "could not be read on GitHub" in wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER)
 
 
 def test_only_runs_of_the_window_are_read_and_the_window_is_the_readers():
@@ -373,19 +484,29 @@ def test_a_test_reads_nothing_on_github():
 def test_github_is_asked_with_no_token_and_a_generic_client_name(monkeypatch, real_watch_http):
     asked = []
 
+    class Answer(io.BytesIO):
+        headers = {"Date": _date(NOW + 2), "Content-Type": "application/json"}
+
     def urlopen(request, timeout):
         asked.append((request, timeout))
-        return io.BytesIO(json.dumps({"workflow_runs": []}).encode())
+        return Answer(json.dumps({"workflow_runs": []}).encode())
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     reading = asyncio.run(wp.read(NOW))
-    assert reading == {"read_at": NOW, "source": [SCHEDULED, BY_HAND], "observation": None, "error": None}
+    assert reading == {"read_at": NOW, "github_at": NOW + 2, "source": [SCHEDULED, BY_HAND], "observation": None,
+                       "error": None}
     assert [request.full_url for request, _ in asked] == [SCHEDULED, BY_HAND]
     for request, timeout in asked:
         headers = {name.lower(): value for name, value in request.header_items()}
+        # No token; and no cache answers without asking GitHub again.
         assert headers == {"accept": "application/vnd.github+json", "x-github-api-version": "2022-11-28",
-                           "user-agent": "reliquary-ledger"}
+                           "cache-control": "no-cache", "user-agent": "reliquary-ledger"}
         assert request.get_method() == "GET" and timeout == wp.HTTP_TIMEOUT_SECONDS
+    # The fetcher hands the answer's Date and Age as GitHub sent them.
+    Answer.headers = {"Date": "Fri, 04 Dec 2026 21:02:15 GMT", "Age": "12"}
+    assert wp.http_json(SCHEDULED) == ({"workflow_runs": []}, "Fri, 04 Dec 2026 21:02:15 GMT", "12")
+    Answer.headers = {}
+    assert wp.http_json(SCHEDULED) == ({"workflow_runs": []}, None, None)
 
 
 # -- the contract with the watch's own scripts and workflow ----------------------------------------------------------

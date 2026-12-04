@@ -2090,8 +2090,9 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     """``watch``: what the announcement watch last observed, as read on GitHub
     just before the pass (``watch_proof.read``). A payer whose proxy has a
     delay announces a batch only while that observation is less than
-    ``watch_proof.MAX_AGE_SECONDS`` old, by the time passed since it was
-    read, and names this pass's collector and payer. Otherwise the pass
+    ``watch_proof.MAX_AGE_SECONDS`` old, on GitHub's own clock when it was
+    read plus the time passed since, and names this pass's collector and
+    payer. Otherwise the pass
     stops before that announcement: nothing more is announced, and what it
     removed or executed before stands. None, it was not read: nothing is
     announced.
@@ -2289,16 +2290,21 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
 
     def unwatched() -> str | None:
         """Why nothing is announced now; None: the watch is watching. The receipt keeps what was
-        read and how it was judged. The observation's age counts from when it was read, plus the
-        time this pass has taken since."""
+        read and how it was judged. The observation's age counts on GitHub's own clock when it
+        was read (``github_at``), plus the time this pass has taken since: never on the host's
+        clock, nor on the instant the pass pays for."""
+        elapsed = max(clock() - began, 0.0)
         read_at = None if watch is None else watch.get("read_at")
-        judged_at = (float(now) if read_at is None else float(read_at)) + (clock() - began)
+        github_at = None if watch is None else watch.get("github_at")
         why = watch_proof.refusal(watch, collector_coldkey=config.collector_coldkey, payer=config.payer,
-                                  now=judged_at)
-        receipt["watch"] = {"read_at": read_at, "source": None if watch is None else watch.get("source"),
+                                  elapsed=elapsed)
+        timed = isinstance(github_at, (int, float)) and not isinstance(github_at, bool)
+        receipt["watch"] = {"read_at": read_at, "github_at": github_at,
+                            "source": None if watch is None else watch.get("source"),
                             "observation": None if watch is None else watch.get("observation"),
                             "error": None if watch is None else watch.get("error"),
-                            "max_age_seconds": watch_proof.MAX_AGE_SECONDS, "judged_at": judged_at, "refusal": why}
+                            "max_age_seconds": watch_proof.MAX_AGE_SECONDS, "elapsed_seconds": elapsed,
+                            "judged_at": float(github_at) + elapsed if timed else None, "refusal": why}
         return why
 
     # Only a payer with a delay announces: any other asks nothing of the watch.

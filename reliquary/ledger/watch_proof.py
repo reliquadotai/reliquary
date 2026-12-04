@@ -25,7 +25,11 @@ The observation is read on GitHub's public API, with no token (``read``):
   ``main`` had then, with today's variables, and never counts;
 - the steps of each run's last attempt, so a run of the window that was run again counts for what
   it then observed;
-- the observation's time is when its step ended.
+- the observation's time is when its step ended;
+- its age is counted on GitHub's own clock: the ``Date`` of its answers, each asked so that no
+  cache answers without asking GitHub again. An answer with no ``Date`` that reads as a time, or
+  one a cache held (``Age``), is no reading. A ``Date`` more than ``MAX_SKEW_SECONDS`` from the
+  host's clock announces nothing: one of the two clocks is wrong.
 
 What cannot be read is no observation: the pass then announces nothing.
 """
@@ -33,6 +37,7 @@ What cannot be read is no observation: the pass then announces nothing.
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import json
 import re
 import urllib.error
@@ -48,8 +53,10 @@ BRANCH = "main"
 EVENTS = ("schedule", "workflow_dispatch")
 # An observation older than this proves nothing about now. The watch runs every hour.
 MAX_AGE_SECONDS = 3 * 3600
-# How far after the pass's clock an observation may be dated: GitHub's clock and the host's differ by seconds.
+# How far after GitHub's clock an observation may be dated: both times are GitHub's, and agree to seconds.
 MAX_AHEAD_SECONDS = 300
+# How far GitHub's clock (the ``Date`` of its answers) and the host's may differ.
+MAX_SKEW_SECONDS = 300
 # The step's whole name, as scripts/payout_watch_report.py writes it (``observed_name``).
 OBSERVED_NAME = re.compile(r"Observed: collector (?P<collector>\S+) payer (?P<payer>\S+) block (?P<block>\d+)")
 API = "https://api.github.com"
@@ -83,6 +90,32 @@ def _instant(text) -> float | None:
 
 def _utc(instant: float) -> str:
     return datetime.fromtimestamp(instant, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _dated(text) -> float | None:
+    """An answer's ``Date`` header (``Fri, 04 Dec 2026 21:02:15 GMT``), in seconds; None: not one."""
+    if not isinstance(text, str):
+        return None
+    try:
+        when = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    return when.timestamp() if when.tzinfo is not None else None
+
+
+def _held_by_a_cache(age) -> bool:
+    """Whether an answer's ``Age`` header says a cache held it. None (no header) and 0: GitHub answered,
+    or was asked again. What does not read as a count is taken as held."""
+    if age is None:
+        return False
+    try:
+        return int(str(age).strip()) != 0
+    except ValueError:
+        return True
+
+
+def _seconds(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def counted(run: Mapping) -> bool:
@@ -140,16 +173,28 @@ def newest_observation(runs: Sequence[Mapping], jobs_of: Callable[[int], Sequenc
     return newest
 
 
-def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, now: float,
+def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, elapsed: float = 0.0,
             max_age: float = MAX_AGE_SECONDS) -> str | None:
-    """Why a pass announces nothing under ``reading`` (what ``read`` returned) at ``now``; None: it
-    may announce. The watch must have observed less than ``max_age`` ago, for this collector and
-    this payer."""
+    """Why a pass announces nothing under ``reading`` (what ``read`` returned), ``elapsed`` seconds
+    after it was read; None: it may announce. The watch must have observed less than ``max_age``
+    ago, for this collector and this payer. The age is counted on GitHub's clock when the reading
+    was made (``github_at``) plus ``elapsed``, never on the host's: the host's clock only has to
+    agree with GitHub's within ``MAX_SKEW_SECONDS``."""
     hours = f"{max_age / 3600:g} hours"
     if reading is None:
         return "the announcement watch's last observation was not read"
     if reading.get("error"):
         return f"the announcement watch's runs could not be read on GitHub: {reading['error']}"
+    github_at, read_at = _seconds(reading.get("github_at")), _seconds(reading.get("read_at"))
+    if github_at is None:
+        return ("the announcement watch's runs were read with no Date from GitHub: the age of its observation is "
+                "not known")
+    if read_at is None or abs(github_at - read_at) > MAX_SKEW_SECONDS:
+        return (f"GitHub's clock ({_utc(github_at)}) and this host's "
+                f"({'unknown' if read_at is None else _utc(read_at)}) differ"
+                + ("" if read_at is None else f" by {abs(github_at - read_at):.0f} s")
+                + f", more than {MAX_SKEW_SECONDS} s: one of the two clocks is wrong")
+    now = github_at + max(float(elapsed), 0.0)
     seen = reading.get("observation")
     if not seen:
         return (f"no run of the announcement watch created on {BRANCH} in the last {hours} observed the chain "
@@ -159,35 +204,55 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
         return (f"the announcement watch last {said} collector {seen['collector']} and payer "
                 f"{seen['payer'] or 'none'}, not this pass's collector {collector_coldkey} and payer "
                 f"{payer or 'none'}")
-    age = float(now) - float(seen["at"])
+    age = now - float(seen["at"])
     if age >= max_age:
         return f"the announcement watch last {said}: {age / 3600:.2f} hours ago, not less than {hours}"
     if age < -MAX_AHEAD_SECONDS:
-        return (f"the announcement watch last {said}, {-age:.0f} s after this pass's clock ({_utc(now)}): one "
-                "of the two clocks is wrong")
+        return (f"the announcement watch last {said}, {-age:.0f} s after GitHub's own clock ({_utc(now)}): its "
+                "answers do not agree")
     return None
 
 
-def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS):
-    """GET a JSON document of GitHub's public API, with no token."""
+def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS) -> tuple[object, str | None, str | None]:
+    """GET a JSON document of GitHub's public API, with no token, asking that no cache answers
+    without asking GitHub again: (the document, the answer's ``Date`` header, its ``Age`` header)."""
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                    "X-GitHub-Api-Version": "2022-11-28",
+                                                   "Cache-Control": "no-cache",
                                                    "User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - a constant https address
-        return json.loads(response.read())
+        return json.loads(response.read()), response.headers.get("Date"), response.headers.get("Age")
 
 
 def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
               max_age: float = MAX_AGE_SECONDS) -> dict:
-    """The watch's newest observation of the last ``max_age``, read on GitHub at ``now``:
-    ``{"read_at", "source", "observation", "error"}``. It never raises: what could not be read is
-    said in ``error``, and is no observation, whatever the lists that were read hold."""
+    """The watch's newest observation of the last ``max_age``, read on GitHub at ``now`` (the
+    host's clock): ``{"read_at", "github_at", "source", "observation", "error"}``. ``github_at``
+    is GitHub's own clock: the latest ``Date`` of its answers. The window is counted back from the
+    ``Date`` of the lists, not from ``now``. Every answer must carry a ``Date`` that reads as a
+    time and must not have been held by a cache: one that does not is an error. It never raises:
+    what could not be read is said in ``error``, and is no observation, whatever the lists that
+    were read hold."""
     fetch = http_json if fetch is None else fetch
-    reading: dict = {"read_at": float(now), "source": list(RUNS_URLS), "observation": None, "error": None}
+    reading: dict = {"read_at": float(now), "github_at": None, "source": list(RUNS_URLS), "observation": None,
+                     "error": None}
+    dates: list[float] = []
+
+    def asked(url: str):
+        document, date, age = fetch(url)
+        at = _dated(date)
+        if at is None:
+            raise ValueError(f"GitHub's answer carries no Date that reads as a time ({date!r})")
+        if _held_by_a_cache(age):
+            raise ValueError(f"GitHub's answer was held by a cache (Age {age!r}): it is neither fresh nor "
+                             "asked again")
+        dates.append(at)
+        return document
+
     try:
         runs, listed = [], set()
         for event, url in zip(EVENTS, RUNS_URLS):
-            answer = fetch(url)
+            answer = asked(url)
             page = answer.get("workflow_runs") if isinstance(answer, Mapping) else None
             if not isinstance(page, list):
                 raise ValueError(f"the answer lists no runs for the event {event}")
@@ -197,13 +262,14 @@ def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
                     runs.append(run)
 
         def jobs_of(run_id: int) -> Sequence[Mapping]:
-            answer = fetch(jobs_url(run_id))
+            answer = asked(jobs_url(run_id))
             jobs = answer.get("jobs") if isinstance(answer, Mapping) else None
             if not isinstance(jobs, list):
                 raise ValueError(f"the answer lists no jobs for run {run_id}")
             return jobs
 
-        reading["observation"] = newest_observation(runs, jobs_of, since=float(now) - max_age)
+        seen = newest_observation(runs, jobs_of, since=max(dates) - max_age)
+        reading["github_at"], reading["observation"] = max(dates), seen
     except urllib.error.HTTPError as exc:
         reading["error"] = f"HTTP {exc.code} {exc.reason}"
     except Exception as exc:  # noqa: BLE001 - whatever stops the reading is said, and nothing is announced
@@ -221,6 +287,7 @@ __all__ = [
     "EVENTS",
     "MAX_AGE_SECONDS",
     "MAX_AHEAD_SECONDS",
+    "MAX_SKEW_SECONDS",
     "OBSERVED_NAME",
     "PER_PAGE",
     "REPOSITORY",
