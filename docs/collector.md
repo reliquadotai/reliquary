@@ -29,7 +29,7 @@ Each tempo every validator builds the same weights from the settled periods: wha
 - The rest of the unpaid share, and the part of the fixed share that no token earned, still go to the owner's UID, where the chain burns them.
 - Nothing comes out of what miners earn: the orders' weights, the fixed share and the scoring are unchanged.
 - A tier is a release, and every validator that computes its weights must run it: one on an older release keeps the unpaid share on the owner's UID, and consensus clips it.
-- The chain shows it later than the activation block. Weights are committed, then revealed one epoch later, and the collector's incentive follows once the consensus carries its weight: count about two epochs from the activation block.
+- The chain shows it later than the activation block. Weights are committed, then revealed one epoch later, and the collector's incentive follows once the consensus carries its weight: count two to three epochs from the activation block.
 
 ## What it pays
 

@@ -67,7 +67,7 @@ A schedule holds any tiers; the one released first is 1 % then 100 %. Validators
    Shares are written 0 to 1 (1 % is 0.01). `AS EXPECTED` means the collector's part of the unpaid share is about `f`.
 5. **If it did not**: a validator is not running the release (read its weights), or the hotkey has no UID. To roll back, release a tier with a later block and fraction 0. Never roll back to 0 while a collector-rail order is live: its miners are paid only by the collector.
 
-The collector's hotkey and its policy are published in [`docs/collector.md`](../collector.md): what it receives, what it pays, what it burns (only its own stake: `burn_alpha` never reaches the alpha miners hold on its hotkey), what it keeps, and how to check each. Update that page's state with each step: a payer in service, the receipts' public address, a first order on the rail, a burn. Before 10 %, the payer's proxy has its delay (section 5).
+The collector's hotkey and its policy are published in [`docs/collector.md`](../collector.md): what it receives, what it pays, what it burns (only its own stake: `burn_alpha` never reaches the alpha miners hold on its hotkey), what it keeps, and how to check each. Update that page's state with each step: a payer in service, the receipts' public address, a first order on the rail, a burn. A payer added after the 1 % tier gets its proxy with the delay (section 5): from 10 % on, a pass sends nothing without it.
 
 ## 4. Burn the surplus
 
