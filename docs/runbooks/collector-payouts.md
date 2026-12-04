@@ -12,6 +12,7 @@ Every real transfer or burn is the owner's go: a dry run first, then `--execute`
   - Back up `~/.reliquary/payout/`: the journal is the record of what was paid and burned. Never copy it to run a second payer: a second journal would not know what the first paid. A restored or copied journal stops at its first pass (see "Restoring the journal").
 - **Reads**: an archive node (`--network archive`, for blocks days back), and the bucket, read-only, for the registry and the period archives.
 - **Writes to the bucket**: only `publish --execute`, under `reliquary/public/payouts/`. Give it credentials that can write that prefix and nothing else, set only for the publish command.
+- **Checking the receipts**: `reliquary ledger verify-receipts` runs anywhere, with no credential: it checks the public receipts against themselves and the chain.
 
 ## Who signs what
 
