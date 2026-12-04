@@ -9,6 +9,8 @@ import dataclasses
 import inspect
 import json
 
+from types import SimpleNamespace
+
 import pytest
 
 from reliquary.ledger import obligations as ob
@@ -30,6 +32,7 @@ from tests.unit.test_ledger_payout import (
     DelayChain,
     _ceilings,
     _delay_pass,
+    _executed,
 )
 from tests.unit.test_ledger_payout import payer_journal  # noqa: F401  (fixture)
 from tests.unit.test_ledger_watch import BASE, compose, _fetch
@@ -37,7 +40,30 @@ from tests.unit.test_ledger_watch import BASE, compose, _fetch
 DAY = w.PAYER_DELAY_BLOCKS
 OTHER = "order-gen-collector-2"
 # Whose execution the plan checks on the chain.
-KEYS = {"collector_coldkey": COLLECTOR, "collector_hotkey": COLLECTOR_HOT, "netuid": 81}
+KEYS = {"payer": PAYER, "collector_coldkey": COLLECTOR, "collector_hotkey": COLLECTOR_HOT, "netuid": 81}
+OTHER_ACCOUNT = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+
+
+def _decoded(module, function, **args):
+    """A call as a node decodes a block's extrinsic: its arguments a list of ``{"name", "type", "value"}``, the calls
+    among them decoded alike (read on the archive node, block 9,650,360)."""
+    return {"call_index": "0x0000", "call_function": function, "call_module": module,
+            "call_args": [{"name": name, "type": "", "value": value} for name, value in args.items()],
+            "call_hash": "0x" + "00" * 32}
+
+
+def _execution(transfers, *, delegate=PAYER, real=COLLECTOR, hotkey=COLLECTOR_HOT, netuid=81, outer=None,
+               inner="batch_all"):
+    """``Proxy.proxy_announced`` of a batch of ``(coldkey, alpha rao)``, as the node decodes it."""
+    calls = [_decoded("SubtensorModule", "transfer_stake", destination_coldkey=coldkey, hotkey=hotkey,
+                      origin_netuid=netuid, destination_netuid=netuid, alpha_amount=amount)
+             for coldkey, amount in transfers]
+    batch = _decoded("Utility", inner, calls=calls)
+    if outer == "batch":
+        return batch
+    if outer == "proxy":
+        return _decoded("Proxy", "proxy", real=real, force_proxy_type="Transfer", call=batch)
+    return _decoded("Proxy", "proxy_announced", delegate=delegate, real=real, force_proxy_type="Transfer", call=batch)
 
 
 def _refs(rewards_by_task, *, works=(WORK,), settled_after=600.0):
@@ -93,6 +119,20 @@ class Case:
         async def block_time(block):
             return NOW + 12 * (block - head)
         self.chain.block_time = block_time
+        # What each extrinsic carries, as the node decodes it: what the payer signed, unless a test says otherwise.
+        self.calls = {}
+
+        async def extrinsic_call(extrinsic, block):
+            if (extrinsic, block) in self.calls:
+                return pc.decoded_call(self.calls[(extrinsic, block)])
+            if extrinsic not in {digest for digest, _ in self.chain.blocks.get(block, [])}:
+                return None
+            step = next(s.payload for s in self.chain.submitted if s.extrinsic_hash == extrinsic)
+            if step.kind == "execute":
+                return pc.decoded_call(_execution([(t.coldkey, t.amount_rao) for t in step.transfers]))
+            function = "announce" if step.kind == "announce" else "remove_announcement"
+            return pc.decoded_call(_decoded("Proxy", function, real=COLLECTOR, call_hash=step.call_hash))
+        self.chain.extrinsic_call = extrinsic_call
         key = f"{PUBLIC_PREFIX}transfers/{self.announced['pass_day']}/announce.json"
         self.receipts = {key: json.loads(json.dumps(self.announced))}
         (self.batch,) = self.announced["batches"]
@@ -328,10 +368,10 @@ def _forged(case, batch, **change):
     ({"extrinsic_hash": None}, "names no extrinsic and block"),
     ("later", "past the finalized head"),
     ("failed", "did not succeed"),
-    ("other destination", "StakeTransferred destinations"),
+    ("other destination", "runs a call 1 that is not the batch's: destination_coldkey"),
 ])
 def test_a_receipt_that_says_paid_pays_nothing_until_the_chain_bears_it_out(payer_journal, change, said):
-    # Codex's rule: an obligation counts paid only on a finalized execution whose transfer events match.
+    # The rule: an obligation counts paid only on a finalized execution whose transfer events match.
     case = Case(payer_journal)
     receipts, done = case.execute(payer_journal)
     (executed,) = [inclusion for digest, inclusion in case.chain.blocks[done["block_number"]]
@@ -359,13 +399,209 @@ def test_a_receipt_that_says_paid_pays_nothing_until_the_chain_bears_it_out(paye
     _one(result.alerts, "owed and in no batch")
 
 
-def test_a_batch_the_receipt_itself_says_mismatched_is_a_note_and_pays_nothing(payer_journal):
+def test_a_batch_the_receipt_itself_says_mismatched_is_an_alert_and_pays_nothing(payer_journal):
+    # The rule: a reconciliation that fails is an alert, whatever the payer said of it.
     case = Case(payer_journal)
     _, done = case.execute(payer_journal)
     plan = case.plan(receipts=_forged(case, done, state=po.BATCH_MISMATCH, transfers=[
         {**t, "coldkey": "5Elsewhere"} for t in done["transfers"]]))
+    assert plan.paid == {}
+    _one(plan.alerts, "shown mismatch: the chain does not bear it out")
+    assert not [n for n in plan.notes if "does not bear it out" in n]
+
+
+# --- the execution is its batch's announcement, executed ----------------------------------------------------------
+
+def _owed_at_the_watch(case, receipts, said):
+    """The batch's obligations, its execution not borne out, are owed once late; the watch says why."""
+    case.chain.head += w.GRACE_BLOCKS
+    result = case.watch(receipts=receipts, late_seconds=0)
+    _one(result.alerts, said)
+    _one(result.alerts, "owed and in no batch")
+
+
+def _pairs(transfers):
+    return [(t["coldkey"], t["amount_rao"]) for t in transfers]
+
+
+@pytest.mark.parametrize("change, said", [
+    ("delegate", f"executes an announcement of {OTHER_ACCOUNT}, not of the payer {PAYER}"),
+    ("real", f"runs its call as {OTHER_ACCOUNT}, not as the collector's coldkey"),
+    ("recipient", f"runs a call 1 that is not the batch's: destination_coldkey {OTHER_ACCOUNT}"),
+    ("amount", "runs a call 1 that is not the batch's: alpha_amount"),
+    ("order", "runs a call 1 that is not the batch's: destination_coldkey"),
+    ("fewer", "runs 1 call(s) for the batch's 2 transfer(s)"),
+    ("hotkey", f"hotkey {OTHER_ACCOUNT} where the batch's transfer 1 has {COLLECTOR_HOT}"),
+    ("subnet", "origin_netuid 82 where the batch's transfer 1 has 81"),
+    ("proxy", "is Proxy.proxy, not Proxy.proxy_announced"),
+    ("batch", "is Utility.batch_all, not Proxy.proxy_announced"),
+    ("not atomic", "runs Utility.batch, not the batch's Utility.batch_all"),
+])
+def test_an_execution_that_is_not_its_batch_s_announcement_pays_nothing(payer_journal, change, said):
+    # The rule: the delegate, the real account and the inner call recomposed from the batch's transfers, compared
+    # to the rao. The events are the batch's own each time: only the call differs.
+    case = Case(payer_journal)
+    receipts, done = case.execute(payer_journal)
+    pairs = _pairs(done["transfers"])
+    assert len(pairs) == 2
+    call = {
+        "delegate": lambda: _execution(pairs, delegate=OTHER_ACCOUNT),
+        "real": lambda: _execution(pairs, real=OTHER_ACCOUNT),
+        "recipient": lambda: _execution([(OTHER_ACCOUNT, pairs[0][1])] + pairs[1:]),
+        "amount": lambda: _execution([(pairs[0][0], pairs[0][1] + 1)] + pairs[1:]),
+        "order": lambda: _execution(pairs[::-1]),
+        "fewer": lambda: _execution(pairs[:1]),
+        "hotkey": lambda: _execution(pairs, hotkey=OTHER_ACCOUNT),
+        "subnet": lambda: _execution(pairs, netuid=82),
+        "proxy": lambda: _execution(pairs, outer="proxy"),
+        "batch": lambda: _execution(pairs, outer="batch"),
+        "not atomic": lambda: _execution(pairs, inner="batch"),
+    }[change]()
+    case.calls[(done["extrinsic_hash"], done["block_number"])] = call
+    plan = case.plan(receipts=receipts)
+    assert plan.paid == {}
+    alert = _one(plan.alerts, said)
+    assert "the chain does not bear it out" in alert and "Its obligations are not counted paid" in alert
+    _owed_at_the_watch(case, receipts, said)
+
+
+def test_the_call_the_node_decodes_and_the_call_the_ledger_composes_read_alike():
+    # The node decodes arguments as a list of {name, value}; a composed call holds them by name, its inner calls
+    # as objects, an account possibly as a MultiAddress.
+    pairs = [("5ColdA", 7), ("5ColdB", 9)]
+    node = pc.decoded_call(_execution(pairs))
+    inner = [SimpleNamespace(value={"call_module": "SubtensorModule", "call_function": "transfer_stake",
+                                    "call_args": {"destination_coldkey": coldkey, "hotkey": COLLECTOR_HOT,
+                                                  "origin_netuid": 81, "destination_netuid": 81,
+                                                  "alpha_amount": amount}}) for coldkey, amount in pairs]
+    composed = pc.decoded_call(SimpleNamespace(value={
+        "call_module": "Proxy", "call_function": "proxy_announced",
+        "call_args": {"delegate": {"Id": PAYER}, "real": COLLECTOR, "force_proxy_type": "Transfer",
+                      "call": SimpleNamespace(value={"call_module": "Utility", "call_function": "batch_all",
+                                                     "call_args": {"calls": inner}})}}))
+    transfers = [{"coldkey": coldkey, "amount_rao": amount} for coldkey, amount in pairs]
+    for call in (node, composed):
+        assert pc.execution_differs(call, transfers, **KEYS) is None
+    assert pc.decoded_call({"call_module": "Proxy"}) is None and pc.decoded_call("0x00") is None
+    assert "carries no call" in pc.execution_differs(None, transfers, **KEYS)
+
+
+class _Blocks:
+    """An archive node's blocks, as ``substrate.get_block`` gives them."""
+
+    def __init__(self, blocks):
+        self.substrate = self
+        self.blocks = blocks
+
+    async def get_block(self, block_number=None):
+        return self.blocks.get(block_number)
+
+
+def test_the_archive_chain_reads_the_call_an_extrinsic_carries():
+    mine, other = "0x" + "ab" * 32, "0x" + "cd" * 32
+    extrinsic = SimpleNamespace(extrinsic_hash=bytes.fromhex("ab" * 32),
+                                value={"address": PAYER, "call": _execution([("5ColdA", 7)])})
+    block = {"header": {"hash": "0x" + "01" * 32},
+             "extrinsics": [SimpleNamespace(extrinsic_hash=other, value={"call": _decoded("Timestamp", "set")}),
+                            extrinsic]}
+    garbled = {"header": {"hash": "0x" + "02" * 32},
+               "extrinsics": [SimpleNamespace(extrinsic_hash=mine, value={"call": "0x0102"})]}
+    chain = pc.ArchiveChain(_Blocks({5: block, 6: garbled}), netuid=81, collector_coldkey=COLLECTOR,
+                            collector_hotkey=COLLECTOR_HOT, payer=PAYER)
+    call = asyncio.run(chain.extrinsic_call(mine.upper().replace("0X", "0x"), 5))
+    assert pc.execution_differs(call, [{"coldkey": "5ColdA", "amount_rao": 7}], **KEYS) is None
+    assert asyncio.run(chain.extrinsic_call("0x" + "ee" * 32, 5)) is None
+    with pytest.raises(po.ChainReadError, match="carries a call that cannot be read"):
+        asyncio.run(chain.extrinsic_call(mine, 6))
+    with pytest.raises(po.ChainReadError, match="could not be fetched"):
+        asyncio.run(chain.extrinsic_call(mine, 7))
+    with pytest.raises(ValueError, match="not an extrinsic's hash"):
+        asyncio.run(chain.extrinsic_call(None, 5))
+
+
+def _replace_events(case, done, events):
+    block = case.chain.blocks[done["block_number"]]
+    case.chain.blocks[done["block_number"]] = [
+        (digest, dataclasses.replace(inclusion, events=tuple(events(inclusion.events))))
+        if digest == done["extrinsic_hash"] else (digest, inclusion) for digest, inclusion in block]
+
+
+@pytest.mark.parametrize("events, said", [
+    (lambda got: [e for e in got if e.get("event") != "ProxyExecuted"], "did not run the batch"),
+    (lambda got: [_executed({"Err": {"Module": {"index": 7, "error": "0x09000000"}}}) if e.get("event") ==
+                  "ProxyExecuted" else e for e in got], "did not run the batch"),
+    (lambda got: list(got) + [_executed({"Ok": ()})], "did not run the batch"),
+    (lambda got: [e for e in got if e.get("event") != "StakeTransferred"]
+     + [next(e for e in got if e.get("event") == "StakeTransferred")], "StakeTransferred destinations"),
+])
+def test_an_execution_whose_proxied_call_did_not_run_or_whose_transfers_differ_pays_nothing(payer_journal, events,
+                                                                                              said):
+    # Its call is the batch's; what it did is not.
+    case = Case(payer_journal)
+    receipts, done = case.execute(payer_journal)
+    _replace_events(case, done, events)
+    plan = case.plan(receipts=receipts)
+    assert plan.paid == {}
+    _one(plan.alerts, said)
+    _owed_at_the_watch(case, receipts, said)
+
+
+@pytest.mark.parametrize("change", [{"batch_id": "another"}, "other obligations"])
+def test_two_batches_that_claim_one_execution_are_alerts_and_pay_nothing(payer_journal, change):
+    # One inclusion settles one batch: another batch, or the same batch saying it paid other obligations, claiming
+    # the same extrinsic leaves all of them unsettled.
+    case = Case(payer_journal)
+    receipts, done = case.execute(payer_journal)
+    if change == "other obligations":
+        change = {"batch_id": done["batch_id"], "transfers": [
+            {**t, "obligation_ids": other["obligation_ids"]} for t, other in zip(done["transfers"],
+                                                                                done["transfers"][::-1])]}
+        assert change["transfers"] != done["transfers"]
+    claimed = {**receipts, f"{PUBLIC_PREFIX}transfers/2026-11-27/claim.json": {"batches": [{**done, **change}]}}
+    plan = case.plan(receipts=claimed)
+    assert plan.paid == {}
+    alert = _one(plan.alerts, f"2 different batches claim extrinsic {done['extrinsic_hash']} in block "
+                              f"{done['block_number']}")
+    assert "None of their obligations is counted paid" in alert
+    _owed_at_the_watch(case, claimed, "different batches claim extrinsic")
+
+
+def test_the_same_batch_published_again_is_counted_once_and_is_no_alert(payer_journal):
+    case = Case(payer_journal)
+    receipts, done = case.execute(payer_journal)
+    again = copy.deepcopy(done)
+    again["extrinsic_hash"] = again["extrinsic_hash"].upper().replace("0X", "0x")
+    republished = {**receipts,
+                   f"{PUBLIC_PREFIX}transfers/2026-11-27/again.json": {"recovered": [again]},
+                   f"{PUBLIC_PREFIX}transfers/2026-11-28/again.json": {"batches": [copy.deepcopy(done)]}}
+    plan = case.plan(receipts=republished)
+    assert set(plan.paid) == set(case.ids) and plan.alerts == []
+    assert set(plan.paid.values()) == {done["extrinsic_hash"]}
+
+
+def test_an_obligation_two_executions_paid_is_an_alert(payer_journal):
+    # Both executions are borne out: the obligations were paid twice.
+    case = Case(payer_journal)
+    receipts, done = case.execute(payer_journal)
+    second, block = "0x" + "bb" * 32, case.chain.head
+    (inclusion,) = [i for d, i in case.chain.blocks[done["block_number"]] if d == done["extrinsic_hash"]]
+    case.chain.blocks.setdefault(block, []).append((second, dataclasses.replace(inclusion, block_number=block)))
+    case.calls[(second, block)] = _execution(_pairs(done["transfers"]))
+    twice = {**receipts, f"{PUBLIC_PREFIX}transfers/2026-11-28/twice.json": {"batches": [
+        {**done, "batch_id": "twice", "extrinsic_hash": second, "block_number": block}]}}
+    plan = case.plan(receipts=twice)
+    assert set(plan.paid) == set(case.ids)
+    for oid in case.ids:
+        _one(plan.alerts, f"obligation {oid} is paid by 2 executions the chain bears out")
+
+
+def test_a_burn_shown_paid_pays_no_obligation_and_is_not_read(payer_journal):
+    case = Case(payer_journal)
+    burned = {**case.receipts, f"{PUBLIC_PREFIX}burns/2026-11-28/burn.json": {"batches": [
+        {"batch_id": "burn", "kind": po.KIND_BURN, "burn_rao": 10, "state": po.BATCH_FINALIZED,
+         "extrinsic_hash": "0x" + "aa" * 32, "block_number": 5, "transfers": []}]}}
+    plan = case.plan(receipts=burned)
     assert plan.paid == {} and plan.alerts == []
-    _one(plan.notes, "shown mismatch: the chain does not bear it out")
 
 
 def test_a_standing_announcement_shown_paid_is_reconciled_as_standing(payer_journal):

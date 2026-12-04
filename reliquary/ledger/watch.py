@@ -26,7 +26,8 @@ says what is wrong:
 - with a payer, each standing batch's published transfers against a plan the watch recomputes itself
   from the archives, the registry and an archive node (``reliquary.ledger.plan_check``), whatever its
   receipt says of it; what is owed and in no batch; and a receipt that says paid what the chain does not
-  bear out. The delay that makes a batch executable is the payer proxy's, read on the chain.
+  bear out as the execution of that batch's announcement. The delay that makes a batch executable is the
+  payer proxy's, read on the chain.
 
 Before there is a payer (no ``--payer``), it reads the collector's proxies alone, and any proxy is
 an alert: nothing should hold one yet. Each read stands alone: when the payer's announcements or
@@ -408,18 +409,17 @@ async def _run(args) -> Watch:
         plan = None
         if args.archives:
             from reliquary.ledger import sources
-            from reliquary.ledger.plan_check import recompute
+            from reliquary.ledger.plan_check import ArchiveChain, recompute
 
             archive_node = bt.AsyncSubtensor(network=args.archive_network)
-            archive_chain = SubtensorPayoutChain(archive_node, netuid=args.netuid,
-                                                 collector_coldkey=args.collector_coldkey,
-                                                 collector_hotkey=args.collector_hotkey, payer=args.payer)
+            archive_chain = ArchiveChain(archive_node, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
+                                         collector_hotkey=args.collector_hotkey, payer=args.payer)
             archives = sources.BucketArchives() if args.archives == "r2" else sources.DirectoryArchives(args.archives)
 
             async def plan(**reads):
                 await archive_node.initialize()
                 return await recompute(archives=archives, registry=sources.read_registry_ceilings,
-                                       chain=archive_chain, history_days=args.history_days,
+                                       chain=archive_chain, history_days=args.history_days, payer=args.payer,
                                        collector_coldkey=args.collector_coldkey,
                                        collector_hotkey=args.collector_hotkey, netuid=args.netuid, **reads)
         return await watch(

@@ -13,8 +13,10 @@ counts):
   time, the subnet's alpha price;
 - the published receipts, for the transfers of each batch; and which obligations a batch already paid, counted only
   once the chain bears it out (``paid_on_chain``): its extrinsic in the finalized block the receipt names,
-  successful, with one ``StakeTransferred`` from the collector per transfer. A receipt that says paid is the
-  payer's word.
+  successful, the execution of its announcement (``Proxy.proxy_announced`` by the payer's proxy of the collector's
+  coldkey, of the batch's own transfers in their order, to the rao), its proxied call run, with one
+  ``StakeTransferred`` from the collector per transfer. One extrinsic settles one batch. A receipt that says paid
+  is the payer's word.
 
 A transfer is what the rules owe when each of its obligations is (``check_batch``):
 
@@ -59,7 +61,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from reliquary.ledger.obligations import DUE, RATE_FROZEN, Obligation, PayTerms, day_start, state_at
-from reliquary.ledger.payout import BATCH_MISMATCH, DEFAULT_PRICE_MARGIN, PAID, reconcile_events, transfer_floor
+from reliquary.ledger.payout import (
+    DEFAULT_PRICE_MARGIN,
+    KIND_BURN,
+    PAID,
+    ChainReadError,
+    proxy_results,
+    reconcile_events,
+    transfer_floor,
+)
+from reliquary.ledger.payout_chain import SubtensorPayoutChain, hash_hex, ss58
 from reliquary.ledger.receipts import receipt_batches
 
 # How long a due obligation may stay in no batch before it is late: the day's two passes (12:10 and 14:10 UTC) and
@@ -70,6 +81,9 @@ HISTORY_DAYS = 16
 COLLECTOR_RAIL = "collector"
 # What the ledger could not value, on a collector-rail task, leaves what the collector owes unknown.
 UNKNOWN_DEBT = ("invalid_archive", "unvalued")
+# The only call that executes a payer's announcement: the payer's proxy (``delegate``) of the collector's coldkey
+# (``real``) runs the call it announced.
+EXECUTION = ("Proxy", "proxy_announced")
 # What an error from the bucket can carry that is not published: its endpoint names the storage account.
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
 _ENDPOINT = re.compile(r"[A-Za-z0-9.-]*\.r2\.cloudflarestorage\.com(?::\d+)?", re.IGNORECASE)
@@ -106,7 +120,7 @@ class Plan:
     paid: dict[str, str] = field(default_factory=dict)
     # A standing announcement's block -> its time, read on the chain.
     announced_at: dict[int, float] = field(default_factory=dict)
-    # Receipts that say paid what the chain does not bear out.
+    # Receipts that say paid what the chain does not bear out, or that claim one execution for several batches.
     alerts: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -149,52 +163,209 @@ def _int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-async def paid_on_chain(receipts: Mapping[str, Mapping], *, head: int, chain, collector_coldkey: str,
+def decoded_call(value) -> dict | None:
+    """A decoded call as ``{"module", "function", "args"}``, its arguments by name and the calls among them decoded
+    the same way: from a node's decoding of a block (``call_args`` a list of ``{"name", "value"}``) or a composed
+    call (a mapping by name). None: it is not a call."""
+    value = getattr(value, "value", value)
+    if not isinstance(value, Mapping):
+        return None
+    module, function, given = value.get("call_module"), value.get("call_function"), value.get("call_args")
+    if not isinstance(module, str) or not isinstance(function, str):
+        return None
+    if isinstance(given, Mapping):
+        pairs = list(given.items())
+    elif isinstance(given, (list, tuple)) and all(isinstance(a, Mapping) and isinstance(a.get("name"), str)
+                                                  for a in given):
+        pairs = [(a["name"], a.get("value")) for a in given]
+    else:
+        return None
+    return {"module": module, "function": function, "args": {name: _argument(arg) for name, arg in pairs}}
+
+
+def _argument(value):
+    call = decoded_call(value)
+    if call is not None:
+        return call
+    if isinstance(value, (list, tuple)):
+        return [_argument(item) for item in value]
+    return value
+
+
+def _account(value) -> str | None:
+    """An account argument as SS58: SS58 already, its public key, or a ``MultiAddress`` ``{"Id": ...}``."""
+    value = getattr(value, "value", value)
+    if isinstance(value, Mapping) and set(value) == {"Id"}:
+        value = value["Id"]
+    value = ss58(value)
+    return value if isinstance(value, str) else None
+
+
+def _number(value) -> int | None:
+    value = getattr(value, "value", value)
+    return value if _int(value) else None
+
+
+def _name(call) -> str:
+    return f"{call['module']}.{call['function']}" if isinstance(call, Mapping) else "a call that cannot be read"
+
+
+def execution_differs(call: Mapping | None, transfers: Sequence[Mapping], *, payer: str, collector_coldkey: str,
+                      collector_hotkey: str, netuid: int) -> str | None:
+    """Why ``call``, an extrinsic's decoded call (``decoded_call``), is not the execution of the announcement of a
+    batch with these transfers; None: it is. The execution is ``Proxy.proxy_announced`` of the payer's announcement
+    (``delegate``: the payer), as the collector's coldkey (``real``), of the call recomposed from the batch's
+    transfers: ``Utility.batch_all`` of one ``SubtensorModule.transfer_stake`` per transfer, in its order, from the
+    collector's hotkey on ``netuid`` to its coldkey, of its amount in alpha rao. Who signed the extrinsic is not
+    asked: once the delay has passed, any account may execute an announcement."""
+    if call is None:
+        return "carries no call that can be read"
+    if (call.get("module"), call.get("function")) != EXECUTION:
+        return f"is {_name(call)}, not {'.'.join(EXECUTION)}: no execution of an announcement"
+    args = call.get("args") or {}
+    delegate, real = _account(args.get("delegate")), _account(args.get("real"))
+    if delegate != payer:
+        return f"executes an announcement of {delegate}, not of the payer {payer}"
+    if real != collector_coldkey:
+        return f"runs its call as {real}, not as the collector's coldkey"
+    inner = args.get("call")
+    if not isinstance(inner, Mapping) or (inner.get("module"), inner.get("function")) != ("Utility", "batch_all"):
+        return f"runs {_name(inner)}, not the batch's Utility.batch_all"
+    calls = (inner.get("args") or {}).get("calls")
+    if not isinstance(calls, list) or len(calls) != len(transfers):
+        count = len(calls) if isinstance(calls, list) else "unreadable"
+        return f"runs {count} call(s) for the batch's {len(transfers)} transfer(s)"
+    for n, (made, transfer) in enumerate(zip(calls, transfers), 1):
+        if not isinstance(made, Mapping) or (made.get("module"), made.get("function")) != (
+                "SubtensorModule", "transfer_stake"):
+            return f"runs {_name(made)} as its call {n}, not SubtensorModule.transfer_stake"
+        given = made.get("args") or {}
+        got = {"destination_coldkey": _account(given.get("destination_coldkey")),
+               "hotkey": _account(given.get("hotkey")), "origin_netuid": _number(given.get("origin_netuid")),
+               "destination_netuid": _number(given.get("destination_netuid")),
+               "alpha_amount": _number(given.get("alpha_amount"))}
+        want = {"destination_coldkey": transfer["coldkey"], "hotkey": collector_hotkey, "origin_netuid": int(netuid),
+                "destination_netuid": int(netuid), "alpha_amount": transfer["amount_rao"]}
+        if got != want:
+            said = ", ".join(f"{name} {got[name]} where the batch's transfer {n} has {want[name]}"
+                             for name in want if got[name] != want[name])
+            return f"runs a call {n} that is not the batch's: {said}"
+    return None
+
+
+class ArchiveChain(SubtensorPayoutChain):
+    """The payer's chain reads on an archive node, and the call an extrinsic carries."""
+
+    async def extrinsic_call(self, extrinsic_hash: str, block: int) -> dict | None:
+        """The decoded call (``decoded_call``) of the extrinsic of this hash in block ``block``; None when the
+        block does not hold it. A block that cannot be fetched, or a call that cannot be read, raises."""
+        want = hash_hex(extrinsic_hash)
+        if want is None:
+            raise ValueError(f"{extrinsic_hash!r} is not an extrinsic's hash")
+        data = await self._block(int(block))
+        for extrinsic in data.get("extrinsics") or []:
+            if hash_hex(getattr(extrinsic, "extrinsic_hash", None)) != want:
+                continue
+            value = getattr(extrinsic, "value", None)
+            call = decoded_call(value.get("call") if isinstance(value, Mapping) else None)
+            if call is None:
+                raise ChainReadError(f"extrinsic {want} in block {block} carries a call that cannot be read")
+            return call
+        return None
+
+
+def _claim(batch: Mapping) -> tuple:
+    """What a published batch says it paid: two publications that say the same are one batch."""
+    return (str(batch.get("batch_id")),
+            tuple((repr(t.get("coldkey")), repr(t.get("amount_rao")),
+                   tuple(sorted(str(o) for o in t.get("obligation_ids") or [])))
+                  if isinstance(t, Mapping) else repr(t) for t in batch.get("transfers") or []))
+
+
+async def paid_on_chain(receipts: Mapping[str, Mapping], *, head: int, chain, payer: str, collector_coldkey: str,
                         collector_hotkey: str, netuid: int,
-                        concurrency: int = 8) -> tuple[dict[str, str], list[str], list[str]]:
-    """(paid, alerts, notes): obligation id -> the extrinsic that paid it, for each batch a receipt shows paid whose
-    execution the chain bears out: its extrinsic in the block the receipt names, at or before the finalized
-    ``head``, successful, with one ``StakeTransferred`` from the collector, on its hotkey and subnet, to each of its
-    transfers' coldkeys (``payout.reconcile_events``). A batch shown paid that the chain does not bear out pays
-    nothing here: an alert, or a note when the receipt itself says its events did not match (``mismatch``). A block
-    that cannot be read raises."""
+                        concurrency: int = 8) -> tuple[dict[str, str], list[str]]:
+    """(paid, alerts): obligation id -> the extrinsic that paid it, for each batch of transfers a receipt shows paid
+    whose execution the chain bears out:
+
+    - its extrinsic in the block the receipt names, at or before the finalized ``head``, successful;
+    - the execution of its announcement (``execution_differs``): ``Proxy.proxy_announced`` of the payer's
+      announcement, as the collector's coldkey, of the call recomposed from its transfers, compared to the rao;
+    - its proxied call run (one ``Proxy.ProxyExecuted``, ``Ok``), with one ``StakeTransferred`` from the
+      collector, on its hotkey and subnet, to each of its transfers' coldkeys (``payout.reconcile_events``).
+
+    One extrinsic settles one batch: the same batch published again, identical, is counted once; several batches
+    that claim one extrinsic are all alerts, and none of them pays anything. A batch shown paid that the chain does
+    not bear out pays nothing either, and is an alert: its obligations stay owed. An obligation that two executions
+    the chain bears out both paid is an alert. A burn pays no obligation and is not read. A block that cannot be
+    read raises."""
     gate = asyncio.Semaphore(concurrency)
 
     async def borne_out(batch: Mapping) -> str | None:
         """Why the chain does not bear this paid batch out; None: it does."""
-        extrinsic, block = batch.get("extrinsic_hash"), batch.get("block_number")
+        extrinsic, block = batch["extrinsic_hash"], batch["block_number"]
         transfers = batch.get("transfers") or []
-        if not isinstance(extrinsic, str) or not extrinsic or not _int(block):
-            return "it names no extrinsic and block"
         if block > head:
             return f"its block {block} is past the finalized head {head}"
-        if not transfers or not all(isinstance(t, Mapping) and isinstance(t.get("coldkey"), str) for t in transfers):
+        if not transfers or not all(isinstance(t, Mapping) and isinstance(t.get("coldkey"), str)
+                                    and _int(t.get("amount_rao")) for t in transfers):
             return "its transfers are not readable"
         async with gate:
             inclusion = await chain.find_extrinsic(extrinsic, block, block)
+            call = None if inclusion is None else await chain.extrinsic_call(extrinsic, block)
+        where = f"extrinsic {extrinsic} in block {block}"
         if inclusion is None:
             return f"extrinsic {extrinsic} is not in block {block}"
         if inclusion.success is not True:
-            return f"extrinsic {extrinsic} in block {block} did not succeed"
+            return f"{where} did not succeed"
+        differs = execution_differs(call, transfers, payer=payer, collector_coldkey=collector_coldkey,
+                                    collector_hotkey=collector_hotkey, netuid=netuid)
+        if differs:
+            return f"{where} {differs}"
+        ran = [ok for ok, _ in proxy_results(inclusion.events)]
+        if ran != [True]:
+            return f"{where} did not run the batch: its Proxy.ProxyExecuted results read {ran}"
         matched, said = reconcile_events(transfers, inclusion, collector_coldkey=collector_coldkey,
                                          collector_hotkey=collector_hotkey, netuid=netuid)
-        return None if matched else f"extrinsic {extrinsic} in block {block}: {said}"
+        return None if matched else f"{where}: {said}"
 
-    shown = [(key, batch) for key, receipt in receipts.items() for batch in receipt_batches(receipt)
-             if batch.get("state") in PAID]
-    verdicts = await asyncio.gather(*(borne_out(batch) for _, batch in shown))
-    paid: dict[str, str] = {}
+    # Each extrinsic a paid batch names, with every distinct batch that claims it.
+    claims: dict[tuple, dict[tuple, tuple[str, Mapping]]] = defaultdict(dict)
     alerts: list[str] = []
-    notes: list[str] = []
-    for (key, batch), why in zip(shown, verdicts):
-        if why is None:
-            for oid in sorted(named_obligations(batch)):
-                paid.setdefault(oid, str(batch["extrinsic_hash"]))
+    for key, receipt in sorted(receipts.items()):
+        for batch in receipt_batches(receipt):
+            if batch.get("state") not in PAID or batch.get("kind") == KIND_BURN:
+                continue
+            extrinsic, block = hash_hex(batch.get("extrinsic_hash")), batch.get("block_number")
+            if extrinsic is None or not _int(block):
+                alerts.append(f"{key}, batch {batch.get('batch_id')}, shown {batch.get('state')}: the chain does not "
+                              "bear it out (it names no extrinsic and block). Its obligations are not counted paid")
+                continue
+            claims[(extrinsic, block)].setdefault(_claim(batch), (key, {**batch, "extrinsic_hash": extrinsic}))
+    single = []
+    for (extrinsic, block), batches in sorted(claims.items()):
+        if len(batches) == 1:
+            single.append(next(iter(batches.values())))
             continue
-        said = (f"{key}, batch {batch.get('batch_id')}, shown {batch.get('state')}: the chain does not bear it out "
-                f"({why}). Its obligations are not counted paid")
-        (notes if batch.get("state") == BATCH_MISMATCH else alerts).append(said)
-    return paid, alerts, notes
+        named = "; ".join(f"{key}, batch {batch.get('batch_id')}" for key, batch in batches.values())
+        alerts.append(f"{len(batches)} different batches claim extrinsic {extrinsic} in block {block} ({named}): one "
+                      "execution settles one batch. None of their obligations is counted paid")
+    verdicts = await asyncio.gather(*(borne_out(batch) for _, batch in single))
+    paid: dict[str, str] = {}
+    twice: dict[str, set[str]] = defaultdict(set)
+    for (key, batch), why in zip(single, verdicts):
+        if why is not None:
+            alerts.append(f"{key}, batch {batch.get('batch_id')}, shown {batch.get('state')}: the chain does not bear "
+                          f"it out ({why}). Its obligations are not counted paid")
+            continue
+        for oid in sorted(named_obligations(batch)):
+            if oid in paid and paid[oid] != batch["extrinsic_hash"]:
+                twice[oid] |= {paid[oid], batch["extrinsic_hash"]}
+            paid.setdefault(oid, batch["extrinsic_hash"])
+    for oid, extrinsics in sorted(twice.items()):
+        alerts.append(f"obligation {oid} is paid by {len(extrinsics)} executions the chain bears out: "
+                      f"{', '.join(sorted(extrinsics))}")
+    return paid, alerts
 
 
 def _payable_reason(o: Obligation, plan: Plan) -> str | None:
@@ -312,15 +483,17 @@ def late(plan: Plan, *, covered: Iterable[str], late_seconds: float = LATE_SECON
 
 
 async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str], archives,
-                    registry: Callable[[], Awaitable], chain, collector_coldkey: str, collector_hotkey: str,
-                    netuid: int, receipts: Mapping[str, Mapping] | None = None, heights: Iterable[int] = (),
-                    terms: PayTerms | None = None, history_days: int = HISTORY_DAYS, concurrency: int = 8) -> Plan:
+                    registry: Callable[[], Awaitable], chain, payer: str, collector_coldkey: str,
+                    collector_hotkey: str, netuid: int, receipts: Mapping[str, Mapping] | None = None,
+                    heights: Iterable[int] = (), terms: PayTerms | None = None, history_days: int = HISTORY_DAYS,
+                    concurrency: int = 8) -> Plan:
     """The plan at ``head``, as the pass computes it, from the watch's own reads.
 
     ``archives``: the period archives (``refs``); ``registry``: the task registry's view
     (``sources.read_registry_ceilings``); ``chain``: an archive node's reads (``block_time``, ``block_at``,
-    ``hotkey_owner``, ``subnet_owner``, ``alpha_price_rao``, ``find_extrinsic``). ``receipts``: the batches they
-    show paid are checked on the chain (``paid_on_chain``); ``heights``: the standing announcements' blocks, whose
+    ``hotkey_owner``, ``subnet_owner``, ``alpha_price_rao``, ``find_extrinsic``, ``extrinsic_call``: an
+    ``ArchiveChain``). ``receipts``: the batches they show paid are checked on the chain against the ``payer``'s
+    announcements (``paid_on_chain``); ``heights``: the standing announcements' blocks, whose
     times are read. Owners are read for the obligations in ``wanted`` (those the standing batches name) and for those
     due and in no ``covered`` batch nor paid on the chain. Whatever cannot be read raises, and so does a collector-
     rail debt the ledger cannot value: the plan is whole or not given."""
@@ -358,10 +531,9 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                 contract_tasks=frozenset(contract), owners={}, subnet_owner=None, head=head, head_time=head_time)
     plan.subnet_owner = (await chain.subnet_owner(head))[0]
     plan.announced_at = {height: float(await chain.block_time(height)) for height in sorted({int(h) for h in heights})}
-    plan.paid, plan.alerts, paid_notes = await paid_on_chain(
-        receipts or {}, head=head, chain=chain, collector_coldkey=collector_coldkey,
+    plan.paid, plan.alerts = await paid_on_chain(
+        receipts or {}, head=head, chain=chain, payer=payer, collector_coldkey=collector_coldkey,
         collector_hotkey=collector_hotkey, netuid=netuid, concurrency=concurrency)
-    plan.notes += paid_notes
     covered = set(covered) | set(plan.paid)
     try:
         price = int(await chain.alpha_price_rao(head))
@@ -390,5 +562,5 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     return plan
 
 
-__all__ = ["Plan", "check_batch", "due_unpaid", "late", "named_obligations", "paid_obligations", "paid_on_chain",
-           "recompute"]
+__all__ = ["ArchiveChain", "Plan", "check_batch", "decoded_call", "due_unpaid", "execution_differs", "late",
+           "named_obligations", "paid_obligations", "paid_on_chain", "recompute"]
