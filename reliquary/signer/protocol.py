@@ -430,6 +430,11 @@ class PayoutSignRequest(_StrictModel):
     action: Literal["announce", "execute", "withdraw"]
     call_hash: str = Field(pattern=_HASH32)
     transfers: list[PayoutTransfer] = Field(default_factory=list, max_length=MAX_PAYOUT_TRANSFERS)
+    # What the client calls this batch and the plan it comes from, in its own journal and
+    # receipts. The service cannot check them: it keeps them beside the announcement, so that
+    # a reader can hold the two journals together.
+    batch_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,96}$")
+    plan_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{16,64}$")
     nonce: int = Field(ge=0, le=2**32 - 1)
     era_block: int = Field(ge=1, le=2**32 - 1)
     era_period: int = Field(ge=4, le=MAX_PAYOUT_ERA_PERIOD)
@@ -438,6 +443,10 @@ class PayoutSignRequest(_StrictModel):
     def validate_batch(self) -> "PayoutSignRequest":
         if (self.action == "withdraw") == bool(self.transfers):
             raise ValueError("announce and execute carry the transfers; withdraw carries none")
+        named = self.batch_id is not None and self.plan_digest is not None
+        unnamed = self.batch_id is None and self.plan_digest is None
+        if not (named if self.action == "announce" else unnamed):
+            raise ValueError("an announcement names its batch and its plan; nothing else does")
         if self.era_period & (self.era_period - 1):
             raise ValueError("era_period must be a power of two")
         if self.operation_id != payout_operation_id(
@@ -448,6 +457,8 @@ class PayoutSignRequest(_StrictModel):
             nonce=self.nonce,
             era_block=self.era_block,
             era_period=self.era_period,
+            batch_id=self.batch_id,
+            plan_digest=self.plan_digest,
         ):
             raise ValueError("operation_id does not bind this payout signature")
         return self
@@ -548,17 +559,21 @@ def payout_operation_id(
     nonce: int,
     era_block: int,
     era_period: int,
+    batch_id: str | None = None,
+    plan_digest: str | None = None,
 ) -> str:
     """Binds everything a payer's signature covers: a new nonce or era is a new operation."""
     return operation_id(
         "payout-sign",
         {
             "action": str(action),
+            "batch_id": None if batch_id is None else str(batch_id),
             "call_hash": str(call_hash),
             "era_block": int(era_block),
             "era_period": int(era_period),
             "netuid": int(netuid),
             "nonce": int(nonce),
+            "plan_digest": None if plan_digest is None else str(plan_digest),
             "transfers": [[str(coldkey), int(amount)] for coldkey, amount in transfers],
         },
     )

@@ -1,4 +1,5 @@
-"""Contract of the payer's signatures: three calls, a pinned collector, a delay, a ceiling."""
+"""Contract of the payer's signatures: three calls, a pinned collector, a delay, a ceiling,
+served by a process of its own."""
 
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from reliquary.ledger import payout as po
 from reliquary.ledger.payout_remote import RemotePayerSigner
 from reliquary.signer.journal import SignerJournal
 from reliquary.signer.payout_client import PayoutSignerRefused
+from reliquary.signer.payout_server import create_payout_app
 from reliquary.signer.payout_sign import (
     DAY_BLOCKS,
     PayoutChainView,
@@ -33,12 +35,11 @@ from reliquary.signer.protocol import (
     PayoutTransfer,
     payout_operation_id,
 )
-from reliquary.signer.service import SignerPolicy, create_signer_app
 
 bt = pytest.importorskip("bittensor")
 
 ALPHA = 10**9
-PREFIX = "RELIQUARY_SIGNER_PAYOUT_"
+PREFIX = "RELIQUARY_PAYOUT_SIGNER_"
 PAYER_KEY = bt.Keypair.create_from_uri("//RehearsalPayer")
 PAYER = PAYER_KEY.ss58_address
 COLLECTOR = bt.Keypair.create_from_uri("//RehearsalCollector").ss58_address
@@ -47,6 +48,7 @@ MINER_A = bt.Keypair.create_from_uri("//RehearsalMinerA").ss58_address
 MINER_B = bt.Keypair.create_from_uri("//RehearsalMinerB").ss58_address
 HOTKEY = "5FakeSignerHotkeyAddressLongEnoughForContract"
 HEAD = 1_000_000
+BATCH, PLAN = "2026-12-04-0123456789ab", "0123456789abcdef"
 
 
 def config(**changes) -> PayoutSignConfig:
@@ -78,6 +80,8 @@ class FakeChain:
     proxies: list = field(
         default_factory=lambda: [{"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY_BLOCKS}]
     )
+    # What the chain lists as announced by the payer: ``{"real", "call_hash"}`` each.
+    announcements: list = field(default_factory=list)
     signed: list = field(default_factory=list)
     sessions: int = 0
     fail_sign: bool = False
@@ -90,7 +94,8 @@ class FakeChain:
         yield self
 
     async def view(self) -> PayoutChainView:
-        return PayoutChainView(block_number=self.block, proxies=tuple(self.proxies))
+        return PayoutChainView(block_number=self.block, proxies=tuple(self.proxies),
+                               announcements=tuple(self.announcements))
 
     async def call_hash(self, transfers) -> str:
         return self.composes or batch_hash(transfers)
@@ -104,17 +109,19 @@ class FakeChain:
 
 
 def request(action="announce", transfers=((MINER_A, 10 * ALPHA),), *, call_hash=None, nonce=0,
-            era_block=HEAD, era_period=64, netuid=81) -> PayoutSignRequest:
+            era_block=HEAD, era_period=64, netuid=81, batch_id=BATCH, plan_digest=PLAN) -> PayoutSignRequest:
     transfers = [] if action == "withdraw" else list(transfers)
     call_hash = call_hash or batch_hash(transfers)
+    # Only an announcement names its batch and its plan.
+    names = {"batch_id": batch_id, "plan_digest": plan_digest} if action == "announce" else {}
     return PayoutSignRequest(
         operation_id=payout_operation_id(
             netuid=netuid, action=action, call_hash=call_hash, transfers=transfers, nonce=nonce,
-            era_block=era_block, era_period=era_period,
+            era_block=era_block, era_period=era_period, **names,
         ),
         netuid=netuid, action=action, call_hash=call_hash,
         transfers=[PayoutTransfer(coldkey=c, amount_rao=a) for c, a in transfers],
-        nonce=nonce, era_block=era_block, era_period=era_period,
+        nonce=nonce, era_block=era_block, era_period=era_period, **names,
     )
 
 
@@ -159,6 +166,23 @@ def test_the_payer_is_disabled_unless_the_environment_says_live():
     assert default.max_per_batch_rao == default.max_per_day_rao == 100 * ALPHA
     assert default.min_delay_blocks == 7200 and default.max_transfers == 16
     assert default.public()["max_per_day"] == "100.000000000" and "key_name" not in default.public()
+    # No ceiling given is a ceiling of zero, for the day and for a batch.
+    unset = payout_sign_config_from_env(env(MAX_PER_DAY=None))
+    assert unset.max_per_day_rao == unset.max_per_batch_rao == 0
+    assert payout_sign_config_from_env(env(MAX_PER_DAY="0")) == unset
+
+
+def test_a_live_service_with_no_ceiling_signs_no_transfer(journal):
+    payer, chain = signer(journal, max_per_day_rao=0, max_per_batch_rao=0)
+    for req in (request(transfers=((MINER_A, 1),)), request("execute", ((MINER_A, 1),))):
+        assert refused(payer, req) == ("batch_ceiling_exceeded", 403)
+    assert chain.sessions == 0 and journal.payout_recent() == []
+    # Lowering a ceiling stops what was announced under the old one, and leaves it removable.
+    earlier, _ = signer(journal)
+    asyncio.run(earlier.sign(request()))
+    assert refused(payer, request("execute")) == ("batch_ceiling_exceeded", 403)
+    asyncio.run(payer.sign(request("withdraw", call_hash=request().call_hash, nonce=1)))
+    assert chain.signed == [("withdraw", request().call_hash, 1)]
 
 
 @pytest.mark.parametrize("changes, message", [
@@ -169,10 +193,10 @@ def test_the_payer_is_disabled_unless_the_environment_says_live():
     ({"PAYER": COLLECTOR}, "three different accounts"),
     ({"COLLECTOR_HOTKEY": COLLECTOR}, "three different accounts"),
     ({"KEY_NAME": "../coldkey"}, "KEY_NAME must be the name"),
-    ({"MAX_PER_DAY": None}, "MAX_PER_DAY is required"),
     ({"MAX_PER_DAY": "1e3"}, "decimal amount"),
-    ({"MAX_PER_DAY": "0"}, "0 < MAX_PER_BATCH <= MAX_PER_DAY"),
-    ({"MAX_PER_BATCH": "101"}, "0 < MAX_PER_BATCH <= MAX_PER_DAY"),
+    ({"MAX_PER_DAY": "-1"}, "decimal amount"),
+    ({"MAX_PER_BATCH": "101"}, "MAX_PER_BATCH is at most"),
+    ({"MAX_PER_DAY": None, "MAX_PER_BATCH": "1"}, "MAX_PER_BATCH is at most"),
     ({"MIN_DELAY_BLOCKS": "0"}, "MIN_DELAY_BLOCKS must be a number from 1"),
     ({"MAX_TRANSFERS": "29"}, "MAX_TRANSFERS must be a number from 1 to 28"),
 ])
@@ -182,7 +206,7 @@ def test_a_malformed_configuration_stops_the_signer(changes, message):
 
 
 def test_a_key_that_is_not_the_configured_payer_stops_the_signer(journal):
-    with pytest.raises(RuntimeError, match="not RELIQUARY_SIGNER_PAYOUT_PAYER"):
+    with pytest.raises(RuntimeError, match="not RELIQUARY_PAYOUT_SIGNER_PAYER"):
         PayoutSigner(config=config(), backend=FakeChain(payer_address=MINER_A), journal=journal)
 
 
@@ -192,15 +216,25 @@ def test_a_key_that_is_not_the_configured_payer_stops_the_signer(journal):
 def test_a_request_binds_its_operation_and_carries_no_call_bytes():
     good = request()
     assert set(good.model_dump()) == {
-        "protocol_version", "operation_id", "netuid", "action", "call_hash", "transfers", "nonce",
-        "era_block", "era_period",
+        "protocol_version", "operation_id", "netuid", "action", "call_hash", "transfers", "batch_id",
+        "plan_digest", "nonce", "era_block", "era_period",
     }
     fields = good.model_dump()
     for change in ({"nonce": 1}, {"era_block": HEAD + 1}, {"action": "execute"},
                    {"transfers": [{"coldkey": MINER_B, "amount_rao": 10 * ALPHA}]},
-                   {"call_hash": "0x" + "00" * 32}, {"call": "0x00"}):
+                   {"call_hash": "0x" + "00" * 32}, {"call": "0x00"},
+                   {"batch_id": "2026-12-05-0123456789ab"}, {"plan_digest": "f" * 16},
+                   {"batch_id": "a batch"}, {"plan_digest": "XYZ"}):
         with pytest.raises(ValidationError):
             PayoutSignRequest(**{**fields, **change})
+    # An announcement names its batch and its plan, both; an execution and a removal name neither.
+    for names in ({"batch_id": None}, {"plan_digest": None}, {"batch_id": None, "plan_digest": None}):
+        with pytest.raises(ValidationError, match="names its batch and its plan"):
+            request(**names)
+    executed = request("execute").model_dump()
+    assert executed["batch_id"] is None and executed["plan_digest"] is None
+    with pytest.raises(ValidationError, match="names its batch and its plan"):
+        PayoutSignRequest(**{**executed, "batch_id": BATCH, "plan_digest": PLAN})
     # A removal names the hash alone; an announcement or an execution carries its transfers.
     removal = request("withdraw", call_hash=good.call_hash)
     assert removal.transfers == []
@@ -228,6 +262,8 @@ def test_an_announcement_is_recorded_before_it_is_signed_and_counted_once(journa
     row = journal.payout_signed(req.call_hash)
     assert (row.total_rao, row.transfers, row.block_number, row.state) == (
         10 * ALPHA, ((MINER_A, 10 * ALPHA),), HEAD, "signed")
+    # Kept with the client's own names for it, and the last block its announcement can land in.
+    assert (row.batch_id, row.plan_digest, row.expires_block) == (BATCH, PLAN, HEAD + 64)
     # The same request again is answered from the journal: nothing is signed, nothing counted twice.
     again = asyncio.run(payer.sign(req))
     assert again.cached and again.signature_hex == answer.signature_hex
@@ -290,21 +326,79 @@ def test_the_ceilings_bound_a_batch_and_a_day_of_blocks(journal):
     [{"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY_BLOCKS - 1}],
     [{"delegate": PAYER, "proxy_type": "Transfer", "delay": 0}],
     [{"delegate": PAYER, "proxy_type": "Transfer", "delay": None}],
+    [{"delegate": PAYER, "proxy_type": "Transfer", "delay": True}],
     # A second Transfer proxy without the delay would let an execution through at once.
     [{"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY_BLOCKS},
      {"delegate": PAYER, "proxy_type": "Transfer", "delay": 0}],
+    # One proxy and no other, of whatever type or delay.
+    [{"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY_BLOCKS},
+     {"delegate": PAYER, "proxy_type": "Any", "delay": DAY_BLOCKS}],
+    [{"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY_BLOCKS},
+     {"delegate": PAYER, "proxy_type": "Transfer", "delay": 2 * DAY_BLOCKS}],
 ])
 def test_nothing_is_announced_or_executed_without_the_payers_delayed_proxy(journal, proxies):
     payer, chain = signer(journal)
     transfers = ((MINER_A, 10 * ALPHA),)
     asyncio.run(payer.sign(request("announce", transfers)))
     chain.proxies = proxies
-    for req in (request("announce", transfers, nonce=1), request("execute", transfers, nonce=1)):
-        assert refused(payer, req) == ("payer_proxy_missing_or_delay_too_short", 409)
+    other = ((MINER_B, 10 * ALPHA),)
+    for req in (request("announce", other, nonce=1), request("execute", transfers, nonce=1)):
+        assert refused(payer, req) == ("payer_proxy_not_as_required", 409)
     assert len(chain.signed) == 1 and len(journal.payout_recent()) == 1
     # Its own announcement the payer still removes, proxy or not.
     asyncio.run(payer.sign(request("withdraw", call_hash=batch_hash(transfers), nonce=1)))
     assert chain.signed[-1][0] == "withdraw"
+
+
+def test_the_collectors_other_delegates_are_its_own_business(journal):
+    payer, chain = signer(journal)
+    chain.proxies = [{"delegate": MINER_B, "proxy_type": "NonTransfer", "delay": 0},
+                     {"delegate": PAYER, "proxy_type": "Transfer", "delay": 2 * DAY_BLOCKS}]
+    asyncio.run(payer.sign(request()))
+    assert chain.signed == [("announce", request().call_hash, 0)]
+
+
+def test_one_call_is_announced_once_at_a_time(journal):
+    payer, chain = signer(journal)
+    first = request()
+    asyncio.run(payer.sign(first))
+    # The same call at another nonce, while the first announcement may still be included.
+    assert refused(payer, request(nonce=1)) == ("announcement_in_flight", 409)
+    chain.block = HEAD + 64
+    assert refused(payer, request(nonce=1, era_block=chain.block)) == ("announcement_in_flight", 409)
+    # Past its era, the chain says whether it landed. Listed: it is executed, not announced again.
+    chain.block = HEAD + 65
+    chain.announcements = [{"real": COLLECTOR, "call_hash": first.call_hash}]
+    assert refused(payer, request(nonce=1, era_block=chain.block)) == ("already_announced", 409)
+    assert len(chain.signed) == 1 and len(journal.payout_recent()) == 1
+    # An announcement of the same hash for another account is not this collector's.
+    chain.announcements = [{"real": MINER_B, "call_hash": first.call_hash}]
+    # Not listed: it never landed, or is gone. It is closed, and the call is announced again.
+    again = request(nonce=1, era_block=chain.block, batch_id="2026-12-05-0123456789ab")
+    asyncio.run(payer.sign(again))
+    assert [(row.state, row.batch_id) for row in journal.payout_recent()] == [
+        ("signed", "2026-12-05-0123456789ab"), ("closed", BATCH)]
+    # The closed one no longer counts, and the call is executed under the new announcement.
+    assert journal.payout_window_used_rao(after_block=0) == 10 * ALPHA
+    assert journal.payout_signed(first.call_hash).operation_id == again.operation_id
+    chain.block += DAY_BLOCKS
+    asyncio.run(payer.sign(request("execute", nonce=2, era_block=chain.block)))
+    # The first request again is its old answer from the journal: nothing new is signed.
+    assert asyncio.run(payer.sign(first)).cached and len(chain.signed) == 3
+
+
+def test_the_same_call_takes_the_place_of_its_stale_announcement(journal):
+    payer, chain = signer(journal, max_per_day_rao=10 * ALPHA, max_per_batch_rao=10 * ALPHA)
+    asyncio.run(payer.sign(request()))
+    chain.block = HEAD + 65
+    # Another call finds the day full: an announcement that may have landed counts for its day.
+    assert refused(payer, request(transfers=((MINER_B, ALPHA),), nonce=1, era_block=chain.block)) == (
+        "day_ceiling_exceeded", 409)
+    assert [row.state for row in journal.payout_recent()] == ["signed"]
+    # The whole day's ceiling is the stale announcement: the same call takes its place.
+    asyncio.run(payer.sign(request(nonce=1, era_block=chain.block)))
+    assert [row.state for row in journal.payout_recent()] == ["signed", "closed"]
+    assert journal.payout_window_used_rao(after_block=0) == 10 * ALPHA
 
 
 def test_a_request_outside_the_pinned_collector_is_refused_before_anything_is_read(journal):
@@ -331,8 +425,8 @@ def test_a_signature_is_mortal_from_a_block_the_signer_has_seen(journal, era_blo
     payer, chain = signer(journal)
     assert refused(payer, request(era_block=era_block)) == ("era_not_current", 409)
     assert chain.signed == []
-    for current in (HEAD - 64, HEAD + 5):
-        asyncio.run(payer.sign(request(era_block=current, nonce=current)))
+    for current, miner in ((HEAD - 64, MINER_A), (HEAD + 5, MINER_B)):
+        asyncio.run(payer.sign(request(transfers=((miner, ALPHA),), era_block=current, nonce=current)))
 
 
 def test_a_failure_before_any_signature_leaves_nothing_counted_and_may_be_retried(journal):
@@ -358,8 +452,8 @@ def test_an_announcement_lost_to_a_restart_is_asked_again_and_counted_once(tmp_p
     first.reserve(operation_id=req.operation_id, kind="payout-sign", payload_digest=req.operation_id)
     row = first.payout_record(
         operation_id=req.operation_id, netuid=81, call_hash=req.call_hash,
-        transfers=[(MINER_A, 10 * ALPHA)], block_number=HEAD, window_blocks=DAY_BLOCKS,
-        max_window_rao=100 * ALPHA,
+        transfers=[(MINER_A, 10 * ALPHA)], block_number=HEAD, expires_block=HEAD + 64, batch_id=BATCH,
+        plan_digest=PLAN, window_blocks=DAY_BLOCKS, max_window_rao=100 * ALPHA,
     )
     first.payout_mark(row, state="signed")
     first.close()
@@ -373,21 +467,60 @@ def test_an_announcement_lost_to_a_restart_is_asked_again_and_counted_once(tmp_p
     second.close()
 
 
+def test_an_announcement_withdrawn_while_its_answer_was_lost_is_not_signed_again(tmp_path):
+    path = str(tmp_path / "journal.sqlite")
+    first = SignerJournal(path)
+    req = request()
+    # The service died after recording and signing the announcement, before its answer was kept.
+    first.reserve(operation_id=req.operation_id, kind="payout-sign", payload_digest=req.operation_id)
+    row = first.payout_record(
+        operation_id=req.operation_id, netuid=81, call_hash=req.call_hash,
+        transfers=[(MINER_A, 10 * ALPHA)], block_number=HEAD, expires_block=HEAD + 64, batch_id=BATCH,
+        plan_digest=PLAN, window_blocks=DAY_BLOCKS, max_window_rao=100 * ALPHA,
+    )
+    first.payout_mark(row, state="signed")
+    first.close()
+    second = SignerJournal(path)
+    payer, chain = signer(second)
+    # Its removal is signed first: from then on the same announcement is refused, before any signature.
+    asyncio.run(payer.sign(request("withdraw", call_hash=req.call_hash, nonce=1)))
+    assert refused(payer, req) == ("announcement_conflict", 409)
+    assert chain.signed == [("withdraw", req.call_hash, 1)]
+    assert [r.state for r in second.payout_recent()] == ["withdrawn"]
+    second.close()
+
+
 # --- the route --------------------------------------------------------------------------------
 
 
 def app(journal, payout):
-    return create_signer_app(
-        policy=SignerPolicy(network="test", netuid=81, repo_id="owner/repo"),
-        backend=SimpleNamespace(hotkey_address=HOTKEY), journal=journal, payout=payout,
-    )
+    return create_payout_app(payout)
 
 
 def test_the_route_is_closed_unless_the_payer_is_configured(journal):
     with TestClient(app(journal, None)) as client:
         answer = client.post("/v1/payout/sign", json=request().model_dump())
         assert (answer.status_code, answer.json()["detail"]) == (403, "payout_operation_disabled")
-        assert client.get("/v1/payout/sign/status").json() == {"config": {"mode": "disabled"}}
+        assert client.get("/v1/payout/sign/status").json() == {"config": {"mode": "disabled"}, "recent": []}
+
+
+def test_the_payout_service_and_the_validators_signer_serve_nothing_of_each_other(journal):
+    from reliquary.signer.service import SignerPolicy, create_signer_app
+
+    payer, _ = signer(journal)
+    served = sorted(route.path for route in create_payout_app(payer).routes)
+    assert served == ["/v1/payout/sign", "/v1/payout/sign/status"]
+    validators = create_signer_app(
+        policy=SignerPolicy(network="test", netuid=81, repo_id="owner/repo"),
+        backend=SimpleNamespace(hotkey_address=HOTKEY), journal=journal,
+    )
+    assert not [route.path for route in validators.routes if "payout" in route.path]
+    with TestClient(validators) as client:
+        assert client.post("/v1/payout/sign", json=request().model_dump()).status_code == 404
+        assert client.get("/v1/payout/sign/status").status_code == 404
+    with TestClient(create_payout_app(payer)) as client:
+        for path in ("/v1/checkpoints/sign", "/v1/weights/set", "/v1/gamma/link/sign"):
+            assert client.post(path, json={}).status_code == 404
 
 
 def test_the_route_signs_refuses_and_reports(journal):
@@ -402,12 +535,22 @@ def test_the_route_signs_refuses_and_reports(journal):
         # A body with call bytes, or one that does not bind its operation, never reaches the signer.
         assert client.post("/v1/payout/sign", json={**request().model_dump(), "call": "0x00"}).status_code == 422
         chain.fail_sign = True
-        down = client.post("/v1/payout/sign", json=request(nonce=1).model_dump())
+        down = client.post("/v1/payout/sign",
+                           json=request(transfers=((MINER_B, 10 * ALPHA),), nonce=1).model_dump())
         assert (down.status_code, down.json()["detail"]) == (503, "payout_signing_failed")
         status = client.get("/v1/payout/sign/status").json()
+        one = client.get("/v1/payout/sign/status", params={"limit": 1}).json()
+        assert client.get("/v1/payout/sign/status", params={"limit": 101}).status_code == 422
     assert status["config"]["payer"] == PAYER and status["config"]["max_per_day"] == "100.000000000"
     assert [(row["state"], row["total"]) for row in status["recent"]] == [
         ("unsigned", "10.000000000"), ("signed", "10.000000000")]
+    # Each announcement is shown with what its hash stands for, and the client's names for it.
+    shown = status["recent"][1]
+    assert shown["transfers"] == [{"coldkey": MINER_A, "amount_rao": 10 * ALPHA}]
+    assert (shown["batch_id"], shown["plan_digest"], shown["call_hash"], shown["total_rao"]) == (
+        BATCH, PLAN, request().call_hash, 10 * ALPHA)
+    assert (shown["block_number"], shown["expires_block"]) == (HEAD, HEAD + 64)
+    assert [row["state"] for row in one["recent"]] == ["unsigned"]
 
 
 # --- end to end: the ledger's remote signer against the service's own composition ---------------
@@ -421,6 +564,7 @@ class Substrate:
         self.block = HEAD
         self.proxies = proxies if proxies is not None else [
             {"delegate": PAYER, "proxy_type": {"Transfer": None}, "delay": DAY_BLOCKS}]
+        self.announcements: list = []
 
     async def get_chain_finalised_head(self):
         return f"0xhead{self.block}"
@@ -432,6 +576,8 @@ class Substrate:
         return f"0xhash{block}"
 
     async def query(self, module, name, params, block_hash=None):
+        if (module, name, params) == ("Proxy", "Announcements", [PAYER]):
+            return SimpleNamespace(value=(self.announcements, 104_000_000))
         assert (module, name, params) == ("Proxy", "Proxies", [COLLECTOR])
         return SimpleNamespace(value=(self.proxies, 93_000_000))
 
@@ -470,9 +616,10 @@ class RouteClient:
     def __init__(self, http) -> None:
         self.http, self.asked = http, []
 
-    async def sign(self, *, netuid, action, call_hash, transfers, nonce, era_block, era_period):
+    async def sign(self, *, netuid, action, call_hash, transfers, nonce, era_block, era_period,
+                   batch_id=None, plan_digest=None):
         req = request(action, transfers, call_hash=call_hash, nonce=nonce, era_block=era_block,
-                      era_period=era_period, netuid=netuid)
+                      era_period=era_period, netuid=netuid, batch_id=batch_id, plan_digest=plan_digest)
         self.asked.append(action)
         answer = self.http.post("/v1/payout/sign", json=req.model_dump())
         if answer.status_code != 200:
@@ -495,7 +642,13 @@ def test_the_ledgers_remote_signer_sends_only_what_the_service_signed(journal):
         with pytest.raises(po.PayoutError, match="no batch of this pass"):
             asyncio.run(remote.sign_announcement("0x" + "00" * 32, **era))
         _, call_hash = asyncio.run(remote.inner_call(transfers))
+        # ... and that the pass has named: the service keeps the journal's own name for it.
+        with pytest.raises(po.PayoutError, match="no batch of this pass"):
+            asyncio.run(remote.sign_announcement(call_hash, **era))
+        remote.label_batch(call_hash.upper().replace("0X", "0x"), batch_id=BATCH, plan_digest=PLAN)
         announced = asyncio.run(remote.sign_announcement(call_hash, **era))
+        assert (journal.payout_signed(call_hash).batch_id, journal.payout_signed(call_hash).plan_digest) == (
+            BATCH, PLAN)
         # The extrinsic is the client's own call with the payer's signature of it: the key never left.
         sent = announced.payload
         assert json.loads(sent.call.text)[:2] == ["Proxy", "announce"]
@@ -551,6 +704,7 @@ def test_an_extrinsic_that_is_not_the_one_the_service_signed_is_not_sent(journal
         remote = RemotePayerSigner(OtherRuntime(), RouteClient(http), payer=PAYER, netuid=81,
                                    collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT)
         _, call_hash = asyncio.run(remote.inner_call(transfers))
+        remote.label_batch(call_hash, batch_id=BATCH, plan_digest=PLAN)
         with pytest.raises(po.PayoutError, match="composed different bytes. Nothing is sent"):
             asyncio.run(remote.sign_announcement(call_hash, nonce=0, era_block=HEAD, era_period=64))
 
@@ -583,6 +737,20 @@ def test_the_service_signs_with_the_ledgers_own_composition_of_the_batch(journal
     view = asyncio.run(session.view())
     assert view.block_number == HEAD
     assert view.proxies == ({"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY_BLOCKS},)
+    assert view.announcements == ()
+    # The payer's announcements, in the shapes a node decodes an account and a hash to.
+    raw = bytes(range(32))
+    substrate.announcements = [
+        {"real": COLLECTOR, "call_hash": "0x" + raw.hex().upper(), "height": HEAD - 5},
+        {"real": (tuple(bt.Keypair(ss58_address=MINER_B).public_key),), "call_hash": (tuple(raw),),
+         "height": HEAD - 4},
+    ]
+    assert asyncio.run(session.view()).announcements == (
+        {"real": COLLECTOR, "call_hash": "0x" + raw.hex()}, {"real": MINER_B, "call_hash": "0x" + raw.hex()})
+    for unreadable in ([{"real": COLLECTOR, "call_hash": "0x12"}], ["not a mapping"], None):
+        substrate.announcements = unreadable
+        with pytest.raises(RuntimeError, match="unreadable"):
+            asyncio.run(session.view())
 
 
 # --- the client and the command ---------------------------------------------------------------
@@ -595,7 +763,7 @@ def http_client(handler):
     from reliquary.signer.payout_client import PayoutSignerClient
 
     client = object.__new__(PayoutSignerClient)
-    client.base_url, client.expected_payer = "https://signer.internal:8444", PAYER
+    client.base_url, client.expected_payer = "https://signer.internal:8445", PAYER
     client._client = lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(handler))
     return client
 
@@ -619,7 +787,7 @@ def test_the_client_takes_only_an_answer_bound_to_its_request():
         return replies.pop(0)
 
     client = http_client(handler)
-    ask = dict(netuid=81, action="announce", call_hash=wanted.call_hash,
+    ask = dict(netuid=81, action="announce", call_hash=wanted.call_hash, batch_id=BATCH, plan_digest=PLAN,
                transfers=[(MINER_A, 10 * ALPHA)], nonce=5, era_block=HEAD, era_period=64)
     got = asyncio.run(client.sign(**ask))
     assert got.signature_hex == "ab" * 64 and sent["path"] == "/v1/payout/sign"
@@ -660,19 +828,23 @@ def test_the_signing_service_needs_its_client_certificate(monkeypatch, tmp_path)
 
     from reliquary.ledger import cli
 
-    names = ("RELIQUARY_SIGNER_URL", "RELIQUARY_SIGNER_CA", "RELIQUARY_SIGNER_CERT", "RELIQUARY_SIGNER_KEY")
+    names = ("RELIQUARY_PAYOUT_SIGNER_URL", "RELIQUARY_PAYOUT_SIGNER_CA", "RELIQUARY_PAYOUT_SIGNER_CERT",
+             "RELIQUARY_PAYOUT_SIGNER_KEY")
     for name in names:
         monkeypatch.delenv(name, raising=False)
+    # The validator signer's client settings are not the payout service's: they are not read.
+    for name in ("RELIQUARY_SIGNER_URL", "RELIQUARY_SIGNER_CA", "RELIQUARY_SIGNER_CERT", "RELIQUARY_SIGNER_KEY"):
+        monkeypatch.setenv(name, "https://signer.internal:8444")
     build = lambda: cli._remote_signer(None, netuid=81, collector_coldkey=COLLECTOR,  # noqa: E731
                                        collector_hotkey=COLLECTOR_HOT, payer=PAYER)
-    with pytest.raises(typer.BadParameter, match="RELIQUARY_SIGNER_URL is required"):
+    with pytest.raises(typer.BadParameter, match="RELIQUARY_PAYOUT_SIGNER_URL is required"):
         build()
     for name in names:
         monkeypatch.setenv(name, str(tmp_path / "missing.pem"))
-    monkeypatch.setenv("RELIQUARY_SIGNER_URL", "http://signer.internal:8444")
+    monkeypatch.setenv("RELIQUARY_PAYOUT_SIGNER_URL", "http://signer.internal:8445")
     with pytest.raises(typer.BadParameter, match="https://"):
         build()
-    monkeypatch.setenv("RELIQUARY_SIGNER_URL", "https://signer.internal:8444")
+    monkeypatch.setenv("RELIQUARY_PAYOUT_SIGNER_URL", "https://signer.internal:8445")
     with pytest.raises(typer.BadParameter, match="--signing-service"):
         build()
 
@@ -695,6 +867,7 @@ def test_the_signer_imports_only_what_its_image_carries():
         "import sys\n"
         "import reliquary.signer.service, reliquary.signer.backend, reliquary.signer.gamma_pay\n"
         "import reliquary.signer.journal, reliquary.signer.protocol, reliquary.signer.payout_sign\n"
+        "import reliquary.signer.payout_server, reliquary.signer.payout_keygen\n"
         "from reliquary.signer.payout_sign import _ChainSession, BittensorPayoutBackend\n"
         "print('\\n'.join(sorted(getattr(m, '__file__', None) or '' for n, m in sys.modules.items() "
         "if n == 'reliquary' or n.startswith('reliquary.'))))\n"
@@ -709,3 +882,63 @@ def test_the_signer_imports_only_what_its_image_carries():
     assert outside == [], f"not in docker/Dockerfile.signer: {outside}"
     assert not re.search(r"^\s*(from|import) reliquary\.ledger", (
         root / "reliquary" / "signer" / "payout_sign.py").read_text(), re.M)
+    # The validator's signer loads nothing of the payer: its process cannot sign a payout.
+    for name in ("service.py", "server.py", "backend.py"):
+        assert "payout" not in (root / "reliquary" / "signer" / name).read_text()
+
+
+# --- the payer's key ----------------------------------------------------------------------------
+
+
+def test_the_key_is_created_once_and_only_its_address_is_printed(tmp_path, monkeypatch, capsys):
+    import stat
+
+    from reliquary.signer import payout_keygen
+    from reliquary.signer.payout_sign import BittensorPayoutBackend
+
+    monkeypatch.setenv("BT_WALLET_PATH", str(tmp_path / "wallets"))
+    monkeypatch.setenv("BT_WALLET_NAME", "payer")
+    monkeypatch.setenv("RELIQUARY_PAYOUT_SIGNER_KEY_NAME", "payer-key")
+    payout_keygen.main()
+    printed = capsys.readouterr()
+    address = printed.out.strip()
+    # One line on the standard output, an address; a word on the other. No seed, no phrase.
+    assert printed.out == address + "\n" and printed.err == "created\n"
+    assert bt.Keypair(ss58_address=address).ss58_address == address
+    key_file = tmp_path / "wallets" / "payer" / "hotkeys" / "payer-key"
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(key_file.parent.stat().st_mode) == 0o700
+    assert sorted(path.name for path in (tmp_path / "wallets").rglob("*") if path.is_file()) == ["payer-key"]
+    secrets = json.loads(key_file.read_text())
+    for value in (secrets["privateKey"], secrets["secretSeed"]):
+        assert value.removeprefix("0x") not in printed.out + printed.err
+    # A key that exists is never replaced: the same address again.
+    before = key_file.read_bytes()
+    payout_keygen.main()
+    again = capsys.readouterr()
+    assert (again.out, again.err) == (address + "\n", "already there\n") and key_file.read_bytes() == before
+    # It is the key the service loads, and an sr25519 one.
+    live = config(payer=address, key_name="payer-key")
+    backend = BittensorPayoutBackend(wallet_name="payer", wallet_path=str(tmp_path / "wallets"),
+                                     network="test", config=live)
+    assert backend.payer_address == address
+    with pytest.raises(RuntimeError, match="not RELIQUARY_PAYOUT_SIGNER_PAYER"):
+        BittensorPayoutBackend(wallet_name="payer", wallet_path=str(tmp_path / "wallets"), network="test",
+                               config=config(key_name="payer-key"))
+
+
+@pytest.mark.parametrize("missing", ["BT_WALLET_PATH", "BT_WALLET_NAME", "RELIQUARY_PAYOUT_SIGNER_KEY_NAME"])
+def test_the_key_is_not_created_without_its_three_settings(tmp_path, monkeypatch, missing):
+    from reliquary.signer import payout_keygen
+
+    values = {"BT_WALLET_PATH": str(tmp_path / "wallets"), "BT_WALLET_NAME": "payer",
+              "RELIQUARY_PAYOUT_SIGNER_KEY_NAME": "payer"}
+    for name, value in values.items():
+        monkeypatch.setenv(name, "" if name == missing else value)
+    with pytest.raises(SystemExit, match=f"{missing} is required"):
+        payout_keygen.main()
+    monkeypatch.setenv(missing, values[missing])
+    monkeypatch.setenv("RELIQUARY_PAYOUT_SIGNER_KEY_NAME", "../coldkey")
+    with pytest.raises(SystemExit, match="the key's name must be"):
+        payout_keygen.main()
+    assert not (tmp_path / "wallets").exists()

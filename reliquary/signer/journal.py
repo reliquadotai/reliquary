@@ -27,6 +27,10 @@ class JournalCeiling(RuntimeError):
     """A payout announcement that would exceed the day's ceiling: nothing was recorded."""
 
 
+class JournalInFlight(RuntimeError):
+    """An earlier announcement of the same call may still be included: nothing was recorded."""
+
+
 @dataclass(frozen=True)
 class Reservation:
     cached_response: dict | None = None
@@ -67,6 +71,11 @@ class PayoutAnnouncement:
     total_rao: int
     transfers: tuple[tuple[str, int], ...]
     block_number: int
+    # The last block in which its signed announcement could be included.
+    expires_block: int
+    # The client's own names for the batch and its plan: kept as given, never checked.
+    batch_id: str
+    plan_digest: str
     state: str
     created_at: float
     updated_at: float
@@ -130,7 +139,9 @@ class SignerJournal:
                 -- A batch the payer announced, or was about to: one row per announce operation.
                 -- recorded: written before the signature. signed: the announcement was signed, the
                 -- batch may be executed. withdrawn: its removal was signed, it is never executed.
-                -- unsigned: nothing was signed. Amounts are decimal strings of alpha-rao.
+                -- unsigned: nothing was signed. closed: the same call was announced again once
+                -- this announcement could no longer be included and the chain did not list it.
+                -- Amounts are decimal strings of alpha-rao.
                 CREATE TABLE IF NOT EXISTS payout_announcements (
                     announcement_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     operation_id TEXT NOT NULL UNIQUE,
@@ -139,8 +150,11 @@ class SignerJournal:
                     total_rao TEXT NOT NULL,
                     transfers_json TEXT NOT NULL,
                     block_number INTEGER NOT NULL,
+                    expires_block INTEGER NOT NULL,
+                    batch_id TEXT NOT NULL,
+                    plan_digest TEXT NOT NULL,
                     state TEXT NOT NULL CHECK(state IN
-                        ('recorded', 'signed', 'withdrawn', 'unsigned')),
+                        ('recorded', 'signed', 'withdrawn', 'unsigned', 'closed')),
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -399,7 +413,7 @@ class SignerJournal:
 
     _PAYOUT_COLUMNS = (
         "announcement_id, operation_id, netuid, call_hash, total_rao, transfers_json, "
-        "block_number, state, created_at, updated_at"
+        "block_number, expires_block, batch_id, plan_digest, state, created_at, updated_at"
     )
 
     @staticmethod
@@ -412,9 +426,12 @@ class SignerJournal:
             total_rao=int(row[4]),
             transfers=tuple((str(c), int(a)) for c, a in json.loads(row[5])),
             block_number=int(row[6]),
-            state=str(row[7]),
-            created_at=float(row[8]),
-            updated_at=float(row[9]),
+            expires_block=int(row[7]),
+            batch_id=str(row[8]),
+            plan_digest=str(row[9]),
+            state=str(row[10]),
+            created_at=float(row[11]),
+            updated_at=float(row[12]),
         )
 
     def _payout_window_used(self, after_block: int, *, besides: int | None = None) -> int:
@@ -433,6 +450,9 @@ class SignerJournal:
         call_hash: str,
         transfers: list[tuple[str, int]],
         block_number: int,
+        expires_block: int,
+        batch_id: str,
+        plan_digest: str,
         window_blocks: int,
         max_window_rao: int,
     ) -> int:
@@ -441,6 +461,12 @@ class SignerJournal:
         The check and the write are one transaction. The same operation asked again reuses its
         row, counted once. ``JournalCeiling`` when the batch would take the announcements of
         the last ``window_blocks`` blocks above ``max_window_rao``.
+
+        One call is announced once at a time. While an earlier announcement of the same call
+        may still be included (``block_number`` is not past its ``expires_block``), another is
+        ``JournalInFlight``. Past it, the caller has read the chain and found no announcement
+        of this call: the earlier one never landed, or is gone. It is closed, and no longer
+        counts.
         """
         total = sum(int(amount) for _, amount in transfers)
         if total <= 0 or any(int(amount) <= 0 for _, amount in transfers):
@@ -460,8 +486,21 @@ class SignerJournal:
                 ).fetchone()
                 if row is not None and (row[1] != call_hash or row[2] != encoded):
                     raise JournalConflict("operation ID was reused with another batch")
-                if row is not None and row[3] == "withdrawn":
-                    raise JournalConflict("this announcement was withdrawn")
+                if row is not None and row[3] in ("withdrawn", "closed"):
+                    raise JournalConflict("this announcement was withdrawn or closed")
+                others = self._connection.execute(
+                    "SELECT announcement_id, expires_block FROM payout_announcements "
+                    "WHERE call_hash=? AND state IN ('recorded', 'signed') AND operation_id<>?",
+                    (call_hash, operation_id),
+                ).fetchall()
+                if any(int(other[1]) >= int(block_number) for other in others):
+                    raise JournalInFlight("an announcement of this call may still be included")
+                for other in others:
+                    self._connection.execute(
+                        "UPDATE payout_announcements SET state='closed', updated_at=? "
+                        "WHERE announcement_id=?",
+                        (now, int(other[0])),
+                    )
                 used = self._payout_window_used(
                     int(block_number) - int(window_blocks),
                     besides=None if row is None else int(row[0]),
@@ -474,18 +513,21 @@ class SignerJournal:
                 if row is None:
                     cursor = self._connection.execute(
                         "INSERT INTO payout_announcements(operation_id, netuid, call_hash, "
-                        "total_rao, transfers_json, block_number, state, created_at, updated_at) "
-                        "VALUES(?, ?, ?, ?, ?, ?, 'recorded', ?, ?)",
+                        "total_rao, transfers_json, block_number, expires_block, batch_id, "
+                        "plan_digest, state, created_at, updated_at) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', ?, ?)",
                         (operation_id, int(netuid), call_hash, str(total), encoded,
-                         int(block_number), now, now),
+                         int(block_number), int(expires_block), str(batch_id), str(plan_digest),
+                         now, now),
                     )
                     announcement_id = int(cursor.lastrowid)
                 else:
                     announcement_id = int(row[0])
                     self._connection.execute(
                         "UPDATE payout_announcements SET state='recorded', block_number=?, "
-                        "updated_at=? WHERE announcement_id=? AND state IN ('recorded', 'unsigned')",
-                        (int(block_number), now, announcement_id),
+                        "expires_block=?, updated_at=? "
+                        "WHERE announcement_id=? AND state IN ('recorded', 'unsigned')",
+                        (int(block_number), int(expires_block), now, announcement_id),
                     )
                 self._connection.execute("COMMIT")
                 return announcement_id

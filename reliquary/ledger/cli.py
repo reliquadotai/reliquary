@@ -402,7 +402,7 @@ def pay_command(
     wallet_path: str = typer.Option(None, "--wallet-path", help="with --execute: where the wallet lives"),
     signing_service: bool = typer.Option(False, "--signing-service",
                                          help="with --execute, --payer and --payer-delay: the payer's key is in "
-                                              "the signing service (RELIQUARY_SIGNER_URL, _CA, _CERT and _KEY), "
+                                              "the payout signing service (RELIQUARY_PAYOUT_SIGNER_URL, _CA, _CERT, _KEY), "
                                               "not in a wallet here. It signs announced batches only, within "
                                               "its own ceilings"),
     wait_seconds: float = typer.Option(600.0, "--wait-seconds", help="how long to wait for a batch to be final"),

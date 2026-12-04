@@ -1,25 +1,31 @@
 """The payer's signatures for collector payouts: announce a batch, execute it, or withdraw it.
 
 The payer is an account that holds a ``Transfer`` proxy with a delay on the collector's coldkey
-(``docs/runbooks/collector-payouts.md``). Its key lives in the signer. ``reliquary ledger pay``
-sends destinations and amounts; the signer composes the calls itself from its configuration,
-signs, and returns the signature. It sends nothing to the chain.
+(``docs/runbooks/collector-payouts.md``). Its key lives in a signing service of its own
+(``reliquary.signer.payout_server``), apart from the signer that holds the validator hotkey.
+``reliquary ledger pay`` sends destinations and amounts; the service composes the calls itself
+from its configuration, signs, and returns the signature. It sends nothing to the chain.
 
 - Three calls only: ``Proxy.announce`` of a batch's hash, ``Proxy.proxy_announced`` of a batch
   whose announcement it signed, and ``Proxy.remove_announcement``. Never ``Proxy.proxy``: no
   stake leaves without the delay.
 - The subnet, the collector's coldkey and its hotkey are fixed by configuration. Every batch
   is a ``batch_all`` of ``transfer_stake`` from that hotkey, on that subnet.
-- It signs only while the chain shows the payer's ``Transfer`` proxy on the collector's
-  coldkey with at least the configured delay.
-- Amounts are bounded per batch and per day of blocks. A batch counts from the moment it is
-  recorded, before its announcement is signed, until its withdrawal is signed.
+- It announces and executes only while the chain shows that the payer holds one proxy on the
+  collector's coldkey, of type ``Transfer``, with at least the configured delay.
+- One call is announced once at a time: not while the chain lists it, nor while an earlier
+  announcement of it may still be included.
+- Amounts are bounded per batch and per day of blocks; both are zero unless set. A batch
+  counts from the moment it is recorded, before its announcement is signed, until its
+  withdrawal is signed.
 - A signature is mortal: its era starts at a block the signer has seen final and lasts at
   most ``MAX_PAYOUT_ERA_PERIOD`` blocks.
 
 What it cannot check is that the destinations are the miners the ledger owes: that is the
-client's computation. The ceiling and the delay bound what a wrong client can do, and for how
-long before the collector's coldkey rejects it.
+client's computation. A wrong or compromised client can announce up to the day's ceiling to
+accounts of its choice. The ceiling and the delay bound it, and every announcement is kept
+with its transfers for a reader to compare with its own computation
+(``GET /v1/payout/sign/status``).
 
 The mode is ``disabled`` unless the environment says otherwise.
 """
@@ -39,6 +45,7 @@ from reliquary.signer.gamma_pay import format_gamma, parse_gamma
 from reliquary.signer.journal import (
     JournalCeiling,
     JournalConflict,
+    JournalInFlight,
     JournalReplay,
     JournalUncertain,
     SignerJournal,
@@ -60,7 +67,7 @@ ERA_AHEAD_BLOCKS = 5
 PROXY_TYPE = "Transfer"
 SR25519 = 1
 READ_TIMEOUT_SECONDS = 120.0
-_PREFIX = "RELIQUARY_SIGNER_PAYOUT_"
+_PREFIX = "RELIQUARY_PAYOUT_SIGNER_"
 _SS58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{46,50}$")
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
@@ -103,7 +110,10 @@ class PayoutSignConfig:
 
 
 def payout_sign_config_from_env(env: Mapping[str, str]) -> PayoutSignConfig | None:
-    """None when the payer is disabled, which is the default. Anything malformed stops the signer."""
+    """None when the payer is disabled, which is the default. Anything malformed stops the service.
+
+    The ceilings are zero unless set: a live service with no ceiling signs no transfer.
+    """
 
     def raw(name: str, default: str = "") -> str:
         value = str(env.get(_PREFIX + name) or "").strip()
@@ -144,15 +154,15 @@ def payout_sign_config_from_env(env: Mapping[str, str]) -> PayoutSignConfig | No
         )
     key_name = required("KEY_NAME")
     if not _NAME.fullmatch(key_name):
-        raise RuntimeError(f"{_PREFIX}KEY_NAME must be the name of a key file in the signer's wallet")
-    max_per_day = parse_gamma(required("MAX_PER_DAY"), _PREFIX + "MAX_PER_DAY")
+        raise RuntimeError(f"{_PREFIX}KEY_NAME must be the name of a key file in the service's wallet")
+    max_per_day = parse_gamma(raw("MAX_PER_DAY", "0"), _PREFIX + "MAX_PER_DAY")
     max_per_batch = (
         parse_gamma(raw("MAX_PER_BATCH"), _PREFIX + "MAX_PER_BATCH")
         if raw("MAX_PER_BATCH")
         else max_per_day
     )
-    if not 0 < max_per_batch <= max_per_day:
-        raise RuntimeError(f"{_PREFIX} limits must satisfy 0 < MAX_PER_BATCH <= MAX_PER_DAY")
+    if max_per_batch > max_per_day:
+        raise RuntimeError(f"{_PREFIX}MAX_PER_BATCH is at most {_PREFIX}MAX_PER_DAY")
     return PayoutSignConfig(
         mode=mode,
         netuid=int(netuid_text),
@@ -169,11 +179,13 @@ def payout_sign_config_from_env(env: Mapping[str, str]) -> PayoutSignConfig | No
 
 @dataclass(frozen=True)
 class PayoutChainView:
-    """The finalized head and the collector's proxies read at it."""
+    """The finalized head and, read at it, the collector's proxies and the payer's announcements."""
 
     block_number: int
     # ``{"delegate", "proxy_type", "delay"}`` each, delegates as ss58.
     proxies: tuple[Mapping, ...]
+    # ``{"real", "call_hash"}`` each: the account as ss58, the hash in lower-case hex.
+    announcements: tuple[Mapping, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -221,19 +233,32 @@ class PayoutSigner:
         # One request at a time: the ceiling is read and written without another in between.
         self._lock = asyncio.Lock()
 
-    def status(self) -> dict:
+    def status(self, limit: int = 10) -> dict:
+        """The configuration and the latest announcements, each with what it would move.
+
+        Everything here is on the chain or in the published receipts once the batch is paid,
+        except that the chain shows an announcement's hash alone: these are the transfers the
+        hash stands for, which a reader compares with its own computation of the day.
+        """
         return {
             "config": self.config.public(),
             "recent": [
                 {
                     "announcement_id": row.announcement_id,
+                    "batch_id": row.batch_id,
+                    "plan_digest": row.plan_digest,
                     "call_hash": row.call_hash,
                     "total": format_gamma(row.total_rao),
-                    "transfers": len(row.transfers),
+                    "total_rao": row.total_rao,
+                    "transfers": [
+                        {"coldkey": coldkey, "amount_rao": amount}
+                        for coldkey, amount in row.transfers
+                    ],
                     "block_number": row.block_number,
+                    "expires_block": row.expires_block,
                     "state": row.state,
                 }
-                for row in self.journal.payout_recent(10)
+                for row in self.journal.payout_recent(limit)
             ],
         }
 
@@ -268,21 +293,26 @@ class PayoutSigner:
 
     def _check_chain(self, request: PayoutSignRequest, view: PayoutChainView) -> None:
         config = self.config
-        held = [
-            proxy for proxy in view.proxies
-            if proxy.get("delegate") == config.payer and proxy.get("proxy_type") == PROXY_TYPE
-        ]
-        delays = [proxy.get("delay") for proxy in held]
+        held = [proxy for proxy in view.proxies if proxy.get("delegate") == config.payer]
+        delay = held[0].get("delay") if len(held) == 1 else None
         # A removal needs no proxy: the payer withdraws its own announcement, also after the
         # collector's coldkey took the proxy back.
-        if request.action != "withdraw" and (not held or any(
-            isinstance(delay, bool) or not isinstance(delay, int)
+        if request.action != "withdraw" and (
+            len(held) != 1
+            or held[0].get("proxy_type") != PROXY_TYPE
+            or isinstance(delay, bool) or not isinstance(delay, int)
             or delay < config.min_delay_blocks
-            for delay in delays
-        )):
-            # Every Transfer proxy the payer holds must carry the delay: the runtime would let
-            # an execution through the shortest one.
-            raise PayoutRefused("payer_proxy_missing_or_delay_too_short", 409)
+        ):
+            # One proxy and no other: the runtime runs a call under the first of a delegate's
+            # proxies that fits, so a second one could let the payer's key skip the delay.
+            raise PayoutRefused("payer_proxy_not_as_required", 409)
+        if request.action == "announce" and any(
+            announcement.get("real") == config.collector_coldkey
+            and announcement.get("call_hash") == request.call_hash
+            for announcement in view.announcements
+        ):
+            # The chain would execute two announcements of one call as one.
+            raise PayoutRefused("already_announced", 409)
         if not view.block_number - request.era_period <= request.era_block <= (
             view.block_number + ERA_AHEAD_BLOCKS
         ):
@@ -313,11 +343,16 @@ class PayoutSigner:
                                 call_hash=request.call_hash,
                                 transfers=transfers,
                                 block_number=view.block_number,
+                                expires_block=request.era_block + request.era_period,
+                                batch_id=str(request.batch_id),
+                                plan_digest=str(request.plan_digest),
                                 window_blocks=DAY_BLOCKS,
                                 max_window_rao=self.config.max_per_day_rao,
                             )
                         except JournalCeiling as exc:
                             raise PayoutRefused("day_ceiling_exceeded", 409) from exc
+                        except JournalInFlight as exc:
+                            raise PayoutRefused("announcement_in_flight", 409) from exc
                         except JournalConflict as exc:
                             raise PayoutRefused("announcement_conflict", 409) from exc
                     elif request.action == "execute":
@@ -354,8 +389,10 @@ class PayoutSigner:
                         self.journal.payout_mark(announcement_id, state="unsigned")
                 raise
         logger.info(
-            "payout %s signed operation=%s call=%s transfers=%d total=%s nonce=%d era=%d+%d",
-            request.action, request.operation_id[:12], request.call_hash[:14], len(transfers),
+            "payout %s signed operation=%s batch=%s call=%s transfers=%d total=%s nonce=%d "
+            "era=%d+%d",
+            request.action, request.operation_id[:12], request.batch_id or "-",
+            request.call_hash[:14], len(transfers),
             format_gamma(sum(amount for _, amount in transfers)), request.nonce,
             request.era_block, request.era_period,
         )
@@ -401,6 +438,21 @@ def _address(value, ss58_format: int = 42):
     if isinstance(value, str) and value.startswith("0x") and len(value) == 66:
         return ss58_encode(value, ss58_format=ss58_format)
     return value
+
+
+def _hash32(value) -> str | None:
+    """A decoded 32-byte hash as lower-case hex with its prefix; None when it is not one."""
+    value = getattr(value, "value", value)
+    while isinstance(value, (list, tuple)) and len(value) == 1:
+        value = value[0]
+    if isinstance(value, (list, tuple)) and len(value) == 32 and all(
+            isinstance(b, int) and not isinstance(b, bool) and 0 <= b < 256 for b in value):
+        value = bytes(value)
+    if isinstance(value, (bytes, bytearray)) and len(value) == 32:
+        return "0x" + bytes(value).hex()
+    if isinstance(value, str) and re.fullmatch(r"0x[0-9a-fA-F]{64}", value):
+        return value.lower()
+    return None
 
 
 class _ChainSession:
@@ -453,7 +505,26 @@ class _ChainSession:
                 "proxy_type": kind,
                 "delay": definition.get("delay"),
             })
-        return PayoutChainView(block_number=int(number), proxies=tuple(proxies))
+        stored = await self._read(substrate.query(
+            "Proxy", "Announcements", [self._config.payer], block_hash=head,
+        ))
+        value = getattr(stored, "value", stored)
+        if (
+            not isinstance(value, (list, tuple))
+            or len(value) != 2
+            or not isinstance(value[0], (list, tuple))
+        ):
+            raise RuntimeError("the payer's announcements are unreadable")
+        announcements = []
+        for announcement in value[0]:
+            real = _address(announcement.get("real")) if isinstance(announcement, Mapping) else None
+            call_hash = _hash32(announcement.get("call_hash")) if real is not None else None
+            if not isinstance(real, str) or call_hash is None:
+                raise RuntimeError("an announcement is unreadable")
+            announcements.append({"real": real, "call_hash": call_hash})
+        return PayoutChainView(
+            block_number=int(number), proxies=tuple(proxies), announcements=tuple(announcements),
+        )
 
     async def _batch(self, transfers: Sequence[tuple[str, int]]):
         config = self._config
@@ -506,7 +577,7 @@ class _ChainSession:
 
 
 class BittensorPayoutBackend:
-    """Loads the payer's key from the signer's wallet folder and signs with it."""
+    """Loads the payer's key from the service's wallet folder and signs with it."""
 
     def __init__(
         self,
@@ -519,8 +590,8 @@ class BittensorPayoutBackend:
         import bittensor as bt
 
         self._bt = bt
-        # A key file beside the signer's hotkey, in the same format: not encrypted, readable
-        # by the signer alone.
+        # A key file in the format of a hotkey (``reliquary.signer.payout_keygen`` writes it):
+        # not encrypted, readable by the service alone.
         keypair = bt.Wallet(name=wallet_name, hotkey=config.key_name, path=wallet_path).hotkey
         self.payer_address = str(keypair.ss58_address)
         if self.payer_address != config.payer:

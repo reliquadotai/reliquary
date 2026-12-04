@@ -23,7 +23,7 @@ Every real transfer or burn is the owner's go: a dry run first, then `--execute`
 
 - A payer is named with `--payer <account>`. It holds one `Transfer` proxy on the collector's coldkey, and no other proxy there: a pass stops otherwise. Without `--payer`, the collector's own wallet signs each batch.
 - A payer whose proxy has a delay is named with `--payer-delay <blocks>` as well: it announces each batch, and executes it once the delay has passed. From 10 % of the unpaid share routed to the collector on, a pass sends nothing unless that delay is at least 7,200 blocks (24 h).
-- The payer's key can live in the signer instead of a wallet on this machine: `--signing-service` replaces `--wallet-name`, for a payer with a delay only. See [`signer-payouts.md`](signer-payouts.md).
+- The payer's key can live in a signing service of its own on the signing host instead of a wallet on this machine: `--signing-service` replaces `--wallet-name`, for a payer with a delay only. See [`signer-payouts.md`](signer-payouts.md).
 - No proxy of the payer's type can burn: `burn_alpha` is signed by the collector's coldkey only (section 4).
 - The journal belongs to the account that signs the payouts (`journal-init --payer`), and follows its nonce.
 

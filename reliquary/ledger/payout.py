@@ -2128,6 +2128,11 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                                      not_before=max(by_id[oid].due_at for t in group for oid in t.obligation_ids))
         journal.reserve(batch_id, pass_day, group, by_id, coldkeys)
         if delayed:
+            # A signer that keeps its own record of what it announces (the signing service) is told what
+            # this journal calls the batch.
+            label = getattr(signer, "label_batch", None)
+            if label is not None:
+                label(call_hash, batch_id=batch_id, plan_digest=digest)
             signed = await signer.sign_announcement(call_hash, nonce=nonce, era_block=tip,
                                                     era_period=config.era_period)
         else:

@@ -18,14 +18,11 @@ from reliquary.signer.journal import (
     JournalUncertain,
     SignerJournal,
 )
-from reliquary.signer.payout_sign import PayoutRefused, PayoutSigner
 from reliquary.signer.protocol import (
     CheckpointSignRequest,
     CheckpointSignResponse,
     GammaLinkSignRequest,
     GammaLinkSignResponse,
-    PayoutSignRequest,
-    PayoutSignResponse,
     RlIndexSignRequest,
     RlIndexSignResponse,
     RlObservationSignRequest,
@@ -79,7 +76,6 @@ def create_signer_app(
     journal: SignerJournal,
     clock=time.time,
     gamma_pay: GammaPayConfig | None = None,
-    payout: PayoutSigner | None = None,
 ) -> FastAPI:
     chain_lock = asyncio.Lock()
     # Gamma payments run on the signer's own schedule: no route starts or shapes one.
@@ -186,26 +182,6 @@ def create_signer_app(
             journal.fail_definite(request.operation_id, type(exc).__name__)
             logger.exception("gamma link signing failed operation=%s", request.operation_id[:12])
             raise HTTPException(status_code=503, detail="gamma_link_signing_failed") from exc
-
-    @app.get("/v1/payout/sign/status")
-    async def payout_sign_status() -> dict:
-        """Read-only: the pinned collector, the limits and the recent announcements."""
-        if payout is None:
-            return {"config": {"mode": "disabled"}}
-        return payout.status()
-
-    @app.post("/v1/payout/sign")
-    async def sign_payout(request: PayoutSignRequest) -> PayoutSignResponse:
-        """The payer's signature for one batch: its announcement, its execution or its removal."""
-        if payout is None:
-            raise HTTPException(status_code=403, detail="payout_operation_disabled")
-        try:
-            return await payout.sign(request)
-        except PayoutRefused as exc:
-            raise HTTPException(status_code=exc.status, detail=exc.reason) from exc
-        except Exception as exc:
-            logger.exception("payout signing failed operation=%s", request.operation_id[:12])
-            raise HTTPException(status_code=503, detail="payout_signing_failed") from exc
 
     @app.post("/v1/checkpoints/sign")
     async def sign_checkpoint(request: CheckpointSignRequest) -> CheckpointSignResponse:

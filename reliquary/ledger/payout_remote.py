@@ -41,6 +41,13 @@ class RemotePayerSigner(ProxySigner):
         # The transfers of each batch whose call this pass composed, by the call's hash: an
         # announcement is asked for by hash, and the service needs the transfers to compose it.
         self._batches: dict[str, list[Transfer]] = {}
+        # What the pass calls each batch it is about to announce, and its plan: (batch id, plan digest).
+        self._labels: dict[str, tuple[str, str]] = {}
+
+    def label_batch(self, call_hash: str, *, batch_id: str, plan_digest: str) -> None:
+        """The pass names the batch it is about to announce: the service keeps both names beside
+        the announcement, so that its journal and the payer's can be read together."""
+        self._labels[str(call_hash).lower()] = (str(batch_id), str(plan_digest))
 
     async def inner_call(self, transfers: Sequence[Transfer]) -> tuple[str, str]:
         call, call_hash = await super().inner_call(transfers)
@@ -53,14 +60,16 @@ class RemotePayerSigner(ProxySigner):
                           "with a delay (--payer-delay)")
 
     async def _remote(self, action: str, call, *, call_hash: str, transfers: Sequence[Transfer], nonce: int,
-                      era_block: int, era_period: int) -> SignedBatch:
+                      era_block: int, era_period: int, batch_id: str | None = None,
+                      plan_digest: str | None = None) -> SignedBatch:
         from reliquary.signer.payout_client import PayoutSignerRefused
 
         try:
             answer = await self.client.sign(
                 netuid=self.netuid, action=action, call_hash=str(call_hash).lower(),
                 transfers=[(t.coldkey, int(t.amount_rao)) for t in transfers], nonce=int(nonce),
-                era_block=int(era_block), era_period=int(era_period))
+                era_block=int(era_block), era_period=int(era_period), batch_id=batch_id,
+                plan_digest=plan_digest)
         except PayoutSignerRefused as exc:
             raise PayoutError(f"the signing service refused to {action} this batch: {exc.reason} "
                               f"(HTTP {exc.status}). Nothing was signed") from exc
@@ -76,11 +85,13 @@ class RemotePayerSigner(ProxySigner):
 
     async def sign_announcement(self, call_hash: str, *, nonce: int, era_block: int, era_period: int) -> SignedBatch:
         transfers = self._batches.get(str(call_hash).lower())
-        if transfers is None:
+        label = self._labels.get(str(call_hash).lower())
+        if transfers is None or label is None:
             raise PayoutError(f"no batch of this pass has the call hash {call_hash}: nothing is announced")
         call = await self.subtensor.compose_call("Proxy", "announce", {"real": self.coldkey, "call_hash": call_hash})
         return await self._remote("announce", call, call_hash=call_hash, transfers=transfers, nonce=nonce,
-                                  era_block=era_block, era_period=era_period)
+                                  era_block=era_block, era_period=era_period, batch_id=label[0],
+                                  plan_digest=label[1])
 
     async def sign_announced(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
                              era_period: int) -> SignedBatch:

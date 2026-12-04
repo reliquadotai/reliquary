@@ -1968,6 +1968,30 @@ def test_a_payer_with_a_delay_announces_each_batch_then_pays_it_once_the_delay_h
     assert again["batches"] == [] and again["announced"] == [] and len(chain.submitted) == 2
 
 
+def test_a_pass_names_each_batch_to_a_signer_that_keeps_its_own_record(payer_journal):
+    """The signing service keeps what it announces: the pass tells it the journal's name for the batch and
+    the plan's digest, before it asks for the announcement."""
+
+    class Labelled(FakeDelaySigner):
+        labels: list = []
+
+        def label_batch(self, call_hash, *, batch_id, plan_digest):
+            self.labels.append((call_hash, batch_id, plan_digest, len(self.signed)))
+
+    signer = Labelled()
+    signer.labels = []
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    receipt = _delay_pass(obligations, payer_journal, chain, signer=signer)
+    (batch,) = receipt["batches"]
+    assert batch["state"] == po.BATCH_ANNOUNCED
+    assert signer.labels == [(batch["announcement"]["call_hash"], batch["batch_id"], receipt["plan_digest"], 0)]
+    # An execution names nothing: the announcement did.
+    chain.head += DAY_BLOCKS
+    assert _delay_pass(obligations, payer_journal, chain, signer=signer)["batches"][0]["state"] == po.BATCH_FINALIZED
+    assert len(signer.labels) == 1
+
+
 def test_a_dry_run_shows_what_an_execution_would_do_with_an_announced_batch_and_sends_nothing(payer_journal):
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
     obligations = _announced(payer_journal, chain)

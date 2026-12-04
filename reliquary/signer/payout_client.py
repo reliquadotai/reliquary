@@ -1,4 +1,4 @@
-"""mTLS client of the signer's payout route: what ``reliquary ledger pay`` asks the payer's key for."""
+"""mTLS client of the payout signing service: what ``reliquary ledger pay`` asks the payer's key for."""
 
 from __future__ import annotations
 
@@ -44,12 +44,12 @@ class PayoutSignerClient:
 
     @classmethod
     def from_environment(cls, *, expected_payer: str) -> "PayoutSignerClient":
-        """The same four variables every client of the signer reads."""
+        """The payout service's own four variables: not the ones of the validator's signer."""
         required = {
-            "base_url": "RELIQUARY_SIGNER_URL",
-            "ca_path": "RELIQUARY_SIGNER_CA",
-            "cert_path": "RELIQUARY_SIGNER_CERT",
-            "key_path": "RELIQUARY_SIGNER_KEY",
+            "base_url": "RELIQUARY_PAYOUT_SIGNER_URL",
+            "ca_path": "RELIQUARY_PAYOUT_SIGNER_CA",
+            "cert_path": "RELIQUARY_PAYOUT_SIGNER_CERT",
+            "key_path": "RELIQUARY_PAYOUT_SIGNER_KEY",
         }
         values: dict[str, str] = {}
         for field, name in required.items():
@@ -66,9 +66,11 @@ class PayoutSignerClient:
             trust_env=False,
         )
 
-    async def status(self) -> dict:
+    async def status(self, limit: int = 10) -> dict:
         async with self._client(30.0) as client:
-            response = await client.get(f"{self.base_url}/v1/payout/sign/status")
+            response = await client.get(
+                f"{self.base_url}/v1/payout/sign/status", params={"limit": int(limit)},
+            )
             response.raise_for_status()
         return dict(response.json())
 
@@ -82,12 +84,19 @@ class PayoutSignerClient:
         nonce: int,
         era_block: int,
         era_period: int,
+        batch_id: str | None = None,
+        plan_digest: str | None = None,
     ) -> PayoutSignResponse:
-        """The payer's signature for one batch. A refusal raises ``PayoutSignerRefused``."""
+        """The payer's signature for one batch. A refusal raises ``PayoutSignerRefused``.
+
+        An announcement names its batch and its plan (``batch_id``, ``plan_digest``), as the
+        payer's journal and receipts do; an execution and a removal do not.
+        """
         pairs = [(str(coldkey), int(amount)) for coldkey, amount in transfers]
         operation = payout_operation_id(
             netuid=netuid, action=action, call_hash=call_hash, transfers=pairs, nonce=nonce,
-            era_block=era_block, era_period=era_period,
+            era_block=era_block, era_period=era_period, batch_id=batch_id,
+            plan_digest=plan_digest,
         )
         request = PayoutSignRequest(
             operation_id=operation,
@@ -95,6 +104,8 @@ class PayoutSignerClient:
             action=action,
             call_hash=call_hash,
             transfers=[PayoutTransfer(coldkey=coldkey, amount_rao=amount) for coldkey, amount in pairs],
+            batch_id=batch_id,
+            plan_digest=plan_digest,
             nonce=int(nonce),
             era_block=int(era_block),
             era_period=int(era_period),

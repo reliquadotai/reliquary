@@ -26,16 +26,10 @@ def main() -> None:
     from reliquary.signer.backend import BittensorSignerBackend
     from reliquary.signer.gamma_pay import gamma_pay_config_from_env
     from reliquary.signer.journal import SignerJournal
-    from reliquary.signer.payout_sign import (
-        BittensorPayoutBackend,
-        PayoutSigner,
-        payout_sign_config_from_env,
-    )
     from reliquary.signer.service import SignerPolicy, create_signer_app
 
     # Read first: a malformed payment configuration must stop the signer before it serves.
     gamma_pay = gamma_pay_config_from_env(os.environ)
-    payout_config = payout_sign_config_from_env(os.environ)
     network = _required("BT_NETWORK")
     netuid = int(_required("BT_NETUID"))
     expected_hotkey = _required("RELIQUARY_SIGNER_EXPECTED_HOTKEY")
@@ -61,35 +55,14 @@ def main() -> None:
         expected_hotkey=expected_hotkey,
     )
     journal = SignerJournal(_required("RELIQUARY_SIGNER_JOURNAL"))
-    # The payer's key is a second file in the signer's wallet folder; a wrong one stops the signer.
-    payout = (
-        None
-        if payout_config is None
-        else PayoutSigner(
-            config=payout_config,
-            backend=BittensorPayoutBackend(
-                wallet_name=_required("BT_WALLET_NAME"),
-                wallet_path=_required("BT_WALLET_PATH"),
-                network=network,
-                config=payout_config,
-            ),
-            journal=journal,
-        )
-    )
     app = create_signer_app(
-        policy=policy, backend=backend, journal=journal, gamma_pay=gamma_pay, payout=payout,
+        policy=policy, backend=backend, journal=journal, gamma_pay=gamma_pay,
     )
     logging.getLogger(__name__).info(
         "gamma payments: %s",
         "disabled"
         if gamma_pay is None
         else json.dumps(gamma_pay.public(), sort_keys=True),
-    )
-    logging.getLogger(__name__).info(
-        "payout signatures: %s",
-        "disabled"
-        if payout_config is None
-        else json.dumps(payout_config.public(), sort_keys=True),
     )
 
     bind_ip = _required("RELIQUARY_SIGNER_HOST")
@@ -114,7 +87,6 @@ def main() -> None:
                 "network": network,
                 "netuid": netuid,
                 "gamma_pay_mode": "disabled" if gamma_pay is None else gamma_pay.mode,
-                "payout_sign_mode": "disabled" if payout_config is None else payout_config.mode,
             },
             sort_keys=True,
             separators=(",", ":"),
