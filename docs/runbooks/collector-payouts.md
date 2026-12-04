@@ -4,10 +4,13 @@ For the subnet owner and whoever runs `reliquary ledger`. The steps below set up
 
 Every real transfer or burn is the owner's go: a dry run first, then `--execute` with `--confirm-rao` set to the exact amount the dry run printed (and, for a payout, `--confirm-plan` set to the plan digest it printed). Anything else sends nothing.
 
+One command runs with no person, on a timer: `reliquary ledger pay-auto` (section 5, "A day with no person"). The owner's go is then given once, as two ceilings: what a pass may announce, and what the signing service signs in a day. It only announces, through a payer whose proxy has a delay of 7,200 blocks, and a burn never runs that way.
+
 ## What runs where
 
 - **Routing**: the weight setter gives the collector a fraction of the unpaid share. The collector hotkey and the tier schedule are code constants in `reliquary/constants.py` (`PAYOUT_HOTKEY`, `PAYOUT_TIERS`: each tier a fraction and the chain block it takes effect from), with `PAYOUT_COLDKEY`, the coldkey that must own the hotkey: registering a hotkey needs no signature of it, so a hotkey registered first by anyone else gets nothing and its part burns. A tier is a release; every validator holding it switches at the same block (section 3).
-- **Payer, burner, receipts**: `reliquary ledger pay | burn-surplus | publish | collector-status | journal-init | settle | withdraw | clear-held | find-nonce` run on one machine.
+- **Payer, burner, receipts**: `reliquary ledger pay | pay-auto | burn-surplus | publish | collector-status | journal-init | settle | withdraw | clear-held | find-nonce` run on one machine.
+  - One pass runs at a time: `pay --execute` and `pay-auto` hold a lock beside the journal (`journal.sqlite.lock`) for as long as they run, and a second one exits with status 4 having done nothing. The other commands that write the journal (`settle`, `withdraw`, `clear-held`, `journal-init`, `burn-surplus`, `burn-record`) do not take it: run them while no pass is running.
   - There is one journal, `~/.reliquary/payout/journal.sqlite`, and the receipts go to `~/.reliquary/payout/receipts/`.
   - Back up `~/.reliquary/payout/`: the journal is the record of what was paid and burned. Never copy it to run a second payer: a second journal would not know what the first paid. A restored or copied journal stops at its first pass (see "Restoring the journal").
 - **Reads**: an archive node (`--network archive`, for blocks days back), and the bucket, read-only, for the registry and the period archives.
@@ -113,7 +116,7 @@ Before the first collector-rail order:
    ```
    It prints the pass's total in rao and its plan digest, what is due, and what waits (under the floor, unfunded, ownerless) or is held for a person (a rate not frozen, an amount changed since first sent, the subnet owner's coldkey, a coldkey the chain refused three times, a contract order whose debts are not reconciled).
 2. On the owner's go, the same command with `--execute --confirm-rao <total> --confirm-plan <digest> --wallet-name <wallet of the account that signs>`.
-3. Then `reliquary ledger publish --execute`: a pass stops while a paid batch of an earlier one is not in the public index.
+3. Then `reliquary ledger publish --execute`: a pass stops while a paid batch of an earlier one is not in the public index. It reads the chain's finalized head first (`--network`), and holds a receipt whose transfers would let anyone execute an announcement nobody could read in time (see "It executes only what was published in time").
 
 A batch paid this way, without an announcement, is out of the announcement watch's reach. The watch never counts it as paid: it reports it as a receipt the chain does not bear out, and its obligations as owed once late. From 10 % of the unpaid share routed to the collector on, which includes the 100 % tier, `ledger pay` already sends only through the payer's proxy with a delay of at least 7,200 blocks (`DELAYED_FROM_FRACTION`).
 
@@ -124,10 +127,45 @@ A batch paid this way, without an announcement, is out of the announcement watch
 3. **A pass waits at most `--wait-seconds` (600) for the end of a delay.** An announcement lands a little after its pass began, so the next day's pass, run at the same time, finds it a few blocks short and waits. If it is short by more than that, the batch is left to the next pass: with one pass a day the transfer would land a day late, so schedule a second pass later the same day.
 4. Publish the receipts after each pass that sent anything.
 
+### A day with no person
+
+`reliquary ledger pay-auto` is the day with a delay, run by a timer. It is `pay --execute` for a payer whose key is in the payout signing service ([`signer-payouts.md`](signer-payouts.md)), at the approved terms, with these differences:
+
+- **No person confirms the plan.** A plan of at most `--max-announce` alpha is announced under that rule, and the receipt says `confirmed_by: rule` with the ceiling. A larger plan stops the pass and announces nothing: a person reads it and confirms it with `pay --execute --confirm-rao ... --confirm-plan ...`, or the ceiling is raised. Set the ceiling close to what a day really pays. It is the owner's figure, like the signing service's day ceiling, and it counts one pass: the service's ceiling is the one that bounds a day.
+- **It only announces, then executes what was announced.** The delay is fixed at 7,200 blocks and the key is the signing service's: there is no option for a wallet, for a shorter delay, or for a person's confirmation. What it announces stands on the chain for a day before it can be executed.
+- **It publishes.** Before the pass it publishes what an earlier pass wrote and did not publish, and after the pass what this one wrote, also when the pass raised. The bucket credentials for that are its own, `RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID` and `RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY`: give them read and write access to `reliquary/public/payouts/` and nothing else. The pass itself reads the archives with the read-only credentials (`R2_ACCESS_KEY_ID`). `--no-publish` leaves publishing to a `publish --execute` run after each pass.
+- **It executes only what was published in time.** Until its receipt is public, an announced batch is only a hash on the chain. The receipt shows its transfers, and whoever reads them can compose the call and execute it once it is past its delay. So the index keeps, beside each announcement (the call's hash and the block it landed in), a proof of when it could be read (`listed_block`): a finalized block its publisher read after the receipt and that line were both read back from the bucket, never the one read before the receipt was written. A pass executes an announced batch only when the index shows its announcement with a proof less than 600 blocks after it landed: what it pays could then be read by anyone for at least 6,600 of the 7,200 blocks it stood. A line is first written with no proof, and the proof by a second write; a proof once written is never replaced. With no proof (the chain could not be read after the write: a later `publish` writes it) or a late one, the announcement is not executed. The index is read where the receipts are published: in `--bucket` when one is named, with the publishing credentials when the pass publishes.
+- **Past those 600 blocks, it removes the announcement.** An announcement the index does not show listed in time is never executed. The publisher reads the chain again for each receipt that shows an announced call (in the batches it lists, or among the announcements its pass found standing), just before it writes it, and holds the receipt while the payer still holds an announcement of that call that no index line lists, 600 blocks or more after it landed; it holds it too when the chain cannot be read. A held receipt is not written and not indexed (`held` in `publish`'s output, `held_receipts` in the pass's last line). The pass marks the batch and removes its announcement (`Proxy.remove_announcement`). The batch's obligations stay reserved until that removal is final and moved nothing; then they are due again, and a later pass announces them again. The held receipts are published once that announcement has left the chain. A receipt whose bytes were public in time but whose line was written late (a publisher that died between the two, an index that could not be written) stays public, and its announcement is removed all the same: nothing but the index says when it could be read. Nothing here needs a person. `listed_block` is the publisher's own word: the independent check is the announcement watch, which alerts on an announcement no published receipt names 600 blocks after it was made.
+- **A stop does not hold a removal.** A removal pays nothing. A pass that stopped for anything but its journal (a paid batch not yet published, an announcement the journal does not know, the payer's proxy, an announcement gone from the chain) still sends the removals, and nothing else: it executes nothing and announces nothing. So a held receipt that also lists a paid batch does not block its own way out: the pass stops on the unpublished paid batch, removes the late announcement, and the receipt is published after it. A pass that does not know its journal (a batch whose fate is unknown or that waits on a person, a nonce it does not expect, a journal kept for another account) sends nothing at all.
+- **It rebuilds the receipt a dead pass did not write.** A pass that stopped between an announcement's inclusion and its receipt leaves a batch announced that no receipt lists. Before anything else, the next pass, while that announcement is less than 600 blocks old, writes a receipt for it from the journal (`payout-<pass day>-announcement-<batch>.json`: the call's hash, the block, the delay, the transfers), publishes it, and reads the index again. With `--no-publish` the rebuilt receipt waits for `publish --execute`. An older announcement gets no receipt: the pass removes it.
+- **Its exit status is what an alert reads.** `0`: nothing to look at. `3`: the pass stopped, and a person reads its receipt. `4`: another pass was running, and this one did nothing. `1`: an error. Its last line of output is `pay-auto ` followed by one JSON object: the pass day, why it stopped if it did, who confirmed the plan, what was planned and paid, the batches by state, the batches another account executed, how many receipts were published, the receipts still held after the pass, the announcement receipts rebuilt from the journal, and the receipt's path.
+
+```
+reliquary ledger pay-auto --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> --payer <payer> --max-announce <alpha>
+```
+
+On the machine that runs it:
+
+1. A system user of its own, which owns `~/.reliquary/payout/` and nothing else. Nobody else writes the journal.
+2. An environment file readable by that user alone, with the signing service's client variables (`RELIQUARY_PAYOUT_SIGNER_URL`, `_CA`, `_CERT`, `_KEY`), the bucket's read-only credentials, and the two publishing variables above.
+3. The timer and its unit: [`docker/reliquary-payout.timer`](../../docker/reliquary-payout.timer) and [`docker/reliquary-payout.service`](../../docker/reliquary-payout.service). Two passes a day, at 12:10 and 13:40 UTC: an announcement lands a little after its pass began, so the next day's first pass waits a few blocks for it, and the second pass executes what the first one left. The second pass runs 450 blocks after the first: an announcement the first pass left with no published receipt is still young enough for the second to publish one in time. The timer is persistent: a pass missed while the machine was down runs when it is back.
+4. An alert on the unit's failure (`OnFailure=`): statuses 3 and 1 fail the unit, 4 does not.
+
+A stop is not always a person's work: a batch sent earlier that may still land stops a pass, and the next one goes on. What does wait on a person is listed in "When a command stops".
+
 ### Stopping a batch before it is paid
 
 - `reliquary ledger withdraw <batch> --reason ...`: the next pass that executes removes the announcement (`Proxy.remove_announcement`, signed by the payer); the batch's obligations are due again once that landed, and are announced anew.
-- The collector's coldkey can reject an announcement itself (`Proxy.reject_announcement`). The pass then finds it gone and stops: read the chain, then `reliquary ledger settle <batch> --not-landed --evidence ...`.
+- The collector's coldkey can reject an announcement itself (`Proxy.reject_announcement`). The pass then finds it gone, reads the block it left the chain in, and stops, naming the rejection: a rejection is a person's no, and the batch's obligations are not announced again by themselves. Once the cause is understood: `reliquary ledger settle <batch> --not-landed --evidence ...`.
+
+### A batch another account executed
+
+Once its delay has passed, an announcement can be executed by any account (`Proxy.proxy_announced`): the call is the announced one, so the transfers are the planned ones, and the other account pays the fee. A pass that finds an announcement gone, though its journal neither executed nor removed it, looks for the block it left the chain in (an archive node), and in it for the extrinsic that carried the announced bytes:
+
+- **One plain execution of it, and nothing else** (an extrinsic whose outermost call is `Proxy.proxy_announced`, whose decoded call names the payer as its delegate and the collector's coldkey as its real account, ending with the announced call, with one `ProxyExecuted` event): the batch is settled as its own execution would be. `Ok`: paid, under that extrinsic's hash, which the receipt and the public index then list; its events are reconciled with the plan like any batch's. `Err` with no stake moved: the announcement is consumed, the batch's obligations are due again and the attempt counts. The same bytes executed for another delegate or another account are another announcement's, and settle nothing.
+- **Anything else** (a rejection, a removal with the payer's key outside the journal, an execution wrapped in another call, nothing found, a block that cannot be read): the batch waits on a person, and the pass says what it found. So does an execution with a rejection or a removal naming the same call in the same block, whether that one took effect or not, or with any other extrinsic holding the call that did not fail outright: the block alone does not say what took the announcement off the chain, and the obligations stay reserved.
+
+The receipt lists such a batch under `recovered`, with `executed_by`.
 
 ### The defaults are the approved ones
 
@@ -150,14 +188,18 @@ It says why, and sends nothing:
   reliquary ledger find-nonce --collector-coldkey <collector coldkey> [--payer <payer>] --nonce <nonce> --from-block <block> --to-block <block>
   ```
   Once every such extrinsic is accounted for, re-align: `reliquary ledger journal-init ... --resync --reason "<what was checked>"`.
-- **A batch waits on a person** (its nonce went to another extrinsic, its outcome is unreadable, it landed not as planned, or its announcement is gone from the chain though the journal neither executed nor removed it). Read its block on chain, then decide, with no default:
+- **A batch waits on a person** (its nonce went to another extrinsic, its outcome is unreadable, it landed not as planned, or its announcement is gone from the chain, though the journal neither executed nor removed it, and not by another account's plain execution). Read its block on chain, then decide, with no default:
   ```
   reliquary ledger settle <batch id> --landed --evidence "<extrinsic, block, events>"
   reliquary ledger settle <batch id> --not-landed --evidence "<extrinsic, block, events>"
   ```
   `--landed` marks its obligations paid (or its burn counted); `--not-landed` makes them due again. A batch that landed not as planned can only be settled `--landed`. An announced batch is settled `--not-landed` only once a pass has read its announcement gone; one stopped at its announcement cannot be settled `--landed`: withdraw it.
+- **An announced batch is not listed in time in the published index.** Within 600 blocks of its announcement, publish the receipt that lists it (`reliquary ledger publish --execute`; an execution rebuilds one from the journal when no pass wrote it): the pass executes the batch once it is past its delay. Past 600 blocks there is nothing to do by hand: the next executed pass that reads the index removes its announcement, `publish` holds the receipts that show its transfers until it has left the chain, and its obligations are announced again once the removal is final. A pass stops on such a batch only when it is past its delay and the index could not be read.
 - **An announcement the journal does not know** stands on the collector's coldkey under the payer's name: the payer's key was used outside the journal, or the announcement outlived a proxy. Nothing is sent while one is left. The collector's coldkey rejects it.
 - **A coldkey held after three refused transfers.** Once that is fixed: `reliquary ledger clear-held --coldkey <coldkey> --evidence "<why it can be paid now>"`.
+- **An unattended pass's plan is above its ceiling** (`pay-auto --max-announce`). Nothing was announced. A person runs the dry run, reads the plan, and confirms it with `pay --execute --confirm-rao ... --confirm-plan ... --signing-service`; or the ceiling is raised, on the owner's word.
+
+Status 4 is not a stop: another pass held the journal, and the command did nothing.
 
 Never sign anything else with the account that signs the payouts: every pass stops until the journal is re-aligned.
 

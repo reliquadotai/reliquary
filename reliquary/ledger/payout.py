@@ -66,7 +66,13 @@ announcement may still be there. A batch whose execution the chain refuses,
 whose call the runtime no longer composes to the same bytes, or that a person
 withdraws is removed by the payer (``Proxy.remove_announcement``), and
 released only once that landed. One whose announcement is no longer on the
-chain, though this journal neither executed nor removed it, waits on a person.
+chain, though this journal neither executed nor removed it, is read from the
+chain: the block the announcement left it in is found, and in it the extrinsic
+that carried the announced bytes. A plain ``Proxy.proxy_announced`` of them by
+another account settles the batch as its own execution would (paid, or
+reverted and due again), under that extrinsic's hash. Anything else waits on
+a person: a rejection by the collector's coldkey is a person's no, and is
+never answered by announcing again.
 Two batches of the same bytes are never announced together: the chain would
 execute them as one. And a pass sends nothing while the payer holds, on the
 collector's coldkey, an announcement that is not an open batch of this
@@ -117,6 +123,15 @@ it once its receipt is written, and a pass lists any it finds unmarked (after
 a crash). A pass stops while a receipt of an earlier one that paid is not in
 the published index (``check_published``): the index is what tells a journal
 that did not pay from the one that did.
+
+An announcement's delay protects only if what it pays can be read while it
+stands. So a batch is executed only when the public index shows its
+announcement listed less than ``PUBLICATION_GRACE_BLOCKS`` after it landed
+(``reliquary.ledger.receipts``). One that was not is never executed, and its
+transfers are not published while it stands: the pass removes it, and its
+obligations are due again once the removal is final, to be announced anew.
+A removal pays nothing: a pass that stopped for anything but its journal
+(``check_journal``) still sends the removals, and nothing else.
 """
 
 from __future__ import annotations
@@ -191,12 +206,18 @@ PAYER_PROXY_TYPE = "Transfer"
 DELAYED_FROM_FRACTION = 0.10
 PAYER_DELAY_BLOCKS = 7_200
 BLOCK_SECONDS = 12.0
+# How long after an announcement landed its receipt may be published for the first time, and still count: the
+# announcement watch's own grace (``watch.GRACE_BLOCKS``). A pass publishes minutes after it announces; two hours
+# leave it room, and leave about 6,600 blocks of the delay to read what the batch pays and to say no. A receipt
+# first published later would make a batch executable, by anyone, that nobody could read while it stood.
+PUBLICATION_GRACE_BLOCKS = 600
 
 # A batch's states. ``prepared``: reserved, not signed yet (never sent); ``submitted``: its hash is kept and it
 # may be on the chain; then ``finalized`` (paid as planned), ``failed`` (included, reverted), ``expired`` (never
 # included, its window over), ``blocked`` (a payer's proxy call or announcement refused before any transfer
 # ran) and, until a person settles them, ``foreign`` (its nonce went to another extrinsic), ``unknown``
-# (included, its outcome unreadable; or its announcement gone from the chain) and ``mismatch`` (paid, not as
+# (included, its outcome unreadable; or its announcement gone from the chain, and not by a plain execution
+# another account sent) and ``mismatch`` (paid, not as
 # planned). A person's decision makes ``foreign`` and ``unknown`` ``finalized`` (they landed) or ``void`` (they
 # paid nothing).
 #
@@ -232,6 +253,10 @@ STAGE_ANNOUNCE, STAGE_EXECUTE, STAGE_WITHDRAW = "announce", "execute", "withdraw
 # executable yet; executable.
 ANNOUNCEMENT_GONE, ANNOUNCEMENT_WITHDRAW = "gone", "withdraw"
 ANNOUNCEMENT_WAITING, ANNOUNCEMENT_READY = "waiting", "ready"
+# The calls that take an announcement off the chain: its execution (by any account, once its delay has
+# passed), its rejection (by the collector's coldkey) and its removal (by the payer).
+CALL_EXECUTE, CALL_REJECT, CALL_REMOVE = ("Proxy.proxy_announced", "Proxy.reject_announcement",
+                                          "Proxy.remove_announcement")
 # Batches that moved the collector's stake.
 PAID = (BATCH_FINALIZED, BATCH_MISMATCH)
 # What an obligation's journal row says once it has left ``due``.
@@ -473,6 +498,17 @@ class PayoutChain(Protocol):
         ...
 
     async def find_extrinsic(self, extrinsic_hash: str, first_block: int, last_block: int) -> Inclusion | None: ...
+
+    async def extrinsics_holding(self, block: int, needles: Sequence[str]) -> Sequence[Mapping]:
+        """The extrinsics of block ``block`` whose bytes hold one of ``needles``
+        (hex), in the block's order: ``{"extrinsic_hash", "signer", "call",
+        "delegate", "real", "bytes", "inclusion"}`` each. ``call``: the
+        outermost one, as ``Module.function``; ``delegate`` and ``real``: the
+        accounts that call names as such, decoded (None where it names
+        none); ``bytes``: the extrinsic as the block holds it, in hex;
+        ``inclusion``: its events and outcome, with no fee (another account
+        paid it)."""
+        ...
 
     async def alpha_price_rao(self, block: int) -> int: ...
 
@@ -1104,6 +1140,36 @@ class Journal:
             if changed != 1:
                 raise PayoutError(f"batch {batch_id} is not announced")
 
+    def settle_elsewhere(self, batch_id: str, state: str, inclusion: Inclusion, *, extrinsic_hash: str,
+                         detail: str) -> None:
+        """An announced batch that an extrinsic this journal did not send
+        executed (``Proxy.proxy_announced`` is open to any account once the
+        delay has passed): ``finalized`` or ``mismatch`` (its transfers were
+        made: paid), or ``failed`` (they reverted: the announcement is
+        consumed, its obligations are due again and the attempt counts). The
+        row holds that extrinsic's hash and block, and no nonce: it spent
+        none of the payer's through this journal."""
+        if state not in (BATCH_FINALIZED, BATCH_MISMATCH, BATCH_FAILED):
+            raise PayoutError(f"an execution settles a batch as paid or failed, not as {state}")
+        if not str(extrinsic_hash or "").strip():
+            raise PayoutError("the extrinsic that executed the batch has no hash")
+        now = self.clock()
+        with self._transaction() as db:
+            changed = db.execute(
+                "UPDATE payout_batches SET stage=?, extrinsic_hash=?, gone_block=?, updated_at=? "
+                "WHERE batch_id=? AND state=? AND call_hash IS NOT NULL",
+                (STAGE_EXECUTE, str(extrinsic_hash).lower(), inclusion.block_number, now, batch_id,
+                 BATCH_ANNOUNCED)).rowcount
+            if changed != 1:
+                raise PayoutError(f"batch {batch_id} is not an announced batch with nothing in flight")
+            self._land(db, batch_id, state, inclusion, detail, now)
+            if state == BATCH_FAILED:
+                db.execute("UPDATE payout_obligations SET state=?, batch_id=NULL, attempts=attempts+1, updated_at=? "
+                           "WHERE batch_id=?", (DUE, now, batch_id))
+            else:
+                db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=?",
+                           (RECONCILED if state == BATCH_FINALIZED else FINALIZED, now, batch_id))
+
     def _land(self, db, batch_id: str, state: str, inclusion: Inclusion | None, detail: str, now: float) -> None:
         db.execute("UPDATE payout_batches SET state=?, block_number=?, block_hash=?, fee_rao=?, events=?, "
                    "detail=?, updated_at=? WHERE batch_id=?",
@@ -1477,6 +1543,157 @@ def announcement_status(batch: Mapping, on_chain: Sequence[Mapping], *, collecto
                                       f"due only at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(float(not_before)))}"
                                       ), matures
     return ANNOUNCEMENT_READY, f"announced in block {announced}, executable since block {matures}", matures
+
+
+def _raw(value) -> bytes:
+    """Hex, with or without ``0x``, as bytes."""
+    text = str(value).strip()
+    try:
+        return bytes.fromhex(text[2:] if text[:2] in ("0x", "0X") else text)
+    except ValueError as exc:
+        raise ChainReadError(f"not hex: {text[:40]!r}") from exc
+
+
+async def announcement_left_at(batch: Mapping, chain: PayoutChain, *, head: int,
+                               collector_coldkey: str) -> int | None:
+    """The first block in which the payer no longer held the batch's
+    announcement, between the block it landed in (where it stands) and
+    ``head`` (where a pass read it gone): what took it off the chain is an
+    extrinsic of that block. None when the journal does not say where it
+    landed, or it does not stand there either: there is nothing to search
+    between. Reads state at past blocks: an archive node."""
+    want = str(batch["call_hash"]).lower()
+
+    async def stands(block: int) -> bool:
+        return any(str(entry.get("real")) == collector_coldkey and str(entry.get("call_hash")).lower() == want
+                   for entry in await chain.payer_announcements(block))
+
+    landed = batch.get("announced_block")
+    if landed is None or not int(landed) < int(head) or not await stands(int(landed)):
+        return None
+    low, high = int(landed), int(head)
+    while high - low > 1:
+        middle = (low + high) // 2
+        if await stands(middle):
+            low = middle
+        else:
+            high = middle
+    return high
+
+
+def gone_outcome(batch: Mapping, block: int, found: Sequence[Mapping], *, payer: str | None,
+                 collector_coldkey: str) -> tuple[str, Mapping | None, str]:
+    """What took a batch's announcement off the chain, from the extrinsics of
+    the block it left in that hold its call or its hash
+    (``PayoutChain.extrinsics_holding``): (``finalized``, ``failed`` or
+    ``unknown``; the extrinsic that settles it, or None; why).
+
+    Only a plain execution of this announcement settles a batch: the one
+    extrinsic of that block whose outermost call is ``Proxy.proxy_announced``,
+    whose decoded call names ``payer`` as its delegate and the collector's
+    coldkey as its real account, whose bytes end with the announced call's (a
+    call is an extrinsic's last field, and the proxied call is that call's
+    last argument), and that ran it. Its one ``ProxyExecuted`` event then
+    says what the transfers did, as for an execution of this journal's. The
+    same bytes executed for another delegate or another account are another
+    announcement's: they say nothing of this one.
+
+    And only when nothing else in that block could have taken the announcement
+    off the chain or says no to it: a rejection or a removal naming its hash,
+    whether it took effect or not, and any other extrinsic holding its call
+    or its hash that did not fail outright. With one of these beside the
+    execution the block alone does not say what happened: ``unknown``, for a
+    person, the obligations still reserved. So are an execution wrapped in
+    another call, a rejection, a removal, and nothing found."""
+    call, call_hash = _raw(batch["call"]), _raw(batch["call_hash"])
+
+    def names(extrinsic: Mapping) -> str:
+        return f"{extrinsic.get('call')} signed by {extrinsic.get('signer')} (extrinsic {extrinsic.get('extrinsic_hash')})"
+
+    ran = [x for x in found
+           if x.get("call") == CALL_EXECUTE and x.get("extrinsic_hash") and _raw(x.get("bytes") or "").endswith(call)
+           and proxy_results(x["inclusion"].events)
+           and payer is not None and x.get("delegate") == payer and x.get("real") == collector_coldkey]
+    vetoes = [x for x in found if x.get("call") in (CALL_REJECT, CALL_REMOVE) and call_hash in _raw(x.get("bytes") or "")]
+    # What else holds the call or its hash and may have acted: an extrinsic that failed outright changed nothing.
+    beside = [x for x in found if not any(x is one for one in (*ran, *vetoes)) and x["inclusion"].success is not False]
+    if len(ran) == 1 and (vetoes or beside):
+        return BATCH_UNKNOWN, None, (
+            f"In block {block}, {names(ran[0])} executed it, and the same block holds "
+            + "; ".join(names(x) for x in (*vetoes, *beside))
+            + ": the block alone does not say what took the announcement off the chain"
+            + (". A rejection or a removal is a no: its obligations are not announced again until a person "
+               "settles the batch" if vetoes else ""))
+    if len(ran) == 1:
+        inclusion = ran[0]["inclusion"]
+        results = proxy_results(inclusion.events)
+        who = (f"its announcement was executed in block {block} by {ran[0].get('signer')} (extrinsic "
+               f"{ran[0]['extrinsic_hash']}), not by this journal")
+        if inclusion.success is True and len(results) == 1 and results[0][0] is True:
+            return BATCH_FINALIZED, ran[0], f"{who}: its proxied call succeeded"
+        if inclusion.success is True and len(results) == 1 and results[0][0] is False and not moved_stake(inclusion):
+            return BATCH_FAILED, ran[0], (f"{who}: its proxied call failed and moved no stake: {results[0][1]!r}. "
+                                          "The announcement is consumed")
+        return BATCH_UNKNOWN, None, (f"In block {block}, {names(ran[0])} executed it, but its {len(results)} "
+                                     "ProxyExecuted event(s) do not say whether the proxied call paid")
+    if ran:
+        return BATCH_UNKNOWN, None, (f"In block {block}, {len(ran)} extrinsics executed its call: "
+                                     + "; ".join(names(x) for x in ran))
+    removed = [x for x in vetoes if x["inclusion"].success is True]
+    if removed:
+        return BATCH_UNKNOWN, None, (f"In block {block}, it was taken off the chain by "
+                                     + "; ".join(names(x) for x in removed)
+                                     + ". Nothing was paid by that. A rejection is the collector's coldkey saying "
+                                       "no: its obligations are not announced again until a person settles the "
+                                       "batch as not landed")
+    if found:
+        return BATCH_UNKNOWN, None, (f"In block {block}, where it left the chain, these hold its call or its hash, "
+                                     "and none is a plain execution, rejection or removal of it: "
+                                     + "; ".join(names(x) for x in found))
+    return BATCH_UNKNOWN, None, (f"No extrinsic of block {block}, where it left the chain, holds its call or its "
+                                 "hash")
+
+
+async def settle_gone(journal: Journal, chain: PayoutChain, config: PayoutConfig, batch: Mapping, block: int,
+                      why: str, *, execute: bool) -> tuple[dict | None, str]:
+    """An announced batch whose announcement a pass read gone at finalized
+    block ``block``, though this journal neither executed nor removed it.
+    Any account may execute an announcement once its delay has passed: when
+    the chain shows another account's plain execution of it
+    (``gone_outcome``), the batch is settled as its own execution would be,
+    and its receipt entry is returned with why. Otherwise it is marked gone
+    and waits on a person: (None, why). A read that cannot be right settles
+    nothing, and leaves it to a person too."""
+    extrinsic, state, detail = None, BATCH_UNKNOWN, why
+    try:
+        left = await announcement_left_at(batch, chain, head=block, collector_coldkey=config.collector_coldkey)
+        if left is None:
+            detail = (f"{why}. The block it left the chain in could not be searched for: it does not stand at the "
+                      f"block the journal holds for its announcement ({batch.get('announced_block')})")
+        else:
+            found = await chain.extrinsics_holding(left, (batch["call"], batch["call_hash"]))
+            state, extrinsic, what = gone_outcome(batch, left, found, payer=config.payer,
+                                                  collector_coldkey=config.collector_coldkey)
+            detail = what if extrinsic is not None else f"{why}. {what}"
+    except ChainReadError as exc:
+        extrinsic, detail = None, f"{why}. What took it off the chain could not be read: {exc}"
+    if extrinsic is None:
+        journal.mark_gone(batch["batch_id"], block, detail)
+        return None, detail
+    inclusion = extrinsic["inclusion"]
+    if state == BATCH_FINALIZED:
+        reconciled, how = reconcile_events(batch["transfers"], inclusion, collector_coldkey=config.collector_coldkey,
+                                           collector_hotkey=config.collector_hotkey, netuid=config.netuid)
+        detail = f"{detail}; {how}"
+        if not reconciled:
+            state = BATCH_MISMATCH
+            detail = f"{detail}: landed, not as planned; a person must check where the stake went"
+    journal.settle_elsewhere(batch["batch_id"], state, inclusion, extrinsic_hash=str(extrinsic["extrinsic_hash"]),
+                             detail=detail)
+    entry = _batch_receipt(journal.batch(batch["batch_id"]), state, inclusion,
+                           detail if execute else f"(would settle) {detail}")
+    entry["executed_by"] = extrinsic.get("signer")
+    return entry, detail
 
 
 async def wait_for_block(chain: PayoutChain, block: int, *, wait_seconds: float, poll_seconds: float, clock,
@@ -1860,13 +2077,36 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 confirm_rao: int | None = None,
                 confirm_plan: str | None = None, wait_seconds: float = 600.0, poll_seconds: float = 12.0,
                 clock=time.time, sleep=asyncio.sleep, unpublished: Collection[str] | None = None,
-                payout_tiers: Sequence[tuple[int, float]] = (), announce_lead_seconds: float = 0.0) -> dict:
-    """``payout_tiers``: the collector's fraction of the unpaid share by block
+                payout_tiers: Sequence[tuple[int, float]] = (), announce_lead_seconds: float = 0.0,
+                auto_confirm_rao: int | None = None,
+                published_announcements: Collection[tuple[str, int]] | None = None) -> dict:
+    """``published_announcements``: the announcements the public index shows
+    listed less than ``PUBLICATION_GRACE_BLOCKS`` after they landed, as (call
+    hash, block) (``receipts.published_announcements``). An announced batch
+    is executed only when its own is among them: what it pays was then public
+    for nearly all the time it stood. One that is not, ``PUBLICATION_GRACE_BLOCKS``
+    after it landed, is removed by this pass, never executed. Younger, it
+    waits for its receipt. None, the index was not read: no announced batch
+    is executed, and none is removed for it.
+    ``payout_tiers``: the collector's fraction of the unpaid share by block
     (``constants.PAYOUT_TIERS``), for the delay a payer must have.
+    ``auto_confirm_rao``: an unattended pass. No person confirms its plan: a
+    plan of at most this many rao is announced under this rule, a larger one
+    stops the pass. It announces only, through a payer whose proxy has a delay
+    of ``PAYER_DELAY_BLOCKS`` at least: what it announces stands on the chain
+    for that long before it can be executed.
     ``announce_lead_seconds``: how long before they are due a payer whose
     proxy has a delay announces obligations, so that they are executed when
     due, not a delay later; an obligation is announced only once its work day
     has closed, and never executed before it is due."""
+    if auto_confirm_rao is not None:
+        if isinstance(auto_confirm_rao, bool) or not isinstance(auto_confirm_rao, int) or auto_confirm_rao < 0:
+            raise PayoutError("the ceiling of an unattended pass is a number of rao >= 0")
+        if confirm_rao is not None or confirm_plan is not None:
+            raise PayoutError("a pass is confirmed by a person or by its ceiling, not both")
+        if config.payer is None or config.payer_delay < PAYER_DELAY_BLOCKS:
+            raise PayoutError(f"an unattended pass announces only: it needs a payer whose proxy has a delay of "
+                              f"{PAYER_DELAY_BLOCKS} blocks at least")
     lead = float(announce_lead_seconds)
     if not 0.0 <= lead < math.inf:      # NaN fails too
         raise PayoutError(f"announce_lead_seconds must be a number of seconds >= 0, got {announce_lead_seconds!r}")
@@ -1901,12 +2141,69 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         _stop(receipt, mismatch)
         pending = unreadable = 0
     head, expected = await check_journal(journal, chain, config, receipt, pending=pending, unreadable=unreadable)
+    # A journal that does not know its batches or its nonce sends nothing, a removal included. Any later stop
+    # holds executions and announcements only.
+    blind = receipt["stopped"] is not None
     owner_coldkey = await check_collector(chain, config, receipt, head,
                                           collector_fraction=payout_fraction(payout_tiers, head))
     chain_delay = receipt.get("payer_delay")
     check_published(receipt, unpublished)
 
-    # 2. The floor per destination, at the subnet's price at this head.
+    # 2. Batches announced by earlier passes: what the chain still holds of each, and what this pass does
+    # with it. One whose announcement is gone, though this journal neither executed nor removed it, is read
+    # from the block it left the chain in: another account's plain execution settles it, before anything is
+    # planned; anything else waits on a person, and stops the pass.
+    waiting = journal.announced() if mismatch is None else []
+    if mismatch is None and config.payer is not None and (config.payer_delay > 0 or journal.open_calls()):
+        on_chain = await chain.payer_announcements(head)
+        # An announcement stands until it is executed or removed, even through the removal of the payer's
+        # proxy, and any account may execute it once it is past the delay of the proxy the payer then holds.
+        # So every one the payer holds on the collector's coldkey must be a batch this journal holds as open.
+        known = journal.open_calls()
+        strays = [dict(a) for a in on_chain
+                  if str(a.get("real")) == config.collector_coldkey and str(a.get("call_hash")).lower() not in known]
+        receipt["stray_announcements"] = strays
+        if strays:
+            _stop(receipt, f"the payer holds {len(strays)} announcement(s) on the collector's coldkey at block "
+                           f"{head} that this journal does not hold as open "
+                           f"({', '.join(str(a.get('call_hash')) for a in strays)}): made with the payer's key "
+                           "outside this journal, or left by a batch settled by hand. Past the proxy's delay, "
+                           "any account may execute them. The collector's coldkey rejects each "
+                           "(Proxy.reject_announcement), or the payer removes it "
+                           "(Proxy.remove_announcement); nothing is executed or announced while one is left")
+        for batch in waiting:
+            status, why, executable = announcement_status(batch, on_chain, collector_coldkey=config.collector_coldkey,
+                                                          head=head, delay=chain_delay, now=now)
+            if status == ANNOUNCEMENT_GONE:
+                entry, why = await settle_gone(journal, chain, config, batch, head, why, execute=execute)
+                if entry is not None:
+                    receipt["recovered"].append(entry)
+                if entry is None or entry["state"] in NEEDS_PERSON:
+                    _stop(receipt, f"batch {batch['batch_id']}: {why}")
+            key = announcement_key(batch)
+            published = None if published_announcements is None else key in published_announcements
+            if (status in (ANNOUNCEMENT_WAITING, ANNOUNCEMENT_READY) and published is False and key is not None
+                    and head - key[1] >= PUBLICATION_GRACE_BLOCKS):
+                # Nobody could read what it pays while it was young: it is never executed. Its transfers stay
+                # out of the public receipts while it stands (``receipts.publish``), and it is removed now.
+                reason = (f"the public index does not show its announcement (block {key[1]}) listed within "
+                          f"{PUBLICATION_GRACE_BLOCKS} blocks: at finalized block {head} it is {head - key[1]} "
+                          "blocks old, and what it pays was not public while it stood")
+                if not blind:       # a dry run marks its snapshot of the journal, never the file
+                    journal.withdraw(batch["batch_id"], reason=reason)
+                    batch = journal.batch(batch["batch_id"])
+                status, why, executable = ANNOUNCEMENT_WITHDRAW, f"its announcement is to be removed: {reason}", None
+            receipt["announced"].append({
+                "batch_id": batch["batch_id"], "status": status, "detail": why, "payer": batch.get("payer"),
+                "announcement": {**_announcement(batch), "executable_from_block": executable},
+                "blocks_left": None if executable is None else max(0, executable - head),
+                # Whether the public index shows its announcement listed in time; None: the index was not read.
+                "published": published,
+                "transfers": list(batch["transfers"])})
+    receipt["unpublished_announcements"] = (None if published_announcements is None else sorted(
+        item["batch_id"] for item in receipt["announced"] if not item["published"]))
+
+    # 3. The floor per destination, at the subnet's price at this head.
     price = await chain.alpha_price_rao(head)
     floor = transfer_floor(config.min_transfer_rao, price, config.price_margin)
     receipt.update({"min_transfer_rao": floor["alpha_rao"], "min_transfer_tao": floor["tao"],
@@ -1916,7 +2213,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                     "alpha_price_source": f"SwapRuntimeApi.current_alpha_price({config.netuid}) at finalized block "
                                           f"{head}"})
 
-    # 3. What is due at this pass and the collector pays. With a lead, what will be due within it and whose
+    # 4. What is due at this pass and the collector pays. With a lead, what will be due within it and whose
     # work day has closed: it is announced now, and executed once due.
     due = [o for o in obligations
            if o.due_at <= at + lead and state_at(o, now + lead) == DUE and state_at(o, now) in (HELD, DUE)]
@@ -1967,45 +2264,25 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         "planned": {"transfers": len(transfers), "rao": sum(t.amount_rao for t in transfers),
                     "obligations": sum(len(t.obligation_ids) for t in transfers)},
         "planned_transfers": [t.to_dict() for t in transfers], "plan_digest": digest, "alone": sorted(alone),
-        "confirmed_rao": confirm_rao, "confirmed_plan": confirm_plan})
+        "confirmed_rao": confirm_rao, "confirmed_plan": confirm_plan,
+        # Who confirmed the plan, once it is: "person" (both figures given) or "rule" (an unattended pass,
+        # under its ceiling). None: nothing was planned, or nothing was confirmed.
+        "auto_confirm_rao": auto_confirm_rao, "confirmed_by": None})
 
-    # 4. Batches announced by earlier passes: what the chain still holds of each, and what this pass does
-    # with it. One whose announcement is gone, though this journal neither executed nor removed it, waits on
-    # a person, and stops the pass.
-    waiting = journal.announced() if mismatch is None else []
-    if mismatch is None and config.payer is not None and (config.payer_delay > 0 or journal.open_calls()):
-        on_chain = await chain.payer_announcements(head)
-        # An announcement stands until it is executed or removed, even through the removal of the payer's
-        # proxy, and any account may execute it once it is past the delay of the proxy the payer then holds.
-        # So every one the payer holds on the collector's coldkey must be a batch this journal holds as open.
-        known = journal.open_calls()
-        strays = [dict(a) for a in on_chain
-                  if str(a.get("real")) == config.collector_coldkey and str(a.get("call_hash")).lower() not in known]
-        receipt["stray_announcements"] = strays
-        if strays:
-            _stop(receipt, f"the payer holds {len(strays)} announcement(s) on the collector's coldkey at block "
-                           f"{head} that this journal does not hold as open "
-                           f"({', '.join(str(a.get('call_hash')) for a in strays)}): made with the payer's key "
-                           "outside this journal, or left by a batch settled by hand. Past the proxy's delay, "
-                           "any account may execute them. The collector's coldkey rejects each "
-                           "(Proxy.reject_announcement), or the payer removes it "
-                           "(Proxy.remove_announcement); nothing is sent while one is left")
-        for batch in waiting:
-            status, why, executable = announcement_status(batch, on_chain, collector_coldkey=config.collector_coldkey,
-                                                          head=head, delay=chain_delay, now=now)
-            if status == ANNOUNCEMENT_GONE:
-                journal.mark_gone(batch["batch_id"], head, why)
-                _stop(receipt, f"batch {batch['batch_id']}: {why}")
-            receipt["announced"].append({
-                "batch_id": batch["batch_id"], "status": status, "detail": why, "payer": batch.get("payer"),
-                "announcement": {**_announcement(batch), "executable_from_block": executable},
-                "blocks_left": None if executable is None else max(0, executable - head),
-                "transfers": list(batch["transfers"])})
-    if receipt["stopped"] is not None or not execute:
+    if blind or not execute:
+        return _close(receipt)
+    # Stopped for anything but its journal: nothing is executed or announced, and the removals go on. A removal
+    # pays nothing and takes an announcement off the chain.
+    removals_only = receipt["stopped"] is not None
+    if removals_only and not any(item["status"] == ANNOUNCEMENT_WITHDRAW for item in receipt["announced"]):
         return _close(receipt)
     delayed = config.payer_delay > 0
     if (delayed or receipt["announced"]) and not all(hasattr(signer, name) for name in _ANNOUNCING):
         raise PayoutError("this signer cannot announce a batch, execute an announced one or remove an announcement")
+
+    def halt(why: str) -> None:
+        """Nothing more is sent, and the receipt says why: after what already stopped the pass, if anything."""
+        receipt["stopped"] = why if receipt["stopped"] is None else f"{receipt['stopped']}. Then: {why}"
 
     async def next_nonce() -> tuple[int, int] | None:
         """(the finalized head, the signing account's nonce there), or None, the pass stopped: the nonce is
@@ -2015,8 +2292,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         if nonce == expected:
             return tip, nonce
         who = "collector" if config.payer is None else "payer"
-        receipt["stopped"] = (f"the {who}'s nonce is {nonce} at block {tip}; this journal expects {expected}: "
-                              f"another extrinsic was signed with the {who}'s key. Nothing more is sent")
+        halt(f"the {who}'s nonce is {nonce} at block {tip}; this journal expects {expected}: another extrinsic "
+             f"was signed with the {who}'s key. Nothing more is sent")
         return None
 
     def goes_on(batch_id: str, entry: dict, known: bool, nonce: int) -> bool:
@@ -2024,32 +2301,43 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         nonlocal expected
         receipt["batches"].append(entry)
         if not known:
-            receipt["stopped"] = f"batch {batch_id} {entry['detail']}"
+            halt(f"batch {batch_id} {entry['detail']}")
             return False
         if entry["state"] in SPENT_RESOLUTIONS:
             expected = nonce + 1
+        why = None
         if entry["state"] in NEEDS_PERSON:
-            receipt["stopped"] = entry["detail"]
+            why = entry["detail"]
         elif entry["state"] == BATCH_BLOCKED:
-            receipt["stopped"] = (f"batch {batch_id}: {entry['detail']}. Its obligations are due again; nothing "
-                                  "more is sent this pass")
+            why = (f"batch {batch_id}: {entry['detail']}. Its obligations are due again; nothing more is sent "
+                   "this pass")
         elif entry["state"] == BATCH_REFUSED:
-            receipt["stopped"] = (f"batch {batch_id}: {entry['detail']}. The next pass removes its announcement, "
-                                  "and its obligations are due again once that landed; nothing more is sent this "
-                                  "pass")
+            why = (f"batch {batch_id}: {entry['detail']}. The next pass removes its announcement, and its "
+                   "obligations are due again once that landed; nothing more is sent this pass")
         elif entry.get("refused_by_pool"):
-            receipt["stopped"] = (f"batch {batch_id} was {entry['detail']}"
-                                  + ("" if entry["state"] == BATCH_UNSENT else "; its obligations are due again")
-                                  + ". Nothing more is sent this pass")
-        return receipt["stopped"] is None
+            why = (f"batch {batch_id} was {entry['detail']}"
+                   + ("" if entry["state"] == BATCH_UNSENT else "; its obligations are due again")
+                   + ". Nothing more is sent this pass")
+        if why is not None:
+            halt(why)
+        return why is None
 
     send = {"wait_seconds": wait_seconds, "poll_seconds": poll_seconds, "clock": clock, "sleep": sleep}
 
     # 5. Announced batches, oldest first: remove the announcement of one that is not to be executed; execute
     # one that is past its delay and due, with the bytes announced.
+    unlisted: list[dict] = []
     for item in receipt["announced"]:
+        if removals_only and item["status"] != ANNOUNCEMENT_WITHDRAW:
+            continue
         batch = journal.batch(item["batch_id"])
         due = batch.get("not_before") is None or now >= float(batch["not_before"])
+        if item["status"] in (ANNOUNCEMENT_WAITING, ANNOUNCEMENT_READY) and item["published"] is not True:
+            # No published receipt lists its announcement: nobody outside this journal could read what it
+            # pays while it stood. It is not executed, nor waited for; its removal stays possible.
+            if item["status"] == ANNOUNCEMENT_READY:
+                unlisted.append(item)
+            continue
         if (item["status"] == ANNOUNCEMENT_WAITING and due and item["blocks_left"]
                 and item["blocks_left"] * BLOCK_SECONDS <= wait_seconds):
             # A pass run a day after the one that announced it finds the batch a few blocks short of its
@@ -2062,9 +2350,14 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                                                  delay=chain_delay, now=now)
             item.update({"status": status, "detail": why, "blocks_left": 0})
             if status == ANNOUNCEMENT_GONE:
-                journal.mark_gone(batch["batch_id"], reached, why)
-                receipt["stopped"] = f"batch {batch['batch_id']}: {why}"
-                break
+                # Gone while this pass waited for it: read the same way.
+                entry, why = await settle_gone(journal, chain, config, batch, reached, why, execute=execute)
+                item["detail"] = why
+                if entry is not None:
+                    receipt["recovered"].append(entry)
+                if entry is None or entry["state"] in NEEDS_PERSON:
+                    receipt["stopped"] = f"batch {batch['batch_id']}: {why}"
+                    break
         if item["status"] not in (ANNOUNCEMENT_READY, ANNOUNCEMENT_WITHDRAW):
             continue
         where = await next_nonce()
@@ -2091,14 +2384,37 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                                         mark=journal.mark_withdrawing if withdraw else journal.mark_executing)
         if not goes_on(batch["batch_id"], entry, known, nonce):
             break
+    if unlisted:
+        named = ", ".join(f"batch {item['batch_id']} (call {item['announcement']['call_hash']}, announced in "
+                          f"block {item['announcement']['announced_block']})" for item in unlisted)
+        _stop(receipt, f"{len(unlisted)} announced batch(es) past the delay and due are not executed: the "
+                       f"published index does not show the announcement of {named} listed within "
+                       f"{PUBLICATION_GRACE_BLOCKS} blocks of its block. Until a published receipt names it, "
+                       "nobody outside this journal could read what it pays. Within those blocks, publish the "
+                       "receipt that lists it (reliquary ledger publish --execute; an execution rebuilds one "
+                       "from the journal when no pass wrote it), and the next pass executes the batch; past "
+                       "them, the next pass that reads the index removes its announcement. Nothing is "
+                       "announced this pass")
     if receipt["stopped"] is not None:
         return _close(receipt, await stake_after(chain))
     planned = receipt["planned"]["rao"]
-    if planned and (confirm_rao != planned or confirm_plan != digest):
+    if planned and auto_confirm_rao is not None:
+        if planned > auto_confirm_rao:
+            receipt["stopped"] = (f"this pass would announce {planned} rao ({planned / RAO_PER_ALPHA:.9f} alpha) "
+                                  f"in {len(transfers)} transfer(s), plan {digest}: more than the {auto_confirm_rao} "
+                                  f"rao ({auto_confirm_rao / RAO_PER_ALPHA:.9f} alpha) an unattended pass announces. "
+                                  "Nothing is announced. A person reads the plan and confirms it (reliquary ledger "
+                                  f"pay --execute --confirm-rao {planned} --confirm-plan {digest}), or raises the "
+                                  "ceiling")
+            return _close(receipt, await stake_after(chain) if receipt["batches"] else None)
+        receipt["confirmed_by"] = "rule"
+    elif planned and (confirm_rao != planned or confirm_plan != digest):
         receipt["stopped"] = (f"this pass would pay {planned} rao ({planned / RAO_PER_ALPHA:.9f} alpha) in "
                               f"{len(transfers)} transfer(s), plan {digest}: confirm both with --confirm-rao "
                               f"{planned} --confirm-plan {digest}")
         return _close(receipt, await stake_after(chain) if receipt["batches"] else None)
+    elif planned:
+        receipt["confirmed_by"] = "person"
 
     # 6. Pay, or announce: one batch at a time, each final before the next takes the following nonce. A
     # shared batch holds at most ``batch_size`` transfers, fewer when its declared weight would not fit the
@@ -2240,6 +2556,66 @@ def incomplete_receipt(journal: Journal, *, config: PayoutConfig, pass_day: date
     return _close(receipt)
 
 
+def announcement_key(batch: Mapping) -> tuple[str, int] | None:
+    """What names a batch's announcement in the public index: its call's hash
+    and the block the announcement landed in. None for a batch that has no
+    announcement on the chain."""
+    call_hash, block = batch.get("call_hash"), batch.get("announced_block")
+    if call_hash is None or block is None:
+        return None
+    return str(call_hash).lower(), int(block)
+
+
+def announcement_receipt(batch: Mapping, meta: Mapping) -> dict:
+    """A publishable receipt of one standing announcement, rebuilt from the
+    journal alone: for a batch whose announcement landed and that no
+    published receipt lists (the pass that announced it stopped between the
+    announcement's inclusion and its receipt). It says what anyone needs to
+    read the announcement on the chain and what it will pay: the call's hash,
+    the block it landed in, the delay, the block it is executable from, and
+    the transfers.
+
+    Only what was settled when the announcement landed goes in it, and no
+    clock or chain is read: the same journal gives the same receipt, whatever
+    happened to the batch since."""
+    settled = {name: batch.get(name) for name in ("batch_id", "kind", "burn_rao", "payer", "call_hash", "delay",
+                                                  "not_before", "announced_block", "transfers")}
+    entry = _row_receipt({**settled, "state": BATCH_ANNOUNCED,
+                          "history": [e for e in batch.get("history") or [] if e["stage"] == STAGE_ANNOUNCE],
+                          "detail": f"announced in block {batch.get('announced_block')}; no receipt listed the "
+                                    "announcement, this one is rebuilt from the payer's journal"})
+    receipt = {"schema": PAYOUT_RECEIPT_SCHEMA, "mode": MODE_EXECUTE, "pass_day": str(batch["pass_day"]),
+               "as_of": float(batch["created_at"]), "rebuilt_from_journal": True,
+               "netuid": None if meta.get("netuid") is None else int(meta["netuid"]),
+               "collector_coldkey": meta.get("collector_coldkey"), "payer": batch.get("payer"), "stopped": None,
+               "unreported": [entry], "recovered": [], "announced": [], "batches": [], "planned_transfers": []}
+    return _close(receipt)
+
+
+def rebuild_announcement_receipts(journal: Journal, directory: str | Path, *,
+                                  published: Collection[tuple[str, int]], head: int) -> list[Path]:
+    """A receipt rebuilt from the journal (``announcement_receipt``) for every
+    standing announcement of the journal that ``published``, the public
+    index's announcements, does not list, and that is less than
+    ``PUBLICATION_GRACE_BLOCKS`` old at finalized block ``head``: it can
+    still be published in time. An older one gets none: its transfers stay in
+    the journal, and the pass removes it. Each is written once, as
+    ``<directory>/payout-<pass day>-announcement-<batch>.json``, and never
+    rewritten; returns their paths, written now or by an earlier call."""
+    folder, meta, paths = Path(directory), journal.meta(), []
+    for batch in journal.announced():
+        key = announcement_key(batch)
+        if key is None or key in published or int(head) - key[1] >= PUBLICATION_GRACE_BLOCKS:
+            continue
+        receipt = announcement_receipt(batch, meta)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"payout-{receipt['pass_day']}-announcement-{batch['batch_id']}.json"
+        if not path.exists():
+            path.write_text(json.dumps(receipt, indent=1, sort_keys=True, default=str) + "\n")
+        paths.append(path)
+    return paths
+
+
 def write_receipt(receipt: Mapping, directory: str | Path, *, prefix: str = "payout") -> Path:
     """The receipt as ``<directory>/<prefix>-<pass day>-<mode>-<time>.json``,
     never overwriting one."""
@@ -2279,6 +2655,9 @@ __all__ = [
     "BATCH_VOID",
     "BATCH_WITHDRAWING",
     "BATCH_WITHDRAWN",
+    "CALL_EXECUTE",
+    "CALL_REJECT",
+    "CALL_REMOVE",
     "DELAYED_FROM_FRACTION",
     "ChainReadError",
     "Inclusion",
@@ -2292,6 +2671,7 @@ __all__ = [
     "NEEDS_PERSON",
     "NOT_FINAL",
     "PAYER_DELAY_BLOCKS",
+    "PUBLICATION_GRACE_BLOCKS",
     "PAYER_PROXY_TYPE",
     "PAYOUT_RECEIPT_SCHEMA",
     "PoolRejected",
@@ -2302,6 +2682,9 @@ __all__ = [
     "Signer",
     "Transfer",
     "alpha_worth",
+    "announcement_key",
+    "announcement_left_at",
+    "announcement_receipt",
     "announcement_status",
     "batches_of",
     "burned_rao",
@@ -2312,17 +2695,20 @@ __all__ = [
     "collector_rails",
     "destinations",
     "fit_batch",
+    "gone_outcome",
     "incomplete_receipt",
     "journal_mismatch",
     "plan_digest",
     "plan_transfers",
     "proxy_results",
+    "rebuild_announcement_receipts",
     "reconcile_burn",
     "reconcile_events",
     "recover",
     "resolve_batch",
     "run_pass",
     "send_batch",
+    "settle_gone",
     "stake_after",
     "transfer_floor",
     "valued_under",

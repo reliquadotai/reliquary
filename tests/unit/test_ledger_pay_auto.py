@@ -1,0 +1,363 @@
+"""The daily pass with no person: one at a time, confirmed by its ceiling, published before and after."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import re
+from datetime import date
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from reliquary.ledger import cli
+from reliquary.ledger import payout as po
+
+COLLECTOR = "5CollectorColdkey"
+COLLECTOR_HOT = "5CollectorHotkey"
+PAYER = "5PayerOfTheCollector"
+KEYS = {cli.PUBLISH_KEY_VARIABLES[0]: "publish-id", cli.PUBLISH_KEY_VARIABLES[1]: "publish-secret"}
+
+
+def plain(output: str) -> str:
+    """A command's output as plain words: a terminal that has colours (CI's) gets a refusal in a box, each
+    option's name in colours of its own."""
+    return " ".join(re.sub(r"[│╭╮╰╯─]", " ", re.sub(r"\x1b\[[0-9;]*m", "", output)).split())
+
+
+def receipt(**changes) -> dict:
+    values = {"mode": "execute", "pass_day": "2026-12-06", "collector_coldkey": COLLECTOR, "stopped": None,
+              "confirmed_by": "rule", "auto_confirm_rao": 30 * 10**9, "plan_digest": "0123456789abcdef",
+              "planned": {"transfers": 2, "rao": 12 * 10**9, "obligations": 2},
+              "paid": {"transfers": 0, "rao": 0, "fee_tao": 0.0},
+              "batches": [{"batch_id": "2026-12-06-0123456789ab", "state": po.BATCH_ANNOUNCED, "nonce": 4,
+                           "block_number": 9_700_000, "detail": "announced"}]}
+    values.update(changes)
+    return values
+
+
+@pytest.fixture
+def world(monkeypatch, tmp_path):
+    """What ``pay-auto`` calls, recorded in order: the pass, and each publication with its credentials."""
+    calls: list = []
+    state = {"receipt": receipt(), "error": None, "written": [1, 0], "held": [[], []], "views": []}
+
+    async def collect_payout(**kwargs):
+        calls.append(("pass", kwargs))
+        if state["error"] is not None:
+            raise state["error"]
+        return state["receipt"], tmp_path / "receipts" / "pass.json"
+
+    async def publish(paths, *, execute=False, bucket=None, view=None, **credentials):
+        calls.append(("publish", {"paths": [Path(p).name for p in paths], "execute": execute, "bucket": bucket,
+                                  **credentials}))
+        state["views"].append(view)
+        written = state["written"].pop(0) if state["written"] else 0
+        held = state["held"].pop(0) if state["held"] else []
+        return ([{"action": "written", "path": "x"}] * written + [{"action": "already_published", "path": "y"}]
+                + [{"action": "held", "path": f"/somewhere/{name}", "detail": "it still stands"} for name in held])
+
+    monkeypatch.setattr(cli, "collect_payout", collect_payout)
+    # The chain a publication reads first: named by the network the pass reads.
+    monkeypatch.setattr(cli, "_standing_view", lambda network: ("the chain", network))
+    monkeypatch.setattr("reliquary.ledger.receipts.publish", publish)
+    for name, value in KEYS.items():
+        monkeypatch.setenv(name, value)
+    (tmp_path / "receipts").mkdir()
+    (tmp_path / "receipts" / "earlier.json").write_text("{}")
+    return calls, state, tmp_path
+
+
+def run(tmp_path, *extra):
+    return CliRunner().invoke(cli.ledger_app, [
+        "pay-auto", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--payer", PAYER,
+        "--max-announce", "30", "--journal", str(tmp_path / "journal.sqlite"), "--receipts",
+        str(tmp_path / "receipts"), *extra])
+
+
+def test_the_unattended_pass_is_a_delayed_execution_through_the_signing_service_under_its_ceiling(world):
+    calls, _, tmp_path = world
+    result = run(tmp_path)
+    assert result.exit_code == 0, result.output
+    assert [name for name, _ in calls] == ["publish", "pass", "publish"]
+    asked = calls[1][1]
+    # An execution at the approved terms, from the bucket and the registry, as of now.
+    assert (asked["execute"], asked["archives"], asked["prices"], asked["assume_collector"]) == (True, "r2", "registry", [])
+    assert (asked["terms"].lag_days, asked["terms"].pay_at_seconds, asked["terms"].hold_seconds) == (2, 12 * 3600, 0.0)
+    assert isinstance(asked["pay_day"], date) and asked["announce_lead_seconds"] == 0.0
+    # Through the payer's key in the signing service, with the full delay, and no wallet on this machine.
+    assert (asked["payer"], asked["payer_delay"], asked["signing_service"]) == (PAYER, po.PAYER_DELAY_BLOCKS, True)
+    assert (asked["wallet_name"], asked["wallet_path"]) == (None, None)
+    # Confirmed by the ceiling, in rao; a person's figures are not given.
+    assert asked["auto_confirm_rao"] == 30 * 10**9
+    assert "confirm_rao" not in asked and "confirm_plan" not in asked
+    # Receipts are published before and after, with the publishing credentials and nothing else.
+    for _, published in (calls[0], calls[2]):
+        assert published == {"paths": ["earlier.json"], "execute": True, "bucket": None,
+                             "access_key_id": "publish-id", "secret_access_key": "publish-secret"}
+    # Each publication reads the chain first, on the network the pass reads.
+    assert world[1]["views"] == [("the chain", asked["network"])] * 2 and asked["network"] == "archive"
+    # The pass reads the published index where it publishes, with the key that writes it.
+    assert asked["bucket"] is None
+    assert asked["publish_with"] == {"access_key_id": "publish-id", "secret_access_key": "publish-secret"}
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary == {"pass_day": "2026-12-06", "stopped": None, "confirmed_by": "rule", "planned_rao": 12 * 10**9,
+                       "plan_digest": "0123456789abcdef", "paid_rao": 0, "batches": {"announced": 1},
+                       "executed_elsewhere": [], "published": 1, "held_receipts": [], "announcements_rebuilt": [],
+                       "receipt": str(tmp_path / "receipts" / "pass.json")}
+
+
+def test_the_summary_names_the_receipts_still_held_after_the_pass(world):
+    calls, state, tmp_path = world
+    # Held before the pass and published after it (the pass removed the announcement): nothing is left held.
+    state["held"] = [["payout-2026-12-05-execute.json"], []]
+    result = run(tmp_path, "--network", "wss://a.node")
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["held_receipts"] == [] and state["views"] == [("the chain", "wss://a.node")] * 2
+    # Still held after it: the summary names them, by file.
+    state.update({"written": [0, 2], "held": [["b.json"], ["b.json", "a.json"]]})
+    result = run(tmp_path)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["held_receipts"] == ["a.json", "b.json"] and summary["published"] == 2
+
+
+def test_the_pass_reads_the_index_of_the_bucket_it_publishes_to(world):
+    calls, _, tmp_path = world
+    assert run(tmp_path, "--bucket", "payouts-public").exit_code == 0
+    assert [name for name, _ in calls] == ["publish", "pass", "publish"]
+    assert calls[0][1]["bucket"] == calls[2][1]["bucket"] == calls[1][1]["bucket"] == "payouts-public"
+    assert calls[1][1]["publish_with"] == {"access_key_id": "publish-id", "secret_access_key": "publish-secret"}
+    # Left to another command, the pass publishes nothing itself, and still reads that bucket's index.
+    calls.clear()
+    assert run(tmp_path, "--bucket", "payouts-public", "--no-publish").exit_code == 0
+    assert [name for name, _ in calls] == ["pass"]
+    assert (calls[0][1]["bucket"], calls[0][1]["publish_with"]) == ("payouts-public", None)
+
+
+def test_the_summary_names_the_announcement_receipts_rebuilt_from_the_journal(world):
+    _, state, tmp_path = world
+    name = "payout-2026-12-05-announcement-2026-12-05-aaaaaaaaaaaa.json"
+    state["receipt"] = receipt(announcement_receipts={"rebuilt": [name], "published": 1})
+    result = run(tmp_path)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    # One receipt published before the pass by the command, and the rebuilt one by the pass.
+    assert summary["announcements_rebuilt"] == [name] and summary["published"] == 2
+
+
+def test_the_summary_names_the_batches_another_account_executed(world):
+    _, state, tmp_path = world
+    state["receipt"] = receipt(recovered=[
+        {"batch_id": "2026-12-05-aaaaaaaaaaaa", "state": po.BATCH_FINALIZED, "nonce": None, "block_number": 9_699_000,
+         "detail": "its announcement was executed in block 9699000 by 5Stranger", "executed_by": "5Stranger"},
+        {"batch_id": "2026-12-05-bbbbbbbbbbbb", "state": po.BATCH_FINALIZED, "nonce": 3, "block_number": 9_699_100,
+         "detail": "included in block 9699100"}])
+    result = run(tmp_path)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["executed_elsewhere"] == ["2026-12-05-aaaaaaaaaaaa"]
+
+
+def test_a_pass_that_stopped_exits_3_after_publishing_what_it_wrote(world):
+    calls, state, tmp_path = world
+    state["receipt"] = receipt(stopped="this pass would announce more than its ceiling", confirmed_by=None, batches=[])
+    result = run(tmp_path)
+    assert result.exit_code == cli.EXIT_STOPPED == 3
+    assert [name for name, _ in calls] == ["publish", "pass", "publish"]
+    assert "STOPPED: this pass would announce more than its ceiling" in result.output
+    assert json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))["stopped"]
+
+
+def test_an_error_still_publishes_what_the_pass_wrote_and_exits_1(world):
+    calls, state, tmp_path = world
+    state["error"] = po.PayoutError("the signing service refused to announce this batch")
+    result = run(tmp_path)
+    assert result.exit_code == 1 and isinstance(result.exception, po.PayoutError)
+    assert [name for name, _ in calls] == ["publish", "pass", "publish"]
+
+
+def test_one_pass_at_a_time_on_a_journal(world):
+    calls, _, tmp_path = world
+    lock = tmp_path / "journal.sqlite.lock"
+    with open(lock, "a+") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        busy = run(tmp_path)
+        assert busy.exit_code == cli.EXIT_BUSY == 4 and "another pass holds" in busy.output
+        assert calls == []
+        # A person's execution waits on the same lock; a dry run takes none.
+        person = CliRunner().invoke(cli.ledger_app, [
+            "pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal",
+            str(tmp_path / "journal.sqlite"), "--receipts", str(tmp_path / "receipts"), "--execute",
+            "--wallet-name", "collector"])
+        assert person.exit_code == cli.EXIT_BUSY and calls == []
+        dry = CliRunner().invoke(cli.ledger_app, [
+            "pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal",
+            str(tmp_path / "journal.sqlite"), "--receipts", str(tmp_path / "receipts")])
+        assert [name for name, _ in calls] == ["pass"] and calls[0][1]["execute"] is False, dry.output
+    # Released, the pass runs, and releases it again.
+    assert run(tmp_path).exit_code == 0 and run(tmp_path).exit_code == 0
+
+
+def test_the_lock_is_released_when_the_pass_fails(world):
+    calls, state, tmp_path = world
+    state["error"] = RuntimeError("the node went away")
+    assert run(tmp_path).exit_code == 1
+    state["error"], state["written"] = None, [0, 0]
+    assert run(tmp_path).exit_code == 0
+
+
+def test_publishing_needs_credentials_of_its_own_or_is_left_to_another_command(world, monkeypatch):
+    calls, _, tmp_path = world
+    monkeypatch.delenv(cli.PUBLISH_KEY_VARIABLES[1])
+    # The bucket's reading credentials are not taken in their place.
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "read-id")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "read-secret")
+    refused = run(tmp_path)
+    assert refused.exit_code == 2 and "--no-publish" in plain(refused.output) and calls == []
+    alone = run(tmp_path, "--no-publish")
+    assert alone.exit_code == 0 and [name for name, _ in calls] == ["pass"]
+    summary = json.loads(alone.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["published"] is None and summary["held_receipts"] is None
+
+
+@pytest.mark.parametrize("extra, message", [
+    (["--max-announce", "-1"], "--max-announce must be"),
+    (["--max-announce", "nan"], "--max-announce must be"),
+    (["--payer", COLLECTOR], "other than the collector"),
+    (["--batch-size", "29"], "--batch-size is from 1 to 28"),
+    (["--reserve", "-1"], "--reserve must be"),
+])
+def test_a_malformed_option_runs_nothing(world, extra, message):
+    calls, _, tmp_path = world
+    result = run(tmp_path, *extra)
+    assert result.exit_code == 2 and message in plain(result.output) and calls == []
+
+
+def test_the_command_has_no_way_to_confirm_by_hand_pay_at_once_or_use_a_wallet(world):
+    _, _, tmp_path = world
+    for option in ("--confirm-rao", "--confirm-plan", "--wallet-name", "--payer-delay", "--execute",
+                   "--pay-day", "--as-of", "--archives", "--prices", "--assume-collector"):
+        result = run(tmp_path, option, "1")
+        assert result.exit_code == 2 and "No such option" in plain(result.output), option
+
+
+def test_ledger_publish_reads_the_chain_before_it_writes_and_says_what_it_holds(monkeypatch, tmp_path):
+    asked: list = []
+
+    async def publish(paths, *, execute=False, bucket=None, view=None, **credentials):
+        asked.append({"paths": [Path(p).name for p in paths], "execute": execute, "bucket": bucket, "view": view,
+                      **credentials})
+        if not execute:
+            return [{"action": "would_write", "path": "a", "key": "k/a.json"}]
+        return [{"action": "written", "path": "a", "key": "k/a.json", "proof": "in_time", "listed_block": 9},
+                {"action": "held", "path": "b", "key": "k/b.json", "detail": "announcement 0xab still stands"},
+                {"action": "written", "path": "c", "key": "k/c.json", "proof": "late", "listed_block": 700,
+                 "detail": "announcement 0xcd was listed late"},
+                {"action": "already_published", "path": "d", "key": "k/d.json", "proof": "missing",
+                 "detail": "the chain was not read"},
+                {"action": "already_published", "path": "e", "key": "k/e.json"},
+                {"action": "skipped", "path": "f.json", "detail": "not a receipt"}]
+
+    monkeypatch.setattr("reliquary.ledger.receipts.publish", publish)
+    monkeypatch.setattr(cli, "_standing_view", lambda network: ("the chain", network))
+    for name in ("b.json", "a.json"):
+        (tmp_path / name).write_text("{}")
+    result = CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path), "--execute", "--network",
+                                                 "wss://a.node"])
+    assert result.exit_code == 0, result.output
+    assert asked == [{"paths": ["a.json", "b.json"], "execute": True, "bucket": None,
+                      "view": ("the chain", "wss://a.node")}]
+    lines = [" ".join(line.split()) for line in result.output.splitlines()]
+    # What was held, and each proof that makes nothing executable, is said with its reason.
+    assert lines == ["written k/a.json (proof in_time)", "held k/b.json: announcement 0xab still stands",
+                     "written k/c.json (proof late): announcement 0xcd was listed late",
+                     "already_published k/d.json (proof missing): the chain was not read",
+                     "already_published k/e.json", "skipped f.json"]
+    # By default the public network's finalized head is read. A dry run reads no chain.
+    CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path), "--execute"])
+    dry = CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path)])
+    assert [a["view"] for a in asked[1:]] == [("the chain", "finney"), None] and "dry run" in dry.output
+
+
+def test_a_publication_reads_the_chain_for_the_payer_and_the_collector_its_receipt_names(monkeypatch):
+    opened: list = []
+    closed: list = []
+    state = {"fails": False}
+
+    class Chain:
+        def __init__(self, subtensor, **named):
+            opened.append((subtensor, named))
+
+        async def finalized_block(self):
+            if state["fails"]:
+                raise po.ChainReadError("the node gave no finalized head")
+            return 9_000
+
+        async def payer_announcements(self, block):
+            return [{"real": COLLECTOR, "call_hash": "0xab", "height": block - 5}]
+
+    async def subtensor(network):
+        return f"a node of {network}"
+
+    async def close(node):
+        closed.append(node)
+
+    monkeypatch.setattr(cli, "_subtensor", subtensor)
+    monkeypatch.setattr(cli, "_payout_chain", Chain)
+    monkeypatch.setattr("reliquary.infrastructure.chain.close_subtensor", close)
+    view = cli._standing_view("wss://a.node")
+    receipt = {"payer": PAYER, "collector_coldkey": COLLECTOR, "collector_hotkey": COLLECTOR_HOT, "netuid": 81}
+    # The finalized head, and what that payer holds there.
+    assert asyncio.run(view(receipt)) == (9_000, [{"real": COLLECTOR, "call_hash": "0xab", "height": 8_995}])
+    assert opened == [("a node of wss://a.node", {"netuid": 81, "collector_coldkey": COLLECTOR,
+                                                  "collector_hotkey": COLLECTOR_HOT, "payer": PAYER})]
+    assert closed == ["a node of wss://a.node"]
+    # A receipt that names no payer or no collector has no chain to read: nothing is opened.
+    for nameless in ({"collector_coldkey": COLLECTOR}, {"payer": PAYER}, {"payer": "", "collector_coldkey": COLLECTOR}):
+        with pytest.raises(ValueError, match="names no payer or no collector"):
+            asyncio.run(view(nameless))
+    assert len(opened) == 1
+    # A read that fails says so, and the node is closed all the same.
+    state["fails"] = True
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(view(receipt))
+    assert closed == ["a node of wss://a.node"] * 2
+
+
+def test_the_receipts_of_a_folder_are_published_with_the_chain_read_first_and_the_held_ones_named(monkeypatch,
+                                                                                                 tmp_path):
+    asked: list = []
+
+    async def publish(paths, *, execute=False, bucket=None, view=None, **credentials):
+        asked.append(([Path(p).name for p in paths], execute, bucket, view, credentials))
+        return [{"action": "written", "path": str(tmp_path / "a.json")},
+                {"action": "held", "path": str(tmp_path / "c.json"), "detail": "it stands"},
+                {"action": "already_published", "path": str(tmp_path / "b.json")},
+                {"action": "held", "path": str(tmp_path / "b2.json"), "detail": "it stands"},
+                {"action": "written", "path": str(tmp_path / "d.json")}]
+
+    monkeypatch.setattr("reliquary.ledger.receipts.publish", publish)
+    monkeypatch.setattr(cli, "_standing_view", lambda network: ("the chain", network))
+    for name in ("b.json", "a.json", "notes.txt"):
+        (tmp_path / name).write_text("{}")
+    assert cli._publish_receipts(tmp_path, "payouts-public", {"access_key_id": "id"}, network="archive") == (
+        2, ["b2.json", "c.json"])
+    assert asked == [(["a.json", "b.json"], True, "payouts-public", ("the chain", "archive"), {"access_key_id": "id"})]
+
+
+def test_the_timers_second_pass_runs_while_the_firsts_announcements_can_still_be_listed_in_time():
+    import re
+
+    from reliquary.ledger.payout import PUBLICATION_GRACE_BLOCKS
+
+    timer = (Path(__file__).resolve().parents[2] / "docker" / "reliquary-payout.timer").read_text()
+    passes = [int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+              for hours, minutes, seconds in re.findall(r"^OnCalendar=\*-\*-\* (\d\d):(\d\d):(\d\d) UTC$", timer, re.M)]
+    assert passes == [12 * 3600 + 10 * 60, 13 * 3600 + 40 * 60]
+    # An announcement the first pass left with no published receipt is 450 blocks old at most when the second
+    # begins: it has 150 blocks left to publish one and read its proof.
+    assert (passes[1] - passes[0]) // 12 == 450 and PUBLICATION_GRACE_BLOCKS - 450 == 150

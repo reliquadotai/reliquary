@@ -554,3 +554,102 @@ def test_an_extrinsics_signer_and_call_are_read_from_its_block_or_refused():
         asyncio.run(chain.extrinsic_origin("0x03", 11))       # unsigned: nobody's burn
     with pytest.raises(po.ChainReadError):
         asyncio.run(chain.extrinsic_origin("0x02", 13))       # a block that cannot be fetched
+
+
+def _encoded(raw, *, call=("Proxy", "proxy_announced"), signer=PAYER, digest=None, args=None):
+    """An extrinsic as a decoded block holds it: its bytes, their hash, who signed it and its outermost call."""
+    value = {"call": {"call_module": call[0], "call_function": call[1]}} if call else {}
+    if args is not None:
+        value["call"]["call_args"] = [{"name": name, "value": held} for name, held in args.items()]
+    if signer:
+        value["address"] = signer
+    return SimpleNamespace(data=SimpleNamespace(data=bytearray(raw)), value=value,
+                           extrinsic_hash=hashlib.blake2b(raw, digest_size=32).digest() if digest is None else digest)
+
+
+def test_the_extrinsics_of_a_block_that_hold_given_bytes_are_read_with_their_events_and_no_fee(monkeypatch):
+    import async_substrate_interface.async_substrate as asi
+
+    built = []
+
+    class Receipt:
+        def __init__(self, substrate, **kwargs):
+            built.append(kwargs)
+
+        @property
+        async def triggered_events(self):
+            return [{"event": {"module_id": "Proxy", "event_id": "ProxyExecuted", "attributes": {"result": {"Ok": ()}}}},
+                    {"event": {"module_id": "System", "event_id": "ExtrinsicSuccess", "attributes": {}}}]
+
+        @property
+        async def total_fee_amount(self):
+            raise AssertionError("another account's fee is not this journal's to read")
+
+        @property
+        async def error_message(self):
+            raise AssertionError("it succeeded")
+
+    monkeypatch.setattr(asi, "AsyncExtrinsicReceipt", Receipt)
+    call = bytes(range(40, 90))
+    inherent = _encoded(b"\x0b\x01", call=("Timestamp", "set"), signer=None)
+    theirs = _encoded(b"\x84 signature and extra " + call,
+                      args={"delegate": {"Id": PAYER}, "real": COLLECTOR, "force_proxy_type": "Transfer",
+                            "call": {"call_module": "Utility", "call_function": "batch_all"}})
+    remark = _encoded(b"\x84 a remark that quotes " + call + b" in passing", call=("System", "remark"), signer=COLLECTOR)
+    other = _encoded(b"\x84 something else entirely", call=("Balances", "transfer_keep_alive"))
+    block = {"extrinsics": [inherent, theirs, remark, other], "header": {"hash": "0x10"}}
+    chain = _chain(_Substrate(blocks={10: block}))
+    found = asyncio.run(chain.extrinsics_holding(10, ["0x" + call.hex(), "ab" * 32]))
+    assert [(x["index"], x["call"], x["signer"]) for x in found] == [
+        (1, "Proxy.proxy_announced", PAYER), (2, "System.remark", COLLECTOR)]
+    first = found[0]
+    # The accounts the outermost call names, decoded; a call that names none has none.
+    assert (first["delegate"], first["real"]) == (PAYER, COLLECTOR)
+    assert (found[1]["delegate"], found[1]["real"]) == (None, None)
+    assert first["bytes"] == "0x" + bytes(theirs.data.data).hex() and bytes.fromhex(first["bytes"][2:]).endswith(call)
+    assert first["extrinsic_hash"] == "0x" + hashlib.blake2b(bytes(theirs.data.data), digest_size=32).hexdigest()
+    inclusion = first["inclusion"]
+    assert (inclusion.block_number, inclusion.block_hash, inclusion.success, inclusion.fee_rao) == (10, "0x10", True,
+                                                                                                    None)
+    assert po.proxy_results(inclusion.events) == [(True, {"Ok": ()})]
+    # Events are read only of the extrinsics that hold the bytes, each at its own index in the block.
+    assert [(kwargs["extrinsic_idx"], kwargs["block_hash"], kwargs["block_number"]) for kwargs in built] == [
+        (1, "0x10", 10), (2, "0x10", 10)]
+    # A hash is looked for the same way; what no extrinsic holds finds none.
+    assert asyncio.run(chain.extrinsics_holding(10, ["0x" + "ab" * 32])) == []
+
+
+def test_a_block_whose_extrinsics_cannot_be_trusted_is_refused_not_searched(monkeypatch):
+    import async_substrate_interface.async_substrate as asi
+
+    class Receipt:
+        def __init__(self, substrate, **kwargs):
+            pass
+
+        @property
+        async def triggered_events(self):
+            return []
+
+    monkeypatch.setattr(asi, "AsyncExtrinsicReceipt", Receipt)
+    needle = b"the announced call"
+
+    def search(extrinsics, needles=("0x" + needle.hex(),), block=10):
+        chain = _chain(_Substrate(blocks={10: {"extrinsics": extrinsics, "header": {"hash": "0x10"}}}))
+        return asyncio.run(chain.extrinsics_holding(block, needles))
+
+    with pytest.raises(po.ChainReadError, match="could not be fetched"):
+        search([], block=11)
+    # Bytes that are not the ones the extrinsic's hash is of, even on an extrinsic that does not hold the needle.
+    with pytest.raises(po.ChainReadError, match="does not read as the bytes its hash is of"):
+        search([_encoded(b"\x84 something else", digest=b"\x00" * 32)])
+    with pytest.raises(po.ChainReadError, match="does not read as the bytes its hash is of"):
+        search([SimpleNamespace(extrinsic_hash=b"\x01" * 32, value={})])
+    # One that holds the needle and whose call cannot be read.
+    with pytest.raises(po.ChainReadError, match="has no call that can be read"):
+        search([_encoded(b"\x84 " + needle, call=None)])
+    for needles in ((), ("0x",), ("not hex",)):
+        with pytest.raises(po.ChainReadError):
+            search([], needles=needles)
+    # An extrinsic that holds it and whose events say nothing: found, its outcome unreadable.
+    (found,) = search([_encoded(b"\x84 " + needle)])
+    assert found["inclusion"].success is None and found["inclusion"].events == ()
