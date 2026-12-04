@@ -4,7 +4,8 @@ The payer publishes each executed pass's receipt as public JSON, with an index
 (``reliquary.ledger.receipts``). This module reads them back with no credential, from the public
 address of that prefix, and checks:
 
-- each index line against its receipt: the same paid total, transfer count and paid extrinsic hashes;
+- each index line against its receipt: the same paid total, transfer count, paid extrinsic hashes and
+  announcements;
 - each receipt against itself: its totals are the sum of the transfers of the batches it shows paid,
   each transfer names a coldkey and a positive amount, and an announced batch names its call hash,
   its block and the block it becomes executable from (the announcement block plus the proxy's delay);
@@ -22,7 +23,15 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
 from reliquary.ledger.payout import BATCH_ANNOUNCED, KIND_TRANSFERS, MODE_EXECUTE, PAID
-from reliquary.ledger.receipts import INDEX_KEY, PUBLIC_PREFIX, RECEIPT_KINDS, paid_hashes, receipt_batches
+from reliquary.ledger.receipts import (
+    INDEX_KEY,
+    PUBLIC_PREFIX,
+    RECEIPT_KINDS,
+    announced_batches,
+    index_announcements,
+    paid_hashes,
+    receipt_batches,
+)
 
 FETCH_TIMEOUT_SECONDS = 30.0
 # Where an extrinsic a receipt names is looked for: its block. ``None``: the block could not be read.
@@ -97,6 +106,10 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
                             f"transfer(s), the receipt {totals.get('rao')} in {totals.get('transfers')}")
         if sorted(str(h).lower() for h in entry.get("paid_batches") or []) != paid_hashes(receipt):
             problems.append(f"{name}: the index and the receipt list different paid extrinsics")
+        # A line written before the index listed announcements has none to compare.
+        if "announced_batches" in entry and index_announcements({"receipts": [entry]}) != {
+                (a["call_hash"], a["announced_block"]) for a in announced_batches(receipt)}:
+            problems.append(f"{name}: the index and the receipt list different announcements")
     return problems
 
 

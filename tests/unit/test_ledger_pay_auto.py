@@ -91,11 +91,38 @@ def test_the_unattended_pass_is_a_delayed_execution_through_the_signing_service_
     for _, published in (calls[0], calls[2]):
         assert published == {"paths": ["earlier.json"], "execute": True, "bucket": None,
                              "access_key_id": "publish-id", "secret_access_key": "publish-secret"}
+    # The pass reads the published index where it publishes, with the key that writes it.
+    assert asked["bucket"] is None
+    assert asked["publish_with"] == {"access_key_id": "publish-id", "secret_access_key": "publish-secret"}
     summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
     assert summary == {"pass_day": "2026-12-06", "stopped": None, "confirmed_by": "rule", "planned_rao": 12 * 10**9,
                        "plan_digest": "0123456789abcdef", "paid_rao": 0, "batches": {"announced": 1},
-                       "executed_elsewhere": [], "published": 1,
+                       "executed_elsewhere": [], "published": 1, "announcements_rebuilt": [],
                        "receipt": str(tmp_path / "receipts" / "pass.json")}
+
+
+def test_the_pass_reads_the_index_of_the_bucket_it_publishes_to(world):
+    calls, _, tmp_path = world
+    assert run(tmp_path, "--bucket", "payouts-public").exit_code == 0
+    assert [name for name, _ in calls] == ["publish", "pass", "publish"]
+    assert calls[0][1]["bucket"] == calls[2][1]["bucket"] == calls[1][1]["bucket"] == "payouts-public"
+    assert calls[1][1]["publish_with"] == {"access_key_id": "publish-id", "secret_access_key": "publish-secret"}
+    # Left to another command, the pass publishes nothing itself, and still reads that bucket's index.
+    calls.clear()
+    assert run(tmp_path, "--bucket", "payouts-public", "--no-publish").exit_code == 0
+    assert [name for name, _ in calls] == ["pass"]
+    assert (calls[0][1]["bucket"], calls[0][1]["publish_with"]) == ("payouts-public", None)
+
+
+def test_the_summary_names_the_announcement_receipts_rebuilt_from_the_journal(world):
+    _, state, tmp_path = world
+    name = "payout-2026-12-05-announcement-2026-12-05-aaaaaaaaaaaa.json"
+    state["receipt"] = receipt(announcement_receipts={"rebuilt": [name], "published": 1})
+    result = run(tmp_path)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    # One receipt published before the pass by the command, and the rebuilt one by the pass.
+    assert summary["announcements_rebuilt"] == [name] and summary["published"] == 2
 
 
 def test_the_summary_names_the_batches_another_account_executed(world):

@@ -556,9 +556,11 @@ def test_an_extrinsics_signer_and_call_are_read_from_its_block_or_refused():
         asyncio.run(chain.extrinsic_origin("0x02", 13))       # a block that cannot be fetched
 
 
-def _encoded(raw, *, call=("Proxy", "proxy_announced"), signer=PAYER, digest=None):
+def _encoded(raw, *, call=("Proxy", "proxy_announced"), signer=PAYER, digest=None, args=None):
     """An extrinsic as a decoded block holds it: its bytes, their hash, who signed it and its outermost call."""
     value = {"call": {"call_module": call[0], "call_function": call[1]}} if call else {}
+    if args is not None:
+        value["call"]["call_args"] = [{"name": name, "value": held} for name, held in args.items()]
     if signer:
         value["address"] = signer
     return SimpleNamespace(data=SimpleNamespace(data=bytearray(raw)), value=value,
@@ -590,7 +592,9 @@ def test_the_extrinsics_of_a_block_that_hold_given_bytes_are_read_with_their_eve
     monkeypatch.setattr(asi, "AsyncExtrinsicReceipt", Receipt)
     call = bytes(range(40, 90))
     inherent = _encoded(b"\x0b\x01", call=("Timestamp", "set"), signer=None)
-    theirs = _encoded(b"\x84 signature and extra " + call)
+    theirs = _encoded(b"\x84 signature and extra " + call,
+                      args={"delegate": {"Id": PAYER}, "real": COLLECTOR, "force_proxy_type": "Transfer",
+                            "call": {"call_module": "Utility", "call_function": "batch_all"}})
     remark = _encoded(b"\x84 a remark that quotes " + call + b" in passing", call=("System", "remark"), signer=COLLECTOR)
     other = _encoded(b"\x84 something else entirely", call=("Balances", "transfer_keep_alive"))
     block = {"extrinsics": [inherent, theirs, remark, other], "header": {"hash": "0x10"}}
@@ -599,6 +603,9 @@ def test_the_extrinsics_of_a_block_that_hold_given_bytes_are_read_with_their_eve
     assert [(x["index"], x["call"], x["signer"]) for x in found] == [
         (1, "Proxy.proxy_announced", PAYER), (2, "System.remark", COLLECTOR)]
     first = found[0]
+    # The accounts the outermost call names, decoded; a call that names none has none.
+    assert (first["delegate"], first["real"]) == (PAYER, COLLECTOR)
+    assert (found[1]["delegate"], found[1]["real"]) == (None, None)
     assert first["bytes"] == "0x" + bytes(theirs.data.data).hex() and bytes.fromhex(first["bytes"][2:]).endswith(call)
     assert first["extrinsic_hash"] == "0x" + hashlib.blake2b(bytes(theirs.data.data), digest_size=32).hexdigest()
     inclusion = first["inclusion"]

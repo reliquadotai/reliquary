@@ -19,6 +19,11 @@ does not hold one of them is not the journal that paid it
 (``published_batches``, read before a journal is initialised or re-aligned,
 and before every pass: a pass stops while an executed receipt that paid is not
 listed).
+
+And it lists every announcement a receipt shows on the chain, by its call's
+hash and the block it landed in (``published_announcements``, read before
+every pass): a pass executes an announced batch only once the index lists its
+announcement, so what a batch pays could be read by anyone while it stood.
 """
 
 from __future__ import annotations
@@ -73,15 +78,28 @@ def paid_hashes(receipt: Mapping) -> list[str]:
                   if b.get("state") in PAID and b.get("extrinsic_hash"))
 
 
+def announced_batches(receipt: Mapping) -> list[dict]:
+    """The announcements a receipt shows on the chain, each once: the hash of
+    the call of every batch it lists with the block its announcement landed
+    in."""
+    found: set[tuple[str, int]] = set()
+    for batch in receipt_batches(receipt):
+        announcement = batch.get("announcement") or {}
+        call_hash, block = announcement.get("call_hash"), announcement.get("announced_block")
+        if isinstance(call_hash, str) and call_hash and type(block) is int:
+            found.add((call_hash.lower(), block))
+    return [{"call_hash": call_hash, "announced_block": block} for call_hash, block in sorted(found)]
+
+
 def index_entry(receipt: Mapping, key: str) -> dict:
     """A receipt's line in the index: what it paid and burned (every receipt
-    totals both kinds of batch it lists), and the hashes of its batches that
-    landed."""
+    totals both kinds of batch it lists), the hashes of its batches that
+    landed, and the announcements it shows on the chain."""
     paid, burned = receipt.get("paid") or {}, receipt.get("burned") or {}
     return {"key": key, "schema": receipt.get("schema"), "kind": RECEIPT_KINDS.get(receipt.get("schema")),
             "pass_day": receipt.get("pass_day"), "as_of": receipt.get("as_of"), "rao": paid.get("rao"),
             "transfers": paid.get("transfers"), "burned_rao": burned.get("rao"), "stopped": receipt.get("stopped"),
-            "paid_batches": paid_hashes(receipt)}
+            "paid_batches": paid_hashes(receipt), "announced_batches": announced_batches(receipt)}
 
 
 def local_paid_hashes(directory: str | Path) -> set[str]:
@@ -122,6 +140,23 @@ async def published_batches(*, bucket: str | None = None, **client_kwargs) -> se
     there is no index yet). Read-only."""
     index = await read_index(bucket=bucket, **client_kwargs)
     return {str(h).lower() for entry in index.get("receipts", []) for h in entry.get("paid_batches") or []}
+
+
+def index_announcements(index: Mapping) -> set[tuple[str, int]]:
+    """Every announcement an index lists: (call hash, the block it landed in)."""
+    found: set[tuple[str, int]] = set()
+    for entry in index.get("receipts", []):
+        for listed in entry.get("announced_batches") or []:
+            if isinstance(listed, Mapping) and isinstance(listed.get("call_hash"), str) \
+                    and type(listed.get("announced_block")) is int:
+                found.add((listed["call_hash"].lower(), listed["announced_block"]))
+    return found
+
+
+async def published_announcements(*, bucket: str | None = None, **client_kwargs) -> set[tuple[str, int]]:
+    """Every announcement the bucket's index lists, as (call hash, block)
+    (none when there is no index yet). Read-only."""
+    return index_announcements(await read_index(bucket=bucket, **client_kwargs))
 
 
 async def published_transfers(*, bucket: str | None = None, **client_kwargs) -> int:
@@ -220,6 +255,6 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     return results
 
 
-__all__ = ["INDEX_KEY", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "index_entry", "local_paid_hashes",
-           "merge_index", "paid_hashes", "publish", "published_batches", "published_transfers", "read_index",
-           "receipt_batches", "receipt_key"]
+__all__ = ["INDEX_KEY", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "announced_batches", "index_announcements",
+           "index_entry", "local_paid_hashes", "merge_index", "paid_hashes", "publish", "published_announcements",
+           "published_batches", "published_transfers", "read_index", "receipt_batches", "receipt_key"]

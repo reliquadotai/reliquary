@@ -70,6 +70,21 @@ def ss58(value, ss58_format: int = 42):
     return value
 
 
+def _named_accounts(call: Mapping) -> dict:
+    """``delegate`` and ``real`` of a decoded call, as SS58: the accounts a Proxy call acts for. None for
+    one the call does not name, or whose value is not an account (a MultiAddress of another kind)."""
+    named: dict = {"delegate": None, "real": None}
+    for argument in call.get("call_args") or []:
+        if not isinstance(argument, Mapping) or argument.get("name") not in named:
+            continue
+        value = argument.get("value")
+        if isinstance(value, Mapping) and set(value) == {"Id"}:
+            value = value["Id"]
+        account = ss58(value)
+        named[argument["name"]] = account if isinstance(account, str) and account else None
+    return named
+
+
 # The attributes of an event that are 32-byte hashes, not accounts: their names where the event names its
 # fields, and their positions where it comes as a list. An account and a hash decode alike.
 _HASH_FIELDS = {("Proxy", "Announced"): {"call_hash": 2}}
@@ -314,10 +329,13 @@ class SubtensorPayoutChain:
     async def extrinsics_holding(self, block: int, needles: Sequence[str]) -> list[dict]:
         """The extrinsics of block ``block`` whose bytes hold one of
         ``needles`` (hex), in the block's order: who signed each, its
-        outermost call (``Module.function``), its bytes in hex, and what it
-        did (its events and outcome; no fee: it is another account's). The
-        bytes are the ones the block holds, checked against the extrinsic's
-        hash: one whose bytes do not hash to it is refused, not skipped."""
+        outermost call (``Module.function``) with the accounts that call
+        names as its ``delegate`` and its ``real`` (None where it names
+        none, or one that does not read as an account), its bytes in hex,
+        and what it did (its events and outcome; no fee: it is another
+        account's). The bytes are the ones the block holds, checked against
+        the extrinsic's hash: one whose bytes do not hash to it is refused,
+        not skipped."""
         wanted = []
         for needle in needles:
             try:
@@ -345,6 +363,7 @@ class SubtensorPayoutChain:
             found.append({"extrinsic_hash": _hex(digest), "index": index,
                           "signer": signer if isinstance(signer, str) and signer else None,
                           "call": f"{call['call_module']}.{call['call_function']}",
+                          **_named_accounts(call),
                           "bytes": "0x" + bytes(encoded).hex(),
                           "inclusion": await self._inclusion(int(block), block_hash, index, _hex(digest), fee=False)})
         return found
