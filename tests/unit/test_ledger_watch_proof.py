@@ -325,16 +325,18 @@ def _reading(age=600.0, *, created=None, error=None, **said):
 
 
 def _refusal(reading, **kwargs):
-    """Judged as the reading is made, unless ``elapsed`` says how long after."""
+    """Judged as the reading is made, unless ``elapsed`` says how long after on the host's boot clock; its wall
+    clock went on as much, unless ``wall_elapsed`` says otherwise."""
     kwargs.setdefault("elapsed", 0.0)
+    kwargs.setdefault("wall_elapsed", kwargs["elapsed"])
     return wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER, **kwargs)
 
 
 def test_a_recent_observation_of_the_passs_collector_and_payer_lets_it_announce():
     assert _refusal(_reading()) is None
-    # Less than three hours, to the second; and as old as the time passed since it was read.
-    assert _refusal(_reading(age=3 * HOUR - 1)) is None
-    assert _refusal(_reading(age=3 * HOUR - 1), elapsed=1.0) is not None
+    # Less than three hours less the margin; and as old as the time passed since it was read.
+    assert _refusal(_reading(age=3 * HOUR - 3)) is None
+    assert _refusal(_reading(age=3 * HOUR - 3), elapsed=1.0) is not None
     # Both times are GitHub's and agree to seconds: an observation dated a little after its answers' Date counts.
     assert _refusal(_reading(age=-300.0)) is None
 
@@ -348,9 +350,10 @@ def test_a_time_since_the_reading_that_is_not_known_announces_nothing(elapsed):
 
 
 def test_the_time_since_the_reading_has_no_default():
-    with pytest.raises(TypeError):
-        wp.refusal(_reading(), collector_coldkey=COLLECTOR, payer=PAYER)
-    assert wp.refusal(_reading(), collector_coldkey=COLLECTOR, payer=PAYER, elapsed=0) is None
+    for times in ({}, {"elapsed": 0.0}, {"wall_elapsed": 0.0}):
+        with pytest.raises(TypeError):
+            wp.refusal(_reading(), collector_coldkey=COLLECTOR, payer=PAYER, **times)
+    assert wp.refusal(_reading(), collector_coldkey=COLLECTOR, payer=PAYER, elapsed=0, wall_elapsed=0) is None
 
 
 def test_the_time_since_a_reading_is_counted_on_the_hosts_monotonic_clock_from_what_the_reading_says():
@@ -360,8 +363,8 @@ def test_the_time_since_a_reading_is_counted_on_the_hosts_monotonic_clock_from_w
     assert wp.elapsed_since({"monotonic_at": 1000.0}, lambda: 990.0) == -10.0
     for unsaid in (None, {}, {"monotonic_at": None}, {"monotonic_at": "1000"}, {"monotonic_at": True}):
         assert wp.elapsed_since(unsaid, lambda: 5.0) is None
-    # Asked of no timer, the host's monotonic clock answers.
-    assert 0.0 <= wp.elapsed_since({"monotonic_at": time.monotonic()}) < 5.0
+    # Asked of no timer, the host's boot clock answers.
+    assert 0.0 <= wp.elapsed_since({"monotonic_at": wp.boot_clock()}) < 5.0
 
 
 def test_the_runs_creation_is_judged_again_when_a_pass_is_about_to_announce():
@@ -369,15 +372,15 @@ def test_the_runs_creation_is_judged_again_when_a_pass_is_about_to_announce():
     reading = _reading(created=3 * HOUR - 60)
     seen = reading["observation"]
     assert seen["run_created_at"] == wp._utc(NOW - 3 * HOUR + 60)
-    assert _refusal(reading) is None and _refusal(reading, elapsed=59.0) is None
-    # A minute later the run is three hours old. Its step is not: the run's creation decides.
+    assert _refusal(reading) is None and _refusal(reading, elapsed=57.0) is None
+    # A second later the run is three hours old, less the margin. Its step is not: the run's creation decides.
     why = (f"the announcement watch last observed at {seen['at_utc']} (block {seen['block']}, run 77) in a run "
-           f"created at {seen['run_created_at']}: 3.00 hours ago, not less than 3 hours")
-    assert _refusal(reading, elapsed=60.0) == why
+           f"created at {seen['run_created_at']}: 3.00 hours ago, not less than 3 hours less a margin of 2 s")
+    assert _refusal(reading, elapsed=58.0) == _refusal(reading, elapsed=60.0) == why
     assert "3.50 hours ago, not less than 3 hours" in _refusal(reading, elapsed=60.0 + 1800.0)
     # Counted on GitHub's clock, as the step's age is.
     assert _refusal({**reading, "github_at": NOW + 60}) == why
-    assert _refusal({**reading, "github_at": NOW - 60}, elapsed=119.0) is None
+    assert _refusal({**reading, "github_at": NOW - 60}, elapsed=117.0) is None
     # An old step is said first: its run is older still.
     assert ": 3.00 hours ago, not less than 3 hours" in _refusal(_reading(age=3 * HOUR))
     assert "in a run created at" not in _refusal(_reading(age=3 * HOUR))
@@ -399,8 +402,106 @@ def test_the_age_is_counted_on_githubs_clock_not_on_the_hosts():
     # Dated 200 s earlier: one 100 s past three hours for the host is 100 s short of them for GitHub.
     assert _refusal({**_reading(age=3 * HOUR + 100), "github_at": NOW - 200}) is None
     # The time the pass took since is added to GitHub's clock.
-    assert _refusal({**_reading(age=3 * HOUR + 100), "github_at": NOW - 200}, elapsed=99.0) is None
-    assert _refusal({**_reading(age=3 * HOUR + 100), "github_at": NOW - 200}, elapsed=100.0) is not None
+    assert _refusal({**_reading(age=3 * HOUR + 100), "github_at": NOW - 200}, elapsed=97.0) is None
+    assert _refusal({**_reading(age=3 * HOUR + 100), "github_at": NOW - 200}, elapsed=98.0) is not None
+
+
+def test_an_observation_counts_while_it_is_less_than_three_hours_old_less_a_margin_of_two_seconds():
+    assert (wp.DATE_MARGIN_SECONDS, wp.CLOCK_TOLERANCE_SECONDS, wp.MAX_AGE_SECONDS) == (1.0, 1.0, 3 * 3600)
+    # Read three seconds short of three hours old. The Date is in whole seconds and the two clocks may differ
+    # by a second: 2.1 s short of three hours it counts, 2 s and 1.9 s short it does not.
+    reading = _reading(age=3 * HOUR - 3)
+    seen = reading["observation"]
+    assert _refusal(reading, elapsed=0.9) is None
+    for elapsed in (1.0, 1.1):
+        assert _refusal(reading, elapsed=elapsed) == (
+            f"the announcement watch last observed at {seen['at_utc']} (block {seen['block']}, run 77): 3.00 hours "
+            "ago, not less than 3 hours less a margin of 2 s")
+    # The run's creation has the same margin.
+    reading = _reading(created=3 * HOUR - 3)
+    assert _refusal(reading, elapsed=0.9) is None
+    for elapsed in (1.0, 1.1):
+        assert (f"in a run created at {wp._utc(NOW - 3 * HOUR + 3)}: 3.00 hours ago, not less than 3 hours less "
+                "a margin of 2 s") in _refusal(reading, elapsed=elapsed)
+    # The margin is on the expiry alone: the window a reading counts runs in, the clocks' bound and an observation
+    # dated after the answers keep theirs.
+    assert _refusal({**_reading(), "clock_skew_seconds": 300.0}) is None and _refusal(_reading(age=-300.0)) is None
+
+
+def test_the_hosts_boot_clock_is_clock_boottime_where_there_is_one(monkeypatch):
+    asked = []
+    monkeypatch.setattr(time, "CLOCK_BOOTTIME", 7, raising=False)
+    monkeypatch.setattr(time, "clock_gettime", lambda clock: asked.append(clock) or 123.5, raising=False)
+    monkeypatch.setattr(time, "monotonic", lambda: pytest.fail("a clock that stops while the machine is suspended"))
+    assert wp.boot_clock() == 123.5 and asked == [7]
+    # Where there is none, the monotonic clock: the comparison with the wall clock stays.
+    monkeypatch.delattr(time, "CLOCK_BOOTTIME")
+    monkeypatch.setattr(time, "monotonic", lambda: 55.0)
+    assert wp.boot_clock() == 55.0 and asked == [7]
+
+
+def test_the_same_clock_anchors_a_reading_and_measures_its_age():
+    # Handed no clock, a reading is anchored on the host's boot clock and its age is measured on the same one.
+    assert wp.read_sync.__kwdefaults__["timer"] is wp.boot_clock
+    assert wp.elapsed_since.__defaults__ == (wp.boot_clock,)
+    ticks = iter((2000.0, 2001.0, 2002.0, 2003.0, 2090.5))
+    fetch, _ = _github({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
+                        wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
+    reading = wp.read_sync(NOW, fetch=fetch, timer=lambda: next(ticks))
+    assert reading["monotonic_at"] == 2000.0 and wp.elapsed_since(reading, lambda: next(ticks)) == 90.5
+
+
+def test_the_time_since_a_reading_on_the_wall_clock_is_counted_from_the_instant_it_was_read():
+    assert wp.wall_since({"read_at": NOW}, lambda: NOW + 12.25) == 12.25
+    assert wp.wall_since({"read_at": NOW}, lambda: NOW - 3.0) == -3.0
+    for unsaid in (None, {}, {"read_at": None}, {"read_at": "now"}, {"read_at": True}):
+        assert wp.wall_since(unsaid, lambda: NOW) is None
+    assert 0.0 <= wp.wall_since({"read_at": time.time()}) < 5.0
+
+
+@pytest.mark.parametrize(("elapsed", "wall"), [
+    (10.0, 10.9), (10.0, 9.1), (10.0, 11.0), (10.0, 9.0), (0.0, 1.0), (0.5, 0.0), (7200.0, 7200.75),
+])
+def test_the_two_clocks_may_differ_by_a_second_since_the_reading(elapsed, wall):
+    assert _refusal(_reading(), elapsed=elapsed, wall_elapsed=wall) is None
+
+
+@pytest.mark.parametrize(("elapsed", "wall"), [
+    (10.0, 11.1),               # the wall clock was set forward, or the boot clock stopped
+    (10.0, 8.9),                # the wall clock was set back
+    (10.0, 3610.0),
+    (0.0, 1.01),
+    (4 * 3600.0, 10.0),         # the machine slept four hours and its wall clock did not follow
+])
+def test_clocks_that_differ_by_more_than_a_second_since_the_reading_announce_nothing_more(elapsed, wall):
+    assert _refusal(_reading(), elapsed=elapsed, wall_elapsed=wall) == (
+        f"{elapsed:.1f} s passed since the announcement watch was read on this host's monotonic clock and "
+        f"{wall:.1f} s on its wall clock: they differ by more than 1 s (a clock was set, or the machine was "
+        "suspended or restored). Nothing more is announced in this pass; the next one reads GitHub again")
+
+
+@pytest.mark.parametrize("wall", [None, -0.001, -3590.0, float("nan"), float("inf"), "5", True])
+def test_a_wall_clock_that_went_back_before_the_reading_or_does_not_read_announces_nothing_more(wall):
+    assert _refusal(_reading(), elapsed=5.0, wall_elapsed=wall) == (
+        "the time passed since the announcement watch was read is not known on this host's wall clock "
+        f"({wall!r}; 5.0 s on its monotonic clock): the clock went back, or the reading does not say when it was "
+        "made. Nothing more is announced in this pass; the next one reads GitHub again")
+
+
+def test_a_boot_clock_that_went_back_since_the_pass_last_judged_announces_nothing_more():
+    assert _refusal(_reading(), elapsed=30.0, earlier=30.0) is None
+    assert _refusal(_reading(), elapsed=30.0, earlier=29.9) is None
+    assert _refusal(_reading(), elapsed=30.0, earlier=None) is None
+    assert _refusal(_reading(), elapsed=20.0, earlier=30.0) == (
+        "this host's monotonic clock went back: 20.0 s after the announcement watch was read, and 30.0 s when "
+        "this pass last judged it. Nothing more is announced in this pass; the next one reads GitHub again")
+
+
+def test_a_machine_that_stood_still_four_hours_is_refused_for_the_age_of_what_it_read():
+    # Both clocks went on four hours between the reading and the judgment (a suspended machine, under Linux):
+    # they agree, and the observation is four hours and ten minutes old.
+    why = _refusal(_reading(), elapsed=4 * HOUR)
+    assert "4.17 hours ago, not less than 3 hours less a margin of 2 s" in why and "differ" not in why
 
 
 @pytest.mark.parametrize("skew", [300.0, -300.0, 0.0, 300])
@@ -505,12 +606,16 @@ def test_a_refusal_names_the_observation_it_judged():
 
 def test_a_pass_with_no_payer_is_never_told_the_watch_watches_it():
     # Only a payer with a delay announces, so only such a pass asks: one that named no payer is refused.
-    assert wp.refusal(_reading(payer=None), collector_coldkey=COLLECTOR, payer=None, elapsed=0.0) is not None
+    assert wp.refusal(_reading(payer=None), collector_coldkey=COLLECTOR, payer=None, elapsed=0.0,
+                      wall_elapsed=0.0) is not None
 
 
 def test_the_window_can_be_narrowed():
-    assert _refusal(_reading(age=1800.0), max_age=1800.0).endswith("0.50 hours ago, not less than 0.5 hours")
-    assert _refusal(_reading(age=1799.0), max_age=1800.0) is None
+    # The margin is the same under another window.
+    for age in (1798.0, 1800.0):
+        assert _refusal(_reading(age=age), max_age=1800.0).endswith(
+            "0.50 hours ago, not less than 0.5 hours less a margin of 2 s")
+    assert _refusal(_reading(age=1797.0), max_age=1800.0) is None
 
 
 # -- the reading on GitHub -------------------------------------------------------------------------------------------
