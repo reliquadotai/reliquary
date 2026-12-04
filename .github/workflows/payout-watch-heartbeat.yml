@@ -2,7 +2,7 @@ name: Payout watch heartbeat
 
 # Says when the payout announcement watch (payout-watch.yml) has not run for three hours: a watch
 # that does not run says nothing. Same issue, same token, no secret (scripts/payout_watch_heartbeat.py).
-# Off, like the watch, until its repository variables are set.
+# Runs wherever the watch runs: from the first hour, payer or not.
 
 on:
   schedule:
@@ -20,11 +20,13 @@ concurrency:
 
 jobs:
   heartbeat:
-    if: ${{ vars.PAYOUT_WATCH_PAYER != '' && vars.PAYOUT_WATCH_RECEIPTS_URL != '' }}
+    if: ${{ github.repository == 'reliquadotai/reliquary' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
       - name: When did the watch last run
         id: heartbeat
         env:

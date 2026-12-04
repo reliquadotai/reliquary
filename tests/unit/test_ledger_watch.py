@@ -51,6 +51,10 @@ def _fetch(index, receipts):
     return fetch
 
 
+def _nothing_published(url):
+    raise OSError(f"404 {url}")
+
+
 def _watch(chain, fetch, **kwargs):
     return asyncio.run(w.watch(base_url=BASE, chain=chain, compose=compose, payer=PAYER,
                                collector_coldkey=COLLECTOR, fetch=fetch, **kwargs))
@@ -179,6 +183,64 @@ def test_a_silent_node_is_reported_never_silent(payer_journal, failure):
     assert result.head is None
 
 
+def test_the_collectors_proxies_are_checked_when_the_payer_cannot_be_read(payer_journal):
+    # The payer's account is not there (a wrong variable, a key not funded yet): its announcements cannot be read,
+    # and a proxy that should not be on the collector's coldkey is still seen, and said first.
+    chain, index, receipts, _, _ = _standing(payer_journal)
+
+    async def payer_announcements(block):
+        raise RuntimeError("the signing account reads {}: not an existing account")
+
+    chain.payer_announcements = payer_announcements
+    assert _watch(chain, _fetch(index, receipts)).code == w.EXIT_UNREAD
+    chain.proxies = [*chain.proxies, {"delegate": "5Other", "proxy_type": "Any", "delay": 0}]
+    result = _watch(chain, _fetch(index, receipts))
+    assert result.code == w.EXIT_ALERT and any("does not expect: 5Other" in a for a in result.alerts)
+    assert any("payer's announcements" in u for u in result.unread)
+
+
+def test_with_its_receipts_unread_an_announcement_for_another_account_stays_an_alert(payer_journal):
+    chain, _, _, standing, _ = _standing(payer_journal)
+    chain.announcements = [{**standing, "real": "5SomeoneElse"}]
+    result = _watch(chain, _nothing_published)
+    assert result.code == w.EXIT_ALERT and any("not the collector's coldkey" in a for a in result.alerts)
+    assert any("receipts could not be read" in u for u in result.unread)
+
+
+def test_with_its_receipts_unread_an_announcement_left_standing_is_an_alert(payer_journal):
+    chain, _, _, standing, _ = _standing(payer_journal)
+    chain.head = standing["height"] + DAY + w.LATE_BLOCKS - 1
+    result = _watch(chain, _nothing_published)
+    assert result.code == w.EXIT_UNREAD and any("stands, unchecked" in n for n in result.notes)
+    chain.head += 1
+    result = _watch(chain, _nothing_published)
+    assert result.code == w.EXIT_ALERT and any("still standing" in a for a in result.alerts)
+
+
+def test_with_no_payer_only_the_collectors_proxies_are_read_and_any_is_an_alert(payer_journal):
+    chain, _, _, _, _ = _standing(payer_journal)
+
+    async def not_read(*args):
+        raise AssertionError("with no payer, no announcement is read")
+
+    def not_fetched(url):
+        raise AssertionError("with no address, no receipt is read")
+
+    chain.payer_announcements = not_read
+
+    def look():
+        return asyncio.run(w.watch(base_url=None, chain=chain, compose=not_read, payer=None,
+                                   collector_coldkey=COLLECTOR, fetch=not_fetched))
+
+    chain.proxies = []
+    result = look()
+    assert result.code == w.EXIT_OK and result.head == chain.head and any("holds no proxy" in n for n in result.notes)
+    # Today's state, until the payer exists: any proxy, the payer's own included, is an alert.
+    chain.proxies = [{"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY}]
+    result = look()
+    assert result.code == w.EXIT_ALERT and any(f"knows no payer yet: {PAYER}" in a for a in result.alerts)
+
+
 def test_a_call_that_cannot_be_composed_is_unread(payer_journal):
     chain, index, receipts, _, _ = _standing(payer_journal)
 
@@ -221,18 +283,20 @@ ADDRESSES = [bt.Keypair.create_from_uri(f"//WatchTest{n}").ss58_address for n in
 
 def _argv(**changes):
     values = {"--payer": ADDRESSES[0], "--collector-coldkey": ADDRESSES[1], "--collector-hotkey": ADDRESSES[2],
-              "--base-url": BASE, **changes}
+              "--base-url": BASE, "--max-open": "50", **changes}
     return [part for name, value in values.items() if value is not None for part in (name, value)]
 
 
 @pytest.mark.parametrize("result, code", [
     (w.Watch(head=1), w.EXIT_OK),
     (w.Watch(head=1, alerts=["x"]), w.EXIT_ALERT),
-    (w.Watch(alerts=["x"], unread=["y"]), w.EXIT_UNREAD),
+    (w.Watch(unread=["y"]), w.EXIT_UNREAD),
+    # Something found wrong is said first, whatever else could not be read.
+    (w.Watch(alerts=["x"], unread=["y"]), w.EXIT_ALERT),
 ])
 def test_the_command_exits_with_what_it_found(result, code, capsys):
     async def run(args):
-        assert (args.payer, args.network, args.netuid) == (ADDRESSES[0], "finney", 81)
+        assert (args.payer, args.network, args.netuid, args.max_open) == (ADDRESSES[0], "finney", 81, 50.0)
         return result
 
     assert w.main([*_argv(), "--json"], run=run) == code
@@ -249,6 +313,32 @@ def test_the_command_refuses_addresses_it_cannot_tell_apart(changes):
         raise AssertionError("nothing is read")
 
     assert w.main(_argv(**changes), run=run) == 64
+
+
+def test_the_command_runs_with_no_payer_on_the_collectors_addresses_alone(capsys):
+    async def run(args):
+        assert (args.payer, args.base_url, args.max_open) == (None, None, None)
+        return w.Watch(head=1)
+
+    argv = _argv(**{"--payer": None, "--base-url": None, "--max-open": None})
+    assert w.main([*argv, "--json"], run=run) == w.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["code"] == w.EXIT_OK
+
+
+@pytest.mark.parametrize("changes, said", [
+    ({"--max-open": None}, "--max-open is required with --payer"),
+    ({"--max-open": "0"}, "--max-open is required with --payer"),
+    ({"--max-open": "a lot"}, "invalid float value"),
+    ({"--base-url": None}, "--base-url is required with --payer"),
+    ({"--collector-coldkey": None}, "--collector-coldkey"),
+])
+def test_a_payer_watched_without_its_receipts_or_its_ceiling_is_refused_and_said(changes, said, capsys):
+    async def run(args):
+        raise AssertionError("nothing is read")
+
+    assert w.main([*_argv(**changes), "--json"], run=run) == w.EXIT_MISCONFIGURED
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["code"] == w.EXIT_MISCONFIGURED and any(said in a for a in printed["alerts"]), printed
 
 
 # --- the report: one issue, no repeat, a run that fails while something is wrong ----------------------------------
@@ -292,6 +382,13 @@ def test_a_watch_that_cannot_read_is_reported_and_clear_is_said_once():
     assert report.plan({"head": 13}, 0, RUN, None) == []
 
 
+def test_a_watch_that_did_not_run_says_why_in_its_issue():
+    report = _report()
+    ((kind, title, text),) = report.plan({"alerts": ["the watch is not configured to run: --max-open is required"]},
+                                         64, RUN, None)
+    assert kind == "create" and title == "Payout watch: MISCONFIGURED" and "PAYOUT_WATCH_MAX_OPEN" in text
+
+
 def test_a_run_whose_watch_printed_nothing_is_an_alert(tmp_path, monkeypatch):
     report = _report()
     calls = []
@@ -305,3 +402,21 @@ def test_a_run_whose_watch_printed_nothing_is_an_alert(tmp_path, monkeypatch):
     created = next(c for c in calls if c[:2] == ("issue", "create"))
     assert "the watch printed no result" in created[-1]
     assert report.main([str(tmp_path / "missing.json"), "0", RUN]) == 0
+
+
+# --- what the workflows run is what was reviewed ------------------------------------------------------------------
+
+def test_the_watch_runs_on_actions_pinned_by_commit_and_dependencies_pinned_by_hash():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    for name in ("payout-watch.yml", "payout-watch-heartbeat.yml"):
+        uses = re.findall(r"uses:\s*(\S+)", (root / ".github" / "workflows" / name).read_text())
+        assert uses and all(re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", u) for u in uses), (name, uses)
+    locked = (root / "scripts" / "payout_watch_requirements.txt").read_text()
+    pins = re.findall(r"^([A-Za-z0-9_.-]+)==(\S+) \\\n((?:\s+--hash=sha256:[0-9a-f]{64}(?: \\)?\n)+)", locked, re.MULTILINE)
+    assert len(pins) == len(re.findall(r"^[A-Za-z0-9_.-]+==", locked, re.MULTILINE)) > 10
+    # The same SDK as the package itself.
+    (pinned,) = re.findall(r'"bittensor==([^"]+)"', (root / "pyproject.toml").read_text())
+    assert ("bittensor", pinned) in {(name, version) for name, version, _ in pins}

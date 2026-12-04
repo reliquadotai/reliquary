@@ -17,17 +17,23 @@ says what is wrong:
   executed is not what was published (another amount, another miner);
 - an announcement for another account than the collector's coldkey;
 - an announcement still standing ``late_blocks`` after its delay: the pass did not execute it;
-- more alpha open at once than ``max_open_rao``, when given;
+- more alpha open at once than ``max_open_rao`` (the payer service's ``MAX_OPEN``);
 - any proxy of the collector's coldkey but the payer's one ``Transfer`` proxy with its delay:
   another proxy, or a shorter delay, could move stake without an announcement this watch sees;
 - the receipts themselves, read alone (``reliquary.ledger.verify``).
 
-A read that fails is an alert too: a watch that cannot see says so, and never passes for a quiet
+Before there is a payer (no ``--payer``), it reads the collector's proxies alone, and any proxy is
+an alert: nothing should hold one yet. Each read stands alone: when the payer's announcements or
+the receipts cannot be read, the collector's proxies are still checked, and an announcement for
+another account than the collector stays an alert.
+
+A read that fails is reported too: a watch that cannot see says so, and never passes for a quiet
 day. It vetoes nothing: stopping an announcement is the collector's coldkey's
 ``Proxy.reject_announcement``, or removing the payer's proxy, both signed by a person.
 
-``python -m reliquary.ledger.watch --help``. Exit 0: nothing wrong; 1: something is wrong; 2: the
-watch could not read the chain or the receipts.
+``python -m reliquary.ledger.watch --help``. Exit 0: nothing wrong; 1: something is wrong (whatever
+else could not be read); 2: nothing wrong in what was read, but the chain or the receipts could not
+all be read; 64: the watch is not configured to run.
 """
 
 from __future__ import annotations
@@ -53,7 +59,7 @@ GRACE_BLOCKS = 600
 LATE_BLOCKS = 1_800
 CHAIN_TIMEOUT_SECONDS = 300.0
 RAO_PER_ALPHA = 10**9
-EXIT_OK, EXIT_ALERT, EXIT_UNREAD = 0, 1, 2
+EXIT_OK, EXIT_ALERT, EXIT_UNREAD, EXIT_MISCONFIGURED = 0, 1, 2, 64
 
 # The hash of a batch's call, composed from its transfers: ``(coldkey, alpha-rao)`` each.
 Composer = Callable[[Sequence[tuple[str, int]]], Awaitable[str]]
@@ -70,7 +76,8 @@ class Watch:
 
     @property
     def code(self) -> int:
-        return EXIT_UNREAD if self.unread else EXIT_ALERT if self.alerts else EXIT_OK
+        # Something found wrong is said first; what could not be read is listed with it.
+        return EXIT_ALERT if self.alerts else EXIT_UNREAD if self.unread else EXIT_OK
 
     def to_dict(self) -> dict:
         return {"ok": self.code == EXIT_OK, "code": self.code, "head": self.head,
@@ -106,10 +113,17 @@ def _transfers(batch: Mapping) -> list[tuple[str, int]] | None:
     return transfers or None
 
 
-def check_proxies(proxies: Sequence[Mapping], *, payer: str, min_delay: int) -> tuple[list[str], list[str]]:
+def check_proxies(proxies: Sequence[Mapping], *, payer: str | None, min_delay: int) -> tuple[list[str], list[str]]:
     """(alerts, notes) on the collector's proxies: the payer's one ``Transfer`` proxy with at least
-    ``min_delay``, and nothing else."""
+    ``min_delay``, and nothing else; with no payer, nothing at all."""
     alerts, notes = [], []
+    if payer is None:
+        alerts += [f"the collector's coldkey has a proxy, and this watch knows no payer yet: {p.get('delegate')} "
+                   f"({p.get('proxy_type')}, delay {p.get('delay')}). It may move stake; if it is the payer's, set "
+                   "the watch's payer; if it is not meant, remove it from the collector's coldkey" for p in proxies]
+        if not proxies:
+            notes.append("no payer is configured: the collector's coldkey holds no proxy")
+        return alerts, notes
     held = [p for p in proxies if p.get("delegate") == payer]
     for proxy in proxies:
         if proxy.get("delegate") != payer:
@@ -129,21 +143,34 @@ def check_proxies(proxies: Sequence[Mapping], *, payer: str, min_delay: int) -> 
     return alerts, notes
 
 
-async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequence[Mapping],
-                receipts: Mapping[str, Mapping], payer: str, collector_coldkey: str, compose: Composer,
-                min_delay: int = PAYER_DELAY_BLOCKS, grace_blocks: int = GRACE_BLOCKS,
+async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequence[Mapping] | None,
+                receipts: Mapping[str, Mapping] | None, payer: str | None, collector_coldkey: str,
+                compose: Composer, min_delay: int = PAYER_DELAY_BLOCKS, grace_blocks: int = GRACE_BLOCKS,
                 late_blocks: int = LATE_BLOCKS, max_open_rao: int | None = None) -> Watch:
     """What is wrong at finalized block ``head`` between the payer's ``announcements`` (``{"real",
-    "call_hash", "height"}``), the collector's ``proxies`` and the published ``receipts``."""
+    "call_hash", "height"}``), the collector's ``proxies`` and the published ``receipts``. ``proxies``
+    or ``receipts`` None: they could not be read, and what does not need them is still checked."""
     watch = Watch(head=head, announcements=len(announcements))
-    watch.alerts, watch.notes = check_proxies(proxies, payer=payer, min_delay=min_delay)
-    published = published_announcements(receipts)
+    if proxies is not None:
+        watch.alerts, watch.notes = check_proxies(proxies, payer=payer, min_delay=min_delay)
+    published = None if receipts is None else published_announcements(receipts)
+    # The delay an announcement waits: its published one, else the payer's proxy's, else the least allowed.
+    held = [p.get("delay") for p in proxies or () if p.get("delegate") == payer]
+    proxy_delay = held[0] if len(held) == 1 and isinstance(held[0], int) and not isinstance(held[0], bool) \
+        and held[0] >= min_delay else min_delay
     for announcement in announcements:
         call_hash = str(announcement.get("call_hash") or "").lower()
         height = int(announcement.get("height") or 0)
         age, name = head - height, f"announcement {call_hash} (block {announcement.get('height')})"
         if announcement.get("real") != collector_coldkey:
             watch.alerts.append(f"{name} is for {announcement.get('real')}, not the collector's coldkey")
+            continue
+        if published is None:
+            if head >= height + proxy_delay + late_blocks:
+                watch.alerts.append(f"{name}: executable since block {height + proxy_delay} and still standing: the "
+                                    "payer's passes are not running, and any account may execute it")
+            else:
+                watch.notes.append(f"{name} stands, unchecked: the receipts could not be read")
             continue
         batches = published.get(call_hash) or []
         if not batches:
@@ -179,7 +206,7 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
             continue
         watch.open_rao += sum(amount for _, amount in transfers)
         delay = (batch.get("announcement") or {}).get("delay")
-        delay = delay if isinstance(delay, int) and not isinstance(delay, bool) else min_delay
+        delay = delay if isinstance(delay, int) and not isinstance(delay, bool) else proxy_delay
         if batch.get("state") in PAID:
             watch.notes.append(f"{label}: shown paid, and its announcement still stands")
         elif head >= height + delay + late_blocks:
@@ -211,55 +238,71 @@ def batch_composer(subtensor, *, netuid: int, collector_hotkey: str) -> Composer
     return compose
 
 
-async def watch(*, base_url: str, chain, compose: Composer, payer: str, collector_coldkey: str,
+async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | None, collector_coldkey: str,
                 fetch=fetch_json, min_delay: int = PAYER_DELAY_BLOCKS, grace_blocks: int = GRACE_BLOCKS,
                 late_blocks: int = LATE_BLOCKS, max_open_rao: int | None = None,
                 timeout: float = CHAIN_TIMEOUT_SECONDS) -> Watch:
-    """One look: the receipts at ``base_url``, the chain through ``chain`` (``finalized_block``,
-    ``payer_announcements``, ``collector_proxies``, as ``SubtensorPayoutChain`` reads them)."""
+    """One look: the receipts at ``base_url`` (none given: not read), the chain through ``chain``
+    (``finalized_block``, ``collector_proxies``, ``payer_announcements``, as ``SubtensorPayoutChain``
+    reads them; the payer's announcements only with a ``payer``). Each read stands alone, within
+    ``timeout`` seconds for all of the chain's."""
     unread: list[str] = []
     index, receipts = None, None
-    try:
-        index, receipts = read_public(base_url, fetch=fetch)
-    except Exception as exc:  # noqa: BLE001 - any failure to read is reported, never silent
-        unread.append(f"the published receipts could not be read at {base_url}: {type(exc).__name__}: {exc}")
+    if base_url:
+        try:
+            index, receipts = read_public(base_url, fetch=fetch)
+        except Exception as exc:  # noqa: BLE001 - any failure to read is reported, never silent
+            unread.append(f"the published receipts could not be read at {base_url}: {type(exc).__name__}: {exc}")
+    deadline = asyncio.get_running_loop().time() + timeout
 
-    async def read_chain():
-        head = await chain.finalized_block()
-        return head, await chain.payer_announcements(head), await chain.collector_proxies(head)
+    async def read(what: str, coro):
+        try:
+            return await asyncio.wait_for(coro, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+        except Exception as exc:  # noqa: BLE001
+            unread.append(f"the chain could not be read ({what}): {type(exc).__name__}: {exc}")
+            return None
 
-    try:
-        head, announcements, proxies = await asyncio.wait_for(read_chain(), timeout=timeout)
-    except Exception as exc:  # noqa: BLE001
-        result = Watch(unread=[*unread, f"the chain could not be read: {type(exc).__name__}: {exc}"])
-        return result
-    if receipts is None:
-        result = Watch(head=head, announcements=len(announcements), unread=unread)
-        result.alerts, result.notes = check_proxies(proxies, payer=payer, min_delay=min_delay)
-        result.notes += [f"announcement {a.get('call_hash')} (block {a.get('height')}) stands, unchecked"
-                         for a in announcements]
-        return result
+    head = await read("its finalized head", chain.finalized_block())
+    if head is None:
+        return Watch(unread=unread)
+    proxies = await read("the collector's proxies", chain.collector_proxies(head))
+    announcements = (await read("the payer's announcements", chain.payer_announcements(head)) if payer else []) or []
     result = await check(head=head, announcements=announcements, proxies=proxies, receipts=receipts, payer=payer,
                          collector_coldkey=collector_coldkey, compose=compose, min_delay=min_delay,
                          grace_blocks=grace_blocks, late_blocks=late_blocks, max_open_rao=max_open_rao)
     result.unread = unread + result.unread
-    verdict = await verify(index, receipts)
-    result.alerts += [f"receipts: {problem}" for problem in verdict.problems]
+    if receipts is not None:
+        verdict = await verify(index, receipts)
+        result.alerts += [f"receipts: {problem}" for problem in verdict.problems]
     return result
 
 
+class ConfigurationError(Exception):
+    """The command's arguments do not let the watch run (exit 64)."""
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):  # argparse would exit 2, which says "could not read"
+        raise ConfigurationError(message)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m reliquary.ledger.watch", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--payer", required=True, help="the payer's address (SS58)")
+    parser = _Parser(prog="python -m reliquary.ledger.watch", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--payer", default=None,
+                        help="the payer's address (SS58); none: only the collector's proxies are read, and any is an "
+                             "alert")
     parser.add_argument("--collector-coldkey", required=True, help="the collector's coldkey (SS58)")
     parser.add_argument("--collector-hotkey", required=True, help="the collector's hotkey (SS58)")
-    parser.add_argument("--base-url", required=True, help="the public address of the receipts")
+    parser.add_argument("--base-url", default=None,
+                        help="the public address of the receipts (required with --payer)")
     parser.add_argument("--network", default="finney", help="the node to read (default: finney)")
     parser.add_argument("--netuid", type=int, default=81)
     parser.add_argument("--min-delay", type=int, default=PAYER_DELAY_BLOCKS)
     parser.add_argument("--grace-blocks", type=int, default=GRACE_BLOCKS)
     parser.add_argument("--late-blocks", type=int, default=LATE_BLOCKS)
-    parser.add_argument("--max-open", type=float, default=None, help="alpha open at once above which to alert")
+    parser.add_argument("--max-open", type=float, default=None,
+                        help="alpha announced and open at once above which to alert: the payer service's MAX_OPEN "
+                             "(required with --payer)")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     return parser
 
@@ -297,17 +340,38 @@ def render(result: Watch) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None, *, run=_run) -> int:
+def _configuration(args) -> None:
+    """Refuse what would let the watch run blind: a payer watched with no receipts or no ceiling."""
     from reliquary.constants import is_ss58_account
 
-    args = _parser().parse_args(argv)
-    for name in ("payer", "collector_coldkey", "collector_hotkey"):
+    names = ("payer", "collector_coldkey", "collector_hotkey") if args.payer is not None else \
+        ("collector_coldkey", "collector_hotkey")
+    for name in names:
         if not is_ss58_account(getattr(args, name)):
-            print(f"--{name.replace('_', '-')} is not an SS58 address", file=sys.stderr)
-            return 64
-    if len({args.payer, args.collector_coldkey, args.collector_hotkey}) != 3:
-        print("--payer, --collector-coldkey and --collector-hotkey are three different accounts", file=sys.stderr)
-        return 64
+            raise ConfigurationError(f"--{name.replace('_', '-')} is not an SS58 address")
+    if len({getattr(args, name) for name in names}) != len(names):
+        raise ConfigurationError(f"{', '.join('--' + n.replace('_', '-') for n in names)} are different accounts")
+    if args.payer is not None:
+        if not args.base_url:
+            raise ConfigurationError("--base-url is required with --payer: its announcements are checked against "
+                                     "the published receipts")
+        if args.max_open is None or not args.max_open > 0:
+            raise ConfigurationError("--max-open is required with --payer, above 0: the payer service's MAX_OPEN, "
+                                     "or a published announcement of any amount raises no alert")
+
+
+def main(argv: Sequence[str] | None = None, *, run=_run) -> int:
+    as_json = "--json" in (sys.argv[1:] if argv is None else argv)
+    try:
+        args = _parser().parse_args(argv)
+        _configuration(args)
+    except ConfigurationError as exc:
+        print(f"the watch is not configured to run: {exc}", file=sys.stderr)
+        if as_json:  # the report says what is wrong in the issue, not just that nothing was printed
+            print(json.dumps({"ok": False, "code": EXIT_MISCONFIGURED, "head": None, "announcements": 0,
+                              "open_alpha": 0, "alerts": [f"the watch is not configured to run: {exc}"],
+                              "unread": [], "notes": []}, indent=2, sort_keys=True), flush=True)
+        return EXIT_MISCONFIGURED
     result = asyncio.run(run(args))
     print(json.dumps(result.to_dict(), indent=2, sort_keys=True) if args.json else render(result), flush=True)
     return result.code

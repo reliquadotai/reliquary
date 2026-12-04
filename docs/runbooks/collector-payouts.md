@@ -164,14 +164,16 @@ A journal lost with no backup is not replaced by a new one: `journal-init` refus
 
 ## The announcement watch
 
-Every payout of a payer with a delay stands on the chain for at least 7,200 blocks, as a hash in `Proxy.Announcements`, before anyone can execute it. The watch (`reliquary/ledger/watch.py`) looks at it from outside the payer's host and the control host, every hour, with no credential, and says when what is announced is not what was published. Turn it on before the collector's coldkey adds the payer's proxy.
+Every payout of a payer with a delay stands on the chain for at least 7,200 blocks, as a hash in `Proxy.Announcements`, before anyone can execute it. The watch (`reliquary/ledger/watch.py`) looks at it from outside the payer's host and the control host, every hour, with no credential, and says when what is announced is not what was published. It runs from the day it is merged, before there is a payer.
 
 ```bash
-python -m reliquary.ledger.watch --payer <payer> --collector-coldkey <collector coldkey> \
-    --collector-hotkey <collector hotkey> --base-url <public receipts address> [--max-open <alpha>] [--json]
+python -m reliquary.ledger.watch --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> \
+    [--payer <payer> --base-url <public receipts address> --max-open <alpha>] [--json]
 ```
 
-It reads, at the finalized head of a public node, the payer's announcements and the collector's proxies, and the public receipts and their index. It recomposes each published batch's call from its transfers, with the node's metadata, as the ledger composes it. Exit 0 when nothing is wrong, 1 on an alert, 2 when it could not read the chain or the receipts: a watch that cannot see says so.
+It reads, at the finalized head of a public node, the collector's proxies; with a payer, also the payer's announcements, and the public receipts and their index. It recomposes each published batch's call from its transfers, with the node's metadata, as the ledger composes it. Each read stands alone: when the payer's announcements or the receipts cannot be read, the collector's proxies are still checked, and an announcement for another account stays an alert. Exit 0 when nothing is wrong; 1 on an alert, whatever else could not be read; 2 when nothing read is wrong but something could not be read: a watch that cannot see says so; 64 when it is not configured to run.
+
+**With no payer** (no `--payer`), any proxy of the collector's coldkey is an alert, the payer's own included: nothing should hold one yet. **With a payer**, `--base-url` and `--max-open` are required: without the receipts there is nothing to check an announcement against, and without the ceiling a published announcement of any amount raises no alert. `--max-open` is the payer service's `MAX_OPEN` (twice its `MAX_PER_DAY` by default).
 
 An alert is:
 
@@ -179,11 +181,20 @@ An alert is:
 - an announcement whose published transfers do not compose to its hash: what would be executed is not what was published;
 - an announcement for another account than the collector's coldkey;
 - an announcement still standing 1,800 blocks after its delay: the day's passes did not execute it, and any account may;
-- more alpha announced and open at once than `--max-open`, when set;
-- any proxy of the collector's coldkey other than the payer's one `Transfer` proxy with at least 7,200 blocks of delay;
+- more alpha announced and open at once than `--max-open`;
+- any proxy of the collector's coldkey other than the payer's one `Transfer` proxy with at least 7,200 blocks of delay, and with no payer configured, any proxy at all;
 - a receipt that does not add up (`reliquary.ledger.verify`, without the chain).
 
-**Where it runs.** `.github/workflows/payout-watch.yml`, hourly at minute 23, on GitHub's runners. It needs no secret: a public node, the public receipts, and the workflow's own token to write issues. It stays off, every run skipped, until two repository variables are set: `PAYOUT_WATCH_PAYER` (once the payer holds TAO: an account that does not exist yet cannot be read) and `PAYOUT_WATCH_RECEIPTS_URL` (once the receipts' index is published). `PAYOUT_WATCH_MAX_OPEN` is optional. The collector's addresses are the pinned constants.
+**Where it runs.** `.github/workflows/payout-watch.yml`, hourly at minute 23, on GitHub's runners, only in this repository (not in a fork). It needs no secret: a public node, the public receipts, and the workflow's own token to write issues. The collector's addresses are the pinned constants. Its actions are pinned by commit, and its dependencies by hash (`scripts/payout_watch_requirements.txt`, installed with `--require-hashes --no-deps --only-binary :all:`); it runs from the checkout with no build step: what reports "clear" is what was reviewed. A new `bittensor` in `pyproject.toml` needs that file regenerated (the command is in its header; a unit test checks the two agree).
+
+With no repository variable set it runs with no payer. Once the payer exists, three variables are set together, in this order of events:
+
+1. the payer's key holds TAO (an account that does not exist cannot be read);
+2. the receipts' index is published (`publish --execute`);
+3. `PAYOUT_WATCH_PAYER`, `PAYOUT_WATCH_RECEIPTS_URL` and `PAYOUT_WATCH_MAX_OPEN` are set (Settings > Secrets and variables > Actions > Variables), then the watch is run once by hand (`gh workflow run payout-watch.yml`) and reads clear;
+4. the collector's coldkey adds the payer's proxy.
+
+The payer set without the other two is refused: the run fails with "MISCONFIGURED" in the issue. A proxy added before step 3 is an alert, as any proxy is with no payer.
 
 **Where the alert goes.** One open issue labelled `payout-watch` (`scripts/payout_watch_report.py`): opened at the first alert, commented when what it says changes, and once with "Clear" when nothing is wrong again; a person closes it. While something is wrong every run fails, and GitHub notifies as for any failed run. Who receives it is GitHub's notification settings: the repository's watchers, and for a scheduled run the account that last changed its schedule. The subnet owner decides who must watch; a chat webhook would need a secret, and is not set up.
 
@@ -193,7 +204,7 @@ An alert is:
 
 - It checks that what is announced is what is published, not that the published plan is right: the obligations, rates and miners behind a batch are the J+2 rules', checked by whoever recomputes them from the public archives.
 - It reads one node. A node that hides an announcement hides it from the watch.
-- It runs when GitHub runs it. A schedule can be late by minutes, sometimes more; the delay leaves about 23 runs before an announcement can be executed. A second workflow, `.github/workflows/payout-watch-heartbeat.yml` (`scripts/payout_watch_heartbeat.py`), reports in the same issue when the watch has not finished a run for three hours: disabled by hand, stopped by GitHub, or stuck. When GitHub Actions does not run at all, both are silent. Proposed, not built: the payer's pass would refuse to announce when the watch's last run, read from GitHub's public API with no token, is older than a few hours; that way, no watch means no new announcement.
+- It runs when GitHub runs it. A schedule can be late by minutes, sometimes more; the delay leaves about 23 runs before an announcement can be executed. A second workflow, `.github/workflows/payout-watch-heartbeat.yml` (`scripts/payout_watch_heartbeat.py`), reports in the same issue when the watch has not finished a run for three hours: disabled by hand, stopped by GitHub, or stuck. Run the watch once by hand right after the merge, or the heartbeat's first look may find no run yet. When GitHub Actions does not run at all, both are silent. Proposed, not built: the payer's pass would refuse to announce when the watch's last run, read from GitHub's public API with no token, is older than a few hours; that way, no watch means no new announcement.
 - It does not watch the collector's coldkey itself: a transfer or a burn signed with it directly, or a change of its proxies between two runs that is undone before the next.
 - It does not watch the payer's TAO, nor the signing service's ceilings.
 - It lives in this repository: whoever can change the payer's code can change the watch.
