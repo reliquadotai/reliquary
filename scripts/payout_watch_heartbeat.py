@@ -121,9 +121,10 @@ def heartbeat(runs: list[dict], now: datetime, jobs_of: Callable[[int], list[dic
             f"payer {seen['payer'] or 'none'}{after}"]}
     last, _, run = fresh or newest or (None, None, None)
     since = f"since {last}" if last is not None else "in any finished run on record"
-    if fresh is None and last is not None and now - _when(run["createdAt"]) > max_age:
-        since += (f" (that observation is a re-run of a run created at {run['createdAt']}: a re-run keeps its run's "
-                  "creation time and commit, and renews nothing)")
+    # An observation in the window that does not count: its run was created before it (an old run re-run).
+    if fresh is None and last is not None and now - _when(last) <= max_age < now - _when(run["createdAt"]):
+        since += (f" (that observation's run was created at {run['createdAt']}, outside the window: a re-run keeps "
+                  "its run's creation time and commit, and renews nothing)")
     return 2, {"head": None, "unread": [
         f"the announcement watch on {BRANCH} has not observed the chain completely and written its report {since}: "
         "nothing is watching the payer's announcements. Its runs since then failed before that (checkout, install, a "

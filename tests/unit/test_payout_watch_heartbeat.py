@@ -204,7 +204,7 @@ def test_a_re_run_of_an_old_run_is_placed_when_it_ended_and_renews_nothing():
     rerun = run("2026-12-04T11:23:00Z", ended="2026-12-06T11:39:00Z")
     code, result = beat([rerun, run("2026-12-06T07:00:00Z")])
     assert code == 2 and "since 2026-12-06T11:39:00Z" in result["unread"][0]
-    assert "a re-run of a run created at 2026-12-04T11:23:00Z" in result["unread"][0]
+    assert "run was created at 2026-12-04T11:23:00Z, outside the window" in result["unread"][0]
     # Nor is it a miss: a run created within the window, before it ended, still counts.
     code, result = beat([rerun, run("2026-12-06T11:00:00Z")])
     assert code == 0 and "last observed at 2026-12-06T11:02:00Z" in result["notes"][0]
@@ -225,6 +225,10 @@ def test_an_observed_step_dated_outside_the_window_does_not_count_whatever_its_r
     # Both inside the window, as the payout pass's guard requires: the run's creation and its Observed step's end.
     odd = run("2026-12-06T11:00:00Z", ended="2026-12-05T11:00:00Z")
     assert beat([odd])[0] == 2
+    # An observation merely old says when it was, and nothing of a re-run: its run was created before it, as always.
+    code, result = beat([run("2026-12-06T07:00:00Z")])
+    assert code == 2 and "since 2026-12-06T07:02:00Z: nothing" in result["unread"][0]
+    assert "outside the window" not in result["unread"][0]
 
 
 def test_past_the_window_it_stops_reading_once_it_has_an_observation_to_name():
@@ -240,7 +244,7 @@ def test_past_the_window_it_stops_reading_once_it_has_an_observation_to_name():
 
     code, result = hb.heartbeat(runs, NOW, reading)
     assert code == 2 and read == [rerun["databaseId"]]
-    assert "since 2026-12-06T11:39:00Z (that observation is a re-run" in result["unread"][0]
+    assert "since 2026-12-06T11:39:00Z (that observation's run was created at" in result["unread"][0]
 
 
 def test_the_newest_observation_counts_whatever_the_order():
