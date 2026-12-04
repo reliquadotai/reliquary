@@ -161,6 +161,7 @@ async def _vector(tasks, *, fixed, share=0.10, hotkeys=("alice",), tiers=(), pay
     with ExitStack() as stack:
         stack.enter_context(patch.object(C, "UID_BURN", None))
         stack.enter_context(patch.object(C, "PAYOUT_HOTKEY", payout))
+        stack.enter_context(patch.object(C, "PAYOUT_COLDKEY", "collector-cold"))
         stack.enter_context(patch.object(C, "PAYOUT_TIERS", tiers))
         stack.enter_context(patch("reliquary.validator.weight_only.chain.get_metagraph",
                                   new=AsyncMock(return_value=meta)))
@@ -209,6 +210,7 @@ async def _submitted(monkeypatch, *, activation, epoch=1_000, payout=None, tiers
     monkeypatch.setattr(C, "FIXED_SHARE_ACTIVATION_BLOCK", activation)
     monkeypatch.setattr(C, "UID_BURN", None)
     monkeypatch.setattr(C, "PAYOUT_HOTKEY", payout)
+    monkeypatch.setattr(C, "PAYOUT_COLDKEY", "collector-cold")
     monkeypatch.setattr(C, "PAYOUT_TIERS", tiers)
     monkeypatch.setattr(wov_mod.storage, "list_task_ids", AsyncMock(return_value=[]))
     monkeypatch.setattr(wov_mod, "read_registry", AsyncMock(return_value=(declared, "etag")))
