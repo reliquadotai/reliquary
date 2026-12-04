@@ -21,24 +21,30 @@ and before every pass: a pass stops while an executed receipt that paid is not
 listed).
 
 And it lists every announcement a receipt shows on the chain, by its call's
-hash and the block it landed in, with the finalized block the publisher wrote
-that line at (``listed_block``). A pass executes an announced batch only when
-the index shows its announcement listed less than ``PUBLICATION_GRACE_BLOCKS``
-after it landed (``published_announcements``, read before every pass): what
-the batch pays could then be read by anyone for nearly all the time it stood.
+hash and the block it landed in, with its proof (``listed_block``): a
+finalized block the publisher read once the receipt and this line were both
+in the bucket. A pass executes an announced batch only when the index shows
+its announcement with a proof less than ``PUBLICATION_GRACE_BLOCKS`` after it
+landed (``published_announcements``, read before every pass): what the batch
+pays could then be read by anyone for nearly all the time it stood. A line is
+first written with no proof; the proof is written by a second
+compare-and-swap, after the receipt and the line were read back
+(``publish``). With no proof, or a late one, the announcement is never
+executed. A proof once recorded is never replaced.
 
 So a receipt is never published late for an announcement that still stands
 (``publish``). A receipt shows the transfers of every announced batch it
 lists, and of every announcement its pass found standing: whoever reads them
 can compose the call and execute it once it is past its delay. Before it
 writes a receipt that shows any announced call, the publisher reads the chain
-at its finalized head. While the payer holds, for the collector, an
-announcement of one of those calls that no index line lists and that landed
-``PUBLICATION_GRACE_BLOCKS`` blocks ago or more, the receipt is held, as it is
-when the chain cannot be read: its transfers stay on this machine until that
-announcement has left the chain. ``listed_block`` is the publisher's own
-word. The independent check is the announcement watch, which alerts on an
-announcement no published receipt names once the same blocks have passed.
+at its finalized head, for that receipt, then. While the payer holds, for the
+collector, an announcement of one of those calls that no index line lists and
+that landed ``PUBLICATION_GRACE_BLOCKS`` blocks ago or more, the receipt is
+held, as it is when the chain cannot be read: its transfers stay on this
+machine until that announcement has left the chain. ``listed_block`` is the
+publisher's own word. The independent check is the announcement watch, which
+alerts on an announcement no published receipt names once the same blocks
+have passed.
 """
 
 from __future__ import annotations
@@ -122,8 +128,9 @@ def index_entry(receipt: Mapping, key: str, *, listed_block: int | None = None) 
     """A receipt's line in the index: what it paid and burned (every receipt
     totals both kinds of batch it lists), the hashes of its batches that
     landed, and the announcements it shows on the chain. ``listed_block``:
-    the finalized block the publisher read before it wrote this line, kept
-    beside each announcement; None when it read none."""
+    each announcement's proof, a finalized block read once the receipt and
+    this line were in the bucket (``publish`` writes the line without, then
+    the proof); None: no proof."""
     paid, burned = receipt.get("paid") or {}, receipt.get("burned") or {}
     return {"key": key, "schema": receipt.get("schema"), "kind": RECEIPT_KINDS.get(receipt.get("schema")),
             "pass_day": receipt.get("pass_day"), "as_of": receipt.get("as_of"), "rao": paid.get("rao"),
@@ -184,11 +191,52 @@ def index_announcements(index: Mapping) -> set[tuple[str, int]]:
     return found
 
 
+def proven(listed: Mapping) -> bool:
+    """Whether an index line's announcement holds a proof: a finalized block,
+    not before the announcement's own, read once its receipt and its line
+    were in the bucket. In time or late, it is never replaced."""
+    block, at = listed.get("announced_block"), listed.get("listed_block")
+    return type(block) is int and type(at) is int and at >= block
+
+
+def unproven(index: Mapping, key: str) -> list[dict]:
+    """The announcements the line ``key`` of an index lists with no proof."""
+    return [dict(listed) for entry in index.get("receipts", []) if entry.get("key") == key
+            for listed in entry.get("announced_batches") or []
+            if isinstance(listed, Mapping) and isinstance(listed.get("call_hash"), str)
+            and type(listed.get("announced_block")) is int and not proven(listed)]
+
+
+def prove_index(index: Mapping, heads: Mapping[str, int]) -> tuple[dict, list[dict]]:
+    """``index`` with, in each line whose key is in ``heads``, that finalized
+    block written as the proof of every announcement that holds none; and
+    what was written, as ``{"key", "call_hash", "announced_block",
+    "listed_block"}``. A proof already there is kept, whoever recorded it and
+    whatever the block read now. A block before the announcement's own (a
+    node behind) proves nothing and is not written."""
+    rows, written = [], []
+    for entry in index.get("receipts", []):
+        head = heads.get(entry.get("key"))
+        if head is not None:
+            announced = []
+            for listed in entry.get("announced_batches") or []:
+                if isinstance(listed, Mapping) and isinstance(listed.get("call_hash"), str) \
+                        and type(listed.get("announced_block")) is int and not proven(listed) \
+                        and int(head) >= listed["announced_block"]:
+                    listed = {**listed, "listed_block": int(head)}
+                    written.append({"key": entry["key"], **listed})
+                announced.append(listed)
+            entry = {**entry, "announced_batches": announced}
+        rows.append(entry)
+    return {**index, "receipts": rows}, written
+
+
 def listed_in_time(index: Mapping, *, grace: int = PUBLICATION_GRACE_BLOCKS) -> set[tuple[str, int]]:
     """The announcements an index shows listed while they were young: (call
-    hash, block) of each one that some line lists with a ``listed_block``
-    less than ``grace`` blocks after the announcement's own. A line with no
-    ``listed_block``, or one before the announcement's block, shows nothing."""
+    hash, block) of each one that some line lists with a proof
+    (``listed_block``) less than ``grace`` blocks after the announcement's
+    own. A line with no proof, or one before the announcement's block, shows
+    nothing."""
     found: set[tuple[str, int]] = set()
     for entry in index.get("receipts", []):
         for listed in entry.get("announced_batches") or []:
@@ -261,15 +309,27 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     ``skipped`` (not a receipt). Another receipt under the same key raises
     ``ReceiptError``.
 
-    ``view``: the chain, read before a receipt that shows an announced call
-    is written (``StandingView``). The receipt is ``held``, not written and
-    not indexed, while the payer holds an announcement of one of those calls
+    ``view``: the chain (``StandingView``), read again for each receipt that
+    shows an announced call, just before it is written: one read is never
+    used for two receipts. The receipt is ``held``, not written and not
+    indexed, while the payer holds an announcement of one of those calls
     that no index line lists, ``PUBLICATION_GRACE_BLOCKS`` blocks or more
     after it landed (``late_announcements``), and whenever the chain is not
     read (no ``view``, or it fails): published then, its transfers would let
     anyone execute a batch nobody could read while it stood. It is published
     by a later call, once that announcement has left the chain. A receipt
-    whose bytes are already in the bucket is never held: it is public."""
+    whose bytes are already in the bucket is never held: it is public.
+
+    The proof of an announcement's line (``listed_block``) is read after the
+    fact. Lines are written with none; the index is read back, and each
+    receipt this call wrote; only then is the finalized head read, and
+    written as the proof of this call's lines that hold none, by a second
+    compare-and-swap that keeps every proof already recorded. A result says
+    what became of it (``proof``): ``in_time``, ``late`` (the head read was
+    ``PUBLICATION_GRACE_BLOCKS`` blocks or more after the announcement: the
+    receipt is public, and a pass removes the announcement) or ``missing``
+    (the chain was not read, or the receipt or its line was not read back:
+    a later call records it, in time or not)."""
     from botocore.exceptions import ClientError
 
     from reliquary.infrastructure import storage
@@ -301,31 +361,32 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     if not planned:
         return results
     written: list[dict] = []
-    views: dict = {}
+    # This call's receipts that are in the bucket, by key: (the receipt, its bytes if this call wrote them, its
+    # result).
+    public: dict[str, tuple[Mapping, bytes | None, dict]] = {}
 
     async def seen(receipt: Mapping) -> tuple[int | None, Sequence[Mapping], str | None]:
-        """(the finalized head, the announcements the receipt's payer holds there, None), read once per
-        payer; or (None, (), why it was not read)."""
-        who = (receipt.get("payer"), receipt.get("collector_coldkey"))
-        if who not in views:
-            if view is None:
-                views[who] = (None, (), "the chain was not read")
-            else:
-                try:
-                    head, standing = await view(receipt)
-                    views[who] = (int(head), list(standing), None)
-                except Exception as exc:  # noqa: BLE001 - what cannot be read is not published, and said
-                    views[who] = (None, (), f"the chain could not be read: {exc}")
-        return views[who]
+        """(the finalized head, the announcements the receipt's payer holds there, None), read now; or
+        (None, (), why it was not read)."""
+        if view is None:
+            return None, (), "the chain was not read"
+        try:
+            head, standing = await view(receipt)
+            return int(head), list(standing), None
+        except Exception as exc:  # noqa: BLE001 - what cannot be read is not published, and said
+            return None, (), f"the chain could not be read: {exc}"
 
-    async with storage.get_s3_client(**client_kwargs) as client:
+    async def read_current(client) -> tuple[dict | None, str | None]:
         try:
             response = await client.get_object(Bucket=bucket, Key=INDEX_KEY)
-            listed = index_announcements(json.loads(await response["Body"].read()))
+            return json.loads(await response["Body"].read()), response.get("ETag")
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code", "") not in _ABSENT:
                 raise
-            listed = set()
+            return None, None
+
+    async with storage.get_s3_client(**client_kwargs) as client:
+        listed = index_announcements((await read_current(client))[0] or {})
         for path, raw, receipt, key in planned:
             try:
                 response = await client.get_object(Bucket=bucket, Key=key)
@@ -336,13 +397,13 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
                 existing = None
             if existing is not None and existing != raw:
                 raise ReceiptError(f"{key} already holds another receipt")
-            # The chain is read before a receipt that shows an announced call is written, and before a line
-            # that lists an announcement for the first time: it says what still stands, and how old it is.
-            named = {(a["call_hash"], a["announced_block"]) for a in announced_batches(receipt)}
-            read = bool(shown_calls(receipt)) and (existing is None or not named <= listed)
-            head, standing, unread = await seen(receipt) if read else (None, (), None)
             if existing is None:
-                late = [unread] if unread else late_announcements(receipt, listed, head, standing) if read else []
+                late: list[str] = []
+                if shown_calls(receipt):
+                    # Read now, for this receipt: what still stands, and how old it is, a moment before its
+                    # transfers are public.
+                    head, standing, unread = await seen(receipt)
+                    late = [unread] if unread else late_announcements(receipt, listed, head, standing)
                 if late:
                     results.append({"path": str(path), "key": key, "bytes": len(raw), "action": "held",
                                     "detail": "; ".join(late) + ": a receipt that shows an announced call's "
@@ -351,22 +412,17 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
                     continue
                 await client.put_object(Bucket=bucket, Key=key, Body=raw, ContentType="application/json",
                                         IfNoneMatch="*")
-                action = "written"
-            else:
-                action = "already_published"
-            results.append({"path": str(path), "key": key, "bytes": len(raw), "action": action})
-            written.append(index_entry(receipt, key, listed_block=head))
-            listed |= named
+            result = {"path": str(path), "key": key, "bytes": len(raw),
+                      "action": "written" if existing is None else "already_published"}
+            results.append(result)
+            public[key] = (receipt, raw if existing is None else None, result)
+            written.append(index_entry(receipt, key))
+            listed |= {(a["call_hash"], a["announced_block"]) for a in announced_batches(receipt)}
         if not written:
             return results
+        # The lines, with no proof: a line already there is kept as it is, with the proofs it holds.
         for _ in range(INDEX_ATTEMPTS):
-            try:
-                response = await client.get_object(Bucket=bucket, Key=INDEX_KEY)
-                current, etag = json.loads(await response["Body"].read()), response.get("ETag")
-            except ClientError as exc:
-                if exc.response.get("Error", {}).get("Code", "") not in _ABSENT:
-                    raise
-                current, etag = None, None
+            current, etag = await read_current(client)
             body = json.dumps(merge_index(current, written), indent=1, sort_keys=True).encode()
             condition = {"IfNoneMatch": "*"} if etag is None else {"IfMatch": etag}
             try:
@@ -378,10 +434,74 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
                     raise
         else:
             raise ReceiptError(f"{INDEX_KEY} kept changing under the publisher; run it again")
+        # The proofs. What makes an announcement executable is a head read after its receipt and its line
+        # were both read back from the bucket: never the head read before the receipt was written.
+        current, etag = await read_current(client)
+        waiting = {key: unproven(current or {}, key) for key in public}
+        waiting = {key: lines for key, lines in waiting.items() if lines}
+        heads: dict[str, int] = {}
+        read: dict[tuple, tuple[int | None, str | None]] = {}
+        for key in sorted(waiting):
+            receipt, raw, result = public[key]
+            if raw is not None:
+                try:
+                    response = await client.get_object(Bucket=bucket, Key=key)
+                    back = await response["Body"].read()
+                except ClientError as exc:
+                    if exc.response.get("Error", {}).get("Code", "") not in _ABSENT:
+                        raise
+                    back = None
+                if back != raw:
+                    result.update({"proof": "missing", "detail": "the receipt was not read back from the bucket: "
+                                                                 "its announcements are listed with no proof"})
+                    continue
+            # One read per payer and collector, after every receipt and line it proves was read back.
+            who = (receipt.get("payer"), receipt.get("collector_coldkey"))
+            if who not in read:
+                head, _, unread = await seen(receipt)
+                read[who] = (head, unread)
+            head, unread = read[who]
+            if unread:
+                result.update({"proof": "missing", "detail": f"{unread}: its announcements are listed with no "
+                                                             "proof"})
+            else:
+                heads[key] = head
+        proved: list[dict] = []
+        for _ in range(INDEX_ATTEMPTS):
+            updated, proved = prove_index(current or {}, heads)
+            if not proved:
+                break
+            try:
+                await client.put_object(Bucket=bucket, Key=INDEX_KEY, ContentType="application/json",
+                                        Body=json.dumps(updated, indent=1, sort_keys=True).encode(), IfMatch=etag)
+                break
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code", "") not in _CONFLICT:
+                    raise
+            # Another publisher wrote meanwhile: its lines and its proofs are kept, and only what still
+            # holds no proof is written.
+            current, etag = await read_current(client)
+        else:
+            raise ReceiptError(f"{INDEX_KEY} kept changing under the publisher; run it again")
+        for key, head in heads.items():
+            result = public[key][2]
+            mine = [line for line in proved if line["key"] == key]
+            late = [line for line in mine if head - line["announced_block"] >= PUBLICATION_GRACE_BLOCKS]
+            if late:
+                result.update({"proof": "late", "listed_block": head,
+                               "detail": "; ".join(f"announcement {line['call_hash']} (block "
+                                                   f"{line['announced_block']}) was listed at finalized block "
+                                                   f"{head}, {head - line['announced_block']} blocks after it "
+                                                   "landed" for line in late)
+                                         + f": not within {PUBLICATION_GRACE_BLOCKS} blocks. It is never "
+                                           "executed: a pass removes it"})
+            elif mine:
+                result.update({"proof": "in_time", "listed_block": head})
     return results
 
 
 __all__ = ["INDEX_KEY", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "StandingView", "announced_batches",
            "index_announcements", "index_entry", "late_announcements", "listed_in_time", "local_paid_hashes",
-           "merge_index", "paid_hashes", "publish", "published_announcements", "published_batches",
-           "published_transfers", "read_index", "receipt_batches", "receipt_key", "shown_calls"]
+           "merge_index", "paid_hashes", "prove_index", "proven", "publish", "published_announcements",
+           "published_batches", "published_transfers", "read_index", "receipt_batches", "receipt_key", "shown_calls",
+           "unproven"]

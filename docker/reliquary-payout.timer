@@ -2,13 +2,14 @@
 #
 # Obligations are due at 12:00 UTC. An announcement lands a little after its pass began, so the next day's
 # first pass finds it a few blocks short of its delay and waits for them; the second pass executes what the
-# first one left, and announces nothing twice.
+# first one left, and announces nothing twice. It runs 450 blocks after the first: a receipt the first pass
+# did not publish can still be public within 600 blocks of its announcement.
 [Unit]
 Description=Reliquary collector payouts, twice a day after 12:00 UTC
 
 [Timer]
 OnCalendar=*-*-* 12:10:00 UTC
-OnCalendar=*-*-* 14:10:00 UTC
+OnCalendar=*-*-* 13:40:00 UTC
 # A pass missed while the machine was down runs when it is back.
 Persistent=true
 AccuracySec=1min

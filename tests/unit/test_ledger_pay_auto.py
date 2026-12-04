@@ -253,8 +253,14 @@ def test_ledger_publish_reads_the_chain_before_it_writes_and_says_what_it_holds(
                       **credentials})
         if not execute:
             return [{"action": "would_write", "path": "a", "key": "k/a.json"}]
-        return [{"action": "written", "path": "a", "key": "k/a.json"},
-                {"action": "held", "path": "b", "key": "k/b.json", "detail": "announcement 0xab still stands"}]
+        return [{"action": "written", "path": "a", "key": "k/a.json", "proof": "in_time", "listed_block": 9},
+                {"action": "held", "path": "b", "key": "k/b.json", "detail": "announcement 0xab still stands"},
+                {"action": "written", "path": "c", "key": "k/c.json", "proof": "late", "listed_block": 700,
+                 "detail": "announcement 0xcd was listed late"},
+                {"action": "already_published", "path": "d", "key": "k/d.json", "proof": "missing",
+                 "detail": "the chain was not read"},
+                {"action": "already_published", "path": "e", "key": "k/e.json"},
+                {"action": "skipped", "path": "f.json", "detail": "not a receipt"}]
 
     monkeypatch.setattr("reliquary.ledger.receipts.publish", publish)
     monkeypatch.setattr(cli, "_standing_view", lambda network: ("the chain", network))
@@ -266,7 +272,11 @@ def test_ledger_publish_reads_the_chain_before_it_writes_and_says_what_it_holds(
     assert asked == [{"paths": ["a.json", "b.json"], "execute": True, "bucket": None,
                       "view": ("the chain", "wss://a.node")}]
     lines = [" ".join(line.split()) for line in result.output.splitlines()]
-    assert lines == ["written k/a.json", "held k/b.json: announcement 0xab still stands"]
+    # What was held, and each proof that makes nothing executable, is said with its reason.
+    assert lines == ["written k/a.json (proof in_time)", "held k/b.json: announcement 0xab still stands",
+                     "written k/c.json (proof late): announcement 0xcd was listed late",
+                     "already_published k/d.json (proof missing): the chain was not read",
+                     "already_published k/e.json", "skipped f.json"]
     # By default the public network's finalized head is read. A dry run reads no chain.
     CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path), "--execute"])
     dry = CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path)])
@@ -337,3 +347,17 @@ def test_the_receipts_of_a_folder_are_published_with_the_chain_read_first_and_th
     assert cli._publish_receipts(tmp_path, "payouts-public", {"access_key_id": "id"}, network="archive") == (
         2, ["b2.json", "c.json"])
     assert asked == [(["a.json", "b.json"], True, "payouts-public", ("the chain", "archive"), {"access_key_id": "id"})]
+
+
+def test_the_timers_second_pass_runs_while_the_firsts_announcements_can_still_be_listed_in_time():
+    import re
+
+    from reliquary.ledger.payout import PUBLICATION_GRACE_BLOCKS
+
+    timer = (Path(__file__).resolve().parents[2] / "docker" / "reliquary-payout.timer").read_text()
+    passes = [int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+              for hours, minutes, seconds in re.findall(r"^OnCalendar=\*-\*-\* (\d\d):(\d\d):(\d\d) UTC$", timer, re.M)]
+    assert passes == [12 * 3600 + 10 * 60, 13 * 3600 + 40 * 60]
+    # An announcement the first pass left with no published receipt is 450 blocks old at most when the second
+    # begins: it has 150 blocks left to publish one and read its proof.
+    assert (passes[1] - passes[0]) // 12 == 450 and PUBLICATION_GRACE_BLOCKS - 450 == 150
