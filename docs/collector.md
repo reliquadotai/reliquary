@@ -68,19 +68,20 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 |---|---|---|
 | Routing the unpaid share | every validator's weight setter, in the same epoch | no |
 | What is owed | computed from the settled period archives (`reliquary ledger report`) | no |
-| Paying | a payer account that holds one `Transfer` proxy on the collector's coldkey, with a delay of at least 7,200 blocks (about 24 hours) | today a person confirms each pass; the pass that runs alone is in review (#653, #658) |
-| Receipts | published after each pass (`reliquary ledger publish`) | today a person runs it; in review with the pass that runs alone |
-| Watching the announcements | a scheduled check outside the payer's machine | no; in review (#659) |
+| Paying | a payer account that holds one `Transfer` proxy on the collector's coldkey, with a delay of at least 7,200 blocks (about 24 hours). Its key sits behind a signing service that signs announced batches only, within ceilings per batch, per day and open at once | no: a pass on a timer (`reliquary ledger pay-auto`; 12:10 and 13:40 UTC in the repository's unit, `docker/reliquary-payout.timer`) announces what is due and executes what is past its delay. A plan above the amount the pass may announce alone waits for a person |
+| Receipts | published by the same pass (`reliquary ledger publish`). A batch is executed only when its receipt was public within 600 blocks of its announcement; past that, the pass removes the announcement and announces again | no |
+| Watching the announcements | an hourly check outside the payer's machine (`.github/workflows/payout-watch.yml`): the proxies of the collector's coldkey, the payer's announcements against the published receipts, and each announced batch against a plan it recomputes from the period archives. A second workflow reports when the watch has stopped observing | no |
 | Rejecting a batch | the collector's coldkey, during the delay | yes, and only to stop something |
 | Burning the surplus | the collector's coldkey | yes: the one signature of the loop |
 
 ## State
 
-Updated with each step. On 2026-12-04, at block 9,648,627:
+Updated with each step. On 2026-12-04 (UTC), at block 9,651,206:
 
-- **Routing**: released in commit `579f9d2`. 1 % from block 9,649,458, 100 % from block 9,649,819.
-- **Orders on the collector rail**: none. Nothing is owed, and no two-day count is running: it starts with the first work period of the first order created on the rail.
-- **Payer**: none. No account holds a proxy on the collector's coldkey, so only the hardware wallet can move its stake.
+- **Routing**: released in commit `579f9d2`, and both tiers are in effect (1 % from block 9,649,458, 100 % from block 9,649,819). `MinerBurned(81)` is 0.3 %, from 92.8 % at block 9,648,594, and the collector's hotkey holds 214.2 alpha.
+- **Orders on the collector rail**: none. The admin can declare one (`payout_rail: collector`) once its deployment confirms that every validator's weight setter gives the rail no weight. Nothing is owed, and no two-day count is running: it starts with the first work period of the first order created on the rail.
+- **Payer**: `5CiWjNaE54U8A47g4LbP4PzYkf7VxmMuKftNw7foqfyX2zP8` holds the one proxy on the collector's coldkey, of type `Transfer`, with a delay of 7,200 blocks. It is not in service: its signing service is not running and the account holds no TAO, so it has announced nothing and cannot. The signing service, the pass and the watch are in the code; the pass is not installed.
+- **Watch**: its two workflows are on `main`, and no scheduled run has happened yet. It has run once, by hand, at block 9,650,024, and raised the alert it should: a proxy on the collector's coldkey while the watch is not yet told who the payer is (issue #667, open until it is).
 - **Receipts**: none. Their public address is written here with the first one.
 - **Burns**: none.
 
@@ -101,4 +102,4 @@ Until a payer is in service the collector only receives: its stake grows and not
    ```
    It checks every receipt against itself and its index line, that no announced batch was paid before its delay had passed, and finds each extrinsic in the block its receipt names. On chain, a payout is a `StakeTransferred` event from the collector's coldkey, and a burn an `AlphaBurned` event.
 5. **What is owed.** The amounts come from the settled period archives, the documents every validator reads to set its weights. A validator can recompute them: `reliquary ledger report` (read-only).
-6. **That nothing else left.** Every exit of the collector's stake is an extrinsic signed by its coldkey or by its proxy, and each is in a receipt. An exit with no receipt breaks this policy. The chain does not enforce it: a `Transfer` proxy can send the coldkey's stake to any account, and its free TAO. What holds the payer to the amounts owed is its signing service (in review, #653) and the day's notice on chain. What shows a breach is this check.
+6. **That nothing else left.** Every exit of the collector's stake is an extrinsic signed by its coldkey or by its proxy, and each is in a receipt. An exit with no receipt breaks this policy. The chain does not enforce it: a `Transfer` proxy can send the coldkey's stake to any account, and its free TAO. What holds the payer to the amounts owed is its signing service and the day's notice on chain. What shows a breach is this check.
