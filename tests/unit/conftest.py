@@ -54,6 +54,14 @@ def enforce_envelope(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fixed_share_off_by_default(monkeypatch):
+    """Tests see the fixed share off unless they set an activation block (the shipped one is pinned apart)."""
+    import reliquary.constants as C
+
+    monkeypatch.setattr(C, "FIXED_SHARE_ACTIVATION_BLOCK", None)
+
+
+@pytest.fixture(autouse=True)
 def _whole_split_rl_prompt_ranges(request, monkeypatch):
     """Offer RL every row of every environment unless a test asks otherwise.
 

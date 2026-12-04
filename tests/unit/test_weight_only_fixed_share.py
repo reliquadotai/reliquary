@@ -303,10 +303,16 @@ async def test_on_submit_once_pays_the_split_of_the_archives(monkeypatch, tmp_pa
     assert sum(got.values()) == pytest.approx(1.0, abs=1e-15)
 
 
-def test_the_shipped_fixed_share_is_off_and_ten_percent():
+def test_the_shipped_fixed_share_is_ten_percent_from_its_release_block():
     import reliquary.constants as C
 
-    assert C.FIXED_SHARE == 0.10 and C.FIXED_SHARE_ACTIVATION_BLOCK is None
+    import ast
+    from pathlib import Path
+
+    shipped = {t.target.id: ast.literal_eval(t.value) for t in ast.parse(Path(C.__file__).read_text()).body
+               if isinstance(t, ast.AnnAssign) and isinstance(t.target, ast.Name)
+               and t.target.id == "FIXED_SHARE_ACTIVATION_BLOCK"}
+    assert C.FIXED_SHARE == 0.10 and shipped["FIXED_SHARE_ACTIVATION_BLOCK"] == 9_645_900
     assert C.fixed_share_at(None, 10**9) == 0.0
     assert C.fixed_share_at(1_000, 999) == 0.0 and C.fixed_share_at(1_000, 1_000) == 0.10
     assert C.fixed_share_at(1_000, None) == 0.0
