@@ -12,6 +12,10 @@ JSON schemas the envelope pins.
 
 The versions registered before the envelope (``reliquary/customer-env/v1`` records: 28 Harbor catalog versions)
 are read as they are by ``from_record``: their record and tasks never change.
+
+A ``native`` version (the env hub's reference to a subnet env or sealed set) holds references, not tasks: its images
+are pinned by what it references, an image lock (``image_locks``, the sha256 of a package's lock) or the package
+identity its tasks hash.
 """
 from __future__ import annotations
 
@@ -106,9 +110,14 @@ class Envelope:
     excluded: int = 0
     protocol: OpenEnvProtocol | None = None
     version: str = ENVELOPE_VERSION
+    image_locks: tuple[str, ...] = ()
+    """A native version's image locks (sha256), in place of image digests."""
 
     def to_json(self) -> dict:
-        return asdict(self)
+        out = asdict(self)
+        if not out["image_locks"]:
+            out.pop("image_locks")  # an envelope without locks keeps the sha256 it had before them
+        return out
 
     def sha256(self) -> str:
         return hashlib.sha256(canonical(self.to_json())).hexdigest()
@@ -138,7 +147,10 @@ def validate(envelope: Envelope) -> Envelope:
          "every image is in our registry, pinned by digest")
     req = envelope.requirements
     need(req.tier in TIERS, f"tier {req.tier!r} is not one of {TIERS}")
-    need(req.tier == "none" or bool(envelope.images), "a version that needs a machine names its images")
+    need(req.tier == "none" or bool(envelope.images) or envelope.format == "native",
+         "a version that needs a machine names its images")
+    need(not envelope.image_locks or envelope.format == "native", "only a native version pins image locks")
+    need(all(_SHA256.fullmatch(lock) for lock in envelope.image_locks), "an image lock is a sha256")
     need(all(p in NETWORK_PROFILES for p in req.network), f"network profiles are among {NETWORK_PROFILES}")
     need(not req.agent_online or bool(req.network), "an online agent box names its egress profile")
     need((req.gpus > 0) == (req.tier == "gpu"), "a GPU tier, and only it, asks for GPUs")
@@ -229,6 +241,17 @@ def _images(tasks: list[dict], record: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(images))
 
 
+def _native(record: Mapping[str, Any], lines: list[dict]) -> tuple[Requirements, str, tuple[str, ...]]:
+    """A native version's requirements, interaction and image locks, from its reference lines: a signed-sandbox
+    episode needs a terminal box, a replayed suite or a single-turn set none."""
+    sandboxed = any(line.get("kind") == "episode" or (line.get("source_policy") or {}).get("execution")
+                    == "signed_sandbox" for line in lines)
+    locks = tuple(sorted({line["image_lock_sha256"] for line in lines if line.get("image_lock_sha256")}))
+    if sandboxed:
+        return Requirements(tier="terminal"), "terminal", locks
+    return Requirements(tier="none"), "tools" if record.get("kind") == "agentic" else "single-turn", locks
+
+
 def from_record(record: Mapping[str, Any], tasks_body: bytes) -> Envelope:
     """The envelope of a version registered by its record (``registry.Record.view()``, as ``record.json`` in the
     subnet bucket) and its frozen ``tasks.jsonl``: how the versions registered before the envelope are read.
@@ -244,8 +267,11 @@ def from_record(record: Mapping[str, Any], tasks_body: bytes) -> Envelope:
     agentic = record.get("kind") == "agentic"
     harbor = record.get("format") == "harbor"
     openenv = record.get("format") == "openenv"
-    protocol = None
-    if openenv:
+    native = record.get("format") == "native"
+    protocol, locks, interaction = None, (), None
+    if native:
+        (requirements, interaction, locks), grader = _native(record, tasks), "python"
+    elif openenv:
         requirements, grader = openenv_requirements(tasks), "server"
         first = tasks[0] if tasks else {}
         protocol = OpenEnvProtocol(image=str(first.get("image", "")), port=int(first.get("port") or 8000),
@@ -258,15 +284,16 @@ def from_record(record: Mapping[str, Any], tasks_body: bytes) -> Envelope:
         requirements, grader = Requirements(tier="none"), "python"
     excluded = prompt_set.get("excluded")
     return validate(Envelope(
-        env_id=env_id, format="openenv" if openenv else "harbor" if harbor else "verifiers",
+        env_id=env_id, format="native" if native else "openenv" if openenv else "harbor" if harbor else "verifiers",
         tasks_sha256=tasks_sha256,
         task_count=len(tasks), images=_images(tasks, record),
         requirements=requirements,
-        interaction="tools" if openenv else "terminal" if agentic else "single-turn", grader=grader,
+        interaction=interaction or ("tools" if openenv else "terminal" if agentic else "single-turn"), grader=grader,
         license=record.get("license") or LICENSE_UNKNOWN, source=record.get("source"),
         verified=bool(prompt_set.get("verified", "eval" in (record.get("uses") or ()))),
         uses=tuple(record.get("uses") or ()),
-        excluded=len(excluded) if isinstance(excluded, (list, dict)) else int(excluded or 0), protocol=protocol))
+        excluded=len(excluded) if isinstance(excluded, (list, dict)) else int(excluded or 0), protocol=protocol,
+        image_locks=locks))
 
 
 __all__ = ["ENVELOPE_VERSION", "FORMATS", "GRADERS", "IMAGE_PREFIXES", "INTERACTIONS", "LLM_API_HOSTS", "NETWORK_PROFILES",
