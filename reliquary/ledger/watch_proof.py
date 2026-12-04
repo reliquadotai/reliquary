@@ -38,7 +38,7 @@ The observation is read on GitHub's public API, with no token (``read``):
 - its age is counted on GitHub's own clock: the ``Date`` of its answers, each asked so that no
   cache answers without asking GitHub again. An answer with no ``Date`` that reads as a time, or
   one a cache held (``Age``), is no reading. A ``Date`` more than ``MAX_SKEW_SECONDS`` from the
-  host's clock announces nothing: one of the two clocks is wrong.
+  host's clock when its answer arrived announces nothing: one of the two clocks is wrong.
 
 What cannot be read is no observation: the pass then announces nothing.
 """
@@ -49,6 +49,7 @@ import asyncio
 import email.utils
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -219,21 +220,23 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
     after it was read; None: it may announce. The watch must have observed less than ``max_age``
     ago, for this collector and this payer, and allow new announcements. The age is counted on GitHub's clock when the reading
     was made (``github_at``) plus ``elapsed``, never on the host's: the host's clock only has to
-    agree with GitHub's within ``MAX_SKEW_SECONDS``."""
+    have agreed with GitHub's within ``MAX_SKEW_SECONDS`` when each answer arrived
+    (``clock_skew_seconds``)."""
     hours = f"{max_age / 3600:g} hours"
     if reading is None:
         return "the announcement watch's last observation was not read"
     if reading.get("error"):
         return f"the announcement watch's runs could not be read on GitHub: {reading['error']}"
-    github_at, read_at = _seconds(reading.get("github_at")), _seconds(reading.get("read_at"))
+    github_at, skew = _seconds(reading.get("github_at")), _seconds(reading.get("clock_skew_seconds"))
     if github_at is None:
         return ("the announcement watch's runs were read with no Date from GitHub: the age of its observation is "
                 "not known")
-    if read_at is None or abs(github_at - read_at) > MAX_SKEW_SECONDS:
-        return (f"GitHub's clock ({_utc(github_at)}) and this host's "
-                f"({'unknown' if read_at is None else _utc(read_at)}) differ"
-                + ("" if read_at is None else f" by {abs(github_at - read_at):.0f} s")
-                + f", more than {MAX_SKEW_SECONDS} s: one of the two clocks is wrong")
+    if skew is None:
+        return (f"GitHub's clock ({_utc(github_at)}) was not compared with this host's: one of the two clocks "
+                "may be wrong")
+    if abs(skew) > MAX_SKEW_SECONDS:
+        return (f"GitHub's clock ({_utc(github_at)}) was {abs(skew):.0f} s {'ahead of' if skew > 0 else 'behind'} "
+                f"this host's when it answered, more than {MAX_SKEW_SECONDS} s: one of the two clocks is wrong")
     now = github_at + max(float(elapsed), 0.0)
     seen = reading.get("observation")
     if not seen:
@@ -276,21 +279,27 @@ def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS) -> tuple[objec
 
 
 def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
-              max_age: float = MAX_AGE_SECONDS) -> dict:
+              max_age: float = MAX_AGE_SECONDS, timer: Callable[[], float] = time.monotonic) -> dict:
     """The watch's newest observation of the last ``max_age``, read on GitHub at ``now`` (the
-    host's clock): ``{"read_at", "github_at", "source", "observation", "error"}``. ``github_at``
-    is GitHub's own clock: the latest ``Date`` of its answers. The window is counted back from the
-    ``Date`` of the lists, not from ``now``. Every answer must carry a ``Date`` that reads as a
+    host's clock): ``{"read_at", "github_at", "clock_skew_seconds", "source", "observation",
+    "error"}``. ``github_at`` is GitHub's own clock: the latest ``Date`` of its answers. The window
+    is counted back from the ``Date`` of the lists, not from ``now``. ``clock_skew_seconds`` is how
+    far GitHub's clock was from the host's when an answer arrived: its ``Date`` less ``now`` plus
+    the time the reading had taken by then (``timer``), for the answer where that difference is
+    largest in size. Every answer must carry a ``Date`` that reads as a
     time and must not have been held by a cache: one that does not is an error. It never raises:
     what could not be read is said in ``error``, and is no observation, whatever the lists that
     were read hold."""
     fetch = http_json if fetch is None else fetch
-    reading: dict = {"read_at": float(now), "github_at": None, "source": list(RUNS_URLS), "observation": None,
-                     "error": None}
+    reading: dict = {"read_at": float(now), "github_at": None, "clock_skew_seconds": None,
+                     "source": list(RUNS_URLS), "observation": None, "error": None}
     dates: list[float] = []
+    skews: list[float] = []
+    began = timer()
 
     def asked(url: str):
         document, date, age = fetch(url)
+        host = float(now) + (timer() - began)       # the host's clock as this answer arrives
         at = _dated(date)
         if at is None:
             raise ValueError(f"GitHub's answer carries no Date that reads as a time ({date!r})")
@@ -298,6 +307,7 @@ def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
             raise ValueError(f"GitHub's answer was held by a cache (Age {age!r}): it is neither fresh nor "
                              "asked again")
         dates.append(at)
+        skews.append(at - host)
         return document
 
     try:
@@ -320,7 +330,8 @@ def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
             return jobs
 
         seen = newest_observation(runs, jobs_of, since=max(dates) - max_age)
-        reading["github_at"], reading["observation"] = max(dates), seen
+        reading["github_at"], reading["clock_skew_seconds"] = max(dates), max(skews, key=abs)
+        reading["observation"] = seen
     except urllib.error.HTTPError as exc:
         reading["error"] = f"HTTP {exc.code} {exc.reason}"
     except Exception as exc:  # noqa: BLE001 - whatever stops the reading is said, and nothing is announced
