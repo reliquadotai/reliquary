@@ -156,6 +156,14 @@ def published_announcements(receipts: Mapping[str, Mapping]) -> dict[str, list[d
     return found
 
 
+def _says(batch: Mapping) -> tuple:
+    """What a published batch says it pays, transfer by transfer, with the obligations each names: two receipts that
+    say the same make one claim, whatever state each shows it in."""
+    return tuple((repr(t.get("coldkey")), repr(t.get("amount_rao")),
+                  tuple(sorted(str(o) for o in t.get("obligation_ids") or [])))
+                 if isinstance(t, Mapping) else repr(t) for t in batch.get("transfers") or [])
+
+
 def _transfers(batch: Mapping) -> list[tuple[str, int]] | None:
     """A published batch's transfers as ``(coldkey, alpha-rao)``; None when one is not readable."""
     transfers = []
@@ -230,6 +238,8 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
     # What the standing batches name, each by its call: an obligation named by two is paid twice.
     standing = {str(a.get("call_hash") or "").lower() for a in announcements if a.get("real") == collector_coldkey}
     named: dict[str, set[str]] = {}
+    # Obligations that receipts of one announcement attribute differently: none of them counts as covered.
+    contested: set[str] = set()
     for call_hash in standing:
         for batch in (published or {}).get(call_hash) or []:
             for oid in named_obligations(batch):
@@ -273,49 +283,69 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
                     "(Proxy.reject_announcement) or remove the payer's proxy", UNKNOWN_ANNOUNCEMENT)
             continue
         same_block = [b for b in batches if (b.get("announcement") or {}).get("announced_block") == height]
-        batch = (same_block or batches)[-1]
-        label = f"{name}, batch {batch.get('batch_id')} of {batch['_receipt']}"
         if not same_block and age >= grace_blocks:
+            batch = batches[-1]
             blocks = sorted({(b.get("announcement") or {}).get("announced_block") for b in batches}, key=str)
-            watch.alert(f"{label}: the receipts publish this call as announced at block(s) {blocks}, not at {height}: "
-                        "an announcement of it no receipt names", UNKNOWN_ANNOUNCEMENT)
-        delay = proxy_delay
-        # Reconciled while it stands, whatever its receipt says: a receipt that says paid is the payer's word, and an
-        # execution would have removed the announcement.
-        if plan is not None:
-            elsewhere = {oid: f"the batch announced as {other}" for oid, calls in named.items()
-                         for other in sorted(calls) if other != call_hash}
-            for problem in check_batch(batch.get("transfers") or [], plan=plan, announced_block=height,
-                                       collector_coldkey=collector_coldkey, paid=plan.paid, elsewhere=elsewhere):
-                watch.alert(f"{label}: {problem}. Reject it from the collector's coldkey before block {height + delay}",
+            watch.alert(f"{name}, batch {batch.get('batch_id')} of {batch['_receipt']}: the receipts publish this call "
+                        f"as announced at block(s) {blocks}, not at {height}: an announcement of it no receipt names",
+                        UNKNOWN_ANNOUNCEMENT)
+        # Every receipt of this announcement, each distinct claim once: published again, or with a later state, a
+        # receipt says the same transfers and obligations. Two that do not are two claims on one call: each is
+        # reconciled, and the obligations they name stay owed until a receipt is corrected.
+        claims: dict[tuple, dict] = {}
+        for batch in same_block or batches[-1:]:
+            claims.setdefault(_says(batch), batch)
+        if len(claims) > 1:
+            disputed = {oid for batch in claims.values() for oid in named_obligations(batch)}
+            contested |= disputed
+            shown = "; ".join(f"batch {b.get('batch_id')} of {b['_receipt']}" for b in claims.values())
+            watch.alert(f"{name}: its receipts publish {len(claims)} different sets of transfers and obligations for "
+                        f"it ({shown}). One execution pays one call: none of the {len(disputed)} obligation(s) they "
+                        "name counts as covered until a receipt is corrected", RECEIPTS)
+        delay, opened, late_said = proxy_delay, None, False
+        for batch in claims.values():
+            label = f"{name}, batch {batch.get('batch_id')} of {batch['_receipt']}"
+            # Reconciled while it stands, whatever its receipt says: a receipt that says paid is the payer's word, and
+            # an execution would have removed the announcement.
+            if plan is not None:
+                elsewhere = {oid: f"the batch announced as {other}" for oid, calls in named.items()
+                             for other in sorted(calls) if other != call_hash}
+                for problem in check_batch(batch.get("transfers") or [], plan=plan, announced_block=height,
+                                           collector_coldkey=collector_coldkey, paid=plan.paid, elsewhere=elsewhere):
+                    watch.alert(f"{label}: {problem}. Reject it from the collector's coldkey before block "
+                                f"{height + delay}", RECONCILIATION)
+            transfers = _transfers(batch)
+            if transfers is None:
+                watch.alert(f"{label}: its published transfers are not readable, so what it pays is unknown",
                             RECONCILIATION)
-        transfers = _transfers(batch)
-        if transfers is None:
-            watch.alert(f"{label}: its published transfers are not readable, so what it pays is unknown",
-                        RECONCILIATION)
-            continue
-        try:
-            composed = str(await compose(transfers)).lower()
-        except Exception as exc:  # noqa: BLE001 - the node's metadata or its connection
-            watch.unread.append(f"{label}: its call could not be composed from its transfers: {exc}")
-            continue
-        if composed != call_hash:
-            watch.alert(
-                f"{label}: its published transfers compose to {composed}, not to the announced hash: what would be "
-                "executed is not what was published. Reject it from the collector's coldkey before block "
-                f"{height + min_delay}", RECONCILIATION)
-            continue
-        watch.open_rao += sum(amount for _, amount in transfers)
-        if batch.get("state") in PAID:
-            watch.notes.append(f"{label}: shown paid, and its announcement still stands: reconciled as standing")
-        if head >= height + delay + late_blocks:
-            # A batch every check above bore out, only late in its execution: the next pass executes it.
-            watch.alert(f"{label}: executable since block {height + delay} and still not executed: the payer's "
-                        "passes are not running, and any account may execute it", None)
-        elif batch.get("state") not in (BATCH_ANNOUNCED, *PAID):
-            watch.notes.append(f"{label}: published as {batch.get('state')!r}")
+                continue
+            try:
+                composed = str(await compose(transfers)).lower()
+            except Exception as exc:  # noqa: BLE001 - the node's metadata or its connection
+                watch.unread.append(f"{label}: its call could not be composed from its transfers: {exc}")
+                continue
+            if composed != call_hash:
+                watch.alert(
+                    f"{label}: its published transfers compose to {composed}, not to the announced hash: what would be "
+                    "executed is not what was published. Reject it from the collector's coldkey before block "
+                    f"{height + min_delay}", RECONCILIATION)
+                continue
+            # One call, open once: every claim that composes to it names the same transfers.
+            opened = sum(amount for _, amount in transfers)
+            if batch.get("state") in PAID:
+                watch.notes.append(f"{label}: shown paid, and its announcement still stands: reconciled as standing")
+            if head >= height + delay + late_blocks:
+                # A batch every check above bore out, only late in its execution: the next pass executes it.
+                if not late_said:
+                    watch.alert(f"{label}: executable since block {height + delay} and still not executed: the "
+                                "payer's passes are not running, and any account may execute it", None)
+                late_said = True
+            elif batch.get("state") not in (BATCH_ANNOUNCED, *PAID):
+                watch.notes.append(f"{label}: published as {batch.get('state')!r}")
+        watch.open_rao += opened or 0
     if plan is not None and receipts is not None:
-        late_alerts, late_notes = late(plan, covered=set(plan.paid) | set(named), late_seconds=late_seconds)
+        late_alerts, late_notes = late(plan, covered=set(plan.paid) | (set(named) - contested),
+                                       late_seconds=late_seconds)
         # The paid batches' reconciliation blocks; a debt late alone does not: the pass may announce what settles it.
         for text in plan.alerts:
             watch.alert(text, RECONCILIATION)

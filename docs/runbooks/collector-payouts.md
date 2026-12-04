@@ -282,9 +282,11 @@ Without a payer, settings 2 to 4 are not read. Until step 5, a payer's proxy alr
 - `unknown announcement`: an announcement for another account, one no receipt names once the grace is over, or one the receipts place at another block;
 - `reconciliation`: a standing batch whose transfers the recomputed plan does not bear out, whose transfers cannot be read or do not compose to its announced hash, and any paid batch the chain or the plan does not bear out;
 - `open cap`: more alpha announced and open at once than `PAYOUT_WATCH_MAX_OPEN`;
-- `receipts`: receipts that disagree with themselves or with their index.
+- `receipts`: receipts that disagree with themselves or with their index, or two receipts of one announcement (its call and its block) that publish different transfers or obligations for it. Published again the same, or with a later state, a receipt is one claim; two different claims are each reconciled, and none of the obligations they name counts as covered: they stay owed.
 
 A debt late alone, and a batch every check bore out that is only late in its execution, are alerts that do not block: the pass may announce what settles them. The run stays red for any alert; what the pass reads is this step, never the run's conclusion. A run with no complete observation has neither step, and a result whose alerts the watch did not classify gets no verdict step: either way, the pass announces nothing.
+
+A blocking alert stays until what it names is reconciled: it is not cleared by time. Not built yet: a traceable correction of a wrong receipt, and, for a gap that cannot be undone, a resumption aimed at the one batch concerned after its funds and obligations are checked; the alert stays visible either way.
 
 **What it does not cover.**
 

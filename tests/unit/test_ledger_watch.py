@@ -221,6 +221,21 @@ def _alerts_of_each_kind():
         (receipt,) = receipts.values()
         receipt["paid"]["rao"] += 1
 
+    def attributed_differently(chain, index, receipts, standing, owed):
+        # A second receipt of the same announcement, its transfers each naming the other's obligations, published
+        # later, so listed first: read last, the first alone once left this "allowed".
+        ((key, receipt),) = receipts.items()
+        divergent = copy.deepcopy(receipt)
+        divergent["as_of"] = receipt["as_of"] + 60
+        first, second = next(b for b in divergent["batches"] if b.get("announcement"))["transfers"][:2]
+        first["obligation_ids"], second["obligation_ids"] = second["obligation_ids"], first["obligation_ids"]
+        again = key.replace("announce.json", "announce-again.json")
+        receipts.clear()
+        receipts.update({again: divergent, key: receipt})
+        merged = merge_index(None, [index_entry(r, k) for k, r in receipts.items()])
+        index.clear()
+        index.update(merged)
+
     def late_in_its_execution(chain, index, receipts, standing, owed):
         chain.head = standing["height"] + DAY + w.LATE_BLOCKS
 
@@ -237,6 +252,7 @@ def _alerts_of_each_kind():
         ("published at another block", at_another_block, {}, "blocked (unknown announcement)"),
         ("transfers that compose to another call", recipients_swapped, {}, "blocked (reconciliation)"),
         ("receipts that do not add up", receipt_does_not_add_up, {}, "blocked (receipts)"),
+        ("two receipts that attribute it differently", attributed_differently, {}, "blocked (receipts)"),
         # Unreadable, for the receipts' own check too.
         ("transfers that cannot be read", transfers_unreadable, {}, "blocked (receipts, reconciliation)"),
         ("above the open ceiling", None, {"max_open_rao": "owed - 1"}, "blocked (open cap)"),
@@ -260,6 +276,17 @@ def test_each_alert_says_whether_it_blocks_new_announcements(payer_journal, name
     assert (result.code == w.EXIT_OK) == (name == "clear"), result.alerts
     assert result.verdict() == verdict, result.alerts
     assert result.to_dict()["new_announcements"] == verdict
+
+
+def test_two_receipts_of_one_late_announcement_say_it_late_once(payer_journal):
+    chain, index, receipts, standing, owed = _standing(payer_journal)
+    changes = {case[0]: case[1] for case in _alerts_of_each_kind()}
+    changes["two receipts that attribute it differently"](chain, index, receipts, standing, owed)
+    chain.head = standing["height"] + DAY + w.LATE_BLOCKS
+    result = _watch(chain, _fetch(index, receipts))
+    assert result.verdict() == "blocked (receipts)", result.alerts
+    assert sum("still not executed" in a for a in result.alerts) == 1, result.alerts
+    assert result.open_rao == owed
 
 
 def test_an_alert_said_without_its_class_leaves_no_verdict():
@@ -673,9 +700,10 @@ def test_the_verdict_step_stands_beside_the_observed_step_under_its_condition():
     observed = names.index("${{ steps.report.outputs.observed_name || 'Observed' }}")
     verdict = steps[observed + 1]
     assert verdict["name"] == "${{ steps.report.outputs.verdict_name || 'New announcements' }}"
-    condition = " ".join(verdict["if"].split())
-    assert condition == ("${{ always() && steps.report.outcome == 'success' && steps.report.outputs.observed == 'true' "
-                         "&& steps.report.outputs.verdict_name != '' }}")
+    # On the Observed step's own success, not on what made it run: a step that ran and failed leaves no verdict.
+    assert steps[observed]["id"] == "observed"
+    assert " ".join(verdict["if"].split()) == (
+        "${{ always() && steps.observed.outcome == 'success' && steps.report.outputs.verdict_name != '' }}")
     # Unnamed by the report, the step is skipped, and its bare name is no verdict.
     assert not _report().VERDICT_NAME.fullmatch("New announcements")
 

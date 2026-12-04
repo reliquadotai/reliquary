@@ -1220,3 +1220,35 @@ def test_a_batch_announced_again_after_the_chain_paid_it_is_an_alert_at_the_watc
     case.chain.announcements.append({**case.standing, "height": case.chain.head})
     result = case.watch(receipts=receipts)
     _one(result.alerts, f"again: {done['extrinsic_hash']}")
+
+
+def test_two_receipts_that_attribute_one_announcements_transfers_differently_block_new_announcements(payer_journal):
+    # Two receipts of one standing announcement (its call, its block), the same transfers, each with the other's
+    # obligations: one execution pays one call, so neither says what it pays. Reading only the last of them, the
+    # watch once said "allowed" when the right one came last. Now each claim is reconciled (the swapped one does not
+    # bear out), and the obligations they dispute stay owed.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    divergent = copy.deepcopy(case.receipts[key])
+    first, second = divergent["batches"][0]["transfers"][:2]
+    first["obligation_ids"], second["obligation_ids"] = second["obligation_ids"], first["obligation_ids"]
+    again = key.replace("announce.json", "announce-again.json")
+    # The index lists the newest receipt first: published after the right one, the divergent one is read first and the
+    # right one last (the case the watch once allowed); published before it, the divergent one is read last.
+    for later in (60, -60):
+        divergent["as_of"] = case.receipts[key]["as_of"] + later
+        result = case.watch(receipts={**case.receipts, again: divergent}, late_seconds=0)
+        assert result.verdict() == "blocked (receipts, reconciliation)", result.alerts
+        said = _one(result.alerts, "different sets of transfers and obligations")
+        assert f"none of the {len(case.ids)} obligation(s) they name counts as covered" in said
+        # The obligations they dispute stay owed: late, they are said owed and in no batch.
+        assert any(a.startswith("owed and in no batch") for a in result.alerts), result.alerts
+        # One call, open once.
+        assert result.open_rao == sum(t["amount_rao"] for t in case.transfers)
+    # Published again the same, or with a later state: one claim, nothing said.
+    for state in (None, "failed"):
+        same = copy.deepcopy(case.receipts[key])
+        if state:
+            same["batches"][0]["state"] = state
+        result = case.watch(receipts={**case.receipts, again: same}, late_seconds=0)
+        assert result.verdict() == "allowed" and not result.alerts, result.alerts
