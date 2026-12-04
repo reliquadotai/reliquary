@@ -15,6 +15,7 @@ One command runs with no person, on a timer: `reliquary ledger pay-auto` (sectio
   - Back up `~/.reliquary/payout/`: the journal is the record of what was paid and burned. Never copy it to run a second payer: a second journal would not know what the first paid. A restored or copied journal stops at its first pass (see "Restoring the journal").
 - **Reads**: an archive node (`--network archive`, for blocks days back), and the bucket, read-only, for the registry and the period archives.
 - **Writes to the bucket**: only `publish --execute`, under `reliquary/public/payouts/`. Give it credentials that can write that prefix and nothing else, set only for the publish command.
+- **Checking the receipts**: `reliquary ledger verify-receipts` runs anywhere, with no credential: it checks the public receipts against themselves and the chain.
 
 ## Who signs what
 
@@ -99,7 +100,13 @@ Publish receipts after each execution.
 Before the first collector-rail order:
 
 - every validator with a permit runs the weight setter that gives collector-rail work no weight (`jobs create --payout-rail collector` asks for `--fleet-skips-collector-rail`): otherwise the order is paid twice;
-- a testnet pass with at least two destinations through the real chain and signer: the stored extrinsic hashes are found on chain and the events reconcile. With a delay, also one rejection by the collector's coldkey, one removal of the proxy, and one withdrawal.
+- the payer was not rehearsed on a testnet before its first real pass. What stands in for it, on the main chain:
+  - a dry run (`pay` without `--execute`) read by a person before the first real pass, and a first order small enough that one day of it is an amount that may be lost;
+  - the ceilings at that first day's amount: the signing service's (`MAX_PER_DAY`, `MAX_PER_BATCH`) and, for a pass with no person, its own;
+  - the first announcement compared, during its 7,200 blocks and before anything can move, with the day's computation: the transfers the signing service recorded for it (`GET /v1/payout/sign/status`) and the pass's public receipt. The collector's coldkey rejects it if they differ;
+  - the first execution read on the chain: the stored extrinsic hash is found there and its events reconcile with the plan.
+
+  A rejection by the collector's coldkey, a removal of the proxy and a withdrawal have then run in tests only: the first of each on the main chain is read by a person before the next pass.
 
 ### A day with no delay
 

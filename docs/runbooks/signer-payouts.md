@@ -55,6 +55,20 @@ the figure, and read back afterwards.
   least 7,200 blocks it cannot have been executed inside its day. Both ceilings also
   bound executions: lowering one below a batch already announced stops that
   batch, which can still be removed.
+- **Bounded standing announcements.** What may still be executed is at most
+  `MAX_OPEN` (twice `MAX_PER_DAY` unless set): the batches of this journal the
+  chain still lists for the payer, of whatever day, and those whose
+  announcement may still be included. The day's ceiling bounds what is
+  announced in a day; without this one, days of announcements left unexecuted
+  would add up, and any account could execute them together. Room comes back
+  when a batch is executed, removed or rejected and the chain lists it no
+  more.
+- **Nothing beside an unknown announcement.** Only the payer's key puts an
+  announcement on the payer's list. While the chain lists one this journal
+  does not know (for another account, or of a call no row names), the key
+  signed somewhere else or another journal exists: the service announces
+  nothing, and says so in its state. It still executes and removes what it
+  announced.
 - **Never executed once withdrawn.** The removal of a batch is recorded before
   it is signed. From then on the service gives no execution of that batch.
 - **Mortal signatures.** The era starts at a block the service has seen
@@ -67,11 +81,13 @@ That stays the computation of `reliquary ledger pay`, on the machine that
 holds the client certificate.
 
 **Whoever controls that machine, or its certificate, can announce up to the
-day's ceiling to accounts of its choice, every day.** Unlike the signer's
-gamma payments, a request does start a payment here. Four things bound it:
+day's ceiling to accounts of its choice, every day, and have up to `MAX_OPEN`
+standing at once.** Unlike the signer's gamma payments, a request does start a
+payment here. Four things bound it:
 
-1. The ceiling, held by the service and not by the client. Set it close to
-   what a day really pays.
+1. The ceilings, held by the service and not by the client. Set the day's
+   close to what a day really pays, and leave `MAX_OPEN` at twice that: the
+   batch of yesterday waiting for its delay, and the one of today.
 2. The delay. An announcement stands on the chain for 7,200 blocks before it
    can be executed. During that time the collector's coldkey can reject it
    (`Proxy.reject_announcement`) or take the proxy back.
@@ -137,6 +153,7 @@ at most nine decimals. A malformed value stops the service at start.
 | `KEY_NAME` | Name of the payer's key file (`BT_WALLET_PATH`/`BT_WALLET_NAME`/`hotkeys/`) | required when live |
 | `MAX_PER_DAY` | Ceiling of the batches announced over a day of blocks | `0`: no transfer is signed |
 | `MAX_PER_BATCH` | Ceiling of one batch | `MAX_PER_DAY` |
+| `MAX_OPEN` | Ceiling of what stands announced at once, of whatever day; at least `MAX_PER_DAY` | twice `MAX_PER_DAY` |
 | `MAX_TRANSFERS` | Transfers in one batch, 1 to 28 | `16` |
 | `MIN_DELAY_BLOCKS` | Least delay of the payer's proxy, never under 7,200 (the ceiling's window) | `7200` |
 
@@ -168,17 +185,27 @@ not the second: `MAX_PER_DAY` is the one that counts.
 ## Reading its state
 
 Over mTLS, `GET /v1/payout/sign/status?limit=<1 to 100>` returns the
-configuration and the latest announcements (ten unless asked otherwise). Each
-has its `batch_id` and `plan_digest` as the client named them, its
-`call_hash`, its `transfers` (coldkey and amount in alpha-rao), the block it
-was recorded at, the last block its announcement could be included in, and
-its state:
+configuration, what the last signing request read on the chain, and the
+latest announcements (ten unless asked otherwise).
+
+`chain` is not read when the state is asked: it is what the last request to
+sign found at its finalized head, and `null` until there is one. It has the
+block, `listed` (the announcements the chain listed for the payer), `open`
+(the alpha of this journal still executable then, held against `MAX_OPEN`),
+and `unknown`: the announcements this journal does not know, each with its
+`real` account and `call_hash`. Anything in `unknown` means the payer's key
+signed outside this service; see "When a request is refused".
+
+Each announcement has its `batch_id` and `plan_digest` as the client named
+them, its `call_hash`, its `transfers` (coldkey and amount in alpha-rao), the
+block it was recorded at, the last block its announcement could be included
+in, and its state:
 
 | State | Meaning |
 | --- | --- |
 | `recorded` | Written, about to be signed. It counts against the ceiling. |
 | `signed` | Its announcement was signed. It counts, and may be executed. |
-| `withdrawn` | Its removal was signed. This signer never executes it; it still counts until its day is over, since a removal signed is not a removal sent and anyone may execute a matured announcement. |
+| `withdrawn` | Its removal was signed. This signer never executes it; it still counts until its day is over, and stays open while the chain lists it, since a removal signed is not a removal sent and anyone may execute a matured announcement. |
 | `unsigned` | Nothing was signed for it. It does not count. |
 | `closed` | The same call was announced again after this one could no longer land. It does not count and is never executed. |
 
@@ -195,6 +222,8 @@ themselves. The hash and the transfers are the service's own composition.
 | `payout_operation_disabled` | The service's `MODE`. |
 | `netuid_denied`, `destination_denied`, `too_many_transfers` | The command's collector, subnet and `--batch-size` against the service's settings. |
 | `batch_ceiling_exceeded`, `day_ceiling_exceeded` | The plan against `MAX_PER_BATCH` and `MAX_PER_DAY`. The day's room comes back 7,200 blocks after an announcement, withdrawn or not. |
+| `open_ceiling_exceeded` | What stands announced against `MAX_OPEN`: earlier batches are not executed yet. The pass executes what is past its delay before it announces, so this clears by itself when executions are only late; if a batch is never executed, find out why before raising the ceiling. |
+| `unknown_announcement_on_chain` | `chain.unknown` in the state: an announcement of the payer that this journal never recorded. Treat the key as used elsewhere until shown otherwise. The collector's coldkey rejects it (`Proxy.reject_announcement`), or replaces the payer (`Proxy.remove_proxy`, a new key, `Proxy.add_proxy`); a journal restored from an old copy is the other cause. Nothing is announced until the chain lists it no more. |
 | `payer_proxy_not_as_required` | The collector's proxies on the chain: the payer holds one, of type `Transfer`, with the delay, and no other. |
 | `already_announced` | The chain lists this call for the payer: it is executed or removed, not announced again. |
 | `announcement_in_flight` | An earlier announcement of this call may still be included: ask again once its era is over. |
@@ -208,12 +237,28 @@ the next pass settles it as such.
 
 ## Limits
 
-- The ceiling is checked against what this service announced, not against the
-  chain: an announcement that never landed counts for a day, unless the same
-  call is announced again.
-- The service does not watch the chain for announcements made with the
-  payer's key by anything else. Its key file must be readable by the service
-  alone.
+- The day's ceiling is checked against what this service announced, not
+  against the chain: an announcement that never landed counts for a day,
+  unless the same call is announced again. `MAX_OPEN` is checked against the
+  chain's list as each request to announce reads it.
+- The ceilings bound what is announced, not when it is executed: batches
+  announced on different days and left standing, up to `MAX_OPEN`, can be
+  executed in the same block.
+- The service reads the payer's announcements when it is asked to sign, not
+  in between: an announcement made with the payer's key by anything else is
+  seen, and stops the announcing, at the next request. Nothing alerts before
+  that. Its key file must be readable by the service alone.
+- The `Transfer` proxy type is wider than what the service composes. On the
+  chain it allows `Utility.batch_all` of `transfer_stake`, which is every
+  batch here, and also transfers of free TAO, `transfer_stake_and_hotkey` and
+  `transfer_gamma` (`ProxyFilterRuntimeApi.get_proxy_filters`, read on the
+  main chain at runtime 498). The service signs none of those, but a holder
+  of the key could announce one: keep the free TAO of the collector's coldkey
+  to what its deposits need. The delay and the rejection apply to them too.
+- The rows of the journal do not name the collector. A service pointed at
+  another collector with an old journal counts the old rows against its
+  ceilings, and refuses to announce while the chain still lists an
+  announcement for the old one: start a new collector with a new journal.
 - Trust in the signing host is shared with the validator's signer: an
   attacker with root there reads both keys. The delay and the collector's
   coldkey, which is held elsewhere, are what remains.

@@ -166,10 +166,13 @@ def test_the_payer_is_disabled_unless_the_environment_says_live():
     default = payout_sign_config_from_env(env())
     assert default.max_per_batch_rao == default.max_per_day_rao == 100 * ALPHA
     assert default.min_delay_blocks == 7200 and default.max_transfers == 16
+    # What may stand announced at once is two days' worth unless it has its own figure.
+    assert default.max_open_rao == 200 * ALPHA and default.public()["max_open"] == "200.000000000"
+    assert payout_sign_config_from_env(env(MAX_OPEN="100")).max_open_rao == 100 * ALPHA
     assert default.public()["max_per_day"] == "100.000000000" and "key_name" not in default.public()
     # No ceiling given is a ceiling of zero, for the day and for a batch.
     unset = payout_sign_config_from_env(env(MAX_PER_DAY=None))
-    assert unset.max_per_day_rao == unset.max_per_batch_rao == 0
+    assert unset.max_per_day_rao == unset.max_per_batch_rao == unset.max_open_rao == 0
     assert payout_sign_config_from_env(env(MAX_PER_DAY="0")) == unset
 
 
@@ -198,6 +201,9 @@ def test_a_live_service_with_no_ceiling_signs_no_transfer(journal):
     ({"MAX_PER_DAY": "-1"}, "decimal amount"),
     ({"MAX_PER_BATCH": "101"}, "MAX_PER_BATCH is at most"),
     ({"MAX_PER_DAY": None, "MAX_PER_BATCH": "1"}, "MAX_PER_BATCH is at most"),
+    # A day's batches stand a day: less than a day's ceiling open would refuse the day itself.
+    ({"MAX_OPEN": "99.999999999"}, "MAX_OPEN is at least"),
+    ({"MAX_OPEN": "many"}, "decimal amount"),
     ({"MIN_DELAY_BLOCKS": "0"}, "MIN_DELAY_BLOCKS must be a number from 7200"),
     # Under the ceiling's window, an executed batch could pass for one that never landed.
     ({"MIN_DELAY_BLOCKS": "7199"}, "MIN_DELAY_BLOCKS must be a number from 7200"),
@@ -342,6 +348,137 @@ def test_a_delay_under_the_window_is_never_configured():
         config(min_delay_blocks=DAY_BLOCKS - 1)
 
 
+# --- what is still announced --------------------------------------------------------------------
+
+
+def lands(chain, req) -> None:
+    """The chain lists the announcement of ``req`` for the collector."""
+    chain.announcements = [*chain.announcements, {"real": COLLECTOR, "call_hash": req.call_hash}]
+
+
+def leaves(chain, req) -> None:
+    """Executed, removed or rejected: the chain lists it no more."""
+    chain.announcements = [a for a in chain.announcements if a["call_hash"] != req.call_hash]
+
+
+def test_days_of_announcements_left_unexecuted_do_not_add_up(journal):
+    # Each day passes the day's ceiling on its own. Left unexecuted they would all stand on the
+    # chain together, where any account executes them once matured.
+    payer, chain = signer(journal)
+    days = []
+    for day in range(3):
+        chain.block = HEAD + day * DAY_BLOCKS
+        days.append(request(transfers=((MINER_A, 60 * ALPHA - day),), nonce=day, era_block=chain.block))
+        asyncio.run(payer.sign(days[-1]))
+        lands(chain, days[-1])
+    chain.block = HEAD + 3 * DAY_BLOCKS
+    # 180 alpha less 3 rao stand announced: the fourth day's 60 would make 240, against 200.
+    assert refused(payer, request(transfers=((MINER_A, 60 * ALPHA - 3),), nonce=3, era_block=chain.block)) == (
+        "open_ceiling_exceeded", 409)
+    assert len(journal.payout_recent()) == 3 and len(chain.signed) == 3
+    # What fits is announced, to the rao; one rao more is not.
+    asyncio.run(payer.sign(request(transfers=((MINER_B, 20 * ALPHA + 3),), nonce=3, era_block=chain.block)))
+    assert refused(payer, request(transfers=((MINER_B, 1),), nonce=4, era_block=chain.block)) == (
+        "open_ceiling_exceeded", 409)
+    # The first day's batch is executed: the chain lists it no more, and its room is back.
+    leaves(chain, days[0])
+    asyncio.run(payer.sign(request(transfers=((MINER_A, 60 * ALPHA - 4),), nonce=4, era_block=chain.block)))
+    assert payer.status()["chain"] == {
+        "block_number": chain.block, "listed": 2, "unknown": [],
+        "open_rao": 140 * ALPHA, "open": "140.000000000",
+    }
+
+
+def test_an_announcement_is_open_until_it_can_no_longer_land(journal):
+    payer, chain = signer(journal, max_per_day_rao=60 * ALPHA, max_open_rao=60 * ALPHA)
+    assert payer.status()["chain"] is None
+    asyncio.run(payer.sign(request(transfers=((MINER_A, 60 * ALPHA),))))
+    # Not on the chain yet, but its signature may still be included.
+    assert journal.payout_open_rao(block_number=HEAD + 64, listed_calls=[]) == 60 * ALPHA
+    chain.block = HEAD + 64
+    assert refused(payer, request(transfers=((MINER_B, 1),), nonce=1, era_block=chain.block)) == (
+        "day_ceiling_exceeded", 409)
+    # Past its era with nothing on the chain, it never landed: it is open no more.
+    assert journal.payout_open_rao(block_number=HEAD + 65, listed_calls=[]) == 0
+    # A day later the day has room again, and nothing stands in the way.
+    chain.block = HEAD + DAY_BLOCKS
+    asyncio.run(payer.sign(request(transfers=((MINER_B, 60 * ALPHA),), nonce=1, era_block=chain.block)))
+
+
+def test_a_withdrawn_batch_the_chain_still_lists_is_open_beyond_its_day(journal):
+    payer, chain = signer(journal, max_open_rao=100 * ALPHA)
+    kept = request(transfers=((MINER_A, 60 * ALPHA),))
+    asyncio.run(payer.sign(kept))
+    lands(chain, kept)
+    # Its removal is signed and never sent. A day later the announcement stands, matured.
+    asyncio.run(payer.sign(request("withdraw", call_hash=kept.call_hash, nonce=1)))
+    chain.block = HEAD + DAY_BLOCKS
+    assert journal.payout_window_used_rao(after_block=chain.block - DAY_BLOCKS) == 0
+    assert refused(payer, request(transfers=((MINER_B, 41 * ALPHA),), nonce=2, era_block=chain.block)) == (
+        "open_ceiling_exceeded", 409)
+    asyncio.run(payer.sign(request(transfers=((MINER_B, 40 * ALPHA),), nonce=2, era_block=chain.block)))
+    # Sent at last, or executed by anyone: once the chain lists it no more, it is open no more.
+    leaves(chain, kept)
+    assert journal.payout_open_rao(block_number=chain.block, listed_calls=[]) == 40 * ALPHA
+
+
+def test_a_batch_withdrawn_before_it_landed_is_open_while_it_may_still_land(journal):
+    payer, chain = signer(journal)
+    early = request(transfers=((MINER_A, 60 * ALPHA),))
+    asyncio.run(payer.sign(early))
+    # Withdrawn before its announcement was seen on the chain: the announcement may still be
+    # included, and would then stand with no removal behind it.
+    asyncio.run(payer.sign(request("withdraw", call_hash=early.call_hash, nonce=1)))
+    assert journal.payout_open_rao(block_number=HEAD + 64, listed_calls=[]) == 60 * ALPHA
+    assert journal.payout_open_rao(block_number=HEAD + 65, listed_calls=[]) == 0
+
+
+def test_less_open_than_a_day_is_never_configured():
+    with pytest.raises(ValueError, match="max_open_rao is at least"):
+        config(max_open_rao=100 * ALPHA - 1)
+    assert config(max_open_rao=100 * ALPHA).max_open_rao == 100 * ALPHA
+
+
+@pytest.mark.parametrize("stranger", [
+    {"real": COLLECTOR, "call_hash": "0x" + "cd" * 32},  # a call no row of this journal names
+    {"real": MINER_B, "call_hash": "0x" + "cd" * 32},    # an announcement for another account
+])
+def test_nothing_is_announced_beside_an_announcement_the_journal_does_not_know(journal, stranger):
+    # Only the payer's key puts an announcement on the payer's list: one this journal never recorded
+    # was signed outside the service, or under a journal that was lost. What is open is then unknown.
+    payer, chain = signer(journal)
+    known = request()
+    asyncio.run(payer.sign(known))
+    lands(chain, known)
+    chain.announcements = [*chain.announcements, stranger]
+    assert refused(payer, request(transfers=((MINER_B, ALPHA),), nonce=1)) == (
+        "unknown_announcement_on_chain", 409)
+    assert len(journal.payout_recent()) == 1 and len(chain.signed) == 1
+    seen = payer.status()["chain"]
+    assert (seen["listed"], seen["open_rao"], seen["unknown"]) == (2, 10 * ALPHA, [stranger])
+    # What was announced here is still executed.
+    chain.block = HEAD + DAY_BLOCKS
+    asyncio.run(payer.sign(request("execute", nonce=1, era_block=chain.block)))
+    # The stranger gone from the chain, the service announces again.
+    chain.announcements = [a for a in chain.announcements if a != stranger]
+    asyncio.run(payer.sign(request(transfers=((MINER_B, ALPHA),), nonce=2, era_block=chain.block)))
+    assert payer.status()["chain"]["unknown"] == []
+
+
+def test_a_call_whose_announcement_was_never_signed_here_is_not_known(journal):
+    payer, chain = signer(journal)
+    chain.fail_sign = True
+    with pytest.raises(RuntimeError, match="the node went away"):
+        asyncio.run(payer.sign(request()))
+    assert [row.state for row in journal.payout_recent()] == ["unsigned"]
+    chain.fail_sign = False
+    # The chain lists that very call: this service signed nothing for it.
+    chain.announcements = [{"real": COLLECTOR, "call_hash": request().call_hash}]
+    chain.block = HEAD + 65
+    assert refused(payer, request(transfers=((MINER_B, ALPHA),), nonce=1, era_block=chain.block)) == (
+        "unknown_announcement_on_chain", 409)
+
+
 @pytest.mark.parametrize("proxies", [
     [],
     [{"delegate": MINER_A, "proxy_type": "Transfer", "delay": DAY_BLOCKS}],
@@ -394,13 +531,18 @@ def test_one_call_is_announced_once_at_a_time(journal):
     chain.announcements = [{"real": COLLECTOR, "call_hash": first.call_hash}]
     assert refused(payer, request(nonce=1, era_block=chain.block)) == ("already_announced", 409)
     assert len(chain.signed) == 1 and len(journal.payout_recent()) == 1
-    # An announcement of the same hash for another account is not this collector's.
+    # The same hash announced for another account is not this collector's, nor this journal's: the
+    # payer's key signed it somewhere else, and nothing more is announced while it stands.
     chain.announcements = [{"real": MINER_B, "call_hash": first.call_hash}]
+    assert refused(payer, request(nonce=2, era_block=chain.block)) == ("unknown_announcement_on_chain", 409)
+    chain.announcements = []
     # Not listed: it never landed, or is gone. It is closed, and the call is announced again.
     again = request(nonce=1, era_block=chain.block, batch_id="2026-12-05-0123456789ab")
     asyncio.run(payer.sign(again))
     assert [(row.state, row.batch_id) for row in journal.payout_recent()] == [
         ("signed", "2026-12-05-0123456789ab"), ("closed", BATCH)]
+    # Two rows name the call, and the chain would execute both announcements as one: it is open once.
+    assert journal.payout_open_rao(block_number=chain.block, listed_calls=[first.call_hash]) == 10 * ALPHA
     # The closed one no longer counts, and the call is executed under the new announcement.
     assert journal.payout_window_used_rao(after_block=0) == 10 * ALPHA
     assert journal.payout_signed(first.call_hash).operation_id == again.operation_id
@@ -481,8 +623,10 @@ def test_an_announcement_lost_to_a_restart_is_asked_again_and_counted_once(tmp_p
     first.payout_mark(row, state="signed")
     first.close()
     second = SignerJournal(path)
-    # The day's ceiling is this very batch: counted twice, the retry would be refused.
-    payer, chain = signer(second, max_per_day_rao=10 * ALPHA, max_per_batch_rao=10 * ALPHA)
+    # The day's ceiling, and what may stand announced, are this very batch: counted twice by
+    # either, the retry would be refused.
+    payer, chain = signer(second, max_per_day_rao=10 * ALPHA, max_per_batch_rao=10 * ALPHA,
+                          max_open_rao=10 * ALPHA)
     answer = asyncio.run(payer.sign(req))
     assert not answer.cached and chain.signed == [("announce", req.call_hash, 0)]
     assert len(second.payout_recent()) == 1

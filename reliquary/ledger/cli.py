@@ -1357,6 +1357,47 @@ def publish_command(
         typer.echo("dry run: nothing written (add --execute to publish)")
 
 
+@ledger_app.command("verify-receipts")
+def verify_receipts_command(
+    base_url: str = typer.Option(..., "--base-url", help="the public address of the receipts: the bucket's "
+                                                         "public root, or its reliquary/public/payouts/ prefix"),
+    network: str = typer.Option("archive", "--network", help="a node that serves the receipts' blocks (an "
+                                                             "archive node for old ones)"),
+    chain: bool = typer.Option(True, "--chain/--no-chain", help="also find every paid batch's and every "
+                                                                "announcement's extrinsic in its block"),
+    as_json: bool = typer.Option(False, "--json", help="print the verdict as JSON"),
+) -> None:
+    """Check the collector's public payout receipts, with no credential: each receipt against itself and its
+    index line, and (default) every extrinsic it names against the block it names. Exit 1 on any problem."""
+    from reliquary.ledger.verify import chain_blocks, read_public, verify
+
+    index, receipts = read_public(base_url)
+
+    async def run():
+        if not chain:
+            return await verify(index, receipts)
+        subtensor = await _subtensor(network)
+        try:
+            return await verify(index, receipts, blocks=chain_blocks(subtensor))
+        finally:
+            with contextlib.suppress(Exception):
+                await subtensor.close()
+
+    verdict = asyncio.run(run())
+    if as_json:
+        typer.echo(json.dumps(verdict.to_dict(), indent=2, sort_keys=True))
+    else:
+        typer.echo(f"{verdict.receipts} receipt(s), {verdict.paid_batches} paid batch(es), "
+                   f"{verdict.announced_batches} announced, {verdict.extrinsics_found} extrinsic(s) found on chain")
+        for line in verdict.unread:
+            typer.echo(f"  unread: {line}")
+        for line in verdict.problems:
+            typer.echo(f"  PROBLEM: {line}")
+        typer.echo("OK" if verdict.ok else "NOT OK")
+    if not verdict.ok:
+        raise typer.Exit(code=1)
+
+
 def render_payout(receipt) -> str:
     from reliquary.ledger.obligations import RAO_PER_ALPHA
 
