@@ -68,11 +68,13 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 |---|---|---|
 | Routing the unpaid share | every validator's weight setter, in the same epoch | no |
 | What is owed | computed from the settled period archives (`reliquary ledger report`) | no |
-| Paying | a payer account that holds one `Transfer` proxy on the collector's coldkey, with a delay of at least 7,200 blocks (about 24 hours). Its key sits behind a signing service that signs announced batches only, within ceilings per batch, per day and open at once | no: a pass on a timer (`reliquary ledger pay-auto`; 12:10 and 13:40 UTC in the repository's unit, `docker/reliquary-payout.timer`) announces what is due and executes what is past its delay. A plan above the amount the pass may announce alone waits for a person |
+| Paying | a payer account that holds one `Transfer` proxy on the collector's coldkey, with a delay of at least 7,200 blocks (about 24 hours). Its key is to sit behind a signing service that signs announced batches only, within ceilings per batch, per day and open at once | no: a pass on a timer (`reliquary ledger pay-auto`; 12:10 and 13:40 UTC in the repository's unit, `docker/reliquary-payout.timer`) announces what is due and executes what is past its delay. A plan above the amount the pass may announce alone waits for a person |
 | Receipts | published by the same pass (`reliquary ledger publish`). A batch is executed only when its receipt was public within 600 blocks of its announcement; past that, the pass removes the announcement and announces again | no |
 | Watching the announcements | an hourly check outside the payer's machine (`.github/workflows/payout-watch.yml`): the proxies of the collector's coldkey, the payer's announcements against the published receipts, and each announced batch against a plan it recomputes from the period archives. A second workflow reports when the watch has stopped observing | no |
 | Rejecting a batch | the collector's coldkey, during the delay | yes, and only to stop something |
 | Burning the surplus | the collector's coldkey | yes: the one signature of the loop |
+
+This table is how the loop is built. The paying pass, its receipts and the watch are in the code and not in service yet: "State" says what runs today.
 
 ## State
 
