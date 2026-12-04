@@ -111,14 +111,16 @@ An order is paid by the weights unless its create names the collector:
  "max_price_usd_per_mtoken": {"input": 0, "output": 1.0}, "payout_rail": "collector"}
 ```
 
-- The registry entry gets `payout_rail: "collector"` and `payout_rail_from`, the work period of the create. From
-  that period on the weight setter gives the order's archives no weight, and the payer pays its settled
-  obligations at J+2 from the collector's stake ([`miner-payouts.md`](miner-payouts.md)).
+- The registry entry gets `payout_rail: "collector"` and `payout_rail_from`, the work period of the registry
+  write. The `201` answers that entry as written: a create that crosses a period boundary names the later
+  period. From that period on the weight setter gives the order's archives no weight, and the payer pays its
+  settled obligations at J+2 from the collector's stake ([`miner-payouts.md`](miner-payouts.md)).
 - The rail is chosen at the create and never changes. A replay answers the stored task with its first period;
   the same order asked on the other rail is refused (409 `task_exists_on_another_payout_rail`).
 - It needs `max_price_usd_per_mtoken` (422 otherwise): the payer pays at the rate frozen with the ceiling. The
   base order has no price, so it is never on this rail (422).
-- It is declared only where the admin runs with `RELIQUARY_ADMIN_FLEET_SKIPS_COLLECTOR_RAIL=1` (409 otherwise).
+- It is declared only where the admin runs with `RELIQUARY_ADMIN_FLEET_SKIPS_COLLECTOR_RAIL=1` (409 otherwise,
+  before anything is written: no order record, no manifest, no task). An order already declared still answers.
   That setting is the deployment's word that every validator with a permit runs a weight setter that gives
   collector-rail tasks no weight: one that does not would pay the order through the weights, and the collector
   would pay it again. `GET /admin/v1/architectures` and `GET /admin/v1/task-catalog` say whether it is set

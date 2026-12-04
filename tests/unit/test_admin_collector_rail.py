@@ -65,14 +65,50 @@ def test_nothing_goes_on_the_collector_rail_until_the_deployment_says_the_fleet_
         monkeypatch.delenv(service.COLLECTOR_RAIL_ENV, raising=False)
     else:
         monkeypatch.setenv(service.COLLECTOR_RAIL_ENV, word)
+    stored, declared = dict(admin.bucket.objects), dict(admin.registry["entries"])
     for path in (JOBS, f"{JOBS}/validate"):
         refused = admin("POST", path, _order(**RAIL))
         assert refused.status_code == 409, refused.text
         assert service.COLLECTOR_RAIL_ENV in refused.text
     assert "order-eval-p1" not in admin.registry["entries"]
     assert rates["reads"] == 0
+    # The refusal comes before the first durable write: no manifest, no order record, no task.
+    assert admin.bucket.objects == stored and admin.registry["entries"] == declared
     for document in ("/admin/v1/architectures", "/admin/v1/task-catalog"):
         assert admin("GET", document).json()["orders"]["collector_rail"] is False
+
+
+def test_a_refused_order_leaves_nothing_a_native_one_would_have_written(admin, pins, rates, monkeypatch):  # noqa: F811
+    monkeypatch.delenv(service.COLLECTOR_RAIL_ENV, raising=False)
+    stored = set(admin.bucket.objects)
+    assert admin("POST", JOBS, _order(**RAIL)).status_code == 409
+    assert set(admin.bucket.objects) == stored
+    # The same order on the weights writes its order record and its manifest: what the refusal must not leave.
+    assert admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING)).status_code == 201
+    written = set(admin.bucket.objects) - stored
+    assert any(key.endswith("jobs/order-eval-p1.json") for key in written) and len(written) >= 2
+
+
+def test_the_answer_names_the_first_period_the_registry_wrote(admin, pins, rates, fleet, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    from reliquary.infrastructure import task_registry_store as store
+
+    prepared = cp.period_of(time.time())
+    # The registry write happens in the next period: the request crossed a boundary since it was prepared.
+    later = cp.period_end(prepared) + 1.0
+    monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: later))
+    created = admin("POST", JOBS, _order(**RAIL))
+    assert created.status_code == 201, created.text
+    written = payout_rail_from(admin.registry["entries"]["order-eval-p1"].params)
+    assert written == cp.period_of(later) > prepared
+    # The answer is the entry as written, not as prepared: no period before the declaration is the collector's.
+    assert created.json()["payout_rail_from"] == written
+    task = admin("GET", f"{JOBS}/order-eval-p1/status").json()["tasks"][0]
+    assert task["payout_rail_from"] == written
+    # A replay answers the same stored period.
+    replay = admin("POST", JOBS, _order(**RAIL))
+    assert (replay.status_code, replay.json()["payout_rail_from"]) == (200, written)
 
 
 def test_a_collector_rail_order_names_its_price_ceiling(admin, pins, rates, fleet):  # noqa: F811

@@ -1678,6 +1678,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             one_base_order(body.job_id)(entries)
         manifest, entry = await prepare_job(body)
         cap = float(entry.params["cap"])
+        if body.payout_rail is not None and not any(
+                other.task_id == entry.task_id for other in await entries_naming(body.job_id)):
+            # Before anything durable is written for a new order on the collector rail: its order
+            # record, its manifest, its task. One already declared answers its stored task below.
+            require_fleet_skips_collector_rail(entry)
         from reliquary.eval.prompt_source import eval_job_prefix
 
         evaluation = body.job_id.startswith(eval_job_prefix(task_prefix))
@@ -1717,8 +1722,6 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if named:
             raise HTTPException(status_code=409, detail=(
                 f"job {body.job_id!r} is already declared by task {named[0].task_id!r}"))
-        # Asked of a new task only: a replay of one already declared answers it above.
-        require_fleet_skips_collector_rail(entry)
         if body.max_price_usd_per_mtoken is not None:
             # Converted once, here: a replay answers the stored task above, whatever the rate is by then.
             from dataclasses import replace
@@ -1736,7 +1739,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 if caps is not None:
                     caps(before, updated)
         try:
-            await registry_store.create_task(entry, guard=guard)
+            # As written: a collector rail starts with the period of the write, which may be later
+            # than the one this request was prepared in.
+            entry = await registry_store.create_task(entry, guard=guard)
         except (RegistryError, registry_store.RegistryConflict) as exc:
             # Lost to an identical concurrent call: its task is this answer.
             for other in await entries_naming(body.job_id):
