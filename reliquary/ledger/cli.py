@@ -783,7 +783,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
             signer = _wallet_signer(subtensor, wallet_name=wallet_name, wallet_path=wallet_path, netuid=netuid,
                                     collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
                                     payer=payer)
-        # Read last, so that its age is counted from the pass's start.
+        # Read last. The time passed since is counted from this reading, on the host's monotonic clock.
         watch = await watch_proof.read(time.time()) if payer_delay > 0 else None
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,

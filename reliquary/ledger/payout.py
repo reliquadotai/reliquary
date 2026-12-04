@@ -2086,14 +2086,17 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 payout_tiers: Sequence[tuple[int, float]] = (), announce_lead_seconds: float = 0.0,
                 auto_confirm_rao: int | None = None,
                 published_announcements: Collection[tuple[str, int]] | None = None,
-                watch: Mapping | None = None) -> dict:
+                watch: Mapping | None = None, timer=time.monotonic) -> dict:
     """``watch``: what the announcement watch last observed, as read on GitHub
     just before the pass (``watch_proof.read``). A payer whose proxy has a
-    delay announces a batch only while that observation is less than
-    ``watch_proof.MAX_AGE_SECONDS`` old, on GitHub's own clock when it was
-    read plus the time passed since, and names this pass's collector and
-    payer. Otherwise the pass
-    stops before that announcement: nothing more is announced, and what it
+    delay announces a batch only while that observation, and the run that
+    made it, are less than ``watch_proof.MAX_AGE_SECONDS`` old, on GitHub's
+    own clock when it was read plus the time passed since on the host's
+    monotonic clock (``timer``), and names this pass's collector and payer.
+    It is judged before a batch is composed, and again once it is, just
+    before the batch is reserved and signed. Otherwise the pass
+    stops before that announcement: nothing more is announced, the batch is
+    neither reserved nor signed, and what the pass
     removed or executed before stands. None, it was not read: nothing is
     announced.
     ``published_announcements``: the announcements the public index shows
@@ -2139,7 +2142,6 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         if journal.read_only:
             raise PayoutError("executing a pass needs the journal open for writing")
     obligations = list(obligations)
-    began = clock()
     rails = collector_rails(collector_tasks)
     at = pay_instant(pass_day, terms)
     receipt: dict = {"schema": PAYOUT_RECEIPT_SCHEMA, "mode": MODE_EXECUTE if execute else MODE_DRY_RUN,
@@ -2291,14 +2293,14 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     def unwatched() -> str | None:
         """Why nothing is announced now; None: the watch is watching. The receipt keeps what was
         read and how it was judged. The observation's age counts on GitHub's own clock when it
-        was read (``github_at``), plus the time this pass has taken since: never on the host's
-        clock, nor on the instant the pass pays for."""
-        elapsed = max(clock() - began, 0.0)
+        was read (``github_at``), plus the time passed since on the host's monotonic clock: never
+        on the host's wall clock, nor on the instant the pass pays for."""
+        elapsed = watch_proof.elapsed_since(watch, timer)
         read_at = None if watch is None else watch.get("read_at")
         github_at = None if watch is None else watch.get("github_at")
         why = watch_proof.refusal(watch, collector_coldkey=config.collector_coldkey, payer=config.payer,
                                   elapsed=elapsed)
-        timed = isinstance(github_at, (int, float)) and not isinstance(github_at, bool)
+        timed = isinstance(github_at, (int, float)) and not isinstance(github_at, bool) and elapsed is not None
         receipt["watch"] = {"read_at": read_at, "github_at": github_at,
                             "clock_skew_seconds": None if watch is None else watch.get("clock_skew_seconds"),
                             "source": None if watch is None else watch.get("source"),
@@ -2467,17 +2469,23 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     limit = await chain.max_extrinsic_weight()
     receipt["max_extrinsic_weight"] = None if limit is None else list(limit)
     measure = getattr(signer, "announced_weight", None) if delayed else None
-    while shared or solo:
+
+    def unannounced(left: Sequence[Transfer]) -> bool:
+        """Whether the watch refuses an announcement now. It then stops the pass: ``left`` is not announced."""
         why = unwatched() if delayed else None
-        if why is not None:
-            left = shared + solo
-            halt(f"nothing more is announced: {why}. An announcement stands {PAYER_DELAY_BLOCKS} blocks so that "
-                 "it can be read and refused: a pass makes one only while the watch's newest complete "
-                 f"observation is less than {watch_proof.MAX_AGE_SECONDS // 3600} hours old and names this "
-                 f"pass's collector and payer. {len(left)} transfer(s), {sum(t.amount_rao for t in left)} rao, "
-                 "are not announced; their obligations stay due. Read the last runs of "
-                 f".github/workflows/{watch_proof.WORKFLOW} and its variables, run it by hand, then run the "
-                 "pass again")
+        if why is None:
+            return False
+        halt(f"nothing more is announced: {why}. An announcement stands {PAYER_DELAY_BLOCKS} blocks so that "
+             "it can be read and refused: a pass makes one only while the watch's newest complete "
+             f"observation is less than {watch_proof.MAX_AGE_SECONDS // 3600} hours old and names this "
+             f"pass's collector and payer. {len(left)} transfer(s), {sum(t.amount_rao for t in left)} rao, "
+             "are not announced; their obligations stay due. Read the last runs of "
+             f".github/workflows/{watch_proof.WORKFLOW} and its variables, run it by hand, then run the "
+             "pass again")
+        return True
+
+    while shared or solo:
+        if unannounced(shared + solo):
             break
         where = await next_nonce()
         if where is None:
@@ -2502,6 +2510,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 break
             mark = functools.partial(journal.mark_announcing, call=call, call_hash=call_hash, delay=chain_delay,
                                      not_before=max(by_id[oid].due_at for t in group for oid in t.obligation_ids))
+        # Composing the batch asked the chain and the signer, and took time. The watch is judged again just
+        # before the batch is reserved and signed: refused, it is neither, and its obligations stay due.
+        if unannounced(group + shared + solo):
+            break
         journal.reserve(batch_id, pass_day, group, by_id, coldkeys)
         if delayed:
             # A signer that keeps its own record of what it announces (the signing service) is told what

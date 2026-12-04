@@ -38,7 +38,14 @@ The observation is read on GitHub's public API, with no token (``read``):
 - its age is counted on GitHub's own clock: the ``Date`` of its answers, each asked so that no
   cache answers without asking GitHub again. An answer with no ``Date`` that reads as a time, or
   one a cache held (``Age``), is no reading. A ``Date`` more than ``MAX_SKEW_SECONDS`` from the
-  host's clock when its answer arrived announces nothing: one of the two clocks is wrong.
+  host's clock when its answer arrived announces nothing: one of the two clocks is wrong;
+- the time passed since the reading is counted on the host's monotonic clock, from before the first
+  request was sent (``monotonic_at``, ``elapsed_since``): added to the latest ``Date`` of the
+  answers, it never puts GitHub's present too early. The host's wall clock is not asked: it may be
+  set while a pass runs;
+- each time a pass is about to announce, the run's creation and the end of its step must both
+  still be less than ``MAX_AGE_SECONDS`` old (``refusal``): an observation read just inside the
+  window does not hold for a pass that outlasts it.
 
 What cannot be read is no observation: the pass then announces nothing.
 """
@@ -48,6 +55,7 @@ from __future__ import annotations
 import asyncio
 import email.utils
 import json
+import math
 import re
 import time
 import urllib.error
@@ -214,14 +222,23 @@ def newest_observation(runs: Sequence[Mapping], jobs_of: Callable[[int], Sequenc
     return newest
 
 
-def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, elapsed: float = 0.0,
+def elapsed_since(reading: Mapping | None, timer: Callable[[], float] = time.monotonic) -> float | None:
+    """Seconds passed on the host's monotonic clock (``timer``) since ``reading`` began; None: it
+    does not say when that was (``monotonic_at``). The wall clock is not asked."""
+    began = None if reading is None else _seconds(reading.get("monotonic_at"))
+    return None if began is None else float(timer()) - began
+
+
+def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, elapsed: float | None,
             max_age: float = MAX_AGE_SECONDS) -> str | None:
     """Why a pass announces nothing under ``reading`` (what ``read`` returned), ``elapsed`` seconds
-    after it was read; None: it may announce. The watch must have observed less than ``max_age``
-    ago, for this collector and this payer, and allow new announcements. The age is counted on GitHub's clock when the reading
-    was made (``github_at``) plus ``elapsed``, never on the host's: the host's clock only has to
-    have agreed with GitHub's within ``MAX_SKEW_SECONDS`` when each answer arrived
-    (``clock_skew_seconds``)."""
+    after it began (``elapsed_since``); None: it may announce. The watch must have observed less
+    than ``max_age`` ago, in a run created less than ``max_age`` ago, for this collector and this
+    payer, and allow new announcements. Both ages are counted now, not when the reading was made:
+    on GitHub's clock then (``github_at``) plus ``elapsed``, never on the host's wall clock, which
+    only has to have agreed with GitHub's within ``MAX_SKEW_SECONDS`` when each answer arrived
+    (``clock_skew_seconds``). ``elapsed`` has no default, and one that is not a time from 0 on
+    (None: the reading does not say when it was made) announces nothing."""
     hours = f"{max_age / 3600:g} hours"
     if reading is None:
         return "the announcement watch's last observation was not read"
@@ -237,7 +254,11 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
     if abs(skew) > MAX_SKEW_SECONDS:
         return (f"GitHub's clock ({_utc(github_at)}) was {abs(skew):.0f} s {'ahead of' if skew > 0 else 'behind'} "
                 f"this host's when it answered, more than {MAX_SKEW_SECONDS} s: one of the two clocks is wrong")
-    now = github_at + max(float(elapsed), 0.0)
+    since = _seconds(elapsed)
+    if since is None or not 0.0 <= since < math.inf:        # NaN fails too
+        return ("the time passed since the announcement watch was read is not known on this host's monotonic "
+                f"clock ({elapsed!r}): the age of its observation is not known")
+    now = github_at + since
     seen = reading.get("observation")
     if not seen:
         return (f"no run of the announcement watch created on {BRANCH} in the last {hours} observed the chain "
@@ -250,6 +271,14 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
     age = now - float(seen["at"])
     if age >= max_age:
         return f"the announcement watch last {said}: {age / 3600:.2f} hours ago, not less than {hours}"
+    # Its run was created inside the window when it was read. It must still be: a pass may outlast it.
+    created = _instant(seen.get("run_created_at"))
+    if created is None:
+        return (f"the announcement watch last {said} in a run whose creation time does not read "
+                f"({seen.get('run_created_at')!r})")
+    if now - created >= max_age:
+        return (f"the announcement watch last {said} in a run created at {_utc(created)}: "
+                f"{(now - created) / 3600:.2f} hours ago, not less than {hours}")
     if age < -MAX_AHEAD_SECONDS:
         return (f"the announcement watch last {said}, {-age:.0f} s after GitHub's own clock ({_utc(now)}): its "
                 "answers do not agree")
@@ -281,8 +310,10 @@ def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS) -> tuple[objec
 def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
               max_age: float = MAX_AGE_SECONDS, timer: Callable[[], float] = time.monotonic) -> dict:
     """The watch's newest observation of the last ``max_age``, read on GitHub at ``now`` (the
-    host's clock): ``{"read_at", "github_at", "clock_skew_seconds", "source", "observation",
-    "error"}``. ``github_at`` is GitHub's own clock: the latest ``Date`` of its answers. The window
+    host's clock): ``{"read_at", "monotonic_at", "github_at", "clock_skew_seconds", "source",
+    "observation", "error"}``. ``monotonic_at`` is the host's monotonic clock (``timer``) before
+    the first request was sent: the time passed since is counted from it (``elapsed_since``).
+    ``github_at`` is GitHub's own clock: the latest ``Date`` of its answers. The window
     is counted back from the ``Date`` of the lists, not from ``now``. ``clock_skew_seconds`` is how
     far GitHub's clock was from the host's when an answer arrived: its ``Date`` less ``now`` plus
     the time the reading had taken by then (``timer``), for the answer where that difference is
@@ -291,11 +322,11 @@ def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
     what could not be read is said in ``error``, and is no observation, whatever the lists that
     were read hold."""
     fetch = http_json if fetch is None else fetch
-    reading: dict = {"read_at": float(now), "github_at": None, "clock_skew_seconds": None,
+    began = float(timer())
+    reading: dict = {"read_at": float(now), "monotonic_at": began, "github_at": None, "clock_skew_seconds": None,
                      "source": list(RUNS_URLS), "observation": None, "error": None}
     dates: list[float] = []
     skews: list[float] = []
-    began = timer()
 
     def asked(url: str):
         document, date, age = fetch(url)
@@ -362,6 +393,7 @@ __all__ = [
     "WORKFLOW",
     "WORKFLOW_PATH",
     "counted",
+    "elapsed_since",
     "jobs_url",
     "newest_observation",
     "observation",
