@@ -317,10 +317,13 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     indexed, while the payer holds an announcement of one of those calls
     that no index line lists, ``PUBLICATION_GRACE_BLOCKS`` blocks or more
     after it landed (``late_announcements``), and whenever the chain is not
-    read (no ``view``, or it fails): published then, its transfers would let
-    anyone execute a batch nobody could read while it stood. It is published
-    by a later call, once that announcement has left the chain. A receipt
-    whose bytes are already in the bucket is never held: it is public.
+    read (no ``view``, or it fails) or is read at a finalized head below one
+    this call already read (one call reads one chain, and its finalized head
+    does not go back): published then, its transfers would let anyone execute
+    a batch nobody could read while it stood. It is published by a later
+    call, once that announcement has left the chain or the chain is read
+    again. A receipt whose bytes are already in the bucket is never held: it
+    is public.
 
     The proof of an announcement's line (``listed_block``) is read after the
     fact. Lines are written with none; the index is read back, and every
@@ -329,9 +332,8 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     by a second compare-and-swap that keeps every proof already recorded.
     When that write is tried again on an index another publisher changed,
     the same head is written only for the announcements read back before it
-    was read. A head read for a proof that is before a finalized head this
-    call already read (one call reads one chain, and its finalized head
-    does not go back) proves nothing. A result says
+    was read. A head read for a proof that is below one this call already
+    read proves nothing. A result says
     what became of it (``proof``): ``in_time``, ``late`` (the head read was
     ``PUBLICATION_GRACE_BLOCKS`` blocks or more after the announcement: the
     receipt is public, and a pass removes the announcement) or ``missing``
@@ -377,7 +379,9 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
 
     async def seen(receipt: Mapping) -> tuple[int | None, Sequence[Mapping], str | None]:
         """(the finalized head, the announcements the receipt's payer holds there, None), read now; or
-        (None, (), why it was not read)."""
+        (the head if one was read, (), why the read counts for nothing): the chain was not read, or it was
+        read at a head below the highest this call already read. A node behind the one read before, or a
+        head that is not the chain's, says nothing of what stands now."""
         if view is None:
             return None, (), "the chain was not read"
         try:
@@ -385,7 +389,11 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
             head, standing = int(head), list(standing)
         except Exception as exc:  # noqa: BLE001 - what cannot be read is not published, and said
             return None, (), f"the chain could not be read: {exc}"
+        highest = max(observed, default=head)
         observed.append(head)
+        if head < highest:
+            return head, (), (f"finalized block {head} was read after finalized block {highest} in the same call: "
+                              "the head read went back")
         return head, standing, None
 
     async def read_current(client) -> tuple[dict | None, str | None]:
@@ -482,13 +490,7 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
             receipt, _, result = public[key]
             who = (receipt.get("payer"), receipt.get("collector_coldkey"))
             if who not in read:
-                highest = max(observed, default=None)
                 head, _, unread = await seen(receipt)
-                if unread is None and highest is not None and head < highest:
-                    # A node behind the one read before, or a head that is not the chain's: a block below one
-                    # already seen says nothing of when the receipt became public.
-                    unread = (f"finalized block {head} was read for its proof after finalized block {highest} in "
-                              "the same call: the head read went back")
                 read[who] = (head, unread)
             head, unread = read[who]
             if unread:
