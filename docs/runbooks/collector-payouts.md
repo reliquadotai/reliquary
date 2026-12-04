@@ -180,6 +180,7 @@ An alert is:
 - an announcement no receipt names, 600 blocks (about two hours) after it was made: time for the pass to publish its receipt, and about 6,600 blocks still left to say no;
 - an announcement whose published transfers do not compose to its hash: what would be executed is not what was published;
 - an announcement for another account than the collector's coldkey;
+- one call announced more than once, from the block the second copy lands: the pallet executes one copy per call, so each copy would pay. `Proxy.reject_announcement` with its hash removes every copy, the intended one included;
 - an announcement still standing 1,800 blocks after its delay: the day's passes did not execute it, and any account may;
 - more alpha announced and open at once than `--max-open`;
 - any proxy of the collector's coldkey other than the payer's one `Transfer` proxy with at least 7,200 blocks of delay, and with no payer configured, any proxy at all;

@@ -93,6 +93,21 @@ def test_an_announcement_whose_published_amounts_are_not_what_was_announced_is_a
     assert result.open_rao == 0
 
 
+@pytest.mark.parametrize("later", [0, 3])
+def test_one_call_listed_twice_is_an_alert_at_once(payer_journal, later):
+    # The pallet executes one listed copy per call: two copies pay twice. Said from the block the second lands,
+    # with no grace, whether it lands in the same block or later.
+    chain, index, receipts, standing, owed = _standing(payer_journal)
+    chain.head += later
+    chain.announcements.append({**standing, "height": standing["height"] + later})
+    result = _watch(chain, _fetch(index, receipts), max_open_rao=10 * owed)
+    assert result.code == w.EXIT_ALERT
+    (alert,) = [a for a in result.alerts if "listed 2 times" in a]
+    assert standing["call_hash"] in alert and f"block {standing['height'] + DAY}" in alert
+    # Both copies are counted open: both can be executed.
+    assert result.open_rao == 2 * owed
+
+
 def test_an_announcement_for_another_account_is_an_alert(payer_journal):
     chain, index, receipts, standing, _ = _standing(payer_journal)
     standing_elsewhere = {**standing, "real": "5SomeoneElse"}
