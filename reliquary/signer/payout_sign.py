@@ -16,8 +16,10 @@ from its configuration, signs, and returns the signature. It sends nothing to th
 - One call is announced once at a time: not while the chain lists it, nor while an earlier
   announcement of it may still be included.
 - Amounts are bounded per batch and per day of blocks; both are zero unless set. A batch
-  counts from the moment it is recorded, before its announcement is signed, until its
-  withdrawal is signed.
+  counts from the moment it is recorded, before its announcement is signed, for a day of
+  blocks, withdrawn or not: a removal signed may never be sent, and any account may execute
+  an announcement once its delay has passed. The delay is never under that day, so what the
+  chain executes was recorded more than a day before.
 - A signature is mortal: its era starts at a block the signer has seen final and lasts at
   most ``MAX_PAYOUT_ERA_PERIOD`` blocks.
 
@@ -95,6 +97,10 @@ class PayoutSignConfig:
     max_transfers: int
     mode: str = "live"
 
+    def __post_init__(self) -> None:
+        if self.min_delay_blocks < DAY_BLOCKS:
+            raise ValueError(f"min_delay_blocks is at least the ceiling's window, {DAY_BLOCKS} blocks")
+
     def public(self) -> dict:
         return {
             "mode": self.mode,
@@ -170,7 +176,9 @@ def payout_sign_config_from_env(env: Mapping[str, str]) -> PayoutSignConfig | No
         collector_hotkey=collector_hotkey,
         payer=payer,
         key_name=key_name,
-        min_delay_blocks=number("MIN_DELAY_BLOCKS", str(DAY_BLOCKS), 1, 10 * DAY_BLOCKS),
+        # Never under the ceiling's window: an announcement the chain no longer lists, recorded
+        # inside the window, can then only have never landed or been removed, not executed.
+        min_delay_blocks=number("MIN_DELAY_BLOCKS", str(DAY_BLOCKS), DAY_BLOCKS, 10 * DAY_BLOCKS),
         max_per_day_rao=max_per_day,
         max_per_batch_rao=max_per_batch,
         max_transfers=number("MAX_TRANSFERS", "16", 1, MAX_PAYOUT_TRANSFERS),

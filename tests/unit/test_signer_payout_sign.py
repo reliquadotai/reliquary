@@ -198,7 +198,9 @@ def test_a_live_service_with_no_ceiling_signs_no_transfer(journal):
     ({"MAX_PER_DAY": "-1"}, "decimal amount"),
     ({"MAX_PER_BATCH": "101"}, "MAX_PER_BATCH is at most"),
     ({"MAX_PER_DAY": None, "MAX_PER_BATCH": "1"}, "MAX_PER_BATCH is at most"),
-    ({"MIN_DELAY_BLOCKS": "0"}, "MIN_DELAY_BLOCKS must be a number from 1"),
+    ({"MIN_DELAY_BLOCKS": "0"}, "MIN_DELAY_BLOCKS must be a number from 7200"),
+    # Under the ceiling's window, an executed batch could pass for one that never landed.
+    ({"MIN_DELAY_BLOCKS": "7199"}, "MIN_DELAY_BLOCKS must be a number from 7200"),
     ({"MAX_TRANSFERS": "29"}, "MAX_TRANSFERS must be a number from 1 to 28"),
 ])
 def test_a_malformed_configuration_stops_the_signer(changes, message):
@@ -287,13 +289,14 @@ def test_only_a_batch_announced_here_is_executed_and_never_once_withdrawn(journa
     # Other transfers are another call: it was never announced.
     assert refused(payer, request("execute", ((MINER_A, 15 * ALPHA),), era_block=chain.block)) == (
         "batch_not_announced_here", 409)
-    # Once its removal is signed the batch is never executed, and no longer counts.
+    # Once its removal is signed the batch is never executed here, and it keeps counting: the
+    # removal may never be sent, and anyone may execute a matured announcement.
     asyncio.run(payer.sign(request("withdraw", call_hash=batch_hash(transfers), nonce=2,
                                    era_block=chain.block)))
     assert journal.payout_signed(batch_hash(transfers)) is None
     assert refused(payer, request("execute", transfers, nonce=3, era_block=chain.block)) == (
         "batch_not_announced_here", 409)
-    assert journal.payout_window_used_rao(after_block=0) == 0
+    assert journal.payout_window_used_rao(after_block=0) == 15 * ALPHA
     # The removal itself may be signed again, and the batch announced again.
     asyncio.run(payer.sign(request("withdraw", call_hash=batch_hash(transfers), nonce=3,
                                    era_block=chain.block)))
@@ -314,10 +317,29 @@ def test_the_ceilings_bound_a_batch_and_a_day_of_blocks(journal):
         "day_ceiling_exceeded", 409)
     chain.block = HEAD + DAY_BLOCKS
     asyncio.run(payer.sign(request(transfers=((MINER_B, 60 * ALPHA),), nonce=2, era_block=chain.block)))
-    # A withdrawn batch gives its room back.
+    # A withdrawn batch keeps its room until its day is over: its removal may never be sent.
     asyncio.run(payer.sign(request("withdraw", call_hash=batch_hash(((MINER_B, 60 * ALPHA),)), nonce=3,
                                    era_block=chain.block)))
-    asyncio.run(payer.sign(request(transfers=((MINER_A, 55 * ALPHA),), nonce=4, era_block=chain.block)))
+    assert refused(payer, request(transfers=((MINER_A, 55 * ALPHA),), nonce=4, era_block=chain.block)) == (
+        "day_ceiling_exceeded", 409)
+    asyncio.run(payer.sign(request(transfers=((MINER_A, 40 * ALPHA),), nonce=4, era_block=chain.block)))
+
+
+def test_withdrawals_never_sent_do_not_free_the_day(journal):
+    # A client that asks for each removal and keeps it to itself leaves every announcement on the
+    # chain, where any account executes it once matured: each still counts.
+    payer, chain = signer(journal)
+    for n in range(2):
+        batch = ((MINER_A if n else MINER_B, 50 * ALPHA),)
+        asyncio.run(payer.sign(request("announce", batch, nonce=2 * n)))
+        asyncio.run(payer.sign(request("withdraw", call_hash=batch_hash(batch), nonce=2 * n + 1)))
+    assert refused(payer, request(transfers=((MINER_A, ALPHA),), nonce=4)) == ("day_ceiling_exceeded", 409)
+    assert journal.payout_window_used_rao(after_block=HEAD - DAY_BLOCKS) == 100 * ALPHA
+
+
+def test_a_delay_under_the_window_is_never_configured():
+    with pytest.raises(ValueError, match="at least the ceiling's window"):
+        config(min_delay_blocks=DAY_BLOCKS - 1)
 
 
 @pytest.mark.parametrize("proxies", [
