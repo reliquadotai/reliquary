@@ -1068,11 +1068,13 @@ class WeightOnlyValidator:
         ``PAYOUT_HOTKEY`` is resolved in this exact metagraph snapshot, as the
         owner's is. A hotkey with no UID here, the owner's, or held by the
         subnet owner's coldkey (the chain keeps an owner hotkey's incentive:
-        routing to it would burn anyway) is refused loudly and its part burns:
-        never a guessed UID. So is any hotkey when the snapshot does not name
+        routing to it would burn anyway), or held by any coldkey but
+        ``PAYOUT_COLDKEY`` (someone registered the address first) is refused
+        loudly and its part burns: never a guessed UID. So is any hotkey when the snapshot does not name
         the subnet owner: the burn then fails closed, as without a collector.
         """
         # Imported here so tests can patch the code constants; nothing else sets them.
+        from reliquary.constants import PAYOUT_COLDKEY as _coldkey
         from reliquary.constants import PAYOUT_HOTKEY as _hotkey
         from reliquary.constants import PAYOUT_TIERS as _tiers
         from reliquary.constants import payout_fraction
@@ -1099,6 +1101,10 @@ class WeightOnlyValidator:
             return None, 0.0
         if not isinstance(held_by, str) or not held_by:
             logger.error("payout hotkey %s coldkey is unavailable in the current metagraph; its share burns", _hotkey)
+            return None, 0.0
+        if held_by != _coldkey:
+            logger.error("payout hotkey %s is held by %s, not by PAYOUT_COLDKEY %s; its share burns",
+                         _hotkey, held_by, _coldkey)
             return None, 0.0
         return int(uid), fraction
 

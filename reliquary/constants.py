@@ -743,8 +743,22 @@ if UID_BURN is not None and UID_BURN < 0:
 # effect; they then all switch in the same epoch, whenever each restarted
 # (docs/runbooks/collector-payouts.md). None and (), the defaults: the unpaid
 # share burns whole, as it always did.
-PAYOUT_HOTKEY: str | None = None
-PAYOUT_TIERS: tuple[tuple[int, float], ...] = ()
+#
+# PAYOUT_COLDKEY is the coldkey that must own PAYOUT_HOTKEY in the snapshot.
+# Registering a hotkey needs no signature of that hotkey, so whoever registers
+# a published address first owns it; with a pin, a hotkey held by any other
+# coldkey gets nothing and its part burns. A fraction above 0 needs all three.
+#
+# Tier 1: 1 % of the unpaid share. The hotkey and the activation block are
+# PLACEHOLDERS until the collector's hotkey is registered under PAYOUT_COLDKEY:
+# the all-zero account can own no UID and the block is decades away, so this
+# schedule, merged as it is, routes nothing. The release replaces both, the
+# block at least two tempos (2 x 361 blocks) after the finalized head at merge
+# (scripts/payout_tier_block.py prints it), and EXPECTED_PAYOUT_* in
+# tests/unit/test_weight_only_payout_routing.py with them.
+PAYOUT_HOTKEY: str | None = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM"  # PLACEHOLDER: all-zero account
+PAYOUT_COLDKEY: str | None = "5GnNQsWNuFJZuDwwTKA22a178M3ibeiBCVmNHEMq8NooUBbF"
+PAYOUT_TIERS: tuple[tuple[int, float], ...] = ((99_999_999, 0.01),)  # PLACEHOLDER activation block
 
 _BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _SS58_PREFIX = 42
@@ -805,7 +819,20 @@ def payout_fraction(tiers, epoch_block: int | None) -> float:
     return fraction
 
 
+def payout_coldkey_setting(coldkey: str | None, hotkey: str | None, tiers) -> str | None:
+    """``PAYOUT_COLDKEY`` checked: None or an SS58 account with a valid checksum,
+    other than the hotkey, and set whenever a tier routes a fraction above 0."""
+    if coldkey is not None and not is_ss58_account(coldkey):
+        raise ValueError(f"PAYOUT_COLDKEY={coldkey!r} is not an SS58 address with a valid checksum")
+    if coldkey is not None and coldkey == hotkey:
+        raise ValueError("PAYOUT_COLDKEY is the coldkey that owns PAYOUT_HOTKEY, not the hotkey itself")
+    if coldkey is None and any(fraction > 0.0 for _, fraction in tiers):
+        raise ValueError("a payout tier routes a fraction above 0 but PAYOUT_COLDKEY is None")
+    return coldkey
+
+
 PAYOUT_HOTKEY, PAYOUT_TIERS = payout_settings(PAYOUT_HOTKEY, PAYOUT_TIERS)
+PAYOUT_COLDKEY = payout_coldkey_setting(PAYOUT_COLDKEY, PAYOUT_HOTKEY, PAYOUT_TIERS)
 
 # The fixed share (docs/design/2026-11-29-base-task-design.md section 8): a reserve of every weight-set, split
 # by the output tokens of the period archives entered in each period, every model alike for now (R34), every rail
