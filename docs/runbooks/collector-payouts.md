@@ -8,7 +8,7 @@ One command runs with no person, on a timer: `reliquary ledger pay-auto` (sectio
 
 ## What runs where
 
-- **Routing**: the weight setter gives the collector a fraction of the unpaid share. The collector hotkey and the tier schedule are code constants in `reliquary/constants.py` (`PAYOUT_HOTKEY`, `PAYOUT_TIERS`: each tier a fraction and the chain block it takes effect from). A tier is a release; every validator holding it switches at the same block (section 3).
+- **Routing**: the weight setter gives the collector a fraction of the unpaid share. The collector hotkey and the tier schedule are code constants in `reliquary/constants.py` (`PAYOUT_HOTKEY`, `PAYOUT_TIERS`: each tier a fraction and the chain block it takes effect from), with `PAYOUT_COLDKEY`, the coldkey that must own the hotkey: registering a hotkey needs no signature of it, so a hotkey registered first by anyone else gets nothing and its part burns. A tier is a release; every validator holding it switches at the same block (section 3).
 - **Payer, burner, receipts**: `reliquary ledger pay | pay-auto | burn-surplus | publish | collector-status | journal-init | settle | withdraw | clear-held | find-nonce` run on one machine.
   - One pass runs at a time: `pay --execute` and `pay-auto` hold a lock beside the journal (`journal.sqlite.lock`) for as long as they run, and a second one exits with status 4 having done nothing. The other commands that write the journal (`settle`, `withdraw`, `clear-held`, `journal-init`, `burn-surplus`, `burn-record`) do not take it: run them while no pass is running.
   - There is one journal, `~/.reliquary/payout/journal.sqlite`, and the receipts go to `~/.reliquary/payout/receipts/`.
@@ -61,7 +61,7 @@ The tiers are 1 %, 10 %, 50 % and 100 %. Validators with a permit must route ali
    ```
    reliquary ledger collector-status --collector-hotkey <collector hotkey>
    ```
-2. **Release**: a pull request adds `(<activation block>, f)` to `PAYOUT_TIERS` in `reliquary/constants.py` and updates the expected schedule its test pins (`EXPECTED_PAYOUT_TIERS`), and nothing else. Choose the activation block at least two tempos (720 blocks) after the merge, so the image is built and every validator holds it first.
+2. **Release**: a pull request adds `(<activation block>, f)` to `PAYOUT_TIERS` in `reliquary/constants.py` and updates the expected schedule its test pins (`EXPECTED_PAYOUT_TIERS`), and nothing else. Choose the activation block at least two tempos (722 blocks) after the merge, so the image is built and every validator holds it first: `python scripts/payout_tier_block.py` prints it from the finalized head, read-only. The tier-1 release also replaces the placeholder hotkey with the registered one, once `PAYOUT_COLDKEY` holds it on the subnet.
 3. **Before the activation block**: restart on the release every weight setter that does not update by itself, and check that every validator with a permit runs it. Never advance a tier while one lags.
 4. **After the activation block**, from the tempo commit-reveal allows (collector-status prints it):
    ```

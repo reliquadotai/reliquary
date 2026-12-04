@@ -19,8 +19,11 @@ COLLECTOR = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 OWNER, OWNER_COLD = "owner", "owner-cold"
 
 # The schedule a release ships. A tier pull request changes it here on purpose, with the constants.
-EXPECTED_PAYOUT_HOTKEY = None
-EXPECTED_PAYOUT_TIERS = ()
+# The collector's routing: 1% from block 9_649_458, then 100% from block 9_649_819, to the hotkey the pinned coldkey registered.
+EXPECTED_PAYOUT_HOTKEY = "5Eejxbwzns7cKuk6SZJHf5bUT315tCfFeD7jsXtSKnPVeA8t"
+EXPECTED_PAYOUT_COLDKEY = "5GnNQsWNuFJZuDwwTKA22a178M3ibeiBCVmNHEMq8NooUBbF"
+EXPECTED_PAYOUT_TIERS = ((9_649_458, 0.01), (9_649_819, 1.0))
+PLACEHOLDER_HOTKEY, PLACEHOLDER_BLOCK = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM", 99_999_999
 
 
 class _FakeWallet:
@@ -49,7 +52,8 @@ def _meta(*, collector_uid=77, collector_cold="collector-cold", owner_uid=42, ow
     return meta
 
 
-async def _vector(miner_weights, *, hotkey, tiers, epoch=1_000, meta=None, uid_burn=None):
+async def _vector(miner_weights, *, hotkey, tiers, epoch=1_000, meta=None, uid_burn=None,
+                  coldkey="collector-cold"):
     """The (uid -> weight) vector one weight-set submits for the epoch ending at ``epoch``."""
     import reliquary.constants as C
     from reliquary.validator.weight_only import WeightOnlyValidator
@@ -64,6 +68,7 @@ async def _vector(miner_weights, *, hotkey, tiers, epoch=1_000, meta=None, uid_b
         stack.enter_context(patch.object(C, "UID_BURN", uid_burn))
         stack.enter_context(patch.object(C, "PAYOUT_HOTKEY", hotkey))
         stack.enter_context(patch.object(C, "PAYOUT_TIERS", tiers))
+        stack.enter_context(patch.object(C, "PAYOUT_COLDKEY", coldkey))
         stack.enter_context(patch("reliquary.validator.weight_only.chain.get_metagraph",
                                   new=AsyncMock(return_value=meta or _meta())))
         stack.enter_context(patch("reliquary.validator.weight_only.chain.set_weights", new=capture))
@@ -192,6 +197,15 @@ async def test_a_collector_without_proven_custody_lets_its_part_burn(collector_c
     assert "coldkey is unavailable" in _errors(logger)
 
 
+async def test_a_collector_registered_by_another_coldkey_lets_its_part_burn():
+    # Registering a hotkey needs no signature of it: whoever registers a published address first owns it.
+    with _logged() as logger:
+        vector = await _vector({"alice": 0.4}, hotkey=COLLECTOR, tiers=((1_000, 1.0),),
+                               meta=_meta(collector_cold="someone-else"))
+    assert vector == {10: 0.4, 42: pytest.approx(0.6)}
+    assert "not by PAYOUT_COLDKEY" in _errors(logger)
+
+
 async def test_the_owner_hotkey_itself_is_never_the_collector():
     import reliquary.constants as C
     from reliquary.validator.weight_only import WeightOnlyValidator
@@ -249,10 +263,39 @@ def test_the_settings_refuse_what_is_not_a_hotkey_and_a_schedule():
             payout_settings(hotkey, tiers)
 
 
+def test_the_coldkey_pin_is_an_account_and_is_set_for_any_routed_fraction():
+    from reliquary.constants import payout_coldkey_setting
+
+    cold = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+    assert payout_coldkey_setting(None, None, ()) is None
+    assert payout_coldkey_setting(None, COLLECTOR, ((10, 0.0),)) is None
+    assert payout_coldkey_setting(cold, COLLECTOR, ((10, 0.01),)) == cold
+    for coldkey, hotkey, tiers in ((None, COLLECTOR, ((10, 0.01),)), ("5" * 46, COLLECTOR, ((10, 0.01),)),
+                                   (COLLECTOR, COLLECTOR, ((10, 0.01),)), ("", COLLECTOR, ())):
+        with pytest.raises(ValueError):
+            payout_coldkey_setting(coldkey, hotkey, tiers)
+
+
 def test_the_shipped_schedule_is_the_one_this_release_means():
     import reliquary.constants as C
 
-    assert (C.PAYOUT_HOTKEY, C.PAYOUT_TIERS) == (EXPECTED_PAYOUT_HOTKEY, EXPECTED_PAYOUT_TIERS)
+    assert (C.PAYOUT_HOTKEY, C.PAYOUT_COLDKEY, C.PAYOUT_TIERS) == (
+        EXPECTED_PAYOUT_HOTKEY, EXPECTED_PAYOUT_COLDKEY, EXPECTED_PAYOUT_TIERS)
+
+
+def test_each_tier_routes_its_fraction_from_its_block_and_nothing_while_a_placeholder_remains():
+    import reliquary.constants as C
+
+    previous = 0.0
+    for block, fraction in C.PAYOUT_TIERS:
+        assert C.payout_fraction(C.PAYOUT_TIERS, block - 1) == previous
+        assert C.payout_fraction(C.PAYOUT_TIERS, block) == fraction
+        previous = fraction
+    # Merged with either placeholder, the release is inert: the all-zero account owns no UID, and the block
+    # is decades of 12-second blocks away. A real release replaces both at once.
+    first_block = C.PAYOUT_TIERS[0][0]
+    placeholders = (C.PAYOUT_HOTKEY == PLACEHOLDER_HOTKEY, first_block == PLACEHOLDER_BLOCK)
+    assert placeholders in ((True, True), (False, False))
 
 
 def test_no_environment_changes_the_routing():
@@ -269,3 +312,58 @@ def test_no_environment_changes_the_routing():
                           "print(repr((C.PAYOUT_HOTKEY, C.PAYOUT_TIERS)))"],
                          capture_output=True, text=True, env=env, check=True)
     assert out.stdout.strip().splitlines()[-1] == repr((C.PAYOUT_HOTKEY, C.PAYOUT_TIERS))
+
+
+def test_the_tier_block_helper_leaves_two_tempos_and_finds_the_first_routed_epoch():
+    from scripts.payout_tier_block import activation_block, first_epoch_at_or_after
+
+    assert activation_block(1_000, 360) == 1_000 + 2 * 361 + 150
+    assert activation_block(1_000, 360, tempos=3, margin_blocks=0) == 1_000 + 3 * 361
+    with pytest.raises(ValueError):
+        activation_block(1_000, 360, tempos=1)
+    assert first_epoch_at_or_after(900, 1_200, 360) == 1_200
+    assert first_epoch_at_or_after(1_200, 1_200, 360) == 1_200
+    assert first_epoch_at_or_after(1_201, 1_200, 360) == 1_561
+    assert first_epoch_at_or_after(1_561, 1_200, 360) == 1_561
+
+
+def _shipped_meta(*, collector_uid=77, collector_cold=None):
+    """The test snapshot with the shipped collector hotkey in place of the test one."""
+    import reliquary.constants as C
+
+    meta = _meta(collector_uid=collector_uid,
+                 collector_cold=C.PAYOUT_COLDKEY if collector_cold is None else collector_cold)
+    meta.hotkeys = [C.PAYOUT_HOTKEY if hk == COLLECTOR else hk for hk in meta.hotkeys]
+    return meta
+
+
+def _shipped_expected(fraction):
+    """Tasks pay 0.4: the collector takes ``fraction`` of the unpaid 0.6, the burn the rest."""
+    expected = {10: 0.4, 77: 0.6 * fraction, 42: 0.6 * (1.0 - fraction)}
+    return {uid: w for uid, w in expected.items() if w > 0.0}
+
+
+async def test_the_shipped_schedule_routes_each_tier_from_its_block_to_the_pinned_collector():
+    import reliquary.constants as C
+
+    previous = 0.0
+    for block, fraction in C.PAYOUT_TIERS:
+        for epoch, expected in ((block - 1, previous), (block, fraction)):
+            vector = await _vector({"alice": 0.4}, hotkey=C.PAYOUT_HOTKEY, tiers=C.PAYOUT_TIERS, epoch=epoch,
+                                   coldkey=C.PAYOUT_COLDKEY, meta=_shipped_meta())
+            assert vector == pytest.approx(_shipped_expected(expected)), (epoch, expected)
+        previous = fraction
+
+
+@pytest.mark.parametrize("meta_kwargs", [
+    {"collector_uid": None},                 # no UID yet
+    {"collector_cold": "someone-else"},      # registered first by another coldkey
+    {"collector_cold": OWNER_COLD},          # held by the subnet owner's coldkey
+])
+async def test_the_shipped_schedule_burns_whatever_does_not_hold_the_pinned_hotkey(meta_kwargs):
+    import reliquary.constants as C
+
+    for block, _ in C.PAYOUT_TIERS:
+        vector = await _vector({"alice": 0.4}, hotkey=C.PAYOUT_HOTKEY, tiers=C.PAYOUT_TIERS, epoch=block,
+                               coldkey=C.PAYOUT_COLDKEY, meta=_shipped_meta(**meta_kwargs))
+        assert vector == pytest.approx({10: 0.4, 42: 0.6})
