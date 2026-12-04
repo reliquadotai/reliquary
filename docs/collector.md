@@ -33,9 +33,9 @@ Each tempo every validator builds the same weights from the settled periods: wha
 
 ## What it pays
 
-Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. The weights give such an order no share; the collector pays it instead:
+Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. It names its price ceiling then, and never changes that either: the price per token, how the order is priced, and the miner emission the price was converted at stay those of its declaration. Another price is another order. Its cap can change. The weights give such an order no share; the collector pays it instead:
 
-- to each hotkey, what its verified work earned in each settled period, at the rate frozen when the order was priced;
+- to each hotkey, what its verified work earned in each settled period, at the rate frozen when the order was declared;
 - fixed two UTC days after the work, at the pass of 12:00 UTC, and announced on chain; the transfer, one `transfer_stake` per coldkey, lands at the pass of the next day, once the payer's delay has passed;
 - with a receipt for every batch.
 

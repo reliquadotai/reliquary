@@ -28,8 +28,12 @@ def _entry(task_id=PAID, mechanism="corpus-generation", **params):
                      job_id=task_id)
 
 
-def _collector(task_id=PAID, start=WORK):
-    return _entry(task_id, payout_rail="collector", payout_rail_from=start)
+def _collector(task_id=PAID, start=WORK, **params):
+    return _entry(task_id, payout_rail="collector", payout_rail_from=start, **params)
+
+
+# A price ceiling: an order on the collector rail is declared with one (``test_order_terms_frozen``).
+PRICE = cp.price_params(0.9, 100.0, 0.0)
 
 
 def test_the_payout_rail_is_native_or_collector_and_the_collector_pays_corpus_period_tasks_only():
@@ -127,7 +131,7 @@ def test_collector_declaration_cannot_reassign_an_earlier_period(monkeypatch):
     monkeypatch.setattr(store.time, "time", lambda: cp.period_end(WORK) - 1)
     before = {"default": _rl_entry("default", 0.5)}
     for requested, first in [(WORK - 1, WORK), (WORK, WORK), (WORK + 1, WORK + 1)]:
-        updated = store._create(before, _collector(start=requested))
+        updated = store._create(before, _collector(start=requested, **PRICE))
         assert updated[PAID].params["payout_rail_from"] == first
 
 
@@ -177,10 +181,12 @@ def test_jobs_create_declares_the_collector_rail_only_with_the_fleet_acknowledge
     from reliquary.cli.main import app
 
     registry["entries"] = {"default": _rl_entry("default", 0.5)}
-    refused = CliRunner().invoke(app, _create_args(**{"--payout-rail": "collector"}))
+    priced = {"--payout-rail": "collector", "--max-price-alpha-per-mtoken": "0.9",
+              "--miner-emission-alpha-per-day": "2952"}
+    refused = CliRunner().invoke(app, _create_args(**priced))
     assert refused.exit_code == 1 and "--fleet-skips-collector-rail" in refused.output
     assert "corpus-run" not in registry["entries"]
-    done = CliRunner().invoke(app, _create_args(**{"--payout-rail": "collector"}) + ["--fleet-skips-collector-rail"])
+    done = CliRunner().invoke(app, _create_args(**priced) + ["--fleet-skips-collector-rail"])
     assert done.exit_code == 0, done.output
     entry = registry["entries"]["corpus-run"]
     assert entry.params["payout_rail"] == "collector"

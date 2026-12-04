@@ -119,6 +119,11 @@ An order is paid by the weights unless its create names the collector:
   the same order asked on the other rail is refused (409 `task_exists_on_another_payout_rail`).
 - It needs `max_price_usd_per_mtoken` (422 otherwise): the payer pays at the rate frozen with the ceiling. The
   base order has no price, so it is never on this rail (422).
+- What it pays under never changes after the create: no registry write changes its price ceiling as converted
+  (the price per output and per input token, the miner alpha per period they were converted at, the day they
+  were set, the USD prices kept beside them) or how it is priced. `tasks set-cap` changes its cap and none of
+  these; another price, mode or rate is another order. The CLI declares such an order with its ceiling too
+  (`jobs create --payout-rail collector --max-price-alpha-per-mtoken ...`), and refuses it without.
 - It is declared only where the admin runs with `RELIQUARY_ADMIN_FLEET_SKIPS_COLLECTOR_RAIL=1` (409 otherwise,
   before anything is written: no order record, no manifest, no task). An order already declared still answers.
   That setting is the deployment's word that every validator with a permit runs a weight setter that gives

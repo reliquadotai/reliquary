@@ -265,6 +265,87 @@ def test_a_dry_run_plans_and_signs_nothing_and_writes_no_journal(tmp_path):
     assert receipt["native_rail"]["obligations"] == 1 and receipt["native_rail"]["rao"] == ob.amount_rao(0.05, E)
 
 
+def test_a_receipt_says_what_each_planned_obligation_is_valued_under(tmp_path):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}, NATIVE: {"5C": 0.05}})
+    journal = po.Journal(tmp_path / "payout.sqlite", read_only=True)
+    receipt = _pass(obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS), execute=False)
+    journal.close()
+    (ceiling,) = _ceilings(PAID)[PAID]
+    planned = sorted(oid for t in receipt["planned_transfers"] for oid in t["obligation_ids"])
+    # One line for the order: its ceiling as the pass read it, and every obligation planned under it.
+    assert receipt["valued_under"] == [{
+        "task_id": PAID, "alpha_per_share": E, "rate_source": ob.RATE_FROZEN, "price_ceiling": ceiling.to_dict(),
+        "obligations": 2, "rao": receipt["planned"]["rao"], "obligation_ids": planned}]
+    assert len(planned) == 2 and receipt["valued_under"][0]["price_ceiling"]["miner_alpha_per_period"] == E
+
+
+def test_a_receipt_values_under_the_frozen_ceiling_only_an_archive_that_records_its_two_prices(tmp_path):
+    input_price = 2.5e-9
+    ceiling = ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8,
+                         max_price_input_pool_share_per_token=input_price, pricing=ob.PRICING_FIXED)
+
+    def ref(work, rewards, recorded):
+        doc = {"task_id": PAID, "job_id": PAID, "work_period": work, "rewards_by_hotkey": rewards, "cap": 0.5,
+               "budget": 0.5, "max_price_per_token": 1e-8, "max_price_input_per_token": recorded,
+               "input_tokens": 10**6, "tokens": 10**6}
+        return ob.ArchiveRef(task_id=PAID, work_period=work, entry_period=work + 1, document=doc,
+                             settled_at=cp.period_end(work) + 600)
+
+    # Two periods of one order at the same output price. The second records another input price: it was not
+    # settled under the ceiling the registry froze.
+    ledger = ob.build_ledger([ref(WORK, {"5A": 0.01}, input_price), ref(WORK - 1, {"5B": 0.02}, input_price * 2)],
+                             ceilings={PAID: [ceiling]})
+    assert [(a["kind"], a["work_period"]) for a in ledger.anomalies] == [("unvalued", WORK - 1)]
+    journal = po.Journal(tmp_path / "payout.sqlite", read_only=True)
+    receipt = _pass(ledger.obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS), execute=False)
+    journal.close()
+    # The receipt plans, and values under that ceiling, the first period only.
+    (line,) = receipt["valued_under"]
+    assert (line["obligations"], line["rao"], line["price_ceiling"]) == (1, ob.amount_rao(0.01, E), ceiling.to_dict())
+    assert [t["coldkey"] for t in receipt["planned_transfers"]] == ["5ColdA"]
+    assert receipt["planned"]["rao"] == ob.amount_rao(0.01, E)
+
+
+def test_valued_under_has_one_line_per_order_and_ceiling_and_every_planned_obligation_once():
+    older = ob.Ceiling(miner_alpha_per_period=140.0, max_price_pool_share_per_token=2e-8, set_at=1.0)
+    newer = ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8, set_at=2.0)
+
+    def ref(task, work, price, rewards):
+        doc = {"task_id": task, "job_id": task, "work_period": work, "rewards_by_hotkey": rewards, "cap": 0.5,
+               "budget": 0.5, "max_price_per_token": price, "tokens": 10**6}
+        return ob.ArchiveRef(task_id=task, work_period=work, entry_period=work + 1, document=doc,
+                             settled_at=cp.period_end(work) + 600)
+
+    refs = [ref(PAID, WORK, 1e-8, {"5A": 0.01, "5B": 0.02}), ref(PAID, WORK + 1, 2e-8, {"5A": 0.01}),
+            ref(NATIVE, WORK, 1e-8, {"5A": 0.03})]
+    obligations = ob.build_ledger(refs, ceilings={PAID: [older, newer], NATIVE: [newer]}).obligations
+    by_id = {o.obligation_id: o for o in obligations}
+    mine = {hotkey: [o for o in obligations if o.hotkey == hotkey] for hotkey in ("5A", "5B")}
+    transfers = [po.Transfer(coldkey=f"5Cold{hotkey[-1]}", amount_rao=sum(o.amount_rao for o in found),
+                             obligation_ids=tuple(o.obligation_id for o in found)) for hotkey, found in mine.items()]
+    lines = po.valued_under(transfers, by_id)
+    # Sorted by order, then by rate: the same plan gives the same lines whatever the order of its transfers.
+    assert lines == po.valued_under(transfers[::-1], by_id)
+    assert [(line["task_id"], line["alpha_per_share"], line["obligations"]) for line in lines] == [
+        (PAID, 140.0, 1), (PAID, E, 2), (NATIVE, E, 1)]
+    assert [line["price_ceiling"] for line in lines] == [older.to_dict(), newer.to_dict(), newer.to_dict()]
+    assert all(line["rate_source"] == ob.RATE_FROZEN for line in lines)
+    # Every planned obligation is in one line, once, at its amount.
+    assert sorted(oid for line in lines for oid in line["obligation_ids"]) == sorted(by_id)
+    assert all(line["obligation_ids"] == sorted(line["obligation_ids"]) for line in lines)
+    for line in lines:
+        assert line["rao"] == sum(by_id[oid].amount_rao for oid in line["obligation_ids"])
+        assert line["obligations"] == len(line["obligation_ids"])
+    # A rate that is no ceiling's has a line of its own, and says so.
+    given = ob.build_ledger(refs[:1], ceilings={PAID: [newer]},
+                            rates=ob.RatePolicy(mode=ob.RATE_FIXED, alpha_per_period=100.0)).obligations
+    (line,) = po.valued_under([po.Transfer(coldkey="5ColdA", amount_rao=1,
+                                           obligation_ids=tuple(o.obligation_id for o in given))],
+                              {o.obligation_id: o for o in given})
+    assert (line["price_ceiling"], line["rate_source"], line["alpha_per_share"]) == (None, ob.RATE_FIXED, 100.0)
+    assert po.valued_under([], by_id) == []
+
+
 def test_executing_needs_the_collectors_signer_and_a_writable_journal(tmp_path, journal):
     obligations = _ledger({PAID: {"5A": 0.01}})
     chain = FakeChain(stake_rao=10**12, owners=OWNERS)
