@@ -576,9 +576,12 @@ def pay_auto_command(
     It never pays at once, never signs with a wallet on this machine, and never burns. What it announces
     stands on the chain for 7200 blocks before it can be executed: the collector's coldkey can reject it.
 
-    An announced batch is executed only once the published index lists its announcement, read in the bucket
-    the receipts are published to. One that no receipt lists (the pass that announced it stopped before its
-    receipt was written) gets a receipt rebuilt from the journal, published before the pass.
+    An announced batch is executed only when the published index shows its announcement listed within 600
+    blocks of the block it landed in, read in the bucket the receipts are published to. One that no receipt
+    lists yet (the pass that announced it stopped before its receipt was written) gets a receipt rebuilt from
+    the journal, published before the pass, while it is that young. Past those blocks its transfers are not
+    published while it stands: the pass removes its announcement, and its obligations are announced again
+    once the removal is final.
 
     One pass runs at a time on a journal. Exit status: 0, nothing to look at; 3, the pass stopped and a
     person must read its receipt; 4, another pass was running and this one did nothing; 1, an error."""
@@ -598,14 +601,14 @@ def pay_auto_command(
     journal_path, receipts_dir = journal.expanduser(), receipts.expanduser()
     terms = PayTerms(lag_days=APPROVED_TERMS["lag_days"], pay_at_seconds=_parse_clock(APPROVED_TERMS["pay_at"]),
                      hold_seconds=APPROVED_TERMS["hold_hours"] * 3600)
-    summary: dict = {"published": None}
+    summary: dict = {"published": None, "held_receipts": None}
     with single_pass(journal_path) as held:
         if not held:
             raise _busy(journal_path)
         # First what an earlier pass wrote and did not publish (it died in between): a pass stops while a
         # paid batch is not in the public index.
         if publish:
-            summary["published"] = _publish_receipts(receipts_dir, bucket, credentials)
+            summary["published"], _ = _publish_receipts(receipts_dir, bucket, credentials, network=network)
         now = time.time()
         try:
             receipt, path = asyncio.run(collect_payout(
@@ -621,9 +624,12 @@ def pay_auto_command(
                 # The index is read where it is written, with the key that writes it.
                 bucket=bucket, publish_with=credentials))
         finally:
-            # Whatever the pass wrote, also a receipt marked incomplete by an error, is published now.
+            # Whatever the pass wrote, also a receipt marked incomplete by an error, is published now. What is
+            # held then lists an announcement that still stands and was not published in time.
             if publish:
-                summary["published"] += _publish_receipts(receipts_dir, bucket, credentials)
+                written, summary["held_receipts"] = _publish_receipts(receipts_dir, bucket, credentials,
+                                                                      network=network)
+                summary["published"] += written
     typer.echo(render_payout(receipt))
     typer.echo(f"receipt: {path}")
     batches = receipt.get("batches") or []
@@ -658,12 +664,50 @@ def _publish_credentials() -> dict:
     return {"access_key_id": values[0], "secret_access_key": values[1]}
 
 
-def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict) -> int:
-    """Publish every receipt of ``receipts`` not yet in the bucket; returns how many were written."""
+def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, network: str) -> tuple[int, list]:
+    """Publish every receipt of ``receipts`` not yet in the bucket, the chain read first for each that shows
+    an announced call; returns (how many were written, the file names held)."""
     from reliquary.ledger.receipts import publish
 
-    results = asyncio.run(publish(sorted(receipts.glob("*.json")), execute=True, bucket=bucket, **credentials))
-    return sum(1 for result in results if result["action"] == "written")
+    results = asyncio.run(publish(sorted(receipts.glob("*.json")), execute=True, bucket=bucket,
+                                  view=_standing_view(network), **credentials))
+    return (sum(1 for result in results if result["action"] == "written"),
+            sorted(Path(result["path"]).name for result in results if result["action"] == "held"))
+
+
+def _standing_view(network: str):
+    """What ``receipts.publish`` asks of the chain (``receipts.StandingView``), read on ``network`` before a
+    receipt that shows an announced call is written: the finalized head, and the announcements the receipt's
+    payer holds there."""
+
+    async def view(receipt: Mapping):
+        from reliquary.infrastructure.chain import close_subtensor
+
+        payer, collector = receipt.get("payer"), receipt.get("collector_coldkey")
+        if not payer or not collector:
+            raise ValueError("the receipt names no payer or no collector")
+        subtensor = await _subtensor(network)
+        try:
+            chain = _payout_chain(subtensor, netuid=int(receipt.get("netuid") or 0), collector_coldkey=str(collector),
+                                  collector_hotkey=str(receipt.get("collector_hotkey") or ""), payer=str(payer))
+            head = await chain.finalized_block()
+            return head, await chain.payer_announcements(head)
+        finally:
+            await close_subtensor(subtensor)
+
+    return view
+
+
+def _standing_from(chain, config):
+    """``_standing_view`` from a pass's own reader of the chain: for that pass's payer and collector only."""
+
+    async def view(receipt: Mapping):
+        if receipt.get("payer") != config.payer or receipt.get("collector_coldkey") != config.collector_coldkey:
+            raise ValueError("the receipt is another payer's or another collector's")
+        head = await chain.finalized_block()
+        return head, await chain.payer_announcements(head)
+
+    return view
 
 
 async def collect_payout(*, now: float, pay_day: date, terms, archives: str, prices: str, api: str | None,
@@ -726,7 +770,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                               collector_hotkey=collector_hotkey, payer=payer)
         journal = Journal(journal_path, read_only=not execute)
         index = {"bucket": bucket, **(publish_with or {})}
-        standing = await standing_announcements(journal, receipts, config=config, execute=execute,
+        standing = await standing_announcements(journal, receipts, config=config, execute=execute, chain=chain,
                                                 publish_with=publish_with, bucket=bucket)
         unpublished = await unpublished_paid_batches(receipts, strict=execute, **index)
         if not execute:
@@ -797,22 +841,24 @@ async def unpublished_paid_batches(receipts: Path, *, strict: bool, **index) -> 
     return sorted(local - published)
 
 
-async def standing_announcements(journal, receipts: Path, *, config, execute: bool, bucket: str | None = None,
-                                 publish_with: Mapping | None = None) -> dict:
+async def standing_announcements(journal, receipts: Path, *, config, execute: bool, chain=None,
+                                 bucket: str | None = None, publish_with: Mapping | None = None) -> dict:
     """What the public index says of the journal's standing announcements, before a pass:
     ``{"listed", "rebuilt", "published"}``.
 
-    ``listed``: the announcements the index lists, as (call hash, block): a pass executes an announced
-    batch only when its own is among them. An empty set, with no read, when the journal has none standing.
-    None when a dry run cannot read the index (not checked); an execution that cannot read it raises.
+    ``listed``: the announcements the index shows listed within ``PUBLICATION_GRACE_BLOCKS`` of their
+    block, as (call hash, block): a pass executes an announced batch only when its own is among them. An
+    empty set, with no read, when the journal has none standing. None when a dry run cannot read the index
+    (not checked); an execution that cannot read it raises.
 
-    An execution also writes, for each standing announcement the index does not list, a receipt rebuilt
-    from the journal (``rebuilt``, their file names): the pass that announced it stopped between the
-    announcement's inclusion and its receipt, or its receipt was never published. With the publishing
-    credentials (``publish_with``) it publishes them and reads the index again (``published``: how many
-    it wrote); without them they wait for ``reliquary ledger publish --execute``, and the pass does not
-    execute those batches. The index is read in ``bucket`` with the same credentials: where this pass
-    publishes."""
+    An execution also writes, for each standing announcement the index does not list and that is still
+    that young at the finalized head (``chain``), a receipt rebuilt from the journal (``rebuilt``, their
+    file names): the pass that announced it stopped between the announcement's inclusion and its receipt,
+    or its receipt was never published. With the publishing credentials (``publish_with``) it publishes
+    them, the chain read again by the publisher, and reads the index again (``published``: how many it
+    wrote); without them they wait for ``reliquary ledger publish --execute``, and the pass does not
+    execute those batches. An older one gets no receipt: the pass removes its announcement. The index is
+    read in ``bucket`` with the same credentials: where this pass publishes."""
     from reliquary.ledger.payout import journal_mismatch, rebuild_announcement_receipts
     from reliquary.ledger.receipts import publish, published_announcements
 
@@ -829,10 +875,12 @@ async def standing_announcements(journal, receipts: Path, *, config, execute: bo
         return found
     if not execute:
         return found
-    rebuilt = rebuild_announcement_receipts(journal, receipts, published=found["listed"])
+    rebuilt = rebuild_announcement_receipts(journal, receipts, published=found["listed"],
+                                            head=await chain.finalized_block())
     found["rebuilt"] = [path.name for path in rebuilt]
     if rebuilt and publish_with is not None:
-        results = await publish(rebuilt, execute=True, bucket=bucket, **publish_with)
+        results = await publish(rebuilt, execute=True, bucket=bucket, view=_standing_from(chain, config),
+                                **publish_with)
         found["published"] = sum(1 for result in results if result["action"] == "written")
         found["listed"] = await published_announcements(**index)
     return found
@@ -1417,16 +1465,23 @@ def publish_command(
     receipts: Path = typer.Option(DEFAULT_RECEIPTS, "--receipts", help="directory of the receipts to publish"),
     bucket: str = typer.Option(None, "--bucket", help="the bucket (default: R2_BUCKET_ID)"),
     execute: bool = typer.Option(False, "--execute", help="write them (default: list what would be written)"),
+    network: str = typer.Option("finney", "--network", help="the chain endpoint read before a receipt that "
+                                                            "shows an announced call is written"),
 ) -> None:
     """Publish executed passes' receipts as public JSON in the bucket, each once, with an index.
 
-    A dry run by default. Dry-run receipts are never published."""
+    A dry run by default. Dry-run receipts are never published. A receipt that shows the transfers of an
+    announced call is held while the payer still holds an announcement of that call that no published receipt
+    lists, 600 blocks or more after it landed: whoever read them could execute it. It is published by a later
+    run, once that announcement has left the chain."""
     from reliquary.ledger.receipts import publish
 
     paths = sorted(receipts.expanduser().glob("*.json"))
-    results = asyncio.run(publish(paths, execute=execute, bucket=bucket))
+    results = asyncio.run(publish(paths, execute=execute, bucket=bucket,
+                                  view=_standing_view(network) if execute else None))
     for result in results:
-        typer.echo(f"{result['action']:<18} {result.get('key') or result['path']}")
+        typer.echo(f"{result['action']:<18} {result.get('key') or result['path']}"
+                   + (f": {result['detail']}" if result["action"] == "held" else ""))
     if not execute and any(r["action"] == "would_write" for r in results):
         typer.echo("dry run: nothing written (add --execute to publish)")
 

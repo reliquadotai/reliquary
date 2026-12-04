@@ -21,19 +21,34 @@ and before every pass: a pass stops while an executed receipt that paid is not
 listed).
 
 And it lists every announcement a receipt shows on the chain, by its call's
-hash and the block it landed in (``published_announcements``, read before
-every pass): a pass executes an announced batch only once the index lists its
-announcement, so what a batch pays could be read by anyone while it stood.
+hash and the block it landed in, with the finalized block the publisher wrote
+that line at (``listed_block``). A pass executes an announced batch only when
+the index shows its announcement listed less than ``PUBLICATION_GRACE_BLOCKS``
+after it landed (``published_announcements``, read before every pass): what
+the batch pays could then be read by anyone for nearly all the time it stood.
+
+So a receipt is never published late for an announcement that still stands
+(``publish``). A receipt shows the transfers of every announced batch it
+lists, and of every announcement its pass found standing: whoever reads them
+can compose the call and execute it once it is past its delay. Before it
+writes a receipt that shows any announced call, the publisher reads the chain
+at its finalized head. While the payer holds, for the collector, an
+announcement of one of those calls that no index line lists and that landed
+``PUBLICATION_GRACE_BLOCKS`` blocks ago or more, the receipt is held, as it is
+when the chain cannot be read: its transfers stay on this machine until that
+announcement has left the chain. ``listed_block`` is the publisher's own
+word. The independent check is the announcement watch, which alerts on an
+announcement no published receipt names once the same blocks have passed.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 
-from reliquary.ledger.payout import MODE_EXECUTE, PAID, PAYOUT_RECEIPT_SCHEMA
+from reliquary.ledger.payout import MODE_EXECUTE, PAID, PAYOUT_RECEIPT_SCHEMA, PUBLICATION_GRACE_BLOCKS
 from reliquary.ledger.surplus import SURPLUS_RECEIPT_SCHEMA
 
 PUBLIC_PREFIX = "reliquary/public/payouts/"
@@ -91,15 +106,31 @@ def announced_batches(receipt: Mapping) -> list[dict]:
     return [{"call_hash": call_hash, "announced_block": block} for call_hash, block in sorted(found)]
 
 
-def index_entry(receipt: Mapping, key: str) -> dict:
+def shown_calls(receipt: Mapping) -> set[str]:
+    """The hash of every announced call whose transfers a receipt shows: the
+    batches it lists, and the announcements its pass found standing
+    (``announced``). Whoever reads the receipt can compose those calls."""
+    found: set[str] = set()
+    for batch in (*receipt_batches(receipt), *(receipt.get("announced") or [])):
+        call_hash = (batch.get("announcement") or {}).get("call_hash") if isinstance(batch, Mapping) else None
+        if isinstance(call_hash, str) and call_hash:
+            found.add(call_hash.lower())
+    return found
+
+
+def index_entry(receipt: Mapping, key: str, *, listed_block: int | None = None) -> dict:
     """A receipt's line in the index: what it paid and burned (every receipt
     totals both kinds of batch it lists), the hashes of its batches that
-    landed, and the announcements it shows on the chain."""
+    landed, and the announcements it shows on the chain. ``listed_block``:
+    the finalized block the publisher read before it wrote this line, kept
+    beside each announcement; None when it read none."""
     paid, burned = receipt.get("paid") or {}, receipt.get("burned") or {}
     return {"key": key, "schema": receipt.get("schema"), "kind": RECEIPT_KINDS.get(receipt.get("schema")),
             "pass_day": receipt.get("pass_day"), "as_of": receipt.get("as_of"), "rao": paid.get("rao"),
             "transfers": paid.get("transfers"), "burned_rao": burned.get("rao"), "stopped": receipt.get("stopped"),
-            "paid_batches": paid_hashes(receipt), "announced_batches": announced_batches(receipt)}
+            "paid_batches": paid_hashes(receipt),
+            "announced_batches": [{**announced, "listed_block": listed_block}
+                                  for announced in announced_batches(receipt)]}
 
 
 def local_paid_hashes(directory: str | Path) -> set[str]:
@@ -153,10 +184,55 @@ def index_announcements(index: Mapping) -> set[tuple[str, int]]:
     return found
 
 
+def listed_in_time(index: Mapping, *, grace: int = PUBLICATION_GRACE_BLOCKS) -> set[tuple[str, int]]:
+    """The announcements an index shows listed while they were young: (call
+    hash, block) of each one that some line lists with a ``listed_block``
+    less than ``grace`` blocks after the announcement's own. A line with no
+    ``listed_block``, or one before the announcement's block, shows nothing."""
+    found: set[tuple[str, int]] = set()
+    for entry in index.get("receipts", []):
+        for listed in entry.get("announced_batches") or []:
+            if isinstance(listed, Mapping) and isinstance(listed.get("call_hash"), str) \
+                    and type(listed.get("announced_block")) is int and type(listed.get("listed_block")) is int \
+                    and 0 <= listed["listed_block"] - listed["announced_block"] < grace:
+                found.add((listed["call_hash"].lower(), listed["announced_block"]))
+    return found
+
+
 async def published_announcements(*, bucket: str | None = None, **client_kwargs) -> set[tuple[str, int]]:
-    """Every announcement the bucket's index lists, as (call hash, block)
-    (none when there is no index yet). Read-only."""
-    return index_announcements(await read_index(bucket=bucket, **client_kwargs))
+    """Every announcement the bucket's index shows listed in time
+    (``listed_in_time``), as (call hash, block): the ones a pass executes.
+    None when there is no index yet. Read-only."""
+    return listed_in_time(await read_index(bucket=bucket, **client_kwargs))
+
+
+# What ``publish`` asks of the chain before it writes a receipt that shows an announced call: given the
+# receipt, (the finalized head, the announcements its payer holds there as ``{"real", "call_hash", "height"}``).
+StandingView = Callable[[Mapping], Awaitable[tuple[int, Sequence[Mapping]]]]
+
+
+def late_announcements(receipt: Mapping, listed: Collection[tuple[str, int]], head: int,
+                       standing: Sequence[Mapping], *, grace: int = PUBLICATION_GRACE_BLOCKS) -> list[str]:
+    """Why a receipt is not published now: each announcement the payer holds for the receipt's collector at
+    finalized block ``head`` (``standing``) of a call whose transfers the receipt shows, that no index line
+    lists (``listed``: call hash and block) and that landed ``grace`` blocks ago or more, or in a block
+    that cannot be read. What stands on the chain decides, in whatever block the receipt says the call was
+    announced: its transfers execute every announcement of that call. One the index lists already had its
+    transfers published; a younger one is listed in time by this receipt, or by its own."""
+    collector, shown = str(receipt.get("collector_coldkey")), shown_calls(receipt)
+    late: list[tuple[int, str, str]] = []
+    for entry in standing:
+        call_hash, height = str(entry.get("call_hash")).lower(), entry.get("height")
+        if str(entry.get("real")) != collector or call_hash not in shown:
+            continue
+        if type(height) is not int:
+            late.append((-1, call_hash, f"announcement {call_hash} stands at finalized block {head} in a block "
+                                        "that could not be read"))
+        elif (call_hash, height) not in listed and int(head) - height >= grace:
+            late.append((height, call_hash, f"announcement {call_hash} (block {height}) still stands at finalized "
+                                            f"block {head}, {int(head) - height} blocks after it landed, and no "
+                                            "published receipt lists it"))
+    return [why for _, _, why in sorted(late)]
 
 
 async def published_transfers(*, bucket: str | None = None, **client_kwargs) -> int:
@@ -177,12 +253,23 @@ def merge_index(index: Mapping | None, entries: Iterable[Mapping]) -> dict:
 
 
 async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket: str | None = None,
-                  **client_kwargs) -> list[dict]:
+                  view: StandingView | None = None, **client_kwargs) -> list[dict]:
     """Each receipt file and what was done with it: ``would_write`` (a dry
     run), ``written``, ``already_published`` (the same bytes are there),
-    ``not_executed`` (a dry-run receipt, never published), ``no_batch`` (an
-    execution that sent and settled nothing) or ``skipped`` (not a receipt).
-    Another receipt under the same key raises ``ReceiptError``."""
+    ``held`` (see below), ``not_executed`` (a dry-run receipt, never
+    published), ``no_batch`` (an execution that sent and settled nothing) or
+    ``skipped`` (not a receipt). Another receipt under the same key raises
+    ``ReceiptError``.
+
+    ``view``: the chain, read before a receipt that shows an announced call
+    is written (``StandingView``). The receipt is ``held``, not written and
+    not indexed, while the payer holds an announcement of one of those calls
+    that no index line lists, ``PUBLICATION_GRACE_BLOCKS`` blocks or more
+    after it landed (``late_announcements``), and whenever the chain is not
+    read (no ``view``, or it fails): published then, its transfers would let
+    anyone execute a batch nobody could read while it stood. It is published
+    by a later call, once that announcement has left the chain. A receipt
+    whose bytes are already in the bucket is never held: it is public."""
     from botocore.exceptions import ClientError
 
     from reliquary.infrastructure import storage
@@ -214,7 +301,31 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     if not planned:
         return results
     written: list[dict] = []
+    views: dict = {}
+
+    async def seen(receipt: Mapping) -> tuple[int | None, Sequence[Mapping], str | None]:
+        """(the finalized head, the announcements the receipt's payer holds there, None), read once per
+        payer; or (None, (), why it was not read)."""
+        who = (receipt.get("payer"), receipt.get("collector_coldkey"))
+        if who not in views:
+            if view is None:
+                views[who] = (None, (), "the chain was not read")
+            else:
+                try:
+                    head, standing = await view(receipt)
+                    views[who] = (int(head), list(standing), None)
+                except Exception as exc:  # noqa: BLE001 - what cannot be read is not published, and said
+                    views[who] = (None, (), f"the chain could not be read: {exc}")
+        return views[who]
+
     async with storage.get_s3_client(**client_kwargs) as client:
+        try:
+            response = await client.get_object(Bucket=bucket, Key=INDEX_KEY)
+            listed = index_announcements(json.loads(await response["Body"].read()))
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code", "") not in _ABSENT:
+                raise
+            listed = set()
         for path, raw, receipt, key in planned:
             try:
                 response = await client.get_object(Bucket=bucket, Key=key)
@@ -223,16 +334,31 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
                 if exc.response.get("Error", {}).get("Code", "") not in _ABSENT:
                     raise
                 existing = None
+            if existing is not None and existing != raw:
+                raise ReceiptError(f"{key} already holds another receipt")
+            # The chain is read before a receipt that shows an announced call is written, and before a line
+            # that lists an announcement for the first time: it says what still stands, and how old it is.
+            named = {(a["call_hash"], a["announced_block"]) for a in announced_batches(receipt)}
+            read = bool(shown_calls(receipt)) and (existing is None or not named <= listed)
+            head, standing, unread = await seen(receipt) if read else (None, (), None)
             if existing is None:
+                late = [unread] if unread else late_announcements(receipt, listed, head, standing) if read else []
+                if late:
+                    results.append({"path": str(path), "key": key, "bytes": len(raw), "action": "held",
+                                    "detail": "; ".join(late) + ": a receipt that shows an announced call's "
+                                              f"transfers is published within {PUBLICATION_GRACE_BLOCKS} blocks "
+                                              "of its announcement, or once it has left the chain"})
+                    continue
                 await client.put_object(Bucket=bucket, Key=key, Body=raw, ContentType="application/json",
                                         IfNoneMatch="*")
                 action = "written"
-            elif existing == raw:
-                action = "already_published"
             else:
-                raise ReceiptError(f"{key} already holds another receipt")
+                action = "already_published"
             results.append({"path": str(path), "key": key, "bytes": len(raw), "action": action})
-            written.append(index_entry(receipt, key))
+            written.append(index_entry(receipt, key, listed_block=head))
+            listed |= named
+        if not written:
+            return results
         for _ in range(INDEX_ATTEMPTS):
             try:
                 response = await client.get_object(Bucket=bucket, Key=INDEX_KEY)
@@ -255,6 +381,7 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     return results
 
 
-__all__ = ["INDEX_KEY", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "announced_batches", "index_announcements",
-           "index_entry", "local_paid_hashes", "merge_index", "paid_hashes", "publish", "published_announcements",
-           "published_batches", "published_transfers", "read_index", "receipt_batches", "receipt_key"]
+__all__ = ["INDEX_KEY", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "StandingView", "announced_batches",
+           "index_announcements", "index_entry", "late_announcements", "listed_in_time", "local_paid_hashes",
+           "merge_index", "paid_hashes", "publish", "published_announcements", "published_batches",
+           "published_transfers", "read_index", "receipt_batches", "receipt_key", "shown_calls"]

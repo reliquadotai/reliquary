@@ -3229,71 +3229,159 @@ def _buckets(monkeypatch):
     return stores, opened
 
 
-@pytest.mark.parametrize("listed", ["not read", "nothing", "another block", "another call"])
-def test_an_announced_batch_the_public_index_does_not_list_is_not_executed(payer_journal, listed):
+def _view(chain, *, fail=None):
+    """What a publisher reads of the chain before it writes a receipt: the finalized head, and the
+    announcements the payer holds there. ``view.calls``: the receipts it was asked for."""
+    calls = []
+
+    async def view(receipt):
+        calls.append((receipt.get("payer"), receipt.get("collector_coldkey")))
+        if fail is not None:
+            raise fail
+        head = await chain.finalized_block()
+        return head, await chain.payer_announcements(head)
+
+    view.calls = calls
+    return view
+
+
+def _fixed_view(head, standing):
+    async def view(receipt):
+        return head, standing
+
+    return view
+
+
+def test_the_grace_of_a_publication_is_the_one_the_announcement_watch_gives_it():
+    from reliquary.ledger import watch
+
+    assert po.PUBLICATION_GRACE_BLOCKS == watch.GRACE_BLOCKS == 600
+    assert po.PUBLICATION_GRACE_BLOCKS < po.PAYER_DELAY_BLOCKS
+
+
+def test_an_announced_batch_is_not_executed_while_the_public_index_was_not_read(payer_journal):
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
     obligations = _announced(payer_journal, chain)
     (batch,) = payer_journal.batches()
     call_hash, block = po.announcement_key(batch)
-    index = {"not read": None, "nothing": set(), "another block": {(call_hash, block + 1)},
-             "another call": {("0x" + "ab" * 32, block)}}[listed]
-    receipt = _delay_pass(obligations, payer_journal, chain, published_announcements=index)
+    receipt = _delay_pass(obligations, payer_journal, chain, published_announcements=None)
     (item,) = receipt["announced"]
-    assert item["status"] == po.ANNOUNCEMENT_READY and item["published"] is (None if index is None else False)
-    assert receipt["unpublished_announcements"] == (None if index is None else [batch["batch_id"]])
-    assert "the published index does not list the announcement" in receipt["stopped"]
+    assert item["status"] == po.ANNOUNCEMENT_READY and item["published"] is None
+    assert receipt["unpublished_announcements"] is None
+    assert "the published index does not show the announcement" in receipt["stopped"]
     assert f"batch {batch['batch_id']} (call {call_hash}, announced in block {block})" in receipt["stopped"]
-    # Nothing was signed for it: it stands, its obligations reserved.
+    assert f"listed within {po.PUBLICATION_GRACE_BLOCKS} blocks of its block" in receipt["stopped"]
+    # Nothing was signed for it, and nothing says it is late: it stands, its obligations reserved.
     assert receipt["batches"] == [] and _sent(chain) == [("announce", 0)] and len(chain.announcements) == 1
-    assert payer_journal.batches()[0]["state"] == po.BATCH_ANNOUNCED and payer_journal.expected_nonce() == 1
+    (kept,) = payer_journal.batches()
+    assert kept["state"] == po.BATCH_ANNOUNCED and not kept["withdraw"] and payer_journal.expected_nonce() == 1
     assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
-    # Listed, the next pass executes it.
+    # One block short of its delay, it is not waited for either.
+    (standing,) = chain.announcements
+    chain.head = head = standing["height"] + DAY_BLOCKS - 1
+    short = _delay_pass(obligations, payer_journal, chain, published_announcements=None)
+    assert short["stopped"] is None and short["batches"] == [] and chain.head == head
+    # Listed in time, the next pass waits for that block and executes it.
     paid = _delay_pass(obligations, payer_journal, chain, published_announcements={(call_hash, block)})
-    assert paid["stopped"] is None and paid["announced"][0]["published"] is True
+    assert paid["stopped"] is None and paid["announced"][0]["published"] is True and chain.head > head
     assert paid["unpublished_announcements"] == [] and [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED]
     assert _sent(chain) == [("announce", 0), ("execute", 1)]
     assert set(_states(payer_journal, obligations).values()) == {ob.RECONCILED}
 
 
-def test_an_unlisted_announcement_can_still_be_removed_and_nothing_is_announced_beside_it(payer_journal):
+@pytest.mark.parametrize("listed", ["nothing", "another block", "another call"])
+def test_an_announcement_the_index_does_not_show_listed_in_time_is_removed_and_never_executed(payer_journal, listed):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)          # past its delay: anyone holding its call executes it
+    (batch,) = payer_journal.batches()
+    call_hash, block = po.announcement_key(batch)
+    index = {"nothing": set(), "another block": {(call_hash, block + 1)},
+             "another call": {("0x" + "ab" * 32, block)}}[listed]
+    # A dry run says what the pass would do, and writes nothing.
+    preview = _delay_pass(obligations, payer_journal, chain, execute=False, published_announcements=index)
+    assert preview["announced"][0]["status"] == po.ANNOUNCEMENT_WITHDRAW and _sent(chain) == [("announce", 0)]
+    assert not payer_journal.batches()[0]["withdraw"]
+    receipt = _delay_pass(obligations, payer_journal, chain, published_announcements=index)
+    (item,) = receipt["announced"]
+    assert item["status"] == po.ANNOUNCEMENT_WITHDRAW and item["published"] is False
+    assert (f"the public index does not show its announcement (block {block}) listed within "
+            f"{po.PUBLICATION_GRACE_BLOCKS} blocks") in item["detail"]
+    assert receipt["unpublished_announcements"] == [batch["batch_id"]]
+    # The announcement is removed, and the batch never executed: nothing left the collector's stake.
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.announcements == []
+    assert [(b["batch_id"], b["state"]) for b in receipt["batches"]] == [(batch["batch_id"], po.BATCH_WITHDRAWN)]
+    assert receipt["stopped"] is None and chain.stake == 10**12 and receipt["paid"]["rao"] == 0
+    (withdrawn,) = payer_journal.batches()
+    assert withdrawn["state"] == po.BATCH_WITHDRAWN and "what it pays was not public while it stood" in withdrawn["withdraw"]
+    # Its obligations are due again only now that the removal is final; the next pass announces them again.
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE}
+    again = _delay_pass(obligations, payer_journal, chain)
+    assert _sent(chain)[2:] == [("announce", 2)] and [b["state"] for b in again["batches"]] == [po.BATCH_ANNOUNCED]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+def test_obligations_of_a_late_announcement_stay_reserved_until_its_removal_is_final(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    chain.on_submit = "reject"                      # the pool refuses the removal
+    refused = _delay_pass(obligations, payer_journal, chain, published_announcements=set())
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and len(chain.announcements) == 1
+    assert refused["stopped"] is not None and chain.stake == 10**12
+    # Still on the chain: the batch stays reserved, marked to be removed, and nothing is announced in its place.
+    (kept,) = payer_journal.batches()
+    assert kept["state"] == po.BATCH_ANNOUNCED and kept["withdraw"]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    chain.on_submit = "include"
+    # The mark stays whatever the index says afterwards: the next pass removes it, and only then are they due.
+    removed = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in removed["batches"]] == [po.BATCH_WITHDRAWN] and chain.announcements == []
+    assert [kind for kind, _ in _sent(chain)] == ["announce", "withdraw", "withdraw"]
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE}
+
+
+def test_a_pass_removes_late_and_withdrawn_announcements_then_announces_what_is_due(payer_journal):
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
     config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1)
     everything = _ledger({PAID: {"5A": 0.01, "5B": 0.02, "5C": 0.03}})
     first = [o for o in everything if o.hotkey != "5C"]
     announced = _delay_pass(first, payer_journal, chain, config=config)
-    kept, removed = [b["batch_id"] for b in announced["batches"]]
+    late, removed = [b["batch_id"] for b in announced["batches"]]
     chain.head += DAY_BLOCKS
     payer_journal.withdraw(removed, reason="a wrong destination", by_person=True)
     receipt = _delay_pass(everything, payer_journal, chain, config=config, published_announcements=set())
-    # The batch no published receipt lists is not executed; the removal of the other one is sent all the
-    # same; and what became due is not announced.
-    assert _sent(chain) == [("announce", 0), ("announce", 1), ("withdraw", 2)]
-    assert [(b["batch_id"], b["state"]) for b in receipt["batches"]] == [(removed, po.BATCH_WITHDRAWN)]
-    assert f"batch {kept} " in receipt["stopped"] and removed not in receipt["stopped"]
-    assert "1 announced batch(es) past the delay and due are not executed" in receipt["stopped"]
-    assert receipt["planned"]["transfers"] == 1 and "Nothing is announced this pass" in receipt["stopped"]
-    assert {b["batch_id"]: b["state"] for b in payer_journal.batches()} == {
-        kept: po.BATCH_ANNOUNCED, removed: po.BATCH_WITHDRAWN}
-    assert len(chain.announcements) == 1
+    # Neither is executed: the one no receipt listed in time and the one a person withdrew are both removed,
+    # and what became due is announced, in a batch of its own.
+    assert _sent(chain) == [("announce", 0), ("announce", 1), ("withdraw", 2), ("withdraw", 3), ("announce", 4)]
+    assert [(b["batch_id"], b["state"]) for b in receipt["batches"]][:2] == [
+        (late, po.BATCH_WITHDRAWN), (removed, po.BATCH_WITHDRAWN)]
+    assert receipt["batches"][2]["state"] == po.BATCH_ANNOUNCED and receipt["stopped"] is None
+    assert receipt["planned"]["transfers"] == 1 and len(chain.announcements) == 1 and chain.stake == 10**12
+    reasons = {b["batch_id"]: b["withdraw"] for b in payer_journal.batches()}
+    assert reasons[removed] == "a wrong destination" and "listed within 600 blocks" in reasons[late]
 
 
-def test_an_unlisted_announcement_within_its_delay_is_not_waited_for_and_does_not_stop_a_pass(payer_journal):
+def test_an_unlisted_announcement_is_left_alone_for_600_blocks_then_removed(payer_journal):
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
     obligations = _announced(payer_journal, chain)
     (batch,) = payer_journal.batches()
     (standing,) = chain.announcements
-    chain.head = head = standing["height"] + DAY_BLOCKS - 1      # one block short: a pass waits for it
+    chain.head = head = standing["height"] + po.PUBLICATION_GRACE_BLOCKS - 1
     receipt = _delay_pass(obligations, payer_journal, chain, published_announcements=set())
+    # One block short: its receipt can still be published in time. It is not removed, and does not stop a pass.
     assert receipt["stopped"] is None and receipt["batches"] == [] and chain.head == head
-    assert receipt["announced"][0]["published"] is False
+    (item,) = receipt["announced"]
+    assert item["status"] == po.ANNOUNCEMENT_WAITING and item["published"] is False
     assert receipt["unpublished_announcements"] == [batch["batch_id"]] and _sent(chain) == [("announce", 0)]
-    # Listed, the pass waits for that block and executes the batch.
-    paid = _delay_pass(obligations, payer_journal, chain, published_announcements={po.announcement_key(batch)})
-    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED] and chain.head > head
+    assert not payer_journal.batches()[0]["withdraw"]
+    chain.head += 1
+    removed = _delay_pass(obligations, payer_journal, chain, published_announcements=set())
+    assert removed["announced"][0]["status"] == po.ANNOUNCEMENT_WITHDRAW
+    assert f"at finalized block {head + 1} it is {po.PUBLICATION_GRACE_BLOCKS} blocks old" in removed["announced"][0]["detail"]
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.announcements == []
 
 
-def test_a_standing_announcement_no_receipt_lists_gets_one_rebuilt_from_the_journal(tmp_path, monkeypatch,
-                                                                                   payer_journal):
+def test_a_standing_announcement_no_receipt_lists_gets_one_rebuilt_from_the_journal_while_it_is_young(
+        tmp_path, monkeypatch, payer_journal):
     from reliquary.ledger import receipts as rc
     from reliquary.ledger.verify import check_receipt
 
@@ -3305,10 +3393,13 @@ def test_a_standing_announcement_no_receipt_lists_gets_one_rebuilt_from_the_jour
     (standing,) = chain.announcements
     key = po.announcement_key(batch)
     assert key == (standing["call_hash"], standing["height"])
+    young = standing["height"] + po.PUBLICATION_GRACE_BLOCKS - 1
     folder = tmp_path / "receipts"
-    # Listed already: nothing is rebuilt.
-    assert po.rebuild_announcement_receipts(payer_journal, folder, published={key}) == [] and not folder.exists()
-    (path,) = po.rebuild_announcement_receipts(payer_journal, folder, published=set())
+    # Listed already: nothing is rebuilt. Nor once it has stood 600 blocks: its transfers stay unpublished.
+    assert po.rebuild_announcement_receipts(payer_journal, folder, published={key}, head=young) == []
+    assert po.rebuild_announcement_receipts(payer_journal, folder, published=set(), head=young + 1) == []
+    assert not folder.exists()
+    (path,) = po.rebuild_announcement_receipts(payer_journal, folder, published=set(), head=young)
     assert path.name == f"payout-{PASS_DAY.isoformat()}-announcement-{batch['batch_id']}.json"
     receipt = json.loads(path.read_text())
     assert (receipt["schema"], receipt["mode"], receipt["pass_day"]) == (
@@ -3334,16 +3425,18 @@ def test_a_standing_announcement_no_receipt_lists_gets_one_rebuilt_from_the_jour
     _delay_pass(obligations, payer_journal, chain)
     (kept,) = payer_journal.announced()
     assert kept["withdraw"] and [e["stage"] for e in kept["history"]] == ["announce", "execute"]
-    assert po.rebuild_announcement_receipts(payer_journal, folder, published=set()) == [path]
+    assert po.rebuild_announcement_receipts(payer_journal, folder, published=set(), head=young) == [path]
     assert path.read_bytes() == before
     path.unlink()
-    assert po.rebuild_announcement_receipts(payer_journal, folder, published=set()) == [path]
+    assert po.rebuild_announcement_receipts(payer_journal, folder, published=set(), head=young) == [path]
     assert path.read_bytes() == before
-    # Published, the index lists the announcement, and the receipt checks out against its line.
+    # Published while it is that young, the index lists the announcement with the block the publisher read,
+    # and the receipt checks out against its line.
     bucket = _published(monkeypatch)
-    assert [r["action"] for r in asyncio.run(rc.publish([path], execute=True))] == ["written"]
+    chain.head = young
+    assert [r["action"] for r in asyncio.run(rc.publish([path], execute=True, view=_view(chain)))] == ["written"]
     (entry,) = json.loads(bucket.objects[rc.INDEX_KEY][0])["receipts"]
-    assert entry["announced_batches"] == [{"call_hash": key[0], "announced_block": key[1]}]
+    assert entry["announced_batches"] == [{"call_hash": key[0], "announced_block": key[1], "listed_block": young}]
     assert entry["paid_batches"] == [] and asyncio.run(rc.published_announcements()) == {key}
     assert check_receipt(receipt, entry) == []
 
@@ -3353,16 +3446,17 @@ def test_only_a_batch_whose_announcement_stands_gets_a_rebuilt_receipt(tmp_path,
     obligations = _announced(payer_journal, chain)
     paid = _delay_pass(obligations, payer_journal, chain)
     assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED]
-    assert po.rebuild_announcement_receipts(payer_journal, tmp_path / "r", published=set()) == []
+    assert po.rebuild_announcement_receipts(payer_journal, tmp_path / "r", published=set(), head=0) == []
     # One being announced is not known to stand yet: the pass that settles it lists it.
     chain.on_submit = "raise_before"
     _delay_pass(_ledger({PAID: {"5B": 0.02}}), payer_journal, chain, wait_seconds=0)
     assert payer_journal.batches()[-1]["state"] == po.BATCH_ANNOUNCING
-    assert po.rebuild_announcement_receipts(payer_journal, tmp_path / "r", published=set()) == []
+    assert po.rebuild_announcement_receipts(payer_journal, tmp_path / "r", published=set(), head=0) == []
     assert not (tmp_path / "r").exists()
 
 
-def test_the_index_lists_the_announcements_its_receipts_show(tmp_path, monkeypatch, payer_journal):
+def test_the_index_lists_the_announcements_its_receipts_show_and_the_block_each_was_listed_at(tmp_path, monkeypatch,
+                                                                                             payer_journal):
     from reliquary.ledger import receipts as rc
 
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
@@ -3371,13 +3465,16 @@ def test_the_index_lists_the_announcements_its_receipts_show(tmp_path, monkeypat
     (batch,) = payer_journal.batches()
     key = po.announcement_key(batch)
     assert rc.announced_batches(announced) == [{"call_hash": key[0], "announced_block": key[1]}]
+    assert rc.shown_calls(announced) == {key[0]}
     _published(monkeypatch)
     assert asyncio.run(rc.published_announcements()) == set()           # no index yet
-    asyncio.run(rc.publish([po.write_receipt(announced, tmp_path / "r")], execute=True))
+    asyncio.run(rc.publish([po.write_receipt(announced, tmp_path / "r")], execute=True, view=_view(chain)))
     assert asyncio.run(rc.published_announcements()) == {key}
-    # A receipt that lists the batch only as standing (``announced``) names no announcement of its own.
+    # A receipt that lists the batch only as standing (``announced``) names no announcement of its own; it
+    # shows that call's transfers all the same.
     waiting = _delay_pass(obligations, payer_journal, chain)
-    assert waiting["announced"] and rc.announced_batches(waiting) == []
+    assert waiting["announced"] and rc.announced_batches(waiting) == [] and rc.shown_calls(waiting) == {key[0]}
+    assert waiting["announced"][0]["transfers"] == batch["transfers"]
     # A line written before the index listed announcements, and entries that are not one, list none.
     assert rc.index_announcements({"receipts": [{"key": "k", "paid_batches": ["0x01"]}]}) == set()
     assert rc.index_announcements({"receipts": [{"announced_batches": [
@@ -3385,9 +3482,191 @@ def test_the_index_lists_the_announcements_its_receipts_show(tmp_path, monkeypat
         {"call_hash": "0xcd", "announced_block": True}, {"call_hash": "0xef"}, "0xab"]}]}) == {("0xab", 7)}
     assert rc.announced_batches({"batches": [{"batch_id": "b", "announcement": {"call_hash": "0xAB",
                                                                                "announced_block": None}}]}) == []
+    # Such a batch, announced in a block not known yet, still shows its call.
+    assert rc.shown_calls({"batches": [{"batch_id": "b", "announcement": {"call_hash": "0xAB"}}, {"batch_id": "c"}],
+                           "announced": [{"announcement": {"call_hash": "0xCD"}}, {"announcement": None}, "x"],
+                           "recovered": [{"batch_id": "d", "announcement": {"call_hash": 7}}]}) == {"0xab", "0xcd"}
+
+    # Listed in time: by a line whose block is less than 600 after the announcement's, and not before it.
+    def line(**listed_at):
+        return {"receipts": [{"announced_batches": [{"call_hash": "0xAB", "announced_block": 7, **listed_at}]}]}
+
+    assert rc.listed_in_time(line(listed_block=7)) == rc.listed_in_time(line(listed_block=606)) == {("0xab", 7)}
+    for late in ({}, {"listed_block": None}, {"listed_block": 607}, {"listed_block": 6}, {"listed_block": True},
+                 {"listed_block": "8"}, {"listed_block": 8.0}):
+        assert rc.listed_in_time(line(**late)) == set(), late
+        assert rc.index_announcements(line(**late)) == {("0xab", 7)}
+    both = {"receipts": line(listed_block=900)["receipts"] + line(listed_block=8)["receipts"]}
+    assert rc.listed_in_time(both) == {("0xab", 7)} and rc.listed_in_time(line(listed_block=12), grace=5) == set()
+    assert rc.listed_in_time({"receipts": [{"key": "k"}, {"announced_batches": ["0xab", {"call_hash": 1}]}]}) == set()
 
 
-def test_an_announcement_settled_by_the_next_pass_is_listed_by_its_receipt_and_executed_only_after(payer_journal):
+def test_a_receipt_is_published_while_its_announcement_is_young_and_held_once_it_is_not(tmp_path, monkeypatch,
+                                                                                         payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    announced = _delay_pass(_ledger({PAID: {"5A": 0.01}}), payer_journal, chain)
+    (standing,) = chain.announcements
+    key = (standing["call_hash"], standing["height"])
+    path = po.write_receipt(announced, tmp_path / "r")
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+
+    def publish(**kwargs):
+        (result,) = asyncio.run(rc.publish([path], execute=True, **kwargs))
+        return result
+
+    # 600 blocks after it landed, and still on the chain: its transfers are not published.
+    chain.head = standing["height"] + po.PUBLICATION_GRACE_BLOCKS
+    held = publish(view=view)
+    assert held["action"] == "held" and held["key"].endswith(path.name)
+    assert (f"announcement {key[0]} (block {key[1]}) still stands at finalized block {chain.head}, 600 blocks "
+            "after it landed, and no published receipt lists it") in held["detail"]
+    # Nor when the chain is not read, or cannot be.
+    unread = publish()
+    assert unread["action"] == "held" and "the chain was not read" in unread["detail"]
+    failed = publish(view=_view(chain, fail=RuntimeError("no node")))
+    assert failed["action"] == "held" and "the chain could not be read: no node" in failed["detail"]
+    assert bucket.objects == {} and view.calls == [(PAYER, COLLECTOR)]
+    # A dry run reads no chain and says what it would write.
+    (dry,) = asyncio.run(rc.publish([path], view=_view(chain, fail=AssertionError("read"))))
+    assert dry["action"] == "would_write"
+    # One block earlier it is written, and its line keeps the block the publisher read.
+    chain.head -= 1
+    assert publish(view=view)["action"] == "written"
+    (entry,) = json.loads(bucket.objects[rc.INDEX_KEY][0])["receipts"]
+    assert entry["announced_batches"] == [{"call_hash": key[0], "announced_block": key[1],
+                                           "listed_block": chain.head}]
+    assert asyncio.run(rc.published_announcements()) == {key}
+    # Public, it is never held, and the chain is not read for it again.
+    chain.head += DAY_BLOCKS
+    assert publish(view=view)["action"] == "already_published" and publish()["action"] == "already_published"
+    assert len(view.calls) == 2 and len(json.loads(bucket.objects[rc.INDEX_KEY][0])["receipts"]) == 1
+
+
+def test_a_receipt_whose_bytes_are_public_is_listed_again_and_never_held(tmp_path, monkeypatch, payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1)
+    everything = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    announced = _delay_pass([o for o in everything if o.hotkey == "5A"], payer_journal, chain, config=config)
+    (standing,) = chain.announcements
+    key = (standing["call_hash"], standing["height"])
+    first = po.write_receipt(announced, tmp_path / "r")
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+    assert [r["action"] for r in asyncio.run(rc.publish([first], execute=True, view=view))] == ["written"]
+    # The publisher died between the receipt and its index line; the next one runs hours later, the
+    # announcement still on the chain. The receipt is public: it is listed, with the block read now, which
+    # does not show it listed in time.
+    del bucket.objects[rc.INDEX_KEY]
+    chain.head = standing["height"] + 3_000
+    later = _delay_pass(everything, payer_journal, chain, config=config, now=NOW + 1)
+    second = po.write_receipt(later, tmp_path / "r")
+    (_, young) = chain.announcements
+    assert rc.shown_calls(later) == {key[0], young["call_hash"]}
+    results = asyncio.run(rc.publish([first, second], execute=True, view=view))
+    # The second one shows that call's transfers too. They are public already: it is not held either.
+    assert [r["action"] for r in results] == ["already_published", "written"]
+    lines = {e["key"].rsplit("/", 1)[1]: e["announced_batches"]
+             for e in json.loads(bucket.objects[rc.INDEX_KEY][0])["receipts"]}
+    assert lines == {
+        first.name: [{"call_hash": key[0], "announced_block": key[1], "listed_block": chain.head}],
+        second.name: [{"call_hash": young["call_hash"], "announced_block": young["height"],
+                       "listed_block": chain.head}]}
+    assert asyncio.run(rc.published_announcements()) == {(young["call_hash"], young["height"])}
+    assert len(view.calls) == 2
+    # Alone, with no line for the first, the second is held: nothing shows those transfers public.
+    del bucket.objects[rc.INDEX_KEY]
+    del bucket.objects[rc.receipt_key(later, second.name)]
+    (held,) = asyncio.run(rc.publish([second], execute=True, view=view))
+    assert held["action"] == "held" and key[0] in held["detail"] and rc.INDEX_KEY not in bucket.objects
+
+
+X = "0x" + "5a" * 32
+
+
+@pytest.mark.parametrize(("standing", "action"), [
+    ([{"real": COLLECTOR, "call_hash": X, "height": 1_000}], "held"),
+    ([{"real": COLLECTOR, "call_hash": X.upper().replace("X", "x"), "height": 1_000}], "held"),
+    # Gone from the chain: nobody can execute it any more.
+    ([], "written"),
+    # Another account's announcement, another call: not what these transfers execute.
+    ([{"real": "5Another", "call_hash": X, "height": 1_000}], "written"),
+    ([{"real": COLLECTOR, "call_hash": "0x" + "6b" * 32, "height": 1_000}], "written"),
+    # The same call announced again, in a block the receipt does not name: these transfers execute it too.
+    ([{"real": COLLECTOR, "call_hash": X, "height": 1_001}], "held"),
+    ([{"real": COLLECTOR, "call_hash": X, "height": 400}], "held"),
+    ([{"real": COLLECTOR, "call_hash": X, "height": None}], "held"),
+    # ... unless that one is still young: its own receipt can list it in time.
+    ([{"real": COLLECTOR, "call_hash": X, "height": 1_002}], "written"),
+    ([{"real": "5Another", "call_hash": X, "height": 1_000}, {"real": COLLECTOR, "call_hash": X, "height": 1_002},
+      {"real": COLLECTOR, "call_hash": X, "height": 1_000}], "held"),
+])
+def test_what_stands_on_the_chain_decides_whether_a_receipt_is_published(tmp_path, monkeypatch, standing, action):
+    from reliquary.ledger import receipts as rc
+
+    receipt = {"schema": po.PAYOUT_RECEIPT_SCHEMA, "mode": po.MODE_EXECUTE, "pass_day": "2026-11-28", "as_of": 1.0,
+               "collector_coldkey": COLLECTOR, "payer": PAYER, "paid": {"rao": 0, "transfers": 0}, "stopped": None,
+               "batches": [{"batch_id": "b1", "state": po.BATCH_ANNOUNCED, "transfers": [],
+                            "announcement": {"call_hash": X, "announced_block": 1_000}}]}
+    path = tmp_path / "payout-2026-11-28-execute.json"
+    path.write_text(json.dumps(receipt))
+    bucket = _published(monkeypatch)
+    head = 1_000 + po.PUBLICATION_GRACE_BLOCKS + 1
+    (result,) = asyncio.run(rc.publish([path], execute=True, view=_fixed_view(head, standing)))
+    assert result["action"] == action
+    if action == "held":
+        assert bucket.objects == {} and f"at finalized block {head}" in result["detail"]
+    else:
+        (entry,) = json.loads(bucket.objects[rc.INDEX_KEY][0])["receipts"]
+        # Listed once nobody could read it in time: the index does not show it listed in time.
+        assert entry["announced_batches"] == [{"call_hash": X, "announced_block": 1_000, "listed_block": head}]
+        assert asyncio.run(rc.published_announcements()) == set()
+        assert rc.index_announcements(json.loads(bucket.objects[rc.INDEX_KEY][0])) == {(X, 1_000)}
+
+
+def test_a_receipt_is_held_for_a_standing_announcement_it_shows_without_naming_it(tmp_path, monkeypatch,
+                                                                                   payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1)
+    everything = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    # A first pass announces a batch, and its receipt is never published.
+    _delay_pass([o for o in everything if o.hotkey == "5A"], payer_journal, chain, config=config)
+    (unlisted,) = chain.announcements
+    chain.head += 100
+    # A second pass, while that one is young, announces another batch. Its receipt names its own announcement
+    # only, and shows the transfers of the one it found standing.
+    receipt = _delay_pass(everything, payer_journal, chain, config=config, published_announcements=set())
+    (_, named) = chain.announcements
+    assert [(a["call_hash"], a["announced_block"]) for a in rc.announced_batches(receipt)] == [
+        (named["call_hash"], named["height"])]
+    assert rc.shown_calls(receipt) == {unlisted["call_hash"], named["call_hash"]}
+    path = po.write_receipt(receipt, tmp_path / "r")
+    bucket = _published(monkeypatch)
+    # Published once the first has stood 600 blocks, it would give anyone that call: held, for it alone.
+    chain.head = unlisted["height"] + po.PUBLICATION_GRACE_BLOCKS
+    (held,) = asyncio.run(rc.publish([path], execute=True, view=_view(chain)))
+    assert held["action"] == "held" and bucket.objects == {}
+    assert f"announcement {unlisted['call_hash']} (block {unlisted['height']})" in held["detail"]
+    assert named["call_hash"] not in held["detail"]
+    # Once the index lists that one (its own receipt was published in time after all), nothing holds this one.
+    listed = {"schema": rc.INDEX_SCHEMA, "receipts": [{"key": "k", "pass_day": "2026-11-28", "announced_batches": [
+        {"call_hash": unlisted["call_hash"], "announced_block": unlisted["height"],
+         "listed_block": unlisted["height"] + 5}]}]}
+    bucket.objects[rc.INDEX_KEY] = (json.dumps(listed).encode(), '"0"')
+    (written,) = asyncio.run(rc.publish([path], execute=True, view=_view(chain)))
+    assert written["action"] == "written"
+    # Its own announcement is still young: this line lists it in time.
+    assert asyncio.run(rc.published_announcements()) == {(unlisted["call_hash"], unlisted["height"]),
+                                                         (named["call_hash"], named["height"])}
+
+
+def test_an_announcement_found_a_day_after_it_landed_unseen_is_removed_and_announced_again(payer_journal):
     from reliquary.ledger import receipts as rc
 
     obligations = _ledger({PAID: {"5A": 0.01}})
@@ -3398,17 +3677,97 @@ def test_an_announcement_settled_by_the_next_pass_is_listed_by_its_receipt_and_e
     chain._run(chain.submitted[0])      # it reached the chain after all
     chain.on_submit = "include"
     chain.head += DAY_BLOCKS            # and no pass ran for a day
-    # The journal held nothing as announced before this pass: the index had nothing to say of it.
+    # The journal held nothing as announced before this pass: no receipt could list it while it was young.
+    receipt = _delay_pass(obligations, payer_journal, chain, published_announcements=set())
+    (batch,) = payer_journal.batches()
+    assert [b["state"] for b in receipt["recovered"]] == [po.BATCH_ANNOUNCED]
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and batch["state"] == po.BATCH_WITHDRAWN
+    assert chain.announcements == [] and chain.stake == 10**12 and receipt["stopped"] is None
+    assert rc.announced_batches(receipt) == [{"call_hash": batch["call_hash"],
+                                              "announced_block": batch["announced_block"]}]
+    again = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in again["batches"]] == [po.BATCH_ANNOUNCED] and _sent(chain)[-1] == ("announce", 2)
+
+
+def test_an_announcement_settled_within_600_blocks_is_listed_by_that_pass_receipt_and_executed_after(
+        tmp_path, monkeypatch, payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    chain.on_submit = "raise_before"
+    _delay_pass(obligations, payer_journal, chain, wait_seconds=0)
+    chain._run(chain.submitted[0])      # it reached the chain after all
+    chain.on_submit = "include"
+    chain.head += po.PUBLICATION_GRACE_BLOCKS - 10
     receipt = _delay_pass(obligations, payer_journal, chain, published_announcements=set())
     (batch,) = payer_journal.batches()
     key = po.announcement_key(batch)
-    assert [b["state"] for b in receipt["recovered"]] == [po.BATCH_ANNOUNCED]
-    assert "the published index does not list the announcement" in receipt["stopped"]
-    assert _sent(chain) == [("announce", 0)] and batch["state"] == po.BATCH_ANNOUNCED
-    # This pass's receipt names the announcement: once it is published, the next pass executes the batch.
+    # Found while it is young: it waits, and this pass's receipt names it.
+    assert [b["state"] for b in receipt["recovered"]] == [po.BATCH_ANNOUNCED] and receipt["stopped"] is None
+    assert _sent(chain) == [("announce", 0)] and batch["state"] == po.BATCH_ANNOUNCED and not batch["withdraw"]
     assert rc.announced_batches(receipt) == [{"call_hash": key[0], "announced_block": key[1]}]
-    paid = _delay_pass(obligations, payer_journal, chain, published_announcements={key})
-    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED]
+    _published(monkeypatch)
+    path = po.write_receipt(receipt, tmp_path / "r")
+    assert [r["action"] for r in asyncio.run(rc.publish([path], execute=True, view=_view(chain)))] == ["written"]
+    listed = asyncio.run(rc.published_announcements())
+    assert listed == {key}
+    chain.head = key[1] + DAY_BLOCKS
+    paid = _delay_pass(obligations, payer_journal, chain, published_announcements=listed)
+    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED] and _sent(chain)[-1] == ("execute", 1)
+
+
+def test_a_pass_resumed_on_a_batch_already_past_its_delay_publishes_none_of_its_transfers_and_does_not_execute_it(
+        tmp_path, monkeypatch, payer_journal):
+    from reliquary.ledger import cli
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    # Announced; the pass wrote no receipt, and nothing ran until the batch was past its delay: whoever is
+    # given its transfers now can execute it.
+    obligations = _announced(payer_journal, chain, {"5A": 0.01, "5B": 0.02})
+    (batch,) = payer_journal.batches()
+    stores, opened = _buckets(monkeypatch)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS)
+    folder = tmp_path / "receipts"
+    keys = {"access_key_id": "publish-id", "secret_access_key": "publish-secret"}
+    found = asyncio.run(cli.standing_announcements(payer_journal, folder, config=config, execute=True, chain=chain,
+                                                   bucket="payouts-public", publish_with=keys))
+    # No receipt is rebuilt for it, and nothing is written to the bucket.
+    assert found == {"listed": set(), "rebuilt": [], "published": 0} and not folder.exists()
+    assert opened == [keys] and all(store.objects == {} for store in stores.values())
+
+    def publish(path):
+        return [r["action"] for r in asyncio.run(rc.publish([path], execute=True, bucket="payouts-public",
+                                                            view=cli._standing_from(chain, config), **keys))]
+
+    def public():
+        return b"".join(body for store in stores.values() for body, _ in store.objects.values()).decode()
+
+    # The pool refuses the removal: the announcement still stands. The pass executed nothing, and the receipt
+    # it wrote, which shows the batch's transfers, is not published.
+    chain.on_submit = "reject"
+    refused = _delay_pass(obligations, payer_journal, chain, published_announcements=found["listed"])
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and len(chain.announcements) == 1
+    assert refused["announced"][0]["transfers"] == batch["transfers"] and chain.stake == 10**12
+    kept = po.write_receipt(refused, folder)
+    assert publish(kept) == ["held"] and public() == ""
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    # The next pass removes it: still no execution. Its obligations are due again, and only now are the
+    # receipts that show its transfers published: no announcement of that call is left to execute.
+    chain.on_submit = "include"
+    removed = _delay_pass(obligations, payer_journal, chain, published_announcements=found["listed"])
+    assert [kind for kind, _ in _sent(chain)] == ["announce", "withdraw", "withdraw"]
+    assert chain.announcements == [] and chain.stake == 10**12
+    assert [b["state"] for b in removed["batches"]] == [po.BATCH_WITHDRAWN]
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE}
+    assert publish(kept) == ["written"] and publish(po.write_receipt(removed, folder)) == ["written"]
+    for transfer in batch["transfers"]:
+        assert transfer["coldkey"] in public()
+    # The index never shows that announcement listed in time: no pass would have executed it.
+    assert asyncio.run(rc.published_announcements(bucket="payouts-public", **keys)) == set()
+    again = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in again["batches"]] == [po.BATCH_ANNOUNCED]
 
 
 def test_after_an_interruption_between_an_announcement_and_its_receipt_a_pass_publishes_one_before_it_executes(
@@ -3420,6 +3779,7 @@ def test_after_an_interruption_between_an_announcement_and_its_receipt_a_pass_pu
     obligations = _announced(payer_journal, chain)      # announced; the pass wrote no receipt
     (batch,) = payer_journal.batches()
     key = po.announcement_key(batch)
+    chain.head = young = key[1] + po.PUBLICATION_GRACE_BLOCKS - 1       # the next pass runs while it is young
     name = f"payout-{PASS_DAY.isoformat()}-announcement-{batch['batch_id']}.json"
     stores, opened = _buckets(monkeypatch)
     config = _config(payer=PAYER, payer_delay=DAY_BLOCKS)
@@ -3427,32 +3787,33 @@ def test_after_an_interruption_between_an_announcement_and_its_receipt_a_pass_pu
     keys = {"access_key_id": "publish-id", "secret_access_key": "publish-secret"}
 
     def standing(**kwargs):
-        return asyncio.run(cli.standing_announcements(payer_journal, folder, config=config, **kwargs))
+        return asyncio.run(cli.standing_announcements(payer_journal, folder, config=config, chain=chain, **kwargs))
 
     # A dry run reads the index, and writes nothing.
     assert standing(execute=False, bucket="payouts-public") == {"listed": set(), "rebuilt": [], "published": 0}
     assert not folder.exists() and opened == [{}]
     # An execution without the publishing credentials rebuilds the receipt, and leaves it to ``publish``:
-    # the pass does not execute the batch.
+    # the pass does not execute the batch, and does not remove its announcement yet.
     found = standing(execute=True, bucket="payouts-public")
     assert found == {"listed": set(), "rebuilt": [name], "published": 0}
     assert [p.name for p in folder.glob("*.json")] == [name] and stores["payouts-public"].objects == {}
     held = _delay_pass(obligations, payer_journal, chain, published_announcements=found["listed"])
-    assert "the published index does not list the announcement" in held["stopped"]
+    assert held["stopped"] is None and held["unpublished_announcements"] == [batch["batch_id"]]
     assert _sent(chain) == [("announce", 0)]
-    # With them, it publishes the receipt where it is told, with those credentials, and reads that
-    # bucket's index again: the announcement is listed, and the pass executes the batch.
+    # With them, it publishes the receipt where it is told, with those credentials, the chain read first,
+    # and reads that bucket's index again: the announcement is listed in time.
     opened.clear()
     found = standing(execute=True, bucket="payouts-public", publish_with=keys)
     assert found == {"listed": {key}, "rebuilt": [name], "published": 1}
     assert opened == [keys, keys, keys] and set(stores) == {"payouts-public"}
     (entry,) = json.loads(stores["payouts-public"].objects[rc.INDEX_KEY][0])["receipts"]
     assert entry["key"] == f"{rc.PUBLIC_PREFIX}transfers/{PASS_DAY.isoformat()}/{name}"
-    assert entry["announced_batches"] == [{"call_hash": key[0], "announced_block": key[1]}]
+    assert entry["announced_batches"] == [{"call_hash": key[0], "announced_block": key[1], "listed_block": young}]
     published = json.loads(stores["payouts-public"].objects[entry["key"]][0])
     assert published["unreported"][0]["transfers"] == batch["transfers"]
-    # Listed, nothing more is rebuilt or published.
+    # Listed, nothing more is rebuilt or published; past its delay, the pass executes the batch.
     opened.clear()
+    chain.head = key[1] + DAY_BLOCKS
     assert standing(execute=True, bucket="payouts-public", publish_with=keys) == {
         "listed": {key}, "rebuilt": [], "published": 0}
     assert opened == [keys]
@@ -3463,6 +3824,171 @@ def test_after_an_interruption_between_an_announcement_and_its_receipt_a_pass_pu
     assert standing(execute=True, bucket="payouts-public", publish_with=keys) == {
         "listed": set(), "rebuilt": [], "published": 0}
     assert opened == []
+
+
+def test_the_publisher_of_a_pass_reads_the_chain_for_that_pass_payer_and_collector_only():
+    from reliquary.ledger import cli
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    chain.announcements.append({"real": COLLECTOR, "call_hash": X, "height": 7})
+    view = cli._standing_from(chain, _config(payer=PAYER, payer_delay=DAY_BLOCKS))
+    head, standing = asyncio.run(view({"payer": PAYER, "collector_coldkey": COLLECTOR}))
+    assert head == chain.head and standing == [{"real": COLLECTOR, "call_hash": X, "height": 7}]
+    for other in ({"payer": "5AnotherPayer", "collector_coldkey": COLLECTOR},
+                  {"payer": PAYER, "collector_coldkey": "5AnotherCollector"}, {"collector_coldkey": COLLECTOR}):
+        with pytest.raises(ValueError, match="another payer's or another collector's"):
+            asyncio.run(view(other))
+
+
+def _two_announced(journal, chain):
+    """Three obligations; the first two announced a day ago in a batch each: (all three, the pass's config,
+    the first batch's id and key, the second's)."""
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1)
+    everything = _ledger({PAID: {"5A": 0.01, "5B": 0.02, "5C": 0.03}})
+    announced = _delay_pass([o for o in everything if o.hotkey != "5C"], journal, chain, config=config)
+    first, second = [b["batch_id"] for b in announced["batches"]]
+    keys = {b["batch_id"]: po.announcement_key(b) for b in journal.batches()}
+    chain.head += DAY_BLOCKS
+    return everything, config, (first, keys[first]), (second, keys[second])
+
+
+def test_while_a_paid_batch_is_unpublished_a_pass_sends_removals_and_nothing_else(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    everything, config, (listed, listed_key), (late, _) = _two_announced(payer_journal, chain)
+    receipt = _delay_pass(everything, payer_journal, chain, config=config, unpublished=["0xabc"],
+                          published_announcements={listed_key})
+    assert receipt["stopped"].startswith("1 paid batch(es) of earlier passes are in local receipts")
+    # The announcement no receipt listed in time is removed all the same: a removal pays nothing. The batch
+    # that is listed, past its delay and due is not executed, and what became due is not announced.
+    assert _sent(chain) == [("announce", 0), ("announce", 1), ("withdraw", 2)]
+    assert [(b["batch_id"], b["state"]) for b in receipt["batches"]] == [(late, po.BATCH_WITHDRAWN)]
+    assert {b["batch_id"]: b["state"] for b in payer_journal.batches()} == {
+        listed: po.BATCH_ANNOUNCED, late: po.BATCH_WITHDRAWN}
+    assert [(a["call_hash"], a["height"]) for a in chain.announcements] == [listed_key] and chain.stake == 10**12
+    assert [item["status"] for item in receipt["announced"]] == [po.ANNOUNCEMENT_READY, po.ANNOUNCEMENT_WITHDRAW]
+    assert receipt["planned"]["transfers"] == 1 and receipt["paid"]["rao"] == 0
+    # With nothing left to remove, such a pass sends nothing at all.
+    quiet = _delay_pass(everything, payer_journal, chain, config=config, unpublished=["0xabc"],
+                        published_announcements={listed_key})
+    assert quiet["stopped"] == receipt["stopped"] and quiet["batches"] == [] and len(_sent(chain)) == 3
+    # Once that receipt is published, the next pass executes the listed batch and announces what is due.
+    done = _delay_pass(everything, payer_journal, chain, config=config, published_announcements={listed_key})
+    assert done["stopped"] is None and [kind for kind, _ in _sent(chain)[3:]] == ["execute", "announce", "announce"]
+
+
+@pytest.mark.parametrize("stop", ["stray announcement", "a second proxy of the payer"])
+def test_a_pass_stopped_for_anything_but_its_journal_still_removes_a_late_announcement(payer_journal, stop):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    everything, config, (listed, listed_key), (late, _) = _two_announced(payer_journal, chain)
+    if stop == "stray announcement":
+        chain.announcements.append({"real": COLLECTOR, "call_hash": "0x" + "cd" * 32, "height": chain.head})
+        said = "that this journal does not hold as open"
+    else:
+        chain.proxies.append({"delegate": PAYER, "proxy_type": "Any", "delay": 0})
+        said = "must hold one proxy on the collector's coldkey"
+    receipt = _delay_pass(everything, payer_journal, chain, config=config, published_announcements={listed_key})
+    assert said in receipt["stopped"]
+    # The removal is sent, and it alone: the listed batch, past its delay, is not executed; nothing is announced.
+    assert _sent(chain) == [("announce", 0), ("announce", 1), ("withdraw", 2)]
+    assert [(b["batch_id"], b["state"]) for b in receipt["batches"]] == [(late, po.BATCH_WITHDRAWN)]
+    assert payer_journal.batch(listed)["state"] == po.BATCH_ANNOUNCED and chain.stake == 10**12
+    assert [(a["call_hash"], a["height"]) for a in chain.announcements if a["call_hash"] != "0x" + "cd" * 32] == [
+        listed_key]
+
+
+@pytest.mark.parametrize("stop", ["nonce", "needs a person"])
+def test_a_pass_that_does_not_know_its_journal_sends_nothing_not_even_a_removal(payer_journal, stop):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    everything, config, (listed, listed_key), (late, _) = _two_announced(payer_journal, chain)
+    if stop == "nonce":
+        chain.nonce += 1            # another extrinsic was signed with the payer's key
+    else:
+        # The listed batch's announcement left the chain in a way this journal cannot read: an earlier pass,
+        # which saw every announcement listed, left it to a person.
+        chain.announcements = [a for a in chain.announcements if (a["call_hash"], a["height"]) != listed_key]
+        gone = _delay_pass(everything, payer_journal, chain, config=config)
+        assert gone["stopped"] is not None and payer_journal.needs_person()
+    sent = _sent(chain)
+    receipt = _delay_pass(everything, payer_journal, chain, config=config, published_announcements={listed_key})
+    assert receipt["stopped"] is not None and receipt["batches"] == [] and _sent(chain) == sent
+    # The receipt says the late announcement is to be removed. It still stands, and the journal was not
+    # written: the pass that knows its journal again marks it and removes it.
+    (item,) = [item for item in receipt["announced"] if item["batch_id"] == late]
+    assert item["status"] == po.ANNOUNCEMENT_WITHDRAW and not payer_journal.batch(late)["withdraw"]
+    assert any((a["call_hash"], a["height"]) != listed_key for a in chain.announcements) and chain.stake == 10**12
+
+
+def test_a_removal_that_fails_under_a_stop_is_said_after_what_stopped_the_pass(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    everything, config, (listed, listed_key), (late, _) = _two_announced(payer_journal, chain)
+    chain.on_submit = "reject"
+    receipt = _delay_pass(everything, payer_journal, chain, config=config, unpublished=["0xabc"],
+                          published_announcements={listed_key})
+    first, _, then = receipt["stopped"].partition(". Then: ")
+    assert first.startswith("1 paid batch(es) of earlier passes") and f"batch {late}" in then
+    assert _sent(chain) == [("announce", 0), ("announce", 1), ("withdraw", 2)] and len(chain.announcements) == 2
+
+
+def test_a_receipt_with_a_paid_batch_and_a_late_announcement_is_published_once_the_pass_removed_it(
+        tmp_path, monkeypatch, payer_journal):
+    from reliquary.ledger import cli
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1)
+    everything = _ledger({PAID: {"5A": 0.01, "5B": 0.02, "5C": 0.03}})
+    folder = tmp_path / "receipts"
+    bucket = _published(monkeypatch)
+    view = cli._standing_from(chain, config)
+
+    def publish():
+        results = asyncio.run(rc.publish(sorted(folder.glob("*.json")), execute=True, view=view))
+        return sorted(r["action"] for r in results)
+
+    def unpublished():
+        return asyncio.run(cli.unpublished_paid_batches(folder, strict=True))
+
+    def public():
+        return b"".join(body for body, _ in bucket.objects.values()).decode()
+
+    # Day 1: a batch is announced, and its receipt published at once.
+    first = _delay_pass([o for o in everything if o.hotkey == "5A"], payer_journal, chain, config=config, now=NOW)
+    po.write_receipt(first, folder)
+    assert publish() == ["written"]
+    (paid_key,) = [(a["call_hash"], a["height"]) for a in chain.announcements]
+    # Day 2: that batch is paid and a second one announced, in one receipt; its publication fails all day.
+    chain.head += DAY_BLOCKS
+    second = _delay_pass([o for o in everything if o.hotkey != "5C"], payer_journal, chain, config=config,
+                         now=NOW + 1, published_announcements=asyncio.run(rc.published_announcements()))
+    assert [b["state"] for b in second["batches"]] == [po.BATCH_FINALIZED, po.BATCH_ANNOUNCED]
+    po.write_receipt(second, folder)
+    (late,) = chain.announcements
+    late_transfers = second["batches"][1]["transfers"]
+    paid = chain.stake
+    # Day 3: the second announcement is past its delay, and the receipt that shows its transfers is held. It
+    # lists a paid batch too: the pass stops on it.
+    chain.head += DAY_BLOCKS
+    assert publish() == ["already_published", "held"] and late_transfers[0]["coldkey"] not in public()
+    assert unpublished() == [second["batches"][0]["extrinsic_hash"].lower()]
+    third = _delay_pass(everything, payer_journal, chain, config=config, now=NOW + 2, unpublished=unpublished(),
+                        published_announcements=asyncio.run(rc.published_announcements()))
+    # The stopped pass removed the late announcement, and did nothing else: it executed nothing, announced
+    # nothing, and the transfers held were still not public when it ended.
+    assert third["stopped"].startswith("1 paid batch(es) of earlier passes")
+    assert [(b["state"], b["transfers"]) for b in third["batches"]] == [(po.BATCH_WITHDRAWN, late_transfers)]
+    assert [kind for kind, _ in _sent(chain)] == ["announce", "execute", "announce", "withdraw"]
+    assert chain.announcements == [] and chain.stake == paid and late_transfers[0]["coldkey"] not in public()
+    po.write_receipt(third, folder)
+    # Nothing of that call stands any more: both receipts are published, the paid batch is in the index, and
+    # the removed announcement is not shown listed in time.
+    assert publish() == ["already_published", "written", "written"] and unpublished() == []
+    assert late_transfers[0]["coldkey"] in public()
+    assert asyncio.run(rc.published_announcements()) == {paid_key}
+    assert (late["call_hash"], late["height"]) in rc.index_announcements(json.loads(bucket.objects[rc.INDEX_KEY][0]))
+    # Day 4: nothing is held back; what was withdrawn and what became due are announced.
+    fourth = _delay_pass(everything, payer_journal, chain, config=config, now=NOW + 3, unpublished=unpublished(),
+                         published_announcements=asyncio.run(rc.published_announcements()))
+    assert fourth["stopped"] is None and [b["state"] for b in fourth["batches"]] == [po.BATCH_ANNOUNCED] * 2
 
 
 def test_the_index_that_cannot_be_read_stops_an_execution_and_leaves_a_dry_run_unchecked(tmp_path, monkeypatch,
