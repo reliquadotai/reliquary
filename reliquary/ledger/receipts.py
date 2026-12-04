@@ -329,13 +329,15 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     by a second compare-and-swap that keeps every proof already recorded.
     When that write is tried again on an index another publisher changed,
     the same head is written only for the announcements read back before it
-    was read. A result says
+    was read. A head read for a proof that is before a finalized head this
+    call already read (one call reads one chain, and its finalized head
+    does not go back) proves nothing. A result says
     what became of it (``proof``): ``in_time``, ``late`` (the head read was
     ``PUBLICATION_GRACE_BLOCKS`` blocks or more after the announcement: the
     receipt is public, and a pass removes the announcement) or ``missing``
-    (the chain was not read or its head is before the announcement, or the
-    receipt or its line was not read back: a later call records it, in time
-    or not)."""
+    (the chain was not read, its head went back during this call or is
+    before the announcement, or the receipt or its line was not read back:
+    a later call records it, in time or not)."""
     from botocore.exceptions import ClientError
 
     from reliquary.infrastructure import storage
@@ -370,6 +372,8 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     # This call's receipts that are in the bucket, by key: (the receipt, its bytes if this call wrote them, its
     # result).
     public: dict[str, tuple[Mapping, bytes | None, dict]] = {}
+    # Every finalized head this call read, in the order it read them.
+    observed: list[int] = []
 
     async def seen(receipt: Mapping) -> tuple[int | None, Sequence[Mapping], str | None]:
         """(the finalized head, the announcements the receipt's payer holds there, None), read now; or
@@ -378,9 +382,11 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
             return None, (), "the chain was not read"
         try:
             head, standing = await view(receipt)
-            return int(head), list(standing), None
+            head, standing = int(head), list(standing)
         except Exception as exc:  # noqa: BLE001 - what cannot be read is not published, and said
             return None, (), f"the chain could not be read: {exc}"
+        observed.append(head)
+        return head, standing, None
 
     async def read_current(client) -> tuple[dict | None, str | None]:
         try:
@@ -476,7 +482,13 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
             receipt, _, result = public[key]
             who = (receipt.get("payer"), receipt.get("collector_coldkey"))
             if who not in read:
+                highest = max(observed, default=None)
                 head, _, unread = await seen(receipt)
+                if unread is None and highest is not None and head < highest:
+                    # A node behind the one read before, or a head that is not the chain's: a block below one
+                    # already seen says nothing of when the receipt became public.
+                    unread = (f"finalized block {head} was read for its proof after finalized block {highest} in "
+                              "the same call: the head read went back")
                 read[who] = (head, unread)
             head, unread = read[who]
             if unread:
