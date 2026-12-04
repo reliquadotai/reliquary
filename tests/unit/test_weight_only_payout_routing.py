@@ -324,3 +324,29 @@ def test_the_tier_block_helper_leaves_two_tempos_and_finds_the_first_routed_epoc
     assert first_epoch_at_or_after(1_200, 1_200, 360) == 1_200
     assert first_epoch_at_or_after(1_201, 1_200, 360) == 1_561
     assert first_epoch_at_or_after(1_561, 1_200, 360) == 1_561
+
+
+def _shipped_meta(*, collector_uid=77, collector_cold=None):
+    """The test snapshot with the shipped collector hotkey in place of the test one."""
+    import reliquary.constants as C
+
+    meta = _meta(collector_uid=collector_uid,
+                 collector_cold=C.PAYOUT_COLDKEY if collector_cold is None else collector_cold)
+    meta.hotkeys = [C.PAYOUT_HOTKEY if hk == COLLECTOR else hk for hk in meta.hotkeys]
+    return meta
+
+
+@pytest.mark.parametrize(("offset", "meta_kwargs", "expected"), [
+    (0, {}, {10: 0.4, 77: 0.006, 42: 0.594}),                       # from its block: 1 % of the unpaid 0.6
+    (-1, {}, {10: 0.4, 42: 0.6}),                                   # the epoch before: nothing routes
+    (0, {"collector_uid": None}, {10: 0.4, 42: 0.6}),               # no UID yet: its part burns
+    (0, {"collector_cold": "someone-else"}, {10: 0.4, 42: 0.6}),    # registered first by another coldkey
+    (0, {"collector_cold": OWNER_COLD}, {10: 0.4, 42: 0.6}),        # held by the subnet owner's coldkey
+])
+async def test_the_shipped_tier_routes_only_to_the_hotkey_its_pinned_coldkey_holds(offset, meta_kwargs, expected):
+    import reliquary.constants as C
+
+    (block, _), = C.PAYOUT_TIERS
+    vector = await _vector({"alice": 0.4}, hotkey=C.PAYOUT_HOTKEY, tiers=C.PAYOUT_TIERS, epoch=block + offset,
+                           coldkey=C.PAYOUT_COLDKEY, meta=_shipped_meta(**meta_kwargs))
+    assert vector == pytest.approx(expected)
