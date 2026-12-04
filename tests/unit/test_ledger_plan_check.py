@@ -556,6 +556,51 @@ def test_the_archive_chain_reads_the_call_an_extrinsic_carries():
         asyncio.run(chain.extrinsic_call(None, 5))
 
 
+class _Composer:
+    """An archive node that composes a call with the metadata of the block whose hash it is given."""
+
+    def __init__(self, hashes, *, encodes=True):
+        self.substrate = self
+        self.hashes, self.encodes = hashes, encodes
+        self.composed, self.made = [], []
+
+    async def get_block_hash(self, block_id):
+        return self.hashes.get(block_id)
+
+    async def compose_call(self, call_module, call_function, call_params=None, block_hash=None):
+        self.composed.append((call_module, call_function, block_hash))
+        made = SimpleNamespace(params=call_params, data=SimpleNamespace(data=json.dumps(
+            [block_hash, call_module, call_function, repr(call_params)]).encode() if self.encodes else None))
+        self.made.append(made)
+        return made
+
+
+def test_the_archive_chain_composes_an_executed_batch_with_the_metadata_of_the_block_before():
+    # The runtime that executed block N is the one in the state at the end of block N-1: each call is composed
+    # at N-1's hash, never at N's, nor at the head's.
+    hashes = {n: "0x%064x" % n for n in (99, 100, 101)}
+    node = _Composer(hashes)
+    chain = pc.ArchiveChain(node, netuid=81, collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT,
+                            payer=PAYER)
+    pairs = [("5ColdA", 7), ("5ColdB", 9)]
+    got = asyncio.run(chain.batch_hash_at(pairs, 100))
+    assert node.composed == [("SubtensorModule", "transfer_stake", hashes[99])] * 2 + [
+        ("Utility", "batch_all", hashes[99])]
+    assert [made.params for made in node.made[:2]] == [
+        {"destination_coldkey": coldkey, "hotkey": COLLECTOR_HOT, "origin_netuid": 81, "destination_netuid": 81,
+         "alpha_amount": amount} for coldkey, amount in pairs]
+    assert node.made[2].params == {"calls": node.made[:2]}
+    assert got == "0x" + hashlib.blake2b(node.made[2].data.data, digest_size=32).hexdigest()
+    # Another block's metadata encodes another call: the hash follows the block asked for.
+    assert asyncio.run(chain.batch_hash_at(pairs, 101)) != got
+    assert {block_hash for _, _, block_hash in node.composed[3:]} == {hashes[100]}
+    with pytest.raises(po.ChainReadError, match="no hash for block 98"):
+        asyncio.run(chain.batch_hash_at(pairs, 99))
+    with pytest.raises(po.ChainReadError, match="could not be encoded"):
+        asyncio.run(pc.ArchiveChain(_Composer(hashes, encodes=False), netuid=81, collector_coldkey=COLLECTOR,
+                                    collector_hotkey=COLLECTOR_HOT, payer=PAYER).batch_hash_at(pairs, 100))
+
+
 def _replace_events(case, done, events):
     block = case.chain.blocks[done["block_number"]]
     case.chain.blocks[done["block_number"]] = [
@@ -792,6 +837,33 @@ def test_an_execution_whose_consumed_announcement_the_chain_does_not_show_settle
         assert "(announced in: none)" in alert
     if on_chain == "too recent":
         assert "(announced in: block " in alert
+
+
+@pytest.mark.parametrize("proxies, on_chain, said", [
+    # The control: another delegate's proxy, listed first, does not stop the payer's own from settling.
+    ([{"delegate": OTHER_ACCOUNT, "proxy_type": "Transfer", "delay": 0},
+      {"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY}], "consumed", None),
+    # Another delegate's proxy with no delay, listed first: the delay read is the payer's own, 7200 blocks, and an
+    # announcement younger than that was not consumed.
+    ([{"delegate": OTHER_ACCOUNT, "proxy_type": "Transfer", "delay": 0},
+      {"delegate": PAYER, "proxy_type": "Transfer", "delay": DAY}], "too recent",
+     "stood for the proxy's delay of 7200 blocks"),
+    # Only another delegate holds a proxy of the collector's coldkey: the payer held none.
+    ([{"delegate": OTHER_ACCOUNT, "proxy_type": "Transfer", "delay": 0}], "too recent",
+     "the payer held no proxy of the collector's coldkey"),
+])
+def test_only_the_payers_own_proxy_gives_the_delay_an_execution_is_judged_by(payer_journal, proxies, on_chain,
+                                                                              said):
+    case = Case(payer_journal)
+    mine, _ = case.transfers
+    receipts = _synthetic(case, [mine], on_chain=on_chain)
+    case.chain.proxies = proxies
+    plan = case.plan(receipts=receipts)
+    if said is None:
+        assert plan.alerts == [] and set(plan.paid) == set(mine["obligation_ids"])
+        return
+    assert plan.paid == {}
+    assert "the chain does not bear it out" in _one(plan.alerts, said)
 
 
 def test_a_premature_announcement_executed_once_due_stays_an_alert_after_its_payment(payer_journal):
