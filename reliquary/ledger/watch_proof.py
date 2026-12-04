@@ -7,9 +7,18 @@ GitHub's runners. A run of it that read the chain's head and everything else it 
 its report, ends with a step named ``Observed: collector <SS58> payer <SS58 or none> block <head>``
 (``scripts/payout_watch_report.py``).
 
-A pass announces nothing unless the newest such observation is less than ``MAX_AGE_SECONDS`` old
-and names the pass's own collector and payer (``refusal``). It removes announcements and executes
-announced batches whatever the watch says.
+A pass announces nothing unless the newest such observation is less than ``MAX_AGE_SECONDS`` old,
+names the pass's own collector and payer, and allows new announcements (``refusal``). It removes
+announcements and executes announced batches whatever the watch says.
+
+``Observed`` proves a complete reading, not that nothing was found. What the watch found is said
+by a second step of the same job, written just after it (``verdict_name`` in the report's script):
+``New announcements: allowed``, or ``New announcements: blocked (<classes>)`` when it found a proxy
+it does not expect, an announcement it does not know or one listed twice, a batch that does not
+reconcile, receipts that do not agree, or more open than its cap. A debt that is only overdue does
+not block: the pass announces what settles it. The newest observation decides: one that blocks is
+not made good by an older one that allowed. An observation with no such step (a watch older than
+this rule), or one that does not read, allows nothing.
 
 The observation is read on GitHub's public API, with no token (``read``):
 
@@ -59,6 +68,15 @@ MAX_AHEAD_SECONDS = 300
 MAX_SKEW_SECONDS = 300
 # The step's whole name, as scripts/payout_watch_report.py writes it (``observed_name``).
 OBSERVED_NAME = re.compile(r"Observed: collector (?P<collector>\S+) payer (?P<payer>\S+) block (?P<block>\d+)")
+# The step the report writes just after it (``verdict_name``): whether a pass may announce under this
+# observation. Its whole name is ``New announcements: allowed`` or ``New announcements: blocked (<classes>)``,
+# the classes taken from this closed set, sorted, separated by ", ".
+VERDICT = "New announcements"
+VERDICT_CLASSES = ("duplicate announcement", "open cap", "receipts", "reconciliation", "unexpected proxy",
+                   "unknown announcement")
+_CLASS = "(?:" + "|".join(VERDICT_CLASSES) + ")"
+VERDICT_NAME = re.compile(rf"{VERDICT}: (?:(?P<allowed>allowed)|blocked \((?P<classes>{_CLASS}(?:, {_CLASS})*)\))")
+ALLOWED, BLOCKED = "allowed", "blocked"
 API = "https://api.github.com"
 # Finished runs a list holds. The schedule's list then goes back twenty hours, for a window of three.
 PER_PAGE = 20
@@ -130,10 +148,32 @@ def counted(run: Mapping) -> bool:
             and (run.get("head_repository") or {}).get("full_name") == REPOSITORY)
 
 
+def verdict(steps: Sequence[Mapping]) -> dict:
+    """What a job's steps say of new announcements: ``{"new_announcements", "blocked_by",
+    "verdict_steps"}``. ``verdict_steps``: the name and the conclusion of every step whose name
+    begins as the verdict's. ``new_announcements`` is ``allowed`` only when there is such a step and
+    each one succeeded and is named ``New announcements: allowed``; ``blocked`` (with the classes
+    named, in ``blocked_by``) when each one reads and one blocks; None when there is none, or one
+    does not read: a name that is not the whole of the verdict's (a step that was skipped keeps the
+    bare ``New announcements``), or a step that did not succeed."""
+    said = [(str(step.get("name") or ""), step.get("conclusion")) for step in steps or ()
+            if str(step.get("name") or "").startswith(VERDICT)]
+    read = [VERDICT_NAME.fullmatch(name) if conclusion == "success" else None for name, conclusion in said]
+    blocked_by = sorted({name for named in read if named is not None and named["classes"]
+                         for name in named["classes"].split(", ")})
+    if not said or any(named is None for named in read):
+        allowed = None
+    else:
+        allowed = BLOCKED if blocked_by else ALLOWED
+    return {"new_announcements": allowed, "blocked_by": blocked_by if allowed == BLOCKED else [],
+            "verdict_steps": [list(step) for step in said]}
+
+
 def observation(run: Mapping, jobs: Sequence[Mapping]) -> dict | None:
     """What the last attempt of ``run`` observed, from its jobs' steps: when its ``Observed`` step
-    ended (``at``), the collector and the payer watched (None: no payer) and the finalized block.
-    None: no step of that name succeeded, or it has no time."""
+    ended (``at``), the collector and the payer watched (None: no payer), the finalized block, and
+    what the same job says of new announcements (``verdict``). None: no step of that name
+    succeeded, or it has no time."""
     found = None
     for job in jobs or ():
         for step in job.get("steps") or ():
@@ -147,7 +187,7 @@ def observation(run: Mapping, jobs: Sequence[Mapping]) -> dict | None:
                          "payer": None if payer == "none" else payer, "block": int(named["block"]),
                          "run_id": run["id"], "run_attempt": run.get("run_attempt"), "event": run.get("event"),
                          "run_created_at": run.get("created_at"), "head_sha": run.get("head_sha"),
-                         "run_url": run.get("html_url")}
+                         "run_url": run.get("html_url"), **verdict(job.get("steps") or ())}
     return found
 
 
@@ -177,7 +217,7 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
             max_age: float = MAX_AGE_SECONDS) -> str | None:
     """Why a pass announces nothing under ``reading`` (what ``read`` returned), ``elapsed`` seconds
     after it was read; None: it may announce. The watch must have observed less than ``max_age``
-    ago, for this collector and this payer. The age is counted on GitHub's clock when the reading
+    ago, for this collector and this payer, and allow new announcements. The age is counted on GitHub's clock when the reading
     was made (``github_at``) plus ``elapsed``, never on the host's: the host's clock only has to
     agree with GitHub's within ``MAX_SKEW_SECONDS``."""
     hours = f"{max_age / 3600:g} hours"
@@ -210,6 +250,17 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
     if age < -MAX_AHEAD_SECONDS:
         return (f"the announcement watch last {said}, {-age:.0f} s after GitHub's own clock ({_utc(now)}): its "
                 "answers do not agree")
+    allowed = seen.get("new_announcements")
+    if allowed == BLOCKED and seen.get("blocked_by"):
+        return (f"the announcement watch last {said} and blocks new announcements: "
+                f"{', '.join(seen['blocked_by'])}. Read its report, and what it found, before anything is announced")
+    if allowed != ALLOWED:
+        steps = seen.get("verdict_steps") or []
+        if not steps:
+            return (f"the announcement watch last {said} and said nothing of new announcements: its run has no "
+                    f"step named '{VERDICT}: ...' (a watch older than this rule allows nothing)")
+        return (f"the announcement watch last {said} and what it says of new announcements does not read: "
+                + "; ".join(f"step '{name}' ({conclusion})" for name, conclusion in steps))
     return None
 
 
@@ -283,6 +334,8 @@ async def read(now: float, **kwargs) -> dict:
 
 
 __all__ = [
+    "ALLOWED",
+    "BLOCKED",
     "BRANCH",
     "EVENTS",
     "MAX_AGE_SECONDS",
@@ -292,6 +345,9 @@ __all__ = [
     "PER_PAGE",
     "REPOSITORY",
     "RUNS_URLS",
+    "VERDICT",
+    "VERDICT_CLASSES",
+    "VERDICT_NAME",
     "WORKFLOW",
     "WORKFLOW_PATH",
     "counted",
@@ -302,4 +358,5 @@ __all__ = [
     "read_sync",
     "refusal",
     "runs_url",
+    "verdict",
 ]

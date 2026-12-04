@@ -1577,7 +1577,10 @@ def render_payout(receipt) -> str:
         seen = watch.get("observation")
         lines.append("  announcement watch: "
                      + (f"observed at {seen['at_utc']}, block {seen['block']}, collector {seen['collector']}, "
-                        f"payer {seen['payer'] or 'none'} (run {seen['run_id']})" if seen else "no observation read")
+                        f"payer {seen['payer'] or 'none'} (run {seen['run_id']}), new announcements "
+                        + (seen.get("new_announcements") or "not said")
+                        + (f" ({', '.join(seen['blocked_by'])})" if seen.get("blocked_by") else "")
+                        if seen else "no observation read")
                      + (f"; nothing is announced: {watch['refusal']}" if watch.get("refusal") else ""))
     for batch in receipt.get("announced", []):
         total = sum(int(t["amount_rao"]) for t in batch["transfers"])

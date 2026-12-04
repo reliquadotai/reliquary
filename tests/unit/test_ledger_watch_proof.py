@@ -7,6 +7,7 @@ import email.utils
 import importlib.util
 import io
 import json
+import re
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -49,12 +50,22 @@ def _name(collector=COLLECTOR, payer=PAYER, block=9_650_000):
     return f"Observed: collector {collector} payer {payer or 'none'} block {block}"
 
 
-def _jobs(at=NOW - 660, *, name=None, conclusion="success"):
-    """A run's jobs as GitHub's API lists them: the watch's steps, the last one named by the report."""
+ALLOWED = "New announcements: allowed"
+
+
+def _said(*verdicts):
+    """The steps a job holds after ``Observed``: each a name (it succeeded) or a (name, conclusion)."""
+    return [{"name": said, "conclusion": "success"} if isinstance(said, str)
+            else {"name": said[0], "conclusion": said[1]} for said in verdicts]
+
+
+def _jobs(at=NOW - 660, *, name=None, conclusion="success", verdicts=(ALLOWED,)):
+    """A run's jobs as GitHub's API lists them: the watch's steps, the last ones named by the report: what it
+    observed, then what it says of new announcements (``verdicts``; none: a watch older than that rule)."""
     return [{"name": "watch", "steps": [
         {"name": "Run actions/checkout", "conclusion": "success", "completed_at": wp._utc(NOW - 3 * HOUR)},
         {"name": _name() if name is None else name, "conclusion": conclusion,
-         "completed_at": None if at is None else wp._utc(at)}]}]
+         "completed_at": None if at is None else wp._utc(at)}, *_said(*verdicts)]}]
 
 
 # -- which runs count ------------------------------------------------------------------------------------------------
@@ -100,7 +111,8 @@ def test_an_observation_is_the_succeeded_observed_step_with_its_time_and_what_it
     assert wp.observation(run, _jobs()) == {
         "at": NOW - 660, "at_utc": wp._utc(NOW - 660), "collector": COLLECTOR, "payer": PAYER, "block": 9_650_000,
         "run_id": 41, "run_attempt": 2, "event": "workflow_dispatch", "run_created_at": run["created_at"],
-        "head_sha": "ab" * 20, "run_url": "https://github.com/reliquadotai/reliquary/actions/runs/41"}
+        "head_sha": "ab" * 20, "run_url": "https://github.com/reliquadotai/reliquary/actions/runs/41",
+        "new_announcements": "allowed", "blocked_by": [], "verdict_steps": [[ALLOWED, "success"]]}
     # The watch that knows no payer yet says so: no payer was watched.
     assert wp.observation(run, _jobs(name=_name(payer=None)))["payer"] is None
 
@@ -129,6 +141,90 @@ def test_a_runs_newest_observed_step_is_its_observation():
     jobs = _jobs(at=NOW - 900) + _jobs(at=NOW - 700, name=_name(block=9_650_010)) + _jobs(at=NOW - 800)
     seen = wp.observation(_run(), jobs)
     assert (seen["at"], seen["block"]) == (NOW - 700, 9_650_010)
+
+
+# -- what the watch says of new announcements ------------------------------------------------------------------------
+
+_SIX = "duplicate announcement, open cap, receipts, reconciliation, unexpected proxy, unknown announcement"
+
+
+@pytest.mark.parametrize(("verdicts", "allowed", "blocked_by"), [
+    ((ALLOWED,), "allowed", []),
+    (("New announcements: blocked (open cap)",), "blocked", ["open cap"]),
+    (("New announcements: blocked (duplicate announcement, unknown announcement)",), "blocked",
+     ["duplicate announcement", "unknown announcement"]),
+    ((f"New announcements: blocked ({_SIX})",), "blocked", _SIX.split(", ")),
+    # No such step: a watch older than this rule. It says nothing, and nothing is allowed.
+    ((), None, []),
+    # A step that was skipped keeps its bare name: the report gave no verdict.
+    ((("New announcements", "skipped"),), None, []),
+    # Its whole name, and a step that succeeded.
+    (((ALLOWED, "failure"),), None, []),
+    (((ALLOWED, "skipped"),), None, []),
+    (((ALLOWED, None),), None, []),
+    (((ALLOWED, "cancelled"),), None, []),
+    ((ALLOWED + " ",), None, []),
+    ((ALLOWED + " and more",), None, []),
+    (("New announcements: Allowed",), None, []),
+    (("New announcements:allowed",), None, []),
+    (("New announcements",), None, []),
+    (("New announcements: ",), None, []),
+    (("New announcements: blocked",), None, []),
+    (("New announcements: blocked ()",), None, []),
+    (("New announcements: blocked (something else)",), None, []),
+    (("New announcements: blocked (open cap,receipts)",), None, []),
+    (("New announcements: blocked (open cap, )",), None, []),
+    (("New announcements: blocked (open cap) and more",), None, []),
+    (("New announcements: allowed (open cap)",), None, []),
+    # More than one: the strictest. One that blocks, or one that does not read, is enough.
+    ((ALLOWED, ALLOWED), "allowed", []),
+    ((ALLOWED, "New announcements: blocked (receipts)"), "blocked", ["receipts"]),
+    (("New announcements: blocked (receipts)", ALLOWED), "blocked", ["receipts"]),
+    (("New announcements: blocked (unexpected proxy)", "New announcements: blocked (open cap, receipts)"), "blocked",
+     ["open cap", "receipts", "unexpected proxy"]),
+    ((ALLOWED, ("New announcements", "skipped")), None, []),
+    ((("New announcements: blocked (receipts)", "failure"), ALLOWED), None, []),
+    (("New announcements: blocked (receipts)", "New announcements: whatever"), None, []),
+])
+def test_what_a_job_says_of_new_announcements(verdicts, allowed, blocked_by):
+    steps = _jobs(verdicts=verdicts)[0]["steps"]
+    said = [[step["name"], step["conclusion"]] for step in _said(*verdicts)]
+    assert wp.verdict(steps) == {"new_announcements": allowed, "blocked_by": blocked_by, "verdict_steps": said}
+    seen = wp.observation(_run(), _jobs(verdicts=verdicts))
+    assert (seen["new_announcements"], seen["blocked_by"], seen["verdict_steps"]) == (allowed, blocked_by, said)
+    assert (_refusal({**_reading(), "observation": {**seen, "at": NOW - 600}}) is None) is (allowed == "allowed")
+
+
+def test_the_verdict_is_the_one_of_the_job_that_observed():
+    # Another job's word on new announcements is not this observation's.
+    elsewhere = {"name": "another", "steps": _said(ALLOWED)}
+    seen = wp.observation(_run(), _jobs(verdicts=()) + [elsewhere])
+    assert (seen["new_announcements"], seen["verdict_steps"]) == (None, [])
+    seen = wp.observation(_run(), [elsewhere] + _jobs(verdicts=("New announcements: blocked (receipts)",)))
+    assert (seen["new_announcements"], seen["blocked_by"]) == ("blocked", ["receipts"])
+    # Two jobs observed: the verdict is read beside the newest observation.
+    older = _jobs(at=NOW - 900, verdicts=(ALLOWED,))
+    newer = _jobs(at=NOW - 700, verdicts=("New announcements: blocked (open cap)",))
+    for jobs in (older + newer, newer + older):
+        seen = wp.observation(_run(), jobs)
+        assert (seen["at"], seen["new_announcements"], seen["blocked_by"]) == (NOW - 700, "blocked", ["open cap"])
+
+
+def test_the_verdicts_name_is_the_expression_the_watch_was_given():
+    # The contract, as the watch's side wrote it: one of two forms, the classes from a closed set.
+    one = ("(duplicate announcement|open cap|receipts|reconciliation|unexpected proxy|unknown announcement)")
+    contract = re.compile(rf"^New announcements: (allowed|blocked \({one}(, {one})*\))$")
+    assert wp.VERDICT == "New announcements"
+    assert wp.VERDICT_CLASSES == ("duplicate announcement", "open cap", "receipts", "reconciliation",
+                                  "unexpected proxy", "unknown announcement") == tuple(sorted(wp.VERDICT_CLASSES))
+    names = [ALLOWED, "New announcements", "New announcements: blocked", "New announcements: blocked ()",
+             "New announcements: allowed\n", "new announcements: allowed", " New announcements: allowed",
+             "New announcements: blocked (open cap, open cap)", "New announcements: blocked (receipts, open cap)"]
+    names += [f"New announcements: blocked ({name})" for name in wp.VERDICT_CLASSES + ("debt", "Open cap")]
+    names += [f"New announcements: blocked ({a}, {b})" for a in wp.VERDICT_CLASSES for b in wp.VERDICT_CLASSES]
+    for name in names:
+        assert (wp.VERDICT_NAME.fullmatch(name) is None) is (contract.fullmatch(name) is None), name
+    assert sum(wp.VERDICT_NAME.fullmatch(name) is not None for name in names) == 1 + 6 + 36 + 2
 
 
 # -- the newest observation ------------------------------------------------------------------------------------------
@@ -294,6 +390,49 @@ def test_a_reading_with_no_github_clock_or_one_far_from_the_hosts_announces_noth
 def test_anything_else_is_a_refusal_that_says_why(reading, why):
     said = _refusal(reading)
     assert said is not None and why in said
+
+
+@pytest.mark.parametrize(("verdicts", "why"), [
+    (("New announcements: blocked (unexpected proxy, unknown announcement)",),
+     "(block 9650000, run 77) and blocks new announcements: unexpected proxy, unknown announcement. Read its "
+     "report, and what it found, before anything is announced"),
+    ((), "(block 9650000, run 77) and said nothing of new announcements: its run has no step named "
+         "'New announcements: ...' (a watch older than this rule allows nothing)"),
+    ((("New announcements", "skipped"),),
+     "(block 9650000, run 77) and what it says of new announcements does not read: step 'New announcements' "
+     "(skipped)"),
+    ((ALLOWED, ("New announcements: blocked (receipts)", "failure")),
+     "does not read: step 'New announcements: allowed' (success); step 'New announcements: blocked (receipts)' "
+     "(failure)"),
+])
+def test_an_observation_that_does_not_allow_new_announcements_is_a_refusal_that_says_why(verdicts, why):
+    seen = wp.observation(_run(77), _jobs(at=NOW - 600, verdicts=verdicts))
+    said = _refusal({**_reading(), "observation": seen})
+    assert said.startswith(f"the announcement watch last observed at {wp._utc(NOW - 600)} ") and why in said
+    # What the observation holds is what decides, not one field of it.
+    for changes in ({"new_announcements": "blocked", "blocked_by": []}, {"new_announcements": None},
+                    {"new_announcements": "Allowed"}, {"new_announcements": True}):
+        assert _refusal({**_reading(), "observation": {**_reading()["observation"], **changes}}) is not None
+    seen = _reading()["observation"]
+    del seen["new_announcements"]
+    assert "does not read" in _refusal({**_reading(), "observation": seen})
+
+
+def test_the_newest_observation_decides_and_an_older_one_that_allowed_does_not_make_it_good():
+    blocked = {"jobs": _jobs(at=NOW - 230, verdicts=("New announcements: blocked (reconciliation)",))}
+    answers = {SCHEDULED: {"workflow_runs": [_run(9, ended=NOW - 200), _run(8, ended=NOW - 3800)]},
+               BY_HAND: {"workflow_runs": []}, wp.jobs_url(9): blocked,
+               wp.jobs_url(8): {"jobs": _jobs(at=NOW - 3830)}}
+    fetch, asked = _github(answers)
+    reading = wp.read_sync(NOW, fetch=fetch)
+    assert (reading["observation"]["run_id"], reading["observation"]["new_announcements"]) == (9, "blocked")
+    assert asked == [SCHEDULED, BY_HAND, wp.jobs_url(9)]
+    assert "blocks new announcements: reconciliation" in _refusal(reading)
+    # The other way round: the newest allows, whatever an older one found.
+    answers[wp.jobs_url(9)], answers[wp.jobs_url(8)] = answers[wp.jobs_url(8)], blocked
+    answers[wp.jobs_url(9)] = {"jobs": _jobs(at=NOW - 230)}
+    fetch, _ = _github(answers)
+    assert _refusal(wp.read_sync(NOW, fetch=fetch)) is None
 
 
 def test_a_refusal_names_the_observation_it_judged():
@@ -529,6 +668,25 @@ def test_the_heartbeat_and_the_pass_count_the_same_runs_the_same_step_and_the_sa
     # The heartbeat reads one list per event too: the events it names are the ones counted here.
     assert tuple(heartbeat.EVENTS) == wp.EVENTS
     assert heartbeat.MAX_AGE.total_seconds() == wp.MAX_AGE_SECONDS == 3 * HOUR
+
+
+def test_the_reports_verdict_is_the_one_read_here():
+    report = _load("payout_watch_report")
+    workflow = (ROOT / wp.WORKFLOW_PATH).read_text(encoding="utf-8")
+    if not hasattr(report, "verdict_name"):
+        # The watch writes its verdict with its own change. Until that is on this branch, the reader refuses
+        # every observation (none carries the step), and this test holds nothing.
+        assert wp.VERDICT not in workflow
+        pytest.skip("the watch on this branch does not write what it says of new announcements yet")
+    assert report.VERDICT == wp.VERDICT and tuple(report.VERDICT_CLASSES) == wp.VERDICT_CLASSES
+    names = [ALLOWED, wp.VERDICT, f"{wp.VERDICT}: blocked", f"{wp.VERDICT}: blocked ()", f"{wp.VERDICT}: allowed "]
+    names += [f"{wp.VERDICT}: blocked ({name})" for name in wp.VERDICT_CLASSES + ("debt",)]
+    names += [f"{wp.VERDICT}: blocked ({a}, {b})" for a in wp.VERDICT_CLASSES for b in wp.VERDICT_CLASSES]
+    for name in names:
+        assert (report.VERDICT_NAME.fullmatch(name) is None) is (wp.VERDICT_NAME.fullmatch(name) is None), name
+    # The workflow names the step from the report; skipped, it keeps a bare name that is no verdict.
+    assert "name: ${{ steps.report.outputs.verdict_name || 'New announcements' }}" in workflow
+    assert wp.VERDICT_NAME.fullmatch("New announcements") is None
 
 
 def test_the_watchs_workflow_is_the_file_read_here_and_names_its_step_from_the_report():
