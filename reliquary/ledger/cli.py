@@ -666,7 +666,8 @@ def _publish_credentials() -> dict:
 
 def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, network: str) -> tuple[int, list]:
     """Publish every receipt of ``receipts`` not yet in the bucket, the chain read first for each that shows
-    an announced call; returns (how many were written, the file names held)."""
+    an announced call, and again once it and its line are public; returns (how many were written, the file
+    names held)."""
     from reliquary.ledger.receipts import publish
 
     results = asyncio.run(publish(sorted(receipts.glob("*.json")), execute=True, bucket=bucket,
@@ -676,9 +677,9 @@ def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, 
 
 
 def _standing_view(network: str):
-    """What ``receipts.publish`` asks of the chain (``receipts.StandingView``), read on ``network`` before a
-    receipt that shows an announced call is written: the finalized head, and the announcements the receipt's
-    payer holds there."""
+    """What ``receipts.publish`` asks of the chain (``receipts.StandingView``), read on ``network`` each
+    time it is asked (before a receipt that shows an announced call is written, and again for the proof of
+    its line): the finalized head, and the announcements the receipt's payer holds there."""
 
     async def view(receipt: Mapping):
         from reliquary.infrastructure.chain import close_subtensor
@@ -1473,15 +1474,22 @@ def publish_command(
     A dry run by default. Dry-run receipts are never published. A receipt that shows the transfers of an
     announced call is held while the payer still holds an announcement of that call that no published receipt
     lists, 600 blocks or more after it landed: whoever read them could execute it. It is published by a later
-    run, once that announcement has left the chain."""
+    run, once that announcement has left the chain.
+
+    The chain's head is read again once a receipt and its line of the index are in the bucket, and written
+    in that line as the proof of when its announcements could be read. A proof 600 blocks or more after an
+    announcement (``late``), or none (``missing``: a later run writes it), is said beside the receipt: that
+    announcement is never executed, and a pass removes it."""
     from reliquary.ledger.receipts import publish
 
     paths = sorted(receipts.expanduser().glob("*.json"))
     results = asyncio.run(publish(paths, execute=execute, bucket=bucket,
                                   view=_standing_view(network) if execute else None))
     for result in results:
+        said = result["action"] == "held" or result.get("proof") in ("late", "missing")
         typer.echo(f"{result['action']:<18} {result.get('key') or result['path']}"
-                   + (f": {result['detail']}" if result["action"] == "held" else ""))
+                   + (f" (proof {result['proof']})" if result.get("proof") else "")
+                   + (f": {result['detail']}" if said else ""))
     if not execute and any(r["action"] == "would_write" for r in results):
         typer.echo("dry run: nothing written (add --execute to publish)")
 

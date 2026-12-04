@@ -35,9 +35,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set +e
-          gh run list --workflow payout-watch.yml --branch main --limit 20 \
-            --json createdAt,updatedAt,status,conclusion,databaseId,headBranch,attempt \
-            | python3 scripts/payout_watch_heartbeat.py "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > watch.json
+          # One list per event that runs main's own workflow file: other runs never fill the limit. A list that
+          # cannot be read is written as a string, which the heartbeat says (never "no run").
+          for event in schedule workflow_dispatch; do
+            gh run list --workflow payout-watch.yml --branch main --event "$event" --limit 20 \
+              --json createdAt,updatedAt,status,conclusion,databaseId,headBranch,event,attempt \
+              || echo '"gh run list failed"'
+          done | python3 scripts/payout_watch_heartbeat.py "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > watch.json
           code=${PIPESTATUS[1]}
           cat watch.json
           echo "code=$code" >> "$GITHUB_OUTPUT"

@@ -2276,6 +2276,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         "journal_only": {"obligations": len(journal_only),
                          "rao": sum(int(r["amount_rao"]) for r in journal_only.values()),
                          "obligation_ids": sorted(journal_only)},
+        "valued_under": valued_under(transfers, by_id),
         "planned": {"transfers": len(transfers), "rao": sum(t.amount_rao for t in transfers),
                     "obligations": sum(len(t.obligation_ids) for t in transfers)},
         "planned_transfers": [t.to_dict() for t in transfers], "plan_digest": digest, "alone": sorted(alone),
@@ -2531,6 +2532,30 @@ def _listed(obligations: Sequence[Obligation]) -> dict:
     return {**_count(obligations), "obligation_ids": [o.obligation_id for o in obligations]}
 
 
+def valued_under(transfers: Sequence[Transfer], obligations: Mapping[str, Obligation]) -> list[dict]:
+    """What the planned obligations are valued under, for the receipt: one line per order and
+    price ceiling, with the rate (miner alpha per period), where it came from, the ceiling as the
+    registry held it when the pass read it, and the ids and the total of the obligations it
+    values. Every planned obligation is in one line, once. An order keeps one ceiling
+    (``task_registry.require_order_terms_unchanged``), so it has one line.
+
+    A publication, for anyone to check a payout against the terms of its order. Nothing reads it
+    back to pay or to reconcile: the payer and the watch read the registry themselves."""
+    lines: dict[tuple, dict] = {}
+    for transfer in transfers:
+        for obligation_id in transfer.obligation_ids:
+            o = obligations[obligation_id]
+            ceiling = None if o.price_ceiling is None else o.price_ceiling.to_dict()
+            key = (o.task_id, float(o.alpha_per_share), o.rate_source, json.dumps(ceiling, sort_keys=True))
+            line = lines.setdefault(key, {"task_id": o.task_id, "alpha_per_share": float(o.alpha_per_share),
+                                          "rate_source": o.rate_source, "price_ceiling": ceiling,
+                                          "obligations": 0, "rao": 0, "obligation_ids": []})
+            line["obligations"] += 1
+            line["rao"] += int(o.amount_rao)
+            line["obligation_ids"].append(obligation_id)
+    return [{**line, "obligation_ids": sorted(line["obligation_ids"])} for _, line in sorted(lines.items())]
+
+
 def close_receipt(receipt: dict, stake_after: int | None = None) -> dict:
     """Totals over every batch the receipt lists, each once, of both kinds:
     ``paid`` (transfers) and ``burned`` (burns, as their events show them);
@@ -2732,6 +2757,7 @@ __all__ = [
     "settle_gone",
     "stake_after",
     "transfer_floor",
+    "valued_under",
     "wait_for_block",
     "write_receipt",
 ]
