@@ -277,9 +277,13 @@ async def test_an_accepted_unpaid_group_ends_with_its_own_unrewarded_final_verdi
     runtime = SimpleNamespace(contract=contract_v2())
     request = SimpleNamespace(merkle_root="e" * 64, service_binding={"purpose": "exploration"})
     from reliquary.validator.observability import canonical_prompt_hash_lead
-    telemetry = SimpleNamespace(prompt_idx=4321, t_body_completed=1.0, prompt_hash_lead=canonical_prompt_hash_lead(4321),
-                                verdict_fields=lambda: {"prompt_hash_lead": canonical_prompt_hash_lead(4321)})
-    pending = SimpleNamespace(hotkey="fixture-miner", prompt_idx=4321, merkle_root=b"a", request=request,
+    # Twelve digits. The verdicts carry clock readings (``finalized_ts``), and the text is searched for the
+    # index: a four-digit one is spelled by a reading now and then (1796389369.4321008 did, in CI).
+    prompt = 987_654_321_098
+    lead = canonical_prompt_hash_lead(prompt)
+    telemetry = SimpleNamespace(prompt_idx=prompt, t_body_completed=1.0, prompt_hash_lead=lead,
+                                verdict_fields=lambda: {"prompt_hash_lead": lead})
+    pending = SimpleNamespace(hotkey="fixture-miner", prompt_idx=prompt, merkle_root=b"a", request=request,
                               reject_response=None, telemetry=telemetry, rewards=[0.0, 0.0])
     row = {"status": status, "exploration_fraction": 0.0, "proof_status": "passed"}
     batcher = SimpleNamespace(window_start=1, difficulty_auction_enabled=True, service_runtime=runtime,
@@ -302,7 +306,7 @@ async def test_an_accepted_unpaid_group_ends_with_its_own_unrewarded_final_verdi
     for path in ("/verdicts/fixture-miner?details=true", "/miner-verdicts/fixture-miner?details=true",
                  f"/miner-verdicts/fixture-miner/1/{'e' * 64}"):
         text = client.get(path).text
-        assert "4321" not in text and canonical_prompt_hash_lead(4321) not in text, path
+        assert str(prompt) not in text and lead not in text, path
         if status != "exploration_unpaid":
             assert status not in text, path
 
