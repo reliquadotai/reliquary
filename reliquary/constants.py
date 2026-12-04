@@ -749,16 +749,13 @@ if UID_BURN is not None and UID_BURN < 0:
 # a published address first owns it; with a pin, a hotkey held by any other
 # coldkey gets nothing and its part burns. A fraction above 0 needs all three.
 #
-# Tier 1: 1 % of the unpaid share. The hotkey and the activation block are
-# PLACEHOLDERS until the collector's hotkey is registered under PAYOUT_COLDKEY:
-# the all-zero account can own no UID and the block is decades away, so this
-# schedule, merged as it is, routes nothing. The release replaces both, the
-# block at least two tempos (2 x 361 blocks) after the finalized head at merge
-# (scripts/payout_tier_block.py prints it), and EXPECTED_PAYOUT_* in
-# tests/unit/test_weight_only_payout_routing.py with them.
-PAYOUT_HOTKEY: str | None = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM"  # PLACEHOLDER: all-zero account
+# The collector's part of the unpaid share: 1% from block 9_649_458, then 100% from block 9_649_819. The first block is at
+# least two tempos after the finalized head when it was chosen
+# (scripts/payout_tier_block.py); the hotkey was registered on the subnet by
+# PAYOUT_COLDKEY before this release.
+PAYOUT_HOTKEY: str | None = "5Eejxbwzns7cKuk6SZJHf5bUT315tCfFeD7jsXtSKnPVeA8t"
 PAYOUT_COLDKEY: str | None = "5GnNQsWNuFJZuDwwTKA22a178M3ibeiBCVmNHEMq8NooUBbF"
-PAYOUT_TIERS: tuple[tuple[int, float], ...] = ((99_999_999, 0.01),)  # PLACEHOLDER activation block
+PAYOUT_TIERS: tuple[tuple[int, float], ...] = ((9_649_458, 0.01), (9_649_819, 1.0))
 
 _BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 _SS58_PREFIX = 42

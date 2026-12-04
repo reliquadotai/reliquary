@@ -19,11 +19,10 @@ COLLECTOR = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 OWNER, OWNER_COLD = "owner", "owner-cold"
 
 # The schedule a release ships. A tier pull request changes it here on purpose, with the constants.
-# Tier 1 (1 %): the hotkey and the block are placeholders that route nothing until the collector's
-# hotkey is registered under the pinned coldkey; the release replaces both here and in the constants.
-EXPECTED_PAYOUT_HOTKEY = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM"  # PLACEHOLDER
+# The collector's routing: 1% from block 9_649_458, then 100% from block 9_649_819, to the hotkey the pinned coldkey registered.
+EXPECTED_PAYOUT_HOTKEY = "5Eejxbwzns7cKuk6SZJHf5bUT315tCfFeD7jsXtSKnPVeA8t"
 EXPECTED_PAYOUT_COLDKEY = "5GnNQsWNuFJZuDwwTKA22a178M3ibeiBCVmNHEMq8NooUBbF"
-EXPECTED_PAYOUT_TIERS = ((99_999_999, 0.01),)  # PLACEHOLDER activation block
+EXPECTED_PAYOUT_TIERS = ((9_649_458, 0.01), (9_649_819, 1.0))
 PLACEHOLDER_HOTKEY, PLACEHOLDER_BLOCK = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM", 99_999_999
 
 
