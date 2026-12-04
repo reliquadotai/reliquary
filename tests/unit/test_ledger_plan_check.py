@@ -53,11 +53,15 @@ def _decoded(module, function, **args):
 
 
 def _execution(transfers, *, delegate=PAYER, real=COLLECTOR, hotkey=COLLECTOR_HOT, netuid=81, outer=None,
-               inner="batch_all"):
-    """``Proxy.proxy_announced`` of a batch of ``(coldkey, alpha rao)``, as the node decodes it."""
-    calls = [_decoded("SubtensorModule", "transfer_stake", destination_coldkey=coldkey, hotkey=hotkey,
-                      origin_netuid=netuid, destination_netuid=netuid, alpha_amount=amount)
-             for coldkey, amount in transfers]
+               inner="batch_all", renamed=None):
+    """``Proxy.proxy_announced`` of a batch of ``(coldkey, alpha rao)``, as the node decodes it. ``renamed``: the
+    transfer (from 1) made by another call with the same arguments, and that call's (module, function)."""
+    names = {n: ("SubtensorModule", "transfer_stake") for n in range(1, len(transfers) + 1)}
+    if renamed:
+        names[renamed[0]] = renamed[1]
+    calls = [_decoded(*names[n], destination_coldkey=coldkey, hotkey=hotkey, origin_netuid=netuid,
+                      destination_netuid=netuid, alpha_amount=amount)
+             for n, (coldkey, amount) in enumerate(transfers, 1)]
     batch = _decoded("Utility", inner, calls=calls)
     if outer == "batch":
         return batch
@@ -436,6 +440,8 @@ def _pairs(transfers):
     ("proxy", "is Proxy.proxy, not Proxy.proxy_announced"),
     ("batch", "is Utility.batch_all, not Proxy.proxy_announced"),
     ("not atomic", "runs Utility.batch, not the batch's Utility.batch_all"),
+    ("move_stake", "runs SubtensorModule.move_stake as its call 2, not SubtensorModule.transfer_stake"),
+    ("balances", "runs Balances.transfer_keep_alive as its call 1, not SubtensorModule.transfer_stake"),
 ])
 def test_an_execution_that_is_not_its_batch_s_announcement_pays_nothing(payer_journal, change, said):
     # The rule: the delegate, the real account and the inner call recomposed from the batch's transfers, compared
@@ -456,6 +462,9 @@ def test_an_execution_that_is_not_its_batch_s_announcement_pays_nothing(payer_jo
         "proxy": lambda: _execution(pairs, outer="proxy"),
         "batch": lambda: _execution(pairs, outer="batch"),
         "not atomic": lambda: _execution(pairs, inner="batch"),
+        # The five arguments the batch's transfer has, under another call's name.
+        "move_stake": lambda: _execution(pairs, renamed=(2, ("SubtensorModule", "move_stake"))),
+        "balances": lambda: _execution(pairs, renamed=(1, ("Balances", "transfer_keep_alive"))),
     }[change]()
     case.calls[(done["extrinsic_hash"], done["block_number"])] = call
     plan = case.plan(receipts=receipts)
