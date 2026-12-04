@@ -53,7 +53,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from reliquary.ledger.payout import BATCH_ANNOUNCED, PAID, PAYER_DELAY_BLOCKS, PAYER_PROXY_TYPE
-from reliquary.ledger.plan_check import LATE_SECONDS, Plan, check_batch, late, named_obligations, paid_obligations
+from reliquary.ledger.plan_check import (
+    LATE_SECONDS, Plan, check_batch, late, named_obligations, paid_obligations, redact)
 from reliquary.ledger.receipts import receipt_batches
 from reliquary.ledger.verify import fetch_json, read_public, verify
 
@@ -336,7 +337,8 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
                 plan(head=head, wanted=wanted, covered=wanted | set(paid_obligations(receipts))),
                 timeout=plan_timeout)
         except Exception as exc:  # noqa: BLE001 - the archives, the registry or the archive node
-            unread.append(f"the plan could not be recomputed from the archives: {type(exc).__name__}: {exc}")
+            said = redact(str(exc)) or "no message"
+            unread.append(f"the plan could not be recomputed from the archives: {type(exc).__name__}: {said}")
     result = await check(head=head, announcements=announcements, proxies=proxies, receipts=receipts, payer=payer,
                          collector_coldkey=collector_coldkey, compose=compose, min_delay=min_delay,
                          grace_blocks=grace_blocks, late_blocks=late_blocks, max_open_rao=max_open_rao,

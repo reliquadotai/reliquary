@@ -12,8 +12,9 @@ name: Payout announcement watch
 #   PAYOUT_WATCH_PAYER         variable: the payer's address (SS58), once it holds TAO
 #   PAYOUT_WATCH_RECEIPTS_URL  variable: the public address of the receipts, once their index is published
 #   PAYOUT_WATCH_MAX_OPEN      variable: the payer service's MAX_OPEN, in alpha
-#   PAYOUT_WATCH_R2_ACCOUNT_ID variable, and the secrets PAYOUT_WATCH_R2_ACCESS_KEY_ID and
-#   PAYOUT_WATCH_R2_SECRET_ACCESS_KEY: a bucket key that can only GET and LIST the period archives
+#   the secrets PAYOUT_WATCH_R2_ACCOUNT_ID, PAYOUT_WATCH_R2_ACCESS_KEY_ID and
+#   PAYOUT_WATCH_R2_SECRET_ACCESS_KEY (the account is not published: a secret is masked in the log):
+#   a bucket key that can only GET and LIST the period archives
 #   (reliquary/corpus-periods/) and GET the task registry (reliquary/tasks/registry.json). With the
 #   payer, the watch recomputes the plan from them, never from what the payer wrote.
 # The payer without its receipts and ceiling is refused (MISCONFIGURED); without the bucket key the
@@ -57,7 +58,7 @@ jobs:
           PAYER: ${{ vars.PAYOUT_WATCH_PAYER }}
           RECEIPTS: ${{ vars.PAYOUT_WATCH_RECEIPTS_URL }}
           MAX_OPEN: ${{ vars.PAYOUT_WATCH_MAX_OPEN }}
-          R2_ACCOUNT_ID: ${{ vars.PAYOUT_WATCH_R2_ACCOUNT_ID }}
+          R2_ACCOUNT_ID: ${{ secrets.PAYOUT_WATCH_R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.PAYOUT_WATCH_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.PAYOUT_WATCH_R2_SECRET_ACCESS_KEY }}
         run: |

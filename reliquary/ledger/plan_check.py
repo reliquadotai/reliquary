@@ -42,6 +42,8 @@ and archives that do not say what the work was, which is the settler's and the a
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -58,6 +60,17 @@ LATE_SECONDS = 6 * 3600
 # Days of other tasks' work read back, as the pass reads them; collector-rail tasks are read whole.
 HISTORY_DAYS = 16
 COLLECTOR_RAIL = "collector"
+# What an error from the bucket can carry that is not published: its endpoint names the storage account.
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
+_ENDPOINT = re.compile(r"[A-Za-z0-9.-]*\.r2\.cloudflarestorage\.com(?::\d+)?", re.IGNORECASE)
+
+
+def redact(text: str) -> str:
+    """An error's text as the watch may publish it: without the storage account (``R2_ACCOUNT_ID``), any URL or the
+    bucket's endpoint. The watch's report is a public issue, and its run's log is public."""
+    text = _ENDPOINT.sub("<endpoint>", _URL.sub("<url>", text))
+    account = os.environ.get("R2_ACCOUNT_ID") or ""
+    return text.replace(account, "<account>") if len(account) >= 6 else text
 # Obligation ids named in one alert or note, the rest counted.
 NAMED = 5
 
@@ -264,8 +277,8 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
         price = int(await chain.alpha_price_rao(head))
         plan.floor_rao = transfer_floor(None, price, DEFAULT_PRICE_MARGIN)["alpha_rao"] if price > 0 else None
     except Exception as exc:  # noqa: BLE001 - only what waits under the floor is told apart without it
-        plan.notes.append(f"the subnet's alpha price could not be read ({type(exc).__name__}: {exc}): what waits "
-                          "under the floor is counted late")
+        plan.notes.append(f"the subnet's alpha price could not be read ({type(exc).__name__}: {redact(str(exc))}): "
+                          "what waits under the floor is counted late")
     # The owners the checks need, each (hotkey, block) read once.
     need = {oid for oid in wanted if oid in plan.obligations}
     need |= {o.obligation_id for o in due_unpaid(plan, covered=covered)}

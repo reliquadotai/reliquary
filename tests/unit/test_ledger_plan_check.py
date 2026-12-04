@@ -286,6 +286,27 @@ def test_an_obligation_named_twice_is_an_alert(payer_journal):
     _one(case.check(elsewhere={case.ids[0]: "the batch announced as 0xee"}), "which the batch announced as 0xee")
 
 
+def test_two_standing_batches_that_name_one_obligation_are_both_alerts(payer_journal):
+    # A6 at the watch: a second batch, announced and published, that pays one of the first batch's obligations again.
+    case = Case(payer_journal)
+    first = case.transfers[0]
+    call = asyncio.run(compose([(first["coldkey"], first["amount_rao"])]))
+    second = {**copy.deepcopy(case.batch), "batch_id": "again", "transfers": [copy.deepcopy(first)]}
+    second["announcement"] = {**second["announcement"], "call_hash": call}
+    (receipt,) = case.receipts.values()
+    receipt["batches"].append(second)
+    case.chain.announcements.append({**case.standing, "call_hash": call})
+    result = case.watch()
+    assert result.code == w.EXIT_ALERT
+    oid = first["obligation_ids"][0]
+    on_first = _one(result.alerts, f"pays obligation {oid}, which the batch announced as {call} names too")
+    assert on_first.startswith(f"announcement {case.standing['call_hash']}")
+    on_second = _one(result.alerts, f"which the batch announced as {case.standing['call_hash']} names too")
+    assert on_second.startswith(f"announcement {call}") and oid in on_second
+    # Each says the block before which to reject it.
+    assert "Reject it from the collector's coldkey before block" in on_first and "before block" in on_second
+
+
 def test_an_order_under_contract_or_a_rate_not_frozen_is_an_alert(payer_journal):
     # A7: the pass holds both for a person.
     case = Case(payer_journal, {PAID: {"5A": 0.01}})
@@ -372,6 +393,41 @@ def test_a_plan_that_cannot_be_recomputed_cannot_read_and_checks_nothing(payer_j
     assert result.code == w.EXIT_UNREAD and result.alerts == []
     _one(result.unread, f"the plan could not be recomputed from the archives")
     _one(result.unread, said)
+
+
+@pytest.mark.parametrize("said", [
+    'Could not connect to the endpoint URL: "https://{account}.r2.cloudflarestorage.com/reliquary?list-type=2"',
+    'Connect timeout on endpoint URL: "https://{account}.r2.cloudflarestorage.com/reliquary/tasks/registry.json"',
+    "Cannot connect to host {account}.r2.cloudflarestorage.com:443 ssl:default [Connection reset by peer]",
+    "bucket of account {account} refused the key",
+])
+def test_a_bucket_error_never_publishes_the_storage_account(payer_journal, monkeypatch, said):
+    # The report is a public issue and the run's log is public: the bucket's endpoint names the account.
+    account = "0123456789abcdef0123456789abcdef"
+    monkeypatch.setenv("R2_ACCOUNT_ID", account)
+
+    class EndpointConnectionError(Exception):
+        pass
+    case = Case(payer_journal)
+    result = case.watch(archives=Archives([], fail=EndpointConnectionError(said.format(account=account))))
+    assert result.code == w.EXIT_UNREAD
+    text = json.dumps(result.to_dict())
+    assert account not in text and "cloudflarestorage" not in text and "https://" not in text
+    _one(result.unread, "the plan could not be recomputed from the archives: EndpointConnectionError: ")
+    # Without the account in the environment, the endpoint and the URL still go.
+    monkeypatch.delenv("R2_ACCOUNT_ID")
+    if "r2.cloudflarestorage.com" in said:
+        result = case.watch(archives=Archives([], fail=EndpointConnectionError(said.format(account=account))))
+        assert account not in json.dumps(result.to_dict())
+
+
+def test_the_bucket_key_and_its_account_are_secrets_of_the_workflow():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "payout-watch.yml").read_text()
+    for name in ("ACCOUNT_ID", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"):
+        assert f"R2_{name}: ${{{{ secrets.PAYOUT_WATCH_R2_{name} }}}}" in text, name
+    assert "vars.PAYOUT_WATCH_R2" not in text
 
 
 def test_an_archive_node_that_cannot_say_an_owner_cannot_read(payer_journal):
