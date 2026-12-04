@@ -1,0 +1,91 @@
+"""Turn one run of the payout announcement watch into an alert people see: a GitHub issue.
+
+Run by ``.github/workflows/payout-watch.yml`` after ``python -m reliquary.ledger.watch --json``, with
+the workflow's own token (``GH_TOKEN``): no other secret. One issue labelled ``payout-watch`` holds
+the alerts:
+
+- something wrong, or the watch could not read: the issue is opened, or commented when what it says
+  changed since its last comment; the run then fails, so GitHub notifies as for any failed run;
+- all clear while the issue is open: one comment says so. A person reads it and closes the issue.
+
+``python scripts/payout_watch_report.py <watch.json> <exit code> <run url>``
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+
+LABEL = "payout-watch"
+TITLES = {1: "ALERT", 2: "CANNOT READ", 64: "MISCONFIGURED"}
+
+
+def _digest(watch: dict) -> str:
+    lines = sorted([*watch.get("alerts", []), *watch.get("unread", [])])
+    return hashlib.sha256(json.dumps(lines).encode()).hexdigest()[:16]
+
+
+def body(watch: dict, code: int, run_url: str) -> str:
+    what = TITLES.get(code, f"exit {code}")
+    lines = [f"**{what}** at finalized block {watch.get('head')} ({watch.get('announcements', 0)} announcement(s) "
+             f"standing, {watch.get('open_alpha', 0)} alpha open and published). [The run]({run_url}).", ""]
+    lines += [f"- cannot read: {line}" for line in watch.get("unread", [])]
+    lines += [f"- {line}" for line in watch.get("alerts", [])]
+    if code == 1:
+        lines += ["", "An announcement can be executed by anyone once its delay has passed. To stop one, the "
+                      "collector's coldkey signs `Proxy.reject_announcement` (or removes the payer's proxy) before "
+                      "then. See docs/runbooks/collector-payouts.md, \"The announcement watch\"."]
+    lines += ["", f"<!-- payout-watch:{_digest(watch)} -->"]
+    return "\n".join(lines)
+
+
+def plan(watch: dict, code: int, run_url: str, issue: dict | None) -> list[tuple[str, ...]]:
+    """What to do: ``("create", title, body)``, ``("comment", number, body)``, or nothing."""
+    if code == 0:
+        last = ((issue or {}).get("comments") or [{}])[-1].get("body") or ""
+        if issue and not last.startswith("Clear"):
+            return [("comment", issue["number"], f"Clear at finalized block {watch.get('head')}: nothing wrong. "
+                                                  f"[The run]({run_url}). Close this issue once it is understood.")]
+        return []
+    text = body(watch, code, run_url)
+    if issue is None:
+        title = f"Payout watch: {TITLES.get(code, f'exit {code}')} at block {watch.get('head')}"
+        return [("create", title, text)]
+    # Said already, in the issue's last word: the run still fails, nothing is repeated.
+    comments = issue.get("comments") or []
+    last = (comments[-1].get("body") if comments else issue.get("body")) or ""
+    if f"<!-- payout-watch:{_digest(watch)} -->" in last:
+        return []
+    return [("comment", issue["number"], text)]
+
+
+def _gh(*args: str) -> str:
+    return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+
+
+def main(argv: list[str]) -> int:
+    # No code: the watch did not run (its install failed): that is an alert too.
+    path, code, run_url = argv[0], int(argv[1]) if argv[1].strip() else 2, argv[2]
+    try:
+        with open(path) as handle:
+            watch = json.load(handle)
+    except (OSError, ValueError):
+        watch = {"unread": ["the watch printed no result"]}
+    found = json.loads(_gh("issue", "list", "--label", LABEL, "--state", "open", "--json", "number", "--limit", "1")
+                       or "[]")
+    issue = json.loads(_gh("issue", "view", str(found[0]["number"]), "--json", "number,body,comments")) \
+        if found else None
+    for action in plan(watch, code, run_url, issue):
+        if action[0] == "create":
+            _gh("label", "create", LABEL, "--color", "B60205", "--force",
+                "--description", "the payout announcement watch found something")
+            _gh("issue", "create", "--title", action[1], "--label", LABEL, "--body", action[2])
+        else:
+            _gh("issue", "comment", str(action[1]), "--body", action[2])
+    return 0 if code == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

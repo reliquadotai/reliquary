@@ -161,3 +161,39 @@ A journal restored from a backup does not know the batches sent since: the next 
 3. Account for every extrinsic of the signing account since the journal's last batch with `find-nonce`.
 
 A journal lost with no backup is not replaced by a new one: `journal-init` refuses while receipts list paid batches it does not hold.
+
+## The announcement watch
+
+Every payout of a payer with a delay stands on the chain for at least 7,200 blocks, as a hash in `Proxy.Announcements`, before anyone can execute it. The watch (`reliquary/ledger/watch.py`) looks at it from outside the payer's host and the control host, every hour, with no credential, and says when what is announced is not what was published. Turn it on before the collector's coldkey adds the payer's proxy.
+
+```bash
+python -m reliquary.ledger.watch --payer <payer> --collector-coldkey <collector coldkey> \
+    --collector-hotkey <collector hotkey> --base-url <public receipts address> [--max-open <alpha>] [--json]
+```
+
+It reads, at the finalized head of a public node, the payer's announcements and the collector's proxies, and the public receipts and their index. It recomposes each published batch's call from its transfers, with the node's metadata, as the ledger composes it. Exit 0 when nothing is wrong, 1 on an alert, 2 when it could not read the chain or the receipts: a watch that cannot see says so.
+
+An alert is:
+
+- an announcement no receipt names, 600 blocks (about two hours) after it was made: time for the pass to publish its receipt, and about 6,600 blocks still left to say no;
+- an announcement whose published transfers do not compose to its hash: what would be executed is not what was published;
+- an announcement for another account than the collector's coldkey;
+- an announcement still standing 1,800 blocks after its delay: the day's passes did not execute it, and any account may;
+- more alpha announced and open at once than `--max-open`, when set;
+- any proxy of the collector's coldkey other than the payer's one `Transfer` proxy with at least 7,200 blocks of delay;
+- a receipt that does not add up (`reliquary.ledger.verify`, without the chain).
+
+**Where it runs.** `.github/workflows/payout-watch.yml`, hourly at minute 23, on GitHub's runners. It needs no secret: a public node, the public receipts, and the workflow's own token to write issues. It stays off, every run skipped, until two repository variables are set: `PAYOUT_WATCH_PAYER` (once the payer holds TAO: an account that does not exist yet cannot be read) and `PAYOUT_WATCH_RECEIPTS_URL` (once the receipts' index is published). `PAYOUT_WATCH_MAX_OPEN` is optional. The collector's addresses are the pinned constants.
+
+**Where the alert goes.** One open issue labelled `payout-watch` (`scripts/payout_watch_report.py`): opened at the first alert, commented when what it says changes, and once with "Clear" when nothing is wrong again; a person closes it. While something is wrong every run fails, and GitHub notifies as for any failed run. Who receives it is GitHub's notification settings: the repository's watchers, and for a scheduled run the account that last changed its schedule. The subnet owner decides who must watch; a chat webhook would need a secret, and is not set up.
+
+**Saying no** is not the watch's: until the delay has passed, the collector's coldkey signs `Proxy.reject_announcement(payer, call_hash)`, or removes the payer's proxy (`Proxy.remove_proxy`). Both are a person's gesture with the collector's key.
+
+**What it does not cover.**
+
+- It checks that what is announced is what is published, not that the published plan is right: the obligations, rates and miners behind a batch are the J+2 rules', checked by whoever recomputes them from the public archives.
+- It reads one node. A node that hides an announcement hides it from the watch.
+- It runs when GitHub runs it. A schedule can be late by minutes, sometimes more; a watch that does not run says nothing, and nothing alerts on its silence. The delay leaves about 23 runs before an announcement can be executed.
+- It does not watch the collector's coldkey itself: a transfer or a burn signed with it directly, or a change of its proxies between two runs that is undone before the next.
+- It does not watch the payer's TAO, nor the signing service's ceilings.
+- It lives in this repository: whoever can change the payer's code can change the watch.

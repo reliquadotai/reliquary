@@ -1,0 +1,70 @@
+name: Payout announcement watch
+
+# An independent look, every hour, at what the collector's payer has announced on the chain against
+# the receipts it published (reliquary/ledger/watch.py, docs/runbooks/collector-payouts.md "The
+# announcement watch"). It runs on GitHub, away from the payer's host and the control host, and needs
+# no secret: it reads a public node and the public receipts, and reports in this repository's issues
+# with the workflow's own token.
+#
+# Off until these repository variables are set (Settings > Secrets and variables > Actions >
+# Variables); until then every run is skipped:
+#   PAYOUT_WATCH_PAYER         the payer's address (SS58), once it holds TAO
+#   PAYOUT_WATCH_RECEIPTS_URL  the public address of the receipts, once its index is published
+#   PAYOUT_WATCH_MAX_OPEN      optional: alpha announced and open at once above which to alert
+# The collector's two addresses are the ones pinned in reliquary/constants.py.
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: payout-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    if: ${{ vars.PAYOUT_WATCH_PAYER != '' && vars.PAYOUT_WATCH_RECEIPTS_URL != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      # The watch reads the chain through the SDK and nothing else: no model runtime.
+      - name: Install the watch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-deps -e .
+          python -m pip install "bittensor==10.5.0"
+      - name: Read the chain and the receipts
+        id: watch
+        env:
+          PAYER: ${{ vars.PAYOUT_WATCH_PAYER }}
+          RECEIPTS: ${{ vars.PAYOUT_WATCH_RECEIPTS_URL }}
+          MAX_OPEN: ${{ vars.PAYOUT_WATCH_MAX_OPEN }}
+        run: |
+          set +e
+          COLDKEY=$(python -c "from reliquary.constants import PAYOUT_COLDKEY as c; print(c or '')")
+          HOTKEY=$(python -c "from reliquary.constants import PAYOUT_HOTKEY as h; print(h or '')")
+          args=(--payer "$PAYER" --collector-coldkey "$COLDKEY" --collector-hotkey "$HOTKEY"
+                --base-url "$RECEIPTS" --network finney --json)
+          if [ -n "$MAX_OPEN" ]; then args+=(--max-open "$MAX_OPEN"); fi
+          python -m reliquary.ledger.watch "${args[@]}" > watch.json
+          code=$?
+          cat watch.json
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+      - name: Report
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: >-
+          python scripts/payout_watch_report.py watch.json "${{ steps.watch.outputs.code }}"
+          "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
