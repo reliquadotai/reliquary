@@ -39,13 +39,19 @@ The observation is read on GitHub's public API, with no token (``read``):
   cache answers without asking GitHub again. An answer with no ``Date`` that reads as a time, or
   one a cache held (``Age``), is no reading. A ``Date`` more than ``MAX_SKEW_SECONDS`` from the
   host's clock when its answer arrived announces nothing: one of the two clocks is wrong;
-- the time passed since the reading is counted on the host's monotonic clock, from before the first
-  request was sent (``monotonic_at``, ``elapsed_since``): added to the latest ``Date`` of the
-  answers, it never puts GitHub's present too early. The host's wall clock is not asked: it may be
-  set while a pass runs;
+- the time passed since the reading is counted on a monotonic clock of the host that does not
+  stop while the machine is suspended (``boot_clock``: ``CLOCK_BOOTTIME`` under Linux), from before
+  the first request was sent (``monotonic_at``, ``elapsed_since``): added to the latest ``Date`` of
+  the answers, it never puts GitHub's present too early;
+- that time is also counted on the host's wall clock, from the same instant (``read_at``,
+  ``wall_since``). The age is never counted on it, but the two must agree within
+  ``CLOCK_TOLERANCE_SECONDS``: a clock that went back, or a difference past that tolerance (a
+  clock that was set, a machine suspended or restored), announces nothing more in the pass. The
+  next pass reads GitHub again;
 - each time a pass is about to announce, the run's creation and the end of its step must both
-  still be less than ``MAX_AGE_SECONDS`` old (``refusal``): an observation read just inside the
-  window does not hold for a pass that outlasts it.
+  still be less than ``MAX_AGE_SECONDS`` old (``refusal``), less a margin: one second for the
+  ``Date``, which is in whole seconds, and the tolerance between the two clocks. An observation
+  read just inside the window does not hold for a pass that outlasts it.
 
 What cannot be read is no observation: the pass then announces nothing.
 """
@@ -75,6 +81,12 @@ MAX_AGE_SECONDS = 3 * 3600
 MAX_AHEAD_SECONDS = 300
 # How far GitHub's clock (the ``Date`` of its answers) and the host's may differ.
 MAX_SKEW_SECONDS = 300
+# The ``Date`` of an answer is in whole seconds: GitHub's clock may read up to a second later than it says.
+DATE_MARGIN_SECONDS = 1.0
+# How far the time passed since the reading may differ between the host's boot clock and its wall clock. The
+# same is taken off the freshness with the margin of the ``Date``: an observation counts while it is less than
+# ``MAX_AGE_SECONDS`` less both old.
+CLOCK_TOLERANCE_SECONDS = 1.0
 # The step's whole name, as scripts/payout_watch_report.py writes it (``observed_name``).
 OBSERVED_NAME = re.compile(r"Observed: collector (?P<collector>\S+) payer (?P<payer>\S+) block (?P<block>\d+)")
 # The step the report writes just after it (``verdict_name``): whether a pass may announce under this
@@ -222,23 +234,46 @@ def newest_observation(runs: Sequence[Mapping], jobs_of: Callable[[int], Sequenc
     return newest
 
 
-def elapsed_since(reading: Mapping | None, timer: Callable[[], float] = time.monotonic) -> float | None:
-    """Seconds passed on the host's monotonic clock (``timer``) since ``reading`` began; None: it
-    does not say when that was (``monotonic_at``). The wall clock is not asked."""
+def boot_clock() -> float:
+    """Seconds on a monotonic clock of the host that goes on while the machine is suspended:
+    ``CLOCK_BOOTTIME`` under Linux. Where there is none (macOS, Windows), ``time.monotonic``, which
+    may stop during a suspension: the comparison with the wall clock (``refusal``) then stops the
+    pass. The same clock anchors a reading and measures its age."""
+    boottime = getattr(time, "CLOCK_BOOTTIME", None)
+    return time.monotonic() if boottime is None else time.clock_gettime(boottime)
+
+
+def elapsed_since(reading: Mapping | None, timer: Callable[[], float] = boot_clock) -> float | None:
+    """Seconds passed on the host's boot clock (``timer``) since ``reading`` began; None: it does
+    not say when that was (``monotonic_at``)."""
     began = None if reading is None else _seconds(reading.get("monotonic_at"))
     return None if began is None else float(timer()) - began
 
 
+def wall_since(reading: Mapping | None, clock: Callable[[], float] = time.time) -> float | None:
+    """Seconds passed on the host's wall clock (``clock``) since ``reading`` began; None: it does
+    not say when that was (``read_at``). No age is counted on it: it is compared with
+    ``elapsed_since``."""
+    began = None if reading is None else _seconds(reading.get("read_at"))
+    return None if began is None else float(clock()) - began
+
+
 def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, elapsed: float | None,
+            wall_elapsed: float | None, earlier: float | None = None,
             max_age: float = MAX_AGE_SECONDS) -> str | None:
     """Why a pass announces nothing under ``reading`` (what ``read`` returned), ``elapsed`` seconds
-    after it began (``elapsed_since``); None: it may announce. The watch must have observed less
-    than ``max_age`` ago, in a run created less than ``max_age`` ago, for this collector and this
-    payer, and allow new announcements. Both ages are counted now, not when the reading was made:
-    on GitHub's clock then (``github_at``) plus ``elapsed``, never on the host's wall clock, which
-    only has to have agreed with GitHub's within ``MAX_SKEW_SECONDS`` when each answer arrived
-    (``clock_skew_seconds``). ``elapsed`` has no default, and one that is not a time from 0 on
-    (None: the reading does not say when it was made) announces nothing."""
+    after it began on the host's boot clock (``elapsed_since``) and ``wall_elapsed`` on its wall
+    clock (``wall_since``); None: it may announce. The watch must have observed less than
+    ``max_age`` ago, in a run created less than ``max_age`` ago, both less a margin
+    (``DATE_MARGIN_SECONDS`` and ``CLOCK_TOLERANCE_SECONDS``), for this collector and this payer,
+    and allow new announcements. Both ages are counted now, not when the reading was made: on
+    GitHub's clock then (``github_at``) plus ``elapsed``, never on the host's wall clock.
+    The wall clock only has to have agreed with GitHub's within ``MAX_SKEW_SECONDS`` when each
+    answer arrived (``clock_skew_seconds``), and to have gone on as the boot clock did since:
+    ``wall_elapsed`` within ``CLOCK_TOLERANCE_SECONDS`` of ``elapsed``. Neither time has a
+    default, and one that is not a time from 0 on (None: the reading does not say when it was
+    made) announces nothing. ``earlier``: ``elapsed`` when this pass last judged; a boot clock
+    that reads less now went back, and announces nothing."""
     hours = f"{max_age / 3600:g} hours"
     if reading is None:
         return "the announcement watch's last observation was not read"
@@ -258,7 +293,23 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
     if since is None or not 0.0 <= since < math.inf:        # NaN fails too
         return ("the time passed since the announcement watch was read is not known on this host's monotonic "
                 f"clock ({elapsed!r}): the age of its observation is not known")
+    again = "Nothing more is announced in this pass; the next one reads GitHub again"
+    if earlier is not None and since < float(earlier):
+        return (f"this host's monotonic clock went back: {since:.1f} s after the announcement watch was read, "
+                f"and {float(earlier):.1f} s when this pass last judged it. {again}")
+    wall = _seconds(wall_elapsed)
+    if wall is None or not 0.0 <= wall < math.inf:
+        return ("the time passed since the announcement watch was read is not known on this host's wall clock "
+                f"({wall_elapsed!r}; {since:.1f} s on its monotonic clock): the clock went back, or the reading "
+                f"does not say when it was made. {again}")
+    if abs(since - wall) > CLOCK_TOLERANCE_SECONDS:
+        return (f"{since:.1f} s passed since the announcement watch was read on this host's monotonic clock and "
+                f"{wall:.1f} s on its wall clock: they differ by more than {CLOCK_TOLERANCE_SECONDS:g} s (a clock "
+                f"was set, or the machine was suspended or restored). {again}")
     now = github_at + since
+    # The Date is in whole seconds and the two clocks may differ by their tolerance: both come off the window.
+    margin = DATE_MARGIN_SECONDS + CLOCK_TOLERANCE_SECONDS
+    fresh = f"not less than {hours} less a margin of {margin:g} s"
     seen = reading.get("observation")
     if not seen:
         return (f"no run of the announcement watch created on {BRANCH} in the last {hours} observed the chain "
@@ -269,16 +320,16 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
                 f"{seen['payer'] or 'none'}, not this pass's collector {collector_coldkey} and payer "
                 f"{payer or 'none'}")
     age = now - float(seen["at"])
-    if age >= max_age:
-        return f"the announcement watch last {said}: {age / 3600:.2f} hours ago, not less than {hours}"
+    if age >= max_age - margin:
+        return f"the announcement watch last {said}: {age / 3600:.2f} hours ago, {fresh}"
     # Its run was created inside the window when it was read. It must still be: a pass may outlast it.
     created = _instant(seen.get("run_created_at"))
     if created is None:
         return (f"the announcement watch last {said} in a run whose creation time does not read "
                 f"({seen.get('run_created_at')!r})")
-    if now - created >= max_age:
+    if now - created >= max_age - margin:
         return (f"the announcement watch last {said} in a run created at {_utc(created)}: "
-                f"{(now - created) / 3600:.2f} hours ago, not less than {hours}")
+                f"{(now - created) / 3600:.2f} hours ago, {fresh}")
     if age < -MAX_AHEAD_SECONDS:
         return (f"the announcement watch last {said}, {-age:.0f} s after GitHub's own clock ({_utc(now)}): its "
                 "answers do not agree")
@@ -308,11 +359,13 @@ def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS) -> tuple[objec
 
 
 def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
-              max_age: float = MAX_AGE_SECONDS, timer: Callable[[], float] = time.monotonic) -> dict:
+              max_age: float = MAX_AGE_SECONDS, timer: Callable[[], float] = boot_clock) -> dict:
     """The watch's newest observation of the last ``max_age``, read on GitHub at ``now`` (the
     host's clock): ``{"read_at", "monotonic_at", "github_at", "clock_skew_seconds", "source",
-    "observation", "error"}``. ``monotonic_at`` is the host's monotonic clock (``timer``) before
-    the first request was sent: the time passed since is counted from it (``elapsed_since``).
+    "observation", "error"}``. ``monotonic_at`` is the host's boot clock (``timer``) before the
+    first request was sent, read at once after the caller read ``now``: the time passed since is
+    counted from it (``elapsed_since``) and compared with the wall clock's since ``now``
+    (``wall_since``).
     ``github_at`` is GitHub's own clock: the latest ``Date`` of its answers. The window
     is counted back from the ``Date`` of the lists, not from ``now``. ``clock_skew_seconds`` is how
     far GitHub's clock was from the host's when an answer arrived: its ``Date`` less ``now`` plus
@@ -379,6 +432,8 @@ __all__ = [
     "ALLOWED",
     "BLOCKED",
     "BRANCH",
+    "CLOCK_TOLERANCE_SECONDS",
+    "DATE_MARGIN_SECONDS",
     "EVENTS",
     "MAX_AGE_SECONDS",
     "MAX_AHEAD_SECONDS",
@@ -392,6 +447,7 @@ __all__ = [
     "VERDICT_NAME",
     "WORKFLOW",
     "WORKFLOW_PATH",
+    "boot_clock",
     "counted",
     "elapsed_since",
     "jobs_url",
@@ -402,4 +458,5 @@ __all__ = [
     "refusal",
     "runs_url",
     "verdict",
+    "wall_since",
 ]
