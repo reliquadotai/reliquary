@@ -81,7 +81,11 @@ def test_ledger_pay_runs_unattended_only_through_the_service_for_a_days_delay(ex
 
     result = CliRunner().invoke(cli.ledger_app, ["pay", "--collector-coldkey", COLD, "--collector-hotkey", HOT,
                                                  "--unattended", *extra])
-    assert result.exit_code == 2 and "unattended" in result.output
+    # Rich colours and wraps the usage panel when it thinks it has a terminal (GITHUB_ACTIONS does).
+    from rich.text import Text
+
+    plain = "".join(Text.from_ansi(result.output).plain.replace("│", " ").split())
+    assert result.exit_code == 2 and "--unattended" in plain
 
 
 # -- the timer's runner --------------------------------------------------------------------------------------
