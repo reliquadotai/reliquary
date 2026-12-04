@@ -45,7 +45,7 @@ WATCHED = f"Observed: collector {COLLECTOR} payer {PAYER} block 9650000"
 
 
 def run(created, status="completed", conclusion="success", stage="observed", after=timedelta(minutes=2),
-        branch="main", ended=None, observed_name=WATCHED):
+        branch="main", ended=None, observed_name=WATCHED, event="schedule"):
     """A run as ``gh run list`` gives it, with the steps ``gh run view --json jobs`` would give. Its last attempt's
     ``Observed`` step ends ``after`` the run's creation, or at ``ended`` (a re-run's attempt), and the run ends a
     minute later."""
@@ -59,7 +59,7 @@ def run(created, status="completed", conclusion="success", stage="observed", aft
                   "completedAt": finished if marker == "success" else "0001-01-01T00:00:00Z"})
     updated = (datetime.fromisoformat(finished.replace("Z", "+00:00")) + timedelta(minutes=1)).strftime(_ISO)
     return {"createdAt": created, "updatedAt": updated if status == "completed" else created, "status": status,
-            "conclusion": conclusion, "databaseId": next(_ids), "headBranch": branch, "attempt": 1,
+            "conclusion": conclusion, "databaseId": next(_ids), "headBranch": branch, "event": event, "attempt": 1,
             "_jobs": [{"name": "watch", "steps": steps}]}
 
 
@@ -173,6 +173,20 @@ def test_a_run_started_by_hand_off_main_never_counts():
     assert beat([*failing, run("2026-12-06T11:00:00Z")])[0] == 0
 
 
+def test_a_pull_requests_run_never_counts_even_from_a_branch_called_main():
+    # A fork's pull request runs its own copy of the workflow, with any step name; its branch may be called main.
+    forged = run("2026-12-06T11:30:00Z", event="pull_request")
+    code, result = beat([forged, run("2026-12-06T08:00:00Z")])
+    assert code == 2 and "since 2026-12-06T08:02:00Z" in result["unread"][0]
+    for event in ("pull_request_target", "push", "workflow_run", None):
+        assert beat([run("2026-12-06T11:30:00Z", event=event)])[0] == 2, event
+    # Nor are its failures misses; the schedule's and a manual run's observations both count.
+    failing = [run(f"2026-12-06T11:{m}:00Z", conclusion="failure", stage="install", event="pull_request")
+               for m in (30, 40, 50)]
+    assert beat([*failing, run("2026-12-06T11:00:00Z")])[0] == 0
+    assert beat([run("2026-12-06T11:00:00Z", event="workflow_dispatch")])[0] == 0
+
+
 def test_a_re_run_of_an_old_run_is_placed_when_it_ended():
     # Re-run today, created two days ago: its observation is dated by its Observed step, today.
     rerun = run("2026-12-04T11:23:00Z", ended="2026-12-06T11:39:00Z")
@@ -276,6 +290,7 @@ def test_the_heartbeat_reads_only_mains_runs_by_when_they_ended():
     (step,) = [s for s in _steps("payout-watch-heartbeat.yml") if s.get("id") == "heartbeat"]
     text = (ROOT / ".github" / "workflows" / "payout-watch-heartbeat.yml").read_text()
     assert "--branch main" in text and "updatedAt" in text and "headBranch" in text and step
+    assert "headBranch,event," in text, "the event is read, so that a pull request's run is left out"
 
 
 def test_the_heartbeat_fails_its_own_run_while_the_watch_is_not_watching():

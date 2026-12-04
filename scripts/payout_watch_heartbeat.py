@@ -2,12 +2,14 @@
 neither does one that fails, run after run, before it has read the chain and written its report.
 
 Run by ``.github/workflows/payout-watch-heartbeat.yml``, hourly, with the workflow's own token. It reads the last
-runs of ``payout-watch.yml`` on ``main`` (``gh run list --json``): a run started by hand from another branch runs
-other code, and never counts, neither as an observation nor as a miss. Finished runs are taken newest first by when
-their last attempt ended (``updatedAt``), so an old run re-run now is placed now, not when it was first created. For
-each, the steps of its last attempt (``gh run view --json jobs``), until one that observed: its ``Observed`` step
-succeeded. That step runs only after a complete observation whose report was written to the issue
-(scripts/payout_watch_report.py, ``complete``): the chain's head and everything else read, whatever the watch found.
+runs of ``payout-watch.yml`` on ``main`` (``gh run list --json``), started by its schedule or by hand: a run started
+by hand from another branch runs other code, and so does a pull request's run, whose workflow file is the pull
+request's own (a fork's branch may be called ``main``); neither counts, as an observation or as a miss. Finished
+runs are taken newest first by when their last attempt ended (``updatedAt``), so an old run re-run now is placed now,
+not when it was first created. For each, the steps of its last attempt (``gh run view --json jobs``), until one that
+observed: its ``Observed`` step succeeded. That step runs only after a complete observation whose report was written
+to the issue (scripts/payout_watch_report.py, ``complete``): the chain's head and everything else read, whatever the
+watch found.
 A run red with an anomaly found observed; a run whose checkout, install or watch failed, that ran out of time, that
 read only part of what it had to, or whose report was not written did not. The observation's time is when that step
 finished, and its name says what was watched: ``Observed: collector <SS58> payer <SS58 or none> block <head>``
@@ -25,8 +27,8 @@ heartbeat's own run stays red meanwhile. It cannot say anything when GitHub Acti
 the repository's issues cannot be written (docs/runbooks/collector-payouts.md, "The announcement watch").
 
 ``gh run list --workflow payout-watch.yml --branch main --limit 20 --json
-createdAt,updatedAt,status,conclusion,databaseId,headBranch,attempt | python scripts/payout_watch_heartbeat.py <now
-ISO-8601> > watch.json``; the exit code is the result's.
+createdAt,updatedAt,status,conclusion,databaseId,headBranch,event,attempt | python scripts/payout_watch_heartbeat.py
+<now ISO-8601> > watch.json``; the exit code is the result's.
 """
 
 from __future__ import annotations
@@ -42,6 +44,9 @@ MAX_AGE = timedelta(hours=3)
 MAX_MISSES = 3
 # The only branch whose runs count: the watch reviewed and merged, the one the schedule runs.
 BRANCH = "main"
+# The only events whose runs count: they run the workflow file of ``main`` itself. A ``pull_request`` run runs the pull
+# request's copy, which can name any step anything.
+EVENTS = ("schedule", "workflow_dispatch")
 # The step of payout-watch.yml that runs only once the watch observed completely and its report was written, named
 # by the report (scripts/payout_watch_report.py, ``observed_name``).
 OBSERVED = "Observed"
@@ -78,10 +83,12 @@ def _jobs(run_id: int) -> list[dict]:
 def heartbeat(runs: list[dict], now: datetime, jobs_of: Callable[[int], list[dict]] = _jobs, *,
               max_age: timedelta = MAX_AGE, max_misses: int = MAX_MISSES) -> tuple[int, dict]:
     """(exit code, a result in the watch's shape) from the watch's last runs, newest first or not."""
-    # Finished runs on main only: one in progress has said nothing yet (a stuck one ages out); skipped runs are a
-    # fork's; another branch's run is another code. Newest first by when the last attempt ended.
-    finished = sorted((r for r in runs if r.get("headBranch") == BRANCH and r.get("status") == "completed"
-                       and r.get("conclusion") != "skipped"), key=_ended, reverse=True)
+    # Finished runs of main's own workflow file only: one in progress has said nothing yet (a stuck one ages out);
+    # skipped runs are a fork's; another branch's run, or a pull request's, is another code. Newest first by when the
+    # last attempt ended.
+    finished = sorted((r for r in runs if r.get("headBranch") == BRANCH and r.get("event") in EVENTS
+                       and r.get("status") == "completed" and r.get("conclusion") != "skipped"),
+                      key=_ended, reverse=True)
     last, seen, misses = None, None, 0
     try:
         for run in finished:
