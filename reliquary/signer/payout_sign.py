@@ -24,7 +24,9 @@ from its configuration, signs, and returns the signature. It sends nothing to th
   the batches of this journal the chain still lists, of whatever day, and those whose
   announcement may still be included. Days of announcements left unexecuted do not add up.
 - It announces nothing while the chain lists, for the payer, an announcement its journal does
-  not know: the key signed somewhere else, or another journal exists.
+  not know: the key signed somewhere else, or another journal exists. A call listed more than
+  once is one of these, and is not executed either: an execution removes only the
+  announcements past their delay, and what it leaves is executable again.
 - A signature is mortal: its era starts at a block the signer has seen final and lasts at
   most ``MAX_PAYOUT_ERA_PERIOD`` blocks.
 
@@ -44,6 +46,7 @@ import contextlib
 import hashlib
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import AsyncIterator, Mapping, Protocol, Sequence
 
@@ -272,7 +275,8 @@ class PayoutSigner:
             "config": self.config.public(),
             # As the last signing request read it at its finalized head, not read now: how many
             # announcements the chain listed for the payer, what of this journal was still open,
-            # and the announcements this journal does not know (``{"real", "call_hash"}`` each).
+            # and the announcements this journal does not know (``{"real", "call_hash"}`` each,
+            # with ``"listed"`` when the chain lists a call of the collector's more than once).
             "chain": self._seen,
             "recent": [
                 {
@@ -309,13 +313,20 @@ class PayoutSigner:
         return transfers
 
     def _observe(self, view: PayoutChainView) -> tuple[list[str], list[dict]]:
-        """(the calls the chain lists as announced by the payer for the collector, the payer's
-        announcements this journal does not know: one for another account, or one of a call no
-        row names). Only the payer's key puts an announcement there. Kept for ``status``."""
+        """(the calls the chain lists as announced by the payer for the collector, one per
+        announcement; the payer's announcements this journal does not know: one for another
+        account, one of a call no row names, or a call listed more than once, which this service
+        never does). Only the payer's key puts an announcement there. Kept for ``status``."""
         collector = self.config.collector_coldkey
         listed = [a["call_hash"] for a in view.announcements if a.get("real") == collector]
         unknown = [dict(a) for a in view.announcements if a.get("real") != collector]
-        unknown += [{"real": collector, "call_hash": call} for call in self.journal.payout_unknown(listed)]
+        copies = Counter(listed)
+        strangers = set(self.journal.payout_unknown(list(copies)))
+        for call, count in copies.items():
+            if count > 1:
+                unknown.append({"real": collector, "call_hash": call, "listed": count})
+            elif call in strangers:
+                unknown.append({"real": collector, "call_hash": call})
         open_rao = self.journal.payout_open_rao(block_number=view.block_number, listed_calls=listed)
         self._seen = {
             "block_number": view.block_number,
@@ -367,7 +378,8 @@ class PayoutSigner:
             and announcement.get("call_hash") == request.call_hash
             for announcement in view.announcements
         ):
-            # The chain would execute two announcements of one call as one.
+            # A second announcement of a call is a second execution of it: an execution
+            # removes only the announcements past their delay.
             raise PayoutRefused("already_announced", 409)
         if not view.block_number - request.era_period <= request.era_block <= (
             view.block_number + ERA_AHEAD_BLOCKS
@@ -423,6 +435,10 @@ class PayoutSigner:
                     elif request.action == "execute":
                         if self.journal.payout_signed(request.call_hash) is None:
                             raise PayoutRefused("batch_not_announced_here", 409)
+                        if listed.count(request.call_hash) > 1:
+                            # An execution now would leave the copies short of their delay on
+                            # the chain, executable again. Its removal takes them all.
+                            raise PayoutRefused("announced_more_than_once", 409)
                     elif self.journal.payout_withdraw(request.call_hash) == 0:
                         # Marked before the signature: once a removal may exist, no execution.
                         raise PayoutRefused("batch_not_announced_here", 409)

@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -449,9 +450,11 @@ class SignerJournal:
 
     def _payout_open(self, block_number: int, listed_calls, *, besides_call: str | None = None) -> int:
         """Alpha-rao of the calls this journal announced that may still be executed: those the
-        chain lists, and those whose announcement may still be included. One call counts once:
-        the chain executes every announcement of it as one."""
-        listed = {str(call) for call in listed_calls}
+        chain lists, and those whose announcement may still be included. A call counts once per
+        announcement the chain lists of it: an execution removes only the announcements past
+        their delay, so two of one call made at different blocks are two executions. This
+        journal's rows of one call are one announcement at a time."""
+        listed = Counter(str(call) for call in listed_calls)
         rows = self._connection.execute(
             "SELECT call_hash, total_rao, expires_block, state FROM payout_announcements "
             "WHERE state <> 'unsigned'"
@@ -461,8 +464,9 @@ class SignerJournal:
             if call == besides_call:
                 continue
             in_flight = state in ("recorded", "signed", "withdrawn") and int(expires) >= int(block_number)
-            if call in listed or in_flight:
-                open_calls[call] = max(open_calls.get(call, 0), int(total))
+            copies = max(listed[call], int(in_flight))
+            if copies:
+                open_calls[call] = max(open_calls.get(call, 0), copies * int(total))
         return sum(open_calls.values())
 
     def payout_open_rao(self, *, block_number: int, listed_calls) -> int:
