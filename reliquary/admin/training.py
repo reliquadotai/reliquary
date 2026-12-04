@@ -120,6 +120,23 @@ class CreateTraining(BaseModel):
         return self
 
 
+def native_names(body: CreateTraining, native=None) -> CreateTraining:
+    """The order with each native version (``customer:reliquary/...``, the env hub's reference to a catalog env)
+    named by its catalog env name: ``native(name)`` gives it, None for any other env. The task is then the one the
+    env's own name declares (contract, profile, order digest). ValueError when a native version cannot train."""
+    from reliquary.customer_env import is_customer_env
+
+    if native is None:
+        return body
+    names = [(native(e.name) if is_customer_env(e.name) else None) or e.name for e in body.environments]
+    if names == [e.name for e in body.environments]:
+        return body
+    document = body.model_dump()
+    for env, name in zip(document["environments"], names):
+        env["name"] = name
+    return CreateTraining(**document)
+
+
 def training_refusal(body: CreateTraining, *, customer_env=None) -> str | None:
     """Why the order cannot train (None: it can): a profile that is not an async RL one, an env outside it, or
     an env without live RL rows in the catalog. A customer env (``customer:...``) is outside every profile: it
@@ -343,7 +360,7 @@ def training_view(entry) -> dict:
             "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
 
 
-__all__ = ["CreateTraining", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "order_digest",
+__all__ = ["CreateTraining", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
            "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
            "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
            "training_view"]

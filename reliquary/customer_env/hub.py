@@ -6,6 +6,8 @@ of customer versions. It registers one object under the entry-point group ``reli
 
 * ``from_environment() -> envs | None``: the version index and qualifier this host is configured for;
 * ``order_resolver(envs) -> resolve(env, account) | None``: a training order's check of its customer env;
+* ``native_resolver(envs) -> name(env) | None`` (optional): a native version's catalog env name for a training
+  order (None: not a native version; ValueError: it cannot train);
 * ``add_routes(router, envs, *, deliveries, eval_store, load_tokenizer=None)``: the admin routes;
 * ``open_source(env_id, *, env_package=None)``: an agentic version's episode task source;
 * ``gateway_env_package() -> str``: the identity record 0 of a customer episode carries.

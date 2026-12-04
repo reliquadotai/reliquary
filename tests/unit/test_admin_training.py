@@ -457,3 +457,52 @@ def test_training_profiles_and_outputs_share_hmac_and_registry_scope(on, monkeyp
     assert on("GET", path + "config.json").status_code == 200
     assert on("GET", path + "absent.json").status_code == 404
     assert on.client.get(path + "config.json").status_code == 401
+
+
+NATIVE = "customer:reliquary/reliquary-dapo-math-v1@" + "a" * 64
+
+
+def _native(name):
+    if name == NATIVE:
+        return "reliquary_dapo_math_v1"
+    if name.startswith("customer:reliquary/"):
+        raise ValueError("native_version_not_for: rl")
+    return None
+
+
+def _native_order(**over):
+    return _order(environments=[{"name": NATIVE, "share_bps": 6000},
+                                {"name": "envscaler_tools_v2", "share_bps": 4000}], **over)
+
+
+def test_a_native_version_is_the_order_under_its_catalog_name():
+    old, native = training.CreateTraining(**_order()), training.CreateTraining(**_native_order())
+    assert training.native_names(native, _native) == old and training.native_names(old, _native) is old
+    assert training.native_names(native, None) is native
+    assert training.order_digest(training.native_names(native, _native)) == training.order_digest(old)
+    with pytest.raises(ValueError, match="native_version_not_for"):
+        training.native_names(training.CreateTraining(**_order(environments=[
+            {"name": "customer:reliquary/math-eval@" + "b" * 64, "share_bps": 10000}])), _native)
+    with pytest.raises(ValueError, match="named twice"):
+        training.native_names(training.CreateTraining(**_order(environments=[
+            {"name": NATIVE, "share_bps": 5000}, {"name": "reliquary_dapo_math_v1", "share_bps": 5000}])), _native)
+
+
+def test_the_admin_declares_a_native_order_as_the_same_task(monkeypatch, request, rates):  # noqa: F811
+    from types import SimpleNamespace
+
+    from reliquary.customer_env import hub
+
+    fake = SimpleNamespace(from_environment=lambda: None, order_resolver=lambda envs: None,
+                           add_routes=lambda *a, **k: None, native_resolver=lambda envs: _native)
+    monkeypatch.setattr(hub, "hub", lambda: fake)
+    monkeypatch.setenv(training.TRAINING_ORDERS_ENV, "on")
+    client = request.getfixturevalue("admin")
+    assert client("POST", "/admin/v1/training", _order()).status_code == 201
+    entry = client.registry["entries"]["order-train-t1"]
+    replay = client("POST", "/admin/v1/training", _native_order())
+    assert replay.status_code == 200 and replay.json()["created"] is False
+    assert client.registry["entries"]["order-train-t1"] is entry
+    refused = client("POST", "/admin/v1/training", _order(training_id="t2", environments=[
+        {"name": "customer:reliquary/math-eval@" + "b" * 64, "share_bps": 10000}]))
+    assert refused.status_code == 422 and "native_version_not_for" in refused.text

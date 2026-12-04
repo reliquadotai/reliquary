@@ -1969,7 +1969,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     if training_enabled():
         from reliquary.admin.training import (
-            RL_COLLECTOR_RAIL_ENV, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
+            RL_COLLECTOR_RAIL_ENV, native_names, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
             training_refusal, training_spend, training_task_id, training_view,
         )
         from reliquary.rl_orders.finalize import TrainingRuntimeStore
@@ -1998,7 +1998,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         @router.post("/training")
         async def create_training(body: CreateTraining, response: Response) -> dict:
             """An async RL task from a training order (``reliquary.admin.training``), priced by the RL auction.
-            A replay of the same order answers its task (200); another order under a used id is refused (409)."""
+            A replay of the same order answers its task (200); another order under a used id is refused (409).
+            A native version is named by its catalog env first: the same order as under that name."""
+            native = getattr(customer_env_admin, "native_resolver", None)
+            try:
+                body = native_names(body, native(customer_envs_served) if native is not None else None)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)[:500]) from exc
             task_id = training_task_id(body, task_prefix)
             in_scope(task_id)
 
