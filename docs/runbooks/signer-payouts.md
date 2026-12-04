@@ -69,6 +69,12 @@ the figure, and read back afterwards.
   signed somewhere else or another journal exists: the service announces
   nothing, and says so in its state. It still executes and removes what it
   announced.
+- **A call listed twice is not executed.** The service announces a call once
+  at a time, so a call the chain lists more than once was also announced
+  somewhere else. An execution removes only the announcements past their
+  delay: executed now, the batch would stay announced and be executable a
+  second time, by any account. The service refuses the execution and
+  announces nothing; the removal of the batch takes every copy.
 - **Never executed once withdrawn.** The removal of a batch is recorded before
   it is signed. From then on the service gives no execution of that batch.
 - **Mortal signatures.** The era starts at a block the service has seen
@@ -185,8 +191,10 @@ sign found at its finalized head, and `null` until there is one. It has the
 block, `listed` (the announcements the chain listed for the payer), `open`
 (the alpha of this journal still executable then, held against `MAX_OPEN`),
 and `unknown`: the announcements this journal does not know, each with its
-`real` account and `call_hash`. Anything in `unknown` means the payer's key
-signed outside this service; see "When a request is refused".
+`real` account and `call_hash`, and `listed` (how many times) for a call the
+chain lists more than once. Such a call counts in `open` once per copy.
+Anything in `unknown` means the payer's key signed outside this service; see
+"When a request is refused".
 
 Each announcement has its `batch_id` and `plan_digest` as the client named
 them, its `call_hash`, its `transfers` (coldkey and amount in alpha-rao), the
@@ -216,6 +224,7 @@ themselves. The hash and the transfers are the service's own composition.
 | `batch_ceiling_exceeded`, `day_ceiling_exceeded` | The plan against `MAX_PER_BATCH` and `MAX_PER_DAY`. The day's room comes back 7,200 blocks after an announcement, withdrawn or not. |
 | `open_ceiling_exceeded` | What stands announced against `MAX_OPEN`: earlier batches are not executed yet. The pass executes what is past its delay before it announces, so this clears by itself when executions are only late; if a batch is never executed, find out why before raising the ceiling. |
 | `unknown_announcement_on_chain` | `chain.unknown` in the state: an announcement of the payer that this journal never recorded. Treat the key as used elsewhere until shown otherwise. The collector's coldkey rejects it (`Proxy.reject_announcement`), or replaces the payer (`Proxy.remove_proxy`, a new key, `Proxy.add_proxy`); a journal restored from an old copy is the other cause. Nothing is announced until the chain lists it no more. |
+| `announced_more_than_once` | `chain.unknown` shows the call with `listed` above 1: the chain holds several announcements of this batch, and an execution would leave some of them executable again. Withdraw the batch (`reliquary ledger withdraw <batch>`): the next pass removes every copy, and the batch is announced anew. If another account executes it first, the copies still short of their delay stay on the chain: the collector's coldkey rejects them (`Proxy.reject_announcement`). Treat the key as used elsewhere. |
 | `payer_proxy_not_as_required` | The collector's proxies on the chain: the payer holds one, of type `Transfer`, with the delay, and no other. |
 | `already_announced` | The chain lists this call for the payer: it is executed or removed, not announced again. |
 | `announcement_in_flight` | An earlier announcement of this call may still be included: ask again once its era is over. |

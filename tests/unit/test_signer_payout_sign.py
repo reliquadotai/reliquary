@@ -465,6 +465,45 @@ def test_nothing_is_announced_beside_an_announcement_the_journal_does_not_know(j
     assert payer.status()["chain"]["unknown"] == []
 
 
+def test_a_call_the_chain_lists_twice_is_neither_executed_nor_announced_beside(journal):
+    # The service announces a call once at a time: a second announcement of it was signed
+    # elsewhere. The chain executes only the announcements past their delay, so the one made
+    # later would stay, executable again.
+    payer, chain = signer(journal)
+    twice = request()
+    asyncio.run(payer.sign(twice))
+    lands(chain, twice)
+    lands(chain, twice)
+    chain.block = HEAD + DAY_BLOCKS
+    assert refused(payer, request("execute", nonce=1, era_block=chain.block)) == (
+        "announced_more_than_once", 409)
+    seen = payer.status()["chain"]
+    assert seen["unknown"] == [{"real": COLLECTOR, "call_hash": twice.call_hash, "listed": 2}]
+    # Each copy may be executed: both count.
+    assert (seen["listed"], seen["open_rao"]) == (2, 20 * ALPHA)
+    assert refused(payer, request(transfers=((MINER_B, ALPHA),), nonce=1, era_block=chain.block)) == (
+        "unknown_announcement_on_chain", 409)
+    assert len(chain.signed) == 1
+    # Its removal takes every copy off the chain; the call is then announced anew.
+    asyncio.run(payer.sign(request("withdraw", call_hash=twice.call_hash, nonce=1, era_block=chain.block)))
+    leaves(chain, twice)
+    asyncio.run(payer.sign(request(transfers=((MINER_B, ALPHA),), nonce=2, era_block=chain.block)))
+    assert payer.status()["chain"]["unknown"] == []
+
+
+def test_a_call_listed_once_is_executed_as_before_and_counts_once(journal):
+    payer, chain = signer(journal)
+    once = request()
+    asyncio.run(payer.sign(once))
+    lands(chain, once)
+    assert journal.payout_open_rao(block_number=HEAD + DAY_BLOCKS, listed_calls=[once.call_hash]) == 10 * ALPHA
+    assert journal.payout_open_rao(
+        block_number=HEAD + DAY_BLOCKS, listed_calls=[once.call_hash, once.call_hash]) == 20 * ALPHA
+    chain.block = HEAD + DAY_BLOCKS
+    asyncio.run(payer.sign(request("execute", nonce=1, era_block=chain.block)))
+    assert payer.status()["chain"]["unknown"] == []
+
+
 def test_a_call_whose_announcement_was_never_signed_here_is_not_known(journal):
     payer, chain = signer(journal)
     chain.fail_sign = True
