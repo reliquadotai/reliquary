@@ -1854,8 +1854,15 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 confirm_rao: int | None = None,
                 confirm_plan: str | None = None, wait_seconds: float = 600.0, poll_seconds: float = 12.0,
                 clock=time.time, sleep=asyncio.sleep, unpublished: Collection[str] | None = None,
-                payout_tiers: Sequence[tuple[int, float]] = (), announce_lead_seconds: float = 0.0) -> dict:
-    """``payout_tiers``: the collector's fraction of the unpaid share by block
+                payout_tiers: Sequence[tuple[int, float]] = (), announce_lead_seconds: float = 0.0,
+                unattended: bool = False) -> dict:
+    """``unattended``: a pass with no person to confirm its plan. Allowed only
+    for a payer whose proxy has a delay of PAYER_DELAY_BLOCKS or more: what it
+    plans is announced, never paid, and stands a day on the chain, where the
+    collector's coldkey can reject it, before a later pass executes it. The
+    plan's total and digest are recorded as confirmed by the pass itself.
+
+    ``payout_tiers``: the collector's fraction of the unpaid share by block
     (``constants.PAYOUT_TIERS``), for the delay a payer must have.
     ``announce_lead_seconds``: how long before they are due a payer whose
     proxy has a delay announces obligations, so that they are executed when
@@ -1866,6 +1873,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         raise PayoutError(f"announce_lead_seconds must be a number of seconds >= 0, got {announce_lead_seconds!r}")
     if lead and not config.payer_delay:
         raise PayoutError("obligations are announced ahead only by a payer whose proxy has a delay")
+    if unattended and (not execute or config.payer is None or config.payer_delay < PAYER_DELAY_BLOCKS
+                       or confirm_rao is not None or confirm_plan is not None):
+        raise PayoutError(f"an unattended pass executes, through a payer whose proxy has a delay of at least "
+                          f"{PAYER_DELAY_BLOCKS} blocks, with no confirmation of its own")
     if execute:
         if signer is None:
             raise PayoutError("executing a pass needs a signer")
@@ -1883,7 +1894,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                      "pass_day": pass_day.isoformat(), "pass_at": at, "as_of": float(now), **config.to_dict(),
                      "terms": terms_dict(terms), "announce_lead_seconds": lead, "collector_rails": rails,
                      "unreported": [_row_receipt(b) for b in journal.unreported()],
-                     "recovered": [], "announced": [], "batches": [], "stopped": None}
+                     "recovered": [], "announced": [], "batches": [], "stopped": None,
+                     "unattended": bool(unattended)}
 
     # 1. What is not known yet, from the chain; then the journal against the chain; then the collector.
     # A journal kept for another collector or signing account is settled on nothing: this pass reads another
@@ -2087,7 +2099,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     if receipt["stopped"] is not None:
         return _close(receipt, await stake_after(chain))
     planned = receipt["planned"]["rao"]
-    if planned and (confirm_rao != planned or confirm_plan != digest):
+    if planned and unattended:
+        # No person reads this plan before it is announced: the day on the chain is when it is read.
+        receipt["confirmed_rao"], receipt["confirmed_plan"] = planned, digest
+    elif planned and (confirm_rao != planned or confirm_plan != digest):
         receipt["stopped"] = (f"this pass would pay {planned} rao ({planned / RAO_PER_ALPHA:.9f} alpha) in "
                               f"{len(transfers)} transfer(s), plan {digest}: confirm both with --confirm-rao "
                               f"{planned} --confirm-plan {digest}")

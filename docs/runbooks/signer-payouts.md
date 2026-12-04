@@ -212,3 +212,15 @@ the next pass settles it as such.
   The transfers are the announced ones; the payer's journal then finds its
   announcement gone and waits on a person.
 - A surplus burn is not a payer's call: the collector's coldkey signs it.
+
+## Unattended passes (timer)
+
+Once the payer's proxy (`Transfer`, delay 7,200 blocks) is on the collector's coldkey and the service has its ceilings, no person runs a pass. `docker/payout-pass.timer` starts `docker/payout-pass.service` every hour at :05 UTC (`Persistent=true`: a run missed while the host was down runs at boot). Each run, `scripts/payout_pass.py`:
+
+1. publishes earlier receipts not public yet (`reliquary ledger publish --execute`); a pass would refuse to run otherwise;
+2. runs `reliquary ledger pay --execute --unattended --signing-service`: what is due at the day's pass (J+2 12:00 UTC) is announced once, and every batch whose 7,200 blocks have passed is executed by the first run after it (J+3, a few minutes after 12:00, or the next hour);
+3. publishes the receipt it just wrote, whatever the outcome.
+
+`--unattended` is refused without the signing service and a delay of 7,200 blocks or more, and with `--confirm-*`. The receipt records `unattended: true` and the plan as confirmed by the pass itself: the day each announcement stands on the chain, with its transfers in the public receipt, is when it is read, and the collector's coldkey can reject it. A run that finds the lock held does nothing. Exit 3 (the pass stopped: its receipt says why) and 1 (publishing failed) fail the unit, which is what to watch.
+
+Settings: `docker/.env.example.payout-pass` → `/etc/reliquary/payout-pass.env` (no secret in it). Install: copy the two units to `/etc/systemd/system/`, then `systemctl enable --now payout-pass.timer`.

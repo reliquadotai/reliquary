@@ -406,6 +406,11 @@ def pay_command(
                                               "not in a wallet here. It signs announced batches only, within "
                                               "its own ceilings"),
     wait_seconds: float = typer.Option(600.0, "--wait-seconds", help="how long to wait for a batch to be final"),
+    unattended: bool = typer.Option(False, "--unattended",
+                                    help="with --execute and --signing-service, for a payer whose proxy has a "
+                                         "delay of 7200 blocks or more: no --confirm-rao or --confirm-plan. What "
+                                         "the pass plans is announced, stands a day on the chain, and is paid by "
+                                         "a later pass; the receipt records it as confirmed by the pass itself"),
 ) -> None:
     """Pay the obligations due at a pass from the collector's stake (transfer_stake), each once.
 
@@ -461,6 +466,15 @@ def pay_command(
                                      "--payer the payer's), or --signing-service")
     elif signing_service:
         raise typer.BadParameter("--signing-service goes with --execute")
+    if unattended:
+        from reliquary.ledger.payout import PAYER_DELAY_BLOCKS
+
+        if not (execute and signing_service) or payer_delay < PAYER_DELAY_BLOCKS:
+            raise typer.BadParameter(f"--unattended goes with --execute and --signing-service, for a payer whose "
+                                     f"proxy has a delay of at least {PAYER_DELAY_BLOCKS} blocks (--payer-delay)")
+        if confirm_rao is not None or confirm_plan is not None:
+            raise typer.BadParameter("--unattended confirms nothing by hand: leave out --confirm-rao and "
+                                     "--confirm-plan")
     if payer is not None and payer in (collector_coldkey, collector_hotkey):
         raise typer.BadParameter("--payer is an account other than the collector's: leave it out when the "
                                  "collector's coldkey signs")
@@ -490,7 +504,7 @@ def pay_command(
         reserve_rao=math.floor(reserve * RAO_PER_ALPHA),
         min_transfer_rao=None if min_transfer is None else math.floor(min_transfer * RAO_PER_ALPHA),
         assume_collector=assume_collector, execute=execute, wallet_name=wallet_name, wallet_path=wallet_path,
-        wait_seconds=wait_seconds, signing_service=signing_service))
+        wait_seconds=wait_seconds, signing_service=signing_service, unattended=unattended))
     typer.echo(render_payout(receipt))
     typer.echo(f"receipt: {path}")
     if receipt.get("stopped"):
@@ -504,7 +518,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                          wallet_name: str | None, wallet_path: str | None, wait_seconds: float,
                          confirm_rao: int | None = None, confirm_plan: str | None = None,
                          as_of_supplied: bool = False, payer: str | None = None, payer_delay: int = 0,
-                         announce_lead_seconds: float = 0.0, signing_service: bool = False):
+                         announce_lead_seconds: float = 0.0, signing_service: bool = False,
+                         unattended: bool = False):
     """Build the ledger (read-only), then run one pass; returns (receipt, receipt path).
 
     Collector-rail tasks are read whole (what is still owed never leaves view); other tasks over the last
@@ -563,7 +578,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                                      pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished,
-                                     payout_tiers=PAYOUT_TIERS, announce_lead_seconds=announce_lead_seconds)
+                                     payout_tiers=PAYOUT_TIERS, announce_lead_seconds=announce_lead_seconds,
+                                     unattended=unattended)
         except (Exception, asyncio.CancelledError) as exc:
             # Whatever the journal settled before the error goes in a receipt now, marked incomplete.
             if execute:

@@ -1,0 +1,14 @@
+# Every hour at :05 UTC. The ledger, not the clock, decides what is due: the day's pass announces
+# what is due at J+2 12:00 UTC once, and each batch is executed by the first run after its delay.
+# Persistent: a run missed while the host was down runs at boot.
+[Unit]
+Description=Hourly Reliquary collector payout pass
+
+[Timer]
+OnCalendar=*-*-* *:05:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=payout-pass.service
+
+[Install]
+WantedBy=timers.target

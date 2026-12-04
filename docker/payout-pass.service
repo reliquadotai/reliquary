@@ -1,0 +1,19 @@
+# One unattended collector payout pass (scripts/payout_pass.py): publish, pay, publish.
+# Started every hour by payout-pass.timer; never by hand in the recurring path.
+[Unit]
+Description=Reliquary collector payout pass (unattended)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=reliquary-payout-pass
+EnvironmentFile=/etc/reliquary/payout-pass.env
+ExecStart=/usr/bin/python3 /opt/reliquary-payout-pass/scripts/payout_pass.py
+# A pass waits up to 10 minutes for a batch to be final, per batch.
+TimeoutStartSec=3h
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/reliquary-payout-pass
