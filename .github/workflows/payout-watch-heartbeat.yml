@@ -1,0 +1,48 @@
+name: Payout watch heartbeat
+
+# Says when the payout announcement watch (payout-watch.yml) has not run for three hours: a watch
+# that does not run says nothing. Same issue, same token, no secret (scripts/payout_watch_heartbeat.py).
+# Off, like the watch, until its repository variables are set.
+
+on:
+  schedule:
+    - cron: "53 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+
+concurrency:
+  group: payout-watch-heartbeat
+  cancel-in-progress: false
+
+jobs:
+  heartbeat:
+    if: ${{ vars.PAYOUT_WATCH_PAYER != '' && vars.PAYOUT_WATCH_RECEIPTS_URL != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: When did the watch last run
+        id: heartbeat
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set +e
+          gh run list --workflow payout-watch.yml --limit 20 --json createdAt,status,conclusion,databaseId \
+            | python3 scripts/payout_watch_heartbeat.py "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > watch.json
+          code=${PIPESTATUS[1]}
+          cat watch.json
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+      # Only when something is wrong: a heartbeat never clears the watch's own alerts.
+      - name: Report
+        if: ${{ always() && steps.heartbeat.outputs.code != '0' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: >-
+          python3 scripts/payout_watch_report.py watch.json "${{ steps.heartbeat.outputs.code }}"
+          "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

@@ -29,8 +29,9 @@ def _digest(watch: dict) -> str:
 
 def body(watch: dict, code: int, run_url: str) -> str:
     what = TITLES.get(code, f"exit {code}")
-    lines = [f"**{what}** at finalized block {watch.get('head')} ({watch.get('announcements', 0)} announcement(s) "
-             f"standing, {watch.get('open_alpha', 0)} alpha open and published). [The run]({run_url}).", ""]
+    at = f" at finalized block {watch['head']}" if watch.get("head") is not None else ""
+    lines = [f"**{what}**{at} ({watch.get('announcements', 0)} announcement(s) standing, "
+             f"{watch.get('open_alpha', 0)} alpha open and published). [The run]({run_url}).", ""]
     lines += [f"- cannot read: {line}" for line in watch.get("unread", [])]
     lines += [f"- {line}" for line in watch.get("alerts", [])]
     if code == 1:
@@ -51,7 +52,8 @@ def plan(watch: dict, code: int, run_url: str, issue: dict | None) -> list[tuple
         return []
     text = body(watch, code, run_url)
     if issue is None:
-        title = f"Payout watch: {TITLES.get(code, f'exit {code}')} at block {watch.get('head')}"
+        at = f" at block {watch['head']}" if watch.get("head") is not None else ""
+        title = f"Payout watch: {TITLES.get(code, f'exit {code}')}{at}"
         return [("create", title, text)]
     # Said already, in the issue's last word: the run still fails, nothing is repeated.
     comments = issue.get("comments") or []

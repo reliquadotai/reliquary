@@ -193,7 +193,7 @@ An alert is:
 
 - It checks that what is announced is what is published, not that the published plan is right: the obligations, rates and miners behind a batch are the J+2 rules', checked by whoever recomputes them from the public archives.
 - It reads one node. A node that hides an announcement hides it from the watch.
-- It runs when GitHub runs it. A schedule can be late by minutes, sometimes more; a watch that does not run says nothing, and nothing alerts on its silence. The delay leaves about 23 runs before an announcement can be executed.
+- It runs when GitHub runs it. A schedule can be late by minutes, sometimes more; the delay leaves about 23 runs before an announcement can be executed. A second workflow, `.github/workflows/payout-watch-heartbeat.yml` (`scripts/payout_watch_heartbeat.py`), reports in the same issue when the watch has not finished a run for three hours: disabled by hand, stopped by GitHub, or stuck. When GitHub Actions does not run at all, both are silent. Proposed, not built: the payer's pass would refuse to announce when the watch's last run, read from GitHub's public API with no token, is older than a few hours; that way, no watch means no new announcement.
 - It does not watch the collector's coldkey itself: a transfer or a burn signed with it directly, or a change of its proxies between two runs that is undone before the next.
 - It does not watch the payer's TAO, nor the signing service's ceilings.
 - It lives in this repository: whoever can change the payer's code can change the watch.
