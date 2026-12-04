@@ -93,8 +93,8 @@ def test_an_observation_is_the_succeeded_observed_step_with_its_time_and_what_it
     run = _run(41, event="workflow_dispatch", run_attempt=2)
     assert wp.observation(run, _jobs()) == {
         "at": NOW - 660, "at_utc": wp._utc(NOW - 660), "collector": COLLECTOR, "payer": PAYER, "block": 9_650_000,
-        "run_id": 41, "run_attempt": 2, "event": "workflow_dispatch", "head_sha": "ab" * 20,
-        "run_url": "https://github.com/reliquadotai/reliquary/actions/runs/41"}
+        "run_id": 41, "run_attempt": 2, "event": "workflow_dispatch", "run_created_at": run["created_at"],
+        "head_sha": "ab" * 20, "run_url": "https://github.com/reliquadotai/reliquary/actions/runs/41"}
     # The watch that knows no payer yet says so: no payer was watched.
     assert wp.observation(run, _jobs(name=_name(payer=None)))["payer"] is None
 
@@ -157,18 +157,41 @@ def test_a_run_that_ended_later_does_not_hide_a_younger_observation_of_a_run_tha
     assert (seen["run_id"], seen["at"]) == (1, NOW - 330) and asked == [2, 1]
 
 
-def test_a_run_that_ended_before_the_window_is_not_read():
-    runs = [_run(1, ended=NOW - 3 * HOUR - 1), _run(2, ended=NOW - 3 * HOUR)]
-    jobs_of, asked = _reader({1: _jobs(at=NOW - 3 * HOUR - 60), 2: _jobs(at=NOW - 3 * HOUR - 30)})
+def test_a_run_created_before_the_window_is_not_read():
+    # Created one second before the window, and at its first second: both ended inside it.
+    runs = [_run(1, created_at=wp._utc(NOW - 3 * HOUR - 1), ended=NOW - 3 * HOUR + 200),
+            _run(2, created_at=wp._utc(NOW - 3 * HOUR), ended=NOW - 3 * HOUR + 100)]
+    jobs_of, asked = _reader({1: _jobs(at=NOW - 3 * HOUR + 180), 2: _jobs(at=NOW - 3 * HOUR + 90)})
     assert wp.newest_observation(runs, jobs_of, since=NOW - 3 * HOUR)["run_id"] == 2 and asked == [2]
     assert wp.newest_observation(runs[:1], jobs_of, since=NOW - 3 * HOUR) is None and asked == [2]
 
 
-def test_an_old_run_that_was_run_again_counts_for_when_it_then_ended():
+def test_an_old_run_that_was_run_again_now_is_no_observation_and_is_not_read():
+    # GitHub keeps a run's creation time and its commit when it is run again: what observes five minutes ago
+    # is the watch of the commit main had forty hours ago, with today's variables.
     again = _run(1, ended=NOW - 300, created_at=wp._utc(NOW - 40 * HOUR), run_attempt=2)
+    jobs_of, asked = _reader({1: _jobs(at=NOW - 330), 2: _jobs(at=NOW - 2000)})
+    assert wp.newest_observation([again], jobs_of, since=NOW - 3 * HOUR) is None and asked == []
+    # It hides nothing either: an older observation of a run of the window is the newest one.
+    seen = wp.newest_observation([_run(2, ended=NOW - 1900), again], jobs_of, since=NOW - 3 * HOUR)
+    assert (seen["run_id"], seen["at"]) == (2, NOW - 2000) and asked == [2]
+
+
+def test_a_run_of_the_window_that_was_run_again_counts_for_its_last_attempt():
+    again = _run(1, ended=NOW - 300, created_at=wp._utc(NOW - 2 * HOUR), run_attempt=2)
     jobs_of, asked = _reader({1: _jobs(at=NOW - 330), 2: _jobs(at=NOW - 2000)})
     seen = wp.newest_observation([_run(2, ended=NOW - 1900), again], jobs_of, since=NOW - 3 * HOUR)
     assert (seen["run_id"], seen["run_attempt"], seen["at"]) == (1, 2, NOW - 330) and asked == [1]
+    assert seen["run_created_at"] == wp._utc(NOW - 2 * HOUR)
+
+
+@pytest.mark.parametrize("created", [None, "yesterday", "2026-12-05T10:00:00", 0, ""])
+def test_a_run_with_no_creation_time_that_reads_as_one_is_never_read(created):
+    jobs_of, asked = _reader({1: _jobs(at=NOW - 330)})
+    run = _run(1, ended=NOW - 300, created_at=created)
+    assert wp.newest_observation([run], jobs_of, since=NOW - 3 * HOUR) is None and asked == []
+    del run["created_at"]
+    assert wp.newest_observation([run], jobs_of, since=NOW - 3 * HOUR) is None and asked == []
 
 
 def test_runs_that_do_not_count_and_runs_with_no_end_are_never_read():
@@ -215,9 +238,9 @@ def test_a_recent_observation_of_the_passs_collector_and_payer_lets_it_announce(
     (_reading(error="HTTP 502 Bad Gateway"),
      "the announcement watch's runs could not be read on GitHub: HTTP 502 Bad Gateway"),
     ({"read_at": NOW, "observation": None, "error": None},
-     "no run of the announcement watch on main observed the chain completely and wrote its report in the last 3 "
-     "hours"),
-    ({}, "no run of the announcement watch on main observed"),
+     "no run of the announcement watch created on main in the last 3 hours observed the chain completely and "
+     "wrote its report"),
+    ({}, "no run of the announcement watch created on main in the last 3 hours observed"),
     (_reading(age=3 * HOUR), "3.00 hours ago, not less than 3 hours"),
     (_reading(age=26 * HOUR), "26.00 hours ago, not less than 3 hours"),
     (_reading(age=-301.0), "301 s after this pass's clock"),

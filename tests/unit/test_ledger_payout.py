@@ -4813,8 +4813,8 @@ _UNWATCHED = {
     "not read": (lambda config: None, "the announcement watch's last observation was not read"),
     "unreadable": (_unread, "could not be read on GitHub: HTTP 403 rate limit exceeded"),
     "no observation": (lambda config: {**_watching(config), "observation": None},
-                       "no run of the announcement watch on main observed the chain completely and wrote its "
-                       "report in the last 3 hours"),
+                       "no run of the announcement watch created on main in the last 3 hours observed the "
+                       "chain completely and wrote its report"),
     "three hours old": (lambda config: _watching(config, age=3 * 3600.0), "3.00 hours ago, not less than 3 hours"),
     "another payer": (lambda config: _watching(config, payer="5AnotherPayer"),
                       "payer 5AnotherPayer, not this pass's collector 5Collector and payer 5Payer"),

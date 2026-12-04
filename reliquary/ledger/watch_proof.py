@@ -20,7 +20,11 @@ The observation is read on GitHub's public API, with no token (``read``):
   (``scripts/payout_watch_heartbeat.py``): in one list, twenty runs of other events would fill the
   page before the filter here, and push an observation out of it. Every list must be read: with one
   missing, the newest observation is not known;
-- the steps of each run's last attempt, so a run that was run again counts for what it then observed;
+- only runs created inside the window. GitHub keeps a run's creation time and its commit through
+  every attempt: a run created before the window and run again now runs the watch of the commit
+  ``main`` had then, with today's variables, and never counts;
+- the steps of each run's last attempt, so a run of the window that was run again counts for what
+  it then observed;
 - the observation's time is when its step ended.
 
 What cannot be read is no observation: the pass then announces nothing.
@@ -109,17 +113,23 @@ def observation(run: Mapping, jobs: Sequence[Mapping]) -> dict | None:
                 found = {"at": at, "at_utc": _utc(at), "collector": named["collector"],
                          "payer": None if payer == "none" else payer, "block": int(named["block"]),
                          "run_id": run["id"], "run_attempt": run.get("run_attempt"), "event": run.get("event"),
-                         "head_sha": run.get("head_sha"), "run_url": run.get("html_url")}
+                         "run_created_at": run.get("created_at"), "head_sha": run.get("head_sha"),
+                         "run_url": run.get("html_url")}
     return found
 
 
 def newest_observation(runs: Sequence[Mapping], jobs_of: Callable[[int], Sequence[Mapping]], *,
                        since: float) -> dict | None:
-    """The newest observation among the runs that count and ended at ``since`` or later; None: none
-    of them observed. A run that ended earlier holds no step that young: its steps are not read."""
+    """The newest observation among the runs that count and were created at ``since`` or later;
+    None: none of them observed. A run created earlier is not read, whenever it ended: run again
+    since, it kept its creation time and its commit, and what observed is the watch ``main`` had
+    before the window. A run with no creation time, or none that reads as a time, is not read
+    either."""
     ended = {run["id"]: _instant(run.get("updated_at")) for run in runs if counted(run)}
+    created = {run["id"]: _instant(run.get("created_at")) for run in runs if counted(run)}
     recent = sorted((run for run in runs if counted(run) and ended[run["id"]] is not None
-                     and ended[run["id"]] >= since), key=lambda run: ended[run["id"]], reverse=True)
+                     and created[run["id"]] is not None and created[run["id"]] >= since),
+                    key=lambda run: ended[run["id"]], reverse=True)
     newest = None
     for run in recent:
         if newest is not None and ended[run["id"]] <= newest["at"]:
@@ -142,8 +152,8 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
         return f"the announcement watch's runs could not be read on GitHub: {reading['error']}"
     seen = reading.get("observation")
     if not seen:
-        return (f"no run of the announcement watch on {BRANCH} observed the chain completely and wrote its "
-                f"report in the last {hours}")
+        return (f"no run of the announcement watch created on {BRANCH} in the last {hours} observed the chain "
+                "completely and wrote its report")
     said = f"observed at {seen['at_utc']} (block {seen['block']}, run {seen['run_id']})"
     if seen["collector"] != collector_coldkey or seen["payer"] != payer or payer is None:
         return (f"the announcement watch last {said} collector {seen['collector']} and payer "
