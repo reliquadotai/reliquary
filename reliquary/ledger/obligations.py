@@ -369,17 +369,40 @@ def unit_type_of(document: Mapping) -> str:
     return UNIT_PERIOD_SHARE
 
 
+def settled_under(document: Mapping, ceiling: Ceiling) -> bool:
+    """Whether an archive records the prices of ``ceiling``: its output price, and its input price.
+
+    An archive records an input price only when its period priced prompt tokens. Under a fixed ceiling
+    that is every period, so an archive with none and a ceiling that declares one do not match, nor
+    the reverse. A job priced by auction never prices them (``corpus_period_settlement``): under an
+    auction's ceiling an archive that records none matches whatever input price the ceiling declares;
+    one that records an input price must still record the ceiling's."""
+    try:
+        price = _optional_float(document.get("max_price_per_token"))
+        paid_input = _optional_float(document.get("max_price_input_per_token"))
+    except (TypeError, ValueError):
+        return False
+    if price is None or ceiling.max_price_pool_share_per_token != price:
+        return False
+    declared_input = ceiling.max_price_input_pool_share_per_token
+    if paid_input is None:
+        return declared_input is None or ceiling.pricing == PRICING_AUCTION
+    return declared_input is not None and declared_input == paid_input
+
+
 def valued_under(document: Mapping, ceilings: Sequence[Ceiling],
                  policy: RatePolicy) -> tuple[float | None, str, Ceiling | None]:
     """The miner alpha per period an archive's shares convert at, where it came from, and the
-    ceiling it is the rate of (None for a rate given or read on the chain, and for no rate)."""
+    ceiling it is the rate of (None for a rate given or read on the chain, and for no rate). A
+    frozen rate is the rate of a ceiling whose prices the archive records, both of them
+    (``settled_under``): an archive at a ceiling's output price and another input price was not
+    settled under it, and is unvalued unless a fallback is allowed."""
     if policy.mode == RATE_FIXED:
         return float(policy.alpha_per_period), RATE_FIXED, None
     if policy.mode == RATE_CHAIN:
         return float(policy.alpha_per_period), RATE_CHAIN, None
-    price = document.get("max_price_per_token")
-    if price is not None and unit_type_of(document) != UNIT_RL_ROLLOUTS:
-        same = [c for c in ceilings if c.max_price_pool_share_per_token == float(price)]
+    if document.get("max_price_per_token") is not None and unit_type_of(document) != UNIT_RL_ROLLOUTS:
+        same = [c for c in ceilings if settled_under(document, c)]
         if same:
             ceiling = _latest(same)
             return float(ceiling.miner_alpha_per_period), RATE_FROZEN, ceiling
@@ -542,7 +565,8 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
         rate, source, ceiling = valued_under(doc, ceilings.get(task, ()), rates)
         if rate is None:
             anomalies.append({"kind": "unvalued", **where, "pool_share": float(sum(paid.values(), Fraction(0))),
-                              "detail": "no ceiling matches its price, and no fallback was allowed"})
+                              "detail": "no ceiling matches its prices (output and input), and no fallback was "
+                                        "allowed"})
             continue
         if source not in (RATE_FROZEN, RATE_FIXED) and rates.mode == RATE_FROZEN:
             anomalies.append({"kind": "valued_by_fallback", **where, "rate_source": source})
@@ -765,6 +789,7 @@ __all__ = [
     "pay_instant",
     "pending_from_archives",
     "resolve_rate",
+    "settled_under",
     "state_at",
     "unit_type_of",
     "utc_day",

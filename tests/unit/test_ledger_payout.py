@@ -270,6 +270,33 @@ def test_a_receipt_says_what_each_planned_obligation_is_valued_under(tmp_path):
     assert len(planned) == 2 and receipt["valued_under"][0]["price_ceiling"]["miner_alpha_per_period"] == E
 
 
+def test_a_receipt_values_under_the_frozen_ceiling_only_an_archive_that_records_its_two_prices(tmp_path):
+    input_price = 2.5e-9
+    ceiling = ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8,
+                         max_price_input_pool_share_per_token=input_price, pricing=ob.PRICING_FIXED)
+
+    def ref(work, rewards, recorded):
+        doc = {"task_id": PAID, "job_id": PAID, "work_period": work, "rewards_by_hotkey": rewards, "cap": 0.5,
+               "budget": 0.5, "max_price_per_token": 1e-8, "max_price_input_per_token": recorded,
+               "input_tokens": 10**6, "tokens": 10**6}
+        return ob.ArchiveRef(task_id=PAID, work_period=work, entry_period=work + 1, document=doc,
+                             settled_at=cp.period_end(work) + 600)
+
+    # Two periods of one order at the same output price. The second records another input price: it was not
+    # settled under the ceiling the registry froze.
+    ledger = ob.build_ledger([ref(WORK, {"5A": 0.01}, input_price), ref(WORK - 1, {"5B": 0.02}, input_price * 2)],
+                             ceilings={PAID: [ceiling]})
+    assert [(a["kind"], a["work_period"]) for a in ledger.anomalies] == [("unvalued", WORK - 1)]
+    journal = po.Journal(tmp_path / "payout.sqlite", read_only=True)
+    receipt = _pass(ledger.obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS), execute=False)
+    journal.close()
+    # The receipt plans, and values under that ceiling, the first period only.
+    (line,) = receipt["valued_under"]
+    assert (line["obligations"], line["rao"], line["price_ceiling"]) == (1, ob.amount_rao(0.01, E), ceiling.to_dict())
+    assert [t["coldkey"] for t in receipt["planned_transfers"]] == ["5ColdA"]
+    assert receipt["planned"]["rao"] == ob.amount_rao(0.01, E)
+
+
 def test_valued_under_has_one_line_per_order_and_ceiling_and_every_planned_obligation_once():
     older = ob.Ceiling(miner_alpha_per_period=140.0, max_price_pool_share_per_token=2e-8, set_at=1.0)
     newer = ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8, set_at=2.0)
