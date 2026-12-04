@@ -1820,10 +1820,49 @@ class DelayChain(ProxyChain):
         self.delay = delay
         self.proxies = [{"delegate": PAYER, "proxy_type": "Transfer", "delay": delay}]
         self.announcements = []
+        self.left = []          # (an announcement another account took off the chain, the block it left in)
+        self.elsewhere = {}     # block: the extrinsics of other accounts in it, as extrinsics_holding lists them
         self.on_announce = self.on_execute = "include"
 
     async def payer_announcements(self, block):
-        return [dict(a) for a in self.announcements]
+        return [dict(a) for a in self.announcements] + [dict(a) for a, at in self.left if a["height"] <= block < at]
+
+    async def extrinsics_holding(self, block, needles):
+        self.calls.append(f"extrinsics_holding {block}")
+        if self.unreadable_blocks:
+            raise po.ChainReadError(f"block {block} could not be fetched")
+        wanted = [bytes.fromhex(needle[2:]) for needle in needles]
+        return [x for x in self.elsewhere.get(block, [])
+                if any(needle in bytes.fromhex(x["bytes"][2:]) for needle in wanted)]
+
+    def by_another(self, batch, *, call=po.CALL_EXECUTE, signer="5Stranger", events=None, tail=b"", moved=True,
+                   carries=None):
+        """Another account's extrinsic takes the batch's announcement off the chain, in a block of its own:
+        by default a plain execution of it, which makes its transfers. Returns that extrinsic's hash.
+        ``carries``: "call" or "call_hash", what its bytes hold (an execution holds the call, a rejection or
+        a removal its hash)."""
+        (standing,) = [a for a in self.announcements if a["call_hash"] == batch["call_hash"]]
+        self.head += 4
+        self.announcements.remove(standing)
+        self.left.append((standing, self.head))
+        carried = batch[carries or ("call" if call == po.CALL_EXECUTE or tail else "call_hash")]
+        raw = b"\x84 signed by another " + bytes.fromhex(carried[2:]) + tail
+        if events is None:
+            events = [{"module": "SubtensorModule", "event": "StakeTransferred",
+                       "attributes": [COLLECTOR, t["coldkey"], COLLECTOR_HOT, 81, 81, t["amount_rao"]]}
+                      for t in batch["transfers"]] + [_executed({"Ok": ()}), _SUCCESS]
+        else:
+            moved = False
+        if moved:
+            self.stake -= sum(t["amount_rao"] for t in batch["transfers"])
+        digest = "0x" + hashlib.sha256(raw).hexdigest()
+        self.elsewhere.setdefault(self.head, []).append({
+            "extrinsic_hash": digest, "signer": signer, "call": call, "bytes": "0x" + raw.hex(),
+            "inclusion": po.Inclusion(block_number=self.head, block_hash=f"0x{self.head:064x}",
+                                      success=None if not events else events[-1] is _SUCCESS,
+                                      events=tuple(events))})
+        self.head += 4
+        return digest
 
     def _include(self, signed, events, *, moved=0):
         self.head += 3
@@ -1990,6 +2029,70 @@ def test_a_pass_names_each_batch_to_a_signer_that_keeps_its_own_record(payer_jou
     chain.head += DAY_BLOCKS
     assert _delay_pass(obligations, payer_journal, chain, signer=signer)["batches"][0]["state"] == po.BATCH_FINALIZED
     assert len(signer.labels) == 1
+
+
+def test_an_unattended_pass_announces_a_plan_under_its_ceiling_with_no_person(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    owed = sum(o.amount_rao for o in obligations)
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    first = _delay_pass(obligations, payer_journal, chain, confirm=None, plan=None, auto_confirm_rao=owed)
+    (batch,) = first["batches"]
+    assert first["stopped"] is None and batch["state"] == po.BATCH_ANNOUNCED
+    # The receipt says a rule confirmed the plan, which rule, and that no person gave figures.
+    assert (first["confirmed_by"], first["auto_confirm_rao"], first["confirmed_rao"], first["confirmed_plan"]) == (
+        "rule", owed, None, None)
+    assert first["planned"]["rao"] == owed and _sent(chain) == [("announce", 0)]
+    from reliquary.ledger.cli import render_payout
+
+    assert (f"confirmed by rule, no person: an unattended pass announces up to {owed / 10**9:.9f} alpha"
+            in render_payout(first))
+    # The next day's pass executes it, as any pass does: an execution was confirmed when it was announced.
+    chain.head += DAY_BLOCKS
+    paid = _delay_pass(obligations, payer_journal, chain, confirm=None, plan=None, auto_confirm_rao=0)
+    assert paid["stopped"] is None and paid["batches"][0]["state"] == po.BATCH_FINALIZED
+    assert paid["paid"]["rao"] == owed and paid["confirmed_by"] is None and paid["planned"]["rao"] == 0
+    assert _sent(chain) == [("announce", 0), ("execute", 1)]
+
+
+def test_an_unattended_pass_stops_on_a_plan_above_its_ceiling_and_announces_nothing(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    owed = sum(o.amount_rao for o in obligations)
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    stopped = _delay_pass(obligations, payer_journal, chain, confirm=None, plan=None, auto_confirm_rao=owed - 1)
+    assert f"more than the {owed - 1} rao" in stopped["stopped"] and "Nothing is announced" in stopped["stopped"]
+    # The message gives a person what a confirmation needs.
+    assert f"--confirm-rao {owed} --confirm-plan {stopped['plan_digest']}" in stopped["stopped"]
+    assert stopped["batches"] == [] and stopped["confirmed_by"] is None and chain.submitted == []
+    assert payer_journal.batches() == [] and payer_journal.in_flight_rao() == 0
+    # A person then confirms the same plan, and the receipt says so.
+    confirmed = _delay_pass(obligations, payer_journal, chain)
+    assert confirmed["stopped"] is None and confirmed["confirmed_by"] == "person"
+    assert confirmed["auto_confirm_rao"] is None and _sent(chain) == [("announce", 0)]
+
+
+@pytest.mark.parametrize("config, extra, message", [
+    # No payer, or a payer with no delay or a short one: an unattended pass never pays at once.
+    ({}, {}, "needs a payer whose proxy has a delay"),
+    ({"payer": PAYER, "payer_delay": 0}, {}, "needs a payer whose proxy has a delay"),
+    ({"payer": PAYER, "payer_delay": DAY_BLOCKS - 1}, {}, "needs a payer whose proxy has a delay"),
+    ({"payer": PAYER, "payer_delay": DAY_BLOCKS}, {"confirm_rao": 1}, "by a person or by its ceiling, not both"),
+    ({"payer": PAYER, "payer_delay": DAY_BLOCKS}, {"confirm_plan": "ab"}, "by a person or by its ceiling, not both"),
+])
+def test_an_unattended_pass_is_refused_without_a_full_delay_or_with_a_persons_figures(payer_journal, config,
+                                                                                    extra, message):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    with pytest.raises(po.PayoutError, match=message):
+        asyncio.run(po.run_pass(
+            _ledger({PAID: {"5A": 0.01}}), journal=payer_journal, chain=chain, config=_config(**config),
+            collector_tasks=(PAID,), pass_day=PASS_DAY, terms=TERMS, now=NOW, execute=True,
+            signer=FakeDelaySigner(), auto_confirm_rao=10**12, **extra))
+    for bad in (-1, 1.5, True):
+        with pytest.raises(po.PayoutError, match="a number of rao >= 0"):
+            asyncio.run(po.run_pass(
+                _ledger({PAID: {"5A": 0.01}}), journal=payer_journal, chain=chain,
+                config=_config(payer=PAYER, payer_delay=DAY_BLOCKS), collector_tasks=(PAID,), pass_day=PASS_DAY,
+                terms=TERMS, now=NOW, execute=True, signer=FakeDelaySigner(), auto_confirm_rao=bad))
+    assert chain.submitted == []
 
 
 def test_a_dry_run_shows_what_an_execution_would_do_with_an_announced_batch_and_sends_nothing(payer_journal):
@@ -2605,7 +2708,9 @@ def test_an_announcement_rejected_while_a_pass_waits_for_it_is_read_gone(payer_j
     chain.payer_announcements = rejected_meanwhile
     receipt = _delay_pass(obligations, payer_journal, chain)
     assert "neither executed nor removed it" in receipt["stopped"] and _sent(chain) == [("announce", 0)]
-    assert payer_journal.batches()[0]["state"] == po.BATCH_UNKNOWN and reads[-1] >= standing["height"] + DAY_BLOCKS
+    assert payer_journal.batches()[0]["state"] == po.BATCH_UNKNOWN and max(reads) >= standing["height"] + DAY_BLOCKS
+    # What took it off the chain is then looked for from the block it was announced in.
+    assert reads[-1] == standing["height"]
 
 
 def test_a_pass_does_not_wait_for_the_delay_of_a_batch_that_is_not_due_yet(payer_journal):
@@ -2643,3 +2748,280 @@ def test_a_batch_stopped_at_its_announcement_is_neither_paid_nor_released_by_han
     payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="read gone: nothing was announced")
     assert set(_states(payer_journal, obligations).values()) == {ob.DUE} and _sent(chain) == [("announce", 0)]
     assert payer_journal.expected_nonce() == 1      # the nonce the other extrinsic took
+
+
+# -- an announcement another account took off the chain -------------------------------------------------------------
+#
+# Any account may execute an announcement once its delay has passed. A pass that finds one gone, though its
+# journal neither executed nor removed it, reads the block it left the chain in.
+
+_REVERTED = {"Err": {"Module": {"index": 7, "error": "0x09000000"}}}
+
+
+def test_an_announcement_another_account_executed_is_settled_from_the_chain_and_paid_once(payer_journal):
+    from reliquary.ledger import receipts
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain, {"5A": 0.01, "5B": 0.02})
+    (batch,) = payer_journal.batches()
+    theirs = chain.by_another(batch)
+    left = chain.left[0][1]
+    # A dry run says what an execution would settle, and writes nothing.
+    preview = _delay_pass(obligations, payer_journal, chain, execute=False)
+    assert preview["recovered"][0]["detail"].startswith("(would settle) ") and preview["stopped"] is None
+    assert payer_journal.batches()[0]["state"] == po.BATCH_ANNOUNCED
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert receipt["stopped"] is None and _sent(chain) == [("announce", 0)]     # the payer sends nothing more
+    (entry,) = receipt["recovered"]
+    assert (entry["state"], entry["extrinsic_hash"], entry["executed_by"]) == (po.BATCH_FINALIZED, theirs, "5Stranger")
+    assert entry["block_number"] == left and entry["fee_tao_rao"] is None and entry["nonce"] is None
+    assert "not by this journal" in entry["detail"] and "one per transfer" in entry["detail"]
+    assert [a["status"] for a in receipt["announced"]] == [po.ANNOUNCEMENT_GONE]
+    total = sum(t["amount_rao"] for t in batch["transfers"])
+    assert (receipt["paid"]["transfers"], receipt["paid"]["rao"]) == (2, total)
+    assert receipt["paid"]["fee_tao_rao"] == 125_000        # this journal paid its announcement, not the execution
+    # It was settled before anything was planned: nothing of it is in flight any more.
+    assert receipt["in_flight_rao"] == 0 and receipt["collector_stake_rao"] == 10**12 - total
+    (settled,) = payer_journal.batches()
+    assert (settled["state"], settled["gone_block"], settled["nonce"]) == (po.BATCH_FINALIZED, left, None)
+    assert set(_states(payer_journal, obligations).values()) == {ob.RECONCILED}
+    # The journal holds the other account's extrinsic as the one that paid, and none of the payer's nonces for it.
+    assert payer_journal.expected_nonce() == 1 and theirs in payer_journal.known_hashes()
+    assert receipts.paid_hashes(receipt) == [theirs]
+    again = _delay_pass(obligations, payer_journal, chain)
+    assert again["planned"]["transfers"] == 0 and again["stopped"] is None and again["recovered"] == []
+    assert _sent(chain) == [("announce", 0)] and chain.stake == 10**12 - total
+
+
+def test_an_execution_by_another_account_that_reverted_makes_its_obligations_due_again(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    chain.by_another(batch, events=[_executed(_REVERTED), _SUCCESS])
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    (entry,) = receipt["recovered"]
+    assert entry["state"] == po.BATCH_FAILED and "moved no stake" in entry["detail"] and receipt["stopped"] is None
+    # The announcement is consumed: the attempt counts, and the same pass announces the obligation again, alone.
+    rows = payer_journal.rows(o.obligation_id for o in obligations)
+    assert [row["attempts"] for row in rows.values()] == [1] and receipt["alone"] == ["5ColdA"]
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_ANNOUNCED]
+    assert _sent(chain) == [("announce", 0), ("announce", 1)] and chain.stake == 10**12
+    assert receipt["paid"]["transfers"] == 0
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+def test_a_rejection_by_the_collectors_coldkey_is_a_persons_no_and_nothing_is_announced_again(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    rejection = chain.by_another(batch, call=po.CALL_REJECT, signer=COLLECTOR, events=[_SUCCESS])
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert "neither executed nor removed it" in receipt["stopped"]
+    assert f"Proxy.reject_announcement signed by {COLLECTOR} (extrinsic {rejection})" in receipt["stopped"]
+    assert receipt["recovered"] == [] and _sent(chain) == [("announce", 0)] and chain.stake == 10**12
+    (held,) = payer_journal.batches()
+    assert (held["state"], held["gone_block"]) == (po.BATCH_UNKNOWN, chain.head)
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    assert "wait on a person" in _delay_pass(obligations, payer_journal, chain)["stopped"]
+    payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="rejected by the collector's coldkey")
+    assert set(_states(payer_journal, obligations).values()) == {ob.DUE}
+
+
+@pytest.mark.parametrize("taken, says", [
+    # The announced bytes inside another call: not the plain execution a pass settles on, even as its last
+    # bytes with the proxied call's event.
+    ({"call": "Utility.batch", "tail": b" and more calls"}, "none is a plain execution"),
+    ({"call": "Utility.batch", "carries": "call"}, "none is a plain execution"),
+    # A Proxy.proxy_announced whose bytes do not end with the announced call.
+    ({"tail": b"\x01"}, "none is a plain execution"),
+    # A plain execution whose events name two proxied results.
+    ({"events": [_executed({"Ok": ()}), _executed({"Ok": ()}), _SUCCESS]}, "do not say whether the proxied call paid"),
+    # A plain execution that says it failed, with stake moved.
+    ({"events": [{"module": "SubtensorModule", "event": "StakeTransferred",
+                  "attributes": [COLLECTOR, "5ColdA", COLLECTOR_HOT, 81, 81, 1]}, _executed(_REVERTED), _SUCCESS]},
+     "do not say whether the proxied call paid"),
+    # A Proxy.proxy_announced of it that the chain refused: it ran nothing.
+    ({"events": [_FAILED]}, "none is a plain execution"),
+    # A removal with the payer's key, outside this journal.
+    ({"call": po.CALL_REMOVE, "signer": PAYER, "events": [_SUCCESS]}, "Proxy.remove_announcement signed by"),
+    # A rejection that was itself refused took nothing off the chain.
+    ({"call": po.CALL_REJECT, "signer": COLLECTOR, "events": [_FAILED]}, "none is a plain execution"),
+])
+def test_anything_but_one_plain_execution_waits_on_a_person(payer_journal, taken, says):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    chain.by_another(batch, **taken)
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert "neither executed nor removed it" in receipt["stopped"] and says in receipt["stopped"]
+    assert receipt["recovered"] == [] and _sent(chain) == [("announce", 0)]
+    (held,) = payer_journal.batches()
+    assert held["state"] == po.BATCH_UNKNOWN and held["extrinsic_hash"] is None
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+def test_two_executions_or_none_in_the_block_it_left_in_wait_on_a_person(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    chain.by_another(batch)
+    left = chain.left[0][1]
+    chain.elsewhere[left] = chain.elsewhere[left] * 2
+    twice = _delay_pass(obligations, payer_journal, chain, execute=False)
+    assert "2 extrinsics executed its call" in twice["stopped"]
+    chain.elsewhere.clear()
+    nothing = _delay_pass(obligations, payer_journal, chain)
+    assert f"No extrinsic of block {left}" in nothing["stopped"]
+    assert payer_journal.batches()[0]["state"] == po.BATCH_UNKNOWN
+
+
+def test_an_execution_by_another_account_that_paid_other_destinations_stops_for_a_person(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    elsewhere = [{"module": "SubtensorModule", "event": "StakeTransferred",
+                  "attributes": [COLLECTOR, "5ColdZ", COLLECTOR_HOT, 81, 81, 5]}, _executed({"Ok": ()}), _SUCCESS]
+    theirs = chain.by_another(batch, events=elsewhere)
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert "landed, not as planned" in receipt["stopped"] and receipt["landed_not_as_planned"] == [batch["batch_id"]]
+    (entry,) = receipt["recovered"]
+    assert (entry["state"], entry["extrinsic_hash"]) == (po.BATCH_MISMATCH, theirs)
+    # Paid, as far as the journal goes: never due again, and a person checks where the stake went.
+    assert set(_states(payer_journal, obligations).values()) == {ob.FINALIZED} and _sent(chain) == [("announce", 0)]
+    assert "wait on a person" in _delay_pass(obligations, payer_journal, chain)["stopped"]
+    payer_journal.settle_by_hand(batch["batch_id"], landed=True, evidence="5ColdZ is 5A's new coldkey")
+    assert _delay_pass(obligations, payer_journal, chain)["stopped"] is None
+
+
+def test_a_block_that_cannot_be_read_settles_nothing_of_a_gone_announcement(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    chain.by_another(batch)
+    chain.unreadable_blocks = True
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert "What took it off the chain could not be read" in receipt["stopped"] and receipt["recovered"] == []
+    assert payer_journal.batches()[0]["state"] == po.BATCH_UNKNOWN
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+def test_the_block_an_announcement_left_the_chain_in_is_found_in_few_reads():
+    reads = []
+
+    class History:
+        async def payer_announcements(self, block):
+            reads.append(block)
+            return [{"real": COLLECTOR, "call_hash": "0xAA", "height": 100}] if 100 <= block < left else []
+
+    def at(head, landed=100):
+        reads.clear()
+        return asyncio.run(po.announcement_left_at({"call_hash": "0xaa", "announced_block": landed}, History(),
+                                                   head=head, collector_coldkey=COLLECTOR))
+
+    left = 6_123
+    assert at(9_000) == 6_123 and len(reads) <= 15       # 8,900 blocks, read by halves
+    assert at(6_123) == 6_123                            # gone at the very block the pass read
+    left = 101
+    assert at(9_000) == 101                              # gone in the block after its announcement
+    # Nothing to search between: the journal holds no block for it, the head is not past it, or it does not
+    # stand where the journal says it landed (another collector's announcement of the same hash does not count).
+    assert at(9_000, landed=None) is None and reads == []
+    assert at(100) is None and reads == []
+    assert at(9_000, landed=50) is None and reads == [50]
+    left = 6_123
+    other = asyncio.run(po.announcement_left_at({"call_hash": "0xaa", "announced_block": 100}, History(),
+                                                head=9_000, collector_coldkey="5Other"))
+    assert other is None
+
+
+def test_an_announcement_executed_by_another_while_a_pass_waits_for_it_is_settled_and_the_pass_goes_on(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _delay_pass(obligations, payer_journal, chain)
+    (standing,) = chain.announcements
+    (batch,) = payer_journal.batches()
+    chain.head = standing["height"] + DAY_BLOCKS - 8
+    head = chain.finalized_block
+
+    async def executed_meanwhile():
+        if chain.head >= standing["height"] + DAY_BLOCKS and not chain.left:
+            chain.by_another(batch)         # another account executes it the moment it can
+        return await head()
+
+    chain.finalized_block = executed_meanwhile
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert receipt["stopped"] is None and _sent(chain) == [("announce", 0)]
+    assert [(a["status"], "not by this journal" in a["detail"]) for a in receipt["announced"]] == [
+        (po.ANNOUNCEMENT_GONE, True)]
+    assert [b["state"] for b in receipt["recovered"]] == [po.BATCH_FINALIZED] and receipt["paid"]["transfers"] == 1
+    assert set(_states(payer_journal, obligations).values()) == {ob.RECONCILED}
+
+
+def test_an_execution_by_another_that_landed_not_as_planned_while_a_pass_waits_stops_it(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _delay_pass(obligations, payer_journal, chain, config=_config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1))
+    first, second = payer_journal.batches()
+    chain.head = max(a["height"] for a in chain.announcements) + DAY_BLOCKS - 8
+    head = chain.finalized_block
+
+    async def executed_meanwhile():
+        if chain.head >= chain.announcements[0]["height"] + DAY_BLOCKS and not chain.left:
+            chain.by_another(first, events=[_executed({"Ok": ()}), _SUCCESS])       # no transfer in its events
+        return await head()
+
+    chain.finalized_block = executed_meanwhile
+    receipt = _delay_pass(obligations, payer_journal, chain,
+                          config=_config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1))
+    # The first batch landed, not as planned: the pass stops there, and the second is not executed.
+    assert "landed, not as planned" in receipt["stopped"] and [b["state"] for b in receipt["recovered"]] == [
+        po.BATCH_MISMATCH]
+    assert _sent(chain) == [("announce", 0), ("announce", 1)]
+    assert payer_journal.batch(second["batch_id"])["state"] == po.BATCH_ANNOUNCED
+
+
+def test_an_execution_beaten_by_another_accounts_is_refused_then_settled_as_paid_by_the_next_pass(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    submit = chain.submit
+
+    async def beaten(signed):
+        chain.submit = submit
+        chain.by_another(batch)             # theirs lands first: the chain then refuses the payer's as unannounced
+        return await submit(signed)
+
+    chain.submit = beaten
+    refused = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in refused["batches"]] == [po.BATCH_REFUSED] and refused["stopped"]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    # The next pass does not try to remove an announcement that is gone: it reads what took it.
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert receipt["stopped"] is None and [b["state"] for b in receipt["recovered"]] == [po.BATCH_FINALIZED]
+    assert _sent(chain) == [("announce", 0), ("execute", 1)] and payer_journal.expected_nonce() == 2
+    assert set(_states(payer_journal, obligations).values()) == {ob.RECONCILED}
+    assert chain.stake == 10**12 - batch["transfers"][0]["amount_rao"]      # paid once
+
+
+def test_the_journal_settles_on_another_accounts_execution_only_an_announced_batch_with_nothing_in_flight(
+        payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    where = po.Inclusion(block_number=30_000, block_hash="0x30", success=True, events=())
+    for state in (po.BATCH_UNKNOWN, po.BATCH_WITHDRAWN, po.BATCH_EXPIRED, po.BATCH_ANNOUNCED):
+        with pytest.raises(po.PayoutError, match="paid or failed"):
+            payer_journal.settle_elsewhere(batch["batch_id"], state, where, extrinsic_hash="0xab", detail="read")
+    with pytest.raises(po.PayoutError, match="has no hash"):
+        payer_journal.settle_elsewhere(batch["batch_id"], po.BATCH_FINALIZED, where, extrinsic_hash="", detail="read")
+    with pytest.raises(po.PayoutError, match="not an announced batch"):
+        payer_journal.settle_elsewhere("no-such-batch", po.BATCH_FINALIZED, where, extrinsic_hash="0xab",
+                                       detail="read")
+    # Its own execution is in flight: the chain says what that one did, first.
+    chain.on_submit = "raise_before"
+    _delay_pass(obligations, payer_journal, chain, wait_seconds=0)
+    assert payer_journal.batches()[0]["state"] == po.BATCH_SUBMITTED
+    with pytest.raises(po.PayoutError, match="nothing in flight"):
+        payer_journal.settle_elsewhere(batch["batch_id"], po.BATCH_FINALIZED, where, extrinsic_hash="0xab",
+                                       detail="read")
+    assert set(_states(payer_journal, obligations).values()) == {ob.SUBMITTED}

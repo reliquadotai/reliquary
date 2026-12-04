@@ -281,13 +281,26 @@ class SubtensorPayoutChain:
             raise ChainReadError(f"block {number} could not be fetched")
         return block
 
+    async def _inclusion(self, number: int, block_hash: str, index: int, extrinsic_hash: str, *,
+                         fee: bool = True) -> Inclusion:
+        """What the extrinsic at ``index`` of a block did, from its events. ``fee``: read what it cost its
+        signer too."""
+        from async_substrate_interface.async_substrate import AsyncExtrinsicReceipt
+
+        receipt = AsyncExtrinsicReceipt(self.subtensor.substrate, extrinsic_hash=extrinsic_hash,
+                                        block_hash=block_hash, block_number=number, extrinsic_idx=index,
+                                        finalized=True)
+        events = tuple(normalize_event(e) for e in await self._read(receipt.triggered_events))
+        success = outcome(events)
+        paid = await self._read(receipt.total_fee_amount) if fee and success is not None else None
+        error = str(await self._read(receipt.error_message)) if success is False else None
+        return Inclusion(block_number=number, block_hash=str(block_hash), success=success, events=events,
+                         fee_rao=None if paid is None else int(paid), error=error)
+
     async def find_extrinsic(self, extrinsic_hash: str, first_block: int, last_block: int) -> Inclusion | None:
         """Where the extrinsic of this hash landed in the blocks given, with its
         events; None if none of them holds it. A block that cannot be fetched
         raises: an extrinsic is never declared absent from a block not read."""
-        from async_substrate_interface.async_substrate import AsyncExtrinsicReceipt
-
-        substrate = self.subtensor.substrate
         want = _hex(extrinsic_hash)
         for number in range(int(first_block), int(last_block) + 1):
             block = await self._block(number)
@@ -295,16 +308,46 @@ class SubtensorPayoutChain:
                 got = getattr(extrinsic, "extrinsic_hash", None)
                 if got is None or _hex(got) != want:
                     continue
-                block_hash = block["header"]["hash"]
-                receipt = AsyncExtrinsicReceipt(substrate, extrinsic_hash=want, block_hash=block_hash,
-                                                block_number=number, extrinsic_idx=index, finalized=True)
-                events = tuple(normalize_event(e) for e in await self._read(receipt.triggered_events))
-                success = outcome(events)
-                fee = await self._read(receipt.total_fee_amount) if success is not None else None
-                error = str(await self._read(receipt.error_message)) if success is False else None
-                return Inclusion(block_number=number, block_hash=str(block_hash), success=success, events=events,
-                                 fee_rao=None if fee is None else int(fee), error=error)
+                return await self._inclusion(number, block["header"]["hash"], index, want)
         return None
+
+    async def extrinsics_holding(self, block: int, needles: Sequence[str]) -> list[dict]:
+        """The extrinsics of block ``block`` whose bytes hold one of
+        ``needles`` (hex), in the block's order: who signed each, its
+        outermost call (``Module.function``), its bytes in hex, and what it
+        did (its events and outcome; no fee: it is another account's). The
+        bytes are the ones the block holds, checked against the extrinsic's
+        hash: one whose bytes do not hash to it is refused, not skipped."""
+        wanted = []
+        for needle in needles:
+            try:
+                wanted.append(bytes.fromhex(_hex(needle)[2:]))
+            except ValueError as exc:
+                raise ChainReadError(f"not hex: {str(needle)[:40]!r}") from exc
+        if not wanted or not all(wanted):
+            raise ChainReadError("no bytes to look for")
+        data = await self._block(int(block))
+        found = []
+        for index, extrinsic in enumerate(data.get("extrinsics") or []):
+            encoded = getattr(getattr(extrinsic, "data", None), "data", None)
+            digest = getattr(extrinsic, "extrinsic_hash", None)
+            if not isinstance(encoded, (bytes, bytearray)) or digest is None \
+                    or "0x" + hashlib.blake2b(bytes(encoded), digest_size=32).hexdigest() != _hex(digest):
+                raise ChainReadError(f"extrinsic {index} of block {block} does not read as the bytes its hash is of")
+            if not any(needle in bytes(encoded) for needle in wanted):
+                continue
+            value = getattr(extrinsic, "value", None)
+            call = value.get("call") if isinstance(value, Mapping) else None
+            if not isinstance(call, Mapping) or not call.get("call_module") or not call.get("call_function"):
+                raise ChainReadError(f"extrinsic {index} of block {block} has no call that can be read")
+            signer = ss58(value.get("address"))
+            block_hash = data["header"]["hash"]
+            found.append({"extrinsic_hash": _hex(digest), "index": index,
+                          "signer": signer if isinstance(signer, str) and signer else None,
+                          "call": f"{call['call_module']}.{call['call_function']}",
+                          "bytes": "0x" + bytes(encoded).hex(),
+                          "inclusion": await self._inclusion(int(block), block_hash, index, _hex(digest), fee=False)})
+        return found
 
     async def extrinsic_origin(self, extrinsic_hash: str, block: int) -> dict | None:
         """Who signed the extrinsic of this hash in block ``block``, and the

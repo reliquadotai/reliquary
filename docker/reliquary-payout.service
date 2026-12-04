@@ -1,0 +1,36 @@
+# systemd unit for the unattended daily pass of collector payouts (reliquary ledger pay-auto), started by
+# reliquary-payout.timer on the machine that holds the payer's journal. See docs/runbooks/collector-payouts.md,
+# "A day with no person".
+#
+# The pass signs nothing itself: the payer's key is in the payout signing service, which this machine reaches
+# with a client certificate. It announces a plan under --max-announce and executes what earlier passes
+# announced, once their delay has passed.
+[Unit]
+Description=Reliquary collector payouts, unattended pass
+After=network-online.target
+Wants=network-online.target
+# Statuses 3 (the pass stopped: a person reads its receipt) and 1 (an error) fail the unit, and call this.
+# Name the unit that alerts.
+#OnFailure=reliquary-payout-alert.service
+
+[Service]
+Type=oneshot
+# A user of its own, which owns the journal and the receipts and nothing else.
+User=reliquary-payout
+# Readable by that user alone: the signing service's client variables (RELIQUARY_PAYOUT_SIGNER_URL, _CA, _CERT,
+# _KEY), the bucket's read-only credentials, and the publishing credentials of the public payouts prefix
+# (RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID, RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY). It also sets the four
+# values the command line reads below: the collector's two addresses and the payer's are public, and
+# PAYOUT_MAX_ANNOUNCE, in alpha, is the owner's figure.
+EnvironmentFile=/etc/reliquary/payout.env
+ExecStart=/usr/local/bin/reliquary ledger pay-auto --collector-coldkey ${PAYOUT_COLLECTOR_COLDKEY} --collector-hotkey ${PAYOUT_COLLECTOR_HOTKEY} --payer ${PAYOUT_PAYER} --max-announce ${PAYOUT_MAX_ANNOUNCE}
+# 4: a person's pass held the journal, and this one did nothing. Not a failure.
+SuccessExitStatus=4
+# A pass waits at most ten minutes for the last blocks of a delay, and as long again for each batch to be final.
+TimeoutStartSec=3600
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/reliquary-payout
+Environment=HOME=/var/lib/reliquary-payout

@@ -154,6 +154,14 @@ Everything else is the same day as with a wallet: a pass announces, the next
 day's pass executes, `publish --execute` follows. `--signing-service` needs
 `--payer` and `--payer-delay`, and cannot pay through a proxy without a delay.
 
+With no person, a timer runs `reliquary ledger pay-auto` instead
+([`collector-payouts.md`](collector-payouts.md), "A day with no person"). It
+pays through this service only, and announces a plan under its own ceiling
+(`--max-announce`) without a person's confirmation. Two ceilings then bound
+what leaves: that one, per pass, on the machine that runs the passes; and
+`MAX_PER_DAY`, per day, here. A compromised client can change the first and
+not the second: `MAX_PER_DAY` is the one that counts.
+
 ## Reading its state
 
 Over mTLS, `GET /v1/payout/sign/status?limit=<1 to 100>` returns the
@@ -209,6 +217,8 @@ the next pass settles it as such.
 - A client can make the payer spend its own fee balance, by announcing and
   withdrawing again and again: keep little TAO on the payer.
 - An announced call can be executed by any account once its delay has passed.
-  The transfers are the announced ones; the payer's journal then finds its
-  announcement gone and waits on a person.
+  The transfers are the announced ones. The payer's journal then finds its
+  announcement gone, reads the block it left the chain in, and settles the
+  batch on that execution. This service still lists it as `signed`; a day
+  of blocks has passed by then, so it no longer counts against the ceiling.
 - A surplus burn is not a payer's call: the collector's coldkey signs it.
