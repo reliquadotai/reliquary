@@ -12,11 +12,12 @@ counts):
   for a destination), the subnet owner's coldkey, the finalized head's time, each standing announcement's block
   time, the subnet's alpha price;
 - the published receipts, for the transfers of each batch; and which obligations a batch already paid, counted only
-  once the chain bears it out (``paid_on_chain``): its extrinsic in the finalized block the receipt names,
-  successful, the execution of its announcement (``Proxy.proxy_announced`` by the payer's proxy of the collector's
-  coldkey, of the batch's own transfers in their order, to the rao), its proxied call run, with one
-  ``StakeTransferred`` from the collector per transfer. One extrinsic settles one batch. A receipt that says paid
-  is the payer's word.
+  once the chain bears its execution out (``executions_on_chain``): its extrinsic in the finalized block the
+  receipt names, successful, the execution of the batch's own announcement (``Proxy.proxy_announced`` by the
+  payer's proxy of the collector's coldkey, of the batch's transfers in their order, to the rao, whose hash is the
+  one the receipt announced), its proxied call run, with one ``StakeTransferred`` from the collector per transfer;
+  and once the plan bears out what it says it paid (``settled``): the same rules as a standing batch, at its
+  execution's time. One extrinsic settles one batch. A receipt that says paid is the payer's word.
 
 A transfer is what the rules owe when each of its obligations is (``check_batch``):
 
@@ -120,7 +121,10 @@ class Plan:
     paid: dict[str, str] = field(default_factory=dict)
     # A standing announcement's block -> its time, read on the chain.
     announced_at: dict[int, float] = field(default_factory=dict)
-    # Receipts that say paid what the chain does not bear out, or that claim one execution for several batches.
+    # An execution's block -> its time, read on the chain.
+    executed_at: dict[int, float] = field(default_factory=dict)
+    # Receipts that say paid what the chain or the plan does not bear out, or that claim one execution for several
+    # batches.
     alerts: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -282,34 +286,42 @@ def _claim(batch: Mapping) -> tuple:
                   if isinstance(t, Mapping) else repr(t) for t in batch.get("transfers") or []))
 
 
-async def paid_on_chain(receipts: Mapping[str, Mapping], *, head: int, chain, payer: str, collector_coldkey: str,
-                        collector_hotkey: str, netuid: int,
-                        concurrency: int = 8) -> tuple[dict[str, str], list[str]]:
-    """(paid, alerts): obligation id -> the extrinsic that paid it, for each batch of transfers a receipt shows paid
-    whose execution the chain bears out:
+async def executions_on_chain(receipts: Mapping[str, Mapping], *, head: int, chain, compose, payer: str,
+                              collector_coldkey: str, collector_hotkey: str, netuid: int,
+                              concurrency: int = 8) -> tuple[list[tuple[str, Mapping]], list[str]]:
+    """(executed, alerts): each batch of transfers a receipt shows paid whose execution the chain bears out, as
+    (receipt key, batch), and alerts on the others. Borne out is:
 
     - its extrinsic in the block the receipt names, at or before the finalized ``head``, successful;
     - the execution of its announcement (``execution_differs``): ``Proxy.proxy_announced`` of the payer's
       announcement, as the collector's coldkey, of the call recomposed from its transfers, compared to the rao;
+    - that call the one the receipt says the batch announced: its hash, composed by ``compose`` (the watch's
+      ``batch_composer``), is the receipt's ``announcement.call_hash``. The runtime runs ``proxy_announced`` only on
+      a call its delegate announced and whose delay has passed, so the execution is the batch's announcement's. A
+      batch with no announcement (paid at once, without a delay) is not borne out;
     - its proxied call run (one ``Proxy.ProxyExecuted``, ``Ok``), with one ``StakeTransferred`` from the
       collector, on its hotkey and subnet, to each of its transfers' coldkeys (``payout.reconcile_events``).
 
     One extrinsic settles one batch: the same batch published again, identical, is counted once; several batches
-    that claim one extrinsic are all alerts, and none of them pays anything. A batch shown paid that the chain does
-    not bear out pays nothing either, and is an alert: its obligations stay owed. An obligation that two executions
-    the chain bears out both paid is an alert. A burn pays no obligation and is not read. A block that cannot be
-    read raises."""
+    that claim one extrinsic are all alerts. A batch the chain does not bear out is an alert: what it names stays
+    owed. A burn pays no obligation and is not read. A block that cannot be read raises. What the batch says it
+    paid is not checked here: ``settled`` checks it against the plan."""
     gate = asyncio.Semaphore(concurrency)
 
     async def borne_out(batch: Mapping) -> str | None:
         """Why the chain does not bear this paid batch out; None: it does."""
         extrinsic, block = batch["extrinsic_hash"], batch["block_number"]
         transfers = batch.get("transfers") or []
+        announcement = batch.get("announcement")
+        announced = hash_hex(announcement.get("call_hash")) if isinstance(announcement, Mapping) else None
         if block > head:
             return f"its block {block} is past the finalized head {head}"
         if not transfers or not all(isinstance(t, Mapping) and isinstance(t.get("coldkey"), str)
                                     and _int(t.get("amount_rao")) for t in transfers):
             return "its transfers are not readable"
+        if announced is None:
+            return ("its receipt names no announcement: a batch paid at once, without the proxy's delay, is not one "
+                    "this watch counts")
         async with gate:
             inclusion = await chain.find_extrinsic(extrinsic, block, block)
             call = None if inclusion is None else await chain.extrinsic_call(extrinsic, block)
@@ -322,6 +334,10 @@ async def paid_on_chain(receipts: Mapping[str, Mapping], *, head: int, chain, pa
                                     collector_hotkey=collector_hotkey, netuid=netuid)
         if differs:
             return f"{where} {differs}"
+        composed = hash_hex(await compose([(t["coldkey"], t["amount_rao"]) for t in transfers]))
+        if composed != announced:
+            return (f"{where} executes the call of hash {composed}, not the one its receipt says the batch announced "
+                    f"({announced})")
         ran = [ok for ok, _ in proxy_results(inclusion.events)]
         if ran != [True]:
             return f"{where} did not run the batch: its Proxy.ProxyExecuted results read {ran}"
@@ -351,17 +367,45 @@ async def paid_on_chain(receipts: Mapping[str, Mapping], *, head: int, chain, pa
         alerts.append(f"{len(batches)} different batches claim extrinsic {extrinsic} in block {block} ({named}): one "
                       "execution settles one batch. None of their obligations is counted paid")
     verdicts = await asyncio.gather(*(borne_out(batch) for _, batch in single))
-    paid: dict[str, str] = {}
-    twice: dict[str, set[str]] = defaultdict(set)
+    executed: list[tuple[str, Mapping]] = []
     for (key, batch), why in zip(single, verdicts):
         if why is not None:
             alerts.append(f"{key}, batch {batch.get('batch_id')}, shown {batch.get('state')}: the chain does not bear "
                           f"it out ({why}). Its obligations are not counted paid")
+        else:
+            executed.append((key, batch))
+    return executed, alerts
+
+
+def settled(executed: Sequence[tuple[str, Mapping]], *, plan: Plan,
+            collector_coldkey: str) -> tuple[dict[str, str], list[str]]:
+    """(paid, alerts): obligation id -> the extrinsic that paid it, from the executions the chain bears out
+    (``executions_on_chain``) whose transfers pay what the recomputed plan owes. Each is held to the rules of a
+    standing batch (``check_batch``, rules 1 to 9) at its execution's block time: every obligation it names known to
+    the plan, payable on the collector rail, due, owed to the transfer's coldkey (its hotkey's owner at the end of
+    its work period), and each transfer's amount the exact sum of its obligations. A batch the plan does not bear
+    out settles nothing and is an alert: what it names stays owed. An obligation that two executions both settled
+    is an alert."""
+    paid: dict[str, str] = {}
+    alerts: list[str] = []
+    twice: dict[str, set[str]] = defaultdict(set)
+    for key, batch in executed:
+        extrinsic, block = batch["extrinsic_hash"], batch["block_number"]
+        wrong = _rules(batch.get("transfers") or [], plan=plan, block=block, at=plan.executed_at.get(int(block)),
+                       when="executed", collector_coldkey=collector_coldkey, paid={}, elsewhere={})
+        if plan.executed_at.get(int(block)) is None:
+            wrong.insert(0, f"the time of its block {block} was not read: when its obligations were due is not "
+                            "checked")
+        if wrong:
+            more = f"; and {len(wrong) - NAMED} more" if len(wrong) > NAMED else ""
+            alerts.append(f"{key}, batch {batch.get('batch_id')}, shown {batch.get('state')}: extrinsic {extrinsic} "
+                          f"in block {block} executed its announcement, but the plan does not bear out what it says "
+                          f"it paid ({'; '.join(wrong[:NAMED])}{more}). Its obligations are not counted paid")
             continue
         for oid in sorted(named_obligations(batch)):
-            if oid in paid and paid[oid] != batch["extrinsic_hash"]:
-                twice[oid] |= {paid[oid], batch["extrinsic_hash"]}
-            paid.setdefault(oid, batch["extrinsic_hash"])
+            if oid in paid and paid[oid] != extrinsic:
+                twice[oid] |= {paid[oid], extrinsic}
+            paid.setdefault(oid, extrinsic)
     for oid, extrinsics in sorted(twice.items()):
         alerts.append(f"obligation {oid} is paid by {len(extrinsics)} executions the chain bears out: "
                       f"{', '.join(sorted(extrinsics))}")
@@ -396,6 +440,15 @@ def check_batch(transfers: Sequence[Mapping], *, plan: Plan, announced_block: in
     if announced_at is None:
         alerts.append(f"the time of its announcement's block {announced_block} was not read: when its obligations "
                       "were due is not checked")
+    return alerts + _rules(transfers, plan=plan, block=announced_block, at=announced_at, when="announced",
+                           collector_coldkey=collector_coldkey, paid=paid, elsewhere=elsewhere)
+
+
+def _rules(transfers: Sequence[Mapping], *, plan: Plan, block: int, at: float | None, when: str,
+           collector_coldkey: str, paid: Mapping[str, str], elsewhere: Mapping[str, str]) -> list[str]:
+    """Rules 1 to 9 on a batch's transfers, its obligations due at ``at`` (the time of the block it was ``when``
+    in; None: not checked)."""
+    alerts: list[str] = []
     seen: dict[str, int] = {}
     for n, transfer in enumerate(transfers, 1):
         coldkey, amount = transfer.get("coldkey"), transfer.get("amount_rao")
@@ -427,10 +480,11 @@ def check_batch(transfers: Sequence[Mapping], *, plan: Plan, announced_block: in
             why = _payable_reason(o, plan)
             if why:
                 alerts.append(f"{name} pays obligation {oid}, which the collector never pays: {why}")
-            if announced_at is not None and o.due_at > announced_at:
-                alerts.append(f"{name} pays obligation {oid} before it is due: due {_utc(o.due_at)}, announced in "
-                              f"block {announced_block} at {_utc(announced_at)}. The terms announce nothing ahead "
-                              "of its due time, and its dispute window would be cut short")
+            if at is not None and o.due_at > at:
+                tail = (". The terms announce nothing ahead of its due time, and its dispute window would be cut "
+                        "short") if when == "announced" else ""
+                alerts.append(f"{name} pays obligation {oid} before it is due: due {_utc(o.due_at)}, {when} in "
+                              f"block {block} at {_utc(at)}{tail}")
             if oid not in plan.owners:
                 alerts.append(f"{name} pays obligation {oid}, whose hotkey's owner was not read")
             elif plan.owners[oid] is None:
@@ -483,7 +537,7 @@ def late(plan: Plan, *, covered: Iterable[str], late_seconds: float = LATE_SECON
 
 
 async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str], archives,
-                    registry: Callable[[], Awaitable], chain, payer: str, collector_coldkey: str,
+                    registry: Callable[[], Awaitable], chain, compose, payer: str, collector_coldkey: str,
                     collector_hotkey: str, netuid: int, receipts: Mapping[str, Mapping] | None = None,
                     heights: Iterable[int] = (), terms: PayTerms | None = None, history_days: int = HISTORY_DAYS,
                     concurrency: int = 8) -> Plan:
@@ -493,10 +547,11 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     (``sources.read_registry_ceilings``); ``chain``: an archive node's reads (``block_time``, ``block_at``,
     ``hotkey_owner``, ``subnet_owner``, ``alpha_price_rao``, ``find_extrinsic``, ``extrinsic_call``: an
     ``ArchiveChain``). ``receipts``: the batches they show paid are checked on the chain against the ``payer``'s
-    announcements (``paid_on_chain``); ``heights``: the standing announcements' blocks, whose
-    times are read. Owners are read for the obligations in ``wanted`` (those the standing batches name) and for those
-    due and in no ``covered`` batch nor paid on the chain. Whatever cannot be read raises, and so does a collector-
-    rail debt the ledger cannot value: the plan is whole or not given."""
+    announcements, whose call ``compose`` hashes (``executions_on_chain``), then against the plan (``settled``);
+    ``heights``: the standing announcements' blocks, whose
+    times are read. Owners are read for the obligations in ``wanted`` (those the standing batches name), for those the
+    executions name, and for those due and in no ``covered`` batch nor settled. Whatever cannot be read raises, and
+    so does a collector-rail debt the ledger cannot value: the plan is whole or not given."""
     from reliquary.ledger.obligations import RatePolicy, build_ledger
     from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
     from reliquary.validator import corpus_periods as cp
@@ -531,19 +586,19 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                 contract_tasks=frozenset(contract), owners={}, subnet_owner=None, head=head, head_time=head_time)
     plan.subnet_owner = (await chain.subnet_owner(head))[0]
     plan.announced_at = {height: float(await chain.block_time(height)) for height in sorted({int(h) for h in heights})}
-    plan.paid, plan.alerts = await paid_on_chain(
-        receipts or {}, head=head, chain=chain, payer=payer, collector_coldkey=collector_coldkey,
+    executed, plan.alerts = await executions_on_chain(
+        receipts or {}, head=head, chain=chain, compose=compose, payer=payer, collector_coldkey=collector_coldkey,
         collector_hotkey=collector_hotkey, netuid=netuid, concurrency=concurrency)
-    covered = set(covered) | set(plan.paid)
+    plan.executed_at = {block: float(await chain.block_time(block))
+                        for block in sorted({int(batch["block_number"]) for _, batch in executed})}
     try:
         price = int(await chain.alpha_price_rao(head))
         plan.floor_rao = transfer_floor(None, price, DEFAULT_PRICE_MARGIN)["alpha_rao"] if price > 0 else None
     except Exception as exc:  # noqa: BLE001 - only what waits under the floor is told apart without it
         plan.notes.append(f"the subnet's alpha price could not be read ({type(exc).__name__}: {redact(str(exc))}): "
                           "what waits under the floor is counted late")
-    # The owners the checks need, each (hotkey, block) read once.
-    need = {oid for oid in wanted if oid in plan.obligations}
-    need |= {o.obligation_id for o in due_unpaid(plan, covered=covered)}
+    # The owners the checks need, each (hotkey, block) read once: those the standing batches and the executions
+    # name; then, once what the executions settled is known, those due and in no batch.
     blocks: dict[float, int] = {}
     owners: dict[tuple[str, int], str | None] = {}
     gate = asyncio.Semaphore(concurrency)
@@ -558,9 +613,17 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                 owners[key] = str(found) if found else None
             return o.obligation_id, owners[key]
 
-    plan.owners = dict(await asyncio.gather(*(owner_of(plan.obligations[oid]) for oid in sorted(need))))
+    async def read_owners(ids: Iterable[str]) -> None:
+        plan.owners.update(await asyncio.gather(*(owner_of(plan.obligations[oid]) for oid in sorted(set(ids))
+                                                  if oid in plan.obligations and oid not in plan.owners)))
+
+    await read_owners(set(wanted) | {oid for _, batch in executed for oid in named_obligations(batch)})
+    # What the executions paid, checked against the plan recomputed above, which nothing a receipt says entered.
+    plan.paid, settle_alerts = settled(executed, plan=plan, collector_coldkey=collector_coldkey)
+    plan.alerts += settle_alerts
+    await read_owners(o.obligation_id for o in due_unpaid(plan, covered=set(covered) | set(plan.paid)))
     return plan
 
 
-__all__ = ["ArchiveChain", "Plan", "check_batch", "decoded_call", "due_unpaid", "execution_differs", "late",
-           "named_obligations", "paid_obligations", "paid_on_chain", "recompute"]
+__all__ = ["ArchiveChain", "Plan", "check_batch", "decoded_call", "due_unpaid", "execution_differs",
+           "executions_on_chain", "late", "named_obligations", "paid_obligations", "recompute", "settled"]

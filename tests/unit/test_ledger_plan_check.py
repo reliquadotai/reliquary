@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import hashlib
 import inspect
 import json
 
@@ -29,6 +30,7 @@ from tests.unit.test_ledger_payout import (
     PAID,
     PAYER,
     WORK,
+    _SUCCESS,
     DelayChain,
     _ceilings,
     _delay_pass,
@@ -148,7 +150,7 @@ class Case:
             head=self.chain.head, wanted=self.ids if wanted is None else wanted,
             covered=self.ids if covered is None else covered, archives=archives or Archives(self.refs),
             registry=registry or _registry(), chain=self.chain, receipts=receipts,
-            heights=[self.standing["height"]], **KEYS))
+            heights=[self.standing["height"]], compose=compose, **KEYS))
 
     def check(self, transfers=None, *, plan=None, paid=None, elsewhere=None):
         return pc.check_batch(self.transfers if transfers is None else transfers, plan=plan or self.plan(),
@@ -604,6 +606,120 @@ def test_an_obligation_two_executions_paid_is_an_alert(payer_journal):
         _one(plan.alerts, f"obligation {oid} is paid by 2 executions the chain bears out")
 
 
+# --- what an execution says it paid, against the plan ------------------------------------------------------------
+
+def _synthetic(case, transfers, *, block=None, announced="composed", batch_id="synthetic"):
+    """A batch the payer announced and executed, shown paid by a receipt of its own. Its execution on the chain is
+    the real one of its transfers (the call recomposed from them, one StakeTransferred each, its proxied call run),
+    whatever obligations they name."""
+    block = case.chain.head if block is None else block
+    extrinsic = "0x" + hashlib.blake2b(f"{batch_id}/{block}".encode(), digest_size=32).hexdigest()
+    pairs = _pairs(transfers)
+    moved = [{"module": "SubtensorModule", "event": "StakeTransferred",
+              "attributes": [COLLECTOR, coldkey, COLLECTOR_HOT, 81, 81, amount]} for coldkey, amount in pairs]
+    case.chain.blocks.setdefault(block, []).append((extrinsic, po.Inclusion(
+        block_number=block, block_hash=f"0x{block:064x}", success=True,
+        events=tuple(moved + [_executed({"Ok": ()}), _SUCCESS]), fee_rao=125_000, error=None)))
+    case.calls[(extrinsic, block)] = _execution(pairs)
+    batch = {"batch_id": batch_id, "kind": po.KIND_TRANSFERS, "state": po.BATCH_FINALIZED, "extrinsic_hash": extrinsic,
+             "block_number": block, "transfers": copy.deepcopy(transfers)}
+    if announced is not None:
+        batch["announcement"] = {"call_hash": asyncio.run(compose(pairs)) if announced == "composed" else announced}
+    return {**case.receipts, f"{PUBLIC_PREFIX}transfers/2026-11-28/{batch_id}.json": {"batches": [batch]}}
+
+
+def _late_at_the_watch(case, receipts, said=None):
+    """No batch stands any more: what the receipts say was paid, and is not settled, is owed once late."""
+    case.chain.announcements = []
+    case.chain.head += w.GRACE_BLOCKS
+    result = case.watch(receipts=receipts, late_seconds=0)
+    if said:
+        _one(result.alerts, said)
+    return [a for a in result.alerts if a.startswith("owed and in no batch")]
+
+
+def test_an_execution_that_pays_what_its_receipt_says_settles_it(payer_journal):
+    # The control: the same execution as below, naming only its own obligation, settles it, and only it.
+    case = Case(payer_journal)
+    mine, other = case.transfers
+    receipts = _synthetic(case, [mine])
+    plan = case.plan(receipts=receipts)
+    assert plan.alerts == [] and set(plan.paid) == set(mine["obligation_ids"])
+    # Its obligations' owners are read for it, though no standing batch names them.
+    assert set(case.plan(receipts=receipts, wanted=[], covered=[]).paid) == set(mine["obligation_ids"])
+    late = _late_at_the_watch(case, receipts)
+    assert len(late) == 1 and other["coldkey"] in late[0] and mine["coldkey"] not in late[0]
+
+
+def test_a_valid_transfer_that_names_another_s_obligation_settles_nothing_and_the_other_stays_owed(payer_journal):
+    # The review's case: a real transfer to a real miner, whose receipt also names another miner's obligation. It
+    # used to settle both, and the other's late alert disappeared.
+    case = Case(payer_journal)
+    mine, other = case.transfers
+    receipts = _synthetic(case, [{**mine, "obligation_ids": mine["obligation_ids"] + other["obligation_ids"]}])
+    plan = case.plan(receipts=receipts)
+    assert plan.paid == {}
+    alert = _one(plan.alerts, "the plan does not bear out what it says it paid")
+    assert f"pays {mine['amount_rao']} rao for obligations the archives value at " \
+           f"{mine['amount_rao'] + other['amount_rao']} rao" in alert
+    assert f"pays obligation {other['obligation_ids'][0]} to {mine['coldkey']}, but its hotkey" in alert
+    assert "Its obligations are not counted paid" in alert
+    late = _late_at_the_watch(case, receipts, "the plan does not bear out what it says it paid")
+    assert any(other["coldkey"] in a for a in late) and any(mine["coldkey"] in a for a in late)
+
+
+@pytest.mark.parametrize("change, said", [
+    ("unknown", "which the archives do not give: unknown to the recomputed ledger"),
+    ("other rail", "which the collector never pays: its task order-gen-collector-2 is not on the collector rail"),
+    ("not the owner", "but its hotkey 5A was owned by 5ColdA at the end of its work period"),
+    ("one rao more", "(+1 rao)"),
+    ("one rao less", "(-1 rao)"),
+    ("before due", "before it is due"),
+])
+def test_an_execution_whose_receipt_says_it_paid_what_the_plan_does_not_owe_settles_nothing(payer_journal, change,
+                                                                                            said):
+    case = Case(payer_journal, {PAID: {"5A": 0.01, "5B": 0.02}, OTHER: {"5A": 0.01}})
+    mine = next(t for t in case.transfers if t["coldkey"] == "5ColdA")
+    owed = case.plan().obligations
+    block = None
+    if change == "unknown":
+        transfers = [{**mine, "obligation_ids": ["0x" + "ab" * 32]}]
+    elif change == "other rail":
+        (o,) = [o for o in owed.values() if o.task_id == OTHER]
+        transfers = [{"coldkey": "5ColdA", "amount_rao": o.amount_rao, "obligation_ids": [o.obligation_id]}]
+    elif change == "not the owner":
+        transfers = [{**mine, "coldkey": "5ColdB"}]
+    elif change in ("one rao more", "one rao less"):
+        transfers = [{**mine, "amount_rao": mine["amount_rao"] + (1 if change == "one rao more" else -1)}]
+    else:
+        transfers, block = [mine], 5
+    receipts = _synthetic(case, transfers, block=block)
+    plan = case.plan(receipts=receipts)
+    assert plan.paid == {}
+    alert = _one(plan.alerts, "the plan does not bear out what it says it paid")
+    assert said in alert, alert
+    if change == "before due":
+        assert "executed in block 5 at" in alert
+    assert _late_at_the_watch(case, receipts, "the plan does not bear out what it says it paid")
+
+
+@pytest.mark.parametrize("announced, said", [
+    (None, "its receipt names no announcement"),
+    ("0x" + "77" * 32, "not the one its receipt says the batch announced"),
+])
+def test_an_execution_that_is_not_the_announcement_its_receipt_names_settles_nothing(payer_journal, announced, said):
+    # Tied to the batch's announcement: the hash composed from its transfers is the one its receipt announced. A batch
+    # paid at once, with no announcement, is out of this watch's reach: never counted paid.
+    case = Case(payer_journal)
+    mine, _ = case.transfers
+    receipts = _synthetic(case, [mine], announced=announced)
+    plan = case.plan(receipts=receipts)
+    assert plan.paid == {}
+    alert = _one(plan.alerts, said)
+    assert "the chain does not bear it out" in alert
+    assert _late_at_the_watch(case, receipts, said)
+
+
 def test_a_burn_shown_paid_pays_no_obligation_and_is_not_read(payer_journal):
     case = Case(payer_journal)
     burned = {**case.receipts, f"{PUBLIC_PREFIX}burns/2026-11-28/burn.json": {"batches": [
@@ -742,7 +858,7 @@ def test_a_plan_that_cannot_be_recomputed_cannot_read_and_checks_nothing(payer_j
     case = Case(payer_journal)
     result = case.watch(**break_)
     assert result.code == w.EXIT_UNREAD and result.alerts == []
-    _one(result.unread, f"the plan could not be recomputed from the archives")
+    _one(result.unread, "the plan could not be recomputed from the archives")
     _one(result.unread, said)
 
 
