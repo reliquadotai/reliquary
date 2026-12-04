@@ -26,9 +26,11 @@ Its line changes only when the last observation changes, so the issue is comment
 heartbeat's own run stays red meanwhile. It cannot say anything when GitHub Actions itself does not run, or when
 the repository's issues cannot be written (docs/runbooks/collector-payouts.md, "The announcement watch").
 
-``gh run list --workflow payout-watch.yml --branch main --limit 20 --json
-createdAt,updatedAt,status,conclusion,databaseId,headBranch,event,attempt | python scripts/payout_watch_heartbeat.py
-<now ISO-8601> > watch.json``; the exit code is the result's.
+``gh run list --workflow payout-watch.yml --branch main --event <schedule, then workflow_dispatch> --limit 20 --json
+createdAt,updatedAt,status,conclusion,databaseId,headBranch,event,attempt``, once per event, its lists one after the
+other ``| python scripts/payout_watch_heartbeat.py <now ISO-8601> > watch.json``; the exit code is the result's. One
+list per event: with one list, twenty runs of other events would fill its limit before the filter here, and push an
+observation out of it. A list that cannot be read is said, never taken as no run.
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ EVENTS = ("schedule", "workflow_dispatch")
 # by the report (scripts/payout_watch_report.py, ``observed_name``).
 OBSERVED = "Observed"
 OBSERVED_NAME = re.compile(r"Observed: collector (?P<collector>\S+) payer (?P<payer>\S+) block (?P<block>\d+)")
+_SPACE = re.compile(r"\s*")
 
 
 def _when(text: str) -> datetime:
@@ -115,13 +118,36 @@ def heartbeat(runs: list[dict], now: datetime, jobs_of: Callable[[int], list[dic
         "is enabled and its repository variables are set, then run it by hand"]}
 
 
+def _lists(text: str) -> list[dict] | None:
+    """The runs of the JSON lists in ``text``, one after the other (one ``gh run list`` per event), each run once.
+    None when nothing was read or one of them is not a list: a ``gh run list`` that failed writes a string instead
+    (payout-watch-heartbeat.yml), so a partial read is never taken for the whole."""
+    decoder, runs, seen = json.JSONDecoder(), [], set()
+    at, read = _SPACE.match(text).end(), 0
+    try:
+        while at < len(text):
+            value, at = decoder.raw_decode(text, at)
+            at, read = _SPACE.match(text, at).end(), read + 1
+            if not isinstance(value, list):
+                return None
+            for run in value:
+                key = run.get("databaseId") if isinstance(run, dict) else None
+                if isinstance(run, dict) and (key is None or key not in seen):
+                    seen.add(key)
+                    runs.append(run)
+    except ValueError:
+        return None
+    return runs if read else None
+
+
 def main(argv: list[str], stdin=sys.stdin, stdout=sys.stdout, jobs_of: Callable[[int], list[dict]] = _jobs) -> int:
     now = _when(argv[0])
-    try:
-        runs = json.loads(stdin.read() or "[]")
-    except ValueError:
-        runs = []
-    code, result = heartbeat(runs if isinstance(runs, list) else [], now, jobs_of)
+    runs = _lists(stdin.read())
+    if runs is None:
+        code, result = 2, {"head": None, "unread": [
+            "the heartbeat could not read the watch's runs: a `gh run list` failed or did not answer a list"]}
+    else:
+        code, result = heartbeat(runs, now, jobs_of)
     stdout.write(json.dumps(result, sort_keys=True))
     return code
 
