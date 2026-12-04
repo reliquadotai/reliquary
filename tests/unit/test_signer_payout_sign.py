@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -807,6 +808,12 @@ def test_the_client_takes_only_an_answer_bound_to_its_request():
             asyncio.run(client.sign(**ask))
 
 
+def _plain(output: str) -> str:
+    """A command's output as plain words: a terminal that has colours (CI's) gets a refusal in a box, each
+    option's name in colours of its own."""
+    return " ".join(re.sub(r"[│╭╮╰╯─]", " ", re.sub(r"\x1b\[[0-9;]*m", "", output)).split())
+
+
 @pytest.mark.parametrize("extra", [
     [],
     ["--execute"],
@@ -820,7 +827,7 @@ def test_ledger_pay_takes_the_signing_service_only_for_a_delayed_payer_without_a
 
     result = CliRunner().invoke(cli.ledger_app, [
         "pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--signing-service", *extra])
-    assert result.exit_code == 2 and "signing-service" in result.output
+    assert result.exit_code == 2 and "--signing-service" in _plain(result.output)
 
 
 def test_the_signing_service_needs_its_client_certificate(monkeypatch, tmp_path):
