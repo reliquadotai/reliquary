@@ -13,8 +13,10 @@ whatever its exit code: a crash exits 1, and is not an alert the watch found. Th
 what it must, and 1 only when it cannot write it: the workflow fails the run in a later step while something is
 wrong. Under GitHub Actions it also writes ``observed=true`` to the step's outputs once the issue is written, and only
 for a complete observation: the watch read the chain's head and everything it had to read (code 0, or 1 with an
-anomaly found), nothing left unread. That is the ``Observed`` step the heartbeat counts
-(scripts/payout_watch_heartbeat.py); an incomplete read, a refusal to run or no result never counts.
+anomaly found), nothing left unread, for a named collector. That is the ``Observed`` step the heartbeat counts
+(scripts/payout_watch_heartbeat.py); an incomplete read, a refusal to run or no result never counts. With it,
+``observed_name`` names that step with what was watched, for whoever reads the run without a token (the heartbeat,
+the payout pass's guard): ``Observed: collector <SS58> payer <SS58 or none> block <finalized head>``.
 
 ``python scripts/payout_watch_report.py <watch.json> <exit code> <run url>``
 """
@@ -24,12 +26,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
 LABEL = "payout-watch"
 TITLES = {1: "ALERT", 2: "CANNOT READ", 64: "MISCONFIGURED"}
 NO_RESULT = "the run printed no result: it stopped before (an install that failed, a crash)"
+OBSERVED = "Observed"
+# An SS58 address: base58, no space or line break, so a step name and an output line stay one line.
+SS58 = re.compile(r"[1-9A-HJ-NP-Za-km-z]{46,48}")
 
 
 def _digest(watch: dict) -> str:
@@ -77,10 +83,22 @@ def plan(watch: dict, code: int, run_url: str, issue: dict | None) -> list[tuple
     return [("comment", issue["number"], text)]
 
 
+def _address(value) -> bool:
+    return isinstance(value, str) and bool(SS58.fullmatch(value))
+
+
 def complete(watch: dict, code: int) -> bool:
-    """Whether a run observed everything it had to: the chain's head, and nothing left unread. An anomaly found counts
-    (code 1); an incomplete read (2, or 1 with something unread), a refusal to run (64) or no result does not."""
-    return code in (0, 1) and watch.get("head") is not None and not watch.get("unread")
+    """Whether a run observed everything it had to: the chain's head, and nothing left unread, for a named collector
+    (and payer, if any). An anomaly found counts (code 1); an incomplete read (2, or 1 with something unread), a
+    refusal to run (64) or no result does not."""
+    return (code in (0, 1) and isinstance(watch.get("head"), int) and not watch.get("unread")
+            and _address(watch.get("collector_coldkey")) and (watch.get("payer") is None or _address(watch["payer"])))
+
+
+def observed_name(watch: dict) -> str:
+    """The Observed step's name for a complete observation: what was watched, at which block."""
+    payer = watch.get("payer") or "none"
+    return f"{OBSERVED}: collector {watch['collector_coldkey']} payer {payer} block {watch['head']}"
 
 
 def _gh(*args: str) -> str:
@@ -112,7 +130,10 @@ def main(argv: list[str]) -> int:
     # Written only once the issue says what it must: what the heartbeat counts as a run that watched.
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
-            outputs.write(f"observed={'true' if complete(watch, code) else 'false'}\n")
+            if complete(watch, code):
+                outputs.write(f"observed=true\nobserved_name={observed_name(watch)}\n")
+            else:
+                outputs.write("observed=false\n")
     return 0
 
 

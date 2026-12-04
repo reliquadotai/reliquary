@@ -35,7 +35,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set +e
-          gh run list --workflow payout-watch.yml --limit 20 --json createdAt,status,conclusion,databaseId \
+          gh run list --workflow payout-watch.yml --branch main --limit 20 \
+            --json createdAt,updatedAt,status,conclusion,databaseId,headBranch,attempt \
             | python3 scripts/payout_watch_heartbeat.py "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > watch.json
           code=${PIPESTATUS[1]}
           cat watch.json

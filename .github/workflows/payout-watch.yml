@@ -74,12 +74,14 @@ jobs:
         run: >-
           python3 scripts/payout_watch_report.py watch.json "${{ steps.watch.outputs.code }}"
           "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-      # What the heartbeat counts as a run that watched, timed when it ends: a complete observation (the chain's head and
+      # What the heartbeat counts as a run that watched (on main only), timed when it ends: a complete observation (the chain's head and
       # all the rest read, an anomaly found or not) whose report was written. A failed checkout or install, a crash,
       # a run out of time, a read left incomplete or a report not written skips it (scripts/payout_watch_heartbeat.py).
-      - name: Observed
+      # Named "Observed: collector <SS58> payer <SS58 or none> block <head>" by the report: what was watched, readable
+      # with the run's steps by the heartbeat and the payout pass's guard.
+      - name: ${{ steps.report.outputs.observed_name || 'Observed' }}
         if: ${{ always() && steps.report.outcome == 'success' && steps.report.outputs.observed == 'true' }}
-        run: echo "the watch read the chain and its report is written"
+        run: echo "the watch observed the chain completely and its report is written"
       # Red while something is wrong, so GitHub notifies as for any failed run.
       - name: Fail while something is wrong
         if: ${{ always() && steps.watch.outputs.code != '0' }}

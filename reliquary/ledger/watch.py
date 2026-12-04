@@ -394,7 +394,10 @@ def main(argv: Sequence[str] | None = None, *, run=_run) -> int:
                               "unread": [], "notes": []}, indent=2, sort_keys=True), flush=True)
         return EXIT_MISCONFIGURED
     result = asyncio.run(run(args))
-    print(json.dumps(result.to_dict(), indent=2, sort_keys=True) if args.json else render(result), flush=True)
+    # What was watched, with what was found: the report names them in the run's Observed step.
+    watched = {"collector_coldkey": args.collector_coldkey, "payer": args.payer}
+    print(json.dumps({**result.to_dict(), **watched}, indent=2, sort_keys=True) if args.json else render(result),
+          flush=True)
     return result.code
 
 

@@ -39,18 +39,27 @@ STAGES = {
     # Read completely, but the report could not write its issue (issues off, the API failing, no token scope).
     "reporter": ("success", "success", "success", "failure", "skipped"),
 }
-STEP_NAMES = ("Run actions/checkout", "Install the watch's dependencies", "Read the chain and the receipts", "Report",
-              hb.OBSERVED)
+STEP_NAMES = ("Run actions/checkout", "Install the watch's dependencies", "Read the chain and the receipts", "Report")
+COLLECTOR, PAYER = "5" + "C" * 47, "5" + "P" * 47
+WATCHED = f"Observed: collector {COLLECTOR} payer {PAYER} block 9650000"
 
 
-def run(created, status="completed", conclusion="success", stage="observed", after=timedelta(minutes=2)):
-    """A run as ``gh run list`` gives it, with the steps ``gh run view --json jobs`` would give. A run that observed
-    finishes its ``Observed`` step ``after`` its start."""
-    finished = (datetime.fromisoformat(created.replace("Z", "+00:00")) + after).strftime(_ISO)
+def run(created, status="completed", conclusion="success", stage="observed", after=timedelta(minutes=2),
+        branch="main", ended=None, observed_name=WATCHED):
+    """A run as ``gh run list`` gives it, with the steps ``gh run view --json jobs`` would give. Its last attempt's
+    ``Observed`` step ends ``after`` the run's creation, or at ``ended`` (a re-run's attempt), and the run ends a
+    minute later."""
+    finished = ended or (datetime.fromisoformat(created.replace("Z", "+00:00")) + after).strftime(_ISO)
+    *conclusions, marker = STAGES[stage]
     steps = [{"name": name, "conclusion": conclusion_,
               "completedAt": finished if conclusion_ == "success" else "0001-01-01T00:00:00Z"}
-             for name, conclusion_ in zip(STEP_NAMES, STAGES[stage])]
-    return {"createdAt": created, "status": status, "conclusion": conclusion, "databaseId": next(_ids),
+             for name, conclusion_ in zip(STEP_NAMES, conclusions)]
+    # A skipped step keeps the name the workflow gives it when the report wrote none.
+    steps.append({"name": observed_name if marker == "success" else hb.OBSERVED, "conclusion": marker,
+                  "completedAt": finished if marker == "success" else "0001-01-01T00:00:00Z"})
+    updated = (datetime.fromisoformat(finished.replace("Z", "+00:00")) + timedelta(minutes=1)).strftime(_ISO)
+    return {"createdAt": created, "updatedAt": updated if status == "completed" else created, "status": status,
+            "conclusion": conclusion, "databaseId": next(_ids), "headBranch": branch, "attempt": 1,
             "_jobs": [{"name": "watch", "steps": steps}]}
 
 
@@ -72,7 +81,8 @@ def hourly(count, *, stage, newest="2026-12-06T11:23:00Z", conclusion="failure")
 def test_a_complete_observation_lately_keeps_it_alive_whatever_it_found(conclusion):
     # Red with an anomaly found is a run that watched: its observation is complete and its report written.
     code, result = beat([run("2026-12-06T09:00:00Z", conclusion=conclusion)])
-    assert code == 0 and "last observed at 2026-12-06T09:02:00Z" in result["notes"][0]
+    assert code == 0 and "last observed at 2026-12-06T09:02:00Z, block 9650000" in result["notes"][0]
+    assert f"collector {COLLECTOR}, payer {PAYER}" in result["notes"][0]
 
 
 @pytest.mark.parametrize("stage", ["checkout", "install"])
@@ -143,9 +153,37 @@ def test_cancelled_runs_are_runs_that_did_not_observe():
 
 def test_only_the_observed_step_succeeding_counts():
     for stage in ("checkout", "install", "incomplete", "reporter"):
-        assert hb.observed(run("2026-12-06T11:23:00Z", stage=stage)["_jobs"]) is None, stage
-    assert hb.observed([]) is None and hb.observed([{"name": "watch"}]) is None
-    assert hb.observed(run("2026-12-06T11:23:00Z")["_jobs"]) == "2026-12-06T11:25:00Z"
+        assert hb.observation(run("2026-12-06T11:23:00Z", stage=stage)["_jobs"]) is None, stage
+    assert hb.observation([]) is None and hb.observation([{"name": "watch"}]) is None
+    assert hb.observation(run("2026-12-06T11:23:00Z")["_jobs"]) == {
+        "at": "2026-12-06T11:25:00Z", "collector": COLLECTOR, "payer": PAYER, "block": 9650000}
+    no_payer = run("2026-12-06T11:23:00Z", observed_name=f"Observed: collector {COLLECTOR} payer none block 7")
+    assert hb.observation(no_payer["_jobs"])["payer"] is None
+    # A step that succeeded under the bare name, with nothing said of what was watched, is not an observation.
+    assert hb.observation(run("2026-12-06T11:23:00Z", observed_name=hb.OBSERVED)["_jobs"]) is None
+
+
+def test_a_run_started_by_hand_off_main_never_counts():
+    # Another branch's watch is another code: its observation renews nothing, and its failures are no miss either.
+    off_main = run("2026-12-06T11:30:00Z", branch="feat/try-the-watch")
+    code, result = beat([off_main, run("2026-12-06T08:00:00Z")])
+    assert code == 2 and "since 2026-12-06T08:02:00Z" in result["unread"][0] and "watch on main" in result["unread"][0]
+    failing = [run(f"2026-12-06T11:{m}:00Z", conclusion="failure", stage="install", branch="feat/try-the-watch")
+               for m in (30, 40, 50)]
+    assert beat([*failing, run("2026-12-06T11:00:00Z")])[0] == 0
+
+
+def test_a_re_run_of_an_old_run_is_placed_when_it_ended():
+    # Re-run today, created two days ago: its observation is dated by its Observed step, today.
+    rerun = run("2026-12-04T11:23:00Z", ended="2026-12-06T11:39:00Z")
+    code, result = beat([rerun, run("2026-12-06T07:00:00Z")])
+    assert code == 0 and "last observed at 2026-12-06T11:39:00Z" in result["notes"][0]
+    # Three old runs re-run after the last observation, all failing: by when they ended they come after it, three
+    # misses; by when they were created they would sort before it and hide them.
+    reruns = [run(f"2026-12-0{d}T03:00:00Z", conclusion="failure", stage="install", ended=f"2026-12-06T11:{m}:00Z")
+              for d, m in ((2, 30), (3, 40), (4, 50))]
+    code, result = beat([*reruns, run("2026-12-06T11:00:00Z")])
+    assert code == 2 and "since 2026-12-06T11:02:00Z" in result["unread"][0]
 
 
 def test_the_newest_observation_counts_whatever_the_order():
@@ -210,13 +248,34 @@ def test_the_watch_marks_a_run_that_observed_after_its_report_and_fails_while_so
     names = [s.get("name") for s in steps]
     report = names.index("Report")
     assert steps[report].get("id") == "report" and steps[report].get("if") == "always()"
-    marker = names.index(hb.OBSERVED)
+    # Named by the report, with the bare name when it wrote none.
+    marker = names.index("${{ steps.report.outputs.observed_name || 'Observed' }}")
     assert marker > report
     condition = steps[marker]["if"]
     assert "always()" in condition and "steps.report.outcome == 'success'" in condition
     assert "steps.report.outputs.observed == 'true'" in condition
     (fail,) = [s for s in steps[marker + 1:] if "steps.watch.outputs.code != '0'" in s.get("if", "")]
     assert "always()" in fail["if"]
+
+
+def test_the_heartbeat_reads_the_name_the_report_gives_the_observed_step(tmp_path, monkeypatch):
+    report = _load("payout_watch_report")
+    monkeypatch.setattr(report, "_gh", lambda *args: "[]" if args[:2] == ("issue", "list") else "")
+    path, outputs = tmp_path / "watch.json", tmp_path / "outputs"
+    path.write_text(json.dumps({"head": 9650000, "collector_coldkey": COLLECTOR, "payer": PAYER}))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    assert report.main([str(path), "0", "https://github.example/run/3"]) == 0
+    written = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+    assert written["observed"] == "true"
+    step = {"name": written["observed_name"], "conclusion": "success", "completedAt": "2026-12-06T11:25:00Z"}
+    assert hb.observation([{"steps": [step]}]) == {"at": "2026-12-06T11:25:00Z", "collector": COLLECTOR,
+                                                   "payer": PAYER, "block": 9650000}
+
+
+def test_the_heartbeat_reads_only_mains_runs_by_when_they_ended():
+    (step,) = [s for s in _steps("payout-watch-heartbeat.yml") if s.get("id") == "heartbeat"]
+    text = (ROOT / ".github" / "workflows" / "payout-watch-heartbeat.yml").read_text()
+    assert "--branch main" in text and "updatedAt" in text and "headBranch" in text and step
 
 
 def test_the_heartbeat_fails_its_own_run_while_the_watch_is_not_watching():

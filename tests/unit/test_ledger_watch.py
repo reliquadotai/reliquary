@@ -434,17 +434,27 @@ def test_a_run_whose_watch_printed_nothing_cannot_read_whatever_its_code(code, t
     assert outputs.read_text() == "observed=false\n"
 
 
+WATCHED = {"collector_coldkey": ADDRESSES[1], "payer": ADDRESSES[0]}
+
+
 @pytest.mark.parametrize("result, code, observed", [
-    # A complete observation, whatever it found.
-    ({"head": 12}, "0", "true"),
-    ({"head": 12, "alerts": ["the payer holds 2 proxies"]}, "1", "true"),
+    # A complete observation, whatever it found, named with what was watched.
+    ({"head": 12, **WATCHED}, "0", f"Observed: collector {ADDRESSES[1]} payer {ADDRESSES[0]} block 12"),
+    ({"head": 12, **WATCHED, "alerts": ["the payer holds 2 proxies"]}, "1",
+     f"Observed: collector {ADDRESSES[1]} payer {ADDRESSES[0]} block 12"),
+    ({"head": 12, "collector_coldkey": ADDRESSES[1], "payer": None}, "0",
+     f"Observed: collector {ADDRESSES[1]} payer none block 12"),
     # Incomplete: the head read, not the rest. Reported, never counted as an observation.
-    ({"head": 12, "unread": ["the chain could not be read (the payer's announcements): timeout"]}, "2", "false"),
-    ({"head": 12, "unread": ["the receipts' index could not be read: HTTP 404"]}, "2", "false"),
-    ({"head": 12, "alerts": ["the payer holds 2 proxies"], "unread": ["the receipts' index could not be read: HTTP 404"]},
-     "1", "false"),
-    ({"head": None, "unread": ["the chain could not be read (head): timeout"]}, "2", "false"),
-    ({"head": None, "alerts": ["the watch is not configured to run: --max-open is required"]}, "64", "false"),
+    ({"head": 12, **WATCHED, "unread": ["the chain could not be read (the payer's announcements): timeout"]}, "2",
+     None),
+    ({"head": 12, **WATCHED, "unread": ["the receipts' index could not be read: HTTP 404"]}, "2", None),
+    ({"head": 12, **WATCHED, "alerts": ["the payer holds 2 proxies"],
+      "unread": ["the receipts' index could not be read: HTTP 404"]}, "1", None),
+    ({"head": None, **WATCHED, "unread": ["the chain could not be read (head): timeout"]}, "2", None),
+    ({"head": None, **WATCHED, "alerts": ["the watch is not configured to run: --max-open is required"]}, "64", None),
+    # Nothing says what was watched, or not an address: no name to give, not counted.
+    ({"head": 12}, "0", None),
+    ({"head": 12, "collector_coldkey": ADDRESSES[1], "payer": "x y"}, "0", None),
 ])
 def test_the_report_says_whether_the_watch_observed_once_the_issue_is_written(result, code, observed, tmp_path,
                                                                              monkeypatch):
@@ -455,7 +465,7 @@ def test_the_report_says_whether_the_watch_observed_once_the_issue_is_written(re
     monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
     # It exits 0 once the issue says what it must: the workflow's last step fails the run while something is wrong.
     assert report.main([str(path), code, RUN]) == 0
-    assert outputs.read_text() == f"observed={observed}\n"
+    assert outputs.read_text() == (f"observed=true\nobserved_name={observed}\n" if observed else "observed=false\n")
 
 
 def test_a_report_that_cannot_write_its_issue_fails_and_says_nothing_observed(tmp_path, monkeypatch):
