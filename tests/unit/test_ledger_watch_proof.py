@@ -9,6 +9,7 @@ import io
 import itertools
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -313,14 +314,19 @@ def test_a_later_run_that_did_not_observe_does_not_hide_an_earlier_one_that_did(
 # -- whether a pass may announce -------------------------------------------------------------------------------------
 
 
-def _reading(age=600.0, *, error=None, **said):
-    seen = wp.observation(_run(77), _jobs(at=NOW - age))
+def _reading(age=600.0, *, created=None, error=None, **said):
+    """What was read at NOW, on a monotonic clock that then read 0: the watch observed ``age`` seconds earlier,
+    in a run created ``created`` seconds earlier (the second its step ended, unless said)."""
+    run = _run(77, created_at=wp._utc(NOW - (age if created is None else created)))
+    seen = wp.observation(run, _jobs(at=NOW - age))
     seen.update(said)
-    return {"read_at": NOW, "github_at": NOW, "clock_skew_seconds": 0.0, "source": list(wp.RUNS_URLS),
-            "observation": seen, "error": error}
+    return {"read_at": NOW, "monotonic_at": 0.0, "github_at": NOW, "clock_skew_seconds": 0.0,
+            "source": list(wp.RUNS_URLS), "observation": seen, "error": error}
 
 
 def _refusal(reading, **kwargs):
+    """Judged as the reading is made, unless ``elapsed`` says how long after."""
+    kwargs.setdefault("elapsed", 0.0)
     return wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER, **kwargs)
 
 
@@ -331,8 +337,58 @@ def test_a_recent_observation_of_the_passs_collector_and_payer_lets_it_announce(
     assert _refusal(_reading(age=3 * HOUR - 1), elapsed=1.0) is not None
     # Both times are GitHub's and agree to seconds: an observation dated a little after its answers' Date counts.
     assert _refusal(_reading(age=-300.0)) is None
-    # A clock that went back while the pass ran takes nothing off the age.
-    assert _refusal(_reading(age=3 * HOUR), elapsed=-5.0) is not None
+
+
+@pytest.mark.parametrize("elapsed", [None, -0.001, -5.0, float("nan"), float("inf"), "0", True])
+def test_a_time_since_the_reading_that_is_not_known_announces_nothing(elapsed):
+    # A young observation, a good reading: only the time passed since is missing, or is no time.
+    assert _refusal(_reading(), elapsed=elapsed) == (
+        "the time passed since the announcement watch was read is not known on this host's monotonic clock "
+        f"({elapsed!r}): the age of its observation is not known")
+
+
+def test_the_time_since_the_reading_has_no_default():
+    with pytest.raises(TypeError):
+        wp.refusal(_reading(), collector_coldkey=COLLECTOR, payer=PAYER)
+    assert wp.refusal(_reading(), collector_coldkey=COLLECTOR, payer=PAYER, elapsed=0) is None
+
+
+def test_the_time_since_a_reading_is_counted_on_the_hosts_monotonic_clock_from_what_the_reading_says():
+    assert wp.elapsed_since({"monotonic_at": 1000.0}, lambda: 1090.5) == 90.5
+    assert wp.elapsed_since({"monotonic_at": 7}, lambda: 7) == 0.0
+    # A timer that reads before the reading: said as it is, and refused (not a time from 0 on).
+    assert wp.elapsed_since({"monotonic_at": 1000.0}, lambda: 990.0) == -10.0
+    for unsaid in (None, {}, {"monotonic_at": None}, {"monotonic_at": "1000"}, {"monotonic_at": True}):
+        assert wp.elapsed_since(unsaid, lambda: 5.0) is None
+    # Asked of no timer, the host's monotonic clock answers.
+    assert 0.0 <= wp.elapsed_since({"monotonic_at": time.monotonic()}) < 5.0
+
+
+def test_the_runs_creation_is_judged_again_when_a_pass_is_about_to_announce():
+    # Created 2 h 59 before the reading; its step ended ten minutes before it. Inside the window when read.
+    reading = _reading(created=3 * HOUR - 60)
+    seen = reading["observation"]
+    assert seen["run_created_at"] == wp._utc(NOW - 3 * HOUR + 60)
+    assert _refusal(reading) is None and _refusal(reading, elapsed=59.0) is None
+    # A minute later the run is three hours old. Its step is not: the run's creation decides.
+    why = (f"the announcement watch last observed at {seen['at_utc']} (block {seen['block']}, run 77) in a run "
+           f"created at {seen['run_created_at']}: 3.00 hours ago, not less than 3 hours")
+    assert _refusal(reading, elapsed=60.0) == why
+    assert "3.50 hours ago, not less than 3 hours" in _refusal(reading, elapsed=60.0 + 1800.0)
+    # Counted on GitHub's clock, as the step's age is.
+    assert _refusal({**reading, "github_at": NOW + 60}) == why
+    assert _refusal({**reading, "github_at": NOW - 60}, elapsed=119.0) is None
+    # An old step is said first: its run is older still.
+    assert ": 3.00 hours ago, not less than 3 hours" in _refusal(_reading(age=3 * HOUR))
+    assert "in a run created at" not in _refusal(_reading(age=3 * HOUR))
+
+
+@pytest.mark.parametrize("unread", [None, "", "yesterday", "2026-12-04T17:15:22"])
+def test_an_observation_whose_run_has_no_creation_time_that_reads_announces_nothing(unread):
+    reading = _reading(run_created_at=unread)
+    assert f"in a run whose creation time does not read ({unread!r})" in _refusal(reading)
+    del reading["observation"]["run_created_at"]
+    assert "in a run whose creation time does not read (None)" in _refusal(reading)
 
 
 def test_the_age_is_counted_on_githubs_clock_not_on_the_hosts():
@@ -380,7 +436,8 @@ def test_a_reading_with_no_github_clock_or_one_far_from_the_hosts_announces_noth
     # What could not be read is no observation, whatever was read beside it.
     (_reading(error="HTTP 502 Bad Gateway"),
      "the announcement watch's runs could not be read on GitHub: HTTP 502 Bad Gateway"),
-    ({"read_at": NOW, "github_at": NOW, "clock_skew_seconds": 0.0, "observation": None, "error": None},
+    ({"read_at": NOW, "monotonic_at": 0.0, "github_at": NOW, "clock_skew_seconds": 0.0, "observation": None,
+      "error": None},
      "no run of the announcement watch created on main in the last 3 hours observed the chain completely and "
      "wrote its report"),
     ({}, "the announcement watch's runs were read with no Date from GitHub"),
@@ -448,7 +505,7 @@ def test_a_refusal_names_the_observation_it_judged():
 
 def test_a_pass_with_no_payer_is_never_told_the_watch_watches_it():
     # Only a payer with a delay announces, so only such a pass asks: one that named no payer is refused.
-    assert wp.refusal(_reading(payer=None), collector_coldkey=COLLECTOR, payer=None) is not None
+    assert wp.refusal(_reading(payer=None), collector_coldkey=COLLECTOR, payer=None, elapsed=0.0) is not None
 
 
 def test_the_window_can_be_narrowed():
@@ -509,7 +566,7 @@ def test_a_reading_holds_the_newest_observation_of_both_lists():
     assert (reading["observation"]["run_id"], reading["observation"]["event"], reading["observation"]["block"]) == (
         9, "workflow_dispatch", 9_650_300)
     assert asked == [SCHEDULED, BY_HAND, wp.jobs_url(9)]
-    assert wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER) is None
+    assert _refusal(reading) is None
 
 
 def test_githubs_clock_is_the_latest_date_of_its_answers_and_the_window_is_counted_from_the_lists():
@@ -551,6 +608,13 @@ def test_the_two_clocks_are_compared_when_each_answer_arrives_not_when_the_readi
                    wp.jobs_url(8): ({"jobs": _jobs(at=NOW - 930)}, _date(NOW + dates[2]), None)}
         fetch, _ = _github(answers)
         assert _read(fetch)["clock_skew_seconds"] == kept
+    # The time passed since is counted from before the first request was sent, not from the last answer.
+    ticks = iter((1000.0, 1002.0, 1003.0, 1004.0, 1005.0))
+    fetch, _ = _github({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
+                        wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
+    reading = wp.read_sync(NOW, fetch=fetch, timer=lambda: next(ticks))
+    assert reading["monotonic_at"] == 1000.0 and reading["observation"] is not None
+    assert wp.elapsed_since(reading, lambda: 1004.0) == 4.0
     # With the module's own timer no time passes in a test worth a second.
     fetch, _ = _github({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
                         wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
@@ -578,6 +642,7 @@ def test_an_answer_with_no_date_or_held_by_a_cache_is_no_reading(date, age, erro
     reading = _read(fetch)
     assert (reading["observation"], reading["github_at"], reading["error"]) == (None, None, error)
     assert reading["clock_skew_seconds"] is None and "could not be read on GitHub" in _refusal(reading)
+    assert reading["monotonic_at"] == 0.0           # a reading that failed says when it began all the same
     # One such answer among good ones is enough, whichever it is.
     for url in answers:
         fetch, _ = _github({**answers, url: (answers[url], date, age)})
@@ -608,8 +673,8 @@ def test_a_run_listed_twice_is_read_once_and_what_is_not_a_run_is_skipped():
                             BY_HAND: {"workflow_runs": [dict(run)]},
                             wp.jobs_url(8): {"jobs": _jobs(conclusion="failure")}})
     reading = _read(fetch)
-    assert reading == {"read_at": NOW, "github_at": NOW, "clock_skew_seconds": 0.0, "source": [SCHEDULED, BY_HAND],
-                       "observation": None, "error": None}
+    assert reading == {"read_at": NOW, "monotonic_at": 0.0, "github_at": NOW, "clock_skew_seconds": 0.0,
+                       "source": [SCHEDULED, BY_HAND], "observation": None, "error": None}
     assert asked == [SCHEDULED, BY_HAND, wp.jobs_url(8)]
 
 
@@ -641,7 +706,7 @@ def test_what_could_not_be_read_is_said_and_is_no_observation(answers, error):
     fetch, _ = _github(answers)
     reading = _read(fetch)
     assert reading["observation"] is None and reading["error"] == error
-    assert "could not be read on GitHub" in wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER)
+    assert "could not be read on GitHub" in _refusal(reading)
 
 
 def test_only_runs_of_the_window_are_read_and_the_window_is_the_readers():
@@ -670,7 +735,7 @@ def test_github_is_asked_with_no_token_and_a_generic_client_name(monkeypatch, re
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     reading = asyncio.run(wp.read(NOW, timer=lambda: 0.0))
-    assert reading == {"read_at": NOW, "github_at": NOW + 2, "clock_skew_seconds": 2.0,
+    assert reading == {"read_at": NOW, "monotonic_at": 0.0, "github_at": NOW + 2, "clock_skew_seconds": 2.0,
                        "source": [SCHEDULED, BY_HAND], "observation": None, "error": None}
     assert [request.full_url for request, _ in asked] == [SCHEDULED, BY_HAND]
     for request, timeout in asked:

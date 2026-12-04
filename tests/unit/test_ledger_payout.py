@@ -200,16 +200,18 @@ class _EveryAnnouncement:
 
 
 def _watching(config, now=NOW, *, age=600.0, **said):
-    """What ``watch_proof.read`` returns at ``now`` when the announcement watch observed ``age`` seconds
-    earlier, for ``config``'s collector and payer; ``said``: what its observation says otherwise."""
+    """What ``watch_proof.read`` returns at ``now``, on a monotonic clock that then read 0, when the
+    announcement watch observed ``age`` seconds earlier, for ``config``'s collector and payer, in a run created
+    the second its step ended; ``said``: what its observation says otherwise."""
     at = float(now) - age
     seen = {"at": at, "at_utc": watch_proof._utc(at), "collector": config.collector_coldkey, "payer": config.payer,
             "block": 20_900, "run_id": 77, "run_attempt": 1, "event": "schedule", "head_sha": "ab" * 20,
+            "run_created_at": watch_proof._utc(at),
             "run_url": f"https://github.com/{watch_proof.REPOSITORY}/actions/runs/77",
             "new_announcements": "allowed", "blocked_by": [],
             "verdict_steps": [["New announcements: allowed", "success"]]}
     seen.update(said)
-    return {"read_at": float(now), "github_at": float(now), "clock_skew_seconds": 0.0,
+    return {"read_at": float(now), "monotonic_at": 0.0, "github_at": float(now), "clock_skew_seconds": 0.0,
             "source": list(watch_proof.RUNS_URLS),
             "observation": seen, "error": None}
 
@@ -222,10 +224,12 @@ def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, da
     an operator (the CLI) does. Every announcement is in the public index
     unless ``published_announcements`` says which are, and the announcement
     watch observed ten minutes before the pass, for its collector and payer,
-    unless ``watch`` says what was read."""
+    unless ``watch`` says what was read. No time has passed since that reading
+    on the host's monotonic clock, unless ``timer`` says how much."""
     clock = SimpleNamespace(t=0.0)
     extra.setdefault("published_announcements", _EveryAnnouncement())
     extra.setdefault("watch", _watching(config or _config(), now))
+    extra.setdefault("timer", lambda: 0.0)
 
     async def sleep(seconds):
         clock.t += seconds
@@ -4846,6 +4850,15 @@ _UNWATCHED = {
     "three hours old for GitHub": (lambda config: {**_watching(config, age=3 * 3600.0 - 100), "github_at": NOW + 200,
                                                    "clock_skew_seconds": 200.0},
                                    "3.03 hours ago, not less than 3 hours"),
+    "a run created three hours ago": (
+        lambda config: _watching(config, run_created_at=watch_proof._utc(NOW - 3 * 3600.0)),
+        f"(block 20900, run 77) in a run created at {watch_proof._utc(NOW - 3 * 3600.0)}: 3.00 hours ago, not less "
+        "than 3 hours"),
+    "a run with no creation time": (lambda config: _watching(config, run_created_at=None),
+                                    "in a run whose creation time does not read (None)"),
+    "a reading that does not say when it was made": (
+        lambda config: {k: v for k, v in _watching(config).items() if k != "monotonic_at"},
+        "is not known on this host's monotonic clock (None): the age of its observation is not known"),
 }
 
 
@@ -4878,9 +4891,19 @@ def test_a_pass_announces_nothing_unless_the_watch_observed_recently_for_its_col
     obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
     owed = sum(o.amount_rao for o in obligations)
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
-    signer = FakeDelaySigner()
+
+    class Asked(FakeDelaySigner):
+        composed = 0
+
+        async def inner_call(self, transfers):
+            self.composed += 1
+            return await super().inner_call(transfers)
+
+    signer = Asked()
     receipt = _delay_pass(obligations, payer_journal, chain, config=config, signer=signer, watch=reading(config))
     assert receipt["stopped"].startswith("nothing more is announced: ") and why in receipt["stopped"]
+    # Refused before a batch is composed: the signer is asked for no call, and the refusal is said once.
+    assert signer.composed == 0 and receipt["stopped"].count("nothing more is announced") == 1
     assert f"2 transfer(s), {owed} rao, are not announced; their obligations stay due" in receipt["stopped"]
     assert "run it by hand, then run the pass again" in receipt["stopped"]
     assert why in receipt["watch"]["refusal"] and receipt["watch"]["refusal"] in receipt["stopped"]
@@ -4920,11 +4943,11 @@ def test_a_watch_that_goes_stale_while_a_pass_announces_stops_its_next_announcem
     config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1)
     obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02, "5C": 0.03}})
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
-    clock = SimpleNamespace(t=500.0)
+    clock, timer = SimpleNamespace(t=500.0), SimpleNamespace(t=0.0)
 
     class Slow(FakeDelaySigner):
         async def sign_announcement(self, *args, **kwargs):
-            clock.t += 45.0                 # each announcement takes the signing service three quarters of a minute
+            timer.t += 45.0                 # each announcement takes the signing service three quarters of a minute
             return await super().sign_announcement(*args, **kwargs)
 
     async def sleep(seconds):
@@ -4937,7 +4960,7 @@ def test_a_watch_that_goes_stale_while_a_pass_announces_stops_its_next_announcem
     receipt = asyncio.run(po.run_pass(
         obligations, journal=payer_journal, chain=chain, config=config, collector_tasks=(PAID,), pass_day=PASS_DAY,
         terms=TERMS, now=NOW, execute=True, signer=Slow(), auto_confirm_rao=10**12, clock=lambda: clock.t,
-        sleep=sleep, published_announcements=_EveryAnnouncement(), watch=watch))
+        sleep=sleep, published_announcements=_EveryAnnouncement(), watch=watch, timer=lambda: timer.t))
     assert _sent(chain) == [("announce", 0), ("announce", 1)] and len(chain.announcements) == 2
     assert [b["state"] for b in receipt["batches"]] == [po.BATCH_ANNOUNCED] * 2
     assert receipt["stopped"].startswith("nothing more is announced: the announcement watch last observed at "
@@ -4946,9 +4969,121 @@ def test_a_watch_that_goes_stale_while_a_pass_announces_stops_its_next_announcem
     assert f"1 transfer(s), {left[0].amount_rao} rao, are not announced" in receipt["stopped"]
     assert _states(payer_journal, left) == {} and receipt["confirmed_by"] == "rule"
     # Judged by the time passed since the reading, whatever instant the pass pays for.
-    assert receipt["watch"]["read_at"] == NOW and receipt["watch"]["judged_at"] - NOW >= 90.0
-    assert receipt["watch"]["judged_at"] == receipt["watch"]["github_at"] + receipt["watch"]["elapsed_seconds"]
+    assert receipt["watch"]["read_at"] == NOW and receipt["watch"]["elapsed_seconds"] == 90.0
+    assert receipt["watch"]["judged_at"] == receipt["watch"]["github_at"] + 90.0
     assert receipt["watch"]["refusal"] in receipt["stopped"]
+
+
+def _slow_pass(obligations, journal, chain, config, watch, *, composing=0.0, signing=0.0, wall=0.0, began=0.0):
+    """An unattended pass on a monotonic clock that reads ``began`` when it starts (the reading was made at 0)
+    and moves ``composing`` seconds each time the signer composes a batch's call and ``signing`` seconds each
+    time it signs an announcement, while the wall clock is set ``wall`` seconds at each signature. Returns the
+    receipt and the signer."""
+    clock, timer = SimpleNamespace(t=500.0), SimpleNamespace(t=began)
+
+    class Slow(FakeDelaySigner):
+        async def inner_call(self, transfers):
+            timer.t += composing
+            return await super().inner_call(transfers)
+
+        async def sign_announcement(self, *args, **kwargs):
+            timer.t += signing
+            clock.t += wall
+            return await super().sign_announcement(*args, **kwargs)
+
+    async def sleep(seconds):
+        clock.t += seconds
+        chain.head += 5
+
+    signer = Slow()
+    receipt = asyncio.run(po.run_pass(
+        obligations, journal=journal, chain=chain, config=config, collector_tasks=(PAID,), pass_day=PASS_DAY,
+        terms=TERMS, now=NOW, execute=True, signer=signer, auto_confirm_rao=10**12, clock=lambda: clock.t,
+        sleep=sleep, published_announcements=_EveryAnnouncement(), watch=watch, timer=lambda: timer.t))
+    return receipt, signer
+
+
+@pytest.mark.parametrize(("composing", "announced"), [(100.0, 0), (50.0, 1), (40.0, 2), (0.0, 3)])
+def test_a_watch_that_goes_stale_while_a_batch_is_composed_leaves_it_neither_reserved_nor_signed(
+        payer_journal, composing, announced):
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1)
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02, "5C": 0.03}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    # Read a minute and a half short of three hours old. Each batch's call takes the signer ``composing``
+    # seconds to compose: the observation is young when the pass turns to a batch, and may not be once the
+    # batch is composed.
+    watch = _watching(config, age=3 * 3600.0 - 90.0)
+    receipt, signer = _slow_pass(obligations, payer_journal, chain, config, watch, composing=composing)
+    # Only what was judged under a fresh observation, once composed, was reserved, signed and sent.
+    assert _sent(chain) == [("announce", n) for n in range(announced)]
+    assert len(signer.signed) == len(chain.announcements) == len(payer_journal.batches()) == announced
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_ANNOUNCED] * announced
+    kept = sum(t["amount_rao"] for b in payer_journal.batches() for t in b["transfers"])
+    assert payer_journal.in_flight_rao() == kept
+    if announced == 3:
+        assert receipt["stopped"] is None and receipt["watch"]["refusal"] is None
+        return
+    owed = sum(o.amount_rao for o in obligations)
+    assert receipt["stopped"].startswith("nothing more is announced: the announcement watch last observed at "
+                                         f"{watch['observation']['at_utc']} (block 20900, run 77): 3.0")
+    # The batch that was composed is among what is not announced, and its obligations stay due.
+    assert (f"{3 - announced} transfer(s), {owed - kept} rao, are not announced; their obligations stay due"
+            in receipt["stopped"])
+    assert len(_states(payer_journal, obligations)) == announced
+    assert receipt["watch"]["elapsed_seconds"] == composing * (announced + 1) >= 90.0
+    assert receipt["watch"]["refusal"] in receipt["stopped"]
+    # The next pass, under a watch that watches, announces what was left.
+    chain.head += 5
+    again = _delay_pass(obligations, payer_journal, chain, config=config, auto_confirm_rao=10**12, confirm=None,
+                        plan=None)
+    assert again["stopped"] is None and len(chain.announcements) == 3
+
+
+def test_a_run_created_inside_the_window_when_read_and_outside_it_during_the_pass_announces_nothing_more(
+        payer_journal):
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1)
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02, "5C": 0.03}})
+    owed = sum(o.amount_rao for o in obligations)
+    created = watch_proof._utc(NOW - 3 * 3600.0 + 60.0)
+    # The run was created 2 h 59 before the reading; its step ended ten minutes before it.
+    watch = _watching(config, run_created_at=created)
+    said = f"(block 20900, run 77) in a run created at {created}: "
+    # A minute passes between the reading and the pass's first announcement: the run is three hours old.
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    receipt, signer = _slow_pass(obligations, payer_journal, chain, config, watch, began=60.0)
+    assert chain.submitted == [] and signer.signed == [] and payer_journal.batches() == []
+    assert said + "3.00 hours ago, not less than 3 hours" in receipt["stopped"]
+    assert f"3 transfer(s), {owed} rao, are not announced; their obligations stay due" in receipt["stopped"]
+    # Run at once, the pass announces. Each signature takes half a minute: after two, the run is three hours
+    # old, and the third batch is not announced. The step that observed is fifty minutes old by then.
+    receipt, signer = _slow_pass(obligations, payer_journal, chain, config, watch, signing=30.0)
+    assert _sent(chain) == [("announce", 0), ("announce", 1)] and len(signer.signed) == 2
+    assert said + "3.00 hours ago, not less than 3 hours" in receipt["stopped"]
+    assert "1 transfer(s)" in receipt["stopped"] and receipt["watch"]["elapsed_seconds"] == 60.0
+    assert receipt["watch"]["judged_at"] - watch["observation"]["at"] == 660.0
+    # A second short of three hours, the last one is announced.
+    chain.head += 5
+    receipt, signer = _slow_pass(obligations, payer_journal, chain, config, watch, began=59.0)
+    assert receipt["stopped"] is None and _sent(chain)[2:] == [("announce", 2)] and len(chain.announcements) == 3
+
+
+@pytest.mark.parametrize(("wall", "signing", "announced"), [
+    (-3600.0, 45.0, 2),             # set back an hour at each signature: the observation ages all the same
+    (-10 * 3600.0, 45.0, 2),
+    (4 * 3600.0, 0.0, 3),           # set forward four hours: no time passed, the observation is as young
+    (0.0, 45.0, 2),
+])
+def test_the_hosts_wall_clock_set_during_a_pass_changes_nothing_of_what_the_watch_allows(
+        payer_journal, wall, signing, announced):
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS, batch_size=1)
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02, "5C": 0.03}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    watch = _watching(config, age=3 * 3600.0 - 90.0)
+    receipt, signer = _slow_pass(obligations, payer_journal, chain, config, watch, signing=signing, wall=wall)
+    assert _sent(chain) == [("announce", n) for n in range(announced)] and len(signer.signed) == announced
+    assert receipt["watch"]["elapsed_seconds"] == signing * announced
+    assert receipt["watch"]["judged_at"] == NOW + signing * announced
+    assert (receipt["stopped"] is None) is (announced == 3)
 
 
 def test_a_dry_run_says_what_the_watch_refuses_and_plans_all_the_same(payer_journal):
@@ -5013,7 +5148,8 @@ def test_ledger_pay_reads_the_watch_for_a_payer_with_a_delay_and_hands_it_to_the
     monkeypatch.setattr(rc, "published_announcements", AsyncMock(return_value=set()))
     config = _config(payer=PAYER, payer_delay=DAY_BLOCKS)
     before = time.time()
-    read = AsyncMock(side_effect=lambda at: _watching(config, at))
+    # Read on the host's own monotonic clock: the command hands the pass no other.
+    read = AsyncMock(side_effect=lambda at: {**_watching(config, at), "monotonic_at": time.monotonic()})
     monkeypatch.setattr(watch_proof, "read", read)
     result = CliRunner().invoke(cli.ledger_app, args + ["--payer-delay", str(DAY_BLOCKS)])
     assert result.exit_code == 0, result.output
