@@ -1374,18 +1374,46 @@ def settle_command(
                                                                     "were made, as read on the chain"),
     evidence: str = typer.Option(..., "--evidence", help="what was read: the extrinsic, its block, its events"),
     journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal"),
+    execution_block: int = typer.Option(None, "--execution-block", help="with --landed, for a batch whose "
+                                        "announcement was removed or left the chain beside one the journal did "
+                                        "not make: the finalized block of the execution that paid it. The "
+                                        "command reads that block on the chain"),
+    collector_hotkey: str = typer.Option(None, "--collector-hotkey", help="with --execution-block: the "
+                                         "collector's hotkey (SS58), which the transfers read in that block "
+                                         "must name"),
+    network: str = typer.Option("archive", "--network", help="with --execution-block: the chain endpoint (an "
+                                                             "archive node, for a block that is not recent)"),
 ) -> None:
     """Decide a batch that stopped the payer (foreign, unknown or mismatch), once the chain is read.
 
     --landed marks its obligations paid; --not-landed makes them due again. There is no default.
 
     Also a suspended batch, which stops no pass: its announcement was removed beside one the journal did
-    not make. --landed when the chain shows an execution of that call paid its transfers; --not-landed
-    otherwise, and the next pass announces them again."""
+    not make. --not-landed when no execution of that call paid: the next pass announces its transfers
+    again. --landed only on the execution that paid them: --execution-block names its finalized block, the
+    command reads it on the chain (one plain execution of the batch's call, for the journal's payer and
+    collector, whose events are the batch's transfers), keeps the removal and its nonce in the batch's
+    history, and the next receipt lists the batch with that execution. The same holds for any batch whose
+    row holds the removal of its announcement, or whose announcement left the chain beside one the journal
+    did not make."""
     from reliquary.ledger.payout import Journal, PayoutError
 
     if landed is None:
         raise typer.BadParameter("say --landed or --not-landed: there is no default")
+    if execution_block is not None:
+        if not landed:
+            raise typer.BadParameter("--execution-block names the execution that paid: it goes with --landed")
+        if not collector_hotkey:
+            raise typer.BadParameter("--execution-block reads the transfers made in that block: name the "
+                                     "collector's hotkey (--collector-hotkey)")
+        try:
+            said = asyncio.run(collect_settle_landed(batch_id, journal_path=journal.expanduser(),
+                                                     block=execution_block, evidence=evidence,
+                                                     collector_hotkey=collector_hotkey, network=network))
+        except PayoutError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(said)
+        return
     handle = Journal(journal.expanduser())
     try:
         handle.settle_by_hand(batch_id, landed=landed, evidence=evidence)
@@ -1394,6 +1422,42 @@ def settle_command(
     finally:
         handle.close()
     typer.echo(f"batch {batch_id} settled as {'landed' if landed else 'paying nothing'}")
+
+
+async def collect_settle_landed(batch_id: str, *, journal_path: Path, block: int, evidence: str,
+                                collector_hotkey: str, network: str) -> str:
+    """Settle a batch as landed on the execution of its call in finalized block ``block``, read on the chain.
+    The collector's coldkey, the subnet and the payer are the journal's own."""
+    from reliquary.ledger.payout import Journal, PayoutConfig, PayoutError, settle_on_execution
+
+    handle = Journal(journal_path)
+    try:
+        meta = handle.meta()
+        if "collector_coldkey" not in meta:
+            raise PayoutError("this journal is not initialised")
+        config = PayoutConfig(netuid=int(meta["netuid"]), collector_coldkey=meta["collector_coldkey"],
+                              collector_hotkey=collector_hotkey, payer=handle.payer())
+        subtensor = await _subtensor(network)
+        try:
+            chain = _payout_chain(subtensor, netuid=config.netuid, collector_coldkey=config.collector_coldkey,
+                                  collector_hotkey=collector_hotkey, payer=config.payer)
+            execution = await settle_on_execution(handle, chain, config, batch_id, block=block, evidence=evidence)
+        finally:
+            from reliquary.infrastructure.chain import close_subtensor
+
+            await close_subtensor(subtensor)
+    finally:
+        handle.close()
+    return (f"batch {batch_id} settled as landed ({_settled_as(execution)}), on {execution['detail']}. The next "
+            "receipt lists it with that execution")
+
+
+def _settled_as(execution) -> str:
+    """How a batch settled on an execution read on the chain stands: paid as planned, or paid otherwise."""
+    from reliquary.ledger.payout import BATCH_FINALIZED
+
+    return ("paid as planned" if execution["state"] == BATCH_FINALIZED
+            else "paid, not as planned: a person must check where the stake went, then settle it again")
 
 
 @ledger_app.command("withdraw")
@@ -1593,7 +1657,8 @@ def render_payout(receipt) -> str:
         lines.append(f"  suspended batch {held['batch_id']} ({held['transfers']} transfer(s), {alpha(held['rao'])} "
                      f"alpha, call {held['call_hash']}): removed beside an announcement this journal did not make, "
                      f"no copy left at block {held['gone_block']}. Its obligations are not announced again until "
-                     f"a person settles it (reliquary ledger settle {held['batch_id']} --landed or --not-landed)")
+                     f"a person settles it (reliquary ledger settle {held['batch_id']} --not-landed, or --landed "
+                     "--execution-block N on the execution that paid it)")
     for batch in receipt.get("announced", []):
         total = sum(int(t["amount_rao"]) for t in batch["transfers"])
         lines.append(f"  announced batch {batch['batch_id']} ({len(batch['transfers'])} transfer(s), {alpha(total)} "

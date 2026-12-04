@@ -5208,18 +5208,33 @@ def test_the_copies_of_an_announcement_and_those_the_journal_did_not_make():
     assert po.copies_not_made(batch, [10, 30]) == [30] and po.copies_not_made(batch, [10]) == []
     # The journal's own announcement gone, and the same call standing in another block: not the journal's.
     assert po.copies_not_made(batch, [30]) == [30] and po.copies_not_made(batch, [9, 10]) == [9]
-    # A batch whose block the journal does not hold: one copy is its own, any other is not.
-    assert po.copies_not_made({"call_hash": "0xab", "announced_block": None}, [10, 30, 40]) == [30, 40]
-    assert po.copies_not_made({"call_hash": "0xab"}, [10]) == [] and po.copies_not_made(batch, []) == []
+    assert po.copies_not_made(batch, []) == []
+    # At most one announcement in the journal's own block is its own: a second one there is not.
+    assert po.copies_not_made(batch, [10, 10]) == [10] and po.copies_not_made(batch, [10, 10, 10]) == [10, 10]
+    assert po.copies_not_made(batch, [10, 10, 30]) == [10, 30]
     # Which it is: a duplicate while the journal's own stands among them, a replacement once it does not.
     assert po.copy_kind(batch, [10, 30]) == "duplicate" == po.COPY_DUPLICATE
-    assert po.copy_kind(batch, [9, 10, 30]) == "duplicate"
+    assert po.copy_kind(batch, [9, 10, 30]) == po.copy_kind(batch, [10, 10]) == "duplicate"
     assert po.copy_kind(batch, [30]) == "replacement" == po.COPY_REPLACEMENT
     assert po.copy_kind(batch, [9, 30]) == "replacement"
     assert po.copy_kind(batch, [10]) is None and po.copy_kind(batch, []) is None
-    # A batch whose block the journal does not hold has no block to be replaced in.
-    assert po.copy_kind({"call_hash": "0xab", "announced_block": None}, [10, 30]) == "duplicate"
-    assert po.copy_kind({"call_hash": "0xab"}, [10]) is None
+    # A batch whose block the journal does not hold: no copy is attached to it, the oldest no more than another.
+    blockless = {"call_hash": "0xab", "announced_block": None}
+    assert po.announced_in(batch) == 10 and po.announced_in(blockless) is None
+    assert po.announced_in({"call_hash": "0xab"}) is None and po.announced_in({**blockless, "history": []}) is None
+    assert po.copies_not_made(blockless, [10, 30, 40]) == [10, 30, 40]
+    assert po.copies_not_made({"call_hash": "0xab"}, [10]) == [10]
+    assert po.copy_kind(blockless, [10, 30]) == po.copy_kind(blockless, [10]) == "undetermined"
+    assert po.COPY_UNDETERMINED == "undetermined" and po.copy_kind(blockless, []) is None
+    # ... unless its log keeps the block its announcement extrinsic landed in: the copy there is its own.
+    logged = {**blockless, "history": [
+        {"stage": "announce", "outcome": "expired", "block_number": 8},
+        {"stage": "announce", "outcome": "landed", "block_number": None},
+        {"stage": "announce", "outcome": "landed", "block_number": 10},
+        {"stage": "execute", "outcome": "refused", "block_number": 77}]}
+    assert po.announced_in(logged) == 10 and po.announced_in({**logged, "announced_block": 12}) == 12
+    assert po.copies_not_made(logged, [10, 30]) == [30] and po.copy_kind(logged, [10]) is None
+    assert po.copy_kind(logged, [10, 30]) == "duplicate" and po.copy_kind(logged, [30]) == "replacement"
 
 
 @pytest.mark.parametrize("later", [50, DAY_BLOCKS + 50])
@@ -5299,29 +5314,29 @@ def test_a_batch_whose_own_announcement_left_and_whose_call_stands_in_another_bl
     assert after["stopped"] is None and after["suspended_batches"][0]["why"] == why
 
 
-@pytest.mark.parametrize("landed", [False, True])
-def test_a_person_settles_a_suspended_batch_and_only_then_is_it_announced_again_or_held_as_paid(payer_journal,
-                                                                                                landed):
+def test_a_person_settles_a_suspended_batch_as_paying_nothing_and_only_then_is_it_announced_again(payer_journal):
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
     obligations, batch, _, _ = _doubled(payer_journal, chain)
     _delay_pass(obligations, payer_journal, chain)
     assert payer_journal.batches()[0]["state"] == po.BATCH_SUSPENDED
     with pytest.raises(po.PayoutError, match="say what was read"):
-        payer_journal.settle_by_hand(batch["batch_id"], landed=landed, evidence=" ")
-    payer_journal.settle_by_hand(batch["batch_id"], landed=landed, evidence="both copies read gone in block 9")
+        payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence=" ")
+    # As landed, what a person says they read is not enough: the execution that paid is read on the chain.
+    with pytest.raises(po.PayoutError, match=r"It landed only if an execution of its call paid its transfers: name "
+                                             r"the finalized block of that execution \(reliquary ledger settle "
+                                             + batch["batch_id"] + r" --landed --execution-block N\)"):
+        payer_journal.settle_by_hand(batch["batch_id"], landed=True, evidence="an execution paid it, block 9")
+    assert payer_journal.batches()[0]["state"] == po.BATCH_SUSPENDED
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="both copies read gone in block 9")
     (settled,) = payer_journal.batches()
     after = _delay_pass(obligations, payer_journal, chain)
     assert after["suspended_batches"] == [] and after["stopped"] is None
-    if landed:
-        # A person read an execution of that call: its transfers were made, and nothing is announced again.
-        assert settled["state"] == po.BATCH_FINALIZED and _sent(chain) == [("announce", 0), ("withdraw", 1)]
-        assert set(_states(payer_journal, obligations).values()) == {ob.FINALIZED}
-    else:
-        assert settled["state"] == po.BATCH_VOID and _sent(chain)[2:] == [("announce", 2)]
-        assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
-        assert len(chain.announcements) == 1
+    assert settled["state"] == po.BATCH_VOID and _sent(chain)[2:] == [("announce", 2)]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    assert len(chain.announcements) == 1
     with pytest.raises(po.PayoutError, match="not waiting on a decision"):
-        payer_journal.settle_by_hand(batch["batch_id"], landed=landed, evidence="twice")
+        payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="twice")
 
 
 class _CopyComesBack(DelayChain):
@@ -5394,9 +5409,27 @@ def test_a_journal_that_does_not_know_its_nonce_removes_nothing_and_names_the_co
     assert "this journal expects 1" in receipt["stopped"]
     assert "This pass sends nothing: the collector's coldkey rejects the announcement" in receipt["stopped"]
     assert "Every copy is removed now" not in receipt["stopped"]
-    # Nothing is marked in a journal that is not trusted.
+    # Nothing is sent. Why its obligations are not due again is said in the journal all the same.
     (kept,) = payer_journal.batches()
-    assert kept["state"] == po.BATCH_ANNOUNCED and not kept["withdraw"] and not kept["suspend"]
+    assert kept["state"] == po.BATCH_ANNOUNCED and kept["suspend"] == kept["withdraw"]
+    assert kept["suspend"].startswith("a duplicate: its call stands announced 2 time(s)")
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    # One copy leaves the chain, then another account executes the last one, and its transfers revert. The
+    # journal still sends nothing. An execution that failed makes a batch's obligations due again; not this
+    # one's: they stay reserved, for a person.
+    chain.announcements[:] = [a for a in chain.announcements if a["height"] == own]
+    chain.by_another(batch, events=[_executed(_REVERTED), _SUCCESS])
+    after = _delay_pass(obligations, payer_journal, chain)
+    assert _sent(chain) == [("announce", 0)] and chain.announcements == []
+    (gone,) = payer_journal.batches()
+    assert gone["state"] == po.BATCH_UNKNOWN and gone["gone_block"] is not None and gone["suspend"] == kept["suspend"]
+    assert "its proxied call failed and moved no stake" in gone["detail"]
+    assert gone["detail"].endswith(f". It is not settled by this pass ({kept['suspend']}): its obligations stay "
+                                   "reserved until a person settles the batch (reliquary ledger settle), as landed "
+                                   "only on the execution that paid it")
+    assert after["stopped"] is not None and after["recovered"] == []
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    assert payer_journal.rows(o.obligation_id for o in obligations)[obligations[0].obligation_id]["attempts"] == 0
 
 
 def test_a_batch_already_to_be_removed_for_another_reason_is_suspended_when_its_call_is_doubled(payer_journal):
@@ -5432,7 +5465,8 @@ def test_a_receipts_text_names_each_suspended_batch_and_the_command_that_settles
             f"call {batch['call_hash']}): "
             "removed beside an announcement this journal did not make, no copy left at block "
             f"{payer_journal.batches()[0]['gone_block']}. Its obligations are not announced again until a person "
-            f"settles it (reliquary ledger settle {batch['batch_id']} --landed or --not-landed)") in text
+            f"settles it (reliquary ledger settle {batch['batch_id']} --not-landed, or --landed --execution-block "
+            "N on the execution that paid it)") in text
     # The command a person runs.
     payer_journal.close()
     result = CliRunner().invoke(cli.ledger_app, ["settle", batch["batch_id"], "--not-landed", "--evidence",
@@ -5511,3 +5545,495 @@ def test_why_a_batch_is_to_be_suspended_is_kept_through_a_later_withdrawal(payer
     removed = _delay_pass(obligations, payer_journal, chain)
     assert [b["state"] for b in removed["batches"]] == [po.BATCH_SUSPENDED] and chain.announcements == []
     assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+# -- a second announcement in the journal's own block ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("later", [50, DAY_BLOCKS + 50])
+def test_a_second_announcement_in_the_journals_own_block_is_a_duplicate_and_is_never_executed(payer_journal, later):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    _delay_pass(obligations, payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    own = batch["announced_block"]
+    # The same call announced twice in one block: the journal made one of the two.
+    chain.announcements.append({"real": COLLECTOR, "call_hash": batch["call_hash"], "height": own})
+    chain.head += later
+    at = chain.head
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    assert receipt["foreign_copies"] == [{"batch_id": batch["batch_id"], "call_hash": batch["call_hash"],
+                                          "kind": "duplicate", "announced_block": own,
+                                          "standing_blocks": [own, own], "not_made_blocks": [own]}]
+    # Young or past its delay, it is not executed: every copy is removed, and nothing left the collector's stake.
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.announcements == []
+    assert chain.stake == 10**12 and receipt["paid"]["rao"] == 0
+    assert receipt["announced"][0]["detail"] == (
+        f"its announcement is to be removed: a duplicate: its call stands announced 2 time(s) at finalized block "
+        f"{at}, in block(s) {own}, {own}, and this journal announced it once, in block {own}: block(s) {own} hold "
+        "an announcement made with the payer's key outside this journal")
+    assert f"(call {batch['call_hash']}, announced again, in block(s) {own})" in receipt["stopped"]
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_SUSPENDED]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+# -- a journal that does not hold the block its announcement was finalized in ------------------------------------------
+
+
+def _forgets(journal, *, log):
+    """The journal's rows no longer hold the block their announcement was finalized in (a journal older than
+    that column); ``log``: nor does its log of extrinsics, which keeps their nonces."""
+    with journal._transaction() as db:
+        db.execute("UPDATE payout_batches SET announced_block=NULL")
+        if log:
+            db.execute("UPDATE payout_extrinsics SET block_number=NULL, block_hash=NULL")
+
+
+def test_an_announcement_is_attached_to_its_batch_through_the_journals_log_of_its_extrinsic(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations, batch, own, copy = _doubled(payer_journal, chain)
+    _forgets(payer_journal, log=False)
+    (kept,) = payer_journal.batches()
+    assert kept["announced_block"] is None and po.announced_in(kept) == own
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    # The copy in the block the log keeps is the journal's; the other is not: a duplicate, removed.
+    assert receipt["foreign_copies"] == [{"batch_id": batch["batch_id"], "call_hash": batch["call_hash"],
+                                          "kind": "duplicate", "announced_block": own,
+                                          "standing_blocks": [own, copy], "not_made_blocks": [copy]}]
+    assert f"and this journal announced it once, in block {own}: block(s) {copy} hold" in receipt["stopped"] or (
+        f"in block {own}: block(s) {copy} hold" in receipt["announced"][0]["detail"])
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.announcements == []
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_SUSPENDED]
+
+
+@pytest.mark.parametrize("standing", ["the journal's own", "another", "both"])
+def test_a_batch_whose_announcement_cannot_be_attached_is_neither_executed_nor_removed_and_stays_reserved(
+        payer_journal, standing):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    _delay_pass(obligations, payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    own = batch["announced_block"]
+    if standing == "another":
+        chain.announcements[0]["height"] = own + 40
+    elif standing == "both":
+        chain.announcements.append({"real": COLLECTOR, "call_hash": batch["call_hash"], "height": own + 40})
+    blocks = sorted(a["height"] for a in chain.announcements)
+    _forgets(payer_journal, log=True)
+    assert po.announced_in(payer_journal.batches()[0]) is None
+    chain.head = own + DAY_BLOCKS + 100             # every copy is past the delay: the oldest too
+    at = chain.head
+    why = (f"undetermined: its call stands announced at finalized block {at} in block(s) "
+           f"{', '.join(map(str, blocks))}, and this journal does not hold the block its own announcement was "
+           "finalized in. Which announcement is its own cannot be told: the age of a copy does not say")
+    # A dry run says it, and marks nothing in the file.
+    preview = _delay_pass(obligations, payer_journal, chain, execute=False)
+    assert preview["announced"][0]["status"] == po.ANNOUNCEMENT_HELD and not payer_journal.batches()[0]["suspend"]
+    for _ in range(2):
+        receipt = _delay_pass(obligations, payer_journal, chain)
+        # Neither executed nor removed, one copy or two, whatever their ages.
+        assert _sent(chain) == [("announce", 0)] and len(chain.announcements) == len(blocks)
+        assert chain.stake == 10**12 and receipt["paid"]["rao"] == 0 and receipt["batches"] == []
+        (item,) = receipt["announced"]
+        assert (item["status"], item["detail"]) == (po.ANNOUNCEMENT_HELD, f"it is neither executed nor removed: {why}")
+        assert receipt["foreign_copies"] == [{"batch_id": batch["batch_id"], "call_hash": batch["call_hash"],
+                                              "kind": "undetermined", "announced_block": None,
+                                              "standing_blocks": blocks, "not_made_blocks": None}]
+        # The pass says it, and stops.
+        assert (f"1 announced batch(es) stand on the chain and this journal does not hold the block it announced "
+                f"them in: batch {batch['batch_id']} (call {batch['call_hash']}, standing in block(s) "
+                f"{', '.join(map(str, blocks))}). Which announcement is the journal's own cannot be told (the age "
+                "of one does not say), so none is executed, and this pass removes none by itself. Their "
+                "obligations stay reserved") in receipt["stopped"]
+        assert "Every copy is removed now" not in receipt["stopped"] and receipt["planned"]["rao"] == 0
+        (kept,) = payer_journal.batches()
+        assert (kept["state"], kept["withdraw"], kept["suspend"]) == (po.BATCH_ANNOUNCED, None, why)
+        assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    # A person reads the chain and has the announcement removed: every copy leaves, and the batch is suspended,
+    # not released.
+    payer_journal.withdraw(batch["batch_id"], reason="read on the chain: nothing executed it", by_person=True)
+    removed = _delay_pass(obligations, payer_journal, chain)
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.announcements == []
+    assert [b["state"] for b in removed["batches"]] == [po.BATCH_SUSPENDED]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    # ... then settles it. Paying nothing, its transfers are announced again, in a block the journal holds.
+    payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="no execution of that call was made")
+    after = _delay_pass(obligations, payer_journal, chain)
+    assert after["stopped"] is None and _sent(chain)[2:] == [("announce", 2)]
+    (again,) = [b for b in payer_journal.batches() if b["state"] == po.BATCH_ANNOUNCED]
+    assert again["announced_block"] is not None and po.announced_in(again) == again["announced_block"]
+
+
+def test_keeping_a_batch_reserved_is_said_of_an_announced_batch_only(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    payer_journal.keep_reserved(batch["batch_id"], suspend="its call stood where the journal cannot tell")
+    (kept,) = payer_journal.batches()
+    assert (kept["state"], kept["withdraw"], kept["suspend"]) == (
+        po.BATCH_ANNOUNCED, None, "its call stood where the journal cannot tell")
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    with pytest.raises(po.PayoutError, match="is not an announced batch"):
+        payer_journal.keep_reserved("no-such-batch", suspend="why")
+    _delay_pass(obligations, payer_journal, chain)          # executed: it is announced no more
+    with pytest.raises(po.PayoutError, match="is not an announced batch"):
+        payer_journal.keep_reserved(batch["batch_id"], suspend="why")
+
+
+# -- the copies left the chain by themselves, and a person's settlement --------------------------------------------
+
+
+def _paid_events(batch):
+    """The events of an execution that made the batch's transfers."""
+    return [{"module": "SubtensorModule", "event": "StakeTransferred",
+             "attributes": [COLLECTOR, t["coldkey"], COLLECTOR_HOT, 81, 81, t["amount_rao"]]}
+            for t in batch["transfers"]] + [_executed({"Ok": ()}), _SUCCESS]
+
+
+def _refused_removal(journal, chain):
+    """A doubled batch whose removal the pool refused: both copies stand, and the journal holds why its
+    obligations are not due again. Returns (the obligations, the batch as the journal holds it)."""
+    obligations, batch, own, _ = _doubled(journal, chain, later=DAY_BLOCKS + 50)
+    chain.on_submit = "reject"
+    _delay_pass(obligations, journal, chain)
+    chain.on_submit = "include"
+    (kept,) = journal.batches()
+    assert kept["state"] == po.BATCH_ANNOUNCED and kept["suspend"] and len(chain.announcements) == 2
+    # The younger copy leaves the chain; the journal's own is the last one.
+    chain.announcements[:] = [a for a in chain.announcements if a["height"] == own]
+    return obligations, kept
+
+
+@pytest.mark.parametrize("paid", [True, False])
+def test_copies_that_left_the_chain_by_themselves_leave_a_batch_to_suspend_reserved_for_a_person(payer_journal, paid):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS)
+    obligations, batch = _refused_removal(payer_journal, chain)
+    # Another account executes the last copy: its transfers are made, or they revert.
+    theirs = chain.by_another(batch) if paid else chain.by_another(batch, events=[_executed(_REVERTED), _SUCCESS])
+    sent = _sent(chain)
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    # Without the copy this journal did not make, the pass would settle it from that execution: paid, or due
+    # again. Beside one, it settles nothing: one execution read does not say that no other ran.
+    (gone,) = payer_journal.batches()
+    assert gone["state"] == po.BATCH_UNKNOWN and receipt["recovered"] == [] and gone["extrinsic_hash"] is None
+    assert ("its proxied call succeeded" if paid else "its proxied call failed and moved no stake") in gone["detail"]
+    assert f"It is not settled by this pass ({batch['suspend']})" in gone["detail"]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    assert f"batch {batch['batch_id']}: " in receipt["stopped"] and _sent(chain) == sent
+    left = gone["gone_block"]
+    paid_in = next(block for block, held in chain.elsewhere.items() if any(x["extrinsic_hash"] == theirs for x in held))
+    assert paid_in <= left
+    # As landed, only on the execution that paid.
+    with pytest.raises(po.PayoutError, match="--landed --execution-block N"):
+        payer_journal.settle_by_hand(batch["batch_id"], landed=True, evidence="5Stranger executed it")
+    if not paid:
+        with pytest.raises(po.PayoutError, match="executed the batch's call and does not show that it paid"):
+            asyncio.run(po.settle_on_execution(payer_journal, chain, config, batch["batch_id"], block=paid_in,
+                                               evidence="read on the chain"))
+        assert payer_journal.batches()[0]["state"] == po.BATCH_UNKNOWN
+        # It paid nothing: a person says so, and its transfers are announced again.
+        payer_journal.settle_by_hand(batch["batch_id"], landed=False, evidence="the one execution reverted")
+        assert payer_journal.batches()[0]["state"] == po.BATCH_VOID
+        assert set(_states(payer_journal, obligations).values()) == {ob.DUE}
+        return
+    proof = asyncio.run(po.settle_on_execution(payer_journal, chain, config, batch["batch_id"], block=paid_in,
+                                               evidence="read on the chain"))
+    assert (proof["state"], proof["extrinsic_hash"], proof["signer"]) == (po.BATCH_FINALIZED, theirs, "5Stranger")
+    (settled,) = payer_journal.batches()
+    assert (settled["state"], settled["stage"], settled["extrinsic_hash"], settled["block_number"],
+            settled["nonce"]) == (po.BATCH_FINALIZED, po.STAGE_EXECUTE, theirs, paid_in, None)
+    assert set(_states(payer_journal, obligations).values()) == {ob.RECONCILED}
+    after = _delay_pass(obligations, payer_journal, chain)
+    assert after["stopped"] is None and _sent(chain) == sent and chain.stake == 10**12 - obligations[0].amount_rao
+
+
+def _suspended_after_an_execution(journal, chain):
+    """A doubled batch that another account executed once its own announcement was past its delay (its
+    transfers were made, the younger copy stayed), and whose remaining copy a pass then removed: suspended.
+    Returns (the obligations, the batch, the execution's block, the execution's hash)."""
+    obligations, batch, own, _ = _doubled(journal, chain, later=DAY_BLOCKS + 50)
+    paid_in = chain.head + 2
+    theirs = chain.in_block(paid_in, batch, events=_paid_events(batch))
+    chain.announcements[:] = [a for a in chain.announcements if a["height"] != own]
+    chain.stake -= sum(t["amount_rao"] for t in batch["transfers"])
+    chain.head += 5
+    receipt = _delay_pass(obligations, journal, chain)
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_SUSPENDED] and chain.announcements == []
+    return obligations, journal.batch(batch["batch_id"]), paid_in, theirs
+
+
+def test_a_suspended_batch_lands_only_on_the_finalized_execution_that_paid_it(payer_journal):
+    from reliquary.ledger import receipts as rc
+    from reliquary.ledger import verify
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS)
+    obligations, held, paid_in, theirs = _suspended_after_an_execution(payer_journal, chain)
+    own = po.announced_in(held)
+    # The row holds the removal: its nonce, its hash, its block.
+    assert (held["stage"], held["nonce"]) == (po.STAGE_WITHDRAW, 1) and held["extrinsic_hash"] != theirs
+    removal = (held["extrinsic_hash"], held["block_number"], held["block_hash"])
+    expected = payer_journal.expected_nonce()
+    payer_journal.mark_receipted([held["batch_id"]])
+    assert payer_journal.unreported() == []
+    with pytest.raises(po.PayoutError, match="--landed --execution-block N"):
+        payer_journal.settle_by_hand(held["batch_id"], landed=True, evidence="5Stranger executed it")
+    proof = asyncio.run(po.settle_on_execution(payer_journal, chain, config, held["batch_id"], block=paid_in,
+                                               evidence="read on the chain by the owner"))
+    said = (f"extrinsic {theirs} of block {paid_in}, signed by 5Stranger, executed its announcement and its "
+            "proxied call succeeded; ")
+    assert proof["state"] == po.BATCH_FINALIZED and proof["detail"].startswith(said)
+    assert (proof["extrinsic_hash"], proof["signer"], proof["inclusion"].block_number) == (theirs, "5Stranger", paid_in)
+    (settled,) = payer_journal.batches()
+    # The row holds the execution that paid, not the removal: its hash, its block, its events, and no nonce.
+    assert (settled["state"], settled["stage"], settled["extrinsic_hash"], settled["block_number"],
+            settled["block_hash"], settled["nonce"], settled["era_block"]) == (
+        po.BATCH_FINALIZED, po.STAGE_EXECUTE, theirs, paid_in, f"0x{paid_in:064x}", None, None)
+    assert [e["event"] for e in settled["events"]] == ["StakeTransferred", "ProxyExecuted", "ExtrinsicSuccess"]
+    assert settled["detail"] == (f"{held['detail']}; settled by hand as landed, on the execution read on the chain: "
+                                 f"{proof['detail']}: read on the chain by the owner")
+    assert set(_states(payer_journal, obligations).values()) == {ob.RECONCILED}
+    # The removal and its nonce are kept in the batch's history, and the journal's nonce is what it was.
+    assert [(h["stage"], h["outcome"], h["nonce"], h["spent"], h["extrinsic_hash"], h["block_number"], h["block_hash"])
+            for h in settled["history"]] == [
+        ("announce", "landed", 0, 1, settled["history"][0]["extrinsic_hash"], own, settled["history"][0]["block_hash"]),
+        ("withdraw", po.BATCH_WITHDRAWN, 1, 1, *removal)]
+    assert payer_journal.expected_nonce() == expected == 2
+    assert {removal[0], theirs} <= payer_journal.known_hashes()
+    assert payer_journal.decisions()[-1]["decision"] == "landed"
+    # A receipt lists it again, with the execution that paid: the settlement is published as any payment.
+    assert [b["batch_id"] for b in payer_journal.unreported()] == [held["batch_id"]]
+    after = _delay_pass(obligations, payer_journal, chain)
+    (entry,) = after["unreported"]
+    assert (entry["batch_id"], entry["state"], entry["stage"], entry["extrinsic_hash"], entry["block_number"],
+            entry["block_hash"], entry["nonce"]) == (
+        held["batch_id"], po.BATCH_FINALIZED, po.STAGE_EXECUTE, theirs, paid_in, f"0x{paid_in:064x}", None)
+    assert entry["announcement"]["announced_block"] == own and entry["events"] == settled["events"]
+    assert held["batch_id"] in after["reported_batch_ids"] and after["stopped"] is None
+    # What is published of its announcement keeps the removal and the nonce it spent.
+    assert [(e["stage"], e["outcome"], e["nonce"], e["extrinsic_hash"], e["block_number"])
+            for e in entry["announcement"]["extrinsics"]] == [
+        ("announce", "landed", 0, settled["history"][0]["extrinsic_hash"], own),
+        ("withdraw", po.BATCH_WITHDRAWN, 1, removal[0], removal[1])]
+    # And the receipt reads as any payment's: nothing wrong alone or beside its index line, and the extrinsics
+    # a reader looks for in their blocks are the execution that paid and the journal's announcement.
+    line = rc.index_entry(after, "payouts/receipt.json")
+    assert verify.check_receipt(after, line) == [] and line["paid_batches"] == [theirs]
+    assert line["rao"] == sum(t["amount_rao"] for t in held["transfers"]) > 0
+    assert verify._extrinsics(after) == [
+        (f"batch {held['batch_id']} payment", theirs, paid_in),
+        (f"batch {held['batch_id']} announcement", settled["history"][0]["extrinsic_hash"], own)]
+    assert after["suspended_batches"] == [] and _sent(chain) == [("announce", 0), ("withdraw", 1)]
+    # Settled once.
+    with pytest.raises(po.PayoutError, match="not waiting on a decision"):
+        asyncio.run(po.settle_on_execution(payer_journal, chain, config, held["batch_id"], block=paid_in,
+                                           evidence="twice"))
+
+
+@pytest.mark.parametrize(("case", "why"), [
+    ("a block that is not finalized", "is not finalized (the finalized block is"),
+    ("a block not after the journal's announcement", "where this journal announced the batch: an execution there "
+                                                     "is of another announcement"),
+    ("a block with no execution of it", "holds 0 plain execution(s) of the batch's call"),
+    ("two executions in the block", "holds 2 plain execution(s) of the batch's call"),
+    ("an execution for another payer", "holds 0 plain execution(s) of the batch's call"),
+    ("an execution for another account", "holds 0 plain execution(s) of the batch's call"),
+    ("an execution wrapped in another call", "holds 0 plain execution(s) of the batch's call"),
+    ("an execution that carries more than the call", "holds 0 plain execution(s) of the batch's call"),
+    ("a block below the chain's first", "block -1 is not finalized"),
+    ("an extrinsic that failed", "executed the batch's call and does not show that it paid: its 1 ProxyExecuted "
+                                 "event(s) do not say that the proxied call succeeded"),
+    ("an execution that reverted", "executed the batch's call and does not show that it paid: its 1 ProxyExecuted "
+                                   "event(s) do not say that the proxied call succeeded"),
+    ("an execution that says nothing", "does not show that it paid: its 0 ProxyExecuted event(s)"),
+    ("an extrinsic the journal already holds", "is one this journal already holds: it does not settle batch"),
+    ("a block that cannot be read", "could not be fetched"),
+    ("no evidence", "say what was read"),
+])
+def test_a_block_that_does_not_prove_the_execution_settles_nothing(payer_journal, case, why):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS)
+    obligations, held, paid_in, theirs = _suspended_after_an_execution(payer_journal, chain)
+    block, evidence = paid_in, "read on the chain"
+    if case == "a block that is not finalized":
+        block = chain.head + 1
+        chain.in_block(block, held, events=_paid_events(held))
+    elif case == "a block not after the journal's announcement":
+        block = po.announced_in(held)
+        chain.in_block(block, held, events=_paid_events(held))
+    elif case == "a block with no execution of it":
+        block = paid_in + 1
+    elif case == "two executions in the block":
+        chain.in_block(paid_in, held, signer="5Other", events=_paid_events(held))
+    elif case in ("an execution for another payer", "an execution for another account",
+                  "an execution wrapped in another call"):
+        block = paid_in + 1
+        names = {"an execution for another payer": {"delegate": "5AnotherPayer"},
+                 "an execution for another account": {"real": "5AnotherCollector"},
+                 "an execution wrapped in another call": {"call": "Utility.batch", "carries": "call"}}[case]
+        chain.in_block(block, held, events=_paid_events(held), **names)
+    elif case == "an execution that carries more than the call":
+        block = paid_in + 1
+        chain.in_block(block, held, events=_paid_events(held), tail=b"\x01")
+    elif case == "a block below the chain's first":
+        block = -1
+        chain.in_block(block, held, events=_paid_events(held))
+    elif case == "an extrinsic that failed":
+        block = paid_in + 1
+        chain.in_block(block, held, events=[_executed({"Ok": ()}), _FAILED])
+    elif case == "an execution that reverted":
+        block = paid_in + 1
+        chain.in_block(block, held, events=[_executed(_REVERTED), _SUCCESS])
+    elif case == "an execution that says nothing":
+        block = paid_in + 1
+        chain.in_block(block, held, events=[_SUCCESS])
+    elif case == "an extrinsic the journal already holds":
+        with payer_journal._transaction() as db:
+            db.execute("UPDATE payout_extrinsics SET extrinsic_hash=? WHERE stage='announce'", (theirs,))
+    elif case == "a block that cannot be read":
+        chain.unreadable_blocks = True
+    else:
+        evidence = " "
+    with pytest.raises(po.PayoutError) as refused:
+        asyncio.run(po.settle_on_execution(payer_journal, chain, config, held["batch_id"], block=block,
+                                           evidence=evidence))
+    assert why in str(refused.value)
+    # Nothing is settled: the batch is suspended as it was, its removal in its row, its obligations reserved.
+    (kept,) = payer_journal.batches()
+    assert {k: v for k, v in kept.items() if k != "history"} == {k: v for k, v in held.items() if k != "history"}
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+def test_the_finalized_block_itself_proves_an_execution(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS)
+    obligations, held, _, _ = _suspended_after_an_execution(payer_journal, chain)
+    theirs = chain.in_block(chain.head, held, signer="5Late", events=_paid_events(held))
+    proof = asyncio.run(po.settle_on_execution(payer_journal, chain, config, held["batch_id"], block=chain.head,
+                                               evidence="read at the finalized block"))
+    assert (proof["state"], proof["extrinsic_hash"], proof["inclusion"].block_number) == (
+        po.BATCH_FINALIZED, theirs, chain.head)
+    assert payer_journal.batches()[0]["block_number"] == chain.head
+
+
+def test_an_execution_read_as_paying_otherwise_settles_the_batch_as_paid_not_as_planned(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    config = _config(payer=PAYER, payer_delay=DAY_BLOCKS)
+    obligations, held, paid_in, _ = _suspended_after_an_execution(payer_journal, chain)
+    # One plain execution of the batch's call that succeeded, whose events name another coldkey.
+    events = _paid_events(held)
+    events[0] = {**events[0], "attributes": [COLLECTOR, "5Elsewhere", COLLECTOR_HOT, 81, 81,
+                                               held["transfers"][0]["amount_rao"]]}
+    theirs = chain.in_block(paid_in + 1, held, signer="5Odd", events=events)
+    proof = asyncio.run(po.settle_on_execution(payer_journal, chain, config, held["batch_id"], block=paid_in + 1,
+                                               evidence="read on the chain"))
+    assert proof["state"] == po.BATCH_MISMATCH and proof["extrinsic_hash"] == theirs
+    assert proof["detail"].endswith("landed, not as planned; a person must check where the stake went")
+    (settled,) = payer_journal.batches()
+    assert (settled["state"], settled["stage"], settled["extrinsic_hash"], settled["nonce"]) == (
+        po.BATCH_MISMATCH, po.STAGE_EXECUTE, theirs, None)
+    # Paid: never announced again, and a pass stops on it until a person has checked where the stake went.
+    assert set(_states(payer_journal, obligations).values()) == {ob.FINALIZED}
+    assert f"{held['batch_id']} (mismatch) wait on a person" in _delay_pass(obligations, payer_journal, chain)["stopped"]
+    payer_journal.settle_by_hand(held["batch_id"], landed=True, evidence="the stake went to 5Elsewhere: read")
+    assert payer_journal.batches()[0]["state"] == po.BATCH_FINALIZED
+    assert _delay_pass(obligations, payer_journal, chain)["stopped"] is None
+
+
+def test_the_proof_of_an_execution_is_asked_of_a_batch_whose_row_holds_no_execution_and_of_no_other(payer_journal):
+    assert po.needs_execution_proof({"call_hash": "0xab", "stage": "withdraw", "suspend": None})
+    assert po.needs_execution_proof({"call_hash": "0xab", "stage": None, "suspend": "its call stood twice"})
+    assert po.needs_execution_proof({"call_hash": "0xab", "stage": "withdraw", "suspend": "its call stood twice"})
+    # Its own execution is in its row: settled on what was read of that one.
+    assert not po.needs_execution_proof({"call_hash": "0xab", "stage": "execute", "suspend": "its call stood twice"})
+    assert not po.needs_execution_proof({"call_hash": "0xab", "stage": None, "suspend": None})
+    assert not po.needs_execution_proof({"call_hash": "0xab", "stage": "announce", "suspend": None})
+    # A batch that was never announced has no execution of an announcement.
+    assert not po.needs_execution_proof({"call_hash": None, "stage": "withdraw", "suspend": "why"})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations, held, paid_in, theirs = _suspended_after_an_execution(payer_journal, chain)
+    execution = {"state": po.BATCH_FINALIZED, "extrinsic_hash": theirs, "detail": "read",
+                 "inclusion": po.Inclusion(block_number=paid_in, block_hash="0x01", success=True, events=())}
+    # An execution proves that a batch landed, not that it paid nothing.
+    with pytest.raises(po.PayoutError, match="an execution proves that a batch landed"):
+        payer_journal.settle_by_hand(held["batch_id"], landed=False, evidence="read", execution=execution)
+    # What is handed as an execution that paid has a hash and was read as paid.
+    for bad in ({**execution, "extrinsic_hash": " "}, {**execution, "state": po.BATCH_FAILED},
+                {**execution, "state": po.BATCH_UNKNOWN}):
+        with pytest.raises(po.PayoutError, match="an execution that paid has a hash, and was read as paid"):
+            payer_journal.settle_by_hand(held["batch_id"], landed=True, evidence="read", execution=bad)
+    assert payer_journal.batches()[0]["state"] == po.BATCH_SUSPENDED
+    # Events that are not the batch's transfers: paid, not as planned. A person checks, then settles it on
+    # what was read of that execution, which its row now holds.
+    payer_journal.settle_by_hand(held["batch_id"], landed=True, evidence="read",
+                                 execution={**execution, "state": po.BATCH_MISMATCH})
+    (settled,) = payer_journal.batches()
+    assert (settled["state"], settled["stage"], settled["extrinsic_hash"]) == (po.BATCH_MISMATCH, po.STAGE_EXECUTE, theirs)
+    assert set(_states(payer_journal, obligations).values()) == {ob.FINALIZED}
+    with pytest.raises(po.PayoutError, match="its row holds its own extrinsic"):
+        payer_journal.settle_by_hand(held["batch_id"], landed=True, evidence="read", execution=execution)
+    payer_journal.settle_by_hand(held["batch_id"], landed=True, evidence="the stake went to 5ColdA: block read")
+    assert payer_journal.batches()[0]["state"] == po.BATCH_FINALIZED
+
+
+def test_the_settle_command_reads_the_execution_that_paid_on_the_chain(tmp_path, monkeypatch, payer_journal):
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations, held, paid_in, theirs = _suspended_after_an_execution(payer_journal, chain)
+    payer_journal.close()
+    asked = {}
+
+    async def fake_subtensor(network):
+        asked["network"] = network
+        return object()
+
+    async def closed(subtensor):
+        asked["closed"] = True
+
+    def fake_chain(subtensor, **kwargs):
+        asked["chain"] = kwargs
+        return chain
+
+    monkeypatch.setattr(cli, "_subtensor", fake_subtensor)
+    monkeypatch.setattr(cli, "_payout_chain", fake_chain)
+    monkeypatch.setattr("reliquary.infrastructure.chain.close_subtensor", closed)
+    base = ["settle", held["batch_id"], "--evidence", "read on the chain", "--journal", str(payer_journal.path)]
+
+    def said_by(result):
+        """What the command printed, on one line, without the frame of an error."""
+        return " ".join(result.output.replace("│", " ").split())
+
+    # Without the block of the execution, as landed: refused, and the command says what to give.
+    refused = CliRunner().invoke(cli.ledger_app, [*base, "--landed"])
+    assert refused.exit_code != 0 and "--landed --execution-block N" in said_by(refused)
+    assert asked == {}
+    # The block goes with --landed, and with the collector's hotkey.
+    for extra, said in ((["--not-landed", "--execution-block", str(paid_in)], "it goes with --landed"),
+                        (["--landed", "--execution-block", str(paid_in)], "name the collector's hotkey")):
+        wrong = CliRunner().invoke(cli.ledger_app, [*base, *extra])
+        assert wrong.exit_code != 0 and said in said_by(wrong) and asked == {}
+    # A block that does not prove it settles nothing.
+    wrong = CliRunner().invoke(cli.ledger_app, [*base, "--landed", "--execution-block", str(paid_in + 1),
+                                                "--collector-hotkey", COLLECTOR_HOT])
+    assert wrong.exit_code != 0 and "holds 0 plain execution(s)" in said_by(wrong)
+    assert asked.pop("closed") is True
+    result = CliRunner().invoke(cli.ledger_app, [*base, "--landed", "--execution-block", str(paid_in),
+                                                 "--collector-hotkey", COLLECTOR_HOT, "--network", "an-archive"])
+    assert result.exit_code == 0, result.output
+    # The collector's coldkey, the subnet and the payer are the journal's own.
+    assert asked == {"network": "an-archive", "closed": True,
+                     "chain": {"netuid": 81, "collector_coldkey": COLLECTOR, "collector_hotkey": COLLECTOR_HOT,
+                               "payer": PAYER}}
+    said = said_by(result)
+    assert f"batch {held['batch_id']} settled as landed (paid as planned), on extrinsic {theirs} of block {paid_in}" in said
+    assert "The next receipt lists it with that execution" in said
+    reopened = po.Journal(payer_journal.path)
+    (settled,) = reopened.batches()
+    assert (settled["state"], settled["extrinsic_hash"], settled["block_number"]) == (po.BATCH_FINALIZED, theirs, paid_in)
+    assert set(_states(reopened, obligations).values()) == {ob.RECONCILED}
+    reopened.close()
+

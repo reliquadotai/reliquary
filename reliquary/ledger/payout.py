@@ -263,6 +263,9 @@ STAGE_ANNOUNCE, STAGE_EXECUTE, STAGE_WITHDRAW = "announce", "execute", "withdraw
 # executable yet; executable.
 ANNOUNCEMENT_GONE, ANNOUNCEMENT_WITHDRAW = "gone", "withdraw"
 ANNOUNCEMENT_WAITING, ANNOUNCEMENT_READY = "waiting", "ready"
+# ``held``: its call stands announced, and the journal does not hold the block its own announcement was
+# finalized in. Which announcement is its own cannot be told: this pass neither executes nor removes it.
+ANNOUNCEMENT_HELD = "held"
 # The calls that take an announcement off the chain: its execution (by any account, once its delay has
 # passed), its rejection (by the collector's coldkey) and its removal (by the payer).
 CALL_EXECUTE, CALL_REJECT, CALL_REMOVE = ("Proxy.proxy_announced", "Proxy.reject_announcement",
@@ -921,7 +924,8 @@ class Journal:
             "SELECT extrinsic_hash FROM payout_batches WHERE extrinsic_hash IS NOT NULL "
             "UNION SELECT extrinsic_hash FROM payout_extrinsics")}
 
-    def settle_by_hand(self, batch_id: str, *, landed: bool, evidence: str) -> None:
+    def settle_by_hand(self, batch_id: str, *, landed: bool, evidence: str,
+                       execution: Mapping | None = None) -> None:
         """A person's decision on a batch that stopped the payer, after reading
         the chain: it ``landed`` (its transfers were made: paid) or not (it
         paid nothing: its obligations are due again). A ``mismatch`` batch
@@ -929,12 +933,39 @@ class Journal:
         Also on a ``suspended`` batch, which stops no pass: its announcement
         was removed beside one this journal did not make, and the person says
         whether an execution of that call paid its transfers meanwhile
-        (``landed``) or not (they are due again, and announced again)."""
+        (``landed``) or not (they are due again, and announced again).
+
+        A batch whose row holds no execution of its own, and whose
+        announcement was removed or left the chain beside one this journal
+        did not make (``needs_execution_proof``), landed only on the proof of
+        the finalized execution that paid it: ``execution``, read on the chain
+        (``execution_that_paid``). The removal its row holds moves to the
+        batch's history with its nonce; the row then holds that execution, and
+        no nonce (it spent none of the payer's through this journal); a
+        receipt lists the batch again."""
         batch = self.batch(batch_id)
         if batch is None or batch["state"] not in (*NEEDS_PERSON, BATCH_SUSPENDED):
             raise PayoutError(f"batch {batch_id} is not waiting on a decision")
         if not str(evidence).strip():
             raise PayoutError("say what was read on the chain (extrinsic, block, events)")
+        proved = needs_execution_proof(batch)
+        if execution is not None and not (landed and proved):
+            raise PayoutError(f"batch {batch_id} is not settled on another execution: "
+                              + ("an execution proves that a batch landed" if not landed else
+                                 "its row holds its own extrinsic, and it is settled on what was read of that one"))
+        if landed and proved and execution is None:
+            raise PayoutError(f"batch {batch_id}: its announcement was removed, or left the chain, beside one this "
+                              "journal did not make, and its row holds no execution. It landed only if an "
+                              "execution of its call paid its transfers: name the finalized block of that "
+                              f"execution (reliquary ledger settle {batch_id} --landed --execution-block N), and "
+                              "the command reads it on the chain")
+        if execution is not None:
+            paid = str(execution.get("extrinsic_hash") or "").strip().lower()
+            if not paid or execution.get("state") not in (BATCH_FINALIZED, BATCH_MISMATCH):
+                raise PayoutError("an execution that paid has a hash, and was read as paid")
+            if paid in self.known_hashes():
+                raise PayoutError(f"extrinsic {paid} is one this journal already holds: it does not settle "
+                                  f"batch {batch_id} too")
         if batch["state"] == BATCH_MISMATCH and not landed:
             raise PayoutError(f"batch {batch_id} landed (its events are on chain): settle it as landed once its "
                               "destinations are checked")
@@ -949,7 +980,22 @@ class Journal:
                               "obligations are due again only then")
         now = self.clock()
         with self._transaction() as db:
-            if landed:
+            if execution is not None:
+                state, inclusion = execution["state"], execution["inclusion"]
+                # The removal the row holds is settled: it goes to the batch's history with its nonce, and
+                # the row is free for the execution that paid.
+                self._log_extrinsic(db, batch_id,
+                                    BATCH_WITHDRAWN if batch["state"] == BATCH_SUSPENDED else batch["state"],
+                                    spent=True, inclusion=None, detail=batch.get("detail"), now=now)
+                db.execute("UPDATE payout_batches SET stage=?, nonce=NULL, era_block=NULL, era_period=NULL, "
+                           "extrinsic_hash=?, receipted=0 WHERE batch_id=?", (STAGE_EXECUTE, paid, batch_id))
+                self._land(db, batch_id, state, inclusion,
+                           f"{batch['detail']}; settled by hand as landed, on the execution read on the chain: "
+                           f"{execution.get('detail')}: {evidence}", now)
+                db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=? AND state IN (?,?)",
+                           (RECONCILED if state == BATCH_FINALIZED else FINALIZED, now, batch_id, RESERVED,
+                            SUBMITTED))
+            elif landed:
                 db.execute("UPDATE payout_batches SET state=?, detail=?, updated_at=? WHERE batch_id=?",
                            (BATCH_FINALIZED, f"{batch['detail']}; settled by hand as landed: {evidence}", now,
                             batch_id))
@@ -1219,6 +1265,17 @@ class Journal:
             self._land(db, batch_id, state, inclusion, detail, now)
             db.execute("UPDATE payout_obligations SET state=?, batch_id=NULL, attempts=attempts+?, updated_at=? "
                        "WHERE batch_id=?", (DUE, 1 if state == BATCH_FAILED else 0, now, batch_id))
+
+    def keep_reserved(self, batch_id: str, *, suspend: str) -> None:
+        """An announced batch's obligations are not due again once its
+        announcement is gone, whatever takes it off the chain: they wait on a
+        person (``suspend``: why). Said without asking for its removal."""
+        with self._transaction() as db:
+            changed = db.execute("UPDATE payout_batches SET suspend=?, updated_at=? WHERE batch_id=? AND state=? "
+                                 "AND call_hash IS NOT NULL",
+                                 (str(suspend), self.clock(), batch_id, BATCH_ANNOUNCED)).rowcount
+            if changed != 1:
+                raise PayoutError(f"batch {batch_id} is not an announced batch")
 
     def mark_suspended(self, batch_id: str, detail: str, inclusion: Inclusion | None, *, gone_block: int) -> None:
         """The batch's announcement was removed, and no announcement of its
@@ -1559,34 +1616,128 @@ def announcement_copies(batch: Mapping, on_chain: Sequence[Mapping], *, collecto
                   if str(entry.get("real")) == collector_coldkey and str(entry.get("call_hash")).lower() == want)
 
 
-def copies_not_made(batch: Mapping, copies: Sequence[int]) -> list[int]:
-    """Among the blocks a batch's call stands announced in (``copies``),
-    those this journal did not announce it in. The journal announces a batch
-    once, in the block it keeps. ``Proxy.announce`` adds a copy each time it
-    is called, and an execution consumes only the copies past their delay:
-    a younger one stays, executable again by any account with the same
-    transfers."""
+def announced_in(batch: Mapping) -> int | None:
+    """The block this journal's own announcement of a batch was finalized in: the one its row
+    keeps, else the one its log keeps for the announcement extrinsic that landed. None: the
+    journal does not hold it, and no announcement on the chain can be attached to it."""
     own = batch.get("announced_block")
-    if own is None:
-        return list(copies[1:])
-    return [height for height in copies if height != int(own)]
+    if own is not None:
+        return int(own)
+    landed = [entry["block_number"] for entry in batch.get("history") or ()
+              if entry.get("stage") == STAGE_ANNOUNCE and entry.get("outcome") == "landed"
+              and entry.get("block_number") is not None]
+    return int(landed[-1]) if landed else None
+
+
+def copies_not_made(batch: Mapping, copies: Sequence[int]) -> list[int]:
+    """Among the blocks a batch's call stands announced in (``copies``, one
+    entry for each announcement), those of the announcements this journal
+    did not make. The journal announces a batch once, in the block its
+    announcement was finalized in (``announced_in``): at most one
+    announcement in that block is its own, and a second one there is not. A
+    journal that does not hold that block has none it can name: the age of a
+    copy does not say whose it is. ``Proxy.announce`` adds a copy each time
+    it is called, and an execution consumes only the copies past their
+    delay: a younger one stays, executable again by any account with the
+    same transfers."""
+    left = list(copies)
+    own = announced_in(batch)
+    if own is not None and own in left:
+        left.remove(own)
+    return left
 
 
 # What an announcement of a batch's call that this journal did not make is, beside the journal's own.
 COPY_DUPLICATE = "duplicate"        # the journal's announcement stands, and the same call stands again
 COPY_REPLACEMENT = "replacement"    # the journal's announcement is gone, and the same call stands elsewhere
+# The journal does not hold the block its announcement was finalized in: whose each copy is cannot be told.
+COPY_UNDETERMINED = "undetermined"
 
 
 def copy_kind(batch: Mapping, copies: Sequence[int]) -> str | None:
     """What the announcements of a batch's call that the journal did not make are (``copies``: the
     blocks its call stands in): a ``duplicate`` while the journal's own announcement stands among
-    them, a ``replacement`` when it does not: the journal's is gone and another of the same call
-    stands in its place, in a block that does not match the journal's. None: every copy is the
-    journal's. Both are removed and suspend the batch; the reason kept says which."""
+    them (a second one in the journal's own block included), a ``replacement`` when it does not:
+    the journal's is gone and another of the same call stands in its place, in a block that does
+    not match the journal's. Both are removed and suspend the batch; the reason kept says which.
+    ``undetermined``: the journal does not hold the block its own announcement was finalized in
+    (``announced_in``), so no copy can be attached to it. None: the one copy is the journal's, or
+    none stands."""
     if not copies_not_made(batch, copies):
         return None
-    own = batch.get("announced_block")
-    return COPY_DUPLICATE if own is None or int(own) in copies else COPY_REPLACEMENT
+    own = announced_in(batch)
+    if own is None:
+        return COPY_UNDETERMINED
+    return COPY_DUPLICATE if own in copies else COPY_REPLACEMENT
+
+
+def needs_execution_proof(batch: Mapping) -> bool:
+    """Whether an announced batch is settled as landed only on the proof of the execution that paid
+    it: its row holds no execution, and its announcement was removed or left the chain beside one
+    this journal did not make (``suspend``), or the row holds that removal."""
+    return (batch.get("call_hash") is not None and batch.get("stage") != STAGE_EXECUTE
+            and (bool(batch.get("suspend")) or batch.get("stage") == STAGE_WITHDRAW))
+
+
+async def execution_that_paid(batch: Mapping, chain: PayoutChain, config: PayoutConfig, *, block: int) -> dict:
+    """The proof that a batch whose announcement was removed or left the chain landed all the same:
+    the one plain execution of its call in finalized block ``block``, read on the chain. It is an
+    extrinsic whose outermost call is ``Proxy.proxy_announced``, which names the payer as its
+    delegate and the collector's coldkey as its real account, whose bytes end with the announced
+    call's, and whose one ``ProxyExecuted`` event says the transfers were made. The block must be
+    finalized, and after the one this journal announced the batch in when it holds it.
+
+    Returns ``{"state", "extrinsic_hash", "inclusion", "signer", "detail"}``: ``finalized`` when
+    its events are the batch's transfers, ``mismatch`` when they are not (paid, not as planned).
+    Raises ``PayoutError`` when the block does not prove it: nothing is then settled."""
+    if batch.get("call") is None or batch.get("call_hash") is None:
+        raise PayoutError(f"batch {batch.get('batch_id')} was never announced: no execution of an announcement "
+                          "paid it")
+    block = int(block)
+    head = int(await chain.finalized_block())
+    if not 0 <= block <= head:
+        raise PayoutError(f"block {block} is not finalized (the finalized block is {head}): it proves nothing yet")
+    own = announced_in(batch)
+    if own is not None and block <= own:
+        raise PayoutError(f"block {block} is not after block {own}, where this journal announced the batch: an "
+                          "execution there is of another announcement")
+    found = await chain.extrinsics_holding(block, (batch["call"], batch["call_hash"]))
+    call = _raw(batch["call"])
+    ran = [x for x in found
+           if x.get("call") == CALL_EXECUTE and x.get("extrinsic_hash") and _raw(x.get("bytes") or "").endswith(call)
+           and config.payer is not None and x.get("delegate") == config.payer
+           and x.get("real") == config.collector_coldkey]
+    if len(ran) != 1:
+        raise PayoutError(f"block {block} holds {len(ran)} plain execution(s) of the batch's call as an "
+                          f"announcement of payer {config.payer} for the collector's coldkey: one, and only one, "
+                          "proves that it landed")
+    inclusion = ran[0]["inclusion"]
+    results = proxy_results(inclusion.events)
+    named = f"extrinsic {ran[0]['extrinsic_hash']} of block {block}, signed by {ran[0].get('signer')}"
+    if not (inclusion.success is True and len(results) == 1 and results[0][0] is True):
+        raise PayoutError(f"{named}, executed the batch's call and does not show that it paid: its "
+                          f"{len(results)} ProxyExecuted event(s) do not say that the proxied call succeeded")
+    reconciled, how = reconcile_events(batch["transfers"], inclusion, collector_coldkey=config.collector_coldkey,
+                                       collector_hotkey=config.collector_hotkey, netuid=config.netuid)
+    detail = f"{named}, executed its announcement and its proxied call succeeded; {how}"
+    if not reconciled:
+        detail = f"{detail}: landed, not as planned; a person must check where the stake went"
+    return {"state": BATCH_FINALIZED if reconciled else BATCH_MISMATCH,
+            "extrinsic_hash": str(ran[0]["extrinsic_hash"]).lower(), "inclusion": inclusion,
+            "signer": ran[0].get("signer"), "detail": detail}
+
+
+async def settle_on_execution(journal: Journal, chain: PayoutChain, config: PayoutConfig, batch_id: str, *,
+                              block: int, evidence: str) -> dict:
+    """A person settles as landed a batch whose announcement was removed or left the chain, on the
+    execution of its call in finalized block ``block``: read on the chain (``execution_that_paid``),
+    then written (``Journal.settle_by_hand``). Returns what was read."""
+    batch = journal.batch(batch_id)
+    if batch is None:
+        raise PayoutError(f"batch {batch_id} is not waiting on a decision")
+    execution = await execution_that_paid(batch, chain, config, block=block)
+    journal.settle_by_hand(batch_id, landed=True, evidence=evidence, execution=execution)
+    return execution
 
 
 async def checked_removal(batch: Mapping, chain: PayoutChain, config: PayoutConfig, state: str,
@@ -1782,6 +1933,13 @@ async def settle_gone(journal: Journal, chain: PayoutChain, config: PayoutConfig
             detail = what if extrinsic is not None else f"{why}. {what}"
     except ChainReadError as exc:
         extrinsic, detail = None, f"{why}. What took it off the chain could not be read: {exc}"
+    if extrinsic is not None and batch.get("suspend"):
+        # The chain held an announcement of its call that this journal did not make. One execution read
+        # here does not say that no other ran: whatever took the last copy off the chain, a failure
+        # included, its obligations are neither paid nor due again by this pass.
+        extrinsic, detail = None, (f"{detail}. It is not settled by this pass ({batch['suspend']}): its "
+                                   "obligations stay reserved until a person settles the batch (reliquary "
+                                   "ledger settle), as landed only on the execution that paid it")
     if extrinsic is None:
         journal.mark_gone(batch["batch_id"], block, detail)
         return None, detail
@@ -2321,30 +2479,50 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             copies = [] if status == ANNOUNCEMENT_GONE else announcement_copies(
                 batch, on_chain, collector_coldkey=config.collector_coldkey)
             foreign = copies_not_made(batch, copies)
-            if foreign:
+            kind = copy_kind(batch, copies)
+            own = announced_in(batch)
+            if kind == COPY_UNDETERMINED:
+                # The journal does not hold the block its own announcement was finalized in: no copy can be
+                # attached to it, and the age of one does not say whose it is. It is not executed, and this
+                # pass removes nothing by itself. Whatever then takes the copies off the chain, its
+                # obligations stay reserved until a person settles the batch. (A dry run marks its snapshot
+                # of the journal, never the file.)
+                reason = (f"undetermined: its call stands announced at finalized block {head} in block(s) "
+                          f"{', '.join(map(str, copies))}, and this journal does not hold the block its own "
+                          "announcement was finalized in. Which announcement is its own cannot be told: the age "
+                          "of a copy does not say")
+                journal.keep_reserved(batch["batch_id"], suspend=reason)
+                batch = journal.batch(batch["batch_id"])
+                if status != ANNOUNCEMENT_WITHDRAW:     # a removal a person asked for goes on
+                    status, why, executable = ANNOUNCEMENT_HELD, f"it is neither executed nor removed: {reason}", None
+            elif kind is not None:
                 # The chain holds an announcement of this call that this journal did not make. One execution
                 # would consume only the copies past their delay, and any other could be executed again: every
                 # copy is removed now, whatever its age, and the batch is not announced again by itself.
-                kind = copy_kind(batch, copies)
                 if kind == COPY_REPLACEMENT:
                     reason = (f"a replacement that does not match: its call stands announced at finalized block "
                               f"{head} in block(s) {', '.join(map(str, foreign))}, not in block "
-                              f"{batch.get('announced_block')} where this journal announced it. The journal's "
+                              f"{own} where this journal announced it. The journal's "
                               "announcement is gone, and another of the same call stands in its place, made "
                               "with the payer's key outside this journal")
                 else:
                     reason = (f"a duplicate: its call stands announced {len(copies)} time(s) at finalized block "
                               f"{head}, in block(s) {', '.join(map(str, copies))}, and this journal announced it "
-                              f"once, in block {batch.get('announced_block')}: block(s) "
+                              f"once, in block {own}: block(s) "
                               f"{', '.join(map(str, foreign))} hold an announcement made with the payer's key "
                               "outside this journal")
-                if not blind:       # a dry run marks its snapshot of the journal, never the file
-                    journal.withdraw(batch["batch_id"], reason=reason, suspend=reason)
-                    batch = journal.batch(batch["batch_id"])
+                # Said in the journal even when this pass sends nothing (a journal that does not know its
+                # nonce): whatever then takes the copies off the chain, the batch's obligations stay reserved.
+                # (A dry run marks its snapshot of the journal, never the file.)
+                journal.withdraw(batch["batch_id"], reason=reason, suspend=reason)
+                batch = journal.batch(batch["batch_id"])
                 status, why, executable = ANNOUNCEMENT_WITHDRAW, f"its announcement is to be removed: {reason}", None
-                receipt["foreign_copies"].append({"batch_id": batch["batch_id"], "call_hash": batch["call_hash"],
-                                                  "kind": kind, "announced_block": batch.get("announced_block"),
-                                                  "standing_blocks": copies, "not_made_blocks": foreign})
+            if kind is not None:
+                receipt["foreign_copies"].append({
+                    "batch_id": batch["batch_id"], "call_hash": batch["call_hash"], "kind": kind,
+                    "announced_block": own, "standing_blocks": copies,
+                    # None: the journal cannot tell which of them it did not make.
+                    "not_made_blocks": None if kind == COPY_UNDETERMINED else foreign})
             receipt["announced"].append({
                 "batch_id": batch["batch_id"], "status": status, "detail": why, "payer": batch.get("payer"),
                 "announcement": {**_announcement(batch), "executable_from_block": executable},
@@ -2352,13 +2530,25 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 # Whether the public index shows its announcement listed in time; None: the index was not read.
                 "published": published,
                 "transfers": list(batch["transfers"])})
-    if receipt.get("foreign_copies"):
+    untold = [item for item in receipt.get("foreign_copies") or () if item["kind"] == COPY_UNDETERMINED]
+    told = [item for item in receipt.get("foreign_copies") or () if item["kind"] != COPY_UNDETERMINED]
+    if untold:
+        named = ", ".join(f"batch {item['batch_id']} (call {item['call_hash']}, standing in block(s) "
+                          f"{', '.join(map(str, item['standing_blocks']))})" for item in untold)
+        unattached = (f"{len(untold)} announced batch(es) stand on the chain and this journal does not hold the "
+                      f"block it announced them in: {named}. Which announcement is the journal's own cannot be "
+                      "told (the age of one does not say), so none is executed, and this pass removes none by "
+                      "itself. Their obligations stay reserved. A person reads the chain, has the announcement "
+                      "removed (reliquary ledger withdraw: the removal takes every copy off the chain), then "
+                      "settles the batch (reliquary ledger settle). Nothing is executed or announced this pass")
+        receipt["stopped"] = unattached if receipt["stopped"] is None else f"{receipt['stopped']}. Also: {unattached}"
+    if told:
         named = ", ".join(f"batch {item['batch_id']} (call {item['call_hash']}, "
                           + ("replaced by an announcement that does not match the journal's, in"
                              if item["kind"] == COPY_REPLACEMENT else "announced again, in")
                           + f" block(s) {', '.join(map(str, item['not_made_blocks']))})"
-                          for item in receipt["foreign_copies"])
-        copied = (f"{len(receipt['foreign_copies'])} announced batch(es) stand on the chain in a block this "
+                          for item in told)
+        copied = (f"{len(told)} announced batch(es) stand on the chain in a block this "
                   f"journal did not announce them in: {named}. Made with the payer's key outside this journal; an "
                   "execution consumes only the copies past their delay, and any account could execute another, "
                   "again or in the journal's place. "
@@ -2856,6 +3046,7 @@ def write_receipt(receipt: Mapping, directory: str | Path, *, prefix: str = "pay
 
 __all__ = [
     "ANNOUNCEMENT_GONE",
+    "ANNOUNCEMENT_HELD",
     "ANNOUNCEMENT_READY",
     "ANNOUNCEMENT_WAITING",
     "ANNOUNCEMENT_WITHDRAW",
