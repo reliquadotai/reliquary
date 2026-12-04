@@ -98,7 +98,8 @@ Part of the unused mass can go to a collector hotkey instead of the burn. The
 collector's hotkey (`PAYOUT_HOTKEY`) and its tiers (`PAYOUT_TIERS`: each a
 fraction of the unused mass and the chain block it takes effect from) are code
 constants in `reliquary/constants.py`; no environment variable sets them. The
-planned tiers are 1 %, 10 %, 50 % and 100 %.
+schedule in the current release is 1 % from block 9,649,458, then 100 % from
+block 9,649,819.
 
 - Each tier ships in a release at least two tempos before its activation
   block. Every validator holding the release switches in the same epoch, the
@@ -109,8 +110,8 @@ planned tiers are 1 %, 10 %, 50 % and 100 %.
   restarted on the release before the activation block.
 - Leave `RELIQUARY_UID_BURN` unset during tiers: it moves the burned remainder
   on one validator only, which the others then outvote.
-- The collector's hotkey and its policy (what it keeps, burns and pays) are
-  published before any tier above 1 %.
+- The collector's hotkey and its policy (what it receives, pays, burns and
+  keeps, and how to check it) are in [`collector.md`](collector.md).
 
 ### The fixed share
 
