@@ -469,6 +469,11 @@ class PayoutSignResponse(_StrictModel):
 
     The client rebuilds that extrinsic from its own composition of the call and this signature,
     and sends it only when the hash is the same.
+
+    ``cached``: the answer first given to this very request, given again. ``announced``: only on
+    such an answer to an announcement, when the chain already lists the call for the payer at
+    the service's finalized head: the announcement stands, and this extrinsic is not to be sent
+    again. The client reads its fate from the chain.
     """
 
     protocol_version: Literal[1] = SIGNER_PROTOCOL_VERSION
@@ -479,6 +484,7 @@ class PayoutSignResponse(_StrictModel):
     extrinsic_hash: str = Field(pattern=_HASH32)
     signature_hex: str = Field(pattern=r"^[0-9a-f]{128}$")
     cached: bool = False
+    announced: bool = False
 
 
 class SignerHealth(_StrictModel):

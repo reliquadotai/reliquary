@@ -273,10 +273,12 @@ def test_an_announcement_is_recorded_before_it_is_signed_and_counted_once(journa
         10 * ALPHA, ((MINER_A, 10 * ALPHA),), HEAD, "signed")
     # Kept with the client's own names for it, and the last block its announcement can land in.
     assert (row.batch_id, row.plan_digest, row.expires_block) == (BATCH, PLAN, HEAD + 64)
-    # The same request again is answered from the journal: nothing is signed, nothing counted twice.
+    # The same request again is answered with the signature the journal keeps, once the chain is read
+    # again: the same call, nonce and era. Nothing is signed, nothing counted twice.
     again = asyncio.run(payer.sign(req))
-    assert again.cached and again.signature_hex == answer.signature_hex
-    assert len(chain.signed) == 1 and chain.sessions == 1
+    assert again.cached and not again.announced
+    assert (again.extrinsic_hash, again.signature_hex) == (answer.extrinsic_hash, answer.signature_hex)
+    assert len(chain.signed) == 1 and chain.sessions == 2
     assert journal.payout_window_used_rao(after_block=HEAD - DAY_BLOCKS) == 10 * ALPHA
 
 
@@ -308,6 +310,160 @@ def test_only_a_batch_announced_here_is_executed_and_never_once_withdrawn(journa
                                    era_block=chain.block)))
     asyncio.run(payer.sign(request("announce", transfers, nonce=4, era_block=chain.block)))
     assert journal.payout_signed(batch_hash(transfers)).state == "signed"
+
+
+def test_a_kept_answer_is_not_given_again_once_its_batch_is_withdrawn(journal):
+    payer, chain = signer(journal)
+    transfers = ((MINER_A, 10 * ALPHA), (MINER_B, 5 * ALPHA))
+    announce = request("announce", transfers)
+    asyncio.run(payer.sign(announce))
+    lands(chain, announce)
+    chain.block += DAY_BLOCKS
+    execute = request("execute", transfers, nonce=1, era_block=chain.block)
+    executed = asyncio.run(payer.sign(execute))
+    # Asked again, the execution is answered with the signature it was given: nothing new is signed.
+    again = asyncio.run(payer.sign(execute))
+    assert again.cached and not again.announced and again.extrinsic_hash == executed.extrinsic_hash
+    assert [action for action, _, _ in chain.signed] == ["announce", "execute"]
+    withdraw = request("withdraw", call_hash=announce.call_hash, nonce=1, era_block=chain.block)
+    removal = asyncio.run(payer.sign(withdraw))
+    signed, sessions = list(chain.signed), chain.sessions
+    # Once the removal is signed neither is given again, though the chain still lists the announcement.
+    # Each is refused as the same request is when no answer was kept, by the journal alone.
+    assert refused(payer, announce) == ("announcement_conflict", 409)
+    assert refused(payer, execute) == ("batch_not_announced_here", 409)
+    # The removal moves nothing: it is given again as it is, without the chain.
+    again = asyncio.run(payer.sign(withdraw))
+    assert again.cached and (again.action, again.extrinsic_hash) == ("withdraw", removal.extrinsic_hash)
+    assert (chain.signed, chain.sessions) == (signed, sessions)
+    # A refusal changes nothing in the journal: the same requests are refused the same way again.
+    assert refused(payer, execute) == ("batch_not_announced_here", 409)
+    assert refused(payer, announce) == ("announcement_conflict", 409)
+    assert [row.state for row in journal.payout_recent()] == ["withdrawn"]
+
+
+def _twice(chain, req):
+    chain.announcements = [{"real": COLLECTOR, "call_hash": req.call_hash}] * 2
+
+
+CHAIN_SINCE = {
+    "the proxy was taken back": (lambda chain, req: chain.proxies.clear(), "payer_proxy_not_as_required"),
+    "the proxy is of another type": (
+        lambda chain, req: chain.proxies[0].update(proxy_type="Any"), "payer_proxy_not_as_required"),
+    "the proxy's delay was shortened": (
+        lambda chain, req: chain.proxies[0].update(delay=DAY_BLOCKS - 1), "payer_proxy_not_as_required"),
+    "the payer holds a second proxy": (
+        lambda chain, req: chain.proxies.append({"delegate": PAYER, "proxy_type": "Staking", "delay": 0}),
+        "payer_proxy_not_as_required"),
+    "the chain lists the call twice": (_twice, "announced_more_than_once"),
+    "the era is over": (lambda chain, req: setattr(chain, "block", chain.block + 65), "era_not_current"),
+    "the runtime composes the batch otherwise": (
+        lambda chain, req: setattr(chain, "composes", "0x" + "11" * 32), "call_hash_mismatch"),
+}
+
+
+@pytest.mark.parametrize("action", ["announce", "execute"])
+@pytest.mark.parametrize("since", sorted(CHAIN_SINCE))
+def test_a_kept_answer_is_given_again_only_while_the_chain_would_have_it_signed(journal, action, since):
+    payer, chain = signer(journal)
+    announce = request()
+    asyncio.run(payer.sign(announce))
+    kept = announce
+    if action == "execute":
+        lands(chain, announce)
+        chain.block += DAY_BLOCKS
+        kept = request("execute", nonce=1, era_block=chain.block)
+        asyncio.run(payer.sign(kept))
+    # As things stand the kept answer is given again; the chain is read each time.
+    sessions = chain.sessions
+    assert asyncio.run(payer.sign(kept)).cached and chain.sessions == sessions + 1
+    signed = list(chain.signed)
+    change, reason = CHAIN_SINCE[since]
+    change(chain, kept)
+    assert refused(payer, kept) == (reason, 409)
+    assert chain.signed == signed and chain.sessions == sessions + 2
+    # The refusal changed nothing: the journal still holds the batch as announced and signed.
+    assert journal.payout_signed(announce.call_hash).state == "signed"
+
+
+def test_a_kept_announcement_is_not_given_again_beside_an_unknown_announcement(journal):
+    payer, chain = signer(journal)
+    announce = request()
+    asyncio.run(payer.sign(announce))
+    # An announcement of the payer this journal does not know: the key signed somewhere else.
+    chain.announcements = [{"real": COLLECTOR, "call_hash": "0x" + "22" * 32}]
+    assert refused(payer, announce) == ("unknown_announcement_on_chain", 409)
+    # Executions go on beside it, a kept one as a new one.
+    lands(chain, announce)
+    chain.block += DAY_BLOCKS
+    execute = request("execute", nonce=1, era_block=chain.block)
+    asyncio.run(payer.sign(execute))
+    assert asyncio.run(payer.sign(execute)).cached
+    assert [action for action, _, _ in chain.signed] == ["announce", "execute"]
+
+
+def test_a_kept_removal_is_given_again_after_the_proxy_was_taken_back(journal):
+    payer, chain = signer(journal)
+    announce = request()
+    asyncio.run(payer.sign(announce))
+    lands(chain, announce)
+    withdraw = request("withdraw", call_hash=announce.call_hash, nonce=1)
+    removal = asyncio.run(payer.sign(withdraw))
+    # The collector's coldkey took the proxy back, and the removal's era is long over.
+    chain.proxies.clear()
+    chain.block += DAY_BLOCKS
+    signed, sessions = list(chain.signed), chain.sessions
+    again = asyncio.run(payer.sign(withdraw))
+    assert again.cached and not again.announced
+    assert (again.action, again.extrinsic_hash) == ("withdraw", removal.extrinsic_hash)
+    assert (chain.signed, chain.sessions) == (signed, sessions)
+    # A new removal needs no proxy either.
+    asyncio.run(payer.sign(request("withdraw", call_hash=announce.call_hash, nonce=1, era_block=chain.block)))
+
+
+def test_an_announcement_the_chain_already_lists_is_answered_as_announced(journal):
+    payer, chain = signer(journal)
+    req = request()
+    first = asyncio.run(payer.sign(req))
+    assert not first.cached and not first.announced
+    lands(chain, req)
+    # The chain lists it: the kept answer says so, whatever its era. It is the same extrinsic, by which
+    # the client reads its fate from the chain instead of sending it again.
+    for block in (HEAD + 1, HEAD + 65, HEAD + DAY_BLOCKS):
+        chain.block = block
+        again = asyncio.run(payer.sign(req))
+        assert again.cached and again.announced
+        assert (again.operation_id, again.call_hash, again.extrinsic_hash, again.signature_hex) == (
+            first.operation_id, first.call_hash, first.extrinsic_hash, first.signature_hex)
+    assert len(chain.signed) == 1
+    # A new announcement of the call is still refused while the chain lists it.
+    assert refused(payer, request(nonce=1, era_block=chain.block)) == ("already_announced", 409)
+    # While the payer's proxy is not as required, the kept answer is not given either.
+    held, chain.proxies = chain.proxies, []
+    assert refused(payer, req) == ("payer_proxy_not_as_required", 409)
+    chain.proxies = held
+    # Executed or removed, the chain lists it no more: past its era the kept answer is refused.
+    leaves(chain, req)
+    assert refused(payer, req) == ("era_not_current", 409)
+    assert len(chain.signed) == 1 and journal.payout_signed(req.call_hash).state == "signed"
+
+
+def test_an_announcement_is_given_again_by_its_own_record_not_by_another_of_the_same_call(journal):
+    payer, chain = signer(journal)
+    first = request()
+    asyncio.run(payer.sign(first))
+    asyncio.run(payer.sign(request("withdraw", call_hash=first.call_hash, nonce=1)))
+    # Past the first one's era, with nothing on the chain, the same call is announced anew and signed.
+    chain.block = HEAD + 65
+    second = request(nonce=2, era_block=chain.block, batch_id="2026-12-05-0123456789ab")
+    asyncio.run(payer.sign(second))
+    assert journal.payout_signed(first.call_hash).operation_id == second.operation_id
+    # The call is signed again, under another announcement: the withdrawn one's answer stays refused.
+    assert refused(payer, first) == ("announcement_conflict", 409)
+    assert asyncio.run(payer.sign(second)).cached
+    assert journal.payout_state(first.operation_id) == "withdrawn"
+    assert journal.payout_state(second.operation_id) == "signed"
+    assert journal.payout_state("0" * 64) is None
 
 
 def test_the_ceilings_bound_a_batch_and_a_day_of_blocks(journal):
@@ -587,8 +743,35 @@ def test_one_call_is_announced_once_at_a_time(journal):
     assert journal.payout_signed(first.call_hash).operation_id == again.operation_id
     chain.block += DAY_BLOCKS
     asyncio.run(payer.sign(request("execute", nonce=2, era_block=chain.block)))
-    # The first request again is its old answer from the journal: nothing new is signed.
-    assert asyncio.run(payer.sign(first)).cached and len(chain.signed) == 3
+    # The first request again: its announcement is closed, and the answer kept for it is given no more.
+    assert refused(payer, first) == ("announcement_conflict", 409) and len(chain.signed) == 3
+
+
+def test_a_call_withdrawn_while_its_announcement_may_still_land_is_not_announced_again(journal):
+    payer, chain = signer(journal)
+    first = request()
+    asyncio.run(payer.sign(first))
+    # Its removal is signed before the announcement was seen on the chain, and may never be sent.
+    asyncio.run(payer.sign(request("withdraw", call_hash=first.call_hash, nonce=1)))
+    # The same call at the removal's own nonce: were both announcements included, the chain would
+    # list the call twice. Refused for as long as the first may still land.
+    again = {"nonce": 1, "batch_id": "2026-12-05-0123456789ab"}
+    assert refused(payer, request(**again)) == ("announcement_in_flight", 409)
+    chain.block = HEAD + 64
+    assert refused(payer, request(era_block=chain.block, **again)) == ("announcement_in_flight", 409)
+    assert chain.signed == [("announce", first.call_hash, 0), ("withdraw", first.call_hash, 1)]
+    assert [row.state for row in journal.payout_recent()] == ["withdrawn"]
+    # Past its era the chain says whether it landed. Listed: it is removed, not announced beside.
+    chain.block = HEAD + 65
+    lands(chain, first)
+    assert refused(payer, request(era_block=chain.block, **again)) == ("already_announced", 409)
+    leaves(chain, first)
+    # Not listed: the call is announced again. The withdrawn announcement is not closed: it stays
+    # withdrawn, and counts for its day beside the new one.
+    asyncio.run(payer.sign(request(era_block=chain.block, **again)))
+    assert [row.state for row in journal.payout_recent()] == ["signed", "withdrawn"]
+    assert journal.payout_window_used_rao(after_block=0) == 20 * ALPHA
+    assert journal.payout_open_rao(block_number=chain.block, listed_calls=[]) == 10 * ALPHA
 
 
 def test_the_same_call_takes_the_place_of_its_stale_announcement(journal):
@@ -855,6 +1038,14 @@ def test_the_ledgers_remote_signer_sends_only_what_the_service_signed(journal):
         announced = asyncio.run(remote.sign_announcement(call_hash, **era))
         assert (journal.payout_signed(call_hash).batch_id, journal.payout_signed(call_hash).plan_digest) == (
             BATCH, PLAN)
+        # Asked again while the chain does not list it, it is the same extrinsic, to be sent. Once the
+        # chain lists it the service says so, and the signer marks it: the pass does not send it again.
+        again = asyncio.run(remote.sign_announcement(call_hash, **era))
+        assert (again.extrinsic_hash, again.on_chain, announced.on_chain) == (
+            announced.extrinsic_hash, False, False)
+        substrate.announcements = [{"real": COLLECTOR, "call_hash": call_hash, "height": HEAD + 1}]
+        standing = asyncio.run(remote.sign_announcement(call_hash, **era))
+        assert (standing.extrinsic_hash, standing.on_chain) == (announced.extrinsic_hash, True)
         # The extrinsic is the client's own call with the payer's signature of it: the key never left.
         sent = announced.payload
         assert json.loads(sent.call.text)[:2] == ["Proxy", "announce"]
@@ -890,7 +1081,7 @@ def test_the_ledgers_remote_signer_sends_only_what_the_service_signed(journal):
             asyncio.run(remote.sign_burn(ALPHA, **later))
         with pytest.raises(po.PayoutError, match="nothing is signed on this machine"):
             remote.wallet.coldkey  # noqa: B018
-        assert remote.client.asked == ["announce", "execute", "withdraw", "execute"]
+        assert remote.client.asked == ["announce", "announce", "announce", "execute", "withdraw", "execute"]
 
 
 def test_an_extrinsic_that_is_not_the_one_the_service_signed_is_not_sent(journal):

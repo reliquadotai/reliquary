@@ -81,7 +81,7 @@ class RemotePayerSigner(ProxySigner):
             raise PayoutError(f"the extrinsic rebuilt from the service's signature is {rebuilt}, the service "
                               f"signed {answer.extrinsic_hash}: the two composed different bytes. Nothing is sent")
         return SignedBatch(extrinsic_hash=rebuilt, nonce=int(nonce), era_block=int(era_block),
-                           era_period=int(era_period), payload=extrinsic)
+                           era_period=int(era_period), payload=extrinsic, on_chain=bool(answer.announced))
 
     async def sign_announcement(self, call_hash: str, *, nonce: int, era_block: int, era_period: int) -> SignedBatch:
         transfers = self._batches.get(str(call_hash).lower())

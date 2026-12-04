@@ -514,9 +514,10 @@ class SignerJournal:
 
         One call is announced once at a time. While an earlier announcement of the same call
         may still be included (``block_number`` is not past its ``expires_block``), another is
-        ``JournalInFlight``. Past it, the caller has read the chain and found no announcement
-        of this call: the earlier one never landed, or is gone. It is closed, and no longer
-        counts.
+        ``JournalInFlight``, withdrawn since or not: its removal may never be sent, and the two
+        would stand on the chain together. Past it, the caller has read the chain and found no
+        announcement of this call: the earlier one never landed, or is gone. It is closed, and
+        no longer counts. A withdrawn one stays withdrawn: it counts for its day.
 
         ``max_open_rao`` bounds, in the same transaction, what may still be executed once this
         batch is added: the calls of this journal among ``listed_calls`` (what the chain lists
@@ -545,13 +546,16 @@ class SignerJournal:
                 if row is not None and row[3] in ("withdrawn", "closed"):
                     raise JournalConflict("this announcement was withdrawn or closed")
                 others = self._connection.execute(
-                    "SELECT announcement_id, expires_block FROM payout_announcements "
-                    "WHERE call_hash=? AND state IN ('recorded', 'signed') AND operation_id<>?",
+                    "SELECT announcement_id, expires_block, state FROM payout_announcements "
+                    "WHERE call_hash=? AND state IN ('recorded', 'signed', 'withdrawn') "
+                    "AND operation_id<>?",
                     (call_hash, operation_id),
                 ).fetchall()
                 if any(int(other[1]) >= int(block_number) for other in others):
                     raise JournalInFlight("an announcement of this call may still be included")
                 for other in others:
+                    if other[2] == "withdrawn":
+                        continue
                     self._connection.execute(
                         "UPDATE payout_announcements SET state='closed', updated_at=? "
                         "WHERE announcement_id=?",
@@ -614,6 +618,14 @@ class SignerJournal:
             ).rowcount
         if updated != 1:
             raise JournalConflict("payout announcement was not recorded")
+
+    def payout_state(self, operation_id: str) -> str | None:
+        """The state of the announcement this operation recorded; None when it recorded none."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT state FROM payout_announcements WHERE operation_id=?", (operation_id,),
+            ).fetchone()
+        return None if row is None else str(row[0])
 
     def payout_signed(self, call_hash: str) -> PayoutAnnouncement | None:
         """The latest announcement of this call that was signed and not withdrawn since."""
