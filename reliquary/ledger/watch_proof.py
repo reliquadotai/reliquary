@@ -7,9 +7,18 @@ GitHub's runners. A run of it that read the chain's head and everything else it 
 its report, ends with a step named ``Observed: collector <SS58> payer <SS58 or none> block <head>``
 (``scripts/payout_watch_report.py``).
 
-A pass announces nothing unless the newest such observation is less than ``MAX_AGE_SECONDS`` old
-and names the pass's own collector and payer (``refusal``). It removes announcements and executes
-announced batches whatever the watch says.
+A pass announces nothing unless the newest such observation is less than ``MAX_AGE_SECONDS`` old,
+names the pass's own collector and payer, and allows new announcements (``refusal``). It removes
+announcements and executes announced batches whatever the watch says.
+
+``Observed`` proves a complete reading, not that nothing was found. What the watch found is said
+by a second step of the same job, written just after it (``verdict_name`` in the report's script):
+``New announcements: allowed``, or ``New announcements: blocked (<classes>)`` when it found a proxy
+it does not expect, an announcement it does not know or one listed twice, a batch that does not
+reconcile, receipts that do not agree, or more open than its cap. A debt that is only overdue does
+not block: the pass announces what settles it. The newest observation decides: one that blocks is
+not made good by an older one that allowed. An observation with no such step (a watch older than
+this rule), or one that does not read, allows nothing.
 
 The observation is read on GitHub's public API, with no token (``read``):
 
@@ -20,8 +29,16 @@ The observation is read on GitHub's public API, with no token (``read``):
   (``scripts/payout_watch_heartbeat.py``): in one list, twenty runs of other events would fill the
   page before the filter here, and push an observation out of it. Every list must be read: with one
   missing, the newest observation is not known;
-- the steps of each run's last attempt, so a run that was run again counts for what it then observed;
-- the observation's time is when its step ended.
+- only runs created inside the window. GitHub keeps a run's creation time and its commit through
+  every attempt: a run created before the window and run again now runs the watch of the commit
+  ``main`` had then, with today's variables, and never counts;
+- the steps of each run's last attempt, so a run of the window that was run again counts for what
+  it then observed;
+- the observation's time is when its step ended;
+- its age is counted on GitHub's own clock: the ``Date`` of its answers, each asked so that no
+  cache answers without asking GitHub again. An answer with no ``Date`` that reads as a time, or
+  one a cache held (``Age``), is no reading. A ``Date`` more than ``MAX_SKEW_SECONDS`` from the
+  host's clock announces nothing: one of the two clocks is wrong.
 
 What cannot be read is no observation: the pass then announces nothing.
 """
@@ -29,6 +46,7 @@ What cannot be read is no observation: the pass then announces nothing.
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import json
 import re
 import urllib.error
@@ -44,10 +62,21 @@ BRANCH = "main"
 EVENTS = ("schedule", "workflow_dispatch")
 # An observation older than this proves nothing about now. The watch runs every hour.
 MAX_AGE_SECONDS = 3 * 3600
-# How far after the pass's clock an observation may be dated: GitHub's clock and the host's differ by seconds.
+# How far after GitHub's clock an observation may be dated: both times are GitHub's, and agree to seconds.
 MAX_AHEAD_SECONDS = 300
+# How far GitHub's clock (the ``Date`` of its answers) and the host's may differ.
+MAX_SKEW_SECONDS = 300
 # The step's whole name, as scripts/payout_watch_report.py writes it (``observed_name``).
 OBSERVED_NAME = re.compile(r"Observed: collector (?P<collector>\S+) payer (?P<payer>\S+) block (?P<block>\d+)")
+# The step the report writes just after it (``verdict_name``): whether a pass may announce under this
+# observation. Its whole name is ``New announcements: allowed`` or ``New announcements: blocked (<classes>)``,
+# the classes taken from this closed set, sorted, separated by ", ".
+VERDICT = "New announcements"
+VERDICT_CLASSES = ("duplicate announcement", "open cap", "receipts", "reconciliation", "unexpected proxy",
+                   "unknown announcement")
+_CLASS = "(?:" + "|".join(VERDICT_CLASSES) + ")"
+VERDICT_NAME = re.compile(rf"{VERDICT}: (?:(?P<allowed>allowed)|blocked \((?P<classes>{_CLASS}(?:, {_CLASS})*)\))")
+ALLOWED, BLOCKED = "allowed", "blocked"
 API = "https://api.github.com"
 # Finished runs a list holds. The schedule's list then goes back twenty hours, for a window of three.
 PER_PAGE = 20
@@ -81,6 +110,32 @@ def _utc(instant: float) -> str:
     return datetime.fromtimestamp(instant, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _dated(text) -> float | None:
+    """An answer's ``Date`` header (``Fri, 04 Dec 2026 21:02:15 GMT``), in seconds; None: not one."""
+    if not isinstance(text, str):
+        return None
+    try:
+        when = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    return when.timestamp() if when.tzinfo is not None else None
+
+
+def _held_by_a_cache(age) -> bool:
+    """Whether an answer's ``Age`` header says a cache held it. None (no header) and 0: GitHub answered,
+    or was asked again. What does not read as a count is taken as held."""
+    if age is None:
+        return False
+    try:
+        return int(str(age).strip()) != 0
+    except ValueError:
+        return True
+
+
+def _seconds(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
 def counted(run: Mapping) -> bool:
     """Whether a finished run is the watch as it was reviewed: this repository's own ``main``, the
     workflow's own file, started by its schedule or by a person."""
@@ -93,10 +148,32 @@ def counted(run: Mapping) -> bool:
             and (run.get("head_repository") or {}).get("full_name") == REPOSITORY)
 
 
+def verdict(steps: Sequence[Mapping]) -> dict:
+    """What a job's steps say of new announcements: ``{"new_announcements", "blocked_by",
+    "verdict_steps"}``. ``verdict_steps``: the name and the conclusion of every step whose name
+    begins as the verdict's. ``new_announcements`` is ``allowed`` only when there is such a step and
+    each one succeeded and is named ``New announcements: allowed``; ``blocked`` (with the classes
+    named, in ``blocked_by``) when each one reads and one blocks; None when there is none, or one
+    does not read: a name that is not the whole of the verdict's (a step that was skipped keeps the
+    bare ``New announcements``), or a step that did not succeed."""
+    said = [(str(step.get("name") or ""), step.get("conclusion")) for step in steps or ()
+            if str(step.get("name") or "").startswith(VERDICT)]
+    read = [VERDICT_NAME.fullmatch(name) if conclusion == "success" else None for name, conclusion in said]
+    blocked_by = sorted({name for named in read if named is not None and named["classes"]
+                         for name in named["classes"].split(", ")})
+    if not said or any(named is None for named in read):
+        allowed = None
+    else:
+        allowed = BLOCKED if blocked_by else ALLOWED
+    return {"new_announcements": allowed, "blocked_by": blocked_by if allowed == BLOCKED else [],
+            "verdict_steps": [list(step) for step in said]}
+
+
 def observation(run: Mapping, jobs: Sequence[Mapping]) -> dict | None:
     """What the last attempt of ``run`` observed, from its jobs' steps: when its ``Observed`` step
-    ended (``at``), the collector and the payer watched (None: no payer) and the finalized block.
-    None: no step of that name succeeded, or it has no time."""
+    ended (``at``), the collector and the payer watched (None: no payer), the finalized block, and
+    what the same job says of new announcements (``verdict``). None: no step of that name
+    succeeded, or it has no time."""
     found = None
     for job in jobs or ():
         for step in job.get("steps") or ():
@@ -109,17 +186,23 @@ def observation(run: Mapping, jobs: Sequence[Mapping]) -> dict | None:
                 found = {"at": at, "at_utc": _utc(at), "collector": named["collector"],
                          "payer": None if payer == "none" else payer, "block": int(named["block"]),
                          "run_id": run["id"], "run_attempt": run.get("run_attempt"), "event": run.get("event"),
-                         "head_sha": run.get("head_sha"), "run_url": run.get("html_url")}
+                         "run_created_at": run.get("created_at"), "head_sha": run.get("head_sha"),
+                         "run_url": run.get("html_url"), **verdict(job.get("steps") or ())}
     return found
 
 
 def newest_observation(runs: Sequence[Mapping], jobs_of: Callable[[int], Sequence[Mapping]], *,
                        since: float) -> dict | None:
-    """The newest observation among the runs that count and ended at ``since`` or later; None: none
-    of them observed. A run that ended earlier holds no step that young: its steps are not read."""
+    """The newest observation among the runs that count and were created at ``since`` or later;
+    None: none of them observed. A run created earlier is not read, whenever it ended: run again
+    since, it kept its creation time and its commit, and what observed is the watch ``main`` had
+    before the window. A run with no creation time, or none that reads as a time, is not read
+    either."""
     ended = {run["id"]: _instant(run.get("updated_at")) for run in runs if counted(run)}
+    created = {run["id"]: _instant(run.get("created_at")) for run in runs if counted(run)}
     recent = sorted((run for run in runs if counted(run) and ended[run["id"]] is not None
-                     and ended[run["id"]] >= since), key=lambda run: ended[run["id"]], reverse=True)
+                     and created[run["id"]] is not None and created[run["id"]] >= since),
+                    key=lambda run: ended[run["id"]], reverse=True)
     newest = None
     for run in recent:
         if newest is not None and ended[run["id"]] <= newest["at"]:
@@ -130,54 +213,97 @@ def newest_observation(runs: Sequence[Mapping], jobs_of: Callable[[int], Sequenc
     return newest
 
 
-def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, now: float,
+def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, elapsed: float = 0.0,
             max_age: float = MAX_AGE_SECONDS) -> str | None:
-    """Why a pass announces nothing under ``reading`` (what ``read`` returned) at ``now``; None: it
-    may announce. The watch must have observed less than ``max_age`` ago, for this collector and
-    this payer."""
+    """Why a pass announces nothing under ``reading`` (what ``read`` returned), ``elapsed`` seconds
+    after it was read; None: it may announce. The watch must have observed less than ``max_age``
+    ago, for this collector and this payer, and allow new announcements. The age is counted on GitHub's clock when the reading
+    was made (``github_at``) plus ``elapsed``, never on the host's: the host's clock only has to
+    agree with GitHub's within ``MAX_SKEW_SECONDS``."""
     hours = f"{max_age / 3600:g} hours"
     if reading is None:
         return "the announcement watch's last observation was not read"
     if reading.get("error"):
         return f"the announcement watch's runs could not be read on GitHub: {reading['error']}"
+    github_at, read_at = _seconds(reading.get("github_at")), _seconds(reading.get("read_at"))
+    if github_at is None:
+        return ("the announcement watch's runs were read with no Date from GitHub: the age of its observation is "
+                "not known")
+    if read_at is None or abs(github_at - read_at) > MAX_SKEW_SECONDS:
+        return (f"GitHub's clock ({_utc(github_at)}) and this host's "
+                f"({'unknown' if read_at is None else _utc(read_at)}) differ"
+                + ("" if read_at is None else f" by {abs(github_at - read_at):.0f} s")
+                + f", more than {MAX_SKEW_SECONDS} s: one of the two clocks is wrong")
+    now = github_at + max(float(elapsed), 0.0)
     seen = reading.get("observation")
     if not seen:
-        return (f"no run of the announcement watch on {BRANCH} observed the chain completely and wrote its "
-                f"report in the last {hours}")
+        return (f"no run of the announcement watch created on {BRANCH} in the last {hours} observed the chain "
+                "completely and wrote its report")
     said = f"observed at {seen['at_utc']} (block {seen['block']}, run {seen['run_id']})"
     if seen["collector"] != collector_coldkey or seen["payer"] != payer or payer is None:
         return (f"the announcement watch last {said} collector {seen['collector']} and payer "
                 f"{seen['payer'] or 'none'}, not this pass's collector {collector_coldkey} and payer "
                 f"{payer or 'none'}")
-    age = float(now) - float(seen["at"])
+    age = now - float(seen["at"])
     if age >= max_age:
         return f"the announcement watch last {said}: {age / 3600:.2f} hours ago, not less than {hours}"
     if age < -MAX_AHEAD_SECONDS:
-        return (f"the announcement watch last {said}, {-age:.0f} s after this pass's clock ({_utc(now)}): one "
-                "of the two clocks is wrong")
+        return (f"the announcement watch last {said}, {-age:.0f} s after GitHub's own clock ({_utc(now)}): its "
+                "answers do not agree")
+    allowed = seen.get("new_announcements")
+    if allowed == BLOCKED and seen.get("blocked_by"):
+        return (f"the announcement watch last {said} and blocks new announcements: "
+                f"{', '.join(seen['blocked_by'])}. Read its report, and what it found, before anything is announced")
+    if allowed != ALLOWED:
+        steps = seen.get("verdict_steps") or []
+        if not steps:
+            return (f"the announcement watch last {said} and said nothing of new announcements: its run has no "
+                    f"step named '{VERDICT}: ...' (a watch older than this rule allows nothing)")
+        return (f"the announcement watch last {said} and what it says of new announcements does not read: "
+                + "; ".join(f"step '{name}' ({conclusion})" for name, conclusion in steps))
     return None
 
 
-def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS):
-    """GET a JSON document of GitHub's public API, with no token."""
+def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS) -> tuple[object, str | None, str | None]:
+    """GET a JSON document of GitHub's public API, with no token, asking that no cache answers
+    without asking GitHub again: (the document, the answer's ``Date`` header, its ``Age`` header)."""
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                    "X-GitHub-Api-Version": "2022-11-28",
+                                                   "Cache-Control": "no-cache",
                                                    "User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - a constant https address
-        return json.loads(response.read())
+        return json.loads(response.read()), response.headers.get("Date"), response.headers.get("Age")
 
 
 def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
               max_age: float = MAX_AGE_SECONDS) -> dict:
-    """The watch's newest observation of the last ``max_age``, read on GitHub at ``now``:
-    ``{"read_at", "source", "observation", "error"}``. It never raises: what could not be read is
-    said in ``error``, and is no observation, whatever the lists that were read hold."""
+    """The watch's newest observation of the last ``max_age``, read on GitHub at ``now`` (the
+    host's clock): ``{"read_at", "github_at", "source", "observation", "error"}``. ``github_at``
+    is GitHub's own clock: the latest ``Date`` of its answers. The window is counted back from the
+    ``Date`` of the lists, not from ``now``. Every answer must carry a ``Date`` that reads as a
+    time and must not have been held by a cache: one that does not is an error. It never raises:
+    what could not be read is said in ``error``, and is no observation, whatever the lists that
+    were read hold."""
     fetch = http_json if fetch is None else fetch
-    reading: dict = {"read_at": float(now), "source": list(RUNS_URLS), "observation": None, "error": None}
+    reading: dict = {"read_at": float(now), "github_at": None, "source": list(RUNS_URLS), "observation": None,
+                     "error": None}
+    dates: list[float] = []
+
+    def asked(url: str):
+        document, date, age = fetch(url)
+        at = _dated(date)
+        if at is None:
+            raise ValueError(f"GitHub's answer carries no Date that reads as a time ({date!r})")
+        if _held_by_a_cache(age):
+            raise ValueError(f"GitHub's answer was held by a cache (Age {age!r}): it is neither fresh nor "
+                             "asked again")
+        dates.append(at)
+        return document
+
     try:
         runs, listed = [], set()
         for event, url in zip(EVENTS, RUNS_URLS):
-            answer = fetch(url)
+            answer = asked(url)
             page = answer.get("workflow_runs") if isinstance(answer, Mapping) else None
             if not isinstance(page, list):
                 raise ValueError(f"the answer lists no runs for the event {event}")
@@ -187,13 +313,14 @@ def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
                     runs.append(run)
 
         def jobs_of(run_id: int) -> Sequence[Mapping]:
-            answer = fetch(jobs_url(run_id))
+            answer = asked(jobs_url(run_id))
             jobs = answer.get("jobs") if isinstance(answer, Mapping) else None
             if not isinstance(jobs, list):
                 raise ValueError(f"the answer lists no jobs for run {run_id}")
             return jobs
 
-        reading["observation"] = newest_observation(runs, jobs_of, since=float(now) - max_age)
+        seen = newest_observation(runs, jobs_of, since=max(dates) - max_age)
+        reading["github_at"], reading["observation"] = max(dates), seen
     except urllib.error.HTTPError as exc:
         reading["error"] = f"HTTP {exc.code} {exc.reason}"
     except Exception as exc:  # noqa: BLE001 - whatever stops the reading is said, and nothing is announced
@@ -207,14 +334,20 @@ async def read(now: float, **kwargs) -> dict:
 
 
 __all__ = [
+    "ALLOWED",
+    "BLOCKED",
     "BRANCH",
     "EVENTS",
     "MAX_AGE_SECONDS",
     "MAX_AHEAD_SECONDS",
+    "MAX_SKEW_SECONDS",
     "OBSERVED_NAME",
     "PER_PAGE",
     "REPOSITORY",
     "RUNS_URLS",
+    "VERDICT",
+    "VERDICT_CLASSES",
+    "VERDICT_NAME",
     "WORKFLOW",
     "WORKFLOW_PATH",
     "counted",
@@ -225,4 +358,5 @@ __all__ = [
     "read_sync",
     "refusal",
     "runs_url",
+    "verdict",
 ]

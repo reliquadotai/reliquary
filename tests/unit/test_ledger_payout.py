@@ -205,9 +205,12 @@ def _watching(config, now=NOW, *, age=600.0, **said):
     at = float(now) - age
     seen = {"at": at, "at_utc": watch_proof._utc(at), "collector": config.collector_coldkey, "payer": config.payer,
             "block": 20_900, "run_id": 77, "run_attempt": 1, "event": "schedule", "head_sha": "ab" * 20,
-            "run_url": f"https://github.com/{watch_proof.REPOSITORY}/actions/runs/77"}
+            "run_url": f"https://github.com/{watch_proof.REPOSITORY}/actions/runs/77",
+            "new_announcements": "allowed", "blocked_by": [],
+            "verdict_steps": [["New announcements: allowed", "success"]]}
     seen.update(said)
-    return {"read_at": float(now), "source": list(watch_proof.RUNS_URLS), "observation": seen, "error": None}
+    return {"read_at": float(now), "github_at": float(now), "source": list(watch_proof.RUNS_URLS),
+            "observation": seen, "error": None}
 
 
 def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, day=PASS_DAY, config=None,
@@ -4813,8 +4816,8 @@ _UNWATCHED = {
     "not read": (lambda config: None, "the announcement watch's last observation was not read"),
     "unreadable": (_unread, "could not be read on GitHub: HTTP 403 rate limit exceeded"),
     "no observation": (lambda config: {**_watching(config), "observation": None},
-                       "no run of the announcement watch on main observed the chain completely and wrote its "
-                       "report in the last 3 hours"),
+                       "no run of the announcement watch created on main in the last 3 hours observed the "
+                       "chain completely and wrote its report"),
     "three hours old": (lambda config: _watching(config, age=3 * 3600.0), "3.00 hours ago, not less than 3 hours"),
     "another payer": (lambda config: _watching(config, payer="5AnotherPayer"),
                       "payer 5AnotherPayer, not this pass's collector 5Collector and payer 5Payer"),
@@ -4822,7 +4825,22 @@ _UNWATCHED = {
                  "payer none, not this pass's collector 5Collector and payer 5Payer"),
     "another collector": (lambda config: _watching(config, collector="5AnotherCollector"),
                           "collector 5AnotherCollector and payer 5Payer, not this pass's"),
-    "dated after the clock": (lambda config: _watching(config, age=-301.0), "one of the two clocks is wrong"),
+    "dated after the clock": (lambda config: _watching(config, age=-301.0),
+                              "301 s after GitHub's own clock"),
+    "blocked by the watch": (lambda config: _watching(config, new_announcements="blocked",
+                                                      blocked_by=["open cap", "unknown announcement"]),
+                             "and blocks new announcements: open cap, unknown announcement"),
+    "nothing said of new announcements": (lambda config: _watching(config, new_announcements=None, verdict_steps=[]),
+                                          "said nothing of new announcements: its run has no step named"),
+    "a verdict that does not read": (lambda config: _watching(config, new_announcements=None,
+                                                              verdict_steps=[["New announcements", "skipped"]]),
+                                     "does not read: step 'New announcements' (skipped)"),
+    "no clock of GitHub's": (lambda config: {**_watching(config), "github_at": None},
+                             "were read with no Date from GitHub: the age of its observation is not known"),
+    "a clock far from GitHub's": (lambda config: {**_watching(config), "github_at": NOW + 301},
+                                  "differ by 301 s, more than 300 s: one of the two clocks is wrong"),
+    "three hours old for GitHub": (lambda config: {**_watching(config, age=3 * 3600.0 - 100), "github_at": NOW + 200},
+                                   "3.03 hours ago, not less than 3 hours"),
 }
 
 
@@ -4833,14 +4851,18 @@ def test_a_pass_under_a_watch_that_watches_announces_and_its_receipt_keeps_what_
     watch = _watching(config, age=3 * 3600.0 - 1)             # less than three hours, by a second
     receipt = _delay_pass(obligations, payer_journal, chain, config=config, watch=watch)
     assert receipt["stopped"] is None and _sent(chain) == [("announce", 0)]
-    assert receipt["watch"] == {"read_at": NOW, "source": list(watch_proof.RUNS_URLS),
+    assert receipt["watch"] == {"read_at": NOW, "github_at": NOW, "source": list(watch_proof.RUNS_URLS),
                                 "observation": watch["observation"], "error": None, "max_age_seconds": 3 * 3600,
-                                "judged_at": NOW, "refusal": None}
+                                "elapsed_seconds": 0.0, "judged_at": NOW, "refusal": None}
     from reliquary.ledger.cli import render_payout
 
     seen = watch["observation"]
     assert (f"  announcement watch: observed at {seen['at_utc']}, block 20900, collector 5Collector, payer 5Payer "
-            "(run 77)") in render_payout(receipt).splitlines()
+            "(run 77), new announcements allowed") in render_payout(receipt).splitlines()
+    receipt["watch"]["observation"] = {**seen, "new_announcements": "blocked", "blocked_by": ["open cap", "receipts"]}
+    assert "(run 77), new announcements blocked (open cap, receipts)" in render_payout(receipt)
+    receipt["watch"]["observation"] = {**seen, "new_announcements": None}
+    assert "(run 77), new announcements not said" in render_payout(receipt)
 
 
 @pytest.mark.parametrize("case", sorted(_UNWATCHED))
@@ -4919,6 +4941,7 @@ def test_a_watch_that_goes_stale_while_a_pass_announces_stops_its_next_announcem
     assert _states(payer_journal, left) == {} and receipt["confirmed_by"] == "rule"
     # Judged by the time passed since the reading, whatever instant the pass pays for.
     assert receipt["watch"]["read_at"] == NOW and receipt["watch"]["judged_at"] - NOW >= 90.0
+    assert receipt["watch"]["judged_at"] == receipt["watch"]["github_at"] + receipt["watch"]["elapsed_seconds"]
     assert receipt["watch"]["refusal"] in receipt["stopped"]
 
 
