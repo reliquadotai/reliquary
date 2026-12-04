@@ -75,7 +75,7 @@ EXIT_OK, EXIT_ALERT, EXIT_UNREAD, EXIT_MISCONFIGURED = 0, 1, 2, 64
 # The hash of a batch's call, composed from its transfers: ``(coldkey, alpha-rao)`` each.
 Composer = Callable[[Sequence[tuple[str, int]]], Awaitable[str]]
 # The watch's own plan at a head (``plan_check.recompute``, bound to its sources): ``head``, ``wanted`` and
-# ``covered`` obligation ids, the ``receipts``, the standing announcements' ``heights`` and the ``compose``r.
+# ``covered`` obligation ids, the ``receipts`` and the standing announcements' ``heights``.
 PlanReader = Callable[..., Awaitable[Plan]]
 
 
@@ -337,7 +337,7 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
         heights = {int(a.get("height") or 0) for a in announcements if a.get("real") == collector_coldkey}
         try:
             recomputed = await asyncio.wait_for(
-                plan(head=head, wanted=wanted, covered=wanted, receipts=receipts, heights=heights, compose=compose),
+                plan(head=head, wanted=wanted, covered=wanted, receipts=receipts, heights=heights),
                 timeout=plan_timeout)
         except Exception as exc:  # noqa: BLE001 - the archives, the registry or the archive node
             said = redact(str(exc)) or "no message"

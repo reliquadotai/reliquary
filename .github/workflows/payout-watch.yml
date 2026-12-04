@@ -24,7 +24,7 @@ name: Payout announcement watch
 
 on:
   schedule:
-    - cron: "23 * * * *"
+    - cron: "24 * * * *"
   workflow_dispatch:
 
 permissions:

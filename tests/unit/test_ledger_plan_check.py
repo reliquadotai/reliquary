@@ -116,6 +116,32 @@ class Case:
         self.obligations = ob.build_ledger(self.refs, ceilings=_ceilings(PAID, OTHER, NATIVE)).obligations
         self.chain = DelayChain(stake_rao=10**12, owners={**OWNERS, **(owners or {})})
         self.collector = collector
+        # The payer's announcements as they stood at the end of each block, and the runtime from a block on: what
+        # an archive node reads at a past block.
+        self.history, self.runtimes = {}, {}
+        submit = self.chain.submit
+
+        async def recorded(signed):
+            try:
+                await submit(signed)
+            finally:
+                self.history[self.chain.head] = [dict(a) for a in self.chain.announcements]
+
+        async def payer_announcements(block):
+            if block >= self.chain.head:
+                return [dict(a) for a in self.chain.announcements]
+            past = [b for b in self.history if b <= block]
+            return [dict(a) for a in self.history[max(past)]] if past else []
+
+        async def batch_hash_at(pairs, block):
+            # The fake runtime's composition (``FakeDelaySigner.inner_call``), as the runtime of ``block``'s parent.
+            since = [first for first in self.runtimes if first <= block - 1]
+            runtime = self.runtimes[max(since)] if since else 0
+            body = json.dumps([runtime] + [[coldkey, amount] for coldkey, amount in pairs]).encode()
+            return "0x" + hashlib.blake2b(body, digest_size=32).hexdigest()
+        self.chain.submit = recorded
+        self.chain.payer_announcements = payer_announcements
+        self.chain.batch_hash_at = batch_hash_at
         self.announced = _delay_pass([o for o in self.obligations if o.task_id in collector], journal, self.chain,
                                      collector=collector)
         (self.standing,) = self.chain.announcements
@@ -150,7 +176,7 @@ class Case:
             head=self.chain.head, wanted=self.ids if wanted is None else wanted,
             covered=self.ids if covered is None else covered, archives=archives or Archives(self.refs),
             registry=registry or _registry(), chain=self.chain, receipts=receipts,
-            heights=[self.standing["height"]], compose=compose, **KEYS))
+            heights=[self.standing["height"]], **KEYS))
 
     def check(self, transfers=None, *, plan=None, paid=None, elsewhere=None):
         return pc.check_batch(self.transfers if transfers is None else transfers, plan=plan or self.plan(),
@@ -608,23 +634,42 @@ def test_an_obligation_two_executions_paid_is_an_alert(payer_journal):
 
 # --- what an execution says it paid, against the plan ------------------------------------------------------------
 
-def _synthetic(case, transfers, *, block=None, announced="composed", batch_id="synthetic"):
-    """A batch the payer announced and executed, shown paid by a receipt of its own. Its execution on the chain is
-    the real one of its transfers (the call recomposed from them, one StakeTransferred each, its proxied call run),
-    whatever obligations they name."""
-    block = case.chain.head if block is None else block
-    extrinsic = "0x" + hashlib.blake2b(f"{batch_id}/{block}".encode(), digest_size=32).hexdigest()
+def _synthetic(case, transfers, *, announced="executed", on_chain="consumed", early=False, batch_id="synthetic"):
+    """A batch the payer announced in block B and executed a day later in block N, shown paid by a receipt of its
+    own. Its execution on the chain is the real one of its transfers (the call recomposed from them, one
+    StakeTransferred each, its proxied call run), whatever obligations they name. ``announced``: the hash its
+    receipt names ("executed": the executed call's, None: no announcement); ``on_chain``: the announcement the
+    chain shows standing at the end of block N - 1; ``early``: B is block 5, long before anything was due."""
     pairs = _pairs(transfers)
+    announced_in = 5 if early else case.chain.head
+    block = announced_in + DAY
+    case.chain.head = max(case.chain.head, block + 1)
+    extrinsic = "0x" + hashlib.blake2b(f"{batch_id}/{block}".encode(), digest_size=32).hexdigest()
+    executed = asyncio.run(case.chain.batch_hash_at(pairs, block))
     moved = [{"module": "SubtensorModule", "event": "StakeTransferred",
               "attributes": [COLLECTOR, coldkey, COLLECTOR_HOT, 81, 81, amount]} for coldkey, amount in pairs]
     case.chain.blocks.setdefault(block, []).append((extrinsic, po.Inclusion(
         block_number=block, block_hash=f"0x{block:064x}", success=True,
         events=tuple(moved + [_executed({"Ok": ()}), _SUCCESS]), fee_rao=125_000, error=None)))
     case.calls[(extrinsic, block)] = _execution(pairs)
+    standing = {"real": COLLECTOR, "call_hash": executed, "height": announced_in}
+    named = announced_in
+    before, after = {
+        "consumed": ([standing], []),
+        "other hash": ([{**standing, "call_hash": "0x" + "66" * 32}], []),
+        "other account": ([{**standing, "real": OTHER_ACCOUNT}], []),
+        "too recent": ([{**standing, "height": block - DAY + 1}], []),
+        "elsewhere": ([{**standing, "height": announced_in - 1}], []),
+        "still standing": ([standing], [standing]),
+    }[on_chain]
+    if on_chain == "too recent":
+        named = block - DAY + 1
+    case.history[block - 1], case.history[block] = before, after
     batch = {"batch_id": batch_id, "kind": po.KIND_TRANSFERS, "state": po.BATCH_FINALIZED, "extrinsic_hash": extrinsic,
              "block_number": block, "transfers": copy.deepcopy(transfers)}
     if announced is not None:
-        batch["announcement"] = {"call_hash": asyncio.run(compose(pairs)) if announced == "composed" else announced}
+        batch["announcement"] = {"call_hash": executed if announced == "executed" else announced,
+                                 "announced_block": named}
     return {**case.receipts, f"{PUBLIC_PREFIX}transfers/2026-11-28/{batch_id}.json": {"batches": [batch]}}
 
 
@@ -681,7 +726,7 @@ def test_an_execution_whose_receipt_says_it_paid_what_the_plan_does_not_owe_sett
     case = Case(payer_journal, {PAID: {"5A": 0.01, "5B": 0.02}, OTHER: {"5A": 0.01}})
     mine = next(t for t in case.transfers if t["coldkey"] == "5ColdA")
     owed = case.plan().obligations
-    block = None
+    early = False
     if change == "unknown":
         transfers = [{**mine, "obligation_ids": ["0x" + "ab" * 32]}]
     elif change == "other rail":
@@ -692,14 +737,14 @@ def test_an_execution_whose_receipt_says_it_paid_what_the_plan_does_not_owe_sett
     elif change in ("one rao more", "one rao less"):
         transfers = [{**mine, "amount_rao": mine["amount_rao"] + (1 if change == "one rao more" else -1)}]
     else:
-        transfers, block = [mine], 5
-    receipts = _synthetic(case, transfers, block=block)
+        transfers, early = [mine], True
+    receipts = _synthetic(case, transfers, early=early)
     plan = case.plan(receipts=receipts)
     assert plan.paid == {}
     alert = _one(plan.alerts, "the plan does not bear out what it says it paid")
     assert said in alert, alert
     if change == "before due":
-        assert "executed in block 5 at" in alert
+        assert "announced in block 5 at" in alert
     assert _late_at_the_watch(case, receipts, "the plan does not bear out what it says it paid")
 
 
@@ -718,6 +763,70 @@ def test_an_execution_that_is_not_the_announcement_its_receipt_names_settles_not
     alert = _one(plan.alerts, said)
     assert "the chain does not bear it out" in alert
     assert _late_at_the_watch(case, receipts, said)
+
+
+@pytest.mark.parametrize("on_chain, said", [
+    ("other hash", "no announcement of its call"),
+    ("other account", "no announcement of its call"),
+    ("too recent", "stood for the proxy's delay of 7200 blocks"),
+    ("elsewhere", "its receipt says the batch was announced in block"),
+    ("still standing", "this execution did not consume it"),
+    ("no proxy", "the payer held no proxy of the collector's coldkey"),
+])
+def test_an_execution_whose_consumed_announcement_the_chain_does_not_show_settles_nothing(payer_journal, on_chain,
+                                                                                          said):
+    # The announcement an execution consumed, found on the chain: the payer's, of the collector's coldkey and of the
+    # executed call's hash, standing for the proxy's delay at the end of the block before, gone at the end of its
+    # own, in the block its receipt names. Another hash or account in that block, one too recent for the delay, one
+    # in another block, one still standing after, or no proxy of the payer's type: none consumed.
+    case = Case(payer_journal)
+    mine, _ = case.transfers
+    receipts = _synthetic(case, [mine], on_chain="consumed" if on_chain == "no proxy" else on_chain)
+    if on_chain == "no proxy":
+        case.chain.proxies = [{"delegate": PAYER, "proxy_type": "Staking", "delay": 0}]
+    plan = case.plan(receipts=receipts)
+    assert plan.paid == {}
+    alert = _one(plan.alerts, said)
+    assert "the chain does not bear it out" in alert
+    if on_chain in ("other hash", "other account"):
+        assert "(announced in: none)" in alert
+    if on_chain == "too recent":
+        assert "(announced in: block " in alert
+
+
+def test_a_premature_announcement_executed_once_due_stays_an_alert_after_its_payment(payer_journal):
+    # The review's first regression: announced before its obligations were due, executed after. Judged at the block
+    # of the announcement the execution consumed, read on the chain: the alert does not go away with the payment.
+    case = Case(payer_journal)
+    height = case.standing["height"]
+    due = max(o.due_at for o in case.obligations)
+    receipts, done = case.execute(payer_journal)
+    assert done["announcement"]["announced_block"] == height
+    clock = case.chain.block_time
+
+    async def block_time(block):
+        return due - 3600 if block == height else await clock(block)
+    case.chain.block_time = block_time
+    for _ in range(2):
+        plan = case.plan(receipts=receipts)
+        assert plan.paid == {}
+        alert = _one(plan.alerts, "the plan does not bear out what it says it paid")
+        assert "before it is due" in alert and f"announced in block {height} at" in alert
+        case.chain.head += 300
+    assert _late_at_the_watch(case, receipts, f"announcement of block {height}")
+
+
+def test_a_valid_historical_payment_stays_settled_after_the_runtime_changes_its_encoding(payer_journal):
+    # The review's second regression: the executed call is hashed as the runtime that executed its block encoded it,
+    # not as the runtime that runs now.
+    case = Case(payer_journal)
+    receipts, done = case.execute(payer_journal)
+    pairs = _pairs(done["transfers"])
+    case.runtimes[case.chain.head + 1] = 1
+    case.chain.head += 10
+    assert asyncio.run(case.chain.batch_hash_at(pairs, case.chain.head)) != done["announcement"]["call_hash"]
+    plan = case.plan(receipts=receipts)
+    assert plan.alerts == [] and set(plan.paid) == set(case.ids)
 
 
 def test_a_burn_shown_paid_pays_no_obligation_and_is_not_read(payer_journal):
