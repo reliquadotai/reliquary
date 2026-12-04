@@ -9,8 +9,12 @@ counts):
 - the period archives and the task registry, read-only from the bucket (``reliquary.ledger.sources``), turned into
   obligations by the ledger's own code (``build_ledger``), at the frozen rate only, as the pass values them;
 - the chain, at an archive node: each obligation's hotkey's owner at the end of its work period (the payer's rule
-  for a destination), the subnet owner's coldkey, the finalized head's time, the subnet's alpha price;
-- the published receipts: which obligations a batch already paid.
+  for a destination), the subnet owner's coldkey, the finalized head's time, each standing announcement's block
+  time, the subnet's alpha price;
+- the published receipts, for the transfers of each batch; and which obligations a batch already paid, counted only
+  once the chain bears it out (``paid_on_chain``): its extrinsic in the finalized block the receipt names,
+  successful, with one ``StakeTransferred`` from the collector per transfer. A receipt that says paid is the
+  payer's word.
 
 A transfer is what the rules owe when each of its obligations is (``check_batch``):
 
@@ -18,14 +22,15 @@ A transfer is what the rules owe when each of its obligations is (``check_batch`
 2. on the collector rail: its task on the collector rail in the registry, from the rail's first period on, its
    archive marked no other rail, its order not under contract;
 3. valued at its frozen rate;
-4. due by the time the batch can be executed (its announcement's block plus its delay);
+4. due when the batch was announced: at the time of its announcement's block, read on the chain (the approved
+   terms announce nothing ahead of its due time, ``announce_lead_hours`` 0);
 5. owed to the transfer's coldkey: its hotkey's owner at the end of its work period;
 
 and the transfer itself:
 
 6. pays the sum of its obligations' amounts, to the rao;
 7. goes neither to the subnet owner's coldkey nor to the collector's;
-8. pays each obligation once: in no other transfer of the batch, no other standing batch, no batch a receipt shows
+8. pays each obligation once: in no other transfer of the batch, no other standing batch, no batch the chain shows
    paid;
 9. names at least one obligation, and a positive amount.
 
@@ -34,6 +39,10 @@ Any difference is an alert: the collector's coldkey rejects the announcement bef
 Owed and not paid (``late``): an obligation due for ``late_seconds`` that no batch paid or announces is an alert
 of its own, never a reason to reject anything. One the pass holds for a person (its hotkey had no owner, the
 subnet owner's coldkey) or that waits under the floor is a note.
+
+A plan that leaves a collector-rail debt unknown is not given (``recompute`` raises, the watch cannot read): an
+archive of a collector-rail task, from its first period on and not under contract, that is invalid or that no
+ceiling values.
 
 What this does not see: an error in the ledger's own code (``obligations``), which the pass and this check share;
 and archives that do not say what the work was, which is the settler's and the audits' to answer.
@@ -50,16 +59,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from reliquary.ledger.obligations import DUE, RATE_FROZEN, Obligation, PayTerms, day_start, state_at
-from reliquary.ledger.payout import DEFAULT_PRICE_MARGIN, PAID, transfer_floor
+from reliquary.ledger.payout import BATCH_MISMATCH, DEFAULT_PRICE_MARGIN, PAID, reconcile_events, transfer_floor
 from reliquary.ledger.receipts import receipt_batches
 
-BLOCK_SECONDS = 12
 # How long a due obligation may stay in no batch before it is late: the day's two passes (12:10 and 14:10 UTC) and
 # room after them.
 LATE_SECONDS = 6 * 3600
 # Days of other tasks' work read back, as the pass reads them; collector-rail tasks are read whole.
 HISTORY_DAYS = 16
 COLLECTOR_RAIL = "collector"
+# What the ledger could not value, on a collector-rail task, leaves what the collector owes unknown.
+UNKNOWN_DEBT = ("invalid_archive", "unvalued")
 # What an error from the bucket can carry that is not published: its endpoint names the storage account.
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
 _ENDPOINT = re.compile(r"[A-Za-z0-9.-]*\.r2\.cloudflarestorage\.com(?::\d+)?", re.IGNORECASE)
@@ -92,11 +102,13 @@ class Plan:
     head_time: float
     # The pass's floor per destination at the head's price (None: the price could not be read).
     floor_rao: int | None = None
+    # Obligation id -> the extrinsic that paid it, as the chain bears it out (``paid_on_chain``).
+    paid: dict[str, str] = field(default_factory=dict)
+    # A standing announcement's block -> its time, read on the chain.
+    announced_at: dict[int, float] = field(default_factory=dict)
+    # Receipts that say paid what the chain does not bear out.
+    alerts: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-
-    def time_of(self, block: int) -> float:
-        """A block's time, from the head's: 12 s a block (a future block's is an estimate)."""
-        return self.head_time + (int(block) - self.head) * BLOCK_SECONDS
 
 
 def _utc(t: float) -> str:
@@ -114,7 +126,8 @@ def _ids(ids: Iterable[str]) -> str:
 
 
 def paid_obligations(receipts: Mapping[str, Mapping]) -> dict[str, str]:
-    """Obligation id -> the extrinsic (or batch) that paid it, from every batch a receipt shows paid."""
+    """Obligation id -> the extrinsic (or batch) that paid it, from every batch a receipt shows paid: what the payer
+    says, which ``paid_on_chain`` checks."""
     paid: dict[str, str] = {}
     for key, receipt in receipts.items():
         for batch in receipt_batches(receipt):
@@ -130,6 +143,58 @@ def paid_obligations(receipts: Mapping[str, Mapping]) -> dict[str, str]:
 def named_obligations(batch: Mapping) -> set[str]:
     """Every obligation a published batch's transfers name."""
     return {str(oid) for t in batch.get("transfers") or [] for oid in t.get("obligation_ids") or []}
+
+
+def _int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+async def paid_on_chain(receipts: Mapping[str, Mapping], *, head: int, chain, collector_coldkey: str,
+                        collector_hotkey: str, netuid: int,
+                        concurrency: int = 8) -> tuple[dict[str, str], list[str], list[str]]:
+    """(paid, alerts, notes): obligation id -> the extrinsic that paid it, for each batch a receipt shows paid whose
+    execution the chain bears out: its extrinsic in the block the receipt names, at or before the finalized
+    ``head``, successful, with one ``StakeTransferred`` from the collector, on its hotkey and subnet, to each of its
+    transfers' coldkeys (``payout.reconcile_events``). A batch shown paid that the chain does not bear out pays
+    nothing here: an alert, or a note when the receipt itself says its events did not match (``mismatch``). A block
+    that cannot be read raises."""
+    gate = asyncio.Semaphore(concurrency)
+
+    async def borne_out(batch: Mapping) -> str | None:
+        """Why the chain does not bear this paid batch out; None: it does."""
+        extrinsic, block = batch.get("extrinsic_hash"), batch.get("block_number")
+        transfers = batch.get("transfers") or []
+        if not isinstance(extrinsic, str) or not extrinsic or not _int(block):
+            return "it names no extrinsic and block"
+        if block > head:
+            return f"its block {block} is past the finalized head {head}"
+        if not transfers or not all(isinstance(t, Mapping) and isinstance(t.get("coldkey"), str) for t in transfers):
+            return "its transfers are not readable"
+        async with gate:
+            inclusion = await chain.find_extrinsic(extrinsic, block, block)
+        if inclusion is None:
+            return f"extrinsic {extrinsic} is not in block {block}"
+        if inclusion.success is not True:
+            return f"extrinsic {extrinsic} in block {block} did not succeed"
+        matched, said = reconcile_events(transfers, inclusion, collector_coldkey=collector_coldkey,
+                                         collector_hotkey=collector_hotkey, netuid=netuid)
+        return None if matched else f"extrinsic {extrinsic} in block {block}: {said}"
+
+    shown = [(key, batch) for key, receipt in receipts.items() for batch in receipt_batches(receipt)
+             if batch.get("state") in PAID]
+    verdicts = await asyncio.gather(*(borne_out(batch) for _, batch in shown))
+    paid: dict[str, str] = {}
+    alerts: list[str] = []
+    notes: list[str] = []
+    for (key, batch), why in zip(shown, verdicts):
+        if why is None:
+            for oid in sorted(named_obligations(batch)):
+                paid.setdefault(oid, str(batch["extrinsic_hash"]))
+            continue
+        said = (f"{key}, batch {batch.get('batch_id')}, shown {batch.get('state')}: the chain does not bear it out "
+                f"({why}). Its obligations are not counted paid")
+        (notes if batch.get("state") == BATCH_MISMATCH else alerts).append(said)
+    return paid, alerts, notes
 
 
 def _payable_reason(o: Obligation, plan: Plan) -> str | None:
@@ -149,12 +214,17 @@ def _payable_reason(o: Obligation, plan: Plan) -> str | None:
     return None
 
 
-def check_batch(transfers: Sequence[Mapping], *, plan: Plan, executable_block: int, collector_coldkey: str,
+def check_batch(transfers: Sequence[Mapping], *, plan: Plan, announced_block: int, collector_coldkey: str,
                 paid: Mapping[str, str], elsewhere: Mapping[str, str]) -> list[str]:
     """Alerts on a batch's published transfers against the recomputed plan (rules 1 to 9); none: it pays what the
-    rules owe. ``elsewhere``: obligation id -> the other standing batch that names it."""
+    rules owe. ``announced_block``: the block its announcement stands in on the chain; ``paid``: obligation id ->
+    the extrinsic the chain shows paid it; ``elsewhere``: obligation id -> the other standing batch that names
+    it."""
     alerts: list[str] = []
-    executable_at = plan.time_of(executable_block)
+    announced_at = plan.announced_at.get(int(announced_block))
+    if announced_at is None:
+        alerts.append(f"the time of its announcement's block {announced_block} was not read: when its obligations "
+                      "were due is not checked")
     seen: dict[str, int] = {}
     for n, transfer in enumerate(transfers, 1):
         coldkey, amount = transfer.get("coldkey"), transfer.get("amount_rao")
@@ -186,10 +256,10 @@ def check_batch(transfers: Sequence[Mapping], *, plan: Plan, executable_block: i
             why = _payable_reason(o, plan)
             if why:
                 alerts.append(f"{name} pays obligation {oid}, which the collector never pays: {why}")
-            if o.due_at > executable_at:
-                alerts.append(f"{name} pays obligation {oid} before it is due: due {_utc(o.due_at)}, executable "
-                              f"from block {executable_block} (about {_utc(executable_at)}); its dispute window "
-                              "would be cut short")
+            if announced_at is not None and o.due_at > announced_at:
+                alerts.append(f"{name} pays obligation {oid} before it is due: due {_utc(o.due_at)}, announced in "
+                              f"block {announced_block} at {_utc(announced_at)}. The terms announce nothing ahead "
+                              "of its due time, and its dispute window would be cut short")
             if oid not in plan.owners:
                 alerts.append(f"{name} pays obligation {oid}, whose hotkey's owner was not read")
             elif plan.owners[oid] is None:
@@ -242,15 +312,18 @@ def late(plan: Plan, *, covered: Iterable[str], late_seconds: float = LATE_SECON
 
 
 async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str], archives,
-                    registry: Callable[[], Awaitable], chain, terms: PayTerms | None = None,
-                    history_days: int = HISTORY_DAYS, concurrency: int = 8) -> Plan:
+                    registry: Callable[[], Awaitable], chain, collector_coldkey: str, collector_hotkey: str,
+                    netuid: int, receipts: Mapping[str, Mapping] | None = None, heights: Iterable[int] = (),
+                    terms: PayTerms | None = None, history_days: int = HISTORY_DAYS, concurrency: int = 8) -> Plan:
     """The plan at ``head``, as the pass computes it, from the watch's own reads.
 
     ``archives``: the period archives (``refs``); ``registry``: the task registry's view
     (``sources.read_registry_ceilings``); ``chain``: an archive node's reads (``block_time``, ``block_at``,
-    ``hotkey_owner``, ``subnet_owner``, ``alpha_price_rao``). Owners are read for the obligations in ``wanted``
-    (those the standing batches name) and for those due and in no ``covered`` batch. Whatever cannot be read
-    raises: the plan is whole or not given."""
+    ``hotkey_owner``, ``subnet_owner``, ``alpha_price_rao``, ``find_extrinsic``). ``receipts``: the batches they
+    show paid are checked on the chain (``paid_on_chain``); ``heights``: the standing announcements' blocks, whose
+    times are read. Owners are read for the obligations in ``wanted`` (those the standing batches name) and for those
+    due and in no ``covered`` batch nor paid on the chain. Whatever cannot be read raises, and so does a collector-
+    rail debt the ledger cannot value: the plan is whole or not given."""
     from reliquary.ledger.obligations import RatePolicy, build_ledger
     from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
     from reliquary.validator import corpus_periods as cp
@@ -270,9 +343,26 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                     or SETTLEMENT_DEBTS in ref.document or OUTSTANDING_DEBTS in ref.document)
     ledger = build_ledger(refs, ceilings=view.ceilings, rates=RatePolicy(mode=RATE_FROZEN), terms=terms,
                           pay_ceilings=view.pay_ceilings)
+    # An archive of the collector's that cannot be turned into obligations hides what it owes: from the late check
+    # too, which only sees obligations.
+    unknown = sorted({(str(a.get("task_id")), a.get("work_period"), str(a.get("kind"))) for a in ledger.anomalies
+                      if a.get("kind") in UNKNOWN_DEBT and str(a.get("task_id")) in rails
+                      and str(a.get("task_id")) not in contract
+                      and isinstance(a.get("work_period"), int) and a["work_period"] >= rails[str(a["task_id"])]})
+    if unknown:
+        said = ", ".join(f"{task} period {period} ({kind})" for task, period, kind in unknown[:NAMED])
+        more = f" and {len(unknown) - NAMED} more" if len(unknown) > NAMED else ""
+        raise LookupError(f"{len(unknown)} collector-rail archive(s) cannot be valued: {said}{more}. What the "
+                          "collector owes is not known")
     plan = Plan(obligations={o.obligation_id: o for o in ledger.obligations}, rails=rails,
                 contract_tasks=frozenset(contract), owners={}, subnet_owner=None, head=head, head_time=head_time)
     plan.subnet_owner = (await chain.subnet_owner(head))[0]
+    plan.announced_at = {height: float(await chain.block_time(height)) for height in sorted({int(h) for h in heights})}
+    plan.paid, plan.alerts, paid_notes = await paid_on_chain(
+        receipts or {}, head=head, chain=chain, collector_coldkey=collector_coldkey,
+        collector_hotkey=collector_hotkey, netuid=netuid, concurrency=concurrency)
+    plan.notes += paid_notes
+    covered = set(covered) | set(plan.paid)
     try:
         price = int(await chain.alpha_price_rao(head))
         plan.floor_rao = transfer_floor(None, price, DEFAULT_PRICE_MARGIN)["alpha_rao"] if price > 0 else None
@@ -300,4 +390,5 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     return plan
 
 
-__all__ = ["Plan", "check_batch", "due_unpaid", "late", "named_obligations", "paid_obligations", "recompute"]
+__all__ = ["Plan", "check_batch", "due_unpaid", "late", "named_obligations", "paid_obligations", "paid_on_chain",
+           "recompute"]

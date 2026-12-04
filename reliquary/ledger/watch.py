@@ -23,9 +23,10 @@ says what is wrong:
 - any proxy of the collector's coldkey but the payer's one ``Transfer`` proxy with its delay:
   another proxy, or a shorter delay, could move stake without an announcement this watch sees;
 - the receipts themselves, read alone (``reliquary.ledger.verify``);
-- with a payer, each published batch's transfers against a plan the watch recomputes itself from the
-  archives, the registry and an archive node (``reliquary.ledger.plan_check``), and what is owed and in
-  no batch.
+- with a payer, each standing batch's published transfers against a plan the watch recomputes itself
+  from the archives, the registry and an archive node (``reliquary.ledger.plan_check``), whatever its
+  receipt says of it; what is owed and in no batch; and a receipt that says paid what the chain does not
+  bear out. The delay that makes a batch executable is the payer proxy's, read on the chain.
 
 Before there is a payer (no ``--payer``), it reads the collector's proxies alone, and any proxy is
 an alert: nothing should hold one yet. Each read stands alone: when the payer's announcements or
@@ -54,7 +55,7 @@ from dataclasses import dataclass, field
 
 from reliquary.ledger.payout import BATCH_ANNOUNCED, PAID, PAYER_DELAY_BLOCKS, PAYER_PROXY_TYPE
 from reliquary.ledger.plan_check import (
-    LATE_SECONDS, Plan, check_batch, late, named_obligations, paid_obligations, redact)
+    LATE_SECONDS, Plan, check_batch, late, named_obligations, redact)
 from reliquary.ledger.receipts import receipt_batches
 from reliquary.ledger.verify import fetch_json, read_public, verify
 
@@ -169,7 +170,8 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
     if proxies is not None:
         watch.alerts, watch.notes = check_proxies(proxies, payer=payer, min_delay=min_delay)
     published = None if receipts is None else published_announcements(receipts)
-    # The delay an announcement waits: its published one, else the payer's proxy's, else the least allowed.
+    # The delay an announcement waits: the payer's proxy's, read on the chain, else the least allowed. Never the one a
+    # receipt publishes: that is the payer's word.
     held = [p.get("delay") for p in proxies or () if p.get("delegate") == payer]
     proxy_delay = held[0] if len(held) == 1 and isinstance(held[0], int) and not isinstance(held[0], bool) \
         and held[0] >= min_delay else min_delay
@@ -230,16 +232,16 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
             blocks = sorted({(b.get("announcement") or {}).get("announced_block") for b in batches}, key=str)
             watch.alerts.append(f"{label}: the receipts publish this call as announced at block(s) {blocks}, "
                                 f"not at {height}: an announcement of it no receipt names")
-        delay = (batch.get("announcement") or {}).get("delay")
-        delay = delay if isinstance(delay, int) and not isinstance(delay, bool) else proxy_delay
-        if plan is not None and batch.get("state") not in PAID:
+        delay = proxy_delay
+        # Reconciled while it stands, whatever its receipt says: a receipt that says paid is the payer's word, and an
+        # execution would have removed the announcement.
+        if plan is not None:
             elsewhere = {oid: f"the batch announced as {other}" for oid, calls in named.items()
                          for other in sorted(calls) if other != call_hash}
             watch.alerts += [f"{label}: {problem}. Reject it from the collector's coldkey before block "
                              f"{height + delay}" for problem in check_batch(
-                                 batch.get("transfers") or [], plan=plan, executable_block=height + delay,
-                                 collector_coldkey=collector_coldkey, paid=paid_obligations(receipts or {}),
-                                 elsewhere=elsewhere)]
+                                 batch.get("transfers") or [], plan=plan, announced_block=height,
+                                 collector_coldkey=collector_coldkey, paid=plan.paid, elsewhere=elsewhere)]
         transfers = _transfers(batch)
         if transfers is None:
             watch.alerts.append(f"{label}: its published transfers are not readable, so what it pays is unknown")
@@ -257,16 +259,15 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
             continue
         watch.open_rao += sum(amount for _, amount in transfers)
         if batch.get("state") in PAID:
-            watch.notes.append(f"{label}: shown paid, and its announcement still stands")
-        elif head >= height + delay + late_blocks:
+            watch.notes.append(f"{label}: shown paid, and its announcement still stands: reconciled as standing")
+        if head >= height + delay + late_blocks:
             watch.alerts.append(f"{label}: executable since block {height + delay} and still not executed: "
                                 "the payer's passes are not running, and any account may execute it")
-        elif batch.get("state") != BATCH_ANNOUNCED:
+        elif batch.get("state") not in (BATCH_ANNOUNCED, *PAID):
             watch.notes.append(f"{label}: published as {batch.get('state')!r}")
     if plan is not None and receipts is not None:
-        late_alerts, late_notes = late(plan, covered=set(paid_obligations(receipts)) | set(named),
-                                       late_seconds=late_seconds)
-        watch.alerts += late_alerts
+        late_alerts, late_notes = late(plan, covered=set(plan.paid) | set(named), late_seconds=late_seconds)
+        watch.alerts += plan.alerts + late_alerts
         watch.notes += plan.notes + late_notes
     if max_open_rao is not None and watch.open_rao > max_open_rao:
         watch.alerts.append(f"{_alpha(watch.open_rao)} announced and open at once, above the "
@@ -332,9 +333,10 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
                     if a.get("real") == collector_coldkey}
         wanted = {oid for call_hash in standing for batch in published.get(call_hash) or []
                   for oid in named_obligations(batch)}
+        heights = {int(a.get("height") or 0) for a in announcements if a.get("real") == collector_coldkey}
         try:
             recomputed = await asyncio.wait_for(
-                plan(head=head, wanted=wanted, covered=wanted | set(paid_obligations(receipts))),
+                plan(head=head, wanted=wanted, covered=wanted, receipts=receipts, heights=heights),
                 timeout=plan_timeout)
         except Exception as exc:  # noqa: BLE001 - the archives, the registry or the archive node
             said = redact(str(exc)) or "no message"
@@ -417,7 +419,9 @@ async def _run(args) -> Watch:
             async def plan(**reads):
                 await archive_node.initialize()
                 return await recompute(archives=archives, registry=sources.read_registry_ceilings,
-                                       chain=archive_chain, history_days=args.history_days, **reads)
+                                       chain=archive_chain, history_days=args.history_days,
+                                       collector_coldkey=args.collector_coldkey,
+                                       collector_hotkey=args.collector_hotkey, netuid=args.netuid, **reads)
         return await watch(
             base_url=args.base_url, chain=chain, payer=args.payer, collector_coldkey=args.collector_coldkey,
             compose=batch_composer(subtensor, netuid=args.netuid, collector_hotkey=args.collector_hotkey),

@@ -20,6 +20,7 @@ from reliquary.ledger.sources import RegistryView
 from reliquary.validator import corpus_periods as cp
 from tests.unit.test_ledger_payout import (
     COLLECTOR,
+    COLLECTOR_HOT,
     NATIVE,
     NOW,
     OWNERS,
@@ -35,6 +36,8 @@ from tests.unit.test_ledger_watch import BASE, compose, _fetch
 
 DAY = w.PAYER_DELAY_BLOCKS
 OTHER = "order-gen-collector-2"
+# Whose execution the plan checks on the chain.
+KEYS = {"collector_coldkey": COLLECTOR, "collector_hotkey": COLLECTOR_HOT, "netuid": 81}
 
 
 def _refs(rewards_by_task, *, works=(WORK,), settled_after=600.0):
@@ -80,6 +83,7 @@ class Case:
         self.refs = _refs(rewards or {PAID: {"5A": 0.01, "5B": 0.02}}, works=works)
         self.obligations = ob.build_ledger(self.refs, ceilings=_ceilings(PAID, OTHER, NATIVE)).obligations
         self.chain = DelayChain(stake_rao=10**12, owners={**OWNERS, **(owners or {})})
+        self.collector = collector
         self.announced = _delay_pass([o for o in self.obligations if o.task_id in collector], journal, self.chain,
                                      collector=collector)
         (self.standing,) = self.chain.announcements
@@ -95,16 +99,27 @@ class Case:
         self.transfers = copy.deepcopy(self.batch["transfers"])
         self.ids = sorted(pc.named_obligations(self.batch))
 
-    def plan(self, *, archives=None, registry=None, covered=None, wanted=None):
+    def plan(self, *, archives=None, registry=None, covered=None, wanted=None, receipts=None):
         return asyncio.run(pc.recompute(
             head=self.chain.head, wanted=self.ids if wanted is None else wanted,
             covered=self.ids if covered is None else covered, archives=archives or Archives(self.refs),
-            registry=registry or _registry(), chain=self.chain))
+            registry=registry or _registry(), chain=self.chain, receipts=receipts,
+            heights=[self.standing["height"]], **KEYS))
 
-    def check(self, transfers=None, *, plan=None, paid=None, elsewhere=None, executable_block=None):
+    def check(self, transfers=None, *, plan=None, paid=None, elsewhere=None):
         return pc.check_batch(self.transfers if transfers is None else transfers, plan=plan or self.plan(),
-                              executable_block=executable_block or self.standing["height"] + DAY,
-                              collector_coldkey=COLLECTOR, paid=paid or {}, elsewhere=elsewhere or {})
+                              announced_block=self.standing["height"], collector_coldkey=COLLECTOR,
+                              paid=paid or {}, elsewhere=elsewhere or {})
+
+    def execute(self, journal):
+        """The delay passed, the next pass executes the batch; its receipt, published, says it paid."""
+        self.chain.head += DAY
+        executed = _delay_pass([o for o in self.obligations if o.task_id in self.collector], journal, self.chain,
+                               collector=self.collector)
+        (done,) = executed["batches"]
+        assert done["state"] == po.BATCH_FINALIZED and done["extrinsic_hash"] and done["block_number"]
+        key = f"{PUBLIC_PREFIX}transfers/{executed['pass_day']}/execute.json"
+        return {**self.receipts, key: json.loads(json.dumps(executed))}, done
 
     def watch(self, receipts=None, **kwargs):
         receipts = self.receipts if receipts is None else receipts
@@ -113,7 +128,7 @@ class Case:
         archives, registry = kwargs.pop("archives", Archives(self.refs)), kwargs.pop("registry", _registry())
 
         async def plan(**reads):
-            return await pc.recompute(archives=archives, registry=registry, chain=self.chain, **reads)
+            return await pc.recompute(archives=archives, registry=registry, chain=self.chain, **KEYS, **reads)
         return asyncio.run(w.watch(base_url=BASE, chain=self.chain, compose=compose, payer=PAYER,
                                    collector_coldkey=COLLECTOR, fetch=_fetch(index, receipts), max_open_rao=10**15,
                                    plan=plan, **kwargs))
@@ -163,13 +178,20 @@ def test_a_hotkey_sold_after_its_work_is_paid_to_its_owner_at_the_end_of_the_per
     _one(case.check(sold), "was owned by 5ColdA at the end of its work period")
 
 
-def test_a_batch_announced_ahead_of_its_due_time_checks_out_when_it_can_only_be_executed_after(payer_journal):
-    # T5: announced with a lead, before the obligations are due; executable after.
+def test_a_batch_announced_before_its_obligations_are_due_is_an_alert_even_if_executable_after(payer_journal):
+    # T5: the approved terms announce nothing ahead of its due time (announce_lead_hours 0). Judged at the time of the
+    # announcement's block, read on the chain; not at a time projected from the head at 12 s a block.
     case = Case(payer_journal)
     plan = case.plan()
+    height = case.standing["height"]
     due = max(o.due_at for o in case.obligations)
-    plan.head_time = due - 3600
-    assert case.check(plan=plan) == []
+    assert plan.announced_at[height] >= due and case.check(plan=plan) == []
+    plan.announced_at[height] = due - 3600
+    alert = _one(case.check(plan=plan), "before it is due")
+    assert f"announced in block {height}" in alert
+    # Its block's time not read: said, never assumed.
+    plan.announced_at = {}
+    _one(case.check(plan=plan), f"the time of its announcement's block {height} was not read")
 
 
 # --- amounts ------------------------------------------------------------------------------------------------------
@@ -199,7 +221,8 @@ def test_a_ceiling_changed_after_the_announcement_is_an_alert(payer_journal):
     # M4: a new rate at the same price values the archive anew; a new price leaves it unvalued (no obligation).
     case = Case(payer_journal, {PAID: {"5A": 0.01}})
     _one(case.check(plan=case.plan(registry=_registry(rate=200.0))), "for obligations the archives value at")
-    _one(case.check(plan=case.plan(registry=_registry(price=2e-8))), "unknown to the recomputed ledger")
+    with pytest.raises(LookupError, match="collector-rail archive"):
+        case.plan(registry=_registry(price=2e-8))
 
 
 # --- destinations -------------------------------------------------------------------------------------------------
@@ -258,23 +281,106 @@ def test_an_obligation_from_before_the_rail_s_first_period_is_an_alert(payer_jou
     _one(case.check(plan=case.plan(registry=_registry(first=WORK + 1))), "before")
 
 
-def test_an_obligation_not_due_when_the_batch_can_be_executed_is_an_alert(payer_journal):
-    # A4: anyone may execute once the delay has passed; the dispute window would be cut short.
+def test_an_obligation_not_due_when_announced_is_an_alert_whatever_the_head_s_time(payer_journal):
+    # A4: anyone may execute once the delay has passed; the dispute window would be cut short. The block's own time
+    # decides: the head's time, or a projection from it, does not.
     case = Case(payer_journal)
     plan = case.plan()
-    plan.head_time = min(o.due_at for o in case.obligations) - DAY * 12 - 7200
+    plan.head_time = max(o.due_at for o in case.obligations) + 30 * 86400
+    plan.announced_at[case.standing["height"]] = min(o.due_at for o in case.obligations) - 1
     _one(case.check(plan=plan), "before it is due")
 
 
-def test_an_obligation_a_receipt_shows_paid_is_an_alert(payer_journal):
-    # A5: paid by an earlier batch, named again.
+def test_the_executable_block_is_the_chain_s_proxy_delay_not_the_receipt_s(payer_journal):
+    # A receipt that publishes a longer delay would give the collector's coldkey less time than it says.
     case = Case(payer_journal)
-    earlier = copy.deepcopy(case.batch)
-    earlier.update({"state": po.BATCH_FINALIZED, "extrinsic_hash": "0x" + "cd" * 32, "batch_id": "earlier"})
-    receipts = {**case.receipts, f"{PUBLIC_PREFIX}transfers/2026-11-27/paid.json": {"batches": [earlier]}}
-    paid = pc.paid_obligations(receipts)
-    assert set(paid) == set(case.ids)
-    _one(case.check(paid=paid), "again: 0x" + "cd" * 32)
+    height = case.standing["height"]
+    case.receipts = copy.deepcopy(case.receipts)
+    (receipt,) = case.receipts.values()
+    receipt["batches"][0]["announcement"].update({"delay": DAY * 3, "executable_from_block": height + DAY * 3})
+    assert case.watch().alerts == []
+    lying = copy.deepcopy(case.receipts)
+    next(iter(lying.values()))["batches"][0]["transfers"][0]["amount_rao"] += 1
+    alert = _one(case.watch(receipts=lying).alerts, "for obligations the archives value at")
+    assert alert.endswith(f"before block {height + DAY}")
+    # And its standing past the chain's delay, not the receipt's, is what makes it late.
+    case.chain.head = height + DAY + w.LATE_BLOCKS
+    _one(case.watch().alerts, f"executable since block {height + DAY} and still not executed")
+
+
+def test_an_obligation_the_chain_shows_paid_is_an_alert(payer_journal):
+    # A5: paid by an earlier batch, its execution finalized with one StakeTransferred per transfer, named again.
+    case = Case(payer_journal)
+    receipts, done = case.execute(payer_journal)
+    plan = case.plan(receipts=receipts)
+    assert set(plan.paid) == set(case.ids) and plan.alerts == []
+    _one(case.check(plan=plan, paid=plan.paid), f"again: {done['extrinsic_hash']}")
+
+
+def _forged(case, batch, **change):
+    """The published receipts plus one that shows ``batch`` paid, changed by ``change``."""
+    paid = {**copy.deepcopy(batch), "state": po.BATCH_FINALIZED, "batch_id": "forged", **change}
+    return {**case.receipts, f"{PUBLIC_PREFIX}transfers/2026-11-27/paid.json": {"batches": [paid]}}
+
+
+@pytest.mark.parametrize("change, said", [
+    ({"extrinsic_hash": "0x" + "cd" * 32, "block_number": 5}, "is not in block 5"),
+    ({"extrinsic_hash": None}, "names no extrinsic and block"),
+    ("later", "past the finalized head"),
+    ("failed", "did not succeed"),
+    ("other destination", "StakeTransferred destinations"),
+])
+def test_a_receipt_that_says_paid_pays_nothing_until_the_chain_bears_it_out(payer_journal, change, said):
+    # Codex's rule: an obligation counts paid only on a finalized execution whose transfer events match.
+    case = Case(payer_journal)
+    receipts, done = case.execute(payer_journal)
+    (executed,) = [inclusion for digest, inclusion in case.chain.blocks[done["block_number"]]
+                   if digest == done["extrinsic_hash"]]
+    if change == "later":
+        change = {"block_number": case.chain.head + 1}
+    elif change == "failed":
+        case.chain.blocks[done["block_number"]] = [(done["extrinsic_hash"],
+                                                    dataclasses.replace(executed, success=False))]
+        change = {}
+    elif change == "other destination":
+        change = {"transfers": [{**t, "coldkey": "5Elsewhere"} for t in done["transfers"]]}
+    forged = _forged(case, done, **change)
+    forged.pop(next(k for k in receipts if k.endswith("execute.json")), None)
+    plan = case.plan(receipts=forged)
+    assert plan.paid == {}
+    _one(plan.alerts, said)
+    _one(plan.alerts, "the chain does not bear it out")
+    # The batch it names stands: not paid again. Its obligations, once late, are owed.
+    assert case.check(plan=plan, paid=plan.paid) == []
+    case.chain.announcements = []
+    case.chain.head += w.GRACE_BLOCKS
+    result = case.watch(receipts=forged, late_seconds=0)
+    _one(result.alerts, "the chain does not bear it out")
+    _one(result.alerts, "owed and in no batch")
+
+
+def test_a_batch_the_receipt_itself_says_mismatched_is_a_note_and_pays_nothing(payer_journal):
+    case = Case(payer_journal)
+    _, done = case.execute(payer_journal)
+    plan = case.plan(receipts=_forged(case, done, state=po.BATCH_MISMATCH, transfers=[
+        {**t, "coldkey": "5Elsewhere"} for t in done["transfers"]]))
+    assert plan.paid == {} and plan.alerts == []
+    _one(plan.notes, "shown mismatch: the chain does not bear it out")
+
+
+def test_a_standing_announcement_shown_paid_is_reconciled_as_standing(payer_journal):
+    # Its receipt says paid, the announcement stands: an execution would have removed it. Checked like the others.
+    case = Case(payer_journal)
+    case.receipts = copy.deepcopy(case.receipts)
+    (receipt,) = case.receipts.values()
+    batch = receipt["batches"][0]
+    batch.update({"state": po.BATCH_FINALIZED, "extrinsic_hash": "0x" + "ef" * 32, "block_number": case.chain.head})
+    # The call's hash is unchanged (it holds coldkeys and amounts); what it says it pays is not the ledger's.
+    batch["transfers"][0]["obligation_ids"] = ["0x" + "ab" * 32]
+    result = case.watch()
+    _one(result.notes, "shown paid, and its announcement still stands: reconciled as standing")
+    _one(result.alerts, "unknown to the recomputed ledger")
+    _one(result.alerts, "the chain does not bear it out")
 
 
 def test_an_obligation_named_twice_is_an_alert(payer_journal):
@@ -430,6 +536,27 @@ def test_the_bucket_key_and_its_account_are_secrets_of_the_workflow():
     assert "vars.PAYOUT_WATCH_R2" not in text
 
 
+@pytest.mark.parametrize("kind", ["unvalued", "invalid"])
+def test_a_collector_debt_the_ledger_cannot_value_cannot_read_even_with_no_announcement(payer_journal, kind):
+    # No batch stands: today this debt has no obligation, so it vanished from the late check too.
+    case = Case(payer_journal)
+    case.chain.announcements = []
+    refs, registry = case.refs, _registry()
+    if kind == "unvalued":
+        registry = _registry(price=2e-8)
+    else:
+        refs = copy.deepcopy(case.refs)
+        refs[0].document["rewards_by_hotkey"] = {"5A": "not a share"}
+    result = case.watch(receipts={}, archives=Archives(refs), registry=registry, late_seconds=0)
+    assert result.code == w.EXIT_UNREAD and result.alerts == []
+    said = _one(result.unread, "collector-rail archive(s) cannot be valued")
+    assert f"{PAID} period {WORK}" in said and "What the collector owes is not known" in said
+    # Off the collector rail, before its first period, or under contract: the pass never pays it, nothing to know.
+    for other in (_registry(price=2e-8, collector=()), _registry(price=2e-8, first=WORK + 1),
+                  _registry(price=2e-8, contract=(PAID,))):
+        assert case.watch(receipts={}, registry=other, late_seconds=0).code != w.EXIT_UNREAD
+
+
 def test_an_archive_node_that_cannot_say_an_owner_cannot_read(payer_journal):
     # U3.
     case = Case(payer_journal)
@@ -493,3 +620,14 @@ def test_each_owner_is_read_once_per_hotkey_and_block(payer_journal):
     case.chain.hotkey_owner = counted
     plan = case.plan(registry=_registry(collector=(PAID, OTHER)), covered=())
     assert len(plan.owners) == 12 and len(reads) == len(set(reads)) == 6
+
+
+def test_a_batch_announced_again_after_the_chain_paid_it_is_an_alert_at_the_watch(payer_journal):
+    # The watch hands the check what the chain shows paid: an announcement of the same call after its execution
+    # pays the same obligations a second time.
+    case = Case(payer_journal)
+    receipts, done = case.execute(payer_journal)
+    assert case.chain.announcements == []
+    case.chain.announcements.append({**case.standing, "height": case.chain.head})
+    result = case.watch(receipts=receipts)
+    _one(result.alerts, f"again: {done['extrinsic_hash']}")

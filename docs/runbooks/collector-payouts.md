@@ -200,17 +200,17 @@ An alert is:
 1. is listed by the recomputed ledger;
 2. is on the collector rail from the rail's first period, its archive marked no other rail, its order not under contract;
 3. is valued at its frozen rate;
-4. is due by the time the batch can be executed;
+4. was due when the batch was announced, at the time of the announcement's block read on the archive node (the approved terms announce nothing ahead of its due time);
 5. is owed to that coldkey (its hotkey's owner at the end of the period).
 
 The transfer itself must also:
 
 6. pay their sum to the rao;
 7. go neither to the subnet owner's coldkey nor to the collector's;
-8. pay each obligation once: in no other transfer, no other standing batch, no paid batch;
+8. pay each obligation once: in no other transfer, no other standing batch, no batch the chain shows paid;
 9. name at least one obligation and a positive amount.
 
-Anything else is an alert naming the transfer, the obligation, both values, and the block before which to reject. Something owed and in no batch, six hours after it was due, is an alert too, and does not mean anything should be rejected. What the pass holds for a person (a hotkey with no owner then, the subnet owner's coldkey), or what waits under the floor, is a note. A plan that cannot be recomputed (bucket, registry, archive node) reports "CANNOT READ" and checks nothing; that run does not count as an observation.
+Anything else is an alert naming the transfer, the obligation, both values, and the block before which to reject: the announcement's block plus the payer proxy's delay read on the chain, never the delay a receipt publishes. A receipt that says a batch is paid is the payer's word. The watch counts its obligations as paid only once the chain bears it out: the extrinsic in the block the receipt names, finalized, successful, with one `StakeTransferred` from the collector to each transfer's coldkey. Otherwise it is an alert (a note when the receipt itself says `mismatch`), and those obligations are owed. A standing announcement whose receipt says paid is checked like any other. An invalid or unvalued archive of a collector-rail task, from its first period on the rail and not under contract, makes the plan CANNOT READ: its debt would otherwise leave the late check without a word. Each pass reads one block per batch ever shown paid; past about 2,000 of them, the watch needs a cursor. Something owed and in no batch, six hours after it was due, is an alert too, and does not mean anything should be rejected. What the pass holds for a person (a hotkey with no owner then, the subnet owner's coldkey), or what waits under the floor, is a note. A plan that cannot be recomputed (bucket, registry, archive node) reports "CANNOT READ" and checks nothing; that run does not count as an observation.
 
 The archives and the registry say the conditions as they are now. An archive settled again, or a ceiling changed after an announcement, shows as a difference, which is what should happen. Once the registry refuses to change the price, price mode, rate or fixing date of a collector-rail order (#665), the registry as it is now holds the terms the work was done under. A direct write of the registry, made before both the pass and the watch read it, gives both the same value and no difference: the reconciliation keeps no history of the terms.
 
