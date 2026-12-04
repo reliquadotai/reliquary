@@ -261,6 +261,8 @@ class Obligation:
     # The end of the work period: the immutable instant a payer looks the hotkey's owner up at (D5).
     earn_at: float
     archived_rail: str | None = None
+    # The price ceiling whose rate values it (``valued_under``); None for a rate that is no ceiling's.
+    price_ceiling: Ceiling | None = None
 
     @property
     def alpha(self) -> float:
@@ -277,7 +279,8 @@ class Obligation:
                 "pool_share": self.pool_share, "alpha_per_share": self.alpha_per_share,
                 "rate_source": self.rate_source, "amount_rao": self.amount_rao, "capped": self.capped,
                 "work_day": self.work_day.isoformat(), "period_end": self.period_end,
-                "earned_at": self.earned_at, "due_at": self.due_at, "earn_at": self.earn_at, "archived_rail": self.archived_rail}
+                "earned_at": self.earned_at, "due_at": self.due_at, "earn_at": self.earn_at, "archived_rail": self.archived_rail,
+                "price_ceiling": None if self.price_ceiling is None else self.price_ceiling.to_dict()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,22 +369,32 @@ def unit_type_of(document: Mapping) -> str:
     return UNIT_PERIOD_SHARE
 
 
-def resolve_rate(document: Mapping, ceilings: Sequence[Ceiling], policy: RatePolicy) -> tuple[float | None, str]:
-    """The miner alpha per period an archive's shares convert at, and where it came from."""
+def valued_under(document: Mapping, ceilings: Sequence[Ceiling],
+                 policy: RatePolicy) -> tuple[float | None, str, Ceiling | None]:
+    """The miner alpha per period an archive's shares convert at, where it came from, and the
+    ceiling it is the rate of (None for a rate given or read on the chain, and for no rate)."""
     if policy.mode == RATE_FIXED:
-        return float(policy.alpha_per_period), RATE_FIXED
+        return float(policy.alpha_per_period), RATE_FIXED, None
     if policy.mode == RATE_CHAIN:
-        return float(policy.alpha_per_period), RATE_CHAIN
+        return float(policy.alpha_per_period), RATE_CHAIN, None
     price = document.get("max_price_per_token")
     if price is not None and unit_type_of(document) != UNIT_RL_ROLLOUTS:
         same = [c for c in ceilings if c.max_price_pool_share_per_token == float(price)]
         if same:
-            return float(_latest(same).miner_alpha_per_period), RATE_FROZEN
+            ceiling = _latest(same)
+            return float(ceiling.miner_alpha_per_period), RATE_FROZEN, ceiling
     if FALLBACK_LATEST in policy.fallbacks and ceilings and unit_type_of(document) != UNIT_RL_ROLLOUTS:
-        return float(_latest(ceilings).miner_alpha_per_period), RATE_FROZEN_LATEST
+        ceiling = _latest(ceilings)
+        return float(ceiling.miner_alpha_per_period), RATE_FROZEN_LATEST, ceiling
     if FALLBACK_CHAIN in policy.fallbacks and policy.alpha_per_period is not None:
-        return float(policy.alpha_per_period), RATE_CHAIN
-    return None, "unvalued"
+        return float(policy.alpha_per_period), RATE_CHAIN, None
+    return None, "unvalued", None
+
+
+def resolve_rate(document: Mapping, ceilings: Sequence[Ceiling], policy: RatePolicy) -> tuple[float | None, str]:
+    """The miner alpha per period an archive's shares convert at, and where it came from."""
+    rate, source, _ = valued_under(document, ceilings, policy)
+    return rate, source
 
 
 # -- the J+2 calendar -------------------------------------------------------------------------------------------
@@ -526,7 +539,7 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
         spent_share[(task, ref.work_period)] += sum(paid.values(), Fraction(0))
         shares.extend((task, int(ref.entry_period), hotkey, float(share)) for hotkey, share in sorted(paid.items()))
         unit = unit_type_of(doc)
-        rate, source = resolve_rate(doc, ceilings.get(task, ()), rates)
+        rate, source, ceiling = valued_under(doc, ceilings.get(task, ()), rates)
         if rate is None:
             anomalies.append({"kind": "unvalued", **where, "pool_share": float(sum(paid.values(), Fraction(0))),
                               "detail": "no ceiling matches its price, and no fallback was allowed"})
@@ -534,7 +547,7 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
         if source not in (RATE_FROZEN, RATE_FIXED) and rates.mode == RATE_FROZEN:
             anomalies.append({"kind": "valued_by_fallback", **where, "rate_source": source})
         valued.append({"ref": ref, "part": part, "origin": origin_entry(ref), "unit": unit, "rate": rate,
-                       "source": source, "paid": paid, "rewards": rewards, "capped": capped,
+                       "source": source, "ceiling": ceiling, "paid": paid, "rewards": rewards, "capped": capped,
                        "amounts": {hotkey: amount_rao(share, rate) for hotkey, share in paid.items()},
                        "earned": (float(ref.settled_at) if ref.settled_at is not None
                                   # Unknown: the entry period's start, which a settlement always precedes.
@@ -582,7 +595,8 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
                 pool_share=float(row["paid"][hotkey]), alpha_per_share=float(row["rate"]),
                 rate_source=row["source"], amount_rao=amount, capped=row["capped"], work_day=day,
                 period_end=cp.period_end(int(ref.work_period), genesis), earned_at=row["earned"], due_at=due,
-                earn_at=cp.period_end(int(ref.work_period), genesis), archived_rail=archived_rail))
+                earn_at=cp.period_end(int(ref.work_period), genesis), archived_rail=archived_rail,
+                price_ceiling=row["ceiling"]))
         for reason, count in sorted(unpaid.items()):
             anomalies.append({"kind": reason, **where, "hotkeys": count})
     return Ledger(obligations=tuple(obligations), anomalies=tuple(anomalies), shares=tuple(shares))
@@ -754,5 +768,6 @@ __all__ = [
     "state_at",
     "unit_type_of",
     "utc_day",
+    "valued_under",
     "work_day",
 ]

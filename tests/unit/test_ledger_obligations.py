@@ -272,6 +272,33 @@ def test_the_rate_is_the_ceiling_the_archive_was_paid_under_and_nothing_else_by_
         150.0, ob.RATE_FROZEN_LATEST)
 
 
+def test_each_obligation_names_the_ceiling_whose_rate_values_it():
+    older = ob.Ceiling(miner_alpha_per_period=140.0, max_price_pool_share_per_token=PRICE / 2, set_at=1.0)
+    newer = ob.Ceiling(miner_alpha_per_period=150.0, max_price_pool_share_per_token=PRICE, set_at=2.0)
+    both, frozen = [older, newer], ob.RatePolicy()
+    assert ob.valued_under(_doc({}, price=PRICE / 2), both, frozen) == (140.0, ob.RATE_FROZEN, older)
+    assert ob.valued_under(_doc({}, price=PRICE), both, frozen) == (150.0, ob.RATE_FROZEN, newer)
+    assert ob.valued_under(_doc({}, price=PRICE * 3), both, frozen) == (None, "unvalued", None)
+    # The fallback's rate is the latest ceiling's, and names it; a rate given or read on the chain is no ceiling's.
+    assert ob.valued_under(_doc({}, price=PRICE * 3), both, ob.RatePolicy(fallbacks=("latest",))) == (
+        150.0, ob.RATE_FROZEN_LATEST, newer)
+    for policy in (ob.RatePolicy(mode=ob.RATE_FIXED, alpha_per_period=100.0),
+                   ob.RatePolicy(mode=ob.RATE_CHAIN, alpha_per_period=100.0),
+                   ob.RatePolicy(alpha_per_period=100.0, fallbacks=("chain",))):
+        rate, source, ceiling = ob.valued_under(_doc({}, price=PRICE * 3), both, policy)
+        assert (rate, ceiling) == (100.0, None) and source in (ob.RATE_FIXED, ob.RATE_CHAIN)
+    # Each obligation carries it, and says it: the terms a payout is made under, beside its amount.
+    refs = [_ref(_doc({"5A": 0.02, "5B": 0.01}, price=PRICE)),
+            _ref(_doc({"5A": 0.01}, price=PRICE / 2), work=WORK + 1, entry=WORK + 2)]
+    by_period = {o.work_period: o for o in _ledger(refs, ceilings={TASK: both}).obligations}
+    assert by_period[WORK].price_ceiling == newer and by_period[WORK + 1].price_ceiling == older
+    assert by_period[WORK].to_dict()["price_ceiling"] == newer.to_dict()
+    assert by_period[WORK + 1].to_dict()["price_ceiling"]["miner_alpha_per_period"] == 140.0
+    assert all(o.alpha_per_share == o.price_ceiling.miner_alpha_per_period for o in by_period.values())
+    given = _ledger(refs[:1], rates=ob.RatePolicy(mode=ob.RATE_FIXED, alpha_per_period=100.0)).obligations[0]
+    assert given.price_ceiling is None and given.to_dict()["price_ceiling"] is None
+
+
 def test_a_re_priced_order_leaves_its_earlier_archives_unvalued_not_revalued():
     repriced = ob.Ceiling(miner_alpha_per_period=4.8, max_price_pool_share_per_token=PRICE * 7)
     strict = ob.build_ledger([_ref(_doc({"5A": 0.01}))], ceilings={TASK: [repriced]})
