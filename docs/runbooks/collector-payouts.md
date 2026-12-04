@@ -24,6 +24,7 @@ Every real transfer or burn is the owner's go: a dry run first, then `--execute`
 
 - A payer is named with `--payer <account>`. It holds one `Transfer` proxy on the collector's coldkey, and no other proxy there: a pass stops otherwise. Without `--payer`, the collector's own wallet signs each batch.
 - A payer whose proxy has a delay is named with `--payer-delay <blocks>` as well: it announces each batch, and executes it once the delay has passed. From 10 % of the unpaid share routed to the collector on, a pass sends nothing unless that delay is at least 7,200 blocks (24 h).
+- The payer's key can live in a signing service of its own on the signing host instead of a wallet on this machine: `--signing-service` replaces `--wallet-name`, for a payer with a delay only. See [`signer-payouts.md`](signer-payouts.md).
 - No proxy of the payer's type can burn: `burn_alpha` is signed by the collector's coldkey only (section 4).
 - The journal belongs to the account that signs the payouts (`journal-init --payer`), and follows its nonce.
 
@@ -96,7 +97,13 @@ Publish receipts after each execution.
 Before the first collector-rail order:
 
 - every validator with a permit runs the weight setter that gives collector-rail work no weight (`jobs create --payout-rail collector` asks for `--fleet-skips-collector-rail`): otherwise the order is paid twice;
-- a testnet pass with at least two destinations through the real chain and signer: the stored extrinsic hashes are found on chain and the events reconcile. With a delay, also one rejection by the collector's coldkey, one removal of the proxy, and one withdrawal.
+- the payer was not rehearsed on a testnet before its first real pass. What stands in for it, on the main chain:
+  - a dry run (`pay` without `--execute`) read by a person before the first real pass, and a first order small enough that one day of it is an amount that may be lost;
+  - the ceilings at that first day's amount: the signing service's (`MAX_PER_DAY`, `MAX_PER_BATCH`) and, for a pass with no person, its own;
+  - the first announcement compared, during its 7,200 blocks and before anything can move, with the day's computation: the transfers the signing service recorded for it (`GET /v1/payout/sign/status`) and the pass's public receipt. The collector's coldkey rejects it if they differ;
+  - the first execution read on the chain: the stored extrinsic hash is found there and its events reconcile with the plan.
+
+  A rejection by the collector's coldkey, a removal of the proxy and a withdrawal have then run in tests only: the first of each on the main chain is read by a person before the next pass.
 
 ### A day with no delay
 
