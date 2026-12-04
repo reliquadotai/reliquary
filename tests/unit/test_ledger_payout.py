@@ -901,8 +901,8 @@ class _Bucket:
         self.objects: dict[str, tuple[bytes, str]] = {}
         self.puts = 0
         # What happens around a write, for a test: ``before_put(key, its conditions)`` runs before the write is
-        # judged, ``after_put(key)`` once it is stored.
-        self.before_put = self.after_put = None
+        # judged, ``after_put(key)`` once it is stored. ``after_get(key)`` runs once an object was found.
+        self.before_put = self.after_put = self.after_get = None
 
     def __getattr__(self, name):
         raise AssertionError(f"the publisher called {name}")
@@ -913,6 +913,8 @@ class _Bucket:
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
         body, etag = self.objects[Key]
+        if self.after_get is not None:
+            self.after_get(Key)
 
         class _Body:
             async def read(self, *_):
@@ -3708,24 +3710,36 @@ def test_a_proof_is_a_block_not_before_the_announcement_and_is_written_once():
     for held in ({"listed_block": 7}, {"listed_block": 8}, {"listed_block": 5_000}):
         assert rc.proven(index(**held)["receipts"][0]["announced_batches"][0])
         assert rc.unproven(index(**held), "k") == []
-        assert rc.prove_index(index(**held), {"k": 40}) == (index(**held), [])
+        assert rc.prove_index(index(**held), {("k", "0xab", 7): 40}) == (index(**held), [])
     # No block, a block before the announcement's own, or anything that is not a block: no proof.
     for none in ({}, {"listed_block": None}, {"listed_block": 6}, {"listed_block": True}, {"listed_block": "8"},
                  {"listed_block": 8.0}):
         assert not rc.proven(index(**none)["receipts"][0]["announced_batches"][0])
         assert rc.unproven(index(**none), "k") == [{"call_hash": "0xab", "announced_block": 7, **none}]
-        proved, written = rc.prove_index(index(**none), {"k": 40})
+        proved, written = rc.prove_index(index(**none), {("k", "0xab", 7): 40})
         assert proved == index(listed_block=40)
         assert written == [{"key": "k", "call_hash": "0xab", "announced_block": 7, "listed_block": 40}]
         # A node behind the announcement proves nothing.
-        assert rc.prove_index(index(**none), {"k": 6}) == (index(**none), [])
+        assert rc.prove_index(index(**none), {("k", "0xab", 7): 6}) == (index(**none), [])
+        # A head given for another line, another call or another block of the same line proves nothing here.
+        for other in (("other", "0xab", 7), ("k", "0xcd", 7), ("k", "0xab", 9), ("missing", "0xab", 7)):
+            assert rc.prove_index(index(**none), {other: 40}) == (index(**none), [])
+    # Two announcements in one line, a head for one of them: the other keeps no proof.
+    two = {"receipts": [{"key": "k", "announced_batches": [
+        {"call_hash": "0xab", "announced_block": 7, "listed_block": None},
+        {"call_hash": "0xef", "announced_block": 8, "listed_block": None}]}]}
+    proved, written = rc.prove_index(two, {("k", "0xab", 7): 40})
+    assert [line["listed_block"] for line in proved["receipts"][0]["announced_batches"]] == [40, None]
+    assert written == [{"key": "k", "call_hash": "0xab", "announced_block": 7, "listed_block": 40}]
     # Only the lines named, and only announcements a line really lists.
-    assert rc.unproven(index(), "missing") == [] and rc.prove_index(index(), {"missing": 40}) == (index(), [])
+    assert rc.unproven(index(), "missing") == []
     odd = {"receipts": [{"key": "k", "announced_batches": ["0xab", {"call_hash": 1, "announced_block": 7},
                                                             {"call_hash": "0xab", "announced_block": "7"}]},
                         {"key": "bare"}]}
     assert rc.unproven(odd, "k") == rc.unproven(odd, "bare") == []
-    assert rc.prove_index(odd, {"k": 40, "bare": 40})[1] == []
+    assert rc.prove_index(odd, {("k", "0xab", 7): 40, ("bare", "0xab", 7): 40}) == (odd, [])
+    assert rc.prove_index({"receipts": [{"key": ["k"], "announced_batches": [
+        {"call_hash": "0xab", "announced_block": 7}]}]}, {("k", "0xab", 7): 40})[1] == []
 
 
 def test_a_receipt_written_at_599_blocks_and_public_at_600_is_not_in_time_and_its_announcement_is_removed(
@@ -3852,6 +3866,44 @@ def test_each_receipt_of_one_call_is_judged_at_a_head_read_for_it(tmp_path, monk
     assert len(view.calls) == 3
 
 
+def test_a_receipt_read_back_at_600_blocks_does_not_inherit_a_head_read_at_599(tmp_path, monkeypatch,
+                                                                                  payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _, _, (_, older), _ = _two_announced(payer_journal, chain)
+    # Two standing announcements no receipt lists, both young: each gets a receipt of its own.
+    chain.head = older[1] + 100
+    paths = po.rebuild_announcement_receipts(payer_journal, tmp_path / "r", published=set(), head=chain.head)
+    by_key = {rc.receipt_key(json.loads(path.read_text()), path.name): path for path in paths}
+    assert len(by_key) == 2
+    # The publisher reads its receipts back in the order of their keys: the announcement of the last one.
+    last = max(by_key)
+    (announced,) = rc.announced_batches(json.loads(by_key[last].read_text()))
+    block = announced["announced_block"]
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+    read_back = []
+
+    def meanwhile(found):
+        # The first receipt is read back 599 blocks after the last one's announcement, the last one at 600.
+        if found != rc.INDEX_KEY:
+            read_back.append(found)
+            chain.head = block + po.PUBLICATION_GRACE_BLOCKS - 2 + len(read_back)
+
+    bucket.after_get = meanwhile
+    results = {r["key"]: r for r in asyncio.run(rc.publish(sorted(paths), execute=True, view=view))}
+    assert read_back == sorted(by_key) and chain.head == block + 600
+    # The head that proves is read once, after the last read-back: 600 blocks, not in time. A head read between
+    # the two (599 blocks) would have made the last one's announcement executable.
+    assert [r["action"] for r in results.values()] == ["written", "written"]
+    assert (results[last]["proof"], results[last]["listed_block"]) == ("late", block + 600)
+    assert {line["listed_block"] for lines in _proofs(bucket).values() for line in lines} == {block + 600}
+    assert (announced["call_hash"], block) not in asyncio.run(rc.published_announcements())
+    # One read for each receipt before it is written, and one for both proofs.
+    assert len(view.calls) == 3
+
+
 def test_a_proof_already_recorded_is_kept_and_nothing_is_read_for_it_again(tmp_path, monkeypatch, payer_journal):
     from reliquary.ledger import receipts as rc
 
@@ -3938,6 +3990,102 @@ def test_a_line_another_publisher_adds_meanwhile_is_kept_and_the_proof_is_writte
     assert _proofs(bucket) == {
         path.name: [{"call_hash": key[0], "announced_block": key[1], "listed_block": key[1] + 20}],
         "another.json": theirs["announced_batches"]}
+
+
+def test_a_head_is_reused_after_a_conflict_only_for_the_announcements_read_back_before_it(tmp_path, monkeypatch,
+                                                                                          payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    key, path, _ = _one_announced(payer_journal, chain, tmp_path)
+    bucket = _published(monkeypatch)
+    chain.head = key[1] + 20
+    # Between this publisher's read of the head and its write of the proof, its own line gains an announcement
+    # with no proof: one that was not read back before that head was read.
+    added = {"call_hash": "0x" + "9e" * 32, "announced_block": key[1] + 1, "listed_block": None}
+    tried = _another_publisher(bucket, lambda index: index["receipts"][0]["announced_batches"].append(added))
+    view = _view(chain)
+    (result,) = asyncio.run(rc.publish([path], execute=True, view=view))
+    assert (result["action"], result["proof"], result["listed_block"]) == ("written", "in_time", key[1] + 20)
+    # The proof was refused once and written on the next try, with the head already read: nothing is read again.
+    assert len(tried) == 3 and len(view.calls) == 2
+    # That head is the proof of the announcement read back before it, and of no other.
+    assert _proofs(bucket) == {path.name: [{"call_hash": key[0], "announced_block": key[1],
+                                            "listed_block": key[1] + 20}, added]}
+    assert asyncio.run(rc.published_announcements()) == {key}
+
+
+def test_a_line_that_is_not_read_back_from_the_index_gets_no_proof_and_the_chain_is_not_read_for_it(
+        tmp_path, monkeypatch, payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    key, path, _ = _one_announced(payer_journal, chain, tmp_path)
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+    chain.head = key[1] + 20
+
+    def emptied(stored):
+        # Right after this publisher wrote its line, the index is replaced by one that does not hold it.
+        if stored == rc.INDEX_KEY:
+            bucket.objects[rc.INDEX_KEY] = (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": []}).encode(),
+                                            '"emptied"')
+
+    bucket.after_put = emptied
+    (result,) = asyncio.run(rc.publish([path], execute=True, view=view))
+    assert (result["action"], result["proof"]) == ("written", "missing")
+    assert result["detail"] == ("the receipt's line was not read back from the index: its announcements hold no "
+                                "proof")
+    assert _proofs(bucket) == {} and len(view.calls) == 1
+    assert asyncio.run(rc.published_announcements()) == set()
+    # A later call lists the receipt again and proves it at the head it then reads.
+    bucket.after_put = None
+    chain.head = key[1] + 30
+    (again,) = asyncio.run(rc.publish([path], execute=True, view=view))
+    assert (again["action"], again["proof"], again["listed_block"]) == ("already_published", "in_time", key[1] + 30)
+    assert asyncio.run(rc.published_announcements()) == {key}
+
+
+def test_a_receipt_with_no_announcement_is_told_nothing_of_a_proof_when_its_line_is_not_read_back(
+        tmp_path, monkeypatch, journal):
+    from reliquary.ledger import receipts as rc
+
+    # The collector's own key pays at once: its receipt lists a paid batch and no announcement.
+    paid = po.write_receipt(_pass(_ledger({PAID: {"5A": 0.01}}), journal, FakeChain(stake_rao=10**12, owners=OWNERS)),
+                            tmp_path / "r")
+    bucket = _published(monkeypatch)
+
+    def emptied(stored):
+        if stored == rc.INDEX_KEY:
+            bucket.objects[rc.INDEX_KEY] = (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": []}).encode(),
+                                            '"emptied"')
+
+    bucket.after_put = emptied
+    (result,) = asyncio.run(rc.publish([paid], execute=True))
+    assert result == {"path": str(paid), "key": rc.receipt_key(json.loads(paid.read_text()), paid.name),
+                      "bytes": len(paid.read_bytes()), "action": "written"}
+
+
+def test_a_head_before_the_announcement_proves_nothing_and_says_so(tmp_path, monkeypatch, payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    key, path, _ = _one_announced(payer_journal, chain, tmp_path)
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+    # A node whose finalized head is behind the announcement's block.
+    chain.head = key[1] - 1
+    (result,) = asyncio.run(rc.publish([path], execute=True, view=view))
+    assert (result["action"], result["proof"]) == ("written", "missing") and "listed_block" not in result
+    assert result["detail"] == (f"finalized block {key[1] - 1} is before announcement {key[0]} (block {key[1]}): "
+                                "its announcements are listed with no proof")
+    assert _proofs(bucket) == {path.name: [{"call_hash": key[0], "announced_block": key[1], "listed_block": None}]}
+    assert asyncio.run(rc.published_announcements()) == set()
+    # Once the node has caught up, a later call proves it at the head it reads then.
+    chain.head = key[1] + 30
+    (again,) = asyncio.run(rc.publish([path], execute=True, view=view))
+    assert (again["action"], again["proof"], again["listed_block"]) == ("already_published", "in_time", key[1] + 30)
+    assert asyncio.run(rc.published_announcements()) == {key}
 
 
 def test_an_index_that_keeps_changing_leaves_the_line_with_no_proof_and_says_so(tmp_path, monkeypatch,

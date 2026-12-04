@@ -207,27 +207,29 @@ def unproven(index: Mapping, key: str) -> list[dict]:
             and type(listed.get("announced_block")) is int and not proven(listed)]
 
 
-def prove_index(index: Mapping, heads: Mapping[str, int]) -> tuple[dict, list[dict]]:
-    """``index`` with, in each line whose key is in ``heads``, that finalized
-    block written as the proof of every announcement that holds none; and
-    what was written, as ``{"key", "call_hash", "announced_block",
-    "listed_block"}``. A proof already there is kept, whoever recorded it and
-    whatever the block read now. A block before the announcement's own (a
-    node behind) proves nothing and is not written."""
+def prove_index(index: Mapping, heads: Mapping[tuple[str, str, int], int]) -> tuple[dict, list[dict]]:
+    """``index`` with the finalized block ``heads`` gives for an announcement
+    (its line's key, its call's hash, its block) written as that
+    announcement's proof, where the line lists it with none; and what was
+    written, as ``{"key", "call_hash", "announced_block", "listed_block"}``.
+    A proof already there is kept, whoever recorded it and whatever the block
+    read now. An announcement ``heads`` does not name is left as it is, also
+    in a line of which it names another: a head proves only what was read
+    back before it was read. A block before the announcement's own (a node
+    behind) proves nothing and is not written."""
     rows, written = [], []
     for entry in index.get("receipts", []):
-        head = heads.get(entry.get("key"))
-        if head is not None:
-            announced = []
-            for listed in entry.get("announced_batches") or []:
-                if isinstance(listed, Mapping) and isinstance(listed.get("call_hash"), str) \
-                        and type(listed.get("announced_block")) is int and not proven(listed) \
-                        and int(head) >= listed["announced_block"]:
+        key, announced, proved = entry.get("key"), [], False
+        for listed in entry.get("announced_batches") or []:
+            if isinstance(key, str) and isinstance(listed, Mapping) and isinstance(listed.get("call_hash"), str) \
+                    and type(listed.get("announced_block")) is int and not proven(listed):
+                head = heads.get((key, listed["call_hash"], listed["announced_block"]))
+                if head is not None and int(head) >= listed["announced_block"]:
                     listed = {**listed, "listed_block": int(head)}
-                    written.append({"key": entry["key"], **listed})
-                announced.append(listed)
-            entry = {**entry, "announced_batches": announced}
-        rows.append(entry)
+                    written.append({"key": key, **listed})
+                    proved = True
+            announced.append(listed)
+        rows.append({**entry, "announced_batches": announced} if proved else entry)
     return {**index, "receipts": rows}, written
 
 
@@ -321,15 +323,19 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     whose bytes are already in the bucket is never held: it is public.
 
     The proof of an announcement's line (``listed_block``) is read after the
-    fact. Lines are written with none; the index is read back, and each
-    receipt this call wrote; only then is the finalized head read, and
-    written as the proof of this call's lines that hold none, by a second
-    compare-and-swap that keeps every proof already recorded. A result says
+    fact. Lines are written with none; the index is read back, and every
+    receipt this call wrote; only then is the finalized head read, once for
+    them all, and written as the proof of this call's lines that hold none,
+    by a second compare-and-swap that keeps every proof already recorded.
+    When that write is tried again on an index another publisher changed,
+    the same head is written only for the announcements read back before it
+    was read. A result says
     what became of it (``proof``): ``in_time``, ``late`` (the head read was
     ``PUBLICATION_GRACE_BLOCKS`` blocks or more after the announcement: the
     receipt is public, and a pass removes the announcement) or ``missing``
-    (the chain was not read, or the receipt or its line was not read back:
-    a later call records it, in time or not)."""
+    (the chain was not read or its head is before the announcement, or the
+    receipt or its line was not read back: a later call records it, in time
+    or not)."""
     from botocore.exceptions import ClientError
 
     from reliquary.infrastructure import storage
@@ -439,8 +445,16 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
         current, etag = await read_current(client)
         waiting = {key: unproven(current or {}, key) for key in public}
         waiting = {key: lines for key, lines in waiting.items() if lines}
-        heads: dict[str, int] = {}
+        for key, (receipt, _, result) in public.items():
+            if announced_batches(receipt) and not any(entry.get("key") == key
+                                                      for entry in (current or {}).get("receipts", [])):
+                result.update({"proof": "missing", "detail": "the receipt's line was not read back from the index: "
+                                                             "its announcements hold no proof"})
+        # What each head proves: the announcements read back before it was read, and no other.
+        heads: dict[tuple[str, str, int], int] = {}
+        head_of: dict[str, int] = {}
         read: dict[tuple, tuple[int | None, str | None]] = {}
+        read_back: list[str] = []
         for key in sorted(waiting):
             receipt, raw, result = public[key]
             if raw is not None:
@@ -455,7 +469,11 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
                     result.update({"proof": "missing", "detail": "the receipt was not read back from the bucket: "
                                                                  "its announcements are listed with no proof"})
                     continue
-            # One read per payer and collector, after every receipt and line it proves was read back.
+            read_back.append(key)
+        # The head is read only now, once per payer and collector: after every receipt it proves was read
+        # back, never between two of them.
+        for key in read_back:
+            receipt, _, result = public[key]
             who = (receipt.get("payer"), receipt.get("collector_coldkey"))
             if who not in read:
                 head, _, unread = await seen(receipt)
@@ -465,7 +483,8 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
                 result.update({"proof": "missing", "detail": f"{unread}: its announcements are listed with no "
                                                              "proof"})
             else:
-                heads[key] = head
+                head_of[key] = head
+                heads.update({(key, line["call_hash"], line["announced_block"]): head for line in waiting[key]})
         proved: list[dict] = []
         for _ in range(INDEX_ATTEMPTS):
             updated, proved = prove_index(current or {}, heads)
@@ -478,15 +497,17 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
             except ClientError as exc:
                 if exc.response.get("Error", {}).get("Code", "") not in _CONFLICT:
                     raise
-            # Another publisher wrote meanwhile: its lines and its proofs are kept, and only what still
-            # holds no proof is written.
+            # Another publisher wrote meanwhile: its lines and its proofs are kept. The head already read is
+            # written only for what was read back before it, and only where no proof stands now.
             current, etag = await read_current(client)
         else:
             raise ReceiptError(f"{INDEX_KEY} kept changing under the publisher; run it again")
-        for key, head in heads.items():
+        left = {(key, line["call_hash"], line["announced_block"]) for key in head_of for line in unproven(updated, key)}
+        for key, head in head_of.items():
             result = public[key][2]
             mine = [line for line in proved if line["key"] == key]
             late = [line for line in mine if head - line["announced_block"] >= PUBLICATION_GRACE_BLOCKS]
+            behind = [line for line in waiting[key] if (key, line["call_hash"], line["announced_block"]) in left]
             if late:
                 result.update({"proof": "late", "listed_block": head,
                                "detail": "; ".join(f"announcement {line['call_hash']} (block "
@@ -495,6 +516,12 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
                                                    "landed" for line in late)
                                          + f": not within {PUBLICATION_GRACE_BLOCKS} blocks. It is never "
                                            "executed: a pass removes it"})
+            elif behind:
+                result.update({"proof": "missing",
+                               "detail": "; ".join(f"finalized block {head} is before announcement "
+                                                   f"{line['call_hash']} (block {line['announced_block']})"
+                                                   for line in behind)
+                                         + ": its announcements are listed with no proof"})
             elif mine:
                 result.update({"proof": "in_time", "listed_block": head})
     return results
