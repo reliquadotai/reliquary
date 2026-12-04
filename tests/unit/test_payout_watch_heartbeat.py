@@ -241,16 +241,24 @@ def test_the_same_silence_is_said_once_not_every_hour():
 def test_the_command_reads_the_runs_and_prints_a_result_the_report_takes():
     runs = [run("2026-12-06T02:00:00Z")]
     out = io.StringIO()
-    code = hb.main(["2026-12-06T12:00:00Z"], stdin=io.StringIO(json.dumps(runs)), stdout=out, jobs_of=jobs_of(runs))
+    lists = json.dumps(runs) + "\n[]\n"
+    code = hb.main(["2026-12-06T12:00:00Z"], stdin=io.StringIO(lists), stdout=out, jobs_of=jobs_of(runs))
     result = json.loads(out.getvalue())
     assert code == 2 and result["unread"]
     report = _load("payout_watch_report")
     ((kind, title, text),) = report.plan(result, code, "https://github.example/run/2", None)
     assert kind == "create" and title == "Payout watch: CANNOT READ" and "nothing is watching" in text
-    # Nothing readable from gh, or one of its lists unreadable: said as such, never taken as no run.
-    for text in ("not json", "", json.dumps(runs) + '\n"gh run list failed"\n', '[] {"runs": []}'):
+    # Nothing readable from gh, one of its lists unreadable or missing, or one too many: said as such, never taken as
+    # no run, even beside a fresh observation.
+    observed = run("2026-12-06T11:23:00Z")
+    fresh = json.dumps([observed])
+    assert hb.main(["2026-12-06T12:00:00Z"], stdin=io.StringIO(fresh + "\n[]"), stdout=io.StringIO(),
+                   jobs_of=jobs_of([observed])) == 0
+    for text in ("not json", "", json.dumps(runs) + '\n"gh run list failed"\n', '[] {"runs": []}', fresh,
+                 fresh + "\n[]\n[]"):
         out = io.StringIO()
-        assert hb.main(["2026-12-06T12:00:00Z"], stdin=io.StringIO(text), stdout=out) == 2, text
+        assert hb.main(["2026-12-06T12:00:00Z"], stdin=io.StringIO(text), stdout=out,
+                       jobs_of=jobs_of([observed])) == 2, text
         assert "could not read the watch's runs" in json.loads(out.getvalue())["unread"][0], text
 
 
@@ -340,6 +348,8 @@ if args[:2] == ["run", "list"]:
     event = opt("--event")
     if event is not None and event == os.environ.get("FAKE_FAIL_EVENT"):
         sys.exit("HTTP 502")
+    if event is not None and event == os.environ.get("FAKE_SILENT_EVENT"):
+        sys.exit(0)
     picked = sorted((r for r in runs if r["headBranch"] == opt("--branch") and event in (None, r["event"])),
                     key=lambda r: r["createdAt"], reverse=True)[:int(opt("--limit", "20"))]
     print(json.dumps([{f: r[f] for f in opt("--json").split(",")} for r in picked], indent=2))
@@ -351,19 +361,21 @@ else:
 """
 
 
-def _heartbeat_step(tmp_path, runs, fail_event=""):
+def _heartbeat_step(tmp_path, runs, fail_event="", silent_event=""):
     """Runs the heartbeat step's own commands, in GitHub's default shell, against a fake ``gh``."""
     tools = tmp_path / "bin"
     tools.mkdir()
     (tmp_path / "fake_gh.py").write_text(FAKE_GH)
-    for name, command in (("gh", f'"{sys.executable}" "{tmp_path / "fake_gh.py"}"'), ("python3", f'"{sys.executable}"')):
+    fake_gh = f'"{sys.executable}" "{tmp_path / "fake_gh.py"}"'
+    for name, command in (("gh", fake_gh), ("python3", f'"{sys.executable}"')):
         (tools / name).write_text(f'#!/bin/sh\nexec {command} "$@"\n')
         (tools / name).chmod(0o755)
     (tmp_path / "scripts").symlink_to(ROOT / "scripts")
     (tmp_path / "runs.json").write_text(json.dumps(runs))
     (tmp_path / "step.sh").write_text(_run_block("payout-watch-heartbeat.yml", "heartbeat"))
     env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "FAKE_RUNS": str(tmp_path / "runs.json"),
-           "FAKE_FAIL_EVENT": fail_event, "GITHUB_OUTPUT": str(tmp_path / "outputs")}
+           "FAKE_FAIL_EVENT": fail_event, "FAKE_SILENT_EVENT": silent_event,
+           "GITHUB_OUTPUT": str(tmp_path / "outputs")}
     subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "step.sh"], cwd=tmp_path, env=env, check=True,
                    capture_output=True, text=True, timeout=60)
     outputs = dict(line.split("=", 1) for line in (tmp_path / "outputs").read_text().splitlines())
@@ -379,7 +391,8 @@ def _ago(minutes):
 def test_twenty_recent_pull_request_runs_never_push_a_scheduled_observation_out(tmp_path):
     # A fork's pull request, from a branch called main, run twenty times since the last scheduled observation.
     observed = run(_ago(60))
-    forged = [run(_ago(minutes), event="pull_request", conclusion="failure", stage="install") for minutes in range(1, 21)]
+    forged = [run(_ago(minutes), event="pull_request", conclusion="failure", stage="install")
+              for minutes in range(1, 21)]
     code, result, one_list = _heartbeat_step(tmp_path, [*forged, observed])
     assert observed["databaseId"] not in {r["databaseId"] for r in one_list}, "one list of twenty would miss it"
     assert code == "0" and "last observed at" in result["notes"][0]
@@ -387,7 +400,8 @@ def test_twenty_recent_pull_request_runs_never_push_a_scheduled_observation_out(
 
 def test_a_manual_observation_counts_from_its_own_list(tmp_path):
     by_hand = run(_ago(30), event="workflow_dispatch")
-    forged = [run(_ago(minutes), event="pull_request", conclusion="failure", stage="install") for minutes in range(1, 21)]
+    forged = [run(_ago(minutes), event="pull_request", conclusion="failure", stage="install")
+              for minutes in range(1, 21)]
     stale = [run(_ago(600 + 60 * hour)) for hour in range(20)]
     code, result, _ = _heartbeat_step(tmp_path, [*forged, by_hand, *stale])
     assert code == "0" and "last observed at" in result["notes"][0]
@@ -395,6 +409,12 @@ def test_a_manual_observation_counts_from_its_own_list(tmp_path):
 
 def test_a_list_that_fails_is_said_even_beside_a_good_one(tmp_path):
     code, result, _ = _heartbeat_step(tmp_path, [run(_ago(60))], fail_event="workflow_dispatch")
+    assert code == "2" and "could not read the watch's runs" in result["unread"][0]
+
+
+def test_a_list_that_is_missing_is_said_even_beside_a_fresh_observation(tmp_path):
+    # gh succeeds but writes nothing for the manual runs: one list, holding a fresh scheduled observation.
+    code, result, _ = _heartbeat_step(tmp_path, [run(_ago(30))], silent_event="workflow_dispatch")
     assert code == "2" and "could not read the watch's runs" in result["unread"][0]
 
 

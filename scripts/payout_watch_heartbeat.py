@@ -30,7 +30,7 @@ the repository's issues cannot be written (docs/runbooks/collector-payouts.md, "
 createdAt,updatedAt,status,conclusion,databaseId,headBranch,event,attempt``, once per event, its lists one after the
 other ``| python scripts/payout_watch_heartbeat.py <now ISO-8601> > watch.json``; the exit code is the result's. One
 list per event: with one list, twenty runs of other events would fill its limit before the filter here, and push an
-observation out of it. A list that cannot be read is said, never taken as no run.
+observation out of it. Anything but exactly one readable list per event is said as unreadable, never taken as no run.
 """
 
 from __future__ import annotations
@@ -119,9 +119,10 @@ def heartbeat(runs: list[dict], now: datetime, jobs_of: Callable[[int], list[dic
 
 
 def _lists(text: str) -> list[dict] | None:
-    """The runs of the JSON lists in ``text``, one after the other (one ``gh run list`` per event), each run once.
-    None when nothing was read or one of them is not a list: a ``gh run list`` that failed writes a string instead
-    (payout-watch-heartbeat.yml), so a partial read is never taken for the whole."""
+    """The runs of the JSON lists in ``text``, one per event of ``EVENTS`` and in that order (one ``gh run list``
+    each), each run once. None unless there are exactly that many lists: a ``gh run list`` that failed writes a string
+    instead (payout-watch-heartbeat.yml), and one that wrote nothing leaves a list missing, so a partial read is never
+    taken for the whole, even when what was read holds a fresh observation."""
     decoder, runs, seen = json.JSONDecoder(), [], set()
     at, read = _SPACE.match(text).end(), 0
     try:
@@ -137,7 +138,7 @@ def _lists(text: str) -> list[dict] | None:
                     runs.append(run)
     except ValueError:
         return None
-    return runs if read else None
+    return runs if read == len(EVENTS) else None
 
 
 def main(argv: list[str], stdin=sys.stdin, stdout=sys.stdout, jobs_of: Callable[[int], list[dict]] = _jobs) -> int:
@@ -145,7 +146,8 @@ def main(argv: list[str], stdin=sys.stdin, stdout=sys.stdout, jobs_of: Callable[
     runs = _lists(stdin.read())
     if runs is None:
         code, result = 2, {"head": None, "unread": [
-            "the heartbeat could not read the watch's runs: a `gh run list` failed or did not answer a list"]}
+            "the heartbeat could not read the watch's runs: a `gh run list` failed, wrote nothing or did not answer "
+            "a list"]}
     else:
         code, result = heartbeat(runs, now, jobs_of)
     stdout.write(json.dumps(result, sort_keys=True))
