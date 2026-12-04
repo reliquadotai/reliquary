@@ -235,6 +235,10 @@ PUBLICATION_GRACE_BLOCKS = 600
 BATCH_PREPARED, BATCH_SUBMITTED = "prepared", "submitted"
 BATCH_ANNOUNCING, BATCH_ANNOUNCED = "announcing", "announced"
 BATCH_WITHDRAWING, BATCH_WITHDRAWN = "withdrawing", "withdrawn"
+# ``suspended``: its announcement was removed because the chain held an announcement of its call that this
+# journal did not make. No copy stands any more and it pays nothing; its obligations stay reserved, never
+# announced again, until a person settles it.
+BATCH_SUSPENDED = "suspended"
 BATCH_FINALIZED, BATCH_FAILED, BATCH_EXPIRED, BATCH_BLOCKED = "finalized", "failed", "expired", "blocked"
 BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH, BATCH_VOID = "foreign", "unknown", "mismatch", "void"
 # Resolutions, never stored: still inside its window and not final; or the chain could not be read.
@@ -248,7 +252,7 @@ NOT_FINAL = (*UNRESOLVED, BATCH_ANNOUNCED)
 NEEDS_PERSON = (BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH)
 # Batches whose nonce is spent on chain, by their own extrinsic or (``foreign``, ``void``) another's.
 NONCE_SPENT = (BATCH_FINALIZED, BATCH_FAILED, BATCH_BLOCKED, BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH,
-               BATCH_VOID, BATCH_WITHDRAWN)
+               BATCH_VOID, BATCH_WITHDRAWN, BATCH_SUSPENDED)
 # What a pass reads off a sent extrinsic that spent its nonce.
 SPENT_RESOLUTIONS = (*NONCE_SPENT, BATCH_ANNOUNCED, BATCH_REFUSED)
 # What a receipt lists without reporting it as settled.
@@ -315,6 +319,9 @@ _ADDED_COLUMNS = (
     ("payout_batches", "gone_block", "INTEGER"),
     ("payout_batches", "kind", "TEXT NOT NULL DEFAULT 'transfers'"),
     ("payout_batches", "burn_rao", "INTEGER"),
+    # ``suspend``: why, once its announcement is removed, its obligations wait on a person instead of being
+    # due again: the chain held an announcement of its call that this journal did not make.
+    ("payout_batches", "suspend", "TEXT"),
 )
 # A batch's kind: transfers to miners (``transfers``), or one ``burn_alpha`` of the collector's surplus
 # (``burn``, ``reliquary.ledger.surplus``). Both take the collector's nonces, so both share one journal.
@@ -918,9 +925,13 @@ class Journal:
         """A person's decision on a batch that stopped the payer, after reading
         the chain: it ``landed`` (its transfers were made: paid) or not (it
         paid nothing: its obligations are due again). A ``mismatch`` batch
-        landed by definition: it is settled once its destinations are checked."""
+        landed by definition: it is settled once its destinations are checked.
+        Also on a ``suspended`` batch, which stops no pass: its announcement
+        was removed beside one this journal did not make, and the person says
+        whether an execution of that call paid its transfers meanwhile
+        (``landed``) or not (they are due again, and announced again)."""
         batch = self.batch(batch_id)
-        if batch is None or batch["state"] not in NEEDS_PERSON:
+        if batch is None or batch["state"] not in (*NEEDS_PERSON, BATCH_SUSPENDED):
             raise PayoutError(f"batch {batch_id} is not waiting on a decision")
         if not str(evidence).strip():
             raise PayoutError("say what was read on the chain (extrinsic, block, events)")
@@ -956,7 +967,7 @@ class Journal:
         columns = ("batch_id", "pass_day", "state", "transfers", "nonce", "era_block", "era_period",
                    "extrinsic_hash", "block_number", "block_hash", "fee_rao", "events", "detail", "created_at",
                    "receipted", "payer", "stage", "call", "call_hash", "delay", "not_before", "announced_block",
-                   "withdraw", "gone_block", "kind", "burn_rao")
+                   "withdraw", "gone_block", "kind", "burn_rao", "suspend")
         out = []
         for row in self.db.execute(f"SELECT {', '.join(columns)} FROM payout_batches WHERE {where} "
                                    f"ORDER BY created_at, batch_id", tuple(args)).fetchall():
@@ -1107,13 +1118,15 @@ class Journal:
             db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=?",
                        (RESERVED, now, batch_id))
 
-    def withdraw(self, batch_id: str, *, reason: str, by_person: bool = False) -> None:
+    def withdraw(self, batch_id: str, *, reason: str, by_person: bool = False, suspend: str | None = None) -> None:
         """A batch's announcement is to be removed from the chain, never
         executed: the next pass sends the removal, and the batch's
         obligations are due again once it landed. Asked by a pass (the
         runtime no longer composes the call announced), or by a person: then
         also on a batch that waits on one (``foreign``, ``unknown``), whose
-        announcement may still stand."""
+        announcement may still stand. ``suspend``: why its obligations are
+        not due again once it landed, and wait on a person instead
+        (``mark_suspended``); once said, it is kept."""
         batch = self.batch(batch_id)
         states = (BATCH_ANNOUNCED, BATCH_FOREIGN, BATCH_UNKNOWN) if by_person else (BATCH_ANNOUNCED,)
         if batch is None or batch.get("call_hash") is None or batch["state"] not in states:
@@ -1126,8 +1139,9 @@ class Journal:
                 # The extrinsic that stopped the payer was included, or another took its nonce: it is spent.
                 self._log_extrinsic(db, batch_id, batch["state"], spent=True, inclusion=None,
                                     detail=batch.get("detail"), now=now)
-            db.execute(f"UPDATE payout_batches SET state=?, {self._NOTHING_IN_FLIGHT}, withdraw=?, gone_block=NULL, "
-                       "receipted=0, updated_at=? WHERE batch_id=?", (BATCH_ANNOUNCED, str(reason), now, batch_id))
+            db.execute(f"UPDATE payout_batches SET state=?, {self._NOTHING_IN_FLIGHT}, withdraw=?, "
+                       "suspend=COALESCE(?, suspend), gone_block=NULL, receipted=0, updated_at=? WHERE batch_id=?",
+                       (BATCH_ANNOUNCED, str(reason), suspend, now, batch_id))
             db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=?",
                        (RESERVED, now, batch_id))
             if by_person:
@@ -1205,6 +1219,24 @@ class Journal:
             self._land(db, batch_id, state, inclusion, detail, now)
             db.execute("UPDATE payout_obligations SET state=?, batch_id=NULL, attempts=attempts+?, updated_at=? "
                        "WHERE batch_id=?", (DUE, 1 if state == BATCH_FAILED else 0, now, batch_id))
+
+    def mark_suspended(self, batch_id: str, detail: str, inclusion: Inclusion | None, *, gone_block: int) -> None:
+        """The batch's announcement was removed, and no announcement of its
+        call stands at finalized block ``gone_block``; the chain had held one
+        this journal did not make. It pays nothing. Its obligations stay
+        reserved, never announced again, until a person settles the batch
+        (``settle_by_hand``)."""
+        now = self.clock()
+        with self._transaction() as db:
+            self._land(db, batch_id, BATCH_SUSPENDED, inclusion, detail, now)
+            db.execute("UPDATE payout_batches SET gone_block=? WHERE batch_id=?", (int(gone_block), batch_id))
+            db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=?",
+                       (RESERVED, now, batch_id))
+
+    def suspended(self) -> list[dict]:
+        """Batches whose announcement was removed beside one this journal did
+        not make: each holds its obligations until a person settles it."""
+        return self.batches("state = ?", (BATCH_SUSPENDED,))
 
     def mark_unknown(self, batch_id: str, inclusion: Inclusion, detail: str) -> None:
         """Included, its outcome unreadable: its obligations stay sent (never
@@ -1519,6 +1551,56 @@ async def resolve_batch(batch: Mapping, chain: PayoutChain) -> tuple[str, Inclus
                                   "paid: a person must read the block")
 
 
+def announcement_copies(batch: Mapping, on_chain: Sequence[Mapping], *, collector_coldkey: str) -> list[int]:
+    """The block of every announcement of a batch's call the payer holds for
+    the collector (``on_chain``), oldest first."""
+    want = str(batch["call_hash"]).lower()
+    return sorted(int(entry["height"]) for entry in on_chain
+                  if str(entry.get("real")) == collector_coldkey and str(entry.get("call_hash")).lower() == want)
+
+
+def copies_not_made(batch: Mapping, copies: Sequence[int]) -> list[int]:
+    """Among the blocks a batch's call stands announced in (``copies``),
+    those this journal did not announce it in. The journal announces a batch
+    once, in the block it keeps. ``Proxy.announce`` adds a copy each time it
+    is called, and an execution consumes only the copies past their delay:
+    a younger one stays, executable again by any account with the same
+    transfers."""
+    own = batch.get("announced_block")
+    if own is None:
+        return list(copies[1:])
+    return [height for height in copies if height != int(own)]
+
+
+async def checked_removal(batch: Mapping, chain: PayoutChain, config: PayoutConfig, state: str,
+                          inclusion: Inclusion | None, detail: str) -> tuple[str, str, int | None]:
+    """A removal that landed, of a batch whose call stood announced in a
+    block this journal did not announce it in (``suspend``): every copy must
+    be gone at a finalized block at or after the removal's. Then the batch
+    is ``suspended``. A copy that still stands leaves it to a person
+    (``unknown``); a chain that cannot say leaves the removal unsettled, and
+    the next pass reads again. Any other resolution is returned as it is.
+    Returns (the state, why, the finalized block read)."""
+    if state != BATCH_WITHDRAWN or not batch.get("suspend") or inclusion is None:
+        return state, detail, None
+    try:
+        head = int(await chain.finalized_block())
+        left = announcement_copies(batch, await chain.payer_announcements(head),
+                                   collector_coldkey=config.collector_coldkey)
+    except Exception as exc:  # noqa: BLE001 - what cannot be read settles nothing
+        return BATCH_UNREADABLE, f"{detail}; whether a copy of it still stands could not be read ({exc})", None
+    if head < int(inclusion.block_number):
+        return BATCH_UNREADABLE, (f"{detail}; the finalized block read ({head}) is before that removal: whether a "
+                                  "copy of it still stands is not known yet"), None
+    if left:
+        return BATCH_UNKNOWN, (f"{detail}; yet its call still stands announced at finalized block {head} (block(s) "
+                               f"{', '.join(map(str, left))}): a person must read the chain, and the collector's "
+                               "coldkey rejects it (Proxy.reject_announcement)"), head
+    return BATCH_SUSPENDED, (f"{detail}; no announcement of its call stands at finalized block {head}. Its "
+                             f"obligations are not announced again ({batch['suspend']}) until a person settles "
+                             "the batch (reliquary ledger settle)"), head
+
+
 def announcement_status(batch: Mapping, on_chain: Sequence[Mapping], *, collector_coldkey: str, head: int,
                         delay: int | None, now: float) -> tuple[str, str, int | None]:
     """What a pass does with an announced batch at finalized block ``head``:
@@ -1717,8 +1799,10 @@ async def wait_for_block(chain: PayoutChain, block: int, *, wait_seconds: float,
 
 
 def _settle(journal: Journal, batch: Mapping, state: str, inclusion: Inclusion | None, detail: str,
-            config: PayoutConfig) -> dict:
-    """Write a resolution down; what the receipt says of it."""
+            config: PayoutConfig, *, gone_block: int | None = None) -> dict:
+    """Write a resolution down; what the receipt says of it. ``gone_block``:
+    for a ``suspended`` batch, the finalized block no copy of its
+    announcement stood at (``checked_removal``)."""
     if state == BATCH_FINALIZED:
         if batch.get("kind") == KIND_BURN:
             reconciled, why = reconcile_burn(batch, inclusion, collector_coldkey=config.collector_coldkey,
@@ -1732,6 +1816,8 @@ def _settle(journal: Journal, batch: Mapping, state: str, inclusion: Inclusion |
             state = BATCH_MISMATCH
             detail = f"{detail}: landed, not as planned; a person must check where the stake went"
         journal.mark_paid(batch["batch_id"], inclusion, reconciled=reconciled, detail=detail)
+    elif state == BATCH_SUSPENDED:
+        journal.mark_suspended(batch["batch_id"], detail, inclusion, gone_block=gone_block)
     elif state in (BATCH_FAILED, BATCH_BLOCKED, BATCH_EXPIRED, BATCH_WITHDRAWN):
         journal.mark_released(batch["batch_id"], state, detail, inclusion)
     elif state == BATCH_ANNOUNCED:
@@ -1863,12 +1949,13 @@ async def recover(journal: Journal, chain: PayoutChain, config: PayoutConfig, re
     pending = unreadable = 0
     for batch in journal.unresolved():
         state, inclusion, detail = await resolve_batch(batch, chain)
+        state, detail, gone = await checked_removal(batch, chain, config, state, inclusion, detail)
         if state in (BATCH_PENDING, BATCH_UNREADABLE):
             pending += state == BATCH_PENDING
             unreadable += state == BATCH_UNREADABLE
             receipt["recovered"].append(_batch_receipt(batch, state, None, detail))
             continue
-        entry = _settle(journal, batch, state, inclusion, detail, config)
+        entry = _settle(journal, batch, state, inclusion, detail, config, gone_block=gone)
         if not execute:
             entry["detail"] = f"(would settle) {entry['detail']}"
         receipt["recovered"].append(entry)
@@ -2027,8 +2114,9 @@ async def send_batch(journal: Journal, chain: PayoutChain, config: PayoutConfig,
     while True:
         batch = journal.batch(batch_id)
         state, inclusion, detail = await resolve_batch(batch, chain)
+        state, detail, gone = await checked_removal(batch, chain, config, state, inclusion, detail)
         if state not in (BATCH_PENDING, BATCH_UNREADABLE):
-            return _settle(journal, batch, state, inclusion, detail, config), True
+            return _settle(journal, batch, state, inclusion, detail, config, gone_block=gone), True
         if clock() >= deadline:
             return _batch_receipt(batch, state, None, f"not final after {wait_seconds:.0f} s ({detail}): the next "
                                                     "pass settles it"), False
@@ -2179,6 +2267,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         strays = [dict(a) for a in on_chain
                   if str(a.get("real")) == config.collector_coldkey and str(a.get("call_hash")).lower() not in known]
         receipt["stray_announcements"] = strays
+        receipt["foreign_copies"] = []
         if strays:
             _stop(receipt, f"the payer holds {len(strays)} announcement(s) on the collector's coldkey at block "
                            f"{head} that this journal does not hold as open "
@@ -2209,6 +2298,24 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                     journal.withdraw(batch["batch_id"], reason=reason)
                     batch = journal.batch(batch["batch_id"])
                 status, why, executable = ANNOUNCEMENT_WITHDRAW, f"its announcement is to be removed: {reason}", None
+            copies = [] if status == ANNOUNCEMENT_GONE else announcement_copies(
+                batch, on_chain, collector_coldkey=config.collector_coldkey)
+            foreign = copies_not_made(batch, copies)
+            if foreign:
+                # The chain holds an announcement of this call that this journal did not make. One execution
+                # would consume only the copies past their delay, and any other could be executed again: every
+                # copy is removed now, whatever its age, and the batch is not announced again by itself.
+                reason = (f"its call stands announced {len(copies)} time(s) at finalized block {head}, in block(s) "
+                          f"{', '.join(map(str, copies))}, and this journal announced it once, in block "
+                          f"{batch.get('announced_block')}: block(s) {', '.join(map(str, foreign))} hold an "
+                          "announcement made with the payer's key outside this journal")
+                if not blind:       # a dry run marks its snapshot of the journal, never the file
+                    journal.withdraw(batch["batch_id"], reason=reason, suspend=reason)
+                    batch = journal.batch(batch["batch_id"])
+                status, why, executable = ANNOUNCEMENT_WITHDRAW, f"its announcement is to be removed: {reason}", None
+                receipt["foreign_copies"].append({"batch_id": batch["batch_id"], "call_hash": batch["call_hash"],
+                                                  "announced_block": batch.get("announced_block"),
+                                                  "standing_blocks": copies, "not_made_blocks": foreign})
             receipt["announced"].append({
                 "batch_id": batch["batch_id"], "status": status, "detail": why, "payer": batch.get("payer"),
                 "announcement": {**_announcement(batch), "executable_from_block": executable},
@@ -2216,6 +2323,28 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 # Whether the public index shows its announcement listed in time; None: the index was not read.
                 "published": published,
                 "transfers": list(batch["transfers"])})
+    if receipt.get("foreign_copies"):
+        named = ", ".join(f"batch {item['batch_id']} (call {item['call_hash']}, block(s) "
+                          f"{', '.join(map(str, item['not_made_blocks']))})" for item in receipt["foreign_copies"])
+        copied = (f"{len(receipt['foreign_copies'])} announced batch(es) stand on the chain in a block this "
+                  f"journal did not announce them in: {named}. Made with the payer's key outside this journal; an "
+                  "execution consumes only the copies past their delay, and any account could execute another "
+                  "again. "
+                  + ("This pass sends nothing: the collector's coldkey rejects the announcement "
+                     "(Proxy.reject_announcement), which takes every copy off the chain" if blind else
+                     "Every copy is removed now (Proxy.remove_announcement removes them all), and the batch's "
+                     "obligations are not announced again until a person settles it (reliquary ledger settle). "
+                     "If the removal fails, the collector's coldkey rejects the announcement "
+                     "(Proxy.reject_announcement)")
+                  + ". Nothing is executed or announced this pass")
+        # Said whatever stopped the pass first: this one is an alert of its own.
+        receipt["stopped"] = copied if receipt["stopped"] is None else f"{receipt['stopped']}. Also: {copied}"
+    # Batches removed beside an announcement this journal did not make: said by every pass until a person
+    # settles each. They stop nothing.
+    receipt["suspended_batches"] = [] if mismatch is not None else [
+        {"batch_id": b["batch_id"], "call_hash": b.get("call_hash"), "transfers": len(b["transfers"]),
+         "rao": sum(int(t["amount_rao"]) for t in b["transfers"]), "why": b.get("suspend"),
+         "gone_block": b.get("gone_block")} for b in journal.suspended()]
     receipt["unpublished_announcements"] = (None if published_announcements is None else sorted(
         item["batch_id"] for item in receipt["announced"] if not item["published"]))
 
@@ -2695,6 +2824,7 @@ __all__ = [
     "BATCH_PREPARED",
     "BATCH_REFUSED",
     "BATCH_SUBMITTED",
+    "BATCH_SUSPENDED",
     "BATCH_UNKNOWN",
     "BATCH_UNREADABLE",
     "BATCH_UNSENT",

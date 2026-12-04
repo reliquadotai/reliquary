@@ -648,6 +648,9 @@ def pay_auto_command(
         # Batches another account executed, which this pass settled from the chain.
         "executed_elsewhere": sorted(str(b.get("batch_id")) for b in receipt.get("recovered") or []
                                      if b.get("executed_by")),
+        # Batches removed beside an announcement the journal did not make: each holds its obligations until
+        # a person settles it.
+        "suspended_batches": sorted(str(b.get("batch_id")) for b in receipt.get("suspended_batches") or []),
         "receipt": str(path)})
     # One line a log reader can parse, last.
     typer.echo("pay-auto " + json.dumps(summary, sort_keys=True))
@@ -1374,7 +1377,11 @@ def settle_command(
 ) -> None:
     """Decide a batch that stopped the payer (foreign, unknown or mismatch), once the chain is read.
 
-    --landed marks its obligations paid; --not-landed makes them due again. There is no default."""
+    --landed marks its obligations paid; --not-landed makes them due again. There is no default.
+
+    Also a suspended batch, which stops no pass: its announcement was removed beside one the journal did
+    not make. --landed when the chain shows an execution of that call paid its transfers; --not-landed
+    otherwise, and the next pass announces them again."""
     from reliquary.ledger.payout import Journal, PayoutError
 
     if landed is None:
@@ -1579,6 +1586,11 @@ def render_payout(receipt) -> str:
                      + (f"observed at {seen['at_utc']}, block {seen['block']}, collector {seen['collector']}, "
                         f"payer {seen['payer'] or 'none'} (run {seen['run_id']})" if seen else "no observation read")
                      + (f"; nothing is announced: {watch['refusal']}" if watch.get("refusal") else ""))
+    for held in receipt.get("suspended_batches") or []:
+        lines.append(f"  suspended batch {held['batch_id']} ({held['transfers']} transfer(s), {alpha(held['rao'])} "
+                     f"alpha, call {held['call_hash']}): removed beside an announcement this journal did not make, "
+                     f"no copy left at block {held['gone_block']}. Its obligations are not announced again until "
+                     f"a person settles it (reliquary ledger settle {held['batch_id']} --landed or --not-landed)")
     for batch in receipt.get("announced", []):
         total = sum(int(t["amount_rao"]) for t in batch["transfers"])
         lines.append(f"  announced batch {batch['batch_id']} ({len(batch['transfers'])} transfer(s), {alpha(total)} "

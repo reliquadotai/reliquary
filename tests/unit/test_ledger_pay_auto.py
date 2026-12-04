@@ -106,7 +106,7 @@ def test_the_unattended_pass_is_a_delayed_execution_through_the_signing_service_
     assert summary == {"pass_day": "2026-12-06", "stopped": None, "confirmed_by": "rule", "planned_rao": 12 * 10**9,
                        "plan_digest": "0123456789abcdef", "paid_rao": 0, "batches": {"announced": 1},
                        "executed_elsewhere": [], "published": 1, "held_receipts": [], "announcements_rebuilt": [],
-                       "receipt": str(tmp_path / "receipts" / "pass.json")}
+                       "suspended_batches": [], "receipt": str(tmp_path / "receipts" / "pass.json")}
 
 
 def test_the_summary_names_the_receipts_still_held_after_the_pass(world):
@@ -160,6 +160,17 @@ def test_the_summary_names_the_batches_another_account_executed(world):
     assert result.exit_code == 0, result.output
     summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
     assert summary["executed_elsewhere"] == ["2026-12-05-aaaaaaaaaaaa"]
+
+
+def test_the_summary_names_the_batches_that_wait_on_a_person_after_a_copy_of_their_announcement(world):
+    _, state, tmp_path = world
+    state["receipt"] = receipt(suspended_batches=[
+        {"batch_id": "2026-12-05-cccccccccccc", "call_hash": "0x" + "ab" * 32, "transfers": 2, "rao": 5 * 10**9,
+         "why": "its call stands announced 2 time(s)", "gone_block": 9_700_000}])
+    result = run(tmp_path)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["suspended_batches"] == ["2026-12-05-cccccccccccc"]
 
 
 def test_a_pass_that_stopped_exits_3_after_publishing_what_it_wrote(world):
