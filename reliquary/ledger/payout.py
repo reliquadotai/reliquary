@@ -2300,6 +2300,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                                   elapsed=elapsed)
         timed = isinstance(github_at, (int, float)) and not isinstance(github_at, bool)
         receipt["watch"] = {"read_at": read_at, "github_at": github_at,
+                            "clock_skew_seconds": None if watch is None else watch.get("clock_skew_seconds"),
                             "source": None if watch is None else watch.get("source"),
                             "observation": None if watch is None else watch.get("observation"),
                             "error": None if watch is None else watch.get("error"),

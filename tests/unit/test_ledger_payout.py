@@ -209,7 +209,8 @@ def _watching(config, now=NOW, *, age=600.0, **said):
             "new_announcements": "allowed", "blocked_by": [],
             "verdict_steps": [["New announcements: allowed", "success"]]}
     seen.update(said)
-    return {"read_at": float(now), "github_at": float(now), "source": list(watch_proof.RUNS_URLS),
+    return {"read_at": float(now), "github_at": float(now), "clock_skew_seconds": 0.0,
+            "source": list(watch_proof.RUNS_URLS),
             "observation": seen, "error": None}
 
 
@@ -4837,9 +4838,13 @@ _UNWATCHED = {
                                      "does not read: step 'New announcements' (skipped)"),
     "no clock of GitHub's": (lambda config: {**_watching(config), "github_at": None},
                              "were read with no Date from GitHub: the age of its observation is not known"),
-    "a clock far from GitHub's": (lambda config: {**_watching(config), "github_at": NOW + 301},
-                                  "differ by 301 s, more than 300 s: one of the two clocks is wrong"),
-    "three hours old for GitHub": (lambda config: {**_watching(config, age=3 * 3600.0 - 100), "github_at": NOW + 200},
+    "a clock far from GitHub's": (lambda config: {**_watching(config), "clock_skew_seconds": -301.0},
+                                  "was 301 s behind this host's when it answered, more than 300 s: one of the two "
+                                  "clocks is wrong"),
+    "clocks that were not compared": (lambda config: {**_watching(config), "clock_skew_seconds": None},
+                                      "was not compared with this host's"),
+    "three hours old for GitHub": (lambda config: {**_watching(config, age=3 * 3600.0 - 100), "github_at": NOW + 200,
+                                                   "clock_skew_seconds": 200.0},
                                    "3.03 hours ago, not less than 3 hours"),
 }
 
@@ -4851,7 +4856,8 @@ def test_a_pass_under_a_watch_that_watches_announces_and_its_receipt_keeps_what_
     watch = _watching(config, age=3 * 3600.0 - 1)             # less than three hours, by a second
     receipt = _delay_pass(obligations, payer_journal, chain, config=config, watch=watch)
     assert receipt["stopped"] is None and _sent(chain) == [("announce", 0)]
-    assert receipt["watch"] == {"read_at": NOW, "github_at": NOW, "source": list(watch_proof.RUNS_URLS),
+    assert receipt["watch"] == {"read_at": NOW, "github_at": NOW, "clock_skew_seconds": 0.0,
+                                "source": list(watch_proof.RUNS_URLS),
                                 "observation": watch["observation"], "error": None, "max_age_seconds": 3 * 3600,
                                 "elapsed_seconds": 0.0, "judged_at": NOW, "refusal": None}
     from reliquary.ledger.cli import render_payout
