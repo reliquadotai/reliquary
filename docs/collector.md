@@ -58,7 +58,7 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 
 ## Why two days
 
-- **The check finishes after the work.** A period owes nothing until it is settled, and it is settled once its audit is. Two days leave the audit time to finish before the obligations become due, so that a day's work is paid once and in full. Work settled later is announced at the first pass after it settles.
+- **The check finishes after the work.** A period owes nothing until it is settled, and it is settled once its audit is. Two days leave the audit time to finish before the obligations become due, so that a day's work is paid once and in full. Work settled after its original due time becomes due at the next 12:00 UTC and can be announced by a subsequent pass.
 - **A charge can only be taken from pay not yet sent.** A contract charges a lease that was taken and not delivered. The two unpaid days are the pay such a charge can be taken from. No charge is netted yet: today the payer holds the obligations of a contract order until its debts are reconciled ([`mining-orders.md`](mining-orders.md), "Debts in the period archives").
 - **Amounts are public before they move.** At a pass of D+2 the payer announces each batch on chain, by the hash of its call, and the receipt of that pass, once published, lists every transfer of the batch. The transfer executes at a pass of D+3, at least 7,200 blocks later. In between, anyone can read both, and the collector's coldkey can reject the announcement. The payer's key alone moves nothing without a day's notice on chain.
 
