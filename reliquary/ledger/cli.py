@@ -400,6 +400,11 @@ def pay_command(
     wallet_name: str = typer.Option(None, "--wallet-name", help="with --execute: the wallet that signs (the "
                                                                 "collector's, or with --payer the payer's)"),
     wallet_path: str = typer.Option(None, "--wallet-path", help="with --execute: where the wallet lives"),
+    signing_service: bool = typer.Option(False, "--signing-service",
+                                         help="with --execute, --payer and --payer-delay: the payer's key is in "
+                                              "the signing service (RELIQUARY_SIGNER_URL, _CA, _CERT and _KEY), "
+                                              "not in a wallet here. It signs announced batches only, within "
+                                              "its own ceilings"),
     wait_seconds: float = typer.Option(600.0, "--wait-seconds", help="how long to wait for a batch to be final"),
 ) -> None:
     """Pay the obligations due at a pass from the collector's stake (transfer_stake), each once.
@@ -448,9 +453,14 @@ def pay_command(
                                      "--announce-lead-hours are for a dry run")
         if assume_collector:
             raise typer.BadParameter("--assume-collector is for a dry run only")
-        if not wallet_name:
+        if signing_service and (payer is None or payer_delay <= 0 or wallet_name):
+            raise typer.BadParameter("--signing-service signs for a payer with a delay (--payer and --payer-delay), "
+                                     "and replaces --wallet-name")
+        if not wallet_name and not signing_service:
             raise typer.BadParameter("--execute needs --wallet-name (the collector's coldkey signs, or with "
-                                     "--payer the payer's)")
+                                     "--payer the payer's), or --signing-service")
+    elif signing_service:
+        raise typer.BadParameter("--signing-service goes with --execute")
     if payer is not None and payer in (collector_coldkey, collector_hotkey):
         raise typer.BadParameter("--payer is an account other than the collector's: leave it out when the "
                                  "collector's coldkey signs")
@@ -480,7 +490,7 @@ def pay_command(
         reserve_rao=math.floor(reserve * RAO_PER_ALPHA),
         min_transfer_rao=None if min_transfer is None else math.floor(min_transfer * RAO_PER_ALPHA),
         assume_collector=assume_collector, execute=execute, wallet_name=wallet_name, wallet_path=wallet_path,
-        wait_seconds=wait_seconds))
+        wait_seconds=wait_seconds, signing_service=signing_service))
     typer.echo(render_payout(receipt))
     typer.echo(f"receipt: {path}")
     if receipt.get("stopped"):
@@ -494,7 +504,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                          wallet_name: str | None, wallet_path: str | None, wait_seconds: float,
                          confirm_rao: int | None = None, confirm_plan: str | None = None,
                          as_of_supplied: bool = False, payer: str | None = None, payer_delay: int = 0,
-                         announce_lead_seconds: float = 0.0):
+                         announce_lead_seconds: float = 0.0, signing_service: bool = False):
     """Build the ledger (read-only), then run one pass; returns (receipt, receipt path).
 
     Collector-rail tasks are read whole (what is still owed never leaves view); other tasks over the last
@@ -538,9 +548,15 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                               collector_hotkey=collector_hotkey, payer=payer)
         journal = Journal(journal_path, read_only=not execute)
         unpublished = await unpublished_paid_batches(receipts, strict=execute)
-        signer = (_wallet_signer(subtensor, wallet_name=wallet_name, wallet_path=wallet_path, netuid=netuid,
-                                 collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
-                                 payer=payer) if execute else None)
+        if not execute:
+            signer = None
+        elif signing_service:
+            signer = _remote_signer(subtensor, netuid=netuid, collector_coldkey=collector_coldkey,
+                                    collector_hotkey=collector_hotkey, payer=payer)
+        else:
+            signer = _wallet_signer(subtensor, wallet_name=wallet_name, wallet_path=wallet_path, netuid=netuid,
+                                    collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
+                                    payer=payer)
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
                                      collector_tasks=rails, contract_tasks=contract_tasks,
@@ -1267,6 +1283,20 @@ def _wallet_signer(subtensor, *, wallet_name: str, wallet_path: str | None, netu
                                  "of the account --payer names")
     return ProxySigner(subtensor, wallet, netuid=netuid, collector_coldkey=collector_coldkey,
                        collector_hotkey=collector_hotkey)
+
+
+def _remote_signer(subtensor, *, netuid: int, collector_coldkey: str, collector_hotkey: str, payer: str):
+    """The signer of an execution whose payer's key is in the signing service: this machine holds the client
+    certificate of that service, and no key that moves stake."""
+    from reliquary.ledger.payout_remote import RemotePayerSigner
+    from reliquary.signer.payout_client import PayoutSignerClient
+
+    try:
+        client = PayoutSignerClient.from_environment(expected_payer=payer)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise typer.BadParameter(f"--signing-service: {exc}") from exc
+    return RemotePayerSigner(subtensor, client, payer=payer, netuid=netuid, collector_coldkey=collector_coldkey,
+                             collector_hotkey=collector_hotkey)
 
 
 def _with_first_seen(item, first_seen: dict[str, float]):

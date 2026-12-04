@@ -400,6 +400,76 @@ class GammaLinkSignResponse(CheckpointSignResponse):
     """``signature_hex``: the hotkey's signature of the message's UTF-8 bytes."""
 
 
+# The ledger's MAX_BATCH_SIZE: a batch_all of more transfer_stake calls exceeds the runtime's
+# per-extrinsic weight.
+MAX_PAYOUT_TRANSFERS = 28
+# A payer's signature is mortal: valid for at most this many blocks from its era's first one.
+MAX_PAYOUT_ERA_PERIOD = 256
+_SS58_ADDRESS = r"^[1-9A-HJ-NP-Za-km-z]{46,50}$"
+_HASH32 = r"^0x[0-9a-f]{64}$"
+
+
+class PayoutTransfer(_StrictModel):
+    """Alpha moved from the collector's stake to one coldkey, in alpha-rao."""
+
+    coldkey: str = Field(pattern=_SS58_ADDRESS)
+    amount_rao: int = Field(gt=0, le=2**64 - 1)
+
+
+class PayoutSignRequest(_StrictModel):
+    """One signature of the payer, for a batch of transfers from the collector's stake.
+
+    ``announce`` and ``execute`` carry the batch's transfers, from which the service composes
+    the call itself; ``call_hash`` is the hash the client computed of that call, and the two
+    must agree. ``withdraw`` names the hash alone. No request carries call bytes.
+    """
+
+    protocol_version: Literal[1] = SIGNER_PROTOCOL_VERSION
+    operation_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    netuid: int = Field(ge=0, le=65535)
+    action: Literal["announce", "execute", "withdraw"]
+    call_hash: str = Field(pattern=_HASH32)
+    transfers: list[PayoutTransfer] = Field(default_factory=list, max_length=MAX_PAYOUT_TRANSFERS)
+    nonce: int = Field(ge=0, le=2**32 - 1)
+    era_block: int = Field(ge=1, le=2**32 - 1)
+    era_period: int = Field(ge=4, le=MAX_PAYOUT_ERA_PERIOD)
+
+    @model_validator(mode="after")
+    def validate_batch(self) -> "PayoutSignRequest":
+        if (self.action == "withdraw") == bool(self.transfers):
+            raise ValueError("announce and execute carry the transfers; withdraw carries none")
+        if self.era_period & (self.era_period - 1):
+            raise ValueError("era_period must be a power of two")
+        if self.operation_id != payout_operation_id(
+            netuid=self.netuid,
+            action=self.action,
+            call_hash=self.call_hash,
+            transfers=[(t.coldkey, t.amount_rao) for t in self.transfers],
+            nonce=self.nonce,
+            era_block=self.era_block,
+            era_period=self.era_period,
+        ):
+            raise ValueError("operation_id does not bind this payout signature")
+        return self
+
+
+class PayoutSignResponse(_StrictModel):
+    """``signature_hex``: the payer's signature of the extrinsic whose hash is ``extrinsic_hash``.
+
+    The client rebuilds that extrinsic from its own composition of the call and this signature,
+    and sends it only when the hash is the same.
+    """
+
+    protocol_version: Literal[1] = SIGNER_PROTOCOL_VERSION
+    operation_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    payer: str = Field(pattern=_SS58_ADDRESS)
+    action: Literal["announce", "execute", "withdraw"]
+    call_hash: str = Field(pattern=_HASH32)
+    extrinsic_hash: str = Field(pattern=_HASH32)
+    signature_hex: str = Field(pattern=r"^[0-9a-f]{128}$")
+    cached: bool = False
+
+
 class SignerHealth(_StrictModel):
     protocol_version: Literal[1] = SIGNER_PROTOCOL_VERSION
     status: Literal["ok"] = "ok"
@@ -466,4 +536,29 @@ def rl_observation_operation_id(*, netuid: int, document: dict) -> str:
     return operation_id(
         "rl-observation-sign",
         {"document_sha256": rl_observation_digest(document), "netuid": int(netuid)},
+    )
+
+
+def payout_operation_id(
+    *,
+    netuid: int,
+    action: str,
+    call_hash: str,
+    transfers: list[tuple[str, int]],
+    nonce: int,
+    era_block: int,
+    era_period: int,
+) -> str:
+    """Binds everything a payer's signature covers: a new nonce or era is a new operation."""
+    return operation_id(
+        "payout-sign",
+        {
+            "action": str(action),
+            "call_hash": str(call_hash),
+            "era_block": int(era_block),
+            "era_period": int(era_period),
+            "netuid": int(netuid),
+            "nonce": int(nonce),
+            "transfers": [[str(coldkey), int(amount)] for coldkey, amount in transfers],
+        },
     )
