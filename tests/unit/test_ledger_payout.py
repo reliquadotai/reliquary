@@ -4137,6 +4137,51 @@ def test_a_head_read_at_600_blocks_then_at_599_proves_nothing_and_both_heights_a
     assert asyncio.run(rc.published_announcements()) == {younger}
 
 
+def _in_order(tmp_path, journal, chain, order):
+    """The receipts rebuilt for the two announcements of ``_two_announced`` while both are young, named so that
+    a call publishes them in ``order`` ("older" then "younger", or the reverse): (their paths in that order,
+    the older announcement's key, the younger one's)."""
+    from reliquary.ledger import receipts as rc
+
+    _, _, (_, older), (_, younger) = _two_announced(journal, chain)
+    chain.head = older[1] + 5
+    folder = tmp_path / "ordered"
+    folder.mkdir()
+    for path in po.rebuild_announcement_receipts(journal, tmp_path / "r", published=set(), head=chain.head):
+        (announced,) = rc.announced_batches(json.loads(path.read_text()))
+        age = "older" if announced["announced_block"] == older[1] else "younger"
+        (folder / f"{order.index(age)}-{age}.json").write_bytes(path.read_bytes())
+    paths = sorted(folder.glob("*.json"))
+    assert [path.name for path in paths] == [f"{at}-{age}.json" for at, age in enumerate(order)]
+    return paths, older, younger
+
+
+def test_the_highest_head_read_in_the_call_is_the_one_a_proof_is_held_to_not_the_first(tmp_path, monkeypatch,
+                                                                                       payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    paths, older, younger = _in_order(tmp_path, payer_journal, chain, ("older", "younger"))
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+    # Three reads: 10 blocks after the older announcement before the first receipt is written, 600 blocks after
+    # it before the second, and 599 for the proofs.
+    chain.head = older[1] + 10
+    heads = iter([older[1] + 600, older[1] + 599])
+
+    def moved(stored):
+        if stored != rc.INDEX_KEY:
+            chain.head = next(heads)
+
+    bucket.after_put = moved
+    results = asyncio.run(rc.publish(paths, execute=True, view=view))
+    # The head read for the proofs is above the first one read and below the highest: it proves nothing.
+    assert [(r["action"], r["proof"]) for r in results] == [("written", "missing")] * 2
+    assert [r["detail"] for r in results] == [_went_back(older[1] + 599, older[1] + 600)] * 2
+    assert {line["listed_block"] for lines in _proofs(bucket).values() for line in lines} == {None}
+    assert asyncio.run(rc.published_announcements()) == set() and len(view.calls) == 3
+
+
 @pytest.mark.parametrize(("moved", "proof"), [(-1, "missing"), (0, "in_time"), (1, "in_time")])
 def test_a_proof_is_written_at_a_head_not_below_the_highest_one_read_in_the_call(tmp_path, monkeypatch,
                                                                                   payer_journal, moved, proof):
