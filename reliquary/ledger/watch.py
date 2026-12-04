@@ -60,7 +60,9 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from reliquary.ledger.payout import BATCH_ANNOUNCED, PAID, PAYER_DELAY_BLOCKS, PAYER_PROXY_TYPE
+from reliquary.ledger.payout import (
+    BATCH_ANNOUNCED, BATCH_FAILED, BATCH_REFUSED, BATCH_SUBMITTED, BATCH_UNSENT, BATCH_WITHDRAWING, BATCH_WITHDRAWN,
+    PAID, PAYER_DELAY_BLOCKS, PAYER_PROXY_TYPE, STAGE_ANNOUNCE)
 from reliquary.ledger.plan_check import (
     LATE_SECONDS, Plan, check_batch, late, named_obligations, redact)
 from reliquary.ledger.receipts import receipt_batches
@@ -156,23 +158,104 @@ def published_announcements(receipts: Mapping[str, Mapping]) -> dict[str, list[d
     return found
 
 
+def _listed(value) -> list:
+    """A receipt's list as written; anything else as one item, so a malformed field is compared, never iterated."""
+    if value is None:
+        return []
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
 def _says(batch: Mapping) -> tuple:
     """What a published batch says it pays, transfer by transfer, with the obligations each names: two receipts that
     say the same make one claim, whatever state each shows it in."""
     return tuple((repr(t.get("coldkey")), repr(t.get("amount_rao")),
-                  tuple(sorted(str(o) for o in t.get("obligation_ids") or [])))
-                 if isinstance(t, Mapping) else repr(t) for t in batch.get("transfers") or [])
+                  tuple(sorted(str(o) for o in _listed(t.get("obligation_ids")))))
+                 if isinstance(t, Mapping) else repr(t) for t in _listed(batch.get("transfers")))
 
 
-def published_claims(published: Mapping[str, Sequence[Mapping]]) -> dict[tuple[str, object], dict[tuple, dict]]:
-    """Every announcement the receipts publish, by its call hash and block, with each distinct claim on it once
-    (``_says``): standing, withdrawn or executed, a receipt that says the same as another is the same claim."""
-    found: dict[tuple[str, object], dict[tuple, dict]] = {}
-    for call_hash, batches in published.items():
-        for batch in batches:
-            block = (batch.get("announcement") or {}).get("announced_block")
-            found.setdefault((call_hash, block), {}).setdefault(_says(batch), batch)
+def _names(batch: Mapping) -> set[str]:
+    """The obligations a published batch's transfers name, whatever their form."""
+    return {str(o) for t in _listed(batch.get("transfers")) if isinstance(t, Mapping)
+            for o in _listed(t.get("obligation_ids"))}
+
+
+# The sections of a receipt that show a batch's announcement: the batches it lists, and the announcements its pass
+# found standing (``announced``).
+RECEIPT_SECTIONS = ("unreported", "recovered", "batches", "announced")
+# States a batch with an announcement reaches only once that announcement landed (``payout``): standing, being
+# executed or removed, executed (paid or reverted), removed, or kept after an execution refused or never sent.
+LANDED_STATES = (BATCH_ANNOUNCED, BATCH_SUBMITTED, BATCH_WITHDRAWING, BATCH_WITHDRAWN, BATCH_FAILED, BATCH_REFUSED,
+                 BATCH_UNSENT, *PAID)
+
+
+def published_entries(receipts: Mapping[str, Mapping]) -> dict[str, list[dict]]:
+    """Every entry that shows an announced call, by its call hash (lower-case), in every section of every receipt,
+    ``announced`` included, each as written, with its receipt's key and section: nothing is merged by batch id, so two
+    entries of one batch that say different things are both read."""
+    found: dict[str, list[dict]] = {}
+    for key, receipt in receipts.items():
+        if not isinstance(receipt, Mapping):
+            continue
+        for section in RECEIPT_SECTIONS:
+            for entry in _listed(receipt.get(section)):
+                announcement = entry.get("announcement") if isinstance(entry, Mapping) else None
+                call_hash = announcement.get("call_hash") if isinstance(announcement, Mapping) else None
+                if isinstance(call_hash, str) and call_hash.startswith("0x"):
+                    found.setdefault(call_hash.lower(), []).append({**entry, "_receipt": key, "_section": section})
     return found
+
+
+def _placed(batch: Mapping) -> int | None:
+    """The block a published batch places its announcement in, a whole number; None when it names none, or one that
+    is not a whole number (``published_claims`` says it)."""
+    block = (batch.get("announcement") or {}).get("announced_block")
+    return block if isinstance(block, int) and not isinstance(block, bool) else None
+
+
+def _landed(entry: Mapping) -> bool:
+    """Whether a published entry says its announcement landed: listed among the announcements its pass found standing,
+    in a state only a landed announcement leads to, or with the block it left the chain, the block it is executable
+    from, or a landed announcing extrinsic."""
+    if entry.get("_section") == "announced" or entry.get("state") in LANDED_STATES:
+        return True
+    announcement = entry.get("announcement") or {}
+    return (announcement.get("gone_block") is not None or announcement.get("executable_from_block") is not None
+            or any(isinstance(e, Mapping) and e.get("stage") == STAGE_ANNOUNCE and e.get("outcome") == "landed"
+                   for e in _listed(announcement.get("extrinsics"))))
+
+
+def published_claims(entries: Mapping[str, Sequence[Mapping]]) -> tuple[dict[tuple[str, int], dict[tuple, dict]],
+                                                                         list[str]]:
+    """Every announcement the receipts publish, by its call hash and the block they place it in, with each distinct
+    claim on it once (``_says``): standing, withdrawn or executed, a receipt that says the same as another is the same
+    claim; one call announced in two blocks is two announcements. Then what is wrong with the blocks they name: one
+    that is not a whole number, or none where the entry says its announcement landed. Those entries are not grouped;
+    neither is one whose announcement did not land, which names none."""
+    found: dict[tuple[str, int], dict[tuple, dict]] = {}
+    problems: list[str] = []
+    for call_hash, listed in entries.items():
+        for entry in listed:
+            block = (entry.get("announcement") or {}).get("announced_block")
+            where = (f"announcement {call_hash}, batch {entry.get('batch_id')} in {entry['_section']} of "
+                     f"{entry['_receipt']}")
+            if block is None:
+                if _landed(entry):
+                    problems.append(f"{where}: it names no block, though its receipt shows the announcement landed "
+                                    f"({entry.get('state') or entry['_section']}): where it was announced is not said")
+                continue
+            if _placed(entry) is None:
+                problems.append(f"{where}: its receipt places it at block {block!r}, not a whole number: where it was "
+                                "announced is not said")
+                continue
+            found.setdefault((call_hash, block), {}).setdefault(_says(entry), entry)
+    return found, problems
+
+
+def _reconciled(batches: Sequence[Mapping], height: int) -> tuple[list, list]:
+    """Of a standing announcement's published batches, those placed in its block, and those reconciled: the same, or
+    the last published when none is (``check`` says it once the grace is over)."""
+    same_block = [b for b in batches if _placed(b) == height]
+    return same_block, same_block or list(batches[-1:])
 
 
 def _transfers(batch: Mapping) -> list[tuple[str, int]] | None:
@@ -247,26 +330,37 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
             copies.setdefault(str(announcement.get("call_hash") or "").lower(), []).append(
                 int(announcement.get("height") or 0))
     # What the standing batches name, each by its call: an obligation named by two is paid twice.
-    standing = {str(a.get("call_hash") or "").lower() for a in announcements if a.get("real") == collector_coldkey}
     named: dict[str, set[str]] = {}
+    for announcement in announcements:
+        if announcement.get("real") == collector_coldkey:
+            call_hash = str(announcement.get("call_hash") or "").lower()
+            for batch in _reconciled((published or {}).get(call_hash) or [], int(announcement.get("height") or 0))[1]:
+                for oid in named_obligations(batch):
+                    named.setdefault(oid, set()).add(call_hash)
+    # What covers a debt: a claim of a standing announcement placed in its block on the chain that bore out every
+    # check below, and is not contested (``contested`` is taken out of it). A receipt that places the call elsewhere,
+    # or nowhere, covers nothing.
+    covering: set[str] = set()
     # Receipts that publish different claims on one announcement, whether it still stands, was withdrawn or was
-    # executed: one execution pays one call, so neither says what was paid. Blocking until a receipt is corrected, at
-    # every pass; none of the obligations they name counts as covered or paid when what is owed is checked (a standing
-    # batch that names one an execution paid is still said to pay it again).
+    # executed: one execution pays one call, so neither says what was paid. Every entry of every section is read, the
+    # announcements a pass found standing included, before any is merged by batch id. Blocking until a receipt is
+    # corrected, at every pass; none of the obligations they name counts as covered or paid when what is owed is
+    # checked (a standing batch that names one an execution paid is still said to pay it again). An entry whose block
+    # is not a whole number, or that names none though it says its announcement landed, is a receipt problem itself.
+    claims_at, problems = published_claims(published_entries(receipts or {}))
+    for text in problems:
+        watch.alert(text, RECEIPTS)
     contested: set[str] = set()
-    for (call_hash, block), claims in sorted(published_claims(published or {}).items(), key=str):
+    for (call_hash, block), claims in sorted(claims_at.items(), key=str):
         if len(claims) > 1:
-            disputed = {oid for batch in claims.values() for oid in named_obligations(batch)}
+            disputed = {oid for batch in claims.values() for oid in _names(batch)}
             contested |= disputed
-            shown = "; ".join(f"batch {b.get('batch_id')} of {b['_receipt']}" for b in claims.values())
+            shown = "; ".join(f"batch {b.get('batch_id')} in {b['_section']} of {b['_receipt']}"
+                              for b in claims.values())
             watch.alert(f"announcement {call_hash} (block {block}): its receipts publish {len(claims)} different sets "
                         f"of transfers and obligations for it ({shown}). One execution pays one call: none of the "
                         f"{len(disputed)} obligation(s) they name counts as covered or paid until a receipt is "
                         "corrected", RECEIPTS)
-    for call_hash in standing:
-        for batch in (published or {}).get(call_hash) or []:
-            for oid in named_obligations(batch):
-                named.setdefault(oid, set()).add(call_hash)
     for call_hash, heights in copies.items():
         if len(heights) > 1:
             blocks = len(set(heights))
@@ -305,27 +399,35 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
                     f"block {height + min_delay}: until then the collector's coldkey can reject it "
                     "(Proxy.reject_announcement) or remove the payer's proxy", UNKNOWN_ANNOUNCEMENT)
             continue
-        same_block = [b for b in batches if (b.get("announcement") or {}).get("announced_block") == height]
+        same_block, chosen = _reconciled(batches, height)
         if not same_block and age >= grace_blocks:
             batch = batches[-1]
-            blocks = sorted({(b.get("announcement") or {}).get("announced_block") for b in batches}, key=str)
+            blocks: list = []
+            for b in batches:
+                # Compared, never hashed: a receipt may place it at a list.
+                placed_at = (b.get("announcement") or {}).get("announced_block")
+                if placed_at not in blocks:
+                    blocks.append(placed_at)
+            blocks.sort(key=str)
             watch.alert(f"{name}, batch {batch.get('batch_id')} of {batch['_receipt']}: the receipts publish this call "
                         f"as announced at block(s) {blocks}, not at {height}: an announcement of it no receipt names",
                         UNKNOWN_ANNOUNCEMENT)
         # Every distinct claim of this announcement's receipts is reconciled (two that differ were said above).
         claims: dict[tuple, dict] = {}
-        for batch in same_block or batches[-1:]:
+        for batch in chosen:
             claims.setdefault(_says(batch), batch)
         delay, opened, late_said = proxy_delay, None, False
         for batch in claims.values():
             label = f"{name}, batch {batch.get('batch_id')} of {batch['_receipt']}"
             # Reconciled while it stands, whatever its receipt says: a receipt that says paid is the payer's word, and
             # an execution would have removed the announcement.
+            bore_out = True
             if plan is not None:
                 elsewhere = {oid: f"the batch announced as {other}" for oid, calls in named.items()
                              for other in sorted(calls) if other != call_hash}
                 for problem in check_batch(batch.get("transfers") or [], plan=plan, announced_block=height,
                                            collector_coldkey=collector_coldkey, paid=plan.paid, elsewhere=elsewhere):
+                    bore_out = False
                     watch.alert(f"{label}: {problem}. Reject it from the collector's coldkey before block "
                                 f"{height + delay}", RECONCILIATION)
             transfers = _transfers(batch)
@@ -346,6 +448,8 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
                 continue
             # One call, open once: every claim that composes to it names the same transfers.
             opened = sum(amount for _, amount in transfers)
+            if bore_out and same_block:
+                covering |= named_obligations(batch)
             if batch.get("state") in PAID:
                 watch.notes.append(f"{label}: shown paid, and its announcement still stands: reconciled as standing")
             if head >= height + delay + late_blocks:
@@ -358,7 +462,7 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
                 watch.notes.append(f"{label}: published as {batch.get('state')!r}")
         watch.open_rao += opened or 0
     if plan is not None and receipts is not None:
-        late_alerts, late_notes = late(plan, covered=(set(plan.paid) | set(named)) - contested,
+        late_alerts, late_notes = late(plan, covered=(set(plan.paid) | covering) - contested,
                                        late_seconds=late_seconds)
         # The paid batches' reconciliation blocks; a debt late alone does not: the pass may announce what settles it.
         for text in plan.alerts:

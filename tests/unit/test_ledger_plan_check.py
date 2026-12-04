@@ -1292,3 +1292,211 @@ def test_receipts_that_disagree_on_an_announcement_gone_from_the_chain_still_blo
         batch["announcement"]["announced_block"] += 1
     result = case.watch(receipts={**receipts, again: elsewhere}, late_seconds=0)
     assert not [text for text in result.alerts if "different sets of transfers and obligations" in text], result.alerts
+
+
+STATES = ["standing", "executed", "withdrawn"]
+
+
+def _in_state(case, journal, after):
+    """The case's receipts, and its batch, once its announcement still stands, was executed or was withdrawn."""
+    if after == "executed":
+        receipts, done = case.execute(journal)
+        return copy.deepcopy(receipts), done
+    if after == "withdrawn":
+        case.chain.announcements, case.chain.head = [], case.chain.head + w.GRACE_BLOCKS
+    return copy.deepcopy(case.receipts), case.batch
+
+
+def _swapped(batch):
+    first, second = batch["transfers"][:2]
+    first["obligation_ids"], second["obligation_ids"] = second["obligation_ids"], first["obligation_ids"]
+    return batch
+
+
+def _not_landed(batch):
+    """A batch whose announcement was refused: it names no block, legitimately."""
+    batch["state"] = po.BATCH_BLOCKED
+    batch["announcement"].update(announced_block=None, executable_from_block=None, gone_block=None, extrinsics=[])
+    return batch
+
+
+@pytest.mark.parametrize("after", STATES)
+@pytest.mark.parametrize("placed", ["absent", None, "text", "list", True, 1.5])
+def test_a_receipt_that_says_its_announcement_landed_must_place_it_at_a_whole_block(payer_journal, after, placed):
+    # Validated before receipts are compared: a block that is not a whole number (text, a list, a boolean, a
+    # fraction), or none where the receipt says its announcement landed, is a receipt problem, and the report goes on.
+    # The watch once said "allowed" with no alert for a copy with no block or a block in text, and raised on a list.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts, _ = _in_state(case, payer_journal, after)
+    assert case.watch(receipts=receipts).verdict() == "allowed"
+    copy_key = key.replace("announce.json", "announce-copy.json")
+    said = ("names no block, though its receipt shows the announcement landed" if placed in ("absent", None)
+            else "not a whole number")
+    for swap in (False, True):
+        copied = copy.deepcopy(receipts[key])
+        copied["as_of"] += 60
+        for batch in copied["batches"]:
+            announcement = batch["announcement"]
+            if placed == "absent":
+                del announcement["announced_block"]
+            else:
+                block = announcement["announced_block"]
+                announcement["announced_block"] = {"text": str(block), "list": [block]}.get(placed, placed)
+            if swap:
+                _swapped(batch)
+        result = case.watch(receipts={**receipts, copy_key: copied})
+        assert result.verdict() == "blocked (receipts)", (swap, result.alerts)
+        assert copy_key in _one(result.alerts, said)
+
+
+@pytest.mark.parametrize("signal", ["state", "gone block", "executable from", "landed extrinsic", "announced"])
+def test_an_entry_that_says_its_announcement_landed_must_name_its_block(payer_journal, signal):
+    # Each way a receipt says an announcement landed, alone, with no block named: a receipt problem.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    copied = copy.deepcopy(case.receipts[key])
+    copied["as_of"] += 60
+    (batch,) = copied["batches"]
+    announcement = _not_landed(batch)["announcement"]
+    if signal == "state":
+        batch["state"] = po.BATCH_ANNOUNCED
+    elif signal == "gone block":
+        announcement["gone_block"] = case.head
+    elif signal == "executable from":
+        announcement["executable_from_block"] = case.head
+    elif signal == "landed extrinsic":
+        announcement["extrinsics"] = [{"stage": po.STAGE_ANNOUNCE, "outcome": "landed", "nonce": 0,
+                                       "extrinsic_hash": "0x01", "block_number": case.head, "fee_tao_rao": 0,
+                                       "detail": ""}]
+    else:
+        copied["batches"] = []
+        copied["announced"] = [{"batch_id": batch["batch_id"], "status": po.ANNOUNCEMENT_WAITING, "detail": "",
+                                "payer": batch.get("payer"), "announcement": announcement, "blocks_left": None,
+                                "published": True, "transfers": batch["transfers"]}]
+    copy_key = key.replace("announce.json", "announce-copy.json")
+    result = case.watch(receipts={**case.receipts, copy_key: copied})
+    assert result.verdict() == "blocked (receipts)", result.alerts
+    assert copy_key in _one(result.alerts, "names no block, though its receipt shows the announcement landed")
+
+
+@pytest.mark.parametrize("after", STATES)
+def test_a_receipt_whose_announcement_did_not_land_is_not_compared_and_says_nothing(payer_journal, after):
+    # A batch whose announcement was refused names no block, legitimately: it stays out of the comparison, whatever
+    # obligations it names.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts, _ = _in_state(case, payer_journal, after)
+    refused = copy.deepcopy(receipts[key])
+    refused["as_of"] += 60
+    for batch in refused["batches"]:
+        _swapped(_not_landed(batch))
+    refused_key = key.replace("announce.json", "announce-refused.json")
+    result = case.watch(receipts={**receipts, refused_key: refused})
+    assert result.verdict() == "allowed", result.alerts
+    assert not [a for a in result.alerts if refused_key in a], result.alerts
+
+
+@pytest.mark.parametrize("after", STATES)
+@pytest.mark.parametrize("section", ["batches", "announced"])
+def test_one_receipt_that_says_two_things_of_one_announcement_blocks(payer_journal, after, section):
+    # Within one receipt: the batch listed twice under one batch id, or among the announcements its pass found
+    # standing (``announced``), with other obligations. Every entry is read before any is merged by batch id; the
+    # watch once said "allowed" for both.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts, _ = _in_state(case, payer_journal, after)
+    (batch,) = receipts[key]["batches"]
+    if section == "batches":
+        receipts[key]["batches"].append(_swapped(copy.deepcopy(batch)))
+    else:
+        receipts[key]["announced"] = [{"batch_id": batch["batch_id"], "status": po.ANNOUNCEMENT_WAITING,
+                                       "detail": "", "payer": batch.get("payer"),
+                                       "announcement": copy.deepcopy(batch["announcement"]), "blocks_left": 0,
+                                       "published": True, "transfers": copy.deepcopy(batch["transfers"])}]
+        # Saying the same as the batch: one claim, nothing said.
+        assert case.watch(receipts=receipts).verdict() == "allowed"
+        _swapped(receipts[key]["announced"][0])
+    result = case.watch(receipts=receipts)
+    assert result.verdict() == "blocked (receipts)", result.alerts
+    assert f"in {section} of {key}" in _one(result.alerts, "different sets of transfers and obligations")
+
+
+@pytest.mark.parametrize("after", STATES)
+def test_receipts_that_differ_only_in_an_amount_are_two_claims(payer_journal, after):
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts, _ = _in_state(case, payer_journal, after)
+    other = copy.deepcopy(receipts[key])
+    other["as_of"] += 60
+    other["batches"][0]["transfers"][0]["amount_rao"] += 1
+    result = case.watch(receipts={**receipts, key.replace("announce.json", "announce-other.json"): other})
+    assert "receipts" in result.verdict(), result.alerts
+    _one(result.alerts, "different sets of transfers and obligations")
+
+
+def test_a_standing_batch_the_plan_does_not_bear_out_covers_nothing(payer_journal):
+    # Placed in its announcement's block and not contested, but the plan does not bear it out (a hotkey changed
+    # owner): what it names stays owed.
+    case = Case(payer_journal)
+    case.chain.owners["5A"] = "5ColdElse"
+    result = case.watch(late_seconds=0)
+    assert result.verdict() == "blocked (reconciliation)", result.alerts
+    assert all(any(oid in a and "owed and in no batch" in a for a in result.alerts) for oid in case.ids), result.alerts
+
+
+def test_a_standing_announcement_no_receipt_places_in_its_block_is_covered_by_none(payer_journal):
+    # Its only receipt places it one block later: reconciled all the same, and said once the grace is over, but it
+    # covers nothing, so what it names stays owed.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts = copy.deepcopy(case.receipts)
+    for batch in receipts[key]["batches"]:
+        batch["announcement"]["announced_block"] += 1
+    result = case.watch(receipts=receipts, late_seconds=0)
+    assert all(any(oid in a and "owed and in no batch" in a for a in result.alerts) for oid in case.ids), result.alerts
+
+
+@pytest.mark.parametrize("other", ["another block", "not landed"])
+def test_only_the_receipts_reconciled_with_a_standing_announcement_cover_what_they_name(payer_journal, other):
+    # The receipt of the standing announcement's block leaves an obligation out; another names it, placing the same
+    # call one block later, or as a batch whose announcement did not land. Neither is reconciled with the standing
+    # announcement, so what it alone names is not covered: still owed. The watch once counted every receipt of the
+    # call.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts = copy.deepcopy(case.receipts)
+    dropped = receipts[key]["batches"][0]["transfers"][0]["obligation_ids"].pop()
+    elsewhere = copy.deepcopy(case.receipts[key])
+    elsewhere["as_of"] += 60
+    for batch in elsewhere["batches"]:
+        if other == "another block":
+            batch["announcement"]["announced_block"] += 1
+        else:
+            _not_landed(batch)
+    later = key.replace("announce.json", "announce-later.json")
+    result = case.watch(receipts={**receipts, later: elsewhere}, late_seconds=0)
+    assert any(dropped in text and "owed and in no batch" in text for text in result.alerts), result.alerts
+
+
+@pytest.mark.parametrize("after", ["standing", "executed", "withdrawn"])
+@pytest.mark.parametrize("placed", ["text", "list", True])
+def test_receipts_that_all_place_an_announcement_at_an_unreadable_block_block_and_never_crash(
+        payer_journal, after, placed):
+    case = Case(payer_journal)
+    if after == "executed":
+        receipts, _ = case.execute(payer_journal)
+    else:
+        receipts = copy.deepcopy(case.receipts)
+        if after == "withdrawn":
+            case.chain.announcements, case.chain.head = [], case.chain.head + w.GRACE_BLOCKS
+    receipts = copy.deepcopy(receipts)
+    for receipt in receipts.values():
+        for batch in receipt.get("batches") or []:
+            announcement = batch.get("announcement") or {}
+            if "announced_block" in announcement:
+                block = announcement["announced_block"]
+                announcement["announced_block"] = {"text": str(block), "list": [block]}.get(placed, placed)
+    result = case.watch(receipts=receipts)
+    assert result.verdict().startswith("blocked (") and "receipts" in result.verdict(), result.alerts
+    assert _one(result.alerts, "not a whole number")
