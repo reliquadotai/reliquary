@@ -9,8 +9,9 @@ runs are taken newest first by when their last attempt ended (``updatedAt``), so
 not when it was first created. For each, the steps of its last attempt (``gh run view --json jobs``), until one that
 observed (its ``Observed`` step succeeded) within the window: the run created (``createdAt``) and its step ended both
 less than ``MAX_AGE`` ago. A re-run keeps its run's creation time and commit: re-running an old run runs old code, and
-its observation renews nothing, and it is no miss either, observed or not. A step with no readable end time does not
-count. That step runs only after a complete observation whose
+its observation renews nothing, and it is no miss either, observed or not. A step with no readable end time (none,
+one that cannot be read, or one without its zone) does not count: in a run created within the window it is a miss,
+in one created before it, neutral like any re-run. That step runs only after a complete observation whose
 report was written to the issue (scripts/payout_watch_report.py, ``complete``): the chain's head and everything else
 read, whatever the watch found.
 A run red with an anomaly found observed; a run whose checkout, install or watch failed, that ran out of time, that
@@ -118,9 +119,12 @@ def heartbeat(runs: list[dict], now: datetime, jobs_of: Callable[[int], list[dic
                 if created:
                     misses += 1
                 continue
-            # When the step finished. A step with no readable end time does not count, and is no miss.
+            # When the step finished. A step with no readable end time does not count: in a run created within the
+            # window it is a miss, like a run that did not observe; in one created before it, neutral.
             ended = _time(seen["at"])
             if ended is None:
+                if created:
+                    misses += 1
                 continue
             newest = newest or (seen["at"], seen, run)
             if created and now - ended <= max_age:

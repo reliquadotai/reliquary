@@ -138,14 +138,25 @@ def test_an_observation_counts_while_its_run_was_created_and_its_report_written_
 
 
 @pytest.mark.parametrize("completed", ["", None, "not a time", "2026-12-06T11:05:00"])
-def test_an_observed_step_without_a_readable_end_time_does_not_count(completed):
-    # No end time, one that cannot be read, or one without its zone: the observation does not count, and is no miss.
-    untimed = run("2026-12-06T11:00:00Z")
-    untimed["_jobs"][0]["steps"][-1]["completedAt"] = completed
-    code, result = beat([untimed])
+def test_an_observed_step_without_a_readable_end_time_is_a_miss_in_a_run_created_within_the_window(completed):
+    # No end time, one that cannot be read, or one without its zone: the observation does not count.
+    def untimed(created, **kw):
+        r = run(created, **kw)
+        r["_jobs"][0]["steps"][-1]["completedAt"] = completed
+        return r
+    code, result = beat([untimed("2026-12-06T11:00:00Z")])
     assert code == 2 and "in any finished run on record" in result["unread"][0]
-    # Above an observation that counts, it changes nothing: that one is named, with no miss after it.
-    code, result = beat([untimed, run("2026-12-06T10:00:00Z")])
+    # Created within the window, it is a miss: above an observation that counts, it is said as one.
+    code, result = beat([untimed("2026-12-06T11:00:00Z"), run("2026-12-06T10:00:00Z")])
+    assert code == 0 and "last observed at 2026-12-06T10:02:00Z" in result["notes"][0]
+    assert "1 finished run(s) since did not" in result["notes"][0]
+    # Three recent runs whose Observed step has no readable end time: the watch is reported, as for three that failed.
+    recent = [untimed(f"2026-12-06T11:{m}:00Z") for m in (20, 30, 40)]
+    code, result = beat([*recent, run("2026-12-06T10:00:00Z")])
+    assert code == 2 and "since 2026-12-06T10:02:00Z" in result["unread"][0]
+    # Created before the window (old runs re-run), they stay neutral: the observation below them still counts.
+    old = [untimed(f"2026-12-0{d}T03:00:00Z", ended=f"2026-12-06T11:{m}:00Z") for d, m in ((2, 30), (3, 40), (4, 50))]
+    code, result = beat([*old, run("2026-12-06T10:00:00Z")])
     assert code == 0 and "last observed at 2026-12-06T10:02:00Z" in result["notes"][0]
     assert "did not" not in result["notes"][0]
 
