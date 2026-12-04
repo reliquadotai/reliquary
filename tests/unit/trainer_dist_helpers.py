@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import pickle
 import socket
+from queue import Empty
 
 import torch
 import torch.multiprocessing as mp
@@ -49,6 +50,12 @@ def _entry(rank, world_size, port, fn, args, queue):
         queue.put((rank, exc))
         raise
     finally:
+        # Deliver the result before tearing the group down. `put` hands it to a feeder thread, which holds the queue's
+        # write lock (shared with the other rank) while it writes, and `destroy_process_group` can block holding the
+        # GIL until the other rank exits: that rank's feeder then waits on the lock, and its process on its feeder,
+        # for ever (cpu-tests, 2026-12-04: both stacks in the faulthandler's dump).
+        queue.close()
+        queue.join_thread()
         import torch.distributed as dist
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -67,7 +74,16 @@ def run_ranks(fn, world_size: int = 2, *args, timeout: float = 300.0) -> dict:
         p.start()
     results = {}
     for _ in procs:
-        rank, value = queue.get(timeout=timeout)
+        try:
+            rank, value = queue.get(timeout=timeout)
+        except Empty:
+            for p in procs:
+                p.kill()
+                p.join(timeout=10)
+            missing = sorted(set(range(world_size)) - set(results))
+            raise TimeoutError(
+                f"rank(s) {missing} sent no result within {timeout} s; rank(s) {sorted(results)} did; exit codes "
+                f"{[p.exitcode for p in procs]}") from None
         if isinstance(value, BaseException):
             for p in procs:
                 p.kill()

@@ -7,17 +7,21 @@ by hand from another branch runs other code, and so does a pull request's run, w
 request's own (a fork's branch may be called ``main``); neither counts, as an observation or as a miss. Finished
 runs are taken newest first by when their last attempt ended (``updatedAt``), so an old run re-run now is placed now,
 not when it was first created. For each, the steps of its last attempt (``gh run view --json jobs``), until one that
-observed: its ``Observed`` step succeeded. That step runs only after a complete observation whose report was written
-to the issue (scripts/payout_watch_report.py, ``complete``): the chain's head and everything else read, whatever the
-watch found.
+observed (its ``Observed`` step succeeded) within the window: the run created (``createdAt``) and its step ended both
+less than ``MAX_AGE`` ago. A re-run keeps its run's creation time and commit: re-running an old run runs old code, and
+its observation renews nothing, and it is no miss either, observed or not. A step with no readable end time (none,
+one that cannot be read, or one without its zone) does not count: in a run created within the window it is a miss,
+in one created before it, neutral like any re-run. That step runs only after a complete observation whose
+report was written to the issue (scripts/payout_watch_report.py, ``complete``): the chain's head and everything else
+read, whatever the watch found.
 A run red with an anomaly found observed; a run whose checkout, install or watch failed, that ran out of time, that
 read only part of what it had to, or whose report was not written did not. The observation's time is when that step
 finished, and its name says what was watched: ``Observed: collector <SS58> payer <SS58 or none> block <head>``
 (``observation``, for the payout pass's guard too). It writes a result in the watch's own shape, so
 ``scripts/payout_watch_report.py`` reports it in the same issue:
 
-- the newest observation is younger than ``MAX_AGE``, and fewer than ``MAX_MISSES`` finished runs came after it
-  without observing: 0;
+- the newest observation in the window (its run created, and its step ended, less than ``MAX_AGE`` ago), and fewer
+  than ``MAX_MISSES`` finished runs came after it without observing: 0;
 - otherwise: 2, "cannot read", with the last observation. A watch disabled by hand or by GitHub (a schedule stops
   after 60 days without activity in the repository), a schedule that GitHub stopped starting, a run that never
   finishes, and runs that do not observe all end here.
@@ -73,6 +77,15 @@ def observation(jobs: list[dict]) -> dict | None:
     return None
 
 
+def _time(text) -> datetime | None:
+    """A time GitHub wrote, with its zone; None when there is none or it cannot be read."""
+    try:
+        when = _when(text) if isinstance(text, str) and text else None
+    except ValueError:
+        return None
+    return when if when is not None and when.tzinfo is not None else None
+
+
 def _ended(run: dict) -> datetime:
     return _when(run.get("updatedAt") or run["createdAt"])
 
@@ -92,23 +105,45 @@ def heartbeat(runs: list[dict], now: datetime, jobs_of: Callable[[int], list[dic
     finished = sorted((r for r in runs if r.get("headBranch") == BRANCH and r.get("event") in EVENTS
                        and r.get("status") == "completed" and r.get("conclusion") != "skipped"),
                       key=_ended, reverse=True)
-    last, seen, misses = None, None, 0
+    # The newest observation in the window, and the newest of any age (for what is said when none is in it).
+    fresh, newest, misses = None, None, 0
     try:
         for run in finished:
-            seen = observation(jobs_of(run["databaseId"]))
-            if seen is not None:
-                # When the step finished; a step with no time falls back to its run's start, earlier.
-                last = seen["at"] or run["createdAt"]
+            # Past the window and an observation already read: no older run was created within it.
+            if newest is not None and now - _ended(run) > max_age:
                 break
-            misses += 1
+            created = now - _when(run["createdAt"]) <= max_age
+            seen = observation(jobs_of(run["databaseId"]))
+            if seen is None:
+                # A run created before the window (an old run re-run) runs old code: no miss either, observed or not.
+                if created:
+                    misses += 1
+                continue
+            # When the step finished. A step with no readable end time does not count: in a run created within the
+            # window it is a miss, like a run that did not observe; in one created before it, neutral.
+            ended = _time(seen["at"])
+            if ended is None:
+                if created:
+                    misses += 1
+                continue
+            newest = newest or (seen["at"], seen, run)
+            if created and now - ended <= max_age:
+                fresh = (seen["at"], seen, run)
+                break
     except Exception as error:  # noqa: BLE001 - whatever stops the reading is said, never silent
         return 2, {"head": None, "unread": [f"the heartbeat could not read the watch's runs: {error}"]}
-    if last is not None and now - _when(last) <= max_age and misses < max_misses:
+    if fresh is not None and misses < max_misses:
+        last, seen, _ = fresh
         after = f"; {misses} finished run(s) since did not" if misses else ""
         return 0, {"head": None, "notes": [
             f"the watch last observed at {last}, block {seen['block']}, collector {seen['collector']}, "
             f"payer {seen['payer'] or 'none'}{after}"]}
+    last, _, run = fresh or newest or (None, None, None)
     since = f"since {last}" if last is not None else "in any finished run on record"
+    # An observation in the window that does not count: its run was created before it (an old run re-run).
+    if fresh is None and last is not None and now - _when(last) <= max_age < now - _when(run["createdAt"]):
+        since += (f" (that observation's run was created at {run['createdAt']}, outside the window: a re-run keeps "
+                  "its run's creation time and commit, and renews nothing)")
     return 2, {"head": None, "unread": [
         f"the announcement watch on {BRANCH} has not observed the chain completely and written its report {since}: "
         "nothing is watching the payer's announcements. Its runs since then failed before that (checkout, install, a "
