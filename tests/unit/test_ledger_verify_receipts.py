@@ -108,7 +108,9 @@ def test_an_index_line_that_differs_from_its_receipt_is_a_problem(payer_journal)
 def test_an_index_line_names_the_announcements_its_receipt_shows(payer_journal):
     index, receipts, _ = _published(payer_journal)
     (batch,) = payer_journal.batches()
-    names = [{"call_hash": batch["call_hash"], "announced_block": batch["announced_block"]}]
+    # The block each line was written at is the publisher's own word: these lines were built with none, and
+    # the receipts are checked against the announcements a line names, whatever that block.
+    names = [{"call_hash": batch["call_hash"], "announced_block": batch["announced_block"], "listed_block": None}]
     # The receipt of the pass that announced, and the one of the pass that paid: both name the announcement.
     assert [e["announced_batches"] for e in index["receipts"]] == [names, names]
     entry = index["receipts"][0]
@@ -116,6 +118,8 @@ def test_an_index_line_names_the_announcements_its_receipt_shows(payer_journal):
     assert any("different announcements" in p for p in asyncio.run(verify(index, receipts)).problems)
     entry["announced_batches"] = []
     assert any("different announcements" in p for p in asyncio.run(verify(index, receipts)).problems)
+    entry["announced_batches"] = [{**names[0], "listed_block": names[0]["announced_block"] + 3}]
+    assert not any("different announcements" in p for p in asyncio.run(verify(index, receipts)).problems)
     # A line written before the index listed announcements has none to compare.
     del entry["announced_batches"]
     assert asyncio.run(verify(index, receipts)).ok

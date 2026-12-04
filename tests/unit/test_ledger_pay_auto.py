@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import re
@@ -41,7 +42,7 @@ def receipt(**changes) -> dict:
 def world(monkeypatch, tmp_path):
     """What ``pay-auto`` calls, recorded in order: the pass, and each publication with its credentials."""
     calls: list = []
-    state = {"receipt": receipt(), "error": None, "written": [1, 0]}
+    state = {"receipt": receipt(), "error": None, "written": [1, 0], "held": [[], []], "views": []}
 
     async def collect_payout(**kwargs):
         calls.append(("pass", kwargs))
@@ -49,13 +50,18 @@ def world(monkeypatch, tmp_path):
             raise state["error"]
         return state["receipt"], tmp_path / "receipts" / "pass.json"
 
-    async def publish(paths, *, execute=False, bucket=None, **credentials):
+    async def publish(paths, *, execute=False, bucket=None, view=None, **credentials):
         calls.append(("publish", {"paths": [Path(p).name for p in paths], "execute": execute, "bucket": bucket,
                                   **credentials}))
+        state["views"].append(view)
         written = state["written"].pop(0) if state["written"] else 0
-        return [{"action": "written", "path": "x"}] * written + [{"action": "already_published"}]
+        held = state["held"].pop(0) if state["held"] else []
+        return ([{"action": "written", "path": "x"}] * written + [{"action": "already_published", "path": "y"}]
+                + [{"action": "held", "path": f"/somewhere/{name}", "detail": "it still stands"} for name in held])
 
     monkeypatch.setattr(cli, "collect_payout", collect_payout)
+    # The chain a publication reads first: named by the network the pass reads.
+    monkeypatch.setattr(cli, "_standing_view", lambda network: ("the chain", network))
     monkeypatch.setattr("reliquary.ledger.receipts.publish", publish)
     for name, value in KEYS.items():
         monkeypatch.setenv(name, value)
@@ -91,14 +97,32 @@ def test_the_unattended_pass_is_a_delayed_execution_through_the_signing_service_
     for _, published in (calls[0], calls[2]):
         assert published == {"paths": ["earlier.json"], "execute": True, "bucket": None,
                              "access_key_id": "publish-id", "secret_access_key": "publish-secret"}
+    # Each publication reads the chain first, on the network the pass reads.
+    assert world[1]["views"] == [("the chain", asked["network"])] * 2 and asked["network"] == "archive"
     # The pass reads the published index where it publishes, with the key that writes it.
     assert asked["bucket"] is None
     assert asked["publish_with"] == {"access_key_id": "publish-id", "secret_access_key": "publish-secret"}
     summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
     assert summary == {"pass_day": "2026-12-06", "stopped": None, "confirmed_by": "rule", "planned_rao": 12 * 10**9,
                        "plan_digest": "0123456789abcdef", "paid_rao": 0, "batches": {"announced": 1},
-                       "executed_elsewhere": [], "published": 1, "announcements_rebuilt": [],
+                       "executed_elsewhere": [], "published": 1, "held_receipts": [], "announcements_rebuilt": [],
                        "receipt": str(tmp_path / "receipts" / "pass.json")}
+
+
+def test_the_summary_names_the_receipts_still_held_after_the_pass(world):
+    calls, state, tmp_path = world
+    # Held before the pass and published after it (the pass removed the announcement): nothing is left held.
+    state["held"] = [["payout-2026-12-05-execute.json"], []]
+    result = run(tmp_path, "--network", "wss://a.node")
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["held_receipts"] == [] and state["views"] == [("the chain", "wss://a.node")] * 2
+    # Still held after it: the summary names them, by file.
+    state.update({"written": [0, 2], "held": [["b.json"], ["b.json", "a.json"]]})
+    result = run(tmp_path)
+    assert result.exit_code == 0, result.output
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["held_receipts"] == ["a.json", "b.json"] and summary["published"] == 2
 
 
 def test_the_pass_reads_the_index_of_the_bucket_it_publishes_to(world):
@@ -196,7 +220,8 @@ def test_publishing_needs_credentials_of_its_own_or_is_left_to_another_command(w
     assert refused.exit_code == 2 and "--no-publish" in plain(refused.output) and calls == []
     alone = run(tmp_path, "--no-publish")
     assert alone.exit_code == 0 and [name for name, _ in calls] == ["pass"]
-    assert json.loads(alone.output.strip().splitlines()[-1].removeprefix("pay-auto "))["published"] is None
+    summary = json.loads(alone.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["published"] is None and summary["held_receipts"] is None
 
 
 @pytest.mark.parametrize("extra, message", [
@@ -218,3 +243,97 @@ def test_the_command_has_no_way_to_confirm_by_hand_pay_at_once_or_use_a_wallet(w
                    "--pay-day", "--as-of", "--archives", "--prices", "--assume-collector"):
         result = run(tmp_path, option, "1")
         assert result.exit_code == 2 and "No such option" in plain(result.output), option
+
+
+def test_ledger_publish_reads_the_chain_before_it_writes_and_says_what_it_holds(monkeypatch, tmp_path):
+    asked: list = []
+
+    async def publish(paths, *, execute=False, bucket=None, view=None, **credentials):
+        asked.append({"paths": [Path(p).name for p in paths], "execute": execute, "bucket": bucket, "view": view,
+                      **credentials})
+        if not execute:
+            return [{"action": "would_write", "path": "a", "key": "k/a.json"}]
+        return [{"action": "written", "path": "a", "key": "k/a.json"},
+                {"action": "held", "path": "b", "key": "k/b.json", "detail": "announcement 0xab still stands"}]
+
+    monkeypatch.setattr("reliquary.ledger.receipts.publish", publish)
+    monkeypatch.setattr(cli, "_standing_view", lambda network: ("the chain", network))
+    for name in ("b.json", "a.json"):
+        (tmp_path / name).write_text("{}")
+    result = CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path), "--execute", "--network",
+                                                 "wss://a.node"])
+    assert result.exit_code == 0, result.output
+    assert asked == [{"paths": ["a.json", "b.json"], "execute": True, "bucket": None,
+                      "view": ("the chain", "wss://a.node")}]
+    lines = [" ".join(line.split()) for line in result.output.splitlines()]
+    assert lines == ["written k/a.json", "held k/b.json: announcement 0xab still stands"]
+    # By default the public network's finalized head is read. A dry run reads no chain.
+    CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path), "--execute"])
+    dry = CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path)])
+    assert [a["view"] for a in asked[1:]] == [("the chain", "finney"), None] and "dry run" in dry.output
+
+
+def test_a_publication_reads_the_chain_for_the_payer_and_the_collector_its_receipt_names(monkeypatch):
+    opened: list = []
+    closed: list = []
+    state = {"fails": False}
+
+    class Chain:
+        def __init__(self, subtensor, **named):
+            opened.append((subtensor, named))
+
+        async def finalized_block(self):
+            if state["fails"]:
+                raise po.ChainReadError("the node gave no finalized head")
+            return 9_000
+
+        async def payer_announcements(self, block):
+            return [{"real": COLLECTOR, "call_hash": "0xab", "height": block - 5}]
+
+    async def subtensor(network):
+        return f"a node of {network}"
+
+    async def close(node):
+        closed.append(node)
+
+    monkeypatch.setattr(cli, "_subtensor", subtensor)
+    monkeypatch.setattr(cli, "_payout_chain", Chain)
+    monkeypatch.setattr("reliquary.infrastructure.chain.close_subtensor", close)
+    view = cli._standing_view("wss://a.node")
+    receipt = {"payer": PAYER, "collector_coldkey": COLLECTOR, "collector_hotkey": COLLECTOR_HOT, "netuid": 81}
+    # The finalized head, and what that payer holds there.
+    assert asyncio.run(view(receipt)) == (9_000, [{"real": COLLECTOR, "call_hash": "0xab", "height": 8_995}])
+    assert opened == [("a node of wss://a.node", {"netuid": 81, "collector_coldkey": COLLECTOR,
+                                                  "collector_hotkey": COLLECTOR_HOT, "payer": PAYER})]
+    assert closed == ["a node of wss://a.node"]
+    # A receipt that names no payer or no collector has no chain to read: nothing is opened.
+    for nameless in ({"collector_coldkey": COLLECTOR}, {"payer": PAYER}, {"payer": "", "collector_coldkey": COLLECTOR}):
+        with pytest.raises(ValueError, match="names no payer or no collector"):
+            asyncio.run(view(nameless))
+    assert len(opened) == 1
+    # A read that fails says so, and the node is closed all the same.
+    state["fails"] = True
+    with pytest.raises(po.ChainReadError):
+        asyncio.run(view(receipt))
+    assert closed == ["a node of wss://a.node"] * 2
+
+
+def test_the_receipts_of_a_folder_are_published_with_the_chain_read_first_and_the_held_ones_named(monkeypatch,
+                                                                                                 tmp_path):
+    asked: list = []
+
+    async def publish(paths, *, execute=False, bucket=None, view=None, **credentials):
+        asked.append(([Path(p).name for p in paths], execute, bucket, view, credentials))
+        return [{"action": "written", "path": str(tmp_path / "a.json")},
+                {"action": "held", "path": str(tmp_path / "c.json"), "detail": "it stands"},
+                {"action": "already_published", "path": str(tmp_path / "b.json")},
+                {"action": "held", "path": str(tmp_path / "b2.json"), "detail": "it stands"},
+                {"action": "written", "path": str(tmp_path / "d.json")}]
+
+    monkeypatch.setattr("reliquary.ledger.receipts.publish", publish)
+    monkeypatch.setattr(cli, "_standing_view", lambda network: ("the chain", network))
+    for name in ("b.json", "a.json", "notes.txt"):
+        (tmp_path / name).write_text("{}")
+    assert cli._publish_receipts(tmp_path, "payouts-public", {"access_key_id": "id"}, network="archive") == (
+        2, ["b2.json", "c.json"])
+    assert asked == [(["a.json", "b.json"], True, "payouts-public", ("the chain", "archive"), {"access_key_id": "id"})]
