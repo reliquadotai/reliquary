@@ -14,7 +14,12 @@ from its configuration, signs, and returns the signature. It sends nothing to th
 - It announces and executes only while the chain shows that the payer holds one proxy on the
   collector's coldkey, of type ``Transfer``, with at least the configured delay.
 - One call is announced once at a time: not while the chain lists it, nor while an earlier
-  announcement of it may still be included.
+  announcement of it may still be included, withdrawn since or not.
+- A request asked again is answered with the signature it was given, never a new one, and only
+  once the journal and the chain have been read again: not when its batch was withdrawn since,
+  when the payer's proxy is no longer as required, when the chain lists the call more than
+  once, or when the signature's era is over. An announcement the chain already lists is
+  answered as announced: it is not to be sent again. A removal is given again as it is.
 - Amounts are bounded per batch and per day of blocks; both are zero unless set. A batch
   counts from the moment it is recorded, before its announcement is signed, for a day of
   blocks, withdrawn or not: a removal signed may never be sent, and any account may execute
@@ -358,13 +363,22 @@ class PayoutSigner:
         cached["cached"] = True
         return PayoutSignResponse.model_validate(cached)
 
-    def _check_chain(self, request: PayoutSignRequest, view: PayoutChainView) -> None:
+    def _check_kept(self, request: PayoutSignRequest) -> None:
+        """What the journal says of a request whose answer was kept: its batch was not withdrawn
+        since. The removal of a batch is marked before it is signed so that nothing of the batch
+        is signed after: a signature given before it is not handed out again either. Each is
+        refused as the same request is when no answer was kept."""
+        if request.action == "announce":
+            if self.journal.payout_state(request.operation_id) != "signed":
+                raise PayoutRefused("announcement_conflict", 409)
+        elif self.journal.payout_signed(request.call_hash) is None:
+            raise PayoutRefused("batch_not_announced_here", 409)
+
+    def _check_proxy(self, view: PayoutChainView) -> None:
         config = self.config
         held = [proxy for proxy in view.proxies if proxy.get("delegate") == config.payer]
         delay = held[0].get("delay") if len(held) == 1 else None
-        # A removal needs no proxy: the payer withdraws its own announcement, also after the
-        # collector's coldkey took the proxy back.
-        if request.action != "withdraw" and (
+        if (
             len(held) != 1
             or held[0].get("proxy_type") != PROXY_TYPE
             or isinstance(delay, bool) or not isinstance(delay, int)
@@ -373,25 +387,68 @@ class PayoutSigner:
             # One proxy and no other: the runtime runs a call under the first of a delegate's
             # proxies that fits, so a second one could let the payer's key skip the delay.
             raise PayoutRefused("payer_proxy_not_as_required", 409)
+
+    @staticmethod
+    def _check_era(request: PayoutSignRequest, view: PayoutChainView) -> None:
+        if not view.block_number - request.era_period <= request.era_block <= (
+            view.block_number + ERA_AHEAD_BLOCKS
+        ):
+            raise PayoutRefused("era_not_current", 409)
+
+    def _check_chain(self, request: PayoutSignRequest, view: PayoutChainView) -> None:
+        # A removal needs no proxy: the payer withdraws its own announcement, also after the
+        # collector's coldkey took the proxy back.
+        if request.action != "withdraw":
+            self._check_proxy(view)
         if request.action == "announce" and any(
-            announcement.get("real") == config.collector_coldkey
+            announcement.get("real") == self.config.collector_coldkey
             and announcement.get("call_hash") == request.call_hash
             for announcement in view.announcements
         ):
             # A second announcement of a call is a second execution of it: an execution
             # removes only the announcements past their delay.
             raise PayoutRefused("already_announced", 409)
-        if not view.block_number - request.era_period <= request.era_block <= (
-            view.block_number + ERA_AHEAD_BLOCKS
-        ):
-            raise PayoutRefused("era_not_current", 409)
+        self._check_era(request, view)
+
+    async def _give_again(
+        self, request: PayoutSignRequest, kept: PayoutSignResponse, transfers: list[tuple[str, int]]
+    ) -> PayoutSignResponse:
+        """The answer kept for a request asked again: the same call, nonce and era, never a new
+        signature, and only once the journal and the chain, read again at a finalized head,
+        would still have it signed.
+
+        A removal moves nothing and needs no proxy: it is given again as it is. An announcement
+        or an execution is refused once its batch was withdrawn, while the payer's proxy is not
+        as required, while the chain lists the call more than once, and once the signature's
+        era is over. An announcement the chain already lists is not to be sent again: it is
+        answered as ``announced``, whatever its era, so that the client reads the fate of that
+        extrinsic from the chain and does not take the announcement for never sent.
+        """
+        if request.action == "withdraw":
+            return kept
+        self._check_kept(request)
+        async with self.backend.payout_session() as session:
+            view = await session.view()
+            listed, unknown = self._observe(view)
+            self._check_proxy(view)
+            copies = listed.count(request.call_hash)
+            if copies > 1:
+                raise PayoutRefused("announced_more_than_once", 409)
+            if request.action == "announce" and copies:
+                return kept.model_copy(update={"announced": True})
+            self._check_era(request, view)
+            if request.action == "announce" and unknown:
+                raise PayoutRefused("unknown_announcement_on_chain", 409)
+            if await session.call_hash(transfers) != request.call_hash:
+                raise PayoutRefused("call_hash_mismatch", 409)
+        return kept
 
     async def sign(self, request: PayoutSignRequest) -> PayoutSignResponse:
         transfers = self._check_request(request)
         async with self._lock:
-            cached = self._reserve(request)
-            if cached is not None:
-                return cached
+            kept = self._reserve(request)
+            if kept is not None:
+                return await self._give_again(request, kept, transfers)
             announcement_id = None
             signed = False
             try:

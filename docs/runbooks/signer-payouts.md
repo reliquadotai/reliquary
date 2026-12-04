@@ -43,9 +43,21 @@ the figure, and read back afterwards.
   other accounts is its own business: the service does not look at it.
 - **One announcement of a call at a time.** It does not announce a call the
   chain already lists for the payer, nor one whose earlier announcement may
-  still be included. Past that announcement's era, with nothing on the chain,
-  the earlier one never landed or is gone: it is closed and the call may be
-  announced again.
+  still be included, withdrawn since or not: a removal signed may never be
+  sent. Past that announcement's era, with nothing on the chain, the earlier
+  one never landed or is gone: it is closed and the call may be announced
+  again.
+- **The same request again.** A request the service already signed is
+  answered with the signature it gave then: the same call, nonce and era,
+  never a new signature. Before it gives an announcement or an execution
+  again, the service reads its journal and the chain at its finalized head
+  as it does for a new request. It refuses once the removal of the batch is
+  signed (an announcement closed since is refused too), while the payer's
+  proxy is not as required, while the chain lists the call more than once,
+  and once the signature's era is over. An announcement the chain already
+  lists is answered with `announced` set: it stands, the payer does not send
+  it again and reads its fate from the chain. A removal is given again as it
+  is, also after the collector's coldkey took the proxy back.
 - **Bounded amounts.** A batch is at most `MAX_PER_BATCH`. The batches
   announced within a day of blocks (7,200) total at most `MAX_PER_DAY`. A
   batch counts from the moment it is recorded, before its announcement is
@@ -227,11 +239,11 @@ themselves. The hash and the transfers are the service's own composition.
 | `announced_more_than_once` | `chain.unknown` shows the call with `listed` above 1: the chain holds several announcements of this batch, and an execution would leave some of them executable again. Withdraw the batch (`reliquary ledger withdraw <batch>`): the next pass removes every copy, and the batch is announced anew. If another account executes it first, the copies still short of their delay stay on the chain: the collector's coldkey rejects them (`Proxy.reject_announcement`). Treat the key as used elsewhere. |
 | `payer_proxy_not_as_required` | The collector's proxies on the chain: the payer holds one, of type `Transfer`, with the delay, and no other. |
 | `already_announced` | The chain lists this call for the payer: it is executed or removed, not announced again. |
-| `announcement_in_flight` | An earlier announcement of this call may still be included: ask again once its era is over. |
+| `announcement_in_flight` | An earlier announcement of this call may still be included, withdrawn since or not: ask again once its era is over. |
 | `call_hash_mismatch` | The service and the client read different runtimes: update the older one. |
 | `era_not_current` | The client's node or the service's is behind. |
 | `batch_not_announced_here` | The batch was announced by another key holder, or already withdrawn or closed. |
-| `operation_conflict`, `announcement_conflict` | The same request is still in progress, or its announcement was withdrawn since: the next pass asks again at a new nonce. |
+| `operation_conflict`, `announcement_conflict` | The same request is still in progress, or its announcement was withdrawn or closed since: the next pass asks again at a new nonce. |
 
 A batch left `prepared` in the payer's journal by a refusal was never sent:
 the next pass settles it as such.
