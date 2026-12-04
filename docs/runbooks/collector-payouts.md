@@ -24,6 +24,7 @@ Every real transfer or burn is the owner's go: a dry run first, then `--execute`
 
 - A payer is named with `--payer <account>`. It holds one `Transfer` proxy on the collector's coldkey, and no other proxy there: a pass stops otherwise. Without `--payer`, the collector's own wallet signs each batch.
 - A payer whose proxy has a delay is named with `--payer-delay <blocks>` as well: it announces each batch, and executes it once the delay has passed. From 10 % of the unpaid share routed to the collector on, a pass sends nothing unless that delay is at least 7,200 blocks (24 h).
+- The payer's key can live in a signing service of its own on the signing host instead of a wallet on this machine: `--signing-service` replaces `--wallet-name`, for a payer with a delay only. See [`signer-payouts.md`](signer-payouts.md).
 - No proxy of the payer's type can burn: `burn_alpha` is signed by the collector's coldkey only (section 4).
 - The journal belongs to the account that signs the payouts (`journal-init --payer`), and follows its nonce.
 
@@ -52,7 +53,7 @@ Every real transfer or burn is the owner's go: a dry run first, then `--execute`
 
 ## 3. Route the unpaid share, tier by tier
 
-The tiers are 1 %, 10 %, 50 % and 100 %. Validators with a permit must route alike: in an epoch where they disagree, Yuma clips the minority. So a tier takes effect at a chain block carried in the release, not when each validator restarts:
+A schedule holds any tiers; the one released first is 1 % then 100 %. Validators with a permit must route alike: in an epoch where they disagree, Yuma clips the minority. So a tier takes effect at a chain block carried in the release, not when each validator restarts:
 
 1. **Before**: note MinerBurned, the share of the miners' incentive the owner's hotkeys kept at the last tempo:
    ```
@@ -67,7 +68,7 @@ The tiers are 1 %, 10 %, 50 % and 100 %. Validators with a permit must route ali
    Shares are written 0 to 1 (1 % is 0.01). `AS EXPECTED` means the collector's part of the unpaid share is about `f`.
 5. **If it did not**: a validator is not running the release (read its weights), or the hotkey has no UID. To roll back, release a tier with a later block and fraction 0. Never roll back to 0 while a collector-rail order is live: its miners are paid only by the collector.
 
-Before going above 1 %, publish the collector's hotkey and its policy: what it keeps, what it burns (only its own stake: `burn_alpha` never reaches the alpha miners hold on its hotkey), what it pays, and its receipts. Before 10 %, the payer's proxy has its delay (section 5).
+The collector's hotkey and its policy are published in [`docs/collector.md`](../collector.md): what it receives, what it pays, what it burns (only its own stake: `burn_alpha` never reaches the alpha miners hold on its hotkey), what it keeps, and how to check each. Update that page's state with each step: a payer in service, the receipts' public address, a first order on the rail, a burn. A payer added after the 1 % tier gets its proxy with the delay (section 5): from 10 % on, a pass sends nothing without it.
 
 ## 4. Burn the surplus
 
@@ -96,7 +97,13 @@ Publish receipts after each execution.
 Before the first collector-rail order:
 
 - every validator with a permit runs the weight setter that gives collector-rail work no weight (`jobs create --payout-rail collector` asks for `--fleet-skips-collector-rail`): otherwise the order is paid twice;
-- a testnet pass with at least two destinations through the real chain and signer: the stored extrinsic hashes are found on chain and the events reconcile. With a delay, also one rejection by the collector's coldkey, one removal of the proxy, and one withdrawal.
+- the payer was not rehearsed on a testnet before its first real pass. What stands in for it, on the main chain:
+  - a dry run (`pay` without `--execute`) read by a person before the first real pass, and a first order small enough that one day of it is an amount that may be lost;
+  - the ceilings at that first day's amount: the signing service's (`MAX_PER_DAY`, `MAX_PER_BATCH`) and, for a pass with no person, its own;
+  - the first announcement compared, during its 7,200 blocks and before anything can move, with the day's computation: the transfers the signing service recorded for it (`GET /v1/payout/sign/status`) and the pass's public receipt. The collector's coldkey rejects it if they differ;
+  - the first execution read on the chain: the stored extrinsic hash is found there and its events reconcile with the plan.
+
+  A rejection by the collector's coldkey, a removal of the proxy and a withdrawal have then run in tests only: the first of each on the main chain is read by a person before the next pass.
 
 ### A day with no delay
 

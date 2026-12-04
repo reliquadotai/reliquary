@@ -428,6 +428,9 @@ class SignedBatch:
     era_block: int
     era_period: int
     payload: object = None
+    # The signing service gave this extrinsic's signature before and reads its announcement on
+    # the chain: it is not sent again, and its fate is read from the chain like any other's.
+    on_chain: bool = False
 
 
 class PayoutChain(Protocol):
@@ -1779,10 +1782,13 @@ async def send_batch(journal: Journal, chain: PayoutChain, config: PayoutConfig,
     refuses into its pool was never sent: a payment or an announcement is
     released at once (``expired``), its obligations due again, no attempt
     counted; an announced batch's execution or withdrawal leaves it
-    announced (``unsent``)."""
+    announced (``unsent``). An extrinsic the signing service reads on the chain
+    already (``on_chain``) is kept and not sent: the pool would refuse it as
+    spent, and its announcement would be released while it stands."""
     (mark or journal.mark_submitted)(batch_id, signed)
     try:
-        await chain.submit(signed)
+        if not signed.on_chain:
+            await chain.submit(signed)
     except PoolRejected as exc:
         detail = f"refused by the node's transaction pool, never sent: {exc}"
         batch = journal.batch(batch_id)
@@ -2128,6 +2134,11 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                                      not_before=max(by_id[oid].due_at for t in group for oid in t.obligation_ids))
         journal.reserve(batch_id, pass_day, group, by_id, coldkeys)
         if delayed:
+            # A signer that keeps its own record of what it announces (the signing service) is told what
+            # this journal calls the batch.
+            label = getattr(signer, "label_batch", None)
+            if label is not None:
+                label(call_hash, batch_id=batch_id, plan_digest=digest)
             signed = await signer.sign_announcement(call_hash, nonce=nonce, era_block=tip,
                                                     era_period=config.era_period)
         else:

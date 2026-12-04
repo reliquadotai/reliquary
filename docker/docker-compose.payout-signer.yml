@@ -1,0 +1,54 @@
+# The payer's signing service for collector payouts (docs/runbooks/signer-payouts.md).
+# It runs on the signing host from the signer's image, apart from the wallet-owning signer:
+# its own system user, key folder, journal, listener and client CA. Starting, stopping or
+# releasing it does not touch the signer.
+services:
+  reliquary-payout-signer:
+    image: ${SIGNER_IMAGE:-ghcr.io/reliquadotai/reliquary-signer:latest}
+    pull_policy: always
+    container_name: reliquary-payout-signer
+    entrypoint: ["python", "-m", "reliquary.signer.payout_server"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    init: true
+    user: "10002:10002"
+    network_mode: host
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ipc: private
+    # Omit pid: Docker's default is private; an explicit "private" is invalid.
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m,mode=0700,uid=10002,gid=10002
+    pids_limit: 128
+    mem_limit: ${RELIQUARY_PAYOUT_SIGNER_MEMORY_LIMIT:-1g}
+    cpus: 1.0
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
+    env_file: ${RELIQUARY_PAYOUT_SIGNER_ENV_FILE:-.env.payout-signer}
+    volumes:
+      - type: bind
+        source: ${RELIQUARY_PAYOUT_SIGNER_PKI_DIR:-/etc/reliquary/payout-signer-pki}
+        target: /etc/reliquary/pki
+        read_only: true
+      - type: bind
+        source: ${RELIQUARY_PAYOUT_SIGNER_WALLET_DIR:-/var/lib/reliquary-payout-signer/wallets}
+        target: /var/lib/reliquary-payout-signer/wallets
+        read_only: true
+      - type: bind
+        source: ${RELIQUARY_PAYOUT_SIGNER_STATE_DIR:-/var/lib/reliquary-payout-signer/state}
+        target: /var/lib/reliquary-payout-signer/state
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,os,socket; p=json.load(open('/tmp/reliquary-payout-signer-health.json')); assert p['status']=='ready'; s=socket.create_connection((os.environ['RELIQUARY_PAYOUT_SIGNER_HOST'],int(os.environ['RELIQUARY_PAYOUT_SIGNER_PORT'])),2); s.close()"
+      interval: 15s
+      timeout: 3s
+      retries: 4
+      start_period: 30s

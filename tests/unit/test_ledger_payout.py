@@ -1968,6 +1968,59 @@ def test_a_payer_with_a_delay_announces_each_batch_then_pays_it_once_the_delay_h
     assert again["batches"] == [] and again["announced"] == [] and len(chain.submitted) == 2
 
 
+def test_an_announcement_the_signing_service_reads_on_the_chain_is_kept_and_not_sent_again(payer_journal):
+    """The service gave this announcement's signature before and reads the announcement on the chain: the
+    extrinsic is kept in the journal and its fate read from the chain. Sent again, the node's pool would
+    refuse it as spent, and the batch would be released while its announcement stands."""
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+
+    class Standing(FakeDelaySigner):
+        async def sign_announcement(self, call_hash, *, nonce, era_block, era_period):
+            signed = await super().sign_announcement(call_hash, nonce=nonce, era_block=era_block,
+                                                     era_period=era_period)
+            chain._run(signed)                              # it is on the chain already
+            return po.SignedBatch(extrinsic_hash=signed.extrinsic_hash, nonce=signed.nonce,
+                                  era_block=signed.era_block, era_period=signed.era_period,
+                                  payload=signed.payload, on_chain=True)
+
+    receipt = _delay_pass(obligations, payer_journal, chain, signer=Standing())
+    (batch,) = receipt["batches"]
+    (standing,) = chain.announcements
+    assert chain.submitted == [] and receipt["stopped"] is None
+    assert batch["state"] == po.BATCH_ANNOUNCED and batch["announcement"]["announced_block"] == standing["height"]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    assert payer_journal.expected_nonce() == 1
+    # It is then executed like any other.
+    chain.head = standing["height"] + DAY_BLOCKS
+    paid = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED] and _sent(chain) == [("execute", 1)]
+
+
+def test_a_pass_names_each_batch_to_a_signer_that_keeps_its_own_record(payer_journal):
+    """The signing service keeps what it announces: the pass tells it the journal's name for the batch and
+    the plan's digest, before it asks for the announcement."""
+
+    class Labelled(FakeDelaySigner):
+        labels: list = []
+
+        def label_batch(self, call_hash, *, batch_id, plan_digest):
+            self.labels.append((call_hash, batch_id, plan_digest, len(self.signed)))
+
+    signer = Labelled()
+    signer.labels = []
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    receipt = _delay_pass(obligations, payer_journal, chain, signer=signer)
+    (batch,) = receipt["batches"]
+    assert batch["state"] == po.BATCH_ANNOUNCED
+    assert signer.labels == [(batch["announcement"]["call_hash"], batch["batch_id"], receipt["plan_digest"], 0)]
+    # An execution names nothing: the announcement did.
+    chain.head += DAY_BLOCKS
+    assert _delay_pass(obligations, payer_journal, chain, signer=signer)["batches"][0]["state"] == po.BATCH_FINALIZED
+    assert len(signer.labels) == 1
+
+
 def test_a_dry_run_shows_what_an_execution_would_do_with_an_announced_batch_and_sends_nothing(payer_journal):
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
     obligations = _announced(payer_journal, chain)
