@@ -312,8 +312,11 @@ reference answer or tests) and 1 otherwise. When a shard runs out its order ends
 ```
 
 - **What it pays.** Nothing by itself: its leases carry a price of 0 and it has no ceiling, no ask and no
-  contract. Its tokens are to be paid from a fixed 10 % share of the miner emission. **That share is not live
-  yet**: it comes with the second part of this work. Until then base work earns nothing.
+  contract. Its tokens are paid from a fixed 10 % share of the miner emission, on since block 9,645,900
+  (2026-12-04). Each period that share is split between hotkeys in proportion to their verified output tokens
+  on every order, the base order's included, every model alike for now. It comes through the weights: what a
+  base token earns is that share divided by all the verified output tokens of its period (`docs/validating.md`,
+  "The fixed share").
 - **No offer needed.** Lease as on any draw order; an ask is refused `not_priced_by_auction`, which changes
   nothing. The validator sends out only as many leases as its audit keeps up with (`target_leases`, steered by
   `backlog`), shared evenly between active coldkeys when they are scarce (`allowance_full`: wait and ask again).

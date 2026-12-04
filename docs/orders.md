@@ -138,9 +138,10 @@ One delivery for every order (`reliquary/corpus/delivery.py`); the eval grading 
 
 ## 7. The base order (pricing `base`)
 
-A permanent generation order on our own prompt stock, at no price: its tokens are to be paid from a fixed 10 % share
-of the miner emission (not live yet). Miners mine it only when no customer order is reachable
-(`docs/mining-orders.md`, "Base task"). One base order at a time, one stock shard per order.
+A permanent generation order on our own prompt stock, at no price: its tokens are paid from the fixed 10 % share
+of the miner emission, on since block 9,645,900 (`docs/validating.md`, "The fixed share"). Miners mine it only
+when no customer order is reachable (`docs/mining-orders.md`, "Base task"). One base order at a time, one stock
+shard per order.
 
 ### Registry
 
