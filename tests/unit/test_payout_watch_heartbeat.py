@@ -127,11 +127,19 @@ def test_three_finished_runs_in_a_row_without_observing_are_reported_within_the_
         assert f"{misses} finished run(s) since did not" in result["notes"][0]
 
 
-def test_the_observation_is_timed_when_its_report_was_written_not_when_its_run_started():
-    # A run started at 08:50 that observed and reported at 09:05: three hours from 09:05.
+def test_an_observation_counts_while_its_run_was_created_and_its_report_written_within_the_three_hours():
+    # A run created at 08:50 that observed and reported at 09:05: both must be within three hours, so it counts until
+    # 11:50, when its creation leaves the window, not until 12:05.
     late = run("2026-12-06T08:50:00Z", after=timedelta(minutes=15))
-    assert beat([late], datetime(2026, 12, 6, 12, 4, tzinfo=timezone.utc))[0] == 0
-    assert beat([late], datetime(2026, 12, 6, 12, 6, tzinfo=timezone.utc))[0] == 2
+    assert beat([late], datetime(2026, 12, 6, 11, 49, tzinfo=timezone.utc))[0] == 0
+    code, result = beat([late], datetime(2026, 12, 6, 11, 51, tzinfo=timezone.utc))
+    assert code == 2 and "since 2026-12-06T09:05:00Z" in result["unread"][0]
+    # An Observed step with no end time is timed at its run's creation.
+    untimed = run("2026-12-06T09:00:00Z")
+    untimed["_jobs"][0]["steps"][-1]["completedAt"] = ""
+    code, result = beat([untimed], datetime(2026, 12, 6, 11, 59, tzinfo=timezone.utc))
+    assert code == 0 and "last observed at 2026-12-06T09:00:00Z" in result["notes"][0]
+    assert beat([untimed], datetime(2026, 12, 6, 12, 1, tzinfo=timezone.utc))[0] == 2
 
 
 @pytest.mark.parametrize("runs, said", [
@@ -190,10 +198,20 @@ def test_a_pull_requests_run_never_counts_even_from_a_branch_called_main():
     assert beat([run("2026-12-06T11:00:00Z", event="workflow_dispatch")])[0] == 0
 
 
-def test_a_re_run_of_an_old_run_is_placed_when_it_ended():
-    # Re-run today, created two days ago: its observation is dated by its Observed step, today.
+def test_a_re_run_of_an_old_run_is_placed_when_it_ended_and_renews_nothing():
+    # Re-run today, created two days ago: it ran the old run's commit. Its observation, today, renews nothing; the
+    # last observation of a run created within the window is five hours old.
     rerun = run("2026-12-04T11:23:00Z", ended="2026-12-06T11:39:00Z")
     code, result = beat([rerun, run("2026-12-06T07:00:00Z")])
+    assert code == 2 and "since 2026-12-06T11:39:00Z" in result["unread"][0]
+    assert "a re-run of a run created at 2026-12-04T11:23:00Z" in result["unread"][0]
+    # Nor is it a miss: a run created within the window, before it ended, still counts.
+    code, result = beat([rerun, run("2026-12-06T11:00:00Z")])
+    assert code == 0 and "last observed at 2026-12-06T11:02:00Z" in result["notes"][0]
+    assert "did not" not in result["notes"][0]
+    # A re-run of a run created within the window counts, dated by its Observed step.
+    recent = run("2026-12-06T10:00:00Z", ended="2026-12-06T11:39:00Z")
+    code, result = beat([recent, run("2026-12-06T07:00:00Z")])
     assert code == 0 and "last observed at 2026-12-06T11:39:00Z" in result["notes"][0]
     # Three old runs re-run after the last observation, all failing: by when they ended they come after it, three
     # misses; by when they were created they would sort before it and hide them.
@@ -201,6 +219,28 @@ def test_a_re_run_of_an_old_run_is_placed_when_it_ended():
               for d, m in ((2, 30), (3, 40), (4, 50))]
     code, result = beat([*reruns, run("2026-12-06T11:00:00Z")])
     assert code == 2 and "since 2026-12-06T11:02:00Z" in result["unread"][0]
+
+
+def test_an_observed_step_dated_outside_the_window_does_not_count_whatever_its_runs_creation():
+    # Both inside the window, as the payout pass's guard requires: the run's creation and its Observed step's end.
+    odd = run("2026-12-06T11:00:00Z", ended="2026-12-05T11:00:00Z")
+    assert beat([odd])[0] == 2
+
+
+def test_past_the_window_it_stops_reading_once_it_has_an_observation_to_name():
+    # A re-run of an old run on top, then runs that all ended more than three hours ago: none of them was created
+    # within the window, so only the re-run's steps are read.
+    rerun = run("2026-12-04T11:23:00Z", ended="2026-12-06T11:39:00Z")
+    runs = [rerun, *hourly(10, stage="observed", newest="2026-12-06T07:00:00Z", conclusion="success")]
+    read = []
+
+    def reading(run_id):
+        read.append(run_id)
+        return jobs_of(runs)(run_id)
+
+    code, result = hb.heartbeat(runs, NOW, reading)
+    assert code == 2 and read == [rerun["databaseId"]]
+    assert "since 2026-12-06T11:39:00Z (that observation is a re-run" in result["unread"][0]
 
 
 def test_the_newest_observation_counts_whatever_the_order():
