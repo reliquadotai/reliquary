@@ -7,7 +7,7 @@ name: Payout watch heartbeat
 
 on:
   schedule:
-    - cron: "53 * * * *"
+    - cron: "54 * * * *"
   workflow_dispatch:
 
 permissions:

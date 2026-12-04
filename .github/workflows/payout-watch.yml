@@ -7,18 +7,24 @@ name: Payout announcement watch
 # receipts, and reports in this repository's issues with the workflow's own token.
 #
 # With no repository variable set, it reads the collector's proxies alone: any proxy is an alert,
-# since nothing should hold one before the payer. Once the payer exists, set the three together
-# (Settings > Secrets and variables > Actions > Variables), before the payer's proxy is added:
-#   PAYOUT_WATCH_PAYER         the payer's address (SS58), once it holds TAO
-#   PAYOUT_WATCH_RECEIPTS_URL  the public address of the receipts, once their index is published
-#   PAYOUT_WATCH_MAX_OPEN      the payer service's MAX_OPEN, in alpha
-# The payer without the other two is refused (MISCONFIGURED). The collector's two addresses are the
+# since nothing should hold one before the payer. Once the payer exists, set these together
+# (Settings > Secrets and variables > Actions), before the payer's proxy is added:
+#   PAYOUT_WATCH_PAYER         variable: the payer's address (SS58), once it holds TAO
+#   PAYOUT_WATCH_RECEIPTS_URL  variable: the public address of the receipts, once their index is published
+#   PAYOUT_WATCH_MAX_OPEN      variable: the payer service's MAX_OPEN, in alpha
+#   the secrets PAYOUT_WATCH_R2_ACCOUNT_ID, PAYOUT_WATCH_R2_ACCESS_KEY_ID and
+#   PAYOUT_WATCH_R2_SECRET_ACCESS_KEY (the account is not published: a secret is masked in the log):
+#   a bucket key that can only GET and LIST the period archives
+#   (reliquary/corpus-periods/) and GET the task registry (reliquary/tasks/registry.json). With the
+#   payer, the watch recomputes the plan from them, never from what the payer wrote.
+# The payer without its receipts and ceiling is refused (MISCONFIGURED); without the bucket key the
+# plan cannot be recomputed (CANNOT READ). The collector's two addresses are the
 # ones pinned in reliquary/constants.py. The actions are pinned by commit and the dependencies by
 # hash (scripts/payout_watch_requirements.txt): what reports "clear" is what was reviewed.
 
 on:
   schedule:
-    - cron: "23 * * * *"
+    - cron: "24 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -52,12 +58,15 @@ jobs:
           PAYER: ${{ vars.PAYOUT_WATCH_PAYER }}
           RECEIPTS: ${{ vars.PAYOUT_WATCH_RECEIPTS_URL }}
           MAX_OPEN: ${{ vars.PAYOUT_WATCH_MAX_OPEN }}
+          R2_ACCOUNT_ID: ${{ secrets.PAYOUT_WATCH_R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.PAYOUT_WATCH_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.PAYOUT_WATCH_R2_SECRET_ACCESS_KEY }}
         run: |
           set +e
           COLDKEY=$(python -c "from reliquary.constants import PAYOUT_COLDKEY as c; print(c or '')")
           HOTKEY=$(python -c "from reliquary.constants import PAYOUT_HOTKEY as h; print(h or '')")
           args=(--collector-coldkey "$COLDKEY" --collector-hotkey "$HOTKEY" --network finney --json)
-          if [ -n "$PAYER" ]; then args+=(--payer "$PAYER"); fi
+          if [ -n "$PAYER" ]; then args+=(--payer "$PAYER" --archives r2); fi
           if [ -n "$RECEIPTS" ]; then args+=(--base-url "$RECEIPTS"); fi
           if [ -n "$MAX_OPEN" ]; then args+=(--max-open "$MAX_OPEN"); fi
           python -m reliquary.ledger.watch "${args[@]}" > watch.json
