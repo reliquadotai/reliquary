@@ -300,7 +300,7 @@ ADDRESSES = [bt.Keypair.create_from_uri(f"//WatchTest{n}").ss58_address for n in
 
 def _argv(**changes):
     values = {"--payer": ADDRESSES[0], "--collector-coldkey": ADDRESSES[1], "--collector-hotkey": ADDRESSES[2],
-              "--base-url": BASE, "--max-open": "50", **changes}
+              "--base-url": BASE, "--max-open": "50", "--archives": "r2", **changes}
     return [part for name, value in values.items() if value is not None for part in (name, value)]
 
 
@@ -342,7 +342,7 @@ def test_the_command_runs_with_no_payer_on_the_collectors_addresses_alone(capsys
         assert (args.payer, args.base_url, args.max_open) == (None, None, None)
         return w.Watch(head=1)
 
-    argv = _argv(**{"--payer": None, "--base-url": None, "--max-open": None})
+    argv = _argv(**{"--payer": None, "--base-url": None, "--max-open": None, "--archives": None})
     assert w.main([*argv, "--json"], run=run) == w.EXIT_OK
     assert json.loads(capsys.readouterr().out)["code"] == w.EXIT_OK
 
@@ -352,6 +352,8 @@ def test_the_command_runs_with_no_payer_on_the_collectors_addresses_alone(capsys
     ({"--max-open": "0"}, "--max-open is required with --payer"),
     ({"--max-open": "a lot"}, "invalid float value"),
     ({"--base-url": None}, "--base-url is required with --payer"),
+    # The plan the watch checks against is its own, recomputed from the archives: a payer without it is refused.
+    ({"--archives": None}, "--archives is required with --payer"),
     ({"--collector-coldkey": None}, "--collector-coldkey"),
 ])
 def test_a_payer_watched_without_its_receipts_or_its_ceiling_is_refused_and_said(changes, said, capsys):
@@ -494,6 +496,8 @@ def test_the_watch_runs_on_actions_pinned_by_commit_and_dependencies_pinned_by_h
         uses = re.findall(r"uses:\s*(\S+)", (root / ".github" / "workflows" / name).read_text())
         assert uses and all(re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", u) for u in uses), (name, uses)
     locked = (root / "scripts" / "payout_watch_requirements.txt").read_text()
+    # The bucket's client, for the archives the watch recomputes the plan from.
+    assert re.search(r"^aiobotocore==", locked, re.MULTILINE)
     pins = re.findall(r"^([A-Za-z0-9_.-]+)==(\S+) \\\n((?:\s+--hash=sha256:[0-9a-f]{64}(?: \\)?\n)+)", locked, re.MULTILINE)
     assert len(pins) == len(re.findall(r"^[A-Za-z0-9_.-]+==", locked, re.MULTILINE)) > 10
     # The same SDK as the package itself.
