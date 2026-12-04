@@ -36,6 +36,12 @@ dependencies = [
     "tenacity>=8.0.0",
     "pyarrow>=14.0.0",
     "fastapi>=0.110",
+    # Bounded: OpenTelemetry API 1.46.0 makes get_logger's version and provider
+    # keyword-only, and FastAPI 0.165.1 (fastapi/telemetry/_asgi.py) still passes
+    # them by position, so every request fails with a TypeError. The validator
+    # image holds 1.44.0 (Dockerfile). Lift once a FastAPI release passes them by
+    # keyword.
+    "opentelemetry-api<1.46",
     "uvicorn[standard]>=0.52,<0.53",
     "bitsandbytes>=0.43.0",
     # The agentic harness miners and validators share (render, parse, loop): one commit
