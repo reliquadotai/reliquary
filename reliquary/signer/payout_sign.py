@@ -20,6 +20,11 @@ from its configuration, signs, and returns the signature. It sends nothing to th
   blocks, withdrawn or not: a removal signed may never be sent, and any account may execute
   an announcement once its delay has passed. The delay is never under that day, so what the
   chain executes was recorded more than a day before.
+- What is still announced is bounded too (``MAX_OPEN``, twice the day's ceiling unless set):
+  the batches of this journal the chain still lists, of whatever day, and those whose
+  announcement may still be included. Days of announcements left unexecuted do not add up.
+- It announces nothing while the chain lists, for the payer, an announcement its journal does
+  not know: the key signed somewhere else, or another journal exists.
 - A signature is mortal: its era starts at a block the signer has seen final and lasts at
   most ``MAX_PAYOUT_ERA_PERIOD`` blocks.
 
@@ -48,6 +53,7 @@ from reliquary.signer.journal import (
     JournalCeiling,
     JournalConflict,
     JournalInFlight,
+    JournalOpen,
     JournalReplay,
     JournalUncertain,
     SignerJournal,
@@ -96,10 +102,17 @@ class PayoutSignConfig:
     max_per_batch_rao: int
     max_transfers: int
     mode: str = "live"
+    # What may still be announced at once, of whatever day. None: twice the day's ceiling, the
+    # batch of yesterday waiting for its delay and the one of today.
+    max_open_rao: int | None = None
 
     def __post_init__(self) -> None:
         if self.min_delay_blocks < DAY_BLOCKS:
             raise ValueError(f"min_delay_blocks is at least the ceiling's window, {DAY_BLOCKS} blocks")
+        if self.max_open_rao is None:
+            object.__setattr__(self, "max_open_rao", 2 * self.max_per_day_rao)
+        if self.max_open_rao < self.max_per_day_rao:
+            raise ValueError("max_open_rao is at least max_per_day_rao: a day's batches are open for a day")
 
     def public(self) -> dict:
         return {
@@ -111,6 +124,7 @@ class PayoutSignConfig:
             "min_delay_blocks": self.min_delay_blocks,
             "max_per_day": format_gamma(self.max_per_day_rao),
             "max_per_batch": format_gamma(self.max_per_batch_rao),
+            "max_open": format_gamma(self.max_open_rao),
             "max_transfers": self.max_transfers,
         }
 
@@ -169,6 +183,9 @@ def payout_sign_config_from_env(env: Mapping[str, str]) -> PayoutSignConfig | No
     )
     if max_per_batch > max_per_day:
         raise RuntimeError(f"{_PREFIX}MAX_PER_BATCH is at most {_PREFIX}MAX_PER_DAY")
+    max_open = parse_gamma(raw("MAX_OPEN"), _PREFIX + "MAX_OPEN") if raw("MAX_OPEN") else 2 * max_per_day
+    if max_open < max_per_day:
+        raise RuntimeError(f"{_PREFIX}MAX_OPEN is at least {_PREFIX}MAX_PER_DAY")
     return PayoutSignConfig(
         mode=mode,
         netuid=int(netuid_text),
@@ -182,6 +199,7 @@ def payout_sign_config_from_env(env: Mapping[str, str]) -> PayoutSignConfig | No
         max_per_day_rao=max_per_day,
         max_per_batch_rao=max_per_batch,
         max_transfers=number("MAX_TRANSFERS", "16", 1, MAX_PAYOUT_TRANSFERS),
+        max_open_rao=max_open,
     )
 
 
@@ -240,6 +258,8 @@ class PayoutSigner:
         self.config, self.backend, self.journal = config, backend, journal
         # One request at a time: the ceiling is read and written without another in between.
         self._lock = asyncio.Lock()
+        # What the last request read of the payer's announcements on the chain; None before one.
+        self._seen: dict | None = None
 
     def status(self, limit: int = 10) -> dict:
         """The configuration and the latest announcements, each with what it would move.
@@ -250,6 +270,10 @@ class PayoutSigner:
         """
         return {
             "config": self.config.public(),
+            # As the last signing request read it at its finalized head, not read now: how many
+            # announcements the chain listed for the payer, what of this journal was still open,
+            # and the announcements this journal does not know (``{"real", "call_hash"}`` each).
+            "chain": self._seen,
             "recent": [
                 {
                     "announcement_id": row.announcement_id,
@@ -283,6 +307,30 @@ class PayoutSigner:
         if sum(amount for _, amount in transfers) > config.max_per_batch_rao:
             raise PayoutRefused("batch_ceiling_exceeded")
         return transfers
+
+    def _observe(self, view: PayoutChainView) -> tuple[list[str], list[dict]]:
+        """(the calls the chain lists as announced by the payer for the collector, the payer's
+        announcements this journal does not know: one for another account, or one of a call no
+        row names). Only the payer's key puts an announcement there. Kept for ``status``."""
+        collector = self.config.collector_coldkey
+        listed = [a["call_hash"] for a in view.announcements if a.get("real") == collector]
+        unknown = [dict(a) for a in view.announcements if a.get("real") != collector]
+        unknown += [{"real": collector, "call_hash": call} for call in self.journal.payout_unknown(listed)]
+        open_rao = self.journal.payout_open_rao(block_number=view.block_number, listed_calls=listed)
+        self._seen = {
+            "block_number": view.block_number,
+            "listed": len(view.announcements),
+            "open": format_gamma(open_rao),
+            "open_rao": open_rao,
+            "unknown": unknown,
+        }
+        if unknown:
+            logger.error(
+                "the chain lists %d announcement(s) of the payer this journal does not know at block %d: %s",
+                len(unknown), view.block_number,
+                ", ".join(f"{a.get('call_hash')} for {a.get('real')}" for a in unknown),
+            )
+        return listed, unknown
 
     def _reserve(self, request: PayoutSignRequest) -> PayoutSignResponse | None:
         try:
@@ -337,6 +385,7 @@ class PayoutSigner:
             try:
                 async with self.backend.payout_session() as session:
                     view = await session.view()
+                    listed, unknown = self._observe(view)
                     self._check_chain(request, view)
                     if request.action != "withdraw":
                         composed = await session.call_hash(transfers)
@@ -344,6 +393,10 @@ class PayoutSigner:
                             # The client's runtime and the signer's compose different bytes.
                             raise PayoutRefused("call_hash_mismatch", 409)
                     if request.action == "announce":
+                        if unknown:
+                            # The key signed outside this service, or another journal exists:
+                            # what is open cannot be counted. Executions and removals go on.
+                            raise PayoutRefused("unknown_announcement_on_chain", 409)
                         try:
                             announcement_id = self.journal.payout_record(
                                 operation_id=request.operation_id,
@@ -356,9 +409,13 @@ class PayoutSigner:
                                 plan_digest=str(request.plan_digest),
                                 window_blocks=DAY_BLOCKS,
                                 max_window_rao=self.config.max_per_day_rao,
+                                listed_calls=listed,
+                                max_open_rao=self.config.max_open_rao,
                             )
                         except JournalCeiling as exc:
                             raise PayoutRefused("day_ceiling_exceeded", 409) from exc
+                        except JournalOpen as exc:
+                            raise PayoutRefused("open_ceiling_exceeded", 409) from exc
                         except JournalInFlight as exc:
                             raise PayoutRefused("announcement_in_flight", 409) from exc
                         except JournalConflict as exc:

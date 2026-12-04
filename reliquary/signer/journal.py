@@ -27,6 +27,11 @@ class JournalCeiling(RuntimeError):
     """A payout announcement that would exceed the day's ceiling: nothing was recorded."""
 
 
+class JournalOpen(RuntimeError):
+    """A payout announcement that would take what is still announced above its ceiling: nothing
+    was recorded."""
+
+
 class JournalInFlight(RuntimeError):
     """An earlier announcement of the same call may still be included: nothing was recorded."""
 
@@ -442,6 +447,45 @@ class SignerJournal:
         ).fetchall()
         return sum(int(row[1]) for row in rows if besides is None or int(row[0]) != besides)
 
+    def _payout_open(self, block_number: int, listed_calls, *, besides_call: str | None = None) -> int:
+        """Alpha-rao of the calls this journal announced that may still be executed: those the
+        chain lists, and those whose announcement may still be included. One call counts once:
+        the chain executes every announcement of it as one."""
+        listed = {str(call) for call in listed_calls}
+        rows = self._connection.execute(
+            "SELECT call_hash, total_rao, expires_block, state FROM payout_announcements "
+            "WHERE state <> 'unsigned'"
+        ).fetchall()
+        open_calls: dict[str, int] = {}
+        for call, total, expires, state in rows:
+            if call == besides_call:
+                continue
+            in_flight = state in ("recorded", "signed", "withdrawn") and int(expires) >= int(block_number)
+            if call in listed or in_flight:
+                open_calls[call] = max(open_calls.get(call, 0), int(total))
+        return sum(open_calls.values())
+
+    def payout_open_rao(self, *, block_number: int, listed_calls) -> int:
+        """What ``payout_record`` holds against the open ceiling at ``block_number``, given the
+        calls the chain lists there as announced by the payer for the collector."""
+        with self._lock:
+            return self._payout_open(int(block_number), listed_calls)
+
+    def payout_unknown(self, calls) -> list[str]:
+        """Those of ``calls`` no announcement of this journal names. A row for which nothing was
+        signed does not name its call: an announcement of it on the chain was signed elsewhere."""
+        calls = [str(call) for call in calls]
+        if not calls:
+            return []
+        with self._lock:
+            known = {
+                row[0]
+                for row in self._connection.execute(
+                    "SELECT DISTINCT call_hash FROM payout_announcements WHERE state <> 'unsigned'"
+                ).fetchall()
+            }
+        return [call for call in calls if call not in known]
+
     def payout_record(
         self,
         *,
@@ -455,6 +499,8 @@ class SignerJournal:
         plan_digest: str,
         window_blocks: int,
         max_window_rao: int,
+        listed_calls=(),
+        max_open_rao: int | None = None,
     ) -> int:
         """Record a batch before its announcement is signed, if the day's ceiling has room.
 
@@ -467,6 +513,12 @@ class SignerJournal:
         ``JournalInFlight``. Past it, the caller has read the chain and found no announcement
         of this call: the earlier one never landed, or is gone. It is closed, and no longer
         counts.
+
+        ``max_open_rao`` bounds, in the same transaction, what may still be executed once this
+        batch is added: the calls of this journal among ``listed_calls`` (what the chain lists
+        as announced by the payer for the collector) and those whose announcement may still be
+        included, whatever their age. ``JournalOpen`` above it. The day's ceiling bounds what is
+        announced in a day; this one bounds what days of announcements left unexecuted add up to.
         """
         total = sum(int(amount) for _, amount in transfers)
         if total <= 0 or any(int(amount) <= 0 for _, amount in transfers):
@@ -510,6 +562,12 @@ class SignerJournal:
                         f"{used} rao announced in the window, {total} more exceeds "
                         f"{int(max_window_rao)}"
                     )
+                if max_open_rao is not None:
+                    still_open = self._payout_open(int(block_number), listed_calls, besides_call=call_hash)
+                    if still_open + total > int(max_open_rao):
+                        raise JournalOpen(
+                            f"{still_open} rao still announced, {total} more exceeds {int(max_open_rao)}"
+                        )
                 if row is None:
                     cursor = self._connection.execute(
                         "INSERT INTO payout_announcements(operation_id, netuid, call_hash, "
