@@ -166,7 +166,7 @@ def test_the_summary_names_the_batches_that_wait_on_a_person_after_a_copy_of_the
     _, state, tmp_path = world
     state["receipt"] = receipt(suspended_batches=[
         {"batch_id": "2026-12-05-cccccccccccc", "call_hash": "0x" + "ab" * 32, "transfers": 2, "rao": 5 * 10**9,
-         "why": "its call stands announced 2 time(s)", "gone_block": 9_700_000}])
+         "why": "a duplicate: its call stands announced 2 time(s)", "gone_block": 9_700_000}])
     result = run(tmp_path)
     assert result.exit_code == 0, result.output
     summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))

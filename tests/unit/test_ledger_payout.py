@@ -5046,6 +5046,15 @@ def test_the_copies_of_an_announcement_and_those_the_journal_did_not_make():
     # A batch whose block the journal does not hold: one copy is its own, any other is not.
     assert po.copies_not_made({"call_hash": "0xab", "announced_block": None}, [10, 30, 40]) == [30, 40]
     assert po.copies_not_made({"call_hash": "0xab"}, [10]) == [] and po.copies_not_made(batch, []) == []
+    # Which it is: a duplicate while the journal's own stands among them, a replacement once it does not.
+    assert po.copy_kind(batch, [10, 30]) == "duplicate" == po.COPY_DUPLICATE
+    assert po.copy_kind(batch, [9, 10, 30]) == "duplicate"
+    assert po.copy_kind(batch, [30]) == "replacement" == po.COPY_REPLACEMENT
+    assert po.copy_kind(batch, [9, 30]) == "replacement"
+    assert po.copy_kind(batch, [10]) is None and po.copy_kind(batch, []) is None
+    # A batch whose block the journal does not hold has no block to be replaced in.
+    assert po.copy_kind({"call_hash": "0xab", "announced_block": None}, [10, 30]) == "duplicate"
+    assert po.copy_kind({"call_hash": "0xab"}, [10]) is None
 
 
 @pytest.mark.parametrize("later", [50, DAY_BLOCKS + 50])
@@ -5062,15 +5071,17 @@ def test_a_call_announced_twice_is_removed_at_once_with_every_copy_and_its_batch
     assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.announcements == []
     assert chain.stake == 10**12 and receipt["paid"]["rao"] == 0
     assert receipt["foreign_copies"] == [{"batch_id": batch["batch_id"], "call_hash": batch["call_hash"],
-                                          "announced_block": own, "standing_blocks": [own, copy],
-                                          "not_made_blocks": [copy]}]
+                                          "kind": "duplicate", "announced_block": own,
+                                          "standing_blocks": [own, copy], "not_made_blocks": [copy]}]
     (item,) = receipt["announced"]
     assert item["status"] == po.ANNOUNCEMENT_WITHDRAW
-    assert (f"its call stands announced 2 time(s) at finalized block {copy}, in block(s) {own}, {copy}, and this "
-            f"journal announced it once, in block {own}") in item["detail"]
+    assert (f"a duplicate: its call stands announced 2 time(s) at finalized block {copy}, in block(s) {own}, "
+            f"{copy}, and this journal announced it once, in block {own}") in item["detail"]
+    assert "replacement" not in item["detail"]
     # The alert: the pass stops, and says which batch and which block.
     assert (f"1 announced batch(es) stand on the chain in a block this journal did not announce them in: batch "
-            f"{batch['batch_id']} (call {batch['call_hash']}, block(s) {copy})") in receipt["stopped"]
+            f"{batch['batch_id']} (call {batch['call_hash']}, announced again, in block(s) {copy})"
+            ) in receipt["stopped"]
     assert "Every copy is removed now" in receipt["stopped"]
     # The removal is final and no copy stands at a finalized block: the batch is suspended, not released.
     (entry,) = receipt["batches"]
@@ -5100,12 +5111,27 @@ def test_a_batch_whose_own_announcement_left_and_whose_call_stands_in_another_bl
     chain.announcements[0]["height"] = own + 40
     chain.head = own + DAY_BLOCKS + 10       # past the journal's delay, not past the copy's
     receipt = _delay_pass(obligations, payer_journal, chain)
-    assert receipt["foreign_copies"][0]["standing_blocks"] == [own + 40]
-    assert receipt["foreign_copies"][0]["not_made_blocks"] == [own + 40]
+    assert receipt["foreign_copies"] == [{"batch_id": batch["batch_id"], "call_hash": batch["call_hash"],
+                                          "kind": "replacement", "announced_block": own,
+                                          "standing_blocks": [own + 40], "not_made_blocks": [own + 40]}]
     # It is not waited for as if it were the journal's: removed, suspended, nothing paid.
     assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.announcements == []
     assert [b["state"] for b in receipt["batches"]] == [po.BATCH_SUSPENDED] and chain.stake == 10**12
     assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    # The reason is its own, not the duplicate's: in the pass's detail, in the alert, and kept with the batch.
+    why = (f"a replacement that does not match: its call stands announced at finalized block "
+           f"{own + DAY_BLOCKS + 10} in "
+           f"block(s) {own + 40}, not in block {own} where this journal announced it. The journal's announcement "
+           "is gone, and another of the same call stands in its place, made with the payer's key outside this "
+           "journal")
+    assert receipt["announced"][0]["detail"] == f"its announcement is to be removed: {why}"
+    assert (f"batch {batch['batch_id']} (call {batch['call_hash']}, replaced by an announcement that does not "
+            f"match the journal's, in block(s) {own + 40})") in receipt["stopped"]
+    assert ", announced again, in block(s)" not in receipt["stopped"] and "a duplicate" not in receipt["stopped"]
+    (kept,) = payer_journal.batches()
+    assert kept["suspend"] == why
+    after = _delay_pass(obligations, payer_journal, chain)
+    assert after["stopped"] is None and after["suspended_batches"][0]["why"] == why
 
 
 @pytest.mark.parametrize("landed", [False, True])
@@ -5199,6 +5225,7 @@ def test_a_journal_that_does_not_know_its_nonce_removes_nothing_and_names_the_co
     receipt = _delay_pass(obligations, payer_journal, chain)
     assert _sent(chain) == [("announce", 0)] and len(chain.announcements) == 2
     assert receipt["foreign_copies"][0]["not_made_blocks"] == [copy]
+    assert receipt["foreign_copies"][0]["kind"] == "duplicate"
     assert "this journal expects 1" in receipt["stopped"]
     assert "This pass sends nothing: the collector's coldkey rejects the announcement" in receipt["stopped"]
     assert "Every copy is removed now" not in receipt["stopped"]

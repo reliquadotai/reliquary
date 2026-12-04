@@ -1572,6 +1572,23 @@ def copies_not_made(batch: Mapping, copies: Sequence[int]) -> list[int]:
     return [height for height in copies if height != int(own)]
 
 
+# What an announcement of a batch's call that this journal did not make is, beside the journal's own.
+COPY_DUPLICATE = "duplicate"        # the journal's announcement stands, and the same call stands again
+COPY_REPLACEMENT = "replacement"    # the journal's announcement is gone, and the same call stands elsewhere
+
+
+def copy_kind(batch: Mapping, copies: Sequence[int]) -> str | None:
+    """What the announcements of a batch's call that the journal did not make are (``copies``: the
+    blocks its call stands in): a ``duplicate`` while the journal's own announcement stands among
+    them, a ``replacement`` when it does not: the journal's is gone and another of the same call
+    stands in its place, in a block that does not match the journal's. None: every copy is the
+    journal's. Both are removed and suspend the batch; the reason kept says which."""
+    if not copies_not_made(batch, copies):
+        return None
+    own = batch.get("announced_block")
+    return COPY_DUPLICATE if own is None or int(own) in copies else COPY_REPLACEMENT
+
+
 async def checked_removal(batch: Mapping, chain: PayoutChain, config: PayoutConfig, state: str,
                           inclusion: Inclusion | None, detail: str) -> tuple[str, str, int | None]:
     """A removal that landed, of a batch whose call stood announced in a
@@ -2305,16 +2322,25 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 # The chain holds an announcement of this call that this journal did not make. One execution
                 # would consume only the copies past their delay, and any other could be executed again: every
                 # copy is removed now, whatever its age, and the batch is not announced again by itself.
-                reason = (f"its call stands announced {len(copies)} time(s) at finalized block {head}, in block(s) "
-                          f"{', '.join(map(str, copies))}, and this journal announced it once, in block "
-                          f"{batch.get('announced_block')}: block(s) {', '.join(map(str, foreign))} hold an "
-                          "announcement made with the payer's key outside this journal")
+                kind = copy_kind(batch, copies)
+                if kind == COPY_REPLACEMENT:
+                    reason = (f"a replacement that does not match: its call stands announced at finalized block "
+                              f"{head} in block(s) {', '.join(map(str, foreign))}, not in block "
+                              f"{batch.get('announced_block')} where this journal announced it. The journal's "
+                              "announcement is gone, and another of the same call stands in its place, made "
+                              "with the payer's key outside this journal")
+                else:
+                    reason = (f"a duplicate: its call stands announced {len(copies)} time(s) at finalized block "
+                              f"{head}, in block(s) {', '.join(map(str, copies))}, and this journal announced it "
+                              f"once, in block {batch.get('announced_block')}: block(s) "
+                              f"{', '.join(map(str, foreign))} hold an announcement made with the payer's key "
+                              "outside this journal")
                 if not blind:       # a dry run marks its snapshot of the journal, never the file
                     journal.withdraw(batch["batch_id"], reason=reason, suspend=reason)
                     batch = journal.batch(batch["batch_id"])
                 status, why, executable = ANNOUNCEMENT_WITHDRAW, f"its announcement is to be removed: {reason}", None
                 receipt["foreign_copies"].append({"batch_id": batch["batch_id"], "call_hash": batch["call_hash"],
-                                                  "announced_block": batch.get("announced_block"),
+                                                  "kind": kind, "announced_block": batch.get("announced_block"),
                                                   "standing_blocks": copies, "not_made_blocks": foreign})
             receipt["announced"].append({
                 "batch_id": batch["batch_id"], "status": status, "detail": why, "payer": batch.get("payer"),
@@ -2324,12 +2350,15 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 "published": published,
                 "transfers": list(batch["transfers"])})
     if receipt.get("foreign_copies"):
-        named = ", ".join(f"batch {item['batch_id']} (call {item['call_hash']}, block(s) "
-                          f"{', '.join(map(str, item['not_made_blocks']))})" for item in receipt["foreign_copies"])
+        named = ", ".join(f"batch {item['batch_id']} (call {item['call_hash']}, "
+                          + ("replaced by an announcement that does not match the journal's, in"
+                             if item["kind"] == COPY_REPLACEMENT else "announced again, in")
+                          + f" block(s) {', '.join(map(str, item['not_made_blocks']))})"
+                          for item in receipt["foreign_copies"])
         copied = (f"{len(receipt['foreign_copies'])} announced batch(es) stand on the chain in a block this "
                   f"journal did not announce them in: {named}. Made with the payer's key outside this journal; an "
-                  "execution consumes only the copies past their delay, and any account could execute another "
-                  "again. "
+                  "execution consumes only the copies past their delay, and any account could execute another, "
+                  "again or in the journal's place. "
                   + ("This pass sends nothing: the collector's coldkey rejects the announcement "
                      "(Proxy.reject_announcement), which takes every copy off the chain" if blind else
                      "Every copy is removed now (Proxy.remove_announcement removes them all), and the batch's "
