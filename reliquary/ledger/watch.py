@@ -16,8 +16,8 @@ says what is wrong:
 - an announcement whose published transfers do not compose to the announced hash: what would be
   executed is not what was published (another amount, another miner);
 - an announcement for another account than the collector's coldkey;
-- one call announced more than once: each copy can be executed once its delay has passed, so it
-  would be paid as many times;
+- one call announced more than once: an execution removes every copy whose delay has passed, so
+  copies listed in different blocks can be paid once per block;
 - an announcement still standing ``late_blocks`` after its delay: the pass did not execute it;
 - more alpha open at once than ``max_open_rao`` (the payer service's ``MAX_OPEN``);
 - any proxy of the collector's coldkey but the payer's one ``Transfer`` proxy with its delay:
@@ -160,8 +160,9 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
     held = [p.get("delay") for p in proxies or () if p.get("delegate") == payer]
     proxy_delay = held[0] if len(held) == 1 and isinstance(held[0], int) and not isinstance(held[0], bool) \
         and held[0] >= min_delay else min_delay
-    # The pallet executes one listed copy per call: the same call listed twice is paid twice. The payer never
-    # announces a call it has listed already, so a second copy is wrong from the block it lands, grace or not.
+    # An execution (Proxy.proxy_announced) removes every listed copy of the call whose delay has passed: copies
+    # listed in different blocks can each be executed, once per block. The payer never announces a call it has
+    # listed already, so a second copy is wrong from the block it lands, grace or not.
     copies: dict[str, list] = {}
     for announcement in announcements:
         if announcement.get("real") == collector_coldkey:
@@ -169,9 +170,13 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
                 int(announcement.get("height") or 0))
     for call_hash, heights in copies.items():
         if len(heights) > 1:
+            blocks = len(set(heights))
+            paid = (f"an execution removes the copies whose delay has passed, so copies from {blocks} blocks can be "
+                    f"paid up to {blocks} times" if blocks > 1 else
+                    "they were listed in one block, so one execution removes them all and pays once; the payer "
+                    "never announces a call twice")
             watch.alerts.append(
-                f"announcement {call_hash} is listed {len(heights)} times (blocks {sorted(heights)}): each "
-                f"copy can be executed once its delay has passed, so it would be paid {len(heights)} times. "
+                f"announcement {call_hash} is listed {len(heights)} times (blocks {sorted(heights)}): {paid}. "
                 "Proxy.reject_announcement with this hash, from the collector's coldkey, removes every copy, the "
                 f"intended one included; the first can be executed from block {min(heights) + proxy_delay}")
     for announcement in announcements:

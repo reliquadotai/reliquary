@@ -8,6 +8,12 @@ the alerts:
   changed since its last comment; the run then fails, so GitHub notifies as for any failed run;
 - all clear while the issue is open: one comment says so. A person reads it and closes the issue.
 
+A run that printed no result (an install that failed, a crash before the watch printed) is "cannot read",
+whatever its exit code: a crash exits 1, and is not an alert the watch found. The script exits 0 once the issue says
+what it must, and 1 only when it cannot write it: the workflow fails the run in a later step while something is
+wrong. Under GitHub Actions it also writes ``observed=true`` to the step's outputs when the watch read the chain's
+head and the issue is written: the ``Observed`` step the heartbeat counts (scripts/payout_watch_heartbeat.py).
+
 ``python scripts/payout_watch_report.py <watch.json> <exit code> <run url>``
 """
 
@@ -15,11 +21,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 
 LABEL = "payout-watch"
 TITLES = {1: "ALERT", 2: "CANNOT READ", 64: "MISCONFIGURED"}
+NO_RESULT = "the run printed no result: it stopped before (an install that failed, a crash)"
 
 
 def _digest(watch: dict) -> str:
@@ -72,13 +80,16 @@ def _gh(*args: str) -> str:
 
 
 def main(argv: list[str]) -> int:
-    # No code: the watch did not run (its install failed): that is an alert too.
+    # No code: the watch did not run (its install failed). No result: it did not finish (a crash exits 1). Both are
+    # "cannot read", never "clear" and never an alert the watch found.
     path, code, run_url = argv[0], int(argv[1]) if argv[1].strip() else 2, argv[2]
     try:
         with open(path) as handle:
             watch = json.load(handle)
+        if not isinstance(watch, dict):
+            raise ValueError("not a result")
     except (OSError, ValueError):
-        watch = {"unread": ["the watch printed no result"]}
+        watch, code = {"unread": [NO_RESULT]}, 2
     found = json.loads(_gh("issue", "list", "--label", LABEL, "--state", "open", "--json", "number", "--limit", "1")
                        or "[]")
     issue = json.loads(_gh("issue", "view", str(found[0]["number"]), "--json", "number,body,comments")) \
@@ -90,7 +101,11 @@ def main(argv: list[str]) -> int:
             _gh("issue", "create", "--title", action[1], "--label", LABEL, "--body", action[2])
         else:
             _gh("issue", "comment", str(action[1]), "--body", action[2])
-    return 0 if code == 0 else 1
+    # Written only once the issue says what it must: what the heartbeat counts as a run that watched.
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+            outputs.write(f"observed={'true' if watch.get('head') is not None else 'false'}\n")
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 name: Payout watch heartbeat
 
-# Says when the payout announcement watch (payout-watch.yml) has not run for three hours: a watch
-# that does not run says nothing. Same issue, same token, no secret (scripts/payout_watch_heartbeat.py).
+# Says when the payout announcement watch (payout-watch.yml) has not read the chain and written its report
+# for three hours or three runs: a watch that does not run, or fails before it watches, says nothing. Same
+# issue, same token, no secret (scripts/payout_watch_heartbeat.py).
 # Runs wherever the watch runs: from the first hour, payer or not.
 
 on:
@@ -27,7 +28,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
-      - name: When did the watch last run
+      - name: When did the watch last observe
         id: heartbeat
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,3 +49,8 @@ jobs:
         run: >-
           python3 scripts/payout_watch_report.py watch.json "${{ steps.heartbeat.outputs.code }}"
           "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      - name: Fail while the watch is not watching
+        if: ${{ always() && steps.heartbeat.outputs.code != '0' }}
+        run: |
+          echo "the heartbeat's exit code is '${{ steps.heartbeat.outputs.code }}': see the open payout-watch issue"
+          exit 1

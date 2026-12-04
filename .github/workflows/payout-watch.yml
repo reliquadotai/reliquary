@@ -64,11 +64,24 @@ jobs:
           code=$?
           cat watch.json
           echo "code=$code" >> "$GITHUB_OUTPUT"
+      # Writes the issue (python3: the runner's own, if setup-python failed). It fails only when it cannot write.
       - name: Report
+        id: report
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: >-
-          python scripts/payout_watch_report.py watch.json "${{ steps.watch.outputs.code }}"
+          python3 scripts/payout_watch_report.py watch.json "${{ steps.watch.outputs.code }}"
           "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      # What the heartbeat counts as a run that watched: the chain's head was read and the report written. A run that
+      # failed before (install, crash, the report itself) skips it, red or not (scripts/payout_watch_heartbeat.py).
+      - name: Observed
+        if: ${{ always() && steps.report.outcome == 'success' && steps.report.outputs.observed == 'true' }}
+        run: echo "the watch read the chain and its report is written"
+      # Red while something is wrong, so GitHub notifies as for any failed run.
+      - name: Fail while something is wrong
+        if: ${{ always() && steps.watch.outputs.code != '0' }}
+        run: |
+          echo "the watch's exit code is '${{ steps.watch.outputs.code }}': see the open payout-watch issue"
+          exit 1

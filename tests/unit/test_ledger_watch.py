@@ -7,6 +7,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import subprocess
 from types import SimpleNamespace
 
 import bittensor as bt
@@ -95,8 +96,8 @@ def test_an_announcement_whose_published_amounts_are_not_what_was_announced_is_a
 
 @pytest.mark.parametrize("later", [0, 3])
 def test_one_call_listed_twice_is_an_alert_at_once(payer_journal, later):
-    # The pallet executes one listed copy per call: two copies pay twice. Said from the block the second lands,
-    # with no grace, whether it lands in the same block or later.
+    # An execution removes every copy whose delay has passed: copies from two blocks can pay twice, copies from one
+    # block once. Said from the block the second lands, with no grace, either way.
     chain, index, receipts, standing, owed = _standing(payer_journal)
     chain.head += later
     chain.announcements.append({**standing, "height": standing["height"] + later})
@@ -104,7 +105,8 @@ def test_one_call_listed_twice_is_an_alert_at_once(payer_journal, later):
     assert result.code == w.EXIT_ALERT
     (alert,) = [a for a in result.alerts if "listed 2 times" in a]
     assert standing["call_hash"] in alert and f"block {standing['height'] + DAY}" in alert
-    # Both copies are counted open: both can be executed.
+    assert ("paid up to 2 times" in alert) if later else ("pays once" in alert)
+    # Both copies are counted open: at most, both can be executed.
     assert result.open_rao == 2 * owed
 
 
@@ -404,19 +406,60 @@ def test_a_watch_that_did_not_run_says_why_in_its_issue():
     assert kind == "create" and title == "Payout watch: MISCONFIGURED" and "PAYOUT_WATCH_MAX_OPEN" in text
 
 
-def test_a_run_whose_watch_printed_nothing_is_an_alert(tmp_path, monkeypatch):
-    report = _report()
-    calls = []
-
+def _gh_recorder(report, monkeypatch, calls):
     def gh(*args):
         calls.append(args)
         return "[]" if args[:2] == ("issue", "list") else ""
 
     monkeypatch.setattr(report, "_gh", gh)
-    assert report.main([str(tmp_path / "missing.json"), "", RUN]) == 1
+
+
+@pytest.mark.parametrize("code", ["", "1", "0"])
+def test_a_run_whose_watch_printed_nothing_cannot_read_whatever_its_code(code, tmp_path, monkeypatch):
+    # No code: the install failed. 1 and nothing printed: a crash (an import that fails), not an alert found.
+    report, calls = _report(), []
+    _gh_recorder(report, monkeypatch, calls)
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    assert report.main([str(tmp_path / "missing.json"), code, RUN]) == 0
     created = next(c for c in calls if c[:2] == ("issue", "create"))
-    assert "the watch printed no result" in created[-1]
-    assert report.main([str(tmp_path / "missing.json"), "0", RUN]) == 0
+    assert created[created.index("--title") + 1] == "Payout watch: CANNOT READ"
+    assert "the run printed no result" in created[-1]
+    # Its report is written, but it observed nothing: the heartbeat does not count it.
+    assert outputs.read_text() == "observed=false\n"
+
+
+@pytest.mark.parametrize("result, code, observed", [
+    ({"head": 12}, "0", "true"),
+    ({"head": 12, "alerts": ["the payer holds 2 proxies"]}, "1", "true"),
+    ({"head": None, "unread": ["the chain could not be read (head): timeout"]}, "2", "false"),
+    ({"head": None, "alerts": ["the watch is not configured to run: --max-open is required"]}, "64", "false"),
+])
+def test_the_report_says_whether_the_watch_observed_once_the_issue_is_written(result, code, observed, tmp_path,
+                                                                             monkeypatch):
+    report, calls = _report(), []
+    _gh_recorder(report, monkeypatch, calls)
+    path, outputs = tmp_path / "watch.json", tmp_path / "outputs"
+    path.write_text(json.dumps(result))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    # It exits 0 once the issue says what it must: the workflow's last step fails the run while something is wrong.
+    assert report.main([str(path), code, RUN]) == 0
+    assert outputs.read_text() == f"observed={observed}\n"
+
+
+def test_a_report_that_cannot_write_its_issue_fails_and_says_nothing_observed(tmp_path, monkeypatch):
+    report = _report()
+
+    def gh(*args):
+        raise subprocess.CalledProcessError(1, ["gh", *args], stderr="issues are disabled")
+
+    monkeypatch.setattr(report, "_gh", gh)
+    path, outputs = tmp_path / "watch.json", tmp_path / "outputs"
+    path.write_text(json.dumps({"head": 12, "alerts": ["the payer holds 2 proxies"]}))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    with pytest.raises(subprocess.CalledProcessError):
+        report.main([str(path), "1", RUN])
+    assert not outputs.exists()
 
 
 # --- what the workflows run is what was reviewed ------------------------------------------------------------------
