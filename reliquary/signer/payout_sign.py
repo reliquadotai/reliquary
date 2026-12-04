@@ -16,8 +16,10 @@ from its configuration, signs, and returns the signature. It sends nothing to th
 - One call is announced once at a time: not while the chain lists it, nor while an earlier
   announcement of it may still be included.
 - Amounts are bounded per batch and per day of blocks; both are zero unless set. A batch
-  counts from the moment it is recorded, before its announcement is signed, until its
-  withdrawal is signed.
+  counts from the moment it is recorded, before its announcement is signed, for a day of
+  blocks, withdrawn or not: a removal signed may never be sent, and any account may execute
+  an announcement once its delay has passed. The delay is never under that day, so what the
+  chain executes was recorded more than a day before.
 - A signature is mortal: its era starts at a block the signer has seen final and lasts at
   most ``MAX_PAYOUT_ERA_PERIOD`` blocks.
 
