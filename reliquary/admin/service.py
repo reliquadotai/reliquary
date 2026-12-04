@@ -44,6 +44,11 @@ _SUM_TOLERANCE = 1e-9
 DEFAULT_TASK_PREFIX = "order-"
 # ``auction``: order jobs with a token ceiling are priced by auction (``corpus.token_auction``).
 ORDER_PRICING_ENV = "RELIQUARY_ORDER_PRICING"
+# "1": the deployment confirms that every validator with a permit runs a weight setter that gives
+# collector-rail tasks no weight (``shared.task_registry.require_fleet_knows_payout_rail``, the CLI's
+# ``--fleet-skips-collector-rail``). Without it no order is declared on the collector rail: a weight
+# setter that predates the rail would pay the order through the weights, and the collector again.
+COLLECTOR_RAIL_ENV = "RELIQUARY_ADMIN_FLEET_SKIPS_COLLECTOR_RAIL"
 # "0" turns the base supply loop off (``base_supply``); on, it does nothing until a base plan is written.
 BASE_SUPPLY_ENV = "RELIQUARY_BASE_SUPPLY"
 # No admin request is larger; the bound is checked before the body is read.
@@ -189,6 +194,11 @@ class CreateJob(BaseModel):
     # The base order (``corpus.base_order``): a pinned forced-draw generation order on a base stock shard, created
     # priced base (cap 0, no ceiling, audited at its leases' q). Only it may draw from such a shard.
     pricing: Literal["base"] | None = None
+    # How the order's miners are paid, chosen here and never changed after (``shared.task_registry``). Absent:
+    # by the weights. ``collector``: the weights give the order none, and the payer pays its settled
+    # obligations at J+2 from the collector's stake, at the rate frozen with the price ceiling, which such an
+    # order therefore names. Declared only where ``RELIQUARY_ADMIN_FLEET_SKIPS_COLLECTOR_RAIL`` is 1.
+    payout_rail: Literal["collector"] | None = None
 
 
 def is_base_order(body: "CreateJob") -> bool:
@@ -715,9 +725,21 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
         return price_view(entry.params)
 
+    def declares_collector_rail() -> bool:
+        """Whether this deployment confirms that every validator with a permit skips the collector rail."""
+        return os.environ.get(COLLECTOR_RAIL_ENV, "").strip() == "1"
+
+    def rail_of(entry) -> dict:
+        """``payout_rail`` and the first work period it pays, for a task on the collector rail; else nothing."""
+        from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail, payout_rail_from
+
+        if payout_rail(entry.params) != PAYOUT_RAIL_COLLECTOR:
+            return {}
+        return {"payout_rail": PAYOUT_RAIL_COLLECTOR, "payout_rail_from": payout_rail_from(entry.params)}
+
     def idempotent(answer: dict, entry) -> dict:
         answer = {**answer, "created": False, "status": entry.status,
-                  "cap": float(entry.params["cap"])}
+                  "cap": float(entry.params["cap"]), **rail_of(entry)}
         price = price_of(entry)
         return answer if price is None else {**answer, "max_price": price}
 
@@ -1238,6 +1260,14 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if body.max_price_usd_per_mtoken is not None and not (evaluation or generation):
             raise HTTPException(status_code=422, detail=(
                 "max_price_usd_per_mtoken applies to eval and generation orders"))
+        if body.payout_rail is not None:
+            if is_base_order(body):
+                raise HTTPException(status_code=422, detail=(
+                    "the base order pays nothing: it cannot be on the collector rail"))
+            if body.max_price_usd_per_mtoken is None:
+                raise HTTPException(status_code=422, detail=(
+                    "an order on the collector rail names its price ceiling (max_price_usd_per_mtoken): "
+                    "the payer pays at the rate frozen with it"))
         cap = body.cap
         if is_base_order(body):
             if not (generation and pinned and body.eval_set_id is not None):
@@ -1305,6 +1335,16 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             from reliquary.corpus.token_auction import PRICING_BASE, PRICING_PARAM
 
             entry = replace(entry, params={**entry.params, PRICING_PARAM: PRICING_BASE})
+        if body.payout_rail is not None:
+            from dataclasses import replace
+
+            from reliquary.shared.task_registry import PAYOUT_RAIL_FROM_PARAM, PAYOUT_RAIL_PARAM
+            from reliquary.validator import corpus_periods as cp
+
+            # The rail starts with the task: every period it will ever work in is the collector's to pay.
+            # A replay answers the stored task, so its first period is the one of the first declaration.
+            entry = replace(entry, params={**entry.params, PAYOUT_RAIL_PARAM: body.payout_rail,
+                                           PAYOUT_RAIL_FROM_PARAM: cp.period_of(float(clock()))})
         from reliquary.protocol.release_contract import canonical_sha256
 
         if ((body.manifest_sha256 is not None and body.manifest_sha256 != canonical_sha256(manifest))
@@ -1512,12 +1552,26 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     def refuse_changed_task(existing, expected) -> None:
         from reliquary.admin.cap_sizing import CAP_MAX_PARAM
+        from reliquary.shared.task_registry import payout_rail
 
         # A sized cap (``admin.cap_sizing``) moves; the cap the order asked for is kept beside it.
         asked = existing.params.get(CAP_MAX_PARAM, existing.params["cap"])
         if (existing.profile_sha256 != expected.profile_sha256
                 or float(asked) != float(expected.params["cap"])):
             raise HTTPException(status_code=409, detail="task_exists_with_another_contract")
+        # The rail is chosen once: the same order asked again on the other one is another order.
+        if payout_rail(existing.params) != payout_rail(expected.params):
+            raise HTTPException(status_code=409, detail="task_exists_on_another_payout_rail")
+
+    def require_fleet_skips_collector_rail(entry) -> None:
+        """409 for a new task on the collector rail unless this deployment confirms the fleet skips it."""
+        from reliquary.shared.task_registry import require_fleet_knows_payout_rail
+
+        try:
+            require_fleet_knows_payout_rail(entry, acknowledged=declares_collector_rail())
+        except RegistryError as exc:
+            raise HTTPException(status_code=409, detail=(
+                f"{exc} This admin declares it once {COLLECTOR_RAIL_ENV}=1.")) from exc
 
     @router.get("/task-catalog")
     async def task_catalog() -> dict:
@@ -1557,8 +1611,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 "limits": {"max_prompts": 10000, "max_samples": 16,
                            "max_new_tokens": 32768},
                 "renderers": dict(THINKING_RENDERERS),
-                # A create accepts max_price_usd_per_mtoken on eval and generation orders.
-                "orders": {"token_ceilings": True}}
+                # A create accepts max_price_usd_per_mtoken on eval and generation orders, and
+                # payout_rail "collector" where this deployment declares that rail.
+                "orders": {"token_ceilings": True, "collector_rail": declares_collector_rail()}}
 
     @router.get("/tasks")
     async def list_tasks() -> dict:
@@ -1588,6 +1643,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         for existing_task in named:
             refuse_changed_task(existing_task, entry)
         if not named:
+            require_fleet_skips_collector_rail(entry)
             try:
                 from reliquary.shared.task_registry import add_task, require_default_declared_first
 
@@ -1622,6 +1678,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             one_base_order(body.job_id)(entries)
         manifest, entry = await prepare_job(body)
         cap = float(entry.params["cap"])
+        if body.payout_rail is not None and not any(
+                other.task_id == entry.task_id for other in await entries_naming(body.job_id)):
+            # Before anything durable is written for a new order on the collector rail: its order
+            # record, its manifest, its task. One already declared answers its stored task below.
+            require_fleet_skips_collector_rail(entry)
         from reliquary.eval.prompt_source import eval_job_prefix
 
         evaluation = body.job_id.startswith(eval_job_prefix(task_prefix))
@@ -1678,7 +1739,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 if caps is not None:
                     caps(before, updated)
         try:
-            await registry_store.create_task(entry, guard=guard)
+            # As written: a collector rail starts with the period of the write, which may be later
+            # than the one this request was prepared in.
+            entry = await registry_store.create_task(entry, guard=guard)
         except (RegistryError, registry_store.RegistryConflict) as exc:
             # Lost to an identical concurrent call: its task is this answer.
             for other in await entries_naming(body.job_id):
@@ -1691,7 +1754,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         logger.info("admin: declared job %s as task %s, cap %s", body.job_id, entry.task_id,
                     cap)
         response.status_code = 201
-        created = {**answer, "created": True, "status": "active", "cap": float(cap)}
+        created = {**answer, "created": True, "status": "active", "cap": float(cap), **rail_of(entry)}
         price = price_of(entry)
         return created if price is None else {**created, "max_price": price}
 
@@ -2109,7 +2172,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         counts = await job_counts(job_id)
         entries = await entries_naming(job_id)
         pay = await job_miner_pay(job_id, entries)
-        tasks = [{"task_id": e.task_id, "status": e.status, "cap": float(e.params["cap"]),
+        tasks = [{"task_id": e.task_id, "status": e.status, "cap": float(e.params["cap"]), **rail_of(e),
                   **({"max_price": price_of(e)} if price_of(e) is not None else {})}
                  for e in entries]
         manifest = job.to_contract()
@@ -2418,8 +2481,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 "architectures": sorted(SUPPORTED_ARCHITECTURES),
                 "evidence": {k: list(v) for k, v in SUPPORTED_ARCHITECTURES.items()},
                 # What a forced-draw order may name (``orders``): its model's weights and its set's graders.
-                # token_ceilings: a create accepts max_price_usd_per_mtoken.
+                # token_ceilings: a create accepts max_price_usd_per_mtoken. collector_rail: it accepts
+                # payout_rail "collector".
                 "orders": {"max_checkpoint_bytes": MAX_CHECKPOINT_BYTES, "token_ceilings": True,
+                           "collector_rail": declares_collector_rail(),
                            "reference_graders": {name: g.description
                                                  for name, g in sorted(REFERENCE_GRADERS.items())}}}
 
