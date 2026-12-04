@@ -557,47 +557,62 @@ def test_the_archive_chain_reads_the_call_an_extrinsic_carries():
 
 
 class _Composer:
-    """An archive node that composes a call with the metadata of the block whose hash it is given."""
+    """An archive node read through the pinned SDK (async-substrate-interface 2.2.1): ``compose_call`` given a
+    block's hash encodes with the runtime of that block's parent (``init_runtime`` reads the version and the metadata
+    there), given none with the head's. ``upgrades`` maps a block to the runtime its state holds from its end on."""
 
-    def __init__(self, hashes, *, encodes=True):
+    def __init__(self, upgrades, *, head=110, encodes=True):
         self.substrate = self
-        self.hashes, self.encodes = hashes, encodes
+        self.upgrades, self.head, self.encodes = upgrades, head, encodes
+        self.numbers = {"0x%064x" % n: n for n in range(1, head + 1)}
         self.composed, self.made = [], []
 
+    def runtime_after(self, number):
+        return self.upgrades[max(b for b in self.upgrades if b <= number)]
+
     async def get_block_hash(self, block_id):
-        return self.hashes.get(block_id)
+        return "0x%064x" % block_id if 1 <= block_id <= self.head else None
 
     async def compose_call(self, call_module, call_function, call_params=None, block_hash=None):
-        self.composed.append((call_module, call_function, block_hash))
+        runtime = self.runtime_after((self.head if block_hash is None else self.numbers[block_hash]) - 1)
+        self.composed.append((call_module, call_function, block_hash, runtime))
         made = SimpleNamespace(params=call_params, data=SimpleNamespace(data=json.dumps(
-            [block_hash, call_module, call_function, repr(call_params)]).encode() if self.encodes else None))
+            [runtime, call_module, call_function, repr(call_params)]).encode() if self.encodes else None))
         self.made.append(made)
         return made
 
 
-def test_the_archive_chain_composes_an_executed_batch_with_the_metadata_of_the_block_before():
-    # The runtime that executed block N is the one in the state at the end of block N-1: each call is composed
-    # at N-1's hash, never at N's, nor at the head's.
-    hashes = {n: "0x%064x" % n for n in (99, 100, 101)}
-    node = _Composer(hashes)
+def test_the_archive_chain_hashes_an_executed_batch_with_the_runtime_that_executed_its_block():
+    # The runtime changes between N-2 and N-1: block 99 enacts 301, block 100 enacts 302. Block 100 was executed by
+    # 301, the runtime in block 99's state. The SDK takes a hash's parent, so the reader gives it block 100's own
+    # hash: block 99's would compose with 300 (N-2), block 101's or the head's with 302.
+    node = _Composer({0: 300, 99: 301, 100: 302})
     chain = pc.ArchiveChain(node, netuid=81, collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT,
                             payer=PAYER)
     pairs = [("5ColdA", 7), ("5ColdB", 9)]
     got = asyncio.run(chain.batch_hash_at(pairs, 100))
-    assert node.composed == [("SubtensorModule", "transfer_stake", hashes[99])] * 2 + [
-        ("Utility", "batch_all", hashes[99])]
+    at_100 = "0x%064x" % 100
+    assert node.composed == [("SubtensorModule", "transfer_stake", at_100, 301)] * 2 + [
+        ("Utility", "batch_all", at_100, 301)]
     assert [made.params for made in node.made[:2]] == [
         {"destination_coldkey": coldkey, "hotkey": COLLECTOR_HOT, "origin_netuid": 81, "destination_netuid": 81,
          "alpha_amount": amount} for coldkey, amount in pairs]
     assert node.made[2].params == {"calls": node.made[:2]}
     assert got == "0x" + hashlib.blake2b(node.made[2].data.data, digest_size=32).hexdigest()
-    # Another block's metadata encodes another call: the hash follows the block asked for.
-    assert asyncio.run(chain.batch_hash_at(pairs, 101)) != got
-    assert {block_hash for _, _, block_hash in node.composed[3:]} == {hashes[100]}
-    with pytest.raises(po.ChainReadError, match="no hash for block 98"):
-        asyncio.run(chain.batch_hash_at(pairs, 99))
+
+    def encoded_with(runtime):
+        calls = [SimpleNamespace(params=made.params, data=SimpleNamespace(data=json.dumps(
+            [runtime, "SubtensorModule", "transfer_stake", repr(made.params)]).encode())) for made in node.made[:2]]
+        batch = json.dumps([runtime, "Utility", "batch_all", repr({"calls": calls})]).encode()
+        return "0x" + hashlib.blake2b(batch, digest_size=32).hexdigest()
+
+    assert got == encoded_with(301) and got not in (encoded_with(300), encoded_with(302))
+    # Block 99 was executed by 300, the runtime in block 98's state.
+    assert asyncio.run(chain.batch_hash_at(pairs, 99)) == encoded_with(300)
+    with pytest.raises(po.ChainReadError, match="no hash for block 111"):
+        asyncio.run(chain.batch_hash_at(pairs, 111))
     with pytest.raises(po.ChainReadError, match="could not be encoded"):
-        asyncio.run(pc.ArchiveChain(_Composer(hashes, encodes=False), netuid=81, collector_coldkey=COLLECTOR,
+        asyncio.run(pc.ArchiveChain(_Composer({0: 300}, encodes=False), netuid=81, collector_coldkey=COLLECTOR,
                                     collector_hotkey=COLLECTOR_HOT, payer=PAYER).batch_hash_at(pairs, 100))
 
 

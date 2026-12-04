@@ -280,18 +280,21 @@ class ArchiveChain(SubtensorPayoutChain):
     async def batch_hash_at(self, transfers: Sequence[tuple[str, int]], block: int) -> str:
         """The hash (BlakeTwo256, the one ``Proxy.announce`` names) of ``Utility.batch_all`` of one
         ``transfer_stake`` per ``(coldkey, alpha rao)``, composed with the metadata of the runtime that executed
-        block ``block``: its parent's. What an execution in that block hashed, whatever runtime the chain runs
-        now."""
-        parent = await self._hash(int(block) - 1)
+        block ``block``: the one in its parent's state. What an execution in that block hashed, whatever runtime
+        the chain runs now. ``compose_call`` is given block ``block``'s own hash: given a block's hash, the SDK
+        (async-substrate-interface 2.2.1, ``init_runtime``) reads the runtime version and the metadata at that
+        block's parent."""
+        executed_in = await self._hash(int(block))
         substrate = self.subtensor.substrate
         calls = [await self._read(substrate.compose_call("SubtensorModule", "transfer_stake", {
             "destination_coldkey": coldkey, "hotkey": self.collector_hotkey, "origin_netuid": self.netuid,
-            "destination_netuid": self.netuid, "alpha_amount": int(amount)}, block_hash=parent))
+            "destination_netuid": self.netuid, "alpha_amount": int(amount)}, block_hash=executed_in))
             for coldkey, amount in transfers]
-        batch = await self._read(substrate.compose_call("Utility", "batch_all", {"calls": calls}, block_hash=parent))
+        batch = await self._read(substrate.compose_call("Utility", "batch_all", {"calls": calls},
+                                                        block_hash=executed_in))
         data = getattr(getattr(batch, "data", None), "data", None)
         if not isinstance(data, (bytes, bytearray)) or not data:
-            raise ChainReadError(f"the batch composed at block {block - 1} could not be encoded: {data!r}")
+            raise ChainReadError(f"the batch composed for block {block} could not be encoded: {data!r}")
         return "0x" + hashlib.blake2b(bytes(data), digest_size=32).hexdigest()
 
 
