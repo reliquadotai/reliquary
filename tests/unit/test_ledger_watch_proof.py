@@ -382,8 +382,8 @@ def test_the_heartbeat_and_the_pass_count_the_same_runs_the_same_step_and_the_sa
     heartbeat = _load("payout_watch_heartbeat")
     assert heartbeat.OBSERVED_NAME.pattern == wp.OBSERVED_NAME.pattern
     assert heartbeat.BRANCH == wp.BRANCH
-    # The heartbeat names the events it counts once it reads one list per event; they are then the ones counted here.
-    assert tuple(getattr(heartbeat, "EVENTS", wp.EVENTS)) == wp.EVENTS
+    # The heartbeat reads one list per event too: the events it names are the ones counted here.
+    assert tuple(heartbeat.EVENTS) == wp.EVENTS
     assert heartbeat.MAX_AGE.total_seconds() == wp.MAX_AGE_SECONDS == 3 * HOUR
 
 

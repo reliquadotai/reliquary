@@ -4103,6 +4103,116 @@ def test_a_head_before_the_announcement_proves_nothing_and_says_so(tmp_path, mon
     assert asyncio.run(rc.published_announcements()) == {key}
 
 
+def _went_back(low, high):
+    return (f"finalized block {low} was read for its proof after finalized block {high} in the same call: the head "
+            "read went back: its announcements are listed with no proof")
+
+
+def test_a_head_read_at_600_blocks_then_at_599_proves_nothing_and_both_heights_are_said(tmp_path, monkeypatch,
+                                                                                         payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _, _, (_, older), (_, younger) = _two_announced(payer_journal, chain)
+    chain.head = older[1] + 100
+    rebuilt = po.rebuild_announcement_receipts(payer_journal, tmp_path / "r", published=set(), head=chain.head)
+    # The younger announcement's receipt is published first, the older one's second.
+    folder = tmp_path / "ordered"
+    folder.mkdir()
+    for path in rebuilt:
+        (announced,) = rc.announced_batches(json.loads(path.read_text()))
+        name = "a.json" if announced["announced_block"] == younger[1] else "b.json"
+        (folder / name).write_bytes(path.read_bytes())
+    paths = [folder / "a.json", folder / "b.json"]
+    assert all(path.exists() for path in paths)
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+    # The chain is read 600 blocks after the older announcement before the first receipt is written, and 599
+    # blocks after it from then on: before the second is written, and for the proofs.
+    chain.head = older[1] + 600
+
+    def went_back(stored):
+        if stored != rc.INDEX_KEY:
+            chain.head = older[1] + 599
+
+    bucket.after_put = went_back
+    results = asyncio.run(rc.publish(paths, execute=True, view=view))
+    assert [(r["action"], r["proof"]) for r in results] == [("written", "missing")] * 2
+    assert [r["detail"] for r in results] == [_went_back(older[1] + 599, older[1] + 600)] * 2
+    assert all("listed_block" not in r for r in results)
+    assert {line["listed_block"] for lines in _proofs(bucket).values() for line in lines} == {None}
+    # Nothing is executable: a head read at 599 after one read at 600 would have listed the older one in time.
+    assert asyncio.run(rc.published_announcements()) == set() and len(view.calls) == 3
+    # A later call reads the chain where it is: the older one's proof is late, the younger one's in time.
+    bucket.after_put = None
+    chain.head = older[1] + 600
+    again = asyncio.run(rc.publish(paths, execute=True, view=view))
+    assert [(r["action"], r["proof"], r["listed_block"]) for r in again] == [
+        ("already_published", "in_time", older[1] + 600), ("already_published", "late", older[1] + 600)]
+    assert asyncio.run(rc.published_announcements()) == {younger}
+
+
+@pytest.mark.parametrize(("moved", "proof"), [(-1, "missing"), (0, "in_time"), (1, "in_time")])
+def test_a_proof_is_written_at_a_head_not_below_the_highest_one_read_in_the_call(tmp_path, monkeypatch,
+                                                                                  payer_journal, moved, proof):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    key, path, _ = _one_announced(payer_journal, chain, tmp_path)
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+    chain.head = key[1] + 20
+
+    def meanwhile(stored):
+        if stored != rc.INDEX_KEY:
+            chain.head += moved
+
+    bucket.after_put = meanwhile
+    (result,) = asyncio.run(rc.publish([path], execute=True, view=view))
+    assert (result["action"], result["proof"]) == ("written", proof) and len(view.calls) == 2
+    if moved < 0:
+        assert result["detail"] == _went_back(key[1] + 19, key[1] + 20) and "listed_block" not in result
+        assert _proofs(bucket)[path.name][0]["listed_block"] is None
+        assert asyncio.run(rc.published_announcements()) == set()
+    else:
+        # The same head, or a later one: it is the proof.
+        assert result["listed_block"] == key[1] + 20 + moved
+        assert _proofs(bucket)[path.name][0]["listed_block"] == key[1] + 20 + moved
+        assert asyncio.run(rc.published_announcements()) == {key}
+
+
+def test_a_proof_already_recorded_stays_when_the_head_read_goes_back(tmp_path, monkeypatch, payer_journal):
+    from reliquary.ledger import receipts as rc
+
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    _, _, (_, older), _ = _two_announced(payer_journal, chain)
+    chain.head = older[1] + 100
+    first, second = sorted(po.rebuild_announcement_receipts(payer_journal, tmp_path / "r", published=set(),
+                                                            head=chain.head))
+    bucket = _published(monkeypatch)
+    view = _view(chain)
+    (done,) = asyncio.run(rc.publish([first], execute=True, view=view))
+    assert (done["proof"], done["listed_block"]) == ("in_time", older[1] + 100)
+    kept = _proofs(bucket)[first.name]
+    (listed,) = rc.announced_batches(json.loads(first.read_text()))
+    # The second receipt is published by a call that lists the first again. The head read for the proof is
+    # below the one read before the second was written.
+    chain.head = older[1] + 200
+
+    def went_back(stored):
+        if stored != rc.INDEX_KEY:
+            chain.head = older[1] + 150
+
+    bucket.after_put = went_back
+    results = asyncio.run(rc.publish([first, second], execute=True, view=view))
+    assert [r["action"] for r in results] == ["already_published", "written"]
+    assert "proof" not in results[0]
+    assert (results[1]["proof"], results[1]["detail"]) == ("missing", _went_back(older[1] + 150, older[1] + 200))
+    # The proof in time stands as it was written; the new line holds none.
+    assert _proofs(bucket)[first.name] == kept and _proofs(bucket)[second.name][0]["listed_block"] is None
+    assert asyncio.run(rc.published_announcements()) == {(listed["call_hash"], listed["announced_block"])}
+
+
 def test_an_index_that_keeps_changing_leaves_the_line_with_no_proof_and_says_so(tmp_path, monkeypatch,
                                                                                payer_journal):
     from reliquary.ledger import receipts as rc
