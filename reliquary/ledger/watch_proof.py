@@ -44,7 +44,9 @@ The observation is read on GitHub's public API, with no token (``read``):
   the first request was sent (``monotonic_at``, ``elapsed_since``): added to the latest ``Date`` of
   the answers, it never puts GitHub's present too early;
 - that time is also counted on the host's wall clock, from the same instant (``read_at``,
-  ``wall_since``). The age is never counted on it, but the two must agree within
+  ``wall_since``): the two clocks are read together, by the reading itself (``read_sync``), just
+  before its first request, so that a reading that waited for its thread is anchored when it
+  starts. The age is never counted on the wall clock, but the two must agree within
   ``CLOCK_TOLERANCE_SECONDS``: a clock that went back, or a difference past that tolerance (a
   clock that was set, a machine suspended or restored), announces nothing more in the pass. The
   next pass reads GitHub again;
@@ -358,32 +360,35 @@ def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS) -> tuple[objec
         return json.loads(response.read()), response.headers.get("Date"), response.headers.get("Age")
 
 
-def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
-              max_age: float = MAX_AGE_SECONDS, timer: Callable[[], float] = boot_clock) -> dict:
-    """The watch's newest observation of the last ``max_age``, read on GitHub at ``now`` (the
-    host's clock): ``{"read_at", "monotonic_at", "github_at", "clock_skew_seconds", "source",
-    "observation", "error"}``. ``monotonic_at`` is the host's boot clock (``timer``) before the
-    first request was sent, read at once after the caller read ``now``: the time passed since is
-    counted from it (``elapsed_since``) and compared with the wall clock's since ``now``
-    (``wall_since``).
+def read_sync(*, fetch: Callable[[str], object] | None = None, max_age: float = MAX_AGE_SECONDS,
+              timer: Callable[[], float] = boot_clock, clock: Callable[[], float] = time.time) -> dict:
+    """The watch's newest observation of the last ``max_age``, read on GitHub now:
+    ``{"read_at", "monotonic_at", "github_at", "clock_skew_seconds", "source", "observation",
+    "error"}``. ``read_at`` is the host's wall clock (``clock``) and ``monotonic_at`` its boot clock
+    (``timer``), read here, one after the other, just before the first request is sent: the time
+    passed since is counted from ``monotonic_at`` (``elapsed_since``) and compared with the wall
+    clock's since ``read_at`` (``wall_since``). Neither is handed in: a caller's clock, read before
+    this function got a thread to run in, would be older than the boot clock read here by that
+    wait, and the two would not agree.
     ``github_at`` is GitHub's own clock: the latest ``Date`` of its answers. The window
-    is counted back from the ``Date`` of the lists, not from ``now``. ``clock_skew_seconds`` is how
-    far GitHub's clock was from the host's when an answer arrived: its ``Date`` less ``now`` plus
-    the time the reading had taken by then (``timer``), for the answer where that difference is
+    is counted back from the ``Date`` of the lists, not from ``read_at``. ``clock_skew_seconds`` is
+    how far GitHub's clock was from the host's when an answer arrived: its ``Date`` less ``read_at``
+    plus the time the reading had taken by then (``timer``), for the answer where that difference is
     largest in size. Every answer must carry a ``Date`` that reads as a
     time and must not have been held by a cache: one that does not is an error. It never raises:
     what could not be read is said in ``error``, and is no observation, whatever the lists that
     were read hold."""
     fetch = http_json if fetch is None else fetch
-    began = float(timer())
-    reading: dict = {"read_at": float(now), "monotonic_at": began, "github_at": None, "clock_skew_seconds": None,
+    # The two clocks, together, in the thread that sends the first request.
+    now, began = float(clock()), float(timer())
+    reading: dict = {"read_at": now, "monotonic_at": began, "github_at": None, "clock_skew_seconds": None,
                      "source": list(RUNS_URLS), "observation": None, "error": None}
     dates: list[float] = []
     skews: list[float] = []
 
     def asked(url: str):
         document, date, age = fetch(url)
-        host = float(now) + (timer() - began)       # the host's clock as this answer arrives
+        host = now + (timer() - began)              # the host's clock as this answer arrives
         at = _dated(date)
         if at is None:
             raise ValueError(f"GitHub's answer carries no Date that reads as a time ({date!r})")
@@ -423,9 +428,10 @@ def read_sync(now: float, *, fetch: Callable[[str], object] | None = None,
     return reading
 
 
-async def read(now: float, **kwargs) -> dict:
-    """``read_sync``, off the event loop."""
-    return await asyncio.to_thread(read_sync, now, **kwargs)
+async def read(**kwargs) -> dict:
+    """``read_sync``, off the event loop. It reads its own clocks once its thread runs: however long
+    it waited for one, the two start together."""
+    return await asyncio.to_thread(read_sync, **kwargs)
 
 
 __all__ = [

@@ -5237,6 +5237,29 @@ def test_a_proof_that_expires_once_the_batch_is_reserved_releases_it_and_asks_fo
     assert f"{2 - announced} transfer(s), {owed - kept} rao, are not announced" in receipt["stopped"]
     assert receipt["stopped"].endswith(f". Then: batch {expired['batch_id']} was reserved and never signed: it is "
                                        "released (expired), and its obligations are due again")
+    # verify-receipts takes that receipt as it is. The released batch shows no payment and no announcement, in the
+    # receipt and in its line of the index: it counts as neither, and nothing of it is looked for on the chain.
+    from reliquary.ledger import receipts as rc
+    from reliquary.ledger import verify
+
+    shown = listed[expired["batch_id"]]
+    assert shown.get("announcement") is None and shown.get("extrinsic_hash") is None
+    assert shown.get("block_number") is None and len(shown["transfers"]) == 1
+    line = rc.index_entry(receipt, "reliquary/public/payouts/transfers/2026-12-05/receipt.json")
+    assert verify.check_receipt(receipt, line) == []
+    assert (line["rao"], line["transfers"], line["paid_batches"]) == (0, 0, [])
+    assert len(line["announced_batches"]) == len(rc.shown_calls(receipt)) == announced
+    assert rc.paid_hashes(receipt) == [] and receipt["paid"]["rao"] == 0
+    looked_for = verify._extrinsics(receipt)
+    assert not any(expired["batch_id"] in what for what, _, _ in looked_for)
+
+    async def blocks(number):
+        return {str(digest).lower() for digest, _ in chain.blocks.get(number, [])}
+
+    verdict = asyncio.run(verify.verify({"receipts": [line]}, {line["key"]: receipt}, blocks=blocks))
+    assert verdict.problems == [] and verdict.unread == [] and verdict.receipts == 1
+    assert (verdict.paid_batches, verdict.announced_batches) == (0, announced)
+    assert verdict.extrinsics_found == len(looked_for)
     # The next pass, under a watch that watches, announces them under new batches. The expired one stays as it is.
     chain.head += 5
     again, _ = _slow_pass(obligations, payer_journal, chain, config, _watching(config), signer=Prepared)
@@ -5307,21 +5330,24 @@ def test_ledger_pay_reads_the_watch_for_a_payer_with_a_delay_and_hands_it_to_the
     monkeypatch.setattr(rc, "published_announcements", AsyncMock(return_value=set()))
     config = _config(payer=PAYER, payer_delay=DAY_BLOCKS)
     before = time.time()
-    # Read on the host's own boot clock: the command hands the pass no other.
-    read = AsyncMock(side_effect=lambda at: {**_watching(config, at), "monotonic_at": watch_proof.boot_clock()})
+    # Read on the host's own clocks, by the reading itself: the command hands it no time and no clock, neither
+    # the instant the pass pays for nor one it read before the reading had a thread to run in.
+    read = AsyncMock(side_effect=lambda: {**_watching(config, time.time()), "monotonic_at": watch_proof.boot_clock()})
     monkeypatch.setattr(watch_proof, "read", read)
     result = CliRunner().invoke(cli.ledger_app, args + ["--payer-delay", str(DAY_BLOCKS)])
     assert result.exit_code == 0, result.output
-    # Read once, at the host's clock, not at the instant the pass pays for.
+    # Read once.
     (asked,) = read.await_args_list
-    assert before <= asked.args[0] <= time.time() and asked.kwargs == {}
+    assert asked.args == () and asked.kwargs == {}
     (path,) = (tmp_path / "receipts").glob("payout-2026-11-28-dry-run-*.json")
     kept = json.loads(path.read_text())["watch"]
-    assert kept["read_at"] == asked.args[0] and kept["refusal"] is None and kept["observation"]["run_id"] == 77
+    assert before <= kept["read_at"] <= time.time() and kept["refusal"] is None
+    assert kept["observation"]["run_id"] == 77
     assert "announcement watch: observed at " in result.output and "nothing is announced" not in result.output
     # A reading that failed is handed over as it is: the dry run says what an execution would refuse.
     path.unlink()
-    read.side_effect = lambda at: {"read_at": at, "source": [], "observation": None, "error": "HTTP 503 Unavailable"}
+    read.side_effect = lambda: {"read_at": time.time(), "source": [], "observation": None,
+                                "error": "HTTP 503 Unavailable"}
     refused = CliRunner().invoke(cli.ledger_app, args + ["--payer-delay", str(DAY_BLOCKS)])
     assert refused.exit_code == 0, refused.output
     assert ("announcement watch: no observation read; nothing is announced: the announcement watch's runs could "

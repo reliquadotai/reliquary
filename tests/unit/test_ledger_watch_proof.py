@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import email.utils
 import importlib.util
+import inspect
 import io
 import itertools
 import json
@@ -443,12 +445,83 @@ def test_the_hosts_boot_clock_is_clock_boottime_where_there_is_one(monkeypatch):
 def test_the_same_clock_anchors_a_reading_and_measures_its_age():
     # Handed no clock, a reading is anchored on the host's boot clock and its age is measured on the same one.
     assert wp.read_sync.__kwdefaults__["timer"] is wp.boot_clock
+    assert wp.read_sync.__kwdefaults__["clock"] is time.time
     assert wp.elapsed_since.__defaults__ == (wp.boot_clock,)
     ticks = iter((2000.0, 2001.0, 2002.0, 2003.0, 2090.5))
     fetch, _ = _github({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
                         wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
-    reading = wp.read_sync(NOW, fetch=fetch, timer=lambda: next(ticks))
+    reading = wp.read_sync(fetch=fetch, timer=lambda: next(ticks), clock=lambda: NOW)
     assert reading["monotonic_at"] == 2000.0 and wp.elapsed_since(reading, lambda: next(ticks)) == 90.5
+
+
+def test_a_reading_reads_its_two_clocks_itself_one_after_the_other_just_before_its_first_request():
+    # Nothing hands it a time: a caller's, read before this reading had a thread to run in, would be older than
+    # the boot clock read here by that wait.
+    for function in (wp.read_sync, wp.read):
+        kinds = {parameter.kind for parameter in inspect.signature(function).parameters.values()}
+        assert kinds <= {inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.VAR_KEYWORD}
+        assert "now" not in inspect.signature(function).parameters
+    order = []
+    answers, _ = _github({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
+                          wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
+
+    def wall():
+        order.append("wall")
+        return NOW
+
+    def boot():
+        order.append("boot")
+        return 40.0
+
+    def fetch(url):
+        order.append("request")
+        return answers(url)
+
+    reading = wp.read_sync(fetch=fetch, timer=boot, clock=wall)
+    assert order[:3] == ["wall", "boot", "request"] and order.count("wall") == 1
+    assert (reading["read_at"], reading["monotonic_at"]) == (NOW, 40.0) and reading["error"] is None
+
+
+def test_a_reading_that_waited_more_than_a_second_for_its_thread_is_anchored_when_it_starts():
+    # The host's two clocks go on together, with no drift. The executor is busy: the reading's thread starts
+    # two seconds after the pass asked for it.
+    host = {"passed": 0.0}
+
+    def wall():
+        return NOW + host["passed"]
+
+    def boot():
+        return 5000.0 + host["passed"]
+
+    class Busy(concurrent.futures.ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            host["passed"] += 2.0
+            return super().submit(fn, *args, **kwargs)
+
+    fetch, _ = _github({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
+                        wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
+
+    async def asked_for_at_now():
+        asyncio.get_running_loop().set_default_executor(Busy(max_workers=1))
+        return await wp.read(fetch=fetch, timer=boot, clock=wall)
+
+    reading = asyncio.run(asked_for_at_now())
+    assert host["passed"] == 2.0 and reading["error"] is None and reading["observation"]["run_id"] == 8
+    # Both clocks were read after the wait: neither is the instant the pass asked.
+    assert (reading["read_at"], reading["monotonic_at"]) == (NOW + 2.0, 5002.0)
+    # Judged at once, then half a minute later: the two clocks agree, and the pass may announce.
+    for later in (0.0, 30.0):
+        host["passed"] = 2.0 + later
+        elapsed, passed_on_the_wall = wp.elapsed_since(reading, boot), wp.wall_since(reading, wall)
+        assert elapsed == passed_on_the_wall == later
+        assert wp.refusal(reading, collector_coldkey=COLLECTOR, payer=PAYER, elapsed=elapsed,
+                          wall_elapsed=passed_on_the_wall) is None
+    # Anchored when the pass asked, the wall clock would be two seconds older than the boot clock's start, past
+    # the tolerance: every judgment of the pass would refuse.
+    asked_at = {**reading, "read_at": NOW}
+    assert "they differ by more than 1 s" in wp.refusal(
+        asked_at, collector_coldkey=COLLECTOR, payer=PAYER, elapsed=wp.elapsed_since(asked_at, boot),
+        wall_elapsed=wp.wall_since(asked_at, wall))
 
 
 def test_the_time_since_a_reading_on_the_wall_clock_is_counted_from_the_instant_it_was_read():
@@ -624,7 +697,8 @@ def test_the_window_can_be_narrowed():
 def _read(fetch, **kwargs):
     """``read_sync`` at NOW, in no time: the host's clock is NOW when each answer arrives."""
     kwargs.setdefault("timer", lambda: 0.0)
-    return wp.read_sync(NOW, fetch=fetch, **kwargs)
+    kwargs.setdefault("clock", lambda: NOW)
+    return wp.read_sync(fetch=fetch, **kwargs)
 
 
 def _github(answers, *, date=_date(), age=None):
@@ -702,7 +776,7 @@ def test_the_two_clocks_are_compared_when_each_answer_arrives_not_when_the_readi
                BY_HAND: ({"workflow_runs": []}, _date(NOW - 280), None),
                wp.jobs_url(8): ({"jobs": _jobs(at=NOW - 930)}, _date(NOW - 270), None)}
     fetch, asked = _github(answers)
-    reading = wp.read_sync(NOW, fetch=fetch, timer=lambda: next(ticks))
+    reading = wp.read_sync(fetch=fetch, timer=lambda: next(ticks), clock=lambda: NOW)
     assert asked == [SCHEDULED, BY_HAND, wp.jobs_url(8)] and reading["error"] is None
     assert (reading["read_at"], reading["github_at"], reading["clock_skew_seconds"]) == (NOW, NOW - 270, -320.0)
     assert "was 320 s behind this host's when it answered, more than 300 s" in _refusal(reading)
@@ -717,13 +791,13 @@ def test_the_two_clocks_are_compared_when_each_answer_arrives_not_when_the_readi
     ticks = iter((1000.0, 1002.0, 1003.0, 1004.0, 1005.0))
     fetch, _ = _github({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
                         wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
-    reading = wp.read_sync(NOW, fetch=fetch, timer=lambda: next(ticks))
+    reading = wp.read_sync(fetch=fetch, timer=lambda: next(ticks), clock=lambda: NOW)
     assert reading["monotonic_at"] == 1000.0 and reading["observation"] is not None
     assert wp.elapsed_since(reading, lambda: 1004.0) == 4.0
     # With the module's own timer no time passes in a test worth a second.
     fetch, _ = _github({SCHEDULED: _fresh(), BY_HAND: {"workflow_runs": []},
                         wp.jobs_url(8): {"jobs": _jobs(at=NOW - 930)}})
-    assert abs(wp.read_sync(NOW, fetch=fetch)["clock_skew_seconds"]) < 1.0
+    assert abs(wp.read_sync(fetch=fetch, clock=lambda: NOW)["clock_skew_seconds"]) < 1.0
 
 
 @pytest.mark.parametrize(("date", "age", "error"), [
@@ -824,7 +898,7 @@ def test_only_runs_of_the_window_are_read_and_the_window_is_the_readers():
 
 def test_a_test_reads_nothing_on_github():
     # tests/unit/conftest.py: the module's own fetcher is unreachable in a test, and the reading says so.
-    reading = asyncio.run(wp.read(NOW))
+    reading = asyncio.run(wp.read())
     assert reading["observation"] is None and reading["error"] == "OSError: a test reads nothing on GitHub"
 
 
@@ -839,7 +913,7 @@ def test_github_is_asked_with_no_token_and_a_generic_client_name(monkeypatch, re
         return Answer(json.dumps({"workflow_runs": []}).encode())
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    reading = asyncio.run(wp.read(NOW, timer=lambda: 0.0))
+    reading = asyncio.run(wp.read(timer=lambda: 0.0, clock=lambda: NOW))
     assert reading == {"read_at": NOW, "monotonic_at": 0.0, "github_at": NOW + 2, "clock_skew_seconds": 2.0,
                        "source": [SCHEDULED, BY_HAND], "observation": None, "error": None}
     assert [request.full_url for request, _ in asked] == [SCHEDULED, BY_HAND]
