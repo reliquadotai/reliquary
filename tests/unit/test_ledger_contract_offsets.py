@@ -217,16 +217,20 @@ def _document(task, residual, **extra):
             "unit": "pool_share", "residual_debts_by_hotkey": residual, **extra}
 
 
+def _end(folder, task):
+    (folder / task).mkdir(parents=True, exist_ok=True)
+    return folder / task / "end.json"
+
+
 def test_a_directory_reads_closings_and_skips_malformed_ones(tmp_path, caplog):
     folder = tmp_path / "closings"
-    folder.mkdir()
-    (folder / f"{TASK}.json").write_text(json.dumps(_document(TASK, {HK: 1.5e-7})))
-    os.utime(folder / f"{TASK}.json", (1234.0, 1234.0))
-    (folder / "order-bad-schema.json").write_text(json.dumps({**_document("order-bad-schema", {HK: 1e-7}),
-                                                              "schema": "reliquary/corpus-closing/v0"}))
-    (folder / "order-bad-map.json").write_text(json.dumps(_document("order-bad-map", {HK: "lots"})))
-    (folder / "order-negative.json").write_text(json.dumps(_document("order-negative", {HK: -1.0})))
-    (folder / "order-bad-json.json").write_text('{"schema": "reliquary/corpus-clos')
+    _end(folder, TASK).write_text(json.dumps(_document(TASK, {HK: 1.5e-7})))
+    os.utime(_end(folder, TASK), (1234.0, 1234.0))
+    _end(folder, "order-bad-schema").write_text(json.dumps({**_document("order-bad-schema", {HK: 1e-7}),
+                                                            "schema": "reliquary/corpus-closing/v0"}))
+    _end(folder, "order-bad-map").write_text(json.dumps(_document("order-bad-map", {HK: "lots"})))
+    _end(folder, "order-negative").write_text(json.dumps(_document("order-negative", {HK: -1.0})))
+    _end(folder, "order-bad-json").write_text('{"schema": "reliquary/corpus-clos')
     wanted = [TASK, "order-bad-schema", "order-bad-map", "order-negative", "order-bad-json", "order-absent"]
     with caplog.at_level("WARNING", logger=sources.logger.name):
         got = asyncio.run(sources.DirectoryArchives(tmp_path).closings(wanted))
@@ -245,7 +249,8 @@ def test_the_bucket_reads_closings_with_its_own_client(monkeypatch):
         seen["kwargs"] = kwargs
 
         class Store:
-            async def read(self, task_id):
+            async def read(self, task_id, doc_id):
+                assert doc_id == "end"
                 return None if task_id == "order-absent" else (_document(task_id, {HK: 2e-7}), 99.0)
 
         return Store()
@@ -258,7 +263,7 @@ def test_the_bucket_reads_closings_with_its_own_client(monkeypatch):
 
 def test_a_bucket_that_cannot_be_read_still_raises(monkeypatch):
     class Store:
-        async def read(self, task_id):
+        async def read(self, task_id, doc_id):
             raise ConnectionError("bucket unreachable")
 
     monkeypatch.setattr(closing_store, "R2ClosingStore", lambda guard=None, **kwargs: Store())
@@ -267,15 +272,11 @@ def test_a_bucket_that_cannot_be_read_still_raises(monkeypatch):
 
 
 def test_a_closing_of_another_task_is_skipped(tmp_path):
-    folder = tmp_path / "closings"
-    folder.mkdir()
-    (folder / f"{TASK}.json").write_text(json.dumps(_document(OTHER, {HK: 1e-7})))
+    _end(tmp_path / "closings", TASK).write_text(json.dumps(_document(OTHER, {HK: 1e-7})))
     assert asyncio.run(sources.DirectoryArchives(tmp_path).closings([TASK])) == sources.ClosingsRead({}, (TASK,))
 
 
 @pytest.mark.parametrize("residual", [{HK: float("nan")}, {HK: True}, {"": 1e-7}, [1e-7]])
 def test_a_residual_that_is_not_a_map_of_finite_shares_is_skipped(tmp_path, residual):
-    folder = tmp_path / "closings"
-    folder.mkdir()
-    (folder / f"{TASK}.json").write_text(json.dumps(_document(TASK, residual)))
+    _end(tmp_path / "closings", TASK).write_text(json.dumps(_document(TASK, residual)))
     assert asyncio.run(sources.DirectoryArchives(tmp_path).closings([TASK])) == sources.ClosingsRead({}, (TASK,))

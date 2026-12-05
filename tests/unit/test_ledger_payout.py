@@ -832,10 +832,10 @@ def test_ledger_pay_pays_a_retired_contract_order_whatever_its_closing(tmp_path,
     root = tmp_path / "archives"
     doc, settled = _contract_archive(root, PAID)
     if closing != "absent":
-        (root / "closings").mkdir()
+        (root / "closings" / PAID).mkdir(parents=True)
         body = json.dumps({"schema": CLOSING_SCHEMA if closing == "valid" else "another/v9", "task_id": PAID,
                            "residual_debts_by_hotkey": {"5A": 0.002}})
-        path = root / "closings" / f"{PAID}.json"
+        path = root / "closings" / PAID / "end.json"
         path.write_text(body[:20] if closing == "corrupt" else body)
         os.utime(path, (settled + 3_000, settled + 3_000))
     receipt = _pay_dry_run(tmp_path, monkeypatch, archives=root, rails={PAID: 0}, contract=(PAID,),
@@ -859,8 +859,8 @@ def test_a_corrupt_closing_does_not_stop_the_pass_for_other_tasks(tmp_path, monk
     root = tmp_path / "archives"
     _contract_archive(root, PAID)
     _contract_archive(root, other, hotkey="5B")
-    (root / "closings").mkdir()
-    (root / "closings" / f"{PAID}.json").write_text("{\"schema\": ")
+    (root / "closings" / PAID).mkdir(parents=True)
+    (root / "closings" / PAID / "end.json").write_text("{\"schema\": ")
     receipt = _pay_dry_run(tmp_path, monkeypatch, archives=root, rails={PAID: 0, other: 0},
                            contract=(PAID, other), tasks=(PAID, other))
     assert receipt["contract_closing_unreadable"] == [PAID]

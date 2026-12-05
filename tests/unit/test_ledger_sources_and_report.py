@@ -250,8 +250,8 @@ def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
     folder.mkdir()
     (folder / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(
         _doc({"5A": 0.01}, pricing="contract", settled_at=cp.period_end(WORK) + 300)))
-    (tmp_path / "closings").mkdir()
-    (tmp_path / "closings" / f"{TASK}.json").write_text("{not json")
+    (tmp_path / "closings" / TASK).mkdir(parents=True)
+    (tmp_path / "closings" / TASK / "end.json").write_text("{not json")
     result = CliRunner().invoke(ledger_app, [
         "report", "--archives", str(tmp_path), "--prices", "registry", "--rate", str(E),
         "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", "--json"])

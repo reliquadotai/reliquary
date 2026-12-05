@@ -191,7 +191,8 @@ async def _read_closings(store, tasks: Iterable[str], concurrency: int) -> Closi
     async def one(task: str):
         async with gate:
             try:
-                return task, await store.read(task)
+                # Only the end document until the ledger reads every document of a task.
+                return task, await store.read(task, "end")
             except ValueError as exc:      # not JSON, or an unusable task id; transport errors still raise
                 logger.warning("closing of %s skipped: %s", task, exc)
                 return task, False

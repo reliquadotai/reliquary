@@ -1687,7 +1687,7 @@ def test_an_orders_settler_asks_its_auditor_what_to_hold_and_what_to_keep_within
 
 
 def test_only_the_control_process_settler_writes_a_contract_orders_closing(monkeypatch):
-    """The judge process wires its settler with no residual: the control process alone writes the closing."""
+    """The judge process wires its settler with no contracts: the control process alone writes the debt documents."""
     from reliquary.corpus.miner_standing import STATE_DIR_ENV
     from reliquary.validator.eval_control import wire_order_judge
 
@@ -1708,11 +1708,11 @@ def test_only_the_control_process_settler_writes_a_contract_orders_closing(monke
                              params=AuditParams(q=0.5), miner_states=None, beacon=None, round_at=None,
                              writes_closing=writes_closing)
             settlers[writes_closing] = w.settler
-        assert settlers[True]._residual is not None and settlers[False]._residual is None
+        assert settlers[True]._contracts is not None and settlers[False]._contracts is None
     _run(go)
 
 
-def test_the_judge_process_wires_its_settler_without_a_residual():
+def test_the_judge_process_wires_its_settler_without_contracts():
     import inspect
 
     from reliquary.validator import order_judge_process

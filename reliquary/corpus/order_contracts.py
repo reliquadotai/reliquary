@@ -249,6 +249,8 @@ class OrderContracts:
         self._aside: dict[str, float] = {}
         self._reserved: collections.Counter = collections.Counter()
         self._debt: dict[str, float] = {}
+        # A resolved exit claim's debt, out of ``_debt``, until its notice is written (claim id -> notice).
+        self._notices: dict[str, dict] = {}
         self._deliveries: dict[str, collections.deque] = {}
         self._progress: tuple[int, int] | None = None
         self._paced_at = 0.0
@@ -975,6 +977,10 @@ class OrderContracts:
                     logger.info("contracts claim waived job=%s hotkey=%s debt=%.3e",
                                 self._job, claim.hotkey[:12], debt)
                     debt = 0.0
+                elif debt > 0 and self._kind == "order":
+                    # Noticed at exit time, taken at J+2 from the leaver's pay on this order: never in ``_debt``.
+                    self._notices[claim.claim_id] = {"doc_id": claim.claim_id, "hotkey": claim.hotkey,
+                                                     "share": float(debt)}
                 elif debt > 0:
                     self._debt[claim.hotkey] = self._debt.get(claim.hotkey, 0.0) + debt
                 logger.info("contracts claim resolved job=%s hotkey=%s replacement=%.3e own=%.3e debt=%.3e",
@@ -1212,6 +1218,16 @@ class OrderContracts:
 
     # -- views ------------------------------------------------------------------
 
+    def pending_notices(self) -> list[dict]:
+        """The debt notices of resolved exit claims not written yet: ``{doc_id, hotkey, share}`` (pool share)."""
+        with self._lock:
+            return [dict(n) for n in self._notices.values()]
+
+    def notice_written(self, doc_id: str) -> None:
+        with self._lock:
+            if self._notices.pop(str(doc_id), None) is not None:
+                self._changed(force=True)
+
     def debt_alpha(self, hotkey: str) -> float:
         with self._lock:
             return self._debt.get(hotkey, 0.0) * self.params.miner_alpha_per_period
@@ -1345,6 +1361,7 @@ class OrderContracts:
                 "contracts": [asdict(c) for c in self._contracts],
                 "waitlist": [[w.hotkey, w.operator, w.price, w.capacity, w.standing] for w in self._waitlist],
                 "debt": dict(self._debt),
+                "notices": [dict(n) for n in self._notices.values()],
                 "deliveries": {h: list(d) for h, d in self._deliveries.items()},
                 "mean_tokens": self._mean_tokens,
                 "topup_needed": self._topup_needed,
@@ -1377,6 +1394,9 @@ class OrderContracts:
                                         bool(row[4]) if len(row) > 4 else False)
                               for row in state.get("waitlist") or []]
             self._debt = {str(h): float(v) for h, v in (state.get("debt") or {}).items() if float(v) > 0}
+            self._notices = {str(n["doc_id"]): {"doc_id": str(n["doc_id"]), "hotkey": str(n["hotkey"]),
+                                                "share": float(n["share"])}
+                             for n in state.get("notices") or [] if float(n["share"]) > 0}
             self._deliveries = {str(h): collections.deque((float(s) for s in d), maxlen=DELIVERIES_KEPT)
                                 for h, d in (state.get("deliveries") or {}).items()}
             if state.get("mean_tokens") is not None:

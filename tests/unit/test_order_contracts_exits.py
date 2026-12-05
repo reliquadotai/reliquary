@@ -34,7 +34,8 @@ def _contract(c, hotkey):
 
 
 def _debt(c, hotkey):
-    return c.debt_alpha(hotkey) / EMISSION
+    """What ``hotkey`` owes: the task's balance plus its claims' debt notices not written yet (pool share)."""
+    return c.debt_alpha(hotkey) / EMISSION + sum(n["share"] for n in c.pending_notices() if n["hotkey"] == hotkey)
 
 
 def _claims(c):
@@ -129,8 +130,8 @@ def test_exit_debt_is_price_gap_times_volume_left():
     _resolve(c, clock)
     assert _debt(c, "A") == pytest.approx((share(0.3) - share(0.1)) * V)
     assert _claims(c) == []
-    taken = c.take_debit("A", 1.0)
-    assert taken == pytest.approx((share(0.3) - share(0.1)) * V)
+    # Noticed, never taken from the task's later submissions.
+    assert c.debt_alpha("A") == 0 and c.take_debit("A", 1.0) == 0
 
 
 def test_volume_left_is_contract_share_of_remaining():

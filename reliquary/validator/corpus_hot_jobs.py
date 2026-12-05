@@ -302,6 +302,7 @@ class CorpusJobSet:
                 await self._routes.recover_records(job_id)
             except Exception:
                 logger.exception("corpus job %s: accepted record recovery failed; retrying", job_id)
+        await self._flush_notices()
         try:
             entries = await self._read_entries()
         except Exception:
@@ -476,6 +477,17 @@ class CorpusJobSet:
             else:
                 logger.warning("corpus task %s refused: %s", task_id, why)
 
+    async def _flush_notices(self) -> None:
+        """Every served contract task's pending debt notices, written at each refresh; a failure is retried."""
+        for job_id, wiring in list(self.served.items()):
+            flush = getattr(getattr(wiring, "settler", None), "flush_notices", None)
+            if not callable(flush):
+                continue
+            try:
+                await flush()
+            except Exception:
+                logger.exception("corpus job %s: debt notices not written; retrying", job_id)
+
     async def _maybe_unwire(self, job_id: str) -> None:
         wiring = self.served[job_id]
         if self._routes.admission_pending(job_id):
@@ -526,7 +538,7 @@ class CorpusJobSet:
         closing = getattr(getattr(wiring, "settler", None), "write_closing", None)
         if callable(closing):
             try:
-                # A contract task's residual debts, once, before anything stops.
+                # A contract task's debt notices, then its end document, once, before anything stops.
                 await closing()
             except Exception:
                 logger.exception("corpus job %s: closing not written; retrying", job_id)

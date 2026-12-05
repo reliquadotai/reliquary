@@ -145,12 +145,12 @@ def test_owed_is_net_of_a_contract_orders_offsets(tmp_path, monkeypatch, journal
     monkeypatch.setattr(sources, "read_registry_ceilings", read)
     root = tmp_path / "archives"
     (root / PAID).mkdir(parents=True)
-    (root / "closings").mkdir()
+    (root / "closings" / PAID).mkdir(parents=True)
     settled = cp.period_end(WORK) + 600
     doc = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
            "budget": 0.5, "max_price_per_token": 1e-8, "pricing": "contract", "settled_at": settled}
     (root / PAID / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
-    closing = root / "closings" / f"{PAID}.json"
+    closing = root / "closings" / PAID / "end.json"
     closing.write_text(json.dumps({"schema": CLOSING_SCHEMA, "task_id": PAID,
                                    "residual_debts_by_hotkey": {"5A": 0.002}}))
     os.utime(closing, (settled + 3_000, settled + 3_000))

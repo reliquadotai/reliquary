@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from tests.unit.contract_helpers import close_window, make_contracts, share
-from tests.unit.test_order_contracts_exits import EMISSION, V, _announce, _keep_up, _resolve
+from tests.unit.test_order_contracts_exits import V, _announce, _debt, _keep_up, _resolve
 from reliquary.corpus.miner_standing import FREE_ABANDON_SECONDS, Standing
 
 DAY = 86400.0
@@ -34,7 +34,7 @@ def waived_log(monkeypatch):
 def _abandon(c, clock):
     _announce(c, clock, "A")
     _resolve(c, clock)
-    return c.debt_alpha("A") / EMISSION
+    return _debt(c, "A")
 
 
 def test_first_abandon_of_the_week_owes_nothing(waived_log):

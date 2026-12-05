@@ -61,17 +61,63 @@ def oldest_of(*sources: Callable[[], float | None]) -> Callable[[], float | None
     return oldest
 
 
-async def write_closing_document(closings, residual, task_id, job_id) -> bool:
-    """The closing document of a contract task (``corpus_closing_store``), once; False without ``residual``."""
-    if residual is None:
-        return False
-    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA, R2ClosingStore
+def _debt_document(task_id, job_id, kind: str, doc_id: str, debts: Mapping[str, float]) -> dict:
+    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
 
-    debts = residual()
-    await (closings if closings is not None else R2ClosingStore()).write_once(task_id, {
-        "schema": CLOSING_SCHEMA, "task_id": task_id, "job_id": job_id, "pricing": "contract",
-        "unit": "pool_share",
-        "residual_debts_by_hotkey": {str(h): float(v) for h, v in debts.items() if float(v) > 0}})
+    return {"schema": CLOSING_SCHEMA, "task_id": task_id, "job_id": job_id, "pricing": "contract",
+            "unit": "pool_share", "kind": kind, "doc_id": doc_id,
+            "residual_debts_by_hotkey": {str(h): float(v) for h, v in debts.items() if float(v) > 0}}
+
+
+def _closing_store(closings):
+    from reliquary.infrastructure.corpus_closing_store import R2ClosingStore
+
+    return closings if closings is not None else R2ClosingStore()
+
+
+async def _write_notices(store, own, task_id, job_id) -> bool:
+    """Each pending debt notice of ``own`` written once (one already there counts as written) and marked; True
+    when none is left. A failed write is logged and stays pending: a notice never written is a debt not taken."""
+    left = 0
+    for notice in own.pending_notices():
+        doc_id = str(notice["doc_id"])
+        try:
+            await store.write_once(task_id, doc_id, _debt_document(
+                task_id, job_id, "claim", doc_id, {notice["hotkey"]: notice["share"]}))
+        except Exception:
+            logger.exception("contract task %s: debt notice %s not written; retrying", task_id, doc_id)
+            left += 1
+            continue
+        own.notice_written(doc_id)
+    return left == 0
+
+
+async def flush_debt_notices(closings, contracts, task_id, job_id) -> bool:
+    """A live contract task's pending debt notices (``corpus_closing_store``, kind "claim"), each written once;
+    True when none is left. Only the contracts in this process: never rebuilt from their saved state."""
+    own = contracts(rebuild=False) if contracts is not None else None
+    if own is None:
+        return True
+    return await _write_notices(_closing_store(closings), own, task_id, job_id)
+
+
+async def write_closing_document(closings, contracts, task_id, job_id) -> bool:
+    """The end document of a contract task (kind "end"), once, after its contracts ended and every debt notice
+    is written (raises while one is not: the unwire retries); False without ``contracts``. ``contracts(rebuild=)``
+    gives the task's ``OrderContracts`` (None: no contracts, a measured zero)."""
+    if contracts is None:
+        return False
+    from reliquary.infrastructure.corpus_closing_store import END_DOC_ID
+
+    store = _closing_store(closings)
+    own = contracts(rebuild=True)
+    debts: Mapping[str, float] = {}
+    if own is not None:
+        own.end()
+        if not await _write_notices(store, own, task_id, job_id):
+            raise RuntimeError(f"contract task {task_id}: debt notices pending")
+        debts = own.debt_by_hotkey()
+    await store.write_once(task_id, END_DOC_ID, _debt_document(task_id, job_id, "end", END_DOC_ID, debts))
     return True
 
 
@@ -115,10 +161,10 @@ class CorpusPeriodSettler:
                  emission: float | None = None,
                  outstanding: Callable[[], tuple[Mapping[str, dict], float] | None] | None = None,
                  base: bool = False,
-                 residual: Callable[[], Mapping[str, float] | None] | None = None,
+                 contracts: Callable[..., object | None] | None = None,
                  closings=None) -> None:
-        # A contract task's residual debts per hotkey (pool share) at its end: ``write_closing`` stores them once.
-        self._residual = residual
+        # A contract task's contracts (``write_closing_document``): their debt notices and end document.
+        self._contracts = contracts
         self._closings = closings
         # A job priced by contract (``outstanding`` given: its contracts' debts not taken yet, per operator) lists
         # in its archives the debts taken from pay per operator (its coldkey) and that balance; ``emission`` (the
@@ -455,9 +501,12 @@ class CorpusPeriodSettler:
         return pending["work_period"]
 
     async def write_closing(self) -> bool:
-        """Store the task's residual debts once (an empty mapping is a measured zero). True when written or already
-        there; False for a task that is not priced by contract."""
-        return await write_closing_document(self._closings, self._residual, self._task_id, self._job_id)
+        """Store the task's end document once, after its debt notices (an empty mapping is a measured zero). True
+        when written or already there; False for a task that is not priced by contract."""
+        return await write_closing_document(self._closings, self._contracts, self._task_id, self._job_id)
+
+    async def flush_notices(self) -> bool:
+        return await flush_debt_notices(self._closings, self._contracts, self._task_id, self._job_id)
 
     async def settle_once(self) -> int | None:
         """Settle every closed period with unsettled verdicts, oldest first; the
