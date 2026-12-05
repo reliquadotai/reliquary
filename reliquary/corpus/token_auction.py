@@ -1019,6 +1019,7 @@ def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | N
         from reliquary.corpus.contract_demand import OrderDemand
         from reliquary.corpus.miner_standing import shared_standing
         from reliquary.corpus.order_contracts import OrderContracts
+        from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail
 
         if demand is None:
             demand = OrderDemand(audit=lambda: None, backlog_tokens=lambda: None, q_avg=lambda: 1.0,
@@ -1026,7 +1027,8 @@ def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | N
         return OrderContracts(declared, kind="order", job_id=job_id, market=market_key(job) or job_id,
                               demand=demand, standing=shared_standing(), coldkey_of=coldkey_of, order_q=order_q,
                               audit_cost=audit_cost, window_seconds=window, remaining_tokens=remaining_tokens,
-                              outage=outage, clock=clock, mean_tokens=mean_tokens, state_path=state_path)
+                              outage=outage, clock=clock, mean_tokens=mean_tokens, state_path=state_path,
+                              collector=payout_rail(params) == PAYOUT_RAIL_COLLECTOR)
     return TokenAuction(declared, clock=clock, backlog=backlog, mean_tokens=mean_tokens, state_path=state_path,
                         market_name=market_key(job), job_id=job_id)
 

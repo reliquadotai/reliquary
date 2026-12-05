@@ -219,11 +219,14 @@ class OrderContracts:
                  held_of: Callable[[str], float | None] | None = None,
                  holdings: Callable[[], Mapping[str, int]] | None = None,
                  outage: Callable[[], bool] | None = None, clock: Callable[[], float] = time.time,
-                 mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None) -> None:
+                 mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None,
+                 collector: bool = False) -> None:
         if kind not in ("order", "rl"):
             raise ValueError(f"unknown contract kind {kind!r}")
         self.params = params
         self._kind = kind
+        # On the collector rail an exit debt is noticed and taken at J+2; any other order keeps it in ``_debt``.
+        self._collector = bool(collector) and kind == "order"
         self._job = str(job_id)
         self._market = str(market)
         self._demand = demand
@@ -251,6 +254,7 @@ class OrderContracts:
         self._debt: dict[str, float] = {}
         # A resolved exit claim's debt, out of ``_debt``, until its notice is written (claim id -> notice).
         self._notices: dict[str, dict] = {}
+        self._noticed: dict[str, float] = {}               # hotkey -> pool share of the notices written
         self._deliveries: dict[str, collections.deque] = {}
         self._progress: tuple[int, int] | None = None
         self._paced_at = 0.0
@@ -977,7 +981,7 @@ class OrderContracts:
                     logger.info("contracts claim waived job=%s hotkey=%s debt=%.3e",
                                 self._job, claim.hotkey[:12], debt)
                     debt = 0.0
-                elif debt > 0 and self._kind == "order":
+                elif debt > 0 and self._collector:
                     # Noticed at exit time, taken at J+2 from the leaver's pay on this order: never in ``_debt``.
                     self._notices[claim.claim_id] = {"doc_id": claim.claim_id, "hotkey": claim.hotkey,
                                                      "share": float(debt)}
@@ -1225,12 +1229,19 @@ class OrderContracts:
 
     def notice_written(self, doc_id: str) -> None:
         with self._lock:
-            if self._notices.pop(str(doc_id), None) is not None:
+            notice = self._notices.pop(str(doc_id), None)
+            if notice is not None:
+                self._noticed[notice["hotkey"]] = self._noticed.get(notice["hotkey"], 0.0) + notice["share"]
                 self._changed(force=True)
+
+    def _owed_share(self, hotkey: str) -> float:
+        """The task's balance plus the hotkey's notices, written or not (pool share)."""
+        return (self._debt.get(hotkey, 0.0) + self._noticed.get(hotkey, 0.0)
+                + sum(n["share"] for n in self._notices.values() if n["hotkey"] == hotkey))
 
     def debt_alpha(self, hotkey: str) -> float:
         with self._lock:
-            return self._debt.get(hotkey, 0.0) * self.params.miner_alpha_per_period
+            return self._owed_share(hotkey) * self.params.miner_alpha_per_period
 
     def debt_by_hotkey(self) -> dict[str, float]:
         """The debts not taken yet, per hotkey, in pool share (above zero only)."""
@@ -1291,7 +1302,7 @@ class OrderContracts:
                     waitlisted=any(w.hotkey == hotkey for w in self._waitlist),
                     allowance=0 if contract is None else contract.allowance,
                     held=held.get(hotkey, 0),
-                    debt_alpha=self._debt.get(hotkey, 0.0) * self.params.miner_alpha_per_period,
+                    debt_alpha=self._owed_share(hotkey) * self.params.miner_alpha_per_period,
                     q=q,
                     reliability=self._standing.reliability(op),
                     price_alpha_per_mtoken=None if contract is None else alpha(contract.price))
@@ -1362,6 +1373,7 @@ class OrderContracts:
                 "waitlist": [[w.hotkey, w.operator, w.price, w.capacity, w.standing] for w in self._waitlist],
                 "debt": dict(self._debt),
                 "notices": [dict(n) for n in self._notices.values()],
+                "noticed": dict(self._noticed),
                 "deliveries": {h: list(d) for h, d in self._deliveries.items()},
                 "mean_tokens": self._mean_tokens,
                 "topup_needed": self._topup_needed,
@@ -1397,6 +1409,7 @@ class OrderContracts:
             self._notices = {str(n["doc_id"]): {"doc_id": str(n["doc_id"]), "hotkey": str(n["hotkey"]),
                                                 "share": float(n["share"])}
                              for n in state.get("notices") or [] if float(n["share"]) > 0}
+            self._noticed = {str(h): float(v) for h, v in (state.get("noticed") or {}).items() if float(v) > 0}
             self._deliveries = {str(h): collections.deque((float(s) for s in d), maxlen=DELIVERIES_KEPT)
                                 for h, d in (state.get("deliveries") or {}).items()}
             if state.get("mean_tokens") is not None:

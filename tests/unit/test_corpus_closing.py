@@ -185,7 +185,7 @@ def test_end_document_resolves_open_exit_claims_into_notices_first(tmp_path):
     claim_id = c.snapshot()["contracts"][0]["contract_id"]
     claim, _ = asyncio.run(DirectoryClosings(tmp_path).read("order-gen-x", claim_id))
     assert claim["kind"] == "claim" and claim["residual_debts_by_hotkey"]["A"] > 0
-    assert _end_of(tmp_path)[0]["residual_debts_by_hotkey"] == {} and _debt(c, "A") == 0
+    assert _end_of(tmp_path)[0]["residual_debts_by_hotkey"] == {} and c.debt_by_hotkey() == {}
 
 
 def settler_with(tmp_path, source):
@@ -197,7 +197,7 @@ def settler_with(tmp_path, source):
 def _contract_entry():
     from reliquary.validator import corpus_periods as cp
 
-    return SimpleNamespace(params={"pricing": "contract", cp.MAX_PRICE_PARAM: 0.0000005,
+    return SimpleNamespace(params={"pricing": "contract", "payout_rail": "collector", cp.MAX_PRICE_PARAM: 0.0000005,
                                    cp.MAX_PRICE_EMISSION_PARAM: 100.0})
 
 

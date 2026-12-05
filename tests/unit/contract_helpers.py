@@ -47,7 +47,7 @@ def share(alpha_per_mtoken):
 
 
 def make_contracts(*, ceiling_alpha=0.5, slots=10, demand=None, clock=None, standing=None, book=None,
-                   kind="order", job_id="job", market="m", **kw):
+                   kind="order", job_id="job", market="m", collector=True, **kw):
     """``(contracts, clock, standing, book)``: an ``OrderContracts`` whose window just opened."""
     clock = clock or Clock()
     standing = standing if standing is not None else Standing(None, clock=clock)
@@ -55,7 +55,7 @@ def make_contracts(*, ceiling_alpha=0.5, slots=10, demand=None, clock=None, stan
     params = AuctionParams(ceiling=share(ceiling_alpha), miner_alpha_per_period=EMISSION)
     contracts = OrderContracts(params, kind=kind, job_id=job_id, market=market,
                                demand=demand if demand is not None else FakeDemand(slots),
-                               standing=standing, holdings=book, clock=clock, **kw)
+                               standing=standing, holdings=book, clock=clock, collector=collector, **kw)
     return contracts, clock, standing, book
 
 

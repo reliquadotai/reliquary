@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.unit import contract_helpers
+
 from reliquary.corpus.order_contracts import OrderContracts
 from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA, DirectoryClosings
 from reliquary.validator.corpus_period_settlement import flush_debt_notices, write_closing_document
@@ -33,9 +35,26 @@ def _source(c):
 def test_a_resolved_claim_debt_becomes_a_pending_notice_not_in_task_balance():
     c, _, _ = _resolved()
     claim_id = c.snapshot()["contracts"][0]["contract_id"]
-    assert c.debt_alpha("A") == 0
+    assert c.debt_by_hotkey() == {}
     (notice,) = c.pending_notices()
     assert notice["doc_id"] == claim_id and notice["hotkey"] == "A" and notice["share"] > 0
+
+
+def test_a_native_rail_claim_debt_stays_in_the_balance_with_no_notice():
+    c, _, _ = _resolved(collector=False)
+    assert c.pending_notices() == [] and c.debt_by_hotkey()["A"] > 0
+
+
+def test_the_miner_view_shows_a_leavers_notice_pending_and_written(tmp_path):
+    c, _, _ = _resolved()
+    (notice,) = c.pending_notices()
+    owed = notice["share"] * c.params.miner_alpha_per_period
+    assert c.debt_alpha("A") == pytest.approx(owed) and c.view("A")["debt_alpha"] == pytest.approx(owed)
+    c.notice_written(notice["doc_id"])
+    assert c.pending_notices() == [] and c.debt_alpha("A") == pytest.approx(owed)
+    again = contract_helpers.make_contracts()[0]
+    again.restore(c.snapshot())
+    assert again.debt_alpha("A") == pytest.approx(owed)
 
 
 def test_a_waived_claim_writes_no_notice():
