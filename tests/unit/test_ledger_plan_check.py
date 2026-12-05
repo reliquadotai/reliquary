@@ -1536,8 +1536,8 @@ def _batch(change):
 
 
 MALFORMED = {
-    # Codex's three: an announced entry, diverging, without its hash; announced as one object; a negative block whose
-    # delay adds up.
+    # The review's three: an announced entry, diverging, without its hash; announced as one object; a negative
+    # block whose delay adds up.
     "announced without its hash": _no_hash,
     "announced an object": lambda r, head: {**r, "announced": _announced_entry(r["batches"][0])},
     "a negative block": _placed_at(lambda head: -5),
@@ -1595,7 +1595,7 @@ def test_a_malformed_receipt_entry_is_said_taken_out_and_the_rest_still_read(pay
     # Every receipt's form is checked before anything merges, filters or reads it: what is wrong is a receipt
     # problem, never an exception, and is taken out of the comparison, the coverage and what is paid. The well-formed
     # receipt beside it is still read and reconciled: the verdict names receipts alone, and what it covers or paid is
-    # not owed. The watch once said "allowed" for Codex's three, and raised on the others.
+    # not owed. The watch once said "allowed" for the review's three, and raised on the others.
     case = Case(payer_journal)
     (key,) = case.receipts
     receipts, _ = _in_state(case, payer_journal, after)
