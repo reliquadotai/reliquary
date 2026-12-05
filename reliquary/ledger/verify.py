@@ -130,10 +130,16 @@ def _extrinsics(receipt: Mapping) -> list[tuple[str, str, int]]:
 
 
 async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: BlockReader | None = None) -> Verdict:
-    """Every receipt the index lists, alone, against its line, and (``blocks``) against the chain."""
+    """Every receipt the index lists, alone, against its line, and (``blocks``) against the chain. An index whose
+    receipts are not a list (absent, null, anything else) lists none to verify: that is a problem."""
     verdict = Verdict()
     cache: dict[int, set[str] | None] = {}
-    for entry in index.get("receipts") or []:
+    lines = index.get("receipts")
+    if not isinstance(lines, list):
+        listed = "absent" if "receipts" not in index else repr(lines)
+        verdict.problems.append(f"the index's receipts are {listed}, not a list: no receipt it names is verified")
+        return verdict
+    for entry in lines:
         key = str(entry.get("key"))
         receipt = receipts.get(key)
         if receipt is None:
@@ -175,10 +181,12 @@ def public_url(base_url: str, key: str) -> str:
 
 
 def read_public(base_url: str, *, fetch=fetch_json) -> tuple[dict, dict[str, dict]]:
-    """The public index and every receipt it lists, by key."""
+    """The public index and every receipt it lists, by key. An index whose receipts are not a list lists none
+    (the announcement watch says so)."""
     index = fetch(public_url(base_url, INDEX_KEY))
     receipts = {}
-    for entry in index.get("receipts") or []:
+    lines = index.get("receipts")
+    for entry in lines if isinstance(lines, list) else []:
         key = str(entry.get("key") or "")
         if key.startswith(PUBLIC_PREFIX) and ".." not in key:
             receipts[key] = fetch(public_url(base_url, key))
