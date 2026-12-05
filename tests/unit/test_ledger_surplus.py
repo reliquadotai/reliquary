@@ -131,6 +131,46 @@ def test_what_collector_rail_work_is_owed_is_never_burned(journal):
     assert after["owed_rao"] == 0 and after["planned_rao"] == 2 * ALPHA
 
 
+def test_owed_is_net_of_a_contract_orders_offsets(tmp_path, monkeypatch, journal):
+    """The surplus reads the ledger the payer pays: what a closing takes is never owed, so it is burned."""
+    import os
+
+    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
+    from reliquary.ledger import cli, sources
+    from tests.unit.test_ledger_payout import _ceilings
+
+    async def read(**_):
+        return sources.RegistryView(ceilings=_ceilings(PAID), pay_ceilings={}, floored=[], collector_tasks=[PAID],
+                                    collector_from={PAID: 0}, contract_tasks=(PAID,), retired_tasks=(PAID,))
+    monkeypatch.setattr(sources, "read_registry_ceilings", read)
+    root = tmp_path / "archives"
+    (root / PAID).mkdir(parents=True)
+    (root / "closings").mkdir()
+    settled = cp.period_end(WORK) + 600
+    doc = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
+           "budget": 0.5, "max_price_per_token": 1e-8, "pricing": "contract", "settled_at": settled}
+    (root / PAID / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
+    closing = root / "closings" / f"{PAID}.json"
+    body = {"schema": CLOSING_SCHEMA, "task_id": PAID, "residual_debts_by_hotkey": {"5A": 0.002}}
+
+    def owed(closed_at):
+        closing.write_text(json.dumps({**body, "closed_at": closed_at}))
+        os.utime(closing, (settled - 9_000, settled - 9_000))     # a file's time proves nothing
+        ledger, rails, _, _ = asyncio.run(cli._collector_ledger(
+            now=NOW, pay_day=date(2026, 11, 28), terms=ob.PayTerms(), archives=str(root), prices="registry",
+            api=None, history_days=0, only_collector=True))
+        (obligation,) = ledger.obligations
+        return obligation, sp.owed_rao(ledger.obligations, journal, rails, NOW), ledger.contract_holds
+
+    net, owed_net, holds = owed(settled + 3_000)
+    assert net.offset_rao > 0 and net.amount_rao == net.gross_rao - net.offset_rao
+    assert owed_net == net.amount_rao and holds == {}
+    # A closing written after the surplus's time is not read yet: the order is held, and its whole pay owed.
+    gross, owed_gross, holds = owed(NOW + 1)
+    assert gross.offset_rao == 0 and owed_gross == gross.amount_rao == net.gross_rao
+    assert holds == {PAID: ob.CLOSING_MISSING}
+
+
 def test_owed_counts_due_journal_rows_the_ledger_no_longer_lists_and_the_larger_amount(journal):
     obligations = _ledger({PAID: {"5A": 0.01}})
     chain = FakeChain(stake_rao=50 * ALPHA, owners=OWNERS, on_submit="fail")

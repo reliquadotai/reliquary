@@ -295,3 +295,28 @@ def test_tasks_set_cap_changes_the_cap_of_a_collector_order_and_nothing_it_pays_
     assert lowered.exit_code == 0, lowered.output
     after = registry["entries"][PAID].params
     assert after["cap"] == 0.01 and order_terms(after) == {**CEILING, **MODE}
+
+
+def test_contract_pricing_is_refused_on_an_order_the_weights_pay():
+    from reliquary.shared.task_registry import RegistryError, require_contract_order_on_collector_rail
+
+    with pytest.raises(RegistryError, match="contract pricing needs the collector rail"):
+        require_contract_order_on_collector_rail(_entry(NATIVE, **CEILING))
+    require_contract_order_on_collector_rail(_order())
+    require_contract_order_on_collector_rail(_entry(NATIVE, mechanism="rl", **CEILING))   # not an order
+
+
+def test_the_cli_refuses_contract_pricing_on_a_task_the_weights_pay(monkeypatch):
+    from typer.testing import CliRunner
+
+    from reliquary.cli.main import app
+
+    store, held = _store(monkeypatch, {NATIVE: _entry(NATIVE, **CEILING), PAID: _order()})
+    refused = CliRunner().invoke(app, ["tasks", "set-cap", "--task-id", NATIVE, "--pricing", "contract"])
+    assert refused.exit_code == 1
+    assert "contract pricing needs the collector rail" in refused.output
+    assert held["written"] == []
+    # An order on the collector rail already priced by contract keeps it.
+    ok = CliRunner().invoke(app, ["tasks", "set-cap", "--task-id", PAID, "--pricing", "contract",
+                                  "--contract-window-seconds", "120"])
+    assert ok.exit_code == 0, ok.output

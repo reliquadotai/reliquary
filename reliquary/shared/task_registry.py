@@ -329,6 +329,14 @@ def payout_rail(params) -> str:
     return PAYOUT_RAIL_NATIVE
 
 
+def require_contract_order_on_collector_rail(entry: TaskEntry) -> None:
+    """Refuse contract pricing on an order the weights pay, as the admin prices orders: a contract's debts are
+    taken from its J+2 pay, which only the collector rail has. An RL task is not an order."""
+    if entry.mechanism == MECHANISM_CORPUS_GENERATION and payout_rail(entry.params) != PAYOUT_RAIL_COLLECTOR:
+        raise RegistryError(f"task {entry.task_id!r} is paid by the weights: contract pricing needs the collector "
+                            "rail; price it by auction")
+
+
 def payout_rail_from(params) -> int | None:
     """The first work period a collector-rail task's archives are the
     collector's to pay (and get no weight); None for a native task. A

@@ -519,8 +519,16 @@ class JudgedSettler:
     settled_count = None
     totals = None
 
-    def __init__(self, front: "OrderJudgeFront", job_id: str) -> None:
+    def __init__(self, front: "OrderJudgeFront", job_id: str, *, task_id: str | None = None, residual=None,
+                 closings=None) -> None:
         self._front, self._job_id = front, job_id
+        # A contract task's closing document is written from here: its contracts live in this process.
+        self._task_id, self._residual, self._closings = task_id, residual, closings
+
+    async def write_closing(self) -> bool:
+        from reliquary.validator.corpus_period_settlement import write_closing_document
+
+        return await write_closing_document(self._closings, self._residual, self._task_id, self._job_id)
 
     def _view(self) -> Mapping | None:
         view = self._front.snapshot_of(self._job_id)
@@ -644,7 +652,7 @@ class OrderJudgeFront:
     def wiring_of(self, job_id: str):
         return self._jobs.get(str(job_id))
 
-    def attach(self, w, *, records, store=None) -> None:
+    def attach(self, w, *, records, store=None, residual=None, closings=None) -> None:
         """A non-episode order: its judge is in the child; every read of it here comes from the snapshot."""
         from reliquary.corpus.eval_draw import has_draw
         from reliquary.eval.prompt_source import is_eval_source
@@ -654,7 +662,7 @@ class OrderJudgeFront:
         w.miners = None
         w.auditor = JudgedAuditor(self, records, job_id,
                                   reopen_slots=is_eval_source(w.job.prompt_source) or has_draw(w.job))
-        w.settler = JudgedSettler(self, job_id)
+        w.settler = JudgedSettler(self, job_id, task_id=str(w.entry.task_id), residual=residual, closings=closings)
 
         def on_accepted(submission_id: str) -> None:
             w.stats.accepted()

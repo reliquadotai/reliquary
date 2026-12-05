@@ -17,6 +17,7 @@ import pytest
 from reliquary.ledger import obligations as ob
 from reliquary.ledger import payout as po
 from reliquary.ledger import plan_check as pc
+from reliquary.ledger import sources
 from reliquary.ledger import watch as w
 from reliquary.ledger.receipts import (
     INDEX_SCHEMA, PUBLIC_PREFIX, announcements_problem, index_entry, listed_in_time, merge_index)
@@ -88,23 +89,29 @@ def _refs(rewards_by_task, *, works=(WORK,), settled_after=600.0):
 class Archives:
     """The bucket's archives, read-only, as ``sources.BucketArchives`` gives them; or failing."""
 
-    def __init__(self, refs, *, fail=None):
-        self.refs_, self.fail = refs, fail
+    def __init__(self, refs, *, fail=None, closings=None):
+        self.refs_, self.fail, self.closings_ = refs, fail, dict(closings or {})
 
     async def refs(self, *, work_from, full_tasks=(), **_):
         if self.fail:
             raise self.fail
         return [copy.deepcopy(r) for r in self.refs_]
 
+    async def closings(self, tasks, *, as_of=None):
+        self.closings_read = as_of
+        return sources.ClosingsRead({task: self.closings_[task] for task in tasks if task in self.closings_
+                                     and (as_of is None or self.closings_[task].closed_at <= as_of)},
+                                    tuple(sorted(set(tasks) & set(getattr(self, "unreadable_", ())))))
 
-def _registry(*, collector=(PAID,), first=0, rate=None, price=1e-8, present=True, contract=()):
+
+def _registry(*, collector=(PAID,), first=0, rate=None, price=1e-8, present=True, contract=(), retired=()):
     ceilings = {task: [ob.Ceiling(miner_alpha_per_period=rate or 147.60082398718242,
                                   max_price_pool_share_per_token=price)] for task in (PAID, OTHER, NATIVE)}
 
     async def read():
         return RegistryView(ceilings=ceilings, pay_ceilings={}, floored=[], collector_tasks=list(collector),
                             collector_from={task: first for task in collector}, present=present,
-                            contract_tasks=tuple(contract))
+                            contract_tasks=tuple(contract), retired_tasks=tuple(retired))
     return read
 
 
@@ -112,9 +119,10 @@ class Case:
     """A pass that announced one batch from archives, its chain set to the pass's time, and the published
     receipt."""
 
-    def __init__(self, journal, rewards=None, *, works=(WORK,), owners=None, collector=(PAID,)):
+    def __init__(self, journal, rewards=None, *, works=(WORK,), owners=None, collector=(PAID,), closings=None):
         self.refs = _refs(rewards or {PAID: {"5A": 0.01, "5B": 0.02}}, works=works)
-        self.obligations = ob.build_ledger(self.refs, ceilings=_ceilings(PAID, OTHER, NATIVE)).obligations
+        self.obligations = ob.build_ledger(self.refs, ceilings=_ceilings(PAID, OTHER, NATIVE), closings=closings,
+                                           rails={task: 0 for task in collector}).obligations
         self.chain = DelayChain(stake_rao=10**12, owners={**OWNERS, **(owners or {})})
         self.collector = collector
         # The payer's announcements as they stood at the end of each block, and the runtime from a block on: what
@@ -1021,14 +1029,70 @@ def test_two_standing_batches_that_name_one_obligation_are_both_alerts(payer_jou
     assert "Reject it from the collector's coldkey before block" in on_first and "before block" in on_second
 
 
-def test_an_order_under_contract_or_a_rate_not_frozen_is_an_alert(payer_journal):
-    # A7: the pass holds both for a person.
+def test_a_rate_not_frozen_is_an_alert(payer_journal):
+    # A7: the pass holds it for a person.
     case = Case(payer_journal, {PAID: {"5A": 0.01}})
-    _one(case.check(plan=case.plan(registry=_registry(contract=(PAID,)))), "an order under contract")
     plan = case.plan()
     plan.obligations = {oid: dataclasses.replace(o, rate_source=ob.RATE_FROZEN_LATEST)
                         for oid, o in plan.obligations.items()}
     _one(case.check(plan=plan), "not at its order's frozen rate")
+
+
+def _leaver_closing(debt=0.004, closed_at=None):
+    # Closed an hour after its work period ended, once its archive was written.
+    closed = cp.period_end(WORK) + 3_600 if closed_at is None else closed_at
+    return {PAID: ob.Closing(task_id=PAID, closed_at=closed, residual={"5A": debt})}
+
+
+@pytest.mark.parametrize("why", ["running", "retired", "unreadable", "closed after the head"])
+def test_a_batch_that_pays_a_contract_order_with_no_valid_closing_is_an_alert(payer_journal, why):
+    # The pass holds all of a contract order's pay until a valid closing is read: the watch holds it by the same
+    # rule (``obligations.contract_holds``), whatever its due time.
+    case = Case(payer_journal, {PAID: {"5A": 0.01}})
+    registry = _registry(contract=(PAID,), retired=() if why == "running" else (PAID,))
+    archives = Archives(case.refs)
+    if why == "unreadable":
+        archives.unreadable_ = (PAID,)
+    if why == "closed after the head":
+        archives = Archives(case.refs, closings=_leaver_closing(closed_at=9e12))
+    plan = case.plan(archives=archives, registry=registry)
+    assert archives.closings_read == plan.head_time
+    said = "whose closing cannot be parsed" if why == "unreadable" else "with no closing read yet"
+    _one(case.check(plan=plan), f"{PAID} is an order under contract {said}: the pass holds all its pay")
+    assert plan.contract_holds == {PAID: ob.CLOSING_UNREADABLE if why == "unreadable" else ob.CLOSING_MISSING}
+
+
+def test_a_held_contract_order_is_never_late(payer_journal):
+    case = Case(payer_journal, {PAID: {"5A": 0.01}})
+    case.chain.announcements = []
+    registry = _registry(contract=(PAID,), retired=(PAID,))
+    held = case.watch(receipts={}, registry=registry, late_seconds=0)
+    assert held.code == w.EXIT_OK and held.alerts == [], held
+    # The same debt of an order with no contract is late.
+    assert case.watch(receipts={}, registry=_registry(), late_seconds=0).alerts != []
+
+
+def test_watch_accepts_a_transfer_of_offset_obligations(payer_journal):
+    closings = _leaver_closing()
+    case = Case(payer_journal, closings=closings)
+    offset = [o for o in case.obligations if o.offset_rao]
+    assert [o.hotkey for o in offset] == ["5A"] and offset[0].amount_rao == offset[0].gross_rao - offset[0].offset_rao
+    registry = _registry(contract=(PAID,), retired=(PAID,))
+    plan = case.plan(archives=Archives(case.refs, closings=closings), registry=registry)
+    assert case.check(plan=plan) == []
+    result = case.watch(archives=Archives(case.refs, closings=closings), registry=registry)
+    assert result.code == w.EXIT_OK and result.alerts == [], result
+    # A watch that read no closing owes the gross: the payer's net is not what it recomputes.
+    assert case.check(plan=case.plan(registry=_registry(contract=(PAID,)))) != []
+
+
+def test_unvaluable_contract_archive_is_cannot_read(payer_journal):
+    case = Case(payer_journal)
+    case.chain.announcements = []
+    result = case.watch(receipts={}, registry=_registry(price=2e-8, contract=(PAID,)), late_seconds=0)
+    assert result.code == w.EXIT_UNREAD and result.alerts == []
+    said = _one(result.unread, "collector-rail archive(s) cannot be valued")
+    assert f"{PAID} period {WORK}" in said
 
 
 @pytest.mark.parametrize("change", [{"obligation_ids": []}, {"amount_rao": 0}, {"amount_rao": True}])
@@ -1159,9 +1223,8 @@ def test_a_collector_debt_the_ledger_cannot_value_cannot_read_even_with_no_annou
     assert result.code == w.EXIT_UNREAD and result.alerts == []
     said = _one(result.unread, "collector-rail archive(s) cannot be valued")
     assert f"{PAID} period {WORK}" in said and "What the collector owes is not known" in said
-    # Off the collector rail, before its first period, or under contract: the pass never pays it, nothing to know.
-    for other in (_registry(price=2e-8, collector=()), _registry(price=2e-8, first=WORK + 1),
-                  _registry(price=2e-8, contract=(PAID,))):
+    # Off the collector rail or before its first period: the pass never pays it, nothing to know.
+    for other in (_registry(price=2e-8, collector=()), _registry(price=2e-8, first=WORK + 1)):
         assert case.watch(receipts={}, registry=other, late_seconds=0).code != w.EXIT_UNREAD
 
 

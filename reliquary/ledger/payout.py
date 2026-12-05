@@ -163,6 +163,8 @@ from typing import Protocol
 from reliquary.constants import payout_fraction
 from reliquary.ledger import watch_proof
 from reliquary.ledger.obligations import (
+    CLOSING_MISSING,
+    CLOSING_UNREADABLE,
     DUE,
     FINALIZED,
     HELD,
@@ -2100,7 +2102,8 @@ def check_published(receipt: dict, unpublished: Collection[str] | None) -> None:
 
 async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: PayoutChain, config: PayoutConfig,
                 collector_tasks: Mapping[str, int] | Collection[str], pass_day: date, terms: PayTerms, now: float,
-                contract_tasks: Collection[str] = (), execute: bool = False, signer: Signer | None = None,
+                closing_late: Collection[str] = (), contract_holds: Mapping[str, str] | None = None,
+                contract_offsets: Iterable[Obligation] = (), execute: bool = False, signer: Signer | None = None,
                 confirm_rao: int | None = None,
                 confirm_plan: str | None = None, wait_seconds: float = 600.0, poll_seconds: float = 12.0,
                 clock=time.time, sleep=asyncio.sleep, unpublished: Collection[str] | None = None,
@@ -2135,6 +2138,15 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     after it landed, is removed by this pass, never executed. Younger, it
     waits for its receipt. None, the index was not read: no announced batch
     is executed, and none is removed for it.
+    ``contract_holds``: each contract order with no valid closing read, and
+    why (``Ledger.contract_holds``): every one of its collector-rail
+    obligations is held, whatever its due time, until a valid closing lets its
+    debts be taken (the watch holds them by the same rule). A closing absent or
+    unreadable holds that order only. ``closing_late``: the retired ones among
+    them with no closing yet (``sources.closing_late``), listed.
+    ``contract_offsets``: every obligation a contract debt was taken from
+    (``Ledger.offsets``), dropped ones included; those due at this pass are
+    listed in the receipt with what they earned and what was taken.
     ``payout_tiers``: the collector's fraction of the unpaid share by block
     (``constants.PAYOUT_TIERS``), for the delay a payer must have.
     ``auto_confirm_rao``: an unattended pass. No person confirms its plan: a
@@ -2264,12 +2276,16 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     # work day has closed: it is announced now, and executed once due.
     due = [o for o in obligations
            if o.due_at <= at + lead and state_at(o, now + lead) == DUE and state_at(o, now) in (HELD, DUE)]
+    offset = [o for o in contract_offsets
+              if o.due_at <= at + lead and state_at(o, now + lead) == DUE and state_at(o, now) in (HELD, DUE)]
     native = [o for o in due if o.task_id not in rails or o.work_period < rails[o.task_id]]
     mine = [o for o in due if o.task_id in rails and o.work_period >= rails[o.task_id]]
     unconfirmed_rail = [o for o in mine if o.archived_rail not in (None, "collector")]
     mine = [o for o in mine if o.archived_rail in (None, "collector")]
-    contract_debt_unreconciled = [o for o in mine if o.task_id in contract_tasks]
-    mine = [o for o in mine if o.task_id not in contract_tasks]
+    holds = contract_holds or {}
+    no_closing = [o for o in mine if holds.get(o.task_id) == CLOSING_MISSING]
+    closing_unreadable = [o for o in mine if holds.get(o.task_id) == CLOSING_UNREADABLE]
+    mine = [o for o in mine if o.task_id not in holds]
     unfrozen = [o for o in mine if o.rate_source != RATE_FROZEN]
     mine = [o for o in mine if o.rate_source == RATE_FROZEN]
     rows = journal.rows(o.obligation_id for o in mine)
@@ -2301,9 +2317,14 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         "due": _count(due), "native_rail": _count(native), "already_past_due": _count(past),
         "deferred_below_minimum": _count(deferred), "unfunded": _count(unfunded), "ownerless": _count(ownerless),
         "held": {"rail_unconfirmed": _listed(unconfirmed_rail),
-                 "contract_debt_unreconciled": _listed(contract_debt_unreconciled),
+                 CLOSING_MISSING: _listed(no_closing), CLOSING_UNREADABLE: _listed(closing_unreadable),
                  "rate_not_frozen": _listed(unfrozen), "amount_changed": _listed(changed),
                  "to_subnet_owner": _listed(to_owner), "coldkey_refused": _listed(refused)},
+        "contract_closing_late": sorted(map(str, closing_late)),
+        # What contract debts took from the obligations due: a fully offset one is in no transfer.
+        "contract_offsets": [{"obligation_id": o.obligation_id, "task_id": o.task_id, "hotkey": o.hotkey,
+                              "gross_rao": o.gross_rao, "offset_rao": o.offset_rao}
+                             for o in sorted(offset, key=lambda o: o.obligation_id)],
         "journal_only": {"obligations": len(journal_only),
                          "rao": sum(int(r["amount_rao"]) for r in journal_only.values()),
                          "obligation_ids": sorted(journal_only)},

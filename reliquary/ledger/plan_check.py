@@ -24,7 +24,9 @@ A transfer is what the rules owe when each of its obligations is (``check_batch`
 
 1. known: listed by the recomputed ledger;
 2. on the collector rail: its task on the collector rail in the registry, from the rail's first period on, its
-   archive marked no other rail, its order not under contract;
+   archive marked no other rail, and, for a contract order, its closing read and valid: until then the pass
+   holds all of the order's pay, by the same rule (``obligations.contract_holds``), and its debts are then
+   taken from it (its pay is net of them, as the ledger computes it);
 3. valued at its frozen rate;
 4. due when the batch was announced: at the time of its announcement's block, read on the chain (the approved
    terms announce nothing ahead of its due time, ``announce_lead_hours`` 0);
@@ -45,8 +47,7 @@ of its own, never a reason to reject anything. One the pass holds for a person (
 subnet owner's coldkey) or that waits under the floor is a note.
 
 A plan that leaves a collector-rail debt unknown is not given (``recompute`` raises, the watch cannot read): an
-archive of a collector-rail task, from its first period on and not under contract, that is invalid or that no
-ceiling values.
+archive of a collector-rail task, from its first period on, that is invalid or that no ceiling values.
 
 What this does not see: an error in the ledger's own code (``obligations``), which the pass and this check share;
 and archives that do not say what the work was, which is the settler's and the audits' to answer.
@@ -63,7 +64,15 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from reliquary.ledger.obligations import DUE, RATE_FROZEN, Obligation, PayTerms, day_start, state_at
+from reliquary.ledger.obligations import (
+    CLOSING_UNREADABLE,
+    DUE,
+    RATE_FROZEN,
+    Obligation,
+    PayTerms,
+    day_start,
+    state_at,
+)
 from reliquary.ledger.payout import (
     DEFAULT_PRICE_MARGIN,
     KIND_BURN,
@@ -110,13 +119,15 @@ class Plan:
     obligations: dict[str, Obligation]
     # Each collector-rail task's first work period on the rail.
     rails: dict[str, int]
-    contract_tasks: frozenset[str]
     # Obligation id -> its hotkey's owner at the end of its work period (None: no owner then). Read for the
     # obligations a batch names and for those due and in no batch.
     owners: dict[str, str | None]
     subnet_owner: str | None
     head: int
     head_time: float
+    # Each contract order with no valid closing read at the head -> why the pass holds all its pay
+    # (``Ledger.contract_holds``).
+    contract_holds: dict[str, str] = field(default_factory=dict)
     # The pass's floor per destination at the head's price (None: the price could not be read).
     floor_rao: int | None = None
     # Obligation id -> the extrinsic that paid it, as the chain bears it out (``paid_on_chain``).
@@ -478,8 +489,11 @@ def _payable_reason(o: Obligation, plan: Plan) -> str | None:
                 "the weights paid it")
     if o.archived_rail not in (None, COLLECTOR_RAIL):
         return f"its archive is marked for the {o.archived_rail!r} rail"
-    if o.task_id in plan.contract_tasks:
-        return f"{o.task_id} is an order under contract, whose debts are reconciled by a person"
+    held = plan.contract_holds.get(o.task_id)
+    if held is not None:
+        return (f"{o.task_id} is an order under contract "
+                + ("whose closing cannot be parsed" if held == CLOSING_UNREADABLE else "with no closing read yet")
+                + ": the pass holds all its pay until a valid closing takes its debts")
     if o.rate_source != RATE_FROZEN:
         return f"it is valued at {o.rate_source!r}, not at its order's frozen rate"
     return None
@@ -589,8 +603,8 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                     concurrency: int = 8) -> Plan:
     """The plan at ``head``, as the pass computes it, from the watch's own reads.
 
-    ``archives``: the period archives (``refs``); ``registry``: the task registry's view
-    (``sources.read_registry_ceilings``); ``chain``: an archive node's reads (``block_time``, ``block_at``,
+    ``archives``: the period archives (``refs``) and contract tasks' closing documents (``closings``);
+    ``registry``: the task registry's view (``sources.read_registry_ceilings``); ``chain``: an archive node's reads (``block_time``, ``block_at``,
     ``hotkey_owner``, ``subnet_owner``, ``alpha_price_rao``, ``find_extrinsic``, ``extrinsic_call``: an
     ``ArchiveChain``, with ``batch_hash_at``, ``payer_announcements`` and ``collector_proxies``). ``receipts``: the
     batches they show paid are checked on the chain against the ``payer``'s announcements (``executions_on_chain``),
@@ -599,7 +613,7 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     executions name, and for those due and in no ``covered`` batch nor settled. Whatever cannot be read raises, and
     so does a collector-rail debt the ledger cannot value: the plan is whole or not given."""
     from reliquary.ledger.obligations import RatePolicy, build_ledger
-    from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
+    from reliquary.ledger.sources import contract_tasks_of
     from reliquary.validator import corpus_periods as cp
 
     terms = terms or PayTerms()
@@ -608,28 +622,28 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     if not view.present:
         raise LookupError("the task registry is not in the bucket: which tasks the collector pays is not known")
     rails = {str(task): int(first) for task, first in dict(view.collector_from).items()}
-    contract = set(view.contract_tasks)
     first_work = cp.period_of(day_start(datetime.fromtimestamp(head_time, tz=timezone.utc).date()
                                         - timedelta(days=history_days)))
     refs = [ref for ref in await archives.refs(work_from=first_work, full_tasks=rails)
             if ref.settled_at is None or ref.settled_at <= head_time]
-    contract.update(ref.task_id for ref in refs if ref.document.get("pricing") == "contract"
-                    or SETTLEMENT_DEBTS in ref.document or OUTSTANDING_DEBTS in ref.document)
+    # Closed by the head's time, as the archives are written by it: the pass reads them at its own.
+    contracts = contract_tasks_of(refs, view.contract_tasks)
+    closings = await archives.closings(contracts, as_of=head_time)
     ledger = build_ledger(refs, ceilings=view.ceilings, rates=RatePolicy(mode=RATE_FROZEN), terms=terms,
-                          pay_ceilings=view.pay_ceilings)
+                          pay_ceilings=view.pay_ceilings, closings=closings.found, rails=rails, contracts=contracts,
+                          unreadable=closings.unreadable)
     # An archive of the collector's that cannot be turned into obligations hides what it owes: from the late check
     # too, which only sees obligations.
     unknown = sorted({(str(a.get("task_id")), a.get("work_period"), str(a.get("kind"))) for a in ledger.anomalies
                       if a.get("kind") in UNKNOWN_DEBT and str(a.get("task_id")) in rails
-                      and str(a.get("task_id")) not in contract
                       and isinstance(a.get("work_period"), int) and a["work_period"] >= rails[str(a["task_id"])]})
     if unknown:
         said = ", ".join(f"{task} period {period} ({kind})" for task, period, kind in unknown[:NAMED])
         more = f" and {len(unknown) - NAMED} more" if len(unknown) > NAMED else ""
         raise LookupError(f"{len(unknown)} collector-rail archive(s) cannot be valued: {said}{more}. What the "
                           "collector owes is not known")
-    plan = Plan(obligations={o.obligation_id: o for o in ledger.obligations}, rails=rails,
-                contract_tasks=frozenset(contract), owners={}, subnet_owner=None, head=head, head_time=head_time)
+    plan = Plan(obligations={o.obligation_id: o for o in ledger.obligations}, rails=rails, owners={},
+                subnet_owner=None, head=head, head_time=head_time, contract_holds=dict(ledger.contract_holds))
     plan.subnet_owner = (await chain.subnet_owner(head))[0]
     plan.announced_at = {height: float(await chain.block_time(height)) for height in sorted({int(h) for h in heights})}
     executed, plan.alerts = await executions_on_chain(

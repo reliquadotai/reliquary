@@ -15,8 +15,9 @@ name: Payout announcement watch
 #   the secrets PAYOUT_WATCH_R2_ACCOUNT_ID, PAYOUT_WATCH_R2_ACCESS_KEY_ID and
 #   PAYOUT_WATCH_R2_SECRET_ACCESS_KEY (the account is not published: a secret is masked in the log):
 #   a bucket key that can only GET and LIST the period archives
-#   (reliquary/corpus-periods/) and GET the task registry (reliquary/tasks/registry.json). With the
-#   payer, the watch recomputes the plan from them, never from what the payer wrote.
+#   (reliquary/corpus-periods/), GET the contract orders' closings (reliquary/corpus-closings/)
+#   and GET the task registry (reliquary/tasks/registry.json). With the payer, the watch
+#   recomputes the plan from them, never from what the payer wrote.
 # The payer without its receipts and ceiling is refused (MISCONFIGURED); without the bucket key the
 # plan cannot be recomputed (CANNOT READ). The collector's two addresses are the
 # ones pinned in reliquary/constants.py. The actions are pinned by commit and the dependencies by
