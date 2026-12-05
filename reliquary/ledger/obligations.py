@@ -54,7 +54,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 
@@ -108,6 +108,11 @@ PRICING_AUCTION = "auction"
 PRICING_FIXED = "fixed"
 
 DAY_SECONDS = 86_400
+
+# A contract order's residual debt is taken from at most this share of what the hotkey earned on the task.
+MAX_TASK_SHARE = 0.5
+# Only obligations whose batch was not announceable at closing are offset: the announcement lead plus an hour.
+OFFSET_LEAD_SECONDS = 90_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +238,16 @@ class ArchiveRef:
 
 
 @dataclass(frozen=True, slots=True)
+class Closing:
+    """An ended contract task's closing document: the debts its contracts could not take, in pool share by
+    hotkey, and when it was written (the object's time)."""
+
+    task_id: str
+    closed_at: float
+    residual: Mapping[str, float]
+
+
+@dataclass(frozen=True, slots=True)
 class Obligation:
     obligation_id: str
     task_id: str
@@ -263,6 +278,9 @@ class Obligation:
     archived_rail: str | None = None
     # The price ceiling whose rate values it (``valued_under``); None for a rate that is no ceiling's.
     price_ceiling: Ceiling | None = None
+    # Before a contract debt was taken from it (None when nothing was); ``amount_rao`` is what is left.
+    gross_rao: int | None = None
+    offset_rao: int = 0
 
     @property
     def alpha(self) -> float:
@@ -280,7 +298,8 @@ class Obligation:
                 "rate_source": self.rate_source, "amount_rao": self.amount_rao, "capped": self.capped,
                 "work_day": self.work_day.isoformat(), "period_end": self.period_end,
                 "earned_at": self.earned_at, "due_at": self.due_at, "earn_at": self.earn_at, "archived_rail": self.archived_rail,
-                "price_ceiling": None if self.price_ceiling is None else self.price_ceiling.to_dict()}
+                "price_ceiling": None if self.price_ceiling is None else self.price_ceiling.to_dict(),
+                "gross_rao": self.gross_rao, "offset_rao": self.offset_rao}
 
 
 @dataclass(frozen=True, slots=True)
@@ -510,7 +529,8 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
                  rates: RatePolicy = RatePolicy(), terms: PayTerms = PayTerms(),
                  pay_ceilings: Mapping[str, float] | None = None,
                  order_budgets_rao: Mapping[str, int] | None = None,
-                 genesis: float = cp.PERIOD_EPOCH) -> Ledger:
+                 genesis: float = cp.PERIOD_EPOCH, closings: Mapping[str, Closing] | None = None,
+                 rails: Mapping[str, int] | None = None) -> Ledger:
     """Every obligation of ``archives``.
 
     ``ceilings``: each order's price ceilings (its frozen rates), by task id.
@@ -520,7 +540,12 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
     it pro rata); it bounds the order only when ``archives`` hold its whole
     history. An archive whose rewards are not finite non-negative numbers, or
     that cannot be valued, gives no obligation and is reported in
-    ``anomalies``; its shares still count in ``shares``."""
+    ``anomalies``; its shares still count in ``shares``.
+
+    ``closings``: ended contract tasks' closing documents, by task id; each
+    residual debt is taken from the hotkey's obligations of that task on the
+    collector rail (``rails``: each task's first collector period; None takes
+    nothing), after any order budget (``_offset_contract_debts``)."""
     ceilings = ceilings or {}
     pay_ceilings = pay_ceilings or {}
     budgets = {str(task): int(rao) for task, rao in (order_budgets_rao or {}).items()}
@@ -587,6 +612,8 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
                 row["capped"] = CAPPED_ORDER_BUDGET
             left = max(0, left - sum(row["amounts"].values()))
     obligations: list[Obligation] = []
+    # When each obligation's archive was written (``ArchiveRef.settled_at``), by position in ``obligations``.
+    written: list[float | None] = []
     for row in valued:
         ref, task = row["ref"], str(row["ref"].task_id)
         where = {"task_id": task, "work_period": int(ref.work_period), "entry_period": int(ref.entry_period),
@@ -621,9 +648,65 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
                 period_end=cp.period_end(int(ref.work_period), genesis), earned_at=row["earned"], due_at=due,
                 earn_at=cp.period_end(int(ref.work_period), genesis), archived_rail=archived_rail,
                 price_ceiling=row["ceiling"]))
+            written.append(None if ref.settled_at is None else float(ref.settled_at))
         for reason, count in sorted(unpaid.items()):
             anomalies.append({"kind": reason, **where, "hotkeys": count})
+    if closings and rails is not None:
+        obligations = _offset_contract_debts(obligations, written, closings, rails, anomalies)
     return Ledger(obligations=tuple(obligations), anomalies=tuple(anomalies), shares=tuple(shares))
+
+
+def _offset_contract_debts(obligations: list[Obligation], written: list[float | None],
+                           closings: Mapping[str, Closing], rails: Mapping[str, int],
+                           anomalies: list[dict]) -> list[Obligation]:
+    """Each closing's residual debts, taken from the hotkey's collector-rail obligations of the task that were
+    not announceable when it closed (``due_at - OFFSET_LEAD_SECONDS > closed_at``), oldest first, up to
+    ``MAX_TASK_SHARE`` of its pool share on the task in archives written by then. What is taken stays unpaid;
+    an obligation left with nothing is dropped."""
+    out: list[Obligation | None] = list(obligations)
+    for task in sorted(closings):
+        closing, first = closings[task], rails.get(task)
+        closed_at = float(closing.closed_at)
+        for hotkey in sorted(closing.residual):
+            debt = _fraction(closing.residual[hotkey], f"the residual debt of {hotkey}")
+            if debt <= 0:
+                continue
+            mine = [i for i, o in enumerate(out)
+                    if o is not None and first is not None and o.task_id == task and o.hotkey == hotkey
+                    and o.work_period >= int(first)]
+            earned = sum((Fraction(out[i].pool_share) for i in mine
+                          if written[i] is None or written[i] <= closed_at), Fraction(0))
+            budget = min(debt, Fraction(MAX_TASK_SHARE) * earned)
+            # An archive written after closing sorts after those written before it on the same pass, so a
+            # later one never moves an announced net.
+            open_ = sorted((i for i in mine if out[i].due_at - OFFSET_LEAD_SECONDS > closed_at),
+                           key=lambda i: (out[i].due_at, -math.inf if written[i] is None else written[i],
+                                          out[i].work_period, out[i].origin_entry, out[i].part))
+            rate = out[open_[0]].alpha_per_share if open_ else out[mine[0]].alpha_per_share if mine else None
+            # The budget is spent in pool share, each obligation cut at its own rate: exact whatever the rates.
+            left, taken, cut_count, dropped = budget, 0, 0, 0
+            for i in open_:
+                o = out[i]
+                o_rate = _fraction(o.alpha_per_share, "alpha per share")
+                cut = min(o.amount_rao, amount_rao(left, o_rate))
+                if cut <= 0:
+                    continue
+                left -= Fraction(cut, RAO_PER_ALPHA) / o_rate
+                taken += cut
+                cut_count += 1
+                if cut == o.amount_rao:
+                    out[i] = None
+                    dropped += 1
+                else:
+                    out[i] = replace(o, gross_rao=o.amount_rao, offset_rao=cut, amount_rao=o.amount_rao - cut)
+            if taken:
+                anomalies.append({"kind": "contract_offset", "task_id": task, "hotkey": hotkey,
+                                  "obligations": cut_count, "offset_rao": taken, "dropped": dropped})
+            if budget < debt or (rate is not None and amount_rao(left, rate) > 0):
+                anomalies.append({"kind": "contract_offset_short", "task_id": task, "hotkey": hotkey,
+                                  "debt_rao": None if rate is None else amount_rao(debt, rate),
+                                  "taken_rao": taken, "debt_pool_share": float(debt)})
+    return [o for o in out if o is not None]
 
 
 def pending_from_archives(archives: Iterable[ArchiveRef], now: float,
@@ -751,6 +834,7 @@ __all__ = [
     "CAPPED_ORDER_BUDGET",
     "CAPPED_PERIOD_BUDGET",
     "Ceiling",
+    "Closing",
     "DUE",
     "EARNED",
     "HELD",
@@ -770,6 +854,8 @@ __all__ = [
     "FALLBACK_LATEST",
     "RatePolicy",
     "LEDGER_STATES",
+    "MAX_TASK_SHARE",
+    "OFFSET_LEAD_SECONDS",
     "STATES",
     "UNIT_OUTPUT_AND_PROMPT_TOKENS",
     "UNIT_OUTPUT_TOKENS",

@@ -3,6 +3,9 @@
 - period archives: the bucket's ``reliquary/corpus-periods/`` prefix
   (``corpus_period_store``), listed once with each object's time (when it was
   settled), or a local directory laid out the same way;
+- closing documents of ended contract tasks: the bucket's
+  ``reliquary/corpus-closings/`` prefix (``corpus_closing_store``), each with
+  its object's time (when the task closed), or ``<root>/closings/``;
 - price ceilings: the task registry (each task's params), or the public job
   status (``pay.price_ceiling``);
 - work awaiting audit: the public ``/corpus/pay`` and job statuses;
@@ -18,6 +21,7 @@ import asyncio
 import gzip
 import json
 import logging
+import math
 import os
 import urllib.parse
 import urllib.request
@@ -30,6 +34,7 @@ from reliquary.ledger.obligations import (
     PRICING_FIXED,
     ArchiveRef,
     Ceiling,
+    Closing,
     PendingWork,
 )
 from reliquary.ledger.reconcile import EpochPay
@@ -123,6 +128,13 @@ class BucketArchives:
 
         return list(await asyncio.gather(*(one(*row) for row in listed)))
 
+    async def closings(self, tasks: Iterable[str]) -> dict[str, Closing]:
+        """The closing documents of ``tasks`` that exist and are well formed."""
+        from reliquary.infrastructure import corpus_closing_store
+
+        store = corpus_closing_store.R2ClosingStore(**self._client_kwargs)
+        return await _read_closings(store, tasks, self._concurrency)
+
 
 class DirectoryArchives:
     """Period archives copied to a local directory, laid out as in the bucket:
@@ -155,6 +167,50 @@ class DirectoryArchives:
             out.append(ArchiveRef(task_id=task, work_period=work, entry_period=entry, document=doc,
                                   settled_at=float(settled)))
         return out
+
+    async def closings(self, tasks: Iterable[str]) -> dict[str, Closing]:
+        """The closing documents of ``tasks`` in ``<root>/closings/`` that exist and are well formed."""
+        from reliquary.infrastructure.corpus_closing_store import DirectoryClosings
+
+        return await _read_closings(DirectoryClosings(self._root), tasks, ARCHIVE_READ_CONCURRENCY)
+
+
+async def _read_closings(store, tasks: Iterable[str], concurrency: int) -> dict[str, Closing]:
+    gate = asyncio.Semaphore(concurrency)
+
+    async def one(task: str):
+        async with gate:
+            return task, await store.read(task)
+
+    out: dict[str, Closing] = {}
+    for task, found in await asyncio.gather(*(one(t) for t in sorted({str(t) for t in tasks}))):
+        if found is None:
+            continue
+        closing = closing_of(task, *found)
+        if closing is not None:
+            out[task] = closing
+    return out
+
+
+def closing_of(task: str, document, closed_at: float) -> Closing | None:
+    """A closing document as the ledger takes it; None (logged) when its schema, task or residual map is not
+    what the order control writes."""
+    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
+
+    if not isinstance(document, Mapping) or document.get("schema") != CLOSING_SCHEMA:
+        logger.warning("closing of %s skipped: schema is not %s", task, CLOSING_SCHEMA)
+        return None
+    if document.get("task_id") not in (None, task):
+        logger.warning("closing of %s skipped: it names task %r", task, document.get("task_id"))
+        return None
+    raw = document.get("residual_debts_by_hotkey")
+    if not isinstance(raw, Mapping) or not all(
+            isinstance(hotkey, str) and hotkey and not isinstance(share, bool) and isinstance(share, (int, float))
+            and math.isfinite(share) and share >= 0 for hotkey, share in raw.items()):
+        logger.warning("closing of %s skipped: residual_debts_by_hotkey is not a map of finite shares >= 0", task)
+        return None
+    return Closing(task_id=task, closed_at=float(closed_at),
+                   residual={hotkey: float(share) for hotkey, share in sorted(raw.items())})
 
 
 # -- price ceilings --------------------------------------------------------------------------------------------
