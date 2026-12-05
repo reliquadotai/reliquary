@@ -2594,19 +2594,26 @@ def _contract_outstanding(w, entry, job_id: str, operator_of):
 
 
 def _contract_residual(w, entry, job_id: str):
-    """A contract order's residual debts per hotkey (pool share) at its end: its contracts in this process, their
-    open exit claims resolved first, else their saved state; None for any other order."""
+    """A contract order's residual debts per hotkey (pool share) at its end, its open exit claims resolved first:
+    from its contracts in this process, else rebuilt from their saved state; no contracts and no saved state is
+    a measured zero. None for any other order. A saved state that cannot be read raises (the closing is retried)."""
     if _contract_standing(entry) is None:
         return None
-    from reliquary.corpus.order_contracts import OrderContracts, residual_from_file
-    from reliquary.corpus.token_auction import state_path_for
+    from reliquary.corpus.order_contracts import OrderContracts
+    from reliquary.corpus.token_auction import job_auction, state_path_for
 
-    def residual() -> dict | None:
+    def residual() -> dict:
         own = getattr(w, "auction", None)
-        if isinstance(own, OrderContracts):
-            own.end()
-            return own.debt_by_hotkey()
-        return residual_from_file(state_path_for(job_id))
+        if not isinstance(own, OrderContracts):
+            path = state_path_for(job_id)
+            if path is None or not path.exists():
+                return {}
+            json.loads(path.read_text())                        # unreadable: raise, never a false zero
+            own = job_auction(getattr(entry, "params", None), state_path=path, job=getattr(w, "job", None))
+            if not isinstance(own, OrderContracts):
+                return {}
+        own.end()
+        return own.debt_by_hotkey()
 
     return residual
 
@@ -2934,7 +2941,11 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
         grader = getattr(w, "grader", None)
         if judged_apart:
             # Its auditor, settler and book run in the judge process.
-            order_judge.attach(w, records=records, store=store)
+            from reliquary.infrastructure.corpus_closing_store import R2ClosingStore
+
+            order_judge.attach(w, records=records, store=store,
+                               residual=_contract_residual(w, entry, str(job.job_id)),
+                               closings=R2ClosingStore(guard=settle_archives))
         else:
             wire_order_judge(
                 w, records=records, job_store=store, params=params, miner_states=miner_states, beacon=beacon,

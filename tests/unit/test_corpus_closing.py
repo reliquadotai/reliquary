@@ -74,10 +74,10 @@ def _drained_contract(h, store, residual):
     entry = _hot_entry(task_id="order-gen-x")
     h.entries = [entry]
 
-    async def go():
+    async def go(made=None):
         await h.set.refresh()
         await asyncio.sleep(0)
-        h.set.served["job-b"].settler = settler(store, residual)
+        h.set.served["job-b"].settler = made if made is not None else settler(store, residual)
         h.entries = [_hot_entry(task_id="order-gen-x", status="retired")]
         await h.set.refresh()
         h.drained["job-b"] = True
@@ -132,14 +132,81 @@ def test_residual_resolves_open_exit_claims_first():
     assert _contract_residual(SimpleNamespace(auction=c), SimpleNamespace(params={}), "job") is None
 
 
-def test_residual_without_an_in_process_auction_reads_the_saved_state(tmp_path, monkeypatch):
-    from reliquary.corpus.order_contracts import residual_from_file
+def _contract_entry():
+    from reliquary.validator import corpus_periods as cp
+
+    return SimpleNamespace(params={"pricing": "contract", cp.MAX_PRICE_PARAM: 0.0000005,
+                                   cp.MAX_PRICE_EMISSION_PARAM: 100.0})
+
+
+def _spent_standing(clock):
+    from reliquary.corpus.miner_standing import Standing
+
+    standing = Standing(None, clock=clock)
+    standing.take_free_abandon("hotkey:A", clock.now)
+    return standing
+
+
+def test_residual_from_a_saved_state_resolves_its_open_claims(tmp_path, monkeypatch):
+    from reliquary.corpus.token_auction import state_path_in
     from reliquary.validator.eval_control import _contract_residual
 
-    path = tmp_path / "job.json"
-    path.write_text(json.dumps({"debt": {"hkA": 0.25, "hkB": 0.0}}))
-    assert residual_from_file(path) == {"hkA": 0.25}
-    assert residual_from_file(tmp_path / "none.json") is None
+    path = state_path_in(tmp_path, "job")
+    c, clock, _, _ = _two_miners(held_of=None, state_path=path)
+    _announce(c, clock)
+    c.save(force=True)
+    state = json.loads(path.read_text())
+    assert state["claims"] and not state["debt"]
+    for row in state["contracts"]:
+        row["delivered_value"] = 1.0
+    path.write_text(json.dumps(state))
     monkeypatch.setenv("RELIQUARY_AUCTION_STATE_DIR", str(tmp_path))
-    entry = SimpleNamespace(params={"pricing": "contract"})
-    assert _contract_residual(SimpleNamespace(), entry, "job")() == {"hkA": 0.25}
+    # The shared standing has used its free abandon, as in the tests that price the debt.
+    monkeypatch.setattr("reliquary.corpus.miner_standing.shared_standing",
+                        lambda: _spent_standing(clock))
+    got = _contract_residual(SimpleNamespace(), _contract_entry(), "job")()
+    assert got.get("A", 0) > 0
+
+
+def test_residual_with_no_auction_and_no_state_is_zero(tmp_path, monkeypatch):
+    from reliquary.validator.eval_control import _contract_residual
+
+    entry = _contract_entry()
+    monkeypatch.delenv("RELIQUARY_AUCTION_STATE_DIR", raising=False)
+    assert _contract_residual(SimpleNamespace(), entry, "job")() == {}
+    assert _contract_residual(SimpleNamespace(auction=None), entry, "job")() == {}
+    monkeypatch.setenv("RELIQUARY_AUCTION_STATE_DIR", str(tmp_path))
+    assert _contract_residual(SimpleNamespace(), entry, "job")() == {}
+
+
+def test_residual_with_an_unreadable_state_raises(tmp_path, monkeypatch):
+    from reliquary.validator.eval_control import _contract_residual
+
+    (tmp_path / "job.json").write_text("{not json")
+    monkeypatch.setenv("RELIQUARY_AUCTION_STATE_DIR", str(tmp_path))
+    with pytest.raises(ValueError):
+        _contract_residual(SimpleNamespace(), _contract_entry(), "job")()
+
+
+def test_unwire_of_a_contract_job_with_no_auction_writes_a_zero_closing(tmp_path, monkeypatch):
+    from reliquary.validator.eval_control import _contract_residual
+
+    monkeypatch.delenv("RELIQUARY_AUCTION_STATE_DIR", raising=False)
+    store = DirectoryClosings(tmp_path)
+    h = _Harness([])
+    residual = _contract_residual(SimpleNamespace(), _contract_entry(), "job-b")
+    asyncio.run(_drained_contract(h, store, residual)())
+    assert "job-b" in h.set.finished
+    assert asyncio.run(store.read("order-gen-x"))[0]["residual_debts_by_hotkey"] == {}
+
+
+def test_a_judged_apart_contract_order_writes_its_closing_from_the_control(tmp_path):
+    from reliquary.validator.order_judge import JudgedSettler
+
+    store = DirectoryClosings(tmp_path)
+    h = _Harness([])
+    asyncio.run(_drained_contract(h, store, None)(
+        JudgedSettler(SimpleNamespace(), "job-b", task_id="order-gen-x",
+                              residual=lambda: {"hkA": 0.002}, closings=store)))
+    assert "job-b" in h.set.finished
+    assert asyncio.run(store.read("order-gen-x"))[0]["residual_debts_by_hotkey"] == {"hkA": 0.002}

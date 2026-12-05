@@ -61,6 +61,20 @@ def oldest_of(*sources: Callable[[], float | None]) -> Callable[[], float | None
     return oldest
 
 
+async def write_closing_document(closings, residual, task_id, job_id) -> bool:
+    """The closing document of a contract task (``corpus_closing_store``), once; False without ``residual``."""
+    if residual is None:
+        return False
+    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA, R2ClosingStore
+
+    debts = residual()
+    await (closings if closings is not None else R2ClosingStore()).write_once(task_id, {
+        "schema": CLOSING_SCHEMA, "task_id": task_id, "job_id": job_id, "pricing": "contract",
+        "unit": "pool_share",
+        "residual_debts_by_hotkey": {str(h): float(v) for h, v in debts.items() if float(v) > 0}})
+    return True
+
+
 class CorpusPeriodSettler:
     """The corpus settler (observe, settle_once, set_cap, settled_count,
     totals, on_settled, on_window), on the period clock.
@@ -443,19 +457,7 @@ class CorpusPeriodSettler:
     async def write_closing(self) -> bool:
         """Store the task's residual debts once (an empty mapping is a measured zero). True when written or already
         there; False for a task that is not priced by contract."""
-        if self._residual is None:
-            return False
-        from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA, R2ClosingStore
-
-        debts = self._residual()
-        if debts is None:
-            raise RuntimeError(f"task {self._task_id}: residual debts unreadable")
-        closings = self._closings if self._closings is not None else R2ClosingStore()
-        await closings.write_once(self._task_id, {
-            "schema": CLOSING_SCHEMA, "task_id": self._task_id, "job_id": self._job_id, "pricing": "contract",
-            "unit": "pool_share",
-            "residual_debts_by_hotkey": {str(h): float(v) for h, v in debts.items() if float(v) > 0}})
-        return True
+        return await write_closing_document(self._closings, self._residual, self._task_id, self._job_id)
 
     async def settle_once(self) -> int | None:
         """Settle every closed period with unsettled verdicts, oldest first; the

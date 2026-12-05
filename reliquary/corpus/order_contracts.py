@@ -1453,20 +1453,6 @@ def outstanding_debts(state: Mapping, *, job_id: str, emission: float,
     return out
 
 
-def residual_from_file(path: str | os.PathLike | None) -> dict[str, float] | None:
-    """The debts per hotkey (pool share) of a saved state; None when there is none."""
-    if path is None:
-        return None
-    try:
-        with Path(path).open() as handle:
-            state = json.load(handle)
-    except FileNotFoundError:
-        return None
-    if not isinstance(state, Mapping) or not isinstance(state.get("debt"), Mapping):
-        return None
-    return {str(h): float(v) for h, v in state["debt"].items() if float(v) > 0}
-
-
 def outstanding_from_file(path: str | os.PathLike | None, *, job_id: str, emission: float,
                           coldkey_of: Callable[[str], str | None] | None = None) -> tuple[dict, float] | None:
     """Read saved contract debts and the time of the state that recorded them."""
