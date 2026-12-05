@@ -608,11 +608,58 @@ class _ChainSession:
     async def _read(coro):
         return await asyncio.wait_for(coro, timeout=READ_TIMEOUT_SECONDS)
 
-    async def view(self) -> PayoutChainView:
-        """The finalized head and, at that block, the proxies of the collector's coldkey.
+    async def _stored(self, module: str, function: str, params: Sequence, block_hash: str):
+        """The value of storage item ``module.function`` (keyed by ``params``) at ``block_hash``,
+        decoded as the SDK's ``query`` decodes it.
 
-        A value that is not ``(definitions, deposit)`` is refused. A node's error decodes as
-        no proxy at all, which the caller refuses as well.
+        It is read with ``state_getStorage``. A node's JSON-RPC error (a state it pruned, a
+        block it does not hold, a limit it applies) raises: ``query`` would decode it as the
+        item's empty default, and the payer would read as announcing nothing, or the collector
+        as having no proxy. Only an item the node answers is not set (``null``) reads as its
+        default, as the runtime defines it.
+        """
+        from async_substrate_interface.errors import SubstrateRequestException
+
+        substrate = self._subtensor.substrate
+        try:
+            runtime = await self._read(substrate.init_runtime(block_hash=block_hash))
+            pallet = runtime.metadata.get_metadata_pallet(module)
+            item = pallet.get_storage_function(function) if pallet else None
+            if item is None:
+                raise RuntimeError(f"the runtime at the finalized head has no storage {module}.{function}")
+            key = await self._read(substrate.create_storage_key(
+                module, function, list(params), block_hash=block_hash,
+            ))
+            answer = await self._read(substrate.rpc_request("state_getStorage", [key.to_hex(), block_hash]))
+        except SubstrateRequestException as exc:
+            raise RuntimeError(
+                f"{module}.{function} could not be read at the finalized head: the node answered an "
+                f"error ({exc})"
+            ) from exc
+        if not isinstance(answer, Mapping) or "result" not in answer or "error" in answer:
+            raise RuntimeError(
+                f"{module}.{function} could not be read at the finalized head: the node answered "
+                f"{answer!r}"
+            )
+        raw, type_string = answer["result"], item.get_value_type_string()
+        if raw is None:
+            if item.value["modifier"] != "Default":
+                return None
+            raw = item.value_object["default"].value_object
+        try:
+            data = bytes.fromhex(raw[2:]) if isinstance(raw, str) else bytes(raw)
+            return await self._read(substrate.decode_scale(type_string, data, runtime=runtime))
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError(
+                f"{module}.{function} at the finalized head does not decode as {type_string}"
+            ) from exc
+
+    async def view(self) -> PayoutChainView:
+        """The finalized head and, at that block, the proxies of the collector's coldkey and
+        the payer's announcements.
+
+        A value that is not ``(definitions, deposit)`` is refused, and so is a read the node
+        answers with an error: it is not taken for no proxy or for no announcement.
         """
         substrate = self._subtensor.substrate
         head = await self._read(substrate.get_chain_finalised_head())
@@ -621,9 +668,7 @@ class _ChainSession:
         number = await self._read(substrate.get_block_number(head))
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise RuntimeError("the finalized head has no block number")
-        stored = await self._read(substrate.query(
-            "Proxy", "Proxies", [self._config.collector_coldkey], block_hash=head,
-        ))
+        stored = await self._stored("Proxy", "Proxies", [self._config.collector_coldkey], head)
         value = getattr(stored, "value", stored)
         if (
             not isinstance(value, (list, tuple))
@@ -643,9 +688,7 @@ class _ChainSession:
                 "proxy_type": kind,
                 "delay": definition.get("delay"),
             })
-        stored = await self._read(substrate.query(
-            "Proxy", "Announcements", [self._config.payer], block_hash=head,
-        ))
+        stored = await self._stored("Proxy", "Announcements", [self._config.payer], head)
         value = getattr(stored, "value", stored)
         if (
             not isinstance(value, (list, tuple))
