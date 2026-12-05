@@ -15,7 +15,7 @@ One command runs with no person, on a timer: `reliquary ledger pay-auto` (sectio
   - Back up `~/.reliquary/payout/`: the journal is the record of what was paid and burned. Never copy it to run a second payer: a second journal would not know what the first paid. A restored or copied journal stops at its first pass (see "Restoring the journal").
 - **Reads**: an archive node (`--network archive`, for blocks days back), and the bucket, read-only, for the registry and the period archives.
 - **Writes to the bucket**: only `publish --execute`, under `reliquary/public/payouts/`. Give it credentials that can write that prefix and nothing else, set only for the publish command.
-- **Checking the receipts**: `reliquary ledger verify-receipts` runs anywhere, with no credential: it checks the public receipts against themselves and the chain, and fails on an index that does not list them in a list.
+- **Checking the receipts**: `reliquary ledger verify-receipts` runs anywhere, with no credential: it checks the public receipts against themselves and the chain, and fails on an index that does not read as one (the form the pass holds it to: its schema, its lines, each an object naming one receipt once), on a line or an index that is not an object, and on an announcement's extrinsic that is not where its receipt says. It reads the announcement's extrinsic in both places a receipt holds it: the batch's own, in the receipt of the pass that announced it, and the announcement's `extrinsics` in the receipts after; each extrinsic found counts once.
 
 ## Who signs what
 
@@ -40,9 +40,9 @@ One command runs with no person, on a timer: `reliquary ledger pay-auto` (sectio
 5. With a payer, the collector's coldkey signs `Proxy.add_proxy(delegate: <payer>, proxy_type: Transfer, delay: <blocks>)`. Only change that delay, or give a proxy back to a key, once that key has no announcement left: an announcement outlives the proxy it was made under and is executable again under the next one.
 6. Initialise the journal at the signing account's nonce, once, before any execution:
    ```
-   reliquary ledger journal-init --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> [--payer <payer>] --reason "first journal"
+   reliquary ledger journal-init --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> [--payer <payer>] [--bucket <the bucket the pass publishes to>] --reason "first journal"
    ```
-   It refuses if the bucket's published receipts, or the local ones, list a paid batch this journal does not hold.
+   It refuses if the bucket's published receipts, or the local ones, list a paid batch this journal does not hold. It reads the published index where the pass reads it: name the pass's `--bucket` if the pass is given one, and run it in the pass's environment, where the publishing identity is set (`RELIQUARY_PAYOUT_PUBLISH_*`): journal-init then reads the index with it, as the pass does. With none of those variables set, it reads with the environment's `R2_*` identity; with a part of them, it refuses. A refusal of the credentials leaves the journal as it was.
 
 ## 2. Register the hotkey on the subnet, when tier 1 is ready
 

@@ -4,13 +4,19 @@ The payer publishes each executed pass's receipt as public JSON, with an index
 (``reliquary.ledger.receipts``). This module reads them back with no credential, from the public
 address of that prefix, and checks:
 
+- the index's form, as the publisher and the pass read it (``receipts.index_problem``): its schema, its
+  lines, each an object naming one receipt under the prefix, once. A line that is not an object names no
+  receipt: it is a problem, never passed over;
 - each index line against its receipt: the same paid total, transfer count, paid extrinsic hashes and
   announcements;
 - each receipt against itself: its totals are the sum of the transfers of the batches it shows paid,
   each transfer names a coldkey and a positive amount, and an announced batch names its call hash,
   its block and the block it becomes executable from (the announcement block plus the proxy's delay);
 - with a chain reader: every paid batch's extrinsic, and every announcement's, is in the block the
-  receipt names. A receipt whose extrinsic is not where it says is not what the chain did.
+  receipt names. A receipt holds an announcement's extrinsic in one of two forms: the batch's own, in the
+  receipt of the pass that announced it (stage ``announce``), and its announcement's ``extrinsics`` in the
+  receipts after. Both are read, and each extrinsic is counted once. A receipt whose extrinsic is not where
+  it says is not what the chain did.
 
 It reads only. ``reliquary ledger verify-receipts`` is the command.
 """
@@ -22,20 +28,35 @@ import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
-from reliquary.ledger.payout import BATCH_ANNOUNCED, KIND_TRANSFERS, MODE_EXECUTE, PAID
+from reliquary.ledger.payout import BATCH_ANNOUNCED, KIND_TRANSFERS, MODE_EXECUTE, PAID, STAGE_ANNOUNCE
 from reliquary.ledger.receipts import (
     INDEX_KEY,
     PUBLIC_PREFIX,
     RECEIPT_KINDS,
     announced_batches,
     index_announcements,
+    index_problem,
     paid_hashes,
     receipt_batches,
+    sound_index,
 )
 
 FETCH_TIMEOUT_SECONDS = 30.0
 # Where an extrinsic a receipt names is looked for: its block. ``None``: the block could not be read.
 BlockReader = Callable[[int], Awaitable[set[str] | None]]
+
+
+class NotAnObject(ValueError):
+    """The index at its address, or one of its lines, is not an object: the receipts are not read as it lists
+    them. ``document``: the index."""
+
+    def __init__(self, url: str, document, line: int | None = None):
+        what = (f"the index at {url}" if line is None
+                else f"line {line} of the index at {url}")
+        found = document if line is None else document["receipts"][line]
+        super().__init__(f"{what} is not an object ({type(found).__name__}): "
+                         + ("it lists no receipt" if line is None else "the receipts are not read as it lists them"))
+        self.document, self.line = document, line
 
 
 @dataclass
@@ -61,6 +82,27 @@ def _rao(value) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _history_problems(announcement: Mapping) -> list[str]:
+    """What does not read in an announcement's extrinsics: a list of objects, each with its stage, and its hash
+    and its block when it names them (an extrinsic that did not land names no block)."""
+    history = announcement.get("extrinsics")
+    if history is None:
+        return []
+    if not isinstance(history, list):
+        return [f"its announcement's extrinsics are not a list: {history!r}"]
+    problems = []
+    for position, extrinsic in enumerate(history):
+        if not isinstance(extrinsic, Mapping):
+            problems.append(f"its announcement's extrinsic {position} is not an object: {extrinsic!r}")
+            continue
+        digest, block = extrinsic.get("extrinsic_hash"), extrinsic.get("block_number")
+        if not isinstance(extrinsic.get("stage"), str) or digest is not None and not (isinstance(digest, str)
+                                                                                    and digest) \
+                or block is not None and (_rao(block) is None or block < 1):
+            problems.append(f"its announcement's extrinsic {position} does not read: {extrinsic!r}")
+    return problems
+
+
 def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
     """What is wrong with one receipt, read alone and against its index line (none: nothing)."""
     name = (entry or {}).get("key") or receipt.get("pass_day") or "receipt"
@@ -80,10 +122,15 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
             if not isinstance(transfer.get("coldkey"), str) or not transfer.get("coldkey") or not amount \
                     or amount <= 0:
                 problems.append(f"{label}: a transfer without a coldkey or a positive amount: {transfer!r}")
-        if batch.get("state") in PAID and not batch.get("extrinsic_hash"):
+        if batch.get("state") in PAID and not (isinstance(batch.get("extrinsic_hash"), str)
+                                               and batch.get("extrinsic_hash")):
             problems.append(f"{label}: shown paid with no extrinsic hash")
         announcement = batch.get("announcement")
+        if announcement is not None and not isinstance(announcement, Mapping):
+            problems.append(f"{label}: an announcement that is not an object: {announcement!r}")
+            announcement = None
         if announcement:
+            problems += [f"{label}: {problem}" for problem in _history_problems(announcement)]
             call_hash, block = announcement.get("call_hash"), _rao(announcement.get("announced_block"))
             delay, executable = _rao(announcement.get("delay")), _rao(announcement.get("executable_from_block"))
             if not isinstance(call_hash, str) or not call_hash.startswith("0x"):
@@ -131,61 +178,108 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
 
 
 def _extrinsics(receipt: Mapping) -> list[tuple[str, str, int]]:
-    """(what, extrinsic hash, block) of every extrinsic a receipt says landed: paid batches, and the
-    announcements of batches announced or paid."""
-    found: list[tuple[str, str, int]] = []
+    """(what, extrinsic hash, block) of every extrinsic a receipt says landed, each once: paid batches, and
+    the announcements of batches announced or paid, in either form a receipt holds one: the batch's own
+    extrinsic, for a batch its pass announced (stage ``announce``), and its announcement's extrinsics. What
+    does not read is said by ``check_receipt``, and not looked for."""
+    found: dict[tuple[str, int], str] = {}
+
+    def add(what: str, digest, block) -> None:
+        if isinstance(digest, str) and digest and _rao(block) is not None and block > 0:
+            found.setdefault((digest.lower(), block), what)
+
     for batch in receipt_batches(receipt):
-        label = f"batch {batch.get('batch_id')}"
-        if batch.get("state") in PAID and batch.get("extrinsic_hash") and _rao(batch.get("block_number")):
-            found.append((f"{label} payment", str(batch["extrinsic_hash"]).lower(), batch["block_number"]))
-        for extrinsic in (batch.get("announcement") or {}).get("extrinsics") or []:
-            if extrinsic.get("stage") == "announce" and extrinsic.get("extrinsic_hash") \
-                    and _rao(extrinsic.get("block_number")) and batch.get("state") in (*PAID, BATCH_ANNOUNCED):
-                found.append((f"{label} announcement", str(extrinsic["extrinsic_hash"]).lower(),
-                              extrinsic["block_number"]))
-    return found
+        label, state = f"batch {batch.get('batch_id')}", batch.get("state")
+        if state in PAID:
+            add(f"{label} payment", batch.get("extrinsic_hash"), batch.get("block_number"))
+        elif state == BATCH_ANNOUNCED and batch.get("stage") == STAGE_ANNOUNCE:
+            add(f"{label} announcement", batch.get("extrinsic_hash"), batch.get("block_number"))
+        announcement = batch.get("announcement")
+        history = announcement.get("extrinsics") if isinstance(announcement, Mapping) else None
+        if state not in (*PAID, BATCH_ANNOUNCED) or not isinstance(history, list):
+            continue
+        for extrinsic in history:
+            if isinstance(extrinsic, Mapping) and extrinsic.get("stage") == STAGE_ANNOUNCE:
+                add(f"{label} announcement", extrinsic.get("extrinsic_hash"), extrinsic.get("block_number"))
+    return [(what, digest, block) for (digest, block), what in found.items()]
 
 
 async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: BlockReader | None = None) -> Verdict:
-    """Every receipt the index lists, alone, against its line, and (``blocks``) against the chain. An index whose
-    receipts are not a list (absent, null, anything else) lists none to verify: that is a problem."""
+    """Every receipt the index lists, alone, against its line, and (``blocks``) against the chain. An index that
+    is not an object, or whose receipts are not a list (absent, null, anything else), lists none to verify:
+    that is a problem. One that does not read as the index of published receipts (``receipts.index_problem``)
+    is a problem, and the receipts its lines name are verified all the same; a line that is not an object
+    names none, and is a problem of its own. ``extrinsics_found`` counts each extrinsic once, however many
+    receipts name it."""
     verdict = Verdict()
     cache: dict[int, set[str] | None] = {}
+    found: set[tuple[str, int]] = set()
+    if not isinstance(index, Mapping):
+        verdict.problems.append(f"the index is not an object ({type(index).__name__}): no receipt it names is "
+                                "verified")
+        return verdict
     lines = index.get("receipts")
     if not isinstance(lines, list):
         listed = "absent" if "receipts" not in index else repr(lines)
         verdict.problems.append(f"the index's receipts are {listed}, not a list: no receipt it names is verified")
         return verdict
-    for entry in lines:
+    problem = index_problem(index)
+    if problem is not None:
+        verdict.problems.append(f"the index does not read as the index of published receipts: {problem}")
+    for position, entry in enumerate(lines):
+        if not isinstance(entry, Mapping):
+            verdict.problems.append(f"index line {position} is not an object ({entry!r}): it names no receipt, "
+                                    "and nothing is verified for it")
+            continue
         key = str(entry.get("key"))
         receipt = receipts.get(key)
         if receipt is None:
             verdict.problems.append(f"{key}: listed in the index, not published")
             continue
+        if not isinstance(receipt, Mapping):
+            verdict.problems.append(f"{key}: the published receipt is not an object ({type(receipt).__name__})")
+            continue
         verdict.receipts += 1
-        verdict.problems += check_receipt(receipt, entry)
-        batches = receipt_batches(receipt)
+        try:
+            verdict.problems += check_receipt(receipt, entry)
+            batches = receipt_batches(receipt)
+            extrinsics = _extrinsics(receipt)
+        except (AttributeError, TypeError, ValueError) as exc:
+            verdict.problems.append(f"{key}: does not read as a receipt ({type(exc).__name__}: {exc})")
+            continue
         verdict.paid_batches += sum(1 for b in batches if b.get("state") in PAID)
         verdict.announced_batches += sum(1 for b in batches if b.get("state") == BATCH_ANNOUNCED)
         if blocks is None:
             continue
-        for what, extrinsic_hash, block in _extrinsics(receipt):
+        for what, extrinsic_hash, block in extrinsics:
             if block not in cache:
                 cache[block] = await blocks(block)
             if cache[block] is None:
                 verdict.unread.append(f"{key} {what}: block {block} could not be read")
             elif extrinsic_hash in cache[block]:
-                verdict.extrinsics_found += 1
+                found.add((extrinsic_hash, block))
             else:
                 verdict.problems.append(f"{key} {what}: extrinsic {extrinsic_hash} is not in block {block}")
+    verdict.extrinsics_found = len(found)
     return verdict
 
 
-def fetch_json(url: str, *, timeout: float = FETCH_TIMEOUT_SECONDS):
+def fetch_bytes(url: str, *, timeout: float = FETCH_TIMEOUT_SECONDS) -> bytes:
     request = urllib.request.Request(url, headers={"Accept": "application/json",
                                                    "User-Agent": "reliquary-verify-receipts"})
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - a public https address
-        return json.loads(response.read())
+        return response.read()
+
+
+def fetch_json(url: str, *, timeout: float = FETCH_TIMEOUT_SECONDS):
+    return json.loads(fetch_bytes(url, timeout=timeout))
+
+
+def fetch_index(url: str, *, timeout: float = FETCH_TIMEOUT_SECONDS) -> dict:
+    """The index at ``url``, read as the publisher and the pass read it (``receipts.sound_index``): bytes that
+    are not JSON, JSON that is not read here, or a document that does not read as the index of published
+    receipts (its schema, its lines, each an object naming one receipt once) raise ``receipts.NotAnIndex``."""
+    return sound_index(fetch_bytes(url, timeout=timeout))
 
 
 def public_url(base_url: str, key: str) -> str:
@@ -197,15 +291,24 @@ def public_url(base_url: str, key: str) -> str:
     return f"{base}/{key}"
 
 
-def read_public(base_url: str, *, fetch=fetch_json) -> tuple[dict, dict[str, dict]]:
-    """The public index and every receipt it lists, by key. An index whose receipts are not a list lists none
-    (the announcement watch says so)."""
-    index = fetch(public_url(base_url, INDEX_KEY))
+def read_public(base_url: str, *, fetch=fetch_json, index_with=None) -> tuple[dict, dict[str, dict]]:
+    """The public index and every receipt it lists, by key, each read once. ``index_with``: how the index is
+    read (``fetch_index``, for ``verify-receipts``: ``receipts.NotAnIndex`` when it does not read as one);
+    ``fetch`` otherwise, as the watch reads it, and then ``NotAnObject`` when the index, or one of its lines,
+    is not an object: nothing is read as it lists. An index whose receipts are not a list lists none; a line
+    whose key is not under the prefix names none."""
+    url = public_url(base_url, INDEX_KEY)
+    index = (index_with or fetch)(url)
+    if not isinstance(index, Mapping):
+        raise NotAnObject(url, index)
     receipts = {}
     lines = index.get("receipts")
+    for position, entry in enumerate(lines if isinstance(lines, list) else []):
+        if not isinstance(entry, Mapping):
+            raise NotAnObject(url, index, position)
     for entry in lines if isinstance(lines, list) else []:
-        key = str(entry.get("key") or "")
-        if key.startswith(PUBLIC_PREFIX) and ".." not in key:
+        key = entry.get("key")
+        if isinstance(key, str) and key.startswith(PUBLIC_PREFIX) and ".." not in key and key not in receipts:
             receipts[key] = fetch(public_url(base_url, key))
     return index, receipts
 
@@ -228,4 +331,5 @@ def chain_blocks(subtensor) -> BlockReader:
     return read
 
 
-__all__ = ["Verdict", "check_receipt", "chain_blocks", "public_url", "read_public", "verify"]
+__all__ = ["NotAnObject", "Verdict", "check_receipt", "chain_blocks", "fetch_bytes", "fetch_index", "fetch_json",
+           "public_url", "read_public", "verify"]

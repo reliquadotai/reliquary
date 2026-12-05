@@ -10,8 +10,10 @@ import json
 import pytest
 
 from reliquary.ledger import payout as po
+from reliquary.ledger import receipts as rc
+
 from reliquary.ledger.receipts import INDEX_KEY, PUBLIC_PREFIX, index_entry, merge_index
-from reliquary.ledger.verify import check_receipt, public_url, read_public, verify
+from reliquary.ledger.verify import NotAnObject, check_receipt, public_url, read_public, verify
 from tests.unit.test_ledger_payout import (
     DAY_BLOCKS, OWNERS, PAID, DelayChain, _delay_pass, _ledger,
 )
@@ -50,8 +52,9 @@ def test_published_receipts_of_a_delayed_payer_check_out_against_the_chain(payer
     verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
     assert verdict.ok, verdict.problems
     assert verdict.receipts == 2 and verdict.paid_batches == 1 and verdict.announced_batches == 1
-    # The payment, and its announcement as the paying receipt names it (and as the first one does).
-    assert verdict.extrinsics_found >= 2
+    # The payment, and its announcement: the paying receipt names it in its history, the announcing one as the
+    # batch's own extrinsic. Each is found once.
+    assert verdict.extrinsics_found == 2
 
 
 def test_an_extrinsic_that_is_not_in_its_block_is_a_problem(payer_journal):
@@ -195,10 +198,269 @@ def test_the_command_says_ok_or_exits_1(payer_journal, monkeypatch):
     from reliquary.ledger import cli, verify as vf
 
     index, receipts, _ = _published(payer_journal)
-    monkeypatch.setattr(vf, "read_public", lambda base: (index, receipts))
+    monkeypatch.setattr(vf, "read_public", lambda base, **_: (index, receipts))
     result = CliRunner().invoke(cli.ledger_app, ["verify-receipts", "--base-url", "https://pub.example", "--no-chain"])
     assert result.exit_code == 0 and "OK" in result.output
     _paying(receipts)["paid"]["rao"] += 1
     result = CliRunner().invoke(cli.ledger_app, ["verify-receipts", "--base-url", "https://pub.example", "--no-chain",
                                                  "--json"])
     assert result.exit_code == 1 and json.loads(result.output)["ok"] is False
+
+
+def _announcing(index, receipts):
+    """The announcing pass's receipt alone, and the index of it alone."""
+    key, receipt = next((k, r) for k, r in receipts.items() if not r["paid"]["transfers"])
+    return {**index, "receipts": [e for e in index["receipts"] if e["key"] == key]}, {key: receipt}, key, receipt
+
+
+def test_the_announcing_receipt_names_its_announcement_as_the_batchs_own_extrinsic(payer_journal):
+    index, receipts, blocks = _published(payer_journal)
+    index, receipts, key, receipt = _announcing(index, receipts)
+    (batch,) = receipt["batches"]
+    assert batch["state"] == po.BATCH_ANNOUNCED and batch["stage"] == po.STAGE_ANNOUNCE
+    assert batch["announcement"]["extrinsics"] == []
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert verdict.ok and verdict.extrinsics_found == 1, verdict.problems
+    # Absent from the block it names: a problem.
+    blocks[batch["block_number"]].discard(batch["extrinsic_hash"].lower())
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert verdict.problems == [f"{key} batch {batch['batch_id']} announcement: extrinsic "
+                                f"{batch['extrinsic_hash'].lower()} is not in block {batch['block_number']}"]
+    # Only an announced batch's own extrinsic at the stage of its announcement is its announcement: at another
+    # stage (its execution, in flight) or in another state, it is not looked for as one.
+    blocks[batch["block_number"]].add(batch["extrinsic_hash"].lower())
+    for change in ({"stage": po.STAGE_EXECUTE}, {"stage": None}, {"state": "withdrawn"}):
+        verdict = asyncio.run(verify(index, receipts | {key: {**receipt, "batches": [{**batch, **change}]}},
+                                     blocks=_reader(blocks)))
+        assert verdict.extrinsics_found == 0 and not any("announcement" in p for p in verdict.problems), change
+
+
+def test_an_announcement_absent_from_its_block_is_a_problem_in_both_receipts_that_name_it(payer_journal):
+    index, receipts, blocks = _published(payer_journal)
+    (batch,) = payer_journal.batches()
+    (announce,) = [e for e in payer_journal.history(batch["batch_id"]) if e["stage"] == po.STAGE_ANNOUNCE]
+    blocks[announce["block_number"]].discard(announce["extrinsic_hash"].lower())
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    wrong = [p for p in verdict.problems if "announcement: extrinsic" in p]
+    assert sorted(p.split(" ")[0] for p in wrong) == sorted(receipts)
+    assert verdict.extrinsics_found == 1              # the payment
+    # A batch's history is looked for while the batch is announced or paid, as before: not in another state.
+    paying = _paying(receipts)
+    paying["batches"][0]["state"] = "withdrawn"
+    wrong = [p for p in asyncio.run(verify(index, receipts, blocks=_reader(blocks))).problems
+             if "announcement: extrinsic" in p]
+    assert [p.split(" ")[0] for p in wrong] == [k for k, r in receipts.items() if r is not paying]
+
+
+@pytest.mark.parametrize("tamper, problem", [
+    (lambda a: a.update(extrinsics="0xabc"), "its announcement's extrinsics are not a list: '0xabc'"),
+    (lambda a: a["extrinsics"].__setitem__(0, "0xabc"), "its announcement's extrinsic 0 is not an object: '0xabc'"),
+    (lambda a: a["extrinsics"][0].update(block_number="12"), "its announcement's extrinsic 0 does not read"),
+    (lambda a: a["extrinsics"][0].update(block_number=0), "its announcement's extrinsic 0 does not read"),
+    (lambda a: a["extrinsics"][0].update(block_number=True), "its announcement's extrinsic 0 does not read"),
+    (lambda a: a["extrinsics"][0].update(extrinsic_hash=7), "its announcement's extrinsic 0 does not read"),
+    (lambda a: a["extrinsics"][0].update(extrinsic_hash=""), "its announcement's extrinsic 0 does not read"),
+    (lambda a: a["extrinsics"][0].update(stage=None), "its announcement's extrinsic 0 does not read"),
+], ids=["not a list", "not an object", "block as text", "block zero", "block a boolean", "hash a number",
+        "hash empty", "no stage"])
+def test_a_malformed_history_entry_is_a_problem_and_never_looked_for(payer_journal, tamper, problem):
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    (batch,) = receipt["batches"]
+    tamper(batch["announcement"])
+    asked = []
+
+    async def read(number):
+        asked.append(number)
+        return blocks.get(number, set())
+
+    verdict = asyncio.run(verify(index, receipts, blocks=read))
+    label = f"batch {batch['batch_id']}: {problem}"
+    assert any(label in p for p in verdict.problems), verdict.problems
+    assert any(label in p for p in check_receipt(receipt))
+    # What it does not read is not looked for in a block: the payment and the announcing receipt's own are.
+    assert verdict.extrinsics_found == 2 and all(isinstance(n, int) and n > 0 for n in asked)
+
+
+def test_a_history_entry_with_no_block_is_one_that_did_not_land(payer_journal):
+    index, receipts, blocks = _published(payer_journal)
+    (batch,) = _paying(receipts)["batches"]
+    batch["announcement"]["extrinsics"].append({"stage": po.STAGE_ANNOUNCE, "outcome": "dropped", "nonce": 9,
+                                                "extrinsic_hash": "0x" + "dd" * 32, "block_number": None})
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert verdict.ok and verdict.extrinsics_found == 2, verdict.problems
+
+
+def test_a_payment_whose_hash_is_not_text_is_shown_paid_with_none(payer_journal):
+    _, receipts, _ = _published(payer_journal)
+    receipt = _paying(receipts)
+    receipt["batches"][0]["extrinsic_hash"] = 7
+    assert any("shown paid with no extrinsic hash" in p for p in check_receipt(receipt))
+
+
+def test_an_announcement_that_is_not_an_object_is_a_problem(payer_journal):
+    index, receipts, _ = _published(payer_journal)
+    key, receipt = next((k, r) for k, r in receipts.items() if r["paid"]["transfers"])
+    (batch,) = receipt["batches"]
+    batch["announcement"] = "0xabc"
+    assert (f"{receipt['pass_day']} batch {batch['batch_id']}: an announcement that is not an object: '0xabc'"
+            in check_receipt(receipt))
+    # Against its index line, what the receipt shows of its announcements does not read: said, never a crash.
+    problems = asyncio.run(verify(index, receipts)).problems
+    assert any(p.startswith(f"{key}: does not read as a receipt (") for p in problems), problems
+
+
+@pytest.mark.parametrize("change, problem", [
+    (lambda index: index["receipts"].append("x"), "index line 2 is not an object ('x')"),
+    (lambda index: index["receipts"].append(None), "index line 2 is not an object (None)"),
+    (lambda index: index["receipts"].append(dict(index["receipts"][0])), "the index does not read as the index"),
+    (lambda index: index["receipts"].append({"key": "elsewhere/x.json"}), "the index does not read as the index"),
+    (lambda index: index.update(schema="another"), "the index does not read as the index"),
+    (lambda index: index["receipts"][0].update(as_of="soon"), "the index does not read as the index"),
+], ids=["a line that is text", "a line that is null", "a key listed twice", "a key outside the prefix",
+        "another schema", "a time that is not a number"])
+def test_an_index_that_does_not_read_as_one_fails_and_its_receipts_are_still_verified(payer_journal, change,
+                                                                                     problem):
+    index, receipts, blocks = _published(payer_journal)
+    assert asyncio.run(verify(index, receipts)).ok
+    change(index)
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert not verdict.ok and any(problem in p for p in verdict.problems), verdict.problems
+    assert verdict.receipts >= 2
+
+
+def test_a_line_that_is_not_an_object_is_said_even_where_the_index_says_it_first(payer_journal):
+    index, receipts, _ = _published(payer_journal)
+    index["receipts"][1:1] = [7, "x"]
+    problems = asyncio.run(verify(index, receipts)).problems
+    assert [p for p in problems if p.startswith("index line")] == [
+        "index line 1 is not an object (7): it names no receipt, and nothing is verified for it",
+        "index line 2 is not an object ('x'): it names no receipt, and nothing is verified for it"]
+    assert any(p.startswith("the index does not read as the index of published receipts:") for p in problems)
+
+
+@pytest.mark.parametrize("index", ["x", 7, None, ["receipts"]])
+def test_an_index_that_is_not_an_object_verifies_nothing_and_fails(index):
+    verdict = asyncio.run(verify(index, {}))
+    assert verdict.problems == [f"the index is not an object ({type(index).__name__}): no receipt it names is "
+                                "verified"]
+    assert verdict.receipts == 0 and not verdict.ok
+
+
+@pytest.mark.parametrize("receipt", ["x", 7, None, ["a"]])
+def test_a_published_receipt_that_is_not_an_object_is_a_problem(payer_journal, receipt):
+    index, receipts, _ = _published(payer_journal)
+    key = next(iter(receipts))
+    receipts[key] = receipt
+    problems = asyncio.run(verify(index, receipts)).problems
+    if receipt is None:
+        assert f"{key}: listed in the index, not published" in problems
+    else:
+        assert f"{key}: the published receipt is not an object ({type(receipt).__name__})" in problems
+
+
+@pytest.mark.parametrize("tamper", [
+    lambda r: r.update(batches=[7]),
+    lambda r: r.update(paid=[1]),
+    lambda r: r["batches"][0].update(transfers=[7]),
+], ids=["a batch that is a number", "totals that are a list", "a transfer that is a number"])
+def test_a_receipt_whose_parts_do_not_read_is_a_problem_not_a_crash(payer_journal, tamper):
+    index, receipts, blocks = _published(payer_journal)
+    key, receipt = next((k, r) for k, r in receipts.items() if r["paid"]["transfers"])
+    tamper(receipt)
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert any(p.startswith(f"{key}: does not read as a receipt (") for p in verdict.problems), verdict.problems
+    # The other receipt is verified all the same.
+    assert verdict.receipts == 2 and verdict.extrinsics_found == 1
+
+
+def test_the_public_reader_refuses_an_index_or_a_line_that_is_not_an_object_and_reads_each_receipt_once(
+        payer_journal):
+    """The watch's reading: an index or a line that is not an object, and nothing is read as the index lists (the
+    watch says the receipts could not be read)."""
+    index, receipts, _ = _published(payer_journal)
+    for document in ("<html>not json</html>", 7, ["receipts"]):
+        with pytest.raises(NotAnObject) as refused:
+            read_public("https://pub.example", fetch=lambda url, document=document: document)
+        assert refused.value.document == document and refused.value.line is None
+        assert str(refused.value) == (f"the index at https://pub.example/{INDEX_KEY} is not an object "
+                                      f"({type(document).__name__}): it lists no receipt")
+    key = next(iter(receipts))
+    index = copy.deepcopy(index)
+    served = {f"https://pub.example/{INDEX_KEY}": index, **{f"https://pub.example/{k}": r for k, r in receipts.items()}}
+    asked = []
+
+    def fetch(url):
+        asked.append(url)
+        return served[url]
+
+    index["receipts"] += [{"key": 7}, dict(index["receipts"][0])]
+    got_index, got = read_public("https://pub.example", fetch=fetch)
+    assert got == receipts and got_index == index
+    assert asked.count(f"https://pub.example/{key}") == 1 and len(asked) == 1 + len(receipts)
+    index["receipts"].append("x")
+    asked.clear()
+    with pytest.raises(NotAnObject) as refused:
+        read_public("https://pub.example", fetch=fetch)
+    assert str(refused.value) == (f"line 4 of the index at https://pub.example/{INDEX_KEY} is not an object (str): "
+                                  "the receipts are not read as it lists them")
+    assert refused.value.document is index and refused.value.line == 4 and asked == [f"https://pub.example/{INDEX_KEY}"]
+
+
+def _serving(monkeypatch, index_body: bytes, receipts):
+    """``fetch_bytes`` at https://pub.example: the index's bytes and each receipt as JSON; what was asked."""
+    from reliquary.ledger import verify as vf
+
+    served = {f"https://pub.example/{INDEX_KEY}": index_body,
+              **{f"https://pub.example/{k}": json.dumps(r).encode() for k, r in receipts.items()}}
+    asked = []
+
+    def fetch_bytes(url, **_):
+        asked.append(url)
+        return served[url]
+
+    monkeypatch.setattr(vf, "fetch_bytes", fetch_bytes)
+    return asked
+
+
+def _command(*extra):
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli
+
+    return CliRunner().invoke(cli.ledger_app, ["verify-receipts", "--base-url", "https://pub.example", "--no-chain",
+                                               "--json", *extra])
+
+
+def test_the_command_reads_the_index_as_the_publisher_and_the_pass_read_it(payer_journal, monkeypatch):
+    index, receipts, _ = _published(payer_journal)
+    asked = _serving(monkeypatch, json.dumps(index).encode(), receipts)
+    result = _command()
+    assert result.exit_code == 0 and json.loads(result.output)["receipts"] == 2, result.output
+    assert len(asked) == 1 + len(receipts)
+
+
+@pytest.mark.parametrize("body, problem", [
+    (lambda index: json.dumps({**index, "receipts": [*index["receipts"], "x"]}),
+     lambda index: rc.index_problem({**index, "receipts": [*index["receipts"], "x"]})),
+    (lambda index: json.dumps({**index, "receipts": [*index["receipts"], index["receipts"][0]]}),
+     lambda index: rc.index_problem({**index, "receipts": [*index["receipts"], index["receipts"][0]]})),
+    (lambda index: json.dumps({**index, "schema": "another"}),
+     lambda index: rc.index_problem({**index, "schema": "another"})),
+    (lambda index: json.dumps(index["receipts"]), lambda index: rc.index_problem(index["receipts"])),
+    (lambda index: "<html>not json</html>", lambda index: "it is not JSON"),
+    (lambda index: '{"schema": ' + "9" * 5000 + "}",
+     lambda index: "it is JSON that is not read here: a whole number too long, or values nested too deep"),
+], ids=["a line that is not an object", "a key listed twice", "another schema", "a list", "not JSON",
+        "a whole number too long"])
+def test_the_command_fails_on_an_index_that_does_not_read_as_one_and_reads_no_receipt(payer_journal, monkeypatch,
+                                                                                     body, problem):
+    index, receipts, _ = _published(payer_journal)
+    asked = _serving(monkeypatch, body(index).encode(), receipts)
+    result = _command()
+    assert result.exit_code == 1, result.output
+    said = problem(index)
+    assert said
+    assert json.loads(result.output)["problems"] == [
+        f"{INDEX_KEY} does not read as the index of published receipts: {said}: no receipt it names is verified"]
+    assert asked == [f"https://pub.example/{INDEX_KEY}"]
