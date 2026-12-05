@@ -1447,17 +1447,26 @@ def test_a_receipt_that_says_its_announcement_landed_must_place_it_at_a_whole_bl
         assert copy_key in _one(result.alerts, said)
 
 
-@pytest.mark.parametrize("signal", ["state", "gone block", "executable from", "landed extrinsic", "announced"])
+# Every state a pass writes only of a batch whose announcement landed: standing, being executed or removed, removed,
+# removed beside a copy the journal did not make included, kept after an execution failed, refused or never sent, or
+# paid.
+LANDED = [po.BATCH_ANNOUNCED, po.BATCH_SUBMITTED, po.BATCH_WITHDRAWING, po.BATCH_WITHDRAWN, po.BATCH_SUSPENDED,
+          po.BATCH_FAILED, po.BATCH_REFUSED, po.BATCH_UNSENT, po.BATCH_FINALIZED, po.BATCH_MISMATCH]
+
+
+@pytest.mark.parametrize("signal", [*(f"state {state}" for state in LANDED), "gone block", "executable from",
+                                    "landed extrinsic", "announced"])
 def test_an_entry_that_says_its_announcement_landed_must_name_its_block(payer_journal, signal):
-    # Each way a receipt says an announcement landed, alone, with no block named: a receipt problem.
+    # Each way a receipt says an announcement landed, alone, with no block named: a receipt problem. A batch suspended
+    # beside a copy the journal did not make was announced: it is not one whose announcement never landed.
     case = Case(payer_journal)
     (key,) = case.receipts
     copied = copy.deepcopy(case.receipts[key])
     copied["as_of"] += 60
     (batch,) = copied["batches"]
     announcement = _not_landed(batch)["announcement"]
-    if signal == "state":
-        batch["state"] = po.BATCH_ANNOUNCED
+    if signal.startswith("state "):
+        batch["state"] = signal.removeprefix("state ")
     elif signal == "gone block":
         announcement["gone_block"] = case.head
     elif signal == "executable from":
