@@ -126,10 +126,15 @@ def _serve_refusal(job) -> str | None:
                 return f"{spec.name} needs the {spec.external_distribution} wheel at {job.episode.env.version}: {exc}"
         return None
     from reliquary.corpus.job import is_signed_sandbox
-    from reliquary.environment.agentic_swe import episode_support_refusal, sandbox_support_refusal
+    from reliquary.environment.agentic_swe import (
+        episode_support_refusal,
+        job_customer_tasks,
+        sandbox_support_refusal,
+    )
 
     return episode_support_refusal(job.episode, need_verifiers=True) or (
-        sandbox_support_refusal(job.episode, need_bridge=True) if is_signed_sandbox(job) else None)
+        sandbox_support_refusal(job.episode, need_bridge=True, read_tasks=job_customer_tasks(job))
+        if is_signed_sandbox(job) else None)
 
 
 @dataclass(frozen=True)
