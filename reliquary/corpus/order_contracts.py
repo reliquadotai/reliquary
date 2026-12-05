@@ -967,7 +967,7 @@ class OrderContracts:
         # The standing write takes a file lock: never under self._lock.
         waived = {id(claim) for claim, _, debt in owed
                   if debt > 0 and self._kind == "order"
-                  and _guarded(self._standing.take_free_abandon, claim.operator, claim.at,
+                  and _guarded(self._standing.take_free_abandon, claim.operator, claim.at, claim.claim_id,
                                what="free abandon") is True}
         with self._lock:
             for claim, replacement, debt in owed:

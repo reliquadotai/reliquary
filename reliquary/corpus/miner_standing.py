@@ -289,18 +289,20 @@ class Standing:
         """Slots reserved by ``hotkey``'s live contracts over every market."""
         return sum(row[2] for row in self._read()["reserved"].values() if len(row) > 3 and row[3] == hotkey)
 
-    def take_free_abandon(self, op: str, at: float) -> bool:
-        """True, and ``at`` recorded, when ``op`` has no waived abandon in the ``FREE_ABANDON_SECONDS`` before ``at``.
-        True again for the ``at`` already recorded: the same claim resolved again is the abandon waived."""
+    def take_free_abandon(self, op: str, at: float, claim_id: str | None = None) -> bool:
+        """True, and the claim recorded, when ``op`` has no waived abandon in the ``FREE_ABANDON_SECONDS`` before
+        ``at``. True again for ``claim_id`` already recorded: the same claim resolved again is the abandon waived.
+        Records are ``[at, claim_id]``; an older bare time reads as one with no claim."""
         with self._write() as data:
             book = data.setdefault("free_abandons", {})
-            recent = [float(t) for t in book.get(op, []) if at - float(t) < FREE_ABANDON_SECONDS]
-            if float(at) in recent:
+            rows = [[float(r[0]), r[1]] if isinstance(r, list) else [float(r), None] for r in book.get(op, [])]
+            recent = [r for r in rows if at - r[0] < FREE_ABANDON_SECONDS]
+            if claim_id is not None and any(r[1] == claim_id for r in recent):
                 return True
             if recent:
                 book[op] = recent
                 return False
-            book[op] = [float(at)]
+            book[op] = [[float(at), claim_id]]
             return True
 
     # -- contracts first --

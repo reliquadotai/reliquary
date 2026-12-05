@@ -100,13 +100,34 @@ def test_take_free_abandon_window_and_pruning():
     assert s.take_free_abandon("X", 1000.0) is True
     assert s.take_free_abandon("X", 1000.0 + FREE_ABANDON_SECONDS - 1) is False
     assert s.take_free_abandon("X", 1000.0 + FREE_ABANDON_SECONDS) is True
-    assert s._data["free_abandons"]["X"] == [1000.0 + FREE_ABANDON_SECONDS]
+    assert s._data["free_abandons"]["X"] == [[1000.0 + FREE_ABANDON_SECONDS, None]]
 
 
 def test_take_free_abandon_again_for_the_same_claim_is_still_free():
     # A claim resolved again (its save failed) is the abandon already waived, not a second one.
     s = Standing(None)
-    assert s.take_free_abandon("X", 1000.0) is True
-    assert s.take_free_abandon("X", 1000.0) is True
-    assert s.take_free_abandon("X", 1001.0) is False
-    assert s._data["free_abandons"]["X"] == [1000.0]
+    assert s.take_free_abandon("X", 1000.0, "c1") is True
+    assert s.take_free_abandon("X", 1000.0, "c1") is True
+    assert s.take_free_abandon("X", 1001.0, "c2") is False
+    assert s._data["free_abandons"]["X"] == [[1000.0, "c1"]]
+
+
+def test_two_claims_of_one_coldkey_at_the_same_instant_waive_only_the_first():
+    s = Standing(None)
+    assert s.take_free_abandon("X", 1000.0, "c1") is True
+    assert s.take_free_abandon("X", 1000.0, "c2") is False
+    assert s.take_free_abandon("X", 1000.0) is False
+
+
+def test_an_old_standing_file_with_bare_times_still_counts(tmp_path):
+    import json
+
+    path = tmp_path / "standing.json"
+    s = Standing(path)
+    s.take_free_abandon("Y", 0.0)
+    data = json.loads(path.read_text())
+    data["free_abandons"] = {"X": [1000.0]}
+    path.write_text(json.dumps(data))
+    old = Standing(path)
+    assert old.take_free_abandon("X", 1000.0, "c1") is False
+    assert old.take_free_abandon("X", 1000.0 + FREE_ABANDON_SECONDS, "c1") is True
