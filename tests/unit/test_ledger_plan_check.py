@@ -2617,6 +2617,39 @@ def test_an_expired_session_token_cannot_read_and_no_other_key_is_tried(payer_jo
     assert opened == [{}]
 
 
+@pytest.mark.parametrize("env, named", [
+    ({"R2_SESSION_TOKEN": "token-value"}, "R2_SESSION_TOKEN is set without R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY"),
+    ({"R2_ACCESS_KEY_ID": "key-value", "R2_SESSION_TOKEN": "token-value"},
+     "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are set together"),
+    ({"R2_SECRET_ACCESS_KEY": "secret-value"}, "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are set together"),
+    ({"R2_ACCESS_KEY_ID": "  ", "R2_SECRET_ACCESS_KEY": "secret-value", "R2_SESSION_TOKEN": "token-value"},
+     "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are set together"),
+], ids=["token alone", "key without its secret", "secret without its key", "a key of spaces"])
+def test_a_partial_identity_cannot_read_and_asks_the_bucket_nothing(payer_journal, monkeypatch, env, named):
+    # The watch's job hands the bucket identity in through its environment (payout-watch.yml). One that is partial, a
+    # secret missing from its secrets or a token left without its key, is refused before any client is built: the
+    # plan cannot be recomputed, the watch says CANNOT READ and checks nothing, no request reaches the bucket, and
+    # what it says names the variables, never what they hold.
+    from reliquary.infrastructure import storage
+    from reliquary.ledger import sources
+
+    for name in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    built = []
+    monkeypatch.setattr(storage, "get_session", lambda: built.append("session"))
+    case = Case(payer_journal)
+    result = case.watch(archives=sources.BucketArchives())
+    assert result.code == w.EXIT_UNREAD and result.alerts == []
+    said = _one(result.unread, "the plan could not be recomputed from the archives: ValueError: ")
+    assert named in said
+    assert built == []
+    shown = w.render(result)
+    assert "CANNOT READ" in shown
+    assert not any(value.strip() and value in shown for value in env.values())
+
+
 def test_the_watch_asks_the_bucket_only_what_its_key_is_said_to_allow(payer_journal, monkeypatch):
     # The watch's bucket key is limited to what the runbook's setup names (point 4): a request outside it is refused
     # (403) and the watch cannot read. With a corpus task in the registry, the registry's read also reads the corpus
