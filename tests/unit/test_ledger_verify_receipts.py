@@ -72,7 +72,8 @@ def test_a_block_that_cannot_be_read_is_unread_not_a_problem(payer_journal):
         return None
 
     verdict = asyncio.run(verify(index, receipts, blocks=unreadable))
-    assert verdict.ok and verdict.unread and verdict.extrinsics_found == 0
+    assert verdict.ok and not verdict.complete and verdict.unread and verdict.extrinsics_found == 0
+    assert verdict.to_dict()["complete"] is False
 
 
 def _paying(receipts):
@@ -296,6 +297,180 @@ def test_a_payment_whose_hash_is_not_text_is_shown_paid_with_none(payer_journal)
     receipt = _paying(receipts)
     receipt["batches"][0]["extrinsic_hash"] = 7
     assert any("shown paid with no extrinsic hash" in p for p in check_receipt(receipt))
+
+
+@pytest.mark.parametrize("tamper", [lambda e: e.update(extrinsic_hash=None), lambda e: e.update(block_number=None)],
+                         ids=["no hash", "no block"])
+def test_a_history_entry_said_to_have_landed_names_its_hash_and_its_block(payer_journal, tamper):
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    (batch,) = receipt["batches"]
+    (entry,) = batch["announcement"]["extrinsics"]
+    assert entry["outcome"] == "landed"
+    tamper(entry)
+    said = f"batch {batch['batch_id']}: its announcement's extrinsic 0 is said to have landed without its hash and its block"
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert any(said in p for p in verdict.problems) and any(said in p for p in check_receipt(receipt))
+    assert verdict.extrinsics_found == 2           # the payment, and the announcing receipt's own
+    # One that did not land may name no block, and is not looked for.
+    entry.update(outcome="dropped", extrinsic_hash="0x" + "dd" * 32, block_number=None)
+    assert not any("extrinsic 0" in p for p in check_receipt(receipt))
+
+
+@pytest.mark.parametrize("stage, name", [(po.STAGE_EXECUTE, "execution"), (po.STAGE_WITHDRAW, "removal"),
+                                         ("another", "another")])
+def test_every_extrinsic_a_history_says_landed_is_looked_for_in_its_block(payer_journal, stage, name):
+    index, receipts, blocks = _published(payer_journal)
+    key, receipt = next((k, r) for k, r in receipts.items() if r["paid"]["transfers"])
+    (batch,) = receipt["batches"]
+    digest = "0x" + "ee" * 32
+    batch["announcement"]["extrinsics"] += [
+        {"stage": stage, "outcome": "landed", "nonce": 9, "extrinsic_hash": digest.upper().replace("0X", "0x"),
+         "block_number": 77},
+        {"stage": stage, "outcome": "refused by the pool", "nonce": 9, "extrinsic_hash": "0x" + "ef" * 32,
+         "block_number": 78}]                       # did not land: not looked for
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert verdict.problems == [f"{key} batch {batch['batch_id']} {name}: extrinsic {digest} is not in block 77"]
+    blocks[77] = {digest}
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert verdict.ok and verdict.extrinsics_found == 3, verdict.problems
+
+
+@pytest.mark.parametrize("block", [None, 0, -3, "12", True])
+def test_a_batch_shown_paid_names_the_block_it_landed_in(payer_journal, block):
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    (batch,) = receipt["batches"]
+    batch["block_number"] = block
+    asked = []
+
+    async def read(number):
+        asked.append(number)
+        return blocks.get(number, set())
+
+    verdict = asyncio.run(verify(index, receipts, blocks=read))
+    said = f"batch {batch['batch_id']}: shown paid with no block it landed in ({block!r})"
+    assert any(said in p for p in verdict.problems) and any(said in p for p in check_receipt(receipt))
+    assert verdict.extrinsics_found == 1 and all(isinstance(n, int) and n > 0 for n in asked)
+
+
+@pytest.mark.parametrize("change, problem", [
+    ({"extrinsic_hash": None}, "shown announced with no extrinsic hash"),
+    ({"extrinsic_hash": ""}, "shown announced with no extrinsic hash"),
+    ({"extrinsic_hash": 7}, "shown announced with no extrinsic hash"),
+    ({"announced_block": None}, "shown announced with no block its announcement landed in"),
+    ({"announced_block": 0}, "shown announced with no block its announcement landed in"),
+    ({"announced_block": "12"}, "shown announced with no block its announcement landed in"),
+    ({"announcement": None}, "shown announced with no block its announcement landed in"),
+], ids=["no hash", "empty hash", "hash a number", "no block", "block zero", "block as text", "no announcement"])
+def test_a_batch_shown_announced_names_its_announcements_hash_and_block(payer_journal, change, problem):
+    index, receipts, blocks = _published(payer_journal)
+    index, receipts, key, receipt = _announcing(index, receipts)
+    (batch,) = receipt["batches"]
+    if "announced_block" in change:
+        batch["announcement"].update(change)
+    else:
+        batch.update(change)
+    asked = []
+
+    async def read(number):
+        asked.append(number)
+        return blocks.get(number, set())
+
+    verdict = asyncio.run(verify(index, receipts, blocks=read))
+    assert any(f"{key} batch {batch['batch_id']}: {problem}" in p for p in verdict.problems), verdict.problems
+    assert verdict.extrinsics_found == 0 and asked == []
+
+
+@pytest.mark.parametrize("stage", ["execute", "withdraw"])
+def test_a_batch_shown_announced_at_another_stage_is_not_held_to_its_announcements_extrinsic(payer_journal, stage):
+    # An execution or a removal tried and not landed: the batch is still announced, and its own extrinsic is none.
+    index, receipts, blocks = _published(payer_journal)
+    index, receipts, key, receipt = _announcing(index, receipts)
+    (batch,) = receipt["batches"]
+    batch.update(stage=stage, extrinsic_hash=None, block_number=None)
+    asked = []
+
+    async def read(number):
+        asked.append(number)
+        return blocks.get(number, set())
+
+    verdict = asyncio.run(verify(index, receipts, blocks=read))
+    assert not any("shown announced" in p for p in verdict.problems + check_receipt(receipt)), verdict.problems
+    assert verdict.extrinsics_found == 0 and asked == []
+
+
+def test_the_announcing_receipts_own_extrinsic_is_looked_for_in_the_block_its_announcement_names(payer_journal):
+    index, receipts, blocks = _published(payer_journal)
+    index, receipts, key, receipt = _announcing(index, receipts)
+    (batch,) = receipt["batches"]
+    landed, digest = batch["announcement"]["announced_block"], batch["extrinsic_hash"].lower()
+    assert batch["block_number"] == landed
+    # A receipt that does not name the batch's block: its announcement's block is read.
+    batch["block_number"] = None
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert verdict.ok and verdict.extrinsics_found == 1, verdict.problems
+    # One that names another: a problem, and the announcement's block is the one read.
+    batch["block_number"] = landed + 1
+    blocks[landed + 1] = {digest}
+    blocks[landed].discard(digest)
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert verdict.problems == [
+        f"{key} batch {batch['batch_id']}: its announcement landed in block {landed}, and the batch names block "
+        f"{landed + 1}",
+        f"{key} batch {batch['batch_id']} announcement: extrinsic {digest} is not in block {landed}"]
+
+
+def test_the_command_says_a_check_with_a_block_it_could_not_read_is_incomplete(payer_journal, monkeypatch):
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli, verify as vf
+
+    index, receipts, blocks = _published(payer_journal)
+    unread = set(blocks)
+
+    class _Subtensor:
+        async def close(self):
+            return None
+
+    async def subtensor(network):
+        return _Subtensor()
+
+    async def read(number):
+        return None if number in unread else blocks.get(number, set())
+
+    monkeypatch.setattr(vf, "read_public", lambda base, **_: (index, receipts))
+    monkeypatch.setattr(vf, "chain_blocks", lambda node: read)
+    monkeypatch.setattr(cli, "_subtensor", subtensor)
+
+    def run(*extra):
+        return CliRunner().invoke(cli.ledger_app, ["verify-receipts", "--base-url", "https://pub.example", *extra])
+
+    # No block read: nothing contradicts the receipts, and the check is not complete.
+    text = run()
+    assert text.exit_code == cli.EXIT_INCOMPLETE == 5, text.output
+    assert text.output.strip().splitlines()[-1] == "INCOMPLETE" and "  unread: " in text.output
+    said = json.loads(run("--json").output)
+    assert run("--json").exit_code == 5 and (said["ok"], said["complete"]) == (True, False) and said["unread"]
+    # One block unread is enough.
+    unread = {min(blocks)}
+    left = json.loads(run("--json").output)["unread"]
+    assert run().exit_code == 5 and left and all(f"block {min(blocks)} could not be read" in u for u in left)
+    # Every block read: OK.
+    unread = set()
+    done = run()
+    assert done.exit_code == 0 and done.output.strip().splitlines()[-1] == "OK"
+    assert json.loads(run("--json").output)["complete"] is True
+    # A problem beside an unread block: NOT OK, exit 1, the block still said.
+    unread = set(blocks)
+    _paying(receipts)["paid"]["rao"] += 1
+    wrong = run()
+    assert wrong.exit_code == 1 and wrong.output.strip().splitlines()[-1] == "NOT OK" and "  unread: " in wrong.output
+    said = json.loads(run("--json").output)
+    assert (said["ok"], said["complete"]) == (False, False)
+    # Without the chain, nothing is read and nothing is left unread.
+    _paying(receipts)["paid"]["rao"] -= 1
+    assert run("--no-chain").exit_code == 0
 
 
 def test_an_announcement_that_is_not_an_object_is_a_problem(payer_journal):

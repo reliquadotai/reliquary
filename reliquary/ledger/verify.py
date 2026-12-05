@@ -12,11 +12,17 @@ address of that prefix, and checks:
 - each receipt against itself: its totals are the sum of the transfers of the batches it shows paid,
   each transfer names a coldkey and a positive amount, and an announced batch names its call hash,
   its block and the block it becomes executable from (the announcement block plus the proxy's delay);
-- with a chain reader: every paid batch's extrinsic, and every announcement's, is in the block the
-  receipt names. A receipt holds an announcement's extrinsic in one of two forms: the batch's own, in the
-  receipt of the pass that announced it (stage ``announce``), and its announcement's ``extrinsics`` in the
-  receipts after. Both are read, and each extrinsic is counted once. A receipt whose extrinsic is not where
-  it says is not what the chain did.
+- each inclusion a receipt claims names its extrinsic's hash and a block from 1: a paid batch's, the
+  announcement a batch shows announced at its stage ``announce`` (in the block its announcement names,
+  ``announced_block``), and each entry of an announcement's ``extrinsics`` said to have landed. An entry
+  that did not land may name no block;
+- with a chain reader: every paid batch's extrinsic, every announcement's, and every other extrinsic an
+  announcement's ``extrinsics`` say landed, is in the block the receipt names. A receipt holds an
+  announcement's extrinsic in one of two forms: the batch's own, in the receipt of the pass that announced
+  it (stage ``announce``), and its announcement's ``extrinsics`` in the receipts after. Both are read, and
+  each extrinsic is counted once. A receipt whose extrinsic is not where it says is not what the chain did.
+  A block that cannot be read leaves the verification incomplete (``unread``), apart from what contradicts
+  the receipts (``problems``).
 
 It reads only. ``reliquary ledger verify-receipts`` is the command.
 """
@@ -28,7 +34,15 @@ import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 
-from reliquary.ledger.payout import BATCH_ANNOUNCED, KIND_TRANSFERS, MODE_EXECUTE, PAID, STAGE_ANNOUNCE
+from reliquary.ledger.payout import (
+    BATCH_ANNOUNCED,
+    KIND_TRANSFERS,
+    MODE_EXECUTE,
+    PAID,
+    STAGE_ANNOUNCE,
+    STAGE_EXECUTE,
+    STAGE_WITHDRAW,
+)
 from reliquary.ledger.receipts import (
     INDEX_KEY,
     PUBLIC_PREFIX,
@@ -44,6 +58,10 @@ from reliquary.ledger.receipts import (
 FETCH_TIMEOUT_SECONDS = 30.0
 # Where an extrinsic a receipt names is looked for: its block. ``None``: the block could not be read.
 BlockReader = Callable[[int], Awaitable[set[str] | None]]
+# The outcome of an extrinsic a receipt says was included in a block.
+LANDED = "landed"
+# What an extrinsic of an announcement's history is, by its stage.
+STAGE_NAMES = {STAGE_ANNOUNCE: "announcement", STAGE_EXECUTE: "execution", STAGE_WITHDRAW: "removal"}
 
 
 class NotAnObject(ValueError):
@@ -70,10 +88,16 @@ class Verdict:
 
     @property
     def ok(self) -> bool:
+        """Nothing read contradicts the receipts."""
         return not self.problems
 
+    @property
+    def complete(self) -> bool:
+        """Every block the receipts name was read."""
+        return not self.unread
+
     def to_dict(self) -> dict:
-        return {"ok": self.ok, "receipts": self.receipts, "paid_batches": self.paid_batches,
+        return {"ok": self.ok, "complete": self.complete, "receipts": self.receipts, "paid_batches": self.paid_batches,
                 "announced_batches": self.announced_batches, "extrinsics_found": self.extrinsics_found,
                 "problems": list(self.problems), "unread": list(self.unread)}
 
@@ -82,9 +106,15 @@ def _rao(value) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _block(value) -> int | None:
+    """A block a receipt names: a whole number from 1, or None."""
+    return value if _rao(value) is not None and value >= 1 else None
+
+
 def _history_problems(announcement: Mapping) -> list[str]:
     """What does not read in an announcement's extrinsics: a list of objects, each with its stage, and its hash
-    and its block when it names them (an extrinsic that did not land names no block)."""
+    and its block when it names them. One said to have landed names both; one that did not land may name no
+    block."""
     history = announcement.get("extrinsics")
     if history is None:
         return []
@@ -100,6 +130,9 @@ def _history_problems(announcement: Mapping) -> list[str]:
                                                                                     and digest) \
                 or block is not None and (_rao(block) is None or block < 1):
             problems.append(f"its announcement's extrinsic {position} does not read: {extrinsic!r}")
+        elif extrinsic.get("outcome") == LANDED and (digest is None or block is None):
+            problems.append(f"its announcement's extrinsic {position} is said to have landed without its hash and "
+                            f"its block: {extrinsic!r}")
     return problems
 
 
@@ -122,13 +155,25 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
             if not isinstance(transfer.get("coldkey"), str) or not transfer.get("coldkey") or not amount \
                     or amount <= 0:
                 problems.append(f"{label}: a transfer without a coldkey or a positive amount: {transfer!r}")
-        if batch.get("state") in PAID and not (isinstance(batch.get("extrinsic_hash"), str)
-                                               and batch.get("extrinsic_hash")):
+        digest = batch.get("extrinsic_hash")
+        if batch.get("state") in PAID and not (isinstance(digest, str) and digest):
             problems.append(f"{label}: shown paid with no extrinsic hash")
+        if batch.get("state") in PAID and _block(batch.get("block_number")) is None:
+            problems.append(f"{label}: shown paid with no block it landed in ({batch.get('block_number')!r})")
         announcement = batch.get("announcement")
         if announcement is not None and not isinstance(announcement, Mapping):
             problems.append(f"{label}: an announcement that is not an object: {announcement!r}")
             announcement = None
+        if batch.get("state") == BATCH_ANNOUNCED and batch.get("stage") == STAGE_ANNOUNCE:
+            # The batch's own extrinsic is its announcement: it landed in the block its announcement names.
+            landed_in = _block((announcement or {}).get("announced_block"))
+            if not (isinstance(digest, str) and digest):
+                problems.append(f"{label}: shown announced with no extrinsic hash")
+            if landed_in is None:
+                problems.append(f"{label}: shown announced with no block its announcement landed in")
+            elif batch.get("block_number") is not None and batch.get("block_number") != landed_in:
+                problems.append(f"{label}: its announcement landed in block {landed_in}, and the batch names block "
+                                f"{batch.get('block_number')!r}")
         if announcement:
             problems += [f"{label}: {problem}" for problem in _history_problems(announcement)]
             call_hash, block = announcement.get("call_hash"), _rao(announcement.get("announced_block"))
@@ -178,29 +223,34 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
 
 
 def _extrinsics(receipt: Mapping) -> list[tuple[str, str, int]]:
-    """(what, extrinsic hash, block) of every extrinsic a receipt says landed, each once: paid batches, and
-    the announcements of batches announced or paid, in either form a receipt holds one: the batch's own
-    extrinsic, for a batch its pass announced (stage ``announce``), and its announcement's extrinsics. What
-    does not read is said by ``check_receipt``, and not looked for."""
+    """(what, extrinsic hash, block) of every extrinsic a receipt says landed, each once: paid batches, and,
+    for batches announced or paid, their announcements in either form a receipt holds one (the batch's own
+    extrinsic, for a batch its pass announced, stage ``announce``, in the block its announcement names; and
+    its announcement's extrinsics), and every other extrinsic of those said to have landed. What does not
+    read is said by ``check_receipt``, and not looked for."""
     found: dict[tuple[str, int], str] = {}
 
     def add(what: str, digest, block) -> None:
-        if isinstance(digest, str) and digest and _rao(block) is not None and block > 0:
+        if isinstance(digest, str) and digest and _block(block) is not None:
             found.setdefault((digest.lower(), block), what)
 
     for batch in receipt_batches(receipt):
         label, state = f"batch {batch.get('batch_id')}", batch.get("state")
+        announcement = batch.get("announcement")
+        announcement = announcement if isinstance(announcement, Mapping) else {}
         if state in PAID:
             add(f"{label} payment", batch.get("extrinsic_hash"), batch.get("block_number"))
         elif state == BATCH_ANNOUNCED and batch.get("stage") == STAGE_ANNOUNCE:
-            add(f"{label} announcement", batch.get("extrinsic_hash"), batch.get("block_number"))
-        announcement = batch.get("announcement")
-        history = announcement.get("extrinsics") if isinstance(announcement, Mapping) else None
+            add(f"{label} announcement", batch.get("extrinsic_hash"), announcement.get("announced_block"))
+        history = announcement.get("extrinsics")
         if state not in (*PAID, BATCH_ANNOUNCED) or not isinstance(history, list):
             continue
         for extrinsic in history:
-            if isinstance(extrinsic, Mapping) and extrinsic.get("stage") == STAGE_ANNOUNCE:
-                add(f"{label} announcement", extrinsic.get("extrinsic_hash"), extrinsic.get("block_number"))
+            if isinstance(extrinsic, Mapping) and (extrinsic.get("stage") == STAGE_ANNOUNCE
+                                                   or extrinsic.get("outcome") == LANDED):
+                stage = extrinsic.get("stage")
+                add(f"{label} {STAGE_NAMES.get(stage, stage)}", extrinsic.get("extrinsic_hash"),
+                    extrinsic.get("block_number"))
     return [(what, digest, block) for (digest, block), what in found.items()]
 
 

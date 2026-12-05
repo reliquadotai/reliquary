@@ -49,6 +49,8 @@ APPROVED_TERMS = {"lag_days": 2, "pay_at": "12:00", "hold_hours": 0.0, "announce
 # What a pass exits with besides 0 (nothing to look at) and an error's 1: it stopped and a person must read
 # its receipt; another pass holds the journal, and this one did nothing.
 EXIT_STOPPED, EXIT_BUSY = 3, 4
+# verify-receipts: nothing contradicts the receipts, and a block they name could not be read.
+EXIT_INCOMPLETE = 5
 # The credentials an unattended pass publishes its receipts with: ones that can write the public payouts
 # prefix and nothing else, read from variables of their own so that nothing else in the pass uses them.
 PUBLISH_KEY_VARIABLES = ("RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID", "RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY")
@@ -1820,7 +1822,9 @@ def verify_receipts_command(
     """Check the collector's public payout receipts, with no credential: the index, read as the publisher and
     the pass read it (its schema, its lines, each an object naming one receipt once), each receipt against
     itself and its index line, and (default) every extrinsic it names against the block it names. Exit 1 on
-    any problem: an index that does not read as one verifies nothing, and is one."""
+    any problem: an index that does not read as one verifies nothing, and is one. Exit 5 when there is none
+    and a block it names could not be read: the verification is incomplete (INCOMPLETE; in JSON, ``complete``
+    false), and is not OK."""
     from reliquary.ledger.receipts import NotAnIndex
     from reliquary.ledger.verify import Verdict, chain_blocks, fetch_index, read_public, verify
 
@@ -1852,9 +1856,11 @@ def verify_receipts_command(
             typer.echo(f"  unread: {line}")
         for line in verdict.problems:
             typer.echo(f"  PROBLEM: {line}")
-        typer.echo("OK" if verdict.ok else "NOT OK")
+        typer.echo("NOT OK" if not verdict.ok else "INCOMPLETE" if not verdict.complete else "OK")
     if not verdict.ok:
         raise typer.Exit(code=1)
+    if not verdict.complete:
+        raise typer.Exit(code=EXIT_INCOMPLETE)
 
 
 def render_payout(receipt) -> str:
