@@ -2259,15 +2259,24 @@ def test_a_line_that_lists_an_announcement_twice_or_proves_one_before_it_landed_
                                                 f"{at}, before it landed")
         assert listed_in_time({"receipts": [early]}) == set()
         assert listed_in_time({"receipts": [early, line((other, 9, 9), key="k2")]}) == {(other, 9)}
-    # The form of what names no call hash and block is not this rule's: it is read past.
-    for odd in ({"key": "k"}, {"announced_batches": 7}, {"announced_batches": "0xab"},
-                {"announced_batches": ["0xab", {"call_hash": 1, "announced_block": 7}, {"call_hash": one},
-                                       {"call_hash": one, "announced_block": True, "listed_block": 0}]},
-                {"announced_batches": [{"call_hash": one, "announced_block": 7, "listed_block": True},
-                                       {"call_hash": other, "announced_block": 9, "listed_block": 9}]}):
-        assert announcements_problem(odd) is None, odd
-    # A proof that is not a whole number proves nothing, and takes nothing from the line's other proofs.
-    assert listed_in_time({"receipts": [line((one, 7, True), (other, 9, 9))]}) == {(other, 9)}
+    # A line written before the index listed announcements has none: nothing wrong. Any other announcement a pass
+    # would not write is the line's fault, and the line proves none of its announcements, valid ones included.
+    assert announcements_problem({"key": "k", "paid_batches": []}) is None
+    in_time = {"call_hash": other, "announced_block": 9, "listed_block": 9}
+    malformed = {"null": {"key": "k", "announced_batches": None},
+                 "a number": {"key": "k", "announced_batches": 7}, "a text": {"key": "k", "announced_batches": "0xab"},
+                 "an object": {"key": "k", "announced_batches": {"call_hash": one}}}
+    malformed.update({f"beside {name}": {"key": "k", "announced_batches": [item, in_time]} for name, item in {
+        "a text": "0xab", "a number for a hash": {"call_hash": 1, "announced_block": 7},
+        "a short hash": {"call_hash": "0xab", "announced_block": 7}, "no block": {"call_hash": one},
+        "a boolean block": {"call_hash": one, "announced_block": True},
+        "block 0": {"call_hash": one, "announced_block": 0},
+        "a boolean proof": {"call_hash": one, "announced_block": 7, "listed_block": True},
+        "a proof in text": {"call_hash": one, "announced_block": 7, "listed_block": "8"}}.items()})
+    for name, odd in malformed.items():
+        assert announcements_problem(odd) is not None, name
+        assert listed_in_time({"receipts": [odd]}) == set(), name
+        assert listed_in_time({"receipts": [odd, line((other, 9, 9), key="k2")]}) == {(other, 9)}, name
 
 
 # An index's schema, as the publisher's own check reads it: its schema, or none on an index that lists nothing yet.
@@ -2346,3 +2355,68 @@ def test_the_receipts_command_exits_1_on_an_index_that_does_not_list_its_receipt
         assert result.exit_code == 0 and result.output.rstrip().endswith("OK"), result.output
     else:
         assert result.exit_code == 1 and "not a list" in result.output and "NOT OK" in result.output, result.output
+
+
+def test_the_pass_takes_no_proof_from_a_line_with_a_malformed_announcement_or_a_key_listed_twice():
+    # The review's cases on 62e5858c: a proof in time on a line that also lists a malformed announcement, and one on a
+    # line whose key the index lists twice, were taken; ``announced_batches`` a number raised. A valid proof on
+    # another key the index lists once still counts.
+    one, other = "0x" + "ab" * 32, "0x" + "cd" * 32
+    proof = {"call_hash": one, "announced_block": 7, "listed_block": 7}
+    witness = {"key": "k2", "announced_batches": [{"call_hash": other, "announced_block": 9, "listed_block": 9}]}
+    once = {"key": "k1", "announced_batches": [proof]}
+    assert listed_in_time({"receipts": [once, witness]}) == {(one, 7), (other, 9)}
+    beside = {"key": "k1", "announced_batches": [proof, {"call_hash": "0xab", "announced_block": 8}]}
+    assert listed_in_time({"receipts": [beside]}) == set()
+    assert listed_in_time({"receipts": [beside, witness]}) == {(other, 9)}
+    for again in (copy.deepcopy(once), {"key": "k1", "announced_batches": []}, {"key": "k1"}):
+        assert listed_in_time({"receipts": [once, again]}) == set(), again
+        assert listed_in_time({"receipts": [again, once, witness]}) == {(other, 9)}, again
+    assert listed_in_time({"receipts": [{"key": "k1", "announced_batches": 7}, witness]}) == {(other, 9)}
+
+
+# Eighteen values JSON, as Python reads it, can put anywhere.
+ANY_VALUE = {"null": None, "true": True, "false": False, "zero": 0, "seven": 7, "negative": -1, "a float": 1.5,
+             "NaN": float("nan"), "Infinity": float("inf"), "too large for a float": 10**400, "an empty text": "",
+             "a text": "text", "a call hash": "0x" + "ef" * 32, "an empty list": [], "a list": [7],
+             "a list of a list": [[7]], "an empty object": {}, "an object": {"a": 1}}
+# Where in an index the pass's reading of it may meet one.
+INDEX_LEVELS = ["index", "receipts", "line", "key", "announced_batches", "announcement", "call_hash", "announced_block",
+                "listed_block"]
+
+
+@pytest.mark.parametrize("value", sorted(ANY_VALUE))
+@pytest.mark.parametrize("level", INDEX_LEVELS)
+def test_the_pass_reading_of_the_index_never_raises_and_proves_only_from_well_formed_lines(level, value):
+    # ``listed_in_time`` alone, not only on what the watch accepts: any value at any level of the index. It never
+    # raises; a line that is not as a pass writes it proves none of its announcements; the other line, its key
+    # listed once and its proof in time, still proves its own.
+    one, other = "0x" + "ab" * 32, "0x" + "cd" * 32
+    index = {"schema": INDEX_SCHEMA, "receipts": [
+        {"key": "k1", "announced_batches": [{"call_hash": one, "announced_block": 7, "listed_block": 7}]},
+        {"key": "k2", "announced_batches": [{"call_hash": other, "announced_block": 9, "listed_block": 9}]}]}
+    put = copy.deepcopy(ANY_VALUE[value])
+    line = index["receipts"][0]
+    if level == "index":
+        index = put
+    elif level == "receipts":
+        index["receipts"] = put
+    elif level == "line":
+        index["receipts"][0] = put
+    elif level in ("key", "announced_batches"):
+        line[level] = put
+    elif level == "announcement":
+        line["announced_batches"][0] = put
+    else:
+        line["announced_batches"][0][level] = put
+    shown = listed_in_time(index)
+    if level in ("line", "key", "announced_batches", "announcement", "call_hash", "announced_block", "listed_block"):
+        assert isinstance(announcements_problem(index["receipts"][0]), (str, type(None)))
+    expected = set() if level in ("index", "receipts") else {(other, 9)}
+    well_formed = {"key": isinstance(put, str) and put != "",
+                   "call_hash": isinstance(put, str) and put.startswith("0x") and len(put) == 66,
+                   "announced_block": type(put) is int and put == 7,
+                   "listed_block": type(put) is int and 7 <= put < 7 + 600}.get(level, False)
+    if well_formed:
+        expected.add((put.lower() if level == "call_hash" else one, 7))
+    assert shown == expected, (level, value, shown)

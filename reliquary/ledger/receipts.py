@@ -51,6 +51,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 
@@ -233,47 +235,68 @@ def prove_index(index: Mapping, heads: Mapping[tuple[str, str, int], int]) -> tu
     return {**index, "receipts": rows}, written
 
 
-def announcements_problem(line: Mapping) -> str | None:
+# The hash of a call, as an announcement names it: 0x and 64 hexadecimal digits.
+CALL_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
+
+
+def announcements_problem(line: object) -> str | None:
     """What is wrong with the announcements an index line lists, as a pass
-    never writes them: one (its call, whatever the case of its hash, and its
-    block) listed more than once, or with a proof (``listed_block``) read
-    before the block it landed in. None: nothing. Only announcements that
-    name a call hash (a text) and a block (a whole number) are read here; the
-    form of the others is not this function's."""
-    announced = line.get("announced_batches")
+    never writes them; None: nothing. A line written before the index listed
+    announcements has none (no ``announced_batches``): nothing is wrong with
+    it. Otherwise they are a list (``index_entry`` writes one, empty or not:
+    null is wrong too) of objects, each naming a call hash (``CALL_HASH``)
+    and the block it landed in (a whole number from 1), with no proof or a
+    proof (``listed_block``) read at that block or after it; and each
+    announcement (its call, whatever the case of its hash, and its block)
+    once. Nothing here raises."""
+    if not isinstance(line, Mapping):
+        return f"is {line!r}, not an object"
+    if "announced_batches" not in line:
+        return None
+    announced = line["announced_batches"]
+    if not isinstance(announced, list):
+        return f"lists the announcements {announced!r}, not a list"
     seen: set[tuple[str, int]] = set()
-    for listed in announced if isinstance(announced, list) else []:
-        if not isinstance(listed, Mapping) or not isinstance(listed.get("call_hash"), str) \
-                or type(listed.get("announced_block")) is not int:
-            continue
-        announcement = (listed["call_hash"].lower(), listed["announced_block"])
-        at = listed.get("listed_block")
-        if type(at) is int and at < announcement[1]:
-            return (f"lists the announcement {announcement[0]} at block {announcement[1]} with a proof read at "
-                    f"block {at}, before it landed")
+    for listed in announced:
+        call_hash, block, at = ((listed.get("call_hash"), listed.get("announced_block"), listed.get("listed_block"))
+                                if isinstance(listed, Mapping) else (None, None, None))
+        if not isinstance(call_hash, str) or not CALL_HASH.fullmatch(call_hash) or type(block) is not int \
+                or block < 1 or not (at is None or type(at) is int):
+            return f"lists the announcement {listed!r}, not a call hash and the block it landed in"
+        announcement = (call_hash.lower(), block)
+        if at is not None and at < block:
+            return (f"lists the announcement {announcement[0]} at block {block} with a proof read at block {at}, "
+                    "before it landed")
         if announcement in seen:
-            return f"lists the announcement {announcement[0]} at block {announcement[1]} more than once"
+            return f"lists the announcement {announcement[0]} at block {block} more than once"
         seen.add(announcement)
     return None
 
 
-def listed_in_time(index: Mapping, *, grace: int = PUBLICATION_GRACE_BLOCKS) -> set[tuple[str, int]]:
+def listed_in_time(index: object, *, grace: int = PUBLICATION_GRACE_BLOCKS) -> set[tuple[str, int]]:
     """The announcements an index shows listed while they were young: (call
     hash, block) of each one that some line lists with a proof
     (``listed_block``) less than ``grace`` blocks after the announcement's
-    own. A line with no proof shows nothing. Nor does a line whose
+    own. A line with no proof shows nothing. Nor does a line that does not
+    name its receipt (a key, a text) once in the index, or whose
     announcements a pass would never write (``announcements_problem``: one
-    listed twice, or a proof read before its block), for any of them: of two
-    copies with their own proofs none is chosen. Another line's proof of the
-    same announcement still counts."""
+    malformed, listed twice, or proved before its block), for any of them:
+    of two copies with their own proofs none is chosen. Another line's proof
+    of the same announcement still counts. An index that does not list its
+    lines in a list shows nothing. Nothing here raises."""
+    lines = index.get("receipts") if isinstance(index, Mapping) else None
+    if not isinstance(lines, list):
+        return set()
+    keys = Counter(line["key"] for line in lines if isinstance(line, Mapping) and isinstance(line.get("key"), str))
     found: set[tuple[str, int]] = set()
-    for entry in index.get("receipts", []):
-        if announcements_problem(entry) is not None:
+    for entry in lines:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("key"), str) or not entry["key"] \
+                or keys[entry["key"]] > 1 or announcements_problem(entry) is not None:
             continue
         for listed in entry.get("announced_batches") or []:
-            if isinstance(listed, Mapping) and isinstance(listed.get("call_hash"), str) \
-                    and type(listed.get("announced_block")) is int and type(listed.get("listed_block")) is int \
-                    and 0 <= listed["listed_block"] - listed["announced_block"] < grace:
+            # Well formed, and proved at its block or after it, if at all (``announcements_problem``).
+            at = listed.get("listed_block")
+            if at is not None and at - listed["announced_block"] < grace:
                 found.add((listed["call_hash"].lower(), listed["announced_block"]))
     return found
 

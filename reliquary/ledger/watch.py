@@ -57,7 +57,6 @@ import contextlib
 import hashlib
 import json
 import math
-import re
 import sys
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -70,7 +69,8 @@ from reliquary.ledger.payout import (
     STAGE_ANNOUNCE)
 from reliquary.ledger.plan_check import (
     LATE_SECONDS, Plan, check_batch, late, named_obligations, redact)
-from reliquary.ledger.receipts import INDEX_SCHEMA, RECEIPT_KINDS, announcements_problem, receipt_batches
+from reliquary.ledger.receipts import (
+    CALL_HASH, INDEX_SCHEMA, RECEIPT_KINDS, announcements_problem, receipt_batches)
 from reliquary.ledger.verify import fetch_json, read_public, verify
 
 # A pass publishes its receipt minutes after its announcement lands; two hours leave it room and
@@ -234,9 +234,6 @@ def _landed(entry: Mapping) -> bool:
                    for e in _listed(announcement.get("extrinsics"))))
 
 
-_CALL_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
-
-
 def _whole(value, *, least: int = 0) -> bool:
     """Whether ``value`` is a whole number (a boolean is not) of at least ``least``."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= least
@@ -285,7 +282,7 @@ def _entry_problem(entry, section: str, head: int) -> str | None:
     if not isinstance(announcement, Mapping):
         return f"its announcement is {announcement!r}, not an object"
     call_hash = announcement.get("call_hash")
-    if not isinstance(call_hash, str) or not _CALL_HASH.fullmatch(call_hash):
+    if not isinstance(call_hash, str) or not CALL_HASH.fullmatch(call_hash):
         return f"its announcement's call hash is {call_hash!r}, not 0x and 64 hexadecimal digits"
     block = announcement.get("announced_block")
     if block is None:
@@ -320,9 +317,8 @@ def _receipt_problem(receipt: Mapping) -> str | None:
 def _line_problem(line: Mapping) -> str | None:
     """What is wrong with a receipt's index line where its verification reads it (``verify``) or a publication merges
     it (``merge_index``): the key it names, its totals (whole numbers), its time (``as_of``, if any: a finite number),
-    the paid extrinsics it lists (a list of hashes) and the announcements (a list, on a line written since the index
-    lists them, of objects naming a call hash and the block it landed in, with no proof or a block for one, none a
-    pass would never write: ``announcements_problem``, the rule the pass's own reading applies). None: nothing."""
+    the paid extrinsics it lists (a list of hashes) and its announcements, by the rule the pass's own reading of the
+    index applies (``announcements_problem``, one place for it). None: nothing."""
     key = line.get("key")
     if not isinstance(key, str) or not key:
         return f"names the key {key!r}, not a text"
@@ -334,16 +330,6 @@ def _line_problem(line: Mapping) -> str | None:
     paid = line.get("paid_batches")
     if not isinstance(paid, list) or not all(isinstance(h, str) and h for h in paid):
         return f"lists the paid extrinsics {paid!r}, not a list of hashes"
-    if "announced_batches" not in line:
-        return None
-    announced = line.get("announced_batches")
-    if not isinstance(announced, list):
-        return f"lists the announcements {announced!r}, not a list"
-    for listed in announced:
-        if not isinstance(listed, Mapping) or not isinstance(listed.get("call_hash"), str) \
-                or not _CALL_HASH.fullmatch(listed["call_hash"]) or not _whole(listed.get("announced_block"), least=1) \
-                or not (listed.get("listed_block") is None or _whole(listed.get("listed_block"))):
-            return f"lists the announcement {listed!r}, not a call hash and the block it landed in"
     return announcements_problem(line)
 
 
