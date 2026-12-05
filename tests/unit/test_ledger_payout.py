@@ -3579,16 +3579,20 @@ def test_the_index_lists_the_announcements_its_receipts_show_and_the_block_each_
                            "recovered": [{"batch_id": "d", "announcement": {"call_hash": 7}}]}) == {"0xab", "0xcd"}
 
     # Listed in time: by a line whose block is less than 600 after the announcement's, and not before it.
-    def line(**listed_at):
-        return {"receipts": [{"announced_batches": [{"call_hash": "0xAB", "announced_block": 7, **listed_at}]}]}
+    call = "0x" + "AB" * 32
 
-    assert rc.listed_in_time(line(listed_block=7)) == rc.listed_in_time(line(listed_block=606)) == {("0xab", 7)}
+    def line(key="k", **listed_at):
+        return {"receipts": [{"key": key, "announced_batches": [
+            {"call_hash": call, "announced_block": 7, **listed_at}]}]}
+
+    assert rc.listed_in_time(line(listed_block=7)) == rc.listed_in_time(line(listed_block=606)) == {(call.lower(), 7)}
     for late in ({}, {"listed_block": None}, {"listed_block": 607}, {"listed_block": 6}, {"listed_block": True},
                  {"listed_block": "8"}, {"listed_block": 8.0}):
         assert rc.listed_in_time(line(**late)) == set(), late
-        assert rc.index_announcements(line(**late)) == {("0xab", 7)}
-    both = {"receipts": line(listed_block=900)["receipts"] + line(listed_block=8)["receipts"]}
-    assert rc.listed_in_time(both) == {("0xab", 7)} and rc.listed_in_time(line(listed_block=12), grace=5) == set()
+        assert rc.index_announcements(line(**late)) == {(call.lower(), 7)}
+    both = {"receipts": line("k1", listed_block=900)["receipts"] + line("k2", listed_block=8)["receipts"]}
+    assert rc.listed_in_time(both) == {(call.lower(), 7)}
+    assert rc.listed_in_time(line(listed_block=12), grace=5) == set()
     assert rc.listed_in_time({"receipts": [{"key": "k"}, {"announced_batches": ["0xab", {"call_hash": 1}]}]}) == set()
 
 
