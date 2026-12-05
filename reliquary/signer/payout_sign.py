@@ -55,7 +55,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import AsyncIterator, Mapping, Protocol, Sequence
 
-from reliquary.signer.backend import _extrinsic_hash
+from reliquary.signer.backend import _extrinsic_hash, _finalized_hash
 from reliquary.signer.gamma_pay import format_gamma, parse_gamma
 from reliquary.signer.journal import (
     JournalCeiling,
@@ -674,9 +674,9 @@ class _ChainSession:
         answers with an error: it is not taken for no proxy or for no announcement.
         """
         substrate = self._subtensor.substrate
-        head = await self._read(substrate.get_chain_finalised_head())
-        if not head:
-            raise RuntimeError("the node gave no finalized head")
+        # Anything but a block hash is refused before any read: with no hash, the reads would be
+        # made at the node's best block.
+        head = _finalized_hash(await self._read(substrate.get_chain_finalised_head()))
         number = await self._read(substrate.get_block_number(head))
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise RuntimeError("the finalized head has no block number")

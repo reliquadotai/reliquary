@@ -946,6 +946,11 @@ def test_the_route_signs_refuses_and_reports(journal):
 
 
 RATE_LIMITED = "Historical work rate limit exceeded"
+# The fewest zero bytes the runtime decodes as an empty ``(Vec<_>, Balance)``: no proxy, no announcement (a compact
+# length of zero, then a u64 deposit of zero; read with the runtime of Finney's finalized head, 2026-12-05).
+EMPTY_BYTES = 9
+# The node answers its finalized head with that block's hash.
+_HASH_OF_BLOCK = object()
 
 
 class _Item:
@@ -981,12 +986,20 @@ class Substrate:
         self.optional: set = set()
         self.answered: list = []
         self.read: list = []
+        # The block hash each read was made at.
+        self.read_at: list = []
+        # What the node answers for its finalized head, when it is not the head's hash.
+        self.finalized = _HASH_OF_BLOCK
+
+    def head_hash(self) -> str:
+        return f"0x{self.block:064x}"
 
     async def get_chain_finalised_head(self):
-        return f"0xhead{self.block}"
+        return self.head_hash() if self.finalized is _HASH_OF_BLOCK else self.finalized
 
-    async def get_block_number(self, _head):
-        return self.block
+    async def get_block_number(self, head):
+        # Given no hash, a node answers for its best block.
+        return self.block + 2 if head is None else self.block
 
     async def get_block_hash(self, block):
         return f"0xhash{block}"
@@ -1014,9 +1027,10 @@ class Substrate:
     async def rpc_request(self, method, params):
         assert method == "state_getStorage", method
         (module, name, args), block_hash = json.loads(params[0]), params[1]
-        assert block_hash == f"0xhead{self.block}", block_hash
+        assert block_hash in (self.head_hash(), None), block_hash
         assert (module, name, args) in (("Proxy", "Proxies", [COLLECTOR]), ("Proxy", "Announcements", [PAYER]))
         self.read.append(name)
+        self.read_at.append(block_hash)
         if name in self.errors:
             raise self.errors[name]
         if name in self.answer:
@@ -1032,8 +1046,8 @@ class Substrate:
         if data.startswith(b"default:"):
             assert type_string == f"Value<{data[8:].decode()}>"
             return ([], 0)
-        if data == b"\x00":
-            # What a decoder makes of a zero byte read as this type: no entry.
+        if data == bytes(EMPTY_BYTES):
+            # What the runtime decodes from nine zero bytes: an empty list and a zero deposit.
             return ([], 0)
         if len(data) != 4 or int.from_bytes(data, "big") >= len(self.answered):
             raise ValueError(f"{data!r} does not decode as {type_string}")
@@ -1342,12 +1356,13 @@ def test_a_payout_is_refused_while_the_node_answers_the_payers_announcements_wit
         assert key.signed == 2 and executed.extrinsic_hash != announced.extrinsic_hash
 
 
-@pytest.mark.parametrize("value", [[0], [], 1, "0000", "0x000", "0xzz"],
+@pytest.mark.parametrize("value", [[0] * EMPTY_BYTES, [], EMPTY_BYTES, "0" * (2 * EMPTY_BYTES + 2), "0x000", "0xzz"],
                          ids=["list", "empty-list", "number", "no-prefix", "odd-length", "not-hex"])
 def test_a_payout_is_refused_while_the_node_answers_a_value_that_is_not_hex(journal, value):
     """``result`` must be an explicit null or prefixed hex of whole bytes. Turned into bytes, a list ``[0]``, the
-    number 1 or ``"0000"`` read as one zero byte, which decodes as no announcement: the service signed an
-    announcement beside one this journal does not know."""
+    number 9 or twenty zeros without their prefix (the first two dropped) read as nine zero bytes, which the
+    runtime decodes as no announcement: the service signed an announcement beside one this journal does not
+    know."""
     substrate, key = Substrate(), CountedKey(PAYER_KEY)
     payer = PayoutSigner(config=config(), backend=ChainBackend(substrate, keypair=key), journal=journal)
     transfers = [po.Transfer(coldkey=MINER_A, amount_rao=10 * ALPHA, obligation_ids=("a",))]
@@ -1380,6 +1395,23 @@ def test_a_payout_is_refused_while_the_node_answers_a_value_that_is_not_hex(jour
         with pytest.raises(po.PayoutError, match=failed):
             asyncio.run(remote.sign_announced(transfers, **later))
         assert key.signed == 1
+
+
+@pytest.mark.parametrize("head", [None, "", "0x", "0x12", "0x" + "zz" * 32, "22" * 32, "0x" + "22" * 33, 5,
+                                  b"\x22" * 32], ids=lambda head: repr(head)[:12])
+def test_the_view_reads_nothing_without_a_finalized_hash(head):
+    """Given no hash, a node reads the block number, the runtime and the storage at its best block, which may
+    not be finalized. Anything but a block hash for the finalized head is refused before any read."""
+    substrate = Substrate()
+    session = _ChainSession(substrate, PAYER_KEY, config())
+    substrate.finalized = head
+    with pytest.raises(RuntimeError, match=rf"^the node gave no finalized head: it answered {re.escape(repr(head))}$"):
+        asyncio.run(session.view())
+    assert substrate.read == []
+    substrate.finalized = _HASH_OF_BLOCK
+    assert asyncio.run(session.view()).block_number == HEAD
+    assert substrate.read == ["Proxies", "Announcements"]
+    assert substrate.read_at == [substrate.head_hash()] * 2
 
 
 def test_the_view_reads_an_unset_item_as_its_default_and_refuses_what_the_node_did_not_answer():
