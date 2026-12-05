@@ -2593,6 +2593,24 @@ def _contract_outstanding(w, entry, job_id: str, operator_of):
     return outstanding
 
 
+def _contract_residual(w, entry, job_id: str):
+    """A contract order's residual debts per hotkey (pool share) at its end: its contracts in this process, their
+    open exit claims resolved first, else their saved state; None for any other order."""
+    if _contract_standing(entry) is None:
+        return None
+    from reliquary.corpus.order_contracts import OrderContracts, residual_from_file
+    from reliquary.corpus.token_auction import state_path_for
+
+    def residual() -> dict | None:
+        own = getattr(w, "auction", None)
+        if isinstance(own, OrderContracts):
+            own.end()
+            return own.debt_by_hotkey()
+        return residual_from_file(state_path_for(job_id))
+
+    return residual
+
+
 def wire_order_judge(w, *, records, job_store, remote, params, miner_states, beacon, round_at,
                      settle_archives=None, operator_of=None, arrivals_covered=None, threads=None,
                      settle_executor=None, retry_reopens: bool = False,
@@ -2600,6 +2618,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
     """One order's miner book, settler and auditor on ``w`` (``entry``, ``cap``, ``job``, ``tokenizer``,
     ``proof``, ``vocab_size``, ``stats``, and ``grader`` for an episode order), in whichever process judges it."""
     from reliquary.eval.prompt_source import is_eval_source
+    from reliquary.infrastructure.corpus_closing_store import R2ClosingStore
     from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
     from reliquary.validator import corpus_periods as cp
     from reliquary.validator.corpus_miner_status import (
@@ -2641,6 +2660,8 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         operator_of=operator_of, emission=entry.params.get(cp.MAX_PRICE_EMISSION_PARAM),
         outstanding=_contract_outstanding(w, entry, str(job.job_id), operator_of),
         base=_is_base_entry(entry),
+        residual=_contract_residual(w, entry, str(job.job_id)),
+        closings=R2ClosingStore(guard=settle_archives),
         # The stake guarantee past a parked record's give-up, and its late verdict paid within the cap.
         hold=lambda verdicts, period_of: w.auditor.settle_hold(verdicts, period_of),
         capped=lambda verdicts, period_of: w.auditor.settle_capped(verdicts, period_of))

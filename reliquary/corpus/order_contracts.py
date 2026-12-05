@@ -1216,6 +1216,11 @@ class OrderContracts:
         with self._lock:
             return self._debt.get(hotkey, 0.0) * self.params.miner_alpha_per_period
 
+    def debt_by_hotkey(self) -> dict[str, float]:
+        """The debts not taken yet, per hotkey, in pool share (above zero only)."""
+        with self._lock:
+            return {h: v for h, v in self._debt.items() if v > 0}
+
     def outstanding_debts_by_coldkey(self) -> dict:
         """The debts not taken from pay yet, per operator (``outstanding_debts``)."""
         return outstanding_debts(self.snapshot(), job_id=self._job, emission=self.params.miner_alpha_per_period,
@@ -1446,6 +1451,20 @@ def outstanding_debts(state: Mapping, *, job_id: str, emission: float,
         row["hotkeys"].append(hotkey)
         row["contracts"].extend(str(c["contract_id"]) for c in own)
     return out
+
+
+def residual_from_file(path: str | os.PathLike | None) -> dict[str, float] | None:
+    """The debts per hotkey (pool share) of a saved state; None when there is none."""
+    if path is None:
+        return None
+    try:
+        with Path(path).open() as handle:
+            state = json.load(handle)
+    except FileNotFoundError:
+        return None
+    if not isinstance(state, Mapping) or not isinstance(state.get("debt"), Mapping):
+        return None
+    return {str(h): float(v) for h, v in state["debt"].items() if float(v) > 0}
 
 
 def outstanding_from_file(path: str | os.PathLike | None, *, job_id: str, emission: float,
