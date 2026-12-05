@@ -88,7 +88,8 @@ class RemotePayerSigner(ProxySigner):
         label = self._labels.get(str(call_hash).lower())
         if transfers is None or label is None:
             raise PayoutError(f"no batch of this pass has the call hash {call_hash}: nothing is announced")
-        call = await self.subtensor.compose_call("Proxy", "announce", {"real": self.coldkey, "call_hash": call_hash})
+        # Composed ahead by a pass (``prepare_announcement``): the request then leaves at once.
+        call = await self._announce(call_hash)
         return await self._remote("announce", call, call_hash=call_hash, transfers=transfers, nonce=nonce,
                                   era_block=era_block, era_period=era_period, batch_id=label[0],
                                   plan_digest=label[1])

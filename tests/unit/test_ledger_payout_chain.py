@@ -420,6 +420,46 @@ def test_a_hash_is_read_from_each_decoded_shape_or_not_at_all():
         assert pc.hash_hex(shape) is None
 
 
+def test_the_proxy_signer_composes_an_announcement_ahead_and_signs_that_one_without_asking_the_node_again():
+    asked = []
+
+    class Subtensor:
+        def __init__(self):
+            self.substrate = self
+
+        async def compose_call(self, module, function, params):
+            asked.append((module, function, params))
+            return (function, params["call_hash"], len(asked))
+
+        async def create_signed_extrinsic(self, *, call, keypair, era, nonce):
+            asked.append(("signed", call))
+            return SimpleNamespace(extrinsic_hash=bytes.fromhex("ef"))
+
+    wallet = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address=PAYER), coldkey="the payer's key")
+    signer = pc.ProxySigner(Subtensor(), wallet, netuid=81, collector_coldkey=COLLECTOR,
+                            collector_hotkey=COLLECTOR_HOT)
+    era = {"nonce": 4, "era_block": 1000, "era_period": 64}
+    one, other = "0xAB" + "cd" * 31, "0x" + "ef" * 32
+    # Composed ahead: the node is asked then, and nothing is signed.
+    assert asyncio.run(signer.prepare_announcement(one)) is None
+    assert asked == [("Proxy", "announce", {"real": COLLECTOR, "call_hash": one})]
+    # Signed: that very call, and the node is asked nothing more. The hash is matched whatever its case.
+    asyncio.run(signer.sign_announcement(one.lower(), **era))
+    assert asked[1:] == [("signed", ("announce", one, 1))]
+    # It is spent: a second signature of the same hash composes anew.
+    del asked[:]
+    asyncio.run(signer.sign_announcement(one, **era))
+    assert asked == [("Proxy", "announce", {"real": COLLECTOR, "call_hash": one}), ("signed", ("announce", one, 1))]
+    # A call composed for one hash is not signed for another, and waits for its own.
+    del asked[:]
+    asyncio.run(signer.prepare_announcement(one))
+    asyncio.run(signer.sign_announcement(other, **era))
+    asyncio.run(signer.sign_announcement(one, **era))
+    assert asked == [("Proxy", "announce", {"real": COLLECTOR, "call_hash": one}),
+                     ("Proxy", "announce", {"real": COLLECTOR, "call_hash": other}),
+                     ("signed", ("announce", other, 2)), ("signed", ("announce", one, 1))]
+
+
 def test_the_proxy_signer_announces_a_batch_by_its_hash_then_executes_or_removes_it():
     composed, weighed = [], {}
     encoded = b"\x0b\x02the batch"
