@@ -165,9 +165,12 @@ def index_problem(index: object) -> str | None:
     readers here take: a key with no ``..`` in it; a time that is a finite number ``merge_index`` can sort
     by (JSON as Python reads it also holds NaN, the infinities, and whole numbers no float holds); what it
     paid (``rao``, ``transfers``) as whole numbers, zero or more, never a boolean; batches that are lists,
-    the paid ones each the hash of an extrinsic, a string that is not empty. What a line leaves out, or
-    holds as null, counts for nothing. One with no schema must list nothing: what ``read_index`` returns
-    when the bucket holds no index yet."""
+    the paid ones each the hash of an extrinsic, a string that is not empty; and the announcements it lists
+    as a pass writes them (``announcements_problem``, the rule the watch and ``listed_in_time`` read by:
+    each one well formed and listed once, never with a proof read before the block it landed in, and a list
+    whenever the line has them, never null). Otherwise what a line leaves out, or holds as null, counts for
+    nothing. One with no schema must list nothing: what ``read_index`` returns when the bucket holds no index
+    yet."""
     if not isinstance(index, Mapping):
         return f"it is not a JSON object ({type(index).__name__})"
     lines = index.get("receipts")
@@ -205,6 +208,9 @@ def index_problem(index: object) -> str | None:
         for paid in line.get("paid_batches") or []:
             if not isinstance(paid, str) or not paid.strip():
                 return f"the paid_batches of {key} hold what is not the hash of an extrinsic ({paid!r})"
+        announcements = announcements_problem(line)
+        if announcements is not None:
+            return f"{key} {announcements}"
     return None
 
 
@@ -692,7 +698,7 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
 
 
 __all__ = ["INDEX_KEY", "NotAnIndex", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "StandingView",
-           "announced_batches",
+           "announced_batches", "announcements_problem",
            "index_announcements", "index_entry", "index_problem", "late_announcements", "listed_in_time",
            "local_paid_hashes", "merge_index", "paid_hashes", "prove_index", "proven", "publish",
            "published_announcements", "published_batches", "published_transfers", "read_index", "receipt_batches",

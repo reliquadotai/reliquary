@@ -922,6 +922,14 @@ def test_a_part_of_a_reading_identity_stops_the_unattended_pass_before_it_does_a
 
 LINE = {"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-05/payout-2026-12-05-execute.json", "as_of": 1.5,
         "paid_batches": ["0x" + "ab" * 32], "announced_batches": []}
+ANNOUNCED = "0x" + "c1" * 32
+
+
+def _announced(*listed):
+    """A line that lists these announcements: (call hash, the block it landed in, the block its proof was read
+    at or None)."""
+    return {**LINE, "announced_batches": [{"call_hash": h, "announced_block": block, "listed_block": at}
+                                          for h, block, at in listed]}
 
 
 @pytest.mark.parametrize("index, problem", [
@@ -931,8 +939,9 @@ LINE = {"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-05/payout-2026-12-05-execut
     ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE]}, None),
     ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE, {"key": f"{rc.PUBLIC_PREFIX}burns/2026-12-05/surplus.json"}]},
      None),
-    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": None, "paid_batches": None,
-                                               "announced_batches": None}]}, None),
+    # A time and paid batches held as null count for nothing; announcements held as null do not read
+    # (``announcements_problem``, below).
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": None, "paid_batches": None}]}, None),
     ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": 3}]}, None),
     ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": 0}]}, None),
     ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": -2.5}]}, None),
@@ -999,6 +1008,24 @@ LINE = {"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-05/payout-2026-12-05-execut
      f"the paid_batches of {LINE['key']} are not a list (str)"),
     ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "announced_batches": {}}]},
      f"the announced_batches of {LINE['key']} are not a list (dict)"),
+    # The announcements a line lists, as a pass writes them: the rule the watch reads them by
+    # (``announcements_problem``). Each one once, whatever the case of its hash; a proof never read before the
+    # block the announcement landed in; a list whenever the line has them.
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [_announced((ANNOUNCED, 7, None), (ANNOUNCED, 8, 8), ("0x" + "c2" * 32, 7, 9))]},
+     None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{k: v for k, v in LINE.items() if k != "announced_batches"}]}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [_announced((ANNOUNCED, 7, None), (ANNOUNCED.upper().replace("0X", "0x"), 7, 9))]},
+     f"{LINE['key']} lists the announcement {ANNOUNCED} at block 7 more than once"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [_announced((ANNOUNCED, 7, 6))]},
+     f"{LINE['key']} lists the announcement {ANNOUNCED} at block 7 with a proof read at block 6, before it landed"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "announced_batches": None}]},
+     f"{LINE['key']} lists the announcements None, not a list"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "announced_batches": [{"call_hash": "0xab", "announced_block": 7}]}]},
+     f"{LINE['key']} lists the announcement {{'call_hash': '0xab', 'announced_block': 7}}, not a call hash and the "
+     "block it landed in"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE, {**_announced((ANNOUNCED, 7, 6)), "key": LINE["key"] + ".later"}]},
+     f"{LINE['key']}.later lists the announcement {ANNOUNCED} at block 7 with a proof read at block 6, before it "
+     "landed"),
 ])
 def test_what_reads_as_the_index_of_published_receipts(index, problem):
     assert rc.index_problem(index) == problem
@@ -1045,6 +1072,11 @@ UNSOUND = [
     (json.dumps({"schema": rc.INDEX_SCHEMA,
                  "receipts": [{"key": f"{rc.PUBLIC_PREFIX}transfers/../burns/x.json"}]}).encode(),
      "the key of its line 0 holds '..' ('reliquary/public/payouts/transfers/../burns/x.json')"),
+    # An announcement listed twice in a line, or with a proof read before it landed: nothing is sent on it.
+    (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [_announced((ANNOUNCED, 7, 9), (ANNOUNCED, 7, None))]}).encode(),
+     f"{LINE['key']} lists the announcement {ANNOUNCED} at block 7 more than once"),
+    (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [_announced((ANNOUNCED, 7, 6))]}).encode(),
+     f"{LINE['key']} lists the announcement {ANNOUNCED} at block 7 with a proof read at block 6, before it landed"),
 ]
 
 
@@ -1081,14 +1113,19 @@ def test_an_index_with_what_it_paid_read_as_one_is_what_its_readers_take(r2):
 
 
 @pytest.mark.parametrize("after", ["the receipt", "the line"])
+@pytest.mark.parametrize("line, problem", [
+    ({**LINE, "transfers": -1}, f"the transfers of {LINE['key']} is not a whole number, zero or more (-1)"),
+    (_announced((ANNOUNCED, 7, 9), (ANNOUNCED, 7, 8)),
+     f"{LINE['key']} lists the announcement {ANNOUNCED} at block 7 more than once"),
+])
 def test_an_index_that_stops_reading_as_one_under_a_publication_is_not_merged_into_nor_a_proof_taken_from_it(
-        r2, tmp_path, after):
+        r2, tmp_path, after, line, problem):
     """The index is read again before a line is merged into it, and again before a proof is taken from it:
     each read is checked. Another writer's object that does not read as the index is left as it is."""
     _publisher_scope(r2)
     path = _receipt(tmp_path / "receipts")
     key = rc.receipt_key(json.loads(path.read_text()), path.name)
-    unsound = json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "transfers": -1}]}).encode()
+    unsound = json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [line]}).encode()
     store = r2.store
 
     def stored(name, body):
@@ -1099,7 +1136,7 @@ def test_an_index_that_stops_reading_as_one_under_a_publication_is_not_merged_in
     r2.store = stored
     with pytest.raises(rc.NotAnIndex) as refused:
         asyncio.run(rc.publish([path], execute=True, **_handed_in(PUBLISHER)))
-    assert refused.value.problem == f"the transfers of {LINE['key']} is not a whole number, zero or more (-1)"
+    assert refused.value.problem == problem
     puts = [name for _, operation, name, _ in r2.requests if operation == "PutObject"]
     assert puts == ([key] if after == "the receipt" else [key, rc.INDEX_KEY])
     assert r2.objects[rc.INDEX_KEY][0] == unsound
