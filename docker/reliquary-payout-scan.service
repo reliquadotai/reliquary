@@ -1,0 +1,35 @@
+# systemd unit for the scan of the collector's coldkey (reliquary ledger scan), started by
+# reliquary-payout-scan.timer every 15 minutes on the machine that holds the payer's journal, as the same user as
+# reliquary-payout.service. See docs/runbooks/collector-payouts.md, "The scan of the collector".
+#
+# It reads finalized blocks and writes what they hold of the collector in the payer's journal. It signs and sends
+# nothing. A pass executes an announced batch only once the scan covers every block from the batch's announcement
+# to the head it signs at: without this timer, a pass reads the last 600 blocks itself and defers the rest.
+[Unit]
+Description=Reliquary collector payouts, scan of the collector's coldkey
+After=network-online.target
+Wants=network-online.target
+# Status 3 (the blocks kept no longer link to the chain the node reads: a person looks) and 1 (a read failed;
+# the next run reads again) fail the unit, and call this. Name the unit that alerts.
+#OnFailure=reliquary-payout-alert.service
+
+[Service]
+Type=oneshot
+User=reliquary-payout
+# The same file as the pass's: the scan reads PAYOUT_COLLECTOR_HOTKEY from it, and nothing secret.
+EnvironmentFile=/etc/reliquary/payout.env
+ExecStart=/usr/local/bin/reliquary ledger scan --collector-hotkey ${PAYOUT_COLLECTOR_HOTKEY} --max-blocks 1200
+# 4: a pass holds the journal, and this run read nothing. The pass goes first; the next run reads.
+SuccessExitStatus=4
+# A run reads at most 1200 blocks. It ends before the next pass's start (see the timer); the blocks it read are
+# kept group by group, so a run stopped here loses none of them.
+TimeoutStartSec=360
+# After the pass, for the machine's time.
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/reliquary-payout
+Environment=HOME=/var/lib/reliquary-payout

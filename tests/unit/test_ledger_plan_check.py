@@ -38,6 +38,7 @@ from tests.unit.test_ledger_payout import (
     _executed,
 )
 from tests.unit.test_ledger_payout import payer_journal  # noqa: F401  (fixture)
+from tests.unit.test_ledger_payout import _named_accounts  # noqa: F401  (autouse fixture: named accounts)
 from tests.unit.test_ledger_watch import BASE, compose, _fetch
 
 DAY = w.PAYER_DELAY_BLOCKS

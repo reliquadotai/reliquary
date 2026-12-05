@@ -16,6 +16,7 @@ from tests.unit.test_ledger_payout import (
     DAY_BLOCKS, OWNERS, PAID, DelayChain, _delay_pass, _ledger,
 )
 from tests.unit.test_ledger_payout import payer_journal  # noqa: F401  (fixture)
+from tests.unit.test_ledger_payout import _named_accounts  # noqa: F401  (autouse fixture: named accounts)
 
 
 def _published(payer_journal):

@@ -18,6 +18,7 @@ import pytest
 
 from reliquary.ledger import obligations as ob
 from reliquary.ledger import payout as po
+from reliquary.ledger import payout_scan as ps
 from reliquary.ledger import watch_proof
 from reliquary.validator import corpus_periods as cp
 
@@ -29,6 +30,13 @@ PASS_DAY = date(2026, 11, 28)
 NOW = datetime(2026, 11, 28, 12, 5, tzinfo=timezone.utc).timestamp()
 TERMS = ob.PayTerms()
 T0 = cp.period_end(WORK) - 3 * 86_400   # block 0's time in the fake chain
+
+
+@pytest.fixture(autouse=True)
+def _named_accounts(monkeypatch):
+    """These chains name accounts ("5ColdA") where the node gives SS58: the scan reads a name as the account it
+    names. How the scan reads an account the node gives is tested in ``test_ledger_payout_scan``."""
+    monkeypatch.setattr(ps, "account", lambda value: value if isinstance(value, str) and value[:1] == "5" else None)
 
 
 def _ceilings(*tasks):
@@ -219,6 +227,31 @@ def _watching(config, now=NOW, *, age=600.0, **said):
             "observation": seen, "error": None}
 
 
+async def _scan_timer(journal, chain, config):
+    """What the scan's timer, every 15 minutes, holds before a pass: every block up to the finalized head read,
+    from the first one an open batch needs, or up to the first block that cannot be read. Only the blocks that
+    hold an extrinsic or an event of their own are read and classified here; how the scan reads each block, by
+    hash and linked to the one before it, is tested in ``test_ledger_payout_scan``."""
+    collector = str(config.collector_coldkey)
+    held, first = ps.coverage(journal, collector), ps.first_needed(journal)
+    start = min(x for x in (first, None if held is None else held.start_block, chain.head) if x is not None)
+    unread = [n for n in range(start, chain.head + 1) if chain.unreadable_blocks or n in chain.unread]
+    cursor = min(unread, default=chain.head + 1) - 1
+    if cursor < start:
+        return
+    done = set() if held is None else set(range(held.start_block, held.cursor_block + 1))
+    asked = len(chain.calls)        # what the timer reads is not what the pass reads
+    for number in sorted(n for n in {*chain.blocks, *chain.elsewhere, *chain.blockwide}
+                         if start <= n <= cursor and n not in done):
+        read = await chain.block_read(number)
+        ps._store(journal, collector, [number], [read], [await ps.classify(chain, collector, number, read)])
+    del chain.calls[asked:]
+    with journal._transaction() as db:
+        db.execute("INSERT OR REPLACE INTO payout_scan(collector, start_block, start_hash, cursor_block, cursor_hash, "
+                   "updated_at) VALUES(?,?,?,?,?,0)", (collector, start, await chain.block_hash(start), cursor,
+                                                      await chain.block_hash(cursor)))
+
+
 def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, day=PASS_DAY, config=None,
           collector=(PAID,), contract_tasks=(), wait_seconds=600.0, confirm="dry run", plan="dry run",
           receipted=True, unpublished=None, stalled=False, **extra):
@@ -240,6 +273,9 @@ def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, da
     async def sleep(seconds):
         clock.t += seconds
         chain.head += 0 if stalled else 5     # time passes on the chain too
+
+    if execute and hasattr(chain, "_held") and not journal.read_only:
+        asyncio.run(_scan_timer(journal, chain, config or _config()))
 
     def run(execute, confirm_rao, confirm_plan):
         return asyncio.run(po.run_pass(
@@ -1964,6 +2000,7 @@ class DelayChain(ProxyChain):
         self.blockwide = {}     # block: its events that belong to no extrinsic
         self.unread = set()     # the blocks that cannot be read whole
         self.ran = {}           # this journal's own executions: the call each one's bytes hold
+        self.decoded = {}       # (block, index): the proxy calls an extrinsic decodes to, None for none that do
         self.on_announce = self.on_execute = "include"
 
     async def payer_announcements(self, block):
@@ -1971,21 +2008,42 @@ class DelayChain(ProxyChain):
         gone = [a for a, at in (*self.left, *self.consumed) if block < at]
         return [dict(a) for a in (*self.announcements, *gone) if a["height"] <= block]
 
+    def _held(self, block):
+        """The extrinsics of a block: its first sets the time, then this journal's, then the other accounts'."""
+        held = [{"extrinsic_hash": "0x" + hashlib.sha256(b"the time of block %d" % block).hexdigest(),
+                 "bytes": "0x" + (b"\x04 the time of block %d" % block).hex(), "events": (_SUCCESS,), "calls": []}]
+        held += [{"extrinsic_hash": digest, "bytes": self._own_bytes(digest), "events": inclusion.events,
+                  "calls": [{"call": po.CALL_EXECUTE, "real": COLLECTOR, "delegate": PAYER,
+                             "call_hash": "0x" + hashlib.blake2b(self.ran[digest], digest_size=32).hexdigest()}]
+                  if digest in self.ran else []}
+                 for digest, inclusion in self.blocks.get(block, [])]
+        held += [{"extrinsic_hash": x["extrinsic_hash"], "bytes": x["bytes"], "events": x["inclusion"].events,
+                  "calls": [{"call": x["call"], "real": x["real"], "delegate": x["delegate"],
+                             "call_hash": x.get("call_hash")}]
+                  if x["call"] in (po.CALL_EXECUTE, "Proxy.proxy") and x.get("real") else []}
+                 for x in self.elsewhere.get(block, [])]
+        return held
+
     async def block_read(self, block):
-        """A block whole: its first extrinsic sets the time, then this journal's, then the other accounts'."""
+        """A block whole, read by its hash, with the hash of its parent."""
         self.calls.append(f"block_read {block}")
         if self.unreadable_blocks or block in self.unread:
             raise po.ChainReadError(f"block {block} could not be fetched")
-        held = [{"extrinsic_hash": "0x" + hashlib.sha256(b"the time of block %d" % block).hexdigest(),
-                 "bytes": "0x" + (b"\x04 the time of block %d" % block).hex(), "events": (_SUCCESS,)}]
-        held += [{"extrinsic_hash": digest, "bytes": self._own_bytes(digest), "events": inclusion.events}
-                 for digest, inclusion in self.blocks.get(block, [])]
-        held += [{"extrinsic_hash": x["extrinsic_hash"], "bytes": x["bytes"], "events": x["inclusion"].events}
-                 for x in self.elsewhere.get(block, [])]
+        held = self._held(block)
         events = [{"index": index, **event} for index, x in enumerate(held) for event in x["events"]]
         events += [{"index": None, **event} for event in self.blockwide.get(block, ())]
-        return {"extrinsics": [{"extrinsic_hash": x["extrinsic_hash"], "bytes": x["bytes"]} for x in held],
+        return {"hash": f"0x{block:064x}", "parent_hash": f"0x{block - 1:064x}",
+                "extrinsics": [{"extrinsic_hash": x["extrinsic_hash"], "bytes": x["bytes"]} for x in held],
                 "events": events}
+
+    async def block_hash(self, block):
+        return f"0x{block:064x}"
+
+    async def proxy_calls(self, block, index):
+        """The proxy calls an extrinsic decodes to: an execution's, of the call it names."""
+        if (block, index) in self.decoded:
+            return self.decoded[(block, index)]
+        return self._held(block)[index]["calls"]
 
     def _own_bytes(self, digest):
         """The bytes of an extrinsic of this journal: an execution's hold the call it executes."""
@@ -2056,6 +2114,7 @@ class DelayChain(ProxyChain):
             "extrinsic_hash": digest, "signer": signer, "call": call, "bytes": "0x" + raw.hex(),
             "delegate": delegate if proxy and call != po.CALL_REMOVE else None,
             "real": real if call in (po.CALL_EXECUTE, po.CALL_REMOVE) else None,
+            "call_hash": batch["call_hash"],
             "inclusion": po.Inclusion(block_number=block, block_hash=f"0x{block:064x}",
                                       success=None if not events else events[-1] is _SUCCESS,
                                       events=tuple(events))}
@@ -2217,6 +2276,143 @@ def test_a_payer_with_a_delay_announces_each_batch_then_pays_it_once_the_delay_h
     assert _sent(chain) == [("announce", 0), ("execute", 1)] and payer_journal.expected_nonce() == 2
     again = _delay_pass(obligations, payer_journal, chain)
     assert again["batches"] == [] and again["announced"] == [] and len(chain.submitted) == 2
+
+
+def _moved(batch):
+    """The events of the batch's transfers, as an execution of its call makes them."""
+    return [{"module": "SubtensorModule", "event": "StakeTransferred",
+             "attributes": [COLLECTOR, t["coldkey"], COLLECTOR_HOT, 81, 81, t["amount_rao"]]} for t in batch["transfers"]]
+
+
+def test_a_transfer_by_hand_to_a_destination_holds_the_batch_until_a_person_reconciles_it(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    by_hand = chain.head - 10
+    chain.transfer_in(by_hand, "5ColdA", 1_000)
+    held = _delay_pass(obligations, payer_journal, chain)
+    (item,) = held["announced"]
+    assert item["scan"] == ps.HOLD and f"StakeTransferred to 5ColdA in block {by_hand}, event 1" in item["detail"]
+    # The pass goes on (a hold stops nothing else): it is not stopped.
+    assert held["stopped"] is None
+    # Not executed, not removed: the batch stays announced and its obligations reserved.
+    assert held["batches"] == [] and _sent(chain) == [("announce", 0)] and len(chain.announcements) == 1
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    assert _delay_pass(obligations, payer_journal, chain)["announced"][0]["scan"] == ps.HOLD
+    ps.reconcile(payer_journal, _config(payer=PAYER, payer_delay=DAY_BLOCKS), f"0x{by_hand:064x}", 1,
+                 evidence="a payment by hand for another task, receipt 12")
+    paid = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED] and "scan" not in paid["announced"][0]
+    assert _sent(chain) == [("announce", 0), ("execute", 1)]
+
+
+def test_an_execution_of_the_batchs_call_through_another_announcement_suspends_the_batch(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    at = chain.head - 5
+    chain.in_block(at, batch, signer="5Delegate", delegate="5Delegate",
+                   events=[*_moved(batch), _executed({"Ok": ()}), _SUCCESS])
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    (item,) = receipt["announced"]
+    assert item["scan"] == ps.SUSPEND and f"its call was executed for the collector in block {at}, event 2" in \
+        item["detail"] and "by 5Delegate" in item["detail"]
+    # Its announcement is removed, never executed; its obligations wait on a person.
+    assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.announcements == []
+    assert payer_journal.batches()[0]["suspend"] == item["detail"]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+class _FinalizingSigner(FakeDelaySigner):
+    """The node finalizes ``blocks`` more while the pass composes the call it executes, once."""
+
+    def __init__(self, chain, blocks):
+        super().__init__()
+        self.chain, self.blocks = chain, blocks
+
+    async def inner_call(self, transfers):
+        self.chain.head, self.blocks = self.chain.head + self.blocks, 0
+        return await super().inner_call(transfers)
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_an_execution_is_signed_at_the_head_the_scan_read_to_with_the_nonce_read_there(payer_journal, by_hand):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    tip, reads, nonce = chain.head, [], chain.payer_nonce
+    if by_hand:
+        chain.transfer_in(tip + 10, "5ColdA", 1_000)     # in a block finalized after the pass read its head
+
+    async def payer_nonce(block):
+        reads.append(block)
+        return await nonce(block)
+
+    chain.payer_nonce = payer_nonce
+    signer = _FinalizingSigner(chain, 20)
+    receipt = _delay_pass(obligations, payer_journal, chain, signer=signer)
+    assert ps.coverage(payer_journal, COLLECTOR).cursor_block == tip + 20
+    if by_hand:
+        (item,) = receipt["announced"]
+        assert item["scan"] == ps.HOLD and f"StakeTransferred to 5ColdA in block {tip + 10}, event 1" in item["detail"]
+        assert receipt["batches"] == [] and signer.signed == []
+        return
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_FINALIZED]
+    assert [(s.payload.kind, s.era_block, s.nonce) for s in signer.signed] == [("execute", tip + 20, 1)]
+    # The nonce is read at the pass's head, then again at the one the scan read to, before the signature.
+    assert tip + 20 in reads and reads[reads.index(tip + 20) - 1] == tip
+
+
+@pytest.mark.parametrize("nonce_there", [1, 7])
+def test_the_pass_signs_at_the_head_the_gate_covered_not_at_a_later_one(payer_journal, monkeypatch, nonce_there):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    tip, nonce = chain.head, chain.payer_nonce
+
+    async def gate(journal, read, config, batch, at):
+        assert at == tip
+        chain.head = tip + 25                   # the node finalized more once the gate read the head it covers
+        return None, tip + 20
+
+    async def payer_nonce(block):
+        return nonce_there if block == tip + 20 else await nonce(block)
+
+    monkeypatch.setattr(ps, "gate", gate)
+    chain.payer_nonce = payer_nonce
+    signer = FakeDelaySigner()
+    receipt = _delay_pass(obligations, payer_journal, chain, signer=signer)
+    if nonce_there == 7:
+        # Another extrinsic was signed with the payer's key by the head the gate covered: nothing is sent.
+        assert f"the payer's nonce is 7 at block {tip + 20}; this journal expects 1" in receipt["stopped"]
+        assert signer.signed == [] and receipt["batches"] == []
+        return
+    assert [(s.payload.kind, s.era_block, s.nonce) for s in signer.signed] == [("execute", tip + 20, 1)]
+
+
+def test_an_execution_the_scan_cannot_bring_to_the_head_is_deferred_to_the_next_pass(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    chain.unread = {chain.head - 3}
+    deferred = _delay_pass(obligations, payer_journal, chain)
+    (item,) = deferred["announced"]
+    assert item["scan"] == ps.DEFER and "could not be brought to the head" in item["detail"]
+    assert "its obligations stay reserved, and the next pass reads again" in item["detail"]
+    assert deferred["stopped"] is None and deferred["batches"] == [] and _sent(chain) == [("announce", 0)]
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED} and len(chain.announcements) == 1
+    chain.unread = set()
+    paid = _delay_pass(obligations, payer_journal, chain)
+    assert [b["state"] for b in paid["batches"]] == [po.BATCH_FINALIZED]
+
+
+def test_a_change_of_the_collectors_coldkey_stops_the_pass(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    at = chain.head - 2
+    chain.blockwide[at] = ({"module": "SubtensorModule", "event": "ColdkeySwapped",
+                            "attributes": [COLLECTOR, "5NewColdkey"]},)
+    stopped = _delay_pass(obligations, payer_journal, chain)
+    assert f"the collector's coldkey was swapped or emptied (SubtensorModule.ColdkeySwapped, block {at}, event 1)" \
+        in stopped["stopped"]
+    assert stopped["batches"] == [] and _sent(chain) == [("announce", 0)] and len(chain.announcements) == 1
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
 
 
 def test_an_announcement_the_signing_service_reads_on_the_chain_is_kept_and_not_sent_again(payer_journal):
@@ -5654,12 +5850,12 @@ def test_a_copy_that_still_stands_after_the_removal_leaves_the_batch_to_a_person
 
 
 class _UnreadOnce(DelayChain):
-    """A chain whose announcements cannot be read while ``unread`` is set."""
+    """A chain whose announcements cannot be read while ``silent`` is set (its blocks can)."""
 
-    unread = False
+    silent = False
 
     async def payer_announcements(self, block):
-        if self.unread:
+        if self.silent:
             raise po.ChainReadError("the node did not answer")
         return await super().payer_announcements(block)
 
@@ -5672,7 +5868,7 @@ def test_a_removal_whose_copies_could_not_be_read_gone_is_settled_by_the_next_pa
 
     def then_unread(signed):
         run(signed)
-        chain.unread = signed.payload.kind == "withdraw"
+        chain.silent = signed.payload.kind == "withdraw"
 
     chain._run = then_unread
     receipt = _delay_pass(obligations, payer_journal, chain, wait_seconds=24.0)
@@ -5681,7 +5877,7 @@ def test_a_removal_whose_copies_could_not_be_read_gone_is_settled_by_the_next_pa
     # Nothing is settled: the batch is still being removed, its obligations reserved.
     assert payer_journal.batches()[0]["state"] == po.BATCH_WITHDRAWING
     assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
-    chain.unread = False
+    chain.silent = False
     after = _delay_pass(obligations, payer_journal, chain)
     assert [(b["batch_id"], b["state"]) for b in after["recovered"]] == [(batch["batch_id"], po.BATCH_SUSPENDED)]
     assert payer_journal.batches()[0]["state"] == po.BATCH_SUSPENDED and _sent(chain) == [("announce", 0), ("withdraw", 1)]

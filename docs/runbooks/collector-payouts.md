@@ -160,6 +160,7 @@ On the machine that runs it:
 2. An environment file readable by that user alone, with the signing service's client variables (`RELIQUARY_PAYOUT_SIGNER_URL`, `_CA`, `_CERT`, `_KEY`), the bucket's read-only credentials, and the publishing variables above (three when they are temporary credentials).
 3. The timer and its unit: [`docker/reliquary-payout.timer`](../../docker/reliquary-payout.timer) and [`docker/reliquary-payout.service`](../../docker/reliquary-payout.service). Two passes a day, at 12:10 and 13:40 UTC: an announcement lands a little after its pass began, so the next day's first pass waits a few blocks for it, and the second pass executes what the first one left. The second pass runs 450 blocks after the first: an announcement the first pass left with no published receipt is still young enough for the second to publish one in time. The timer is persistent: a pass missed while the machine was down runs when it is back.
 4. An alert on the unit's failure (`OnFailure=`): statuses 3 and 1 fail the unit, 4 does not.
+5. The scan's timer and its unit, as the same user: [`docker/reliquary-payout-scan.timer`](../../docker/reliquary-payout-scan.timer) and [`docker/reliquary-payout-scan.service`](../../docker/reliquary-payout-scan.service). Enable it, and let it catch up, before the first pass that executes ([The scan of the collector](#the-scan-of-the-collector)).
 
 A stop is not always a person's work: a batch sent earlier that may still land stops a pass, and the next one goes on. What does wait on a person is listed in "When a command stops".
 
@@ -176,6 +177,43 @@ Once its delay has passed, an announcement can be executed by any account (`Prox
 - **Anything else** (a rejection, a removal with the payer's key outside the journal, an execution wrapped in another call, nothing found, a block that cannot be read): the batch waits on a person, and the pass says what it found. So does an execution with a rejection or a removal naming the same call in the same block, whether that one took effect or not, or with any other extrinsic holding the call that did not fail outright: the block alone does not say what took the announcement off the chain, and the obligations stay reserved.
 
 The receipt lists such a batch under `recovered`, with `executed_by`.
+
+### The scan of the collector
+
+The journal and the head's storage do not show everything the collector's coldkey did since a batch was announced: an announcement is gone once executed, and the collector's stake moves whoever signs. So before it signs a batch's execution, a pass reads what the scan of the collector holds.
+
+**What the scan reads.** Every finalized block, once, from the block the oldest open batch was announced in to the head. Each block is read by the hash the node gives for its number, and its parent must be the block kept before it; the hash of the last block kept is read again at the start of each run. A group of 16 blocks is kept only once it is read and checked whole. The journal keeps, for each event of the collector, its block's hash and its index in the block (`payout_scan_findings`):
+
+- stake or TAO sent to another coldkey (`StakeTransferred`, `StakeAndHotkeyTransferred`, `Balances.Transfer`);
+- the collector's position changed under its own coldkey (the same events to itself, `StakeRemoved`, `StakeMoved`, `StakeSwapped`, `AlphaBurned`, `AlphaRecycled`);
+- its coldkey swapped, or everything it held moved to a new one (`ColdkeySwapped`, `AllBalanceUnstakedAndTransferredToNewColdkey`);
+- an announcement of a call for the collector, by any delegate (`Proxy.Announced`);
+- in an extrinsic that moved the collector's funds, each proxy execution (`Proxy.ProxyExecuted`, which names only its result). The extrinsic is decoded, nested calls included (`Proxy.proxy`, `Proxy.proxy_announced`, and the `Utility` batches), to tell whose call ran and the hash of the call it ran. That hash is the one of the call's own bytes, encoded again by the block's runtime and found in the extrinsic. The proxy calls decoded are paired with the executions one by one, and only where nothing in the extrinsic failed without failing it (no execution with an error, no `Utility.BatchInterrupted` or `Utility.ItemFailed`): each proxy call then left exactly one execution, so as many executions as proxy calls means none came from a call the scan cannot read (an EVM or contract call). An extrinsic that moved nothing of the collector's paid nothing for it, and is not decoded: no extrinsic makes another account's events.
+- any of these events whose fields do not read, or whose origin does not read as an account, whoever else it names; and any of the collector's whose destination, amount, subnet, delegate or call hash does not read: it cannot be told. Each account is read as SS58, its checksum checked, so an account in another SS58 format is the same account.
+
+**What a pass does with it.** Before it signs a batch's execution, the pass brings the scan to its head. Where the scan saw a later finalized head, or the node shows one once the scan is read, it reads on to it, at most three times, all within 600 blocks. The execution is signed at the head the scan reached, the era's block, with the payer's nonce read there. The batch's episode begins where the settlement reads it: at the block the journal's announcement landed in, or at the oldest copy of the batch's call, by the same payer for the collector, that stood in the block before. The scan reads back to that block, and every finding from it counts, those kept for another batch included. Then:
+
+| The scan finds, from the episode's first block to that head | The pass |
+| --- | --- |
+| a gap: blocks it could not read, not brought to the head, an episode whose first block the chain does not show, or a head that moved on each of the three times | **defers** the execution: the batch stays announced, its obligations reserved, and the next pass reads again |
+| an execution of the batch's call for the collector | **suspends** the batch: its announcement is removed and its obligations wait on a person (`reliquary ledger settle`) |
+| a proxy execution that moved the collector's funds and cannot be attributed (a call of another pallet that runs a call for an account, a call that failed without failing its extrinsic, an EVM or contract call), or an event of the collector that does not read | **suspends** the batch, the same way |
+| stake or TAO sent to one of the batch's destinations, unless it is another batch's payment as the settlement reads one: a batch of this journal settled as paid as planned, sharing none of this batch's obligations, whose payment is that extrinsic, in the block the journal holds, once, successful, its events that batch's transfers | **holds** the batch, its obligations reserved, until a person reconciles each transfer |
+| a change of the collector's coldkey | **stops** the pass (exit 3) |
+
+None of these settles an obligation. The receipt writes the verdict beside the batch (`announced[].scan`) with the reason, which names the block and the event.
+
+**Reconciling a finding.** Once the transfer or the execution is understood:
+
+```
+reliquary ledger scan --reconcile <block>:<event> --evidence "<what explains it>"
+```
+
+`<block>` is the block's number as the receipt names it, or its hash. The decision is kept in the journal. A reconciled finding no longer holds or suspends a batch. Only a transfer or an execution that could not be attributed can be reconciled.
+
+**The timer.** `reliquary ledger scan`, every 15 minutes at 2, 17, 32 and 47 minutes past the hour, reads at most 1,200 blocks a run, under the journal's lock. A pass that runs then finds the journal held, so the scan is stopped after 6 minutes and never runs at 10 or 40 past the hour, when the passes start. It exits 4 when a pass holds the journal (nothing read), 3 when the blocks kept no longer link to the chain the node reads (a person looks: nothing is read past them), and 1 when a read failed (the next run reads again). It needs an archive node: its first runs read back to the oldest open batch.
+
+**Before the first pass that executes.** Enable the timer, then run `reliquary ledger scan --collector-hotkey <hotkey>` until its output no longer ends with `The next run goes on`. A batch announced 7,200 blocks earlier takes six runs of 1,200 blocks. Until the scan covers a batch's blocks, its execution is deferred, not lost.
 
 ### The defaults are the approved ones
 

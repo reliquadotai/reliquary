@@ -39,6 +39,7 @@ from tests.unit.test_ledger_payout import (
     _ledger,
     _pass,
 )
+from tests.unit.test_ledger_payout import _named_accounts  # noqa: F401  (autouse fixture: named accounts)
 
 ALPHA = 10**9
 

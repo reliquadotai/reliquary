@@ -443,6 +443,9 @@ class SubtensorPayoutChain:
         dropped a block's state answers with no events."""
         number = int(block)
         block_hash = await self._hash(number)
+        own = hash_hex(block_hash)
+        if own is None:
+            raise ChainReadError(f"the node's hash for block {number} is not one: {block_hash!r}")
         substrate = self.subtensor.substrate
         answer, events = await asyncio.gather(self._read(substrate.rpc_request("chain_getBlock", [block_hash])),
                                               self._read(substrate.get_events(block_hash=block_hash)))
@@ -469,9 +472,99 @@ class SubtensorPayoutChain:
                 raise ChainReadError(f"an event of block {number} belongs to extrinsic {index!r}, which the block "
                                      "does not hold")
             found.append({"index": index, **normalize_event(event)})
-        return {"extrinsics": [{"extrinsic_hash": "0x" + hashlib.blake2b(x, digest_size=32).hexdigest(),
+        parent = hash_hex(header.get("parentHash"))
+        if parent is None:
+            raise ChainReadError(f"block {number}'s header names no parent hash that can be read")
+        return {"hash": own, "parent_hash": parent,
+                "extrinsics": [{"extrinsic_hash": "0x" + hashlib.blake2b(x, digest_size=32).hexdigest(),
                                 "bytes": "0x" + x.hex()} for x in encoded],
                 "events": found}
+
+    async def block_hash(self, block: int) -> str:
+        """The hash the node gives for block ``block``, in lower-case hex; refused when it has none."""
+        given = await self._hash(int(block))
+        found = hash_hex(given)
+        if found is None:
+            raise ChainReadError(f"the node's hash for block {block} is not one: {given!r}")
+        return found
+
+    async def proxy_calls(self, block: int, index: int) -> list[dict] | None:
+        """The proxy calls of the extrinsic at ``index`` of block ``block``, as ``PayoutChain.proxy_calls`` says.
+        The block is decoded by the SDK, and the extrinsic's bytes are checked against its hash. A call that
+        nests another call and is not a proxy call or a batch of the ``Utility`` pallet (whose origin the scan
+        cannot follow), or an inner call that this block's runtime does not encode back to bytes the extrinsic
+        holds, makes the whole extrinsic one that cannot be attributed: None.
+
+        The hash of each inner call is that of its bytes, encoded again by the block's runtime and found in the
+        extrinsic. The ``call_hash`` the decoder gives a nested call is not used: it hashes the bytes from the call
+        to the end of the extrinsic, which are the call's own only when nothing follows it (read on Finney,
+        2026-12-05, on calls nested in ``Utility.force_batch``)."""
+        data = await self._block(int(block))
+        extrinsics = data.get("extrinsics") or []
+        if not 0 <= int(index) < len(extrinsics):
+            return None
+        extrinsic = extrinsics[int(index)]
+        encoded = getattr(getattr(extrinsic, "data", None), "data", None)
+        digest = getattr(extrinsic, "extrinsic_hash", None)
+        if not isinstance(encoded, (bytes, bytearray)) or digest is None \
+                or "0x" + hashlib.blake2b(bytes(encoded), digest_size=32).hexdigest() != _hex(digest):
+            raise ChainReadError(f"extrinsic {index} of block {block} does not read as the bytes its hash is of")
+        value = getattr(extrinsic, "value", None)
+        call = value.get("call") if isinstance(value, Mapping) else None
+        signer = ss58(value.get("address")) if isinstance(value, Mapping) else None
+        if not isinstance(call, Mapping):
+            return None
+        runtime = await self._read(self.subtensor.substrate.init_runtime(block_hash=data["header"]["hash"]))
+        found: list[dict] = []
+
+        def plain(value):
+            """A decoded call as the runtime's encoder takes one: its module, its function and its arguments by
+            name, and so for each call it nests. The decoder's own keys (its index, its hash, each argument's
+            type) are left out: the encoder does not take a nested call that holds them."""
+            if isinstance(value, Mapping) and "call_module" in value and "call_function" in value:
+                return {"call_module": value.get("call_module"), "call_function": value.get("call_function"),
+                        "call_args": {a.get("name"): plain(a.get("value")) for a in value.get("call_args") or []
+                                      if isinstance(a, Mapping)}}
+            if isinstance(value, list):
+                return [plain(item) for item in value]
+            return value
+
+        def encode(inner: Mapping) -> bytes:
+            scale = runtime.runtime_config.create_scale_object("Call", metadata=runtime.metadata)
+            return bytes(scale.encode(plain(inner)).data)
+
+        def walk(node: Mapping, origin) -> bool:
+            name = f"{node.get('call_module')}.{node.get('call_function')}"
+            arguments = {a.get("name"): a.get("value") for a in node.get("call_args") or [] if isinstance(a, Mapping)}
+            if name in ("Proxy.proxy", "Proxy.proxy_announced"):
+                inner, named = arguments.get("call"), _named_accounts(node)
+                if not isinstance(inner, Mapping) or named["real"] is None:
+                    return False
+                if not walk(inner, named["real"]):
+                    return False
+                try:
+                    raw = encode(inner)
+                except Exception:  # noqa: BLE001 - a call the runtime does not encode back is not attributed
+                    return False
+                if not raw or raw not in bytes(encoded):
+                    return False
+                found.append({"call": name, "real": named["real"],
+                              "delegate": origin if name == "Proxy.proxy" else named["delegate"],
+                              "call_hash": "0x" + hashlib.blake2b(raw, digest_size=32).hexdigest()})
+                return True
+            if name in ("Utility.batch", "Utility.batch_all", "Utility.force_batch"):
+                calls = arguments.get("calls")
+                return isinstance(calls, list) and all(isinstance(c, Mapping) and walk(c, origin) for c in calls)
+            # Any other call that nests one runs it with an origin the scan cannot follow.
+            return not any(isinstance(v, Mapping) and "call_module" in v
+                           or isinstance(v, list) and any(isinstance(c, Mapping) and "call_module" in c for c in v)
+                           for v in arguments.values())
+
+        try:
+            readable = walk(call, signer if isinstance(signer, str) and signer else None)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return found if readable else None
 
     async def extrinsic_origin(self, extrinsic_hash: str, block: int) -> dict | None:
         """Who signed the extrinsic of this hash in block ``block``, and the

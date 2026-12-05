@@ -305,7 +305,18 @@ CREATE TABLE IF NOT EXISTS payout_extrinsics(
     spent INTEGER NOT NULL, era_block INTEGER, era_period INTEGER, extrinsic_hash TEXT NOT NULL,
     block_number INTEGER, block_hash TEXT, fee_rao INTEGER, detail TEXT, at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS payout_extrinsics_batch ON payout_extrinsics(batch_id);
+CREATE TABLE IF NOT EXISTS payout_scan(
+    collector TEXT PRIMARY KEY, start_block INTEGER NOT NULL, start_hash TEXT NOT NULL, cursor_block INTEGER NOT NULL,
+    cursor_hash TEXT NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS payout_scan_findings(
+    collector TEXT NOT NULL, block_hash TEXT NOT NULL, event_index INTEGER NOT NULL, block_number INTEGER NOT NULL,
+    extrinsic_index INTEGER, kind TEXT NOT NULL, detail TEXT NOT NULL, reconciled TEXT, at REAL NOT NULL,
+    PRIMARY KEY(collector, block_hash, event_index));
+CREATE INDEX IF NOT EXISTS payout_scan_findings_block ON payout_scan_findings(collector, block_number);
 """
+# ``payout_scan`` and ``payout_scan_findings``: the blocks the scan of the collector holds, and what they hold of
+# it (``reliquary.ledger.payout_scan``).
+#
 # ``payout_extrinsics``: the settled extrinsics of an announced batch other than the one its row holds (its
 # announcement once made, an execution or a withdrawal that did not happen): a batch's row holds one extrinsic
 # at a time. ``spent``: it was included, so its nonce is gone.
@@ -553,11 +564,27 @@ class PayoutChain(Protocol):
 
     async def block_read(self, block: int) -> Mapping:
         """Block ``block`` as a settlement scans it, with nothing decoded but
-        its events: ``{"extrinsics": [{"extrinsic_hash", "bytes"}], "events":
-        [{"index", "module", "event", "attributes"}]}``. Every extrinsic, in
+        its events: ``{"hash", "parent_hash", "extrinsics": [{"extrinsic_hash",
+        "bytes"}], "events": [{"index", "module", "event", "attributes"}]}``.
+        ``hash``: the one the node gives for its number, which it was read
+        by; ``parent_hash``: the one its header names. Every extrinsic, in
         the block's order, with its bytes in hex; every event of the block,
         with the index of the extrinsic it belongs to, None for one that
         belongs to none (the block's own, before or after its extrinsics)."""
+        ...
+
+    async def block_hash(self, block: int) -> str:
+        """The hash the node gives for block ``block``; refused when it has none."""
+        ...
+
+    async def proxy_calls(self, block: int, index: int) -> Sequence[Mapping] | None:
+        """The proxy calls (``Proxy.proxy``, ``Proxy.proxy_announced``) of the
+        extrinsic at ``index`` in block ``block``, in the order their
+        executions are told (an inner one before the call that holds it):
+        ``{"call", "real", "delegate", "call_hash"}`` each, ``call_hash`` the
+        hash of the call it runs, encoded again by the block's runtime and
+        found in the extrinsic's bytes. None when the extrinsic does not
+        decode to calls that can be attributed so."""
         ...
 
     async def alpha_price_rao(self, block: int) -> int: ...
@@ -1808,10 +1835,22 @@ async def _copies(batch: Mapping, chain: PayoutChain, config: PayoutConfig, bloc
 
 async def episode_blocks(batch: Mapping, chain: PayoutChain, config: PayoutConfig) -> tuple[int, int, list[int]]:
     """Where a batch's episode begins and ends on the chain: (its first block, the block that
-    closes it, the older copies). It begins at the block this journal announced the batch in,
-    or, when copies of its call already stood then (``older``: the blocks they were announced
-    in), at the oldest of them: one of those can be executed before the journal's own, in that
-    very block included. It ends at ``gone_block``.
+    closes it, the older copies). It begins where ``episode_start`` reads, and ends at
+    ``gone_block``.
+
+    Raises ``PayoutError`` when the journal does not hold those two blocks (``episode``), or when
+    the chain does not show where the episode begins: the batch stays as it is. Reads state at
+    past blocks."""
+    own, gone = episode(batch)
+    first, older = await episode_start(batch, chain, config, own)
+    return first, gone, older
+
+
+async def episode_start(batch: Mapping, chain: PayoutChain, config: PayoutConfig, own: int) -> tuple[int, list[int]]:
+    """Where a batch's episode begins on the chain: (its first block, the older copies). It
+    begins at the block this journal announced the batch in (``own``), or, when copies of its
+    call already stood then (``older``: the blocks they were announced in), at the oldest of
+    them: one of those can be executed before the journal's own, in that very block included.
 
     The announcements read are those of the payer that announced the batch: the chain is read for
     that payer (``config.payer``), or nothing is attached.
@@ -1819,7 +1858,7 @@ async def episode_blocks(batch: Mapping, chain: PayoutChain, config: PayoutConfi
     Raises ``PayoutError`` when the chain does not show the journal's announcement in its block,
     or when the call stood announced before the oldest of those copies too: the episode then has
     no beginning the chain shows, and the batch stays as it is. Reads state at past blocks."""
-    name, (own, gone) = batch.get("batch_id"), episode(batch)
+    name = batch.get("batch_id")
     if not batch.get("payer") or batch["payer"] != config.payer:
         raise PayoutError(f"batch {name} was announced by payer {batch.get('payer')}, and the chain is read here "
                           f"for payer {config.payer}: an announcement is attached to a batch under the payer that "
@@ -1838,7 +1877,7 @@ async def episode_blocks(batch: Mapping, chain: PayoutChain, config: PayoutConfi
                               f"(block(s) {', '.join(map(str, older))}), and before the oldest of those too "
                               f"(block(s) {', '.join(map(str, earlier))} at block {first - 1}): where its "
                               "episode begins is not told, and the batch stays as it is")
-    return first, gone, older
+    return first, older
 
 
 async def closed_episode(batch: Mapping, chain: PayoutChain, config: PayoutConfig, *,
@@ -3177,10 +3216,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         """Nothing more is sent, and the receipt says why: after what already stopped the pass, if anything."""
         receipt["stopped"] = why if receipt["stopped"] is None else f"{receipt['stopped']}. Then: {why}"
 
-    async def next_nonce() -> tuple[int, int] | None:
-        """(the finalized head, the signing account's nonce there), or None, the pass stopped: the nonce is
-        not the one the journal expects."""
-        tip = await chain.finalized_block()
+    async def next_nonce(at: int | None = None) -> tuple[int, int] | None:
+        """(the finalized head, or block ``at``, the signing account's nonce there), or None, the pass stopped:
+        the nonce is not the one the journal expects."""
+        tip = await chain.finalized_block() if at is None else int(at)
         nonce = await chain.payer_nonce(tip)
         if nonce == expected:
             return tip, nonce
@@ -3268,6 +3307,30 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 journal.withdraw(batch["batch_id"], reason="the call this runtime composes for its transfers is "
                                  "not the one announced (the runtime changed since)")
                 withdraw = True
+        if not withdraw:
+            # Nothing the journal and the head's storage show says whether the collector paid this batch's
+            # destinations otherwise since it was announced: the scan of every block since does.
+            from reliquary.ledger.payout_scan import DEFER, HOLD, SUSPEND, gate
+
+            scanned, head = await gate(journal, chain, config, batch, tip)
+            if scanned is not None:
+                kind, why = scanned
+                item.update({"scan": kind, "detail": why})
+                if kind in (DEFER, HOLD):
+                    # Not executed this pass: the batch stays announced and its obligations reserved.
+                    continue
+                if kind != SUSPEND:
+                    halt(why)
+                    break
+                journal.withdraw(batch["batch_id"], reason=why, suspend=why)
+                withdraw = True
+            if head != tip:
+                # The scan covers the blocks up to a finalized head past the one this pass read: the extrinsic
+                # is signed there, its era's block, with the signing account's nonce read there.
+                where = await next_nonce(head)
+                if where is None:
+                    break
+                tip, nonce = where
         if withdraw:
             signed = await signer.sign_withdrawal(batch["call_hash"], nonce=nonce, era_block=tip,
                                                   era_period=config.era_period)
