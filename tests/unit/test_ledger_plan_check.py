@@ -1188,3 +1188,102 @@ def test_a_batch_announced_again_after_the_chain_paid_it_is_an_alert_at_the_watc
     case.chain.announcements.append({**case.standing, "height": case.chain.head})
     result = case.watch(receipts=receipts)
     _one(result.alerts, f"again: {done['extrinsic_hash']}")
+
+
+def test_an_expired_session_token_cannot_read_and_no_other_key_is_tried(payer_journal, monkeypatch):
+    # The watch's bucket key may be temporary, its session token beside it (R2_SESSION_TOKEN, payout-watch.yml). The
+    # watch's bucket reads pass no credential of their own: the client takes the key and its token from the
+    # environment. Once the token expires, R2 refuses: the plan cannot be recomputed, the watch says so and checks
+    # nothing, and no other client, with another key, is opened.
+    import contextlib
+
+    from botocore.exceptions import ClientError
+
+    from reliquary.infrastructure import storage
+    from reliquary.ledger import sources
+
+    for name, value in (("R2_ACCESS_KEY_ID", "temporary"), ("R2_SECRET_ACCESS_KEY", "temporary-secret"),
+                        ("R2_SESSION_TOKEN", "expired-token")):
+        monkeypatch.setenv(name, value)
+    expired = {"Error": {"Code": "ExpiredToken", "Message": "The provided token has expired."}}
+    opened = []
+
+    class Refused:
+        def get_paginator(self, name):
+            return self
+
+        async def paginate(self, **kwargs):
+            raise ClientError(expired, "ListObjectsV2")
+            yield  # an async iterator, as the client's paginator is
+
+        async def get_object(self, **kwargs):
+            raise ClientError(expired, "GetObject")
+
+    @contextlib.asynccontextmanager
+    async def client(**kwargs):
+        opened.append(kwargs)
+        yield Refused()
+    monkeypatch.setattr(storage, "get_s3_client", client)
+    case = Case(payer_journal)
+    result = case.watch(archives=sources.BucketArchives())
+    assert result.code == w.EXIT_UNREAD and result.alerts == []
+    _one(result.unread, "the plan could not be recomputed from the archives: ClientError: ")
+    _one(result.unread, "ExpiredToken")
+    assert opened == [{}]
+
+
+def test_the_watch_asks_the_bucket_only_what_its_key_is_said_to_allow(payer_journal, monkeypatch):
+    # The watch's bucket key is limited to what the runbook's setup names (point 4): a request outside it is refused
+    # (403) and the watch cannot read. With a corpus task in the registry, the registry's read also reads the corpus
+    # tasks' admission: each request the watch makes is one the key is said to allow, and the admission is among them.
+    import contextlib
+    import io
+    import re
+    from pathlib import Path
+
+    from botocore.exceptions import ClientError
+
+    from reliquary.infrastructure import storage, task_registry_store
+    from reliquary.ledger import sources
+    from reliquary.shared.task_registry import render_registry
+    from tests.unit.test_corpus_task_registry import _entry as corpus_entry
+
+    runbook = (Path(__file__).resolve().parents[2] / "docs" / "runbooks" / "collector-payouts.md").read_text()
+    (setup,) = [line for line in runbook.splitlines() if line.startswith("4. the secrets `PAYOUT_WATCH_R2_ACCOUNT_ID`")]
+    said = re.findall(r"`(reliquary/[^`]+)`", setup)
+    prefixes, keys = [p for p in said if p.endswith("/")], [k for k in said if not k.endswith("/")]
+    asked = []
+
+    class Body:
+        def __init__(self, data):
+            self.stream = io.BytesIO(data)
+
+        async def read(self, amt=None):
+            return self.stream.read(-1 if amt is None else amt)
+
+    class Bucket:
+        def get_paginator(self, name):
+            assert name == "list_objects_v2"
+            return self
+
+        async def paginate(self, *, Bucket, Prefix, **kwargs):
+            asked.append(("LIST", Prefix))
+            yield {"Contents": []}
+
+        async def get_object(self, *, Bucket, Key, **kwargs):
+            asked.append(("GET", Key))
+            if Key != task_registry_store.REGISTRY_KEY:
+                raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            return {"Body": Body(render_registry({"corpus-math": corpus_entry()})), "ETag": '"v1"'}
+
+    @contextlib.asynccontextmanager
+    async def client(**kwargs):
+        yield Bucket()
+    monkeypatch.setattr(storage, "get_s3_client", client)
+    monkeypatch.setattr(task_registry_store, "get_s3_client", client)
+    Case(payer_journal).watch(archives=sources.BucketArchives(), registry=sources.read_registry_ceilings)
+    assert ("GET", task_registry_store.ADMISSION_KEY) in asked and ("GET", task_registry_store.REGISTRY_KEY) in asked
+    assert any(kind == "LIST" for kind, _ in asked)
+    for kind, path in asked:
+        allowed = path in prefixes if kind == "LIST" else path in keys or path.startswith(tuple(prefixes))
+        assert allowed, (kind, path, said)
