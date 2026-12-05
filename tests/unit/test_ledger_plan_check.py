@@ -1600,6 +1600,15 @@ MALFORMED = {
     "announced without an announcement": lambda r, head: {
         **r, "announced": [{**_announced_entry(r["batches"][0]), "announcement": None}]},
     "an obligation id a number": _batch(lambda b: b["transfers"][0].update(obligation_ids=[7])),
+    # Each bound of a transfer and of the call hash.
+    "an empty coldkey": _batch(lambda b: b["transfers"][0].update(coldkey="")),
+    "an amount that is a boolean": _batch(lambda b: b["transfers"][0].update(amount_rao=True)),
+    "a negative amount": _batch(lambda b: b["transfers"][0].update(amount_rao=-5)),
+    "an amount of zero": _batch(lambda b: b["transfers"][0].update(amount_rao=0)),
+    "an empty obligation id": _batch(lambda b: b["transfers"][0].update(obligation_ids=[""])),
+    "a call hash too long": _batch(lambda b: b["announcement"].update(call_hash="0x" + "a" * 65)),
+    "a call hash with text after it": _batch(
+        lambda b: b["announcement"].update(call_hash=b["announcement"]["call_hash"] + " and more")),
 }
 
 
@@ -1626,6 +1635,13 @@ SAID = {
     "an amount in text": "pays '1000', not a positive whole number",
     "the announcement a text": "its announcement is 'announced', not an object",
     "announced without an announcement": "listed among the announcements found standing, with none",
+    "an empty coldkey": "its transfer 1 names no coldkey ('')",
+    "an amount that is a boolean": "its transfer 1 pays True, not a positive whole number",
+    "a negative amount": "its transfer 1 pays -5, not a positive whole number",
+    "an amount of zero": "its transfer 1 pays 0, not a positive whole number",
+    "an empty obligation id": "its transfer 1 names obligations [''], not a list of obligation ids",
+    "a call hash too long": "call hash is '0x" + "a" * 65 + "', not 0x and 64 hexadecimal digits",
+    "a call hash with text after it": " and more', not 0x and 64 hexadecimal digits",
 }
 
 
