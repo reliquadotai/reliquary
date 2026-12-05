@@ -158,11 +158,13 @@ class BucketArchives:
             async def one(key: str, task: str, doc_id: str, closed_at: float):
                 from botocore.exceptions import ClientError
 
+                from reliquary.infrastructure.corpus_closing_store import _is_missing
+
                 async with gate:
                     try:
                         resp = await client.get_object(Bucket=bucket, Key=key)
                     except ClientError as exc:
-                        if str(exc.response.get("Error", {}).get("Code", "")) in {"NoSuchKey", "404", "NotFound"}:
+                        if _is_missing(exc):
                             logger.info("closing %s listed, then gone: skipped", key)
                             return None
                         raise
@@ -217,7 +219,13 @@ class DirectoryArchives:
             if named[0] not in wanted:
                 continue
             sidecar = path.with_name(path.name + ".closed_at")
-            closed_at = float(sidecar.read_text().strip()) if sidecar.exists() else path.stat().st_mtime
+            if sidecar.exists():
+                try:
+                    closed_at = float(sidecar.read_text().strip())
+                except ValueError as exc:
+                    raise ValueError(f"closing sidecar {sidecar} is not a time in seconds") from exc
+            else:
+                closed_at = path.stat().st_mtime
             if closed_at <= as_of:
                 read.append((*named, float(closed_at), path.read_bytes()))
         return _closings_read(read)
@@ -227,10 +235,18 @@ class DirectoryArchives:
 class ClosingsRead:
     """The debt documents read: those the ledger takes, by task, in (``closed_at``, ``doc_id``) order; and, by
     task, the time of each document there that cannot be parsed (bad JSON, schema, task, document id or residual
-    map). Those take no offset."""
+    map). Those take no offset. ``unreadable_end``: the tasks whose unreadable documents include the end one."""
 
     found: dict[str, tuple[Closing, ...]]
     unreadable: dict[str, tuple[float, ...]] = field(default_factory=dict)
+    unreadable_end: frozenset[str] = frozenset()
+
+    def ended(self) -> set[str]:
+        """The tasks with an end document, readable or not."""
+        from reliquary.infrastructure.corpus_closing_store import END_DOC_ID
+
+        return {task for task, docs in self.found.items() if any(c.doc_id == END_DOC_ID for c in docs)} | set(
+            self.unreadable_end)
 
 
 def _closing_name(rest: str) -> tuple[str, str] | None:
@@ -247,8 +263,11 @@ def _closing_name(rest: str) -> tuple[str, str] | None:
 
 
 def _closings_read(read: Iterable[tuple[str, str, float, bytes]]) -> ClosingsRead:
+    from reliquary.infrastructure.corpus_closing_store import END_DOC_ID
+
     found: dict[str, list[Closing]] = {}
     unreadable: dict[str, list[float]] = {}
+    unreadable_end: set[str] = set()
     for task, doc_id, closed_at, raw in read:
         try:
             document = json.loads(raw)
@@ -258,12 +277,15 @@ def _closings_read(read: Iterable[tuple[str, str, float, bytes]]) -> ClosingsRea
         closing = None if document is None else closing_of(task, doc_id, document, closed_at)
         if closing is None:
             unreadable.setdefault(task, []).append(closed_at)
+            if doc_id == END_DOC_ID:
+                unreadable_end.add(task)
         else:
             found.setdefault(task, []).append(closing)
     return ClosingsRead(
         found={task: tuple(sorted(docs, key=lambda c: (c.closed_at, c.doc_id)))
                for task, docs in sorted(found.items())},
-        unreadable={task: tuple(sorted(times)) for task, times in sorted(unreadable.items())})
+        unreadable={task: tuple(sorted(times)) for task, times in sorted(unreadable.items())},
+        unreadable_end=frozenset(unreadable_end))
 
 
 def closing_of(task: str, doc_id: str, document, closed_at: float) -> Closing | None:
@@ -325,10 +347,10 @@ def contract_tasks_of(refs: Iterable[ArchiveRef], registered: Iterable[str] = ()
 
 
 def closing_late(contract: Iterable[str], *, retired: Iterable[str], read: ClosingsRead) -> tuple[str, ...]:
-    """Contract tasks retired in the registry with no closing document yet (listed, never held: what is due by
-    the time a later closing is written was announceable before it, so it could never be offset)."""
-    seen = set(read.found) | set(read.unreadable)
-    return tuple(sorted((set(map(str, contract)) & set(map(str, retired))) - seen))
+    """Contract tasks retired in the registry with no end document yet, readable or not; claim notices alone do
+    not close a task (listed, never held: what is due by the time a later end document is written was
+    announceable before it, so it could never be offset)."""
+    return tuple(sorted((set(map(str, contract)) & set(map(str, retired))) - read.ended()))
 
 
 def registry_ceilings(declared: Mapping) -> RegistryView:

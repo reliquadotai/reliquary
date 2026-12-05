@@ -233,12 +233,17 @@ def test_contract_tasks_come_from_the_registry_and_the_archives():
 
 
 def test_a_retired_contract_task_with_no_closing_document_is_late():
+    claim = ob.Closing(task_id="t-claims", doc_id="claim-1", closed_at=1.0, residual={})
     read = sources.ClosingsRead(found={"t-closed": (ob.Closing(task_id="t-closed", doc_id="end", closed_at=1.0,
-                                                               residual={}),)},
-                                unreadable={"t-corrupt": (1.0,)})
-    late = sources.closing_late({"t-closed", "t-open", "t-live", "t-corrupt"},
-                                retired=("t-closed", "t-open", "t-native", "t-corrupt"), read=read)
-    assert late == ("t-open",)
+                                                               residual={}),),
+                                       "t-claims": (claim,)},
+                                unreadable={"t-corrupt": (1.0,), "t-bad-claim": (1.0,)},
+                                unreadable_end=frozenset({"t-corrupt"}))
+    late = sources.closing_late({"t-closed", "t-open", "t-live", "t-corrupt", "t-claims", "t-bad-claim"},
+                                retired=("t-closed", "t-open", "t-native", "t-corrupt", "t-claims", "t-bad-claim"),
+                                read=read)
+    # Claim notices, readable or not, do not close a task: only its end document does.
+    assert late == ("t-bad-claim", "t-claims", "t-open")
 
 
 def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
@@ -290,13 +295,13 @@ def test_the_report_reads_debt_documents_as_of_its_time(tmp_path, monkeypatch, w
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
     (row,) = [json.loads(line) for line in next(out.glob("obligations-*.jsonl")).read_text().splitlines()]
+    # A claim notice is no end: the retired task is still late either way.
+    assert report["contract_closing_late"] == [TASK]
     if written == "before":
         assert row["offset_rao"] > 0 and row["offset_doc_id"] == "claim-1"
-        assert report["contract_closing_late"] == []
     else:
         # Written after the report's time: as if not there yet.
         assert row["offset_rao"] == 0 and row["gross_rao"] is None
-        assert report["contract_closing_late"] == [TASK]
 
 
 def test_selection_keeps_recent_work_late_parts_of_older_work_and_whole_histories():

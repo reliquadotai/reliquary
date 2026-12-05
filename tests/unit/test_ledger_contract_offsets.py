@@ -301,6 +301,24 @@ def test_a_directory_reads_closings_and_skips_malformed_ones(tmp_path, caplog):
     assert asyncio.run(sources.DirectoryArchives(tmp_path).refs(work_from=0)) == []
 
 
+def test_a_malformed_sidecar_names_its_file(tmp_path):
+    path = _file(tmp_path / "closings", TASK, "claim-1")
+    path.write_text(json.dumps(_document(TASK, {HK: 1e-7}, doc_id="claim-1")))
+    path.with_name(path.name + ".closed_at").write_text("yesterday")
+    with pytest.raises(ValueError, match="claim-1.json.closed_at"):
+        _read_dir(tmp_path, [TASK])
+
+
+def test_an_unreadable_end_document_is_known_as_the_end(tmp_path):
+    folder = tmp_path / "closings"
+    for task, doc_id in ((TASK, "end"), (OTHER, "claim-1")):
+        _file(folder, task, doc_id).write_text("{not json")
+        os.utime(_file(folder, task, doc_id), (5.0, 5.0))
+    got = _read_dir(tmp_path, [TASK, OTHER])
+    assert got.unreadable == {TASK: (5.0,), OTHER: (5.0,)} and got.unreadable_end == {TASK}
+    assert got.ended() == {TASK}
+
+
 def test_every_document_of_a_task_is_read_in_close_order(tmp_path):
     folder = tmp_path / "closings"
     for doc_id, at in (("end", 300.0), ("claim-b", 200.0), ("claim-a", 200.0)):
@@ -452,11 +470,11 @@ def test_a_bucket_that_cannot_be_read_still_raises(monkeypatch):
 def test_a_closing_of_another_task_is_skipped(tmp_path):
     _file(tmp_path / "closings", TASK).write_text(json.dumps(_document(OTHER, {HK: 1e-7})))
     os.utime(_file(tmp_path / "closings", TASK), (5.0, 5.0))
-    assert _read_dir(tmp_path, [TASK]) == sources.ClosingsRead({}, {TASK: (5.0,)})
+    assert _read_dir(tmp_path, [TASK]) == sources.ClosingsRead({}, {TASK: (5.0,)}, frozenset({TASK}))
 
 
 @pytest.mark.parametrize("residual", [{HK: float("nan")}, {HK: True}, {"": 1e-7}, [1e-7]])
 def test_a_residual_that_is_not_a_map_of_finite_shares_is_skipped(tmp_path, residual):
     _file(tmp_path / "closings", TASK).write_text(json.dumps(_document(TASK, residual)))
     os.utime(_file(tmp_path / "closings", TASK), (5.0, 5.0))
-    assert _read_dir(tmp_path, [TASK]) == sources.ClosingsRead({}, {TASK: (5.0,)})
+    assert _read_dir(tmp_path, [TASK]) == sources.ClosingsRead({}, {TASK: (5.0,)}, frozenset({TASK}))
