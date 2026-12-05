@@ -6085,6 +6085,10 @@ def test_a_suspended_batch_lands_only_on_the_finalized_execution_that_paid_it(pa
     ("an execution that reverted", "executed the batch's call and does not show that it paid: its 1 ProxyExecuted "
                                    "event(s) do not say that the proxied call succeeded"),
     ("an execution that says nothing", "does not show that it paid: its 0 ProxyExecuted event(s)"),
+    ("two results, the first of which says it succeeded", "does not show that it paid: its 2 ProxyExecuted "
+                                                          "event(s) do not say that the proxied call succeeded"),
+    ("two results that both say it succeeded", "does not show that it paid: its 2 ProxyExecuted event(s) do not "
+                                               "say that the proxied call succeeded"),
     ("an extrinsic the journal already holds", "is one this journal already holds: it does not settle batch"),
     ("a block that cannot be read", "could not be fetched"),
     ("no evidence", "say what was read"),
@@ -6131,6 +6135,14 @@ def test_a_block_that_does_not_prove_the_execution_settles_nothing(payer_journal
     elif case == "an execution that says nothing":
         block = paid_in + 1
         chain.in_block(block, held, events=[_SUCCESS])
+    elif case == "two results, the first of which says it succeeded":
+        # The batch's transfers, a result that says the proxied call succeeded, then one that says it did not:
+        # one extrinsic with two results does not say which of them is the batch's.
+        block = paid_in + 1
+        chain.in_block(block, held, events=[*_paid_events(held)[:-1], _executed(_REVERTED), _SUCCESS])
+    elif case == "two results that both say it succeeded":
+        block = paid_in + 1
+        chain.in_block(block, held, events=[*_paid_events(held)[:-1], _executed({"Ok": ()}), _SUCCESS])
     elif case == "an extrinsic the journal already holds":
         with payer_journal._transaction() as db:
             db.execute("UPDATE payout_extrinsics SET extrinsic_hash=? WHERE stage='announce'", (theirs,))
