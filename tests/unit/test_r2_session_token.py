@@ -7,13 +7,16 @@ expired token is refused, the refusal is said, and no other credentials are trie
 from __future__ import annotations
 
 import asyncio
+import collections
 import gzip
+import itertools
 import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+import typer
 from botocore.exceptions import ClientError
 from typer.testing import CliRunner
 
@@ -253,7 +256,7 @@ def test_a_key_handed_in_without_its_secret_or_a_secret_without_its_key_is_refus
     assert r2.built == [] and r2.requests == []
 
 
-@pytest.mark.parametrize("key, secret", [(None, None), ("", "")])
+@pytest.mark.parametrize("key, secret", [(None, None), ("", ""), ("  ", None), (None, "\n")])
 def test_a_token_handed_in_without_its_key_and_its_secret_is_refused(r2, monkeypatch, key, secret):
     _environment(monkeypatch, WIDE)
     with pytest.raises(ValueError, match="a session token goes with the key and the secret it was issued with"):
@@ -332,6 +335,101 @@ def test_a_key_or_a_secret_of_spaces_that_is_handed_in_is_not_there(r2, monkeypa
     with pytest.raises(ValueError, match=refusal):
         storage.get_s3_client(access_key_id=key, secret_access_key=secret, session_token=token)
     assert r2.built == []
+
+
+ABSENT = (None, "", " \n")
+NOTHING_HANDED = "an identity that is handed in holds a key and its secret, and this one holds nothing"
+
+
+@pytest.mark.parametrize("handed", [three for three in itertools.product(ABSENT, repeat=3)
+                                    if any(value is not None for value in three)])
+def test_an_identity_handed_in_that_holds_nothing_is_refused_and_the_environments_does_not_stand_in(
+        r2, monkeypatch, handed):
+    """One argument that is not None makes the identity the one handed in. An empty key, a token of spaces:
+    it holds nothing, and its caller is not given the environment's in its place."""
+    r2.issue(WIDE, get=("",), put=("",), list=("",))
+    _reader_scope(r2)
+    _environment(monkeypatch, READER)               # a whole identity is in the environment, token included
+    call = dict(zip(("access_key_id", "secret_access_key", "session_token"), handed))
+    with pytest.raises(ValueError, match=NOTHING_HANDED):
+        storage.r2_identity(*handed)
+    with pytest.raises(ValueError, match="the environment's is used only when no identity is handed in at all"):
+        storage.get_s3_client(**call)
+    with pytest.raises(ValueError, match=NOTHING_HANDED):
+        asyncio.run(sources.list_bucket_archives(**call))
+    with pytest.raises(ValueError, match=NOTHING_HANDED):
+        asyncio.run(rc.read_index(**call))
+    # No client was built, with what was handed in or with the environment's, and nothing was asked.
+    assert r2.built == [] and r2.requests == []
+
+
+def _kind(three) -> str:
+    """What three values are as an identity, one that is None, empty or of spaces not being there."""
+    key, secret, token = (bool(value and value.strip()) for value in three)
+    if not (key or secret or token):
+        return "nothing"
+    if key != secret:
+        return "halved"
+    if not key:
+        return "alone"
+    return "token" if token else "pair"
+
+
+def test_the_table_of_every_identity_handed_in_and_of_every_one_the_environment_holds(r2, monkeypatch):
+    """Each of the key, the secret and the token unset, empty, of spaces or there: the 64 identities handed
+    in while a whole one stands in the environment, then the 64 the environment holds with nothing handed
+    in. A part of an identity builds no client in either. One handed in is never completed or replaced by
+    the environment's, which is read only when the three arguments are None."""
+    there = ("table-id", "table-secret", "table-token")
+    table = [tuple(there[place] if value is True else value for place, value in enumerate(three))
+             for three in itertools.product((None, "", " \n", True), repeat=3)]
+    names = ("access_key_id", "secret_access_key", "session_token")
+    pair = {"aws_access_key_id": "table-id", "aws_secret_access_key": "table-secret"}
+    whole = {**pair, "aws_session_token": "table-token"}
+    assert len(set(table)) == 64
+
+    _environment(monkeypatch, READER)
+    credentials = {"pair": pair, "token": whole,
+                   "environment": {"aws_access_key_id": "read-id", "aws_secret_access_key": "read-secret",
+                                   "aws_session_token": "read-token"}}
+    refusals = {"nothing": NOTHING_HANDED, "halved": "a key and its secret are handed in together",
+                "alone": "a session token goes with the key and the secret it was issued with: hand in all three"}
+    seen: collections.Counter = collections.Counter()
+    for three in table:
+        kind = "environment" if three == (None, None, None) else _kind(three)
+        seen[kind] += 1
+        built = len(r2.built)
+        if kind in refusals:
+            with pytest.raises(ValueError, match=refusals[kind]):
+                storage.r2_identity(*three)
+            with pytest.raises(ValueError, match=refusals[kind]):
+                storage.get_s3_client(**dict(zip(names, three)))
+            assert len(r2.built) == built
+        else:
+            assert storage.r2_identity(*three) == credentials[kind]
+            storage.get_s3_client(**dict(zip(names, three)))
+            assert r2.built[built:] == [credentials[kind]]
+    assert seen == {"environment": 1, "nothing": 26, "halved": 24, "alone": 9, "pair": 3, "token": 1}
+
+    credentials = {"pair": pair, "token": whole, "nothing": {"aws_access_key_id": "", "aws_secret_access_key": ""}}
+    refusals = {"halved": HALVED, "alone": ALONE}
+    seen = collections.Counter()
+    for three in table:
+        _environment(monkeypatch, three)
+        kind = _kind(three)
+        seen[kind] += 1
+        built = len(r2.built)
+        if kind in refusals:
+            for build in (storage.r2_identity, storage.get_s3_client):
+                with pytest.raises(ValueError) as refused:
+                    build()
+                assert str(refused.value) == refusals[kind]
+            assert len(r2.built) == built
+        else:
+            assert storage.r2_identity() == credentials[kind]
+            storage.get_s3_client()
+            assert r2.built[built:] == [credentials[kind]]
+    assert seen == {"nothing": 27, "halved": 24, "alone": 9, "pair": 3, "token": 1}
 
 
 def test_a_client_is_built_for_r2_as_before_apart_from_its_credentials(monkeypatch):
@@ -836,6 +934,10 @@ LINE = {"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-05/payout-2026-12-05-execut
     ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": None, "paid_batches": None,
                                                "announced_batches": None}]}, None),
     ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": 3}]}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": 0}]}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": -2.5}]}, None),
+    # The largest whole number a float holds is a time merge_index sorts by; the next power of ten is not.
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": 10**308}]}, None),
     ([], "it is not a JSON object (list)"),
     (None, "it is not a JSON object (NoneType)"),
     ("index", "it is not a JSON object (str)"),
@@ -861,6 +963,38 @@ LINE = {"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-05/payout-2026-12-05-execut
      f"the time of {LINE['key']} is not a number ('yesterday')"),
     ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": True}]},
      f"the time of {LINE['key']} is not a number (True)"),
+    # What JSON, as Python reads it, holds beside finite numbers: none of them is a time to sort by.
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": float("nan")}]},
+     f"the time of {LINE['key']} is not a finite number (nan)"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": float("inf")}]},
+     f"the time of {LINE['key']} is not a finite number (inf)"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": float("-inf")}]},
+     f"the time of {LINE['key']} is not a finite number (-inf)"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": 10**309}]},
+     f"the time of {LINE['key']} is a whole number too large to be a time"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": -(10**400)}]},
+     f"the time of {LINE['key']} is a whole number too large to be a time"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE, {"key": LINE["key"] + ".later", "as_of": float("nan")}]},
+     f"the time of {LINE['key']}.later is not a finite number (nan)"),
+    # What a line paid: whole numbers, zero or more. What it leaves out, or holds as null, counts for nothing.
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "rao": 0, "transfers": 0}]}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "rao": 10**30, "transfers": 3, "burned_rao": None}]}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "rao": None, "transfers": None, "paid_batches": None}]}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "paid_batches": []}]}, None),
+    *[({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, name: amount}]},
+       f"the {name} of {LINE['key']} is not a whole number, zero or more ({amount!r})")
+      for name in ("rao", "transfers") for amount in (True, False, "2", 2.0, 2.5, -1, [2], float("nan"))],
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE, {"key": LINE["key"] + ".later", "transfers": -3}]},
+     f"the transfers of {LINE['key']}.later is not a whole number, zero or more (-3)"),
+    # A key that climbs out of a folder, or only holds the two dots, is no receipt's.
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{"key": f"{rc.PUBLIC_PREFIX}transfers/../../tasks/registry.json"}]},
+     "the key of its line 0 holds '..' ('reliquary/public/payouts/transfers/../../tasks/registry.json')"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE, {"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-05/a..json"}]},
+     "the key of its line 1 holds '..' ('reliquary/public/payouts/transfers/2026-12-05/a..json')"),
+    # A paid batch is the hash of its extrinsic: a string that is not empty.
+    *[({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "paid_batches": ["0x" + "ab" * 32, paid]}]},
+       f"the paid_batches of {LINE['key']} hold what is not the hash of an extrinsic ({paid!r})")
+      for paid in (7, None, True, "", "  ", ["0xab"], {"extrinsic_hash": "0xab"})],
     ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "paid_batches": "0xab"}]},
      f"the paid_batches of {LINE['key']} are not a list (str)"),
     ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "announced_batches": {}}]},
@@ -872,6 +1006,8 @@ def test_what_reads_as_the_index_of_published_receipts(index, problem):
         # What reads as an index is one a publication can add a line to and write again as one.
         merged = rc.merge_index(index, [{"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-06/new.json", "as_of": 2.0}])
         assert rc.index_problem(merged) is None and len(merged["receipts"]) == len(index["receipts"]) + 1
+        # ... and written as JSON any reader takes: no NaN, no Infinity.
+        assert json.loads(json.dumps(merged, allow_nan=False)) == merged
 
 
 def test_the_index_a_publication_writes_reads_as_one(r2, tmp_path):
@@ -879,6 +1015,132 @@ def test_the_index_a_publication_writes_reads_as_one(r2, tmp_path):
     asyncio.run(rc.publish([_receipt(tmp_path / "receipts")], execute=True, **_handed_in(PUBLISHER)))
     index = asyncio.run(rc.read_index(**_handed_in(PUBLISHER)))
     assert index["schema"] == rc.INDEX_SCHEMA and len(index["receipts"]) == 1 and rc.index_problem(index) is None
+
+
+def test_a_receipt_is_published_under_a_key_the_index_lists():
+    receipt = {"schema": po.PAYOUT_RECEIPT_SCHEMA, "pass_day": "2026-12-06"}
+    key = rc.receipt_key(receipt, "payout-2026-12-06-execute.json")
+    assert key == f"{rc.PUBLIC_PREFIX}transfers/2026-12-06/payout-2026-12-06-execute.json"
+    assert rc.index_problem(rc.merge_index(None, [{"key": key}])) is None
+    for name in ("..json", "payout..json", "../payout.json", "payout.json/..", "payout.txt"):
+        with pytest.raises(rc.ReceiptError, match="not a receipt file name"):
+            rc.receipt_key(receipt, name)
+
+
+UNREAD_JSON = "it is JSON that is not read here: a whole number too long, or values nested too deep"
+UNSOUND = [
+    (b"<html>not found</html>", "it is not JSON"),
+    (b"\xff\xfe index", "it is not JSON"),
+    # Bytes that are no text at all: Python's JSON says so with another error than for text it cannot parse.
+    (b'{"receipts": "\x80"}', "it is not JSON"),
+    (b'{"schema": "' + rc.INDEX_SCHEMA.encode() + b'", "receipts": [], "rao": ' + b"9" * 5000 + b"}", UNREAD_JSON),
+    (b"[" * 100_000, UNREAD_JSON),
+    (json.dumps({"receipts": [LINE]}).encode(), "its schema is None, not 'reliquary/payout-receipt-index/v1'"),
+    (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "transfers": True}]}).encode(),
+     f"the transfers of {LINE['key']} is not a whole number, zero or more (True)"),
+    (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "rao": "7"}]}).encode(),
+     f"the rao of {LINE['key']} is not a whole number, zero or more ('7')"),
+    (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "paid_batches": ["0x" + "ab" * 32, 7]}]}).encode(),
+     f"the paid_batches of {LINE['key']} hold what is not the hash of an extrinsic (7)"),
+    (json.dumps({"schema": rc.INDEX_SCHEMA,
+                 "receipts": [{"key": f"{rc.PUBLIC_PREFIX}transfers/../burns/x.json"}]}).encode(),
+     "the key of its line 0 holds '..' ('reliquary/public/payouts/transfers/../burns/x.json')"),
+]
+
+
+@pytest.mark.parametrize("body, problem", UNSOUND)
+def test_what_does_not_read_as_the_index_proves_nothing_to_any_reader_and_nothing_is_published_into_it(
+        r2, tmp_path, body, problem):
+    """Every read of the index is checked, outside the unattended pass too: no batch paid, no transfer made
+    and no announcement listed is taken from an object that does not read as the index, and a publication
+    writes nothing beside it."""
+    _publisher_scope(r2)
+    r2.store(rc.INDEX_KEY, body)
+    said = f"{rc.INDEX_KEY} does not read as the index of published receipts: {problem}"
+    for read in (rc.read_index, rc.published_batches, rc.published_transfers, rc.published_announcements):
+        with pytest.raises(rc.NotAnIndex) as refused:
+            asyncio.run(read(**_handed_in(PUBLISHER)))
+        assert str(refused.value) == said and refused.value.problem == problem
+    with pytest.raises(rc.NotAnIndex) as refused:
+        asyncio.run(rc.publish([_receipt(tmp_path / "receipts")], execute=True, **_handed_in(PUBLISHER)))
+    assert str(refused.value) == said and isinstance(refused.value, rc.ReceiptError)
+    # The receipt is not in the bucket, and the object is as it was.
+    assert sorted(r2.objects) == [rc.INDEX_KEY] and r2.objects[rc.INDEX_KEY][0] == body
+    assert not any(operation == "PutObject" for _, operation, _, _ in r2.requests)
+
+
+def test_an_index_with_what_it_paid_read_as_one_is_what_its_readers_take(r2):
+    _publisher_scope(r2)
+    assert asyncio.run(rc.published_transfers(**_handed_in(PUBLISHER))) == 0        # no index yet
+    assert asyncio.run(rc.published_batches(**_handed_in(PUBLISHER))) == set()
+    later = {"key": LINE["key"] + ".later", "rao": 0, "transfers": 2, "paid_batches": ["0xCD", "0xef"]}
+    r2.store(rc.INDEX_KEY, json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [
+        {**LINE, "rao": 7, "transfers": 1}, later, {"key": LINE["key"] + ".burn", "transfers": None}]}).encode())
+    assert asyncio.run(rc.published_transfers(**_handed_in(PUBLISHER))) == 3
+    assert asyncio.run(rc.published_batches(**_handed_in(PUBLISHER))) == {"0x" + "ab" * 32, "0xcd", "0xef"}
+
+
+@pytest.mark.parametrize("after", ["the receipt", "the line"])
+def test_an_index_that_stops_reading_as_one_under_a_publication_is_not_merged_into_nor_a_proof_taken_from_it(
+        r2, tmp_path, after):
+    """The index is read again before a line is merged into it, and again before a proof is taken from it:
+    each read is checked. Another writer's object that does not read as the index is left as it is."""
+    _publisher_scope(r2)
+    path = _receipt(tmp_path / "receipts")
+    key = rc.receipt_key(json.loads(path.read_text()), path.name)
+    unsound = json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "transfers": -1}]}).encode()
+    store = r2.store
+
+    def stored(name, body):
+        store(name, body)
+        if (name == rc.INDEX_KEY) == (after == "the line") and body != unsound:
+            store(rc.INDEX_KEY, unsound)            # another writer's, right after this publisher's
+
+    r2.store = stored
+    with pytest.raises(rc.NotAnIndex) as refused:
+        asyncio.run(rc.publish([path], execute=True, **_handed_in(PUBLISHER)))
+    assert refused.value.problem == f"the transfers of {LINE['key']} is not a whole number, zero or more (-1)"
+    puts = [name for _, operation, name, _ in r2.requests if operation == "PutObject"]
+    assert puts == ([key] if after == "the receipt" else [key, rc.INDEX_KEY])
+    assert r2.objects[rc.INDEX_KEY][0] == unsound
+
+
+def test_the_commands_that_read_the_index_outside_the_unattended_pass_take_nothing_from_one_that_does_not_read(
+        r2, monkeypatch, tmp_path):
+    """A burn and a pass that execute stop on it, and their dry runs say they did not check, as for an index
+    they cannot reach. ``journal-init`` is refused before it opens the chain or the journal."""
+    r2.issue(WIDE, get=("",), put=("",), list=("",))
+    _environment(monkeypatch, WIDE)
+    body = json.dumps({"schema": rc.INDEX_SCHEMA,
+                       "receipts": [{**LINE, "transfers": 1, "paid_batches": ["0x" + "ab" * 32, 7]}]}).encode()
+    r2.store(rc.INDEX_KEY, body)
+    problem = f"the paid_batches of {LINE['key']} hold what is not the hash of an extrinsic (7)"
+    with pytest.raises(rc.NotAnIndex) as refused:
+        asyncio.run(cli._published_transfers(strict=True))
+    assert refused.value.problem == problem
+    assert asyncio.run(cli._published_transfers(strict=False)) is None
+    receipts = tmp_path / "receipts"
+    _receipt(receipts)
+    with pytest.raises(rc.NotAnIndex) as refused:
+        asyncio.run(cli.unpublished_paid_batches(receipts, strict=True))
+    assert refused.value.problem == problem
+    assert asyncio.run(cli.unpublished_paid_batches(receipts, strict=False)) is None
+
+    async def no_chain(*_, **__):
+        raise AssertionError("the chain was opened")
+
+    monkeypatch.setattr(cli, "_subtensor", no_chain)
+    journal = tmp_path / "journal.sqlite"
+    with pytest.raises(typer.BadParameter) as stopped:
+        asyncio.run(cli.collect_journal_init(
+            collector_coldkey="5Collector", collector_hotkey="5Hot", reason="a new journal", resync=False,
+            journal_path=journal, receipts=receipts, network="test", netuid=81))
+    assert stopped.value.message == (
+        f"{rc.INDEX_KEY} does not read as the index of published receipts: {problem}. The paid batches it lists "
+        f"are not known, so {journal} is not checked against them and is left as it is. A person reads that "
+        "object first")
+    assert not journal.exists() and r2.objects[rc.INDEX_KEY][0] == body
+    assert {operation for _, operation, _, _ in r2.requests} == {"GetObject"}
 
 
 NOT_AN_INDEX = ("pay-auto: reliquary/public/payouts/index.json in the bucket the pass publishes to does not read "
@@ -895,6 +1157,15 @@ NOT_AN_INDEX = ("pay-auto: reliquary/public/payouts/index.json in the bucket the
      "its schema is 'something/else', not 'reliquary/payout-receipt-index/v1'"),
     (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{"key": REGISTRY_KEY}]}).encode(),
      "its line 0 names no receipt under reliquary/public/payouts/ ('reliquary/tasks/registry.json')"),
+    # A time Python's JSON reads and no publication can sort by: not a number, not finite, too large.
+    (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": float("nan")}]}).encode(),
+     f"the time of {LINE['key']} is not a finite number (nan)"),
+    (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": float("-inf")}]}).encode(),
+     f"the time of {LINE['key']} is not a finite number (-inf)"),
+    (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": 10**400}]}).encode(),
+     f"the time of {LINE['key']} is a whole number too large to be a time"),
+    # What a line paid, the batches it paid and its key, as every reader of the index takes them.
+    *UNSOUND[2:5], *UNSOUND[6:],
 ])
 def test_an_index_that_does_not_read_as_one_stops_the_unattended_pass_before_it_sends_or_writes_anything(
         r2, unattended, monkeypatch, tmp_path, body, problem):

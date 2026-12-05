@@ -4409,7 +4409,8 @@ def test_a_receipt_is_held_for_a_standing_announcement_it_shows_without_naming_i
     assert f"announcement {unlisted['call_hash']} (block {unlisted['height']})" in held["detail"]
     assert named["call_hash"] not in held["detail"]
     # Once the index lists that one (its own receipt was published in time after all), nothing holds this one.
-    listed = {"schema": rc.INDEX_SCHEMA, "receipts": [{"key": "k", "pass_day": "2026-11-28", "announced_batches": [
+    listed = {"schema": rc.INDEX_SCHEMA, "receipts": [{"key": f"{rc.PUBLIC_PREFIX}transfers/2026-11-28/k.json",
+                                                       "pass_day": "2026-11-28", "announced_batches": [
         {"call_hash": unlisted["call_hash"], "announced_block": unlisted["height"],
          "listed_block": unlisted["height"] + 5}]}]}
     bucket.objects[rc.INDEX_KEY] = (json.dumps(listed).encode(), '"0"')

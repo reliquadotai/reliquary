@@ -753,27 +753,25 @@ def _publishing_refused(exc: BaseException) -> typer.Exit | None:
 
 def _publishing_answers(bucket: str | None, credentials: dict) -> None:
     """Before a pass publishes or asks for a signature, the public index is read in the bucket it publishes
-    to, with the publishing credentials, and must read as an index (``receipts.index_problem``), also when
+    to, with the publishing credentials, and must read as an index (``receipts.sound_index``), also when
     there is no local receipt to publish. A pass the bucket would refuse to publish for (temporary
     credentials that expired) announces and executes nothing; nor does one whose index cannot be read for
     another reason, or does not read as one. A read does not show that a write is allowed: credentials
     that may only read are refused at the first receipt."""
-    from reliquary.ledger.receipts import INDEX_KEY, index_problem, read_index
+    from reliquary.ledger.receipts import INDEX_KEY, NotAnIndex, read_index
 
     try:
-        problem = index_problem(asyncio.run(read_index(bucket=bucket, **credentials)))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        problem = "it is not JSON"
+        asyncio.run(read_index(bucket=bucket, **credentials))
+    except NotAnIndex as exc:
+        typer.echo(f"pay-auto: {INDEX_KEY} in the bucket the pass publishes to does not read as the index of "
+                   f"published receipts: {exc.problem}. Nothing was announced, executed or published. A person "
+                   "reads that object before the pass runs again", err=True)
+        raise typer.Exit(code=1) from exc
     except Exception as exc:
         stop = _publishing_refused(exc)
         if stop is None:
             raise
         raise stop from exc
-    if problem is not None:
-        typer.echo(f"pay-auto: {INDEX_KEY} in the bucket the pass publishes to does not read as the index of "
-                   f"published receipts: {problem}. Nothing was announced, executed or published. A person reads "
-                   "that object before the pass runs again", err=True)
-        raise typer.Exit(code=1)
 
 
 def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, network: str,
@@ -1441,9 +1439,13 @@ async def collect_journal_init(*, collector_coldkey: str, collector_hotkey: str,
                                journal_path: Path, receipts: Path, network: str, netuid: int,
                                published=None, payer: str | None = None, change_payer: bool = False) -> str:
     from reliquary.ledger.payout import Journal, PayoutError
-    from reliquary.ledger.receipts import local_paid_hashes, published_batches
+    from reliquary.ledger.receipts import NotAnIndex, local_paid_hashes, published_batches
 
-    paid = set(await published_batches()) if published is None else set(published)
+    try:
+        paid = set(await published_batches()) if published is None else set(published)
+    except NotAnIndex as exc:
+        raise typer.BadParameter(f"{exc}. The paid batches it lists are not known, so {journal_path} is not checked "
+                                 "against them and is left as it is. A person reads that object first") from exc
     paid |= local_paid_hashes(receipts)
     subtensor = await _subtensor(network)
     try:

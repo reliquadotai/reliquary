@@ -47,15 +47,19 @@ def world(monkeypatch, tmp_path):
     state = {"receipt": receipt(), "error": None, "written": [1, 0], "held": [[], []], "views": [],
              # Each read of the public index before a pass: (what had been called by then, how it was read).
              "index": [], "index_error": None, "publish_error": [],
-             # What the public index reads as, the kinds each publication was told to publish, and the
-             # receipts of another kind it then left.
+             # What the bucket's index object holds (a document, or its bytes as they are), the kinds each
+             # publication was told to publish, and the receipts of another kind it then left.
              "index_doc": {"receipts": []}, "kinds": [], "left": []}
 
     async def read_index(**kwargs):
+        """The bucket's read: an error of its own, or the object's bytes read as the index is."""
+        from reliquary.ledger.receipts import sound_index
+
         state["index"].append(([name for name, _ in calls], kwargs))
         if state["index_error"] is not None:
             raise state["index_error"]
-        return state["index_doc"]
+        held = state["index_doc"]
+        return sound_index(held if isinstance(held, bytes) else json.dumps(held).encode())
 
     async def collect_payout(**kwargs):
         calls.append(("pass", kwargs))
@@ -288,6 +292,7 @@ def test_an_index_that_cannot_be_read_before_the_pass_stops_it_as_the_error_it_i
     assert "refused" not in result.output
 
 
+UNREAD_JSON = "it is JSON that is not read here: a whole number too long, or values nested too deep"
 NOT_AN_INDEX = ("pay-auto: reliquary/public/payouts/index.json in the bucket the pass publishes to does not read "
                 "as the index of published receipts: {}. Nothing was announced, executed or published. A person "
                 "reads that object before the pass runs again")
@@ -298,16 +303,16 @@ NOT_AN_INDEX = ("pay-auto: reliquary/public/payouts/index.json in the bucket the
     ({"schema": "another/v1", "receipts": []}, "its schema is 'another/v1', not 'reliquary/payout-receipt-index/v1'"),
     ({"schema": "reliquary/payout-receipt-index/v1", "receipts": [{"key": "elsewhere/x.json"}]},
      "its line 0 names no receipt under reliquary/public/payouts/ ('elsewhere/x.json')"),
-    (json.JSONDecodeError("Expecting value", "<html>", 0), "it is not JSON"),
-    (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), "it is not JSON"),
+    (b"<html>not found</html>", "it is not JSON"),
+    (b"\xff\xfe index", "it is not JSON"),
+    # Numbers Python's JSON does not read: a whole number of more digits than it converts.
+    (b'{"receipts": [], "schema": ' + b"9" * 5000 + b"}", UNREAD_JSON),
+    (b"[" * 100_000, UNREAD_JSON),
 ])
 def test_an_index_that_does_not_read_as_one_stops_the_pass_before_it_publishes_or_sends_anything(world, document,
                                                                                                problem):
     calls, state, tmp_path = world
-    if isinstance(document, Exception):
-        state["index_error"] = document
-    else:
-        state["index_doc"] = document
+    state["index_doc"] = document
     result = run(tmp_path)
     assert result.exit_code == 1 and calls == [] and len(state["index"]) == 1
     assert isinstance(result.exception, SystemExit)

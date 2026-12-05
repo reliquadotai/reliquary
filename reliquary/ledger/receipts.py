@@ -50,6 +50,7 @@ have passed.
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -79,7 +80,7 @@ def receipt_key(receipt: Mapping, name: str) -> str:
     day = str(receipt["pass_day"])
     if not (len(day) == 10 and day[4] == "-" and day[7] == "-" and day.replace("-", "").isdigit()):
         raise ReceiptError(f"a receipt's pass day is not a date: {day!r}")
-    if "/" in name or not name.endswith(".json"):
+    if "/" in name or ".." in name or not name.endswith(".json"):
         raise ReceiptError(f"not a receipt file name: {name!r}")
     return f"{PUBLIC_PREFIX}{kind}/{day}/{name}"
 
@@ -159,8 +160,12 @@ def index_problem(index: object) -> str | None:
     """Why a document does not read as the index of published receipts; None: it does. An index is an
     object with this publisher's schema and a list of lines, each an object that names its receipt once,
     under the public prefix, with what a publication reads of it in the form ``merge_index`` and the
-    readers here take: a time that is a number, batches that are lists. One with no schema must list
-    nothing: what ``read_index`` returns when the bucket holds no index yet."""
+    readers here take: a key with no ``..`` in it; a time that is a finite number ``merge_index`` can sort
+    by (JSON as Python reads it also holds NaN, the infinities, and whole numbers no float holds); what it
+    paid (``rao``, ``transfers``) as whole numbers, zero or more, never a boolean; batches that are lists,
+    the paid ones each the hash of an extrinsic, a string that is not empty. What a line leaves out, or
+    holds as null, counts for nothing. One with no schema must list nothing: what ``read_index`` returns
+    when the bucket holds no index yet."""
     if not isinstance(index, Mapping):
         return f"it is not a JSON object ({type(index).__name__})"
     lines = index.get("receipts")
@@ -173,21 +178,67 @@ def index_problem(index: object) -> str | None:
         key = line.get("key") if isinstance(line, Mapping) else None
         if not isinstance(key, str) or not key.startswith(PUBLIC_PREFIX) or key == INDEX_KEY:
             return f"its line {number} names no receipt under {PUBLIC_PREFIX} ({key!r})"
+        if ".." in key:
+            return f"the key of its line {number} holds '..' ({key!r})"
         if key in seen:
             return f"it lists {key} twice"
         seen.add(key)
         as_of = line.get("as_of")
-        if as_of is not None and (isinstance(as_of, bool) or not isinstance(as_of, (int, float))):
-            return f"the time of {key} is not a number ({as_of!r})"
+        if as_of is not None:
+            if isinstance(as_of, bool) or not isinstance(as_of, (int, float)):
+                return f"the time of {key} is not a number ({as_of!r})"
+            try:
+                finite = math.isfinite(float(as_of))
+            except OverflowError:
+                return f"the time of {key} is a whole number too large to be a time"
+            if not finite:
+                return f"the time of {key} is not a finite number ({as_of!r})"
+        for name in ("rao", "transfers"):
+            amount = line.get(name)
+            if amount is not None and (type(amount) is not int or amount < 0):
+                return f"the {name} of {key} is not a whole number, zero or more ({amount!r})"
         for name in ("paid_batches", "announced_batches"):
             if line.get(name) is not None and not isinstance(line[name], list):
                 return f"the {name} of {key} are not a list ({type(line[name]).__name__})"
+        for paid in line.get("paid_batches") or []:
+            if not isinstance(paid, str) or not paid.strip():
+                return f"the paid_batches of {key} hold what is not the hash of an extrinsic ({paid!r})"
     return None
+
+
+class NotAnIndex(ReceiptError):
+    """The bucket's index does not read as the index of published receipts. ``problem``: why, as
+    ``index_problem`` says it."""
+
+    def __init__(self, problem: str):
+        super().__init__(f"{INDEX_KEY} does not read as the index of published receipts: {problem}")
+        self.problem = problem
+
+
+def sound_index(body: bytes) -> dict:
+    """What the bytes of the bucket's index hold, when they read as the index of published receipts
+    (``index_problem``); ``NotAnIndex`` when they are not JSON, are JSON Python does not read, or do not.
+    Every read of the index goes through here, a publication's own included: what does not read as the
+    index proves nothing, no batch paid, no transfer made, no announcement listed, and nothing is merged
+    into it."""
+    try:
+        index = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        problem = "it is not JSON"
+    except (ValueError, RecursionError):
+        problem = "it is JSON that is not read here: a whole number too long, or values nested too deep"
+    else:
+        problem = index_problem(index)
+    if problem is not None:
+        raise NotAnIndex(problem)
+    return index
 
 
 async def read_index(*, bucket: str | None = None, **client_kwargs) -> dict:
     """The bucket's index of published receipts (no receipt when there is no
-    index yet). Read-only."""
+    index yet). Read-only. ``NotAnIndex`` when the object there does not read
+    as the index (``sound_index``): its readers below, and their callers,
+    take nothing from it."""
     from botocore.exceptions import ClientError
 
     from reliquary.infrastructure import storage
@@ -196,11 +247,12 @@ async def read_index(*, bucket: str | None = None, **client_kwargs) -> dict:
     async with storage.get_s3_client(**client_kwargs) as client:
         try:
             response = await client.get_object(Bucket=bucket, Key=INDEX_KEY)
-            return json.loads(await response["Body"].read())
+            body = await response["Body"].read()
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code", "") not in _ABSENT:
                 raise
             return {"receipts": []}
+    return sound_index(body)
 
 
 async def published_batches(*, bucket: str | None = None, **client_kwargs) -> set[str]:
@@ -439,13 +491,17 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
         return head, standing, None
 
     async def read_current(client) -> tuple[dict | None, str | None]:
+        """(the index now in the bucket, its ETag), or (None, None) when there is none yet. ``NotAnIndex``
+        when what is there does not read as the index: no line is merged into it and no proof is taken
+        from it, at whichever point of the call it was read."""
         try:
             response = await client.get_object(Bucket=bucket, Key=INDEX_KEY)
-            return json.loads(await response["Body"].read()), response.get("ETag")
+            body, etag = await response["Body"].read(), response.get("ETag")
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code", "") not in _ABSENT:
                 raise
             return None, None
+        return sound_index(body), etag
 
     async with storage.get_s3_client(**client_kwargs) as client:
         listed = index_announcements((await read_current(client))[0] or {})
@@ -583,8 +639,9 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
     return results
 
 
-__all__ = ["INDEX_KEY", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "StandingView", "announced_batches",
+__all__ = ["INDEX_KEY", "NotAnIndex", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "StandingView",
+           "announced_batches",
            "index_announcements", "index_entry", "index_problem", "late_announcements", "listed_in_time",
            "local_paid_hashes", "merge_index", "paid_hashes", "prove_index", "proven", "publish",
            "published_announcements", "published_batches", "published_transfers", "read_index", "receipt_batches",
-           "receipt_key", "shown_calls", "unproven"]
+           "receipt_key", "shown_calls", "sound_index", "unproven"]

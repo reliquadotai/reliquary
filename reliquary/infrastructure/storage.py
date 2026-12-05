@@ -117,11 +117,13 @@ def r2_identity(access_key_id: str | None = None, secret_access_key: str | None 
     One identity is a key, its secret and, for temporary credentials (issued for a time and for a scope: a
     prefix, a set of actions), their session token. It is handed in whole, or it is the environment's
     (``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_SESSION_TOKEN``) whole. Nothing crosses from one
-    to the other: the environment is read only when nothing is handed in.
+    to the other: the environment is read only when nothing is handed in, which is the three arguments left
+    at None. One argument that is not None, whatever it holds, makes the identity the one handed in.
 
-    Whichever it is, a part of an identity is refused before a client is built: a key without its secret, a
-    secret without its key, a token without both. A value that is empty or only spaces is not there. The
-    refusal names the variables, never what they hold.
+    A value that is empty or only spaces is not there, handed in or in the environment. Whichever it is, a
+    part of an identity is refused before a client is built: a key without its secret, a secret without its
+    key, a token without both. So is an identity handed in that holds nothing: its caller meant one, and the
+    environment's does not stand in for it. The refusal names the variables, never what they hold.
 
     No token (none handed in with the pair, or the environment's variable unset or empty): the key and the
     secret alone, as before tokens were read. An environment that names no identity at all gives an empty
@@ -130,24 +132,30 @@ def r2_identity(access_key_id: str | None = None, secret_access_key: str | None 
     Nothing here tries other credentials when R2 refuses these, an expired token included: one client is
     built with one identity, and the caller's request fails with R2's answer.
     """
-    token = (session_token or "").strip()
-    if access_key_id or secret_access_key or token:
-        key, secret = access_key_id or "", secret_access_key or ""
-        halved = ("a key and its secret are handed in together: nothing of an identity that is handed in is "
-                  "taken from the environment")
-        alone = ("a session token goes with the key and the secret it was issued with: hand in all three, or "
-                 "none (the environment's)")
-    else:
-        key, secret = os.getenv(KEY_VARIABLES[0]) or "", os.getenv(KEY_VARIABLES[1]) or ""
-        token = (os.getenv(SESSION_TOKEN_VARIABLE) or "").strip()
+    handed = (access_key_id, secret_access_key, session_token)
+    if all(value is None for value in handed):
+        key, secret, token = (os.getenv(name) for name in (*KEY_VARIABLES, SESSION_TOKEN_VARIABLE))
+        nothing = None
         halved = (f"{KEY_VARIABLES[0]} and {KEY_VARIABLES[1]} are set together: the environment holds one "
                   "without the other")
         alone = (f"{SESSION_TOKEN_VARIABLE} is set without {KEY_VARIABLES[0]} and {KEY_VARIABLES[1]}: a session "
                  "token goes with the key and the secret it was issued with")
-    has_key, has_secret = bool(key.strip()), bool(secret.strip())
-    if has_key != has_secret:
+    else:
+        key, secret, token = handed
+        nothing = ("an identity that is handed in holds a key and its secret, and this one holds nothing (a value "
+                   "that is empty or only spaces is not there): the environment's is used only when no identity "
+                   "is handed in at all")
+        halved = ("a key and its secret are handed in together: nothing of an identity that is handed in is "
+                  "taken from the environment")
+        alone = ("a session token goes with the key and the secret it was issued with: hand in all three, or "
+                 "none (the environment's)")
+    key, secret = (value if value and value.strip() else "" for value in (key, secret))
+    token = (token or "").strip()
+    if nothing and not (key or secret or token):
+        raise ValueError(nothing)
+    if bool(key) != bool(secret):
         raise ValueError(halved)
-    if token and not has_key:
+    if token and not key:
         raise ValueError(alone)
     identity = {"aws_access_key_id": key, "aws_secret_access_key": secret}
     if token:
