@@ -1398,6 +1398,46 @@ def test_a_receipt_whose_announcement_did_not_land_is_not_compared_and_says_noth
     assert not [a for a in result.alerts if refused_key in a], result.alerts
 
 
+def _expired(batch, announcement):
+    """The batch as the pass's receipt lists it once the watch, judged a last time just before the signature is asked
+    for, refuses: reserved, never signed, released ``expired`` with its transfers, no inclusion, and no block for an
+    announcement that was never made (the pass's ``_batch_receipt(journal.batch(id), BATCH_EXPIRED, None, detail)``).
+    """
+    return {"batch_id": batch["batch_id"], "kind": batch.get("kind") or po.KIND_TRANSFERS, "burn_rao": None,
+            "state": po.BATCH_EXPIRED, "nonce": None, "payer": None, "stage": None, "extrinsic_hash": None,
+            "era_block": None, "era_period": None, "block_number": None, "block_hash": None, "fee_tao_rao": None,
+            "events": None, "announcement": announcement, "transfers": copy.deepcopy(batch["transfers"]),
+            "detail": "never signed: the watch's proof expired after the batch was reserved, before its signature "
+                      "was asked for (the announcement watch's last observation is too old)"}
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("section", ["batches", "unreported"])
+@pytest.mark.parametrize("announcement", ["none", "its hash, no block"])
+def test_a_batch_released_before_its_signature_says_nothing_and_its_obligations_stay_owed(payer_journal, announcement,
+                                                                                         section, late):
+    # The pass judges the watch a last time just before it asks for the batch's signature. Refused, the batch was
+    # reserved and is released ``expired``: never signed, nothing announced. Its receipt, in this pass's batches or
+    # reported by a later pass, is legitimate: no receipt problem, no announcement compared or unknown, the batch
+    # neither published nor paid. Its obligations stay owed, said owed and in no batch once they are late.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts = copy.deepcopy(case.receipts)
+    (batch,) = receipts[key]["batches"]
+    hashed = {**batch["announcement"], "announced_block": None, "executable_from_block": None, "gone_block": None,
+              "extrinsics": []}
+    receipts[key]["batches"] = []
+    receipts[key][section] = [_expired(batch, None if announcement == "none" else hashed)]
+    case.chain.announcements, case.chain.head = [], case.chain.head + w.GRACE_BLOCKS
+    result = case.watch(receipts=receipts, **({"late_seconds": 0} if late else {}))
+    assert result.verdict() == "allowed", result.alerts
+    if not late:
+        assert result.alerts == []
+        return
+    assert all(a.startswith("owed and in no batch") for a in result.alerts), result.alerts
+    assert all(any(oid in a for a in result.alerts) for oid in case.ids), result.alerts
+
+
 @pytest.mark.parametrize("after", STATES)
 @pytest.mark.parametrize("section", ["batches", "announced"])
 def test_one_receipt_that_says_two_things_of_one_announcement_blocks(payer_journal, after, section):
