@@ -143,7 +143,7 @@ def _spent_standing(clock):
     from reliquary.corpus.miner_standing import Standing
 
     standing = Standing(None, clock=clock)
-    standing.take_free_abandon("hotkey:A", clock.now)
+    standing.take_free_abandon("hotkey:A", clock.now - 1)       # an earlier claim's
     return standing
 
 

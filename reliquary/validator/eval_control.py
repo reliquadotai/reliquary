@@ -2621,9 +2621,11 @@ def _contract_residual(w, entry, job_id: str):
 def wire_order_judge(w, *, records, job_store, remote, params, miner_states, beacon, round_at,
                      settle_archives=None, operator_of=None, arrivals_covered=None, threads=None,
                      settle_executor=None, retry_reopens: bool = False,
-                     restores_scored: bool = False) -> None:
+                     restores_scored: bool = False, writes_closing: bool = True) -> None:
     """One order's miner book, settler and auditor on ``w`` (``entry``, ``cap``, ``job``, ``tokenizer``,
-    ``proof``, ``vocab_size``, ``stats``, and ``grader`` for an episode order), in whichever process judges it."""
+    ``proof``, ``vocab_size``, ``stats``, and ``grader`` for an episode order), in whichever process judges it.
+    ``writes_closing`` False (the judge process): its settler has no residual, and the control process alone
+    writes a contract order's closing."""
     from reliquary.eval.prompt_source import is_eval_source
     from reliquary.infrastructure.corpus_closing_store import R2ClosingStore
     from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
@@ -2667,7 +2669,7 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         operator_of=operator_of, emission=entry.params.get(cp.MAX_PRICE_EMISSION_PARAM),
         outstanding=_contract_outstanding(w, entry, str(job.job_id), operator_of),
         base=_is_base_entry(entry),
-        residual=_contract_residual(w, entry, str(job.job_id)),
+        residual=_contract_residual(w, entry, str(job.job_id)) if writes_closing else None,
         closings=R2ClosingStore(guard=settle_archives),
         # The stake guarantee past a parked record's give-up, and its late verdict paid within the cap.
         hold=lambda verdicts, period_of: w.auditor.settle_hold(verdicts, period_of),

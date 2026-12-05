@@ -290,10 +290,13 @@ class Standing:
         return sum(row[2] for row in self._read()["reserved"].values() if len(row) > 3 and row[3] == hotkey)
 
     def take_free_abandon(self, op: str, at: float) -> bool:
-        """True, and ``at`` recorded, when ``op`` has no waived abandon in the ``FREE_ABANDON_SECONDS`` before ``at``."""
+        """True, and ``at`` recorded, when ``op`` has no waived abandon in the ``FREE_ABANDON_SECONDS`` before ``at``.
+        True again for the ``at`` already recorded: the same claim resolved again is the abandon waived."""
         with self._write() as data:
             book = data.setdefault("free_abandons", {})
             recent = [float(t) for t in book.get(op, []) if at - float(t) < FREE_ABANDON_SECONDS]
+            if float(at) in recent:
+                return True
             if recent:
                 book[op] = recent
                 return False

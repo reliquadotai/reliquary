@@ -195,7 +195,7 @@ class OrderJudgeHost:
                 operator_of=self._operator_of if self._coldkeys is not None else None,
                 arrivals_covered=self.feed.covered, threads=self.threads,
                 settle_executor=getattr(self.threads, "codec", None), retry_reopens=True,
-                restores_scored=True)
+                restores_scored=True, writes_closing=False)
             for name, value in self._auditor_kwargs.items():
                 setattr(w.auditor, name, value)
             # Before its listing: what the front accepts from now on reaches it by the feed.

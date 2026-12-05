@@ -101,3 +101,12 @@ def test_take_free_abandon_window_and_pruning():
     assert s.take_free_abandon("X", 1000.0 + FREE_ABANDON_SECONDS - 1) is False
     assert s.take_free_abandon("X", 1000.0 + FREE_ABANDON_SECONDS) is True
     assert s._data["free_abandons"]["X"] == [1000.0 + FREE_ABANDON_SECONDS]
+
+
+def test_take_free_abandon_again_for_the_same_claim_is_still_free():
+    # A claim resolved again (its save failed) is the abandon already waived, not a second one.
+    s = Standing(None)
+    assert s.take_free_abandon("X", 1000.0) is True
+    assert s.take_free_abandon("X", 1000.0) is True
+    assert s.take_free_abandon("X", 1001.0) is False
+    assert s._data["free_abandons"]["X"] == [1000.0]
