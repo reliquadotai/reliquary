@@ -397,8 +397,13 @@ class Validator:
         boot check of the served envs; the settled windows' uses), their routes on the server's app too and their
         background jobs running. ``yield_path``: the ledger's file (default ``rl-yield.sqlite3``; None: none)."""
         self.rt, self.opened, self.production, self.jobs = rt, time.time(), production, []
+        # Outside production nothing reads the machine directory again after `start`: on a loaded runner the window
+        # outlasted its 120-second age, and every session close was refused `directory_unavailable` until the test
+        # timed out (signed-sandbox-cpu, 2026-12-04). The production variant keeps the real age: its background jobs
+        # read the directory again.
+        aged = {} if production else {"directory_max_age_s": 3600.0}
         config = SandboxValidatorConfig(key_file=tmp_path / "unused", key_id=gateway.validator.key_id,
-                                        retired_keys={})
+                                        retired_keys={}, **aged)
         model, tokenizer = Checkpoint(), Tokenizer()        # the validator's own copy of the checkpoint
         from reliquary.shared.modeling import resolve_eos_token_ids
 
