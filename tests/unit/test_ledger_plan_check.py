@@ -745,12 +745,16 @@ def test_an_obligation_two_executions_paid_is_an_alert(payer_journal):
 
 # --- what an execution says it paid, against the plan ------------------------------------------------------------
 
-def _synthetic(case, transfers, *, announced="executed", on_chain="consumed", early=False, batch_id="synthetic"):
+def _synthetic(case, transfers, *, announced="executed", on_chain="consumed", early=False, batch_id="synthetic",
+               consumed=None):
     """A batch the payer announced in block B and executed a day later in block N, shown paid by a receipt of its
     own. Its execution on the chain is the real one of its transfers (the call recomposed from them, one
     StakeTransferred each, its proxied call run), whatever obligations they name. ``announced``: the hash its
     receipt names ("executed": the executed call's, None: no announcement); ``on_chain``: the announcement the
-    chain shows standing at the end of block N - 1; ``early``: B is block 5, long before anything was due."""
+    chain shows standing at the end of block N - 1 ("older copy": one of the same call 50 blocks before B, which
+    the execution consumed instead of B's; "two copies": that one and B's, both consumed); ``early``: B is block
+    5, long before anything was due; ``consumed``: the blocks of the announcements its receipt says the execution
+    consumed (``consumed_blocks``), when it names them."""
     pairs = _pairs(transfers)
     announced_in = 5 if early else case.chain.head
     block = announced_in + DAY
@@ -772,6 +776,8 @@ def _synthetic(case, transfers, *, announced="executed", on_chain="consumed", ea
         "too recent": ([{**standing, "height": block - DAY + 1}], []),
         "elsewhere": ([{**standing, "height": announced_in - 1}], []),
         "still standing": ([standing], [standing]),
+        "older copy": ([{**standing, "height": announced_in - 50}], []),
+        "two copies": ([{**standing, "height": announced_in - 50}, standing], []),
     }[on_chain]
     if on_chain == "too recent":
         named = block - DAY + 1
@@ -781,6 +787,10 @@ def _synthetic(case, transfers, *, announced="executed", on_chain="consumed", ea
     if announced is not None:
         batch["announcement"] = {"call_hash": executed if announced == "executed" else announced,
                                  "announced_block": named}
+        if consumed is not None:
+            batch["announcement"]["consumed_blocks"] = [b if isinstance(b, (bool, str)) or b is None else
+                                                        announced_in + b for b in consumed] \
+                if isinstance(consumed, list) else consumed
     return {**case.receipts, f"{PUBLIC_PREFIX}transfers/2026-11-28/{batch_id}.json": _receipt_of(batches=[batch])}
 
 
@@ -903,6 +913,74 @@ def test_an_execution_whose_consumed_announcement_the_chain_does_not_show_settle
         assert "(announced in: none)" in alert
     if on_chain == "too recent":
         assert "(announced in: block " in alert
+
+
+@pytest.mark.parametrize("on_chain, consumed, said", [
+    # Settled on an execution of an older copy, read on the chain: the receipt keeps the journal's own block and names
+    # apart the one the execution consumed (offsets from the journal's block).
+    ("older copy", [-50], None),
+    ("two copies", [-50, 0], None),
+    ("two copies", [0, -50], None),
+    # The current reading for a receipt that names no consumed block: the journal's own block must be among them.
+    ("older copy", None, "its receipt says the batch was announced in block <B>, the announcement it consumed stood "
+                         "from block <B-50>"),
+    ("two copies", None, None),
+    # Named, they must be exactly those the chain shows consumed.
+    ("older copy", [0], "its receipt says its execution consumed the announcement(s) of block(s) <B>, the chain shows "
+                        "it consumed those of block(s) <B-50>"),
+    ("older copy", [-50, 0], "its receipt says its execution consumed the announcement(s) of block(s) <B-50>, <B>, "
+                             "the chain shows it consumed those of block(s) <B-50>"),
+    ("two copies", [-50], "its receipt says its execution consumed the announcement(s) of block(s) <B-50>, the chain "
+                          "shows it consumed those of block(s) <B-50>, <B>"),
+    ("consumed", [-50], "its receipt says its execution consumed the announcement(s) of block(s) <B-50>, the chain "
+                        "shows it consumed those of block(s) <B>"),
+    # And read as blocks.
+    ("older copy", [], "its receipt names the announcements its execution consumed as [], not one block or more"),
+    ("older copy", "<B-50>", "names the announcements its execution consumed as '<B-50>', not one block or more"),
+    ("older copy", [True], "names the announcements its execution consumed as [True], not one block or more"),
+    ("older copy", [None], "names the announcements its execution consumed as [None], not one block or more"),
+])
+def test_an_execution_is_attached_to_the_announcements_its_receipt_says_it_consumed(payer_journal, on_chain, consumed,
+                                                                                   said):
+    case = Case(payer_journal)
+    mine, _ = case.transfers
+    b = case.chain.head
+    if consumed == "<B-50>":
+        consumed = str(b - 50)
+    receipts = _synthetic(case, [mine], on_chain=on_chain, consumed=consumed)
+    # The older copy is read as made when the journal's was, once its obligations were due: what is judged here is
+    # which announcement the execution consumed (when it was due is the test below).
+    clock = case.chain.block_time
+
+    async def block_time(block):
+        return await clock(b if block == b - 50 else block)
+    case.chain.block_time = block_time
+    plan = case.plan(receipts=receipts)
+    if said is None:
+        assert plan.alerts == [] and set(plan.paid) == set(mine["obligation_ids"]), plan.alerts
+        return
+    said = said.replace("<B-50>", str(b - 50)).replace("<B>", str(b))
+    assert plan.paid == {}
+    assert "the chain does not bear it out" in _one(plan.alerts, said)
+
+
+def test_an_execution_of_an_older_copy_is_judged_due_at_the_oldest_announcement_it_consumed(payer_journal):
+    # Two copies consumed by one execution: when its obligations were due is judged at the older one's block, read on
+    # the chain, whatever block the receipt gives the journal's own.
+    case = Case(payer_journal)
+    mine, _ = case.transfers
+    b = case.chain.head
+    receipts = _synthetic(case, [mine], on_chain="two copies", consumed=[-50, 0])
+    due = max(o.due_at for o in case.obligations if o.obligation_id in mine["obligation_ids"])
+    clock = case.chain.block_time
+
+    async def block_time(block):
+        return due - 3600 if block == b - 50 else await clock(block)
+    case.chain.block_time = block_time
+    plan = case.plan(receipts=receipts)
+    assert plan.paid == {}
+    alert = _one(plan.alerts, "the plan does not bear out what it says it paid")
+    assert "before it is due" in alert and f"announced in block {b - 50} at" in alert
 
 
 @pytest.mark.parametrize("proxies, on_chain, said", [
@@ -1369,17 +1447,26 @@ def test_a_receipt_that_says_its_announcement_landed_must_place_it_at_a_whole_bl
         assert copy_key in _one(result.alerts, said)
 
 
-@pytest.mark.parametrize("signal", ["state", "gone block", "executable from", "landed extrinsic", "announced"])
+# Every state a pass writes only of a batch whose announcement landed: standing, being executed or removed, removed,
+# removed beside a copy the journal did not make included, kept after an execution failed, refused or never sent, or
+# paid.
+LANDED = [po.BATCH_ANNOUNCED, po.BATCH_SUBMITTED, po.BATCH_WITHDRAWING, po.BATCH_WITHDRAWN, po.BATCH_SUSPENDED,
+          po.BATCH_FAILED, po.BATCH_REFUSED, po.BATCH_UNSENT, po.BATCH_FINALIZED, po.BATCH_MISMATCH]
+
+
+@pytest.mark.parametrize("signal", [*(f"state {state}" for state in LANDED), "gone block", "executable from",
+                                    "landed extrinsic", "announced"])
 def test_an_entry_that_says_its_announcement_landed_must_name_its_block(payer_journal, signal):
-    # Each way a receipt says an announcement landed, alone, with no block named: a receipt problem.
+    # Each way a receipt says an announcement landed, alone, with no block named: a receipt problem. A batch suspended
+    # beside a copy the journal did not make was announced: it is not one whose announcement never landed.
     case = Case(payer_journal)
     (key,) = case.receipts
     copied = copy.deepcopy(case.receipts[key])
     copied["as_of"] += 60
     (batch,) = copied["batches"]
     announcement = _not_landed(batch)["announcement"]
-    if signal == "state":
-        batch["state"] = po.BATCH_ANNOUNCED
+    if signal.startswith("state "):
+        batch["state"] = signal.removeprefix("state ")
     elif signal == "gone block":
         announcement["gone_block"] = case.head
     elif signal == "executable from":
@@ -1622,6 +1709,13 @@ MALFORMED = {
     "block zero": _placed_at(lambda head: 0),
     "a block past the head": _placed_at(lambda head: head + 1),
     "a short call hash": _batch(lambda b: b["announcement"].update(call_hash="0x12")),
+    # The blocks of the announcements an execution consumed, when a receipt names them.
+    "consumed blocks a text": _batch(lambda b: b["announcement"].update(consumed_blocks="12")),
+    "consumed blocks empty": _batch(lambda b: b["announcement"].update(consumed_blocks=[])),
+    "a consumed block a boolean": _batch(lambda b: b["announcement"].update(consumed_blocks=[True])),
+    "a consumed block zero": _batch(lambda b: b["announcement"].update(consumed_blocks=[0])),
+    "a consumed block past the head": lambda r, head: _batch(
+        lambda b: b["announcement"].update(consumed_blocks=[head + 1]))(r, head),
     "the receipt a list": lambda r, head: [r],
     "the receipt a text": lambda r, head: "receipt",
     "batches a text": lambda r, head: {**r, "batches": "batches"},
@@ -1667,6 +1761,11 @@ SAID = {
     "block zero": "block is 0, not a whole number from 1",
     "a block past the head": "not a whole number from 1 to the finalized head",
     "a short call hash": "call hash is '0x12'",
+    "consumed blocks a text": "its announcement's consumed blocks are '12', not a list of one whole number or more",
+    "consumed blocks empty": "its announcement's consumed blocks are [], not a list of one whole number or more",
+    "a consumed block a boolean": "its announcement's consumed blocks are [True], not a list",
+    "a consumed block zero": "its announcement's consumed blocks are [0], not a list",
+    "a consumed block past the head": "not a list of one whole number or more from 1 to the finalized head",
     "the receipt a list": "it is a list, not a receipt object",
     "the receipt a text": "it is a str, not a receipt object",
     "batches a text": "its batches are a str, not a list",
@@ -1932,6 +2031,37 @@ def test_the_watch_knows_every_state_a_pass_writes_of_a_batch():
     # A state the pass writes that the watch does not know would make each of its receipts a receipt problem.
     written = {value for name, value in vars(po).items() if name.startswith("BATCH_") and isinstance(value, str)}
     assert set(w.BATCH_STATES) == written
+
+
+def test_a_receipt_that_lists_a_suspended_batch_is_read_as_the_pass_wrote_it(payer_journal, monkeypatch):
+    # A batch whose call stood announced twice: the next pass removes every copy and, none standing at a finalized
+    # block, suspends the batch (``payout``). It pays nothing, and its obligations wait on a person. Its receipt is a
+    # pass's own: the watch reads it, says nothing of its form, and the pass may announce.
+    case = Case(payer_journal)
+    due = [o for o in case.obligations if o.task_id in case.collector]
+    case.chain.head += 50
+    case.chain.announcements.append({"real": COLLECTOR, "call_hash": case.standing["call_hash"],
+                                     "height": case.chain.head})
+    removed = _delay_pass(due, payer_journal, case.chain, collector=case.collector)
+    (entry,) = removed["batches"]
+    assert entry["state"] == po.BATCH_SUSPENDED and case.chain.announcements == []
+    key = f"{PUBLIC_PREFIX}transfers/{removed['pass_day']}/suspended.json"
+    receipts = {**case.receipts, key: json.loads(json.dumps(removed))}
+    result = case.watch(receipts=receipts, late_seconds=10**9)
+    assert result.code == w.EXIT_OK and result.alerts == [] and result.unread == [], result.alerts
+    assert result.verdict() == "allowed"
+    # No batch pays its obligations: once late they are said owed, as any debt no batch covers. That stops no
+    # announcement, and nothing is said of the receipt.
+    late = case.watch(receipts=receipts, late_seconds=0)
+    assert late.verdict() == "allowed" and late.unread == []
+    assert len(late.alerts) == 2 and all(a.startswith("owed and in no batch") for a in late.alerts), late.alerts
+    assert all(any(oid in a for a in late.alerts) for oid in case.ids)
+    # A watch that did not know the state would take the entry out of every receipt that lists it, and stop every
+    # announcement on it for as long as the receipt is published.
+    monkeypatch.setattr(w, "BATCH_STATES", w.BATCH_STATES - {po.BATCH_SUSPENDED})
+    unknown = case.watch(receipts=receipts, late_seconds=10**9)
+    assert unknown.verdict() == "blocked (receipts)"
+    _one(unknown.alerts, f"batches entry 1 (batch {entry['batch_id']}): its state is 'suspended', not one a pass writes")
 
 
 def test_a_receipt_with_no_burn_totals_and_a_line_with_no_announcements_are_read(payer_journal):

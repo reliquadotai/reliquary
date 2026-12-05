@@ -1,13 +1,16 @@
 """The payer's chain adapter refuses what it cannot trust: a block number the
-node has no hash for, a storage read that decodes as the empty default (what a
-node's JSON-RPC error becomes), a block that cannot be fetched, a zero time;
-and an extrinsic's outcome is read from its events, never assumed."""
+node has no hash for, a storage read the node answers with an error (which the
+SDK's query decodes as the empty default), a value that decodes as that default
+where it cannot be one, a block that cannot be fetched, a zero time; and an
+extrinsic's outcome is read from its events, never assumed."""
 
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
 import hashlib
+import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -20,39 +23,116 @@ COLLECTOR_PUBLIC = "0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a5
 PAYER = "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
 
 
+# What each storage item reads as when the node says it is not set, as the runtime defines it.
+DEFAULTS = {"Account": {"nonce": 0, "consumers": 0, "providers": 0, "sufficients": 0, "data": {}},
+            "Proxies": ([], 0), "Announcements": ([], 0), "SubnetOwner": pc.ZERO_ACCOUNT,
+            "SubnetOwnerHotkey": pc.ZERO_ACCOUNT}
+DISCARDED = "Client error: UnknownBlock: State already discarded for 0x" + "ee" * 32
+# The fewest zero bytes the runtime decodes as an empty ``(Vec<_>, Balance)``: no proxy, no announcement (a compact
+# length of zero, then a u64 deposit of zero; read with the runtime of Finney's finalized head, 2026-12-05).
+EMPTY_BYTES = 9
+
+
+class _Undecodable(Exception):
+    """What the runtime's decoder raises for bytes it cannot decode: not a ``ValueError``."""
+
+
+class _Item:
+    """A storage item as the runtime's metadata describes it: its value's type, its modifier, its default."""
+
+    def __init__(self, function, modifier="Default"):
+        self.function = function
+        self.value = {"modifier": modifier}
+        self.value_object = {"default": SimpleNamespace(value_object=b"default:" + function.encode())}
+
+    def get_value_type_string(self):
+        return f"Value<{self.function}>"
+
+
 class _Substrate:
+    """A node read as the SDK reads it. Its storage is read with ``state_getStorage`` and decoded by the
+    runtime's types; ``errors``: the items whose read the node answers with an error, ``unset``: the ones it
+    says are not set. The SDK's ``query``, which decodes an error as the item's default, is never used."""
+
     def __init__(self, *, hashes=None, account=None, owner=COLLECTOR, owner_hotkey=None, blocks=None, events=(),
-                 proxies=([], 0), announcements=([], 0)):
+                 proxies=([], 0), announcements=([], 0), errors=(), unset=(), items=None, optional=()):
         self.hashes, self.proxies, self.asked = ({} if hashes is None else hashes), proxies, []
         self.announcements = announcements
         self.account = {"nonce": 7, "consumers": 0, "providers": 1, "sufficients": 0, "data": {}} \
             if account is None else account
         self.owner, self.owner_hotkey, self.blocks, self.events = owner, owner_hotkey, blocks or {}, events
-        self.queries = []
+        self.errors, self.unset, self.items = set(errors), set(unset), items
+        # The items the runtime keeps as optional: with no default of their own.
+        self.optional = set(optional)
+        self.queries, self.answered = [], []
+        # What the node answers for its finalized head.
+        self.head = "0x" + "ab" * 32
 
     async def get_block_hash(self, number):
         return self.hashes.get(number, f"0x{number:064x}")
 
     async def get_chain_finalised_head(self):
-        return "0xhead"
+        return self.head
 
     async def get_block_number(self, block_hash):
-        return 100
+        # Given no hash, a node answers for its best block.
+        return 102 if block_hash is None else 100
 
     async def query(self, module, storage, params, block_hash=None):
-        self.queries.append((module, storage, block_hash))
-        self.asked.append((storage, list(params)))
+        raise AssertionError(f"{module}.{storage} was read with the SDK's query, which decodes an error as a default")
+
+    def _value(self, storage):
         if storage == "Proxies":
-            return SimpleNamespace(value=self.proxies)
+            return self.proxies
         if storage == "Announcements":
-            return SimpleNamespace(value=self.announcements)
+            return self.announcements
         if storage == "Account":
-            return SimpleNamespace(value=self.account)
+            return self.account
         if storage == "SubnetOwner":
-            return SimpleNamespace(value=self.owner)
+            return self.owner
         if storage == "SubnetOwnerHotkey":
-            return SimpleNamespace(value=self.owner_hotkey or pc.ZERO_ACCOUNT)
+            return self.owner_hotkey or pc.ZERO_ACCOUNT
         raise AssertionError(storage)
+
+    async def init_runtime(self, block_hash=None):
+        items, optional = self.items, self.optional
+
+        def pallet(module):
+            def function(name):
+                modifier = "Optional" if name in optional else "Default"
+                return _Item(name, modifier) if items is None or name in items else None
+            return SimpleNamespace(get_storage_function=function)
+
+        return SimpleNamespace(block_hash=block_hash, metadata=SimpleNamespace(get_metadata_pallet=pallet))
+
+    async def create_storage_key(self, module, function, params, block_hash=None):
+        key = json.dumps([module, function, params])
+        return SimpleNamespace(to_hex=lambda: key)
+
+    async def rpc_request(self, method, params):
+        assert method == "state_getStorage", method
+        (module, storage, args), block_hash = json.loads(params[0]), params[1]
+        self.queries.append((module, storage, block_hash))
+        self.asked.append((storage, list(args)))
+        if storage in self.errors:
+            from async_substrate_interface.errors import SubstrateRequestException
+
+            raise SubstrateRequestException(DISCARDED)
+        if storage in self.unset:
+            return {"jsonrpc": "2.0", "result": None}
+        self.answered.append(self._value(storage))
+        return {"jsonrpc": "2.0", "result": "0x" + (len(self.answered) - 1).to_bytes(4, "big").hex()}
+
+    async def decode_scale(self, type_string, data, runtime=None):
+        assert runtime is not None and type_string.startswith("Value<")
+        if data.startswith(b"default:"):
+            assert type_string == f"Value<{data[8:].decode()}>"
+            return SimpleNamespace(value=DEFAULTS[data[8:].decode()])
+        if type_string in ("Value<Proxies>", "Value<Announcements>") and data == bytes(EMPTY_BYTES):
+            return SimpleNamespace(value=([], 0))
+        if len(data) != 4 or int.from_bytes(data, "big") >= len(self.answered):
+            raise _Undecodable(f"{data!r} does not decode as {type_string}")
+        return SimpleNamespace(value=self.answered[int.from_bytes(data, "big")])
 
     async def get_block(self, block_number=None):
         return self.blocks.get(block_number)
@@ -244,6 +324,8 @@ def test_the_per_extrinsic_weight_limit_is_read_from_the_runtime():
     ("Immediately Dropped", True),
     ("Transaction Already Imported", False),      # in the pool: its fate is the chain's to tell
     ("Transaction is temporarily banned", False),
+    # A rate limit on a submission is the submission's fate, judged as any other: not a read to ask again.
+    ("Historical work rate limit exceeded", False),
 ])
 def test_a_submission_the_pool_refuses_raises_pool_rejected(message, refused):
     from async_substrate_interface.errors import SubstrateRequestException
@@ -409,6 +491,147 @@ def test_no_announcement_at_all_is_not_trusted_from_a_node_whose_account_read_is
 def test_announcements_that_do_not_read_as_such_are_refused(stored):
     with pytest.raises(po.ChainReadError):
         asyncio.run(_payer_chain(_Substrate(announcements=stored)).payer_announcements(42))
+
+
+# -- a node's error is never read as the storage's default ---------------------------------------------------------
+
+
+READS = {
+    "Account": lambda chain: chain.payer_nonce(42),
+    "Proxies": lambda chain: chain.collector_proxies(42),
+    "Announcements": lambda chain: chain.payer_announcements(42),
+    "SubnetOwner": lambda chain: chain.subnet_owner(42),
+    "SubnetOwnerHotkey": lambda chain: chain.subnet_owner(42),
+}
+
+
+@pytest.mark.parametrize("item", sorted(READS))
+def test_a_storage_read_the_node_answers_with_an_error_is_refused_not_read_as_its_default(item):
+    """A node that pruned a block's state answers its storage reads with an error, which the SDK's ``query``
+    decodes as the item's empty default: no announcement, no proxy. Each read here raises instead."""
+    substrate = _Substrate(errors={item})
+    with pytest.raises(po.ChainReadError) as refused:
+        asyncio.run(READS[item](_payer_chain(substrate)))
+    module = {"Account": "System", "Proxies": "Proxy", "Announcements": "Proxy"}.get(item, "SubtensorModule")
+    assert str(refused.value) == (f"{module}.{item} could not be read at block 42: the node answered an error "
+                                  f"({DISCARDED})")
+    assert substrate.asked[-1][0] == item
+
+
+def test_the_payers_account_read_at_a_block_does_not_vouch_for_its_announcements_read_there():
+    """The account's read succeeds, the announcements' read at the same block fails: the announcements are
+    not taken as none."""
+    substrate = _Substrate(errors={"Announcements"},
+                           announcements=([{"real": COLLECTOR, "call_hash": CALL_HASH, "height": 40}], 1))
+    chain = _payer_chain(substrate)
+    assert asyncio.run(chain.payer_nonce(42)) == 7
+    with pytest.raises(po.ChainReadError, match="Proxy.Announcements could not be read at block 42"):
+        asyncio.run(chain.payer_announcements(42))
+    assert substrate.asked == [("Account", [PAYER]), ("Account", [PAYER]), ("Announcements", [PAYER])]
+
+
+@pytest.mark.parametrize("item, read", [
+    ("Announcements", []),
+    ("Proxies", []),
+    ("SubnetOwnerHotkey", (COLLECTOR, None)),
+    ("Account", po.ChainReadError),
+    ("SubnetOwner", po.ChainReadError),
+])
+def test_an_item_the_node_says_is_not_set_reads_as_its_default(item, read):
+    """Only the node's answer that an item is not set reads as its default; where that default cannot be the
+    chain's (an account that pays, a subnet's owner), it is refused as before."""
+    chain = _payer_chain(_Substrate(unset={item}))
+    if read is po.ChainReadError:
+        with pytest.raises(po.ChainReadError):
+            asyncio.run(READS[item](chain))
+    else:
+        assert asyncio.run(READS[item](chain)) == read
+
+
+@pytest.mark.parametrize("item", ["Announcements", "Proxies"])
+def test_an_unset_item_the_runtime_keeps_as_optional_is_nothing_and_is_refused(item):
+    """An item the runtime keeps as optional has no default of its own: unset, it reads as nothing, never as the
+    empty pair a default decodes to, and the reader refuses nothing as no announcement or no proxy."""
+    substrate = _Substrate(unset={item}, optional={item})
+    with pytest.raises(po.ChainReadError, match=r" read None at block 42: not \("):
+        asyncio.run(READS[item](_payer_chain(substrate)))
+
+
+def test_a_storage_read_is_keyed_and_decoded_by_the_runtime_of_its_block():
+    substrate = _Substrate(announcements=([{"real": COLLECTOR, "call_hash": CALL_HASH, "height": 40}], 1))
+    assert asyncio.run(_payer_chain(substrate).payer_announcements(42)) == [
+        {"real": COLLECTOR, "call_hash": CALL_HASH, "height": 40}]
+    assert substrate.queries == [("System", "Account", f"0x{42:064x}"), ("Proxy", "Announcements", f"0x{42:064x}")]
+    # A runtime with no such item, an answer with no result, bytes that are not hex: refused.
+    with pytest.raises(po.ChainReadError, match="has no storage Proxy.Announcements"):
+        asyncio.run(_payer_chain(_Substrate(items={"Account"})).payer_announcements(42))
+
+    class Odd(_Substrate):
+        def __init__(self, answer):
+            super().__init__()
+            self.answer = answer
+
+        async def rpc_request(self, method, params):
+            if json.loads(params[0])[1] == "Account":
+                return await super().rpc_request(method, params)
+            return self.answer
+
+    for answer in ({"jsonrpc": "2.0"}, {"error": {"message": "no"}, "result": None}, None, "0x00",
+                   {"result": "0xzz"}):
+        with pytest.raises(po.ChainReadError):
+            asyncio.run(_payer_chain(Odd(answer)).payer_announcements(42))
+
+
+class _Answering(_Substrate):
+    """A node that answers ``answer`` for one item and reads every other as it is stored."""
+
+    def __init__(self, item, answer, **kwargs):
+        super().__init__(**kwargs)
+        self.item, self.answer = item, answer
+
+    async def rpc_request(self, method, params):
+        if json.loads(params[0])[1] == self.item:
+            self.queries.append(tuple(json.loads(params[0])[:2]) + (params[1],))
+            return self.answer
+        return await super().rpc_request(method, params)
+
+
+@pytest.mark.parametrize("item", sorted(READS))
+def test_a_stored_value_that_is_not_null_or_hex_is_refused(item):
+    """A value is an explicit null or a string of hex with its ``0x`` and whole bytes. Anything else is refused: turned
+    into bytes, a list of nine zeros, the number 9 or twenty zeros without their prefix read as an empty
+    ``(Vec, Balance)``: no announcement standing, no proxy."""
+    for value in ([0] * EMPTY_BYTES, [], EMPTY_BYTES, 0, True, {}, "", "0" * (2 * EMPTY_BYTES + 2), "0x000", "0xzz",
+                  "0x 00", " 0x00", "0X00"):
+        chain = _payer_chain(_Answering(item, {"jsonrpc": "2.0", "id": 1, "result": value}))
+        with pytest.raises(po.ChainReadError, match=rf"^\w+\.{item} could not be read at block 42: the node answered "
+                                                     rf"{re.escape(repr(value))} as its value, not null or hex$"):
+            asyncio.run(READS[item](chain))
+    # Hex the runtime does not decode: its decoder's own error is not a ValueError, and is still refused.
+    chain = _payer_chain(_Answering(item, {"jsonrpc": "2.0", "id": 1, "result": "0xffffffff"}))
+    with pytest.raises(po.ChainReadError, match=rf"^\w+\.{item} at block 42 does not decode as Value<{item}>$"):
+        asyncio.run(READS[item](chain))
+
+
+@pytest.mark.parametrize("item", ["Announcements", "Proxies"])
+def test_a_stored_value_reads_as_the_runtime_decodes_its_bytes(item):
+    """Prefixed hex is decoded as it is: the empty ``(Vec, Balance)`` the runtime reads from nine zero bytes."""
+    chain = _payer_chain(_Answering(item, {"jsonrpc": "2.0", "id": 1, "result": "0x" + "00" * EMPTY_BYTES}))
+    assert asyncio.run(READS[item](chain)) == []
+
+
+@pytest.mark.parametrize("head", [None, "", "0x", "0x12", "0x" + "zz" * 32, "ab" * 32, "0x" + "ab" * 33, 5,
+                                  b"\xab" * 32], ids=lambda head: repr(head)[:12])
+def test_the_finalized_block_is_read_only_from_a_block_hash(head):
+    """Given no hash, a node answers for its best block, which may not be finalized: anything but a block hash for
+    the finalized head is refused, and no block number is read for it."""
+    substrate = _Substrate()
+    chain = _payer_chain(substrate)
+    assert asyncio.run(chain.finalized_block()) == 100
+    substrate.head = head
+    with pytest.raises(po.ChainReadError, match=rf"^the node gave no finalized head: it answered "
+                                                 rf"{re.escape(repr(head))}$"):
+        asyncio.run(chain.finalized_block())
 
 
 def test_a_hash_is_read_from_each_decoded_shape_or_not_at_all():
@@ -693,3 +916,138 @@ def test_a_block_whose_extrinsics_cannot_be_trusted_is_refused_not_searched(monk
     # An extrinsic that holds it and whose events say nothing: found, its outcome unreadable.
     (found,) = search([_encoded(b"\x84 " + needle)])
     assert found["inclusion"].success is None and found["inclusion"].events == ()
+
+
+# -- a block read whole, as a settlement scans it ----------------------------------------------------------------------
+
+
+class _Node(_Substrate):
+    """A node that answers ``chain_getBlock`` and the events of a block."""
+
+    def __init__(self, *, body, events, **kwargs):
+        super().__init__(**kwargs)
+        self.body, self.block_events, self.requests = body, events, []
+
+    async def rpc_request(self, method, params):
+        if method == "state_getStorage":
+            return await super().rpc_request(method, params)
+        self.requests.append((method, list(params)))
+        return self.body
+
+    async def get_events(self, block_hash=None):
+        self.requests.append(("events", block_hash))
+        return self.block_events
+
+
+def _kept(*extrinsics, number="0xa"):
+    """A block as ``chain_getBlock`` answers it: its header, and its extrinsics in hex."""
+    return {"result": {"block": {"header": {"number": number}, "extrinsics": ["0x" + raw.hex() for raw in extrinsics]}}}
+
+
+_TIME, _THEIRS = b"\x0b\x01 the time", b"\x84 signed, then the call"
+_SET = {"phase": "ApplyExtrinsic", "extrinsic_idx": 0,
+        "event": {"module_id": "System", "event_id": "ExtrinsicSuccess", "attributes": {}}}
+_MOVED = {"phase": "ApplyExtrinsic", "extrinsic_idx": 1, "module_id": "SubtensorModule",
+          "event_id": "StakeTransferred", "attributes": (COLLECTOR, PAYER, COLLECTOR_HOT, 81, 81, 5)}
+_BLOCKWIDE = {"phase": "Initialization", "extrinsic_idx": None, "module_id": "SubtensorModule",
+              "event_id": "EpochRan", "attributes": {"netuid": 81}}
+
+
+def test_a_block_is_read_whole_with_the_hash_and_bytes_of_each_extrinsic_and_every_event():
+    node = _Node(body=_kept(_TIME, _THEIRS), events=[_BLOCKWIDE, _SET, _MOVED])
+    read = asyncio.run(_chain(node).block_read(10))
+    # Each extrinsic as the node keeps it: its bytes, and the hash they have. Nothing is decoded.
+    assert read["extrinsics"] == [
+        {"extrinsic_hash": "0x" + hashlib.blake2b(raw, digest_size=32).hexdigest(), "bytes": "0x" + raw.hex()}
+        for raw in (_TIME, _THEIRS)]
+    # Every event, with the extrinsic it belongs to, None for one that belongs to none.
+    assert read["events"] == [
+        {"index": None, "module": "SubtensorModule", "event": "EpochRan", "attributes": {"netuid": 81}},
+        {"index": 0, "module": "System", "event": "ExtrinsicSuccess", "attributes": {}},
+        {"index": 1, "module": "SubtensorModule", "event": "StakeTransferred",
+         "attributes": [COLLECTOR, PAYER, COLLECTOR_HOT, 81, 81, 5]}]
+    # Both are asked at the block's hash.
+    block_hash = f"0x{10:064x}"
+    assert sorted(node.requests, key=str) == sorted([("chain_getBlock", [block_hash]), ("events", block_hash)], key=str)
+
+
+@pytest.mark.parametrize(("body", "events", "why"), [
+    (None, [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": None}, [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": None}}, [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": {"extrinsics": ["0x0401"]}}}, [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(_TIME, number="0xb"), [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(_TIME, number="ten"), [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(), [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(_TIME, b""), [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": {"header": {"number": "0xa"}, "extrinsics": ["0x04zz"]}}}, [_SET],
+     "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": {"header": {"number": "0xa"}, "extrinsics": "0x0401"}}}, [_SET],
+     "block 10 could not be read as the node keeps it"),
+    # A node that has dropped a block's state answers with no events.
+    (_kept(_TIME), [], "the events of block 10 could not be read"),
+    (_kept(_TIME), None, "the events of block 10 could not be read"),
+    (_kept(_TIME), ["an event"], "an event of block 10 reads 'an event'"),
+    (_kept(_TIME), [{**_SET, "extrinsic_idx": 1}], "an event of block 10 belongs to extrinsic 1, which the block "
+                                                   "does not hold"),
+    (_kept(_TIME), [{**_SET, "extrinsic_idx": -1}], "belongs to extrinsic -1"),
+    (_kept(_TIME, _THEIRS), [{**_SET, "extrinsic_idx": True}], "belongs to extrinsic True"),
+    (_kept(_TIME), [{**_SET, "extrinsic_idx": "0"}], "belongs to extrinsic '0'"),
+])
+def test_a_block_that_does_not_read_whole_is_refused_not_scanned(body, events, why):
+    with pytest.raises(po.ChainReadError) as refused:
+        asyncio.run(_chain(_Node(body=body, events=events)).block_read(10))
+    assert why in str(refused.value)
+
+
+@pytest.mark.parametrize("where", ["hash", "body", "events", "storage"])
+def test_a_read_the_node_refuses_for_its_rate_limit_is_chain_rate_limited(where):
+    from async_substrate_interface.errors import SubstrateRequestException
+
+    limited = SubstrateRequestException("Historical work rate limit exceeded")
+
+    class Limited(_Node):
+        async def get_block_hash(self, number):
+            if where == "hash":
+                raise limited
+            return await super().get_block_hash(number)
+
+        async def rpc_request(self, method, params):
+            if (where, method) in (("body", "chain_getBlock"), ("storage", "state_getStorage")):
+                raise limited
+            return await super().rpc_request(method, params)
+
+        async def get_events(self, block_hash=None):
+            if where == "events":
+                raise limited
+            return await super().get_events(block_hash)
+
+    chain = _chain(Limited(body=_kept(_TIME), events=[_SET]))
+    read = chain.payer_announcements(42) if where == "storage" else chain.block_read(10)
+    with pytest.raises(po.ChainRateLimited, match="the node refused the read for its rate limit: Historical work "
+                                                  "rate limit exceeded") as refused:
+        asyncio.run(read)
+    assert refused.value.__cause__ is limited and isinstance(refused.value, po.ChainReadError)
+
+
+def test_a_node_error_that_is_not_its_rate_limit_is_not_a_read_to_wait_out():
+    from async_substrate_interface.errors import SubstrateRequestException
+
+    other = SubstrateRequestException("Client error: Execution failed: Other: Exhausted resources")
+
+    class Failing(_Node):
+        async def rpc_request(self, method, params):
+            if method == "chain_getBlock":
+                raise other
+            return await super().rpc_request(method, params)
+
+    with pytest.raises(SubstrateRequestException) as raised:
+        asyncio.run(_chain(Failing(body=_kept(_TIME), events=[_SET])).block_read(10))
+    assert raised.value is other and not isinstance(raised.value, po.ChainRateLimited)
+
+
+def test_a_block_the_node_has_no_hash_for_is_not_read_whole():
+    node = _Node(body=_kept(_TIME), events=[_SET], hashes={10: None})
+    with pytest.raises(po.ChainReadError, match="the node has no hash for block 10"):
+        asyncio.run(_chain(node).block_read(10))
+    assert node.requests == []
