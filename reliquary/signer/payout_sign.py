@@ -83,6 +83,8 @@ ERA_AHEAD_BLOCKS = 5
 PROXY_TYPE = "Transfer"
 SR25519 = 1
 READ_TIMEOUT_SECONDS = 120.0
+# A storage value as a node answers it: hex with its prefix, whole bytes. ``null`` says the item is not set.
+_STORED_HEX = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
 _PREFIX = "RELIQUARY_PAYOUT_SIGNER_"
 _SS58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{46,50}$")
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -615,7 +617,9 @@ class _ChainSession:
         It is read with ``state_getStorage``. A node's JSON-RPC error (a state it pruned, a
         block it does not hold, a limit it applies) raises: ``query`` would decode it as the
         item's empty default, and the payer would read as announcing nothing, or the collector
-        as having no proxy. Only an item the node answers is not set (``null``) reads as its
+        as having no proxy. The value must be an explicit ``null`` or a string of hex with its
+        ``0x`` and whole bytes; anything else (a list, a number, hex without its prefix or of an
+        odd length) raises too. Only an item the node answers is not set (``null``) reads as its
         default, as the runtime defines it.
         """
         from async_substrate_interface.errors import SubstrateRequestException
@@ -642,12 +646,20 @@ class _ChainSession:
                 f"{answer!r}"
             )
         raw, type_string = answer["result"], item.get_value_type_string()
-        if raw is None:
-            if item.value["modifier"] != "Default":
-                return None
-            raw = item.value_object["default"].value_object
+        if raw is not None and not (isinstance(raw, str) and _STORED_HEX.fullmatch(raw)):
+            raise RuntimeError(
+                f"{module}.{function} could not be read at the finalized head: the node answered "
+                f"{raw!r} as its value, not null or hex"
+            )
         try:
-            data = bytes.fromhex(raw[2:]) if isinstance(raw, str) else bytes(raw)
+            if raw is None:
+                if item.value["modifier"] != "Default":
+                    return None
+                # The runtime's own default, from its metadata.
+                default = item.value_object["default"].value_object
+                data = bytes.fromhex(default[2:]) if isinstance(default, str) else bytes(default)
+            else:
+                data = bytes.fromhex(raw[2:])
             return await self._read(substrate.decode_scale(type_string, data, runtime=runtime))
         except (ValueError, TypeError) as exc:
             raise RuntimeError(

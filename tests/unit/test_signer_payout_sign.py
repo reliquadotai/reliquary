@@ -1032,6 +1032,11 @@ class Substrate:
         if data.startswith(b"default:"):
             assert type_string == f"Value<{data[8:].decode()}>"
             return ([], 0)
+        if data == b"\x00":
+            # What a decoder makes of a zero byte read as this type: no entry.
+            return ([], 0)
+        if len(data) != 4 or int.from_bytes(data, "big") >= len(self.answered):
+            raise ValueError(f"{data!r} does not decode as {type_string}")
         return SimpleNamespace(value=self.answered[int.from_bytes(data, "big")])
 
     async def compose_call(self, module, function, params):
@@ -1337,6 +1342,46 @@ def test_a_payout_is_refused_while_the_node_answers_the_payers_announcements_wit
         assert key.signed == 2 and executed.extrinsic_hash != announced.extrinsic_hash
 
 
+@pytest.mark.parametrize("value", [[0], [], 1, "0000", "0x000", "0xzz"],
+                         ids=["list", "empty-list", "number", "no-prefix", "odd-length", "not-hex"])
+def test_a_payout_is_refused_while_the_node_answers_a_value_that_is_not_hex(journal, value):
+    """``result`` must be an explicit null or prefixed hex of whole bytes. Turned into bytes, a list ``[0]``, the
+    number 1 or ``"0000"`` read as one zero byte, which decodes as no announcement: the service signed an
+    announcement beside one this journal does not know."""
+    substrate, key = Substrate(), CountedKey(PAYER_KEY)
+    payer = PayoutSigner(config=config(), backend=ChainBackend(substrate, keypair=key), journal=journal)
+    transfers = [po.Transfer(coldkey=MINER_A, amount_rao=10 * ALPHA, obligation_ids=("a",))]
+    era = {"nonce": 7, "era_block": HEAD, "era_period": 64}
+    failed = r"refused to (announce|execute) this batch: payout_signing_failed \(HTTP 503\). Nothing was signed"
+    with TestClient(app(journal, payer)) as http:
+        remote = RemotePayerSigner(substrate, RouteClient(http), payer=PAYER, netuid=81,
+                                   collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT)
+        _, call_hash = asyncio.run(remote.inner_call(transfers))
+        remote.label_batch(call_hash, batch_id=BATCH, plan_digest=PLAN)
+        substrate.announcements = [{"real": MINER_B, "call_hash": "0x" + "11" * 32, "height": HEAD - 3}]
+        substrate.answer = {"Announcements": {"jsonrpc": "2.0", "id": 1, "result": value}}
+        with pytest.raises(po.PayoutError, match=failed):
+            asyncio.run(remote.sign_announcement(call_hash, **era))
+        assert key.signed == 0 and journal.payout_signed(call_hash) is None
+        # Answered as a value, the same request is judged on it: refused while the chain lists one this journal
+        # does not know, signed once it does not.
+        substrate.answer = {}
+        with pytest.raises(po.PayoutError, match="unknown_announcement_on_chain"):
+            asyncio.run(remote.sign_announcement(call_hash, **era))
+        substrate.announcements = []
+        asyncio.run(remote.sign_announcement(call_hash, **era))
+        assert key.signed == 1 and journal.payout_signed(call_hash).batch_id == BATCH
+        # An execution while the chain lists the call twice, read as a value that is not hex: not signed.
+        substrate.block += DAY_BLOCKS
+        copy = {"real": COLLECTOR, "call_hash": call_hash}
+        substrate.announcements = [{**copy, "height": HEAD + 1}, {**copy, "height": HEAD + 2}]
+        substrate.answer = {"Announcements": {"jsonrpc": "2.0", "id": 1, "result": value}}
+        later = {"nonce": 8, "era_block": substrate.block, "era_period": 64}
+        with pytest.raises(po.PayoutError, match=failed):
+            asyncio.run(remote.sign_announced(transfers, **later))
+        assert key.signed == 1
+
+
 def test_the_view_reads_an_unset_item_as_its_default_and_refuses_what_the_node_did_not_answer():
     substrate = Substrate()
     session = _ChainSession(substrate, PAYER_KEY, config())
@@ -1362,9 +1407,17 @@ def test_the_view_reads_an_unset_item_as_its_default_and_refuses_what_the_node_d
             with pytest.raises(RuntimeError, match=rf"^Proxy\.{name} could not be read at the finalized head: "
                                                    r"the node answered (?!an error)"):
                 asyncio.run(session.view())
-        substrate.answer = {name: {"jsonrpc": "2.0", "result": "0xzz"}}
+        # A value is an explicit null or hex with its prefix and whole bytes: nothing else is taken for one.
+        for value in ([], [0, 0, 0, 0], 0, 5, True, {}, "", "00000000", "0x000", "0xzz", "0x 00", " 0x00", "0X00"):
+            substrate.answer = {name: {"jsonrpc": "2.0", "result": value}}
+            with pytest.raises(RuntimeError, match=rf"^Proxy\.{name} could not be read at the finalized head: the "
+                                                   rf"node answered {re.escape(repr(value))} as its value, not null "
+                                                   r"or hex$"):
+                asyncio.run(session.view())
+        # Hex the item's type does not decode.
+        substrate.answer = {name: {"jsonrpc": "2.0", "result": "0xffffffff"}}
         with pytest.raises(RuntimeError, match=rf"^Proxy\.{name} at the finalized head does not decode as "
-                                               rf"Value<{name}>"):
+                                               rf"Value<{name}>$"):
             asyncio.run(session.view())
         substrate.answer = {}
         substrate.items = {("Proxy", "Proxies"), ("Proxy", "Announcements")} - {("Proxy", name)}
