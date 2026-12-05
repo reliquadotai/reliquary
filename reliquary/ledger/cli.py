@@ -1579,6 +1579,7 @@ async def collect_journal_init(*, collector_coldkey: str, collector_hotkey: str,
     except Exception as exc:
         refused = credentials_refused(exc)
         if refused is None:
+            _raise_unnamed(exc)
             raise
         variables = (*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE) if index_with else READ_KEY_VARIABLES
         raise typer.BadParameter(f"the bucket refused the credentials the published index was read with "

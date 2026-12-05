@@ -1577,23 +1577,58 @@ def test_a_refusal_s_code_is_said_without_the_bucket_it_names(r2, unattended, mo
     _nothing_of_the_bucket(result.output)
 
 
-def test_journal_init_says_an_index_that_does_not_read_without_the_bucket_it_quotes(r2, monkeypatch, tmp_path):
-    _receipts_account(r2, monkeypatch)
-
+def _journal_init_reading(monkeypatch, tmp_path, error):
+    """``collect_journal_init`` whose read of the published index raises ``error``: what it raises."""
     async def published_batches(**kwargs):
-        raise _quoted(f"https://{RECEIPTS_ACCOUNT.upper()}.r2.cloudflarestorage.com/x and {ACCOUNT}")
+        raise error
 
     monkeypatch.setattr(rc, "published_batches", published_batches)
-    with pytest.raises(typer.BadParameter) as refused:
+    with pytest.raises(Exception) as raised:
         asyncio.run(cli.collect_journal_init(collector_coldkey="5Collector", collector_hotkey="5Hot", reason="a test",
                                              resync=False, journal_path=tmp_path / "journal.sqlite",
                                              receipts=tmp_path, network="finney", netuid=81))
-    said = str(refused.value)
+    assert not (tmp_path / "journal.sqlite").exists()
+    return raised.value
+
+
+def test_journal_init_says_an_index_that_does_not_read_without_the_bucket_it_quotes(r2, monkeypatch, tmp_path):
+    _receipts_account(r2, monkeypatch)
+    refused = _journal_init_reading(monkeypatch, tmp_path, _quoted(
+        f"https://{RECEIPTS_ACCOUNT.upper()}.r2.cloudflarestorage.com/x and {ACCOUNT}"))
+    assert isinstance(refused, typer.BadParameter)
+    said = str(refused)
     assert said.startswith(f"{rc.INDEX_KEY} does not read as the index of published receipts: its line 0 names no "
                            f"receipt under {rc.PUBLIC_PREFIX} ('<url> and <account>'). The paid batches it lists")
     _nothing_of_the_bucket(said)
-    assert refused.value.__cause__ is None and refused.value.__suppress_context__
-    assert not (tmp_path / "journal.sqlite").exists()
+    assert refused.__cause__ is None and refused.__suppress_context__
+
+
+def test_journal_init_says_a_refusal_whose_code_names_the_bucket_without_it(r2, monkeypatch, tmp_path):
+    _receipts_account(r2, monkeypatch)
+    refused = _journal_init_reading(monkeypatch, tmp_path, ClientError(
+        {"Error": {"Code": f"https://{RECEIPTS_ACCOUNT}.r2.cloudflarestorage.com"},
+         "ResponseMetadata": {"HTTPStatusCode": 403}}, "GetObject"))
+    assert isinstance(refused, typer.BadParameter)
+    # The address takes the comma after it: a URL is masked up to the next space.
+    assert str(refused).startswith("the bucket refused the credentials the published index was read with (<url> "
+                                   "HTTP 403, on GetObject): R2_ACCESS_KEY_ID")
+    _nothing_of_the_bucket(str(refused))
+
+
+@pytest.mark.parametrize("kind", list(NAMING_THE_BUCKET))
+def test_journal_init_raises_an_error_that_names_the_bucket_without_it(r2, monkeypatch, tmp_path, kind):
+    _receipts_account(r2, monkeypatch)
+    error = NAMING_THE_BUCKET[kind]("journal-init")
+    raised = _journal_init_reading(monkeypatch, tmp_path, error)
+    if isinstance(error, rc.NotAnIndex):
+        assert isinstance(raised, typer.BadParameter)
+    else:
+        assert isinstance(raised, cli.MaskedError) and str(raised).startswith(f"{type(error).__name__}: ")
+        assert raised.__cause__ is None and raised.__suppress_context__
+    _nothing_of_the_bucket(str(raised))
+    # An error that says nothing of the bucket is raised as it is.
+    boom = ConnectionError("the chain at wss://entrypoint-finney.opentensor.ai:443 did not answer")
+    assert _journal_init_reading(monkeypatch, tmp_path, boom) is boom
 
 
 @pytest.mark.parametrize("kind", list(NAMING_THE_BUCKET))
