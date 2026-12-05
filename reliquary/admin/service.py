@@ -747,17 +747,15 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         return None
 
     async def resolve_rail(body: CreateJob) -> Literal["collector"] | None:
-        """``default_payout_rail``, except that a job already declared, asked with no rail, answers with its
-        stored task's: the default never moves a replay."""
+        """The rail a job is asked on. A job already declared, asked with no rail, answers with its stored task's,
+        whatever the environment says now: a replay never moves."""
         from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail
 
-        rail = default_payout_rail(body)
-        if body.payout_rail is not None or rail is None:
-            return rail
-        for entry in await entries_naming(body.job_id):
-            if entry.task_id == (body.task_id or body.job_id):
-                return "collector" if payout_rail(entry.params) == PAYOUT_RAIL_COLLECTOR else None
-        return rail
+        if body.payout_rail is None:
+            for entry in await entries_naming(body.job_id):
+                if entry.task_id == (body.task_id or body.job_id):
+                    return "collector" if payout_rail(entry.params) == PAYOUT_RAIL_COLLECTOR else None
+        return default_payout_rail(body)
 
     def rail_of(entry) -> dict:
         """``payout_rail`` and the first work period it pays, for a task on the collector rail; else nothing."""

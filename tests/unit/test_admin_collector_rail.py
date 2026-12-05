@@ -147,13 +147,22 @@ def test_a_replay_answers_the_stored_task_with_its_first_period(admin, pins, rat
     assert entries["order-eval-p1"].params == stored
 
 
-def test_the_same_order_asked_on_the_other_rail_is_another_order(admin, pins, rates, fleet):  # noqa: F811
+def test_an_order_asked_with_no_rail_replays_its_stored_collector_task(admin, pins, rates, fleet):  # noqa: F811
     assert admin("POST", JOBS, _order(**RAIL)).status_code == 201
-    native = admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING))
-    assert native.status_code == 409 and "task_exists_on_another_payout_rail" in native.text
-    assert admin("POST", f"{JOBS}/validate",
-                 _order(max_price_usd_per_mtoken=CEILING)).status_code == 409
+    replay = admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING))
+    assert replay.status_code == 200, replay.text
+    assert (replay.json()["created"], replay.json()["payout_rail"]) == (False, "collector")
+    assert admin("POST", f"{JOBS}/validate", _order(max_price_usd_per_mtoken=CEILING)).status_code == 200
     assert payout_rail(admin.registry["entries"]["order-eval-p1"].params) == "collector"
+
+
+def test_a_default_collector_order_is_replayed_after_the_default_goes_off(admin, pins, rates, fleet, monkeypatch):  # noqa: F811
+    monkeypatch.setenv(service.DEFAULT_RAIL_ENV, "collector")
+    assert admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING)).status_code == 201
+    monkeypatch.delenv(service.DEFAULT_RAIL_ENV)
+    replay = admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING))
+    assert replay.status_code == 200, replay.text
+    assert (replay.json()["created"], replay.json()["payout_rail"]) == (False, "collector")
 
 
 def test_an_order_on_the_weights_is_not_moved_to_the_collector_by_a_replay(admin, pins, rates, fleet):  # noqa: F811
@@ -199,10 +208,10 @@ def test_default_rail_leaves_an_unpriced_order_native(admin, pins, rates, fleet,
 
 
 def test_base_order_stays_native_with_the_default(admin, pins, fleet, default_rail):  # noqa: F811
-    created = admin("POST", JOBS, _base_order(max_price_usd_per_mtoken=CEILING))
-    assert created.status_code in (201, 422), created.text
-    assert "order-gen-base-1" not in admin.registry["entries"] or payout_rail(
-        admin.registry["entries"]["order-gen-base-1"].params) == "native"
+    created = admin("POST", JOBS, _base_order())
+    assert created.status_code == 201, created.text
+    assert "payout_rail" not in created.json()
+    assert payout_rail(admin.registry["entries"]["order-gen-base-1"].params) == "native"
 
 
 def test_explicit_rail_is_kept(admin, pins, rates, fleet, default_rail):  # noqa: F811
@@ -227,5 +236,6 @@ def test_replay_answers_the_stored_rail(admin, pins, rates, fleet, monkeypatch):
     monkeypatch.setenv(service.DEFAULT_RAIL_ENV, "collector")
     replay = admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING))
     assert replay.status_code == 200, replay.text
+    assert replay.json()["created"] is False
     assert payout_rail(admin.registry["entries"]["order-eval-p1"].params) == "native"
     assert "payout_rail" not in replay.json()
