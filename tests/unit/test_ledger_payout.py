@@ -5524,7 +5524,7 @@ def test_a_proof_that_expires_once_the_batch_is_reserved_releases_it_and_asks_fo
     async def blocks(number):
         return {str(digest).lower() for digest, _ in chain.blocks.get(number, [])}
 
-    verdict = asyncio.run(verify.verify({"receipts": [line]}, {line["key"]: receipt}, blocks=blocks))
+    verdict = asyncio.run(verify.verify(rc.merge_index(None, [line]), {line["key"]: receipt}, blocks=blocks))
     assert verdict.problems == [] and verdict.unread == [] and verdict.receipts == 1
     assert (verdict.paid_batches, verdict.announced_batches) == (0, announced)
     assert verdict.extrinsics_found == len(looked_for)

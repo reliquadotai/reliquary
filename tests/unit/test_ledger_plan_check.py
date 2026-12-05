@@ -2483,7 +2483,7 @@ def test_the_receipts_command_exits_1_on_an_index_that_does_not_list_its_receipt
         asked.append(url)
         return copy.deepcopy(index)
     read_public = vf.read_public
-    monkeypatch.setattr(vf, "read_public", lambda base: read_public(base, fetch=fetch))
+    monkeypatch.setattr(vf, "read_public", lambda base, **_: read_public(base, fetch=fetch))
     result = CliRunner().invoke(cli.ledger_app, ["verify-receipts", "--base-url", "https://pub.example", "--no-chain"])
     assert len(asked) == 1 and asked[0].endswith("index.json"), asked
     if listed == "an empty list":

@@ -1674,3 +1674,103 @@ def test_what_counts_as_a_refusal_of_credentials(code, status, refused):
     assert (said is not None) is refused
     if refused:
         assert said == f"{code or 'no code'}, HTTP {status}, on PutObject" and ACCOUNT not in said
+
+
+# -- journal-init reads the index where the pass reads it -----------------------------------------------------------
+
+
+def _init(monkeypatch, tmp_path, *extra, chain=True):
+    """``journal-init`` on a new journal, on a chain whose payer is at nonce 0."""
+    class _Subtensor:
+        async def close(self):
+            return None
+
+    class _Chain:
+        async def finalized_block(self):
+            return 100
+
+        async def payer_nonce(self, head):
+            return 0
+
+    async def subtensor(network):
+        if not chain:
+            raise AssertionError("the chain was opened")
+        return _Subtensor()
+
+    monkeypatch.setattr(cli, "_subtensor", subtensor)
+    monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: _Chain())
+    return CliRunner().invoke(cli.ledger_app, [
+        "journal-init", "--collector-coldkey", "5Collector", "--collector-hotkey", "5Hot", "--reason", "a new journal",
+        "--journal", str(tmp_path / "journal.sqlite"), "--receipts", str(tmp_path / "receipts"), *extra])
+
+
+def _index_readers(r2) -> list[str]:
+    return [who for who, _, name, _ in r2.requests if name == rc.INDEX_KEY]
+
+
+def test_journal_init_reads_the_index_with_the_publishing_identity_as_the_pass_does(r2, monkeypatch, tmp_path):
+    _publisher_scope(r2)
+    _reader_scope(r2)
+    _environment(monkeypatch, READER)               # it cannot read the index
+    _publishing(monkeypatch, PUBLISHER)
+    r2.store(rc.INDEX_KEY, json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [LINE]}).encode())
+    # The index lists a paid batch a new journal does not hold: it is not the journal that paid it.
+    refused = _init(monkeypatch, tmp_path)
+    assert refused.exit_code == 2, refused.output
+    assert "1 paid batch(es) in the published or local receipts are not in" in said_plainly(refused)
+    assert _index_readers(r2) == ["publish-id"]
+    # With nothing paid there, the journal starts.
+    r2.store(rc.INDEX_KEY, json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": []}).encode())
+    started = _init(monkeypatch, tmp_path)
+    assert started.exit_code == 0 and "initialised at the collector's nonce 0" in started.output, started.output
+    assert _index_readers(r2) == ["publish-id", "publish-id"]
+
+
+def test_journal_init_with_no_publishing_identity_reads_with_the_environments_and_says_a_refusal(r2, monkeypatch,
+                                                                                               tmp_path):
+    _publisher_scope(r2)
+    _reader_scope(r2)
+    r2.issue(WIDE, get=("",), put=("",), list=("",))
+    _environment(monkeypatch, READER)
+    _publishing(monkeypatch, (None, None, None))
+    r2.store(rc.INDEX_KEY, json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [LINE]}).encode())
+    result = _init(monkeypatch, tmp_path, chain=False)
+    assert result.exit_code == 2, result.output
+    said = said_plainly(result)
+    assert "the bucket refused the credentials the published index was read with (AccessDenied" in said
+    assert "R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_SESSION_TOKEN" in said and "No other credentials were tried" in said
+    assert ACCOUNT not in said
+    # Nothing else was tried, the publishing identity and the wide key included, and nothing was written.
+    assert _index_readers(r2) == ["read-id"] and not (tmp_path / "journal.sqlite").exists()
+
+
+@pytest.mark.parametrize("partial", [("publish-id", None, None), (None, "publish-secret", None),
+                                     (None, None, "publish-token"), ("publish-id", None, "publish-token"),
+                                     ("publish-id", "  ", None)])
+def test_journal_init_refuses_a_part_of_the_publishing_identity(r2, monkeypatch, tmp_path, partial):
+    _publisher_scope(r2)
+    _environment(monkeypatch, PUBLISHER)            # whole in the environment's names: it does not stand in
+    _publishing(monkeypatch, partial)
+    result = _init(monkeypatch, tmp_path, chain=False)
+    assert result.exit_code == 2, result.output
+    assert ("journal-init reads the published index with the publishing identity once one of "
+            "RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID") in said_plainly(result)
+    assert r2.requests == [] and r2.built == [] and not (tmp_path / "journal.sqlite").exists()
+
+
+def test_journal_init_reads_the_index_in_the_bucket_it_is_given(monkeypatch, tmp_path):
+    asked = []
+
+    async def published_batches(**kwargs):
+        asked.append(kwargs)
+        return set()
+
+    monkeypatch.setattr(rc, "published_batches", published_batches)
+    _publishing(monkeypatch, PUBLISHER)
+    result = _init(monkeypatch, tmp_path, "--bucket", "payouts")
+    assert result.exit_code == 0, result.output
+    assert asked == [{"bucket": "payouts", "access_key_id": "publish-id", "secret_access_key": "publish-secret",
+                      "session_token": "publish-token"}]
+    _publishing(monkeypatch, (None, None, None))
+    assert _init(monkeypatch, tmp_path, "--resync").exit_code == 0
+    assert asked[-1] == {"bucket": None}
