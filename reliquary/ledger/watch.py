@@ -58,15 +58,17 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from reliquary.ledger.payout import (
-    BATCH_ANNOUNCED, BATCH_FAILED, BATCH_REFUSED, BATCH_SUBMITTED, BATCH_UNSENT, BATCH_WITHDRAWING, BATCH_WITHDRAWN,
-    PAID, PAYER_DELAY_BLOCKS, PAYER_PROXY_TYPE, STAGE_ANNOUNCE)
+    BATCH_ANNOUNCED, BATCH_ANNOUNCING, BATCH_BLOCKED, BATCH_EXPIRED, BATCH_FAILED, BATCH_FINALIZED, BATCH_FOREIGN,
+    BATCH_MISMATCH, BATCH_PENDING, BATCH_PREPARED, BATCH_REFUSED, BATCH_SUBMITTED, BATCH_UNKNOWN, BATCH_UNREADABLE,
+    BATCH_UNSENT, BATCH_VOID, BATCH_WITHDRAWING, BATCH_WITHDRAWN, PAID, PAYER_DELAY_BLOCKS, PAYER_PROXY_TYPE,
+    STAGE_ANNOUNCE)
 from reliquary.ledger.plan_check import (
     LATE_SECONDS, Plan, check_batch, late, named_obligations, redact)
-from reliquary.ledger.receipts import receipt_batches
+from reliquary.ledger.receipts import RECEIPT_KINDS, receipt_batches
 from reliquary.ledger.verify import fetch_json, read_public, verify
 
 # A pass publishes its receipt minutes after its announcement lands; two hours leave it room and
@@ -187,6 +189,12 @@ RECEIPT_SECTIONS = ("unreported", "recovered", "batches", "announced")
 # executed or removed, executed (paid or reverted), removed, or kept after an execution refused or never sent.
 LANDED_STATES = (BATCH_ANNOUNCED, BATCH_SUBMITTED, BATCH_WITHDRAWING, BATCH_WITHDRAWN, BATCH_FAILED, BATCH_REFUSED,
                  BATCH_UNSENT, *PAID)
+# Every state a pass writes of a batch it lists (``payout``): stored in its journal, or a resolution its receipt
+# shows. The entries of ``announced`` carry a status instead.
+BATCH_STATES = frozenset({
+    BATCH_PREPARED, BATCH_SUBMITTED, BATCH_ANNOUNCING, BATCH_ANNOUNCED, BATCH_WITHDRAWING, BATCH_WITHDRAWN,
+    BATCH_FINALIZED, BATCH_FAILED, BATCH_EXPIRED, BATCH_BLOCKED, BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH,
+    BATCH_VOID, BATCH_PENDING, BATCH_UNREADABLE, BATCH_REFUSED, BATCH_UNSENT})
 
 
 def published_entries(receipts: Mapping[str, Mapping]) -> dict[str, list[dict]]:
@@ -227,13 +235,24 @@ def _landed(entry: Mapping) -> bool:
 _CALL_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
 
+def _whole(value, *, least: int = 0) -> bool:
+    """Whether ``value`` is a whole number (a boolean is not) of at least ``least``."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= least
+
+
 def _entry_problem(entry, section: str, head: int) -> str | None:
-    """What is wrong with the form of one entry of a receipt's ``section``; None: nothing. Its transfers are a list
+    """What is wrong with the form of one entry of a receipt's ``section``; None: nothing. It names its batch, and,
+    but in ``announced``, a state a pass writes. Its transfers are a list
     of objects, each with a coldkey, a positive whole amount and a list of obligation ids; an announcement it claims
     (any in ``announced``) has its call hash and, once it says it landed, its block: a whole number from 1 to the
     finalized ``head``. An attempt whose announcement did not land names no block, and none is wanted."""
     if not isinstance(entry, Mapping):
         return f"it is a {type(entry).__name__}, not an object"
+    batch_id, state = entry.get("batch_id"), entry.get("state")
+    if not isinstance(batch_id, str) or not batch_id:
+        return f"its batch id is {batch_id!r}, not a text"
+    if section != "announced" and (not isinstance(state, str) or state not in BATCH_STATES):
+        return f"its state is {state!r}, not one a pass writes"
     transfers = entry.get("transfers")
     if not isinstance(transfers, list):
         return f"its transfers are {transfers!r}, not a list"
@@ -267,16 +286,87 @@ def _entry_problem(entry, section: str, head: int) -> str | None:
     return None
 
 
+def _receipt_problem(receipt: Mapping) -> str | None:
+    """What is wrong with what a receipt says of itself that its verification reads (``verify``): its schema, one of
+    a payout receipt's, and its totals, objects whose amounts and counts are whole numbers. None: nothing."""
+    schema = receipt.get("schema")
+    if not isinstance(schema, str) or schema not in RECEIPT_KINDS:
+        return f"its schema is {schema!r}, not a payout receipt's"
+    for name, fields, needed in (("paid", ("rao", "transfers"), True), ("burned", ("rao",), False)):
+        totals = receipt.get(name)
+        if totals is None and not needed:
+            continue
+        if not isinstance(totals, Mapping):
+            return f"its {name} totals are {totals!r}, not an object"
+        for part in fields:
+            if not _whole(totals.get(part)):
+                return f"its {name} {part} is {totals.get(part)!r}, not a whole number"
+    return None
+
+
+def _line_problem(line: Mapping) -> str | None:
+    """What is wrong with a receipt's index line where its verification reads it (``verify``): the key it names, its
+    totals (whole numbers), the paid extrinsics it lists (a list of hashes) and the announcements (a list, on a line
+    written since the index lists them, of objects naming a call hash and the block it landed in). None: nothing."""
+    key = line.get("key")
+    if not isinstance(key, str) or not key:
+        return f"names the key {key!r}, not a text"
+    for part in ("rao", "transfers"):
+        if not _whole(line.get(part)):
+            return f"says {part} {line.get(part)!r}, not a whole number"
+    paid = line.get("paid_batches")
+    if not isinstance(paid, list) or not all(isinstance(h, str) and h for h in paid):
+        return f"lists the paid extrinsics {paid!r}, not a list of hashes"
+    if "announced_batches" not in line:
+        return None
+    announced = line.get("announced_batches")
+    if not isinstance(announced, list):
+        return f"lists the announcements {announced!r}, not a list"
+    for listed in announced:
+        if not isinstance(listed, Mapping) or not isinstance(listed.get("call_hash"), str) \
+                or not _CALL_HASH.fullmatch(listed["call_hash"]) or not _whole(listed.get("announced_block"), least=1) \
+                or not (listed.get("listed_block") is None or _whole(listed.get("listed_block"))):
+            return f"lists the announcement {listed!r}, not a call hash and the block it landed in"
+    return None
+
+
+def valid_index(index: Mapping, receipts: Mapping[str, dict], gone: Collection[str] = ()
+                ) -> tuple[dict, dict[str, dict], list[str]]:
+    """The index as the watch verifies it, the receipts as it reads them, and what is wrong: a line whose form is wrong
+    (``_line_problem``) is taken out with its receipt, which then covers and settles nothing; the other receipts are
+    read and verified. The line of a receipt already taken out (``gone``) goes with it: that was said."""
+    kept_lines: list = []
+    kept = dict(receipts)
+    problems: list[str] = []
+    for n, line in enumerate(index.get("receipts") or [], 1):
+        key = line.get("key")
+        if isinstance(key, str) and key in gone:
+            continue
+        wrong = _line_problem(line)
+        if wrong is None:
+            kept_lines.append(line)
+            continue
+        named = key if isinstance(key, str) and key else f"index line {n}"
+        problems.append(f"{named}: its index line {wrong}. Its receipt is not read: it covers and settles nothing")
+        if isinstance(key, str):
+            kept.pop(key, None)
+    return {**index, "receipts": kept_lines}, kept, problems
+
+
 def valid_receipts(receipts: Mapping, head: int) -> tuple[dict[str, dict], list[str]]:
     """The receipts as the watch reads them, every entry whose form is wrong taken out, before anything is merged or
-    filtered; and what is wrong with each. A receipt that is not an object, or a section of one that is not a list,
-    is taken out whole. What is taken out is compared with nothing, covers nothing and settles nothing: each is a
-    receipt problem, and the rest is read."""
+    filtered; and what is wrong with each. A receipt that is not an object, or whose schema or totals are wrong
+    (``_receipt_problem``), is taken out whole, and a section of one that is not a list is. What is taken out is
+    compared with nothing, covers nothing and settles nothing: each is a receipt problem, and the rest is read."""
     kept: dict[str, dict] = {}
     problems: list[str] = []
     for key, receipt in receipts.items():
         if not isinstance(receipt, Mapping):
             problems.append(f"{key}: it is a {type(receipt).__name__}, not a receipt object: nothing in it is read")
+            continue
+        wrong = _receipt_problem(receipt)
+        if wrong is not None:
+            problems.append(f"{key}: {wrong}. Nothing in it is read: it covers and settles nothing")
             continue
         clean = dict(receipt)
         for section in RECEIPT_SECTIONS:
@@ -593,7 +683,11 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
     # verification read only what is well formed.
     malformed: list[str] = []
     if receipts is not None:
+        served = set(receipts)
         receipts, malformed = valid_receipts(receipts, head)
+        # Its index line as ``verify`` compares it: a receipt whose line is wrong is read no more than one that is.
+        index, receipts, unlisted = valid_index(index, receipts, gone=served - set(receipts))
+        malformed += unlisted
     recomputed = None
     if plan is not None and payer and receipts is not None:
         published = published_announcements(receipts)
