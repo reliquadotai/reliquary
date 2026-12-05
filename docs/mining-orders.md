@@ -310,19 +310,25 @@ Auction-priced tasks list neither section.
 
 **The closing document.** When a contract order ends, its order control writes once a closing document at
 `reliquary/corpus-closings/<task>.json`. It lists each hotkey's residual debt, as a pool share: the debt not yet
-taken from that order's later submissions. Its time is the time of the object in the bucket.
+taken from that order's later submissions. It closed at the time of the object in the bucket; the document also
+keeps that time (`closed_at`) for a copy read outside the bucket.
 
-**What J+2 takes.** On an order paid at J+2 (the collector rail), the ledger takes a hotkey's residual debt from
-that same hotkey's obligations on the same order which were not yet announceable when the closing was written
-(due more than an hour after it: a batch is announced at the pass it is due at), oldest first. It takes at most
-half of what the hotkey earned on that order in the archives written by the closing time. It never takes from
-another order. What is taken is never transferred: it stays on the collector and is burned with the surplus. The
-pay receipt lists under `contract_offsets` each obligation due at its pass that a debt took from, with
-`gross_rao` (what it earned) and `offset_rao` (what was taken from it); one taken whole is in no transfer.
+**Paid once the order has closed.** On an order paid at J+2 (the collector rail), a contract order's pay is held,
+all of it, until its closing is read: nothing of it is paid while the order runs, nor after it ends until the
+closing is there and can be parsed. A closing that is missing or cannot be parsed holds that order only.
 
-Contract orders are not held by the payer for their debts. The receipt and `reliquary ledger report` list, for
-information only, `contract_closing_late` (retired contract orders with no closing yet) and
-`contract_closing_unreadable` (closings that cannot be parsed, treated as no closing). Neither holds a payment.
+**What J+2 takes.** Once the closing is read, the ledger takes a hotkey's residual debt from that same hotkey's
+obligations on the same order, in the archives written by the closing time, oldest first, whatever their due time:
+none of them was paid. It takes at most half of what the hotkey earned on that order in those archives. It never
+takes from another order, nor from an archive written after the closing: what was taken never moves once paid.
+What is taken is never transferred: it stays on the collector and is burned with the surplus. The pay receipt lists
+under `contract_offsets` each obligation due at its pass that a debt took from, with `gross_rao` (what it earned)
+and `offset_rao` (what was taken from it); one taken whole is in no transfer, and `reliquary ledger verify-receipts`
+checks both, and that two receipts never show different amounts for one obligation.
+
+The receipt lists the held orders' obligations under `held` (`contract_closing_missing`,
+`contract_closing_unreadable`), and `contract_closing_late` names the retired orders with no closing yet;
+`reliquary ledger report` lists them under `contract_holds`.
 
 ## Base task
 

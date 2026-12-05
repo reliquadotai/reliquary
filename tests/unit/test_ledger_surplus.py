@@ -151,15 +151,24 @@ def test_owed_is_net_of_a_contract_orders_offsets(tmp_path, monkeypatch, journal
            "budget": 0.5, "max_price_per_token": 1e-8, "pricing": "contract", "settled_at": settled}
     (root / PAID / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
     closing = root / "closings" / f"{PAID}.json"
-    closing.write_text(json.dumps({"schema": CLOSING_SCHEMA, "task_id": PAID,
-                                   "residual_debts_by_hotkey": {"5A": 0.002}}))
-    os.utime(closing, (settled + 3_000, settled + 3_000))
-    ledger, rails, _, _ = asyncio.run(cli._collector_ledger(
-        now=NOW, pay_day=date(2026, 11, 28), terms=ob.PayTerms(), archives=str(root), prices="registry", api=None,
-        history_days=0, only_collector=True))
-    (net,) = ledger.obligations
+    body = {"schema": CLOSING_SCHEMA, "task_id": PAID, "residual_debts_by_hotkey": {"5A": 0.002}}
+
+    def owed(closed_at):
+        closing.write_text(json.dumps({**body, "closed_at": closed_at}))
+        os.utime(closing, (settled - 9_000, settled - 9_000))     # a file's time proves nothing
+        ledger, rails, _, _ = asyncio.run(cli._collector_ledger(
+            now=NOW, pay_day=date(2026, 11, 28), terms=ob.PayTerms(), archives=str(root), prices="registry",
+            api=None, history_days=0, only_collector=True))
+        (obligation,) = ledger.obligations
+        return obligation, sp.owed_rao(ledger.obligations, journal, rails, NOW), ledger.contract_holds
+
+    net, owed_net, holds = owed(settled + 3_000)
     assert net.offset_rao > 0 and net.amount_rao == net.gross_rao - net.offset_rao
-    assert sp.owed_rao(ledger.obligations, journal, rails, NOW) == net.amount_rao
+    assert owed_net == net.amount_rao and holds == {}
+    # A closing written after the surplus's time is not read yet: the order is held, and its whole pay owed.
+    gross, owed_gross, holds = owed(NOW + 1)
+    assert gross.offset_rao == 0 and owed_gross == gross.amount_rao == net.gross_rao
+    assert holds == {PAID: ob.CLOSING_MISSING}
 
 
 def test_owed_counts_due_journal_rows_the_ledger_no_longer_lists_and_the_larger_amount(journal):

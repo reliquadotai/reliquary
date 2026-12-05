@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -30,33 +30,41 @@ def test_closing_key_is_under_its_own_prefix():
     assert not closing_key("order-gen-x").startswith("reliquary/corpus-periods/")
 
 
+def _read(store, task="order-gen-x"):
+    """The closing the store holds for ``task``, or None."""
+    return json.loads(store._path(task).read_text()) if task in store.listed() else None
+
+
 def test_closing_lists_residual_debts_by_hotkey_in_pool_share(tmp_path):
     store = DirectoryClosings(tmp_path)
+    before = time.time()
     assert asyncio.run(settler(store, lambda: {"hkA": 0.002}).write_closing()) is True
-    doc, closed_at = asyncio.run(store.read("order-gen-x"))
+    doc = _read(store)
+    closed_at = doc.pop("closed_at")
     assert doc == {"schema": CLOSING_SCHEMA, "task_id": "order-gen-x", "job_id": "job-x", "pricing": "contract",
                    "unit": "pool_share", "residual_debts_by_hotkey": {"hkA": 0.002}}
-    assert closed_at == pytest.approx(os.stat(tmp_path / "closings" / "order-gen-x.json").st_mtime)
+    # When it was written, kept in the document for a copy outside the bucket, whose files' times prove nothing.
+    assert isinstance(closed_at, float) and before <= closed_at <= time.time()
 
 
 def test_closing_with_no_debt_is_an_empty_mapping(tmp_path):
     store = DirectoryClosings(tmp_path)
     assert asyncio.run(settler(store, lambda: {}).write_closing()) is True
-    assert asyncio.run(store.read("order-gen-x"))[0]["residual_debts_by_hotkey"] == {}
+    assert _read(store)["residual_debts_by_hotkey"] == {}
 
 
 def test_closing_is_written_once(tmp_path):
     store = DirectoryClosings(tmp_path)
     assert asyncio.run(settler(store, lambda: {"hkA": 0.002}).write_closing()) is True
     assert asyncio.run(settler(store, lambda: {"hkA": 0.5}).write_closing()) is True
-    assert asyncio.run(store.read("order-gen-x"))[0]["residual_debts_by_hotkey"] == {"hkA": 0.002}
+    assert _read(store)["residual_debts_by_hotkey"] == {"hkA": 0.002}
     assert asyncio.run(store.write_once("order-gen-x", {"other": 1})) is False
 
 
 def test_a_task_that_is_not_a_contract_writes_nothing(tmp_path):
     store = DirectoryClosings(tmp_path)
     assert asyncio.run(settler(store, None).write_closing()) is False
-    assert asyncio.run(store.read("order-gen-x")) is None
+    assert _read(store) is None
 
 
 class _FlakyStore(DirectoryClosings):
@@ -93,7 +101,7 @@ def test_unwire_writes_the_closing_before_stopping_the_job(tmp_path):
     h = _Harness([])
     asyncio.run(_drained_contract(h, store, lambda: {"hkA": 0.002})())
     assert "job-b" in h.set.finished and h.set.served == {}
-    assert asyncio.run(store.read("order-gen-x"))[0]["residual_debts_by_hotkey"] == {"hkA": 0.002}
+    assert _read(store)["residual_debts_by_hotkey"] == {"hkA": 0.002}
 
 
 def test_unwire_retries_when_the_closing_write_fails(tmp_path):
@@ -106,7 +114,7 @@ def test_unwire_retries_when_the_closing_write_fails(tmp_path):
         store.fail = False
         await h.set.refresh()
         assert "job-b" in h.set.finished
-        assert await store.read("order-gen-x") is not None
+        assert _read(store) is not None
 
     asyncio.run(go())
 
@@ -116,7 +124,7 @@ def test_no_closing_for_an_auction_order(tmp_path):
     h = _Harness([])
     asyncio.run(_drained_contract(h, store, None)())
     assert "job-b" in h.set.finished
-    assert asyncio.run(store.read("order-gen-x")) is None
+    assert _read(store) is None
 
 
 def test_residual_resolves_open_exit_claims_first():
@@ -197,7 +205,7 @@ def test_unwire_of_a_contract_job_with_no_auction_writes_a_zero_closing(tmp_path
     residual = _contract_residual(SimpleNamespace(), _contract_entry(), "job-b")
     asyncio.run(_drained_contract(h, store, residual)())
     assert "job-b" in h.set.finished
-    assert asyncio.run(store.read("order-gen-x"))[0]["residual_debts_by_hotkey"] == {}
+    assert _read(store)["residual_debts_by_hotkey"] == {}
 
 
 def test_a_judged_apart_contract_order_writes_its_closing_from_the_control(tmp_path):
@@ -209,4 +217,4 @@ def test_a_judged_apart_contract_order_writes_its_closing_from_the_control(tmp_p
         JudgedSettler(SimpleNamespace(), "job-b", task_id="order-gen-x",
                               residual=lambda: {"hkA": 0.002}, closings=store)))
     assert "job-b" in h.set.finished
-    assert asyncio.run(store.read("order-gen-x"))[0]["residual_debts_by_hotkey"] == {"hkA": 0.002}
+    assert _read(store)["residual_debts_by_hotkey"] == {"hkA": 0.002}

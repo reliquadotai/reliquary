@@ -9,6 +9,10 @@ address of that prefix, and checks:
 - each receipt against itself: its totals are the sum of the transfers of the batches it shows paid,
   each transfer names a coldkey and a positive amount, and an announced batch names its call hash,
   its block and the block it becomes executable from (the announcement block plus the proxy's delay);
+- the contract offsets each receipt lists (``contract_offsets``): each names one obligation once, with
+  its order and hotkey, what it earned and what a contract debt took from it (a whole number from 1 to
+  what it earned); one taken whole is in no transfer; and an obligation two receipts list shows the same
+  in both: what a debt takes never moves once published;
 - with a chain reader: every paid batch's extrinsic, and every announcement's, is in the block the
   receipt names. A receipt whose extrinsic is not where it says is not what the chain did.
 
@@ -61,6 +65,60 @@ def _rao(value) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def contract_offsets(receipt: Mapping) -> dict[str, tuple[int, int]]:
+    """The well-formed contract offsets a receipt lists: obligation id -> (what it earned, what was taken)."""
+    listed = receipt.get("contract_offsets")
+    found: dict[str, tuple[int, int]] = {}
+    for entry in listed if isinstance(listed, list) else []:
+        if isinstance(entry, Mapping) and _offset_problem(entry) is None:
+            found.setdefault(entry["obligation_id"], (entry["gross_rao"], entry["offset_rao"]))
+    return found
+
+
+def _offset_problem(entry: Mapping) -> str | None:
+    for part in ("obligation_id", "task_id", "hotkey"):
+        if not isinstance(entry.get(part), str) or not entry[part]:
+            return f"names the {part.replace('_', ' ')} {entry.get(part)!r}, not a text"
+    gross, taken = _rao(entry.get("gross_rao")), _rao(entry.get("offset_rao"))
+    if gross is None or gross <= 0 or taken is None or not 0 < taken <= gross:
+        return (f"says it earned {entry.get('gross_rao')!r} rao and {entry.get('offset_rao')!r} were taken: not "
+                "whole numbers, with something taken and no more than it earned")
+    return None
+
+
+def _offsets_problems(name: str, receipt: Mapping, batches) -> list[str]:
+    """What is wrong with the contract offsets a receipt lists. A receipt older than them lists none."""
+    if "contract_offsets" not in receipt:
+        return []
+    listed = receipt["contract_offsets"]
+    if not isinstance(listed, list):
+        return [f"{name}: its contract offsets are {listed!r}, not a list"]
+    problems: list[str] = []
+    seen: set[str] = set()
+    whole: set[str] = set()
+    for n, entry in enumerate(listed, 1):
+        label = f"{name} contract offset {n}"
+        if not isinstance(entry, Mapping):
+            problems.append(f"{label}: it is {entry!r}, not an object")
+            continue
+        wrong = _offset_problem(entry)
+        if wrong is not None:
+            problems.append(f"{label}: it {wrong}")
+            continue
+        oid = entry["obligation_id"]
+        if oid in seen:
+            problems.append(f"{label}: obligation {oid} is listed more than once")
+        seen.add(oid)
+        if entry["offset_rao"] == entry["gross_rao"]:
+            whole.add(oid)
+    named = {str(oid) for batch in batches for transfer in batch.get("transfers") or []
+             if isinstance(transfer, Mapping) for oid in transfer.get("obligation_ids") or []}
+    for oid in sorted(whole & named):
+        problems.append(f"{name}: obligation {oid} was taken whole by a contract debt, and a transfer of the "
+                        "receipt pays it")
+    return problems
+
+
 def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
     """What is wrong with one receipt, read alone and against its index line (none: nothing)."""
     name = (entry or {}).get("key") or receipt.get("pass_day") or "receipt"
@@ -71,6 +129,7 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
         problems.append(f"{name}: a published receipt is an execution's, not a {receipt.get('mode')!r}")
     batches = receipt_batches(receipt)
     paid = [b for b in batches if b.get("state") in PAID and (b.get("kind") or KIND_TRANSFERS) == KIND_TRANSFERS]
+    problems += _offsets_problems(name, receipt, batches)
     for batch in batches:
         label = f"{name} batch {batch.get('batch_id')}"
         if (batch.get("kind") or KIND_TRANSFERS) != KIND_TRANSFERS:
@@ -134,6 +193,8 @@ async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: Blo
     receipts are not a list (absent, null, anything else) lists none to verify: that is a problem."""
     verdict = Verdict()
     cache: dict[int, set[str] | None] = {}
+    # Obligation id -> (what it earned, what a contract debt took, the first receipt that lists it).
+    offsets: dict[str, tuple[int, int, str]] = {}
     lines = index.get("receipts")
     if not isinstance(lines, list):
         listed = "absent" if "receipts" not in index else repr(lines)
@@ -147,6 +208,12 @@ async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: Blo
             continue
         verdict.receipts += 1
         verdict.problems += check_receipt(receipt, entry)
+        for oid, (gross, taken) in sorted(contract_offsets(receipt).items()):
+            first = offsets.setdefault(oid, (gross, taken, key))
+            if first[:2] != (gross, taken):
+                verdict.problems.append(f"{key}: obligation {oid} earned {gross} rao and {taken} were taken by a "
+                                        f"contract debt; {first[2]} says {first[0]} and {first[1]}. What a debt "
+                                        "takes never moves once published")
         batches = receipt_batches(receipt)
         verdict.paid_batches += sum(1 for b in batches if b.get("state") in PAID)
         verdict.announced_batches += sum(1 for b in batches if b.get("state") == BATCH_ANNOUNCED)

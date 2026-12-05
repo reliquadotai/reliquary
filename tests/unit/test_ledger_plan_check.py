@@ -97,8 +97,11 @@ class Archives:
             raise self.fail
         return [copy.deepcopy(r) for r in self.refs_]
 
-    async def closings(self, tasks):
-        return sources.ClosingsRead({task: self.closings_[task] for task in tasks if task in self.closings_}, ())
+    async def closings(self, tasks, *, as_of=None):
+        self.closings_read = as_of
+        return sources.ClosingsRead({task: self.closings_[task] for task in tasks if task in self.closings_
+                                     and (as_of is None or self.closings_[task].closed_at <= as_of)},
+                                    tuple(sorted(set(tasks) & set(getattr(self, "unreadable_", ())))))
 
 
 def _registry(*, collector=(PAID,), first=0, rate=None, price=1e-8, present=True, contract=(), retired=()):
@@ -1026,19 +1029,47 @@ def test_two_standing_batches_that_name_one_obligation_are_both_alerts(payer_jou
     assert "Reject it from the collector's coldkey before block" in on_first and "before block" in on_second
 
 
-def test_a_rate_not_frozen_is_an_alert_and_a_running_contract_order_is_not(payer_journal):
-    # A7: the pass holds the first for a person; it pays a contract order still running, net of its debts.
+def test_a_rate_not_frozen_is_an_alert(payer_journal):
+    # A7: the pass holds it for a person.
     case = Case(payer_journal, {PAID: {"5A": 0.01}})
-    assert case.check(plan=case.plan(registry=_registry(contract=(PAID,)))) == []
     plan = case.plan()
     plan.obligations = {oid: dataclasses.replace(o, rate_source=ob.RATE_FROZEN_LATEST)
                         for oid, o in plan.obligations.items()}
     _one(case.check(plan=plan), "not at its order's frozen rate")
 
 
-def _leaver_closing(debt=0.004):
-    # Closed an hour after its work period ended: its pay, due two days later, was not yet announceable.
-    return {PAID: ob.Closing(task_id=PAID, closed_at=cp.period_end(WORK) + 3_600, residual={"5A": debt})}
+def _leaver_closing(debt=0.004, closed_at=None):
+    # Closed an hour after its work period ended, once its archive was written.
+    closed = cp.period_end(WORK) + 3_600 if closed_at is None else closed_at
+    return {PAID: ob.Closing(task_id=PAID, closed_at=closed, residual={"5A": debt})}
+
+
+@pytest.mark.parametrize("why", ["running", "retired", "unreadable", "closed after the head"])
+def test_a_batch_that_pays_a_contract_order_with_no_valid_closing_is_an_alert(payer_journal, why):
+    # The pass holds all of a contract order's pay until a valid closing is read: the watch holds it by the same
+    # rule (``obligations.contract_holds``), whatever its due time.
+    case = Case(payer_journal, {PAID: {"5A": 0.01}})
+    registry = _registry(contract=(PAID,), retired=() if why == "running" else (PAID,))
+    archives = Archives(case.refs)
+    if why == "unreadable":
+        archives.unreadable_ = (PAID,)
+    if why == "closed after the head":
+        archives = Archives(case.refs, closings=_leaver_closing(closed_at=9e12))
+    plan = case.plan(archives=archives, registry=registry)
+    assert archives.closings_read == plan.head_time
+    said = "whose closing cannot be parsed" if why == "unreadable" else "with no closing read yet"
+    _one(case.check(plan=plan), f"{PAID} is an order under contract {said}: the pass holds all its pay")
+    assert plan.contract_holds == {PAID: ob.CLOSING_UNREADABLE if why == "unreadable" else ob.CLOSING_MISSING}
+
+
+def test_a_held_contract_order_is_never_late(payer_journal):
+    case = Case(payer_journal, {PAID: {"5A": 0.01}})
+    case.chain.announcements = []
+    registry = _registry(contract=(PAID,), retired=(PAID,))
+    held = case.watch(receipts={}, registry=registry, late_seconds=0)
+    assert held.code == w.EXIT_OK and held.alerts == [], held
+    # The same debt of an order with no contract is late.
+    assert case.watch(receipts={}, registry=_registry(), late_seconds=0).alerts != []
 
 
 def test_watch_accepts_a_transfer_of_offset_obligations(payer_journal):
@@ -1053,17 +1084,6 @@ def test_watch_accepts_a_transfer_of_offset_obligations(payer_journal):
     assert result.code == w.EXIT_OK and result.alerts == [], result
     # A watch that read no closing owes the gross: the payer's net is not what it recomputes.
     assert case.check(plan=case.plan(registry=_registry(contract=(PAID,)))) != []
-
-
-def test_a_batch_announced_while_running_and_retired_without_closing_raises_no_alert(payer_journal):
-    # Announced while the order ran; retired since, its closing not written yet. What was announced can never be
-    # offset (it was announceable before any later closing), so it is what the rules owe.
-    case = Case(payer_journal, {PAID: {"5A": 0.01}})
-    registry = _registry(contract=(PAID,), retired=(PAID,))
-    assert not hasattr(case.plan(registry=registry), "closing_missing")
-    assert case.check(plan=case.plan(registry=registry)) == []
-    result = case.watch(registry=registry)
-    assert result.code == w.EXIT_OK and result.alerts == [], result
 
 
 def test_unvaluable_contract_archive_is_cannot_read(payer_journal):

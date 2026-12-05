@@ -68,9 +68,10 @@ async def write_closing_document(closings, residual, task_id, job_id) -> bool:
     from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA, R2ClosingStore
 
     debts = residual()
+    # The bucket's object time is when the task closed; ``closed_at`` keeps it for a copy outside the bucket.
     await (closings if closings is not None else R2ClosingStore()).write_once(task_id, {
         "schema": CLOSING_SCHEMA, "task_id": task_id, "job_id": job_id, "pricing": "contract",
-        "unit": "pool_share",
+        "unit": "pool_share", "closed_at": time.time(),
         "residual_debts_by_hotkey": {str(h): float(v) for h, v in debts.items() if float(v) > 0}})
     return True
 

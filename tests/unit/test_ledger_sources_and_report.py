@@ -259,6 +259,8 @@ def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
     report = json.loads(result.output)
     assert report["contract_closing_late"] == ["order-gen-late"]
     assert report["contract_closing_unreadable"] == [TASK]
+    # Each held whole by the payer until a valid closing is read, and only these.
+    assert report["contract_holds"] == {TASK: ob.CLOSING_UNREADABLE, "order-gen-late": ob.CLOSING_MISSING}
     assert report["pass"]["obligations"] == 1
 
 
