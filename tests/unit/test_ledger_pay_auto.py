@@ -202,6 +202,119 @@ def test_one_pass_at_a_time_on_a_journal(world):
     assert run(tmp_path).exit_code == 0 and run(tmp_path).exit_code == 0
 
 
+@pytest.fixture
+def real_journal(monkeypatch, tmp_path):
+    """``pay-auto`` and ``pay --execute`` as they run, down to the real journal the pass writes: only the bucket,
+    the chain, the signing service, the watch's proof and the pass itself are stand-ins. The pass, while it runs,
+    records the journal it was handed and what another opening of the same journal gets."""
+    seen: list = []
+    path = tmp_path / "journal.sqlite"
+
+    class Registry:
+        ceilings, pay_ceilings, collector_from, present, contract_tasks = {}, {}, {}, True, ()
+
+    class Archives:
+        async def refs(self, **kwargs):
+            return []
+
+    async def registry():
+        return Registry()
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def standing(journal, receipts, **kwargs):
+        return {"listed": [], "rebuilt": [], "published": 0}
+
+    async def unpublished(receipts, **kwargs):
+        return []
+
+    async def run_pass(obligations, *, journal, execute, **kwargs):
+        # The journal the command opened, writable, which the pass writes in a transaction.
+        with journal._transaction() as db:
+            db.execute("SELECT COUNT(*) FROM payout_batches").fetchone()
+        # While it runs, no other opening of that journal gets it: not another command's pass (the scanner's
+        # included, which goes through the same door), nor a journal opened directly.
+        with cli.single_pass(path) as other:
+            again = other
+        try:
+            po.Journal(path).close()
+            direct = "opened"
+        except po.JournalBusy as exc:
+            direct = str(exc)
+        seen.append({"journal": journal, "read_only": journal.read_only, "path": journal.path, "other": again,
+                     "direct": direct, "execute": execute})
+        return {**receipt(batches=[]), "as_of": 1_765_000_000.0, "reported_batch_ids": []}
+
+    monkeypatch.setattr("reliquary.ledger.sources.read_registry_ceilings", registry)
+    monkeypatch.setattr("reliquary.ledger.sources.BucketArchives", Archives)
+    monkeypatch.setattr(cli, "_subtensor", nothing)
+    monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: object())
+    monkeypatch.setattr(cli, "_remote_signer", lambda subtensor, **kwargs: object())
+    monkeypatch.setattr(cli, "_wallet_signer", lambda subtensor, **kwargs: object())
+    monkeypatch.setattr(cli, "standing_announcements", standing)
+    monkeypatch.setattr(cli, "unpublished_paid_batches", unpublished)
+    monkeypatch.setattr("reliquary.ledger.watch_proof.read", nothing)
+    monkeypatch.setattr("reliquary.infrastructure.chain.close_subtensor", nothing)
+    monkeypatch.setattr(po, "run_pass", run_pass)
+    (tmp_path / "receipts").mkdir()
+    return seen, path, tmp_path
+
+
+@pytest.mark.parametrize("command", ["pay-auto", "pay --execute"])
+def test_a_command_takes_the_journals_lock_once_and_hands_the_journal_to_its_pass(real_journal, command):
+    # The review's regression: the command locked the journal, then the pass opened it again and found its own
+    # command's lock, so that no execution ever ran.
+    seen, path, tmp_path = real_journal
+    if command == "pay-auto":
+        result = run(tmp_path, "--no-publish")
+    else:
+        result = CliRunner().invoke(cli.ledger_app, [
+            "pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal", str(path),
+            "--receipts", str(tmp_path / "receipts"), "--execute", "--wallet-name", "collector"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    (pass_,) = seen
+    assert isinstance(pass_["journal"], po.Journal) and pass_["execute"] is True
+    assert (pass_["read_only"], pass_["path"]) == (False, path)
+    # While the pass held it, another pass would have done nothing, and a journal opened directly was refused.
+    assert pass_["other"] is None and pass_["direct"] == f"another payer holds {path}"
+    # Closed once the command is over: the next one opens it.
+    po.Journal(path).close()
+    with cli.single_pass(path) as journal:
+        assert isinstance(journal, po.Journal) and not journal.read_only
+    assert run(tmp_path, "--no-publish").exit_code == 0 and len(seen) == 2
+
+
+def test_a_dry_run_takes_no_lock_and_reads_a_copy_while_a_pass_holds_the_journal(real_journal):
+    seen, path, tmp_path = real_journal
+    with cli.single_pass(path) as held:
+        assert held is not None
+        dry = CliRunner().invoke(cli.ledger_app, [
+            "pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal", str(path),
+            "--receipts", str(tmp_path / "receipts")])
+        assert dry.exit_code == 0, (dry.output, dry.exception)
+        busy = run(tmp_path, "--no-publish")
+        assert busy.exit_code == cli.EXIT_BUSY and "another pass holds" in busy.output
+    (pass_,) = seen
+    assert (pass_["read_only"], pass_["execute"]) == (True, False)
+
+
+def test_a_journal_handed_to_the_pass_is_the_one_it_executes_on(tmp_path):
+    for journal, execute, path in ((po.Journal(tmp_path / "a.sqlite", read_only=True), True, tmp_path / "a.sqlite"),
+                                   (po.Journal(tmp_path / "b.sqlite"), False, tmp_path / "b.sqlite"),
+                                   (po.Journal(tmp_path / "c.sqlite"), True, tmp_path / "other.sqlite")):
+        try:
+            with pytest.raises(ValueError, match="an execution writes the journal it was asked for"):
+                asyncio.run(cli.collect_payout(
+                    now=0.0, pay_day=date(2026, 12, 6), terms=None, archives="r2", prices="registry", api=None,
+                    history_days=1, network="archive", netuid=81, collector_coldkey=COLLECTOR,
+                    collector_hotkey=COLLECTOR_HOT, journal_path=path, receipts=tmp_path, batch_size=16,
+                    era_period=64, reserve_rao=0, min_transfer_rao=None, assume_collector=[], execute=execute,
+                    wallet_name=None, wallet_path=None, wait_seconds=0.0, journal=journal))
+        finally:
+            journal.close()
+
+
 def test_the_lock_is_released_when_the_pass_fails(world):
     calls, state, tmp_path = world
     state["error"] = RuntimeError("the node went away")

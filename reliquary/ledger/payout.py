@@ -329,6 +329,10 @@ class PayoutError(RuntimeError):
     """The pass cannot go on safely; nothing more is sent."""
 
 
+class JournalBusy(PayoutError):
+    """Another process holds the journal's lock: this one opened nothing, and wrote nothing."""
+
+
 class ChainReadError(PayoutError):
     """A chain read that cannot be right (a node's error decodes as the storage's
     empty default, a block that cannot be fetched): nothing is settled on it."""
@@ -606,7 +610,7 @@ class Journal:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             self._lock.close()
-            raise PayoutError(f"another payer holds {self.path}") from exc
+            raise JournalBusy(f"another payer holds {self.path}") from exc
         self.db = sqlite3.connect(self.path, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -2760,6 +2764,7 @@ __all__ = [
     "ChainReadError",
     "Inclusion",
     "Journal",
+    "JournalBusy",
     "KIND_BURN",
     "KIND_TRANSFERS",
     "MAX_ATTEMPTS",
