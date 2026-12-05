@@ -40,9 +40,9 @@ class _Undecodable(Exception):
 class _Item:
     """A storage item as the runtime's metadata describes it: its value's type, its modifier, its default."""
 
-    def __init__(self, function):
+    def __init__(self, function, modifier="Default"):
         self.function = function
-        self.value = {"modifier": "Default"}
+        self.value = {"modifier": modifier}
         self.value_object = {"default": SimpleNamespace(value_object=b"default:" + function.encode())}
 
     def get_value_type_string(self):
@@ -55,13 +55,15 @@ class _Substrate:
     says are not set. The SDK's ``query``, which decodes an error as the item's default, is never used."""
 
     def __init__(self, *, hashes=None, account=None, owner=COLLECTOR, owner_hotkey=None, blocks=None, events=(),
-                 proxies=([], 0), announcements=([], 0), errors=(), unset=(), items=None):
+                 proxies=([], 0), announcements=([], 0), errors=(), unset=(), items=None, optional=()):
         self.hashes, self.proxies, self.asked = ({} if hashes is None else hashes), proxies, []
         self.announcements = announcements
         self.account = {"nonce": 7, "consumers": 0, "providers": 1, "sufficients": 0, "data": {}} \
             if account is None else account
         self.owner, self.owner_hotkey, self.blocks, self.events = owner, owner_hotkey, blocks or {}, events
         self.errors, self.unset, self.items = set(errors), set(unset), items
+        # The items the runtime keeps as optional: with no default of their own.
+        self.optional = set(optional)
         self.queries, self.answered = [], []
         # What the node answers for its finalized head.
         self.head = "0x" + "ab" * 32
@@ -93,11 +95,12 @@ class _Substrate:
         raise AssertionError(storage)
 
     async def init_runtime(self, block_hash=None):
-        items = self.items
+        items, optional = self.items, self.optional
 
         def pallet(module):
             def function(name):
-                return _Item(name) if items is None or name in items else None
+                modifier = "Optional" if name in optional else "Default"
+                return _Item(name, modifier) if items is None or name in items else None
             return SimpleNamespace(get_storage_function=function)
 
         return SimpleNamespace(block_hash=block_hash, metadata=SimpleNamespace(get_metadata_pallet=pallet))
@@ -543,6 +546,15 @@ def test_an_item_the_node_says_is_not_set_reads_as_its_default(item, read):
             asyncio.run(READS[item](chain))
     else:
         assert asyncio.run(READS[item](chain)) == read
+
+
+@pytest.mark.parametrize("item", ["Announcements", "Proxies"])
+def test_an_unset_item_the_runtime_keeps_as_optional_is_nothing_and_is_refused(item):
+    """An item the runtime keeps as optional has no default of its own: unset, it reads as nothing, never as the
+    empty pair a default decodes to, and the reader refuses nothing as no announcement or no proxy."""
+    substrate = _Substrate(unset={item}, optional={item})
+    with pytest.raises(po.ChainReadError, match=r" read None at block 42: not \("):
+        asyncio.run(READS[item](_payer_chain(substrate)))
 
 
 def test_a_storage_read_is_keyed_and_decoded_by_the_runtime_of_its_block():
