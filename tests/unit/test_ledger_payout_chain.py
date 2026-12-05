@@ -306,6 +306,8 @@ def test_the_per_extrinsic_weight_limit_is_read_from_the_runtime():
     ("Immediately Dropped", True),
     ("Transaction Already Imported", False),      # in the pool: its fate is the chain's to tell
     ("Transaction is temporarily banned", False),
+    # A rate limit on a submission is the submission's fate, judged as any other: not a read to ask again.
+    ("Historical work rate limit exceeded", False),
 ])
 def test_a_submission_the_pool_refuses_raises_pool_rejected(message, refused):
     from async_substrate_interface.errors import SubstrateRequestException
@@ -917,6 +919,52 @@ def test_a_block_that_does_not_read_whole_is_refused_not_scanned(body, events, w
     with pytest.raises(po.ChainReadError) as refused:
         asyncio.run(_chain(_Node(body=body, events=events)).block_read(10))
     assert why in str(refused.value)
+
+
+@pytest.mark.parametrize("where", ["hash", "body", "events", "storage"])
+def test_a_read_the_node_refuses_for_its_rate_limit_is_chain_rate_limited(where):
+    from async_substrate_interface.errors import SubstrateRequestException
+
+    limited = SubstrateRequestException("Historical work rate limit exceeded")
+
+    class Limited(_Node):
+        async def get_block_hash(self, number):
+            if where == "hash":
+                raise limited
+            return await super().get_block_hash(number)
+
+        async def rpc_request(self, method, params):
+            if (where, method) in (("body", "chain_getBlock"), ("storage", "state_getStorage")):
+                raise limited
+            return await super().rpc_request(method, params)
+
+        async def get_events(self, block_hash=None):
+            if where == "events":
+                raise limited
+            return await super().get_events(block_hash)
+
+    chain = _chain(Limited(body=_kept(_TIME), events=[_SET]))
+    read = chain.payer_announcements(42) if where == "storage" else chain.block_read(10)
+    with pytest.raises(po.ChainRateLimited, match="the node refused the read for its rate limit: Historical work "
+                                                  "rate limit exceeded") as refused:
+        asyncio.run(read)
+    assert refused.value.__cause__ is limited and isinstance(refused.value, po.ChainReadError)
+
+
+def test_a_node_error_that_is_not_its_rate_limit_is_not_a_read_to_wait_out():
+    from async_substrate_interface.errors import SubstrateRequestException
+
+    other = SubstrateRequestException("Client error: Execution failed: Other: Exhausted resources")
+
+    class Failing(_Node):
+        async def rpc_request(self, method, params):
+            if method == "chain_getBlock":
+                raise other
+            return await super().rpc_request(method, params)
+
+    with pytest.raises(SubstrateRequestException) as raised:
+        asyncio.run(_chain(Failing(body=_kept(_TIME), events=[_SET])).block_read(10))
+    assert raised.value is other and not isinstance(raised.value, po.ChainRateLimited)
 
 
 def test_a_block_the_node_has_no_hash_for_is_not_read_whole():

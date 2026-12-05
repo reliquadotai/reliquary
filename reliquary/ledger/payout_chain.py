@@ -33,6 +33,7 @@ from collections.abc import Mapping, Sequence
 
 from reliquary.ledger.payout import (
     PAYER_PROXY_TYPE,
+    ChainRateLimited,
     ChainReadError,
     Inclusion,
     PayoutError,
@@ -47,6 +48,9 @@ BLOCK_SECONDS = 12.0
 # (Substrate's author RPC: invalid, unknown validity, priority too low for a transaction of the same nonce,
 # immediately dropped). None of them is imported or gossiped. Every other error leaves the fate to the chain.
 POOL_REFUSALS = ("Invalid Transaction", "Unknown Transaction Validity", "Priority is too low", "Immediately Dropped")
+# How a node that limits the history it serves refuses a read past its burst ("Historical work rate limit
+# exceeded" on the public archive node), lower-cased.
+RATE_LIMITED = "rate limit"
 # The account every unset AccountId storage decodes to.
 ZERO_ACCOUNT = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM"
 
@@ -158,7 +162,16 @@ class SubtensorPayoutChain:
         self._times: dict[int, float] = {}
 
     async def _read(self, coro):
-        return await asyncio.wait_for(coro, timeout=READ_TIMEOUT_SECONDS)
+        """``coro``'s answer, within READ_TIMEOUT_SECONDS. A node that refuses the read for its
+        rate limit raises ``ChainRateLimited``: nothing was read, and the read may be asked again."""
+        from async_substrate_interface.errors import SubstrateRequestException
+
+        try:
+            return await asyncio.wait_for(coro, timeout=READ_TIMEOUT_SECONDS)
+        except SubstrateRequestException as exc:
+            if RATE_LIMITED in str(exc).lower():
+                raise ChainRateLimited(f"the node refused the read for its rate limit: {exc}") from exc
+            raise
 
     async def _stored(self, module: str, function: str, params: Sequence, block: int):
         """The value of storage item ``module.function`` (keyed by ``params``)
@@ -510,8 +523,9 @@ class SubtensorPayoutChain:
         from async_substrate_interface.errors import SubstrateRequestException
 
         try:
-            await self._read(self.subtensor.substrate.submit_extrinsic(signed.payload, wait_for_inclusion=False,
-                                                                       wait_for_finalization=False))
+            # Not a read: whatever the node answers is the submission's own fate, and is judged here.
+            await asyncio.wait_for(self.subtensor.substrate.submit_extrinsic(
+                signed.payload, wait_for_inclusion=False, wait_for_finalization=False), timeout=READ_TIMEOUT_SECONDS)
         except SubstrateRequestException as exc:
             message = str(exc.args[0] if exc.args else exc)
             if any(message.startswith(refusal) for refusal in POOL_REFUSALS):

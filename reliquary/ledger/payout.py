@@ -217,6 +217,12 @@ BLOCK_SECONDS = 12.0
 # are asked of the node at a time.
 SCAN_BLOCKS = 3 * PAYER_DELAY_BLOCKS
 SCAN_GROUP = 16
+# A node that limits how much history it serves refuses reads past a burst (the public archive node: about 1,300
+# blocks, then a refusal for about 20 s). A scan waits RATE_LIMIT_PAUSE_SECONDS and asks the whole group again,
+# and stops at the RATE_LIMIT_REFUSALS-th refusal in a row. Measured on 2026-12-05: about 60 blocks a minute
+# sustained that way, two hours for a delay's 7,200 blocks.
+RATE_LIMIT_PAUSE_SECONDS = 30.0
+RATE_LIMIT_REFUSALS = 10
 # How long after an announcement landed its receipt may be published for the first time, and still count: the
 # announcement watch's own grace (``watch.GRACE_BLOCKS``). A pass publishes minutes after it announces; two hours
 # leave it room, and leave about 6,600 blocks of the delay to read what the batch pays and to say no. A receipt
@@ -351,6 +357,11 @@ class PayoutError(RuntimeError):
 class ChainReadError(PayoutError):
     """A chain read that cannot be right (a node's error decodes as the storage's
     empty default, a block that cannot be fetched): nothing is settled on it."""
+
+
+class ChainRateLimited(ChainReadError):
+    """The node refused a read for its rate limit: nothing was read. The same read can
+    be asked again once the node has had time (``RATE_LIMIT_PAUSE_SECONDS``)."""
 
 
 class PoolRejected(PayoutError):
@@ -1879,10 +1890,47 @@ async def read_episode(batch: Mapping, chain: PayoutChain, config: PayoutConfig,
     paid: list[dict] = []
     for start in range(first, last + 1, SCAN_GROUP):
         numbers = range(start, min(start + SCAN_GROUP, last + 1))
-        for number, read in zip(numbers, await asyncio.gather(*(chain.block_read(n) for n in numbers))):
-            paid += await _paid_in_block(batch, chain, config, number, read, call=call,
-                                         destinations=destinations, others=theirs)
+        reads = await _patiently(functools.partial(_group_read, chain, numbers),
+                                 f"batch {name}: blocks {numbers[0]} to {numbers[-1]}")
+        for number, read in zip(numbers, reads):
+            paid += await _patiently(functools.partial(_paid_in_block, batch, chain, config, number, read, call=call,
+                                                       destinations=destinations, others=theirs),
+                                     f"batch {name}: block {number}")
     return {"first": first, "last": last, "blocks": blocks, "executions": paid}
+
+
+async def _group_read(chain: PayoutChain, numbers: Sequence[int]) -> list[dict]:
+    """Blocks ``numbers``, read at once (``PayoutChain.block_read``). Every read of the group has
+    finished before anything is judged, so that none is still running when the group is asked
+    again. An error other than the node's rate limit is raised first."""
+    results = await asyncio.gather(*(chain.block_read(n) for n in numbers), return_exceptions=True)
+    errors = [result for result in results if isinstance(result, BaseException)]
+    for error in errors:
+        if not isinstance(error, ChainRateLimited):
+            raise error
+    if errors:
+        raise errors[0]
+    return results
+
+
+async def _patiently(read, what: str):
+    """``await read()``, asked again while the node refuses it for its rate limit
+    (``ChainRateLimited``): RATE_LIMIT_PAUSE_SECONDS after each refusal, until the
+    RATE_LIMIT_REFUSALS-th in a row, which stops the scan (``PayoutError``). Any other error stops
+    it at once. Nothing read before a refusal is kept: the read is asked again whole."""
+    refused = 0
+    while True:
+        try:
+            return await read()
+        except ChainRateLimited as exc:
+            refused += 1
+            if refused >= RATE_LIMIT_REFUSALS:
+                raise PayoutError(f"{what}: the node refused the read for its rate limit {refused} times in a row, "
+                                  f"{RATE_LIMIT_PAUSE_SECONDS:g} s apart. Nothing is settled: run the command "
+                                  "again later, or on a node without that limit") from exc
+            logger.warning("%s: the node refused the read for its rate limit (%d in a row); asked again in %g s",
+                           what, refused, RATE_LIMIT_PAUSE_SECONDS)
+            await asyncio.sleep(RATE_LIMIT_PAUSE_SECONDS)
 
 
 def _other_payment(other: Mapping, digest: str, number: int, hashes: Sequence[str], events: Sequence[Mapping],
@@ -3524,6 +3572,7 @@ __all__ = [
     "CALL_REJECT",
     "CALL_REMOVE",
     "DELAYED_FROM_FRACTION",
+    "ChainRateLimited",
     "ChainReadError",
     "Inclusion",
     "Journal",

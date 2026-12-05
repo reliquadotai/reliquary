@@ -7038,6 +7038,123 @@ def _scan(chain, *, first=10, last=60, others=None, **kwargs):
                                        **kwargs))
 
 
+class _Limited(_Blocks):
+    """Blocks a node refuses for its rate limit, ``refusals[block]`` times each before it reads them. ``slow``:
+    blocks whose read finishes after the others of their group; ``fails``: an error a block's read raises.
+    ``log`` holds when each read starts and ends, and each pause the scan takes, in order."""
+
+    def __init__(self, refusals=None, *, log, slow=(), fails=None, **kwargs):
+        super().__init__(**kwargs)
+        self.refusals, self.slow, self.fails, self.log = dict(refusals or {}), set(slow), fails or {}, log
+
+    async def block_read(self, block):
+        self.log.append(("start", block))
+        try:
+            if block in self.slow:
+                for _ in range(5):
+                    await asyncio.sleep(0)
+            if block in self.fails:
+                raise self.fails[block]
+            if self.refusals.get(block):
+                self.refusals[block] -= 1
+                raise po.ChainRateLimited(f"the node refused the read for its rate limit (block {block})")
+            return await super().block_read(block)
+        finally:
+            self.log.append(("end", block))
+
+
+@pytest.fixture
+def pauses(monkeypatch):
+    """The scan's pauses, logged instead of waited: ``("pause", seconds)``."""
+    log, sleep = [], asyncio.sleep
+
+    async def pause(seconds, *args):
+        if seconds:
+            log.append(("pause", seconds))
+        return await sleep(0)
+
+    monkeypatch.setattr(po.asyncio, "sleep", pause)
+    return log
+
+
+def _finished_before_each_pause(log):
+    """Every read started before a pause had ended when the pause began."""
+    running = set()
+    for what, value in log:
+        if what == "start":
+            running.add(value)
+        elif what == "end":
+            running.discard(value)
+        elif running:
+            return False
+    return True
+
+
+def test_a_group_the_node_refuses_for_its_rate_limit_is_read_again_whole_once_every_read_ended(pauses):
+    # Blocks 10 to 25 are a group: 12 is refused twice, 20 once, and 13 ends after both refusals came in.
+    chain = _Limited({12: 2, 20: 1}, log=pauses, slow={13})
+    assert _scan(chain) == {"first": 10, "last": 60, "blocks": 51, "executions": []}
+    assert [entry for entry in pauses if entry[0] == "pause"] == [("pause", 30.0), ("pause", 30.0)]
+    assert po.RATE_LIMIT_PAUSE_SECONDS == 30.0 and _finished_before_each_pause(pauses)
+    # The whole group is asked three times, the next ones once each, in order: nothing is judged on a group that
+    # was not read whole.
+    started = [block for what, block in pauses if what == "start"]
+    assert started == [*range(10, 26)] * 3 + [*range(26, 61)]
+    assert sorted(set(chain.asked)) == list(range(10, 61))
+
+
+def test_a_scan_stops_at_the_tenth_refusal_in_a_row_and_settles_nothing(pauses):
+    assert po.RATE_LIMIT_REFUSALS == 10
+    with pytest.raises(po.PayoutError) as stopped:
+        _scan(_Limited({30: 10}, log=pauses))
+    assert str(stopped.value) == ("batch b1: blocks 26 to 41: the node refused the read for its rate limit 10 times "
+                                  "in a row, 30 s apart. Nothing is settled: run the command again later, or on a "
+                                  "node without that limit")
+    assert isinstance(stopped.value.__cause__, po.ChainRateLimited)
+    assert [entry for entry in pauses if entry[0] == "pause"] == [("pause", 30.0)] * 9
+    assert _finished_before_each_pause(pauses)
+    # Nine in a row are waited out, and each group counts its own.
+    del pauses[:]
+    assert _scan(_Limited({12: 9, 30: 9}, log=pauses))["blocks"] == 51
+    assert sum(1 for entry in pauses if entry[0] == "pause") == 18
+
+
+def test_an_error_that_is_not_the_rate_limit_stops_the_scan_at_once(pauses):
+    failing = po.ChainReadError("block 14 could not be fetched")
+    with pytest.raises(po.ChainReadError, match="block 14 could not be fetched") as stopped:
+        _scan(_Limited({12: 1}, log=pauses, slow={13}, fails={14: failing}))
+    # Raised before the refusal of the same group, with no pause and once every read of the group ended.
+    assert stopped.value is failing and not isinstance(stopped.value, po.ChainRateLimited)
+    assert [entry for entry in pauses if entry[0] == "pause"] == []
+    assert {block for what, block in pauses if what == "start"} == {block for what, block in pauses if what == "end"}
+
+
+def test_a_block_holding_the_call_that_the_node_refuses_to_read_decoded_is_read_again(pauses):
+    carrier = {"extrinsics": [{"extrinsic_hash": "0x01", "bytes": "0x0401"},
+                              {"extrinsic_hash": "0xAB", "bytes": "0x" + (b"\x84 x " + bytes.fromhex(_CALL[2:])).hex()}],
+               "events": [{"index": 0, **_SUCCESS}]}
+    plain = {"extrinsic_hash": "0xAB", "signer": "5Any", "call": po.CALL_EXECUTE, "delegate": PAYER,
+             "real": COLLECTOR, "bytes": carrier["extrinsics"][1]["bytes"],
+             "inclusion": po.Inclusion(block_number=12, block_hash="0x0c", success=True,
+                                       events=(_executed({"Ok": ()}), _SUCCESS))}
+
+    class Refused(_Blocks):
+        def __init__(self):
+            super().__init__({12: carrier}, {12: [plain]})
+            self.refused = 2
+
+        async def extrinsics_holding(self, block, needles):
+            if self.refused:
+                self.refused -= 1
+                raise po.ChainRateLimited("the node refused the read for its rate limit")
+            return await super().extrinsics_holding(block, needles)
+
+    chain = Refused()
+    # The execution is found once, the block's decoded read asked three times.
+    assert _scan(chain)["executions"] == [{"block": 12, "extrinsic_hash": "0xab", "signer": "5Any"}]
+    assert pauses == [("pause", 30.0), ("pause", 30.0)] and chain.asked == list(range(10, 61))
+
+
 def test_every_block_of_an_episode_is_read_once_in_groups_and_no_more_than_asked():
     chain = _Blocks()
     assert _scan(chain) == {"first": 10, "last": 60, "blocks": 51, "executions": []}
