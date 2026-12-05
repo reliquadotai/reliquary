@@ -723,8 +723,11 @@ def pay_auto_command(
 def credentials_refused(exc: BaseException) -> str | None:
     """What the bucket answered, when ``exc`` is its refusal of the credentials a request was signed with
     (``CREDENTIALS_REFUSED``, or any 401 or 403): the error's code and the operation. None for anything else.
-    The answer's message is left out: it can name the storage account."""
+    The answer's message is left out: it can name the storage account. The code is the bucket's text too, and is
+    said as ``plan_check.redact`` says it."""
     from botocore.exceptions import ClientError
+
+    from reliquary.ledger.plan_check import redact
 
     if not isinstance(exc, ClientError):
         return None
@@ -732,7 +735,7 @@ def credentials_refused(exc: BaseException) -> str | None:
     status = (exc.response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
     if code not in CREDENTIALS_REFUSED and status not in (401, 403):
         return None
-    return f"{code or 'no code'}, HTTP {status}, on {exc.operation_name}"
+    return redact(f"{code or 'no code'}, HTTP {status}, on {exc.operation_name}")
 
 
 def _publish_credentials() -> dict:
@@ -784,20 +787,22 @@ def _publish_account_said() -> str:
 
 
 def _raise_unnamed(exc: BaseException) -> None:
-    """Raise ``exc`` again without the storage account the receipts are published to, when its text names it
-    (an endpoint's address names its account): its type and its text, masked as ``plan_check.redact`` masks
-    what the watch publishes, and not the error it was raised from. Nothing when the text does not name it."""
-    account = os.environ.get(PUBLISH_ACCOUNT_VARIABLE, "").strip()
+    """Raise ``exc`` again without what its text says of the bucket: when it names a storage account (either:
+    an endpoint's address names its account), the bucket's endpoint or R2_ENDPOINT_URL's address, and always
+    for an index that does not read as one (``NotAnIndex``: its text quotes what the index holds). Its type and
+    its text, masked as ``plan_check.redact`` masks what the watch publishes, and not the error it was raised
+    from. Nothing otherwise: the caller raises ``exc`` as it is."""
+    from reliquary.ledger.plan_check import names_storage, redact
+    from reliquary.ledger.receipts import NotAnIndex
+
     text = str(exc)
-    if not account or account.lower() not in text.lower():
+    if not isinstance(exc, NotAnIndex) and not names_storage(text):
         return
-    from reliquary.ledger.plan_check import redact
-
-    raise PublishingError(f"{type(exc).__name__}: {redact(text)}") from None
+    raise MaskedError(f"{type(exc).__name__}: {redact(text)}") from None
 
 
-class PublishingError(RuntimeError):
-    """An error of a request the pass made with its publishing credentials, said without their account."""
+class MaskedError(RuntimeError):
+    """An error raised again without what its text said of the bucket (``_raise_unnamed``)."""
 
 
 def _reading_identity() -> None:
@@ -836,15 +841,17 @@ def _publishing_answers(bucket: str | None, credentials: dict) -> None:
     credentials that expired) announces and executes nothing; nor does one whose index cannot be read for
     another reason, or does not read as one. A read does not show that a write is allowed: credentials
     that may only read are refused at the first receipt."""
+    from reliquary.ledger.plan_check import redact
     from reliquary.ledger.receipts import INDEX_KEY, NotAnIndex, read_index
 
     try:
         asyncio.run(read_index(bucket=bucket, **credentials))
     except NotAnIndex as exc:
+        # What the index holds is said as the watch says it: no storage account, URL or endpoint.
         typer.echo(f"pay-auto: {INDEX_KEY} in the bucket the pass publishes to does not read as the index of "
-                   f"published receipts: {exc.problem}. Nothing was announced, executed or published. A person "
-                   "reads that object before the pass runs again", err=True)
-        raise typer.Exit(code=1) from exc
+                   f"published receipts: {redact(exc.problem)}. Nothing was announced, executed or published. A "
+                   "person reads that object before the pass runs again", err=True)
+        raise typer.Exit(code=1) from None
     except Exception as exc:
         stop = _publishing_refused(exc)
         if stop is None:
@@ -1537,8 +1544,11 @@ async def collect_journal_init(*, collector_coldkey: str, collector_hotkey: str,
     try:
         paid = set(await published_batches()) if published is None else set(published)
     except NotAnIndex as exc:
-        raise typer.BadParameter(f"{exc}. The paid batches it lists are not known, so {journal_path} is not checked "
-                                 "against them and is left as it is. A person reads that object first") from exc
+        from reliquary.ledger.plan_check import redact
+
+        raise typer.BadParameter(f"{redact(str(exc))}. The paid batches it lists are not known, so {journal_path} is "
+                                 "not checked against them and is left as it is. A person reads that object "
+                                 "first") from None
     paid |= local_paid_hashes(receipts)
     subtensor = await _subtensor(network)
     try:
@@ -1935,8 +1945,12 @@ def publish_command(
     from reliquary.ledger.receipts import publish
 
     paths = sorted(receipts.expanduser().glob("*.json"))
-    results = asyncio.run(publish(paths, execute=execute, bucket=bucket,
-                                  view=_standing_view(network) if execute else None))
+    try:
+        results = asyncio.run(publish(paths, execute=execute, bucket=bucket,
+                                      view=_standing_view(network) if execute else None))
+    except Exception as exc:
+        _raise_unnamed(exc)
+        raise
     for result in results:
         said = result["action"] == "held" or result.get("proof") in ("late", "missing")
         typer.echo(f"{result['action']:<18} {result.get('key') or result['path']}"

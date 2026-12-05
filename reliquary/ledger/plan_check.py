@@ -97,13 +97,38 @@ ACCOUNT_VARIABLES = ("R2_ACCOUNT_ID", "RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID")
 
 def redact(text: str) -> str:
     """An error's text as the watch may publish it: without a storage account (``ACCOUNT_VARIABLES``), in any
-    case, any URL or the bucket's endpoint. The watch's report is a public issue, and its run's log is public."""
+    case, any URL, the bucket's endpoint or the host R2_ENDPOINT_URL names. The watch's report is a public issue,
+    and its run's log is public."""
     text = _ENDPOINT.sub("<endpoint>", _URL.sub("<url>", text))
+    host = _endpoint_host()
+    if len(host) >= 4:
+        text = re.sub(re.escape(host), "<endpoint>", text, flags=re.IGNORECASE)
     for name in ACCOUNT_VARIABLES:
         account = (os.environ.get(name) or "").strip()
         if len(account) >= 6:
             text = re.sub(re.escape(account), "<account>", text, flags=re.IGNORECASE)
     return text
+
+
+def names_storage(text: str) -> bool:
+    """Whether ``text`` names what ``redact`` takes out of it for the bucket: a storage account
+    (``ACCOUNT_VARIABLES``) or the host R2_ENDPOINT_URL names, in any case, or the bucket's endpoint."""
+    lowered = text.lower()
+    named = [(os.environ.get(name) or "").strip().lower() for name in ACCOUNT_VARIABLES]
+    host = _endpoint_host()
+    return (any(len(value) >= 6 and value in lowered for value in named) or (len(host) >= 4 and host in lowered)
+            or _ENDPOINT.search(text) is not None)
+
+
+def _endpoint_host() -> str:
+    """The host R2_ENDPOINT_URL names, in lower case; empty when it names none."""
+    from urllib.parse import urlsplit
+
+    value = (os.environ.get("R2_ENDPOINT_URL") or "").strip()
+    try:
+        return (urlsplit(value).hostname or "") if value else ""
+    except ValueError:
+        return ""
 # Obligation ids named in one alert or note, the rest counted.
 NAMED = 5
 

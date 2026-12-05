@@ -1449,40 +1449,172 @@ def _unreachable(operation: str) -> Exception:
                            f"\"https://{RECEIPTS_ACCOUNT.upper()}.r2.cloudflarestorage.com/reliquary/{operation}\"")
 
 
-@pytest.mark.parametrize("where", ["before the pass", "during the pass", "after the pass"])
-def test_an_error_that_names_the_publishing_account_is_raised_without_it(r2, unattended, monkeypatch, where):
+def _quoted(address: str) -> Exception:
+    """What ``sound_index`` raises for an index whose first line (line 0) has ``address`` for its key: its text
+    quotes it."""
+    return rc.NotAnIndex(f"its line 0 names no receipt under {rc.PUBLIC_PREFIX} ({address!r})")
+
+
+# Errors whose text says something of the bucket, each masked: the publishing account's endpoint, an index
+# quoting it, the archives' account's endpoint (in capitals), the archives' account alone, the endpoint of an
+# account neither variable names, an index quoting an address of no account.
+NAMING_THE_BUCKET = {
+    "the publishing account's endpoint": lambda where: _unreachable(where),
+    "an index quoting the publishing account": lambda where: _quoted(
+        f"https://{RECEIPTS_ACCOUNT}.r2.cloudflarestorage.com/{where}"),
+    "the archives' account's endpoint": lambda where: ConnectionError(
+        f'Could not connect to the endpoint URL: "https://{ACCOUNT.upper()}.r2.cloudflarestorage.com/{where}"'),
+    "the archives' account alone": lambda where: RuntimeError(f"no answer for account {ACCOUNT.upper()} ({where})"),
+    "another account's endpoint": lambda where: ConnectionError(
+        f"Connection reset by 9f9f9f9f.r2.cloudflarestorage.com while {where}"),
+    "an index quoting another address": lambda where: _quoted(f"https://elsewhere.example/{where}"),
+}
+MASKS = ("<url>", "<endpoint>", "<account>")
+
+
+def _nothing_of_the_bucket(*texts: str) -> None:
+    for text in texts:
+        lowered = text.lower()
+        for said in (RECEIPTS_ACCOUNT, ACCOUNT, "cloudflarestorage", "elsewhere.example", "://"):
+            assert said not in lowered, (said, text)
+
+
+@pytest.mark.parametrize("where", ["the index read first", "publishing before the pass", "during the pass",
+                                   "publishing after the pass"])
+@pytest.mark.parametrize("kind", list(NAMING_THE_BUCKET))
+def test_an_error_that_names_the_bucket_is_raised_without_it(r2, unattended, monkeypatch, where, kind):
     run, calls = unattended
     _receipts_account(r2, monkeypatch)
-    error = _unreachable(where)
+    error = NAMING_THE_BUCKET[kind](where.replace(" ", "-"))
     if where == "during the pass":
         r2.during_pass = lambda: (_ for _ in ()).throw(error)
     else:
-        real = rc.read_index if where == "before the pass" else rc.publish
+        name = "read_index" if where == "the index read first" else "publish"
+        real = getattr(rc, name)
 
         async def failing(*args, **kwargs):
-            if kwargs.get("account_id") == RECEIPTS_ACCOUNT and (where == "before the pass" or calls):
+            if kwargs.get("account_id") == RECEIPTS_ACCOUNT and (
+                    where == "the index read first" or bool(calls) == (where == "publishing after the pass")):
                 raise error
             return await real(*args, **kwargs)
 
-        monkeypatch.setattr(rc, "read_index" if where == "before the pass" else "publish", failing)
+        monkeypatch.setattr(rc, name, failing)
     result = run()
-    assert result.exit_code == 1 and isinstance(result.exception, cli.PublishingError)
+    assert result.exit_code == 1 and len(calls) == (1 if where in ("during the pass", "publishing after the pass")
+                                                    else 0)
+    if where == "the index read first" and isinstance(error, rc.NotAnIndex):
+        # Said on the way out, as an index that does not read: the pass does not run.
+        assert isinstance(result.exception, SystemExit)
+        assert "does not read as the index of published receipts: its line 0 names no receipt under " in _said(
+            result) and "<url>" in result.output
+        _nothing_of_the_bucket(result.output)
+        return
+    assert isinstance(result.exception, cli.MaskedError)
     said = str(result.exception)
-    assert said.startswith("ConnectionError: Could not connect to the endpoint URL: ") and "<url>" in said
-    for text in (said, result.output):
-        assert RECEIPTS_ACCOUNT not in text.lower() and "cloudflarestorage" not in text
+    assert said.startswith(f"{type(error).__name__}: ") and any(mask in said for mask in MASKS)
+    _nothing_of_the_bucket(said, result.output)
+    assert "9f9f9f9f" not in said
     # Not raised from the error that names it: a traceback shows the masked one alone.
     assert result.exception.__cause__ is None and result.exception.__suppress_context__
-    assert len(calls) == (0 if where == "before the pass" else 1)
 
 
-def test_an_error_that_does_not_name_the_publishing_account_is_raised_as_it_is(r2, unattended, monkeypatch):
+@pytest.mark.parametrize("error", [
+    ClientError({"Error": {"Code": "InternalError"}, "ResponseMetadata": {"HTTPStatusCode": 500}}, "ListObjectsV2"),
+    ConnectionError("the chain at wss://entrypoint-finney.opentensor.ai:443 did not answer"),
+], ids=["the bucket's own error", "the chain's address"])
+def test_an_error_that_says_nothing_of_the_bucket_is_raised_as_it_is(r2, unattended, monkeypatch, error):
     run, calls = unattended
     _receipts_account(r2, monkeypatch)
-    boom = ClientError({"Error": {"Code": "InternalError"}, "ResponseMetadata": {"HTTPStatusCode": 500}},
-                       "ListObjectsV2")
-    r2.during_pass = lambda: (_ for _ in ()).throw(boom)
+    r2.during_pass = lambda: (_ for _ in ()).throw(error)
     result = run()
+    assert result.exit_code == 1 and result.exception is error
+
+
+def test_an_error_that_names_the_host_r2_endpoint_url_names_is_raised_without_it(r2, monkeypatch):
+    # No publishing account (it is refused beside R2_ENDPOINT_URL): the one endpoint every request goes to.
+    monkeypatch.setenv("R2_ENDPOINT_URL", "https://Storage.Internal.Example")
+    error = ConnectionError("Could not connect to the endpoint URL: storage.internal.example:443")
+    with pytest.raises(cli.MaskedError) as masked:
+        cli._raise_unnamed(error)
+    assert str(masked.value) == "ConnectionError: Could not connect to the endpoint URL: <endpoint>:443"
+    monkeypatch.delenv("R2_ENDPOINT_URL")
+    assert cli._raise_unnamed(error) is None
+
+
+@pytest.mark.parametrize("key", [
+    f"https://{RECEIPTS_ACCOUNT}.r2.cloudflarestorage.com/{RECEIPTS_BUCKET}/{rc.INDEX_KEY}",
+    f"{RECEIPTS_ACCOUNT.upper()}.r2.cloudflarestorage.com/{rc.INDEX_KEY}",
+    f"receipts/{RECEIPTS_ACCOUNT.upper()}/x.json",
+    f"receipts/{ACCOUNT}/x.json",
+], ids=["its address", "its endpoint", "the publishing account", "the archives' account"])
+def test_an_index_that_does_not_read_is_said_before_the_pass_without_the_bucket_it_quotes(
+        r2, unattended, monkeypatch, key):
+    run, calls = unattended
+    _receipts_account(r2, monkeypatch)
+    r2.store(rc.INDEX_KEY, json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{"key": key}]}).encode())
+    result = run()
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit) and calls == []
+    assert not [request for request in r2.accounts if request[3] == "PutObject"]
+    said = _said(result)
+    assert (f"pay-auto: {rc.INDEX_KEY} in the bucket the pass publishes to does not read as the index of published "
+            f"receipts: its line 0 names no receipt under {rc.PUBLIC_PREFIX} ") in said
+    assert "Nothing was announced, executed or published" in said
+    _nothing_of_the_bucket(result.output)
+    assert any(mask in result.output for mask in ("<url>", "<endpoint>", "<account>"))
+
+
+def test_a_refusal_s_code_is_said_without_the_bucket_it_names(r2, unattended, monkeypatch):
+    run, calls = unattended
+    _receipts_account(r2, monkeypatch)
+    refusal = ClientError({"Error": {"Code": f"https://{RECEIPTS_ACCOUNT}.r2.cloudflarestorage.com {ACCOUNT}"},
+                           "ResponseMetadata": {"HTTPStatusCode": 403}}, "GetObject")
+    assert cli.credentials_refused(refusal) == "<url> <account>, HTTP 403, on GetObject"
+    r2.during_pass = lambda: (_ for _ in ()).throw(refusal)
+    result = run()
+    assert result.exit_code == 1 and len(calls) == 1
+    assert "pay-auto: the bucket refused the credentials a request of the pass was signed with (<url> <account>, " \
+           "HTTP 403, on GetObject)" in _said(result)
+    _nothing_of_the_bucket(result.output)
+
+
+def test_journal_init_says_an_index_that_does_not_read_without_the_bucket_it_quotes(r2, monkeypatch, tmp_path):
+    _receipts_account(r2, monkeypatch)
+
+    async def published_batches(**kwargs):
+        raise _quoted(f"https://{RECEIPTS_ACCOUNT.upper()}.r2.cloudflarestorage.com/x and {ACCOUNT}")
+
+    monkeypatch.setattr(rc, "published_batches", published_batches)
+    with pytest.raises(typer.BadParameter) as refused:
+        asyncio.run(cli.collect_journal_init(collector_coldkey="5Collector", collector_hotkey="5Hot", reason="a test",
+                                             resync=False, journal_path=tmp_path / "journal.sqlite",
+                                             receipts=tmp_path, network="finney", netuid=81))
+    said = str(refused.value)
+    assert said.startswith(f"{rc.INDEX_KEY} does not read as the index of published receipts: its line 0 names no "
+                           f"receipt under {rc.PUBLIC_PREFIX} ('<url> and <account>'). The paid batches it lists")
+    _nothing_of_the_bucket(said)
+    assert refused.value.__cause__ is None and refused.value.__suppress_context__
+    assert not (tmp_path / "journal.sqlite").exists()
+
+
+@pytest.mark.parametrize("kind", list(NAMING_THE_BUCKET))
+def test_publish_raises_an_error_that_names_the_bucket_without_it(r2, monkeypatch, tmp_path, kind):
+    _receipts_account(r2, monkeypatch)
+    error = NAMING_THE_BUCKET[kind]("publish")
+
+    async def publish(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(rc, "publish", publish)
+    result = CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path), "--execute"])
+    assert result.exit_code == 1 and isinstance(result.exception, cli.MaskedError)
+    said = str(result.exception)
+    assert said.startswith(f"{type(error).__name__}: ") and any(mask in said for mask in MASKS)
+    _nothing_of_the_bucket(said, result.output)
+    assert result.exception.__cause__ is None and result.exception.__suppress_context__
+    # An error that says nothing of the bucket is raised as it is.
+    boom = ClientError({"Error": {"Code": "InternalError"}, "ResponseMetadata": {"HTTPStatusCode": 500}}, "GetObject")
+    error = boom
+    result = CliRunner().invoke(cli.ledger_app, ["publish", "--receipts", str(tmp_path), "--execute"])
     assert result.exit_code == 1 and result.exception is boom
 
 
