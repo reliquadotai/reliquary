@@ -642,7 +642,9 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     plan = Plan(obligations={o.obligation_id: o for o in ledger.obligations}, rails=rails, owners={},
                 subnet_owner=None, head=head, head_time=head_time)
     # What the pass holds for a debt document that cannot be read, by the pass's own rule.
-    for o in unreadable_holds(ledger.obligations, closings.unreadable):
+    # Only pay the collector makes: a native-rail task's is the weights'.
+    collector_pay = [o for o in ledger.obligations if o.task_id in rails and o.work_period >= rails[o.task_id]]
+    for o in unreadable_holds(collector_pay, closings.unreadable):
         since = min(closings.unreadable[o.task_id])
         plan.held[o.obligation_id] = (f"held: a debt document of {o.task_id} written {_utc(since)} cannot be read, "
                                       "and could have offset it")

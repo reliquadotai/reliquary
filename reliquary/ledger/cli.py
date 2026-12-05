@@ -319,10 +319,12 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
     if debts := contract_debt_summary(refs):
         report["contract_debts"] = debts
     # Listed, never held: retired contract tasks with no end document yet. What a debt document that cannot be
-    # parsed could have offset, the payer holds.
+    # parsed could have offset, the payer holds: on the collector rail, as far as this report can tell without
+    # the payer's journal (what was already sent is not held).
     report["contract_closing_late"] = list(sources.closing_late(contract_tasks, retired=retired, read=closings))
-    unreadable = unreadable_holds(ledger.obligations, closings.unreadable)
-    report["contract_debt_unreadable"] = {
+    unreadable = unreadable_holds([o for o in ledger.obligations
+                                   if o.task_id in rails and o.work_period >= rails[o.task_id]], closings.unreadable)
+    report["contract_debt_unreadable_could_hold"] = {
         "obligations": len(unreadable), "rao": sum(o.amount_rao for o in unreadable),
         "tasks": sorted({o.task_id for o in unreadable}),
         "obligation_ids": sorted(o.obligation_id for o in unreadable)}

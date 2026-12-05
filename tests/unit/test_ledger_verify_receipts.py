@@ -113,6 +113,11 @@ def test_verify_receipts_rejects_an_offset_above_gross(payer_journal):
                                 (7, -1, "not above zero"), (7, 6, "not at what it earned less")):
         problems = check_receipt(_offset_row(copy.deepcopy(paying), gross_extra=extra, offset=offset))
         assert any(said in p for p in problems), (offset, problems)
+    for gross in (None, "12", True):
+        row = _offset_row(copy.deepcopy(paying), gross_extra=7, offset=7)
+        row["contract_offsets"][0]["gross_rao"] = gross
+        problems = check_receipt(row)
+        assert any("gives no gross" in p for p in problems) and not any("not above zero" in p for p in problems)
 
 
 def test_an_index_line_that_differs_from_its_receipt_is_a_problem(payer_journal):

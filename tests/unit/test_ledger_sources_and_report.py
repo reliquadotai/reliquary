@@ -266,7 +266,7 @@ def test_the_report_lists_late_closings_and_what_an_unreadable_one_holds(tmp_pat
     report = json.loads(result.output)
     assert report["contract_closing_late"] == ["order-gen-late"]
     assert "contract_closing_unreadable" not in report
-    assert report["contract_debt_unreadable"]["obligations"] == 1
+    assert report["contract_debt_unreadable_could_hold"]["obligations"] == 1
     assert report["pass"]["obligations"] == 1
 
 

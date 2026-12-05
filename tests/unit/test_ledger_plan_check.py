@@ -1061,6 +1061,20 @@ def test_the_watch_neither_pays_nor_flags_late_what_the_payer_holds_for_an_unrea
     assert len([a for a in result.alerts if a.startswith("owed and in no batch")]) == 2
 
 
+def test_an_unreadable_document_of_a_native_rail_order_makes_no_held_note(payer_journal):
+    # The weights pay a native-rail order: nothing of it is the collector's to hold.
+    case = Case(payer_journal, {PAID: {"5A": 0.01}, NATIVE: {"5B": 0.02}})
+    registry = _registry(contract=(PAID, NATIVE))
+    native = [o for o in case.obligations if o.task_id == NATIVE]
+    unreadable = Archives(case.refs, unreadable={NATIVE: (native[0].due_at - ob.OFFSET_LEAD_SECONDS - 1,)})
+    plan = case.plan(archives=unreadable, registry=registry)
+    assert plan.held == {}
+    case.chain.announcements = []
+    case.chain.head += w.GRACE_BLOCKS
+    result = case.watch(receipts={}, archives=unreadable, registry=registry, late_seconds=0)
+    assert not any("cannot be read" in n for n in result.notes), result.notes
+
+
 def test_unvaluable_contract_archive_is_cannot_read(payer_journal):
     case = Case(payer_journal)
     case.chain.announcements = []

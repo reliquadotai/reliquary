@@ -125,7 +125,10 @@ def _offset_problems(name: str, receipt: Mapping, batches) -> list[str]:
     nets: dict[str, int] = {}
     for row in receipt.get("contract_offsets") or []:
         oid, gross, offset = str(row.get("obligation_id")), _rao(row.get("gross_rao")), _rao(row.get("offset_rao"))
-        if gross is None or offset is None or offset <= 0:
+        if gross is None:
+            problems.append(f"{name}: the offset on obligation {oid} gives no gross in rao "
+                            f"({row.get('gross_rao')!r})")
+        elif offset is None or offset <= 0:
             problems.append(f"{name}: the offset on obligation {oid} is not above zero ({row.get('offset_rao')!r})")
         elif offset > gross:
             problems.append(f"{name}: the offset on obligation {oid} ({offset} rao) is above what it earned "
