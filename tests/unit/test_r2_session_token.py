@@ -1,8 +1,8 @@
 """Temporary R2 credentials through the common client: a key, its secret and a session token name one identity,
-handed in or the environment's, and a token never crosses from one to the other. The collector's payer uses
-two: one that publishes the index and the receipts, one that reads the registry and the archives. The bucket
-here judges each request as R2 does, by the identity that signed it, its scope and its expiry: an expired token
-is refused, the refusal is said, and no other credentials are tried."""
+handed in whole or the environment's, and nothing crosses from one to the other. The collector's payer uses
+two: one that publishes the index and the transfers' receipts, one that reads the registry and the archives.
+The bucket here judges each request as R2 does, by the identity that signed it, its scope and its expiry: an
+expired token is refused, the refusal is said, and no other credentials are tried."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import asyncio
 import gzip
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from botocore.exceptions import ClientError
@@ -22,10 +23,13 @@ from reliquary.infrastructure.task_registry_store import ADMISSION_KEY, ADMISSIO
 from reliquary.ledger import cli, sources
 from reliquary.ledger import payout as po
 from reliquary.ledger import receipts as rc
+from reliquary.ledger.surplus import SURPLUS_RECEIPT_SCHEMA
 from reliquary.shared.task_registry import MECHANISM_RL_DISCOVERED_PRICE, TaskEntry, render_registry
 
 BUCKET = "reliquary"
-ARCHIVES, TASKS = "reliquary/corpus-periods/", "reliquary/tasks/"
+ARCHIVES = "reliquary/corpus-periods/"
+# What the timer's publishing delegation holds, to get and to put: the index, and the transfers' receipts.
+PUBLISHED = (rc.INDEX_KEY, f"{rc.PUBLIC_PREFIX}transfers/")
 # The bucket's permanent key, with every right: what a pass must never fall back on.
 WIDE = ("wide-id", "wide-secret", None)
 PUBLISHER = ("publish-id", "publish-secret", "publish-token")
@@ -221,12 +225,6 @@ def test_a_key_handed_in_never_takes_the_environments_token(r2, monkeypatch):
     assert storage.r2_identity("publish-id", "publish-secret", " publish-token ") == {
         "aws_access_key_id": "publish-id", "aws_secret_access_key": "publish-secret",
         "aws_session_token": "publish-token"}
-    # Nor does a key handed in alone, or a secret alone: what is not handed in is the environment's as before,
-    # and no token goes with a pair made of both.
-    assert storage.r2_identity("publish-id") == {"aws_access_key_id": "publish-id",
-                                                 "aws_secret_access_key": "read-secret"}
-    assert storage.r2_identity(None, "publish-secret") == {"aws_access_key_id": "read-id",
-                                                           "aws_secret_access_key": "publish-secret"}
     storage.get_s3_client(access_key_id="publish-id", secret_access_key="publish-secret",
                           session_token="publish-token")
     storage.get_s3_client(access_key_id="publish-id", secret_access_key="publish-secret")
@@ -235,7 +233,26 @@ def test_a_key_handed_in_never_takes_the_environments_token(r2, monkeypatch):
                         {"aws_access_key_id": "publish-id", "aws_secret_access_key": "publish-secret"}]
 
 
-@pytest.mark.parametrize("key, secret", [(None, None), ("publish-id", None), (None, "publish-secret"), ("", "")])
+@pytest.mark.parametrize("token", [None, "", "publish-token"])
+@pytest.mark.parametrize("key, secret", [("publish-id", None), (None, "publish-secret"), ("publish-id", ""),
+                                         ("", "publish-secret")])
+def test_a_key_handed_in_without_its_secret_or_a_secret_without_its_key_is_refused(r2, monkeypatch, key, secret,
+                                                                                    token):
+    """The half that is missing is never the environment's: an identity is handed in whole."""
+    r2.issue(WIDE, get=("",), put=("",), list=("",))
+    _reader_scope(r2)
+    _environment(monkeypatch, READER)               # a whole identity is in the environment, token included
+    with pytest.raises(ValueError, match="a key and its secret are handed in together"):
+        storage.r2_identity(key, secret, token)
+    with pytest.raises(ValueError, match="nothing of an identity that is handed in is taken from the environment"):
+        storage.get_s3_client(access_key_id=key, secret_access_key=secret, session_token=token)
+    with pytest.raises(ValueError, match="handed in together"):
+        asyncio.run(sources.list_bucket_archives(access_key_id=key, secret_access_key=secret, session_token=token))
+    # No client was built with a pair made of both, and nothing was asked of the bucket.
+    assert r2.built == [] and r2.requests == []
+
+
+@pytest.mark.parametrize("key, secret", [(None, None), ("", "")])
 def test_a_token_handed_in_without_its_key_and_its_secret_is_refused(r2, monkeypatch, key, secret):
     _environment(monkeypatch, WIDE)
     with pytest.raises(ValueError, match="a session token goes with the key and the secret it was issued with"):
@@ -307,12 +324,29 @@ def _receipt(folder, name="payout-2026-12-06-execute.json"):
     return path
 
 
-def _publisher_scope(r2, **kwargs):
-    r2.issue(PUBLISHER, get=(rc.PUBLIC_PREFIX,), put=(rc.PUBLIC_PREFIX,), **kwargs)
+def _burn_receipt(folder, name="surplus-2026-12-06-execute.json"):
+    """An executed burn's receipt: published under burns/, and a paid batch until it is public."""
+    folder.mkdir(exist_ok=True)
+    path = folder / name
+    path.write_text(json.dumps({
+        "schema": SURPLUS_RECEIPT_SCHEMA, "mode": po.MODE_EXECUTE, "pass_day": "2026-12-06", "as_of": 1.0,
+        "burned": {"rao": 5}, "batches": [{"batch_id": "2026-12-06-burn", "state": po.BATCH_FINALIZED,
+                                           "extrinsic_hash": "0x" + "cd" * 32, "block_number": 9_700_001}]}))
+    return path
+
+
+BURNER = ("burn-id", "burn-secret", "burn-token")
+
+
+def _publisher_scope(r2, identity=PUBLISHER, **kwargs):
+    """The timer's publishing delegation: GET and PUT on the index and on the transfers' receipts, no more."""
+    r2.issue(identity, get=PUBLISHED, put=PUBLISHED, **kwargs)
 
 
 def _reader_scope(r2, **kwargs):
-    r2.issue(READER, get=(ARCHIVES, TASKS), list=(ARCHIVES,), **kwargs)
+    """The pass's reading delegation: LIST of the archives, GET of an archive, GET of the registry and of the
+    admissions, each by its exact key. It writes nothing."""
+    r2.issue(READER, get=(ARCHIVES, REGISTRY_KEY, ADMISSION_KEY), list=(ARCHIVES,), **kwargs)
 
 
 def _registry() -> bytes:
@@ -327,7 +361,8 @@ def _handed_in(identity) -> dict:
     return {"access_key_id": identity[0], "secret_access_key": identity[1], "session_token": identity[2]}
 
 
-def test_temporary_credentials_limited_to_the_public_payouts_publish_the_receipts_and_the_index(r2, tmp_path):
+def test_temporary_credentials_limited_to_the_index_and_the_transfers_publish_the_receipts_and_the_index(
+        r2, tmp_path):
     _publisher_scope(r2)
     path = _receipt(tmp_path / "receipts")
     results = asyncio.run(rc.publish([path], execute=True, **_handed_in(PUBLISHER)))
@@ -337,12 +372,34 @@ def test_temporary_credentials_limited_to_the_public_payouts_publish_the_receipt
     assert [e["key"] for e in json.loads(r2.objects[rc.INDEX_KEY][0])["receipts"]] == [key]
     # The index is read back with them too.
     assert asyncio.run(rc.published_batches(**_handed_in(PUBLISHER))) == {"0x" + "ab" * 32}
-    # Every request was signed by that identity, and every one is inside the public payouts prefix.
+    # Every request was signed by that identity, and every one is the index or a receipt under transfers/.
     assert set(r2.keys_asked()) == {"publish-id"}
     assert all(given.get("aws_session_token") == "publish-token" for given in r2.built)
     assert {(who, answer) for who, _, _, answer in r2.requests} == {("publish-id", "ok")}
-    assert all(name.startswith(rc.PUBLIC_PREFIX) for _, _, name, _ in r2.requests)
+    assert all(name == rc.INDEX_KEY or name.startswith(f"{rc.PUBLIC_PREFIX}transfers/")
+               for _, _, name, _ in r2.requests)
     assert {operation for _, operation, _, _ in r2.requests} == {"GetObject", "PutObject"}
+
+
+def test_the_timers_publishing_delegation_does_not_reach_the_burns(r2, tmp_path):
+    """A burn's receipt goes under burns/, which the timer's delegation does not hold: it is refused there, and
+    said as a refusal of credentials. That path, once it runs, has a delegation of its own."""
+    _publisher_scope(r2)
+    path = _burn_receipt(tmp_path / "receipts")
+    key = rc.receipt_key(json.loads(path.read_text()), path.name)
+    assert key == f"{rc.PUBLIC_PREFIX}burns/2026-12-06/{path.name}"
+    with pytest.raises(ClientError) as refused:
+        asyncio.run(rc.publish([path], execute=True, **_handed_in(PUBLISHER)))
+    assert cli.credentials_refused(refused.value) == "AccessDenied, HTTP 403, on GetObject"
+    assert r2.requests == [("publish-id", "GetObject", rc.INDEX_KEY, "ok"),
+                           ("publish-id", "GetObject", key, "AccessDenied")]
+    assert r2.objects == {}
+    # Nor anything else under the public prefix: the delegation names the index and transfers/, not the prefix.
+    for other in (f"{rc.PUBLIC_PREFIX}notes.json", f"{rc.PUBLIC_PREFIX}burns/index.json"):
+        with pytest.raises(ClientError) as refused:
+            asyncio.run(storage.upload_json(other, {"x": 1}, **_handed_in(PUBLISHER)))
+        assert refused.value.response["Error"]["Code"] == "AccessDenied"
+    assert r2.objects == {}
 
 
 def test_the_publishing_identity_cannot_read_the_registry_or_an_archive_nor_the_reading_one_publish(r2, tmp_path,
@@ -382,6 +439,88 @@ def test_temporary_credentials_limited_to_get_and_list_read_the_registry_and_the
         with pytest.raises(ClientError) as refused:
             asyncio.run(storage.upload_json(target, {"x": 1}))
         assert refused.value.response["Error"]["Code"] == "AccessDenied"
+    # Nor does it read another object beside the registry and the admissions.
+    with pytest.raises(ClientError) as refused:
+        asyncio.run(storage.download_json("reliquary/tasks/other.json", strict=True))
+    assert refused.value.response["Error"]["Code"] == "AccessDenied"
+
+
+def test_a_publication_told_its_kinds_leaves_the_other_receipts_and_asks_nothing_of_the_bucket_for_them(r2,
+                                                                                                        tmp_path):
+    _publisher_scope(r2)
+    r2.issue(BURNER, get=(rc.INDEX_KEY, f"{rc.PUBLIC_PREFIX}burns/"), put=(rc.INDEX_KEY, f"{rc.PUBLIC_PREFIX}burns/"))
+    folder = tmp_path / "receipts"
+    paid, burn = _receipt(folder), _burn_receipt(folder)
+    results = asyncio.run(rc.publish([paid, burn], execute=True, kinds=("transfers",), **_handed_in(PUBLISHER)))
+    assert sorted((Path(r["path"]).name, r["action"], r.get("kind")) for r in results) == [
+        (paid.name, "written", None), (burn.name, "left", "burns")]
+    assert {answer for _, _, _, answer in r2.requests} == {"ok"}
+    assert not any("burns/" in name for _, _, name, _ in r2.requests)
+    # A dry run leaves it too, and a call told no kind of its own receipts asks nothing at all.
+    assert [r["action"] for r in asyncio.run(rc.publish([burn], kinds=("transfers",)))] == ["left"]
+    asked = len(r2.requests)
+    assert [r["action"] for r in asyncio.run(rc.publish([burn], execute=True, kinds=(),
+                                                        **_handed_in(PUBLISHER)))] == ["left"]
+    assert len(r2.requests) == asked
+    # The burn is a paid batch that is not public yet: what a pass stops on until its receipt is published.
+    assert rc.local_paid_hashes(folder) - asyncio.run(rc.published_batches(**_handed_in(PUBLISHER))) == {
+        "0x" + "cd" * 32}
+    # The delegation that holds burns/ publishes it, and leaves the transfers' receipt in its turn.
+    results = asyncio.run(rc.publish([paid, burn], execute=True, kinds=("burns",), **_handed_in(BURNER)))
+    assert sorted((Path(r["path"]).name, r["action"]) for r in results) == [(paid.name, "left"),
+                                                                            (burn.name, "written")]
+    index = asyncio.run(rc.read_index(**_handed_in(BURNER)))
+    assert sorted(line["kind"] for line in index["receipts"]) == ["burns", "transfers"]
+    assert rc.index_problem(index) is None
+    assert rc.local_paid_hashes(folder) == asyncio.run(rc.published_batches(**_handed_in(PUBLISHER)))
+    # Told no kinds, a call publishes every kind, as before: here both are already there.
+    r2.issue(WIDE, get=("",), put=("",), list=("",))
+    results = asyncio.run(rc.publish([paid, burn], execute=True, access_key_id=WIDE[0], secret_access_key=WIDE[1]))
+    assert [r["action"] for r in results] == ["already_published", "already_published"]
+
+
+ARCHIVE = {"task_id": "order-gen-a", "work_period": 23986}
+
+
+def test_archives_given_an_identity_are_listed_and_read_with_it_and_with_nothing_of_the_environments(r2, monkeypatch):
+    """The listing and each archive's read take the same identity: the one the reader was given."""
+    r2.issue(WIDE, get=("",), put=("",), list=("",))
+    _reader_scope(r2)
+    _environment(monkeypatch, WIDE)                 # the bucket's own key is in the environment, and is valid
+    key = period_archive_key("order-gen-a", 23986, 23987)
+    r2.store(key, gzip.compress(json.dumps(ARCHIVE).encode()))
+    refs = asyncio.run(sources.BucketArchives(**_handed_in(READER)).refs(work_from=0))
+    assert [(ref.task_id, ref.work_period, ref.entry_period, ref.document) for ref in refs] == [
+        ("order-gen-a", 23986, 23987, ARCHIVE)]
+    assert r2.requests == [("read-id", "ListObjectsV2", ARCHIVES, "ok"), ("read-id", "GetObject", key, "ok")]
+    whole = {"aws_access_key_id": "read-id", "aws_secret_access_key": "read-secret", "aws_session_token": "read-token"}
+    assert r2.built == [whole, whole]
+    # One archive, read with an identity handed in.
+    assert asyncio.run(read_period_archive("order-gen-a", 23986, 23987, **_handed_in(READER))) == ARCHIVE
+    assert r2.built == [whole] * 3
+    # With none handed in, both are the environment's, as before.
+    r2.built.clear()
+    assert len(asyncio.run(sources.BucketArchives().refs(work_from=0))) == 1
+    assert r2.built == [{"aws_access_key_id": "wide-id", "aws_secret_access_key": "wide-secret"}] * 2
+
+
+def test_an_archive_whose_read_is_refused_to_the_identity_given_is_not_read_with_the_environments(r2, monkeypatch):
+    r2.issue(WIDE, get=("",), put=("",), list=("",))
+    # An identity that may list the archives and get none: what a listing alone cannot show.
+    r2.issue(READER, list=(ARCHIVES,))
+    _environment(monkeypatch, WIDE)
+    key = period_archive_key("order-gen-a", 23986, 23987)
+    r2.store(key, gzip.compress(json.dumps(ARCHIVE).encode()))
+    with pytest.raises(ClientError) as refused:
+        asyncio.run(sources.BucketArchives(**_handed_in(READER)).refs(work_from=0))
+    assert cli.credentials_refused(refused.value) == "AccessDenied, HTTP 403, on GetObject"
+    assert r2.requests == [("read-id", "ListObjectsV2", ARCHIVES, "ok"), ("read-id", "GetObject", key, "AccessDenied")]
+    assert set(r2.keys_asked()) == {"read-id"}
+    # The same once its token has expired: refused at the listing, and the wide key is not asked.
+    _reader_scope(r2, expired=True)
+    with pytest.raises(ClientError) as refused:
+        asyncio.run(sources.BucketArchives(**_handed_in(READER)).refs(work_from=0))
+    assert refused.value.response["Error"]["Code"] == "ExpiredToken" and set(r2.keys_asked()) == {"read-id"}
 
 
 def test_a_temporary_key_without_its_token_is_a_key_the_bucket_does_not_know(r2, monkeypatch):
@@ -487,7 +626,7 @@ def test_the_unattended_pass_publishes_with_its_own_temporary_credentials_and_re
 
 def test_the_publishing_identity_has_no_token_unless_its_own_variable_holds_one(r2, unattended, monkeypatch):
     run, calls = unattended
-    r2.issue(("publish-id", "publish-secret", None), get=(rc.PUBLIC_PREFIX,), put=(rc.PUBLIC_PREFIX,))
+    _publisher_scope(r2, ("publish-id", "publish-secret", None))
     _reader_scope(r2)
     _environment(monkeypatch, READER)               # the reading identity has a token; the publishing one none
     _publishing(monkeypatch, ("publish-id", "publish-secret", None))
@@ -548,7 +687,7 @@ def test_a_publishing_token_that_expires_during_the_pass_is_said_and_the_next_pa
             if name.startswith(rc.PUBLIC_PREFIX) and who != "publish-id"] == []
     # New credentials of the same scope: the next pass publishes what the last one wrote before it runs.
     fresh = ("publish-id-2", "publish-secret-2", "publish-token-2")
-    r2.issue(fresh, get=(rc.PUBLIC_PREFIX,), put=(rc.PUBLIC_PREFIX,))
+    _publisher_scope(r2, fresh)
     _publishing(monkeypatch, fresh)
     r2.during_pass = lambda: calls.append(sorted(r2.objects))
     result = run()
@@ -582,6 +721,133 @@ def test_an_expired_reading_token_stops_the_unattended_pass_and_names_the_readin
     assert [(who, answer) for who, _, name, answer in r2.requests if name == REGISTRY_KEY] == [
         ("read-id", "ExpiredToken")]
     assert ACCOUNT not in result.output
+
+
+LINE = {"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-05/payout-2026-12-05-execute.json", "as_of": 1.5,
+        "paid_batches": ["0x" + "ab" * 32], "announced_batches": []}
+
+
+@pytest.mark.parametrize("index, problem", [
+    # What the bucket holds before any receipt, what a publication writes, and what it writes again.
+    ({"receipts": []}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": []}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE]}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE, {"key": f"{rc.PUBLIC_PREFIX}burns/2026-12-05/surplus.json"}]},
+     None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": None, "paid_batches": None,
+                                               "announced_batches": None}]}, None),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": 3}]}, None),
+    ([], "it is not a JSON object (list)"),
+    (None, "it is not a JSON object (NoneType)"),
+    ("index", "it is not a JSON object (str)"),
+    ({}, "its receipts are not a list (NoneType)"),
+    ({"schema": rc.INDEX_SCHEMA}, "its receipts are not a list (NoneType)"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": {}}, "its receipts are not a list (dict)"),
+    ({"schema": "reliquary/payout-receipt-index/v2", "receipts": []},
+     "its schema is 'reliquary/payout-receipt-index/v2', not 'reliquary/payout-receipt-index/v1'"),
+    ({"schema": None, "receipts": []}, "its schema is None, not 'reliquary/payout-receipt-index/v1'"),
+    ({"receipts": [LINE]}, "its schema is None, not 'reliquary/payout-receipt-index/v1'"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": ["a line"]},
+     "its line 0 names no receipt under reliquary/public/payouts/ (None)"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE, {"rao": 1}]},
+     "its line 1 names no receipt under reliquary/public/payouts/ (None)"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{"key": 7}]},
+     "its line 0 names no receipt under reliquary/public/payouts/ (7)"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{"key": "reliquary/tasks/registry.json"}]},
+     "its line 0 names no receipt under reliquary/public/payouts/ ('reliquary/tasks/registry.json')"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{"key": rc.INDEX_KEY}]},
+     "its line 0 names no receipt under reliquary/public/payouts/ ('reliquary/public/payouts/index.json')"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [LINE, dict(LINE)]}, f"it lists {LINE['key']} twice"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": "yesterday"}]},
+     f"the time of {LINE['key']} is not a number ('yesterday')"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "as_of": True}]},
+     f"the time of {LINE['key']} is not a number (True)"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "paid_batches": "0xab"}]},
+     f"the paid_batches of {LINE['key']} are not a list (str)"),
+    ({"schema": rc.INDEX_SCHEMA, "receipts": [{**LINE, "announced_batches": {}}]},
+     f"the announced_batches of {LINE['key']} are not a list (dict)"),
+])
+def test_what_reads_as_the_index_of_published_receipts(index, problem):
+    assert rc.index_problem(index) == problem
+    if problem is None:
+        # What reads as an index is one a publication can add a line to and write again as one.
+        merged = rc.merge_index(index, [{"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-06/new.json", "as_of": 2.0}])
+        assert rc.index_problem(merged) is None and len(merged["receipts"]) == len(index["receipts"]) + 1
+
+
+def test_the_index_a_publication_writes_reads_as_one(r2, tmp_path):
+    _publisher_scope(r2)
+    asyncio.run(rc.publish([_receipt(tmp_path / "receipts")], execute=True, **_handed_in(PUBLISHER)))
+    index = asyncio.run(rc.read_index(**_handed_in(PUBLISHER)))
+    assert index["schema"] == rc.INDEX_SCHEMA and len(index["receipts"]) == 1 and rc.index_problem(index) is None
+
+
+NOT_AN_INDEX = ("pay-auto: reliquary/public/payouts/index.json in the bucket the pass publishes to does not read "
+                "as the index of published receipts: {}. Nothing was announced, executed or published. A person "
+                "reads that object before the pass runs again")
+
+
+@pytest.mark.parametrize("body, problem", [
+    (b"[]", "it is not a JSON object (list)"),
+    (b"null", "it is not a JSON object (NoneType)"),
+    (b"<html>not found</html>", "it is not JSON"),
+    (b"\xff\xfe index", "it is not JSON"),
+    (json.dumps({"schema": "something/else", "receipts": []}).encode(),
+     "its schema is 'something/else', not 'reliquary/payout-receipt-index/v1'"),
+    (json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [{"key": REGISTRY_KEY}]}).encode(),
+     "its line 0 names no receipt under reliquary/public/payouts/ ('reliquary/tasks/registry.json')"),
+])
+def test_an_index_that_does_not_read_as_one_stops_the_unattended_pass_before_it_sends_or_writes_anything(
+        r2, unattended, monkeypatch, tmp_path, body, problem):
+    run, calls = unattended
+    _publisher_scope(r2)
+    _reader_scope(r2)
+    _environment(monkeypatch, READER)
+    _publishing(monkeypatch, PUBLISHER)
+    r2.store(REGISTRY_KEY, _registry())
+    r2.store(rc.INDEX_KEY, body)
+    _receipt(tmp_path / "receipts")                 # an earlier pass's receipt waits to be published
+    result = run()
+    assert result.exit_code == 1 and calls == [] and isinstance(result.exception, SystemExit)
+    assert NOT_AN_INDEX.format(problem) in _said(result)
+    # One read, with the publishing identity; the object is as it was, and the receipt was not written.
+    assert r2.requests == [("publish-id", "GetObject", rc.INDEX_KEY, "ok")]
+    assert r2.objects[rc.INDEX_KEY][0] == body and sorted(r2.objects) == sorted([REGISTRY_KEY, rc.INDEX_KEY])
+
+
+def test_the_unattended_pass_leaves_a_burns_receipt_to_the_credentials_that_hold_its_folder(
+        r2, unattended, monkeypatch, tmp_path):
+    run, calls = unattended
+    _publisher_scope(r2)
+    _reader_scope(r2)
+    _environment(monkeypatch, READER)
+    _publishing(monkeypatch, PUBLISHER)
+    r2.store(REGISTRY_KEY, _registry())
+    burn = _burn_receipt(tmp_path / "receipts")
+    result = run()
+    assert result.exit_code == 0, result.output
+    # The pass ran and published its own receipt; nothing was asked of the bucket under burns/, so nothing
+    # was refused.
+    assert len(calls) == 1 and {answer for _, _, _, answer in r2.requests} == {"ok"}
+    assert not any("burns/" in name for _, _, name, _ in r2.requests)
+    assert [line["kind"] for line in json.loads(r2.objects[rc.INDEX_KEY][0])["receipts"]] == ["transfers"]
+    assert _said(result).count(f"pay-auto: {burn.name} is a receipt under burns/, which the pass does not "
+                               "publish") == 1
+
+
+def test_with_no_receipt_to_publish_the_index_is_still_read_in_the_bucket_the_pass_publishes_to(
+        r2, unattended, monkeypatch):
+    run, calls = unattended
+    _publisher_scope(r2)
+    _reader_scope(r2)
+    _environment(monkeypatch, READER)
+    _publishing(monkeypatch, PUBLISHER)
+    r2.store(REGISTRY_KEY, _registry())
+    r2.during_pass = lambda: calls.append(list(r2.requests))
+    assert run().exit_code == 0
+    # Before the pass asked for anything, the index had been read with the publishing identity, and it alone.
+    assert calls[1][0] == ("publish-id", "GetObject", rc.INDEX_KEY, "ok")
+    assert [who for who, _, name, _ in calls[1] if name == rc.INDEX_KEY] == ["publish-id"]
 
 
 def test_a_bucket_error_that_is_not_a_refusal_of_credentials_is_raised_as_it_is(r2, unattended, monkeypatch):

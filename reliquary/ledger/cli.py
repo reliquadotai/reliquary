@@ -60,6 +60,9 @@ PUBLISH_TOKEN_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN"
 # cover the request. Any 401 or 403 is one too, whatever its code.
 CREDENTIALS_REFUSED = frozenset({"AccessDenied", "ExpiredToken", "InvalidAccessKeyId", "InvalidToken",
                                  "SignatureDoesNotMatch", "TokenRefreshRequired", "Unauthorized"})
+# The receipts the unattended pass publishes, by their folder in the bucket: its publishing credentials hold
+# the index and that folder. A burn's receipt is published by a person, with credentials that hold its own.
+PASS_PUBLISHES = ("transfers",)
 READ_KEY_VARIABLES = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_SESSION_TOKEN")
 
 
@@ -593,9 +596,11 @@ def pay_auto_command(
     published while it stands: the pass removes its announcement, and its obligations are announced again
     once the removal is final.
 
-    A pass that publishes first reads the public index with its publishing credentials. Credentials the
-    bucket refuses there (a session token that expired) end the pass before it sends anything; refused later,
-    they end it once it has published what it could. No other credentials are tried.
+    A pass that publishes first reads the public index with its publishing credentials, in the bucket it
+    publishes to, also when no receipt waits. Credentials the bucket refuses there (a session token that
+    expired), or an index that does not read as one, end the pass before it sends anything; credentials
+    refused later end it once it has published what it could. No other credentials are tried. It publishes
+    the transfers' receipts only: a burn's receipt is left to the credentials that hold its folder.
 
     One pass runs at a time on a journal. Exit status: 0, nothing to look at; 3, the pass stopped and a
     person must read its receipt; 4, another pass was running and this one did nothing; 1, an error."""
@@ -624,7 +629,8 @@ def pay_auto_command(
         # is not in the public index.
         if publish:
             _publishing_answers(bucket, credentials)
-            summary["published"], _ = _publish_receipts(receipts_dir, bucket, credentials, network=network)
+            summary["published"], _ = _publish_receipts(receipts_dir, bucket, credentials, network=network,
+                                                        say_left=True)
         now = time.time()
         refused = None
         try:
@@ -706,9 +712,10 @@ def _publish_credentials() -> dict:
     values = [os.environ.get(name, "").strip() for name in PUBLISH_KEY_VARIABLES]
     if not all(values):
         raise typer.BadParameter(f"pay-auto publishes its receipts with credentials of their own: set "
-                                 f"{PUBLISH_KEY_VARIABLES[0]} and {PUBLISH_KEY_VARIABLES[1]} (write access to the "
-                                 f"public payouts prefix, and nothing else; {PUBLISH_TOKEN_VARIABLE} too when "
-                                 "they are temporary credentials), or pass --no-publish")
+                                 f"{PUBLISH_KEY_VARIABLES[0]} and {PUBLISH_KEY_VARIABLES[1]} (read and write access "
+                                 "to the public index and to the transfers' receipts, and nothing else; "
+                                 f"{PUBLISH_TOKEN_VARIABLE} too when they are temporary credentials), or pass "
+                                 "--no-publish")
     token = os.environ.get(PUBLISH_TOKEN_VARIABLE, "").strip()
     return {"access_key_id": values[0], "secret_access_key": values[1],
             **({"session_token": token} if token else {})}
@@ -722,41 +729,57 @@ def _publishing_refused(exc: BaseException) -> typer.Exit | None:
         return None
     typer.echo(f"pay-auto: the bucket refused the publishing credentials ({refused}): "
                f"{', '.join((*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE))}. Temporary credentials expire: "
-               "issue new ones, for the public payouts prefix alone, and run the pass again. No other "
-               "credentials were tried, the bucket's reading ones included", err=True)
+               "issue new ones, for the public index and the transfers' receipts alone, and run the pass again. "
+               "No other credentials were tried, the bucket's reading ones included", err=True)
     return typer.Exit(code=1)
 
 
 def _publishing_answers(bucket: str | None, credentials: dict) -> None:
-    """Before a pass sends anything, the public index is read with the publishing credentials: a pass the
-    bucket would refuse to publish for (temporary credentials that expired) announces and executes nothing.
-    An index that cannot be read for another reason stops the pass too. A read does not show that a write
-    is allowed: credentials that may only read are refused at the first receipt."""
-    from reliquary.ledger.receipts import read_index
+    """Before a pass publishes or asks for a signature, the public index is read in the bucket it publishes
+    to, with the publishing credentials, and must read as an index (``receipts.index_problem``), also when
+    there is no local receipt to publish. A pass the bucket would refuse to publish for (temporary
+    credentials that expired) announces and executes nothing; nor does one whose index cannot be read for
+    another reason, or does not read as one. A read does not show that a write is allowed: credentials
+    that may only read are refused at the first receipt."""
+    from reliquary.ledger.receipts import INDEX_KEY, index_problem, read_index
 
     try:
-        asyncio.run(read_index(bucket=bucket, **credentials))
+        problem = index_problem(asyncio.run(read_index(bucket=bucket, **credentials)))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        problem = "it is not JSON"
     except Exception as exc:
         stop = _publishing_refused(exc)
         if stop is None:
             raise
         raise stop from exc
+    if problem is not None:
+        typer.echo(f"pay-auto: {INDEX_KEY} in the bucket the pass publishes to does not read as the index of "
+                   f"published receipts: {problem}. Nothing was announced, executed or published. A person reads "
+                   "that object before the pass runs again", err=True)
+        raise typer.Exit(code=1)
 
 
-def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, network: str) -> tuple[int, list]:
-    """Publish every receipt of ``receipts`` not yet in the bucket, the chain read first for each that shows
-    an announced call, and again once it and its line are public; returns (how many were written, the file
-    names held)."""
+def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, network: str,
+                      say_left: bool = False) -> tuple[int, list]:
+    """Publish every transfers' receipt of ``receipts`` not yet in the bucket, the chain read first for each
+    that shows an announced call, and again once it and its line are public; returns (how many were written,
+    the file names held). A receipt of another kind (a burn's) is left, with no request to the bucket: the
+    pass's credentials do not hold its folder. ``say_left``: name each one left."""
     from reliquary.ledger.receipts import publish
 
     try:
         results = asyncio.run(publish(sorted(receipts.glob("*.json")), execute=True, bucket=bucket,
-                                      view=_standing_view(network), **credentials))
+                                      view=_standing_view(network), kinds=PASS_PUBLISHES, **credentials))
     except Exception as exc:
         stop = _publishing_refused(exc)
         if stop is None:
             raise
         raise stop from exc
+    for result in results if say_left else ():
+        if result["action"] == "left":
+            typer.echo(f"pay-auto: {Path(result['path']).name} is a receipt under {result['kind']}/, which the pass "
+                       "does not publish: publish it with `reliquary ledger publish --execute` and credentials "
+                       "that hold that folder", err=True)
     return (sum(1 for result in results if result["action"] == "written"),
             sorted(Path(result["path"]).name for result in results if result["action"] == "held"))
 

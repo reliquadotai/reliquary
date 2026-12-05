@@ -155,6 +155,36 @@ def local_paid_hashes(directory: str | Path) -> set[str]:
     return found
 
 
+def index_problem(index: object) -> str | None:
+    """Why a document does not read as the index of published receipts; None: it does. An index is an
+    object with this publisher's schema and a list of lines, each an object that names its receipt once,
+    under the public prefix, with what a publication reads of it in the form ``merge_index`` and the
+    readers here take: a time that is a number, batches that are lists. One with no schema must list
+    nothing: what ``read_index`` returns when the bucket holds no index yet."""
+    if not isinstance(index, Mapping):
+        return f"it is not a JSON object ({type(index).__name__})"
+    lines = index.get("receipts")
+    if not isinstance(lines, list):
+        return f"its receipts are not a list ({type(lines).__name__})"
+    if index.get("schema") != INDEX_SCHEMA and ("schema" in index or lines):
+        return f"its schema is {index.get('schema')!r}, not {INDEX_SCHEMA!r}"
+    seen: set[str] = set()
+    for number, line in enumerate(lines):
+        key = line.get("key") if isinstance(line, Mapping) else None
+        if not isinstance(key, str) or not key.startswith(PUBLIC_PREFIX) or key == INDEX_KEY:
+            return f"its line {number} names no receipt under {PUBLIC_PREFIX} ({key!r})"
+        if key in seen:
+            return f"it lists {key} twice"
+        seen.add(key)
+        as_of = line.get("as_of")
+        if as_of is not None and (isinstance(as_of, bool) or not isinstance(as_of, (int, float))):
+            return f"the time of {key} is not a number ({as_of!r})"
+        for name in ("paid_batches", "announced_batches"):
+            if line.get(name) is not None and not isinstance(line[name], list):
+                return f"the {name} of {key} are not a list ({type(line[name]).__name__})"
+    return None
+
+
 async def read_index(*, bucket: str | None = None, **client_kwargs) -> dict:
     """The bucket's index of published receipts (no receipt when there is no
     index yet). Read-only."""
@@ -303,13 +333,21 @@ def merge_index(index: Mapping | None, entries: Iterable[Mapping]) -> dict:
 
 
 async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket: str | None = None,
-                  view: StandingView | None = None, **client_kwargs) -> list[dict]:
+                  view: StandingView | None = None, kinds: Collection[str] | None = None,
+                  **client_kwargs) -> list[dict]:
     """Each receipt file and what was done with it: ``would_write`` (a dry
     run), ``written``, ``already_published`` (the same bytes are there),
     ``held`` (see below), ``not_executed`` (a dry-run receipt, never
-    published), ``no_batch`` (an execution that sent and settled nothing) or
+    published), ``no_batch`` (an execution that sent and settled nothing),
+    ``left`` (a receipt of a kind this call does not publish) or
     ``skipped`` (not a receipt). Another receipt under the same key raises
     ``ReceiptError``.
+
+    ``kinds``: the kinds of receipt this call publishes, each named by the
+    folder it is published under (``RECEIPT_KINDS``); None: every kind. A
+    receipt of another kind is ``left``: nothing is asked of the bucket for
+    it. A publisher whose credentials hold one folder publishes that
+    folder's receipts, and leaves the others to the credentials of theirs.
 
     ``view``: the chain (``StandingView``), read again for each receipt that
     shows an announced call, just before it is written: one read is never
@@ -356,6 +394,10 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
             continue
         if not isinstance(receipt, Mapping) or receipt.get("schema") not in RECEIPT_KINDS:
             results.append({"path": str(path), "action": "skipped", "detail": "not a receipt"})
+            continue
+        kind = RECEIPT_KINDS[receipt["schema"]]
+        if kinds is not None and kind not in kinds:
+            results.append({"path": str(path), "action": "left", "kind": kind})
             continue
         if receipt.get("mode") != MODE_EXECUTE:
             results.append({"path": str(path), "action": "not_executed"})
@@ -542,7 +584,7 @@ async def publish(paths: Iterable[str | Path], *, execute: bool = False, bucket:
 
 
 __all__ = ["INDEX_KEY", "PUBLIC_PREFIX", "RECEIPT_KINDS", "ReceiptError", "StandingView", "announced_batches",
-           "index_announcements", "index_entry", "late_announcements", "listed_in_time", "local_paid_hashes",
-           "merge_index", "paid_hashes", "prove_index", "proven", "publish", "published_announcements",
-           "published_batches", "published_transfers", "read_index", "receipt_batches", "receipt_key", "shown_calls",
-           "unproven"]
+           "index_announcements", "index_entry", "index_problem", "late_announcements", "listed_in_time",
+           "local_paid_hashes", "merge_index", "paid_hashes", "prove_index", "proven", "publish",
+           "published_announcements", "published_batches", "published_transfers", "read_index", "receipt_batches",
+           "receipt_key", "shown_calls", "unproven"]

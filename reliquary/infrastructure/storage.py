@@ -113,26 +113,31 @@ def r2_identity(access_key_id: str | None = None, secret_access_key: str | None 
     """The credentials a client signs with, as botocore names them.
 
     One identity is a key, its secret and, for temporary credentials (issued for a time and for a scope: a
-    prefix, a set of actions), their session token. It is handed in, or it is the environment's
-    (``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_SESSION_TOKEN``). A token never crosses from one
-    to the other: the environment's is read only when neither a key nor a secret is handed in, and one
-    handed in is refused unless its key and its secret are handed in with it.
+    prefix, a set of actions), their session token. It is handed in whole, or it is the environment's
+    (``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_SESSION_TOKEN``) whole. Nothing crosses from one
+    to the other: the environment is read only when neither a key nor a secret is handed in, and a key
+    without its secret, a secret without its key, or a token without both is refused.
 
-    No token (none handed in, the variable unset or empty): the key and the secret alone, as before
-    tokens were read; a key or a secret that is not handed in is then still the environment's.
+    No token (none handed in with the pair, or the environment's variable unset or empty): the key and the
+    secret alone, as before tokens were read.
 
     Nothing here tries other credentials when R2 refuses these, an expired token included: one client is
     built with one identity, and the caller's request fails with R2's answer.
     """
     token = (session_token or "").strip()
     handed_in = bool(access_key_id) and bool(secret_access_key)
+    if (access_key_id or secret_access_key) and not handed_in:
+        raise ValueError("a key and its secret are handed in together: nothing of an identity that is handed "
+                         "in is taken from the environment")
     if token and not handed_in:
         raise ValueError("a session token goes with the key and the secret it was issued with: hand in all "
                          "three, or none (the environment's)")
-    if not access_key_id and not secret_access_key:
+    if handed_in:
+        identity = {"aws_access_key_id": access_key_id, "aws_secret_access_key": secret_access_key}
+    else:
+        identity = {"aws_access_key_id": os.getenv("R2_ACCESS_KEY_ID", ""),
+                    "aws_secret_access_key": os.getenv("R2_SECRET_ACCESS_KEY", "")}
         token = (os.getenv(SESSION_TOKEN_VARIABLE) or "").strip()
-    identity = {"aws_access_key_id": access_key_id or os.getenv("R2_ACCESS_KEY_ID", ""),
-                "aws_secret_access_key": secret_access_key or os.getenv("R2_SECRET_ACCESS_KEY", "")}
     if token:
         identity["aws_session_token"] = token
     return identity
