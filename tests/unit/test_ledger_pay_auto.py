@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import fcntl
 import json
+import sqlite3
 import re
 from datetime import date
 from pathlib import Path
@@ -283,6 +285,107 @@ def test_a_command_takes_the_journals_lock_once_and_hands_the_journal_to_its_pas
     with cli.single_pass(path) as journal:
         assert isinstance(journal, po.Journal) and not journal.read_only
     assert run(tmp_path, "--no-publish").exit_code == 0 and len(seen) == 2
+
+
+def test_the_journal_stays_locked_while_the_command_publishes_what_its_pass_wrote(real_journal, monkeypatch):
+    """The pass's receipts are published under the lock the command took: the journal handed to the pass is the
+    command's to close, after the last publication, and the pass does not close it."""
+    seen, path, tmp_path = real_journal
+    publications: list = []
+
+    def publish_receipts(receipts, bucket, credentials, *, network):
+        try:
+            po.Journal(path).close()
+            publications.append("opened")
+        except po.JournalBusy as exc:
+            publications.append(str(exc))
+        return 0, []
+
+    monkeypatch.setattr(cli, "_publish_credentials", lambda: {"access_key_id": "id"})
+    monkeypatch.setattr(cli, "_publish_receipts", publish_receipts)
+    result = run(tmp_path)
+    assert result.exit_code == 0, (result.output, result.exception)
+    # Before the pass and after it, while the command publishes, the journal is held.
+    assert len(seen) == 1 and publications == [f"another payer holds {path}"] * 2
+    # Once the command is over it opens.
+    po.Journal(path).close()
+
+
+def test_a_lock_the_system_refuses_is_a_failure_not_another_pass(real_journal, monkeypatch):
+    """Only a lock another process holds is ``JournalBusy`` (exit 4, which the timer counts as done). A lock the
+    system cannot take is its own error: the command fails, and says so."""
+    seen, path, tmp_path = real_journal
+    flock = fcntl.flock
+
+    def refused(file, operation):
+        if operation & fcntl.LOCK_EX:
+            raise OSError(errno.ENOLCK, "No locks available")
+        return flock(file, operation)
+
+    monkeypatch.setattr(po.fcntl, "flock", refused)
+    with pytest.raises(OSError) as failure:
+        po.Journal(path)
+    assert failure.value.errno == errno.ENOLCK and not isinstance(failure.value, po.JournalBusy)
+    with pytest.raises(OSError, match="No locks available"):
+        with cli.single_pass(path):
+            pass  # pragma: no cover - the journal does not open
+    result = run(tmp_path, "--no-publish")
+    assert result.exit_code not in (0, cli.EXIT_BUSY) and isinstance(result.exception, OSError)
+    assert "another pass holds" not in result.output and seen == []
+    monkeypatch.setattr(po.fcntl, "flock", flock)
+    # Held by another process, it is still another pass.
+    with open(f"{path}.lock", "a+") as other:
+        flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(po.JournalBusy, match="another payer holds"):
+            po.Journal(path)
+        assert run(tmp_path, "--no-publish").exit_code == cli.EXIT_BUSY
+
+
+@pytest.mark.parametrize("stage", ["connect", "pragma", "migrate"])
+def test_a_journal_that_fails_to_open_releases_its_lock_before_the_error_goes_up(monkeypatch, tmp_path, stage):
+    """An opening that fails after the lock was taken closes what it opened and releases the lock: the next one
+    opens, while the error is still referenced."""
+    path, opened = tmp_path / "journal.sqlite", []
+    connect, migrate = po.sqlite3.connect, po._migrate
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            self.db = connect(*args, **kwargs)
+            opened.append(self.db)
+
+        def execute(self, sql, *args):
+            if stage == "pragma" and sql.startswith("PRAGMA fullfsync"):
+                raise sqlite3.OperationalError("disk I/O error")
+            return self.db.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self.db, name)
+
+    def failing_connect(*args, **kwargs):
+        if stage == "connect":
+            raise sqlite3.OperationalError("unable to open database file")
+        return Connection(*args, **kwargs)
+
+    def failing_migrate(db):
+        raise sqlite3.OperationalError("database disk image is malformed")
+
+    monkeypatch.setattr(po.sqlite3, "connect", failing_connect)
+    if stage == "migrate":
+        monkeypatch.setattr(po, "_migrate", failing_migrate)
+    with pytest.raises(sqlite3.OperationalError) as failure:
+        po.Journal(path)
+    monkeypatch.setattr(po.sqlite3, "connect", connect)
+    monkeypatch.setattr(po, "_migrate", migrate)
+    # The connection it opened is closed, and the lock is free while the error is held here.
+    for db in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            db.execute("SELECT 1")
+    assert failure.value is not None and len(opened) == (stage != "connect")
+    with open(f"{path}.lock", "a+") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(other, fcntl.LOCK_UN)
+    journal = po.Journal(path)
+    journal.close()
 
 
 def test_a_dry_run_takes_no_lock_and_reads_a_copy_while_a_pass_holds_the_journal(real_journal):
