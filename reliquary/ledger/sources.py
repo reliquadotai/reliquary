@@ -142,9 +142,10 @@ class BucketArchives:
             async for page in paginator.paginate(Bucket=bucket, Prefix=CLOSINGS_PREFIX):
                 for obj in page.get("Contents", []) or []:
                     key = obj["Key"]
-                    named = _closing_name(key[len(CLOSINGS_PREFIX):] if key.startswith(CLOSINGS_PREFIX) else "")
+                    rest = key[len(CLOSINGS_PREFIX):] if key.startswith(CLOSINGS_PREFIX) else ""
+                    named = _closing_name(rest)
                     if named is None:
-                        logger.info("closing key %s ignored: not <task>/<doc>.json", key)
+                        _log_ignored("closing key", key, rest.partition("/")[0] in wanted)
                         continue
                     if named[0] not in wanted:
                         continue
@@ -214,7 +215,7 @@ class DirectoryArchives:
         for path in sorted((self._root / "closings").glob("*/*.json")):
             named = _closing_name(f"{path.parent.name}/{path.name}")
             if named is None:
-                logger.info("closing file %s ignored: not <task>/<doc>.json", path)
+                _log_ignored("closing file", path, path.parent.name in wanted)
                 continue
             if named[0] not in wanted:
                 continue
@@ -248,6 +249,11 @@ class ClosingsRead:
 
         return {task for task, docs in self.found.items() if any(c.doc_id == END_DOC_ID for c in docs)} | set(
             self.unreadable_end)
+
+
+def _log_ignored(what: str, name, wanted: bool) -> None:
+    """An object under a wanted task's prefix that is not a ``<doc>.json`` may be a debt we would miss: a warning."""
+    (logger.warning if wanted else logger.info)("%s %s ignored: not <task>/<doc>.json", what, name)
 
 
 def _closing_name(rest: str) -> tuple[str, str] | None:

@@ -224,10 +224,11 @@ other priced order is priced by auction.
   contract for 900 s, or you take no lease for 900 s after the contract starts. Everything an exit costs applies,
   plus a lapse penalty per lapsed lease, and all your committed volume left counts as not delivered in `r`.
 - Leases last `max(300 s, 2 x your median delivery)` (15 min until you have 8 deliveries), not an hour.
-- Your delivered work stays paid, minus the debt; debts are taken from your next accruals on the order. On an
-  order paid at J+2, an exit's debt is written down when the exit resolves, and the debt still left when the order
-  ends when it ends; each is taken from that order's pay due more than an hour after it was written, at most half
-  of what you earned on the order in all ([Debts taken from J+2 pay](#debts-taken-from-j2-pay)).
+- Your delivered work stays paid, minus the debt. On an order paid at J+2 (the collector rail), an exit's debt is
+  noticed when the exit resolves and taken at J+2 from that order's held pay; lapse charges are still taken from
+  your next accruals on the order. The debt still left when the order ends is written down when it ends; each is
+  taken from that order's pay due more than an hour after it was written, at most half of what you earned on the
+  order in all ([Debts taken from J+2 pay](#debts-taken-from-j2-pay)).
 - **The first exit of the week is free.** Per coldkey, the first exit claim (an announced exit or a
   disappearance) in a rolling 7 days whose debt is above zero owes nothing, on a contract order. It does not apply
   to RL tasks. It still counts in `r`, and lapse penalties are not waived. Every later exit in those 7 days owes

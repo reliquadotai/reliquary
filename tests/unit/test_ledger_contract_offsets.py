@@ -459,6 +459,9 @@ def test_closings_are_listed_once_and_a_missing_task_needs_no_get(monkeypatch, c
         _key(TASK, "claim-1"), _key(TASK), _key("order-gone", "claim-1"), _key("order-bad")])
     assert all(kwargs == {"bucket_name": "b"} for kwargs in client.kwargs)
     assert "stray.json" in caplog.text
+    warned = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("notes/readme.json" in m for m in warned) and any("readme.txt" in m for m in warned)
+    assert not any("stray.json" in m for m in warned)
 
 
 def test_a_bucket_that_cannot_be_read_still_raises(monkeypatch):
