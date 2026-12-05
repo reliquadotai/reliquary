@@ -6,11 +6,14 @@ archive node, for blocks days back), and sends a signed batch without waiting:
 the payer reads what became of it from the chain (``payout.resolve_batch``).
 
 Every read is made at an explicit block hash, and a value that cannot be right
-raises ``ChainReadError`` instead of being returned: the SDK's storage reads
-do not check a node's JSON-RPC errors, and decode one as the storage's empty
-default (a nonce of 0, no events, a time of 0). A block number with no hash on
-the node answering, a block that cannot be fetched, an account with no
-provider and a zero time are all refused.
+raises ``ChainReadError`` instead of being returned. The SDK's storage reads
+(``query``) do not check a node's JSON-RPC errors: they decode one as the
+storage's empty default (a nonce of 0, no announcement, no proxy, no events).
+A state the node has pruned answers with such an error. So the storage this
+module reads is read with ``state_getStorage`` itself (``_stored``): an error
+raises, and only an item the node says is not set reads as its default. A
+block number with no hash on the node answering, a block that cannot be
+fetched, an account with no provider and a zero time are refused as well.
 
 ``WalletSigner`` signs one ``Utility.batch_all`` of
 ``SubtensorModule.transfer_stake`` calls with the collector's coldkey, at the
@@ -157,6 +160,45 @@ class SubtensorPayoutChain:
     async def _read(self, coro):
         return await asyncio.wait_for(coro, timeout=READ_TIMEOUT_SECONDS)
 
+    async def _stored(self, module: str, function: str, params: Sequence, block: int):
+        """The value of storage item ``module.function`` (keyed by ``params``)
+        at block ``block``, decoded as the SDK's ``query`` decodes it. It is
+        read with ``state_getStorage`` at the block's hash: a node's JSON-RPC
+        error (a state it pruned, a block it does not hold) raises
+        ``ChainReadError``, where ``query`` would decode it as the item's
+        empty default. Only an item the node answers is not set (``null``)
+        reads as its default, as the runtime defines it: no announcement, no
+        proxy."""
+        from async_substrate_interface.errors import SubstrateRequestException
+
+        substrate = self.subtensor.substrate
+        block_hash = await self._hash(block)
+        try:
+            runtime = await self._read(substrate.init_runtime(block_hash=block_hash))
+            pallet = runtime.metadata.get_metadata_pallet(module)
+            item = pallet.get_storage_function(function) if pallet else None
+            if item is None:
+                raise ChainReadError(f"the runtime at block {block} has no storage {module}.{function}")
+            key = await self._read(substrate.create_storage_key(module, function, list(params),
+                                                                block_hash=block_hash))
+            answer = await self._read(substrate.rpc_request("state_getStorage", [key.to_hex(), block_hash]))
+        except SubstrateRequestException as exc:
+            raise ChainReadError(f"{module}.{function} could not be read at block {block}: the node answered "
+                                 f"an error ({exc})") from exc
+        if not isinstance(answer, Mapping) or "result" not in answer or "error" in answer:
+            raise ChainReadError(f"{module}.{function} could not be read at block {block}: the node answered "
+                                 f"{answer!r}")
+        raw, type_string = answer["result"], item.get_value_type_string()
+        if raw is None:
+            if item.value["modifier"] != "Default":
+                return None
+            raw = item.value_object["default"].value_object
+        try:
+            data = bytes.fromhex(raw[2:]) if isinstance(raw, str) else bytes(raw)
+            return await self._read(substrate.decode_scale(type_string, data, runtime=runtime))
+        except (ValueError, TypeError) as exc:
+            raise ChainReadError(f"{module}.{function} at block {block} does not decode as {type_string}") from exc
+
     async def _hash(self, block: int) -> str:
         """The hash of block ``block``; refused when the node has none (it
         would read its own best state instead)."""
@@ -182,8 +224,7 @@ class SubtensorPayoutChain:
 
     async def payer_nonce(self, block: int) -> int:
         """The nonce of the account that signs: the collector's coldkey, or its payer."""
-        account = await self._read(self.subtensor.substrate.query("System", "Account", [self.signing_account],
-                                                                  block_hash=await self._hash(block)))
+        account = await self._stored("System", "Account", [self.signing_account], block)
         value = getattr(account, "value", account)
         nonce = value.get("nonce") if isinstance(value, Mapping) else None
         providers = value.get("providers") if isinstance(value, Mapping) else None
@@ -200,8 +241,7 @@ class SubtensorPayoutChain:
         definitions, then the deposit): ``{"delegate", "proxy_type", "delay"}``
         each, delegates as SS58. A value that is not that pair is refused: a
         node's error decodes as none at all."""
-        stored = await self._read(self.subtensor.substrate.query("Proxy", "Proxies", [self.collector_coldkey],
-                                                                 block_hash=await self._hash(block)))
+        stored = await self._stored("Proxy", "Proxies", [self.collector_coldkey], block)
         value = getattr(stored, "value", stored)
         if not isinstance(value, (list, tuple)) or len(value) != 2 or not isinstance(value[0], (list, tuple)):
             raise ChainReadError(f"the collector's proxies read {value!r} at block {block}: not (definitions, "
@@ -221,12 +261,11 @@ class SubtensorPayoutChain:
         """The calls the signing account has announced and that stand on the
         chain (``Proxy.Announcements``: the announcements, then the deposit):
         ``{"real", "call_hash", "height"}`` each, the account as SS58, the
-        hash in lower-case hex. None at all is the storage's empty default,
-        which is also what a node's error decodes to: the account is read at
-        the same block first, and that read refuses a default."""
+        hash in lower-case hex. None at all is the storage's empty default:
+        the node said the item is not set (``_stored``), and the account is
+        read at the same block first, which refuses a default."""
         await self.payer_nonce(block)
-        stored = await self._read(self.subtensor.substrate.query("Proxy", "Announcements", [self.signing_account],
-                                                                 block_hash=await self._hash(block)))
+        stored = await self._stored("Proxy", "Announcements", [self.signing_account], block)
         value = getattr(stored, "value", stored)
         if not isinstance(value, (list, tuple)) or len(value) != 2 or not isinstance(value[0], (list, tuple)):
             raise ChainReadError(f"the payer's announcements read {value!r} at block {block}: not (announcements, "
@@ -248,12 +287,8 @@ class SubtensorPayoutChain:
 
     async def subnet_owner(self, block: int) -> tuple[str, str | None]:
         """(the subnet owner's coldkey, its owner hotkey or None when unset)."""
-        substrate = self.subtensor.substrate
-        block_hash = await self._hash(block)
-        coldkey = _account(await self._read(substrate.query("SubtensorModule", "SubnetOwner", [self.netuid],
-                                                            block_hash=block_hash)))
-        hotkey = _account(await self._read(substrate.query("SubtensorModule", "SubnetOwnerHotkey", [self.netuid],
-                                                           block_hash=block_hash)))
+        coldkey = _account(await self._stored("SubtensorModule", "SubnetOwner", [self.netuid], block))
+        hotkey = _account(await self._stored("SubtensorModule", "SubnetOwnerHotkey", [self.netuid], block))
         if coldkey is None:
             raise ChainReadError(f"subnet {self.netuid}'s owner reads unset at block {block}")
         return coldkey, hotkey
