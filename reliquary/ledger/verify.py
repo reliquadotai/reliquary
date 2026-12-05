@@ -9,6 +9,11 @@ address of that prefix, and checks:
 - each receipt against itself: its totals are the sum of the transfers of the batches it shows paid,
   each transfer names a coldkey and a positive amount, and an announced batch names its call hash,
   its block and the block it becomes executable from (the announcement block plus the proxy's delay);
+- each contract offset it lists (``contract_offsets``) takes more than zero and at most what the
+  obligation earned, and a transfer that names offset obligations pays at least their nets (what they
+  earned less what was taken), exactly when it names no other. A transfer does not list each
+  obligation's amount, so the net of one paid with obligations that took no offset is bounded, not
+  matched;
 - with a chain reader: every paid batch's extrinsic, and every announcement's, is in the block the
   receipt names. A receipt whose extrinsic is not where it says is not what the chain did.
 
@@ -94,6 +99,7 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
                                                or executable is None or batch["block_number"] < executable):
                 problems.append(f"{label}: paid at block {batch.get('block_number')}, before its announcement's "
                                 f"delay had passed (executable from {executable})")
+    problems += _offset_problems(name, receipt, batches)
     totals = receipt.get("paid") or {}
     rao = sum(int(t.get("amount_rao") or 0) for b in paid for t in b.get("transfers") or [])
     count = sum(len(b.get("transfers") or []) for b in paid)
@@ -110,6 +116,39 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
         if "announced_batches" in entry and index_announcements({"receipts": [entry]}) != {
                 (a["call_hash"], a["announced_block"]) for a in announced_batches(receipt)}:
             problems.append(f"{name}: the index and the receipt list different announcements")
+    return problems
+
+
+def _offset_problems(name: str, receipt: Mapping, batches) -> list[str]:
+    """What is wrong with a receipt's contract offsets, and with the transfers that pay offset obligations."""
+    problems: list[str] = []
+    nets: dict[str, int] = {}
+    for row in receipt.get("contract_offsets") or []:
+        oid, gross, offset = str(row.get("obligation_id")), _rao(row.get("gross_rao")), _rao(row.get("offset_rao"))
+        if gross is None or offset is None or offset <= 0:
+            problems.append(f"{name}: the offset on obligation {oid} is not above zero ({row.get('offset_rao')!r})")
+        elif offset > gross:
+            problems.append(f"{name}: the offset on obligation {oid} ({offset} rao) is above what it earned "
+                            f"({gross} rao)")
+        else:
+            nets[oid] = gross - offset
+    for batch in batches:
+        if (batch.get("kind") or KIND_TRANSFERS) != KIND_TRANSFERS:
+            continue
+        for transfer in batch.get("transfers") or []:
+            ids = [str(oid) for oid in transfer.get("obligation_ids") or []]
+            offset_ids = [oid for oid in ids if oid in nets]
+            amount = _rao(transfer.get("amount_rao"))
+            if not offset_ids or amount is None:
+                continue
+            label = f"{name} batch {batch.get('batch_id')}: a transfer of {amount} rao"
+            if any(nets[oid] == 0 for oid in offset_ids):
+                problems.append(f"{label} pays an obligation its offset took whole")
+            owed, others = sum(nets[oid] for oid in offset_ids), len(ids) - len(offset_ids)
+            # Each other obligation is at least one rao.
+            if amount < owed + others or (not others and amount != owed):
+                problems.append(f"{label} pays offset obligations not at what it earned less what was taken "
+                                f"({owed} rao{f' and {others} other obligation(s)' if others else ''})")
     return problems
 
 

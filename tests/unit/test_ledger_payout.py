@@ -390,20 +390,48 @@ def test_only_the_collector_rail_is_ever_paid(journal):
     assert all(o.obligation_id not in _states(journal, obligations) for o in obligations if o.task_id == NATIVE)
 
 
-def test_late_and_unreadable_closings_are_listed_and_hold_nothing(journal):
+def test_late_closings_are_listed_and_hold_nothing(journal):
     third = "another-collector-task"
     obligations = _ledger({PAID: {"5A": 0.01}, NATIVE: {"5B": 0.02}, third: {"5C": 0.03}})
     chain = FakeChain(stake_rao=10**12, owners=OWNERS)
-    receipt = _pass(obligations, journal, chain, collector=(PAID, third), closing_late=(third, PAID),
-                    closing_unreadable=(NATIVE,))
+    receipt = _pass(obligations, journal, chain, collector=(PAID, third), closing_late=(third, PAID))
     assert receipt["contract_closing_late"] == sorted([PAID, third])
-    assert receipt["contract_closing_unreadable"] == [NATIVE]
+    assert "contract_closing_unreadable" not in receipt
     by_task = {o.task_id: o.obligation_id for o in obligations}
     assert sorted(_states(journal, obligations)) == sorted([by_task[PAID], by_task[third]])
     assert receipt["paid"]["transfers"] == 2 and len(chain.submitted) == 1
     assert {t.coldkey for t in chain.submitted[0].payload} == {OWNERS["5A"], OWNERS["5C"]}
     plain = _pass(obligations, journal, chain, collector=(PAID, third))
-    assert plain["contract_closing_late"] == [] and plain["contract_closing_unreadable"] == []
+    assert plain["contract_closing_late"] == [] and plain["held"]["contract_debt_unreadable"]["obligations"] == 0
+
+
+@pytest.mark.parametrize("margin", [1.0, 0.0])
+def test_an_unreadable_document_holds_only_that_orders_later_obligations(journal, margin):
+    # The document could have offset what was due more than an hour after it was written: that, and nothing
+    # else, waits for it to be repaired. Another order's pay, and pay announceable before it, go out.
+    third = "another-collector-task"
+    obligations = _ledger({PAID: {"5A": 0.01}, third: {"5C": 0.03}})
+    (mine,) = [o for o in obligations if o.task_id == PAID]
+    written = mine.due_at - ob.OFFSET_LEAD_SECONDS - margin
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    receipt = _pass(obligations, journal, chain, collector=(PAID, third),
+                    unreadable_closings={PAID: (written + 50.0, written)})
+    held = receipt["held"]["contract_debt_unreadable"]
+    paid = {oid for b in receipt["batches"] for t in b["transfers"] for oid in t["obligation_ids"]}
+    if margin:
+        assert held["obligation_ids"] == [mine.obligation_id] and held["rao"] == mine.amount_rao
+        assert paid == {o.obligation_id for o in obligations if o.task_id == third}
+        assert mine.obligation_id not in _states(journal, obligations)
+        assert "contract debt unreadable 1" in cli_render(receipt)
+    else:
+        assert held["obligations"] == 0
+        assert paid == {o.obligation_id for o in obligations}
+
+
+def cli_render(receipt):
+    from reliquary.ledger.cli import render_payout
+
+    return render_payout(receipt)
 
 
 def _contract_refs(rewards_by_task, *, work=WORK):
@@ -446,10 +474,10 @@ def test_the_receipt_lists_partly_and_fully_offset_obligations(journal):
     left = {o.obligation_id: o for o in ledger.obligations}[part.obligation_id]
     assert 0 < left.amount_rao < part.amount_rao
     assert sorted(receipt["contract_offsets"], key=lambda r: r["obligation_id"]) == sorted([
-        {"obligation_id": whole.obligation_id, "task_id": PAID, "hotkey": "5A", "gross_rao": whole.amount_rao,
-         "offset_rao": whole.amount_rao},
-        {"obligation_id": part.obligation_id, "task_id": PAID, "hotkey": "5A", "gross_rao": part.amount_rao,
-         "offset_rao": left.offset_rao}], key=lambda r: r["obligation_id"])
+        {"obligation_id": whole.obligation_id, "task_id": PAID, "hotkey": "5A", "doc_id": "end",
+         "gross_rao": whole.amount_rao, "offset_rao": whole.amount_rao},
+        {"obligation_id": part.obligation_id, "task_id": PAID, "hotkey": "5A", "doc_id": "end",
+         "gross_rao": part.amount_rao, "offset_rao": left.offset_rao}], key=lambda r: r["obligation_id"])
     assert receipt["paid"]["rao"] == left.amount_rao + plain[("5B", WORK)].amount_rao
     plain_receipt = _pass(ledger.obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS))
     assert plain_receipt["contract_offsets"] == []
@@ -460,8 +488,8 @@ def test_contract_debt_unreconciled_is_gone_from_the_receipt(journal):
     receipt = _pass(obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS))
     assert "contract_debt_unreconciled" not in receipt["held"]
     assert set(receipt["held"]) == {"rail_unconfirmed", "rate_not_frozen", "amount_changed", "to_subnet_owner",
-                                    "coldkey_refused"}
-    for gone in ({"contract_tasks": (PAID,)}, {"closing_missing": (PAID,)}):
+                                    "coldkey_refused", "contract_debt_unreadable"}
+    for gone in ({"contract_tasks": (PAID,)}, {"closing_missing": (PAID,)}, {"closing_unreadable": (PAID,)}):
         with pytest.raises(TypeError):
             _pass(obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS), **gone)
 
@@ -826,7 +854,7 @@ def _contract_archive(root, task, hotkey="5A"):
 
 
 @pytest.mark.parametrize("closing", ["absent", "malformed", "corrupt", "valid"])
-def test_ledger_pay_pays_a_retired_contract_order_whatever_its_closing(tmp_path, monkeypatch, closing):
+def test_ledger_pay_pays_a_retired_contract_order_unless_its_closing_cannot_be_read(tmp_path, monkeypatch, closing):
     from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
 
     root = tmp_path / "archives"
@@ -841,10 +869,14 @@ def test_ledger_pay_pays_a_retired_contract_order_whatever_its_closing(tmp_path,
     receipt = _pay_dry_run(tmp_path, monkeypatch, archives=root, rails={PAID: 0}, contract=(PAID,),
                            retired=(PAID,))
     gross = _ledger({PAID: {"5A": 0.01}})[0].amount_rao
-    assert receipt["planned"]["transfers"] == 1
     assert receipt["contract_closing_late"] == ([PAID] if closing == "absent" else [])
-    assert receipt["contract_closing_unreadable"] == ([PAID] if closing in ("malformed", "corrupt") else [])
-    if closing == "valid":
+    unreadable = closing in ("malformed", "corrupt")
+    assert receipt["held"]["contract_debt_unreadable"]["obligations"] == int(unreadable)
+    assert receipt["planned"]["transfers"] == int(not unreadable)
+    if unreadable:
+        # It could have offset this pay: held until the document is repaired.
+        assert receipt["planned"]["rao"] == 0
+    elif closing == "valid":
         ref = ob.ArchiveRef(task_id=PAID, work_period=WORK, entry_period=WORK + 1, document=doc, settled_at=settled)
         closings = {PAID: (ob.Closing(task_id=PAID, doc_id="end", closed_at=settled + 3_000,
                                       residual={"5A": 0.002}),)}
@@ -865,9 +897,9 @@ def test_a_corrupt_closing_does_not_stop_the_pass_for_other_tasks(tmp_path, monk
     os.utime(root / "closings" / PAID / "end.json", (settled + 3_000, settled + 3_000))
     receipt = _pay_dry_run(tmp_path, monkeypatch, archives=root, rails={PAID: 0, other: 0},
                            contract=(PAID, other), tasks=(PAID, other))
-    assert receipt["contract_closing_unreadable"] == [PAID]
-    assert f"contract closings that cannot be parsed (paid, nothing offset): {PAID}" in receipt["_output"]
-    assert {t["coldkey"] for t in receipt["planned_transfers"]} == {OWNERS["5A"], OWNERS["5B"]}
+    assert len(receipt["held"]["contract_debt_unreadable"]["obligation_ids"]) == 1
+    assert "contract debt unreadable 1" in receipt["_output"]
+    assert {t["coldkey"] for t in receipt["planned_transfers"]} == {OWNERS["5B"]}
 
 
 def test_ledger_pay_reads_a_collector_rail_tasks_whole_history_past_the_window(tmp_path, monkeypatch):

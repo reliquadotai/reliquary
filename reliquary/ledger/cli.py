@@ -223,6 +223,7 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
         build_ledger,
         day_start,
         pending_from_archives,
+        unreadable_holds,
     )
     from reliquary.ledger.reconcile import reconcile
     from reliquary.ledger.report import contract_debt_summary, daily_report
@@ -317,9 +318,14 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
                           collector_tasks=collector_tasks)
     if debts := contract_debt_summary(refs):
         report["contract_debts"] = debts
-    # Listed, never held: retired contract tasks with no closing yet, and closings that cannot be parsed.
+    # Listed, never held: retired contract tasks with no end document yet. What a debt document that cannot be
+    # parsed could have offset, the payer holds.
     report["contract_closing_late"] = list(sources.closing_late(contract_tasks, retired=retired, read=closings))
-    report["contract_closing_unreadable"] = sorted(closings.unreadable)
+    unreadable = unreadable_holds(ledger.obligations, closings.unreadable)
+    report["contract_debt_unreadable"] = {
+        "obligations": len(unreadable), "rao": sum(o.amount_rao for o in unreadable),
+        "tasks": sorted({o.task_id for o in unreadable}),
+        "obligation_ids": sorted(o.obligation_id for o in unreadable)}
     return report, ledger
 
 
@@ -789,7 +795,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
                                      collector_tasks=rails, closing_late=closing_late,
-                                     closing_unreadable=sorted(closings.unreadable), contract_offsets=ledger.offsets,
+                                     unreadable_closings=closings.unreadable, contract_offsets=ledger.offsets,
                                      pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished,
@@ -1578,12 +1584,9 @@ def render_payout(receipt) -> str:
         lines.append("  held for a person: " + ", ".join(f"{name.replace('_', ' ')} {int(v.get('obligations') or 0)}"
                                                          for name, v in held.items())
                      + f"; due in the journal but in no archive {count('journal_only')}")
-        for key, said in (("contract_closing_late", "retired contract orders with no closing yet (paid, nothing "
-                                                     "offset)"),
-                          ("contract_closing_unreadable", "contract closings that cannot be parsed (paid, nothing "
-                                                          "offset)")):
-            if receipt.get(key):
-                lines.append(f"  {said}: {', '.join(receipt[key])}")
+        if receipt.get("contract_closing_late"):
+            lines.append("  retired contract orders with no end document yet (paid, nothing offset): "
+                         + ", ".join(receipt["contract_closing_late"]))
     for batch in receipt.get("announced", []):
         total = sum(int(t["amount_rao"]) for t in batch["transfers"])
         lines.append(f"  announced batch {batch['batch_id']} ({len(batch['transfers'])} transfer(s), {alpha(total)} "

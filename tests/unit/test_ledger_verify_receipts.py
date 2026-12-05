@@ -94,6 +94,27 @@ def test_a_receipt_that_contradicts_itself_is_a_problem(payer_journal, tamper, p
     assert any(problem in p for p in check_receipt(receipt)), check_receipt(receipt)
 
 
+def _offset_row(receipt, *, gross_extra, offset):
+    """A contract offset on the first transfer's only obligation: what it earned is its net plus ``gross_extra``."""
+    transfer = receipt["batches"][0]["transfers"][0]
+    (oid,) = transfer["obligation_ids"]
+    receipt["contract_offsets"] = [{"obligation_id": oid, "task_id": PAID, "hotkey": "5A", "doc_id": "claim-1",
+                                    "gross_rao": transfer["amount_rao"] + gross_extra, "offset_rao": offset}]
+    return receipt
+
+
+def test_verify_receipts_rejects_an_offset_above_gross(payer_journal):
+    _, receipts, _ = _published(payer_journal)
+    paying = _paying(receipts)
+    # The transfer pays what was earned less what was taken: it checks out.
+    assert check_receipt(_offset_row(copy.deepcopy(paying), gross_extra=7, offset=7)) == []
+    amount = paying["batches"][0]["transfers"][0]["amount_rao"]
+    for extra, offset, said in ((7, amount + 8, "above what it earned"), (7, 0, "not above zero"),
+                                (7, -1, "not above zero"), (7, 6, "not at what it earned less")):
+        problems = check_receipt(_offset_row(copy.deepcopy(paying), gross_extra=extra, offset=offset))
+        assert any(said in p for p in problems), (offset, problems)
+
+
 def test_an_index_line_that_differs_from_its_receipt_is_a_problem(payer_journal):
     index, receipts, _ = _published(payer_journal)
     entry = next(e for e in index["receipts"] if e["transfers"])

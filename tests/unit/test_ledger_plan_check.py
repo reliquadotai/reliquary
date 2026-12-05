@@ -88,8 +88,9 @@ def _refs(rewards_by_task, *, works=(WORK,), settled_after=600.0):
 class Archives:
     """The bucket's archives, read-only, as ``sources.BucketArchives`` gives them; or failing."""
 
-    def __init__(self, refs, *, fail=None, closings=None):
+    def __init__(self, refs, *, fail=None, closings=None, unreadable=None):
         self.refs_, self.fail, self.closings_ = refs, fail, dict(closings or {})
+        self.unreadable = dict(unreadable or {})
         self.as_of = None
 
     async def refs(self, *, work_from, full_tasks=(), **_):
@@ -101,7 +102,10 @@ class Archives:
         self.as_of = as_of
         found = {task: tuple(c for c in self.closings_[task] if c.closed_at <= as_of)
                  for task in tasks if task in self.closings_}
-        return sources.ClosingsRead({task: docs for task, docs in found.items() if docs}, {})
+        unreadable = {task: tuple(t for t in times if t <= as_of)
+                      for task, times in self.unreadable.items() if task in set(tasks)}
+        return sources.ClosingsRead({task: docs for task, docs in found.items() if docs},
+                                    {task: times for task, times in unreadable.items() if times})
 
 
 def _registry(*, collector=(PAID,), first=0, rate=None, price=1e-8, present=True, contract=(), retired=()):
@@ -1031,6 +1035,30 @@ def test_a_batch_announced_while_running_and_retired_without_closing_raises_no_a
     assert case.check(plan=case.plan(registry=registry)) == []
     result = case.watch(registry=registry)
     assert result.code == w.EXIT_OK and result.alerts == [], result
+
+
+def test_the_watch_neither_pays_nor_flags_late_what_the_payer_holds_for_an_unreadable_document(payer_journal):
+    case = Case(payer_journal, {PAID: {"5A": 0.01}, OTHER: {"5B": 0.02}}, collector=(PAID, OTHER))
+    registry = _registry(collector=(PAID, OTHER), contract=(PAID,))
+    (mine,) = [o for o in case.obligations if o.task_id == PAID]
+    written = mine.due_at - ob.OFFSET_LEAD_SECONDS - 1
+    unreadable = Archives(case.refs, unreadable={PAID: (written,)})
+    # Announced before the document was there: the payer now holds it, so the batch pays what it must not.
+    said = _one(case.check(plan=case.plan(archives=unreadable, registry=registry)), mine.obligation_id)
+    assert "cannot be read" in said and PAID in said
+    assert not any(OTHER in a for a in case.check(plan=case.plan(archives=unreadable, registry=registry)))
+    # Nothing stands: what the payer holds is a note, never late; the other order's pay is late.
+    case.chain.announcements = []
+    case.chain.head += w.GRACE_BLOCKS
+    result = case.watch(receipts={}, archives=unreadable, registry=registry, late_seconds=0)
+    late = [a for a in result.alerts if a.startswith("owed and in no batch")]
+    assert len(late) == 1 and OWNERS["5B"] in late[0] and mine.obligation_id not in late[0]
+    note = _one(result.notes, mine.obligation_id)
+    assert PAID in note and "cannot be read" in note
+    # A document written later than the hold's reach holds nothing.
+    reach = Archives(case.refs, unreadable={PAID: (mine.due_at - ob.OFFSET_LEAD_SECONDS,)})
+    result = case.watch(receipts={}, archives=reach, registry=registry, late_seconds=0)
+    assert len([a for a in result.alerts if a.startswith("owed and in no batch")]) == 2
 
 
 def test_unvaluable_contract_archive_is_cannot_read(payer_journal):

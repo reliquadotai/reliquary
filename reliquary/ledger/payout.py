@@ -169,6 +169,7 @@ from reliquary.ledger.obligations import (
     PayTerms,
     pay_instant,
     state_at,
+    unreadable_holds,
 )
 
 logger = logging.getLogger(__name__)
@@ -2073,7 +2074,7 @@ def check_published(receipt: dict, unpublished: Collection[str] | None) -> None:
 
 async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: PayoutChain, config: PayoutConfig,
                 collector_tasks: Mapping[str, int] | Collection[str], pass_day: date, terms: PayTerms, now: float,
-                closing_late: Collection[str] = (), closing_unreadable: Collection[str] = (),
+                closing_late: Collection[str] = (), unreadable_closings: Mapping[str, Sequence[float]] | None = None,
                 contract_offsets: Iterable[Obligation] = (), execute: bool = False, signer: Signer | None = None,
                 confirm_rao: int | None = None,
                 confirm_plan: str | None = None, wait_seconds: float = 600.0, poll_seconds: float = 12.0,
@@ -2089,10 +2090,11 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     after it landed, is removed by this pass, never executed. Younger, it
     waits for its receipt. None, the index was not read: no announced batch
     is executed, and none is removed for it.
-    ``closing_late``, ``closing_unreadable``: retired contract tasks with no
-    closing document yet (``sources.closing_late``), and tasks whose closing
-    document cannot be parsed (``sources.ClosingsRead``); listed in the
-    receipt, nothing held (their obligations are paid without offsets).
+    ``closing_late``: retired contract tasks with no end document yet
+    (``sources.closing_late``); listed in the receipt, nothing held.
+    ``unreadable_closings``: by task, the times of its debt documents that
+    cannot be parsed (``sources.ClosingsRead.unreadable``); the obligations
+    they could have offset are held (``obligations.unreadable_holds``).
     ``contract_offsets``: every obligation a contract debt was taken from
     (``Ledger.offsets``), dropped ones included; those due at this pass are
     listed in the receipt with what they earned and what was taken.
@@ -2236,6 +2238,9 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     rows = journal.rows(o.obligation_id for o in mine)
     past = [o for o in mine if rows.get(o.obligation_id, {}).get("state", DUE) != DUE]
     open_ = [o for o in mine if rows.get(o.obligation_id, {}).get("state", DUE) == DUE]
+    unreadable_ids = {o.obligation_id for o in unreadable_holds(open_, unreadable_closings or {})}
+    unreadable_debt = [o for o in open_ if o.obligation_id in unreadable_ids]
+    open_ = [o for o in open_ if o.obligation_id not in unreadable_ids]
     changed = [o for o in open_
                if o.obligation_id in rows and int(rows[o.obligation_id]["amount_rao"]) != o.amount_rao]
     changed_ids = {o.obligation_id for o in changed}
@@ -2263,12 +2268,12 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         "deferred_below_minimum": _count(deferred), "unfunded": _count(unfunded), "ownerless": _count(ownerless),
         "held": {"rail_unconfirmed": _listed(unconfirmed_rail),
                  "rate_not_frozen": _listed(unfrozen), "amount_changed": _listed(changed),
-                 "to_subnet_owner": _listed(to_owner), "coldkey_refused": _listed(refused)},
+                 "to_subnet_owner": _listed(to_owner), "coldkey_refused": _listed(refused),
+                 "contract_debt_unreadable": _listed(unreadable_debt)},
         "contract_closing_late": sorted(map(str, closing_late)),
-        "contract_closing_unreadable": sorted(map(str, closing_unreadable)),
         # What contract debts took from the obligations due: a fully offset one is in no transfer.
         "contract_offsets": [{"obligation_id": o.obligation_id, "task_id": o.task_id, "hotkey": o.hotkey,
-                              "gross_rao": o.gross_rao, "offset_rao": o.offset_rao}
+                              "doc_id": o.offset_doc_id, "gross_rao": o.gross_rao, "offset_rao": o.offset_rao}
                              for o in sorted(offset, key=lambda o: o.obligation_id)],
         "journal_only": {"obligations": len(journal_only),
                          "rao": sum(int(r["amount_rao"]) for r in journal_only.values()),

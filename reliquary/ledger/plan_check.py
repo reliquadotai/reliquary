@@ -24,7 +24,8 @@ A transfer is what the rules owe when each of its obligations is (``check_batch`
 
 1. known: listed by the recomputed ledger;
 2. on the collector rail: its task on the collector rail in the registry, from the rail's first period on, its
-   archive marked no other rail (a contract order's pay is net of its debts, as the ledger computes it);
+   archive marked no other rail (a contract order's pay is net of its debts, as the ledger computes it), and not
+   held for a debt document of its order that cannot be read (``obligations.unreadable_holds``);
 3. valued at its frozen rate;
 4. due when the batch was announced: at the time of its announcement's block, read on the chain (the approved
    terms announce nothing ahead of its due time, ``announce_lead_hours`` 0);
@@ -42,7 +43,7 @@ Any difference is an alert: the collector's coldkey rejects the announcement bef
 
 Owed and not paid (``late``): an obligation due for ``late_seconds`` that no batch paid or announces is an alert
 of its own, never a reason to reject anything. One the pass holds for a person (its hotkey had no owner, the
-subnet owner's coldkey) or that waits under the floor is a note.
+subnet owner's coldkey, a debt document of its order that cannot be read) or that waits under the floor is a note.
 
 A plan that leaves a collector-rail debt unknown is not given (``recompute`` raises, the watch cannot read): an
 archive of a collector-rail task, from its first period on, that is invalid or that no ceiling values.
@@ -62,7 +63,15 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from reliquary.ledger.obligations import DUE, RATE_FROZEN, Obligation, PayTerms, day_start, state_at
+from reliquary.ledger.obligations import (
+    DUE,
+    RATE_FROZEN,
+    Obligation,
+    PayTerms,
+    day_start,
+    state_at,
+    unreadable_holds,
+)
 from reliquary.ledger.payout import (
     DEFAULT_PRICE_MARGIN,
     KIND_BURN,
@@ -121,6 +130,9 @@ class Plan:
     paid: dict[str, str] = field(default_factory=dict)
     # The block of a standing announcement, or of one an execution consumed -> its time, read on the chain.
     announced_at: dict[int, float] = field(default_factory=dict)
+    # Obligation id -> why the pass holds it whatever its owner: a debt document of its order that cannot be read
+    # could have offset it (``obligations.unreadable_holds``).
+    held: dict[str, str] = field(default_factory=dict)
     # Receipts that say paid what the chain or the plan does not bear out, or that claim one execution for several
     # batches.
     alerts: list[str] = field(default_factory=list)
@@ -478,7 +490,7 @@ def _payable_reason(o: Obligation, plan: Plan) -> str | None:
         return f"its archive is marked for the {o.archived_rail!r} rail"
     if o.rate_source != RATE_FROZEN:
         return f"it is valued at {o.rate_source!r}, not at its order's frozen rate"
-    return None
+    return plan.held.get(o.obligation_id)
 
 
 def check_batch(transfers: Sequence[Mapping], *, plan: Plan, announced_block: int, collector_coldkey: str,
@@ -549,8 +561,14 @@ def due_unpaid(plan: Plan, *, covered: Iterable[str]) -> list[Obligation]:
 
 
 def late(plan: Plan, *, covered: Iterable[str], late_seconds: float = LATE_SECONDS) -> tuple[list[str], list[str]]:
-    """(alerts, notes) on what is owed and in no batch, ``late_seconds`` after it was due."""
+    """(alerts, notes) on what is owed and in no batch, ``late_seconds`` after it was due. What the pass holds for
+    an unreadable debt document is a note, never late."""
     by_reason: dict[str, list[Obligation]] = defaultdict(list)
+    covered = set(covered)
+    for oid, why in plan.held.items():
+        o = plan.obligations[oid]
+        if oid not in covered and state_at(o, plan.head_time) == DUE and plan.head_time - o.due_at >= late_seconds:
+            by_reason[why].append(o)
     overdue = [o for o in due_unpaid(plan, covered=covered) if plan.head_time - o.due_at >= late_seconds]
     by_destination: dict[str, list[Obligation]] = defaultdict(list)
     for o in overdue:
@@ -623,6 +641,11 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                           "collector owes is not known")
     plan = Plan(obligations={o.obligation_id: o for o in ledger.obligations}, rails=rails, owners={},
                 subnet_owner=None, head=head, head_time=head_time)
+    # What the pass holds for a debt document that cannot be read, by the pass's own rule.
+    for o in unreadable_holds(ledger.obligations, closings.unreadable):
+        since = min(closings.unreadable[o.task_id])
+        plan.held[o.obligation_id] = (f"held: a debt document of {o.task_id} written {_utc(since)} cannot be read, "
+                                      "and could have offset it")
     plan.subnet_owner = (await chain.subnet_owner(head))[0]
     plan.announced_at = {height: float(await chain.block_time(height)) for height in sorted({int(h) for h in heights})}
     executed, plan.alerts = await executions_on_chain(

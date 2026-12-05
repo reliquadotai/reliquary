@@ -235,7 +235,8 @@ class DirectoryArchives:
 class ClosingsRead:
     """The debt documents read: those the ledger takes, by task, in (``closed_at``, ``doc_id``) order; and, by
     task, the time of each document there that cannot be parsed (bad JSON, schema, task, document id or residual
-    map). Those take no offset. ``unreadable_end``: the tasks whose unreadable documents include the end one."""
+    map). Those take no offset; the payer holds what they could have taken (``obligations.unreadable_holds``).
+    ``unreadable_end``: the tasks whose unreadable documents include the end one."""
 
     found: dict[str, tuple[Closing, ...]]
     unreadable: dict[str, tuple[float, ...]] = field(default_factory=dict)

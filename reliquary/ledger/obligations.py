@@ -733,6 +733,15 @@ def _offset_contract_debts(obligations: list[Obligation], written: list[float | 
     return [o for o in out if o is not None], offsets
 
 
+def unreadable_holds(obligations: Iterable[Obligation],
+                     unreadable: Mapping[str, Sequence[float]]) -> list[Obligation]:
+    """The obligations a debt document that cannot be read could have offset: those of its task due more than
+    ``OFFSET_LEAD_SECONDS`` after the earliest such document of the task was written. The payer holds them and the
+    watch counts them held; nothing else waits for the document to be repaired."""
+    since = {str(task): min(map(float, times)) for task, times in unreadable.items() if times}
+    return [o for o in obligations if o.task_id in since and o.due_at - OFFSET_LEAD_SECONDS > since[o.task_id]]
+
+
 def pending_from_archives(archives: Iterable[ArchiveRef], now: float,
                           genesis: float = cp.PERIOD_EPOCH) -> list[PendingWork]:
     """The periods that had ended at ``now`` but were settled only after it
@@ -902,6 +911,7 @@ __all__ = [
     "settled_under",
     "state_at",
     "unit_type_of",
+    "unreadable_holds",
     "utc_day",
     "valued_under",
     "work_day",

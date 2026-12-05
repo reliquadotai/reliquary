@@ -246,7 +246,7 @@ def test_a_retired_contract_task_with_no_closing_document_is_late():
     assert late == ("t-bad-claim", "t-claims", "t-open")
 
 
-def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
+def test_the_report_lists_late_closings_and_what_an_unreadable_one_holds(tmp_path, monkeypatch):
     async def registry(**_):
         return sources.RegistryView(ceilings={}, pay_ceilings={}, floored=[], collector_tasks=[TASK],
                                     collector_from={TASK: 0}, contract_tasks=(TASK, "order-gen-late"),
@@ -265,7 +265,8 @@ def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
     assert report["contract_closing_late"] == ["order-gen-late"]
-    assert report["contract_closing_unreadable"] == [TASK]
+    assert "contract_closing_unreadable" not in report
+    assert report["contract_debt_unreadable"]["obligations"] == 1
     assert report["pass"]["obligations"] == 1
 
 
