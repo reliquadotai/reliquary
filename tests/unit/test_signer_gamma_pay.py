@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from reliquary.signer.backend import GAMMA_REFILL_BLOCKS, ChainResult, GammaChainState
+from reliquary.signer.backend import GAMMA_REFILL_BLOCKS, ChainResult, GammaChainState, _stored
 from reliquary.signer.gamma_pay import (
     DAY_BLOCKS,
     ERA_PERIOD,
@@ -680,7 +682,29 @@ class FakeReceipt:
         return self._error
 
 
+HEAD = "0x" + "22" * 32
+# Gamma's storage as the runtime declares it: a deposit and a service may be unset, a spent
+# total reads as zero when it is.
+GAMMA_ITEMS = {"GammaDeposits": "Optional", "GammaSpent": "Default", "Services": "Optional"}
+RATE_LIMITED = "Historical work rate limit exceeded"
+
+
+class _Item:
+    """A storage item as the runtime's metadata describes it."""
+
+    def __init__(self, name: str, modifier: str):
+        self.name = name
+        self.value = {"modifier": modifier}
+        self.value_object = {"default": SimpleNamespace(value_object="0x" + b"default".hex())}
+
+    def get_value_type_string(self) -> str:
+        return f"Value<{self.name}>"
+
+
 class FakeSubstrate:
+    """A node holding ``storage`` at the finalized head ``HEAD``. ``errors`` makes it answer a read
+    with an error; ``answer`` makes it answer something else than the stored value."""
+
     def __init__(self):
         self.events: list = []
         self.storage = {
@@ -688,19 +712,63 @@ class FakeSubstrate:
             "GammaSpent": 0,
             "Services": {"url": URL},
         }
+        self.block = 9_625_814
+        # What the node answers for its finalized head; storage it holds at its best block.
+        self.head: object = HEAD
+        self.best: dict | None = None
+        self.errors: dict[str, Exception] = {}
+        self.answer: dict[str, object] = {}
+        self.items = set(GAMMA_ITEMS)
+        self.answered: list = []
         self.receipt = FakeReceipt(True)
         self.submit_error: Exception | None = None
 
     async def get_chain_finalised_head(self):
-        return "0x" + "22" * 32
+        return self.head
 
     async def get_block_number(self, block_hash):
-        assert block_hash == "0x" + "22" * 32
-        return 9_625_814
+        # Given no hash, a node answers for its best block.
+        assert block_hash in (HEAD, None)
+        return self.block + 2 if block_hash is None else self.block
 
-    async def query(self, module, name, params, block_hash=None):
-        self.events.append(("query", module, name, tuple(params), block_hash))
-        return FakeScale(self.storage[name])
+    async def init_runtime(self, block_hash=None):
+        assert block_hash in (HEAD, None)
+        self.events.append(("runtime", block_hash))
+        items = {name: _Item(name, GAMMA_ITEMS[name]) for name in self.items}
+        pallet = SimpleNamespace(get_storage_function=items.get)
+        return SimpleNamespace(metadata=SimpleNamespace(
+            get_metadata_pallet=lambda module: pallet if module == "SubtensorModule" else None,
+        ))
+
+    async def query(self, *args, **kwargs):
+        raise AssertionError("gamma storage is read with state_getStorage, never with query")
+
+    async def create_storage_key(self, module, function, params, block_hash=None):
+        assert module == "SubtensorModule" and block_hash in (HEAD, None)
+        return SimpleNamespace(to_hex=lambda: json.dumps([function, list(params)]))
+
+    async def rpc_request(self, method, params):
+        assert method == "state_getStorage"
+        function, keyed = json.loads(params[0])
+        self.events.append(("read", function, tuple(keyed), params[1]))
+        if function in self.errors:
+            raise self.errors[function]
+        if function in self.answer:
+            return self.answer[function]
+        value = (self.storage if params[1] is not None or self.best is None else self.best)[function]
+        if value is None:
+            return {"jsonrpc": "2.0", "id": 1, "result": None}
+        self.answered.append(value)
+        return {"jsonrpc": "2.0", "id": 1, "result": "0x" + (len(self.answered) - 1).to_bytes(4, "big").hex()}
+
+    async def decode_scale(self, type_string, data, runtime=None):
+        assert runtime is not None
+        if data == b"default":
+            assert type_string == "Value<GammaSpent>"
+            return FakeScale(0)
+        if len(data) != 4 or int.from_bytes(data, "big") >= len(self.answered):
+            raise ValueError(f"{data!r} does not decode as {type_string}")
+        return FakeScale(self.answered[int.from_bytes(data, "big")])
 
     async def compose_call(self, call_module, call_function, call_params):
         self.events.append(("compose", call_module, call_function, dict(call_params)))
@@ -756,11 +824,11 @@ async def test_the_backend_reads_everything_at_one_finalized_block(wallet_backen
         balance_rao=432_599_050_926, daily_spend_cap_rao=None, spend_allowance_rao=None,
         spent_rao=0,
     )
-    head = "0x" + "22" * 32
     assert substrate.events == [
-        ("query", "SubtensorModule", "GammaDeposits", (51, backend.hotkey_address), head),
-        ("query", "SubtensorModule", "GammaSpent", (51, SERVICE, backend.hotkey_address), head),
-        ("query", "SubtensorModule", "Services", (51, SERVICE), head),
+        ("runtime", HEAD),
+        ("read", "GammaDeposits", (51, backend.hotkey_address), HEAD),
+        ("read", "GammaSpent", (51, SERVICE, backend.hotkey_address), HEAD),
+        ("read", "Services", (51, SERVICE), HEAD),
         ("close",),
     ]
 
@@ -781,6 +849,138 @@ async def test_the_backend_reads_everything_at_one_finalized_block(wallet_backen
         substrate.storage["GammaDeposits"] = broken
         with pytest.raises(RuntimeError, match="unreadable"):
             await backend.gamma_state(netuid=51, service=SERVICE)
+
+
+def _node_errors():
+    from async_substrate_interface.errors import StateDiscardedError, SubstrateRequestException
+
+    return [SubstrateRequestException(RATE_LIMITED), StateDiscardedError("0x" + "ee" * 32)]
+
+
+async def test_an_unset_item_reads_as_the_runtimes_default_or_as_nothing_without_one():
+    """``null`` is the only answer read as unset: the spent total as the runtime's default (zero),
+    a deposit or a service as nothing, as ``query`` read them."""
+    substrate = FakeSubstrate()
+    substrate.storage.update(GammaDeposits=None, GammaSpent=None, Services=None)
+    runtime = await substrate.init_runtime(block_hash=HEAD)
+    spent = await _stored(substrate, runtime, "SubtensorModule", "GammaSpent", [51, SERVICE, HOTKEY], HEAD)
+    assert isinstance(spent, FakeScale) and spent.value == 0
+    for name, params in (("GammaDeposits", [51, HOTKEY]), ("Services", [51, SERVICE])):
+        assert await _stored(substrate, runtime, "SubtensorModule", name, params, HEAD) is None
+
+
+@pytest.mark.parametrize("name", list(GAMMA_ITEMS))
+async def test_the_backend_refuses_what_the_node_does_not_answer_as_a_value(wallet_backend, name):
+    """``query`` decoded a node's error as the item's default: no deposit, nothing spent, no
+    service. Each item must be answered null or as prefixed hex of whole bytes."""
+    backend, substrate = wallet_backend
+
+    async def refused(pattern: str) -> None:
+        substrate.events.clear()
+        with pytest.raises(RuntimeError, match=pattern):
+            await backend.gamma_state(netuid=51, service=SERVICE)
+        assert substrate.events[-1] == ("close",)
+
+    for error in _node_errors():
+        substrate.errors = {name: error}
+        await refused(rf"^gamma {name} could not be read at the finalized head: the node answered an error \(")
+    substrate.errors = {}
+    for odd in ({"jsonrpc": "2.0", "id": 1}, {"jsonrpc": "2.0", "id": 1, "result": None, "error": {"code": -1}},
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": -32999, "message": RATE_LIMITED}}, None, "0x00"):
+        substrate.answer = {name: odd}
+        await refused(rf"^gamma {name} could not be read at the finalized head: the node answered "
+                      rf"{re.escape(repr(odd))}$")
+    for value in ([], [0, 0, 0, 0], 0, 5, True, {}, "", "00000000", "0x000", "0xzz", "0x 00", " 0x00", "0X00"):
+        substrate.answer = {name: {"jsonrpc": "2.0", "id": 1, "result": value}}
+        await refused(rf"^gamma {name} could not be read at the finalized head: the node answered "
+                      rf"{re.escape(repr(value))} as its value, not null or hex$")
+    substrate.answer = {name: {"jsonrpc": "2.0", "id": 1, "result": "0xffffffff"}}
+    await refused(rf"^gamma {name} at the finalized head does not decode as Value<{name}>$")
+    substrate.answer = {}
+    substrate.items.discard(name)
+    await refused(rf"^the runtime at the finalized head has no storage SubtensorModule\.{name}$")
+
+
+BAD_HEADS = [None, "", "0x", "0x12", "0x" + "zz" * 32, "22" * 32, "0x" + "22" * 33, 5, b"\x22" * 32]
+
+
+@pytest.mark.parametrize("head", BAD_HEADS, ids=lambda head: repr(head)[:12])
+async def test_the_backend_reads_nothing_without_a_finalized_hash(wallet_backend, head):
+    """Given no hash, the SDK reads the block number, the runtime and storage at the node's best block, which may
+    not be finalized. Anything but a block hash for the finalized head is refused before any read."""
+    backend, substrate = wallet_backend
+    substrate.head = head
+    with pytest.raises(RuntimeError, match=rf"^the node gave no finalized head: it answered {re.escape(repr(head))}$"):
+        await backend.gamma_state(netuid=51, service=SERVICE)
+    assert substrate.events == [("close",)]
+
+
+async def test_an_open_payment_stays_as_it_is_while_the_node_gives_no_finalized_hash(wallet_backend, journal):
+    """The spend is in the node's best block, not yet finalized. Read there, the payment would be settled as
+    finalized and the rest of the day's ceiling paid on a block that may not stay."""
+    backend, substrate = wallet_backend
+    runner = GammaPayer(config=config(), backend=backend, journal=journal, chain_lock=asyncio.Lock())
+    substrate.submit_error = TimeoutError("inclusion response lost")
+    assert await runner.run_once() == "submitted_outcome_unknown"
+    payment = journal.gamma_open_payment()
+    substrate.submit_error = None
+    substrate.best = {**substrate.storage, "GammaSpent": gamma("200")}
+    for head in BAD_HEADS:
+        substrate.head = head
+        substrate.events.clear()
+        with pytest.raises(RuntimeError, match="the node gave no finalized head"):
+            await runner.run_once()
+        assert journal.gamma_open_payment() == payment
+        assert states(journal) == [("submitting", None)]
+        assert substrate.events == [("close",)]
+    # With the finalized hash, the spend is not there yet: the payment waits, within its era.
+    substrate.head = HEAD
+    assert await runner.run_once() == "waiting_for_open_payment"
+    assert journal.gamma_open_payment() == payment
+    assert [e[0] for e in substrate.events].count("sign") == 0
+
+
+@pytest.mark.parametrize("landed", [False, True], ids=["never-included", "included"])
+async def test_an_open_payment_stays_as_it_is_while_the_node_does_not_answer_a_value(
+    wallet_backend, journal, landed,
+):
+    """Past its era, an open payment is settled from the spent counter. Read as zero, an error
+    would settle a payment that landed as failed, and the next pass would pay it again. A read the
+    node does not answer as a value stops the pass: the payment stays open, nothing is signed,
+    and the next pass reads again. A payment never included is never finalized on such a read."""
+    backend, substrate = wallet_backend
+    runner = GammaPayer(config=config(), backend=backend, journal=journal, chain_lock=asyncio.Lock())
+    substrate.submit_error = TimeoutError("inclusion response lost")
+    assert await runner.run_once() == "submitted_outcome_unknown"
+    payment = journal.gamma_open_payment()
+    assert (payment.state, payment.amount_rao, payment.spent_before_rao) == ("submitting", gamma("200"), 0)
+    substrate.submit_error = None
+    substrate.block = payment.expires_block + 1
+    if landed:
+        substrate.storage["GammaSpent"] = gamma("200")
+
+    unanswered = [{"errors": {item: error}} for item in GAMMA_ITEMS for error in _node_errors()]
+    unanswered += [{"answer": {"GammaSpent": {"jsonrpc": "2.0", "id": 1, "result": value}}}
+                   for value in ([0], [0xFF] * 16, 0, 200 * GAMMA_RAO, "00", "0x000", "0xzz")]
+    unanswered += [{"answer": {"GammaSpent": {"jsonrpc": "2.0", "id": 1, "error": {"message": RATE_LIMITED}}}}]
+    for failure in unanswered:
+        substrate.errors, substrate.answer = failure.get("errors", {}), failure.get("answer", {})
+        with pytest.raises(RuntimeError, match="could not be read at the finalized head"):
+            await runner.run_once()
+        assert journal.gamma_open_payment() == payment
+        assert states(journal) == [("submitting", None)]
+        assert runner.status()["last_pass"]["outcome"] == "error"
+    assert [e[0] for e in substrate.events].count("sign") == 1
+
+    substrate.errors, substrate.answer = {}, {}
+    if landed:
+        assert await runner.run_once() == "submitted"
+        assert states(journal)[0] == ("finalized", "counter_confirmed")
+        assert journal.gamma_open_payment().amount_rao == gamma("100")
+    else:
+        assert await runner.run_once() == "previous_payment_not_included"
+        assert states(journal) == [("failed", "expired_without_inclusion")]
+    assert [e[0] for e in substrate.events].count("sign") == 1 + landed
 
 
 @pytest.mark.parametrize(
