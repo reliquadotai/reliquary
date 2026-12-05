@@ -5748,6 +5748,31 @@ def _forgets(journal, *, log):
             db.execute("UPDATE payout_extrinsics SET block_number=NULL, block_hash=NULL")
 
 
+def test_only_an_announcement_that_landed_says_which_block_is_the_journals_own():
+    failed = {"stage": "announce", "outcome": po.BATCH_FAILED, "block_number": 40}
+    landed = {"stage": "announce", "outcome": "landed", "block_number": 50}
+    removed = {"stage": "withdraw", "outcome": po.BATCH_WITHDRAWN, "block_number": 70}
+    unread = {"stage": "announce", "outcome": "landed", "block_number": None}
+    assert po.announced_in({"announced_block": None, "history": [failed, landed, removed]}) == 50
+    # An announcement that was included and failed made none, and a removal's block is not an announcement's.
+    assert po.announced_in({"announced_block": None, "history": [failed, removed]}) is None
+    assert po.announced_in({"announced_block": None, "history": [failed]}) is None
+    assert po.announced_in({"announced_block": None, "history": [removed]}) is None
+    assert po.announced_in({"announced_block": None, "history": [unread]}) is None
+    # Nor is the block of any extrinsic but the announcement, whatever its outcome reads.
+    for stage in (po.STAGE_WITHDRAW, po.STAGE_EXECUTE, None):
+        assert po.announced_in({"announced_block": None, "history": [{**landed, "stage": stage}]}) is None
+    assert po.announced_in({"announced_block": None, "history": []}) is None and po.announced_in({}) is None
+    # The block the row keeps comes first; in the log, the last announcement that landed.
+    assert po.announced_in({"announced_block": 44, "history": [landed]}) == 44
+    assert po.announced_in({"announced_block": None, "history": [landed, {**landed, "block_number": 90}]}) == 90
+    # With no block of its own, no copy is the journal's; with one, at most one copy in that block is.
+    assert po.copy_kind({"history": [failed, removed]}, [40]) == po.COPY_UNDETERMINED
+    assert po.copy_kind({"history": [landed]}, [50]) is None
+    assert po.copy_kind({"history": [landed]}, [50, 50]) == po.COPY_DUPLICATE
+    assert po.copy_kind({"history": [landed]}, [70]) == po.COPY_REPLACEMENT
+
+
 def test_an_announcement_is_attached_to_its_batch_through_the_journals_log_of_its_extrinsic(payer_journal):
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
     obligations, batch, own, copy = _doubled(payer_journal, chain)
@@ -5823,6 +5848,25 @@ def test_a_batch_whose_announcement_cannot_be_attached_is_neither_executed_nor_r
     assert again["announced_block"] is not None and po.announced_in(again) == again["announced_block"]
 
 
+def test_a_batch_that_cannot_be_attached_is_named_behind_another_stop_too(payer_journal):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    _delay_pass(obligations, payer_journal, chain)
+    (batch,) = payer_journal.batches()
+    _forgets(payer_journal, log=True)
+    chain.nonce += 1            # the payer's key signed outside the journal, which no longer knows its nonce
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    # That stop comes first, and the batch is named after it: neither hides the other.
+    assert "this journal expects 1" in receipt["stopped"]
+    assert (". Also: 1 announced batch(es) stand on the chain and this journal does not hold the block it "
+            f"announced them in: batch {batch['batch_id']} (call {batch['call_hash']}, ") in receipt["stopped"]
+    (kept,) = payer_journal.batches()
+    assert kept["state"] == po.BATCH_ANNOUNCED and kept["withdraw"] is None
+    assert kept["suspend"].startswith("undetermined: its call stands announced at finalized block ")
+    assert _sent(chain) == [("announce", 0)] and len(chain.announcements) == 1
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
 def test_keeping_a_batch_reserved_is_said_of_an_announced_batch_only(payer_journal):
     chain = DelayChain(stake_rao=10**12, owners=OWNERS)
     obligations = _announced(payer_journal, chain)
@@ -5834,6 +5878,13 @@ def test_keeping_a_batch_reserved_is_said_of_an_announced_batch_only(payer_journ
     assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
     with pytest.raises(po.PayoutError, match="is not an announced batch"):
         payer_journal.keep_reserved("no-such-batch", suspend="why")
+    # A row that holds no call is not one a delayed payer announced, whatever its state says.
+    with payer_journal._transaction() as db:
+        db.execute("UPDATE payout_batches SET call_hash=NULL")
+    with pytest.raises(po.PayoutError, match="is not an announced batch"):
+        payer_journal.keep_reserved(batch["batch_id"], suspend="why")
+    with payer_journal._transaction() as db:
+        db.execute("UPDATE payout_batches SET call_hash=?", (batch["call_hash"],))
     _delay_pass(obligations, payer_journal, chain)          # executed: it is announced no more
     with pytest.raises(po.PayoutError, match="is not an announced batch"):
         payer_journal.keep_reserved(batch["batch_id"], suspend="why")
@@ -5999,6 +6050,7 @@ def test_a_suspended_batch_lands_only_on_the_finalized_execution_that_paid_it(pa
     ("an execution for another payer", "holds 0 plain execution(s) of the batch's call"),
     ("an execution for another account", "holds 0 plain execution(s) of the batch's call"),
     ("an execution wrapped in another call", "holds 0 plain execution(s) of the batch's call"),
+    ("another call read as naming the payer and the collector", "holds 0 plain execution(s) of the batch's call"),
     ("an execution that carries more than the call", "holds 0 plain execution(s) of the batch's call"),
     ("a block below the chain's first", "block -1 is not finalized"),
     ("an extrinsic that failed", "executed the batch's call and does not show that it paid: its 1 ProxyExecuted "
@@ -6032,6 +6084,11 @@ def test_a_block_that_does_not_prove_the_execution_settles_nothing(payer_journal
                  "an execution for another account": {"real": "5AnotherCollector"},
                  "an execution wrapped in another call": {"call": "Utility.batch", "carries": "call"}}[case]
         chain.in_block(block, held, events=_paid_events(held), **names)
+    elif case == "another call read as naming the payer and the collector":
+        # The outermost call's name alone refuses it, were a reader to name both accounts for another call.
+        block = paid_in + 1
+        chain.in_block(block, held, events=_paid_events(held), call="Utility.batch", carries="call")
+        chain.elsewhere[block][-1].update(delegate=PAYER, real=COLLECTOR)
     elif case == "an execution that carries more than the call":
         block = paid_in + 1
         chain.in_block(block, held, events=_paid_events(held), tail=b"\x01")
