@@ -2668,7 +2668,7 @@ def test_the_watch_asks_the_bucket_only_what_its_key_is_said_to_allow(payer_jour
     from tests.unit.test_corpus_task_registry import _entry as corpus_entry
 
     runbook = (Path(__file__).resolve().parents[2] / "docs" / "runbooks" / "collector-payouts.md").read_text()
-    (setup,) = [line for line in runbook.splitlines() if line.startswith("4. the secrets `PAYOUT_WATCH_R2_ACCOUNT_ID`")]
+    (setup,) = [line for line in runbook.splitlines() if line.startswith("4. the secret `PAYOUT_WATCH_R2_BUNDLE`")]
     said = re.findall(r"`(reliquary/[^`]+)`", setup)
     prefixes, keys = [p for p in said if p.endswith("/")], [k for k in said if not k.endswith("/")]
     asked = []

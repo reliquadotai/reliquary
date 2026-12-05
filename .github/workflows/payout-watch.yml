@@ -12,16 +12,22 @@ name: Payout announcement watch
 #   PAYOUT_WATCH_PAYER         variable: the payer's address (SS58), once it holds TAO
 #   PAYOUT_WATCH_RECEIPTS_URL  variable: the public address of the receipts, once their index is published
 #   PAYOUT_WATCH_MAX_OPEN      variable: the payer service's MAX_OPEN, in alpha
-#   the secrets PAYOUT_WATCH_R2_ACCOUNT_ID, PAYOUT_WATCH_R2_ACCESS_KEY_ID and
-#   PAYOUT_WATCH_R2_SECRET_ACCESS_KEY (the account is not published: a secret is masked in the log):
-#   a bucket key that can only GET and LIST the period archives
-#   (reliquary/corpus-periods/) and GET the task registry (reliquary/tasks/registry.json) and its
-#   corpus tasks' admission (reliquary/tasks/admission.json), and, for a temporary key,
-#   PAYOUT_WATCH_R2_SESSION_TOKEN, its session token (unset for a lasting key). With the payer, the
-#   watch recomputes the plan from them, never from what the payer wrote.
-# The payer without its receipts and ceiling is refused (MISCONFIGURED); without the bucket key, or
-# with a token past its expiry, the plan cannot be recomputed (CANNOT READ), and no other key is
-# tried. The collector's two addresses are the ones pinned in reliquary/constants.py. The actions
+#   PAYOUT_WATCH_R2_BUNDLE     secret: the bucket key, one JSON object its renewal replaces whole
+#                              (account_id, access_key_id, secret_access_key, session_token,
+#                              expires_at in UTC): a key that can only GET and LIST the period
+#                              archives (reliquary/corpus-periods/) and GET the task registry
+#                              (reliquary/tasks/registry.json) and its corpus tasks' admission
+#                              (reliquary/tasks/admission.json). The read step loads it
+#                              (scripts/payout_watch_r2_bundle.py): each value masked in the log first,
+#                              then handed to the watch's process alone. With the payer, the watch
+#                              recomputes the plan from them, never from what the payer wrote.
+#   Until the bundle is set, the same key is read from the secrets PAYOUT_WATCH_R2_ACCOUNT_ID,
+#   PAYOUT_WATCH_R2_ACCESS_KEY_ID, PAYOUT_WATCH_R2_SECRET_ACCESS_KEY and, for a temporary key,
+#   PAYOUT_WATCH_R2_SESSION_TOKEN. Once it is set, they are not read, even beside it.
+# The payer without its receipts and ceiling is refused (MISCONFIGURED); without the bucket key, with
+# a bundle that is not sound or has expired, or with a token past its expiry, the plan cannot be
+# recomputed (CANNOT READ), and no other key is tried. The collector's two addresses are the ones
+# pinned in reliquary/constants.py. The actions
 # are pinned by commit and the dependencies by hash (scripts/payout_watch_requirements.txt): what
 # reports "clear" is what was reviewed.
 
@@ -61,6 +67,8 @@ jobs:
           PAYER: ${{ vars.PAYOUT_WATCH_PAYER }}
           RECEIPTS: ${{ vars.PAYOUT_WATCH_RECEIPTS_URL }}
           MAX_OPEN: ${{ vars.PAYOUT_WATCH_MAX_OPEN }}
+          # Set, the bundle is the only key the watch reads; unset, the four below, as before it.
+          PAYOUT_WATCH_R2_BUNDLE: ${{ secrets.PAYOUT_WATCH_R2_BUNDLE }}
           R2_ACCOUNT_ID: ${{ secrets.PAYOUT_WATCH_R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.PAYOUT_WATCH_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.PAYOUT_WATCH_R2_SECRET_ACCESS_KEY }}
@@ -73,7 +81,8 @@ jobs:
           if [ -n "$PAYER" ]; then args+=(--payer "$PAYER" --archives r2); fi
           if [ -n "$RECEIPTS" ]; then args+=(--base-url "$RECEIPTS"); fi
           if [ -n "$MAX_OPEN" ]; then args+=(--max-open "$MAX_OPEN"); fi
-          python -m reliquary.ledger.watch "${args[@]}" > watch.json
+          # The watch, with its bucket key from the bundle or the four secrets; what it prints goes to watch.json.
+          python -m scripts.payout_watch_r2_bundle watch.json "${args[@]}"
           code=$?
           cat watch.json
           echo "code=$code" >> "$GITHUB_OUTPUT"
