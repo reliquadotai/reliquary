@@ -217,6 +217,10 @@ def _alerts_of_each_kind():
         (receipt,) = receipts.values()
         next(b for b in receipt["batches"] if b.get("announcement"))["transfers"][0]["amount_rao"] = "a lot"
 
+    def no_transfers(chain, index, receipts, standing, owed):
+        (receipt,) = receipts.values()
+        next(b for b in receipt["batches"] if b.get("announcement"))["transfers"] = []
+
     def receipt_does_not_add_up(chain, index, receipts, standing, owed):
         (receipt,) = receipts.values()
         receipt["paid"]["rao"] += 1
@@ -253,8 +257,10 @@ def _alerts_of_each_kind():
         ("transfers that compose to another call", recipients_swapped, {}, "blocked (reconciliation)"),
         ("receipts that do not add up", receipt_does_not_add_up, {}, "blocked (receipts)"),
         ("two receipts that attribute it differently", attributed_differently, {}, "blocked (receipts)"),
-        # Unreadable, for the receipts' own check too.
-        ("transfers that cannot be read", transfers_unreadable, {}, "blocked (receipts, reconciliation)"),
+        # Unreadable: taken out before anything reads it, a receipt problem.
+        ("transfers that cannot be read", transfers_unreadable, {}, "blocked (receipts)"),
+        # Well formed, but announcing nothing to pay: what it pays is not known.
+        ("an announced batch with no transfers", no_transfers, {}, "blocked (reconciliation)"),
         ("above the open ceiling", None, {"max_open_rao": "owed - 1"}, "blocked (open cap)"),
         # Two classes, in their order: listed twice, so twice as much open as allowed.
         ("listed twice and above the ceiling", listed_twice, {"max_open_rao": "owed"},

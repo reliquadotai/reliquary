@@ -56,6 +56,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import re
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -206,10 +207,9 @@ def published_entries(receipts: Mapping[str, Mapping]) -> dict[str, list[dict]]:
 
 
 def _placed(batch: Mapping) -> int | None:
-    """The block a published batch places its announcement in, a whole number; None when it names none, or one that
-    is not a whole number (``published_claims`` says it)."""
-    block = (batch.get("announcement") or {}).get("announced_block")
-    return block if isinstance(block, int) and not isinstance(block, bool) else None
+    """The block a published batch places its announcement in: a whole number from 1 to the head, or None for an
+    attempt that did not land (``valid_receipts`` takes out every other)."""
+    return (batch.get("announcement") or {}).get("announced_block")
 
 
 def _landed(entry: Mapping) -> bool:
@@ -224,31 +224,94 @@ def _landed(entry: Mapping) -> bool:
                    for e in _listed(announcement.get("extrinsics"))))
 
 
-def published_claims(entries: Mapping[str, Sequence[Mapping]]) -> tuple[dict[tuple[str, int], dict[tuple, dict]],
-                                                                         list[str]]:
-    """Every announcement the receipts publish, by its call hash and the block they place it in, with each distinct
-    claim on it once (``_says``): standing, withdrawn or executed, a receipt that says the same as another is the same
-    claim; one call announced in two blocks is two announcements. Then what is wrong with the blocks they name: one
-    that is not a whole number, or none where the entry says its announcement landed. Those entries are not grouped;
-    neither is one whose announcement did not land, which names none."""
-    found: dict[tuple[str, int], dict[tuple, dict]] = {}
+_CALL_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
+
+
+def _entry_problem(entry, section: str, head: int) -> str | None:
+    """What is wrong with the form of one entry of a receipt's ``section``; None: nothing. Its transfers are a list
+    of objects, each with a coldkey, a positive whole amount and a list of obligation ids; an announcement it claims
+    (any in ``announced``) has its call hash and, once it says it landed, its block: a whole number from 1 to the
+    finalized ``head``. An attempt whose announcement did not land names no block, and none is wanted."""
+    if not isinstance(entry, Mapping):
+        return f"it is a {type(entry).__name__}, not an object"
+    transfers = entry.get("transfers")
+    if not isinstance(transfers, list):
+        return f"its transfers are {transfers!r}, not a list"
+    for n, transfer in enumerate(transfers, 1):
+        if not isinstance(transfer, Mapping):
+            return f"its transfer {n} is {transfer!r}, not an object"
+        coldkey, amount, ids = transfer.get("coldkey"), transfer.get("amount_rao"), transfer.get("obligation_ids")
+        if not isinstance(coldkey, str) or not coldkey:
+            return f"its transfer {n} names no coldkey ({coldkey!r})"
+        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+            return f"its transfer {n} pays {amount!r}, not a positive whole number of rao"
+        if not isinstance(ids, list) or not all(isinstance(oid, str) and oid for oid in ids):
+            return f"its transfer {n} names obligations {ids!r}, not a list of obligation ids"
+    announcement = entry.get("announcement")
+    if announcement is None:
+        return "it is listed among the announcements found standing, with none" if section == "announced" else None
+    if not isinstance(announcement, Mapping):
+        return f"its announcement is {announcement!r}, not an object"
+    call_hash = announcement.get("call_hash")
+    if not isinstance(call_hash, str) or not _CALL_HASH.fullmatch(call_hash):
+        return f"its announcement's call hash is {call_hash!r}, not 0x and 64 hexadecimal digits"
+    block = announcement.get("announced_block")
+    if block is None:
+        if _landed({**entry, "_section": section}):
+            return (f"it names no block for its announcement, though it shows it landed "
+                    f"({entry.get('state') if section != 'announced' else section})")
+        return None
+    if not isinstance(block, int) or isinstance(block, bool) or not 0 < block <= head:
+        return (f"its announcement's block is {block!r}, not a whole number from 1 to the finalized head "
+                f"{head}")
+    return None
+
+
+def valid_receipts(receipts: Mapping, head: int) -> tuple[dict[str, dict], list[str]]:
+    """The receipts as the watch reads them, every entry whose form is wrong taken out, before anything is merged or
+    filtered; and what is wrong with each. A receipt that is not an object, or a section of one that is not a list,
+    is taken out whole. What is taken out is compared with nothing, covers nothing and settles nothing: each is a
+    receipt problem, and the rest is read."""
+    kept: dict[str, dict] = {}
     problems: list[str] = []
+    for key, receipt in receipts.items():
+        if not isinstance(receipt, Mapping):
+            problems.append(f"{key}: it is a {type(receipt).__name__}, not a receipt object: nothing in it is read")
+            continue
+        clean = dict(receipt)
+        for section in RECEIPT_SECTIONS:
+            listed = receipt.get(section)
+            if listed is None:
+                continue
+            if not isinstance(listed, list):
+                problems.append(f"{key}: its {section} are a {type(listed).__name__}, not a list: none is read")
+                clean[section] = []
+                continue
+            clean[section] = []
+            for n, entry in enumerate(listed, 1):
+                wrong = _entry_problem(entry, section, head)
+                if wrong is None:
+                    clean[section].append(entry)
+                    continue
+                batch = entry.get("batch_id") if isinstance(entry, Mapping) else None
+                problems.append(f"{key}, {section} entry {n} (batch {batch}): {wrong}. It is not read: it covers and "
+                                "settles nothing")
+        kept[key] = clean
+    return kept, problems
+
+
+def published_claims(entries: Mapping[str, Sequence[Mapping]]) -> dict[tuple[str, int], dict[tuple, dict]]:
+    """Every announcement the receipts publish (``valid_receipts`` read first), by its call hash and the block they
+    place it in, with each distinct claim on it once (``_says``): standing, withdrawn or executed, a receipt that says
+    the same as another is the same claim; one call announced in two blocks is two announcements. An attempt whose
+    announcement did not land names no block: it is not grouped."""
+    found: dict[tuple[str, int], dict[tuple, dict]] = {}
     for call_hash, listed in entries.items():
         for entry in listed:
-            block = (entry.get("announcement") or {}).get("announced_block")
-            where = (f"announcement {call_hash}, batch {entry.get('batch_id')} in {entry['_section']} of "
-                     f"{entry['_receipt']}")
-            if block is None:
-                if _landed(entry):
-                    problems.append(f"{where}: it names no block, though its receipt shows the announcement landed "
-                                    f"({entry.get('state') or entry['_section']}): where it was announced is not said")
-                continue
-            if _placed(entry) is None:
-                problems.append(f"{where}: its receipt places it at block {block!r}, not a whole number: where it was "
-                                "announced is not said")
-                continue
-            found.setdefault((call_hash, block), {}).setdefault(_says(entry), entry)
-    return found, problems
+            block = _placed(entry)
+            if block is not None:
+                found.setdefault((call_hash, block), {}).setdefault(_says(entry), entry)
+    return found
 
 
 def _reconciled(batches: Sequence[Mapping], height: int) -> tuple[list, list]:
@@ -309,7 +372,8 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
     "call_hash", "height"}``), the collector's ``proxies`` and the published ``receipts``. ``proxies``
     or ``receipts`` None: they could not be read, and what does not need them is still checked. With the
     watch's own ``plan`` (``reliquary.ledger.plan_check.recompute``), each published batch's transfers are
-    checked against what the rules owe, and what is owed in no batch is said."""
+    checked against what the rules owe, and what is owed in no batch is said. ``receipts`` are read as
+    ``valid_receipts`` leaves them: ``watch`` checks their form first."""
     watch = Watch(head=head, announcements=len(announcements))
     if proxies is not None:
         alerts, watch.notes = check_proxies(proxies, payer=payer, min_delay=min_delay)
@@ -347,9 +411,7 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
     # corrected, at every pass; none of the obligations they name counts as covered or paid when what is owed is
     # checked (a standing batch that names one an execution paid is still said to pay it again). An entry whose block
     # is not a whole number, or that names none though it says its announcement landed, is a receipt problem itself.
-    claims_at, problems = published_claims(published_entries(receipts or {}))
-    for text in problems:
-        watch.alert(text, RECEIPTS)
+    claims_at = published_claims(published_entries(receipts or {}))
     contested: set[str] = set()
     for (call_hash, block), claims in sorted(claims_at.items(), key=str):
         if len(claims) > 1:
@@ -527,6 +589,11 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
         return Watch(unread=unread)
     proxies = await read("the collector's proxies", chain.collector_proxies(head))
     announcements = (await read("the payer's announcements", chain.payer_announcements(head)) if payer else []) or []
+    # The form of every receipt's entries, before anything reads them: the plan, the checks and the receipts' own
+    # verification read only what is well formed.
+    malformed: list[str] = []
+    if receipts is not None:
+        receipts, malformed = valid_receipts(receipts, head)
     recomputed = None
     if plan is not None and payer and receipts is not None:
         published = published_announcements(receipts)
@@ -547,6 +614,8 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
                          grace_blocks=grace_blocks, late_blocks=late_blocks, max_open_rao=max_open_rao,
                          plan=recomputed, late_seconds=late_seconds)
     result.unread = unread + result.unread
+    for text in malformed:
+        result.alert(f"receipts: {text}", RECEIPTS)
     if receipts is not None:
         verdict = await verify(index, receipts)
         for problem in verdict.problems:
