@@ -104,16 +104,54 @@ async def list_task_ids(*, strict: bool = False, **client_kwargs) -> list[str]:
     return sorted(tasks)
 
 
+# The session token of temporary R2 credentials, beside R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY.
+SESSION_TOKEN_VARIABLE = "R2_SESSION_TOKEN"
+
+
+def r2_identity(access_key_id: str | None = None, secret_access_key: str | None = None,
+                session_token: str | None = None) -> dict:
+    """The credentials a client signs with, as botocore names them.
+
+    One identity is a key, its secret and, for temporary credentials (issued for a time and for a scope: a
+    prefix, a set of actions), their session token. It is handed in, or it is the environment's
+    (``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_SESSION_TOKEN``). A token never crosses from one
+    to the other: the environment's is read only when neither a key nor a secret is handed in, and one
+    handed in is refused unless its key and its secret are handed in with it.
+
+    No token (none handed in, the variable unset or empty): the key and the secret alone, as before
+    tokens were read; a key or a secret that is not handed in is then still the environment's.
+
+    Nothing here tries other credentials when R2 refuses these, an expired token included: one client is
+    built with one identity, and the caller's request fails with R2's answer.
+    """
+    token = (session_token or "").strip()
+    handed_in = bool(access_key_id) and bool(secret_access_key)
+    if token and not handed_in:
+        raise ValueError("a session token goes with the key and the secret it was issued with: hand in all "
+                         "three, or none (the environment's)")
+    if not access_key_id and not secret_access_key:
+        token = (os.getenv(SESSION_TOKEN_VARIABLE) or "").strip()
+    identity = {"aws_access_key_id": access_key_id or os.getenv("R2_ACCESS_KEY_ID", ""),
+                "aws_secret_access_key": secret_access_key or os.getenv("R2_SECRET_ACCESS_KEY", "")}
+    if token:
+        identity["aws_session_token"] = token
+    return identity
+
+
 def get_s3_client(
     account_id: str | None = None,
     access_key_id: str | None = None,
     secret_access_key: str | None = None,
     bucket_name: str | None = None,
     max_pool_connections: int | None = None,
+    session_token: str | None = None,
 ):
     """Create a fresh S3 client context for R2.
 
     See module docstring for why we do NOT cache the session.
+
+    Credentials: ``access_key_id``, ``secret_access_key`` and ``session_token`` name one identity, handed
+    in or the environment's (``r2_identity``). Temporary credentials need their token.
 
     Timeouts:
     - connect_timeout=15s — generous for transient R2 latency spikes
@@ -130,8 +168,7 @@ def get_s3_client(
       attempts.
     """
     account_id = account_id or os.getenv("R2_ACCOUNT_ID", "")
-    access_key_id = access_key_id or os.getenv("R2_ACCESS_KEY_ID", "")
-    secret_access_key = secret_access_key or os.getenv("R2_SECRET_ACCESS_KEY", "")
+    identity = r2_identity(access_key_id, secret_access_key, session_token)
     endpoint = os.getenv("R2_ENDPOINT_URL") or f"https://{account_id}.r2.cloudflarestorage.com"
     region = os.getenv("R2_REGION", "us-east-1")
 
@@ -147,9 +184,8 @@ def get_s3_client(
         "s3",
         endpoint_url=endpoint,
         region_name=region,
-        aws_access_key_id=access_key_id,
-        aws_secret_access_key=secret_access_key,
         config=config,
+        **identity,
     )
 
 
