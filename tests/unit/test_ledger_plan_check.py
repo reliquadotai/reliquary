@@ -1804,6 +1804,10 @@ PUBLISHED_WRONG = {
         "with a proof read at block"),
     "a listed block of zero": (_line(lambda line: line["announced_batches"][0].update(listed_block=0)),
                                "with a proof read at block 0, before it landed"),
+    # A proof that is a boolean is no block: its form is wrong, before any comparison with the announcement's block.
+    "a listed block that is a boolean": (
+        _line(lambda line: line["announced_batches"][0].update(listed_block=True)),
+        "'listed_block': True}, not a call hash and the block it landed in"),
 }
 # A line's time (``as_of``) a publication cannot sort the index by (``merge_index``), or that is not a number.
 TIMES_WRONG = {"a text": "bad", "an empty text": "", "a number in text": "1764849600", "true": True, "false": False,
@@ -2420,3 +2424,22 @@ def test_the_pass_reading_of_the_index_never_raises_and_proves_only_from_well_fo
     if well_formed:
         expected.add((put.lower() if level == "call_hash" else one, 7))
     assert shown == expected, (level, value, shown)
+
+
+@pytest.mark.parametrize("line", [None, 7, "x", [], True, ["key", "k"]], ids=repr)
+def test_the_rule_says_a_line_that_is_not_an_object_is_one(line):
+    # The publisher's own check calls the rule line by line: a line that is not an object is a fault it names, never
+    # nothing and never an exception.
+    assert announcements_problem(line) == f"is {line!r}, not an object"
+
+
+@pytest.mark.parametrize("proof", [True, False])
+def test_a_proof_that_is_a_boolean_is_a_fault_of_form_and_proves_nothing(proof):
+    # A boolean is no block, even where it would read as one at or after the announcement's (``True`` as block 1).
+    one = "0x" + "ab" * 32
+    listed = {"call_hash": one, "announced_block": 1, "listed_block": proof}
+    line = {"key": "k1", "announced_batches": [listed]}
+    assert announcements_problem(line) == (f"lists the announcement {listed!r}, not a call hash and the block it "
+                                           "landed in")
+    assert listed_in_time({"receipts": [line]}) == set()
+    assert listed_in_time({"receipts": [{**line, "announced_batches": [{**listed, "listed_block": 1}]}]}) == {(one, 1)}
