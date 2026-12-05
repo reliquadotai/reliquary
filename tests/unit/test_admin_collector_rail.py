@@ -170,3 +170,62 @@ def test_a_validation_shows_the_rail_and_writes_nothing(admin, pins, rates, flee
     assert "order-eval-p1" not in admin.registry["entries"]
     for document in ("/admin/v1/architectures", "/admin/v1/task-catalog"):
         assert admin("GET", document).json()["orders"]["collector_rail"] is True
+
+
+@pytest.fixture
+def default_rail(monkeypatch):
+    monkeypatch.setenv(service.DEFAULT_RAIL_ENV, "collector")
+
+
+def test_new_priced_order_goes_on_the_collector_rail_by_default(admin, pins, rates, fleet, default_rail):  # noqa: F811
+    created = admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING))
+    assert created.status_code == 201, created.text
+    assert payout_rail(admin.registry["entries"]["order-eval-p1"].params) == "collector"
+    assert created.json()["payout_rail"] == "collector"
+    checked = admin("POST", f"{JOBS}/validate", _order(max_price_usd_per_mtoken=CEILING, job_id="order-eval-p2"))
+    assert checked.json()["task"]["incentive"]["params"]["payout_rail"] == "collector"
+
+
+def test_default_rail_needs_the_fleet_variable(admin, pins, rates, monkeypatch, default_rail):  # noqa: F811
+    monkeypatch.delenv(service.COLLECTOR_RAIL_ENV, raising=False)
+    created = admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING))
+    assert created.status_code == 201, created.text
+    assert payout_rail(admin.registry["entries"]["order-eval-p1"].params) == "native"
+
+
+def test_default_rail_leaves_an_unpriced_order_native(admin, pins, rates, fleet, default_rail):  # noqa: F811
+    assert admin("POST", JOBS, _order()).status_code == 201
+    assert payout_rail(admin.registry["entries"]["order-eval-p1"].params) == "native"
+
+
+def test_base_order_stays_native_with_the_default(admin, pins, fleet, default_rail):  # noqa: F811
+    created = admin("POST", JOBS, _base_order(max_price_usd_per_mtoken=CEILING))
+    assert created.status_code in (201, 422), created.text
+    assert "order-gen-base-1" not in admin.registry["entries"] or payout_rail(
+        admin.registry["entries"]["order-gen-base-1"].params) == "native"
+
+
+def test_explicit_rail_is_kept(admin, pins, rates, fleet, default_rail):  # noqa: F811
+    assert admin("POST", JOBS, _order(**RAIL)).status_code == 201
+    assert payout_rail(admin.registry["entries"]["order-eval-p1"].params) == "collector"
+    refused = admin("POST", JOBS, _order(payout_rail="collector", job_id="order-eval-p2"))
+    assert refused.status_code == 422 and "price ceiling" in refused.text
+
+
+def test_contract_pricing_only_on_the_collector_rail(admin, pins, rates, fleet, monkeypatch):  # noqa: F811
+    from reliquary.corpus.token_auction import PRICING_PARAM
+
+    monkeypatch.setenv(service.ORDER_PRICING_ENV, "contract")
+    assert admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING)).status_code == 201
+    assert admin.registry["entries"]["order-eval-p1"].params[PRICING_PARAM] == "auction"
+    assert admin("POST", JOBS, _order(job_id="order-eval-p2", **RAIL)).status_code == 201
+    assert admin.registry["entries"]["order-eval-p2"].params[PRICING_PARAM] == "contract"
+
+
+def test_replay_answers_the_stored_rail(admin, pins, rates, fleet, monkeypatch):  # noqa: F811
+    assert admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING)).status_code == 201
+    monkeypatch.setenv(service.DEFAULT_RAIL_ENV, "collector")
+    replay = admin("POST", JOBS, _order(max_price_usd_per_mtoken=CEILING))
+    assert replay.status_code == 200, replay.text
+    assert payout_rail(admin.registry["entries"]["order-eval-p1"].params) == "native"
+    assert "payout_rail" not in replay.json()

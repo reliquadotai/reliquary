@@ -49,6 +49,9 @@ ORDER_PRICING_ENV = "RELIQUARY_ORDER_PRICING"
 # ``--fleet-skips-collector-rail``). Without it no order is declared on the collector rail: a weight
 # setter that predates the rail would pay the order through the weights, and the collector again.
 COLLECTOR_RAIL_ENV = "RELIQUARY_ADMIN_FLEET_SKIPS_COLLECTOR_RAIL"
+# ``collector``: every new eval or generation order that names a price ceiling goes on the collector rail
+# unless it says otherwise, where ``COLLECTOR_RAIL_ENV`` declares the rail. Contract pricing needs that rail.
+DEFAULT_RAIL_ENV = "RELIQUARY_ADMIN_DEFAULT_PAYOUT_RAIL"
 # "0" turns the base supply loop off (``base_supply``); on, it does nothing until a base plan is written.
 BASE_SUPPLY_ENV = "RELIQUARY_BASE_SUPPLY"
 # No admin request is larger; the bound is checked before the body is read.
@@ -729,6 +732,33 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         """Whether this deployment confirms that every validator with a permit skips the collector rail."""
         return os.environ.get(COLLECTOR_RAIL_ENV, "").strip() == "1"
 
+    def default_payout_rail(body: CreateJob) -> Literal["collector"] | None:
+        """The rail a new order goes on: the one it names, else the collector's where the deployment makes it the
+        default and the order is a priced, non-base eval or generation order."""
+        from reliquary.eval.prompt_source import eval_job_prefix, gen_job_prefix
+
+        if body.payout_rail is not None:
+            return body.payout_rail
+        if (os.environ.get(DEFAULT_RAIL_ENV, "").strip() == "collector" and declares_collector_rail()
+                and not is_base_order(body) and body.max_price_usd_per_mtoken is not None
+                and body.job_id.startswith((eval_job_prefix(task_prefix), gen_job_prefix(task_prefix)))
+                and not operator_generation_job(body)):
+            return "collector"
+        return None
+
+    async def resolve_rail(body: CreateJob) -> Literal["collector"] | None:
+        """``default_payout_rail``, except that a job already declared, asked with no rail, answers with its
+        stored task's: the default never moves a replay."""
+        from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail
+
+        rail = default_payout_rail(body)
+        if body.payout_rail is not None or rail is None:
+            return rail
+        for entry in await entries_naming(body.job_id):
+            if entry.task_id == (body.task_id or body.job_id):
+                return "collector" if payout_rail(entry.params) == PAYOUT_RAIL_COLLECTOR else None
+        return rail
+
     def rail_of(entry) -> dict:
         """``payout_rail`` and the first work period it pays, for a task on the collector rail; else nothing."""
         from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail, payout_rail_from
@@ -1216,7 +1246,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=422, detail="operator_generation_ids_must_match_uuid4")
         return True
 
-    async def prepare_job(body: CreateJob):
+    async def prepare_job(body: CreateJob, rail: Literal["collector"] | None):
         from reliquary.eval.prompt_source import eval_job_prefix, gen_job_prefix
 
         eval_prefix = eval_job_prefix(task_prefix)
@@ -1260,7 +1290,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if body.max_price_usd_per_mtoken is not None and not (evaluation or generation):
             raise HTTPException(status_code=422, detail=(
                 "max_price_usd_per_mtoken applies to eval and generation orders"))
-        if body.payout_rail is not None:
+        if rail is not None:
             if is_base_order(body):
                 raise HTTPException(status_code=422, detail=(
                     "the base order pays nothing: it cannot be on the collector rail"))
@@ -1335,7 +1365,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             from reliquary.corpus.token_auction import PRICING_BASE, PRICING_PARAM
 
             entry = replace(entry, params={**entry.params, PRICING_PARAM: PRICING_BASE})
-        if body.payout_rail is not None:
+        if rail is not None:
             from dataclasses import replace
 
             from reliquary.shared.task_registry import PAYOUT_RAIL_FROM_PARAM, PAYOUT_RAIL_PARAM
@@ -1343,7 +1373,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
             # The rail starts with the task: every period it will ever work in is the collector's to pay.
             # A replay answers the stored task, so its first period is the one of the first declaration.
-            entry = replace(entry, params={**entry.params, PAYOUT_RAIL_PARAM: body.payout_rail,
+            entry = replace(entry, params={**entry.params, PAYOUT_RAIL_PARAM: rail,
                                            PAYOUT_RAIL_FROM_PARAM: cp.period_of(float(clock()))})
         from reliquary.protocol.release_contract import canonical_sha256
 
@@ -1524,15 +1554,19 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 logger.exception("admin: order cap resize failed; retrying")
             await asyncio.sleep(RESIZE_SECONDS)
 
-    def order_pricing() -> dict:
+    def order_pricing(on_collector: bool, job_id: str) -> dict:
         """An order job with a ceiling is priced by auction (``corpus.token_auction``) when
-        ``RELIQUARY_ORDER_PRICING`` says ``auction`` or ``contract``; else first come at the ceiling. Never ``base``:
-        a base order has no ceiling."""
+        ``RELIQUARY_ORDER_PRICING`` says ``auction`` or ``contract``; else first come at the ceiling. ``contract``
+        holds only on the collector rail, whose J+2 pay the debts are taken from; any other order is an auction.
+        Never ``base``: a base order has no ceiling."""
         from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_CONTRACT, PRICING_PARAM
 
         chosen = os.environ.get(ORDER_PRICING_ENV, "").strip()
         if chosen not in ("", PRICING_AUCTION, PRICING_CONTRACT):
             raise HTTPException(status_code=503, detail="order_pricing_misconfigured")
+        if chosen == PRICING_CONTRACT and not on_collector:
+            logger.info("admin: order %s priced by auction: contract needs the collector rail", job_id)
+            chosen = PRICING_AUCTION
         return {PRICING_PARAM: chosen} if chosen else {}
 
     def task_document(entry) -> dict:
@@ -1632,7 +1666,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     @router.post("/jobs/validate")
     async def validate_job(body: CreateJob) -> dict:
-        manifest, entry = await prepare_job(body)
+        manifest, entry = await prepare_job(body, await resolve_rail(body))
         entries, _ = await registry_store.read_registry(strict=False)
         named = [e for e in entries.values() if e.job_id == body.job_id]
         existing, _ = await job_store.read_job(body.job_id)
@@ -1676,9 +1710,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             # Before anything is written; checked again in the registry write.
             entries, _ = await registry_store.read_registry(strict=False)
             one_base_order(body.job_id)(entries)
-        manifest, entry = await prepare_job(body)
+        rail = await resolve_rail(body)
+        manifest, entry = await prepare_job(body, rail)
         cap = float(entry.params["cap"])
-        if body.payout_rail is not None and not any(
+        if rail is not None and not any(
                 other.task_id == entry.task_id for other in await entries_naming(body.job_id)):
             # Before anything durable is written for a new order on the collector rail: its order
             # record, its manifest, its task. One already declared answers its stored task below.
@@ -1728,7 +1763,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
             entry = replace(entry, params={**entry.params,
                                            **await token_price(body.max_price_usd_per_mtoken),
-                                           **order_pricing()})
+                                           **order_pricing(rail == "collector", body.job_id)})
             entry = await sized_entry(entry, parse_job(manifest), body.audit_executors)
         guard = await draining_limits(cap)
         if is_base_order(body):
