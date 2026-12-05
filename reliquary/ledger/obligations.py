@@ -111,8 +111,9 @@ DAY_SECONDS = 86_400
 
 # A contract order's residual debt is taken from at most this share of what the hotkey earned on the task.
 MAX_TASK_SHARE = 0.5
-# Only obligations whose batch was not announceable at closing are offset: the announcement lead plus an hour.
-OFFSET_LEAD_SECONDS = 90_000
+# Only obligations whose batch was not announceable at closing are offset. The approved terms announce a batch
+# at the pass it is due at (``announce_lead_hours`` 0): an hour's margin before it is due.
+OFFSET_LEAD_SECONDS = 3_600
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +313,9 @@ class Ledger:
     # Every archive's settled shares after the period's budget, valued or not: (task id, entry period,
     # hotkey, pool share). What the weights pay, independent of any rate (``reconcile``).
     shares: tuple[tuple[str, int, str, float], ...] = ()
+    # Every obligation a contract debt was taken from, with ``gross_rao`` and ``offset_rao``: ``amount_rao`` is
+    # what is left, 0 for one dropped from ``obligations``.
+    offsets: tuple[Obligation, ...] = ()
 
     def visible_at(self, now: float) -> list[Obligation]:
         """The obligations already earned at ``now``."""
@@ -651,19 +655,22 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
             written.append(None if ref.settled_at is None else float(ref.settled_at))
         for reason, count in sorted(unpaid.items()):
             anomalies.append({"kind": reason, **where, "hotkeys": count})
+    offsets: list[Obligation] = []
     if closings and rails is not None:
-        obligations = _offset_contract_debts(obligations, written, closings, rails, anomalies)
-    return Ledger(obligations=tuple(obligations), anomalies=tuple(anomalies), shares=tuple(shares))
+        obligations, offsets = _offset_contract_debts(obligations, written, closings, rails, anomalies)
+    return Ledger(obligations=tuple(obligations), anomalies=tuple(anomalies), shares=tuple(shares),
+                  offsets=tuple(offsets))
 
 
 def _offset_contract_debts(obligations: list[Obligation], written: list[float | None],
                            closings: Mapping[str, Closing], rails: Mapping[str, int],
-                           anomalies: list[dict]) -> list[Obligation]:
+                           anomalies: list[dict]) -> tuple[list[Obligation], list[Obligation]]:
     """Each closing's residual debts, taken from the hotkey's collector-rail obligations of the task that were
     not announceable when it closed (``due_at - OFFSET_LEAD_SECONDS > closed_at``), oldest first, up to
     ``MAX_TASK_SHARE`` of its pool share on the task in archives written by then. What is taken stays unpaid;
-    an obligation left with nothing is dropped."""
+    an obligation left with nothing is dropped. Returns (the obligations left, every one offset)."""
     out: list[Obligation | None] = list(obligations)
+    offsets: list[Obligation] = []
     for task in sorted(closings):
         closing, first = closings[task], rails.get(task)
         closed_at = float(closing.closed_at)
@@ -694,11 +701,12 @@ def _offset_contract_debts(obligations: list[Obligation], written: list[float | 
                 left -= Fraction(cut, RAO_PER_ALPHA) / o_rate
                 taken += cut
                 cut_count += 1
+                offsets.append(replace(o, gross_rao=o.amount_rao, offset_rao=cut, amount_rao=o.amount_rao - cut))
                 if cut == o.amount_rao:
                     out[i] = None
                     dropped += 1
                 else:
-                    out[i] = replace(o, gross_rao=o.amount_rao, offset_rao=cut, amount_rao=o.amount_rao - cut)
+                    out[i] = offsets[-1]
             if taken:
                 anomalies.append({"kind": "contract_offset", "task_id": task, "hotkey": hotkey,
                                   "obligations": cut_count, "offset_rao": taken, "dropped": dropped})
@@ -706,7 +714,7 @@ def _offset_contract_debts(obligations: list[Obligation], written: list[float | 
                 anomalies.append({"kind": "contract_offset_short", "task_id": task, "hotkey": hotkey,
                                   "debt_rao": None if rate is None else amount_rao(debt, rate),
                                   "taken_rao": taken, "debt_pool_share": float(debt)})
-    return [o for o in out if o is not None]
+    return [o for o in out if o is not None], offsets
 
 
 def pending_from_archives(archives: Iterable[ArchiveRef], now: float,

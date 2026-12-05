@@ -789,7 +789,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
                                      collector_tasks=rails, closing_late=closing_late,
-                                     closing_unreadable=closings.unreadable,
+                                     closing_unreadable=closings.unreadable, contract_offsets=ledger.offsets,
                                      pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished,

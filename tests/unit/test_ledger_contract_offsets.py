@@ -30,7 +30,7 @@ def _utc(text: str) -> float:
 
 
 D = _utc("2026-11-29T12:00:00")
-CLOSED = _utc("2026-11-29T01:00:00")     # after P2 settled (00:55); D is announceable, D + 1 day is not
+CLOSED = _utc("2026-11-29T11:30:00")     # after P2 settled (00:55); D is announceable, D + 1 day is not
 
 
 def _ref(work, rewards, *, task=TASK, entry=None, settled_at=None, price=None, rate=None):
@@ -70,7 +70,14 @@ def test_the_fixture_is_what_the_tests_assume():
     assert [plain[p].due_at for p in (P0, P1, P2)] == [D, D + ob.DAY_SECONDS, D + 2 * ob.DAY_SECONDS]
     assert plain[P0].due_at - ob.OFFSET_LEAD_SECONDS <= CLOSED < plain[P1].due_at - ob.OFFSET_LEAD_SECONDS
     assert all(o.gross_rao is None and o.offset_rao == 0 for o in plain.values())
-    assert ob.MAX_TASK_SHARE == 0.5 and ob.OFFSET_LEAD_SECONDS == 90_000
+    assert ob.MAX_TASK_SHARE == 0.5 and ob.OFFSET_LEAD_SECONDS == 3_600
+
+
+def test_offset_lead_covers_the_approved_announcement_lead():
+    from reliquary.ledger.cli import APPROVED_TERMS
+
+    # Nothing an execution announces before it is due may be offset: the lead plus an hour's margin.
+    assert APPROVED_TERMS["announce_lead_hours"] * 3600 + 3600 <= ob.OFFSET_LEAD_SECONDS
 
 
 def test_offset_takes_the_residual_from_the_last_unannounced_obligations():
@@ -86,6 +93,10 @@ def test_offset_takes_the_residual_from_the_last_unannounced_obligations():
     assert _kinds(ledger, "contract_offset_short") == []
     as_dict = got[P2].to_dict()
     assert as_dict["gross_rao"] == 100 and as_dict["offset_rao"] == 20 and as_dict["amount_rao"] == 80
+    # Every offset obligation is kept in ``offsets``, the dropped one with nothing left.
+    assert [(o.work_period, o.gross_rao, o.offset_rao, o.amount_rao) for o in ledger.offsets] == [
+        (P1, 100, 100, 0), (P2, 100, 20, 80)]
+    assert ledger.offsets[1] == got[P2]
 
 
 def test_offset_capped_at_half_of_what_the_hotkey_earned_on_the_task():

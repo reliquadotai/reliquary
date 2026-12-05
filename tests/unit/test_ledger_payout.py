@@ -432,6 +432,29 @@ def test_contract_order_obligations_are_paid_net_of_offsets(journal):
     assert paid == {OWNERS["5A"]: net["5A"].amount_rao, OWNERS["5B"]: net["5B"].amount_rao}
 
 
+def test_the_receipt_lists_partly_and_fully_offset_obligations(journal):
+    # 5A earned on two days: the earlier one is taken whole (dropped), the later one in part.
+    refs = _contract_refs({PAID: {"5A": 0.01}}, work=WORK - 20) + _contract_refs({PAID: {"5A": 0.03, "5B": 0.02}})
+    closed = cp.period_end(WORK) + 3_600
+    closings = {PAID: ob.Closing(task_id=PAID, closed_at=closed, residual={"5A": 1.0})}
+    ledger = ob.build_ledger(refs, ceilings=_ceilings(PAID), closings=closings, rails={PAID: 0})
+    plain = {(o.hotkey, o.work_period): o for o in ob.build_ledger(refs, ceilings=_ceilings(PAID)).obligations}
+    whole, part = plain[("5A", WORK - 20)], plain[("5A", WORK)]
+    assert whole.obligation_id not in {o.obligation_id for o in ledger.obligations}
+    receipt = _pass(ledger.obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS),
+                    contract_offsets=ledger.offsets)
+    left = {o.obligation_id: o for o in ledger.obligations}[part.obligation_id]
+    assert 0 < left.amount_rao < part.amount_rao
+    assert sorted(receipt["contract_offsets"], key=lambda r: r["obligation_id"]) == sorted([
+        {"obligation_id": whole.obligation_id, "task_id": PAID, "hotkey": "5A", "gross_rao": whole.amount_rao,
+         "offset_rao": whole.amount_rao},
+        {"obligation_id": part.obligation_id, "task_id": PAID, "hotkey": "5A", "gross_rao": part.amount_rao,
+         "offset_rao": left.offset_rao}], key=lambda r: r["obligation_id"])
+    assert receipt["paid"]["rao"] == left.amount_rao + plain[("5B", WORK)].amount_rao
+    plain_receipt = _pass(ledger.obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS))
+    assert plain_receipt["contract_offsets"] == []
+
+
 def test_contract_debt_unreconciled_is_gone_from_the_receipt(journal):
     obligations = _ledger({PAID: {"5A": 0.01}})
     receipt = _pass(obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS))

@@ -310,10 +310,11 @@ taken from that order's later submissions. Its time is the time of the object in
 
 **What J+2 takes.** On an order paid at J+2 (the collector rail), the ledger takes a hotkey's residual debt from
 that same hotkey's obligations on the same order which were not yet announceable when the closing was written
-(due more than 90,000 s after it), oldest first. It takes at most half of what the hotkey earned on that order in
-the archives written by the closing time. It never takes from another order. What is taken is never transferred:
-it stays on the collector and is burned with the surplus. A receipt lists each obligation with `gross_rao` (what
-it earned) and `offset_rao` (what was taken from it).
+(due more than an hour after it: a batch is announced at the pass it is due at), oldest first. It takes at most
+half of what the hotkey earned on that order in the archives written by the closing time. It never takes from
+another order. What is taken is never transferred: it stays on the collector and is burned with the surplus. The
+pay receipt lists under `contract_offsets` each obligation due at its pass that a debt took from, with
+`gross_rao` (what it earned) and `offset_rao` (what was taken from it); one taken whole is in no transfer.
 
 Contract orders are not held by the payer for their debts. The receipt and `reliquary ledger report` list, for
 information only, `contract_closing_late` (retired contract orders with no closing yet) and

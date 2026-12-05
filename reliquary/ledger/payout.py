@@ -2074,7 +2074,7 @@ def check_published(receipt: dict, unpublished: Collection[str] | None) -> None:
 async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: PayoutChain, config: PayoutConfig,
                 collector_tasks: Mapping[str, int] | Collection[str], pass_day: date, terms: PayTerms, now: float,
                 closing_late: Collection[str] = (), closing_unreadable: Collection[str] = (),
-                execute: bool = False, signer: Signer | None = None,
+                contract_offsets: Iterable[Obligation] = (), execute: bool = False, signer: Signer | None = None,
                 confirm_rao: int | None = None,
                 confirm_plan: str | None = None, wait_seconds: float = 600.0, poll_seconds: float = 12.0,
                 clock=time.time, sleep=asyncio.sleep, unpublished: Collection[str] | None = None,
@@ -2093,6 +2093,9 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     closing document yet (``sources.closing_late``), and tasks whose closing
     document cannot be parsed (``sources.ClosingsRead``); listed in the
     receipt, nothing held (their obligations are paid without offsets).
+    ``contract_offsets``: every obligation a contract debt was taken from
+    (``Ledger.offsets``), dropped ones included; those due at this pass are
+    listed in the receipt with what they earned and what was taken.
     ``payout_tiers``: the collector's fraction of the unpaid share by block
     (``constants.PAYOUT_TIERS``), for the delay a payer must have.
     ``auto_confirm_rao``: an unattended pass. No person confirms its plan: a
@@ -2222,6 +2225,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     # work day has closed: it is announced now, and executed once due.
     due = [o for o in obligations
            if o.due_at <= at + lead and state_at(o, now + lead) == DUE and state_at(o, now) in (HELD, DUE)]
+    offset = [o for o in contract_offsets
+              if o.due_at <= at + lead and state_at(o, now + lead) == DUE and state_at(o, now) in (HELD, DUE)]
     native = [o for o in due if o.task_id not in rails or o.work_period < rails[o.task_id]]
     mine = [o for o in due if o.task_id in rails and o.work_period >= rails[o.task_id]]
     unconfirmed_rail = [o for o in mine if o.archived_rail not in (None, "collector")]
@@ -2261,6 +2266,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                  "to_subnet_owner": _listed(to_owner), "coldkey_refused": _listed(refused)},
         "contract_closing_late": sorted(map(str, closing_late)),
         "contract_closing_unreadable": sorted(map(str, closing_unreadable)),
+        # What contract debts took from the obligations due: a fully offset one is in no transfer.
+        "contract_offsets": [{"obligation_id": o.obligation_id, "task_id": o.task_id, "hotkey": o.hotkey,
+                              "gross_rao": o.gross_rao, "offset_rao": o.offset_rao}
+                             for o in sorted(offset, key=lambda o: o.obligation_id)],
         "journal_only": {"obligations": len(journal_only),
                          "rao": sum(int(r["amount_rao"]) for r in journal_only.values()),
                          "obligation_ids": sorted(journal_only)},
