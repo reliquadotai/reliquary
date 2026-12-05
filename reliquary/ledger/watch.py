@@ -56,6 +56,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import re
 import sys
 from collections import Counter
@@ -69,7 +70,7 @@ from reliquary.ledger.payout import (
     STAGE_ANNOUNCE)
 from reliquary.ledger.plan_check import (
     LATE_SECONDS, Plan, check_batch, late, named_obligations, redact)
-from reliquary.ledger.receipts import RECEIPT_KINDS, receipt_batches
+from reliquary.ledger.receipts import INDEX_SCHEMA, RECEIPT_KINDS, announcements_problem, receipt_batches
 from reliquary.ledger.verify import fetch_json, read_public, verify
 
 # A pass publishes its receipt minutes after its announcement lands; two hours leave it room and
@@ -241,6 +242,17 @@ def _whole(value, *, least: int = 0) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= least
 
 
+def _seconds(value) -> bool:
+    """Whether ``value`` is a time the index can be sorted by (``merge_index``): a number (a boolean is not) that
+    reads as a finite float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _entry_problem(entry, section: str, head: int) -> str | None:
     """What is wrong with the form of one entry of a receipt's ``section``; None: nothing. It names its batch, and,
     but in ``announced``, a state a pass writes. Its transfers are a list
@@ -306,17 +318,19 @@ def _receipt_problem(receipt: Mapping) -> str | None:
 
 
 def _line_problem(line: Mapping) -> str | None:
-    """What is wrong with a receipt's index line where its verification reads it (``verify``): the key it names, its
-    totals (whole numbers), the paid extrinsics it lists (a list of hashes) and the announcements (a list, on a line
-    written since the index lists them, of objects naming a call hash and the block it landed in, each announcement
-    once: a pass lists it once, and two copies with their own proofs would let a reader keep the one it likes).
-    None: nothing."""
+    """What is wrong with a receipt's index line where its verification reads it (``verify``) or a publication merges
+    it (``merge_index``): the key it names, its totals (whole numbers), its time (``as_of``, if any: a finite number),
+    the paid extrinsics it lists (a list of hashes) and the announcements (a list, on a line written since the index
+    lists them, of objects naming a call hash and the block it landed in, with no proof or a block for one, none a
+    pass would never write: ``announcements_problem``, the rule the pass's own reading applies). None: nothing."""
     key = line.get("key")
     if not isinstance(key, str) or not key:
         return f"names the key {key!r}, not a text"
     for part in ("rao", "transfers"):
         if not _whole(line.get(part)):
             return f"says {part} {line.get(part)!r}, not a whole number"
+    if line.get("as_of") is not None and not _seconds(line["as_of"]):
+        return f"says as_of {line['as_of']!r}, not a finite number of seconds"
     paid = line.get("paid_batches")
     if not isinstance(paid, list) or not all(isinstance(h, str) and h for h in paid):
         return f"lists the paid extrinsics {paid!r}, not a list of hashes"
@@ -325,23 +339,20 @@ def _line_problem(line: Mapping) -> str | None:
     announced = line.get("announced_batches")
     if not isinstance(announced, list):
         return f"lists the announcements {announced!r}, not a list"
-    seen: set[tuple[str, int]] = set()
     for listed in announced:
         if not isinstance(listed, Mapping) or not isinstance(listed.get("call_hash"), str) \
                 or not _CALL_HASH.fullmatch(listed["call_hash"]) or not _whole(listed.get("announced_block"), least=1) \
                 or not (listed.get("listed_block") is None or _whole(listed.get("listed_block"))):
             return f"lists the announcement {listed!r}, not a call hash and the block it landed in"
-        announcement = (listed["call_hash"].lower(), listed["announced_block"])
-        if announcement in seen:
-            return f"lists the announcement {announcement[0]} at block {announcement[1]} more than once"
-        seen.add(announcement)
-    return None
+    return announcements_problem(line)
 
 
 def valid_index(index: Mapping, receipts: Mapping[str, dict], gone: Collection[str] = ()
                 ) -> tuple[dict, dict[str, dict], list[str]]:
     """The index as the watch verifies it, the receipts as it reads them, and what is wrong. An index whose receipts
     are not a list (absent, null, anything else) names none to read: that is a receipt problem, and no receipt is read.
+    So is one whose schema is not the publisher's (``INDEX_SCHEMA``), unless it has no schema and lists nothing: what
+    the bucket reads as before its first index.
     A key listed more than once, even on identical lines, is said once, and every line of it and its receipt are taken
     out: no line of it is chosen. A line whose form is wrong (``_line_problem``) is taken out with its receipt. What is
     taken out covers and settles nothing; the other receipts are read and verified. The lines of a receipt already
@@ -352,6 +363,11 @@ def valid_index(index: Mapping, receipts: Mapping[str, dict], gone: Collection[s
         return {**index, "receipts": []}, {}, [
             f"the index's receipts are {listed}, not a list: no receipt it names is read, and none covers or settles "
             "anything"]
+    if index.get("schema") != INDEX_SCHEMA and ("schema" in index or lines):
+        schema = "absent" if "schema" not in index else repr(index["schema"])
+        return {**index, "receipts": []}, {}, [
+            f"the index's schema is {schema}, not {INDEX_SCHEMA!r}: no receipt it names is read, and none covers or "
+            "settles anything"]
     kept_lines: list = []
     kept = dict(receipts)
     problems: list[str] = []

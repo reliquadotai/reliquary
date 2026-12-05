@@ -233,14 +233,43 @@ def prove_index(index: Mapping, heads: Mapping[tuple[str, str, int], int]) -> tu
     return {**index, "receipts": rows}, written
 
 
+def announcements_problem(line: Mapping) -> str | None:
+    """What is wrong with the announcements an index line lists, as a pass
+    never writes them: one (its call, whatever the case of its hash, and its
+    block) listed more than once, or with a proof (``listed_block``) read
+    before the block it landed in. None: nothing. Only announcements that
+    name a call hash (a text) and a block (a whole number) are read here; the
+    form of the others is not this function's."""
+    announced = line.get("announced_batches")
+    seen: set[tuple[str, int]] = set()
+    for listed in announced if isinstance(announced, list) else []:
+        if not isinstance(listed, Mapping) or not isinstance(listed.get("call_hash"), str) \
+                or type(listed.get("announced_block")) is not int:
+            continue
+        announcement = (listed["call_hash"].lower(), listed["announced_block"])
+        at = listed.get("listed_block")
+        if type(at) is int and at < announcement[1]:
+            return (f"lists the announcement {announcement[0]} at block {announcement[1]} with a proof read at "
+                    f"block {at}, before it landed")
+        if announcement in seen:
+            return f"lists the announcement {announcement[0]} at block {announcement[1]} more than once"
+        seen.add(announcement)
+    return None
+
+
 def listed_in_time(index: Mapping, *, grace: int = PUBLICATION_GRACE_BLOCKS) -> set[tuple[str, int]]:
     """The announcements an index shows listed while they were young: (call
     hash, block) of each one that some line lists with a proof
     (``listed_block``) less than ``grace`` blocks after the announcement's
-    own. A line with no proof, or one before the announcement's block, shows
-    nothing."""
+    own. A line with no proof shows nothing. Nor does a line whose
+    announcements a pass would never write (``announcements_problem``: one
+    listed twice, or a proof read before its block), for any of them: of two
+    copies with their own proofs none is chosen. Another line's proof of the
+    same announcement still counts."""
     found: set[tuple[str, int]] = set()
     for entry in index.get("receipts", []):
+        if announcements_problem(entry) is not None:
+            continue
         for listed in entry.get("announced_batches") or []:
             if isinstance(listed, Mapping) and isinstance(listed.get("call_hash"), str) \
                     and type(listed.get("announced_block")) is int and type(listed.get("listed_block")) is int \

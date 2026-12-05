@@ -130,10 +130,16 @@ def _extrinsics(receipt: Mapping) -> list[tuple[str, str, int]]:
 
 
 async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: BlockReader | None = None) -> Verdict:
-    """Every receipt the index lists, alone, against its line, and (``blocks``) against the chain."""
+    """Every receipt the index lists, alone, against its line, and (``blocks``) against the chain. An index whose
+    receipts are not a list (absent, null, anything else) lists none to verify: that is a problem."""
     verdict = Verdict()
     cache: dict[int, set[str] | None] = {}
-    for entry in index.get("receipts") or []:
+    lines = index.get("receipts")
+    if not isinstance(lines, list):
+        listed = "absent" if "receipts" not in index else repr(lines)
+        verdict.problems.append(f"the index's receipts are {listed}, not a list: no receipt it names is verified")
+        return verdict
+    for entry in lines:
         key = str(entry.get("key"))
         receipt = receipts.get(key)
         if receipt is None:

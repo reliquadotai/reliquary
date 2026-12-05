@@ -18,7 +18,8 @@ from reliquary.ledger import obligations as ob
 from reliquary.ledger import payout as po
 from reliquary.ledger import plan_check as pc
 from reliquary.ledger import watch as w
-from reliquary.ledger.receipts import PUBLIC_PREFIX, index_entry, merge_index
+from reliquary.ledger.receipts import (
+    INDEX_SCHEMA, PUBLIC_PREFIX, announcements_problem, index_entry, listed_in_time, merge_index)
 from reliquary.ledger.sources import RegistryView
 from reliquary.validator import corpus_periods as cp
 from tests.unit.test_ledger_payout import (
@@ -1796,7 +1797,25 @@ PUBLISHED_WRONG = {
     "rao in text": (_line(lambda line: line.update(rao="0")), "its index line says rao '0', not a whole number"),
     "no transfers": (_line(lambda line: line.update(transfers=None)),
                      "its index line says transfers None, not a whole number"),
+    # A proof read before the announcement landed: a pass never writes one.
+    "a listed block before its block": (
+        _line(lambda line: line["announced_batches"][0].update(
+            listed_block=line["announced_batches"][0]["announced_block"] - 1)),
+        "with a proof read at block"),
+    "a listed block of zero": (_line(lambda line: line["announced_batches"][0].update(listed_block=0)),
+                               "with a proof read at block 0, before it landed"),
 }
+# A line's time (``as_of``) a publication cannot sort the index by (``merge_index``), or that is not a number.
+TIMES_WRONG = {"a text": "bad", "an empty text": "", "a number in text": "1764849600", "true": True, "false": False,
+               "an empty list": [], "a list": [1764849600], "an empty object": {}, "an object": {"t": 1},
+               "NaN": float("nan"), "Infinity": float("inf"), "-Infinity": float("-inf"),
+               "too large for a float": 10**400}
+TIMES_RIGHT = {"absent": "absent", "null": None, "zero": 0, "zero, a float": 0.0, "a whole number": 1764849600,
+               "a float": 1764849600.5, "negative": -1}
+PUBLISHED_WRONG.update({
+    f"a time that is {name}": (_line(lambda line, value=value: line.update(as_of=copy.deepcopy(value))),
+                               f"its index line says as_of {value!r}, not a finite number of seconds")
+    for name, value in TIMES_WRONG.items()})
 
 
 def _changing(where, change, key):
@@ -1837,7 +1856,8 @@ def test_a_receipt_whose_own_totals_or_index_line_are_malformed_is_said_once_and
         assert not [a for a in owed if any(oid in a for oid in case.ids)], owed
 
 
-@pytest.mark.parametrize("wrong", ["the schema a list", "paid a list", "paid batches a number"])
+@pytest.mark.parametrize("wrong", ["the schema a list", "paid a list", "paid batches a number",
+                                   "a listed block before its block", "a time that is a text"])
 def test_a_payment_whose_receipt_or_index_line_is_malformed_settles_nothing(payer_journal, wrong):
     # The execution's own receipt, its schema or totals or its index line wrong: taken out, it settles nothing, so the
     # obligations it paid are owed again.
@@ -2106,18 +2126,223 @@ def test_an_index_line_that_lists_its_announcements_once_each_says_nothing_of_th
 
 
 @pytest.mark.parametrize("capitals", [False, True], ids=["as written", "the second in capitals"])
-def test_a_paid_extrinsic_one_index_line_lists_twice_is_said(payer_journal, capitals):
-    # The receipts' own check compares a line's paid extrinsics with its receipt's, as a list: one listed twice is
-    # a line that differs from its receipt, said with its key, and new announcements are blocked.
+def test_a_paid_extrinsic_one_index_line_lists_twice_is_said_and_its_payment_counted_once(payer_journal, monkeypatch,
+                                                                                          capitals):
+    # The receipts' own check compares a line's paid extrinsics with its receipt's, as a list: one listed twice, in
+    # either case, is a line that differs from its receipt, said with its key, and new announcements are blocked. The
+    # payment the chain bears out is counted once: the plan pays each obligation once, by its one extrinsic, as it
+    # does from the same receipts indexed as a pass writes them.
     case = Case(payer_journal)
     receipts, _ = _in_state(case, payer_journal, "executed")
     (paid_key,) = [k for k in receipts if k.endswith("execute.json")]
+    plans = []
+    recompute = pc.recompute
+
+    async def recomputed(**reads):
+        plans.append(await recompute(**reads))
+        return plans[-1]
+    monkeypatch.setattr(pc, "recompute", recomputed)
 
     def lines(index):
         (line,) = [line for line in index["receipts"] if line["key"] == paid_key]
         (paid,) = line["paid_batches"]
         line["paid_batches"] = [paid, "0x" + paid[2:].upper() if capitals else paid]
         return index
+    clean = case.watch(receipts=receipts, late_seconds=0)
     result = case.watch(receipts=receipts, lines=lines, late_seconds=0)
+    assert (clean.verdict(), clean.alerts) == ("allowed", []), clean.alerts
+    assert result.verdict() == "blocked (receipts)", result.alerts
+    assert result.alerts == [f"receipts: {paid_key}: the index and the receipt list different paid extrinsics"], \
+        result.alerts
+    as_written, doubled = plans
+    assert doubled.paid == as_written.paid and sorted(doubled.paid) == case.ids, (doubled.paid, as_written.paid)
+    assert len(set(doubled.paid.values())) == 1, doubled.paid
+
+
+@pytest.mark.parametrize("time", sorted(TIMES_RIGHT))
+def test_a_line_whose_time_is_none_or_a_finite_number_says_nothing_of_it(payer_journal, time):
+    # No time, or a number that reads as a finite float: what a publication sorts the index by, nothing said.
+    case = Case(payer_journal)
+
+    def lines(index):
+        (line,) = index["receipts"]
+        if time == "absent":
+            line.pop("as_of", None)
+        else:
+            line["as_of"] = TIMES_RIGHT[time]
+        merge_index(index, [])
+        return index
+    result = case.watch(lines=lines)
+    assert not [a for a in result.alerts if a.startswith("receipts: ")], result.alerts
+
+
+@pytest.mark.parametrize("time", ["a text", "an object", "too large for a float"])
+def test_a_time_the_next_publication_cannot_merge_blocks_the_watch(payer_journal, time):
+    # The review's case: ``as_of: "bad"`` left the watch green, and the next publication's merge raised on it.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    index = merge_index(None, [index_entry(r, k) for k, r in case.receipts.items()])
+    index["receipts"][0]["as_of"] = TIMES_WRONG[time]
+    with pytest.raises((ValueError, TypeError, OverflowError)):
+        merge_index(index, [])
+    result = case.watch(lines=lambda served: {**served, "receipts": [{**served["receipts"][0],
+                                                                       "as_of": TIMES_WRONG[time]}]})
     assert "receipts" in (result.verdict() or ""), result.alerts
-    _one(result.alerts, f"receipts: {paid_key}: the index and the receipt list different paid extrinsics")
+    _one(result.alerts, f"receipts: {key}: its index line says as_of")
+
+
+# Proofs (``listed_block``) a pass writes: none yet, the block the announcement landed in, or any after it.
+PROOFS_RIGHT = {"none": None, "its own block": 0, "the block after": 1, "late": w.GRACE_BLOCKS}
+
+
+@pytest.mark.parametrize("proof", sorted(PROOFS_RIGHT))
+def test_an_announcement_proved_at_or_after_its_block_or_not_yet_says_nothing_of_its_proof(payer_journal, proof):
+    case = Case(payer_journal)
+
+    def lines(index):
+        (line,) = index["receipts"]
+        for listed in line["announced_batches"]:
+            at = PROOFS_RIGHT[proof]
+            listed["listed_block"] = None if at is None else listed["announced_block"] + at
+        return index
+    result = case.watch(lines=lines)
+    assert not [a for a in result.alerts if a.startswith("receipts: ")], result.alerts
+
+
+@pytest.mark.parametrize("late_on", ["the announcement's receipt", "the payment's receipt"])
+def test_two_receipts_that_prove_one_announcement_differently_are_both_read(payer_journal, late_on):
+    # Each line's proof is its own: the announcement's receipt and the payment's may hold different ones, and one in
+    # time is enough for the pass. Neither is a receipt problem.
+    case = Case(payer_journal)
+    receipts, _ = _in_state(case, payer_journal, "executed")
+    shown = {}
+
+    def lines(index):
+        for line in index["receipts"]:
+            late = line["key"].endswith("announce.json") == (late_on == "the announcement's receipt")
+            for listed in line["announced_batches"]:
+                listed["listed_block"] = listed["announced_block"] + (w.GRACE_BLOCKS if late else 0)
+                shown[(listed["call_hash"].lower(), listed["announced_block"])] = None
+        shown.update(dict.fromkeys(listed_in_time(index), "in time"))
+        return index
+    result = case.watch(receipts=receipts, lines=lines, late_seconds=0)
+    assert (result.verdict(), result.alerts) == ("allowed", []), result.alerts
+    assert list(shown.values()) == ["in time"], shown
+
+
+def test_a_line_that_lists_an_announcement_twice_or_proves_one_before_it_landed_proves_none_for_the_pass():
+    # The rule the watch and the pass's reading share (``announcements_problem``): such a line proves none of its
+    # announcements in ``listed_in_time``; another line's proof of one of them still counts.
+    one, other = "0x" + "ab" * 32, "0x" + "cd" * 32
+
+    def line(*listed, key="k"):
+        return {"key": key, "announced_batches": [
+            dict(zip(("call_hash", "announced_block", "listed_block"), item)) for item in listed]}
+    good = line((one, 7, 7), (other, 9, 10), (one, 8, 8))
+    assert announcements_problem(good) is None
+    assert listed_in_time({"receipts": [good]}) == {(one, 7), (other, 9), (one, 8)}
+    wrong = {
+        "identical": ((one, 7, 7), (one, 7, 7)),
+        "late, then in time": ((one, 7, 607), (one, 7, 7)),
+        "in time, then late": ((one, 7, 7), (one, 7, 607)),
+        "the second in capitals": ((one, 7, 607), ("0x" + one[2:].upper(), 7, 7)),
+        "none, then in time": ((one, 7, None), (one, 7, 7)),
+    }
+    for name, listed in wrong.items():
+        bad = line(*listed, (other, 9, 10))
+        assert announcements_problem(bad) == f"lists the announcement {one} at block 7 more than once", name
+        assert listed_in_time({"receipts": [bad]}) == set(), name
+        assert listed_in_time({"receipts": [bad, line((one, 7, 8), key="k2")]}) == {(one, 7)}, name
+    for at in (6, 0):
+        early = line((other, 9, 10), (one, 7, at))
+        assert announcements_problem(early) == (f"lists the announcement {one} at block 7 with a proof read at block "
+                                                f"{at}, before it landed")
+        assert listed_in_time({"receipts": [early]}) == set()
+        assert listed_in_time({"receipts": [early, line((other, 9, 9), key="k2")]}) == {(other, 9)}
+    # The form of what names no call hash and block is not this rule's: it is read past.
+    for odd in ({"key": "k"}, {"announced_batches": 7}, {"announced_batches": "0xab"},
+                {"announced_batches": ["0xab", {"call_hash": 1, "announced_block": 7}, {"call_hash": one},
+                                       {"call_hash": one, "announced_block": True, "listed_block": 0}]},
+                {"announced_batches": [{"call_hash": one, "announced_block": 7, "listed_block": True},
+                                       {"call_hash": other, "announced_block": 9, "listed_block": 9}]}):
+        assert announcements_problem(odd) is None, odd
+    # A proof that is not a whole number proves nothing, and takes nothing from the line's other proofs.
+    assert listed_in_time({"receipts": [line((one, 7, True), (other, 9, 9))]}) == {(other, 9)}
+
+
+# An index's schema, as the publisher's own check reads it: its schema, or none on an index that lists nothing yet.
+INDEX_SCHEMAS_WRONG = {"absent, with lines": "absent", "null": None, "another version": INDEX_SCHEMA[:-1] + "2",
+                       "an empty text": "", "a number": 7, "a list": [INDEX_SCHEMA]}
+
+
+@pytest.mark.parametrize("schema", sorted(INDEX_SCHEMAS_WRONG))
+def test_an_index_whose_schema_is_not_the_publishers_blocks_and_none_is_read(payer_journal, schema):
+    case = Case(payer_journal)
+
+    def lines(index):
+        if schema == "absent, with lines":
+            index.pop("schema")
+        else:
+            index["schema"] = copy.deepcopy(INDEX_SCHEMAS_WRONG[schema])
+        return index
+    result = case.watch(lines=lines, late_seconds=0)
+    assert result.unread == [], result.unread
+    assert "receipts" in (result.verdict() or ""), result.alerts
+    said = "absent" if schema == "absent, with lines" else repr(INDEX_SCHEMAS_WRONG[schema])
+    _one(result.alerts, f"receipts: the index's schema is {said}, not {INDEX_SCHEMA!r}: no receipt it names is read")
+    assert all(any(oid in a and "owed and in no batch" in a for a in result.alerts) for oid in case.ids), result.alerts
+
+
+def test_an_index_with_a_schema_that_lists_nothing_is_still_its_schemas():
+    # Before the first index the bucket reads as listing nothing, with no schema: nothing said. A schema, even on an
+    # index that lists nothing, is the publisher's or a problem.
+    assert w.valid_index({"receipts": []}, {})[2] == []
+    assert w.valid_index({"schema": INDEX_SCHEMA, "receipts": []}, {})[2] == []
+    assert w.valid_index({"schema": "x", "receipts": []}, {})[2] == [
+        f"the index's schema is 'x', not {INDEX_SCHEMA!r}: no receipt it names is read, and none covers or settles "
+        "anything"]
+    handed = {f"{PUBLIC_PREFIX}2026-11-28.json": {"schema": "reliquary/payout-receipt/v1"}}
+    checked, kept, _ = w.valid_index({"schema": None, "receipts": [{"key": f"{PUBLIC_PREFIX}2026-11-28.json"}]}, handed)
+    assert (checked["receipts"], kept) == ([], {})
+
+
+@pytest.mark.parametrize("listed", sorted(INDEX_LISTS))
+def test_the_receipts_verification_fails_on_an_index_that_does_not_list_its_receipts(listed):
+    from reliquary.ledger.verify import verify
+
+    index = {"schema": INDEX_SCHEMA}
+    if listed != "absent":
+        index["receipts"] = copy.deepcopy(INDEX_LISTS[listed])
+    verdict = asyncio.run(verify(index, {}))
+    said = "absent" if listed == "absent" else repr(INDEX_LISTS[listed])
+    assert not verdict.ok and verdict.problems == [
+        f"the index's receipts are {said}, not a list: no receipt it names is verified"], verdict.problems
+    assert asyncio.run(verify({"schema": INDEX_SCHEMA, "receipts": []}, {})).ok
+
+
+@pytest.mark.parametrize("listed", ["absent", "null", "an empty object", "a text", "an empty list"])
+def test_the_receipts_command_exits_1_on_an_index_that_does_not_list_its_receipts(monkeypatch, listed):
+    # The command a stranger runs reads the public index (``read_public``) and fails on one that lists no receipts in a
+    # list, where it once said OK; an empty list lists none and passes.
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli, verify as vf
+
+    index = {"schema": INDEX_SCHEMA}
+    if listed == "an empty list":
+        index["receipts"] = []
+    elif listed != "absent":
+        index["receipts"] = copy.deepcopy(INDEX_LISTS[listed])
+    asked = []
+
+    def fetch(url):
+        asked.append(url)
+        return copy.deepcopy(index)
+    read_public = vf.read_public
+    monkeypatch.setattr(vf, "read_public", lambda base: read_public(base, fetch=fetch))
+    result = CliRunner().invoke(cli.ledger_app, ["verify-receipts", "--base-url", "https://pub.example", "--no-chain"])
+    assert len(asked) == 1 and asked[0].endswith("index.json"), asked
+    if listed == "an empty list":
+        assert result.exit_code == 0 and result.output.rstrip().endswith("OK"), result.output
+    else:
+        assert result.exit_code == 1 and "not a list" in result.output and "NOT OK" in result.output, result.output
