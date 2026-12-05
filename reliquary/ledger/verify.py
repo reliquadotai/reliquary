@@ -90,8 +90,25 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
                 problems.append(f"{label}: an announcement without its call hash")
             if block is not None and delay is not None and executable != block + delay:
                 problems.append(f"{label}: executable from {executable}, not announcement {block} + delay {delay}")
-            if batch.get("state") in PAID and (block is None or _rao(batch.get("block_number")) is None
-                                               or executable is None or batch["block_number"] < executable):
+            # A batch settled on an execution read on the chain names the announcements of its call that execution
+            # consumed (an older copy's included): its payment is judged by them, not by the journal's own.
+            consumed = announcement.get("consumed_blocks")
+            if consumed is not None:
+                blocks = consumed if isinstance(consumed, list) and consumed and all(
+                    _rao(b) is not None and b >= 1 for b in consumed) else None
+                paid_at = _rao(batch.get("block_number"))
+                if blocks is None:
+                    problems.append(f"{label}: the blocks of the announcements its execution consumed read "
+                                    f"{consumed!r}, not a list of one block or more")
+                elif batch.get("state") not in PAID:
+                    problems.append(f"{label}: it names the announcements an execution consumed, and is not shown "
+                                    "paid")
+                elif delay is None or paid_at is None or paid_at < max(blocks) + delay:
+                    problems.append(f"{label}: paid at block {batch.get('block_number')}, before the delay of the "
+                                    f"announcement(s) it consumed had passed (block(s) "
+                                    f"{', '.join(map(str, sorted(blocks)))}, delay {delay})")
+            elif batch.get("state") in PAID and (block is None or _rao(batch.get("block_number")) is None
+                                                 or executable is None or batch["block_number"] < executable):
                 problems.append(f"{label}: paid at block {batch.get('block_number')}, before its announcement's "
                                 f"delay had passed (executable from {executable})")
     totals = receipt.get("paid") or {}

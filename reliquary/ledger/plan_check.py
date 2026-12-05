@@ -327,8 +327,9 @@ async def executions_on_chain(receipts: Mapping[str, Mapping], *, head: int, cha
     - the announcement it consumed, found on the chain: among the payer's announcements standing at the end of the
       block before, one of the collector's coldkey and of that hash, standing for at least the payer proxy's delay
       then (the runtime consumes each such announcement, and only those), and gone at the end of the execution's
-      block. Its block is the one the receipt names. A batch whose receipt names no announcement (paid at once,
-      without a delay) is never borne out;
+      block. Its block is the one the receipt names: ``consumed_blocks``, every block of those it consumed, for a
+      batch settled on an execution read on the chain (an older copy's included), else ``announced_block``. A batch
+      whose receipt names no announcement (paid at once, without a delay) is never borne out;
     - its proxied call run (one ``Proxy.ProxyExecuted``, ``Ok``), with one ``StakeTransferred`` from the
       collector, on its hotkey and subnet, to each of its transfers' coldkeys (``payout.reconcile_events``).
 
@@ -346,6 +347,7 @@ async def executions_on_chain(receipts: Mapping[str, Mapping], *, head: int, cha
         announcement = batch.get("announcement")
         announced = hash_hex(announcement.get("call_hash")) if isinstance(announcement, Mapping) else None
         named = announcement.get("announced_block") if isinstance(announcement, Mapping) else None
+        listed = announcement.get("consumed_blocks") if isinstance(announcement, Mapping) else None
         if block > head:
             return f"its block {block} is past the finalized head {head}", None
         if not transfers or not all(isinstance(t, Mapping) and isinstance(t.get("coldkey"), str)
@@ -354,6 +356,9 @@ async def executions_on_chain(receipts: Mapping[str, Mapping], *, head: int, cha
         if announced is None or not _int(named):
             return ("its receipt names no announcement and its block: a batch paid at once, without the proxy's "
                     "delay, is not one this watch counts"), None
+        if listed is not None and (not isinstance(listed, list) or not listed or not all(_int(b) for b in listed)):
+            return (f"its receipt names the announcements its execution consumed as {listed!r}, not one block or "
+                    "more"), None
         pairs = [(t["coldkey"], t["amount_rao"]) for t in transfers]
         async with gate:
             inclusion = await chain.find_extrinsic(extrinsic, block, block)
@@ -392,9 +397,13 @@ async def executions_on_chain(receipts: Mapping[str, Mapping], *, head: int, cha
             return (f"{where}: the announcement of block {left[0]['height']} still stands at the end of block {block}: "
                     "this execution did not consume it"), None
         heights = sorted(a["height"] for a in consumed)
-        if named not in heights:
+        if listed is None and named not in heights:
             return (f"{where}: its receipt says the batch was announced in block {named}, the announcement it "
                     f"consumed stood from block {', '.join(map(str, heights))}"), None
+        if listed is not None and sorted(listed) != heights:
+            return (f"{where}: its receipt says its execution consumed the announcement(s) of block(s) "
+                    f"{', '.join(map(str, sorted(listed)))}, the chain shows it consumed those of block(s) "
+                    f"{', '.join(map(str, heights))}"), None
         ran = [ok for ok, _ in proxy_results(inclusion.events)]
         if ran != [True]:
             return f"{where} did not run the batch: its Proxy.ProxyExecuted results read {ran}", None
