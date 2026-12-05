@@ -1398,6 +1398,26 @@ def test_a_receipt_whose_announcement_did_not_land_is_not_compared_and_says_noth
     assert not [a for a in result.alerts if refused_key in a], result.alerts
 
 
+def test_two_attempts_of_one_call_that_did_not_land_are_not_compared_and_cover_nothing(payer_journal):
+    # Two attempts to announce one call, both refused (no block, legitimately), that name different obligations: an
+    # attempt that did not land is no announcement, so the two are not compared with each other (no receipt problem),
+    # and neither covers what it names: nothing stands on the chain, and the obligations stay owed.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts = copy.deepcopy(case.receipts)
+    (batch,) = receipts[key]["batches"]
+    _not_landed(batch)
+    again = copy.deepcopy(receipts[key])
+    again["as_of"] += 60
+    _swapped(again["batches"][0])
+    receipts[key.replace("announce.json", "announce-again.json")] = again
+    case.chain.announcements, case.chain.head = [], case.chain.head + w.GRACE_BLOCKS
+    result = case.watch(receipts=receipts, late_seconds=0)
+    assert result.verdict() == "allowed", result.alerts
+    assert all(a.startswith("owed and in no batch") for a in result.alerts), result.alerts
+    assert all(any(oid in a for a in result.alerts) for oid in case.ids), result.alerts
+
+
 def _expired(batch, announcement):
     """The batch as the pass's receipt lists it once the watch, judged a last time just before the signature is asked
     for, refuses: reserved, never signed, released ``expired`` with its transfers, no inclusion, and no block for an
