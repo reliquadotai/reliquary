@@ -223,6 +223,88 @@ def test_a_bundle_that_is_not_sound_is_said_and_no_key_is_read(step, capsys, mon
     _says_no_value(said, err, json.dumps(printed_json), values=("tomorrow", "2026-12-0", "0f1e2d3c", "g" + ACCOUNT[1:]))
 
 
+def _cannot_read(step, capsys, monkeypatch, bundle, problem):
+    """The bundle, beside the four former secrets: CANNOT READ for ``problem``, no key of either kind, the bucket not
+    read, nothing of the bundle said. What was printed before the watch ran."""
+    _former(monkeypatch)
+    monkeypatch.setenv(b.BUNDLE, bundle)
+    code, ran, printed_json, printed, err = _main(step, capsys)
+    assert code == w.EXIT_UNREAD and printed_json["code"] == w.EXIT_UNREAD
+    assert ran.env == {name: None for name in (b.BUNDLE, *b.REPLACED)}
+    assert ran.args.archives is None
+    (said,) = printed_json["unread"]
+    assert said.startswith("the bucket key cannot be loaded (") and problem in said
+    _masks_only(printed)
+    printed.encode("utf-8")
+    _says_no_value(said, err, json.dumps(printed_json), values=("deep-secret-value",))
+    return ran.printed.splitlines()
+
+
+# Deeper than Python's recursion limit, and within what json.loads reads (it refuses some thousands of levels more).
+DEEP, DEEPER = 3000, 100_000
+
+
+def _nested(depth):
+    return _bundle(account_id="NESTED").replace('"NESTED"', "[" * depth + '"deep-secret-value"' + "]" * depth)
+
+
+def test_a_bundle_json_reads_but_nested_deeper_than_python_recurses_cannot_be_read(step, capsys, monkeypatch):
+    # A walk by recursion overflowed here, before watch.json was written.
+    text = _nested(DEEP)
+    assert DEEP > sys.getrecursionlimit()
+    json.loads(text)
+    masked = _cannot_read(step, capsys, monkeypatch, text, "its account_id is not a text")
+    assert "::add-mask::deep-secret-value" in masked, "the walk reaches the deepest text"
+
+
+def test_a_bundle_nested_deeper_than_json_reads_cannot_be_read(step, capsys, monkeypatch):
+    text = _nested(DEEPER)
+    with pytest.raises(RecursionError):
+        json.loads(text)
+    assert _cannot_read(step, capsys, monkeypatch, text, "PAYOUT_WATCH_R2_BUNDLE is not JSON") == []
+
+
+@pytest.mark.parametrize("bundle, problem, masked", [
+    # A surrogate on its own, from a JSON escape: print could not write it, before watch.json was written.
+    (_bundle(session_token=TOKEN[:6] + "\ud800" + TOKEN[6:]), "its session_token is not encodable in UTF-8",
+     [f"::add-mask::{TOKEN[:6]}\\ud800{TOKEN[6:]}", f"::add-mask::{TOKEN[:6]}", f"::add-mask::{TOKEN[6:]}"]),
+    (_bundle(secret_access_key="\udc80" * 64), "its secret_access_key is not encodable in UTF-8",
+     ["::add-mask::" + "\\udc80" * 64]),
+    (_bundle(account_id="\udfff" + ACCOUNT[1:]), "its account_id is not encodable in UTF-8",
+     ["::add-mask::\\udfff" + ACCOUNT[1:], "::add-mask::" + ACCOUNT[1:]]),
+    (_bundle(**{"note\ud800": "x\udfffnote-secret"}), "it holds a field other than",
+     ["::add-mask::x\\udfffnote-secret", "::add-mask::note-secret"]),
+])
+def test_a_bundle_with_a_text_utf8_cannot_write_cannot_be_read(step, capsys, monkeypatch, bundle, problem, masked):
+    printed = _cannot_read(step, capsys, monkeypatch, bundle, problem)
+    assert all(line in printed for line in masked), printed
+
+
+def test_in_its_own_process_a_bundle_utf8_cannot_write_cannot_be_read(tmp_path):
+    # As the read step runs it: a real output, which the runner reads as UTF-8; the watch's run a stand-in.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("R2_", "PAYOUT_WATCH_", "GITHUB_", "PYTHONIOENCODING"))}
+    env.update({b.BUNDLE: _bundle(session_token=TOKEN[:6] + "\ud800" + TOKEN[6:]), **FORMER, "PYTHONPATH": str(ROOT)})
+    program = ("import os, sys\n"
+               "from scripts import payout_watch_r2_bundle as b\n"
+               "from reliquary.ledger import watch as w\n"
+               "async def run(args):\n"
+               "    assert args.archives is None and not any(os.environ.get(n) for n in b.REPLACED)\n"
+               "    return w.Watch(head=12)\n"
+               "sys.exit(b.main(sys.argv[1:], run=run))\n")
+    path = tmp_path / "watch.json"
+    done = subprocess.run([sys.executable, "-c", program, str(path), *_argv()], cwd=ROOT, env=env,
+                          capture_output=True, timeout=120)
+    assert done.returncode == w.EXIT_UNREAD, done.stderr.decode(errors="replace")
+    out = done.stdout.decode("utf-8")
+    assert out.splitlines() == [f"::add-mask::{value}" for value in (ACCOUNT, KEY, SECRET)] + [
+        f"::add-mask::{TOKEN[:6]}\\ud800{TOKEN[6:]}", f"::add-mask::{TOKEN[:6]}", f"::add-mask::{TOKEN[6:]}",
+        f"::add-mask::{EXPIRES}"]
+    (said,) = json.loads(path.read_text())["unread"]
+    assert "its session_token is not encodable in UTF-8" in said
+    _says_no_value(said, done.stderr.decode("utf-8"))
+
+
 def test_every_problem_of_a_bundle_is_said_at_once():
     _, problem = b.load(_bundle(account_id="x", session_token=DROP, expires_at="2026-12-01T00:00:00Z"), now=NOW)
     assert problem == ("PAYOUT_WATCH_R2_BUNDLE: its account_id is not an R2 account id (32 hexadecimal characters); "
@@ -287,10 +369,38 @@ def test_every_text_the_bundle_holds_is_masked_even_when_it_is_refused():
     assert b.masks(text) == [
         f"::add-mask::{ACCOUNT}", f"::add-mask::{KEY}", "::add-mask::nested-value", f"::add-mask::{SECRET}",
         "::add-mask::ab%25cd%0D%0Aef%0Agh", "::add-mask::ab%25cd", "::add-mask::ef", "::add-mask::gh",
+        # As JSON writes it, in the watch's result.
+        "::add-mask::ab%25cd\\r\\nef\\ngh",
         f"::add-mask::{EXPIRES}", f"::add-mask::{ENDPOINT}"]
     # Named twice, both values.
     assert b.masks('{"session_token": "first-token", "session_token": "second-token"}') == [
         "::add-mask::first-token", "::add-mask::second-token"]
+
+
+def test_a_text_is_masked_as_json_writes_it_too():
+    # The watch's result is JSON printed in the log: what is not ASCII, a quote or a backslash is escaped there.
+    assert b.masks(json.dumps({"session_token": 'café"x\\y'})) == [
+        '::add-mask::café"x\\y', '::add-mask::caf\\u00e9\\"x\\\\y']
+
+
+def test_a_text_utf8_cannot_write_is_masked_in_the_forms_it_can_reach_the_log():
+    # A surrogate on its own: as Python writes it to stderr, in a repr or a traceback (backslashreplace), and each
+    # piece around it, which any other way of writing it leaves as it is.
+    assert b.masks('{"session_token": "IQoJb3\\ud800JpZ2lu\\udfff\\udc00X2VjEJr"}') == [
+        "::add-mask::IQoJb3\\ud800JpZ2lu\\udfff\\udc00X2VjEJr", "::add-mask::IQoJb3", "::add-mask::JpZ2lu",
+        "::add-mask::X2VjEJr"]
+    for line in b.masks('{"session_token": "IQoJb3\\ud800JpZ2lu\\udfff\\udc00X2VjEJr"}'):
+        line.encode("utf-8")
+
+
+def test_the_masks_are_written_whatever_the_outputs_encoding(monkeypatch):
+    import io
+
+    out = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", out)
+    b._write("::add-mask::café")
+    out.seek(0)
+    assert out.read() == "::add-mask::caf\\xe9\n"
 
 
 @pytest.mark.parametrize("text", [None, "", "{", "   ", "12", "null", json.dumps({"account_id": "   "})])

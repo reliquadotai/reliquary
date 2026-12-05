@@ -9,10 +9,11 @@ The bundle is one JSON object, replaced whole by its renewal in one write: ``acc
 hexadecimal characters), ``access_key_id``, ``secret_access_key`` and ``session_token`` (a temporary key and its
 token), and ``expires_at`` (when that token expires: ISO 8601, in UTC). No other field.
 
-- Set (any value but an empty one): every text it holds is masked in the run's log first (``::add-mask::``, on this
-  step's own output), before anything reads it. Then it is checked: JSON, one object, each field named once, the five
-  fields and no other, each a text with no space or control character, the account an R2 account id, the expiry an
-  ISO 8601 time in UTC and still to come. Sound, it is the watch's only key: its four other fields become this
+- Set (any value but an empty one): every text it holds, at any depth, is masked in the run's log first
+  (``::add-mask::``, on this step's own output), before anything reads it, in each form it can reach the log
+  (``_forms``). Then it is checked: JSON, one object, each field named once, the five fields and no other, each a text
+  UTF-8 can write with no space or control character, the account an R2 account id, the expiry an ISO 8601 time in
+  UTC and still to come. Sound, it is the watch's only key: its four other fields become this
   process's ``R2_ACCOUNT_ID``, ``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY`` and ``R2_SESSION_TOKEN``, in place of
   whatever the step set there, and ``R2_ENDPOINT_URL`` is removed (the bundle's account names the endpoint). Not
   sound, the watch runs with none of those variables and does not read the bucket: where it reads it (``--archives
@@ -53,14 +54,18 @@ class _Object(list):
 
 
 def _texts(value) -> list[str]:
-    """Every text a JSON value holds, at any depth (the fields' names aside)."""
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, _Object):
-        return [text for _, item in value for text in _texts(item)]
-    if isinstance(value, list):
-        return [text for item in value for text in _texts(item)]
-    return []
+    """Every text a JSON value holds, at any depth (the fields' names aside), in the order it holds them. Walked with
+    a list, not by recursion: ``json.loads`` reads some thousands of levels, deeper than Python's recursion limit."""
+    found, pending = [], [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, _Object):
+            pending.extend(entry for _, entry in reversed(item))
+        elif isinstance(item, list):
+            pending.extend(reversed(item))
+    return found
 
 
 NOT_JSON = object()
@@ -78,16 +83,53 @@ def _escape(value: str) -> str:
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+# What UTF-8 cannot write: a surrogate on its own (from a JSON escape such as \ud800).
+_UNWRITABLE = re.compile(r"[\ud800-\udfff]+")
+
+
+def _writable(value: str) -> bool:
+    return _UNWRITABLE.search(value) is None
+
+
+def _forms(value: str) -> list[str]:
+    """The forms in which a text can reach the run's log, which the runner reads as UTF-8:
+
+    - the text itself, when UTF-8 can write it;
+    - when it cannot: the text as Python writes it to stderr, in a repr and in a traceback, each such character as
+      ``\\udXXX`` (``backslashreplace``), and each piece of the text around them, which any other writing leaves as
+      it is (``replace``, ``ignore``, or ``surrogatepass``, whose bytes are not UTF-8 and which the runner reads as
+      U+FFFD);
+    - the text as JSON writes it (``json.dumps``: ASCII, escaped), the form the watch's result prints in the log;
+    - each line of each, when it has several.
+    """
+    candidates = [value] if _writable(value) else \
+        [value.encode("utf-8", "backslashreplace").decode("utf-8"), *_UNWRITABLE.split(value)]
+    candidates.append(json.dumps(value)[1:-1])
+    forms = []
+    for candidate in candidates:
+        lines = candidate.splitlines()
+        forms += [candidate, *(lines if len(lines) > 1 else ())]
+    return forms
+
+
 def masks(text: str | None) -> list[str]:
-    """The ``::add-mask::`` lines for every text the bundle holds, and each of its lines when it has several: the
-    whole secret is masked by the runner, its values once apart are not."""
+    """The ``::add-mask::`` lines for every text the bundle holds, in each form it can reach the log (``_forms``):
+    the whole secret is masked by the runner, its values once apart are not. Every line is one UTF-8 can write."""
     found = _parse(text) if text else None
     values: list[str] = []
+    seen: set[str] = set()
     for value in _texts(found):
-        for part in (value, *(value.splitlines() if len(value.splitlines()) > 1 else ())):
-            if part.strip() and part not in values:
-                values.append(part)
+        for form in _forms(value):
+            if form.strip() and form not in seen:
+                seen.add(form)
+                values.append(form)
     return [f"::add-mask::{_escape(value)}" for value in values]
+
+
+def _write(line: str) -> None:
+    """Print ``line`` whatever the output's encoding: what it cannot write is written as ``backslashreplace`` would."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(line.encode(encoding, "backslashreplace").decode(encoding), flush=True)
 
 
 def _expiry(value: str) -> datetime | None:
@@ -125,6 +167,8 @@ def load(text: str | None, *, now: datetime | None = None) -> tuple[dict[str, st
             problems.append(f"its {name} is not a text")
         elif not value:
             problems.append(f"its {name} is empty")
+        elif not _writable(value):
+            problems.append(f"its {name} is not encodable in UTF-8")
         elif not value.isprintable() or any(c.isspace() for c in value):
             problems.append(f"its {name} holds a space or a control character")
         elif name == "account_id" and not ACCOUNT.fullmatch(value):
@@ -166,7 +210,7 @@ def main(argv: list[str], *, now: datetime | None = None, run=None) -> int:
     result_path, watch_argv = argv[0], argv[1:]
     text = os.environ.pop(BUNDLE, None)
     for line in masks(text):
-        print(line, flush=True)
+        _write(line)
     variables, problem = load(text, now=now)
     from reliquary.ledger import watch
 
