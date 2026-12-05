@@ -744,7 +744,7 @@ def test_only_the_watchs_read_step_holds_the_bucket_key_and_its_session_token():
     steps = re.split(r"\n      - (?=name: )", text)
     (read,) = [s for s in steps if s.startswith("name: Read the chain and the receipts")]
     assert re.findall(r"^          (\w+): \$\{\{ secrets\.(\w+) \}\}$", read, re.MULTILINE) == [
-        ("R2_ACCOUNT_ID", "PAYOUT_WATCH_R2_ACCOUNT_ID"), ("R2_ACCESS_KEY_ID", "PAYOUT_WATCH_R2_ACCESS_KEY_ID"),
+        ("PAYOUT_WATCH_R2_BUNDLE", "PAYOUT_WATCH_R2_BUNDLE"), ("R2_ACCOUNT_ID", "PAYOUT_WATCH_R2_ACCOUNT_ID"), ("R2_ACCESS_KEY_ID", "PAYOUT_WATCH_R2_ACCESS_KEY_ID"),
         ("R2_SECRET_ACCESS_KEY", "PAYOUT_WATCH_R2_SECRET_ACCESS_KEY"),
         ("R2_SESSION_TOKEN", "PAYOUT_WATCH_R2_SESSION_TOKEN")]
     assert all("secrets." not in s for s in steps if s is not read)
