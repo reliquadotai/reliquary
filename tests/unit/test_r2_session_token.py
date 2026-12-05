@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -260,6 +261,76 @@ def test_a_token_handed_in_without_its_key_and_its_secret_is_refused(r2, monkeyp
     with pytest.raises(ValueError, match="hand in all three, or none"):
         storage.get_s3_client(access_key_id=key, secret_access_key=secret, session_token="publish-token")
     # No client was built with the environment's key and that token.
+    assert r2.built == []
+
+
+HALVED = "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are set together: the environment holds one without the other"
+ALONE = ("R2_SESSION_TOKEN is set without R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY: a session token goes with "
+         "the key and the secret it was issued with")
+PARTS = [
+    ((None, None, "read-token"), ALONE),            # a token alone
+    (("", "  ", " read-token\n"), ALONE),           # empty, or only spaces, is not there
+    (("read-id", None, None), HALVED),              # a key alone
+    (("read-id", "", "read-token"), HALVED),        # a key and a token, with no secret
+    ((None, "read-secret", None), HALVED),          # a secret alone
+    (("  ", "read-secret", "read-token"), HALVED),
+]
+
+
+@pytest.mark.parametrize("environment, refusal", PARTS)
+def test_an_environment_that_holds_a_part_of_an_identity_is_refused_before_a_client_is_built(r2, monkeypatch,
+                                                                                            environment, refusal):
+    """What is handed in whole is refused in parts; so is what the environment holds."""
+    _reader_scope(r2)
+    _environment(monkeypatch, environment)
+    for build in (storage.r2_identity, storage.get_s3_client,
+                  lambda: asyncio.run(sources.list_bucket_archives()),
+                  lambda: asyncio.run(read_registry(strict=True))):
+        with pytest.raises(ValueError) as refused:
+            build()
+        assert str(refused.value) == refusal
+    # The refusal names the variables and nothing they hold.
+    assert not any(value.strip() in refusal for value in environment if value and value.strip())
+    # No client was built, and nothing was asked of the bucket.
+    assert r2.built == [] and r2.requests == []
+
+
+def test_an_environment_that_names_no_identity_or_a_whole_one_builds_a_client_as_before(r2, monkeypatch):
+    """The two cases the refusal of a part leaves as they were: nothing at all, and a key with its secret and no
+    token. A validator's client is this one too."""
+    nothing = {"aws_access_key_id": "", "aws_secret_access_key": ""}
+    assert storage.r2_identity() == nothing
+    storage.get_s3_client()
+    _environment(monkeypatch, ("", "", ""))         # variables set and empty: a workflow's unset secrets
+    assert storage.r2_identity() == nothing
+    storage.get_s3_client()
+    _environment(monkeypatch, WIDE)
+    pair = {"aws_access_key_id": "wide-id", "aws_secret_access_key": "wide-secret"}
+    assert storage.r2_identity() == pair
+    storage.get_s3_client()
+    _environment(monkeypatch, ("wide-id", "wide-secret", "  "))
+    assert storage.r2_identity() == pair
+    storage.get_s3_client()
+    assert r2.built == [nothing, nothing, pair, pair]
+    # What is handed in is not judged by what the environment holds: a part of an identity there changes nothing.
+    _environment(monkeypatch, (None, None, "read-token"))
+    assert storage.r2_identity("publish-id", "publish-secret") == {
+        "aws_access_key_id": "publish-id", "aws_secret_access_key": "publish-secret"}
+    _environment(monkeypatch, ("read-id", None, None))
+    assert storage.r2_identity("publish-id", "publish-secret", "publish-token") == {
+        "aws_access_key_id": "publish-id", "aws_secret_access_key": "publish-secret",
+        "aws_session_token": "publish-token"}
+
+
+@pytest.mark.parametrize("key, secret, token, refusal", [
+    ("  ", "publish-secret", None, "a key and its secret are handed in together"),
+    ("publish-id", " \n", "publish-token", "a key and its secret are handed in together"),
+    ("  ", "  ", "publish-token", "a session token goes with the key and the secret it was issued with"),
+])
+def test_a_key_or_a_secret_of_spaces_that_is_handed_in_is_not_there(r2, monkeypatch, key, secret, token, refusal):
+    _environment(monkeypatch, READER)
+    with pytest.raises(ValueError, match=refusal):
+        storage.get_s3_client(access_key_id=key, secret_access_key=secret, session_token=token)
     assert r2.built == []
 
 
@@ -650,6 +721,12 @@ def _said(result) -> str:
     return " ".join(result.output.split())
 
 
+def said_plainly(result) -> str:
+    """What the command printed, on one line, as plain words: a terminal that has colours (CI's) puts a usage
+    error in a frame, and each option's name in colours of its own."""
+    return " ".join(re.sub(r"[│╭╮╰╯─]", " ", re.sub(r"\x1b\[[0-9;]*m", "", result.output)).split())
+
+
 def test_an_expired_publishing_token_stops_the_unattended_pass_before_it_sends_anything(r2, unattended, monkeypatch):
     run, calls = unattended
     r2.issue(WIDE, get=("",), put=("",), list=("",))
@@ -721,6 +798,28 @@ def test_an_expired_reading_token_stops_the_unattended_pass_and_names_the_readin
     assert [(who, answer) for who, _, name, answer in r2.requests if name == REGISTRY_KEY] == [
         ("read-id", "ExpiredToken")]
     assert ACCOUNT not in result.output
+
+
+@pytest.mark.parametrize("environment, refusal", PARTS)
+@pytest.mark.parametrize("publish", [True, False])
+def test_a_part_of_a_reading_identity_stops_the_unattended_pass_before_it_does_anything(
+        r2, unattended, monkeypatch, tmp_path, environment, refusal, publish):
+    run, calls = unattended
+    r2.issue(WIDE, get=("",), put=("",), list=("",))
+    _publisher_scope(r2)
+    _environment(monkeypatch, environment)
+    _publishing(monkeypatch, PUBLISHER)
+    r2.store(REGISTRY_KEY, _registry())
+    result = run() if publish else run("--no-publish")
+    # A usage error, as for publishing credentials that are not set: the pass did not begin.
+    assert result.exit_code == 2 and calls == [] and isinstance(result.exception, SystemExit)
+    said = said_plainly(result)
+    assert ("pay-auto reads the registry and the archives with R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, "
+            f"R2_SESSION_TOKEN: {refusal}") in said
+    assert not any(value.strip() in said for value in environment if value and value.strip())
+    # Nothing was asked of the bucket, the index included, and the journal's lock was not taken.
+    assert r2.built == [] and r2.requests == []
+    assert not (tmp_path / "journal.sqlite.lock").exists()
 
 
 LINE = {"key": f"{rc.PUBLIC_PREFIX}transfers/2026-12-05/payout-2026-12-05-execute.json", "as_of": 1.5,

@@ -85,6 +85,9 @@ def world(monkeypatch, tmp_path):
     for name, value in KEYS.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv(cli.PUBLISH_TOKEN_VARIABLE, raising=False)
+    # No reading identity is named: the pass's reads are stand-ins here.
+    for name in cli.READ_KEY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
     (tmp_path / "receipts").mkdir()
     (tmp_path / "receipts" / "earlier.json").write_text("{}")
     return calls, state, tmp_path
@@ -381,7 +384,8 @@ def test_the_publishing_identity_carries_its_own_session_token_and_never_the_rea
     calls, state, tmp_path = world
     whole = {"access_key_id": "publish-id", "secret_access_key": "publish-secret", "session_token": "publish-token"}
     monkeypatch.setenv(cli.PUBLISH_TOKEN_VARIABLE, " publish-token\n")
-    monkeypatch.setenv("R2_SESSION_TOKEN", "read-token")
+    for name, value in zip(cli.READ_KEY_VARIABLES, ("read-id", "read-secret", "read-token")):
+        monkeypatch.setenv(name, value)
     assert run(tmp_path).exit_code == 0
     assert state["index"][0][1] == {"bucket": None, **whole}
     assert calls[1][1]["publish_with"] == whole
@@ -403,6 +407,31 @@ def test_the_publishing_identity_carries_its_own_session_token_and_never_the_rea
     calls.clear()
     refused = run(tmp_path)
     assert refused.exit_code == 2 and calls == [] and cli.PUBLISH_TOKEN_VARIABLE in plain(refused.output)
+
+
+@pytest.mark.parametrize("held, missing", [
+    (("R2_SESSION_TOKEN",), "R2_SESSION_TOKEN is set without R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY"),
+    (("R2_ACCESS_KEY_ID",), "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are set together"),
+    (("R2_SECRET_ACCESS_KEY", "R2_SESSION_TOKEN"), "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are set together"),
+])
+def test_a_part_of_the_reading_identity_ends_the_pass_before_it_reads_its_index_or_runs(world, monkeypatch, held,
+                                                                                       missing):
+    calls, state, tmp_path = world
+    for name in held:
+        monkeypatch.setenv(name, "a-value-not-to-print")
+    for extra in ((), ("--no-publish",)):
+        refused = run(tmp_path, *extra)
+        said = plain(refused.output)
+        assert refused.exit_code == 2 and calls == [] and state["index"] == []
+        assert f"pay-auto reads the registry and the archives with {', '.join(cli.READ_KEY_VARIABLES)}: {missing}" in said
+        assert "a-value-not-to-print" not in said
+    # With the whole identity, or none, the pass runs.
+    for name in cli.READ_KEY_VARIABLES[:2]:
+        monkeypatch.setenv(name, "a-value-not-to-print")
+    assert run(tmp_path).exit_code == 0
+    for name in cli.READ_KEY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    assert run(tmp_path).exit_code == 0
 
 
 def test_publishing_needs_credentials_of_its_own_or_is_left_to_another_command(world, monkeypatch):

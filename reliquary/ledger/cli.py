@@ -596,6 +596,9 @@ def pay_auto_command(
     published while it stands: the pass removes its announcement, and its obligations are announced again
     once the removal is final.
 
+    The identity it reads the bucket with is the environment's, whole: a key without its secret, or a session
+    token without both, is refused before the pass does anything.
+
     A pass that publishes first reads the public index with its publishing credentials, in the bucket it
     publishes to, also when no receipt waits. Credentials the bucket refuses there (a session token that
     expired), or an index that does not read as one, end the pass before it sends anything; credentials
@@ -617,6 +620,7 @@ def pay_auto_command(
         if value is not None and (not math.isfinite(value) or value < 0):
             raise typer.BadParameter(f"{name} must be a finite alpha amount >= 0")
     credentials = _publish_credentials() if publish else None
+    _reading_identity()
     journal_path, receipts_dir = journal.expanduser(), receipts.expanduser()
     terms = PayTerms(lag_days=APPROVED_TERMS["lag_days"], pay_at_seconds=_parse_clock(APPROVED_TERMS["pay_at"]),
                      hold_seconds=APPROVED_TERMS["hold_hours"] * 3600)
@@ -719,6 +723,19 @@ def _publish_credentials() -> dict:
     token = os.environ.get(PUBLISH_TOKEN_VARIABLE, "").strip()
     return {"access_key_id": values[0], "secret_access_key": values[1],
             **({"session_token": token} if token else {})}
+
+
+def _reading_identity() -> None:
+    """The identity the pass reads the registry and the archives with is the environment's. A part of one (a
+    token without its key and its secret, a key without its secret) is said here, before the pass holds its
+    journal: no client is built with it."""
+    from reliquary.infrastructure.storage import r2_identity
+
+    try:
+        r2_identity()
+    except ValueError as exc:
+        raise typer.BadParameter(f"pay-auto reads the registry and the archives with "
+                                 f"{', '.join(READ_KEY_VARIABLES)}: {exc}") from exc
 
 
 def _publishing_refused(exc: BaseException) -> typer.Exit | None:

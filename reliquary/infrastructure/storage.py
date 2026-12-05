@@ -106,6 +106,8 @@ async def list_task_ids(*, strict: bool = False, **client_kwargs) -> list[str]:
 
 # The session token of temporary R2 credentials, beside R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY.
 SESSION_TOKEN_VARIABLE = "R2_SESSION_TOKEN"
+# The key and the secret that token goes with.
+KEY_VARIABLES = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")
 
 
 def r2_identity(access_key_id: str | None = None, secret_access_key: str | None = None,
@@ -115,29 +117,39 @@ def r2_identity(access_key_id: str | None = None, secret_access_key: str | None 
     One identity is a key, its secret and, for temporary credentials (issued for a time and for a scope: a
     prefix, a set of actions), their session token. It is handed in whole, or it is the environment's
     (``R2_ACCESS_KEY_ID``, ``R2_SECRET_ACCESS_KEY``, ``R2_SESSION_TOKEN``) whole. Nothing crosses from one
-    to the other: the environment is read only when neither a key nor a secret is handed in, and a key
-    without its secret, a secret without its key, or a token without both is refused.
+    to the other: the environment is read only when nothing is handed in.
+
+    Whichever it is, a part of an identity is refused before a client is built: a key without its secret, a
+    secret without its key, a token without both. A value that is empty or only spaces is not there. The
+    refusal names the variables, never what they hold.
 
     No token (none handed in with the pair, or the environment's variable unset or empty): the key and the
-    secret alone, as before tokens were read.
+    secret alone, as before tokens were read. An environment that names no identity at all gives an empty
+    key and an empty secret, as before: a client is still built, and the bucket refuses its requests.
 
     Nothing here tries other credentials when R2 refuses these, an expired token included: one client is
     built with one identity, and the caller's request fails with R2's answer.
     """
     token = (session_token or "").strip()
-    handed_in = bool(access_key_id) and bool(secret_access_key)
-    if (access_key_id or secret_access_key) and not handed_in:
-        raise ValueError("a key and its secret are handed in together: nothing of an identity that is handed "
-                         "in is taken from the environment")
-    if token and not handed_in:
-        raise ValueError("a session token goes with the key and the secret it was issued with: hand in all "
-                         "three, or none (the environment's)")
-    if handed_in:
-        identity = {"aws_access_key_id": access_key_id, "aws_secret_access_key": secret_access_key}
+    if access_key_id or secret_access_key or token:
+        key, secret = access_key_id or "", secret_access_key or ""
+        halved = ("a key and its secret are handed in together: nothing of an identity that is handed in is "
+                  "taken from the environment")
+        alone = ("a session token goes with the key and the secret it was issued with: hand in all three, or "
+                 "none (the environment's)")
     else:
-        identity = {"aws_access_key_id": os.getenv("R2_ACCESS_KEY_ID", ""),
-                    "aws_secret_access_key": os.getenv("R2_SECRET_ACCESS_KEY", "")}
+        key, secret = os.getenv(KEY_VARIABLES[0]) or "", os.getenv(KEY_VARIABLES[1]) or ""
         token = (os.getenv(SESSION_TOKEN_VARIABLE) or "").strip()
+        halved = (f"{KEY_VARIABLES[0]} and {KEY_VARIABLES[1]} are set together: the environment holds one "
+                  "without the other")
+        alone = (f"{SESSION_TOKEN_VARIABLE} is set without {KEY_VARIABLES[0]} and {KEY_VARIABLES[1]}: a session "
+                 "token goes with the key and the secret it was issued with")
+    has_key, has_secret = bool(key.strip()), bool(secret.strip())
+    if has_key != has_secret:
+        raise ValueError(halved)
+    if token and not has_key:
+        raise ValueError(alone)
+    identity = {"aws_access_key_id": key, "aws_secret_access_key": secret}
     if token:
         identity["aws_session_token"] = token
     return identity
