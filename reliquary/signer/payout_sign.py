@@ -55,7 +55,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import AsyncIterator, Mapping, Protocol, Sequence
 
-from reliquary.signer.backend import _extrinsic_hash
+from reliquary.signer.backend import _extrinsic_hash, _finalized_hash
 from reliquary.signer.gamma_pay import format_gamma, parse_gamma
 from reliquary.signer.journal import (
     JournalCeiling,
@@ -83,6 +83,8 @@ ERA_AHEAD_BLOCKS = 5
 PROXY_TYPE = "Transfer"
 SR25519 = 1
 READ_TIMEOUT_SECONDS = 120.0
+# A storage value as a node answers it: hex with its prefix, whole bytes. ``null`` says the item is not set.
+_STORED_HEX = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
 _PREFIX = "RELIQUARY_PAYOUT_SIGNER_"
 _SS58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{46,50}$")
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -608,22 +610,77 @@ class _ChainSession:
     async def _read(coro):
         return await asyncio.wait_for(coro, timeout=READ_TIMEOUT_SECONDS)
 
-    async def view(self) -> PayoutChainView:
-        """The finalized head and, at that block, the proxies of the collector's coldkey.
+    async def _stored(self, module: str, function: str, params: Sequence, block_hash: str):
+        """The value of storage item ``module.function`` (keyed by ``params``) at ``block_hash``,
+        decoded as the SDK's ``query`` decodes it.
 
-        A value that is not ``(definitions, deposit)`` is refused. A node's error decodes as
-        no proxy at all, which the caller refuses as well.
+        It is read with ``state_getStorage``. A node's JSON-RPC error (a state it pruned, a
+        block it does not hold, a limit it applies) raises: ``query`` would decode it as the
+        item's empty default, and the payer would read as announcing nothing, or the collector
+        as having no proxy. The value must be an explicit ``null`` or a string of hex with its
+        ``0x`` and whole bytes; anything else (a list, a number, hex without its prefix or of an
+        odd length) raises too. Only an item the node answers is not set (``null``) reads as its
+        default, as the runtime defines it.
+        """
+        from async_substrate_interface.errors import SubstrateRequestException
+
+        substrate = self._subtensor.substrate
+        try:
+            runtime = await self._read(substrate.init_runtime(block_hash=block_hash))
+            pallet = runtime.metadata.get_metadata_pallet(module)
+            item = pallet.get_storage_function(function) if pallet else None
+            if item is None:
+                raise RuntimeError(f"the runtime at the finalized head has no storage {module}.{function}")
+            key = await self._read(substrate.create_storage_key(
+                module, function, list(params), block_hash=block_hash,
+            ))
+            answer = await self._read(substrate.rpc_request("state_getStorage", [key.to_hex(), block_hash]))
+        except SubstrateRequestException as exc:
+            raise RuntimeError(
+                f"{module}.{function} could not be read at the finalized head: the node answered an "
+                f"error ({exc})"
+            ) from exc
+        if not isinstance(answer, Mapping) or "result" not in answer or "error" in answer:
+            raise RuntimeError(
+                f"{module}.{function} could not be read at the finalized head: the node answered "
+                f"{answer!r}"
+            )
+        raw, type_string = answer["result"], item.get_value_type_string()
+        if raw is not None and not (isinstance(raw, str) and _STORED_HEX.fullmatch(raw)):
+            raise RuntimeError(
+                f"{module}.{function} could not be read at the finalized head: the node answered "
+                f"{raw!r} as its value, not null or hex"
+            )
+        try:
+            if raw is None:
+                if item.value["modifier"] != "Default":
+                    return None
+                # The runtime's own default, from its metadata.
+                default = item.value_object["default"].value_object
+                data = bytes.fromhex(default[2:]) if isinstance(default, str) else bytes(default)
+            else:
+                data = bytes.fromhex(raw[2:])
+            return await self._read(substrate.decode_scale(type_string, data, runtime=runtime))
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError(
+                f"{module}.{function} at the finalized head does not decode as {type_string}"
+            ) from exc
+
+    async def view(self) -> PayoutChainView:
+        """The finalized head and, at that block, the proxies of the collector's coldkey and
+        the payer's announcements.
+
+        A value that is not ``(definitions, deposit)`` is refused, and so is a read the node
+        answers with an error: it is not taken for no proxy or for no announcement.
         """
         substrate = self._subtensor.substrate
-        head = await self._read(substrate.get_chain_finalised_head())
-        if not head:
-            raise RuntimeError("the node gave no finalized head")
+        # Anything but a block hash is refused before any read: with no hash, the reads would be
+        # made at the node's best block.
+        head = _finalized_hash(await self._read(substrate.get_chain_finalised_head()))
         number = await self._read(substrate.get_block_number(head))
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise RuntimeError("the finalized head has no block number")
-        stored = await self._read(substrate.query(
-            "Proxy", "Proxies", [self._config.collector_coldkey], block_hash=head,
-        ))
+        stored = await self._stored("Proxy", "Proxies", [self._config.collector_coldkey], head)
         value = getattr(stored, "value", stored)
         if (
             not isinstance(value, (list, tuple))
@@ -643,9 +700,7 @@ class _ChainSession:
                 "proxy_type": kind,
                 "delay": definition.get("delay"),
             })
-        stored = await self._read(substrate.query(
-            "Proxy", "Announcements", [self._config.payer], block_hash=head,
-        ))
+        stored = await self._stored("Proxy", "Announcements", [self._config.payer], head)
         value = getattr(stored, "value", stored)
         if (
             not isinstance(value, (list, tuple))

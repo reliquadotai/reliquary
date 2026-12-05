@@ -669,12 +669,24 @@ def test_the_index_says_how_many_transfers_were_paid_and_an_execution_must_read_
 
     bucket = _published(monkeypatch)
     assert asyncio.run(receipts.published_transfers()) == 0             # no index yet
-    index = {"receipts": [{"key": "a", "transfers": 2, "paid_batches": ["0x01"]}, {"key": "b", "transfers": None},
-                          {"key": "c", "burned_rao": 5, "transfers": 0}, {"key": "d", "transfers": 1}]}
+    key = (receipts.PUBLIC_PREFIX + "transfers/2026-12-05/{}.json").format
+    index = {"schema": receipts.INDEX_SCHEMA, "receipts": [
+        {"key": key("a"), "transfers": 2, "paid_batches": ["0x01"]}, {"key": key("b"), "transfers": None},
+        {"key": key("c"), "burned_rao": 5, "transfers": 0}, {"key": key("d"), "transfers": 1}]}
     bucket.objects[receipts.INDEX_KEY] = (json.dumps(index).encode(), '"1"')
     assert asyncio.run(receipts.published_transfers()) == 3
     assert asyncio.run(receipts.published_batches()) == {"0x01"}
     assert asyncio.run(cli._published_transfers(strict=True)) == 3
+    # A count that is not a whole number, zero or more, is not added up: the index does not read as one, and
+    # an execution stops on it as on an index it cannot read.
+    for transfers in (True, "2", 2.0, -1):
+        odd = {**index, "receipts": [*index["receipts"], {"key": key("e"), "transfers": transfers}]}
+        bucket.objects[receipts.INDEX_KEY] = (json.dumps(odd).encode(), '"2"')
+        for read in (receipts.published_transfers, lambda: cli._published_transfers(strict=True)):
+            with pytest.raises(receipts.NotAnIndex, match="e.json is not a whole number, zero or more"):
+                asyncio.run(read())
+        assert asyncio.run(cli._published_transfers(strict=False)) is None
+    bucket.objects[receipts.INDEX_KEY] = (json.dumps(index).encode(), '"3"')
 
     async def broken():
         raise ConnectionError("the bucket is away")

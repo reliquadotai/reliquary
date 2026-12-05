@@ -16,7 +16,11 @@ for a complete observation: the watch read the chain's head and everything it ha
 anomaly found), nothing left unread, for a named collector. That is the ``Observed`` step the heartbeat counts
 (scripts/payout_watch_heartbeat.py); an incomplete read, a refusal to run or no result never counts. With it,
 ``observed_name`` names that step with what was watched, for whoever reads the run without a token (the heartbeat,
-the payout pass's guard): ``Observed: collector <SS58> payer <SS58 or none> block <finalized head>``.
+the payout pass's guard): ``Observed: collector <SS58> payer <SS58 or none> block <finalized head>``. Beside it,
+``verdict_name`` names a second step with what that observation leaves the payout pass free to do:
+``New announcements: allowed``, or ``New announcements: blocked (<classes>)`` with the classes of what blocks it
+(``VERDICT_CLASSES``, sorted, each once). It is written only for a complete observation whose result carries a verdict
+of that form (``new_announcements``, ``reliquary.ledger.watch.Watch.verdict``): without it, the pass announces nothing.
 
 ``python scripts/payout_watch_report.py <watch.json> <exit code> <run url>``
 """
@@ -34,6 +38,13 @@ LABEL = "payout-watch"
 TITLES = {1: "ALERT", 2: "CANNOT READ", 64: "MISCONFIGURED"}
 NO_RESULT = "the run printed no result: it stopped before (an install that failed, a crash)"
 OBSERVED = "Observed"
+# The verdict step's name and the closed set of the classes that block new announcements, in their order: the
+# contract with the payout pass's guard (reliquary.ledger.watch.BLOCKING_CLASSES holds the same).
+VERDICT = "New announcements"
+VERDICT_CLASSES = ("duplicate announcement", "open cap", "receipts", "reconciliation", "unexpected proxy",
+                   "unknown announcement")
+_CLASS = "|".join(VERDICT_CLASSES)
+VERDICT_NAME = re.compile(rf"{VERDICT}: (allowed|blocked \(({_CLASS})(, ({_CLASS}))*\))")
 # An SS58 address: base58, no space or line break, so a step name and an output line stay one line.
 SS58 = re.compile(r"[1-9A-HJ-NP-Za-km-z]{46,48}")
 
@@ -102,6 +113,23 @@ def observed_name(watch: dict) -> str:
     return f"{OBSERVED}: collector {watch['collector_coldkey']} payer {payer} block {watch['head']}"
 
 
+def verdict_name(watch: dict) -> str | None:
+    """The verdict step's name for a complete observation, ``New announcements: allowed`` or ``New announcements:
+    blocked (<classes>)``; None when the observation is not complete, or its result carries no verdict of exactly that
+    form (classes known, sorted, each once): then no step is written, and the pass announces nothing."""
+    said = watch.get("new_announcements")
+    if not isinstance(said, str):
+        return None
+    name = f"{VERDICT}: {said}"
+    if not VERDICT_NAME.fullmatch(name):
+        return None
+    if said != "allowed":
+        classes = said[len("blocked ("):-1].split(", ")
+        if classes != [c for c in VERDICT_CLASSES if c in classes]:
+            return None
+    return name
+
+
 def _gh(*args: str) -> str:
     return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
 
@@ -133,6 +161,9 @@ def main(argv: list[str]) -> int:
         with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
             if complete(watch, code):
                 outputs.write(f"observed=true\nobserved_name={observed_name(watch)}\n")
+                verdict = verdict_name(watch)
+                if verdict is not None:
+                    outputs.write(f"verdict_name={verdict}\n")
             else:
                 outputs.write("observed=false\n")
     return 0

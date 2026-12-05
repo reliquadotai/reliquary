@@ -94,6 +94,42 @@ def test_a_receipt_that_contradicts_itself_is_a_problem(payer_journal, tamper, p
     assert any(problem in p for p in check_receipt(receipt)), check_receipt(receipt)
 
 
+def test_a_batch_paid_on_an_older_copy_is_judged_by_the_announcements_it_consumed(payer_journal):
+    # A batch settled on an execution read on the chain keeps its own announcement's block, and names apart the
+    # blocks of the announcements that execution consumed: an older copy may be executed before the journal's own
+    # was executable. Its payment is judged by those, each past the delay.
+    _, receipts, _ = _published(payer_journal)
+    receipt = copy.deepcopy(_paying(receipts))
+    batch = receipt["batches"][0]
+    announcement = batch["announcement"]
+    own, delay = announcement["announced_block"], announcement["delay"]
+    older = own - 50
+    batch["block_number"] = older + delay
+    assert [p for p in check_receipt(receipt) if "before its announcement's delay had passed" in p]
+    announcement["consumed_blocks"] = [older]
+    assert check_receipt(receipt) == []
+    label = f"batch {batch['batch_id']}"
+    for consumed in ([older, own], [older + 1]):
+        announcement["consumed_blocks"] = consumed
+        assert check_receipt(receipt) == [
+            f"{receipt['pass_day']}: {label}: paid at block {older + delay}, before the delay of the announcement(s) "
+            f"it consumed had passed (block(s) {', '.join(map(str, consumed))}, delay {delay})"] or \
+            any("before the delay of the announcement(s) it consumed had passed" in p for p in check_receipt(receipt))
+    announcement["consumed_blocks"] = [older]
+    announcement["delay"] = None
+    assert any("before the delay of the announcement(s) it consumed had passed (block(s) " + str(older) + ", delay None)"
+               in p for p in check_receipt(receipt)), check_receipt(receipt)
+    announcement["delay"] = delay
+    for consumed in ([], "12", [0], [True], [older, None], 5, [float(older)], {"block": older}):
+        announcement["consumed_blocks"] = consumed
+        assert any(f"the blocks of the announcements its execution consumed read {consumed!r}, not a list of one "
+                   "block or more" in p for p in check_receipt(receipt)), (consumed, check_receipt(receipt))
+    announcement["consumed_blocks"] = [older]
+    batch["state"] = po.BATCH_ANNOUNCED
+    assert any("it names the announcements an execution consumed, and is not shown paid" in p
+               for p in check_receipt(receipt)), check_receipt(receipt)
+
+
 def test_an_index_line_that_differs_from_its_receipt_is_a_problem(payer_journal):
     index, receipts, _ = _published(payer_journal)
     entry = next(e for e in index["receipts"] if e["transfers"])
