@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import re
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
@@ -6246,8 +6247,9 @@ def test_the_settle_command_reads_the_execution_that_paid_on_the_chain(tmp_path,
     base = ["settle", held["batch_id"], "--evidence", "read on the chain", "--journal", str(payer_journal.path)]
 
     def said_by(result):
-        """What the command printed, on one line, without the frame of an error."""
-        return " ".join(result.output.replace("│", " ").split())
+        """What the command printed, on one line, as plain words: a terminal that has colours (CI's) puts an
+        error in a frame, and each option's name in colours of its own."""
+        return " ".join(re.sub(r"[│╭╮╰╯─]", " ", re.sub(r"\x1b\[[0-9;]*m", "", result.output)).split())
 
     # Without the block of the execution, as landed: refused, and the command says what to give.
     refused = CliRunner().invoke(cli.ledger_app, [*base, "--landed"])
