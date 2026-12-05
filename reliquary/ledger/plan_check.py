@@ -90,14 +90,20 @@ EXECUTION = ("Proxy", "proxy_announced")
 # What an error from the bucket can carry that is not published: its endpoint names the storage account.
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
 _ENDPOINT = re.compile(r"[A-Za-z0-9.-]*\.r2\.cloudflarestorage\.com(?::\d+)?", re.IGNORECASE)
+# The variables that name a storage account: the one the archives are read in, and the one the payer's receipts
+# are published to when it is another (``cli.PUBLISH_ACCOUNT_VARIABLE``).
+ACCOUNT_VARIABLES = ("R2_ACCOUNT_ID", "RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID")
 
 
 def redact(text: str) -> str:
-    """An error's text as the watch may publish it: without the storage account (``R2_ACCOUNT_ID``), any URL or the
-    bucket's endpoint. The watch's report is a public issue, and its run's log is public."""
+    """An error's text as the watch may publish it: without a storage account (``ACCOUNT_VARIABLES``), in any
+    case, any URL or the bucket's endpoint. The watch's report is a public issue, and its run's log is public."""
     text = _ENDPOINT.sub("<endpoint>", _URL.sub("<url>", text))
-    account = os.environ.get("R2_ACCOUNT_ID") or ""
-    return text.replace(account, "<account>") if len(account) >= 6 else text
+    for name in ACCOUNT_VARIABLES:
+        account = (os.environ.get(name) or "").strip()
+        if len(account) >= 6:
+            text = re.sub(re.escape(account), "<account>", text, flags=re.IGNORECASE)
+    return text
 # Obligation ids named in one alert or note, the rest counted.
 NAMED = 5
 

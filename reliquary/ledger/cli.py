@@ -23,6 +23,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import time
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
@@ -55,6 +56,13 @@ PUBLISH_KEY_VARIABLES = ("RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID", "RELIQUARY_PA
 # Their session token, when they are temporary credentials (issued for a time, for that prefix alone). Unset or
 # empty: none. The token of the bucket's reading credentials (R2_SESSION_TOKEN) is never taken in its place.
 PUBLISH_TOKEN_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN"
+# The storage account they publish in, when it is not the one the archives are read in (R2_ACCOUNT_ID): an R2
+# account id, 32 hexadecimal characters. Unset or empty: R2_ACCOUNT_ID's, as before. It is never said: an error
+# whose text names it is said without it (``plan_check.redact``).
+PUBLISH_ACCOUNT_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID"
+# The bucket they publish to, when --bucket does not name it: the default of pay-auto's --bucket before
+# R2_BUCKET_ID (the archives'). With a publishing account of their own, --bucket or this variable must name it.
+PUBLISH_BUCKET_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_BUCKET"
 # What the bucket answers when it refuses the credentials a request was signed with: a session token that
 # expired or does not read, a key it does not know, a signature that does not match, a scope that does not
 # cover the request. Any 401 or 403 is one too, whatever its code.
@@ -580,7 +588,9 @@ def pay_auto_command(
                                       "--no-publish, reliquary ledger publish --execute runs after each pass: "
                                       "a pass stops while an earlier paid batch is not published"),
     bucket: str = typer.Option(None, "--bucket", help="the bucket receipts are published to, and where the pass "
-                                                      "reads the published index (default: R2_BUCKET_ID)"),
+                                                      f"reads the published index (default: {PUBLISH_BUCKET_VARIABLE}, "
+                                                      "else R2_BUCKET_ID; with "
+                                                      f"{PUBLISH_ACCOUNT_VARIABLE}, one of the two must name it)"),
 ) -> None:
     """The daily pass with no person: what a timer runs.
 
@@ -601,6 +611,12 @@ def pay_auto_command(
 
     The identity it reads the bucket with is the environment's, whole: a key without its secret, or a session
     token without both, is refused before the pass does anything.
+
+    The publishing credentials are sent to the storage account RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID names when it
+    is set (the receipts' bucket in another account than the archives'), and to R2_ACCOUNT_ID's otherwise. The
+    registry and the archives are always read in R2_ACCOUNT_ID's. The bucket it publishes to is --bucket, else
+    RELIQUARY_PAYOUT_PUBLISH_BUCKET, else R2_BUCKET_ID; with a publishing account set, --bucket or that variable
+    must name it, and the pass is refused before it asks anything when neither does.
 
     A pass that publishes first reads the public index with its publishing credentials, in the bucket it
     publishes to, also when no receipt waits. Credentials the bucket refuses there (a session token that
@@ -623,6 +639,7 @@ def pay_auto_command(
         if value is not None and (not math.isfinite(value) or value < 0):
             raise typer.BadParameter(f"{name} must be a finite alpha amount >= 0")
     credentials = _publish_credentials() if publish else None
+    bucket = _publish_bucket(bucket, credentials)
     _reading_identity()
     journal_path, receipts_dir = journal.expanduser(), receipts.expanduser()
     terms = PayTerms(lag_days=APPROVED_TERMS["lag_days"], pay_at_seconds=_parse_clock(APPROVED_TERMS["pay_at"]),
@@ -656,6 +673,7 @@ def pay_auto_command(
         except Exception as exc:
             refused = credentials_refused(exc)
             if refused is None:
+                _raise_unnamed(exc)
                 raise
         finally:
             # Whatever the pass wrote, also a receipt marked incomplete by an error, is published now. What is
@@ -669,7 +687,8 @@ def pay_auto_command(
         # with the publishing ones: the operation says which request was refused.
         typer.echo(f"pay-auto: the bucket refused the credentials a request of the pass was signed with ({refused}). "
                    f"The registry and the archives are read with {', '.join(READ_KEY_VARIABLES)}; the index with "
-                   f"{', '.join((*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE))}. Temporary credentials "
+                   f"{', '.join((*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE))}{_publish_account_said()}. "
+                   "Temporary credentials "
                    "expire: issue new ones, of the same scope, and run the pass again. No other credentials "
                    "were tried", err=True)
         raise typer.Exit(code=1)
@@ -727,8 +746,58 @@ def _publish_credentials() -> dict:
                                  f"{PUBLISH_TOKEN_VARIABLE} too when they are temporary credentials), or pass "
                                  "--no-publish")
     token = os.environ.get(PUBLISH_TOKEN_VARIABLE, "").strip()
+    account = os.environ.get(PUBLISH_ACCOUNT_VARIABLE, "").strip()
+    if account and not re.fullmatch(r"[0-9a-fA-F]{32}", account):
+        raise typer.BadParameter(f"{PUBLISH_ACCOUNT_VARIABLE} names the storage account the receipts are published "
+                                 "to: an R2 account id, 32 hexadecimal characters, or unset for R2_ACCOUNT_ID's")
+    if account and os.environ.get("R2_ENDPOINT_URL", "").strip():
+        # The client's endpoint would replace the account's, and the receipts would go to another account.
+        raise typer.BadParameter(f"R2_ENDPOINT_URL names one endpoint for every request, and {PUBLISH_ACCOUNT_VARIABLE} "
+                                 "another account for the receipts: unset R2_ENDPOINT_URL, or "
+                                 f"{PUBLISH_ACCOUNT_VARIABLE} to publish where R2_ENDPOINT_URL points")
     return {"access_key_id": values[0], "secret_access_key": values[1],
-            **({"session_token": token} if token else {})}
+            **({"session_token": token} if token else {}), **({"account_id": account} if account else {})}
+
+
+def _publish_bucket(given: str | None, credentials: Mapping | None) -> str | None:
+    """The bucket the pass publishes to and reads the published index in: ``--bucket``, else
+    ``PUBLISH_BUCKET_VARIABLE``; None when neither names one (R2_BUCKET_ID's, as before). Publishing in an account
+    of its own (``PUBLISH_ACCOUNT_VARIABLE``), one of them must name it: R2_BUCKET_ID names the archives' bucket,
+    in R2_ACCOUNT_ID's account, and is never taken for it. Said before anything is asked, by the variables'
+    names, never their values."""
+    named = (given or "").strip() or os.environ.get(PUBLISH_BUCKET_VARIABLE, "").strip()
+    if named:
+        return named
+    if credentials is not None and credentials.get("account_id"):
+        raise typer.BadParameter(f"{PUBLISH_ACCOUNT_VARIABLE} sends the publishing credentials to a storage account "
+                                 "of their own: name the receipts' bucket there, with --bucket or "
+                                 f"{PUBLISH_BUCKET_VARIABLE}. R2_BUCKET_ID names the archives' bucket, in "
+                                 "R2_ACCOUNT_ID's account, and is not taken for it")
+    return None
+
+
+def _publish_account_said() -> str:
+    """Where the publishing credentials were sent, by the variable that names it: never the account itself."""
+    if os.environ.get(PUBLISH_ACCOUNT_VARIABLE, "").strip():
+        return f", in the storage account {PUBLISH_ACCOUNT_VARIABLE} names"
+    return ""
+
+
+def _raise_unnamed(exc: BaseException) -> None:
+    """Raise ``exc`` again without the storage account the receipts are published to, when its text names it
+    (an endpoint's address names its account): its type and its text, masked as ``plan_check.redact`` masks
+    what the watch publishes, and not the error it was raised from. Nothing when the text does not name it."""
+    account = os.environ.get(PUBLISH_ACCOUNT_VARIABLE, "").strip()
+    text = str(exc)
+    if not account or account.lower() not in text.lower():
+        return
+    from reliquary.ledger.plan_check import redact
+
+    raise PublishingError(f"{type(exc).__name__}: {redact(text)}") from None
+
+
+class PublishingError(RuntimeError):
+    """An error of a request the pass made with its publishing credentials, said without their account."""
 
 
 def _reading_identity() -> None:
@@ -751,7 +820,10 @@ def _publishing_refused(exc: BaseException) -> typer.Exit | None:
     if refused is None:
         return None
     typer.echo(f"pay-auto: the bucket refused the publishing credentials ({refused}): "
-               f"{', '.join((*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE))}. Temporary credentials expire: "
+               f"{', '.join((*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE))}."
+               + (f" They were sent to the storage account {PUBLISH_ACCOUNT_VARIABLE} names." if _publish_account_said()
+                  else "")
+               + " Temporary credentials expire: "
                "issue new ones, for the public index and the transfers' receipts alone, and run the pass again. "
                "No other credentials were tried, the bucket's reading ones included", err=True)
     return typer.Exit(code=1)
@@ -776,6 +848,7 @@ def _publishing_answers(bucket: str | None, credentials: dict) -> None:
     except Exception as exc:
         stop = _publishing_refused(exc)
         if stop is None:
+            _raise_unnamed(exc)
             raise
         raise stop from exc
 
@@ -794,6 +867,7 @@ def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, 
     except Exception as exc:
         stop = _publishing_refused(exc)
         if stop is None:
+            _raise_unnamed(exc)
             raise
         raise stop from exc
     for result in results if say_left else ():
