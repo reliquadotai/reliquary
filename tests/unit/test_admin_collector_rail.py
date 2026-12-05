@@ -239,3 +239,18 @@ def test_replay_answers_the_stored_rail(admin, pins, rates, fleet, monkeypatch):
     assert replay.json()["created"] is False
     assert payout_rail(admin.registry["entries"]["order-eval-p1"].params) == "native"
     assert "payout_rail" not in replay.json()
+
+
+def test_without_the_fleet_variable_a_no_rail_order_never_reads_the_registry_for_its_rail(
+        admin, pins, rates, monkeypatch):  # noqa: F811
+    from reliquary.infrastructure import task_registry_store as store
+
+    monkeypatch.delenv(service.COLLECTOR_RAIL_ENV, raising=False)
+
+    async def unreadable(**_):
+        raise AssertionError("the registry was read")
+
+    monkeypatch.setattr(store, "read_registry", unreadable)
+    # Refused for its body before anything reads the bucket.
+    refused = admin("POST", JOBS, _order(job_id="order-7", max_price_usd_per_mtoken=CEILING))
+    assert refused.status_code == 422, refused.text

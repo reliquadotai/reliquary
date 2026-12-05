@@ -748,10 +748,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     async def resolve_rail(body: CreateJob) -> Literal["collector"] | None:
         """The rail a job is asked on. A job already declared, asked with no rail, answers with its stored task's,
-        whatever the environment says now: a replay never moves."""
+        whatever the environment says now: a replay never moves. Looked up only where the collector rail is
+        declared: elsewhere no order is on it, and the registry is not read."""
         from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail
 
-        if body.payout_rail is None:
+        if body.payout_rail is None and declares_collector_rail():
             for entry in await entries_naming(body.job_id):
                 if entry.task_id == (body.task_id or body.job_id):
                     return "collector" if payout_rail(entry.params) == PAYOUT_RAIL_COLLECTOR else None
