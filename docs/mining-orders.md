@@ -146,7 +146,8 @@ On an order with `"pricing": "auction"`:
   same price. An offer under your real cost only wins you work at moments that pay less than that cost, so
   offer your real cost.
 - **Keep your word.** A lease you take and do not deliver is charged against your next payouts, and halves your
-  capacity for an hour.
+  capacity for an hour. On an order paid at J+2 (the collector rail) the charge is taken from pay not yet sent
+  ([Debts at the end of an order](#debts-at-the-end-of-an-order)).
 - **Late is still paid.** A lease past its time reopens its slot to others, but you may still deliver it for one
   more lease time: while nobody else has taken the slot, it is accepted at its price and not charged. It is
   charged only once another miner takes the slot or that time runs out.
@@ -222,6 +223,10 @@ starts, in a short sealed auction; the miners it picks keep their price and thei
   plus a lapse penalty per lapsed lease, and all your committed volume left counts as not delivered in `r`.
 - Leases last `max(300 s, 2 x your median delivery)` (15 min until you have 8 deliveries), not an hour.
 - Your delivered work stays paid, minus the debt; debts are taken from your next accruals.
+- **The first exit of the week is free.** Per coldkey, the first exit claim (an announced exit or a
+  disappearance) in a rolling 7 days whose debt is above zero owes nothing, on a contract order. It does not apply
+  to RL tasks. It still counts in `r`, and lapse penalties are not waived. Every later exit in those 7 days owes
+  its debt in full.
 
 **Our outages never count.** A validator restart, a validator fault, a trainer down: no lapse penalty, no
 reliability loss, no disappearance. A window interrupted by our restart reopens for its full length.
@@ -282,12 +287,11 @@ reliquary mine-async --validator-url URL --validator-hotkey V --environments mat
 
 Each posts the exit once, withdraws the standing offer on the market and prints the validator's answer.
 
-### Debts in the period archives
+### Debts at the end of an order
 
 A task priced by contract lists two debt sections in each period archive (orders:
 `reliquary/corpus-periods/...`; RL: `reliquary/rl-async-period/v1`). The J+2 report displays archive deductions
-and dated balances separately. The J+2 payer holds collector-rail contract obligations under
-`contract_debt_unreconciled` until retained balances and recovery can be verified.
+and dated balances separately.
 
 - `debts_by_coldkey` records lease debits before the settlement cap. The report sums the recorded debits
   once per archive. A cap can reduce a debit's effect on pay. Rows contain `alpha`, or `share` with unit
@@ -299,6 +303,21 @@ and dated balances separately. The J+2 payer holds collector-rail contract oblig
   even when their balance could not be read.
 
 Auction-priced tasks list neither section.
+
+**The closing document.** When a contract order ends, its order control writes once a closing document at
+`reliquary/corpus-closings/<task>.json`. It lists each hotkey's residual debt, as a pool share: the debt not yet
+taken from that order's later submissions. Its time is the time of the object in the bucket.
+
+**What J+2 takes.** On an order paid at J+2 (the collector rail), the ledger takes a hotkey's residual debt from
+that same hotkey's obligations on the same order which were not yet announceable when the closing was written
+(due more than 90,000 s after it), oldest first. It takes at most half of what the hotkey earned on that order in
+the archives written by the closing time. It never takes from another order. What is taken is never transferred:
+it stays on the collector and is burned with the surplus. A receipt lists each obligation with `gross_rao` (what
+it earned) and `offset_rao` (what was taken from it).
+
+Contract orders are not held by the payer for their debts. The receipt and `reliquary ledger report` list, for
+information only, `contract_closing_late` (retired contract orders with no closing yet) and
+`contract_closing_unreadable` (closings that cannot be parsed, treated as no closing). Neither holds a payment.
 
 ## Base task
 

@@ -100,6 +100,7 @@ Publish receipts after each execution.
 Before the first collector-rail order:
 
 - every validator with a permit runs the weight setter that gives collector-rail work no weight (`jobs create --payout-rail collector` asks for `--fleet-skips-collector-rail`): otherwise the order is paid twice;
+- to put new priced eval and generation orders on the rail by default, set `RELIQUARY_ADMIN_DEFAULT_PAYOUT_RAIL=collector` together with `RELIQUARY_ADMIN_FLEET_SKIPS_COLLECTOR_RAIL=1`. It applies to an order that is not base and names a price ceiling; a retried job keeps its stored rail. With `RELIQUARY_ORDER_PRICING=contract`, only orders on the collector rail are priced by contract; any other order is priced by auction;
 - the payer was not rehearsed on a testnet before its first real pass. What stands in for it, on the main chain:
   - a dry run (`pay` without `--execute`) read by a person before the first real pass, and a first order small enough that one day of it is an amount that may be lost;
   - the ceilings at that first day's amount: the signing service's (`MAX_PER_DAY`, `MAX_PER_BATCH`) and, for a pass with no person, its own;
@@ -114,7 +115,8 @@ Before the first collector-rail order:
    ```
    reliquary ledger pay --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> [--payer <payer>]
    ```
-   It prints the pass's total in rao and its plan digest, what is due, and what waits (under the floor, unfunded, ownerless) or is held for a person (a rate not frozen, an amount changed since first sent, the subnet owner's coldkey, a coldkey the chain refused three times, a contract order whose debts are not reconciled).
+   It prints the pass's total in rao and its plan digest, what is due, and what waits (under the floor, unfunded, ownerless) or is held for a person (a rate not frozen, an amount changed since first sent, the subnet owner's coldkey, a coldkey the chain refused three times).
+   A contract order is not held for its debts. The receipt and `ledger report` also list, for information only, `contract_closing_late` (retired contract orders with no closing document yet) and `contract_closing_unreadable` (closings that cannot be parsed, treated as no closing).
 2. On the owner's go, the same command with `--execute --confirm-rao <total> --confirm-plan <digest> --wallet-name <wallet of the account that signs>`.
 3. Then `reliquary ledger publish --execute`: a pass stops while a paid batch of an earlier one is not in the public index. It reads the chain's finalized head first (`--network`), and holds a receipt whose transfers would let anyone execute an announcement nobody could read in time (see "It executes only what was published in time").
 
