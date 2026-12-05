@@ -354,6 +354,11 @@ class PayoutError(RuntimeError):
     """The pass cannot go on safely; nothing more is sent."""
 
 
+class JournalBusy(PayoutError):
+    """Another process holds the journal's lock: this one opened nothing, and wrote nothing. Only that: a lock
+    the system could not take for another reason (``ENOLCK``, say) is that error, a failure."""
+
+
 class ChainReadError(PayoutError):
     """A chain read that cannot be right (a node's error decodes as the storage's
     empty default, a block that cannot be fetched): nothing is settled on it."""
@@ -640,20 +645,36 @@ class Journal:
             _migrate(self.db)
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = open(f"{self.path}.lock", "a+")
+        lock = open(f"{self.path}.lock", "a+")
         try:
-            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            self._lock.close()
-            raise PayoutError(f"another payer holds {self.path}") from exc
-        self.db = sqlite3.connect(self.path, isolation_level=None)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
-        # On macOS fsync() leaves writes in the drive's cache; F_FULLFSYNC does not. A batch's hash must be
-        # on disk before the batch is sent.
-        self.db.execute("PRAGMA fullfsync=ON")
-        self.db.execute("PRAGMA checkpoint_fullfsync=ON")
-        _migrate(self.db)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            # EWOULDBLOCK: another process holds it. Any other error is raised as it is.
+            lock.close()
+            raise JournalBusy(f"another payer holds {self.path}") from exc
+        except BaseException:
+            lock.close()
+            raise
+        db = None
+        try:
+            db = sqlite3.connect(self.path, isolation_level=None)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+            # On macOS fsync() leaves writes in the drive's cache; F_FULLFSYNC does not. A batch's hash must be
+            # on disk before the batch is sent.
+            db.execute("PRAGMA fullfsync=ON")
+            db.execute("PRAGMA checkpoint_fullfsync=ON")
+            _migrate(db)
+        except BaseException:
+            # Released before the error goes up: an exception kept referenced must not keep the lock held.
+            try:
+                if db is not None:
+                    db.close()
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                lock.close()
+            raise
+        self.db, self._lock = db, lock
 
     def snapshot(self) -> Journal:
         """A read-only copy in memory: what a dry run works on."""
@@ -3576,6 +3597,7 @@ __all__ = [
     "ChainReadError",
     "Inclusion",
     "Journal",
+    "JournalBusy",
     "KIND_BURN",
     "KIND_TRANSFERS",
     "MAX_ATTEMPTS",
