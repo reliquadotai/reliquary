@@ -1,4 +1,5 @@
-"""The daily pass with no person: one at a time, confirmed by its ceiling, published before and after."""
+"""The daily pass with no person: one at a time, confirmed by its ceiling, published before and after, and
+not run at all when the bucket refuses its publishing credentials."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from botocore.exceptions import ClientError
 from typer.testing import CliRunner
 
 from reliquary.ledger import cli
@@ -44,7 +46,22 @@ def receipt(**changes) -> dict:
 def world(monkeypatch, tmp_path):
     """What ``pay-auto`` calls, recorded in order: the pass, and each publication with its credentials."""
     calls: list = []
-    state = {"receipt": receipt(), "error": None, "written": [1, 0], "held": [[], []], "views": []}
+    state = {"receipt": receipt(), "error": None, "written": [1, 0], "held": [[], []], "views": [],
+             # Each read of the public index before a pass: (what had been called by then, how it was read).
+             "index": [], "index_error": None, "publish_error": [],
+             # What the bucket's index object holds (a document, or its bytes as they are), the kinds each
+             # publication was told to publish, and the receipts of another kind it then left.
+             "index_doc": {"receipts": []}, "kinds": [], "left": []}
+
+    async def read_index(**kwargs):
+        """The bucket's read: an error of its own, or the object's bytes read as the index is."""
+        from reliquary.ledger.receipts import sound_index
+
+        state["index"].append(([name for name, _ in calls], kwargs))
+        if state["index_error"] is not None:
+            raise state["index_error"]
+        held = state["index_doc"]
+        return sound_index(held if isinstance(held, bytes) else json.dumps(held).encode())
 
     async def collect_payout(**kwargs):
         calls.append(("pass", kwargs))
@@ -52,21 +69,31 @@ def world(monkeypatch, tmp_path):
             raise state["error"]
         return state["receipt"], tmp_path / "receipts" / "pass.json"
 
-    async def publish(paths, *, execute=False, bucket=None, view=None, **credentials):
+    async def publish(paths, *, execute=False, bucket=None, view=None, kinds=None, **credentials):
         calls.append(("publish", {"paths": [Path(p).name for p in paths], "execute": execute, "bucket": bucket,
                                   **credentials}))
         state["views"].append(view)
+        state["kinds"].append(kinds)
+        error = state["publish_error"].pop(0) if state["publish_error"] else None
+        if error is not None:
+            raise error
         written = state["written"].pop(0) if state["written"] else 0
         held = state["held"].pop(0) if state["held"] else []
         return ([{"action": "written", "path": "x"}] * written + [{"action": "already_published", "path": "y"}]
-                + [{"action": "held", "path": f"/somewhere/{name}", "detail": "it still stands"} for name in held])
+                + [{"action": "held", "path": f"/somewhere/{name}", "detail": "it still stands"} for name in held]
+                + [{"action": "left", "path": f"/somewhere/{name}", "kind": "burns"} for name in state["left"]])
 
     monkeypatch.setattr(cli, "collect_payout", collect_payout)
     # The chain a publication reads first: named by the network the pass reads.
     monkeypatch.setattr(cli, "_standing_view", lambda network: ("the chain", network))
     monkeypatch.setattr("reliquary.ledger.receipts.publish", publish)
+    monkeypatch.setattr("reliquary.ledger.receipts.read_index", read_index)
     for name, value in KEYS.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.delenv(cli.PUBLISH_TOKEN_VARIABLE, raising=False)
+    # No reading identity is named: the pass's reads are stand-ins here.
+    for name in cli.READ_KEY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
     (tmp_path / "receipts").mkdir()
     (tmp_path / "receipts" / "earlier.json").write_text("{}")
     return calls, state, tmp_path
@@ -304,7 +331,7 @@ def test_the_journal_stays_locked_while_the_command_publishes_what_its_pass_wrot
     seen, path, tmp_path = real_journal
     publications: list = []
 
-    def publish_receipts(receipts, bucket, credentials, *, network):
+    def publish_receipts(receipts, bucket, credentials, *, network, say_left=False):
         try:
             po.Journal(path).close()
             publications.append("opened")
@@ -312,7 +339,8 @@ def test_the_journal_stays_locked_while_the_command_publishes_what_its_pass_wrot
             publications.append(str(exc))
         return 0, []
 
-    monkeypatch.setattr(cli, "_publish_credentials", lambda: {"access_key_id": "id"})
+    monkeypatch.setattr(cli, "_publish_credentials", lambda: {"access_key_id": "id", "secret_access_key": "secret"})
+    monkeypatch.setattr(cli, "_publishing_answers", lambda bucket, credentials: None)
     monkeypatch.setattr(cli, "_publish_receipts", publish_receipts)
     result = run(tmp_path)
     assert result.exit_code == 0, (result.output, result.exception)
@@ -437,6 +465,208 @@ def test_the_lock_is_released_when_the_pass_fails(world):
     assert run(tmp_path).exit_code == 0
 
 
+def refusal(code="ExpiredToken", status=400, operation="GetObject") -> ClientError:
+    return ClientError({"Error": {"Code": code, "Message": "the account is named here"},
+                        "ResponseMetadata": {"HTTPStatusCode": status}}, operation)
+
+
+PUBLISHING_REFUSED = ("pay-auto: the bucket refused the publishing credentials ({}): "
+                      "RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID, RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY, "
+                      "RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN. Temporary credentials expire: issue new ones, for "
+                      "the public index and the transfers' receipts alone, and run the pass again. No other "
+                      "credentials were tried, "
+                      "the bucket's reading ones included")
+
+
+def test_the_index_is_read_with_the_publishing_credentials_before_anything_is_published_or_sent(world):
+    calls, state, tmp_path = world
+    assert run(tmp_path, "--bucket", "payouts-public").exit_code == 0
+    assert state["index"] == [([], {"bucket": "payouts-public", "access_key_id": "publish-id",
+                                    "secret_access_key": "publish-secret"})]
+    # A pass that does not publish does not read it here: the pass itself reads what it needs.
+    state["index"].clear()
+    assert run(tmp_path, "--no-publish").exit_code == 0 and state["index"] == []
+    # A pass that found the journal held did nothing, this read included.
+    with open(tmp_path / "journal.sqlite.lock", "a+") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert run(tmp_path).exit_code == cli.EXIT_BUSY and state["index"] == []
+
+
+@pytest.mark.parametrize("answer, said", [
+    (refusal(), "ExpiredToken, HTTP 400, on GetObject"),
+    (refusal("AccessDenied", 403), "AccessDenied, HTTP 403, on GetObject"),
+    (refusal("", 401), "no code, HTTP 401, on GetObject")])
+def test_a_pass_whose_publishing_credentials_the_bucket_refuses_sends_and_publishes_nothing(world, answer, said):
+    calls, state, tmp_path = world
+    state["index_error"] = answer
+    result = run(tmp_path)
+    assert result.exit_code == 1 and calls == [] and len(state["index"]) == 1
+    # The pass ends on its own exit, not on the bucket's error, whose text can name the account.
+    assert isinstance(result.exception, SystemExit)
+    assert PUBLISHING_REFUSED.format(said) in plain(result.output)
+    assert "the account is named here" not in result.output
+    # The journal's lock is released: the next pass, with credentials the bucket takes, runs.
+    state["index_error"] = None
+    assert run(tmp_path).exit_code == 0 and [name for name, _ in calls] == ["publish", "pass", "publish"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("the bucket went away"), refusal("InternalError", 500),
+                                   refusal("SlowDown", 503)])
+def test_an_index_that_cannot_be_read_before_the_pass_stops_it_as_the_error_it_is(world, error):
+    calls, state, tmp_path = world
+    state["index_error"] = error
+    result = run(tmp_path)
+    assert result.exit_code == 1 and result.exception is error and calls == []
+    assert "refused" not in result.output
+
+
+UNREAD_JSON = "it is JSON that is not read here: a whole number too long, or values nested too deep"
+NOT_AN_INDEX = ("pay-auto: reliquary/public/payouts/index.json in the bucket the pass publishes to does not read "
+                "as the index of published receipts: {}. Nothing was announced, executed or published. A person "
+                "reads that object before the pass runs again")
+
+
+@pytest.mark.parametrize("document, problem", [
+    ([], "it is not a JSON object (list)"),
+    ({"schema": "another/v1", "receipts": []}, "its schema is 'another/v1', not 'reliquary/payout-receipt-index/v1'"),
+    ({"schema": "reliquary/payout-receipt-index/v1", "receipts": [{"key": "elsewhere/x.json"}]},
+     "its line 0 names no receipt under reliquary/public/payouts/ ('elsewhere/x.json')"),
+    (b"<html>not found</html>", "it is not JSON"),
+    (b"\xff\xfe index", "it is not JSON"),
+    # Numbers Python's JSON does not read: a whole number of more digits than it converts.
+    (b'{"receipts": [], "schema": ' + b"9" * 5000 + b"}", UNREAD_JSON),
+    (b"[" * 100_000, UNREAD_JSON),
+])
+def test_an_index_that_does_not_read_as_one_stops_the_pass_before_it_publishes_or_sends_anything(world, document,
+                                                                                               problem):
+    calls, state, tmp_path = world
+    state["index_doc"] = document
+    result = run(tmp_path)
+    assert result.exit_code == 1 and calls == [] and len(state["index"]) == 1
+    assert isinstance(result.exception, SystemExit)
+    assert NOT_AN_INDEX.format(problem) in plain(result.output) and "pay-auto {" not in result.output
+    # The journal's lock is released, and an index that reads as one lets the next pass run.
+    state["index_error"], state["index_doc"] = None, {"schema": "reliquary/payout-receipt-index/v1", "receipts": [
+        {"key": "reliquary/public/payouts/transfers/2026-12-05/payout.json", "as_of": 1.0}]}
+    assert run(tmp_path).exit_code == 0 and [name for name, _ in calls] == ["publish", "pass", "publish"]
+
+
+def test_the_pass_publishes_the_transfers_receipts_alone_and_names_once_what_it_left(world):
+    calls, state, tmp_path = world
+    state["left"] = ["surplus-2026-12-05-execute.json"]
+    result = run(tmp_path)
+    assert result.exit_code == 0, result.output
+    # Both publications, before the pass and after it, are told the one kind the pass's credentials hold.
+    assert cli.PASS_PUBLISHES == ("transfers",) and state["kinds"] == [("transfers",), ("transfers",)]
+    said = plain(result.output)
+    assert said.count("pay-auto: surplus-2026-12-05-execute.json is a receipt under burns/, which the pass does "
+                      "not publish: publish it with `reliquary ledger publish --execute` and credentials that hold "
+                      "that folder") == 1
+    # What was left is neither published nor held.
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["published"] == 1 and summary["held_receipts"] == []
+    # With nothing left, nothing is said of it.
+    state["left"], state["written"] = [], [1, 0]
+    assert "does not publish" not in plain(run(tmp_path).output)
+
+
+def test_a_refusal_while_publishing_is_said_whether_before_the_pass_or_after_it(world):
+    calls, state, tmp_path = world
+    # Before the pass: what an earlier one wrote is not published, and the pass does not run.
+    state["publish_error"] = [refusal("ExpiredToken", 400, "PutObject")]
+    result = run(tmp_path)
+    assert result.exit_code == 1 and [name for name, _ in calls] == ["publish"]
+    assert isinstance(result.exception, SystemExit)
+    assert PUBLISHING_REFUSED.format("ExpiredToken, HTTP 400, on PutObject") in plain(result.output)
+    # After it (the token expired while the pass ran): the pass ran, and no summary line follows.
+    calls.clear()
+    state["publish_error"] = [None, refusal("ExpiredToken", 400, "PutObject")]
+    result = run(tmp_path)
+    assert result.exit_code == 1 and [name for name, _ in calls] == ["publish", "pass", "publish"]
+    assert isinstance(result.exception, SystemExit)
+    assert PUBLISHING_REFUSED.format("ExpiredToken, HTTP 400, on PutObject") in plain(result.output)
+    assert "pay-auto {" not in result.output
+    # Anything else a publication raises is raised as it is.
+    calls.clear()
+    state["publish_error"] = [refusal("InternalError", 500, "PutObject")]
+    result = run(tmp_path)
+    assert result.exit_code == 1 and isinstance(result.exception, ClientError) and "refused" not in result.output
+
+
+def test_a_refusal_inside_the_pass_names_both_identities_after_publishing_what_the_pass_wrote(world):
+    calls, state, tmp_path = world
+    state["error"] = refusal("ExpiredToken", 400, "ListObjectsV2")
+    result = run(tmp_path)
+    assert result.exit_code == 1 and [name for name, _ in calls] == ["publish", "pass", "publish"]
+    assert isinstance(result.exception, SystemExit)
+    said = plain(result.output)
+    assert ("pay-auto: the bucket refused the credentials a request of the pass was signed with (ExpiredToken, "
+            "HTTP 400, on ListObjectsV2). The registry and the archives are read with R2_ACCESS_KEY_ID, "
+            "R2_SECRET_ACCESS_KEY, R2_SESSION_TOKEN; the index with RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID, "
+            "RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY, RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN. Temporary "
+            "credentials expire: issue new ones, of the same scope, and run the pass again. No other credentials "
+            "were tried") in said
+    assert "pay-auto {" not in result.output and "the account is named here" not in result.output
+    # A bucket error that is not a refusal is the error it was.
+    state["error"] = refusal("InternalError", 500, "ListObjectsV2")
+    result = run(tmp_path)
+    assert result.exit_code == 1 and result.exception is state["error"] and "refused" not in result.output
+
+
+def test_the_publishing_identity_carries_its_own_session_token_and_never_the_reading_one(world, monkeypatch):
+    calls, state, tmp_path = world
+    whole = {"access_key_id": "publish-id", "secret_access_key": "publish-secret", "session_token": "publish-token"}
+    monkeypatch.setenv(cli.PUBLISH_TOKEN_VARIABLE, " publish-token\n")
+    for name, value in zip(cli.READ_KEY_VARIABLES, ("read-id", "read-secret", "read-token")):
+        monkeypatch.setenv(name, value)
+    assert run(tmp_path).exit_code == 0
+    assert state["index"][0][1] == {"bucket": None, **whole}
+    assert calls[1][1]["publish_with"] == whole
+    assert [{k: v for k, v in call.items() if k in whole} for name, call in calls if name == "publish"] == [whole] * 2
+    # Without its own variable, or with an empty one, it has none: the reading identity's is not taken.
+    for empty in (None, "", "  "):
+        calls.clear()
+        state["index"].clear()
+        if empty is None:
+            monkeypatch.delenv(cli.PUBLISH_TOKEN_VARIABLE)
+        else:
+            monkeypatch.setenv(cli.PUBLISH_TOKEN_VARIABLE, empty)
+        assert run(tmp_path).exit_code == 0
+        assert "session_token" not in state["index"][0][1] and "session_token" not in calls[1][1]["publish_with"]
+        assert all("session_token" not in call for name, call in calls if name == "publish")
+    # A token alone is not an identity: the key and the secret are still required.
+    monkeypatch.setenv(cli.PUBLISH_TOKEN_VARIABLE, "publish-token")
+    monkeypatch.delenv(cli.PUBLISH_KEY_VARIABLES[0])
+    calls.clear()
+    refused = run(tmp_path)
+    assert refused.exit_code == 2 and calls == [] and cli.PUBLISH_TOKEN_VARIABLE in plain(refused.output)
+
+
+@pytest.mark.parametrize("held, missing", [
+    (("R2_SESSION_TOKEN",), "R2_SESSION_TOKEN is set without R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY"),
+    (("R2_ACCESS_KEY_ID",), "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are set together"),
+    (("R2_SECRET_ACCESS_KEY", "R2_SESSION_TOKEN"), "R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY are set together"),
+])
+def test_a_part_of_the_reading_identity_ends_the_pass_before_it_reads_its_index_or_runs(world, monkeypatch, held,
+                                                                                       missing):
+    calls, state, tmp_path = world
+    for name in held:
+        monkeypatch.setenv(name, "a-value-not-to-print")
+    for extra in ((), ("--no-publish",)):
+        refused = run(tmp_path, *extra)
+        said = plain(refused.output)
+        assert refused.exit_code == 2 and calls == [] and state["index"] == []
+        assert f"pay-auto reads the registry and the archives with {', '.join(cli.READ_KEY_VARIABLES)}: {missing}" in said
+        assert "a-value-not-to-print" not in said
+    # With the whole identity, or none, the pass runs.
+    for name in cli.READ_KEY_VARIABLES[:2]:
+        monkeypatch.setenv(name, "a-value-not-to-print")
+    assert run(tmp_path).exit_code == 0
+    for name in cli.READ_KEY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    assert run(tmp_path).exit_code == 0
+
+
 def test_publishing_needs_credentials_of_its_own_or_is_left_to_another_command(world, monkeypatch):
     calls, _, tmp_path = world
     monkeypatch.delenv(cli.PUBLISH_KEY_VARIABLES[1])
@@ -556,14 +786,17 @@ def test_a_publication_reads_the_chain_for_the_payer_and_the_collector_its_recei
 
 
 def test_the_receipts_of_a_folder_are_published_with_the_chain_read_first_and_the_held_ones_named(monkeypatch,
-                                                                                                 tmp_path):
+                                                                                                 tmp_path, capsys):
     asked: list = []
+    kinds_asked: list = []
 
-    async def publish(paths, *, execute=False, bucket=None, view=None, **credentials):
+    async def publish(paths, *, execute=False, bucket=None, view=None, kinds=None, **credentials):
         asked.append(([Path(p).name for p in paths], execute, bucket, view, credentials))
+        kinds_asked.append(kinds)
         return [{"action": "written", "path": str(tmp_path / "a.json")},
                 {"action": "held", "path": str(tmp_path / "c.json"), "detail": "it stands"},
                 {"action": "already_published", "path": str(tmp_path / "b.json")},
+                {"action": "left", "path": str(tmp_path / "e.json"), "kind": "burns"},
                 {"action": "held", "path": str(tmp_path / "b2.json"), "detail": "it stands"},
                 {"action": "written", "path": str(tmp_path / "d.json")}]
 
@@ -574,6 +807,13 @@ def test_the_receipts_of_a_folder_are_published_with_the_chain_read_first_and_th
     assert cli._publish_receipts(tmp_path, "payouts-public", {"access_key_id": "id"}, network="archive") == (
         2, ["b2.json", "c.json"])
     assert asked == [(["a.json", "b.json"], True, "payouts-public", ("the chain", "archive"), {"access_key_id": "id"})]
+    # It is told the one kind the pass publishes; what it leaves is neither written nor held, and is named
+    # only when asked.
+    assert kinds_asked == [cli.PASS_PUBLISHES]
+    assert "e.json" not in capsys.readouterr().err
+    assert cli._publish_receipts(tmp_path, "payouts-public", {"access_key_id": "id"}, network="archive",
+                                 say_left=True) == (2, ["b2.json", "c.json"])
+    assert capsys.readouterr().err.count("pay-auto: e.json is a receipt under burns/, which the pass does not") == 1
 
 
 def test_the_timers_second_pass_runs_while_the_firsts_announcements_can_still_be_listed_in_time():

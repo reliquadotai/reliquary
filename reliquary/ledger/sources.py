@@ -94,7 +94,8 @@ def selected(task: str, work: int, entry: int, *, work_from: int, work_to: int |
 
 
 class BucketArchives:
-    """The period archives in the bucket, read-only."""
+    """The period archives in the bucket, read-only. The storage client's arguments it is given (an
+    identity handed in, a bucket) are used for the listing and for each archive read alike."""
 
     def __init__(self, *, concurrency: int = ARCHIVE_READ_CONCURRENCY, **client_kwargs) -> None:
         self._concurrency = concurrency
@@ -115,7 +116,7 @@ class BucketArchives:
 
         async def one(task, work, entry, modified):
             async with gate:
-                doc = await read_period_archive(task, work, entry)
+                doc = await read_period_archive(task, work, entry, **self._client_kwargs)
             if doc is None:
                 raise RuntimeError(f"period archive {task} {work}-{entry} listed but unreadable")
             return ArchiveRef(task_id=task, work_period=work, entry_period=entry, document=doc,
