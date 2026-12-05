@@ -368,6 +368,46 @@ class SubtensorPayoutChain:
                           "inclusion": await self._inclusion(int(block), block_hash, index, _hex(digest), fee=False)})
         return found
 
+    async def block_read(self, block: int) -> dict:
+        """Block ``block`` as a settlement scans it: every extrinsic, in the
+        block's order, with its hash and its bytes in hex, as the node keeps
+        them (``chain_getBlock``: nothing is decoded), and every event of the
+        block with the index of the extrinsic it belongs to, None for one
+        that belongs to none. A block that does not read as that block, with
+        at least one extrinsic and one event, is refused: a node that has
+        dropped a block's state answers with no events."""
+        number = int(block)
+        block_hash = await self._hash(number)
+        substrate = self.subtensor.substrate
+        answer, events = await asyncio.gather(self._read(substrate.rpc_request("chain_getBlock", [block_hash])),
+                                              self._read(substrate.get_events(block_hash=block_hash)))
+        body = answer.get("result") if isinstance(answer, Mapping) else None
+        body = body.get("block") if isinstance(body, Mapping) else None
+        header = body.get("header") if isinstance(body, Mapping) else None
+        raw = body.get("extrinsics") if isinstance(body, Mapping) else None
+        try:
+            held = int(str(header.get("number")), 16) if isinstance(header, Mapping) else None
+            encoded = [bytes.fromhex(str(x).removeprefix("0x")) for x in raw] if isinstance(raw, list) else []
+        except ValueError as exc:
+            raise ChainReadError(f"block {number} could not be read as the node keeps it") from exc
+        if held != number or not encoded or not all(encoded):
+            raise ChainReadError(f"block {number} could not be read as the node keeps it")
+        if not isinstance(events, (list, tuple)) or not events:
+            raise ChainReadError(f"the events of block {number} could not be read")
+        found = []
+        for event in events:
+            if not isinstance(event, Mapping):
+                raise ChainReadError(f"an event of block {number} reads {event!r}")
+            index = event.get("extrinsic_idx")
+            if index is not None and (isinstance(index, bool) or not isinstance(index, int)
+                                      or not 0 <= index < len(encoded)):
+                raise ChainReadError(f"an event of block {number} belongs to extrinsic {index!r}, which the block "
+                                     "does not hold")
+            found.append({"index": index, **normalize_event(event)})
+        return {"extrinsics": [{"extrinsic_hash": "0x" + hashlib.blake2b(x, digest_size=32).hexdigest(),
+                                "bytes": "0x" + x.hex()} for x in encoded],
+                "events": found}
+
     async def extrinsic_origin(self, extrinsic_hash: str, block: int) -> dict | None:
         """Who signed the extrinsic of this hash in block ``block``, and the
         call it carries (``Module.function``, the outermost one), with its

@@ -693,3 +693,90 @@ def test_a_block_whose_extrinsics_cannot_be_trusted_is_refused_not_searched(monk
     # An extrinsic that holds it and whose events say nothing: found, its outcome unreadable.
     (found,) = search([_encoded(b"\x84 " + needle)])
     assert found["inclusion"].success is None and found["inclusion"].events == ()
+
+
+# -- a block read whole, as a settlement scans it ----------------------------------------------------------------------
+
+
+class _Node(_Substrate):
+    """A node that answers ``chain_getBlock`` and the events of a block."""
+
+    def __init__(self, *, body, events, **kwargs):
+        super().__init__(**kwargs)
+        self.body, self.block_events, self.requests = body, events, []
+
+    async def rpc_request(self, method, params):
+        self.requests.append((method, list(params)))
+        return self.body
+
+    async def get_events(self, block_hash=None):
+        self.requests.append(("events", block_hash))
+        return self.block_events
+
+
+def _kept(*extrinsics, number="0xa"):
+    """A block as ``chain_getBlock`` answers it: its header, and its extrinsics in hex."""
+    return {"result": {"block": {"header": {"number": number}, "extrinsics": ["0x" + raw.hex() for raw in extrinsics]}}}
+
+
+_TIME, _THEIRS = b"\x0b\x01 the time", b"\x84 signed, then the call"
+_SET = {"phase": "ApplyExtrinsic", "extrinsic_idx": 0,
+        "event": {"module_id": "System", "event_id": "ExtrinsicSuccess", "attributes": {}}}
+_MOVED = {"phase": "ApplyExtrinsic", "extrinsic_idx": 1, "module_id": "SubtensorModule",
+          "event_id": "StakeTransferred", "attributes": (COLLECTOR, PAYER, COLLECTOR_HOT, 81, 81, 5)}
+_BLOCKWIDE = {"phase": "Initialization", "extrinsic_idx": None, "module_id": "SubtensorModule",
+              "event_id": "EpochRan", "attributes": {"netuid": 81}}
+
+
+def test_a_block_is_read_whole_with_the_hash_and_bytes_of_each_extrinsic_and_every_event():
+    node = _Node(body=_kept(_TIME, _THEIRS), events=[_BLOCKWIDE, _SET, _MOVED])
+    read = asyncio.run(_chain(node).block_read(10))
+    # Each extrinsic as the node keeps it: its bytes, and the hash they have. Nothing is decoded.
+    assert read["extrinsics"] == [
+        {"extrinsic_hash": "0x" + hashlib.blake2b(raw, digest_size=32).hexdigest(), "bytes": "0x" + raw.hex()}
+        for raw in (_TIME, _THEIRS)]
+    # Every event, with the extrinsic it belongs to, None for one that belongs to none.
+    assert read["events"] == [
+        {"index": None, "module": "SubtensorModule", "event": "EpochRan", "attributes": {"netuid": 81}},
+        {"index": 0, "module": "System", "event": "ExtrinsicSuccess", "attributes": {}},
+        {"index": 1, "module": "SubtensorModule", "event": "StakeTransferred",
+         "attributes": [COLLECTOR, PAYER, COLLECTOR_HOT, 81, 81, 5]}]
+    # Both are asked at the block's hash.
+    block_hash = f"0x{10:064x}"
+    assert sorted(node.requests, key=str) == sorted([("chain_getBlock", [block_hash]), ("events", block_hash)], key=str)
+
+
+@pytest.mark.parametrize(("body", "events", "why"), [
+    (None, [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": None}, [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": None}}, [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": {"extrinsics": ["0x0401"]}}}, [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(_TIME, number="0xb"), [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(_TIME, number="ten"), [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(), [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(_TIME, b""), [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": {"header": {"number": "0xa"}, "extrinsics": ["0x04zz"]}}}, [_SET],
+     "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": {"header": {"number": "0xa"}, "extrinsics": "0x0401"}}}, [_SET],
+     "block 10 could not be read as the node keeps it"),
+    # A node that has dropped a block's state answers with no events.
+    (_kept(_TIME), [], "the events of block 10 could not be read"),
+    (_kept(_TIME), None, "the events of block 10 could not be read"),
+    (_kept(_TIME), ["an event"], "an event of block 10 reads 'an event'"),
+    (_kept(_TIME), [{**_SET, "extrinsic_idx": 1}], "an event of block 10 belongs to extrinsic 1, which the block "
+                                                   "does not hold"),
+    (_kept(_TIME), [{**_SET, "extrinsic_idx": -1}], "belongs to extrinsic -1"),
+    (_kept(_TIME, _THEIRS), [{**_SET, "extrinsic_idx": True}], "belongs to extrinsic True"),
+    (_kept(_TIME), [{**_SET, "extrinsic_idx": "0"}], "belongs to extrinsic '0'"),
+])
+def test_a_block_that_does_not_read_whole_is_refused_not_scanned(body, events, why):
+    with pytest.raises(po.ChainReadError) as refused:
+        asyncio.run(_chain(_Node(body=body, events=events)).block_read(10))
+    assert why in str(refused.value)
+
+
+def test_a_block_the_node_has_no_hash_for_is_not_read_whole():
+    node = _Node(body=_kept(_TIME), events=[_SET], hashes={10: None})
+    with pytest.raises(po.ChainReadError, match="the node has no hash for block 10"):
+        asyncio.run(_chain(node).block_read(10))
+    assert node.requests == []
