@@ -308,7 +308,9 @@ def _receipt_problem(receipt: Mapping) -> str | None:
 def _line_problem(line: Mapping) -> str | None:
     """What is wrong with a receipt's index line where its verification reads it (``verify``): the key it names, its
     totals (whole numbers), the paid extrinsics it lists (a list of hashes) and the announcements (a list, on a line
-    written since the index lists them, of objects naming a call hash and the block it landed in). None: nothing."""
+    written since the index lists them, of objects naming a call hash and the block it landed in, each announcement
+    once: a pass lists it once, and two copies with their own proofs would let a reader keep the one it likes).
+    None: nothing."""
     key = line.get("key")
     if not isinstance(key, str) or not key:
         return f"names the key {key!r}, not a text"
@@ -323,11 +325,16 @@ def _line_problem(line: Mapping) -> str | None:
     announced = line.get("announced_batches")
     if not isinstance(announced, list):
         return f"lists the announcements {announced!r}, not a list"
+    seen: set[tuple[str, int]] = set()
     for listed in announced:
         if not isinstance(listed, Mapping) or not isinstance(listed.get("call_hash"), str) \
                 or not _CALL_HASH.fullmatch(listed["call_hash"]) or not _whole(listed.get("announced_block"), least=1) \
                 or not (listed.get("listed_block") is None or _whole(listed.get("listed_block"))):
             return f"lists the announcement {listed!r}, not a call hash and the block it landed in"
+        announcement = (listed["call_hash"].lower(), listed["announced_block"])
+        if announcement in seen:
+            return f"lists the announcement {announcement[0]} at block {announcement[1]} more than once"
+        seen.add(announcement)
     return None
 
 

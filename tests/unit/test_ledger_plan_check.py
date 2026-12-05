@@ -2042,3 +2042,82 @@ def test_a_key_listed_twice_whose_receipt_is_malformed_is_said_once(payer_journa
     result = case.watch(receipts={**case.receipts, bad_key: bad}, listed=listed, lines=lines, late_seconds=0)
     said = [a for a in result.alerts if bad_key in a]
     assert len(said) == 1 and "its schema is" in said[0], result.alerts
+
+
+# One announcement listed twice in one index line, each copy with its own proof (``listed_block``): late (past the
+# grace), in time (its own block), or none.
+LISTED_AGAIN = {"identical": ("in time", "in time", False), "late, then in time": ("late", "in time", False),
+                "in time, then late": ("in time", "late", False), "the second in capitals": ("late", "in time", True),
+                "none, then in time": ("none", "in time", False)}
+
+
+@pytest.mark.parametrize("after", STATES)
+@pytest.mark.parametrize("again", sorted(LISTED_AGAIN))
+def test_an_announcement_one_index_line_lists_twice_is_said_and_its_receipt_is_not_read(payer_journal, after, again):
+    # The review's case one level down: one line listing one announcement (its call, its block) twice, with proofs
+    # that disagree, passed, and a reader of the index could keep the proof it likes. A pass lists each announcement
+    # once in a line: one listed twice, its hash in capitals or not, is a fault of the line; the line and its receipt
+    # are taken out, and the other receipt is still read.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts, _ = _in_state(case, payer_journal, after)
+    bad_key = key.replace("announce.json", "announce-again.json")
+    served = {**receipts, bad_key: copy.deepcopy(receipts[key])}
+    first, second, capitals = LISTED_AGAIN[again]
+    proofs = {"in time": 0, "late": w.GRACE_BLOCKS, "none": None}
+    listed = {}
+
+    def lines(index):
+        (line,) = [line for line in index["receipts"] if line["key"] == bad_key]
+        one = line["announced_batches"][0]
+        listed.update(call_hash=one["call_hash"].lower(), block=one["announced_block"])
+        copies = []
+        for proof, upper in ((first, False), (second, capitals)):
+            at = proofs[proof]
+            copies.append({**one, "call_hash": "0x" + one["call_hash"][2:].upper() if upper else one["call_hash"],
+                           "listed_block": None if at is None else one["announced_block"] + at})
+        line["announced_batches"][:1] = copies
+        return index
+    result = case.watch(receipts=served, lines=lines, late_seconds=0)
+    assert result.verdict() == "blocked (receipts)", result.alerts
+    said = [a for a in result.alerts if bad_key in a]
+    assert said == [f"receipts: {bad_key}: its index line lists the announcement {listed['call_hash']} at block "
+                    f"{listed['block']} more than once. Its receipt is not read: it covers and settles nothing"], \
+        result.alerts
+    owed = [a for a in result.alerts if a.startswith("owed and in no batch")]
+    if after == "withdrawn":
+        assert owed
+    else:
+        assert not [a for a in owed if any(oid in a for oid in case.ids)], owed
+
+
+def test_an_index_line_that_lists_its_announcements_once_each_says_nothing_of_them(payer_journal):
+    # Two announcements of other calls, or of one call in two blocks, in one line: each listed once, nothing said.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+
+    def lines(index):
+        (line,) = [line for line in index["receipts"] if line["key"] == key]
+        one = line["announced_batches"][0]
+        line["announced_batches"] += [{**one, "announced_block": one["announced_block"] + 1},
+                                      {**one, "call_hash": "0x" + "ab" * 32}]
+        return index
+    assert not [a for a in case.watch(lines=lines).alerts if "more than once" in a]
+
+
+@pytest.mark.parametrize("capitals", [False, True], ids=["as written", "the second in capitals"])
+def test_a_paid_extrinsic_one_index_line_lists_twice_is_said(payer_journal, capitals):
+    # The receipts' own check compares a line's paid extrinsics with its receipt's, as a list: one listed twice is
+    # a line that differs from its receipt, said with its key, and new announcements are blocked.
+    case = Case(payer_journal)
+    receipts, _ = _in_state(case, payer_journal, "executed")
+    (paid_key,) = [k for k in receipts if k.endswith("execute.json")]
+
+    def lines(index):
+        (line,) = [line for line in index["receipts"] if line["key"] == paid_key]
+        (paid,) = line["paid_batches"]
+        line["paid_batches"] = [paid, "0x" + paid[2:].upper() if capitals else paid]
+        return index
+    result = case.watch(receipts=receipts, lines=lines, late_seconds=0)
+    assert "receipts" in (result.verdict() or ""), result.alerts
+    _one(result.alerts, f"receipts: {paid_key}: the index and the receipt list different paid extrinsics")
