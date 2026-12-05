@@ -68,19 +68,21 @@ READ_KEY_VARIABLES = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_SESSION_TO
 
 @contextlib.contextmanager
 def single_pass(journal: Path):
-    """One pass at a time on a journal: an exclusive lock on a file beside it, held until the pass is over.
-    Yields False, and holds nothing, when another process has it."""
-    import fcntl
+    """One pass at a time on a journal: the journal opened for writing, once, which takes the exclusive lock on
+    the file beside it (``Journal``) and holds it until the pass is over and the journal closed. Yields that
+    journal, which the command hands to the pass: the lock is taken once per command, never twice in one
+    process. Yields None, and holds nothing, when another process has it."""
+    from reliquary.ledger.payout import Journal, JournalBusy
 
-    lock = journal.with_name(journal.name + ".lock")
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock, "a+") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        yield True      # the lock goes with the file, closed on the way out
+    try:
+        opened = Journal(journal)
+    except JournalBusy:
+        yield None
+        return
+    try:
+        yield opened
+    finally:
+        opened.close()
 
 
 def _busy(journal: Path) -> typer.Exit:
@@ -526,9 +528,10 @@ def pay_command(
         if value is not None and (not math.isfinite(value) or value < 0):
             raise typer.BadParameter(f"{name} must be a finite alpha amount >= 0")
     # An execution is the journal's one writer for as long as it runs: a person's pass and the timer's
-    # never overlap. A dry run writes nothing and takes no lock.
-    with single_pass(journal.expanduser()) if execute else contextlib.nullcontext(True) as held:
-        if not held:
+    # never overlap. The journal opened for it is the one the pass writes. A dry run writes nothing and takes
+    # no lock: it reads a copy of the journal.
+    with single_pass(journal.expanduser()) if execute else contextlib.nullcontext() as held:
+        if execute and held is None:
             raise _busy(journal.expanduser())
         receipt, path = asyncio.run(collect_payout(
             now=now, as_of_supplied=bool(as_of), pay_day=day, terms=terms, archives=archives, prices=prices, api=api,
@@ -540,7 +543,7 @@ def pay_command(
             reserve_rao=math.floor(reserve * RAO_PER_ALPHA),
             min_transfer_rao=None if min_transfer is None else math.floor(min_transfer * RAO_PER_ALPHA),
             assume_collector=assume_collector, execute=execute, wallet_name=wallet_name, wallet_path=wallet_path,
-            wait_seconds=wait_seconds, signing_service=signing_service, bucket=bucket))
+            wait_seconds=wait_seconds, signing_service=signing_service, bucket=bucket, journal=held))
     typer.echo(render_payout(receipt))
     typer.echo(f"receipt: {path}")
     if receipt.get("stopped"):
@@ -626,7 +629,7 @@ def pay_auto_command(
                      hold_seconds=APPROVED_TERMS["hold_hours"] * 3600)
     summary: dict = {"published": None, "held_receipts": None}
     with single_pass(journal_path) as held:
-        if not held:
+        if held is None:
             raise _busy(journal_path)
         # First the publishing identity: a pass that could not publish what it announces sends nothing. Then
         # what an earlier pass wrote and did not publish (it died in between): a pass stops while a paid batch
@@ -649,7 +652,7 @@ def pay_auto_command(
                 assume_collector=[], execute=True, wallet_name=None, wallet_path=None, wait_seconds=wait_seconds,
                 signing_service=True, auto_confirm_rao=math.floor(max_announce * RAO_PER_ALPHA),
                 # The index is read where it is written, with the key that writes it.
-                bucket=bucket, publish_with=credentials))
+                bucket=bucket, publish_with=credentials, journal=held))
         except Exception as exc:
             refused = credentials_refused(exc)
             if refused is None:
@@ -843,17 +846,27 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                          as_of_supplied: bool = False, payer: str | None = None, payer_delay: int = 0,
                          announce_lead_seconds: float = 0.0, signing_service: bool = False,
                          auto_confirm_rao: int | None = None, bucket: str | None = None,
-                         publish_with: Mapping | None = None):
+                         publish_with: Mapping | None = None, journal=None):
     """Build the ledger (read-only), then run one pass; returns (receipt, receipt path).
+
+    ``journal``: the journal the command opened for writing, whose lock it holds (``single_pass``): the pass
+    writes that one, and the command closes it. None: the pass opens its own, read-only for a dry run, and
+    closes it.
 
     Collector-rail tasks are read whole (what is still owed never leaves view); other tasks over the last
     ``history_days`` only, to count what the weights pay. Obligations are valued at the frozen rate only.
 
     ``bucket``: the bucket the receipts are published to; the published index is read there (default: the
     bucket of the archives). ``publish_with``: the publishing credentials, when this pass publishes: the
-    index is read with them, and a receipt rebuilt for a standing announcement is published before the pass."""
+    index is read with them, and a receipt rebuilt for a standing announcement is published before the pass.
+
+    For a payer with a delay, the announcement watch's last observation is read on GitHub just before the
+    pass, with no token: the pass announces only under a recent one that names its collector and payer."""
+    if journal is not None and (journal.read_only or not execute or Path(journal.path) != Path(journal_path)):
+        raise ValueError(f"the journal handed in is {journal.path} (read-only: {journal.read_only}): an execution "
+                         f"writes the journal it was asked for, {journal_path}")
     from reliquary.constants import PAYOUT_TIERS
-    from reliquary.ledger import sources
+    from reliquary.ledger import sources, watch_proof
     from reliquary.ledger.obligations import RATE_FROZEN, RatePolicy, build_ledger, day_start
     from reliquary.ledger.payout import Journal, PayoutConfig, incomplete_receipt, run_pass, write_receipt
     from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
@@ -881,15 +894,15 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
     # nothing the payer may pay (an anomaly), and the payer holds anything not valued at its frozen rate.
     policy = RatePolicy(mode=RATE_FROZEN)
     ledger = build_ledger(refs, ceilings=ceilings, rates=policy, terms=terms, pay_ceilings=pay_ceilings)
+    opened, journal = journal, None
     subtensor = await _subtensor(network)
-    journal = None
     try:
         config = PayoutConfig(netuid=netuid, collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
                               min_transfer_rao=min_transfer_rao, batch_size=batch_size, reserve_rao=reserve_rao,
                               era_period=era_period, payer=payer, payer_delay=payer_delay)
         chain = _payout_chain(subtensor, netuid=netuid, collector_coldkey=collector_coldkey,
                               collector_hotkey=collector_hotkey, payer=payer)
-        journal = Journal(journal_path, read_only=not execute)
+        journal = opened if opened is not None else Journal(journal_path, read_only=not execute)
         index = {"bucket": bucket, **(publish_with or {})}
         standing = await standing_announcements(journal, receipts, config=config, execute=execute, chain=chain,
                                                 publish_with=publish_with, bucket=bucket)
@@ -903,6 +916,9 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
             signer = _wallet_signer(subtensor, wallet_name=wallet_name, wallet_path=wallet_path, netuid=netuid,
                                     collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
                                     payer=payer)
+        # Read last. The time passed since is counted from this reading, on the host's two clocks, which the
+        # reading reads itself as it starts.
+        watch = await watch_proof.read() if payer_delay > 0 else None
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
                                      collector_tasks=rails, contract_tasks=contract_tasks,
@@ -911,7 +927,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished,
                                      payout_tiers=PAYOUT_TIERS, announce_lead_seconds=announce_lead_seconds,
                                      auto_confirm_rao=auto_confirm_rao,
-                                     published_announcements=standing["listed"])
+                                     published_announcements=standing["listed"], watch=watch)
         except (Exception, asyncio.CancelledError) as exc:
             # Whatever the journal settled before the error goes in a receipt now, marked incomplete.
             if execute:
@@ -931,7 +947,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         if execute:
             journal.mark_receipted(receipt["reported_batch_ids"])
     finally:
-        if journal is not None:
+        if journal is not None and opened is None:
             journal.close()
         from reliquary.infrastructure.chain import close_subtensor
 
@@ -1694,6 +1710,16 @@ def render_payout(receipt) -> str:
         lines.append("  held for a person: " + ", ".join(f"{name.replace('_', ' ')} {int(v.get('obligations') or 0)}"
                                                          for name, v in held.items())
                      + f"; due in the journal but in no archive {count('journal_only')}")
+    watch = receipt.get("watch")
+    if watch:
+        seen = watch.get("observation")
+        lines.append("  announcement watch: "
+                     + (f"observed at {seen['at_utc']}, block {seen['block']}, collector {seen['collector']}, "
+                        f"payer {seen['payer'] or 'none'} (run {seen['run_id']}), new announcements "
+                        + (seen.get("new_announcements") or "not said")
+                        + (f" ({', '.join(seen['blocked_by'])})" if seen.get("blocked_by") else "")
+                        if seen else "no observation read")
+                     + (f"; nothing is announced: {watch['refusal']}" if watch.get("refusal") else ""))
     for batch in receipt.get("announced", []):
         total = sum(int(t["amount_rao"]) for t in batch["transfers"])
         lines.append(f"  announced batch {batch['batch_id']} ({len(batch['transfers'])} transfer(s), {alpha(total)} "

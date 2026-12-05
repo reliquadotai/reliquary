@@ -80,6 +80,11 @@ journal's: an announcement outlives the removal of the proxy it was made
 under, and is executable again under the next one the payer is given. From ``DELAYED_FROM_FRACTION`` of the unpaid share routed
 to the collector on, only such a payer pays, with a delay of at least
 ``PAYER_DELAY_BLOCKS``: its key alone then moves nothing without that notice.
+That notice counts only while somebody reads it: a pass announces nothing
+unless the announcement watch's newest complete observation is less than
+three hours old and names its own collector and payer
+(``reliquary.ledger.watch_proof``). Removals and executions ask nothing of
+the watch.
 
 A pass first settles every batch whose fate it does not know, from the chain:
 
@@ -156,6 +161,7 @@ from pathlib import Path
 from typing import Protocol
 
 from reliquary.constants import payout_fraction
+from reliquary.ledger import watch_proof
 from reliquary.ledger.obligations import (
     DUE,
     FINALIZED,
@@ -321,6 +327,11 @@ BURN_COUNTED = (*BURN_IN_FLIGHT, BATCH_FINALIZED, BATCH_MISMATCH)
 
 class PayoutError(RuntimeError):
     """The pass cannot go on safely; nothing more is sent."""
+
+
+class JournalBusy(PayoutError):
+    """Another process holds the journal's lock: this one opened nothing, and wrote nothing. Only that: a lock
+    the system could not take for another reason (``ENOLCK``, say) is that error, a failure."""
 
 
 class ChainReadError(PayoutError):
@@ -595,20 +606,36 @@ class Journal:
             _migrate(self.db)
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = open(f"{self.path}.lock", "a+")
+        lock = open(f"{self.path}.lock", "a+")
         try:
-            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            self._lock.close()
-            raise PayoutError(f"another payer holds {self.path}") from exc
-        self.db = sqlite3.connect(self.path, isolation_level=None)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
-        # On macOS fsync() leaves writes in the drive's cache; F_FULLFSYNC does not. A batch's hash must be
-        # on disk before the batch is sent.
-        self.db.execute("PRAGMA fullfsync=ON")
-        self.db.execute("PRAGMA checkpoint_fullfsync=ON")
-        _migrate(self.db)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            # EWOULDBLOCK: another process holds it. Any other error is raised as it is.
+            lock.close()
+            raise JournalBusy(f"another payer holds {self.path}") from exc
+        except BaseException:
+            lock.close()
+            raise
+        db = None
+        try:
+            db = sqlite3.connect(self.path, isolation_level=None)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+            # On macOS fsync() leaves writes in the drive's cache; F_FULLFSYNC does not. A batch's hash must be
+            # on disk before the batch is sent.
+            db.execute("PRAGMA fullfsync=ON")
+            db.execute("PRAGMA checkpoint_fullfsync=ON")
+            _migrate(db)
+        except BaseException:
+            # Released before the error goes up: an exception kept referenced must not keep the lock held.
+            try:
+                if db is not None:
+                    db.close()
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                lock.close()
+            raise
+        self.db, self._lock = db, lock
 
     def snapshot(self) -> Journal:
         """A read-only copy in memory: what a dry run works on."""
@@ -2079,8 +2106,28 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 clock=time.time, sleep=asyncio.sleep, unpublished: Collection[str] | None = None,
                 payout_tiers: Sequence[tuple[int, float]] = (), announce_lead_seconds: float = 0.0,
                 auto_confirm_rao: int | None = None,
-                published_announcements: Collection[tuple[str, int]] | None = None) -> dict:
-    """``published_announcements``: the announcements the public index shows
+                published_announcements: Collection[tuple[str, int]] | None = None,
+                watch: Mapping | None = None, timer=watch_proof.boot_clock) -> dict:
+    """``watch``: what the announcement watch last observed, as read on GitHub
+    just before the pass (``watch_proof.read``). A payer whose proxy has a
+    delay announces a batch only while that observation, and the run that
+    made it, are less than ``watch_proof.MAX_AGE_SECONDS`` old less a margin,
+    on GitHub's own clock when it was read plus the time passed since on the
+    host's boot clock (``timer``), and names this pass's collector and payer.
+    The wall clock (``clock``) must have gone on as the boot clock did since
+    the reading: if it went back, or the two differ by more than
+    ``watch_proof.CLOCK_TOLERANCE_SECONDS``, nothing more is announced.
+    It is judged three times for a batch: before the batch is composed, once
+    it is, just before it is reserved, and once it is reserved and its
+    announcement composed, just before its signature is asked for. Refused
+    before the reservation, the batch is neither reserved nor signed. Refused
+    after it, the batch is released (``expired``, with the reason), its
+    obligations due again in the same transaction, and no signature is asked
+    for. Either way the pass announces nothing more, and what it
+    removed or executed before stands. A signature asked for in time goes its
+    way. None, it was not read: nothing is
+    announced.
+    ``published_announcements``: the announcements the public index shows
     listed less than ``PUBLICATION_GRACE_BLOCKS`` after they landed, as (call
     hash, block) (``receipts.published_announcements``). An announced batch
     is executed only when its own is among them: what it pays was then public
@@ -2269,6 +2316,40 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         # under its ceiling). None: nothing was planned, or nothing was confirmed.
         "auto_confirm_rao": auto_confirm_rao, "confirmed_by": None})
 
+    delayed = config.payer_delay > 0
+    judged: dict = {"elapsed": None}        # the boot clock's time since the reading, when the watch was last judged
+
+    def unwatched() -> str | None:
+        """Why nothing is announced now; None: the watch is watching. The receipt keeps what was
+        read and how it was judged. The observation's age counts on GitHub's own clock when it
+        was read (``github_at``), plus the time passed since on the host's boot clock: never on
+        the host's wall clock, nor on the instant the pass pays for. The wall clock is only
+        compared with the boot clock."""
+        elapsed = watch_proof.elapsed_since(watch, timer)
+        wall = watch_proof.wall_since(watch, clock)
+        read_at = None if watch is None else watch.get("read_at")
+        github_at = None if watch is None else watch.get("github_at")
+        why = watch_proof.refusal(watch, collector_coldkey=config.collector_coldkey, payer=config.payer,
+                                  elapsed=elapsed, wall_elapsed=wall, earlier=judged["elapsed"])
+        if elapsed is not None:
+            judged["elapsed"] = elapsed
+        timed = isinstance(github_at, (int, float)) and not isinstance(github_at, bool) and elapsed is not None
+        receipt["watch"] = {"read_at": read_at, "github_at": github_at,
+                            "clock_skew_seconds": None if watch is None else watch.get("clock_skew_seconds"),
+                            "source": None if watch is None else watch.get("source"),
+                            "observation": None if watch is None else watch.get("observation"),
+                            "error": None if watch is None else watch.get("error"),
+                            "max_age_seconds": watch_proof.MAX_AGE_SECONDS,
+                            "margin_seconds": (watch_proof.DATE_MARGIN_SECONDS
+                                               + watch_proof.CLOCK_TOLERANCE_SECONDS),
+                            "elapsed_seconds": elapsed, "wall_elapsed_seconds": wall,
+                            "judged_at": float(github_at) + elapsed if timed else None, "refusal": why}
+        return why
+
+    # Only a payer with a delay announces: any other asks nothing of the watch.
+    receipt["watch"] = None
+    if delayed:
+        unwatched()
     if blind or not execute:
         return _close(receipt)
     # Stopped for anything but its journal: nothing is executed or announced, and the removals go on. A removal
@@ -2276,7 +2357,6 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     removals_only = receipt["stopped"] is not None
     if removals_only and not any(item["status"] == ANNOUNCEMENT_WITHDRAW for item in receipt["announced"]):
         return _close(receipt)
-    delayed = config.payer_delay > 0
     if (delayed or receipt["announced"]) and not all(hasattr(signer, name) for name in _ANNOUNCING):
         raise PayoutError("this signer cannot announce a batch, execute an announced one or remove an announcement")
 
@@ -2425,7 +2505,25 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     limit = await chain.max_extrinsic_weight()
     receipt["max_extrinsic_weight"] = None if limit is None else list(limit)
     measure = getattr(signer, "announced_weight", None) if delayed else None
+
+    def unannounced(left: Sequence[Transfer]) -> str | None:
+        """Why the watch refuses an announcement now; None: it does not. Refused, the pass is stopped: ``left``
+        is not announced."""
+        why = unwatched() if delayed else None
+        if why is None:
+            return None
+        halt(f"nothing more is announced: {why}. An announcement stands {PAYER_DELAY_BLOCKS} blocks so that "
+             "it can be read and refused: a pass makes one only while the watch's newest complete "
+             f"observation is less than {watch_proof.MAX_AGE_SECONDS // 3600} hours old and names this "
+             f"pass's collector and payer. {len(left)} transfer(s), {sum(t.amount_rao for t in left)} rao, "
+             "are not announced; their obligations stay due. Read the last runs of "
+             f".github/workflows/{watch_proof.WORKFLOW} and its variables, run it by hand, then run the "
+             "pass again")
+        return why
+
     while shared or solo:
+        if unannounced(shared + solo) is not None:
+            break
         where = await next_nonce()
         if where is None:
             break
@@ -2449,13 +2547,34 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 break
             mark = functools.partial(journal.mark_announcing, call=call, call_hash=call_hash, delay=chain_delay,
                                      not_before=max(by_id[oid].due_at for t in group for oid in t.obligation_ids))
+        # Composing the batch asked the chain and the signer, and took time. The watch is judged again just
+        # before the batch is reserved and signed: refused, it is neither, and its obligations stay due.
+        if unannounced(group + shared + solo) is not None:
+            break
         journal.reserve(batch_id, pass_day, group, by_id, coldkeys)
         if delayed:
             # A signer that keeps its own record of what it announces (the signing service) is told what
-            # this journal calls the batch.
+            # this journal calls the batch. The name stays on this machine until a signature is asked for.
             label = getattr(signer, "label_batch", None)
             if label is not None:
                 label(call_hash, batch_id=batch_id, plan_digest=digest)
+            # What the signer has to compose before it signs is composed now, so that nothing is awaited
+            # between the last look at the watch and the request for a signature.
+            prepare = getattr(signer, "prepare_announcement", None)
+            if prepare is not None:
+                await prepare(call_hash)
+            # Reserving the batch and composing its announcement took time. The watch is judged a last time,
+            # immediately before the signature is asked for. Refused, no signature is asked for: the batch
+            # is released with the reason, and its obligations are due again in the same transaction.
+            why = unannounced(group + shared + solo)
+            if why is not None:
+                detail = ("never signed: the watch's proof expired after the batch was reserved, before its "
+                          f"signature was asked for ({why})")
+                journal.mark_released(batch_id, BATCH_EXPIRED, detail)
+                receipt["batches"].append(_batch_receipt(journal.batch(batch_id), BATCH_EXPIRED, None, detail))
+                halt(f"batch {batch_id} was reserved and never signed: it is released ({BATCH_EXPIRED}), and its "
+                     "obligations are due again")
+                break
             signed = await signer.sign_announcement(call_hash, nonce=nonce, era_block=tip,
                                                     era_period=config.era_period)
         else:
@@ -2662,6 +2781,7 @@ __all__ = [
     "ChainReadError",
     "Inclusion",
     "Journal",
+    "JournalBusy",
     "KIND_BURN",
     "KIND_TRANSFERS",
     "MAX_ATTEMPTS",

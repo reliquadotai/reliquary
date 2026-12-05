@@ -516,6 +516,8 @@ class ProxySigner(WalletSigner):
         if self.account == collector_coldkey:
             raise PayoutError("this wallet is the collector's coldkey itself: it signs directly, not as its proxy")
         self.coldkey = collector_coldkey
+        # The ``Proxy.announce`` of each call hash composed ahead of its signature (``prepare_announcement``).
+        self._announces: dict[str, object] = {}
 
     async def _call(self, transfers: Sequence[Transfer]):
         return await self.subtensor.compose_call("Proxy", "proxy", {
@@ -553,10 +555,26 @@ class ProxySigner(WalletSigner):
         return await self._weigh(await self._announced(transfers), nonce=nonce, era_block=era_block,
                                  era_period=era_period)
 
+    async def _announce(self, call_hash: str):
+        """``Proxy.announce(real: the collector's coldkey, call_hash)``: the one composed ahead for this hash
+        (``prepare_announcement``), which is then spent, or a new one."""
+        call = self._announces.pop(str(call_hash).lower(), None)
+        if call is None:
+            call = await self.subtensor.compose_call("Proxy", "announce",
+                                                     {"real": self.coldkey, "call_hash": call_hash})
+        return call
+
+    async def prepare_announcement(self, call_hash: str) -> None:
+        """Compose the announcement of ``call_hash`` ahead of its signature. Composing asks the node; a pass
+        does it before its last look at the announcement watch, so that ``sign_announcement`` asks for the
+        signature at once. Nothing is signed."""
+        self._announces[str(call_hash).lower()] = await self.subtensor.compose_call(
+            "Proxy", "announce", {"real": self.coldkey, "call_hash": call_hash})
+
     async def sign_announcement(self, call_hash: str, *, nonce: int, era_block: int, era_period: int) -> SignedBatch:
         """``Proxy.announce(real: the collector's coldkey, call_hash)``."""
-        call = await self.subtensor.compose_call("Proxy", "announce", {"real": self.coldkey, "call_hash": call_hash})
-        return await self._sign(call, nonce=nonce, era_block=era_block, era_period=era_period)
+        return await self._sign(await self._announce(call_hash), nonce=nonce, era_block=era_block,
+                                era_period=era_period)
 
     async def sign_announced(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
                              era_period: int) -> SignedBatch:
