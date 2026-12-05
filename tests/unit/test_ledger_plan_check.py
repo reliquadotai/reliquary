@@ -18,7 +18,7 @@ from reliquary.ledger import obligations as ob
 from reliquary.ledger import payout as po
 from reliquary.ledger import plan_check as pc
 from reliquary.ledger import watch as w
-from reliquary.ledger.receipts import INDEX_KEY, PUBLIC_PREFIX, index_entry, merge_index
+from reliquary.ledger.receipts import PUBLIC_PREFIX, index_entry, merge_index
 from reliquary.ledger.sources import RegistryView
 from reliquary.validator import corpus_periods as cp
 from tests.unit.test_ledger_payout import (
@@ -1936,3 +1936,109 @@ def test_an_index_line_that_names_no_key_is_said_and_names_no_receipt(payer_jour
     assert result.verdict() == "blocked (receipts)", result.alerts
     _one(result.alerts, f"receipts: index line 2: its index line names the key {named!r}, not a text")
     assert not [a for a in result.alerts if a.startswith("owed and in no batch")], result.alerts
+
+
+# What an index object may hold where its list of receipts belongs.
+INDEX_LISTS = {"absent": "absent", "null": None, "zero": 0, "a number": 7, "false": False, "a boolean": True,
+               "an empty text": "", "a text": "receipts", "an empty object": {}, "an object": {"a": 1}}
+
+
+@pytest.mark.parametrize("listed", sorted(INDEX_LISTS))
+def test_an_index_that_does_not_list_its_receipts_in_a_list_blocks_and_none_is_read(payer_journal, listed):
+    # The review's case: ``receipts: null`` was read as an empty list. An index object whose receipts are absent, null
+    # or anything but a list is a receipt problem that blocks; no receipt is read, so none covers or settles anything,
+    # and what the standing batch names is owed once late.
+    case = Case(payer_journal)
+
+    def lines(index):
+        if listed == "absent":
+            index.pop("receipts")
+        else:
+            index["receipts"] = copy.deepcopy(INDEX_LISTS[listed])
+        return index
+    result = case.watch(lines=lines, late_seconds=0)
+    assert result.unread == [], result.unread
+    assert "receipts" in (result.verdict() or ""), result.alerts
+    absent = "absent" if listed == "absent" else repr(INDEX_LISTS[listed])
+    _one(result.alerts, f"receipts: the index's receipts are {absent}, not a list: no receipt it names is read")
+    assert all(any(oid in a and "owed and in no batch" in a for a in result.alerts) for oid in case.ids), result.alerts
+
+
+def test_an_index_that_lists_no_receipt_says_nothing_of_its_list(payer_journal):
+    # An empty list is a list: nothing is said of it.
+    case = Case(payer_journal)
+    result = case.watch(lines=lambda index: {**index, "receipts": []})
+    assert not [a for a in result.alerts if "the index's receipts" in a], result.alerts
+
+
+@pytest.mark.parametrize("listed", sorted(INDEX_LISTS))
+def test_an_index_that_does_not_list_its_receipts_keeps_none_it_is_handed(listed):
+    # The public read fetches no receipt for such an index; the index's own check keeps none either, whoever read them,
+    # and the index it hands the receipts' verification lists none.
+    index = {"version": 1} if listed == "absent" else {"version": 1, "receipts": copy.deepcopy(INDEX_LISTS[listed])}
+    handed = {f"{PUBLIC_PREFIX}2026-11-28.json": {"schema": "reliquary/payout-receipt/v1"}}
+    checked, kept, problems = w.valid_index(index, handed)
+    assert (checked["receipts"], kept, len(problems)) == ([], {}, 1), (checked, kept, problems)
+
+
+@pytest.mark.parametrize("after", STATES)
+@pytest.mark.parametrize("second", ["identical", "another listed block"])
+def test_a_key_the_index_lists_twice_is_said_once_and_its_receipt_is_not_read(payer_journal, after, second):
+    # The review's case: two lines of one key, identical or with contradictory proofs (``listed_block``), passed, and
+    # the pass could keep the proof it likes. Any key listed more than once is said, once; every line of it and its
+    # receipt are taken out before anything is reconciled; the other receipt is still read.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    receipts, _ = _in_state(case, payer_journal, after)
+    bad_key = key.replace("announce.json", "announce-twice.json")
+    served = {**receipts, bad_key: copy.deepcopy(receipts[key])}
+
+    def lines(index):
+        (line,) = [line for line in index["receipts"] if line["key"] == bad_key]
+        line["announced_batches"][0]["listed_block"] = line["announced_batches"][0]["announced_block"]
+        again = copy.deepcopy(line)
+        if second == "another listed block":
+            again["announced_batches"][0]["listed_block"] += w.GRACE_BLOCKS
+        index["receipts"].append(again)
+        return index
+    result = case.watch(receipts=served, lines=lines, late_seconds=0)
+    assert result.verdict() == "blocked (receipts)", result.alerts
+    said = [a for a in result.alerts if bad_key in a]
+    assert said == [f"receipts: {bad_key}: the index lists it 2 times. Its receipt is not read: it covers and settles "
+                    "nothing"], result.alerts
+    owed = [a for a in result.alerts if a.startswith("owed and in no batch")]
+    if after == "withdrawn":
+        assert owed
+    else:
+        assert not [a for a in owed if any(oid in a for oid in case.ids)], owed
+
+
+def test_a_payment_whose_key_the_index_lists_twice_settles_nothing(payer_journal):
+    case = Case(payer_journal)
+    receipts, done = _in_state(case, payer_journal, "executed")
+    (paid_key,) = [k for k in receipts if k.endswith("execute.json")]
+
+    def lines(index):
+        index["receipts"].append(copy.deepcopy(next(line for line in index["receipts"] if line["key"] == paid_key)))
+        return index
+    result = case.watch(receipts=receipts, lines=lines, late_seconds=0)
+    assert result.verdict() == "blocked (receipts)", result.alerts
+    _one(result.alerts, f"receipts: {paid_key}: the index lists it 2 times")
+    assert all(any(oid in a and "owed and in no batch" in a for a in result.alerts) for oid in case.ids), result.alerts
+
+
+def test_a_key_listed_twice_whose_receipt_is_malformed_is_said_once(payer_journal):
+    # Taken out for its own form, the receipt is said once: its repeated lines go with it.
+    case = Case(payer_journal)
+    (key,) = case.receipts
+    bad_key = key.replace("announce.json", "announce-bad.json")
+    bad = copy.deepcopy(case.receipts[key])
+    listed = {**case.receipts, bad_key: copy.deepcopy(bad)}
+    bad["schema"] = [bad["schema"]]
+
+    def lines(index):
+        index["receipts"].append(copy.deepcopy(next(line for line in index["receipts"] if line["key"] == bad_key)))
+        return index
+    result = case.watch(receipts={**case.receipts, bad_key: bad}, listed=listed, lines=lines, late_seconds=0)
+    said = [a for a in result.alerts if bad_key in a]
+    assert len(said) == 1 and "its schema is" in said[0], result.alerts

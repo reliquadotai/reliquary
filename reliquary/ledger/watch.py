@@ -58,6 +58,7 @@ import hashlib
 import json
 import re
 import sys
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -332,15 +333,31 @@ def _line_problem(line: Mapping) -> str | None:
 
 def valid_index(index: Mapping, receipts: Mapping[str, dict], gone: Collection[str] = ()
                 ) -> tuple[dict, dict[str, dict], list[str]]:
-    """The index as the watch verifies it, the receipts as it reads them, and what is wrong: a line whose form is wrong
-    (``_line_problem``) is taken out with its receipt, which then covers and settles nothing; the other receipts are
-    read and verified. The line of a receipt already taken out (``gone``) goes with it: that was said."""
+    """The index as the watch verifies it, the receipts as it reads them, and what is wrong. An index whose receipts
+    are not a list (absent, null, anything else) names none to read: that is a receipt problem, and no receipt is read.
+    A key listed more than once, even on identical lines, is said once, and every line of it and its receipt are taken
+    out: no line of it is chosen. A line whose form is wrong (``_line_problem``) is taken out with its receipt. What is
+    taken out covers and settles nothing; the other receipts are read and verified. The lines of a receipt already
+    taken out (``gone``) go with it: that was said."""
+    lines = index.get("receipts")
+    if not isinstance(lines, list):
+        listed = "absent" if "receipts" not in index else repr(lines)
+        return {**index, "receipts": []}, {}, [
+            f"the index's receipts are {listed}, not a list: no receipt it names is read, and none covers or settles "
+            "anything"]
     kept_lines: list = []
     kept = dict(receipts)
     problems: list[str] = []
-    for n, line in enumerate(index.get("receipts") or [], 1):
+    times = Counter(key for line in lines if isinstance(key := line.get("key"), str))
+    twice = {key for key, count in times.items() if count > 1}
+    for key in sorted(twice):
+        kept.pop(key, None)
+        if key not in gone:
+            problems.append(f"{key}: the index lists it {times[key]} times. Its receipt is not read: it covers and "
+                            "settles nothing")
+    for n, line in enumerate(lines, 1):
         key = line.get("key")
-        if isinstance(key, str) and key in gone:
+        if isinstance(key, str) and (key in gone or key in twice):
             continue
         wrong = _line_problem(line)
         if wrong is None:

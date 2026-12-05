@@ -175,10 +175,12 @@ def public_url(base_url: str, key: str) -> str:
 
 
 def read_public(base_url: str, *, fetch=fetch_json) -> tuple[dict, dict[str, dict]]:
-    """The public index and every receipt it lists, by key."""
+    """The public index and every receipt it lists, by key. An index whose receipts are not a list lists none
+    (the announcement watch says so)."""
     index = fetch(public_url(base_url, INDEX_KEY))
     receipts = {}
-    for entry in index.get("receipts") or []:
+    lines = index.get("receipts")
+    for entry in lines if isinstance(lines, list) else []:
         key = str(entry.get("key") or "")
         if key.startswith(PUBLIC_PREFIX) and ".." not in key:
             receipts[key] = fetch(public_url(base_url, key))
