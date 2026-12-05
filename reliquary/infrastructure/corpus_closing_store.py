@@ -31,9 +31,7 @@ def task_of_key(key: str) -> str | None:
     if not key.startswith(CLOSINGS_PREFIX) or not key.endswith(".json"):
         return None
     task = key[len(CLOSINGS_PREFIX):-len(".json")]
-    if not task or "/" in task:
-        return None
-    try:
+    try:  # the round trip refuses a nested key and an empty name (it would read back as default.json)
         return task if closing_key(task) == key else None
     except ValueError:
         return None
