@@ -128,8 +128,8 @@ class BucketArchives:
 
         return list(await asyncio.gather(*(one(*row) for row in listed)))
 
-    async def closings(self, tasks: Iterable[str]) -> dict[str, Closing]:
-        """The closing documents of ``tasks`` that exist and are well formed."""
+    async def closings(self, tasks: Iterable[str]) -> ClosingsRead:
+        """The closing documents of ``tasks``: those well formed, and those that are not."""
         from reliquary.infrastructure import corpus_closing_store
 
         store = corpus_closing_store.R2ClosingStore(**self._client_kwargs)
@@ -168,28 +168,45 @@ class DirectoryArchives:
                                   settled_at=float(settled)))
         return out
 
-    async def closings(self, tasks: Iterable[str]) -> dict[str, Closing]:
-        """The closing documents of ``tasks`` in ``<root>/closings/`` that exist and are well formed."""
+    async def closings(self, tasks: Iterable[str]) -> ClosingsRead:
+        """The closing documents of ``tasks`` in ``<root>/closings/``: those well formed, and those that are not."""
         from reliquary.infrastructure.corpus_closing_store import DirectoryClosings
 
         return await _read_closings(DirectoryClosings(self._root), tasks, ARCHIVE_READ_CONCURRENCY)
 
 
-async def _read_closings(store, tasks: Iterable[str], concurrency: int) -> dict[str, Closing]:
+@dataclass(frozen=True, slots=True)
+class ClosingsRead:
+    """The closing documents read: those the ledger takes, by task, and the tasks whose document is there but
+    cannot be parsed (bad JSON, schema, task or residual map). Those take no offset; they are listed, never a reason
+    to stop."""
+
+    found: dict[str, Closing]
+    unreadable: tuple[str, ...] = ()
+
+
+async def _read_closings(store, tasks: Iterable[str], concurrency: int) -> ClosingsRead:
     gate = asyncio.Semaphore(concurrency)
 
     async def one(task: str):
         async with gate:
-            return task, await store.read(task)
+            try:
+                return task, await store.read(task)
+            except ValueError as exc:      # its body is not JSON; transport errors still raise
+                logger.warning("closing of %s skipped: %s", task, exc)
+                return task, False
 
-    out: dict[str, Closing] = {}
-    for task, found in await asyncio.gather(*(one(t) for t in sorted({str(t) for t in tasks}))):
-        if found is None:
+    found: dict[str, Closing] = {}
+    unreadable: list[str] = []
+    for task, read in await asyncio.gather(*(one(t) for t in sorted({str(t) for t in tasks}))):
+        if read is None:
             continue
-        closing = closing_of(task, *found)
-        if closing is not None:
-            out[task] = closing
-    return out
+        closing = closing_of(task, *read) if read else None
+        if closing is None:
+            unreadable.append(task)
+        else:
+            found[task] = closing
+    return ClosingsRead(found=found, unreadable=tuple(unreadable))
 
 
 def closing_of(task: str, document, closed_at: float) -> Closing | None:
@@ -247,10 +264,11 @@ def contract_tasks_of(refs: Iterable[ArchiveRef], registered: Iterable[str] = ()
     return out
 
 
-def closing_missing(contract: Iterable[str], *, retired: Iterable[str],
-                    closings: Mapping[str, Closing]) -> frozenset[str]:
-    """Contract tasks retired in the registry with no well-formed closing document read: their pay waits for it."""
-    return frozenset(set(map(str, contract)) & set(map(str, retired))) - set(closings)
+def closing_late(contract: Iterable[str], *, retired: Iterable[str], read: ClosingsRead) -> tuple[str, ...]:
+    """Contract tasks retired in the registry with no closing document yet (listed, never held: what is due by
+    the time a later closing is written was announceable before it, so it could never be offset)."""
+    seen = set(read.found) | set(read.unreadable)
+    return tuple(sorted((set(map(str, contract)) & set(map(str, retired))) - seen))
 
 
 def registry_ceilings(declared: Mapping) -> RegistryView:
@@ -569,12 +587,16 @@ async def chain_alpha_per_period(subtensor, netuid: int) -> float:
 
 __all__ = [
     "BucketArchives",
+    "ClosingsRead",
     "DEFAULT_API",
     "DirectoryArchives",
     "RegistryView",
     "api_ceilings",
     "api_pending",
     "chain_alpha_per_period",
+    "closing_late",
+    "closing_of",
+    "contract_tasks_of",
     "epoch_pay_from_info",
     "http_json",
     "list_bucket_archives",

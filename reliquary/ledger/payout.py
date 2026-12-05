@@ -2073,7 +2073,8 @@ def check_published(receipt: dict, unpublished: Collection[str] | None) -> None:
 
 async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: PayoutChain, config: PayoutConfig,
                 collector_tasks: Mapping[str, int] | Collection[str], pass_day: date, terms: PayTerms, now: float,
-                closing_missing: Collection[str] = (), execute: bool = False, signer: Signer | None = None,
+                closing_late: Collection[str] = (), closing_unreadable: Collection[str] = (),
+                execute: bool = False, signer: Signer | None = None,
                 confirm_rao: int | None = None,
                 confirm_plan: str | None = None, wait_seconds: float = 600.0, poll_seconds: float = 12.0,
                 clock=time.time, sleep=asyncio.sleep, unpublished: Collection[str] | None = None,
@@ -2088,9 +2089,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     after it landed, is removed by this pass, never executed. Younger, it
     waits for its receipt. None, the index was not read: no announced batch
     is executed, and none is removed for it.
-    ``closing_missing``: contract tasks retired in the registry whose closing
-    document was not read (``sources.closing_missing``); their obligations are
-    held (``contract_closing_missing``) until it is.
+    ``closing_late``, ``closing_unreadable``: retired contract tasks with no
+    closing document yet (``sources.closing_late``), and tasks whose closing
+    document cannot be parsed (``sources.ClosingsRead``); listed in the
+    receipt, nothing held (their obligations are paid without offsets).
     ``payout_tiers``: the collector's fraction of the unpaid share by block
     (``constants.PAYOUT_TIERS``), for the delay a payer must have.
     ``auto_confirm_rao``: an unattended pass. No person confirms its plan: a
@@ -2224,9 +2226,6 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     mine = [o for o in due if o.task_id in rails and o.work_period >= rails[o.task_id]]
     unconfirmed_rail = [o for o in mine if o.archived_rail not in (None, "collector")]
     mine = [o for o in mine if o.archived_rail in (None, "collector")]
-    # A retired contract order is paid once its closing document is read: its pay is then net of its debts.
-    no_closing = [o for o in mine if o.task_id in closing_missing]
-    mine = [o for o in mine if o.task_id not in closing_missing]
     unfrozen = [o for o in mine if o.rate_source != RATE_FROZEN]
     mine = [o for o in mine if o.rate_source == RATE_FROZEN]
     rows = journal.rows(o.obligation_id for o in mine)
@@ -2258,9 +2257,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         "due": _count(due), "native_rail": _count(native), "already_past_due": _count(past),
         "deferred_below_minimum": _count(deferred), "unfunded": _count(unfunded), "ownerless": _count(ownerless),
         "held": {"rail_unconfirmed": _listed(unconfirmed_rail),
-                 "contract_closing_missing": _listed(no_closing),
                  "rate_not_frozen": _listed(unfrozen), "amount_changed": _listed(changed),
                  "to_subnet_owner": _listed(to_owner), "coldkey_refused": _listed(refused)},
+        "contract_closing_late": sorted(map(str, closing_late)),
+        "contract_closing_unreadable": sorted(map(str, closing_unreadable)),
         "journal_only": {"obligations": len(journal_only),
                          "rao": sum(int(r["amount_rao"]) for r in journal_only.values()),
                          "obligation_ids": sorted(journal_only)},

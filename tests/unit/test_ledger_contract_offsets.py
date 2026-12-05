@@ -215,11 +215,14 @@ def test_a_directory_reads_closings_and_skips_malformed_ones(tmp_path, caplog):
                                                               "schema": "reliquary/corpus-closing/v0"}))
     (folder / "order-bad-map.json").write_text(json.dumps(_document("order-bad-map", {HK: "lots"})))
     (folder / "order-negative.json").write_text(json.dumps(_document("order-negative", {HK: -1.0})))
-    wanted = [TASK, "order-bad-schema", "order-bad-map", "order-negative", "order-absent"]
+    (folder / "order-bad-json.json").write_text('{"schema": "reliquary/corpus-clos')
+    wanted = [TASK, "order-bad-schema", "order-bad-map", "order-negative", "order-bad-json", "order-absent"]
     with caplog.at_level("WARNING", logger=sources.logger.name):
         got = asyncio.run(sources.DirectoryArchives(tmp_path).closings(wanted))
-    assert got == {TASK: ob.Closing(task_id=TASK, closed_at=1234.0, residual={HK: 1.5e-7})}
-    assert "order-bad-schema" in caplog.text and "order-bad-map" in caplog.text and "order-negative" in caplog.text
+    assert got.found == {TASK: ob.Closing(task_id=TASK, closed_at=1234.0, residual={HK: 1.5e-7})}
+    # Read but not usable: no offset is taken, and the task is named, never a reason to stop.
+    assert got.unreadable == ("order-bad-json", "order-bad-map", "order-bad-schema", "order-negative")
+    assert all(task in caplog.text for task in got.unreadable)
     # The closings folder is no task of period archives.
     assert asyncio.run(sources.DirectoryArchives(tmp_path).refs(work_from=0)) == []
 
@@ -238,15 +241,25 @@ def test_the_bucket_reads_closings_with_its_own_client(monkeypatch):
 
     monkeypatch.setattr(closing_store, "R2ClosingStore", store)
     got = asyncio.run(sources.BucketArchives(bucket_name="b").closings([TASK, "order-absent"]))
-    assert got == {TASK: ob.Closing(task_id=TASK, closed_at=99.0, residual={HK: 2e-7})}
-    assert seen["kwargs"] == {"bucket_name": "b"}
+    assert got.found == {TASK: ob.Closing(task_id=TASK, closed_at=99.0, residual={HK: 2e-7})}
+    assert got.unreadable == () and seen["kwargs"] == {"bucket_name": "b"}
+
+
+def test_a_bucket_that_cannot_be_read_still_raises(monkeypatch):
+    class Store:
+        async def read(self, task_id):
+            raise ConnectionError("bucket unreachable")
+
+    monkeypatch.setattr(closing_store, "R2ClosingStore", lambda guard=None, **kwargs: Store())
+    with pytest.raises(ConnectionError):
+        asyncio.run(sources.BucketArchives(bucket_name="b").closings([TASK]))
 
 
 def test_a_closing_of_another_task_is_skipped(tmp_path):
     folder = tmp_path / "closings"
     folder.mkdir()
     (folder / f"{TASK}.json").write_text(json.dumps(_document(OTHER, {HK: 1e-7})))
-    assert asyncio.run(sources.DirectoryArchives(tmp_path).closings([TASK])) == {}
+    assert asyncio.run(sources.DirectoryArchives(tmp_path).closings([TASK])) == sources.ClosingsRead({}, (TASK,))
 
 
 @pytest.mark.parametrize("residual", [{HK: float("nan")}, {HK: True}, {"": 1e-7}, [1e-7]])
@@ -254,4 +267,4 @@ def test_a_residual_that_is_not_a_map_of_finite_shares_is_skipped(tmp_path, resi
     folder = tmp_path / "closings"
     folder.mkdir()
     (folder / f"{TASK}.json").write_text(json.dumps(_document(TASK, residual)))
-    assert asyncio.run(sources.DirectoryArchives(tmp_path).closings([TASK])) == {}
+    assert asyncio.run(sources.DirectoryArchives(tmp_path).closings([TASK])) == sources.ClosingsRead({}, (TASK,))

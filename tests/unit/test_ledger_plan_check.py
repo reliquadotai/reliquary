@@ -17,6 +17,7 @@ import pytest
 from reliquary.ledger import obligations as ob
 from reliquary.ledger import payout as po
 from reliquary.ledger import plan_check as pc
+from reliquary.ledger import sources
 from reliquary.ledger import watch as w
 from reliquary.ledger.receipts import INDEX_KEY, PUBLIC_PREFIX, index_entry, merge_index
 from reliquary.ledger.sources import RegistryView
@@ -96,7 +97,7 @@ class Archives:
         return [copy.deepcopy(r) for r in self.refs_]
 
     async def closings(self, tasks):
-        return {task: self.closings_[task] for task in tasks if task in self.closings_}
+        return sources.ClosingsRead({task: self.closings_[task] for task in tasks if task in self.closings_}, ())
 
 
 def _registry(*, collector=(PAID,), first=0, rate=None, price=1e-8, present=True, contract=(), retired=()):
@@ -996,7 +997,6 @@ def test_watch_accepts_a_transfer_of_offset_obligations(payer_journal):
     assert [o.hotkey for o in offset] == ["5A"] and offset[0].amount_rao == offset[0].gross_rao - offset[0].offset_rao
     registry = _registry(contract=(PAID,), retired=(PAID,))
     plan = case.plan(archives=Archives(case.refs, closings=closings), registry=registry)
-    assert plan.closing_missing == frozenset()
     assert case.check(plan=plan) == []
     result = case.watch(archives=Archives(case.refs, closings=closings), registry=registry)
     assert result.code == w.EXIT_OK and result.alerts == [], result
@@ -1004,17 +1004,15 @@ def test_watch_accepts_a_transfer_of_offset_obligations(payer_journal):
     assert case.check(plan=case.plan(registry=_registry(contract=(PAID,)))) != []
 
 
-def test_watch_flags_a_paid_obligation_of_a_retired_contract_task_without_closing(payer_journal):
+def test_a_batch_announced_while_running_and_retired_without_closing_raises_no_alert(payer_journal):
+    # Announced while the order ran; retired since, its closing not written yet. What was announced can never be
+    # offset (it was announceable before any later closing), so it is what the rules owe.
     case = Case(payer_journal, {PAID: {"5A": 0.01}})
     registry = _registry(contract=(PAID,), retired=(PAID,))
-    plan = case.plan(registry=registry)
-    assert plan.closing_missing == frozenset({PAID})
-    _one(case.check(plan=plan), f"{PAID} is a retired contract order whose closing document is missing")
-    # Its closing read (nothing to take), the same batch checks out.
-    nothing = {PAID: ob.Closing(task_id=PAID, closed_at=cp.period_end(WORK) + 3_600, residual={"5A": 0.0})}
-    assert case.check(plan=case.plan(archives=Archives(case.refs, closings=nothing), registry=registry)) == []
-    # Retired, but not a contract order: no closing to wait for.
-    assert case.check(plan=case.plan(registry=_registry(retired=(PAID,)))) == []
+    assert not hasattr(case.plan(registry=registry), "closing_missing")
+    assert case.check(plan=case.plan(registry=registry)) == []
+    result = case.watch(registry=registry)
+    assert result.code == w.EXIT_OK and result.alerts == [], result
 
 
 def test_unvaluable_contract_archive_is_cannot_read(payer_journal):

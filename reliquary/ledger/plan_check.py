@@ -24,8 +24,7 @@ A transfer is what the rules owe when each of its obligations is (``check_batch`
 
 1. known: listed by the recomputed ledger;
 2. on the collector rail: its task on the collector rail in the registry, from the rail's first period on, its
-   archive marked no other rail, and, for a contract order retired in the registry, its closing document read (its
-   pay is then net of its debts, as the ledger computes it);
+   archive marked no other rail (a contract order's pay is net of its debts, as the ledger computes it);
 3. valued at its frozen rate;
 4. due when the batch was announced: at the time of its announcement's block, read on the chain (the approved
    terms announce nothing ahead of its due time, ``announce_lead_hours`` 0);
@@ -110,8 +109,6 @@ class Plan:
     obligations: dict[str, Obligation]
     # Each collector-rail task's first work period on the rail.
     rails: dict[str, int]
-    # Contract tasks retired in the registry whose closing document was not read: the pass holds their pay.
-    closing_missing: frozenset[str]
     # Obligation id -> its hotkey's owner at the end of its work period (None: no owner then). Read for the
     # obligations a batch names and for those due and in no batch.
     owners: dict[str, str | None]
@@ -479,8 +476,6 @@ def _payable_reason(o: Obligation, plan: Plan) -> str | None:
                 "the weights paid it")
     if o.archived_rail not in (None, COLLECTOR_RAIL):
         return f"its archive is marked for the {o.archived_rail!r} rail"
-    if o.task_id in plan.closing_missing:
-        return f"{o.task_id} is a retired contract order whose closing document is missing"
     if o.rate_source != RATE_FROZEN:
         return f"it is valued at {o.rate_source!r}, not at its order's frozen rate"
     return None
@@ -600,7 +595,7 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     executions name, and for those due and in no ``covered`` batch nor settled. Whatever cannot be read raises, and
     so does a collector-rail debt the ledger cannot value: the plan is whole or not given."""
     from reliquary.ledger.obligations import RatePolicy, build_ledger
-    from reliquary.ledger.sources import closing_missing, contract_tasks_of
+    from reliquary.ledger.sources import contract_tasks_of
     from reliquary.validator import corpus_periods as cp
 
     terms = terms or PayTerms()
@@ -613,11 +608,9 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                                         - timedelta(days=history_days)))
     refs = [ref for ref in await archives.refs(work_from=first_work, full_tasks=rails)
             if ref.settled_at is None or ref.settled_at <= head_time]
-    contract = contract_tasks_of(refs, view.contract_tasks)
-    closings = await archives.closings(contract)
+    closings = await archives.closings(contract_tasks_of(refs, view.contract_tasks))
     ledger = build_ledger(refs, ceilings=view.ceilings, rates=RatePolicy(mode=RATE_FROZEN), terms=terms,
-                          pay_ceilings=view.pay_ceilings, closings=closings, rails=rails)
-    missing = closing_missing(contract, retired=view.retired_tasks, closings=closings)
+                          pay_ceilings=view.pay_ceilings, closings=closings.found, rails=rails)
     # An archive of the collector's that cannot be turned into obligations hides what it owes: from the late check
     # too, which only sees obligations.
     unknown = sorted({(str(a.get("task_id")), a.get("work_period"), str(a.get("kind"))) for a in ledger.anomalies
@@ -628,8 +621,8 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
         more = f" and {len(unknown) - NAMED} more" if len(unknown) > NAMED else ""
         raise LookupError(f"{len(unknown)} collector-rail archive(s) cannot be valued: {said}{more}. What the "
                           "collector owes is not known")
-    plan = Plan(obligations={o.obligation_id: o for o in ledger.obligations}, rails=rails,
-                closing_missing=missing, owners={}, subnet_owner=None, head=head, head_time=head_time)
+    plan = Plan(obligations={o.obligation_id: o for o in ledger.obligations}, rails=rails, owners={},
+                subnet_owner=None, head=head, head_time=head_time)
     plan.subnet_owner = (await chain.subnet_owner(head))[0]
     plan.announced_at = {height: float(await chain.block_time(height)) for height in sorted({int(h) for h in heights})}
     executed, plan.alerts = await executions_on_chain(

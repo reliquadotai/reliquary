@@ -238,7 +238,7 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
             "first_work_period": 0, "history_days": history_days, "prices": prices,
             "reconciliation_first_entry": first_work, "full_history_tasks": sorted({ref.task_id for ref in refs})}
 
-    ceilings, pay_ceilings, floored, collector_tasks, rails, registered = {}, {}, [], [], {}, ()
+    ceilings, pay_ceilings, floored, collector_tasks, rails, registered, retired = {}, {}, [], [], {}, (), ()
     pending_items, pricing = [], {}
     if pending:
         settled = {(ref.task_id, ref.work_period) for ref in refs}
@@ -257,7 +257,7 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
     if prices == "registry":
         view = await sources.read_registry_ceilings()
         ceilings, pay_ceilings, floored = view.ceilings, view.pay_ceilings, view.floored
-        rails, registered = dict(view.collector_from), view.contract_tasks
+        rails, registered, retired = dict(view.collector_from), view.contract_tasks, view.retired_tasks
         # Paid by the collector, not by the weights: left out of the reconciliation with the chain.
         collector_tasks = list(view.collector_tasks)
         used["collector_tasks"] = collector_tasks
@@ -281,9 +281,10 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
             if "chain" in fallbacks and chain_rate is None:
                 raise typer.BadParameter("--fallback chain needs the chain (drop --no-chain)")
             policy = RatePolicy(mode=RATE_FROZEN, alpha_per_period=chain_rate, fallbacks=fallbacks)
-        closings = await source.closings(sources.contract_tasks_of(refs, registered))
+        contract_tasks = sources.contract_tasks_of(refs, registered)
+        closings = await source.closings(contract_tasks)
         ledger = build_ledger(refs, ceilings=ceilings, rates=policy, terms=terms, pay_ceilings=pay_ceilings,
-                              order_budgets_rao=budgets, closings=closings, rails=rails)
+                              order_budgets_rao=budgets, closings=closings.found, rails=rails)
         reconciliation = None
         if chain:
             end = day_start(pay_day)
@@ -316,6 +317,9 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
                           collector_tasks=collector_tasks)
     if debts := contract_debt_summary(refs):
         report["contract_debts"] = debts
+    # Listed, never held: retired contract tasks with no closing yet, and closings that cannot be parsed.
+    report["contract_closing_late"] = list(sources.closing_late(contract_tasks, retired=retired, read=closings))
+    report["contract_closing_unreadable"] = list(closings.unreadable)
     return report, ledger
 
 
@@ -754,12 +758,12 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         ceilings = {jobs[job]: found for job, found in by_job.items()}
     contract_tasks = sources.contract_tasks_of(refs, registered)
     closings = await source.closings(contract_tasks)
-    closing_missing = sources.closing_missing(contract_tasks, retired=retired, closings=closings)
+    closing_late = sources.closing_late(contract_tasks, retired=retired, read=closings)
     # The rate frozen in each order's ceiling, and no fallback: an archive priced under no known ceiling owes
     # nothing the payer may pay (an anomaly), and the payer holds anything not valued at its frozen rate.
     policy = RatePolicy(mode=RATE_FROZEN)
     ledger = build_ledger(refs, ceilings=ceilings, rates=policy, terms=terms, pay_ceilings=pay_ceilings,
-                          closings=closings, rails=rails)
+                          closings=closings.found, rails=rails)
     subtensor = await _subtensor(network)
     journal = None
     try:
@@ -784,7 +788,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                                     payer=payer)
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
-                                     collector_tasks=rails, closing_missing=closing_missing,
+                                     collector_tasks=rails, closing_late=closing_late,
+                                     closing_unreadable=closings.unreadable,
                                      pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished,
@@ -915,7 +920,7 @@ async def _collector_ledger(*, now: float, pay_day: date, terms, archives: str, 
                 if ref.settled_at is None or ref.settled_at <= now]
         # The payer's offsets: what a closing takes is never owed.
         registered = () if view is None else view.contract_tasks
-        closings = await source.closings(sources.contract_tasks_of(refs, registered))
+        closings = (await source.closings(sources.contract_tasks_of(refs, registered))).found
     if prices == "api" and refs:
         jobs = {str(ref.document.get("job_id") or ref.task_id): ref.task_id for ref in refs}
         by_job = await asyncio.to_thread(sources.api_ceilings, api or sources.DEFAULT_API, list(jobs))
@@ -1573,6 +1578,12 @@ def render_payout(receipt) -> str:
         lines.append("  held for a person: " + ", ".join(f"{name.replace('_', ' ')} {int(v.get('obligations') or 0)}"
                                                          for name, v in held.items())
                      + f"; due in the journal but in no archive {count('journal_only')}")
+        for key, said in (("contract_closing_late", "retired contract orders with no closing yet (paid, nothing "
+                                                     "offset)"),
+                          ("contract_closing_unreadable", "contract closings that cannot be parsed (paid, nothing "
+                                                          "offset)")):
+            if receipt.get(key):
+                lines.append(f"  {said}: {', '.join(receipt[key])}")
     for batch in receipt.get("announced", []):
         total = sum(int(t["amount_rao"]) for t in batch["transfers"])
         lines.append(f"  announced batch {batch['batch_id']} ({len(batch['transfers'])} transfer(s), {alpha(total)} "

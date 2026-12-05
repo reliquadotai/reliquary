@@ -232,11 +232,34 @@ def test_contract_tasks_come_from_the_registry_and_the_archives():
                                                                             "t-owed"}
 
 
-def test_a_retired_contract_task_without_a_valid_closing_is_missing_its_closing():
-    closing = ob.Closing(task_id="t-closed", closed_at=1.0, residual={})
-    missing = sources.closing_missing({"t-closed", "t-open", "t-live"}, retired=("t-closed", "t-open", "t-native"),
-                                      closings={"t-closed": closing})
-    assert missing == frozenset({"t-open"})
+def test_a_retired_contract_task_with_no_closing_document_is_late():
+    read = sources.ClosingsRead(found={"t-closed": ob.Closing(task_id="t-closed", closed_at=1.0, residual={})},
+                                unreadable=("t-corrupt",))
+    late = sources.closing_late({"t-closed", "t-open", "t-live", "t-corrupt"},
+                                retired=("t-closed", "t-open", "t-native", "t-corrupt"), read=read)
+    assert late == ("t-open",)
+
+
+def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
+    async def registry(**_):
+        return sources.RegistryView(ceilings={}, pay_ceilings={}, floored=[], collector_tasks=[TASK],
+                                    collector_from={TASK: 0}, contract_tasks=(TASK, "order-gen-late"),
+                                    retired_tasks=(TASK, "order-gen-late"))
+    monkeypatch.setattr(sources, "read_registry_ceilings", registry)
+    folder = tmp_path / TASK
+    folder.mkdir()
+    (folder / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(
+        _doc({"5A": 0.01}, pricing="contract", settled_at=cp.period_end(WORK) + 300)))
+    (tmp_path / "closings").mkdir()
+    (tmp_path / "closings" / f"{TASK}.json").write_text("{not json")
+    result = CliRunner().invoke(ledger_app, [
+        "report", "--archives", str(tmp_path), "--prices", "registry", "--rate", str(E),
+        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", "--json"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["contract_closing_late"] == ["order-gen-late"]
+    assert report["contract_closing_unreadable"] == [TASK]
+    assert report["pass"]["obligations"] == 1
 
 
 def test_selection_keeps_recent_work_late_parts_of_older_work_and_whole_histories():
