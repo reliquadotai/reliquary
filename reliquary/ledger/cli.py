@@ -728,9 +728,12 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
 
     ``bucket``: the bucket the receipts are published to; the published index is read there (default: the
     bucket of the archives). ``publish_with``: the publishing credentials, when this pass publishes: the
-    index is read with them, and a receipt rebuilt for a standing announcement is published before the pass."""
+    index is read with them, and a receipt rebuilt for a standing announcement is published before the pass.
+
+    For a payer with a delay, the announcement watch's last observation is read on GitHub just before the
+    pass, with no token: the pass announces only under a recent one that names its collector and payer."""
     from reliquary.constants import PAYOUT_TIERS
-    from reliquary.ledger import sources
+    from reliquary.ledger import sources, watch_proof
     from reliquary.ledger.obligations import RATE_FROZEN, RatePolicy, build_ledger, day_start
     from reliquary.ledger.payout import Journal, PayoutConfig, incomplete_receipt, run_pass, write_receipt
     from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
@@ -780,6 +783,9 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
             signer = _wallet_signer(subtensor, wallet_name=wallet_name, wallet_path=wallet_path, netuid=netuid,
                                     collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
                                     payer=payer)
+        # Read last. The time passed since is counted from this reading, on the host's two clocks, which the
+        # reading reads itself as it starts.
+        watch = await watch_proof.read() if payer_delay > 0 else None
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
                                      collector_tasks=rails, contract_tasks=contract_tasks,
@@ -788,7 +794,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished,
                                      payout_tiers=PAYOUT_TIERS, announce_lead_seconds=announce_lead_seconds,
                                      auto_confirm_rao=auto_confirm_rao,
-                                     published_announcements=standing["listed"])
+                                     published_announcements=standing["listed"], watch=watch)
         except (Exception, asyncio.CancelledError) as exc:
             # Whatever the journal settled before the error goes in a receipt now, marked incomplete.
             if execute:
@@ -1567,6 +1573,16 @@ def render_payout(receipt) -> str:
         lines.append("  held for a person: " + ", ".join(f"{name.replace('_', ' ')} {int(v.get('obligations') or 0)}"
                                                          for name, v in held.items())
                      + f"; due in the journal but in no archive {count('journal_only')}")
+    watch = receipt.get("watch")
+    if watch:
+        seen = watch.get("observation")
+        lines.append("  announcement watch: "
+                     + (f"observed at {seen['at_utc']}, block {seen['block']}, collector {seen['collector']}, "
+                        f"payer {seen['payer'] or 'none'} (run {seen['run_id']}), new announcements "
+                        + (seen.get("new_announcements") or "not said")
+                        + (f" ({', '.join(seen['blocked_by'])})" if seen.get("blocked_by") else "")
+                        if seen else "no observation read")
+                     + (f"; nothing is announced: {watch['refusal']}" if watch.get("refusal") else ""))
     for batch in receipt.get("announced", []):
         total = sum(int(t["amount_rao"]) for t in batch["transfers"])
         lines.append(f"  announced batch {batch['batch_id']} ({len(batch['transfers'])} transfer(s), {alpha(total)} "

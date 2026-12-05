@@ -1084,6 +1084,52 @@ def test_the_ledgers_remote_signer_sends_only_what_the_service_signed(journal):
         assert remote.client.asked == ["announce", "announce", "announce", "execute", "withdraw", "execute"]
 
 
+def test_an_announcement_composed_ahead_is_asked_of_the_service_before_anything_more_is_asked_of_the_node(journal):
+    events = []
+
+    class Node(Substrate):
+        """The node the pass asks. The service asks its own."""
+
+        async def compose_call(self, module, function, params):
+            events.append(("node", function))
+            return await super().compose_call(module, function, params)
+
+        async def create_signed_extrinsic(self, **kwargs):
+            events.append(("node", "create_signed_extrinsic"))
+            return await super().create_signed_extrinsic(**kwargs)
+
+    class Client(RouteClient):
+        async def sign(self, **kwargs):
+            events.append(("service", kwargs["action"]))
+            return await super().sign(**kwargs)
+
+    payer = PayoutSigner(config=config(), backend=ChainBackend(Substrate()), journal=journal)
+    transfers = [po.Transfer(coldkey=MINER_A, amount_rao=10 * ALPHA, obligation_ids=("a",))]
+    era = {"nonce": 7, "era_block": HEAD, "era_period": 64}
+    with TestClient(app(journal, payer)) as http:
+        remote = RemotePayerSigner(Node(), Client(http), payer=PAYER, netuid=81, collector_coldkey=COLLECTOR,
+                                   collector_hotkey=COLLECTOR_HOT)
+        _, call_hash = asyncio.run(remote.inner_call(transfers))
+        del events[:]
+        # Naming the batch and composing its announcement ask nothing of the service: it keeps nothing of a
+        # batch whose signature is never asked for.
+        remote.label_batch(call_hash, batch_id=BATCH, plan_digest=PLAN)
+        assert asyncio.run(remote.prepare_announcement(call_hash)) is None
+        assert events == [("node", "announce")] and journal.payout_signed(call_hash) is None
+        # The signature is then asked for at once: the request is the first thing that leaves.
+        del events[:]
+        announced = asyncio.run(remote.sign_announcement(call_hash, **era))
+        assert events == [("service", "announce"), ("node", "create_signed_extrinsic")]
+        assert json.loads(announced.payload.call.text) == ["Proxy", "announce",
+                                                           {"real": COLLECTOR, "call_hash": call_hash}]
+        assert journal.payout_signed(call_hash).batch_id == BATCH
+        # Not composed ahead, the node is asked first: the call composed ahead was spent.
+        del events[:]
+        again = asyncio.run(remote.sign_announcement(call_hash, **era))
+        assert events == [("node", "announce"), ("service", "announce"), ("node", "create_signed_extrinsic")]
+        assert again.extrinsic_hash == announced.extrinsic_hash
+
+
 def test_an_extrinsic_that_is_not_the_one_the_service_signed_is_not_sent(journal):
     substrate = Substrate()
     payer = PayoutSigner(config=config(), backend=ChainBackend(substrate), journal=journal)
