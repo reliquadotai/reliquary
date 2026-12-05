@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -165,14 +166,36 @@ def test_the_periodic_flush_never_rebuilds_contracts():
 
 
 def test_the_control_source_gives_the_live_contracts_only_when_not_rebuilding(tmp_path, monkeypatch):
+    from reliquary.corpus.token_auction import state_path_in
+    from reliquary.validator import corpus_periods as cp
     from reliquary.validator.eval_control import _contract_source
 
     c, _, _ = _resolved()
-    entry = SimpleNamespace(params={"pricing": "contract"})
+    entry = SimpleNamespace(params={"pricing": "contract", cp.MAX_PRICE_PARAM: 0.0000005,
+                                    cp.MAX_PRICE_EMISSION_PARAM: 100.0})
     assert _contract_source(SimpleNamespace(auction=c), entry, "job")(rebuild=False) is c
+    state_path_in(tmp_path, "job").write_text(json.dumps(c.snapshot()))
     monkeypatch.setenv("RELIQUARY_AUCTION_STATE_DIR", str(tmp_path))
-    assert _contract_source(SimpleNamespace(), entry, "job")(rebuild=False) is None
-    assert isinstance(c, OrderContracts)
+    source = _contract_source(SimpleNamespace(), entry, "job")
+    assert source(rebuild=False) is None
+    rebuilt = source(rebuild=True)
+    assert isinstance(rebuilt, OrderContracts) and rebuilt is not c
+    assert rebuilt.pending_notices() == c.pending_notices() != []
+
+
+def test_the_periodic_flush_stops_at_the_first_failed_write(tmp_path):
+    c, _, _ = _resolved()
+    c.restore({**c.snapshot(), "notices": [*c.pending_notices(), {"doc_id": "job:Z:9", "hotkey": "Z", "share": 0.1}]})
+    assert len(c.pending_notices()) == 2
+    tried = []
+
+    class Down(DirectoryClosings):
+        async def write_once(self, task_id, doc_id, document):
+            tried.append(doc_id)
+            raise RuntimeError("bucket down")
+
+    assert asyncio.run(flush_debt_notices(Down(tmp_path), _source(c), TASK, "job-x")) is False
+    assert len(tried) == 1 and len(c.pending_notices()) == 2
 
 
 def _served(h, settler):

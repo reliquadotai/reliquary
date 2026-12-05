@@ -75,9 +75,10 @@ def _closing_store(closings):
     return closings if closings is not None else R2ClosingStore()
 
 
-async def _write_notices(store, own, task_id, job_id) -> bool:
+async def _write_notices(store, own, task_id, job_id, *, stop_at_failure: bool = False) -> bool:
     """Each pending debt notice of ``own`` written once (one already there counts as written) and marked; True
-    when none is left. A failed write is logged and stays pending: a notice never written is a debt not taken."""
+    when none is left. A failed write is logged and stays pending: a notice never written is a debt not taken.
+    ``stop_at_failure``: the first failed write leaves the rest pending (a bucket down costs one timeout)."""
     left = 0
     for notice in own.pending_notices():
         doc_id = str(notice["doc_id"])
@@ -87,6 +88,8 @@ async def _write_notices(store, own, task_id, job_id) -> bool:
         except Exception:
             logger.exception("contract task %s: debt notice %s not written; retrying", task_id, doc_id)
             left += 1
+            if stop_at_failure:
+                break
             continue
         own.notice_written(doc_id)
     return left == 0
@@ -98,7 +101,7 @@ async def flush_debt_notices(closings, contracts, task_id, job_id) -> bool:
     own = contracts(rebuild=False) if contracts is not None else None
     if own is None:
         return True
-    return await _write_notices(_closing_store(closings), own, task_id, job_id)
+    return await _write_notices(_closing_store(closings), own, task_id, job_id, stop_at_failure=True)
 
 
 async def write_closing_document(closings, contracts, task_id, job_id) -> bool:
