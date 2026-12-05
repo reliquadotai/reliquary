@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
@@ -199,7 +200,7 @@ class _EveryAnnouncement:
 
 
 def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, day=PASS_DAY, config=None,
-          collector=(PAID,), contract_tasks=(), wait_seconds=600.0, confirm="dry run", plan="dry run",
+          collector=(PAID,), wait_seconds=600.0, confirm="dry run", plan="dry run",
           receipted=True, unpublished=None, stalled=False, **extra):
     """One pass. Executing confirms, by default, the total and the plan a dry
     run just printed, and marks what its receipt reports once written: what
@@ -215,7 +216,7 @@ def _pass(obligations, journal, chain, *, execute=True, signer=None, now=NOW, da
     def run(execute, confirm_rao, confirm_plan):
         return asyncio.run(po.run_pass(
             obligations, journal=journal, chain=chain, config=config or _config(), collector_tasks=collector,
-            contract_tasks=contract_tasks, pass_day=day, terms=TERMS, now=now, execute=execute,
+            pass_day=day, terms=TERMS, now=now, execute=execute,
             signer=signer or (FakeSigner() if execute else None), confirm_rao=confirm_rao,
             confirm_plan=confirm_plan, wait_seconds=wait_seconds, poll_seconds=12.0, clock=lambda: clock.t,
             sleep=sleep, unpublished=unpublished, **extra))
@@ -389,18 +390,59 @@ def test_only_the_collector_rail_is_ever_paid(journal):
     assert all(o.obligation_id not in _states(journal, obligations) for o in obligations if o.task_id == NATIVE)
 
 
-def test_unreconciled_contract_debt_holds_only_the_collectors_contract_work(journal):
+def test_retired_contract_order_without_closing_is_held(journal):
     third = "another-collector-task"
     obligations = _ledger({PAID: {"5A": 0.01}, NATIVE: {"5B": 0.02}, third: {"5C": 0.03}})
     chain = FakeChain(stake_rao=10**12, owners=OWNERS)
-    receipt = _pass(obligations, journal, chain, collector=(PAID, third), contract_tasks=(PAID, NATIVE))
+    receipt = _pass(obligations, journal, chain, collector=(PAID, third), closing_missing=(PAID, NATIVE))
     by_task = {o.task_id: o.obligation_id for o in obligations}
-    assert receipt["held"]["contract_debt_unreconciled"]["obligation_ids"] == [by_task[PAID]]
+    assert receipt["held"]["contract_closing_missing"]["obligation_ids"] == [by_task[PAID]]
     assert receipt["native_rail"]["obligations"] == 1
     assert list(_states(journal, obligations)) == [by_task[third]]
     assert receipt["paid"]["transfers"] == len(chain.submitted) == 1
     assert _pass(obligations, journal, chain, collector=(PAID, third),
-                 contract_tasks=(PAID, NATIVE))["planned"]["transfers"] == 0
+                 closing_missing=(PAID, NATIVE))["planned"]["transfers"] == 0
+    # Its closing written, the next pass pays it.
+    again = _pass(obligations, journal, chain, collector=(PAID, third))
+    assert again["held"]["contract_closing_missing"]["obligations"] == 0
+    assert _states(journal, obligations)[by_task[PAID]] == ob.RECONCILED
+
+
+def _contract_refs(rewards_by_task, *, work=WORK):
+    refs = []
+    for i, (task, rewards) in enumerate(sorted(rewards_by_task.items())):
+        doc = {"task_id": task, "job_id": task, "work_period": work, "rewards_by_hotkey": rewards, "cap": 0.5,
+               "budget": 0.5, "max_price_per_token": 1e-8, "tokens": 10**6, "pricing": "contract"}
+        refs.append(ob.ArchiveRef(task_id=task, work_period=work, entry_period=work + 1, document=doc,
+                                  settled_at=cp.period_end(work) + 600 + i))
+    return refs
+
+
+def test_contract_order_obligations_are_paid_net_of_offsets(journal):
+    refs = _contract_refs({PAID: {"5A": 0.01, "5B": 0.02}})
+    closed = cp.period_end(WORK) + 3_600      # after the archive was written, a day before it is announceable
+    closings = {PAID: ob.Closing(task_id=PAID, closed_at=closed, residual={"5A": 0.002})}
+    ledger = ob.build_ledger(refs, ceilings=_ceilings(PAID), closings=closings, rails={PAID: 0})
+    plain = {o.hotkey: o for o in ob.build_ledger(refs, ceilings=_ceilings(PAID)).obligations}
+    net = {o.hotkey: o for o in ledger.obligations}
+    assert net["5A"].gross_rao == plain["5A"].amount_rao and 0 < net["5A"].offset_rao < plain["5A"].amount_rao
+    assert net["5A"].amount_rao == plain["5A"].amount_rao - net["5A"].offset_rao and net["5B"] == plain["5B"]
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    receipt = _pass(ledger.obligations, journal, chain)
+    assert receipt["held"]["contract_closing_missing"]["obligations"] == 0
+    assert receipt["paid"]["rao"] == net["5A"].amount_rao + net["5B"].amount_rao
+    paid = {t.coldkey: t.amount_rao for s in chain.submitted for t in s.payload}
+    assert paid == {OWNERS["5A"]: net["5A"].amount_rao, OWNERS["5B"]: net["5B"].amount_rao}
+
+
+def test_contract_debt_unreconciled_is_gone_from_the_receipt(journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    receipt = _pass(obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS))
+    assert "contract_debt_unreconciled" not in receipt["held"]
+    assert set(receipt["held"]) == {"rail_unconfirmed", "contract_closing_missing", "rate_not_frozen",
+                                    "amount_changed", "to_subnet_owner", "coldkey_refused"}
+    with pytest.raises(TypeError):
+        _pass(obligations, journal, FakeChain(stake_rao=10**12, owners=OWNERS), contract_tasks=(PAID,))
 
 
 def test_a_send_that_raised_after_landing_is_read_from_the_chain_never_resent(journal):
@@ -663,12 +705,13 @@ def test_a_payout_config_out_of_range_is_refused(bad):
 # -- the CLI ----------------------------------------------------------------------------------------------------------
 
 
-def _registry_view(monkeypatch, rails=None):
+def _registry_view(monkeypatch, rails=None, *, contract=(), retired=()):
     from reliquary.ledger import sources
 
     async def read(**_):
         return sources.RegistryView(ceilings=_ceilings(PAID), pay_ceilings={}, floored=[],
-                                    collector_tasks=sorted(rails or {}), collector_from=dict(rails or {}))
+                                    collector_tasks=sorted(rails or {}), collector_from=dict(rails or {}),
+                                    contract_tasks=tuple(contract), retired_tasks=tuple(retired))
 
     monkeypatch.setattr(sources, "read_registry_ceilings", read)
 
@@ -706,7 +749,8 @@ def test_ledger_pay_is_a_dry_run_by_default(tmp_path, monkeypatch, contract):
     # No journal yet: the dry run plans, and says an execution would stop until one is initialised.
     assert result.exit_code == 3, result.output
     assert "DRY-RUN pass of 2026-11-28" in result.output
-    assert f"planned {0 if contract else 1} transfer(s)" in result.output
+    # A contract order still running is paid like any other: its pay is already net of its debts.
+    assert "planned 1 transfer(s)" in result.output
     assert "not initialised" in result.output and "--confirm-plan" not in result.output
     assert not journal.exists() and chain.submitted == []
     (receipt,) = (tmp_path / "receipts").glob("payout-2026-11-28-dry-run-*.json")
@@ -717,11 +761,63 @@ def test_ledger_pay_is_a_dry_run_by_default(tmp_path, monkeypatch, contract):
     handle.close()
     ready = CliRunner().invoke(cli.ledger_app, args)
     assert ready.exit_code == 0, ready.output
-    if contract:
-        assert "contract debt unreconciled 1" in ready.output
-        assert "--confirm-plan" not in ready.output
+    assert "contract closing missing 0" in ready.output
+    assert "to pay this plan: --execute --confirm-rao" in ready.output and "--confirm-plan" in ready.output
+
+
+@pytest.mark.parametrize("closing", ["absent", "malformed", "valid"])
+def test_ledger_pay_holds_a_retired_contract_order_until_its_closing_is_read(tmp_path, monkeypatch, closing):
+    from typer.testing import CliRunner
+
+    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
+    from reliquary.ledger import cli
+
+    _registry_view(monkeypatch, rails={PAID: 0}, contract=(PAID,), retired=(PAID,))
+    root = tmp_path / "archives"
+    (root / PAID).mkdir(parents=True)
+    settled = cp.period_end(WORK) + 600
+    doc = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
+           "budget": 0.5, "max_price_per_token": 1e-8, "pricing": "contract", "settled_at": settled}
+    (root / PAID / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
+    if closing != "absent":
+        (root / "closings").mkdir()
+        body = {"schema": CLOSING_SCHEMA if closing == "valid" else "another/v9", "task_id": PAID,
+                "residual_debts_by_hotkey": {"5A": 0.002}}
+        path = root / "closings" / f"{PAID}.json"
+        path.write_text(json.dumps(body))
+        os.utime(path, (settled + 3_000, settled + 3_000))
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+
+    class _Subtensor:
+        async def close(self):
+            return None
+
+    async def fake_subtensor(network):
+        return _Subtensor()
+
+    monkeypatch.setattr(cli, "_subtensor", fake_subtensor)
+    monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: chain)
+    journal = tmp_path / "journal.sqlite"
+    handle = po.Journal(journal)
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal")
+    handle.close()
+    result = CliRunner().invoke(cli.ledger_app, [
+        "pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal", str(journal),
+        "--receipts", str(tmp_path / "receipts"), "--archives", str(root), "--as-of", "2026-11-28T12:05:00"])
+    assert result.exit_code == 0, result.output
+    (path,) = (tmp_path / "receipts").glob("payout-2026-11-28-dry-run-*.json")
+    receipt = json.loads(path.read_text())
+    gross = _ledger({PAID: {"5A": 0.01}})[0].amount_rao
+    if closing == "valid":
+        assert "contract closing missing 0" in result.output
+        ref = ob.ArchiveRef(task_id=PAID, work_period=WORK, entry_period=WORK + 1, document=doc, settled_at=settled)
+        closings = {PAID: ob.Closing(task_id=PAID, closed_at=settled + 3_000, residual={"5A": 0.002})}
+        (net,) = ob.build_ledger([ref], ceilings=_ceilings(PAID), closings=closings, rails={PAID: 0}).obligations
+        assert net.offset_rao > 0 and receipt["planned"]["rao"] == net.amount_rao == gross - net.offset_rao
     else:
-        assert "to pay this plan: --execute --confirm-rao" in ready.output and "--confirm-plan" in ready.output
+        # A closing that is not well formed is no closing: the order's pay waits for one.
+        assert "contract closing missing 1" in result.output
+        assert receipt["planned"]["transfers"] == 0
 
 
 def test_ledger_pay_reads_a_collector_rail_tasks_whole_history_past_the_window(tmp_path, monkeypatch):

@@ -233,10 +233,29 @@ class RegistryView:
     # Whether the registry object was there at all (absent reads as no task).
     present: bool = True
     contract_tasks: tuple[str, ...] = ()
+    # Period tasks whose registry entry is retired.
+    retired_tasks: tuple[str, ...] = ()
+
+
+def contract_tasks_of(refs: Iterable[ArchiveRef], registered: Iterable[str] = ()) -> set[str]:
+    """Tasks priced by contract: ``registered`` (the registry's) and those whose archives say so or carry debts."""
+    from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
+
+    out = {str(task) for task in registered}
+    out.update(str(ref.task_id) for ref in refs if ref.document.get("pricing") == "contract"
+               or SETTLEMENT_DEBTS in ref.document or OUTSTANDING_DEBTS in ref.document)
+    return out
+
+
+def closing_missing(contract: Iterable[str], *, retired: Iterable[str],
+                    closings: Mapping[str, Closing]) -> frozenset[str]:
+    """Contract tasks retired in the registry with no well-formed closing document read: their pay waits for it."""
+    return frozenset(set(map(str, contract)) & set(map(str, retired))) - set(closings)
 
 
 def registry_ceilings(declared: Mapping) -> RegistryView:
-    """The ``RegistryView`` of the registry's entries."""
+    """The ``RegistryView`` of the registry's entries. A contract task is valued as an auction (each lease its own
+    price)."""
     from reliquary.corpus.token_auction import PRICING_CONTRACT
     from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail, payout_rail_from
 
@@ -245,6 +264,7 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
     floored: list[str] = []
     collector: list[str] = []
     contracts: list[str] = []
+    retired: list[str] = []
     collector_from: dict[str, int] = {}
     for task_id, entry in (declared or {}).items():
         params = getattr(entry, "params", None)
@@ -252,9 +272,11 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
             continue
         if params.get("pricing") == PRICING_CONTRACT:
             contracts.append(str(task_id))
+        if getattr(entry, "status", None) == "retired":
+            retired.append(str(task_id))
         view = cp.price_view(params)
         if view is not None and view.get("miner_alpha_per_period") is not None:
-            pricing = PRICING_AUCTION if params.get("pricing") == PRICING_AUCTION else PRICING_FIXED
+            pricing = PRICING_AUCTION if params.get("pricing") in (PRICING_AUCTION, PRICING_CONTRACT) else PRICING_FIXED
             ceilings[str(task_id)] = [Ceiling.from_view(view, pricing=pricing)]
         bound = cp.pay_ceiling(params)
         if bound is not None:
@@ -266,7 +288,8 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
             collector_from[str(task_id)] = int(payout_rail_from(params))
     return RegistryView(ceilings=ceilings, pay_ceilings=pay_ceilings, floored=sorted(floored),
                         collector_tasks=sorted(collector), collector_from=collector_from,
-                        present=bool(declared), contract_tasks=tuple(sorted(contracts)))
+                        present=bool(declared), contract_tasks=tuple(sorted(contracts)),
+                        retired_tasks=tuple(sorted(retired)))
 
 
 async def read_registry_ceilings(**client_kwargs) -> RegistryView:

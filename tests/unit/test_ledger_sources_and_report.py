@@ -201,6 +201,44 @@ def test_the_registry_is_read_never_written(monkeypatch):
     assert all(c[0] == "get_object" for c in client.calls if not isinstance(c, str))
 
 
+def _registry_entry(task, *, pricing, status="active"):
+    from reliquary.shared.task_registry import TaskEntry
+
+    params = {"start": 0.05, "decay": 0.98, "rounds_per_step": 1, "deadband": 0.0, "snap": 0.0, "floor": 0.05,
+              "cap": 0.05, "median_rounds": 1, "last_good_fills": 1, "settlement": cp.SETTLEMENT_PERIOD_EMA,
+              "pricing": pricing, **cp.price_params(2.0, E, 1_795_685_015.0)}
+    return TaskEntry(task_id=task, profile_id="p", profile_sha256="0" * 64, mechanism="corpus-generation",
+                     params=params, status=status, retired_at=None if status == "active" else 7, job_id=task)
+
+
+def test_registry_values_a_contract_task_like_an_auction():
+    view = sources.registry_ceilings({TASK: _registry_entry(TASK, pricing="contract")})
+    (ceiling,) = view.ceilings[TASK]
+    assert ceiling.pricing == ob.PRICING_AUCTION and view.contract_tasks == (TASK,)
+
+
+def test_registry_lists_retired_tasks():
+    view = sources.registry_ceilings({TASK: _registry_entry(TASK, pricing="contract", status="retired"),
+                                      "order-gen-live": _registry_entry("order-gen-live", pricing="contract")})
+    assert view.retired_tasks == (TASK,)
+    assert sources.RegistryView(ceilings={}, pay_ceilings={}, floored=[], collector_tasks=[]).retired_tasks == ()
+
+
+def test_contract_tasks_come_from_the_registry_and_the_archives():
+    refs = [ob.ArchiveRef(task_id=task, work_period=WORK, entry_period=WORK + 1, document=doc, settled_at=0.0)
+            for task, doc in (("t-priced", _doc({}, pricing="contract")), ("t-debts", _doc({}, debts_by_coldkey={})),
+                              ("t-owed", _doc({}, outstanding_debts_by_coldkey={})), ("t-plain", _doc({})))]
+    assert sources.contract_tasks_of(refs, registered=("t-registry",)) == {"t-registry", "t-priced", "t-debts",
+                                                                            "t-owed"}
+
+
+def test_a_retired_contract_task_without_a_valid_closing_is_missing_its_closing():
+    closing = ob.Closing(task_id="t-closed", closed_at=1.0, residual={})
+    missing = sources.closing_missing({"t-closed", "t-open", "t-live"}, retired=("t-closed", "t-open", "t-native"),
+                                      closings={"t-closed": closing})
+    assert missing == frozenset({"t-open"})
+
+
 def test_selection_keeps_recent_work_late_parts_of_older_work_and_whole_histories():
     window = WORK - 320                       # 16 days back
     assert sources.selected(TASK, WORK, WORK + 1, work_from=window)
