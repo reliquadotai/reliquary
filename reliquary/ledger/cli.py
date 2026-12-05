@@ -1378,6 +1378,104 @@ async def collect_journal_init(*, collector_coldkey: str, collector_hotkey: str,
         journal.close()
 
 
+@ledger_app.command("scan")
+def scan_command(
+    collector_hotkey: str = typer.Option(None, "--collector-hotkey", help="the collector's hotkey (SS58), as the "
+                                         "pass names it: needed to read the chain"),
+    journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal", help="the payer's one journal (SQLite)"),
+    network: str = typer.Option("archive", "--network", help="the chain endpoint (an archive node: the first runs "
+                                                             "read blocks as old as the oldest open batch)"),
+    max_blocks: int = typer.Option(None, "--max-blocks", help="the most blocks this run reads (default: 1200)"),
+    reconcile: str = typer.Option(None, "--reconcile", help="BLOCK:EVENT, a finding a pass named (its block's "
+                                  "number or hash, and the event's index in it), explained by --evidence. "
+                                  "Reads nothing on the chain"),
+    evidence: str = typer.Option(None, "--evidence", help="with --reconcile: what explains the finding"),
+) -> None:
+    """Read the finalized blocks the scan of the collector does not hold yet, under the journal's lock.
+
+    A pass signs an execution only once the scan covers every block from the batch's announcement to the head
+    it signs at, linked block by block by hash, and finds there no other execution of the batch's call, no
+    unexplained transfer to its destinations, and no change of the collector's coldkey. A pass brings the scan
+    the last blocks itself (at most 600); this command, run by its timer every 15 minutes, reads the rest,
+    at most --max-blocks per run: back to the oldest open batch, then forward to the finalized head.
+
+    Exits 4 when a pass holds the journal (nothing read), 3 when the kept blocks no longer link to the chain
+    the node reads (a person looks), 1 on a read that failed (the next run reads again)."""
+    from reliquary.ledger.payout import PayoutError
+    from reliquary.ledger.payout_scan import SCAN_RUN_BLOCKS, ScanBroken
+
+    if reconcile is not None:
+        block, _, index = reconcile.rpartition(":")
+        if not block or not index.isdigit():
+            raise typer.BadParameter("--reconcile is BLOCK:EVENT: the block's number or hash, the event's index")
+        if not evidence or not evidence.strip():
+            raise typer.BadParameter("--reconcile needs --evidence: what explains the finding")
+        with single_pass(journal.expanduser()) as held:
+            if held is None:
+                raise _busy(journal)
+            try:
+                done = _reconcile(held, int(block) if block.isdigit() else block, int(index), evidence)
+            except PayoutError as exc:
+                raise typer.BadParameter(str(exc)) from exc
+        typer.echo(f"block {done['block_hash']}, event {done['event_index']}: reconciled ({done['reconciled']}). It "
+                   "no longer holds a batch")
+        return
+    if not collector_hotkey:
+        raise typer.BadParameter("name the collector's hotkey (--collector-hotkey): the chain is read for it")
+    most = SCAN_RUN_BLOCKS if max_blocks is None else max_blocks
+    if most < 1:
+        raise typer.BadParameter("--max-blocks is a number of blocks, at least 1")
+    with single_pass(journal.expanduser()) as held:
+        if held is None:
+            raise _busy(journal)
+        try:
+            done = asyncio.run(collect_scan(held, collector_hotkey=collector_hotkey, network=network,
+                                            max_blocks=most))
+        except ScanBroken as exc:
+            typer.echo(f"the scan stopped: {exc}")
+            raise typer.Exit(code=EXIT_STOPPED) from exc
+        except PayoutError as exc:
+            typer.echo(f"the scan read nothing more: {exc}. The next run reads again")
+            raise typer.Exit(code=1) from exc
+    typer.echo(f"the scan holds blocks {done['start_block']} to {done['cursor_block']} ({done['read_back']} read "
+               f"back, {done['read_forward']} read forward); the finalized head is {done['head']}"
+               + ("" if done["caught_up"] else ". The next run goes on"))
+
+
+def _reconcile(handle, block, index: int, evidence: str) -> dict:
+    from reliquary.ledger.payout import PayoutConfig, PayoutError
+    from reliquary.ledger.payout_scan import reconcile
+
+    meta = handle.meta()
+    if "collector_coldkey" not in meta:
+        raise PayoutError("this journal is not initialised")
+    # The scan is the collector's: the hotkey is not read.
+    config = PayoutConfig(netuid=int(meta["netuid"]), collector_coldkey=meta["collector_coldkey"],
+                          collector_hotkey=meta["collector_coldkey"], payer=handle.payer())
+    return reconcile(handle, config, block, index, evidence=evidence)
+
+
+async def collect_scan(handle, *, collector_hotkey: str, network: str, max_blocks: int) -> dict:
+    """One run of the scan of the journal's collector, on the journal the command holds."""
+    from reliquary.ledger.payout import PayoutConfig, PayoutError
+    from reliquary.ledger.payout_scan import scan
+
+    meta = handle.meta()
+    if "collector_coldkey" not in meta:
+        raise PayoutError("this journal is not initialised")
+    config = PayoutConfig(netuid=int(meta["netuid"]), collector_coldkey=meta["collector_coldkey"],
+                          collector_hotkey=collector_hotkey, payer=handle.payer())
+    subtensor = await _subtensor(network)
+    try:
+        chain = _payout_chain(subtensor, netuid=config.netuid, collector_coldkey=config.collector_coldkey,
+                              collector_hotkey=config.collector_hotkey, payer=config.payer)
+        return await scan(handle, chain, config, max_blocks=max_blocks)
+    finally:
+        from reliquary.infrastructure.chain import close_subtensor
+
+        await close_subtensor(subtensor)
+
+
 @ledger_app.command("settle")
 def settle_command(
     batch_id: str = typer.Argument(..., help="the batch that stopped the payer"),

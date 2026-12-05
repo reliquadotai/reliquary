@@ -305,7 +305,18 @@ CREATE TABLE IF NOT EXISTS payout_extrinsics(
     spent INTEGER NOT NULL, era_block INTEGER, era_period INTEGER, extrinsic_hash TEXT NOT NULL,
     block_number INTEGER, block_hash TEXT, fee_rao INTEGER, detail TEXT, at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS payout_extrinsics_batch ON payout_extrinsics(batch_id);
+CREATE TABLE IF NOT EXISTS payout_scan(
+    collector TEXT PRIMARY KEY, start_block INTEGER NOT NULL, start_hash TEXT NOT NULL, cursor_block INTEGER NOT NULL,
+    cursor_hash TEXT NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS payout_scan_findings(
+    collector TEXT NOT NULL, block_hash TEXT NOT NULL, event_index INTEGER NOT NULL, block_number INTEGER NOT NULL,
+    extrinsic_index INTEGER, kind TEXT NOT NULL, detail TEXT NOT NULL, reconciled TEXT, at REAL NOT NULL,
+    PRIMARY KEY(collector, block_hash, event_index));
+CREATE INDEX IF NOT EXISTS payout_scan_findings_block ON payout_scan_findings(collector, block_number);
 """
+# ``payout_scan`` and ``payout_scan_findings``: the blocks the scan of the collector holds, and what they hold of
+# it (``reliquary.ledger.payout_scan``).
+#
 # ``payout_extrinsics``: the settled extrinsics of an announced batch other than the one its row holds (its
 # announcement once made, an execution or a withdrawal that did not happen): a batch's row holds one extrinsic
 # at a time. ``spent``: it was included, so its nonce is gone.
@@ -553,11 +564,27 @@ class PayoutChain(Protocol):
 
     async def block_read(self, block: int) -> Mapping:
         """Block ``block`` as a settlement scans it, with nothing decoded but
-        its events: ``{"extrinsics": [{"extrinsic_hash", "bytes"}], "events":
-        [{"index", "module", "event", "attributes"}]}``. Every extrinsic, in
+        its events: ``{"hash", "parent_hash", "extrinsics": [{"extrinsic_hash",
+        "bytes"}], "events": [{"index", "module", "event", "attributes"}]}``.
+        ``hash``: the one the node gives for its number, which it was read
+        by; ``parent_hash``: the one its header names. Every extrinsic, in
         the block's order, with its bytes in hex; every event of the block,
         with the index of the extrinsic it belongs to, None for one that
         belongs to none (the block's own, before or after its extrinsics)."""
+        ...
+
+    async def block_hash(self, block: int) -> str:
+        """The hash the node gives for block ``block``; refused when it has none."""
+        ...
+
+    async def proxy_calls(self, block: int, index: int) -> Sequence[Mapping] | None:
+        """The proxy calls (``Proxy.proxy``, ``Proxy.proxy_announced``) of the
+        extrinsic at ``index`` in block ``block``, in the order their
+        executions are told (an inner one before the call that holds it):
+        ``{"call", "real", "delegate", "call_hash"}`` each, ``call_hash`` the
+        hash of the call it runs, encoded again by the block's runtime and
+        found in the extrinsic's bytes. None when the extrinsic does not
+        decode to calls that can be attributed so."""
         ...
 
     async def alpha_price_rao(self, block: int) -> int: ...
@@ -3267,6 +3294,23 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             if str(call).lower() != batch["call"] or str(call_hash).lower() != batch["call_hash"]:
                 journal.withdraw(batch["batch_id"], reason="the call this runtime composes for its transfers is "
                                  "not the one announced (the runtime changed since)")
+                withdraw = True
+        if not withdraw:
+            # Nothing the journal and the head's storage show says whether the collector paid this batch's
+            # destinations otherwise since it was announced: the scan of every block since does.
+            from reliquary.ledger.payout_scan import DEFER, HOLD, SUSPEND, gate
+
+            scanned = await gate(journal, chain, config, batch, tip)
+            if scanned is not None:
+                kind, why = scanned
+                item.update({"scan": kind, "detail": why})
+                if kind in (DEFER, HOLD):
+                    # Not executed this pass: the batch stays announced and its obligations reserved.
+                    continue
+                if kind != SUSPEND:
+                    halt(why)
+                    break
+                journal.withdraw(batch["batch_id"], reason=why, suspend=why)
                 withdraw = True
         if withdraw:
             signed = await signer.sign_withdrawal(batch["call_hash"], nonce=nonce, era_block=tip,

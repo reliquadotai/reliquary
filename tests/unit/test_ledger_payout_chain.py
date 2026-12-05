@@ -939,9 +939,10 @@ class _Node(_Substrate):
         return self.block_events
 
 
-def _kept(*extrinsics, number="0xa"):
+def _kept(*extrinsics, number="0xa", parent=f"0x{9:064x}"):
     """A block as ``chain_getBlock`` answers it: its header, and its extrinsics in hex."""
-    return {"result": {"block": {"header": {"number": number}, "extrinsics": ["0x" + raw.hex() for raw in extrinsics]}}}
+    return {"result": {"block": {"header": {"number": number, "parentHash": parent},
+                                 "extrinsics": ["0x" + raw.hex() for raw in extrinsics]}}}
 
 
 _TIME, _THEIRS = b"\x0b\x01 the time", b"\x84 signed, then the call"
@@ -966,9 +967,27 @@ def test_a_block_is_read_whole_with_the_hash_and_bytes_of_each_extrinsic_and_eve
         {"index": 0, "module": "System", "event": "ExtrinsicSuccess", "attributes": {}},
         {"index": 1, "module": "SubtensorModule", "event": "StakeTransferred",
          "attributes": [COLLECTOR, PAYER, COLLECTOR_HOT, 81, 81, 5]}]
-    # Both are asked at the block's hash.
+    # Both are asked at the block's hash, which the read names, with the hash of its parent.
     block_hash = f"0x{10:064x}"
     assert sorted(node.requests, key=str) == sorted([("chain_getBlock", [block_hash]), ("events", block_hash)], key=str)
+    assert (read["hash"], read["parent_hash"]) == (block_hash, f"0x{9:064x}")
+
+
+def test_a_block_read_names_its_hash_and_its_parents_in_lower_case_hex():
+    node = _Node(body=_kept(_TIME, parent=tuple(range(32))), events=[_SET], hashes={10: "0x" + "AB" * 32})
+    read = asyncio.run(_chain(node).block_read(10))
+    assert (read["hash"], read["parent_hash"]) == ("0x" + "ab" * 32, "0x" + bytes(range(32)).hex())
+    assert asyncio.run(_chain(node).block_hash(10)) == "0x" + "ab" * 32
+
+
+@pytest.mark.parametrize("given", ["0x10", "0x" + "zz" * 32, "0x" + "ab" * 33])
+def test_a_block_whose_hash_is_not_one_is_not_read(given):
+    node = _Node(body=_kept(_TIME), events=[_SET], hashes={10: given})
+    with pytest.raises(po.ChainReadError, match=f"the node's hash for block 10 is not one: {re.escape(repr(given))}"):
+        asyncio.run(_chain(node).block_read(10))
+    assert node.requests == []
+    with pytest.raises(po.ChainReadError, match="the node's hash for block 10 is not one"):
+        asyncio.run(_chain(node).block_hash(10))
 
 
 @pytest.mark.parametrize(("body", "events", "why"), [
@@ -993,6 +1012,9 @@ def test_a_block_is_read_whole_with_the_hash_and_bytes_of_each_extrinsic_and_eve
     (_kept(_TIME), [{**_SET, "extrinsic_idx": -1}], "belongs to extrinsic -1"),
     (_kept(_TIME, _THEIRS), [{**_SET, "extrinsic_idx": True}], "belongs to extrinsic True"),
     (_kept(_TIME), [{**_SET, "extrinsic_idx": "0"}], "belongs to extrinsic '0'"),
+    # A header that names no parent the scan can link the block to.
+    (_kept(_TIME, parent=None), [_SET], "block 10's header names no parent hash that can be read"),
+    (_kept(_TIME, parent="0x12"), [_SET], "block 10's header names no parent hash that can be read"),
 ])
 def test_a_block_that_does_not_read_whole_is_refused_not_scanned(body, events, why):
     with pytest.raises(po.ChainReadError) as refused:
@@ -1051,3 +1073,157 @@ def test_a_block_the_node_has_no_hash_for_is_not_read_whole():
     with pytest.raises(po.ChainReadError, match="the node has no hash for block 10"):
         asyncio.run(_chain(node).block_read(10))
     assert node.requests == []
+
+
+# -- the proxy calls of an extrinsic, as the scan attributes an execution ------------------------------------------------
+
+
+def _call(module, function, **args):
+    return {"call_module": module, "call_function": function,
+            "call_args": [{"name": name, "value": value} for name, value in args.items()]}
+
+
+def _scale(value):
+    """What the fake runtime encodes a call to."""
+    return b"call:" + json.dumps(value, sort_keys=True, default=str).encode()
+
+
+def _plain(value):
+    if isinstance(value, dict) and "call_module" in value:
+        return {"call_module": value["call_module"], "call_function": value["call_function"],
+                "call_args": {a["name"]: _plain(a["value"]) for a in value["call_args"]}}
+    return [_plain(item) for item in value] if isinstance(value, list) else value
+
+
+def _bytes_of(call):
+    return _scale(_plain(call))
+
+
+def _decoded(call):
+    """A call as the decoder gives it: with its index, a hash of its own, and each argument's type."""
+    if isinstance(call, list):
+        return [_decoded(item) for item in call]
+    if not isinstance(call, dict) or "call_module" not in call:
+        return call
+    return {**call, "call_index": "0x1000", "call_hash": "0x" + "ee" * 32,
+            "call_args": [{**a, "type": "RuntimeCall", "value": _decoded(a["value"])} for a in call["call_args"]]}
+
+
+def _call_hash(call):
+    return "0x" + hashlib.blake2b(_bytes_of(call), digest_size=32).hexdigest()
+
+
+class _Decoding(_Substrate):
+    """A node whose runtime encodes a decoded call back to its bytes; one of the pallet ``Unknown`` or
+    ``Unencodable`` it cannot."""
+
+    async def init_runtime(self, block_hash=None):
+        runtime = await super().init_runtime(block_hash)
+
+        def scale(name, metadata=None):
+            assert name == "Call" and metadata is runtime.metadata
+
+            def encode(value):
+                if value["call_module"] == "Unknown":
+                    raise ValueError("no such call in this runtime")
+                if value["call_module"] == "Unencodable":
+                    raise NotImplementedError("the encoder does not take this call")
+                if "call_index" in json.dumps(value) or not isinstance(value["call_args"], dict):
+                    raise NotImplementedError("the encoder takes a call as module, function and arguments by name")
+                return SimpleNamespace(data=_scale(value))
+            return SimpleNamespace(encode=encode)
+
+        runtime.runtime_config = SimpleNamespace(create_scale_object=scale)
+        return runtime
+
+
+INNER = _call("SubtensorModule", "transfer_stake", destination_coldkey=PAYER, hotkey=COLLECTOR_HOT, origin_netuid=81,
+              destination_netuid=81, alpha_amount=5)
+OTHER_INNER = _call("Balances", "transfer_keep_alive", dest=PAYER, value=7)
+
+
+def _proxy_calls(call, *, raw=None, signer=PAYER, index=0, digest=None):
+    raw = b"\x84 signed " + (raw if raw is not None else _bytes_of(INNER))
+    extrinsic = SimpleNamespace(data=SimpleNamespace(data=bytearray(raw)), value={"address": signer, "call": call},
+                                extrinsic_hash=hashlib.blake2b(raw, digest_size=32).digest() if digest is None
+                                else digest)
+    chain = _chain(_Decoding(blocks={10: {"extrinsics": [extrinsic], "header": {"hash": "0x10"}}}))
+    return asyncio.run(chain.proxy_calls(10, index))
+
+
+def test_a_proxy_call_is_attributed_to_the_account_it_runs_for_with_the_hash_of_the_call_it_runs():
+    assert _proxy_calls(_call("Proxy", "proxy", real={"Id": COLLECTOR_PUBLIC}, force_proxy_type=None, call=INNER)) == [
+        {"call": "Proxy.proxy", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)}]
+    # An announced call names its delegate; whoever signs it.
+    assert _proxy_calls(_call("Proxy", "proxy_announced", delegate=PAYER, real=COLLECTOR, force_proxy_type=None,
+                              call=INNER), signer="5Stranger") == [
+        {"call": "Proxy.proxy_announced", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)}]
+    # One whose delegate does not read names none: its signer is not its delegate.
+    assert _proxy_calls(_call("Proxy", "proxy_announced", delegate=7, real=COLLECTOR, force_proxy_type=None,
+                              call=INNER), signer="5Stranger") == [
+        {"call": "Proxy.proxy_announced", "real": COLLECTOR, "delegate": None, "call_hash": _call_hash(INNER)}]
+
+
+def test_nested_proxy_calls_are_told_inner_first_and_a_batchs_in_its_order():
+    middle = _call("Proxy", "proxy", real=COLLECTOR, force_proxy_type=None, call=INNER)
+    nested = _call("Proxy", "proxy", real=PAYER, force_proxy_type=None, call=middle)
+    # The runtime's bytes of a call hold those of the call it nests.
+    assert _proxy_calls(nested, raw=_bytes_of(middle) + _bytes_of(INNER), signer="5Stranger") == [
+        {"call": "Proxy.proxy", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)},
+        {"call": "Proxy.proxy", "real": PAYER, "delegate": "5Stranger", "call_hash": _call_hash(middle)}]
+    second = _call("Proxy", "proxy", real=PAYER, force_proxy_type=None, call=OTHER_INNER)
+    for batch in ("batch", "batch_all", "force_batch"):
+        calls = [_call("Proxy", "proxy", real=COLLECTOR, force_proxy_type=None, call=INNER), OTHER_INNER, second]
+        assert _proxy_calls(_call("Utility", batch, calls=calls), raw=_bytes_of(INNER) + _bytes_of(OTHER_INNER)) == [
+            {"call": "Proxy.proxy", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)},
+            {"call": "Proxy.proxy", "real": PAYER, "delegate": PAYER, "call_hash": _call_hash(OTHER_INNER)}]
+    # A call that nests none runs no proxy call.
+    assert _proxy_calls(OTHER_INNER) == []
+
+
+def test_a_nested_call_is_hashed_from_its_own_bytes_not_from_the_hash_the_decoder_gives_it():
+    """The decoder gives each call it decodes an index, a hash and its arguments' types; the encoder takes none of
+    them, at any depth, and the hash the decoder gives a nested call is not its own when anything follows it."""
+    first = _call("Proxy", "proxy", real=COLLECTOR, force_proxy_type="Staking", call=INNER)
+    second = _call("Proxy", "proxy", real=PAYER, force_proxy_type="Staking", call=OTHER_INNER)
+    outer = _call("Proxy", "proxy", real=PAYER, force_proxy_type="Any",
+                  call=_call("Utility", "force_batch", calls=[first, second]))
+    raw = b"".join(_bytes_of(c) for c in (outer, first, INNER, second, OTHER_INNER,
+                                           _call("Utility", "force_batch", calls=[first, second])))
+    assert _proxy_calls(_decoded(outer), raw=raw, signer="5Stranger") == [
+        {"call": "Proxy.proxy", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)},
+        {"call": "Proxy.proxy", "real": PAYER, "delegate": PAYER, "call_hash": _call_hash(OTHER_INNER)},
+        {"call": "Proxy.proxy", "real": PAYER, "delegate": "5Stranger",
+         "call_hash": _call_hash(_call("Utility", "force_batch", calls=[first, second]))}]
+
+
+@pytest.mark.parametrize("call, raw", [
+    # A call of another pallet that runs a call for an account: its origin cannot be followed.
+    (_call("Utility", "as_derivative", index=0, call=_call("Proxy", "proxy", real=COLLECTOR, call=INNER)), None),
+    (_call("Multisig", "as_multi_threshold_1", other_signatories=[], call=INNER), None),
+    (_call("Utility", "batch", calls=[_call("Sudo", "sudo", call=INNER)]), None),
+    # A proxy call whose account is not one, or whose call is not one.
+    (_call("Proxy", "proxy", real=5, call=INNER), None),
+    (_call("Proxy", "proxy", real=COLLECTOR, call="0x1234"), None),
+    (_call("Proxy", "proxy", call=INNER), None),
+    # A call the runtime does not encode back, or whose bytes the extrinsic does not hold.
+    (_call("Proxy", "proxy", real=COLLECTOR, call=_call("Unknown", "call")), None),
+    (_call("Proxy", "proxy", real=COLLECTOR, call=_call("Unencodable", "call")), None),
+    (_call("Proxy", "proxy", real=COLLECTOR, call=INNER), b"other bytes"),
+    (_call("Utility", "batch", calls="not a list"), None),
+    # A batch one of whose calls the decoder left as bytes: what it runs cannot be read.
+    (_call("Utility", "batch_all", calls=[_call("Proxy", "proxy", real=COLLECTOR, call=INNER), "0x0700"]), None),
+    # A call of another pallet that runs a list of calls.
+    (_call("Scheduler", "schedule_batch", when=10, calls=[_call("Proxy", "proxy", real=COLLECTOR, call=INNER)]), None),
+], ids=["as_derivative", "multisig", "sudo in a batch", "real not an account", "call not a call", "no real",
+        "not encoded back", "the encoder's own refusal", "not in the bytes", "calls not a list", "a call in a batch not decoded",
+        "a list of calls in another pallet"])
+def test_an_extrinsic_whose_proxy_calls_cannot_be_attributed_reads_as_none(call, raw):
+    assert _proxy_calls(call, raw=raw) is None
+
+
+def test_an_extrinsic_that_is_not_the_one_its_hash_names_is_refused_and_one_out_of_the_block_is_none():
+    with pytest.raises(po.ChainReadError, match="extrinsic 0 of block 10 does not read as the bytes its hash is of"):
+        _proxy_calls(_call("Proxy", "proxy", real=COLLECTOR, call=INNER), digest=b"\x00" * 32)
+    assert _proxy_calls(_call("Proxy", "proxy", real=COLLECTOR, call=INNER), index=1) is None
+    assert _proxy_calls(_call("Proxy", "proxy", real=COLLECTOR, call=INNER), index=-1) is None
