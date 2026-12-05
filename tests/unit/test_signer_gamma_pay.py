@@ -713,6 +713,9 @@ class FakeSubstrate:
             "Services": {"url": URL},
         }
         self.block = 9_625_814
+        # What the node answers for its finalized head; storage it holds at its best block.
+        self.head: object = HEAD
+        self.best: dict | None = None
         self.errors: dict[str, Exception] = {}
         self.answer: dict[str, object] = {}
         self.items = set(GAMMA_ITEMS)
@@ -721,14 +724,15 @@ class FakeSubstrate:
         self.submit_error: Exception | None = None
 
     async def get_chain_finalised_head(self):
-        return HEAD
+        return self.head
 
     async def get_block_number(self, block_hash):
-        assert block_hash == HEAD
-        return self.block
+        # Given no hash, a node answers for its best block.
+        assert block_hash in (HEAD, None)
+        return self.block + 2 if block_hash is None else self.block
 
     async def init_runtime(self, block_hash=None):
-        assert block_hash == HEAD
+        assert block_hash in (HEAD, None)
         self.events.append(("runtime", block_hash))
         items = {name: _Item(name, GAMMA_ITEMS[name]) for name in self.items}
         pallet = SimpleNamespace(get_storage_function=items.get)
@@ -740,7 +744,7 @@ class FakeSubstrate:
         raise AssertionError("gamma storage is read with state_getStorage, never with query")
 
     async def create_storage_key(self, module, function, params, block_hash=None):
-        assert module == "SubtensorModule" and block_hash == HEAD
+        assert module == "SubtensorModule" and block_hash in (HEAD, None)
         return SimpleNamespace(to_hex=lambda: json.dumps([function, list(params)]))
 
     async def rpc_request(self, method, params):
@@ -751,7 +755,7 @@ class FakeSubstrate:
             raise self.errors[function]
         if function in self.answer:
             return self.answer[function]
-        value = self.storage[function]
+        value = (self.storage if params[1] is not None or self.best is None else self.best)[function]
         if value is None:
             return {"jsonrpc": "2.0", "id": 1, "result": None}
         self.answered.append(value)
@@ -895,6 +899,45 @@ async def test_the_backend_refuses_what_the_node_does_not_answer_as_a_value(wall
     substrate.answer = {}
     substrate.items.discard(name)
     await refused(rf"^the runtime at the finalized head has no storage SubtensorModule\.{name}$")
+
+
+BAD_HEADS = [None, "", "0x", "0x12", "0x" + "zz" * 32, "22" * 32, "0x" + "22" * 33, 5, b"\x22" * 32]
+
+
+@pytest.mark.parametrize("head", BAD_HEADS, ids=lambda head: repr(head)[:12])
+async def test_the_backend_reads_nothing_without_a_finalized_hash(wallet_backend, head):
+    """Given no hash, the SDK reads the block number, the runtime and storage at the node's best block, which may
+    not be finalized. Anything but a block hash for the finalized head is refused before any read."""
+    backend, substrate = wallet_backend
+    substrate.head = head
+    with pytest.raises(RuntimeError, match=rf"^the node gave no finalized head: it answered {re.escape(repr(head))}$"):
+        await backend.gamma_state(netuid=51, service=SERVICE)
+    assert substrate.events == [("close",)]
+
+
+async def test_an_open_payment_stays_as_it_is_while_the_node_gives_no_finalized_hash(wallet_backend, journal):
+    """The spend is in the node's best block, not yet finalized. Read there, the payment would be settled as
+    finalized and the rest of the day's ceiling paid on a block that may not stay."""
+    backend, substrate = wallet_backend
+    runner = GammaPayer(config=config(), backend=backend, journal=journal, chain_lock=asyncio.Lock())
+    substrate.submit_error = TimeoutError("inclusion response lost")
+    assert await runner.run_once() == "submitted_outcome_unknown"
+    payment = journal.gamma_open_payment()
+    substrate.submit_error = None
+    substrate.best = {**substrate.storage, "GammaSpent": gamma("200")}
+    for head in BAD_HEADS:
+        substrate.head = head
+        substrate.events.clear()
+        with pytest.raises(RuntimeError, match="the node gave no finalized head"):
+            await runner.run_once()
+        assert journal.gamma_open_payment() == payment
+        assert states(journal) == [("submitting", None)]
+        assert substrate.events == [("close",)]
+    # With the finalized hash, the spend is not there yet: the payment waits, within its era.
+    substrate.head = HEAD
+    assert await runner.run_once() == "waiting_for_open_payment"
+    assert journal.gamma_open_payment() == payment
+    assert [e[0] for e in substrate.events].count("sign") == 0
 
 
 @pytest.mark.parametrize("landed", [False, True], ids=["never-included", "included"])

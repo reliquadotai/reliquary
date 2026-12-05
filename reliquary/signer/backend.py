@@ -13,6 +13,8 @@ from typing import Callable, Mapping, Protocol, Sequence
 GAMMA_REFILL_BLOCKS = 7200
 # A storage value as a node answers it: hex with its prefix, whole bytes. ``null`` says the item is not set.
 _STORED_HEX = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
+# A block hash as a node answers it: 32 bytes of hex with their prefix.
+_BLOCK_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
 
 @dataclass(frozen=True)
@@ -82,6 +84,17 @@ def _service_url(value) -> str | None:
     if not isinstance(url, str) or not url:
         raise RuntimeError("gamma service entry is unreadable")
     return url
+
+
+def _finalized_hash(value) -> str:
+    """The finalized head's hash as the node answered it, checked before anything is read at it.
+
+    Anything but a block hash raises. Given no hash (``null``), the SDK reads the block number,
+    the runtime and storage at the node's best block, which may not be finalized.
+    """
+    if not isinstance(value, str) or not _BLOCK_HASH.fullmatch(value):
+        raise RuntimeError(f"the node gave no finalized head: it answered {value!r}")
+    return value
 
 
 async def _stored(substrate, runtime, module: str, function: str, params: Sequence, block_hash: str):
@@ -327,15 +340,16 @@ class BittensorSignerBackend:
     async def gamma_state(self, *, netuid: int, service: str) -> GammaChainState:
         """One consistent read at the finalized head: service entry, deposit, spent total.
 
-        A read the node answers with an error, or with a value that is not null or hex, raises:
-        the pass stops there, an open payment stays as it is, and the next pass reads again.
+        A finalized head that is not a block hash, a read the node answers with an error, or
+        a value that is not null or hex raises before anything is decided: the pass stops there,
+        an open payment stays as it is, and the next pass reads again.
         """
         subtensor = await self._subtensor()
         try:
             substrate = subtensor.substrate
-            block_hash = await asyncio.wait_for(
+            block_hash = _finalized_hash(await asyncio.wait_for(
                 substrate.get_chain_finalised_head(), timeout=30.0,
-            )
+            ))
             block_number = await asyncio.wait_for(
                 substrate.get_block_number(block_hash), timeout=30.0,
             )
