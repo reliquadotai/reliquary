@@ -410,25 +410,67 @@ def bridged_source_for(package: str, split: str, bridge):
                             bridge["image_lock_sha256"])
 
 
-def episode_bridged_source(episode):
+def episode_bridged_source(episode, *, read_tasks=None):
     """The task source an eval episode on a non-SWE package reads: the bridged env (`episode.bridge`), or a
-    customer version's frozen tasks (`episode.customer`), checked against what the episode pins."""
+    customer version's frozen tasks (`episode.customer`; `read_tasks`: `customer_episode_source`), checked
+    against what the episode pins."""
     if getattr(episode, "is_customer", False):
-        return customer_episode_source(episode)
+        return customer_episode_source(episode, read_tasks=read_tasks)
     return bridged_source_for(episode.env.package, episode.env.split, episode.bridge)
 
 
-def customer_episode_source(episode):
-    """A customer version's frozen tasks (the env hub's ``open_source``), at the identity the job pins; refused
-    (ValueError) when its tasks or image are not the episode's."""
-    from reliquary.customer_env.hub import require
+def customer_episode_source(episode, *, read_tasks=None):
+    """A customer version's frozen tasks at the identity the job pins; refused (ValueError) when its tasks or image
+    are not the episode's. Where the env hub is installed (our hosts), its ``open_source``: the qualified record's
+    tasks and image. Elsewhere (a miner), the tasks the order control serving the job sends
+    (``read_tasks(env_id) -> bytes``, ``customer_env.frozen.job_tasks_reader``), as an RL miner builds a version's
+    source (``bridged_episode.customer_source``)."""
+    from reliquary.customer_env.hub import hub
 
     pinned = episode.customer
-    source = require().open_source(pinned["env_id"], env_package=episode.sandbox.env_package)
+    found = hub()
+    if found is not None:
+        source = found.open_source(pinned["env_id"], env_package=episode.sandbox.env_package)
+    elif read_tasks is not None:
+        source = _controller_customer_source(episode, read_tasks)
+    else:
+        raise ValueError(f"{pinned['env_id']}: without the env hub, a version's tasks come from the order control "
+                         f"serving its job (`corpus mine-agentic` reads them there)")
     if source.split != episode.env.split or source.tasks_sha256 != pinned["tasks_sha256"] \
             or source.image != pinned["image"]:
         raise ValueError(f"{pinned['env_id']}: its frozen tasks or image are not the ones the job pins")
     return source
+
+
+def _controller_customer_source(episode, read_tasks):
+    """A version's source without the hub: its tasks checked against the version's id (their sha256, which the job
+    pins), and the job's image against its tasks: a version whose tasks name their own image (Harbor, an env
+    server) pins none, any other pins one (the hub's source reads it from the version's record)."""
+    from reliquary.customer_env.frozen import FrozenTasksUnavailable, FrozenTaskSource
+
+    pinned = episode.customer
+    env_id = pinned["env_id"]
+    try:
+        source = FrozenTaskSource(env_id, read_tasks(env_id), identity=episode.sandbox.env_package,
+                                  image=pinned["image"])
+        own_images = source.format in ("harbor", "openenv")
+        named = all(source._declared(i).get("image") for i in range(len(source)))
+    except FrozenTasksUnavailable as exc:
+        raise ValueError(str(exc)) from exc
+    if own_images != (pinned["image"] is None) or (own_images and not named):
+        raise ValueError(f"{env_id}: the job's image does not fit its {source.format} tasks "
+                         f"({'each names its own' if own_images else 'the version names one'})")
+    return source
+
+
+def job_customer_tasks(job):
+    """A miner's reader of `job`'s customer version tasks (``job_tasks_reader``), or None (not a customer
+    version, or no order control named). Ignored where the env hub is installed."""
+    if not getattr(getattr(job, "episode", None), "is_customer", False):
+        return None
+    from reliquary.customer_env.frozen import job_tasks_reader
+
+    return job_tasks_reader(job.job_id)
 
 
 def job_signed_source(job, *, prompt_of=None, row_of=None) -> SignedSweSource:
@@ -441,7 +483,7 @@ def job_signed_source(job, *, prompt_of=None, row_of=None) -> SignedSweSource:
     from reliquary.eval.rows import job_row_map
 
     if getattr(job.episode, "is_bridged", False) and prompt_of is None and row_of is None:
-        bridged = episode_bridged_source(job.episode)
+        bridged = episode_bridged_source(job.episode, read_tasks=job_customer_tasks(job))
 
         def prompt_of(split, index):
             return bridged.prompt(index)
@@ -463,14 +505,15 @@ def installed_env_package(package: str) -> str:
     return bridged(package)
 
 
-def sandbox_support_refusal(episode, *, need_bridge: bool = False) -> str | None:
+def sandbox_support_refusal(episode, *, need_bridge: bool = False, read_tasks=None) -> str | None:
     """Why this process cannot serve a signed-sandbox `episode`, or None:
     SWE-smith at the 20 images the bridge serves (a `train` job; an eval job's split is
     served at its own count), reliquary-sandbox at the job's commit,
     the env package at the exact version and code digest record 0 will carry, and the
     verifiers bridge (always: every process reads the task through it; `need_bridge` is
     kept for callers), which must load the installed package (an editable install is
-    refused here, as the gateway refuses it)."""
+    refused here, as the gateway refuses it). `read_tasks`: a customer version's tasks on a miner
+    (`job_customer_tasks`)."""
     from reliquary import sandbox as sandbox_support
 
     if getattr(episode, "sandbox", None) is None:
@@ -493,7 +536,7 @@ def sandbox_support_refusal(episode, *, need_bridge: bool = False) -> str | None
     if refusal:
         return refusal
     if getattr(episode, "is_customer", False):
-        return _customer_support_refusal(episode)
+        return _customer_support_refusal(episode, read_tasks)
     package = episode.env.package
     pinned = episode.sandbox.env_package
     try:
@@ -531,19 +574,23 @@ def sandbox_support_refusal(episode, *, need_bridge: bool = False) -> str | None
     return None
 
 
-def _customer_support_refusal(episode) -> str | None:
+def _customer_support_refusal(episode, read_tasks=None) -> str | None:
     """A customer version needs no package of the customer's: the gateway entry at the identity record 0 will
-    carry (reliquary-sandbox's own), and the version's frozen tasks as the job pins them."""
-    from reliquary.customer_env.hub import require
+    carry (reliquary-sandbox's own; checked where the env hub is installed), and the version's frozen tasks as
+    the job pins them."""
+    from reliquary.customer_env.hub import hub
 
     try:
-        identity = require().gateway_env_package()
+        found = hub()
+        identity = found.gateway_env_package() if found is not None else None
     except Exception as exc:
         return f"the customer gateway entry cannot be loaded ({type(exc).__name__}: {exc})"
-    if identity != episode.sandbox.env_package:
+    # Without the hub (a miner) there is no local copy of the gateway entry to compare: the gateway writes its
+    # identity into record 0, and the validator's intake refuses a record 0 that is not at the job's pin.
+    if found is not None and identity != episode.sandbox.env_package:
         return f"{identity} is installed, the job pins {episode.sandbox.env_package}"
     try:
-        customer_episode_source(episode)
+        customer_episode_source(episode, read_tasks=read_tasks)
     except Exception as exc:
         return f"the customer version cannot be served ({type(exc).__name__}: {exc})"
     return None
