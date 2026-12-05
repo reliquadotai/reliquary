@@ -19,10 +19,10 @@ Type=oneshot
 User=reliquary-payout
 # Readable by that user alone: the signing service's client variables (RELIQUARY_PAYOUT_SIGNER_URL, _CA, _CERT,
 # _KEY), the bucket's read-only credentials, and the publishing credentials of the public payouts prefix
-# (RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID, RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY, and
-# RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID when the receipts' bucket is in another account). It also sets the four
-# values the command line reads below: the collector's two addresses and the payer's are public, and
-# PAYOUT_MAX_ANNOUNCE, in alpha, is the owner's figure.
+# (RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID, RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY; when the receipts' bucket
+# is in another account, RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID and the bucket, RELIQUARY_PAYOUT_PUBLISH_BUCKET,
+# which pay-auto reads for --bucket). It also sets the four values the command line reads below: the
+# collector's two addresses and the payer's are public, and PAYOUT_MAX_ANNOUNCE, in alpha, is the owner's figure.
 EnvironmentFile=/etc/reliquary/payout.env
 ExecStart=/usr/local/bin/reliquary ledger pay-auto --collector-coldkey ${PAYOUT_COLLECTOR_COLDKEY} --collector-hotkey ${PAYOUT_COLLECTOR_HOTKEY} --payer ${PAYOUT_PAYER} --max-announce ${PAYOUT_MAX_ANNOUNCE}
 # 4: a person's pass held the journal, and this one did nothing. Not a failure.

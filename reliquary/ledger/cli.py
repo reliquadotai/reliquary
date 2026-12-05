@@ -60,6 +60,9 @@ PUBLISH_TOKEN_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN"
 # account id, 32 hexadecimal characters. Unset or empty: R2_ACCOUNT_ID's, as before. It is never said: an error
 # whose text names it is said without it (``plan_check.redact``).
 PUBLISH_ACCOUNT_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID"
+# The bucket they publish to, when --bucket does not name it: the default of pay-auto's --bucket before
+# R2_BUCKET_ID (the archives'). With a publishing account of their own, --bucket or this variable must name it.
+PUBLISH_BUCKET_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_BUCKET"
 # What the bucket answers when it refuses the credentials a request was signed with: a session token that
 # expired or does not read, a key it does not know, a signature that does not match, a scope that does not
 # cover the request. Any 401 or 403 is one too, whatever its code.
@@ -585,7 +588,9 @@ def pay_auto_command(
                                       "--no-publish, reliquary ledger publish --execute runs after each pass: "
                                       "a pass stops while an earlier paid batch is not published"),
     bucket: str = typer.Option(None, "--bucket", help="the bucket receipts are published to, and where the pass "
-                                                      "reads the published index (default: R2_BUCKET_ID)"),
+                                                      f"reads the published index (default: {PUBLISH_BUCKET_VARIABLE}, "
+                                                      "else R2_BUCKET_ID; with "
+                                                      f"{PUBLISH_ACCOUNT_VARIABLE}, one of the two must name it)"),
 ) -> None:
     """The daily pass with no person: what a timer runs.
 
@@ -609,7 +614,9 @@ def pay_auto_command(
 
     The publishing credentials are sent to the storage account RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID names when it
     is set (the receipts' bucket in another account than the archives'), and to R2_ACCOUNT_ID's otherwise. The
-    registry and the archives are always read in R2_ACCOUNT_ID's.
+    registry and the archives are always read in R2_ACCOUNT_ID's. The bucket it publishes to is --bucket, else
+    RELIQUARY_PAYOUT_PUBLISH_BUCKET, else R2_BUCKET_ID; with a publishing account set, --bucket or that variable
+    must name it, and the pass is refused before it asks anything when neither does.
 
     A pass that publishes first reads the public index with its publishing credentials, in the bucket it
     publishes to, also when no receipt waits. Credentials the bucket refuses there (a session token that
@@ -632,6 +639,7 @@ def pay_auto_command(
         if value is not None and (not math.isfinite(value) or value < 0):
             raise typer.BadParameter(f"{name} must be a finite alpha amount >= 0")
     credentials = _publish_credentials() if publish else None
+    bucket = _publish_bucket(bucket, credentials)
     _reading_identity()
     journal_path, receipts_dir = journal.expanduser(), receipts.expanduser()
     terms = PayTerms(lag_days=APPROVED_TERMS["lag_days"], pay_at_seconds=_parse_clock(APPROVED_TERMS["pay_at"]),
@@ -749,6 +757,23 @@ def _publish_credentials() -> dict:
                                  f"{PUBLISH_ACCOUNT_VARIABLE} to publish where R2_ENDPOINT_URL points")
     return {"access_key_id": values[0], "secret_access_key": values[1],
             **({"session_token": token} if token else {}), **({"account_id": account} if account else {})}
+
+
+def _publish_bucket(given: str | None, credentials: Mapping | None) -> str | None:
+    """The bucket the pass publishes to and reads the published index in: ``--bucket``, else
+    ``PUBLISH_BUCKET_VARIABLE``; None when neither names one (R2_BUCKET_ID's, as before). Publishing in an account
+    of its own (``PUBLISH_ACCOUNT_VARIABLE``), one of them must name it: R2_BUCKET_ID names the archives' bucket,
+    in R2_ACCOUNT_ID's account, and is never taken for it. Said before anything is asked, by the variables'
+    names, never their values."""
+    named = (given or "").strip() or os.environ.get(PUBLISH_BUCKET_VARIABLE, "").strip()
+    if named:
+        return named
+    if credentials is not None and credentials.get("account_id"):
+        raise typer.BadParameter(f"{PUBLISH_ACCOUNT_VARIABLE} sends the publishing credentials to a storage account "
+                                 "of their own: name the receipts' bucket there, with --bucket or "
+                                 f"{PUBLISH_BUCKET_VARIABLE}. R2_BUCKET_ID names the archives' bucket, in "
+                                 "R2_ACCOUNT_ID's account, and is not taken for it")
+    return None
 
 
 def _publish_account_said() -> str:
