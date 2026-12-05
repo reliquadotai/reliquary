@@ -19,7 +19,8 @@ Type=oneshot
 User=reliquary-payout
 # Readable by that user alone: the signing service's client variables (RELIQUARY_PAYOUT_SIGNER_URL, _CA, _CERT,
 # _KEY), the bucket's read-only credentials, and the publishing credentials of the public payouts prefix
-# (RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID, RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY). It also sets the four
+# (RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID, RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY, and
+# RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID when the receipts' bucket is in another account). It also sets the four
 # values the command line reads below: the collector's two addresses and the payer's are public, and
 # PAYOUT_MAX_ANNOUNCE, in alpha, is the owner's figure.
 EnvironmentFile=/etc/reliquary/payout.env

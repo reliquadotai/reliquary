@@ -39,6 +39,8 @@ WIDE = ("wide-id", "wide-secret", None)
 PUBLISHER = ("publish-id", "publish-secret", "publish-token")
 READER = ("read-id", "read-secret", "read-token")
 ACCOUNT = "0123456789abcdef0123456789abcdef"
+# The account of the receipts' bucket, when it is not the archives' (RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID).
+RECEIPTS_ACCOUNT = "fedcba9876543210fedcba9876543210"
 
 
 class R2:
@@ -54,11 +56,15 @@ class R2:
         self.puts = 0
         # Called by the stand-in for the pass, once it has read: what happens while a pass runs.
         self.during_pass = None
+        # The storage account each request was sent to (its client's endpoint), with the key that signed it:
+        # (account, key, operation, name, answer).
+        self.accounts: list[tuple] = []
 
-    def issue(self, identity, *, get=(), put=(), list=(), expired=False):
+    def issue(self, identity, *, get=(), put=(), list=(), expired=False, account=ACCOUNT):
+        """An identity of ``account``: a key R2 knows in that account alone."""
         key, secret, token = identity
         self.identities[key] = {"secret": secret, "token": token, "expired": expired,
-                                "get": tuple(get), "put": tuple(put), "list": tuple(list)}
+                                "get": tuple(get), "put": tuple(put), "list": tuple(list), "account": account}
 
     def expire(self, identity):
         self.identities[identity[0]]["expired"] = True
@@ -72,7 +78,8 @@ class R2:
         assert service == "s3"
         given = {name: value for name, value in kwargs.items() if name.startswith("aws_")}
         self.built.append(given)
-        return _Client(self, given)
+        account = re.fullmatch(r"https://([^.]+)\.r2\.cloudflarestorage\.com", kwargs.get("endpoint_url") or "")
+        return _Client(self, given, account and account.group(1))
 
     def keys_asked(self) -> list[str]:
         return [given["aws_access_key_id"] for given in self.built]
@@ -84,8 +91,8 @@ def _refusal(code: str, status: int, operation: str) -> ClientError:
 
 
 class _Client:
-    def __init__(self, r2: R2, given: dict):
-        self.r2, self.given = r2, given
+    def __init__(self, r2: R2, given: dict, account: str | None = None):
+        self.r2, self.given, self.account = r2, given, account
 
     async def __aenter__(self):
         return self
@@ -100,7 +107,8 @@ class _Client:
         key = self.given.get("aws_access_key_id")
         identity = self.r2.identities.get(key)
         token = self.given.get("aws_session_token")
-        if identity is None:
+        if identity is None or identity["account"] != self.account:
+            # A key belongs to one account: sent to another, it is a key that account does not know.
             answer = ("InvalidAccessKeyId", 403)
         elif identity["secret"] != self.given.get("aws_secret_access_key"):
             answer = ("SignatureDoesNotMatch", 403)
@@ -114,6 +122,7 @@ class _Client:
         else:
             answer = None
         self.r2.requests.append((key, operation, name, "ok" if answer is None else answer[0]))
+        self.r2.accounts.append((self.account, key, operation, name, "ok" if answer is None else answer[0]))
         if answer is not None:
             raise _refusal(*answer, operation)
 
@@ -168,7 +177,7 @@ def r2(monkeypatch):
     bucket = R2()
     monkeypatch.setattr(storage, "get_session", lambda: bucket)
     for name in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", storage.SESSION_TOKEN_VARIABLE, "R2_ENDPOINT_URL",
-                 *cli.PUBLISH_KEY_VARIABLES, cli.PUBLISH_TOKEN_VARIABLE, "AWS_ACCESS_KEY_ID",
+                 *cli.PUBLISH_KEY_VARIABLES, cli.PUBLISH_TOKEN_VARIABLE, cli.PUBLISH_ACCOUNT_VARIABLE, "AWS_ACCESS_KEY_ID",
                  "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("R2_ACCOUNT_ID", ACCOUNT)
@@ -1272,6 +1281,192 @@ def test_a_bucket_error_that_is_not_a_refusal_of_credentials_is_raised_as_it_is(
     result = run()
     assert result.exit_code == 1 and result.exception is boom
     assert "refused" not in result.output
+
+
+# -- the receipts' bucket in a storage account of its own -----------------------------------------------------------
+
+
+def _receipts_account(r2, monkeypatch, account=RECEIPTS_ACCOUNT, *, set_variable=True):
+    """The publishing delegation issued in the receipts' account, the reading one in the archives' (R2_ACCOUNT_ID),
+    both in the environment; the publishing account named by its variable unless ``set_variable`` is False."""
+    _publisher_scope(r2, account=account)
+    _reader_scope(r2)
+    _environment(monkeypatch, READER)
+    _publishing(monkeypatch, PUBLISHER)
+    if set_variable:
+        monkeypatch.setenv(cli.PUBLISH_ACCOUNT_VARIABLE, account)
+    r2.store(REGISTRY_KEY, _registry())
+
+
+def test_the_publishing_account_publishes_the_receipts_and_reads_the_index_and_the_archives_stay_in_their_own(
+        r2, unattended, monkeypatch):
+    run, calls = unattended
+    _receipts_account(r2, monkeypatch)
+    result = run()
+    assert result.exit_code == 0, result.output
+    # The pass is handed the account with the publishing identity, for the index it reads.
+    assert calls[0]["publish_with"] == {"access_key_id": "publish-id", "secret_access_key": "publish-secret",
+                                        "session_token": "publish-token", "account_id": RECEIPTS_ACCOUNT}
+    # The index and the receipts in the receipts' account, with the publishing identity, read and written; the
+    # registry and the archives in R2_ACCOUNT_ID's, with the reading one. Nothing was refused.
+    assert {answer for *_, answer in r2.accounts} == {"ok"}
+    for account, who, operation, name, _ in r2.accounts:
+        published = name.startswith(rc.PUBLIC_PREFIX)
+        assert (account, who) == ((RECEIPTS_ACCOUNT, "publish-id") if published else (ACCOUNT, "read-id")), (
+            account, who, operation, name)
+    assert {(account, operation) for account, _, operation, name, _ in r2.accounts if name == rc.INDEX_KEY} == {
+        (RECEIPTS_ACCOUNT, "GetObject"), (RECEIPTS_ACCOUNT, "PutObject")}
+    assert {account for account, _, _, name, _ in r2.accounts
+            if name.startswith(ARCHIVES) or name == REGISTRY_KEY} == {ACCOUNT}
+    assert json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))["published"] == 1
+    assert RECEIPTS_ACCOUNT not in result.output and ACCOUNT not in result.output
+
+
+def test_the_index_a_pass_reads_with_its_publishing_identity_is_read_in_the_publishing_account(r2, monkeypatch):
+    _receipts_account(r2, monkeypatch)
+    credentials = cli._publish_credentials()
+    assert credentials["account_id"] == RECEIPTS_ACCOUNT
+    # As the pass reads it: what it paid, and its announcements, with the identity it publishes with.
+    assert asyncio.run(rc.published_batches(**credentials)) == set()
+    assert asyncio.run(rc.published_announcements(**credentials)) == set()
+    assert {(a, w, operation, name) for a, w, operation, name, _ in r2.accounts} == {
+        (RECEIPTS_ACCOUNT, "publish-id", "GetObject", rc.INDEX_KEY)}
+    # The archives are read with the environment's identity, in R2_ACCOUNT_ID's account, whatever is set beside.
+    r2.accounts.clear()
+    asyncio.run(sources.list_bucket_archives())
+    assert {(a, w) for a, w, *_ in r2.accounts} == {(ACCOUNT, "read-id")}
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_with_no_publishing_account_everything_is_asked_of_the_archives_account_as_before(
+        r2, unattended, monkeypatch, value):
+    run, calls = unattended
+    _receipts_account(r2, monkeypatch, ACCOUNT, set_variable=False)
+    if value is not None:
+        monkeypatch.setenv(cli.PUBLISH_ACCOUNT_VARIABLE, value)
+    result = run()
+    assert result.exit_code == 0, result.output
+    assert "account_id" not in calls[0]["publish_with"]
+    assert {account for account, *_ in r2.accounts} == {ACCOUNT} and {a for *_, a in r2.accounts} == {"ok"}
+
+
+def test_a_publishing_identity_sent_to_the_wrong_account_is_refused_and_no_other_account_is_tried(
+        r2, unattended, monkeypatch):
+    run, calls = unattended
+    # The delegation is the receipts' account's, and the variable is not set: the archives' account does not
+    # know its key. The pass stops before it sends anything, and asks no other account.
+    _receipts_account(r2, monkeypatch, set_variable=False)
+    result = run()
+    assert result.exit_code == 1 and calls == [] and isinstance(result.exception, SystemExit)
+    assert PUBLISHING_REFUSED.format("InvalidAccessKeyId, HTTP 403, on GetObject") in _said(result)
+    assert r2.accounts == [(ACCOUNT, "publish-id", "GetObject", rc.INDEX_KEY, "InvalidAccessKeyId")]
+    assert cli.PUBLISH_ACCOUNT_VARIABLE not in _said(result)
+    # The variable names an account that is not the delegation's: refused there, and the variable is named,
+    # never the account; R2_ACCOUNT_ID's is not tried in its place.
+    r2.accounts.clear()
+    monkeypatch.setenv(cli.PUBLISH_ACCOUNT_VARIABLE, "a" * 32)
+    result = run()
+    assert result.exit_code == 1 and calls == []
+    assert PUBLISHING_REFUSED.format("InvalidAccessKeyId, HTTP 403, on GetObject") in _said(result)
+    assert f"They were sent to the storage account {cli.PUBLISH_ACCOUNT_VARIABLE} names." in _said(result)
+    assert r2.accounts == [("a" * 32, "publish-id", "GetObject", rc.INDEX_KEY, "InvalidAccessKeyId")]
+    assert "a" * 32 not in result.output and ACCOUNT not in result.output
+
+
+def test_a_refusal_inside_the_pass_names_the_publishing_account_by_its_variable(r2, unattended, monkeypatch):
+    run, calls = unattended
+    _receipts_account(r2, monkeypatch)
+    refusal = ClientError({"Error": {"Code": "ExpiredToken", "Message": f"https://{RECEIPTS_ACCOUNT}.r2"},
+                           "ResponseMetadata": {"HTTPStatusCode": 400}}, "GetObject")
+    r2.during_pass = lambda: (_ for _ in ()).throw(refusal)
+    result = run()
+    assert result.exit_code == 1 and len(calls) == 1
+    assert (f"the index with RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID, RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY, "
+            f"RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN, in the storage account {cli.PUBLISH_ACCOUNT_VARIABLE} names. "
+            "Temporary credentials expire") in _said(result)
+    assert RECEIPTS_ACCOUNT not in result.output
+
+
+def _unreachable(operation: str) -> Exception:
+    """What the client raises when the account's endpoint cannot be reached: its text names the account."""
+    return ConnectionError(f"Could not connect to the endpoint URL: "
+                           f"\"https://{RECEIPTS_ACCOUNT.upper()}.r2.cloudflarestorage.com/reliquary/{operation}\"")
+
+
+@pytest.mark.parametrize("where", ["before the pass", "during the pass", "after the pass"])
+def test_an_error_that_names_the_publishing_account_is_raised_without_it(r2, unattended, monkeypatch, where):
+    run, calls = unattended
+    _receipts_account(r2, monkeypatch)
+    error = _unreachable(where)
+    if where == "during the pass":
+        r2.during_pass = lambda: (_ for _ in ()).throw(error)
+    else:
+        real = rc.read_index if where == "before the pass" else rc.publish
+
+        async def failing(*args, **kwargs):
+            if kwargs.get("account_id") == RECEIPTS_ACCOUNT and (where == "before the pass" or calls):
+                raise error
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(rc, "read_index" if where == "before the pass" else "publish", failing)
+    result = run()
+    assert result.exit_code == 1 and isinstance(result.exception, cli.PublishingError)
+    said = str(result.exception)
+    assert said.startswith("ConnectionError: Could not connect to the endpoint URL: ") and "<url>" in said
+    for text in (said, result.output):
+        assert RECEIPTS_ACCOUNT not in text.lower() and "cloudflarestorage" not in text
+    # Not raised from the error that names it: a traceback shows the masked one alone.
+    assert result.exception.__cause__ is None and result.exception.__suppress_context__
+    assert len(calls) == (0 if where == "before the pass" else 1)
+
+
+def test_an_error_that_does_not_name_the_publishing_account_is_raised_as_it_is(r2, unattended, monkeypatch):
+    run, calls = unattended
+    _receipts_account(r2, monkeypatch)
+    boom = ClientError({"Error": {"Code": "InternalError"}, "ResponseMetadata": {"HTTPStatusCode": 500}},
+                       "ListObjectsV2")
+    r2.during_pass = lambda: (_ for _ in ()).throw(boom)
+    result = run()
+    assert result.exit_code == 1 and result.exception is boom
+
+
+@pytest.mark.parametrize("value", ["fedcba9876543210", "g" * 32, RECEIPTS_ACCOUNT + "0", f"{RECEIPTS_ACCOUNT[:31]}/",
+                                   "https://" + RECEIPTS_ACCOUNT])
+def test_a_publishing_account_that_is_not_an_r2_account_id_is_refused_before_anything_is_asked(
+        r2, unattended, monkeypatch, value):
+    run, calls = unattended
+    _receipts_account(r2, monkeypatch)
+    monkeypatch.setenv(cli.PUBLISH_ACCOUNT_VARIABLE, value)
+    result = run()
+    assert result.exit_code == 2 and calls == [] and r2.built == [] and r2.requests == []
+    assert f"{cli.PUBLISH_ACCOUNT_VARIABLE} names the storage account the receipts are published to" in said_plainly(
+        result)
+    assert value not in result.output
+
+
+def test_an_endpoint_for_every_request_beside_a_publishing_account_is_refused_before_anything_is_asked(
+        r2, unattended, monkeypatch):
+    run, calls = unattended
+    _receipts_account(r2, monkeypatch)
+    monkeypatch.setenv("R2_ENDPOINT_URL", "https://elsewhere.example")
+    result = run()
+    assert result.exit_code == 2 and calls == [] and r2.built == [] and r2.requests == []
+    assert "R2_ENDPOINT_URL names one endpoint for every request" in said_plainly(result)
+    # Without the publishing account, R2_ENDPOINT_URL is read as before.
+    monkeypatch.delenv(cli.PUBLISH_ACCOUNT_VARIABLE)
+    assert "account_id" not in cli._publish_credentials()
+
+
+def test_the_watch_masks_either_storage_account_in_what_it_publishes(monkeypatch):
+    from reliquary.ledger.plan_check import ACCOUNT_VARIABLES, redact
+
+    assert cli.PUBLISH_ACCOUNT_VARIABLE in ACCOUNT_VARIABLES and "R2_ACCOUNT_ID" in ACCOUNT_VARIABLES
+    monkeypatch.setenv("R2_ACCOUNT_ID", ACCOUNT)
+    monkeypatch.setenv(cli.PUBLISH_ACCOUNT_VARIABLE, RECEIPTS_ACCOUNT)
+    said = redact(f"account {ACCOUNT}, account {RECEIPTS_ACCOUNT.upper()}, at https://x.example/{ACCOUNT}")
+    assert said == "account <account>, account <account>, at <url>"
+    monkeypatch.delenv(cli.PUBLISH_ACCOUNT_VARIABLE)
+    assert redact(f"account {RECEIPTS_ACCOUNT}") == f"account {RECEIPTS_ACCOUNT}"
 
 
 @pytest.mark.parametrize("code, status, refused", [
