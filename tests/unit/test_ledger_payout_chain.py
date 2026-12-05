@@ -10,6 +10,7 @@ import asyncio
 import datetime as dt
 import hashlib
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,13 @@ DEFAULTS = {"Account": {"nonce": 0, "consumers": 0, "providers": 0, "sufficients
             "Proxies": ([], 0), "Announcements": ([], 0), "SubnetOwner": pc.ZERO_ACCOUNT,
             "SubnetOwnerHotkey": pc.ZERO_ACCOUNT}
 DISCARDED = "Client error: UnknownBlock: State already discarded for 0x" + "ee" * 32
+# The fewest zero bytes the runtime decodes as an empty ``(Vec<_>, Balance)``: no proxy, no announcement (a compact
+# length of zero, then a u64 deposit of zero; read with the runtime of Finney's finalized head, 2026-12-05).
+EMPTY_BYTES = 9
+
+
+class _Undecodable(Exception):
+    """What the runtime's decoder raises for bytes it cannot decode: not a ``ValueError``."""
 
 
 class _Item:
@@ -55,15 +63,18 @@ class _Substrate:
         self.owner, self.owner_hotkey, self.blocks, self.events = owner, owner_hotkey, blocks or {}, events
         self.errors, self.unset, self.items = set(errors), set(unset), items
         self.queries, self.answered = [], []
+        # What the node answers for its finalized head.
+        self.head = "0x" + "ab" * 32
 
     async def get_block_hash(self, number):
         return self.hashes.get(number, f"0x{number:064x}")
 
     async def get_chain_finalised_head(self):
-        return "0xhead"
+        return self.head
 
     async def get_block_number(self, block_hash):
-        return 100
+        # Given no hash, a node answers for its best block.
+        return 102 if block_hash is None else 100
 
     async def query(self, module, storage, params, block_hash=None):
         raise AssertionError(f"{module}.{storage} was read with the SDK's query, which decodes an error as a default")
@@ -114,6 +125,10 @@ class _Substrate:
         if data.startswith(b"default:"):
             assert type_string == f"Value<{data[8:].decode()}>"
             return SimpleNamespace(value=DEFAULTS[data[8:].decode()])
+        if type_string in ("Value<Proxies>", "Value<Announcements>") and data == bytes(EMPTY_BYTES):
+            return SimpleNamespace(value=([], 0))
+        if len(data) != 4 or int.from_bytes(data, "big") >= len(self.answered):
+            raise _Undecodable(f"{data!r} does not decode as {type_string}")
         return SimpleNamespace(value=self.answered[int.from_bytes(data, "big")])
 
     async def get_block(self, block_number=None):
@@ -553,6 +568,58 @@ def test_a_storage_read_is_keyed_and_decoded_by_the_runtime_of_its_block():
                    {"result": "0xzz"}):
         with pytest.raises(po.ChainReadError):
             asyncio.run(_payer_chain(Odd(answer)).payer_announcements(42))
+
+
+class _Answering(_Substrate):
+    """A node that answers ``answer`` for one item and reads every other as it is stored."""
+
+    def __init__(self, item, answer, **kwargs):
+        super().__init__(**kwargs)
+        self.item, self.answer = item, answer
+
+    async def rpc_request(self, method, params):
+        if json.loads(params[0])[1] == self.item:
+            self.queries.append(tuple(json.loads(params[0])[:2]) + (params[1],))
+            return self.answer
+        return await super().rpc_request(method, params)
+
+
+@pytest.mark.parametrize("item", sorted(READS))
+def test_a_stored_value_that_is_not_null_or_hex_is_refused(item):
+    """A value is an explicit null or a string of hex with its ``0x`` and whole bytes. Anything else is refused: turned
+    into bytes, a list of nine zeros, the number 9 or twenty zeros without their prefix read as an empty
+    ``(Vec, Balance)``: no announcement standing, no proxy."""
+    for value in ([0] * EMPTY_BYTES, [], EMPTY_BYTES, 0, True, {}, "", "0" * (2 * EMPTY_BYTES + 2), "0x000", "0xzz",
+                  "0x 00", " 0x00", "0X00"):
+        chain = _payer_chain(_Answering(item, {"jsonrpc": "2.0", "id": 1, "result": value}))
+        with pytest.raises(po.ChainReadError, match=rf"^\w+\.{item} could not be read at block 42: the node answered "
+                                                     rf"{re.escape(repr(value))} as its value, not null or hex$"):
+            asyncio.run(READS[item](chain))
+    # Hex the runtime does not decode: its decoder's own error is not a ValueError, and is still refused.
+    chain = _payer_chain(_Answering(item, {"jsonrpc": "2.0", "id": 1, "result": "0xffffffff"}))
+    with pytest.raises(po.ChainReadError, match=rf"^\w+\.{item} at block 42 does not decode as Value<{item}>$"):
+        asyncio.run(READS[item](chain))
+
+
+@pytest.mark.parametrize("item", ["Announcements", "Proxies"])
+def test_a_stored_value_reads_as_the_runtime_decodes_its_bytes(item):
+    """Prefixed hex is decoded as it is: the empty ``(Vec, Balance)`` the runtime reads from nine zero bytes."""
+    chain = _payer_chain(_Answering(item, {"jsonrpc": "2.0", "id": 1, "result": "0x" + "00" * EMPTY_BYTES}))
+    assert asyncio.run(READS[item](chain)) == []
+
+
+@pytest.mark.parametrize("head", [None, "", "0x", "0x12", "0x" + "zz" * 32, "ab" * 32, "0x" + "ab" * 33, 5,
+                                  b"\xab" * 32], ids=lambda head: repr(head)[:12])
+def test_the_finalized_block_is_read_only_from_a_block_hash(head):
+    """Given no hash, a node answers for its best block, which may not be finalized: anything but a block hash for
+    the finalized head is refused, and no block number is read for it."""
+    substrate = _Substrate()
+    chain = _payer_chain(substrate)
+    assert asyncio.run(chain.finalized_block()) == 100
+    substrate.head = head
+    with pytest.raises(po.ChainReadError, match=rf"^the node gave no finalized head: it answered "
+                                                 rf"{re.escape(repr(head))}$"):
+        asyncio.run(chain.finalized_block())
 
 
 def test_a_hash_is_read_from_each_decoded_shape_or_not_at_all():

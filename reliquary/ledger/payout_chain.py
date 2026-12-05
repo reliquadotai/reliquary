@@ -11,7 +11,8 @@ raises ``ChainReadError`` instead of being returned. The SDK's storage reads
 storage's empty default (a nonce of 0, no announcement, no proxy, no events).
 A state the node has pruned answers with such an error. So the storage this
 module reads is read with ``state_getStorage`` itself (``_stored``): an error
-raises, and only an item the node says is not set reads as its default. A
+raises, a value that is not null or prefixed hex of whole bytes raises, and
+only an item the node says is not set reads as its default. A
 block number with no hash on the node answering, a block that cannot be
 fetched, an account with no provider and a zero time are refused as well.
 
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 from collections.abc import Mapping, Sequence
 
 from reliquary.ledger.payout import (
@@ -43,6 +45,10 @@ from reliquary.ledger.payout import (
 )
 
 READ_TIMEOUT_SECONDS = 120.0
+# A storage value as a node answers it: hex with its prefix, whole bytes. ``null`` says the item is not set.
+_STORED_HEX = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
+# A block hash as a node answers it: 32 bytes of hex with their prefix.
+_BLOCK_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 BLOCK_SECONDS = 12.0
 # A submission the node refused into its pool, by the error message author_submitExtrinsic answers with
 # (Substrate's author RPC: invalid, unknown validity, priority too low for a transaction of the same nonce,
@@ -179,9 +185,11 @@ class SubtensorPayoutChain:
         read with ``state_getStorage`` at the block's hash: a node's JSON-RPC
         error (a state it pruned, a block it does not hold) raises
         ``ChainReadError``, where ``query`` would decode it as the item's
-        empty default. Only an item the node answers is not set (``null``)
-        reads as its default, as the runtime defines it: no announcement, no
-        proxy."""
+        empty default. So does a value that is not an explicit ``null`` or a
+        string of hex with its ``0x`` and whole bytes (a list, a number, hex
+        without its prefix or of an odd length), and one the runtime does not
+        decode. Only an item the node answers is not set (``null``) reads as
+        its default, as the runtime defines it: no announcement, no proxy."""
         from async_substrate_interface.errors import SubstrateRequestException
 
         substrate = self.subtensor.substrate
@@ -202,14 +210,22 @@ class SubtensorPayoutChain:
             raise ChainReadError(f"{module}.{function} could not be read at block {block}: the node answered "
                                  f"{answer!r}")
         raw, type_string = answer["result"], item.get_value_type_string()
-        if raw is None:
-            if item.value["modifier"] != "Default":
-                return None
-            raw = item.value_object["default"].value_object
+        if raw is not None and not (isinstance(raw, str) and _STORED_HEX.fullmatch(raw)):
+            raise ChainReadError(f"{module}.{function} could not be read at block {block}: the node answered "
+                                 f"{raw!r} as its value, not null or hex")
         try:
-            data = bytes.fromhex(raw[2:]) if isinstance(raw, str) else bytes(raw)
+            if raw is None:
+                if item.value["modifier"] != "Default":
+                    return None
+                # The runtime's own default, from its metadata.
+                default = item.value_object["default"].value_object
+                data = bytes.fromhex(default[2:]) if isinstance(default, str) else bytes(default)
+            else:
+                data = bytes.fromhex(raw[2:])
             return await self._read(substrate.decode_scale(type_string, data, runtime=runtime))
-        except (ValueError, TypeError) as exc:
+        except ChainReadError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the decoder's own errors are not ValueError
             raise ChainReadError(f"{module}.{function} at block {block} does not decode as {type_string}") from exc
 
     async def _hash(self, block: int) -> str:
@@ -223,8 +239,9 @@ class SubtensorPayoutChain:
     async def finalized_block(self) -> int:
         substrate = self.subtensor.substrate
         head = await self._read(substrate.get_chain_finalised_head())
-        if not head:
-            raise ChainReadError("the node gave no finalized head")
+        if not isinstance(head, str) or not _BLOCK_HASH.fullmatch(head):
+            # Given no hash, a node answers for its best block, which may not be finalized.
+            raise ChainReadError(f"the node gave no finalized head: it answered {head!r}")
         number = await self._read(substrate.get_block_number(head))
         if number is None or int(number) <= 0:
             raise ChainReadError(f"the finalized head {head} has no block number")
