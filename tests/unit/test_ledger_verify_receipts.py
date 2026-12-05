@@ -245,12 +245,12 @@ def test_an_announcement_absent_from_its_block_is_a_problem_in_both_receipts_tha
     wrong = [p for p in verdict.problems if "announcement: extrinsic" in p]
     assert sorted(p.split(" ")[0] for p in wrong) == sorted(receipts)
     assert verdict.extrinsics_found == 1              # the payment
-    # A batch's history is looked for while the batch is announced or paid, as before: not in another state.
+    # A batch's history is looked for whatever the batch's state: shown in another, it is read all the same.
     paying = _paying(receipts)
     paying["batches"][0]["state"] = "withdrawn"
     wrong = [p for p in asyncio.run(verify(index, receipts, blocks=_reader(blocks))).problems
              if "announcement: extrinsic" in p]
-    assert [p.split(" ")[0] for p in wrong] == [k for k, r in receipts.items() if r is not paying]
+    assert sorted(p.split(" ")[0] for p in wrong) == sorted(receipts)
 
 
 @pytest.mark.parametrize("tamper, problem", [
@@ -639,3 +639,208 @@ def test_the_command_fails_on_an_index_that_does_not_read_as_one_and_reads_no_re
     assert json.loads(result.output)["problems"] == [
         f"{INDEX_KEY} does not read as the index of published receipts: {said}: no receipt it names is verified"]
     assert asked == [f"https://pub.example/{INDEX_KEY}"]
+
+
+# -- every extrinsic said to have landed, whatever the batch's state --------------------------------------------------
+
+# Every state a batch is stored in.
+STATES = (po.BATCH_PREPARED, po.BATCH_ANNOUNCING, po.BATCH_ANNOUNCED, po.BATCH_SUBMITTED, po.BATCH_WITHDRAWING,
+          po.BATCH_FINALIZED, po.BATCH_FAILED, po.BATCH_EXPIRED, po.BATCH_BLOCKED, po.BATCH_FOREIGN, po.BATCH_UNKNOWN,
+          po.BATCH_MISMATCH, po.BATCH_VOID, po.BATCH_WITHDRAWN, po.BATCH_SUSPENDED)
+REMOVAL = "0x" + "cd" * 32
+
+
+def test_the_states_tested_are_every_state_a_batch_is_stored_in():
+    stored = {value for name, value in vars(po).items() if name.startswith("BATCH_") and isinstance(value, str)}
+    never_stored = {po.BATCH_PENDING, po.BATCH_UNREADABLE, po.BATCH_REFUSED, po.BATCH_UNSENT}
+    assert set(STATES) == stored - never_stored and len(STATES) == 15
+
+
+def _alone(receipts, receipt):
+    """One receipt, and the index of it alone, as a publisher writes it."""
+    key = next(k for k, r in receipts.items() if r is receipt)
+    return merge_index(None, [index_entry(receipt, key)]), {key: receipt}, key
+
+
+def _shown(receipt, state):
+    """The paying receipt's batch shown in ``state``: unless the state is a paid one, the receipt pays nothing."""
+    (batch,) = receipt["batches"]
+    batch["state"] = state
+    if state not in po.PAID:
+        receipt["paid"] = {**receipt["paid"], "batches": 0, "transfers": 0, "rao": 0}
+    return batch
+
+
+def _word(monkeypatch, index, receipts, read):
+    """``verify-receipts`` over ``receipts``, its blocks read by ``read``: (its last line, its exit code)."""
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli, verify as vf
+
+    class _Subtensor:
+        async def close(self):
+            return None
+
+    async def subtensor(network):
+        return _Subtensor()
+
+    monkeypatch.setattr(vf, "read_public", lambda base, **_: (index, receipts))
+    monkeypatch.setattr(vf, "chain_blocks", lambda node: read)
+    monkeypatch.setattr(cli, "_subtensor", subtensor)
+    done = CliRunner().invoke(cli.ledger_app, ["verify-receipts", "--base-url", "https://pub.example"])
+    return done.output.strip().splitlines()[-1], done.exit_code
+
+
+def _three_ways(monkeypatch, index, receipts, blocks, digest, block):
+    """The command's word with ``digest`` in its block, absent from it, and its block unread."""
+    said = {}
+    for case in ("present", "absent", "unread"):
+        held = {n: set(h) for n, h in blocks.items()}
+        if case == "absent":
+            held[block].discard(digest)
+
+        async def read(number, held=held, case=case):
+            return None if case == "unread" and number == block else held.get(number, set())
+
+        said[case] = _word(monkeypatch, index, receipts, read)
+    return said
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_a_removal_a_history_says_landed_is_looked_for_whatever_the_batchs_state(payer_journal, monkeypatch, state):
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    batch = _shown(receipt, state)
+    removed_in = batch["block_number"] + 5
+    batch["announcement"]["extrinsics"].append({
+        "stage": po.STAGE_WITHDRAW, "outcome": "landed", "nonce": 1, "extrinsic_hash": REMOVAL,
+        "block_number": removed_in, "fee_tao_rao": 1, "detail": "removed"})
+    blocks[removed_in] = {REMOVAL}
+    index, receipts, key = _alone(receipts, receipt)
+    said = _three_ways(monkeypatch, index, receipts, blocks, REMOVAL, removed_in)
+    assert said == {"present": ("OK", 0), "absent": ("NOT OK", 1), "unread": ("INCOMPLETE", 5)}, said
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader({**blocks, removed_in: set()})))
+    assert f"{key} batch {batch['batch_id']} removal: extrinsic {REMOVAL} is not in block {removed_in}" in (
+        verdict.problems)
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_an_announcement_a_history_says_landed_is_looked_for_whatever_the_batchs_state(payer_journal, monkeypatch,
+                                                                                       state):
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    batch = _shown(receipt, state)
+    (announce,) = batch["announcement"]["extrinsics"]
+    assert announce["outcome"] == "landed" and announce["stage"] == po.STAGE_ANNOUNCE
+    index, receipts, _ = _alone(receipts, receipt)
+    said = _three_ways(monkeypatch, index, receipts, blocks, announce["extrinsic_hash"].lower(),
+                       announce["block_number"])
+    assert said == {"present": ("OK", 0), "absent": ("NOT OK", 1), "unread": ("INCOMPLETE", 5)}, said
+
+
+@pytest.mark.parametrize("state", [po.BATCH_WITHDRAWN, po.BATCH_SUSPENDED])
+def test_the_removal_a_batch_shown_removed_holds_is_looked_for_in_its_block(payer_journal, monkeypatch, state):
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    batch = _shown(receipt, state)
+    removed_in = batch["block_number"] + 5
+    batch.update(stage=po.STAGE_WITHDRAW, extrinsic_hash=REMOVAL, block_number=removed_in)
+    blocks[removed_in] = {REMOVAL}
+    index, receipts, key = _alone(receipts, receipt)
+    said = _three_ways(monkeypatch, index, receipts, blocks, REMOVAL, removed_in)
+    assert said == {"present": ("OK", 0), "absent": ("NOT OK", 1), "unread": ("INCOMPLETE", 5)}, said
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader({**blocks, removed_in: set()})))
+    assert f"{key} batch {batch['batch_id']} removal: extrinsic {REMOVAL} is not in block {removed_in}" in (
+        verdict.problems)
+
+
+@pytest.mark.parametrize("state", [po.BATCH_WITHDRAWN, po.BATCH_SUSPENDED])
+@pytest.mark.parametrize("change, problem", [
+    ({"extrinsic_hash": None}, "shown removed with no extrinsic hash"),
+    ({"extrinsic_hash": ""}, "shown removed with no extrinsic hash"),
+    ({"extrinsic_hash": 7}, "shown removed with no extrinsic hash"),
+    ({"block_number": None}, "shown removed with no block its removal landed in (None)"),
+    ({"block_number": 0}, "shown removed with no block its removal landed in (0)"),
+    ({"block_number": "12"}, "shown removed with no block its removal landed in ('12')"),
+    ({"block_number": True}, "shown removed with no block its removal landed in (True)"),
+], ids=["no hash", "empty hash", "hash a number", "no block", "block zero", "block as text", "block a boolean"])
+def test_a_batch_shown_removed_names_its_removals_hash_and_block(payer_journal, state, change, problem):
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    batch = _shown(receipt, state)
+    batch.update({"stage": po.STAGE_WITHDRAW, "extrinsic_hash": REMOVAL, "block_number": batch["block_number"] + 5,
+                  **change})
+    index, receipts, key = _alone(receipts, receipt)
+    asked = []
+
+    async def read(number):
+        asked.append(number)
+        return blocks.get(number, {REMOVAL})
+
+    verdict = asyncio.run(verify(index, receipts, blocks=read))
+    assert f"{key} batch {batch['batch_id']}: {problem}" in verdict.problems, verdict.problems
+    assert not verdict.ok and not any("removal: extrinsic" in p for p in verdict.problems)
+    (announce,) = batch["announcement"]["extrinsics"]
+    assert asked == [announce["block_number"]]                    # its history alone is read
+
+
+@pytest.mark.parametrize("state", [s for s in STATES if s not in (po.BATCH_WITHDRAWN, po.BATCH_SUSPENDED)])
+def test_a_batch_at_its_removal_in_another_state_is_not_held_to_a_landed_removal(payer_journal, state):
+    # Its removal may not have landed (``withdrawing``), or the batch was settled otherwise since.
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    batch = _shown(receipt, state)
+    batch.update(stage=po.STAGE_WITHDRAW, extrinsic_hash=None, block_number=None if state not in po.PAID
+                 else batch["block_number"])
+    index, receipts, _ = _alone(receipts, receipt)
+    verdict = asyncio.run(verify(index, receipts, blocks=_reader(blocks)))
+    assert not any("shown removed" in p or "removal" in p for p in verdict.problems), verdict.problems
+
+
+@pytest.mark.parametrize("state", [po.BATCH_WITHDRAWN, po.BATCH_SUSPENDED])
+@pytest.mark.parametrize("stage", [po.STAGE_ANNOUNCE, po.STAGE_EXECUTE, None])
+def test_a_batch_shown_removed_at_another_stage_is_not_held_to_a_removal_of_its_own(payer_journal, state, stage):
+    # Its own extrinsic is not a removal there: nothing is required of it, and no block is read for it.
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    batch = _shown(receipt, state)
+    elsewhere = batch["block_number"] + 7
+    batch.update(stage=stage, extrinsic_hash=REMOVAL, block_number=elsewhere)
+    index, receipts, _ = _alone(receipts, receipt)
+    asked = []
+
+    async def read(number):
+        asked.append(number)
+        return blocks.get(number, set())
+
+    verdict = asyncio.run(verify(index, receipts, blocks=read))
+    assert not any("shown removed" in p or "removal" in p for p in verdict.problems), verdict.problems
+    assert elsewhere not in asked
+    batch.update(extrinsic_hash=None, block_number=None)
+    verdict = asyncio.run(verify(index, receipts, blocks=read))
+    assert not any("shown removed" in p or "removal" in p for p in verdict.problems), verdict.problems
+
+
+@pytest.mark.parametrize("stage", [["withdraw"], {"withdraw": 1}, 7, None])
+def test_a_landed_entry_whose_stage_does_not_read_is_a_problem_and_never_looked_for(payer_journal, stage):
+    index, receipts, blocks = _published(payer_journal)
+    receipt = _paying(receipts)
+    (batch,) = receipt["batches"]
+    elsewhere = batch["block_number"] + 9
+    batch["announcement"]["extrinsics"].append({"stage": stage, "outcome": "landed", "extrinsic_hash": REMOVAL,
+                                                "block_number": elsewhere})
+    index, receipts, key = _alone(receipts, receipt)
+    asked = []
+
+    async def read(number):
+        asked.append(number)
+        return blocks.get(number, set())
+
+    verdict = asyncio.run(verify(index, receipts, blocks=read))
+    assert any(f"{key} batch {batch['batch_id']}: its announcement's extrinsic 1 does not read" in p
+               for p in verdict.problems), verdict.problems
+    assert elsewhere not in asked and verdict.complete
+    assert not any("TypeError" in p or "unhashable" in p or "could not be checked" in p for p in verdict.problems)
+    from reliquary.ledger.verify import _extrinsics
+
+    assert all(digest != REMOVAL for _, digest, _ in _extrinsics(receipt))

@@ -14,10 +14,12 @@ address of that prefix, and checks:
   its block and the block it becomes executable from (the announcement block plus the proxy's delay);
 - each inclusion a receipt claims names its extrinsic's hash and a block from 1: a paid batch's, the
   announcement a batch shows announced at its stage ``announce`` (in the block its announcement names,
-  ``announced_block``), and each entry of an announcement's ``extrinsics`` said to have landed. An entry
-  that did not land may name no block;
-- with a chain reader: every paid batch's extrinsic, every announcement's, and every other extrinsic an
-  announcement's ``extrinsics`` say landed, is in the block the receipt names. A receipt holds an
+  ``announced_block``), the removal a batch shows withdrawn or suspended at its stage ``withdraw``, and each
+  entry of an announcement's ``extrinsics`` said to have landed. An entry that did not land may name no
+  block; one that does not read is a problem, and is not looked for;
+- with a chain reader: every paid batch's extrinsic, every announcement's, every removal a batch shown
+  removed holds, and every other extrinsic an announcement's ``extrinsics`` say landed, whatever the batch's
+  state, is in the block the receipt names. A receipt holds an
   announcement's extrinsic in one of two forms: the batch's own, in the receipt of the pass that announced
   it (stage ``announce``), and its announcement's ``extrinsics`` in the receipts after. Both are read, and
   each extrinsic is counted once. A receipt whose extrinsic is not where it says is not what the chain did.
@@ -36,6 +38,8 @@ from dataclasses import dataclass, field
 
 from reliquary.ledger.payout import (
     BATCH_ANNOUNCED,
+    BATCH_SUSPENDED,
+    BATCH_WITHDRAWN,
     KIND_TRANSFERS,
     MODE_EXECUTE,
     PAID,
@@ -62,6 +66,8 @@ BlockReader = Callable[[int], Awaitable[set[str] | None]]
 LANDED = "landed"
 # What an extrinsic of an announcement's history is, by its stage.
 STAGE_NAMES = {STAGE_ANNOUNCE: "announcement", STAGE_EXECUTE: "execution", STAGE_WITHDRAW: "removal"}
+# The states of a batch whose own extrinsic, at stage ``withdraw``, is the removal of its announcement, landed.
+REMOVED = (BATCH_WITHDRAWN, BATCH_SUSPENDED)
 
 
 class NotAnObject(ValueError):
@@ -120,20 +126,23 @@ def _history_problems(announcement: Mapping) -> list[str]:
         return []
     if not isinstance(history, list):
         return [f"its announcement's extrinsics are not a list: {history!r}"]
-    problems = []
-    for position, extrinsic in enumerate(history):
-        if not isinstance(extrinsic, Mapping):
-            problems.append(f"its announcement's extrinsic {position} is not an object: {extrinsic!r}")
-            continue
-        digest, block = extrinsic.get("extrinsic_hash"), extrinsic.get("block_number")
-        if not isinstance(extrinsic.get("stage"), str) or digest is not None and not (isinstance(digest, str)
-                                                                                    and digest) \
-                or block is not None and (_rao(block) is None or block < 1):
-            problems.append(f"its announcement's extrinsic {position} does not read: {extrinsic!r}")
-        elif extrinsic.get("outcome") == LANDED and (digest is None or block is None):
-            problems.append(f"its announcement's extrinsic {position} is said to have landed without its hash and "
-                            f"its block: {extrinsic!r}")
-    return problems
+    return [problem for problem in (_entry_problem(position, extrinsic) for position, extrinsic in enumerate(history))
+            if problem is not None]
+
+
+def _entry_problem(position: int, extrinsic) -> str | None:
+    """What does not read in one entry of an announcement's extrinsics; None when it reads. Only an entry that
+    reads is looked for in a block."""
+    if not isinstance(extrinsic, Mapping):
+        return f"its announcement's extrinsic {position} is not an object: {extrinsic!r}"
+    digest, block = extrinsic.get("extrinsic_hash"), extrinsic.get("block_number")
+    if not isinstance(extrinsic.get("stage"), str) or digest is not None and not (isinstance(digest, str) and digest) \
+            or block is not None and (_rao(block) is None or block < 1):
+        return f"its announcement's extrinsic {position} does not read: {extrinsic!r}"
+    if extrinsic.get("outcome") == LANDED and (digest is None or block is None):
+        return (f"its announcement's extrinsic {position} is said to have landed without its hash and its block: "
+                f"{extrinsic!r}")
+    return None
 
 
 def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
@@ -160,6 +169,13 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
             problems.append(f"{label}: shown paid with no extrinsic hash")
         if batch.get("state") in PAID and _block(batch.get("block_number")) is None:
             problems.append(f"{label}: shown paid with no block it landed in ({batch.get('block_number')!r})")
+        if batch.get("state") in REMOVED and batch.get("stage") == STAGE_WITHDRAW:
+            # The batch's own extrinsic is the removal of its announcement, landed.
+            if not (isinstance(digest, str) and digest):
+                problems.append(f"{label}: shown removed with no extrinsic hash")
+            if _block(batch.get("block_number")) is None:
+                problems.append(f"{label}: shown removed with no block its removal landed in "
+                                f"({batch.get('block_number')!r})")
         announcement = batch.get("announcement")
         if announcement is not None and not isinstance(announcement, Mapping):
             problems.append(f"{label}: an announcement that is not an object: {announcement!r}")
@@ -223,11 +239,12 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
 
 
 def _extrinsics(receipt: Mapping) -> list[tuple[str, str, int]]:
-    """(what, extrinsic hash, block) of every extrinsic a receipt says landed, each once: paid batches, and,
-    for batches announced or paid, their announcements in either form a receipt holds one (the batch's own
-    extrinsic, for a batch its pass announced, stage ``announce``, in the block its announcement names; and
-    its announcement's extrinsics), and every other extrinsic of those said to have landed. What does not
-    read is said by ``check_receipt``, and not looked for."""
+    """(what, extrinsic hash, block) of every extrinsic a receipt says landed, each once: paid batches; the
+    removal a batch shown removed holds at stage ``withdraw`` (``REMOVED``); announcements in either form a
+    receipt holds one (the batch's own extrinsic, for a batch its pass announced, stage ``announce``, in the
+    block its announcement names; and its announcement's extrinsics); and every other extrinsic of those said
+    to have landed, whatever the batch's state. What does not read is said by ``check_receipt``, and not looked
+    for."""
     found: dict[tuple[str, int], str] = {}
 
     def add(what: str, digest, block) -> None:
@@ -242,12 +259,14 @@ def _extrinsics(receipt: Mapping) -> list[tuple[str, str, int]]:
             add(f"{label} payment", batch.get("extrinsic_hash"), batch.get("block_number"))
         elif state == BATCH_ANNOUNCED and batch.get("stage") == STAGE_ANNOUNCE:
             add(f"{label} announcement", batch.get("extrinsic_hash"), announcement.get("announced_block"))
+        elif state in REMOVED and batch.get("stage") == STAGE_WITHDRAW:
+            add(f"{label} removal", batch.get("extrinsic_hash"), batch.get("block_number"))
         history = announcement.get("extrinsics")
-        if state not in (*PAID, BATCH_ANNOUNCED) or not isinstance(history, list):
+        if not isinstance(history, list):
             continue
-        for extrinsic in history:
-            if isinstance(extrinsic, Mapping) and (extrinsic.get("stage") == STAGE_ANNOUNCE
-                                                   or extrinsic.get("outcome") == LANDED):
+        for position, extrinsic in enumerate(history):
+            if _entry_problem(position, extrinsic) is None and (extrinsic.get("stage") == STAGE_ANNOUNCE
+                                                                or extrinsic.get("outcome") == LANDED):
                 stage = extrinsic.get("stage")
                 add(f"{label} {STAGE_NAMES.get(stage, stage)}", extrinsic.get("extrinsic_hash"),
                     extrinsic.get("block_number"))
