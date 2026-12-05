@@ -3859,6 +3859,10 @@ def corpus_mine_agentic(
         _corpus_exit(validator_url, exit_job, wallet_name=wallet_name, hotkey=hotkey, wallet_path=wallet_path)
         return
     startup_check(sync_envs=sync_envs)
+    from reliquary.customer_env.frozen import EVAL_CONTROL_URL_ENV
+
+    # A customer version's frozen tasks come from the order control serving its job (a miner has no env hub).
+    os.environ[EVAL_CONTROL_URL_ENV] = validator_url.rstrip("/")
 
     if job_id is None:
         _follow_agentic_orders(
@@ -3934,12 +3938,14 @@ def corpus_mine_agentic(
         from reliquary.corpus.job import is_signed_sandbox
         from reliquary.environment.agentic_swe import (
             episode_support_refusal,
+            job_customer_tasks,
             sandbox_support_refusal,
         )
 
         signed = is_signed_sandbox(job)
         refusal = episode_support_refusal(job.episode, need_verifiers=True) or (
-            sandbox_support_refusal(job.episode, need_bridge=True) if signed else None)
+            sandbox_support_refusal(job.episode, need_bridge=True, read_tasks=job_customer_tasks(job))
+            if signed else None)
         if refusal:
             typer.echo(f"error: {refusal}", err=True)
             raise typer.Exit(code=4)
