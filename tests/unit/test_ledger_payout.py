@@ -32,6 +32,13 @@ TERMS = ob.PayTerms()
 T0 = cp.period_end(WORK) - 3 * 86_400   # block 0's time in the fake chain
 
 
+@pytest.fixture(autouse=True)
+def _named_accounts(monkeypatch):
+    """These chains name accounts ("5ColdA") where the node gives SS58: the scan reads a name as the account it
+    names. How the scan reads an account the node gives is tested in ``test_ledger_payout_scan``."""
+    monkeypatch.setattr(ps, "account", lambda value: value if isinstance(value, str) and value[:1] == "5" else None)
+
+
 def _ceilings(*tasks):
     return {task: [ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8)] for task in tasks}
 
@@ -2313,6 +2320,71 @@ def test_an_execution_of_the_batchs_call_through_another_announcement_suspends_t
     assert _sent(chain) == [("announce", 0), ("withdraw", 1)] and chain.announcements == []
     assert payer_journal.batches()[0]["suspend"] == item["detail"]
     assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+
+
+class _FinalizingSigner(FakeDelaySigner):
+    """The node finalizes ``blocks`` more while the pass composes the call it executes, once."""
+
+    def __init__(self, chain, blocks):
+        super().__init__()
+        self.chain, self.blocks = chain, blocks
+
+    async def inner_call(self, transfers):
+        self.chain.head, self.blocks = self.chain.head + self.blocks, 0
+        return await super().inner_call(transfers)
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_an_execution_is_signed_at_the_head_the_scan_read_to_with_the_nonce_read_there(payer_journal, by_hand):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    tip, reads, nonce = chain.head, [], chain.payer_nonce
+    if by_hand:
+        chain.transfer_in(tip + 10, "5ColdA", 1_000)     # in a block finalized after the pass read its head
+
+    async def payer_nonce(block):
+        reads.append(block)
+        return await nonce(block)
+
+    chain.payer_nonce = payer_nonce
+    signer = _FinalizingSigner(chain, 20)
+    receipt = _delay_pass(obligations, payer_journal, chain, signer=signer)
+    assert ps.coverage(payer_journal, COLLECTOR).cursor_block == tip + 20
+    if by_hand:
+        (item,) = receipt["announced"]
+        assert item["scan"] == ps.HOLD and f"StakeTransferred to 5ColdA in block {tip + 10}, event 1" in item["detail"]
+        assert receipt["batches"] == [] and signer.signed == []
+        return
+    assert [b["state"] for b in receipt["batches"]] == [po.BATCH_FINALIZED]
+    assert [(s.payload.kind, s.era_block, s.nonce) for s in signer.signed] == [("execute", tip + 20, 1)]
+    # The nonce is read at the pass's head, then again at the one the scan read to, before the signature.
+    assert tip + 20 in reads and reads[reads.index(tip + 20) - 1] == tip
+
+
+@pytest.mark.parametrize("nonce_there", [1, 7])
+def test_the_pass_signs_at_the_head_the_gate_covered_not_at_a_later_one(payer_journal, monkeypatch, nonce_there):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _announced(payer_journal, chain)
+    tip, nonce = chain.head, chain.payer_nonce
+
+    async def gate(journal, read, config, batch, at):
+        assert at == tip
+        chain.head = tip + 25                   # the node finalized more once the gate read the head it covers
+        return None, tip + 20
+
+    async def payer_nonce(block):
+        return nonce_there if block == tip + 20 else await nonce(block)
+
+    monkeypatch.setattr(ps, "gate", gate)
+    chain.payer_nonce = payer_nonce
+    signer = FakeDelaySigner()
+    receipt = _delay_pass(obligations, payer_journal, chain, signer=signer)
+    if nonce_there == 7:
+        # Another extrinsic was signed with the payer's key by the head the gate covered: nothing is sent.
+        assert f"the payer's nonce is 7 at block {tip + 20}; this journal expects 1" in receipt["stopped"]
+        assert signer.signed == [] and receipt["batches"] == []
+        return
+    assert [(s.payload.kind, s.era_block, s.nonce) for s in signer.signed] == [("execute", tip + 20, 1)]
 
 
 def test_an_execution_the_scan_cannot_bring_to_the_head_is_deferred_to_the_next_pass(payer_journal):

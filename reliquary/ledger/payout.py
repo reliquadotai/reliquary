@@ -1835,10 +1835,22 @@ async def _copies(batch: Mapping, chain: PayoutChain, config: PayoutConfig, bloc
 
 async def episode_blocks(batch: Mapping, chain: PayoutChain, config: PayoutConfig) -> tuple[int, int, list[int]]:
     """Where a batch's episode begins and ends on the chain: (its first block, the block that
-    closes it, the older copies). It begins at the block this journal announced the batch in,
-    or, when copies of its call already stood then (``older``: the blocks they were announced
-    in), at the oldest of them: one of those can be executed before the journal's own, in that
-    very block included. It ends at ``gone_block``.
+    closes it, the older copies). It begins where ``episode_start`` reads, and ends at
+    ``gone_block``.
+
+    Raises ``PayoutError`` when the journal does not hold those two blocks (``episode``), or when
+    the chain does not show where the episode begins: the batch stays as it is. Reads state at
+    past blocks."""
+    own, gone = episode(batch)
+    first, older = await episode_start(batch, chain, config, own)
+    return first, gone, older
+
+
+async def episode_start(batch: Mapping, chain: PayoutChain, config: PayoutConfig, own: int) -> tuple[int, list[int]]:
+    """Where a batch's episode begins on the chain: (its first block, the older copies). It
+    begins at the block this journal announced the batch in (``own``), or, when copies of its
+    call already stood then (``older``: the blocks they were announced in), at the oldest of
+    them: one of those can be executed before the journal's own, in that very block included.
 
     The announcements read are those of the payer that announced the batch: the chain is read for
     that payer (``config.payer``), or nothing is attached.
@@ -1846,7 +1858,7 @@ async def episode_blocks(batch: Mapping, chain: PayoutChain, config: PayoutConfi
     Raises ``PayoutError`` when the chain does not show the journal's announcement in its block,
     or when the call stood announced before the oldest of those copies too: the episode then has
     no beginning the chain shows, and the batch stays as it is. Reads state at past blocks."""
-    name, (own, gone) = batch.get("batch_id"), episode(batch)
+    name = batch.get("batch_id")
     if not batch.get("payer") or batch["payer"] != config.payer:
         raise PayoutError(f"batch {name} was announced by payer {batch.get('payer')}, and the chain is read here "
                           f"for payer {config.payer}: an announcement is attached to a batch under the payer that "
@@ -1865,7 +1877,7 @@ async def episode_blocks(batch: Mapping, chain: PayoutChain, config: PayoutConfi
                               f"(block(s) {', '.join(map(str, older))}), and before the oldest of those too "
                               f"(block(s) {', '.join(map(str, earlier))} at block {first - 1}): where its "
                               "episode begins is not told, and the batch stays as it is")
-    return first, gone, older
+    return first, older
 
 
 async def closed_episode(batch: Mapping, chain: PayoutChain, config: PayoutConfig, *,
@@ -3204,10 +3216,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         """Nothing more is sent, and the receipt says why: after what already stopped the pass, if anything."""
         receipt["stopped"] = why if receipt["stopped"] is None else f"{receipt['stopped']}. Then: {why}"
 
-    async def next_nonce() -> tuple[int, int] | None:
-        """(the finalized head, the signing account's nonce there), or None, the pass stopped: the nonce is
-        not the one the journal expects."""
-        tip = await chain.finalized_block()
+    async def next_nonce(at: int | None = None) -> tuple[int, int] | None:
+        """(the finalized head, or block ``at``, the signing account's nonce there), or None, the pass stopped:
+        the nonce is not the one the journal expects."""
+        tip = await chain.finalized_block() if at is None else int(at)
         nonce = await chain.payer_nonce(tip)
         if nonce == expected:
             return tip, nonce
@@ -3300,7 +3312,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             # destinations otherwise since it was announced: the scan of every block since does.
             from reliquary.ledger.payout_scan import DEFER, HOLD, SUSPEND, gate
 
-            scanned = await gate(journal, chain, config, batch, tip)
+            scanned, head = await gate(journal, chain, config, batch, tip)
             if scanned is not None:
                 kind, why = scanned
                 item.update({"scan": kind, "detail": why})
@@ -3312,6 +3324,13 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                     break
                 journal.withdraw(batch["batch_id"], reason=why, suspend=why)
                 withdraw = True
+            if head != tip:
+                # The scan covers the blocks up to a finalized head past the one this pass read: the extrinsic
+                # is signed there, its era's block, with the signing account's nonce read there.
+                where = await next_nonce(head)
+                if where is None:
+                    break
+                tip, nonce = where
         if withdraw:
             signed = await signer.sign_withdrawal(batch["call_hash"], nonce=nonce, era_block=tip,
                                                   era_period=config.era_period)

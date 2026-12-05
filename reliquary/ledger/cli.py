@@ -1393,10 +1393,11 @@ def scan_command(
 ) -> None:
     """Read the finalized blocks the scan of the collector does not hold yet, under the journal's lock.
 
-    A pass signs an execution only once the scan covers every block from the batch's announcement to the head
-    it signs at, linked block by block by hash, and finds there no other execution of the batch's call, no
-    unexplained transfer to its destinations, and no change of the collector's coldkey. A pass brings the scan
-    the last blocks itself (at most 600); this command, run by its timer every 15 minutes, reads the rest,
+    A pass signs an execution only once the scan covers every block from the first of the batch's episode (its
+    announcement's, or that of an older copy of its call standing before it) to the head it signs at, linked
+    block by block by hash, and finds there no other execution of the batch's call, no unexplained transfer to
+    its destinations, and no change of the collector's coldkey. A pass brings the scan the last blocks itself
+    (at most 600); this command, run by its timer every 15 minutes, reads the rest,
     at most --max-blocks per run: back to the oldest open batch, then forward to the finalized head.
 
     Exits 4 when a pass holds the journal (nothing read), 3 when the kept blocks no longer link to the chain

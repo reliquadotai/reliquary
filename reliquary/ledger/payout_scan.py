@@ -12,7 +12,9 @@ pass's journal what those blocks hold of the collector:
   cursor moves only once a whole group of blocks is read and checked, in one transaction, with what the group
   holds. A block joins before ``start_block`` only once the block after it names it as its parent.
 - ``payout_scan_findings``: one row per event of the collector, keyed by the collector, its block's hash and its
-  index in the block. An execution through a proxy names only its result (``Proxy.ProxyExecuted``): where its
+  index in the block. Each account an event names must read as SS58: an event whose origin does not read is kept
+  as one that cannot be told, whoever it names, and so is an event of the collector whose destination, amount,
+  subnet, delegate or call hash does not read. An execution through a proxy names only its result (``Proxy.ProxyExecuted``): where its
   extrinsic moved the collector's funds, the extrinsic is decoded, nested calls included, to tell whose call ran
   and the hash of the call it ran. One that moved nothing of the collector's paid nothing for it, and is passed
   over: no extrinsic can make another account's events. The calls decoded are paired with the executions one by
@@ -21,11 +23,17 @@ pass's journal what those blocks hold of the collector:
   EVM or contract call, for one).
 
 Before it signs a batch's execution, a pass brings the scan to the head it signs at and reads it (``gate``). The
-execution is signed only when the scan covers every block from the one the batch's announcement landed in to that
-head, and finds there no execution of the batch's call, no proxy execution that moved the collector's funds and
-cannot be attributed, no change of the collector's coldkey, and no transfer of the collector's stake or TAO to one
-of the batch's destinations that the journal does not explain. A gap, a read that failed or the node's rate limit
-defers the execution: the batch stays announced with its obligations reserved, and the receipt says why. An
+execution is signed only when the scan covers every block of the batch's episode up to that head: from the first
+block the chain shows it begins at (the block its announcement landed in, or the oldest copy of its call that
+stood then, ``payout.episode_start``) to the head, by its number and its hash, with no finalized head past it seen;
+and finds there no execution of the batch's call, no proxy execution that moved the collector's funds and cannot
+be attributed, no change of the collector's coldkey, no event that cannot be told, and no transfer of the
+collector's stake or TAO to one of the batch's destinations that the journal does not explain. Another batch's
+payment explains one only as a settlement reads it (``payout._other_payment``): settled as paid as planned, with no
+obligation of this batch's, and read again in its block as the journal holds it. Where the head moved on while
+the scan read, the scan reads on to the new one and the execution is signed there. A gap, a read that failed, the
+node's rate limit, an episode whose beginning the chain does not show or a head that does not stop moving defers
+the execution: the batch stays announced with its obligations reserved, and the receipt says why. An
 execution of the batch's call already made, or a proxy execution that may be one and cannot be told, suspends the
 batch: its announcement is removed and its obligations wait on a person. A transfer that nothing explains holds the
 batch until a person reconciles it (``reliquary ledger scan --reconcile``). A change of the collector's coldkey
@@ -39,20 +47,22 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from reliquary.ledger.payout import (
     NOT_FINAL,
-    PAID,
     SCAN_GROUP,
     Journal,
     PayoutConfig,
     PayoutError,
     _dispatch_ok,
     _event_fields,
+    _other_payment,
     _patiently,
     announced_in,
+    episode_start,
 )
 
 # What a run of ``reliquary ledger scan`` reads at most: a timer every 15 minutes finds about 75 new blocks, and
@@ -60,6 +70,9 @@ from reliquary.ledger.payout import (
 SCAN_RUN_BLOCKS = 1_200
 # What a pass reads at most to bring the scan to the head it signs at. Past that, the execution is deferred.
 SCAN_CATCH_UP_BLOCKS = 600
+# How many times a pass brings the scan to the finalized head before it signs: each time the head moved on while
+# the scan read, it reads on to the new one. Past that, the execution is deferred.
+GATE_ROUNDS = 3
 
 KIND_EXECUTED = "executed"      # a proxy call for the collector that ran and succeeded: its inner call's hash
 KIND_AMBIGUOUS = "ambiguous"    # an event of the collector the scan cannot read or attribute
@@ -138,7 +151,8 @@ def findings(journal: Journal, collector: str, first: int, last: int) -> list[di
 
 def first_needed(journal: Journal) -> int | None:
     """The first block an open batch needs read: the earliest block an announced batch that is not settled was
-    announced in (``announced_in``, the block the gate asks the scan to cover from), None with none."""
+    announced in (``announced_in``), None with none. The gate asks for more where a batch's episode begins at an
+    older copy of its announcement (``scan``'s ``since``)."""
     marks = ",".join("?" * len(NOT_FINAL))
     blocks = [announced_in(batch) for batch in journal.batches(f"state IN ({marks})", NOT_FINAL)]
     known = [block for block in blocks if block is not None]
@@ -153,10 +167,59 @@ def _fields(event: Mapping, names: Sequence[str]) -> dict | None:
     return None if values is None else dict(zip(names, values))
 
 
+def account(value) -> str | None:
+    """The account ``value`` names, as SS58 (format 42), or None where it is not one: a form ``normalize_event``
+    does not convert, text that is not SS58, or SS58 whose checksum fails."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        from scalecodec.utils.ss58 import ss58_decode, ss58_encode
+
+        key = ss58_decode(value)
+        return ss58_encode(key, ss58_format=42) if isinstance(key, str) and len(key) == 64 else None
+    except Exception:
+        return None
+
+
+def _hash32(value) -> str | None:
+    """A 32-byte hash as lower-case hex with ``0x``, or None."""
+    text = value.lower() if isinstance(value, str) else ""
+    return text if re.fullmatch(r"0x[0-9a-f]{64}", text) else None
+
+
+def _whole(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _collectors(module: str, name: str, fields: Mapping, mine: str) -> dict:
+    """What an event of the collector says, each field it needs read; one that cannot be told where one does not
+    read."""
+    if module == "Proxy":
+        delegate, call_hash = account(fields["proxy"]), _hash32(fields["call_hash"])
+        if delegate is None or call_hash is None:
+            return {"kind": KIND_AMBIGUOUS, "why": f"{name} of the collector whose delegate or call hash does not read"}
+        return {"kind": KIND_ANNOUNCED, "delegate": delegate, "call_hash": call_hash}
+    if name in STAKE_SENT or module == "Balances":
+        sent = name in STAKE_SENT
+        to = account(fields["destination_coldkey" if sent else "to"])
+        amount, netuid = _whole(fields["amount"]), _whole(fields["origin_netuid"]) if sent else None
+        if to is None or amount is None or (sent and netuid is None):
+            return {"kind": KIND_AMBIGUOUS,
+                    "why": f"{name} of the collector whose destination, amount or subnet does not read"}
+        return {"kind": KIND_POSITION if to == mine else KIND_MOVED, "to": to, "amount": amount, "netuid": netuid}
+    if name in POSITION:
+        return {"kind": KIND_POSITION}
+    return {"kind": KIND_COLDKEY, "to": account(fields["new_coldkey"])}
+
+
 async def classify(chain, collector: str, number: int, read: Mapping) -> list[dict]:
     """What block ``number`` holds of the collector: one finding per event, ``{"event_index", "extrinsic_index",
     "kind", ...}``. The proxy executions of an extrinsic that moved the collector's funds are attributed by
-    decoding it (``chain.proxy_calls``)."""
+    decoding it (``chain.proxy_calls``). An event whose origin (its first field) does not read as an account
+    cannot be told: it may be the collector's."""
+    mine = account(collector)
+    if mine is None:
+        raise PayoutError(f"the collector's coldkey {collector} does not read as an account: no block is read for it")
     extrinsics, events = read["extrinsics"], read["events"]
     found: list[dict] = []
     executed: dict[int | None, list[int]] = {}
@@ -171,32 +234,17 @@ async def classify(chain, collector: str, number: int, read: Mapping) -> list[di
         if names is None:
             continue
         fields = _fields(event, names)
-        if fields is None:
-            # An event the scan keeps that does not read: ambiguous where it names the collector.
-            if collector in json.dumps(event.get("attributes"), default=str):
-                found.append({**base, "kind": KIND_AMBIGUOUS, "why": f"{name} whose fields do not read"})
-        elif module == "Proxy":
-            if fields["real"] == collector:
-                found.append({**base, "kind": KIND_ANNOUNCED, "delegate": fields["proxy"],
-                              "call_hash": str(fields["call_hash"]).lower()})
-        elif name in STAKE_SENT:
-            if fields["origin_coldkey"] == collector:
-                to = fields["destination_coldkey"]
-                found.append({**base, "kind": KIND_POSITION if to == collector else KIND_MOVED, "to": to,
-                              "amount": fields["amount"], "netuid": fields["origin_netuid"]})
-        elif module == "Balances":
-            if fields["from"] == collector:
-                found.append({**base, "kind": KIND_POSITION if fields["to"] == collector else KIND_MOVED,
-                              "to": fields["to"], "amount": fields["amount"], "netuid": None})
-        elif name in POSITION:
-            if fields["coldkey"] == collector:
-                found.append({**base, "kind": KIND_POSITION})
-        elif fields[names[0]] == collector:
-            found.append({**base, "kind": KIND_COLDKEY, "to": fields["new_coldkey"]})
+        origin = None if fields is None else account(fields[names[0]])
+        if origin is None:
+            # Whose event this is cannot be told: it may be the collector's.
+            why = "fields do not read" if fields is None else f"{names[0]} does not read as an account"
+            found.append({**base, "kind": KIND_AMBIGUOUS, "why": f"{name} whose {why}"})
+        elif origin == mine:
+            found.append({**base, **_collectors(module, name, fields, mine)})
     moved = {item["extrinsic_index"] for item in found if item["kind"] in MOVING}
     for index, positions in executed.items():
         if index in moved:
-            found.extend(await _attributed(chain, collector, number, index, positions, events, extrinsics))
+            found.extend(await _attributed(chain, mine, number, index, positions, events, extrinsics))
     return sorted(found, key=lambda f: f["event_index"])
 
 
@@ -224,9 +272,16 @@ async def _attributed(chain, collector: str, number: int, index: int | None, pos
                else f"its extrinsic decodes to {len(calls)} proxy call(s) for {len(positions)} execution(s)")
     if calls is None or len(calls) != len(positions):
         return [{**base, "event_index": p, "kind": KIND_AMBIGUOUS, "why": why} for p in positions]
-    return [{**base, "event_index": position, "kind": KIND_EXECUTED, "call": call.get("call"),
-             "delegate": call.get("delegate"), "call_hash": str(call.get("call_hash")).lower()}
-            for call, position in zip(calls, positions) if call.get("real") == collector]
+    paired = []
+    for call, position in zip(calls, positions):
+        real, call_hash = account(call.get("real")), _hash32(call.get("call_hash"))
+        if real is None or (real == collector and call_hash is None):
+            paired.append({**base, "event_index": position, "kind": KIND_AMBIGUOUS,
+                           "why": "the account its call ran for, or the hash of that call, does not read"})
+        elif real == collector:
+            paired.append({**base, "event_index": position, "kind": KIND_EXECUTED, "call": call.get("call"),
+                           "delegate": call.get("delegate"), "call_hash": call_hash})
+    return paired
 
 
 # -- the scan --------------------------------------------------------------------------------------------------
@@ -277,19 +332,22 @@ async def _group(chain, collector: str, numbers: Sequence[int]):
 
 
 async def scan(journal: Journal, chain, config: PayoutConfig, *, until: int | None = None,
-               max_blocks: int = SCAN_RUN_BLOCKS) -> dict:
+               max_blocks: int = SCAN_RUN_BLOCKS, since: int | None = None) -> dict:
     """Read the blocks the scan does not hold yet, at most ``max_blocks``: back to the first one an open batch
-    needs, then forward to ``until`` (the finalized head by default, never past it). Returns what it read and
-    where it stands. Raises ``ChainReadError`` (nothing kept but the groups already checked) or ``ScanBroken``."""
+    needs, or to ``since`` where it is earlier, then forward to ``until`` (the finalized head by default, never
+    past it). Returns what it read and where it stands, and the finalized head it read (``head``). Raises
+    ``ChainReadError`` (nothing kept but the groups already checked) or ``ScanBroken``."""
     collector = str(config.collector_coldkey)
     head = await chain.finalized_block()
     until = head if until is None else min(int(until), head)
     budget = int(max_blocks)
     held = coverage(journal, collector)
+    wanted = first_needed(journal)
+    if since is not None:
+        wanted = int(since) if wanted is None else min(wanted, int(since))
     if held is None:
         # A first run reads its first block too, even when it begins at the head for want of an open batch.
-        first = first_needed(journal)
-        first = until if first is None else min(first, until)
+        first = until if wanted is None else min(wanted, until)
         read = await _read_block(chain, first)
         found = await classify(chain, collector, first, read)
         _store(journal, collector, [first], [read], [found], start=(first, read["hash"]),
@@ -301,7 +359,6 @@ async def scan(journal: Journal, chain, config: PayoutConfig, *, until: int | No
         if kept != held.cursor_hash:
             raise ScanBroken(f"the node's hash of block {held.cursor_block} is {kept}, not {held.cursor_hash}, the "
                              "one the scan holds: nothing is read past it")
-    wanted = first_needed(journal)
     read_back = 0
     while wanted is not None and wanted < held.start_block and budget > 0:
         top = held.start_block
@@ -334,21 +391,40 @@ async def scan(journal: Journal, chain, config: PayoutConfig, *, until: int | No
 # -- what a pass reads before it signs an execution ------------------------------------------------------------------
 
 
-def _explained(journal: Journal, extrinsic_hash: str | None) -> bool:
-    """Whether a transfer's extrinsic is one this journal made and settled as paid: another batch's payment."""
-    if extrinsic_hash is None:
-        return False
-    marks = ",".join("?" * len(PAID))
-    paid = journal.db.execute(f"SELECT 1 FROM payout_batches WHERE lower(extrinsic_hash)=? AND state IN ({marks})",
-                              (str(extrinsic_hash).lower(), *PAID)).fetchone()
-    return paid is not None
+async def explained(journal: Journal, chain, config: PayoutConfig, batch: Mapping,
+                    items: Sequence[Mapping]) -> set[tuple[str, int]]:
+    """The transfers among ``items`` that another batch's payment explains, read as a settlement reads its
+    episode: a batch of this journal settled as paid as planned (``finalized``), none of whose obligations is one
+    of ``batch``'s (``Journal.paid_elsewhere``), whose payment is the transfer's extrinsic, in the block the journal
+    holds it in, once, successful, its events that batch's transfers (``payout._other_payment``). Each block is
+    read again, and must be the one the scan holds. Returns their (block hash, event index). Raises
+    ``ChainReadError`` or ``ScanBroken``."""
+    others = journal.paid_elsewhere(batch["batch_id"])
+    wanted: dict[tuple[int, str], list[Mapping]] = {}
+    for item in items:
+        if item["kind"] == KIND_MOVED and item["event"] == "SubtensorModule.StakeTransferred" \
+                and str(item["extrinsic_hash"]).lower() in others:
+            wanted.setdefault((item["block_number"], item["block_hash"]), []).append(item)
+    found: set[tuple[str, int]] = set()
+    for (number, block_hash), group in sorted(wanted.items()):
+        read = await _read_block(chain, number)
+        if read.get("hash") != block_hash:
+            raise ScanBroken(f"the node's block {number} is {read.get('hash')}, not {block_hash}, the one the scan "
+                             "holds: nothing is explained by it")
+        hashes = [str(x.get("extrinsic_hash")).lower() for x in read["extrinsics"]]
+        for item in group:
+            digest = str(item["extrinsic_hash"]).lower()
+            if _other_payment(others[digest], digest, number, hashes, read["events"], config) is None:
+                found.add((block_hash, item["event_index"]))
+    return found
 
 
-def verdict(journal: Journal, config: PayoutConfig, batch: Mapping, *, first: int, tip: int,
-            tip_hash: str) -> tuple[str, str] | None:
+def verdict(journal: Journal, config: PayoutConfig, batch: Mapping, *, first: int, tip: int, tip_hash: str,
+            explained: Collection[tuple[str, int]] = ()) -> tuple[str, str] | None:
     """Whether a pass may sign the execution of ``batch`` at the finalized head ``tip``, whose hash is
-    ``tip_hash``: None, or (``DEFER``, ``SUSPEND``, ``HOLD`` or ``STOP``, why). ``first``: the block its
-    announcement landed in."""
+    ``tip_hash``: None, or (``DEFER``, ``SUSPEND``, ``HOLD`` or ``STOP``, why). ``first``: the first block of its
+    episode (``payout.episode_start``). ``explained``: the transfers another batch's payment explains, by (block
+    hash, event index)."""
     name, collector = batch["batch_id"], str(config.collector_coldkey)
     held = coverage(journal, collector)
     if held is None or held.start_block > first or held.cursor_block != tip or held.cursor_hash != tip_hash:
@@ -373,7 +449,7 @@ def verdict(journal: Journal, config: PayoutConfig, batch: Mapping, *, first: in
                              f"{item['extrinsic_hash']}, by {item.get('delegate')}). Its announcement is removed "
                              "and its obligations wait on a person (reliquary ledger settle)")
         if item["kind"] == KIND_MOVED and item.get("to") in destinations and item["reconciled"] is None \
-                and not _explained(journal, item["extrinsic_hash"]):
+                and (item["block_hash"], item["event_index"]) not in explained:
             held_by.append(f"{item['event']} to {item['to']} in {where}")
     if held_by:
         return HOLD, (f"batch {name}: the collector sent stake or TAO to its destinations and the journal does not "
@@ -383,22 +459,48 @@ def verdict(journal: Journal, config: PayoutConfig, batch: Mapping, *, first: in
     return None
 
 
-async def gate(journal: Journal, chain, config: PayoutConfig, batch: Mapping, tip: int) -> tuple[str, str] | None:
-    """What a pass reads before it signs the execution of ``batch`` at the finalized head ``tip``: the scan
-    brought to ``tip`` (at most ``SCAN_CATCH_UP_BLOCKS`` read), then ``verdict`` on the blocks from the batch's
-    announcement to ``tip``. A read that fails, the node's rate limit or blocks that do not link defer it."""
-    name = batch["batch_id"]
+async def gate(journal: Journal, chain, config: PayoutConfig, batch: Mapping,
+               tip: int) -> tuple[tuple[str, str] | None, int]:
+    """What a pass reads before it signs the execution of ``batch``: (``verdict``, the finalized head the
+    execution is signed at, its era's block). ``tip``: the finalized head the pass read.
+
+    The batch's episode begins where the chain shows it (``payout.episode_start``). The scan is brought from there
+    to the head (at most ``SCAN_CATCH_UP_BLOCKS`` read), the transfers another batch's payment explains are read
+    (``explained``), and the head is read again: where the scan or the node shows a finalized head past it, the
+    scan reads on to that one, at most ``GATE_ROUNDS`` times. Then ``verdict``, on every block from the episode's
+    first to the head, by its number and its hash. A read that fails, the node's rate limit, blocks that do not
+    link, an episode whose beginning the chain does not show, or a head that does not stop moving defer it."""
+    name, collector, head = batch["batch_id"], str(config.collector_coldkey), int(tip)
     first = announced_in(batch)
     if first is None:
-        return DEFER, (f"batch {name}: the journal does not hold the block its announcement landed in, so the scan "
-                       "cannot say what happened since. It is not executed this pass")
+        return (DEFER, (f"batch {name}: the journal does not hold the block its announcement landed in, so the scan "
+                        "cannot say what happened since. It is not executed this pass")), head
+    later = ("It is not executed this pass, its obligations stay reserved, and the next pass reads again")
     try:
-        tip_hash = await chain.block_hash(tip)
-        await scan(journal, chain, config, until=tip, max_blocks=SCAN_CATCH_UP_BLOCKS)
+        start, _ = await episode_start(batch, chain, config, first)
     except PayoutError as exc:
-        return DEFER, (f"batch {name}: the scan of the collector could not be brought to the head {tip} ({exc}). It "
-                       "is not executed this pass, its obligations stay reserved, and the next pass reads again")
-    return verdict(journal, config, batch, first=first, tip=int(tip), tip_hash=tip_hash)
+        return (DEFER, f"batch {name}: the chain does not show where its episode begins ({exc}). {later}"), head
+    budget, cleared = SCAN_CATCH_UP_BLOCKS, set()
+    for _ in range(GATE_ROUNDS):
+        try:
+            head_hash = await chain.block_hash(head)
+            ran = await scan(journal, chain, config, until=head, max_blocks=budget, since=start)
+            budget -= ran["read_back"] + ran["read_forward"]
+            if ran["start_block"] > start or ran["cursor_block"] < head:
+                break                       # the scan does not cover the episode to the head: verdict defers
+            cleared = await explained(journal, chain, config, batch, findings(journal, collector, start, head))
+            seen = max(int(ran["head"]), int(await chain.finalized_block()))
+        except PayoutError as exc:
+            return (DEFER, (f"batch {name}: the scan of the collector could not be brought to the head {head} "
+                            f"({exc}). {later}")), head
+        if seen <= head:
+            break
+        head = seen
+    else:
+        return (DEFER, (f"batch {name}: the finalized head moved past the blocks the scan read each of the "
+                        f"{GATE_ROUNDS} times it was brought to it (it is at {head} now): an execution is signed "
+                        f"only at a head the scan covers. {later}")), head
+    return verdict(journal, config, batch, first=start, tip=head, tip_hash=head_hash, explained=cleared), head
 
 
 def reconcile(journal: Journal, config: PayoutConfig, block: int | str, event_index: int, *, evidence: str) -> dict:
