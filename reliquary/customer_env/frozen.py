@@ -2,9 +2,10 @@
 
 ``tasks.jsonl`` (one declaration per line, the version's sha256) is in the subnet bucket; a miner, which has no
 bucket access, gets it from its task's controller (``GET /rl/customer-envs/tasks?env=``), checked against the
-sha256 the controller sends and the version's own id. ``FrozenTaskSource`` gives what an agentic episode needs
-before the gateway serves it: the task's prompt, key and image, the tools its format offers and the harness that
-plays them. The gateway (reliquary-sandbox ``customer*``) serves each task from the same file.
+sha256 the controller sends and the version's own id (an eval job's: from the order control serving it,
+``GET /corpus/jobs/{job_id}/customer-tasks``, ``job_tasks_reader``). ``FrozenTaskSource`` gives what an agentic
+episode needs before the gateway serves it: the task's prompt, key and image, the tools its format offers and the
+harness that plays them. The gateway (reliquary-sandbox ``customer*``) serves each task from the same file.
 """
 from __future__ import annotations
 
@@ -16,6 +17,11 @@ from reliquary.customer_env import parse_env_id
 from reliquary.customer_env.registry import subnet_key
 
 TASKS_HEADER = "X-Tasks-Sha256"
+RL_TASKS_PATH = "/rl/customer-envs/tasks"
+EVAL_TASKS_PATH = "/customer-tasks"
+"""Under an eval job's routes (``/corpus/jobs/{job_id}``): its customer version's frozen tasks."""
+EVAL_CONTROL_URL_ENV = "RELIQUARY_CUSTOMER_EVAL_CONTROL_URL"
+"""The order control a miner reads its eval jobs' version tasks from (``corpus mine-agentic`` sets it)."""
 TOOLS = {"harbor": ("bash", "edit"), "verifiers": ("bash", "edit"), "openenv": ("step",)}
 HARNESS = {"openenv": ("openenv-step", "1")}
 """The harness a format's episodes are played with (absent: the bash compatibility harness)."""
@@ -51,7 +57,7 @@ def read_tasks(env_id: str, read) -> bytes:
     return _checked(env_id, body)
 
 
-def tasks_from_controller(base_url: str, env_id: str, *, get=None) -> bytes:
+def tasks_from_controller(base_url: str, env_id: str, *, get=None, path: str = RL_TASKS_PATH) -> bytes:
     """A miner's copy, from its task's controller, checked against the version's id and the served digest."""
     if get is None:
         import httpx
@@ -59,7 +65,7 @@ def tasks_from_controller(base_url: str, env_id: str, *, get=None) -> bytes:
         def get(url, params):
             return httpx.get(url, params=params, timeout=300.0)
 
-    response = get(f"{base_url.rstrip('/')}/rl/customer-envs/tasks", {"env": env_id})
+    response = get(f"{base_url.rstrip('/')}{path}", {"env": env_id})
     if response.status_code != 200:
         raise FrozenTasksUnavailable(f"{env_id}: the controller serves no tasks ({response.status_code})")
     return _checked(env_id, response.content, response.headers.get(TASKS_HEADER))
@@ -130,11 +136,28 @@ class FrozenTaskSource:
         return harness
 
 
+def job_tasks_reader(job_id: str, *, base_url: str | None = None, get=None):
+    """``read(env_id) -> bytes``: a miner's copy of an eval job's version tasks, from the order control serving the
+    job (``base_url``; default ``RELIQUARY_CUSTOMER_EVAL_CONTROL_URL``), checked; None without one."""
+    import os
+    from urllib.parse import quote
+
+    base_url = base_url if base_url is not None else os.environ.get(EVAL_CONTROL_URL_ENV, "")
+    if not base_url:
+        return None
+    job_url = f"{base_url.rstrip('/')}/corpus/jobs/{quote(str(job_id), safe='')}"
+
+    def read(env_id: str) -> bytes:
+        return tasks_from_controller(job_url, env_id, get=get, path=EVAL_TASKS_PATH)
+
+    return read
+
+
 def tasks_body_and_sha(env_id: str, read) -> tuple[bytes, str]:
     body = read_tasks(env_id, read)
     return body, hashlib.sha256(body).hexdigest()
 
 
-__all__ = ["HARNESS", "TASKS_HEADER", "TOOLS", "FrozenTaskSource", "FrozenTasksUnavailable", "customer_manifest_sha256",
-           "read_tasks",
+__all__ = ["EVAL_CONTROL_URL_ENV", "EVAL_TASKS_PATH", "HARNESS", "RL_TASKS_PATH", "TASKS_HEADER", "TOOLS",
+           "FrozenTaskSource", "FrozenTasksUnavailable", "customer_manifest_sha256", "job_tasks_reader", "read_tasks",
            "tasks_body_and_sha", "tasks_from_controller"]

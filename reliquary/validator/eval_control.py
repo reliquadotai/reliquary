@@ -2663,6 +2663,28 @@ def wire_order_judge(w, *, records, job_store, remote, params, miner_states, bea
         w.auditor.stake_at_receipt = False
 
 
+async def customer_tasks_response(episode, env: str = "", *, read=None) -> Response:
+    """``GET /corpus/jobs/{job_id}/customer-tasks``: an eval job's customer version frozen tasks, for its miners
+    (they have neither the env hub nor bucket access), once checked here through the hub against what the job
+    pins (``agentic_swe.customer_episode_source``); the miner checks them against the version's id."""
+    from fastapi.responses import JSONResponse
+
+    from reliquary.customer_env.frozen import TASKS_HEADER, FrozenTasksUnavailable, tasks_body_and_sha
+    from reliquary.environment.agentic_swe import customer_episode_source
+
+    if read is None:
+        from reliquary.customer_env.rl import _bucket_get as read
+    if not getattr(episode, "is_customer", False) or env not in ("", episode.customer["env_id"]):
+        raise HTTPException(status_code=404, detail="not_a_customer_version_job")
+    try:
+        await asyncio.to_thread(customer_episode_source, episode)
+        body, sha = await asyncio.to_thread(tasks_body_and_sha, episode.customer["env_id"], read)
+    except (ValueError, FrozenTasksUnavailable) as exc:
+        return JSONResponse(status_code=503, content={"reason": str(exc)[:300]})
+    return Response(content=body, media_type="application/x-ndjson",
+                    headers={TASKS_HEADER: sha, "Cache-Control": "max-age=300"})
+
+
 def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                        directory: EvalExecutorDirectory, verify_signature,
                        verify_skip_signature=None, tokenizer_for=load_cpu_tokenizer,
@@ -3080,6 +3102,13 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
             raise HTTPException(status_code=404, detail="not_an_eval_job")
         body = await asyncio.to_thread(job_prompt_lines, parse_eval_source(w.job.prompt_source))
         return Response(content=body, media_type="application/x-ndjson")
+
+    @app.get("/corpus/jobs/{job_id}/customer-tasks")
+    async def customer_tasks(job_id: str, env: str = "") -> Response:
+        w = served.get(job_id)
+        if w is None or job_id not in routes.routers:
+            raise routes.unserved(job_id)
+        return await customer_tasks_response(w.job.episode, env)
 
     @app.get("/corpus/jobs/{job_id}/contract")
     async def eval_job_contract(job_id: str) -> dict:
