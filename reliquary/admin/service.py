@@ -1591,7 +1591,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if (existing.profile_sha256 != expected.profile_sha256
                 or float(asked) != float(expected.params["cap"])):
             raise HTTPException(status_code=409, detail="task_exists_with_another_contract")
-        # The rail is chosen once: the same order asked again on the other one is another order.
+        # The rail is chosen once: a replay with no rail answers the stored one, so only an order naming the
+        # other rail explicitly reaches this.
         if payout_rail(existing.params) != payout_rail(expected.params):
             raise HTTPException(status_code=409, detail="task_exists_on_another_payout_rail")
 

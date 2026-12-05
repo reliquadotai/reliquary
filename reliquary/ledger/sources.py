@@ -192,7 +192,7 @@ async def _read_closings(store, tasks: Iterable[str], concurrency: int) -> Closi
         async with gate:
             try:
                 return task, await store.read(task)
-            except ValueError as exc:      # its body is not JSON; transport errors still raise
+            except ValueError as exc:      # not JSON, or an unusable task id; transport errors still raise
                 logger.warning("closing of %s skipped: %s", task, exc)
                 return task, False
 
@@ -294,7 +294,8 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
             retired.append(str(task_id))
         view = cp.price_view(params)
         if view is not None and view.get("miner_alpha_per_period") is not None:
-            pricing = PRICING_AUCTION if params.get("pricing") in (PRICING_AUCTION, PRICING_CONTRACT) else PRICING_FIXED
+            priced = params.get("pricing") in (PRICING_AUCTION, PRICING_CONTRACT)
+            pricing = PRICING_AUCTION if priced else PRICING_FIXED
             ceilings[str(task_id)] = [Ceiling.from_view(view, pricing=pricing)]
         bound = cp.pay_ceiling(params)
         if bound is not None:

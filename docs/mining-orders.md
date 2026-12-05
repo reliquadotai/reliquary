@@ -165,6 +165,8 @@ price, budget and audit queue.
 
 On an order with `"pricing": "contract"` (and an RL task priced the same way) work is sold once, before the task
 starts, in a short sealed auction; the miners it picks keep their price and their place until the task ends.
+Contract pricing applies only to orders paid at J+2 (the collector rail), whose pay its debts are taken from; any
+other priced order is priced by auction.
 
 ### The cycle
 
@@ -222,7 +224,9 @@ starts, in a short sealed auction; the miners it picks keep their price and thei
   contract for 900 s, or you take no lease for 900 s after the contract starts. Everything an exit costs applies,
   plus a lapse penalty per lapsed lease, and all your committed volume left counts as not delivered in `r`.
 - Leases last `max(300 s, 2 x your median delivery)` (15 min until you have 8 deliveries), not an hour.
-- Your delivered work stays paid, minus the debt; debts are taken from your next accruals.
+- Your delivered work stays paid, minus the debt; debts are taken from your next accruals on the order. A debt
+  still left when an order ends is taken at J+2 from that order's pay not yet sent, at most half of what you earned
+  on it ([Debts at the end of an order](#debts-at-the-end-of-an-order)).
 - **The first exit of the week is free.** Per coldkey, the first exit claim (an announced exit or a
   disappearance) in a rolling 7 days whose debt is above zero owes nothing, on a contract order. It does not apply
   to RL tasks. It still counts in `r`, and lapse penalties are not waived. Every later exit in those 7 days owes
