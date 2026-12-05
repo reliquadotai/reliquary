@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 R_PRIOR_DELIVERED = 8_000_000
 R_PRIOR_COMMITTED = 10_000_000
 STANDING_HALF_LIFE_SECONDS = 7 * 86400
+FREE_ABANDON_SECONDS = 7 * 86400
 Q_MIN = 0.02
 Q_T0 = 5_000_000
 Q_LAMBDA = 1.0
@@ -56,7 +57,7 @@ def operator_id(hotkey: str, coldkey_of: Callable[[str], str | None] | None) -> 
 
 def _empty() -> dict:
     return {"ops": {}, "peaks": {}, "reserved": {}, "offers": {}, "posted": {}, "seen": {}, "busy": {},
-            "no_shows": {}, "short": {}}
+            "no_shows": {}, "short": {}, "free_abandons": {}}
 
 
 class Standing:
@@ -287,6 +288,17 @@ class Standing:
     def held_by_hotkey(self, hotkey: str) -> int:
         """Slots reserved by ``hotkey``'s live contracts over every market."""
         return sum(row[2] for row in self._read()["reserved"].values() if len(row) > 3 and row[3] == hotkey)
+
+    def take_free_abandon(self, op: str, at: float) -> bool:
+        """True, and ``at`` recorded, when ``op`` has no waived abandon in the ``FREE_ABANDON_SECONDS`` before ``at``."""
+        with self._write() as data:
+            book = data.setdefault("free_abandons", {})
+            recent = [float(t) for t in book.get(op, []) if at - float(t) < FREE_ABANDON_SECONDS]
+            if recent:
+                book[op] = recent
+                return False
+            book[op] = [float(at)]
+            return True
 
     # -- contracts first --
     def mark_short(self, op: str, until: float, *, contract_id: str = "") -> None:

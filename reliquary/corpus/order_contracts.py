@@ -943,6 +943,7 @@ class OrderContracts:
         delivered value here when ``held_of`` gives nothing). Unfilled slots cost the ceiling up to the shortfall
         still open (nobody was available), 0 beyond it (demand fell)."""
         held = {c.hotkey: _guarded(self._held_of, c.hotkey, what="held value") for c in due}
+        owed: list[tuple[ExitClaim, float, float]] = []
         with self._lock:
             in_use = sum(c.allowance for c in self._contracts if c.state in LIVE_STATES)
             shortfall = 0 if target is None else max(0, target - in_use)
@@ -962,7 +963,19 @@ class OrderContracts:
                     contract = by_id.get(claim.claim_id)
                     cap = 0.0 if contract is None else contract.delivered_value
                 debt = min(debt, max(0.0, float(cap)))
-                if debt > 0:
+                owed.append((claim, replacement, debt))
+        # The standing write takes a file lock: never under self._lock.
+        waived = {id(claim) for claim, _, debt in owed
+                  if debt > 0 and self._kind == "order"
+                  and _guarded(self._standing.take_free_abandon, claim.operator, claim.at,
+                               what="free abandon") is True}
+        with self._lock:
+            for claim, replacement, debt in owed:
+                if id(claim) in waived:
+                    logger.info("contracts claim waived job=%s hotkey=%s debt=%.3e",
+                                self._job, claim.hotkey[:12], debt)
+                    debt = 0.0
+                elif debt > 0:
                     self._debt[claim.hotkey] = self._debt.get(claim.hotkey, 0.0) + debt
                 logger.info("contracts claim resolved job=%s hotkey=%s replacement=%.3e own=%.3e debt=%.3e",
                             self._job, claim.hotkey[:12], replacement, claim.own_price, debt)
