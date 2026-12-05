@@ -90,14 +90,18 @@ class Archives:
 
     def __init__(self, refs, *, fail=None, closings=None):
         self.refs_, self.fail, self.closings_ = refs, fail, dict(closings or {})
+        self.as_of = None
 
     async def refs(self, *, work_from, full_tasks=(), **_):
         if self.fail:
             raise self.fail
         return [copy.deepcopy(r) for r in self.refs_]
 
-    async def closings(self, tasks):
-        return sources.ClosingsRead({task: self.closings_[task] for task in tasks if task in self.closings_}, ())
+    async def closings(self, tasks, *, as_of):
+        self.as_of = as_of
+        found = {task: tuple(c for c in self.closings_[task] if c.closed_at <= as_of)
+                 for task in tasks if task in self.closings_}
+        return sources.ClosingsRead({task: docs for task, docs in found.items() if docs}, {})
 
 
 def _registry(*, collector=(PAID,), first=0, rate=None, price=1e-8, present=True, contract=(), retired=()):
@@ -987,7 +991,8 @@ def test_a_rate_not_frozen_is_an_alert_and_a_running_contract_order_is_not(payer
 
 def _leaver_closing(debt=0.004):
     # Closed an hour after its work period ended: its pay, due two days later, was not yet announceable.
-    return {PAID: ob.Closing(task_id=PAID, closed_at=cp.period_end(WORK) + 3_600, residual={"5A": debt})}
+    return {PAID: (ob.Closing(task_id=PAID, doc_id="claim-1", closed_at=cp.period_end(WORK) + 3_600,
+                              residual={"5A": debt}),)}
 
 
 def test_watch_accepts_a_transfer_of_offset_obligations(payer_journal):
@@ -1002,6 +1007,19 @@ def test_watch_accepts_a_transfer_of_offset_obligations(payer_journal):
     assert result.code == w.EXIT_OK and result.alerts == [], result
     # A watch that read no closing owes the gross: the payer's net is not what it recomputes.
     assert case.check(plan=case.plan(registry=_registry(contract=(PAID,)))) != []
+
+
+def test_a_document_written_after_the_run_time_is_ignored_by_the_watch(payer_journal):
+    # The payer read no document; one written after the watch's head is not there for the watch either.
+    case = Case(payer_journal)
+    (early,) = _leaver_closing()[PAID]
+    registry = _registry(contract=(PAID,), retired=(PAID,))
+    late = Archives(case.refs, closings={PAID: (dataclasses.replace(early, closed_at=NOW + 1),)})
+    assert case.check(plan=case.plan(archives=late, registry=registry)) == []
+    assert late.as_of == NOW            # the head's time
+    # Written by the head, the same document changes what is owed.
+    assert case.check(plan=case.plan(archives=Archives(case.refs, closings={PAID: (early,)}),
+                                     registry=registry)) != []
 
 
 def test_a_batch_announced_while_running_and_retired_without_closing_raises_no_alert(payer_journal):

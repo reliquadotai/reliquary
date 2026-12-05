@@ -282,7 +282,7 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
                 raise typer.BadParameter("--fallback chain needs the chain (drop --no-chain)")
             policy = RatePolicy(mode=RATE_FROZEN, alpha_per_period=chain_rate, fallbacks=fallbacks)
         contract_tasks = sources.contract_tasks_of(refs, registered)
-        closings = await source.closings(contract_tasks)
+        closings = await source.closings(contract_tasks, as_of=now)
         ledger = build_ledger(refs, ceilings=ceilings, rates=policy, terms=terms, pay_ceilings=pay_ceilings,
                               order_budgets_rao=budgets, closings=closings.found, rails=rails)
         reconciliation = None
@@ -319,7 +319,7 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
         report["contract_debts"] = debts
     # Listed, never held: retired contract tasks with no closing yet, and closings that cannot be parsed.
     report["contract_closing_late"] = list(sources.closing_late(contract_tasks, retired=retired, read=closings))
-    report["contract_closing_unreadable"] = list(closings.unreadable)
+    report["contract_closing_unreadable"] = sorted(closings.unreadable)
     return report, ledger
 
 
@@ -757,7 +757,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         by_job = await asyncio.to_thread(sources.api_ceilings, api or sources.DEFAULT_API, list(jobs))
         ceilings = {jobs[job]: found for job, found in by_job.items()}
     contract_tasks = sources.contract_tasks_of(refs, registered)
-    closings = await source.closings(contract_tasks)
+    closings = await source.closings(contract_tasks, as_of=now)
     closing_late = sources.closing_late(contract_tasks, retired=retired, read=closings)
     # The rate frozen in each order's ceiling, and no fallback: an archive priced under no known ceiling owes
     # nothing the payer may pay (an anomaly), and the payer holds anything not valued at its frozen rate.
@@ -789,7 +789,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
                                      collector_tasks=rails, closing_late=closing_late,
-                                     closing_unreadable=closings.unreadable, contract_offsets=ledger.offsets,
+                                     closing_unreadable=sorted(closings.unreadable), contract_offsets=ledger.offsets,
                                      pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished,
@@ -920,7 +920,7 @@ async def _collector_ledger(*, now: float, pay_day: date, terms, archives: str, 
                 if ref.settled_at is None or ref.settled_at <= now]
         # The payer's offsets: what a closing takes is never owed.
         registered = () if view is None else view.contract_tasks
-        closings = (await source.closings(sources.contract_tasks_of(refs, registered))).found
+        closings = (await source.closings(sources.contract_tasks_of(refs, registered), as_of=now)).found
     if prices == "api" and refs:
         jobs = {str(ref.document.get("job_id") or ref.task_id): ref.task_id for ref in refs}
         by_job = await asyncio.to_thread(sources.api_ceilings, api or sources.DEFAULT_API, list(jobs))

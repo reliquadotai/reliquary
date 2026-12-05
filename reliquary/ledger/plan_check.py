@@ -608,7 +608,7 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                                         - timedelta(days=history_days)))
     refs = [ref for ref in await archives.refs(work_from=first_work, full_tasks=rails)
             if ref.settled_at is None or ref.settled_at <= head_time]
-    closings = await archives.closings(contract_tasks_of(refs, view.contract_tasks))
+    closings = await archives.closings(contract_tasks_of(refs, view.contract_tasks), as_of=head_time)
     ledger = build_ledger(refs, ceilings=view.ceilings, rates=RatePolicy(mode=RATE_FROZEN), terms=terms,
                           pay_ceilings=view.pay_ceilings, closings=closings.found, rails=rails)
     # An archive of the collector's that cannot be turned into obligations hides what it owes: from the late check

@@ -419,7 +419,7 @@ def _contract_refs(rewards_by_task, *, work=WORK):
 def test_contract_order_obligations_are_paid_net_of_offsets(journal):
     refs = _contract_refs({PAID: {"5A": 0.01, "5B": 0.02}})
     closed = cp.period_end(WORK) + 3_600      # after the archive was written, a day before it is announceable
-    closings = {PAID: ob.Closing(task_id=PAID, closed_at=closed, residual={"5A": 0.002})}
+    closings = {PAID: (ob.Closing(task_id=PAID, doc_id="end", closed_at=closed, residual={"5A": 0.002}),)}
     ledger = ob.build_ledger(refs, ceilings=_ceilings(PAID), closings=closings, rails={PAID: 0})
     plain = {o.hotkey: o for o in ob.build_ledger(refs, ceilings=_ceilings(PAID)).obligations}
     net = {o.hotkey: o for o in ledger.obligations}
@@ -436,7 +436,7 @@ def test_the_receipt_lists_partly_and_fully_offset_obligations(journal):
     # 5A earned on two days: the earlier one is taken whole (dropped), the later one in part.
     refs = _contract_refs({PAID: {"5A": 0.01}}, work=WORK - 20) + _contract_refs({PAID: {"5A": 0.03, "5B": 0.02}})
     closed = cp.period_end(WORK) + 3_600
-    closings = {PAID: ob.Closing(task_id=PAID, closed_at=closed, residual={"5A": 1.0})}
+    closings = {PAID: (ob.Closing(task_id=PAID, doc_id="end", closed_at=closed, residual={"5A": 1.0}),)}
     ledger = ob.build_ledger(refs, ceilings=_ceilings(PAID), closings=closings, rails={PAID: 0})
     plain = {(o.hotkey, o.work_period): o for o in ob.build_ledger(refs, ceilings=_ceilings(PAID)).obligations}
     whole, part = plain[("5A", WORK - 20)], plain[("5A", WORK)]
@@ -846,7 +846,8 @@ def test_ledger_pay_pays_a_retired_contract_order_whatever_its_closing(tmp_path,
     assert receipt["contract_closing_unreadable"] == ([PAID] if closing in ("malformed", "corrupt") else [])
     if closing == "valid":
         ref = ob.ArchiveRef(task_id=PAID, work_period=WORK, entry_period=WORK + 1, document=doc, settled_at=settled)
-        closings = {PAID: ob.Closing(task_id=PAID, closed_at=settled + 3_000, residual={"5A": 0.002})}
+        closings = {PAID: (ob.Closing(task_id=PAID, doc_id="end", closed_at=settled + 3_000,
+                                      residual={"5A": 0.002}),)}
         (net,) = ob.build_ledger([ref], ceilings=_ceilings(PAID), closings=closings, rails={PAID: 0}).obligations
         assert net.offset_rao > 0 and receipt["planned"]["rao"] == net.amount_rao == gross - net.offset_rao
     else:
@@ -857,10 +858,11 @@ def test_ledger_pay_pays_a_retired_contract_order_whatever_its_closing(tmp_path,
 def test_a_corrupt_closing_does_not_stop_the_pass_for_other_tasks(tmp_path, monkeypatch):
     other = "order-gen-collector-b"
     root = tmp_path / "archives"
-    _contract_archive(root, PAID)
+    _, settled = _contract_archive(root, PAID)
     _contract_archive(root, other, hotkey="5B")
     (root / "closings" / PAID).mkdir(parents=True)
     (root / "closings" / PAID / "end.json").write_text("{\"schema\": ")
+    os.utime(root / "closings" / PAID / "end.json", (settled + 3_000, settled + 3_000))
     receipt = _pay_dry_run(tmp_path, monkeypatch, archives=root, rails={PAID: 0, other: 0},
                            contract=(PAID, other), tasks=(PAID, other))
     assert receipt["contract_closing_unreadable"] == [PAID]

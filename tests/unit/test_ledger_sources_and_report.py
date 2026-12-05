@@ -233,8 +233,9 @@ def test_contract_tasks_come_from_the_registry_and_the_archives():
 
 
 def test_a_retired_contract_task_with_no_closing_document_is_late():
-    read = sources.ClosingsRead(found={"t-closed": ob.Closing(task_id="t-closed", closed_at=1.0, residual={})},
-                                unreadable=("t-corrupt",))
+    read = sources.ClosingsRead(found={"t-closed": (ob.Closing(task_id="t-closed", doc_id="end", closed_at=1.0,
+                                                               residual={}),)},
+                                unreadable={"t-corrupt": (1.0,)})
     late = sources.closing_late({"t-closed", "t-open", "t-live", "t-corrupt"},
                                 retired=("t-closed", "t-open", "t-native", "t-corrupt"), read=read)
     assert late == ("t-open",)
@@ -252,6 +253,7 @@ def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
         _doc({"5A": 0.01}, pricing="contract", settled_at=cp.period_end(WORK) + 300)))
     (tmp_path / "closings" / TASK).mkdir(parents=True)
     (tmp_path / "closings" / TASK / "end.json").write_text("{not json")
+    os.utime(tmp_path / "closings" / TASK / "end.json", (cp.period_end(WORK) + 600,) * 2)
     result = CliRunner().invoke(ledger_app, [
         "report", "--archives", str(tmp_path), "--prices", "registry", "--rate", str(E),
         "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", "--json"])
@@ -260,6 +262,41 @@ def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
     assert report["contract_closing_late"] == ["order-gen-late"]
     assert report["contract_closing_unreadable"] == [TASK]
     assert report["pass"]["obligations"] == 1
+
+
+@pytest.mark.parametrize("written", ["before", "after"])
+def test_the_report_reads_debt_documents_as_of_its_time(tmp_path, monkeypatch, written):
+    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
+
+    async def registry(**_):
+        return sources.RegistryView(ceilings={}, pay_ceilings={}, floored=[], collector_tasks=[TASK],
+                                    collector_from={TASK: 0}, contract_tasks=(TASK,), retired_tasks=(TASK,))
+    monkeypatch.setattr(sources, "read_registry_ceilings", registry)
+    folder = tmp_path / TASK
+    folder.mkdir()
+    (folder / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(
+        _doc({"5A": 0.01}, pricing="contract", settled_at=cp.period_end(WORK) + 300)))
+    (tmp_path / "closings" / TASK).mkdir(parents=True)
+    path = tmp_path / "closings" / TASK / "claim-1.json"
+    path.write_text(json.dumps({"schema": CLOSING_SCHEMA, "task_id": TASK, "kind": "claim", "doc_id": "claim-1",
+                                "residual_debts_by_hotkey": {"5A": 0.001}}))
+    as_of = datetime(2026, 11, 28, 10, 0, tzinfo=timezone.utc).timestamp()
+    closed = cp.period_end(WORK) + 600 if written == "before" else as_of + 60
+    (tmp_path / "closings" / TASK / "claim-1.json.closed_at").write_text(str(closed))
+    out = tmp_path / "out"
+    result = CliRunner().invoke(ledger_app, [
+        "report", "--archives", str(tmp_path), "--prices", "registry", "--rate", str(E), "--no-pending",
+        "--no-chain", "--as-of", "2026-11-28T10:00:00", "--json", "--out", str(out)])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    (row,) = [json.loads(line) for line in next(out.glob("obligations-*.jsonl")).read_text().splitlines()]
+    if written == "before":
+        assert row["offset_rao"] > 0 and row["offset_doc_id"] == "claim-1"
+        assert report["contract_closing_late"] == []
+    else:
+        # Written after the report's time: as if not there yet.
+        assert row["offset_rao"] == 0 and row["gross_rao"] is None
+        assert report["contract_closing_late"] == [TASK]
 
 
 def test_selection_keeps_recent_work_late_parts_of_older_work_and_whole_histories():

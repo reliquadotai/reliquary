@@ -46,8 +46,12 @@ def _three(task=TASK, hotkey=HK):
     return [_ref(P0, {hotkey: S}, task=task), _ref(P1, {hotkey: S}, task=task), _ref(P2, {hotkey: S}, task=task)]
 
 
+def _doc(debt, *, task=TASK, closed_at=CLOSED, hotkey=HK, doc_id="end"):
+    return ob.Closing(task_id=task, doc_id=doc_id, closed_at=closed_at, residual={hotkey: debt})
+
+
 def _closing(debt, *, task=TASK, closed_at=CLOSED, hotkey=HK):
-    return {task: ob.Closing(task_id=task, closed_at=closed_at, residual={hotkey: debt})}
+    return {task: (_doc(debt, task=task, closed_at=closed_at, hotkey=hotkey),)}
 
 
 def _ledger(refs, **kwargs):
@@ -88,8 +92,8 @@ def test_offset_takes_the_residual_from_the_last_unannounced_obligations():
     assert P1 not in got
     assert (got[P2].gross_rao, got[P2].offset_rao, got[P2].amount_rao) == (100, 20, 80)
     (offset,) = _kinds(ledger, "contract_offset")
-    assert offset == {"kind": "contract_offset", "task_id": TASK, "hotkey": HK, "obligations": 2,
-                      "offset_rao": 120, "dropped": 1}
+    assert offset == {"kind": "contract_offset", "task_id": TASK, "doc_id": "end", "hotkey": HK,
+                      "obligations": 2, "offset_rao": 120, "dropped": 1}
     assert _kinds(ledger, "contract_offset_short") == []
     as_dict = got[P2].to_dict()
     assert as_dict["gross_rao"] == 100 and as_dict["offset_rao"] == 20 and as_dict["amount_rao"] == 80
@@ -97,6 +101,7 @@ def test_offset_takes_the_residual_from_the_last_unannounced_obligations():
     assert [(o.work_period, o.gross_rao, o.offset_rao, o.amount_rao) for o in ledger.offsets] == [
         (P1, 100, 100, 0), (P2, 100, 20, 80)]
     assert ledger.offsets[1] == got[P2]
+    assert {o.offset_doc_id for o in ledger.offsets} == {"end"} and got[P0].offset_doc_id is None
 
 
 def test_offset_capped_at_half_of_what_the_hotkey_earned_on_the_task():
@@ -182,7 +187,7 @@ def test_no_closings_leaves_the_ledger_byte_identical():
 
 
 def test_a_zero_debt_or_an_unknown_hotkey_takes_nothing():
-    ledger = _ledger(_three(), closings={TASK: ob.Closing(TASK, CLOSED, {HK: 0.0, "5Ghost": S})})
+    ledger = _ledger(_three(), closings={TASK: (ob.Closing(TASK, "end", CLOSED, {HK: 0.0, "5Ghost": S}),)})
     assert all(o.offset_rao == 0 for o in ledger.obligations)
     (short,) = _kinds(ledger, "contract_offset_short")
     assert short["hotkey"] == "5Ghost" and short["taken_rao"] == 0 and short["debt_rao"] is None
@@ -209,7 +214,47 @@ def test_obligations_at_different_rates_are_each_offset_at_their_own():
     assert short["taken_rao"] == 201
 
 
+def test_two_documents_share_one_cumulative_cap():
+    # Two claim notices of the same leaver, each alone under the cap: together at most half of what it earned.
+    first, second = _doc(S, doc_id="claim-1"), _doc(10 * 3 * S, closed_at=CLOSED + 60, doc_id="claim-2")
+    ledger = _ledger(_three(), closings={TASK: (second, first)})       # applied by close time, not as given
+    got = _by_work(ledger)
+    # claim-1 takes P1 whole (100 rao); claim-2 what is left of the cap (150 - 100), from P2.
+    assert P1 not in got and (got[P2].gross_rao, got[P2].offset_rao, got[P2].amount_rao) == (100, 50, 50)
+    assert sum(o.offset_rao for o in ledger.offsets) == ob.amount_rao(ob.MAX_TASK_SHARE * 3 * S, 1.0) == 150
+    assert [(o.work_period, o.offset_doc_id) for o in ledger.offsets] == [(P1, "claim-1"), (P2, "claim-2")]
+    by_doc = {a["doc_id"]: a for a in _kinds(ledger, "contract_offset")}
+    assert by_doc["claim-1"]["offset_rao"] == 100 and by_doc["claim-2"]["offset_rao"] == 50
+    (short,) = _kinds(ledger, "contract_offset_short")
+    assert short["doc_id"] == "claim-2" and short["taken_rao"] == 50
+
+
+def test_a_later_document_never_recuts_an_obligation():
+    # The claim cut P1 in part: the end document takes only from what no document has cut.
+    claim, end = _doc(0.4 * S, doc_id="claim-1"), _doc(10 * 3 * S, closed_at=CLOSED + 60)
+    ledger = _ledger(_three(), closings={TASK: (claim, end)})
+    got = _by_work(ledger)
+    assert (got[P1].gross_rao, got[P1].offset_rao, got[P1].amount_rao, got[P1].offset_doc_id) == (
+        100, 40, 60, "claim-1")
+    assert P2 not in got
+    assert [(o.work_period, o.offset_rao, o.offset_doc_id) for o in ledger.offsets] == [
+        (P1, 40, "claim-1"), (P2, 100, "end")]
+    (short,) = _kinds(ledger, "contract_offset_short")
+    assert short["doc_id"] == "end" and short["taken_rao"] == 100
+    # A document closed once P1 is announceable takes from P2 alone, within what the claim left of the cap.
+    late = _doc(10 * 3 * S, closed_at=D + ob.DAY_SECONDS - ob.OFFSET_LEAD_SECONDS, doc_id="claim-2")
+    got = _by_work(_ledger(_three(), closings={TASK: (claim, late)}))
+    assert got[P1].amount_rao == 60 and P2 not in got
+
+
+def test_a_single_document_takes_what_the_closing_took():
+    one = _ledger(_three(), closings=_closing(10 * 3 * S))
+    assert [(o.work_period, o.offset_rao) for o in one.offsets] == [(P1, 100), (P2, 50)]
+
+
 # -- reading closing documents ----------------------------------------------------------------------------------
+
+NOW = 10_000.0
 
 
 def _document(task, residual, **extra):
@@ -217,66 +262,201 @@ def _document(task, residual, **extra):
             "unit": "pool_share", "residual_debts_by_hotkey": residual, **extra}
 
 
-def _end(folder, task):
+def _file(folder, task, doc_id="end", at=None):
     (folder / task).mkdir(parents=True, exist_ok=True)
-    return folder / task / "end.json"
+    path = folder / task / f"{doc_id}.json"
+    if at is not None:
+        path.write_text("{}")
+        os.utime(path, (at, at))
+    return path
+
+
+def _read_dir(root, tasks, as_of=NOW):
+    return asyncio.run(sources.DirectoryArchives(root).closings(tasks, as_of=as_of))
 
 
 def test_a_directory_reads_closings_and_skips_malformed_ones(tmp_path, caplog):
     folder = tmp_path / "closings"
-    _end(folder, TASK).write_text(json.dumps(_document(TASK, {HK: 1.5e-7})))
-    os.utime(_end(folder, TASK), (1234.0, 1234.0))
-    _end(folder, "order-bad-schema").write_text(json.dumps({**_document("order-bad-schema", {HK: 1e-7}),
-                                                            "schema": "reliquary/corpus-closing/v0"}))
-    _end(folder, "order-bad-map").write_text(json.dumps(_document("order-bad-map", {HK: "lots"})))
-    _end(folder, "order-negative").write_text(json.dumps(_document("order-negative", {HK: -1.0})))
-    _end(folder, "order-bad-json").write_text('{"schema": "reliquary/corpus-clos')
-    wanted = [TASK, "order-bad-schema", "order-bad-map", "order-negative", "order-bad-json", "order-absent"]
+    _file(folder, TASK).write_text(json.dumps(_document(TASK, {HK: 1.5e-7})))
+    os.utime(_file(folder, TASK), (1234.0, 1234.0))
+    _file(folder, "order-bad-schema").write_text(json.dumps({**_document("order-bad-schema", {HK: 1e-7}),
+                                                             "schema": "reliquary/corpus-closing/v0"}))
+    _file(folder, "order-bad-map").write_text(json.dumps(_document("order-bad-map", {HK: "lots"})))
+    _file(folder, "order-negative").write_text(json.dumps(_document("order-negative", {HK: -1.0})))
+    _file(folder, "order-bad-json").write_text('{"schema": "reliquary/corpus-clos')
+    _file(folder, "order-bad-doc", "claim-9").write_text(json.dumps(_document("order-bad-doc", {}, doc_id="claim-8")))
+    for path in folder.glob("order-*/*.json"):
+        if path.parent.name != TASK:
+            os.utime(path, (2000.0, 2000.0))
+    wanted = [TASK, "order-bad-schema", "order-bad-map", "order-negative", "order-bad-json", "order-bad-doc",
+              "order-absent"]
     with caplog.at_level("WARNING", logger=sources.logger.name):
-        got = asyncio.run(sources.DirectoryArchives(tmp_path).closings(wanted))
-    assert got.found == {TASK: ob.Closing(task_id=TASK, closed_at=1234.0, residual={HK: 1.5e-7})}
-    # Read but not usable: no offset is taken, and the task is named, never a reason to stop.
-    assert got.unreadable == ("order-bad-json", "order-bad-map", "order-bad-schema", "order-negative")
+        got = _read_dir(tmp_path, wanted)
+    assert got.found == {TASK: (ob.Closing(task_id=TASK, doc_id="end", closed_at=1234.0, residual={HK: 1.5e-7}),)}
+    # Read but not usable: no offset is taken, and each one's time is kept.
+    assert got.unreadable == {task: (2000.0,) for task in ("order-bad-doc", "order-bad-json", "order-bad-map",
+                                                            "order-bad-schema", "order-negative")}
     assert all(task in caplog.text for task in got.unreadable)
     # The closings folder is no task of period archives.
     assert asyncio.run(sources.DirectoryArchives(tmp_path).refs(work_from=0)) == []
 
 
-def test_the_bucket_reads_closings_with_its_own_client(monkeypatch):
-    seen = {}
+def test_every_document_of_a_task_is_read_in_close_order(tmp_path):
+    folder = tmp_path / "closings"
+    for doc_id, at in (("end", 300.0), ("claim-b", 200.0), ("claim-a", 200.0)):
+        _file(folder, TASK, doc_id).write_text(json.dumps(_document(TASK, {HK: 1e-7}, doc_id=doc_id)))
+        os.utime(_file(folder, TASK, doc_id), (at, at))
+    _file(folder, OTHER).write_text(json.dumps(_document(OTHER, {HK: 1e-7})))
+    got = _read_dir(tmp_path, [TASK])
+    assert [(c.doc_id, c.closed_at) for c in got.found[TASK]] == [("claim-a", 200.0), ("claim-b", 200.0),
+                                                                    ("end", 300.0)]
+    # Only the tasks asked for.
+    assert set(got.found) == {TASK}
 
-    def store(guard=None, **kwargs):
-        seen["kwargs"] = kwargs
 
-        class Store:
-            async def read(self, task_id, doc_id):
-                assert doc_id == "end"
-                return None if task_id == "order-absent" else (_document(task_id, {HK: 2e-7}), 99.0)
+def test_directory_mode_reads_the_close_time_from_its_sidecar(tmp_path):
+    folder = tmp_path / "closings"
+    path = _file(folder, TASK, "claim-1")
+    path.write_text(json.dumps(_document(TASK, {HK: 1e-7}, doc_id="claim-1")))
+    os.utime(path, (NOW + 500, NOW + 500))           # copied after the run: the sidecar says when it was written
+    path.with_name(path.name + ".closed_at").write_text("4321.5\n")
+    (closing,) = _read_dir(tmp_path, [TASK]).found[TASK]
+    assert closing.closed_at == 4321.5 and closing.doc_id == "claim-1"
+    # A body's own time is never read.
+    path.write_text(json.dumps(_document(TASK, {HK: 1e-7}, doc_id="claim-1", closed_at=1.0)))
+    assert _read_dir(tmp_path, [TASK]).found[TASK][0].closed_at == 4321.5
 
-        return Store()
 
-    monkeypatch.setattr(closing_store, "R2ClosingStore", store)
-    got = asyncio.run(sources.BucketArchives(bucket_name="b").closings([TASK, "order-absent"]))
-    assert got.found == {TASK: ob.Closing(task_id=TASK, closed_at=99.0, residual={HK: 2e-7})}
-    assert got.unreadable == () and seen["kwargs"] == {"bucket_name": "b"}
+def test_a_document_written_after_the_run_time_is_ignored(tmp_path, monkeypatch):
+    folder = tmp_path / "closings"
+    for doc_id, at in (("claim-1", NOW - 1), ("end", NOW + 1)):
+        _file(folder, TASK, doc_id).write_text(json.dumps(_document(TASK, {HK: 1e-7}, doc_id=doc_id)))
+        os.utime(_file(folder, TASK, doc_id), (at, at))
+    _file(folder, OTHER).write_text("{not json")
+    os.utime(_file(folder, OTHER), (NOW + 1, NOW + 1))
+    got = _read_dir(tmp_path, [TASK, OTHER])
+    assert [c.doc_id for c in got.found[TASK]] == ["claim-1"] and got.unreadable == {}
+    assert [c.doc_id for c in _read_dir(tmp_path, [TASK], as_of=NOW + 1).found[TASK]] == ["claim-1", "end"]
+    # The bucket alike, by each object's listed time.
+    client = _bucket(monkeypatch, {
+        _key(TASK, "claim-1"): (NOW - 1, _document(TASK, {HK: 1e-7}, doc_id="claim-1")),
+        _key(TASK, "end"): (NOW + 1, _document(TASK, {HK: 1e-7}, doc_id="end"))})
+    got = asyncio.run(sources.BucketArchives(bucket_name="b").closings([TASK], as_of=NOW))
+    assert [c.doc_id for c in got.found[TASK]] == ["claim-1"]
+    assert ("get_object", _key(TASK, "end")) not in client.calls
+
+
+class _ListingClient:
+    """An S3 client that lists (in pages) and gets, counting both; anything else fails the test."""
+
+    def __init__(self, objects, *, gone=(), fail=None):
+        self.objects, self.gone, self.fail = objects, set(gone), fail
+        self.calls = []
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the ledger called {name} on the bucket")
+
+    def get_paginator(self, name):
+        assert name == "list_objects_v2"
+        client = self
+
+        class _Paginator:
+            def paginate(self, Bucket, Prefix):
+                client.calls.append(("list", Bucket, Prefix))
+
+                async def pages():
+                    keys = sorted(k for k in client.objects if k.startswith(Prefix))
+                    for start in range(0, len(keys), 2):
+                        yield {"Contents": [{"Key": k, "LastModified": datetime.fromtimestamp(
+                            client.objects[k][0], tz=timezone.utc)} for k in keys[start:start + 2]]}
+
+                return pages()
+
+        return _Paginator()
+
+    async def get_object(self, Bucket, Key):
+        from botocore.exceptions import ClientError
+
+        self.calls.append(("get_object", Key))
+        if self.fail is not None:
+            raise self.fail
+        if Key in self.gone:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        body = self.objects[Key][1]
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+        class _Body:
+            async def read(self, *_):
+                return raw
+
+            def close(self):
+                pass
+
+        return {"Body": _Body()}
+
+
+def _key(task, doc_id="end"):
+    return f"{closing_store.CLOSINGS_PREFIX}{task}/{doc_id}.json"
+
+
+def _bucket(monkeypatch, objects, **kwargs):
+    from contextlib import asynccontextmanager
+
+    from reliquary.infrastructure import storage
+
+    client = _ListingClient(objects, **kwargs)
+    seen = []
+
+    @asynccontextmanager
+    async def get_s3_client(**client_kwargs):
+        seen.append(client_kwargs)
+        yield client
+
+    monkeypatch.setattr(storage, "get_s3_client", get_s3_client)
+    client.kwargs = seen
+    return client
+
+
+def test_closings_are_listed_once_and_a_missing_task_needs_no_get(monkeypatch, caplog):
+    client = _bucket(monkeypatch, {
+        _key(TASK, "claim-1"): (50.0, _document(TASK, {HK: 1e-7}, doc_id="claim-1")),
+        _key(TASK): (99.0, _document(TASK, {HK: 2e-7})),
+        _key(OTHER): (70.0, _document(OTHER, {HK: 1e-7})),               # not a task asked for
+        _key("order-gone", "claim-1"): (60.0, _document("order-gone", {HK: 1e-7})),
+        _key("order-bad"): (80.0, b"{not json"),
+        f"{closing_store.CLOSINGS_PREFIX}stray.json": (1.0, b""),
+        f"{closing_store.CLOSINGS_PREFIX}{TASK}/notes/readme.json": (1.0, b""),
+        f"{closing_store.CLOSINGS_PREFIX}{TASK}/readme.txt": (1.0, b"")}, gone={_key("order-gone", "claim-1")})
+    with caplog.at_level("INFO", logger=sources.logger.name):
+        got = asyncio.run(sources.BucketArchives(bucket_name="b").closings(
+            [TASK, "order-absent", "order-gone", "order-bad"], as_of=NOW))
+    assert got.found == {TASK: (ob.Closing(task_id=TASK, doc_id="claim-1", closed_at=50.0, residual={HK: 1e-7}),
+                                ob.Closing(task_id=TASK, doc_id="end", closed_at=99.0, residual={HK: 2e-7}))}
+    assert got.unreadable == {"order-bad": (80.0,)}
+    # One listing of the prefix, then one read per listed document of a task asked for: none for a task with no
+    # document, nor for one not asked for.
+    lists = [c for c in client.calls if c[0] == "list"]
+    assert lists == [("list", "b", closing_store.CLOSINGS_PREFIX)]
+    assert sorted(c[1] for c in client.calls if c[0] == "get_object") == sorted([
+        _key(TASK, "claim-1"), _key(TASK), _key("order-gone", "claim-1"), _key("order-bad")])
+    assert all(kwargs == {"bucket_name": "b"} for kwargs in client.kwargs)
+    assert "stray.json" in caplog.text
 
 
 def test_a_bucket_that_cannot_be_read_still_raises(monkeypatch):
-    class Store:
-        async def read(self, task_id, doc_id):
-            raise ConnectionError("bucket unreachable")
-
-    monkeypatch.setattr(closing_store, "R2ClosingStore", lambda guard=None, **kwargs: Store())
+    _bucket(monkeypatch, {_key(TASK): (1.0, _document(TASK, {HK: 1e-7}))}, fail=ConnectionError("unreachable"))
     with pytest.raises(ConnectionError):
-        asyncio.run(sources.BucketArchives(bucket_name="b").closings([TASK]))
+        asyncio.run(sources.BucketArchives(bucket_name="b").closings([TASK], as_of=NOW))
 
 
 def test_a_closing_of_another_task_is_skipped(tmp_path):
-    _end(tmp_path / "closings", TASK).write_text(json.dumps(_document(OTHER, {HK: 1e-7})))
-    assert asyncio.run(sources.DirectoryArchives(tmp_path).closings([TASK])) == sources.ClosingsRead({}, (TASK,))
+    _file(tmp_path / "closings", TASK).write_text(json.dumps(_document(OTHER, {HK: 1e-7})))
+    os.utime(_file(tmp_path / "closings", TASK), (5.0, 5.0))
+    assert _read_dir(tmp_path, [TASK]) == sources.ClosingsRead({}, {TASK: (5.0,)})
 
 
 @pytest.mark.parametrize("residual", [{HK: float("nan")}, {HK: True}, {"": 1e-7}, [1e-7]])
 def test_a_residual_that_is_not_a_map_of_finite_shares_is_skipped(tmp_path, residual):
-    _end(tmp_path / "closings", TASK).write_text(json.dumps(_document(TASK, residual)))
-    assert asyncio.run(sources.DirectoryArchives(tmp_path).closings([TASK])) == sources.ClosingsRead({}, (TASK,))
+    _file(tmp_path / "closings", TASK).write_text(json.dumps(_document(TASK, residual)))
+    os.utime(_file(tmp_path / "closings", TASK), (5.0, 5.0))
+    assert _read_dir(tmp_path, [TASK]) == sources.ClosingsRead({}, {TASK: (5.0,)})

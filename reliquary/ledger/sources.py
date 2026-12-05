@@ -3,9 +3,9 @@
 - period archives: the bucket's ``reliquary/corpus-periods/`` prefix
   (``corpus_period_store``), listed once with each object's time (when it was
   settled), or a local directory laid out the same way;
-- closing documents of ended contract tasks: the bucket's
-  ``reliquary/corpus-closings/`` prefix (``corpus_closing_store``), each with
-  its object's time (when the task closed), or ``<root>/closings/``;
+- the debt documents of contract tasks: the bucket's
+  ``reliquary/corpus-closings/`` prefix (``corpus_closing_store``), listed once
+  with each object's time (when it was written), or ``<root>/closings/``;
 - price ceilings: the task registry (each task's params), or the public job
   status (``pay.price_ceiling``);
 - work awaiting audit: the public ``/corpus/pay`` and job statuses;
@@ -128,13 +128,49 @@ class BucketArchives:
 
         return list(await asyncio.gather(*(one(*row) for row in listed)))
 
-    async def closings(self, tasks: Iterable[str]) -> ClosingsRead:
-        """The closing documents of ``tasks``: those well formed, and those that are not."""
-        from reliquary.infrastructure import corpus_closing_store
+    async def closings(self, tasks: Iterable[str], *, as_of: float) -> ClosingsRead:
+        """The debt documents of ``tasks`` written by ``as_of``: one listing of the prefix, then one read of each
+        listed document of a task asked for (a task with no document is never read)."""
+        from reliquary.infrastructure import storage
+        from reliquary.infrastructure.corpus_closing_store import CLOSINGS_PREFIX
 
-        store = corpus_closing_store.R2ClosingStore(**self._client_kwargs)
-        return await _read_closings(store, tasks, self._concurrency)
+        wanted = {str(task) for task in tasks}
+        bucket = self._client_kwargs.get("bucket_name") or os.getenv("R2_BUCKET_ID", "reliquary")
+        listed: list[tuple[str, str, str, float]] = []
+        async with storage.get_s3_client(**self._client_kwargs) as client:
+            paginator = client.get_paginator("list_objects_v2")
+            async for page in paginator.paginate(Bucket=bucket, Prefix=CLOSINGS_PREFIX):
+                for obj in page.get("Contents", []) or []:
+                    key = obj["Key"]
+                    named = _closing_name(key[len(CLOSINGS_PREFIX):] if key.startswith(CLOSINGS_PREFIX) else "")
+                    if named is None:
+                        logger.info("closing key %s ignored: not <task>/<doc>.json", key)
+                        continue
+                    if named[0] not in wanted:
+                        continue
+                    if obj.get("LastModified") is None:
+                        raise RuntimeError(f"closing {key} listed without a time")
+                    closed_at = float(obj["LastModified"].timestamp())
+                    if closed_at <= as_of:
+                        listed.append((key, *named, closed_at))
+            gate = asyncio.Semaphore(self._concurrency)
 
+            async def one(key: str, task: str, doc_id: str, closed_at: float):
+                from botocore.exceptions import ClientError
+
+                async with gate:
+                    try:
+                        resp = await client.get_object(Bucket=bucket, Key=key)
+                    except ClientError as exc:
+                        if str(exc.response.get("Error", {}).get("Code", "")) in {"NoSuchKey", "404", "NotFound"}:
+                            logger.info("closing %s listed, then gone: skipped", key)
+                            return None
+                        raise
+                    raw = await storage._read_object_body(resp)
+                return task, doc_id, closed_at, raw
+
+            read = [row for row in await asyncio.gather(*(one(*row) for row in listed)) if row is not None]
+        return _closings_read(read)
 
 class DirectoryArchives:
     """Period archives copied to a local directory, laid out as in the bucket:
@@ -168,51 +204,71 @@ class DirectoryArchives:
                                   settled_at=float(settled)))
         return out
 
-    async def closings(self, tasks: Iterable[str]) -> ClosingsRead:
-        """The closing documents of ``tasks`` in ``<root>/closings/``: those well formed, and those that are not."""
-        from reliquary.infrastructure.corpus_closing_store import DirectoryClosings
-
-        return await _read_closings(DirectoryClosings(self._root), tasks, ARCHIVE_READ_CONCURRENCY)
+    async def closings(self, tasks: Iterable[str], *, as_of: float) -> ClosingsRead:
+        """The debt documents of ``tasks`` in ``<root>/closings/<task>/<doc>.json`` written by ``as_of``, each at
+        the time in its sidecar ``<doc>.json.closed_at`` when present, else its modification time."""
+        wanted = {str(task) for task in tasks}
+        read = []
+        for path in sorted((self._root / "closings").glob("*/*.json")):
+            named = _closing_name(f"{path.parent.name}/{path.name}")
+            if named is None:
+                logger.info("closing file %s ignored: not <task>/<doc>.json", path)
+                continue
+            if named[0] not in wanted:
+                continue
+            sidecar = path.with_name(path.name + ".closed_at")
+            closed_at = float(sidecar.read_text().strip()) if sidecar.exists() else path.stat().st_mtime
+            if closed_at <= as_of:
+                read.append((*named, float(closed_at), path.read_bytes()))
+        return _closings_read(read)
 
 
 @dataclass(frozen=True, slots=True)
 class ClosingsRead:
-    """The closing documents read: those the ledger takes, by task, and the tasks whose document is there but
-    cannot be parsed (bad JSON, schema, task or residual map). Those take no offset; they are listed, never a reason
-    to stop."""
+    """The debt documents read: those the ledger takes, by task, in (``closed_at``, ``doc_id``) order; and, by
+    task, the time of each document there that cannot be parsed (bad JSON, schema, task, document id or residual
+    map). Those take no offset."""
 
-    found: dict[str, Closing]
-    unreadable: tuple[str, ...] = ()
+    found: dict[str, tuple[Closing, ...]]
+    unreadable: dict[str, tuple[float, ...]] = field(default_factory=dict)
 
 
-async def _read_closings(store, tasks: Iterable[str], concurrency: int) -> ClosingsRead:
-    gate = asyncio.Semaphore(concurrency)
+def _closing_name(rest: str) -> tuple[str, str] | None:
+    """(task, doc id) of ``<task>/<doc>.json`` under the closings prefix; None for anything else."""
+    from reliquary.infrastructure.corpus_closing_store import doc_id_of
 
-    async def one(task: str):
-        async with gate:
-            try:
-                # Only the end document until the ledger reads every document of a task.
-                return task, await store.read(task, "end")
-            except ValueError as exc:      # not JSON, or an unusable task id; transport errors still raise
-                logger.warning("closing of %s skipped: %s", task, exc)
-                return task, False
+    task, _, name = rest.partition("/")
+    if not task or "/" in name or not name.endswith(".json"):
+        return None
+    try:
+        return task, doc_id_of(name[:-len(".json")])
+    except ValueError:
+        return None
 
-    found: dict[str, Closing] = {}
-    unreadable: list[str] = []
-    for task, read in await asyncio.gather(*(one(t) for t in sorted({str(t) for t in tasks}))):
-        if read is None:
-            continue
-        closing = closing_of(task, *read) if read else None
+
+def _closings_read(read: Iterable[tuple[str, str, float, bytes]]) -> ClosingsRead:
+    found: dict[str, list[Closing]] = {}
+    unreadable: dict[str, list[float]] = {}
+    for task, doc_id, closed_at, raw in read:
+        try:
+            document = json.loads(raw)
+        except ValueError as exc:       # not JSON (UnicodeDecodeError is one)
+            logger.warning("closing %s/%s skipped: %s", task, doc_id, exc)
+            document = None
+        closing = None if document is None else closing_of(task, doc_id, document, closed_at)
         if closing is None:
-            unreadable.append(task)
+            unreadable.setdefault(task, []).append(closed_at)
         else:
-            found[task] = closing
-    return ClosingsRead(found=found, unreadable=tuple(unreadable))
+            found.setdefault(task, []).append(closing)
+    return ClosingsRead(
+        found={task: tuple(sorted(docs, key=lambda c: (c.closed_at, c.doc_id)))
+               for task, docs in sorted(found.items())},
+        unreadable={task: tuple(sorted(times)) for task, times in sorted(unreadable.items())})
 
 
-def closing_of(task: str, document, closed_at: float) -> Closing | None:
-    """A closing document as the ledger takes it; None (logged) when its schema, task or residual map is not
-    what the order control writes."""
+def closing_of(task: str, doc_id: str, document, closed_at: float) -> Closing | None:
+    """A debt document as the ledger takes it; None (logged) when its schema, task, document id or residual map
+    is not what the order control writes. ``closed_at`` is the object's time, never the body's."""
     from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
 
     if not isinstance(document, Mapping) or document.get("schema") != CLOSING_SCHEMA:
@@ -221,13 +277,16 @@ def closing_of(task: str, document, closed_at: float) -> Closing | None:
     if document.get("task_id") not in (None, task):
         logger.warning("closing of %s skipped: it names task %r", task, document.get("task_id"))
         return None
+    if document.get("doc_id") not in (None, doc_id):
+        logger.warning("closing %s/%s skipped: it names document %r", task, doc_id, document.get("doc_id"))
+        return None
     raw = document.get("residual_debts_by_hotkey")
     if not isinstance(raw, Mapping) or not all(
             isinstance(hotkey, str) and hotkey and not isinstance(share, bool) and isinstance(share, (int, float))
             and math.isfinite(share) and share >= 0 for hotkey, share in raw.items()):
         logger.warning("closing of %s skipped: residual_debts_by_hotkey is not a map of finite shares >= 0", task)
         return None
-    return Closing(task_id=task, closed_at=float(closed_at),
+    return Closing(task_id=task, doc_id=doc_id, closed_at=float(closed_at),
                    residual={hotkey: float(share) for hotkey, share in sorted(raw.items())})
 
 
