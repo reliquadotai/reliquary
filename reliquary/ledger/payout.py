@@ -153,9 +153,9 @@ import time
 import uuid
 import math
 from collections import Counter, defaultdict
-from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import date
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Protocol
@@ -346,6 +346,9 @@ _ADDED_COLUMNS = (
     ("payout_batches", "gone_block", "INTEGER"),
     ("payout_batches", "kind", "TEXT NOT NULL DEFAULT 'transfers'"),
     ("payout_batches", "burn_rao", "INTEGER"),
+    # ``burn_left_rao``: for a burn transfer, what the signing service's room left of the surplus its pass would
+    # have moved (0: nothing, the move closes its cycle; ``burn_cycle``).
+    ("payout_batches", "burn_left_rao", "INTEGER"),
     # ``suspend``: why, once its announcement is removed, its obligations wait on a person instead of being
     # due again: the chain held an announcement of its call that this journal did not make.
     ("payout_batches", "suspend", "TEXT"),
@@ -354,13 +357,29 @@ _ADDED_COLUMNS = (
     # older copy, which ``announced_block`` is not. NULL for any other batch.
     ("payout_batches", "consumed_blocks", "TEXT"),
 )
-# A batch's kind: transfers to miners (``transfers``), or one ``burn_alpha`` of the collector's surplus
-# (``burn``, ``reliquary.ledger.surplus``). Both take the collector's nonces, so both share one journal.
-KIND_TRANSFERS, KIND_BURN = "transfers", "burn"
+# A batch's kind: transfers to miners (``transfers``), one ``burn_alpha`` of the collector's surplus (``burn``,
+# ``reliquary.ledger.surplus``), or one announced transfer of the surplus to the burn account
+# (``burn-transfer``: ``constants.PAYOUT_BURN_COLDKEY``, whose key only the burner holds). All take the signing
+# account's nonces, so all share one journal.
+KIND_TRANSFERS, KIND_BURN, KIND_BURN_TRANSFER = "transfers", "burn", "burn-transfer"
 # A burn whose fate a person must read may have burned: its amount stays spoken for.
 BURN_IN_FLIGHT = (BATCH_PREPARED, BATCH_SUBMITTED, BATCH_UNKNOWN, BATCH_FOREIGN)
 # What counts against a day's burn cap: every burn that burned, or may have.
 BURN_COUNTED = (*BURN_IN_FLIGHT, BATCH_FINALIZED, BATCH_MISMATCH)
+# A burn transfer whose stake may still leave the collector, or that waits on a person: its amount stays spoken
+# for, and no other is planned while it stands (one in transit at a time). Any account may execute an
+# announcement once its delay has passed, so an announced one counts until it is settled, not until a pass
+# executes it.
+BURN_TRANSFER_OPEN = (*NOT_FINAL, BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_SUSPENDED)
+# What may stay on the burn account, on the collector's hotkey, once its transfers are burned: a position is
+# stored as pool shares, and reading it back may truncate a rao per credit (subtensor move_stake.rs, spec 498).
+# The burner burns a transfer's credit, never the account's whole balance; past this residue a pass plans no
+# burn transfer, and a person reads the account.
+BURN_RESIDUE_RAO = 1_000
+# When a pass moves the surplus: one cycle a week, from this weekday 00:00 UTC (0 Monday ... 6 Sunday), the owner's
+# weekly Monday burn; None, one cycle a day (only on the owner's word naming it). ``burn_cycle``.
+BURN_WEEKDAY = 0
+BURN_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 class PayoutError(RuntimeError):
@@ -445,6 +464,57 @@ class PayoutConfig:
                 "price_margin": self.price_margin, "payer": self.payer, "payer_delay_min": self.payer_delay}
 
 
+@dataclass(frozen=True)
+class BurnRule:
+    """What a pass needs to move the collector's surplus to the burn account (``_pass``, ``burn=``).
+
+    ``account``: the burn account, ``constants.PAYOUT_BURN_COLDKEY``. ``max_rao``: the most one pass moves,
+    the owner's figure; the payer's signing service bounds it again with what its day and its open ceiling
+    have left. ``bounds``, ``unsettled``, ``cannot_know`` and ``verify_rails``: as for a surplus burn
+    (``reliquary.ledger.surplus.run_burn``), read before the pass; the surplus itself is computed by the pass,
+    after its payments, from the journal and the chain as they then stand. ``weekday``: the day each weekly
+    cycle opens (``burn_cycle``; None: one a day). ``residue_rao``: what may stay on the burn account once its
+    transfers are burned."""
+
+    account: str
+    max_rao: int
+    bounds: Mapping = field(default_factory=dict)
+    unsettled: Mapping | int = 0
+    cannot_know: tuple[str, ...] = ()
+    verify_rails: Callable[[], Awaitable[bool]] | None = None
+    weekday: int | None = BURN_WEEKDAY
+    residue_rao: int = BURN_RESIDUE_RAO
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.account, str) or not self.account:
+            raise ValueError("a burn rule names the burn account")
+        for name in ("max_rao", "residue_rao"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a whole number of rao >= 0, got {value!r}")
+        day = self.weekday
+        if day is not None and (isinstance(day, bool) or not isinstance(day, int) or not 0 <= day <= 6):
+            raise ValueError(f"weekday must be 0 (Monday) to 6 (Sunday), or None for every day, got {day!r}")
+
+
+def burn_cycle(at: float, weekday: int | None) -> int:
+    """The cycle of moves to the burn account the instant ``at`` (seconds, UTC) falls in: one a week from
+    ``weekday`` 00:00 UTC (0 Monday ... 6 Sunday), or one a UTC day with None. Counted in calendar days, not
+    from the last move: a pass that starts a little earlier than last week's is in the next cycle all the same."""
+    day = math.floor(at / 86_400)
+    return day if weekday is None else (day - 4 - weekday) // 7  # 1970-01-05, day 4, was a Monday
+
+
+def burn_cycle_opens(cycle: int, weekday: int | None) -> float:
+    """The instant (seconds, UTC) cycle ``cycle`` opens: ``burn_cycle``'s inverse."""
+    return float(cycle if weekday is None else cycle * 7 + 4 + weekday) * 86_400
+
+
+def burn_day_name(weekday: int | None) -> str:
+    """``--burn-day``'s word for a cycle: the weekday it opens on, or ``daily``."""
+    return "daily" if weekday is None else BURN_DAYS[weekday]
+
+
 def alpha_worth(tao_rao: int, price_rao: int, margin: float) -> int:
     """The alpha rao worth ``tao_rao`` TAO rao at ``price_rao`` (TAO rao per
     alpha), raised by ``margin``, rounded up: exact."""
@@ -522,6 +592,15 @@ class PayoutChain(Protocol):
 
     async def payer_nonce(self, block: int) -> int:
         """The nonce of the account that signs: the collector's coldkey, or its payer."""
+        ...
+
+    async def account_nonce(self, account: str, block: int) -> int:
+        """The nonce of any account: how many extrinsics it has signed. Read only for the burn account."""
+        ...
+
+    async def account_stake_rao(self, coldkey: str, block: int) -> int:
+        """The α ``coldkey`` stakes on the collector's hotkey in its subnet, in rao. Read only for the
+        burn account."""
         ...
 
     async def collector_proxies(self, block: int) -> Sequence[Mapping]:
@@ -865,15 +944,75 @@ class Journal:
         return {str(row[0]) for row in self.db.execute("SELECT DISTINCT task_id FROM payout_obligations")}
 
     def in_flight_rao(self) -> int:
-        """Transfers reserved or sent, and burns that may still burn: stake
-        already spoken for."""
+        """Transfers reserved or sent, burns that may still burn, and burn
+        transfers that may still leave: stake already spoken for."""
         marks = ",".join("?" * len(IN_FLIGHT))
         transfers = int(self.db.execute(f"SELECT COALESCE(SUM(amount_rao), 0) FROM payout_obligations "
                                         f"WHERE state IN ({marks})", IN_FLIGHT).fetchone()[0])
         burning = ",".join("?" * len(BURN_IN_FLIGHT))
         burns = int(self.db.execute(f"SELECT COALESCE(SUM(burn_rao), 0) FROM payout_batches WHERE kind=? "
                                     f"AND state IN ({burning})", (KIND_BURN, *BURN_IN_FLIGHT)).fetchone()[0])
-        return transfers + burns
+        return transfers + burns + sum(int(b["burn_rao"]) for b in self.open_burn_transfers())
+
+    # -- transfers of the surplus to the burn account
+
+    def reserve_burn_transfer(self, batch_id: str, pass_day: date, transfer: Transfer, left_rao: int = 0) -> None:
+        """One transfer of the collector's surplus to the burn account, reserved (not signed yet), as a batch
+        of its own (``KIND_BURN_TRANSFER``). It names no obligation: whatever becomes of it, no miner's
+        obligation is settled, released or held by it. Refused while another stands (``open_burn_transfers``):
+        one is in transit at a time. ``left_rao``: what the signing service's room left of the surplus the pass
+        would have moved; above 0, a later pass of the same cycle moves the rest (``burn_cycle``)."""
+        amount = transfer.amount_rao
+        if isinstance(left_rao, bool) or not isinstance(left_rao, int) or left_rao < 0:
+            raise PayoutError(f"what a burn transfer leaves is a whole number of rao >= 0, got {left_rao!r}")
+        if transfer.obligation_ids:
+            raise PayoutError("a burn transfer names no obligation")
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+            raise PayoutError(f"a burn transfer needs a positive whole amount of rao, got {amount!r}")
+        now = self.clock()
+        marks = ",".join("?" * len(BURN_TRANSFER_OPEN))
+        with self._transaction() as db:
+            standing = db.execute(f"SELECT batch_id FROM payout_batches WHERE kind=? AND state IN ({marks})",
+                                  (KIND_BURN_TRANSFER, *BURN_TRANSFER_OPEN)).fetchone()
+            if standing is not None:
+                raise PayoutError(f"burn transfer {standing[0]} is not settled: one is in transit at a time")
+            db.execute("INSERT INTO payout_batches(batch_id, pass_day, state, transfers, created_at, updated_at, kind, "
+                       "burn_rao, burn_left_rao) VALUES(?,?,?,?,?,?,?,?,?)",
+                       (batch_id, pass_day.isoformat(), BATCH_PREPARED,
+                        json.dumps([transfer.to_dict()], sort_keys=True), now, now, KIND_BURN_TRANSFER, amount,
+                        left_rao))
+
+    def burn_transfers(self) -> list[dict]:
+        """Every burn transfer the journal holds, oldest first."""
+        return self.batches("kind = ?", (KIND_BURN_TRANSFER,))
+
+    def open_burn_transfers(self) -> list[dict]:
+        """The burn transfers whose stake may still leave the collector, or that wait on a person."""
+        marks = ",".join("?" * len(BURN_TRANSFER_OPEN))
+        return self.batches(f"kind = ? AND state IN ({marks})", (KIND_BURN_TRANSFER, *BURN_TRANSFER_OPEN))
+
+    def moved_to_burn(self) -> list[dict]:
+        """The burn transfers that moved the collector's stake to the burn account (``PAID``): each gives the
+        burner one credit to burn, and the burn account one signature."""
+        marks = ",".join("?" * len(PAID))
+        return self.batches(f"kind = ? AND state IN ({marks})", (KIND_BURN_TRANSFER, *PAID))
+
+    def burn_signatures_allowed(self) -> int:
+        """Signatures of the burn account a person explained beyond one burn per transfer moved (a burn the
+        chain refused, then made again): ``allow_burn_signatures``."""
+        return sum(int(row[0]) for row in self.db.execute(
+            "SELECT decision FROM payout_decisions WHERE kind=?", ("burn-signatures",)))
+
+    def allow_burn_signatures(self, *, count: int, evidence: str) -> int:
+        """A person's decision: ``count`` more signatures of the burn account are explained (each named in
+        ``evidence``: its block and its call, read on the chain). Returns the total allowed."""
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise PayoutError(f"say how many signatures are explained, a whole number >= 1, got {count!r}")
+        if not str(evidence).strip():
+            raise PayoutError("say which extrinsics of the burn account were read, and where")
+        with self._transaction() as db:
+            self._decide(db, "burn-signatures", "burn account", str(count), str(evidence))
+        return self.burn_signatures_allowed()
 
     def burned_on(self, day: date) -> int:
         """The rao asked of every burn reserved on UTC ``day`` that burned or
@@ -1142,7 +1281,7 @@ class Journal:
         columns = ("batch_id", "pass_day", "state", "transfers", "nonce", "era_block", "era_period",
                    "extrinsic_hash", "block_number", "block_hash", "fee_rao", "events", "detail", "created_at",
                    "receipted", "payer", "stage", "call", "call_hash", "delay", "not_before", "announced_block",
-                   "withdraw", "gone_block", "kind", "burn_rao", "suspend", "consumed_blocks")
+                   "withdraw", "gone_block", "kind", "burn_rao", "suspend", "consumed_blocks", "burn_left_rao")
         out = []
         for row in self.db.execute(f"SELECT {', '.join(columns)} FROM payout_batches WHERE {where} "
                                    f"ORDER BY created_at, batch_id", tuple(args)).fetchall():
@@ -2854,6 +2993,174 @@ async def fit_batch(group: Sequence[Transfer], signer: Signer, limit: tuple[int,
         group = group[:max(1, min(len(group) - 1, math.floor(len(group) * shrink)))]
 
 
+# -- the collector's surplus, moved to the burn account ------------------------------------------------------------
+
+
+async def burn_facts(journal: Journal, chain: PayoutChain, config: PayoutConfig, burn: BurnRule, *,
+                     obligations: Sequence[Obligation], rails: Mapping[str, int], now: float, head: int,
+                     besides: Mapping | None = None) -> dict:
+    """What the collector holds at ``head`` and keeps, read from the chain and the journal as they then stand:
+    its stake, what is in flight, what its collector-rail tasks keep (``surplus.kept``: the detail or the
+    bound of their work periods, task by task, whichever is larger) and the surplus beyond all three and the
+    operating reserve. ``besides``: a burn transfer whose own amount is left out of what is in flight (the
+    one a pass is about to execute)."""
+    from reliquary.ledger.surplus import kept
+
+    stake = await chain.collector_stake_rao(head)
+    in_flight = journal.in_flight_rao() - (int(besides["burn_rao"]) if besides is not None else 0)
+    held = kept(obligations, journal, rails, now, unsettled=burn.unsettled, bounds=burn.bounds)
+    surplus = max(0, stake - held["kept_rao"] - in_flight - config.reserve_rao)
+    return {"finalized_block": head, "collector_stake_rao": stake, "in_flight_rao": in_flight, **held,
+            "reserve_rao": config.reserve_rao, "surplus_rao": surplus}
+
+
+def _unknowable(burn: BurnRule, rails: Mapping[str, int]) -> list[str]:
+    """Why what the collector owes is not known, as the burn rule was read: each one holds every burn transfer."""
+    return [*burn.cannot_know, *(f"nothing bounds what collector-rail task {task} may still be owed"
+                                 for task in sorted(set(rails) - set(burn.bounds)))]
+
+
+async def burn_account_state(journal: Journal, chain: PayoutChain, burn: BurnRule,
+                             head: int) -> tuple[dict, str | None]:
+    """The burn account at ``head`` against the journal, and why no burn transfer may be planned now (None:
+    nothing stands in the way). The burner signs one ``burn_alpha`` per transfer moved to the account, of
+    that transfer's credit: so the account's nonce is the number of transfers it has burned, and once the last
+    one is burned it holds no more than the residue a read back of its position may leave. A nonce past the
+    transfers moved (and the signatures a person explained) is a signature of something else, or a burn the
+    chain refused; a stake past the residue is a credit still in transit, or one no transfer explains; a nonce
+    short of them, with no stake left, is a credit gone without a burn."""
+    nonce = await chain.account_nonce(burn.account, head)
+    stake = await chain.account_stake_rao(burn.account, head)
+    moved = len(journal.moved_to_burn())
+    allowed = moved + journal.burn_signatures_allowed()
+    state = {"account": burn.account, "finalized_block": head, "nonce": nonce, "stake_rao": stake,
+             "transfers_moved": moved, "signatures_allowed": allowed, "residue_rao": burn.residue_rao}
+    if nonce > allowed:
+        return state, (f"the burn account has signed {nonce} extrinsic(s) at block {head}, and the {moved} "
+                       f"transfer(s) moved to it explain {allowed}: one burn each, and those a person explained. It "
+                       "signed something other than the burn of a credit, or a burn the chain refused. A person reads "
+                       "its extrinsics on the chain and explains them (reliquary ledger burn-allow), or takes its key "
+                       "out of service")
+    if stake > burn.residue_rao:
+        return state, (f"the burn account holds {stake} rao on the collector's hotkey at block {head}, past the "
+                       f"residue of {burn.residue_rao}: the credit of the last transfer is not burned yet, or a credit "
+                       "no transfer explains. The burner burns what each transfer credited, never the balance")
+    if nonce < moved:
+        return state, (f"the burn account has signed {nonce} extrinsic(s) at block {head}, for {moved} transfer(s) "
+                       "moved to it, and holds no more than the residue: a credit left it without a burn of its key. A "
+                       "person reads the account on the chain")
+    return state, None
+
+
+async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: PayoutConfig, burn: BurnRule, *,
+                             obligations: Sequence[Obligation], rails: Mapping[str, int], now: float, head: int,
+                             floor_rao: int, room=None) -> dict:
+    """What a pass moves to the burn account now, and what held it back: ``planned_rao`` (0: nothing) and
+    ``held`` (why, or None), with what was read. The miners go first: it is computed once the pass's payments
+    are reserved, from the stake less everything in flight (those payments included), what the collector-rail
+    tasks keep, and the reserve; then bounded by the owner's figure (``burn.max_rao``) and by what the payer's
+    signing service has left under its ceilings (``room``: an awaitable that reads it, None when it cannot be
+    asked). A dry run plans it on a copy of its journal in which its planned payments are reserved."""
+    plan: dict = {"account": burn.account, "max_rao": burn.max_rao, "day": burn_day_name(burn.weekday),
+                  "planned_rao": 0, "left_rao": 0, "held": None}
+
+    def hold(why: str) -> dict:
+        plan["held"] = why
+        return plan
+
+    if config.payer is None or config.payer_delay < PAYER_DELAY_BLOCKS:
+        return hold(f"the surplus moves to the burn account only through a payer whose proxy has a delay of "
+                    f"{PAYER_DELAY_BLOCKS} blocks at least: what it announces stands that long before anyone can "
+                    "execute it")
+    if burn.account in (config.collector_coldkey, config.collector_hotkey, config.payer):
+        raise PayoutError("the burn account is an account of its own, not the collector's or the payer's")
+    standing = journal.open_burn_transfers()
+    if standing:
+        return hold(f"burn transfer {standing[0]['batch_id']} is {standing[0]['state']}: one is in transit at a "
+                    "time, until it is settled")
+    # One cycle a week from the owner's day, on the journal's clock, which dated each reservation (``now`` may be
+    # an instant a person named). A move the signing service's room cut short leaves the rest of its surplus to
+    # the next pass of the cycle, once it is burned; any other closes the cycle.
+    cycle = burn_cycle(journal.clock(), burn.weekday)
+    made = [b for b in journal.moved_to_burn() if burn_cycle(float(b["created_at"]), burn.weekday) == cycle]
+    if made and not int(made[-1].get("burn_left_rao") or 0):
+        opens = datetime.fromtimestamp(burn_cycle_opens(cycle + 1, burn.weekday), timezone.utc)
+        return hold(f"burn transfer {made[-1]['batch_id']} closed this cycle's move ({burn_day_name(burn.weekday)}): "
+                    f"the next cycle opens {opens:%Y-%m-%d} 00:00 UTC")
+    unknown = _unknowable(burn, rails)
+    if unknown:
+        return hold(f"what the collector owes cannot be known: {unknown[0]}")
+    try:
+        plan["burn_account"], why = await burn_account_state(journal, chain, burn, head)
+        if why is not None:
+            return hold(why)
+        facts = await burn_facts(journal, chain, config, burn, obligations=obligations, rails=rails, now=now,
+                                 head=head)
+    except ChainReadError as exc:
+        # The payments of the pass are sent: the burn transfer waits for a pass that reads the chain.
+        return hold(f"the chain could not be read at block {head}: {exc}")
+    plan.update(facts)
+    # The registry is read again after the balance: a rail declared, or a ceiling or a rate changed, between
+    # the two reads is not in the bounds computed from the first.
+    if burn.verify_rails is not None and not await burn.verify_rails():
+        return hold("the collector rails, their first periods, their ceilings or their rates changed in the "
+                    "registry while the balance was read")
+    try:
+        left = None if room is None else await room()
+    except Exception as exc:  # noqa: BLE001 - the payments are sent: the burn transfer waits for a later pass
+        return hold(f"the payer's signing service did not say what its ceilings leave: {exc}")
+    plan["signer_room_rao"] = left
+    wanted = min(facts["surplus_rao"], burn.max_rao)
+    amount = wanted if left is None else min(wanted, int(left))
+    if amount < floor_rao:
+        return hold(f"{amount} rao is less than the {floor_rao} rao a transfer must be worth")
+    plan["planned_rao"] = amount
+    # Cut short by the signing service's room: the next pass of the cycle moves the rest, once this is burned.
+    plan["left_rao"] = wanted - amount
+    return plan
+
+
+async def burn_transfer_check(journal: Journal, chain: PayoutChain, config: PayoutConfig, burn: BurnRule | None,
+                              batch: Mapping, *, obligations: Sequence[Obligation], rails: Mapping[str, int],
+                              now: float, head: int) -> tuple[str | None, str | None]:
+    """Whether an announced burn transfer may be executed at ``head``: ``(None, None)``, it may;
+    ``("defer", why)``, not by this pass, its announcement standing; ``("withdraw", why)``, its announcement is
+    to be removed and it moves nothing.
+
+    It was announced out of a surplus computed when it was reserved, over a bound that holds every period up to
+    some days ahead, and its amount has been counted in flight since: no payment was funded from it. It is
+    executed only when the surplus is still there now, the transfer itself left out of what is in flight.
+    Otherwise it is withdrawn, never executed short. A pass that reads no burn rule withdraws it: a burn
+    transfer is executed only by a pass that recomputes the surplus. Any account may still execute it before
+    the removal lands: the amount was surplus when it was announced, and stays counted until it is settled."""
+    if burn is None:
+        return "withdraw", ("this pass reads no burn rule: a burn transfer is executed only by a pass that computes "
+                            "the collector's surplus again first")
+    transfers = [(str(t.get("coldkey")), int(t.get("amount_rao") or 0), list(t.get("obligation_ids") or []))
+                 for t in batch.get("transfers") or []]
+    if transfers != [(burn.account, int(batch.get("burn_rao") or 0), [])]:
+        return "withdraw", (f"it moves {transfers!r}, not one transfer of its {batch.get('burn_rao')} rao to the burn "
+                            f"account this release names ({burn.account})")
+    unknown = _unknowable(burn, rails)
+    if unknown:
+        return "defer", f"what the collector owes cannot be known: {unknown[0]}"
+    try:
+        facts = await burn_facts(journal, chain, config, burn, obligations=obligations, rails=rails, now=now,
+                                 head=head, besides=batch)
+    except ChainReadError as exc:
+        return "defer", f"the chain could not be read at block {head}: {exc}"
+    if burn.verify_rails is not None and not await burn.verify_rails():
+        return "defer", ("the collector rails, their first periods, their ceilings or their rates changed in the "
+                         "registry while the balance was read")
+    amount = int(batch["burn_rao"])
+    if amount > facts["surplus_rao"]:
+        return "withdraw", (f"at block {head} the collector's surplus besides this transfer is {facts['surplus_rao']} "
+                            f"rao (stake {facts['collector_stake_rao']}, kept {facts['kept_rao']}, in flight "
+                            f"{facts['in_flight_rao']}, reserve {facts['reserve_rao']}), under the {amount} it moves: "
+                            "it is never executed short of its surplus")
+    return None, None
+
+
 def check_published(receipt: dict, unpublished: Collection[str] | None) -> None:
     """Stop while a receipt of an earlier pass lists a paid batch that the
     public index does not: until it is published, a journal lost or restored
@@ -2877,7 +3184,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 payout_tiers: Sequence[tuple[int, float]] = (), announce_lead_seconds: float = 0.0,
                 auto_confirm_rao: int | None = None,
                 published_announcements: Collection[tuple[str, int]] | None = None,
-                watch: Mapping | None = None, timer=watch_proof.boot_clock) -> dict:
+                watch: Mapping | None = None, timer=watch_proof.boot_clock, burn: BurnRule | None = None) -> dict:
     """``watch``: what the announcement watch last observed, as read on GitHub
     just before the pass (``watch_proof.read``). A payer whose proxy has a
     delay announces a batch only while that observation, and the run that
@@ -2924,7 +3231,17 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     ``announce_lead_seconds``: how long before they are due a payer whose
     proxy has a delay announces obligations, so that they are executed when
     due, not a delay later; an obligation is announced only once its work day
-    has closed, and never executed before it is due."""
+    has closed, and never executed before it is due.
+    ``burn``: the collector's surplus is moved to the burn account
+    (``BurnRule``). Once the pass's payments are announced, and only then, it
+    announces one transfer of what is left beyond what the collector keeps
+    (``plan_burn_transfer``), as a batch of its own that names no
+    obligation; one stands at a time. An announced burn transfer is executed
+    only when the surplus is still there (``burn_transfer_check``), and
+    withdrawn otherwise, or by a pass with no ``burn``. A dry run says what it
+    would move."""
+    if burn is not None and burn.account in (config.collector_coldkey, config.collector_hotkey, config.payer):
+        raise PayoutError("the burn account is an account of its own, not the collector's or the payer's")
     if auto_confirm_rao is not None:
         if isinstance(auto_confirm_rao, bool) or not isinstance(auto_confirm_rao, int) or auto_confirm_rao < 0:
             raise PayoutError("the ceiling of an unattended pass is a number of rao >= 0")
@@ -3072,7 +3389,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 "announcement": {**_announcement(batch), "executable_from_block": executable},
                 "blocks_left": None if executable is None else max(0, executable - head),
                 # Whether the public index shows its announcement listed in time; None: the index was not read.
-                "published": published,
+                "published": published, "kind": batch.get("kind") or KIND_TRANSFERS,
                 "transfers": list(batch["transfers"])})
     untold = [item for item in receipt.get("foreign_copies") or () if item["kind"] == COPY_UNDETERMINED]
     told = [item for item in receipt.get("foreign_copies") or () if item["kind"] != COPY_UNDETERMINED]
@@ -3223,6 +3540,26 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     receipt["watch"] = None
     if delayed:
         unwatched()
+    receipt["burn"] = None
+    if burn is not None and not blind and not execute:
+        # What this pass would move: planned on a copy of its journal in which its planned payments are reserved,
+        # as an execution reserves them before it plans the move (no longer owed, in flight instead).
+        preview = journal.snapshot()
+        try:
+            unreserved = None
+            if transfers:
+                try:
+                    preview.reserve(f"{pass_day.isoformat()}-preview", pass_day, transfers, by_id,
+                                    {oid: t.coldkey for t in transfers for oid in t.obligation_ids})
+                except PayoutError as exc:
+                    unreserved = f"the planned payments could not be reserved: {exc}"
+            receipt["burn"] = (await plan_burn_transfer(preview, chain, config, burn, obligations=obligations,
+                                                        rails=rails, now=now, head=head, floor_rao=floor["alpha_rao"])
+                               if unreserved is None else
+                               {"account": burn.account, "max_rao": burn.max_rao, "day": burn_day_name(burn.weekday),
+                                "planned_rao": 0, "left_rao": 0, "held": unreserved})
+        finally:
+            preview.close()
     if blind or not execute:
         return _close(receipt)
     # Stopped for anything but its journal: nothing is executed or announced, and the removals go on. A removal
@@ -3277,10 +3614,11 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
 
     send = {"wait_seconds": wait_seconds, "poll_seconds": poll_seconds, "clock": clock, "sleep": sleep}
 
-    # 5. Announced batches, oldest first: remove the announcement of one that is not to be executed; execute
-    # one that is past its delay and due, with the bytes announced.
+    # 5. Announced batches, oldest first, the miners' before any transfer to the burn account: remove the
+    # announcement of one that is not to be executed; execute one that is past its delay and due, with the bytes
+    # announced.
     unlisted: list[dict] = []
-    for item in receipt["announced"]:
+    for item in sorted(receipt["announced"], key=lambda item: item["kind"] == KIND_BURN_TRANSFER):
         if removals_only and item["status"] != ANNOUNCEMENT_WITHDRAW:
             continue
         batch = journal.batch(item["batch_id"])
@@ -3313,6 +3651,18 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                     break
         if item["status"] not in (ANNOUNCEMENT_READY, ANNOUNCEMENT_WITHDRAW):
             continue
+        if batch.get("kind") == KIND_BURN_TRANSFER and item["status"] == ANNOUNCEMENT_READY:
+            # Executed only while the surplus it moves is still there; withdrawn otherwise.
+            action, why = await burn_transfer_check(journal, chain, config, burn, batch, obligations=obligations,
+                                                    rails=rails, now=now, head=await chain.finalized_block())
+            item["burn_check"] = why
+            if action == "defer":
+                item["detail"] = f"not executed this pass: {why}"
+                continue
+            if action == "withdraw":
+                journal.withdraw(batch["batch_id"], reason=why)
+                batch = journal.batch(batch["batch_id"])
+                item.update({"status": ANNOUNCEMENT_WITHDRAW, "detail": f"its announcement is to be removed: {why}"})
         where = await next_nonce()
         if where is None:
             break
@@ -3480,6 +3830,50 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         entry["declared_weight"] = None if weight is None else list(weight)
         if not goes_on(batch_id, entry, known, nonce):
             break
+
+    # 7. The collector's surplus, to the burn account: once every payment of this pass is announced, out of
+    # what the stake holds beyond everything in flight (those payments included), what the collector-rail
+    # tasks keep and the reserve. One transfer, alone in its batch, announced like a payment, and executed by a
+    # later pass only while that surplus is still there.
+    if burn is not None and receipt["stopped"] is None:
+        receipt["burn"] = await plan_burn_transfer(journal, chain, config, burn, obligations=obligations, rails=rails,
+                                                   now=now, head=await chain.finalized_block(),
+                                                   floor_rao=floor["alpha_rao"],
+                                                   room=getattr(signer, "burn_room", None))
+        amount = receipt["burn"]["planned_rao"]
+        group = [Transfer(coldkey=burn.account, amount_rao=amount, obligation_ids=())] if amount else []
+        where = None if not group or unannounced(group) is not None else await next_nonce()
+        if where is not None:
+            tip, nonce = where
+            call, call_hash = await signer.inner_call(group)
+            twin = journal.open_calls().get(str(call_hash).lower())
+            batch_id = f"{pass_day.isoformat()}-burn-{uuid.uuid4().hex[:12]}"
+            if twin is not None:
+                halt(f"the burn transfer makes the very call batch {twin} announced, and that one is not settled: "
+                     "nothing is moved to the burn account this pass")
+            elif unannounced(group) is None:
+                journal.reserve_burn_transfer(batch_id, pass_day, group[0], left_rao=receipt["burn"]["left_rao"])
+                receipt["burn"]["batch_id"] = batch_id
+                label = getattr(signer, "label_batch", None)
+                if label is not None:
+                    label(call_hash, batch_id=batch_id, plan_digest=plan_digest(group))
+                prepare = getattr(signer, "prepare_announcement", None)
+                if prepare is not None:
+                    await prepare(call_hash)
+                why = unannounced(group)
+                if why is not None:
+                    detail = ("never signed: the watch's proof expired after the burn transfer was reserved, before "
+                              f"its signature was asked for ({why})")
+                    journal.mark_released(batch_id, BATCH_EXPIRED, detail)
+                    receipt["batches"].append(_batch_receipt(journal.batch(batch_id), BATCH_EXPIRED, None, detail))
+                else:
+                    signed = await signer.sign_announcement(call_hash, nonce=nonce, era_block=tip,
+                                                            era_period=config.era_period)
+                    entry, known = await send_batch(
+                        journal, chain, config, batch_id, signed, **send,
+                        mark=functools.partial(journal.mark_announcing, call=call, call_hash=call_hash,
+                                               delay=chain_delay, not_before=float(now)))
+                    goes_on(batch_id, entry, known, nonce)
     return _close(receipt, await stake_after(chain))
 
 
@@ -3550,6 +3944,12 @@ def close_receipt(receipt: dict, stake_after: int | None = None) -> dict:
     receipt["paid"]["alpha"] = receipt["paid"]["rao"] / RAO_PER_ALPHA
     receipt["burned"] = {"burns": len(burns), "rao": sum(burned_rao(b) for b in burns), **fees(burns)}
     receipt["burned"]["alpha"] = receipt["burned"]["rao"] / RAO_PER_ALPHA
+    # Transfers of the surplus to the burn account: neither a payment to a miner nor a burn yet (the burner
+    # burns each credit on its own).
+    moved = [b for b in landed if b.get("kind") == KIND_BURN_TRANSFER]
+    receipt["moved_to_burn"] = {"batches": len(moved),
+                                "rao": sum(int(t["amount_rao"]) for b in moved for t in b["transfers"]), **fees(moved)}
+    receipt["moved_to_burn"]["alpha"] = receipt["moved_to_burn"]["rao"] / RAO_PER_ALPHA
     receipt["landed_not_as_planned"] = sorted(b["batch_id"] for b in landed if b["state"] == BATCH_MISMATCH)
     receipt["collector_stake_after_rao"] = stake_after
     receipt["reported_batch_ids"] = sorted(batch_id for batch_id, b in listed.items()
@@ -3673,6 +4073,11 @@ __all__ = [
     "BATCH_VOID",
     "BATCH_WITHDRAWING",
     "BATCH_WITHDRAWN",
+    "BURN_DAYS",
+    "BURN_WEEKDAY",
+    "BURN_RESIDUE_RAO",
+    "BURN_TRANSFER_OPEN",
+    "BurnRule",
     "CALL_EXECUTE",
     "CALL_REJECT",
     "CALL_REMOVE",
@@ -3683,6 +4088,7 @@ __all__ = [
     "Journal",
     "JournalBusy",
     "KIND_BURN",
+    "KIND_BURN_TRANSFER",
     "KIND_TRANSFERS",
     "MAX_ATTEMPTS",
     "MODE_DRY_RUN",
@@ -3708,6 +4114,12 @@ __all__ = [
     "announcement_receipt",
     "announcement_status",
     "batches_of",
+    "burn_account_state",
+    "burn_cycle",
+    "burn_cycle_opens",
+    "burn_day_name",
+    "burn_facts",
+    "burn_transfer_check",
     "burned_rao",
     "check_collector",
     "check_journal",
@@ -3719,6 +4131,7 @@ __all__ = [
     "gone_outcome",
     "incomplete_receipt",
     "journal_mismatch",
+    "plan_burn_transfer",
     "plan_digest",
     "plan_transfers",
     "proxy_results",

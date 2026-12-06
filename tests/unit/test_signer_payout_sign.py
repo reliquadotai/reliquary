@@ -1580,8 +1580,9 @@ def test_the_signer_imports_only_what_its_image_carries():
         "import sys\n"
         "import reliquary.signer.service, reliquary.signer.backend, reliquary.signer.gamma_pay\n"
         "import reliquary.signer.journal, reliquary.signer.protocol, reliquary.signer.payout_sign\n"
-        "import reliquary.signer.payout_server, reliquary.signer.payout_keygen\n"
+        "import reliquary.signer.payout_server, reliquary.signer.payout_keygen, reliquary.signer.payout_burn\n"
         "from reliquary.signer.payout_sign import _ChainSession, BittensorPayoutBackend\n"
+        "from reliquary.signer.payout_burn import SubtensorBurnChain\n"
         "print('\\n'.join(sorted(getattr(m, '__file__', None) or '' for n, m in sys.modules.items() "
         "if n == 'reliquary' or n.startswith('reliquary.'))))\n"
     )
@@ -1593,8 +1594,11 @@ def test_the_signer_imports_only_what_its_image_carries():
     outside = [path for path in loaded
                if not any(path == entry or path.startswith(entry.rstrip("/") + "/") for entry in copied)]
     assert outside == [], f"not in docker/Dockerfile.signer: {outside}"
-    assert not re.search(r"^\s*(from|import) reliquary\.ledger", (
-        root / "reliquary" / "signer" / "payout_sign.py").read_text(), re.M)
+    assert any(path.endswith("signer/payout_burn.py") for path in loaded)
+    assert "reliquary/payout_burn_account.py" in loaded
+    for name in ("payout_sign.py", "payout_burn.py"):
+        assert not re.search(r"^\s*(from|import) reliquary\.(ledger|constants)", (
+            root / "reliquary" / "signer" / name).read_text(), re.M)
     # The validator's signer loads nothing of the payer: its process cannot sign a payout.
     for name in ("service.py", "server.py", "backend.py"):
         assert "payout" not in (root / "reliquary" / "signer" / name).read_text()
@@ -1655,3 +1659,75 @@ def test_the_key_is_not_created_without_its_three_settings(tmp_path, monkeypatch
     with pytest.raises(SystemExit, match="the key's name must be"):
         payout_keygen.main()
     assert not (tmp_path / "wallets").exists()
+
+
+# --- the transfer of the collector's surplus to the burn account ------------------------------
+
+
+def test_a_transfer_to_the_pinned_burn_account_is_signed_alone_in_its_batch(journal, monkeypatch):
+    from reliquary import payout_burn_account
+
+    payer, chain = signer(journal)
+    both = request(transfers=((MINER_A, ALPHA), (MINER_B, ALPHA)))
+    monkeypatch.setattr(payout_burn_account, "PAYOUT_BURN_COLDKEY", MINER_B)
+    assert refused(payer, both) == ("burn_transfer_not_alone", 403)
+    assert chain.sessions == 0 and journal.payout_recent() == []
+    asyncio.run(payer.sign(request(transfers=((MINER_B, ALPHA),))))
+    # No account pinned: nothing is a burn transfer.
+    monkeypatch.setattr(payout_burn_account, "PAYOUT_BURN_COLDKEY", None)
+    asyncio.run(payer.sign(request(transfers=((MINER_A, ALPHA), (MINER_B, ALPHA)), nonce=1)))
+    assert [action for action, _, _ in chain.signed] == ["announce", "announce"]
+
+
+def test_the_status_says_what_the_ceilings_leave_for_one_more_announcement(journal):
+    payer, chain = signer(journal, max_per_day_rao=100 * ALPHA, max_per_batch_rao=60 * ALPHA,
+                          max_open_rao=120 * ALPHA)
+    assert payer.status()["room"] is None
+    first = request(transfers=((MINER_A, 50 * ALPHA),))
+    asyncio.run(payer.sign(first))
+    lands(chain, first)
+    assert payer.status()["room"] == {
+        "block_number": HEAD, "day_used_rao": 50 * ALPHA, "day_left_rao": 50 * ALPHA, "open_rao": 50 * ALPHA,
+        "open_left_rao": 70 * ALPHA, "max_per_batch_rao": 60 * ALPHA, "left_rao": 50 * ALPHA}
+    # A day later the day's room is back; what stands announced still counts against the open ceiling.
+    chain.block = HEAD + DAY_BLOCKS + 1
+    second = request(transfers=((MINER_B, 60 * ALPHA),), nonce=1, era_block=chain.block)
+    asyncio.run(payer.sign(second))
+    room = payer.status()["room"]
+    assert (room["day_left_rao"], room["open_left_rao"], room["left_rao"]) == (40 * ALPHA, 10 * ALPHA, 10 * ALPHA)
+    # What the status says is what the service then signs: one rao more is refused.
+    third = (MINER_A, room["left_rao"] + 1)
+    assert refused(payer, request(transfers=(third,), nonce=2, era_block=chain.block)) == ("open_ceiling_exceeded", 409)
+    asyncio.run(payer.sign(request(transfers=((MINER_A, room["left_rao"]),), nonce=2, era_block=chain.block)))
+
+
+class _StatusClient:
+    def __init__(self, answer):
+        self.answer = answer
+
+    async def status(self, limit):
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+@pytest.mark.parametrize("answer, expected", [
+    ({"room": None}, None),
+    ({}, None),
+    ({"room": {"left_rao": 0}}, 0),
+    ({"room": {"left_rao": 7 * ALPHA, "day_left_rao": 9 * ALPHA}}, 7 * ALPHA),
+    ({"room": {"left_rao": -1}}, po.PayoutError),
+    ({"room": {"left_rao": True}}, po.PayoutError),
+    ({"room": {"left_rao": "7"}}, po.PayoutError),
+    ({"room": {}}, po.PayoutError),
+    ({"room": 7}, po.PayoutError),
+    (ConnectionError("no answer"), ConnectionError),
+])
+def test_the_pass_reads_the_services_room_from_its_status(answer, expected):
+    remote = object.__new__(RemotePayerSigner)
+    remote.client = _StatusClient(answer)
+    if isinstance(expected, type) and issubclass(expected, Exception):
+        with pytest.raises(expected):
+            asyncio.run(remote.burn_room())
+    else:
+        assert asyncio.run(remote.burn_room()) == expected

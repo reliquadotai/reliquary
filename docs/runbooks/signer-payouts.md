@@ -241,6 +241,7 @@ themselves. The hash and the transfers are the service's own composition.
 | --- | --- |
 | `payout_operation_disabled` | The service's `MODE`. |
 | `netuid_denied`, `destination_denied`, `too_many_transfers` | The command's collector, subnet and `--batch-size` against the service's settings. |
+| `burn_transfer_not_alone` | A batch names the burn account the release pins (`reliquary/payout_burn_account.py`) beside other destinations. A transfer to it is a batch of its own (collector-payouts runbook, "Automatic burn"); the pass never plans one otherwise. |
 | `batch_ceiling_exceeded`, `day_ceiling_exceeded` | The plan against `MAX_PER_BATCH` and `MAX_PER_DAY`. The day's room comes back 7,200 blocks after an announcement, withdrawn or not. |
 | `open_ceiling_exceeded` | What stands announced against `MAX_OPEN`: earlier batches are not executed yet. The pass executes what is past its delay before it announces, so this clears by itself when executions are only late; if a batch is never executed, find out why before raising the ceiling. |
 | `unknown_announcement_on_chain` | `chain.unknown` in the state: an announcement of the payer that this journal never recorded. Treat the key as used elsewhere until shown otherwise. The collector's coldkey rejects it (`Proxy.reject_announcement`), or replaces the payer (`Proxy.remove_proxy`, a new key, `Proxy.add_proxy`); a journal restored from an old copy is the other cause. Nothing is announced until the chain lists it no more. |

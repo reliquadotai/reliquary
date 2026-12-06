@@ -248,6 +248,32 @@ def bound_left(bounds: Mapping[str, RailBound], paid: Mapping[tuple[str, int], i
     return left
 
 
+def kept(obligations: Iterable[Obligation], journal: Journal, collector_tasks: Mapping[str, int] | Sequence[str],
+         now: float, *, unsettled: int | Mapping[str, int] = 0,
+         bounds: Mapping[str, RailBound] | None = None) -> dict:
+    """What the collector keeps for its collector-rail tasks, read from the journal as it stands:
+    ``{"kept_rao", "kept_by_task", "owed_rao", "unsettled_rao", "rail_bound_rao"}``. Task by task, the
+    larger of what the task is owed in detail (owed + unsettled) and what its bound still holds: neither
+    covers for the other across tasks. ``unsettled``: by task (``unsettled_by_task``), or one amount no
+    task is named for, kept on top of every bound. What is in flight counts apart
+    (``Journal.in_flight_rao``)."""
+    rails = collector_rails(collector_tasks)
+    obligations = list(obligations)
+    owed = owed_by_task(obligations, journal, rails, now)
+    awaiting = {str(task): int(rao) for task, rao in unsettled.items()} if isinstance(unsettled, Mapping) else {}
+    apart = 0 if isinstance(unsettled, Mapping) else int(unsettled)
+    held = bound_left(dict(bounds or {}), reconciled_rao(journal))
+    by_task = {}
+    for task in sorted(set(owed) | set(awaiting) | set(held)):
+        entry = dict(held.get(task) or {"bound_rao": 0})
+        entry.update({"owed_rao": owed.get(task, 0), "unsettled_rao": awaiting.get(task, 0)})
+        entry["kept_rao"] = max(entry["owed_rao"] + entry["unsettled_rao"], entry["bound_rao"])
+        by_task[task] = entry
+    return {"kept_rao": apart + sum(entry["kept_rao"] for entry in by_task.values()), "kept_by_task": by_task,
+            "owed_rao": sum(owed.values()), "unsettled_rao": apart + sum(awaiting.values()),
+            "rail_bound_rao": sum(entry["bound_rao"] for entry in by_task.values())}
+
+
 async def run_burn(obligations: Iterable[Obligation], *, journal: Journal, chain: PayoutChain, config: PayoutConfig,
                    collector_tasks: Mapping[str, int] | Sequence[str], now: float, cap_rao: int,
                    unsettled: int | Mapping[str, int] = 0, bounds: Mapping[str, RailBound] | None = None,
@@ -324,28 +350,15 @@ async def _burn(obligations, *, journal: Journal, chain: PayoutChain, config: Pa
         if receipt["stopped"] is None:
             receipt["stopped"] = f"what the collector owes cannot be known: {why}. Nothing is burned"
     in_flight = journal.in_flight_rao()
-    owed = owed_by_task(obligations, journal, rails, now)
-    awaiting = {str(task): int(rao) for task, rao in unsettled.items()} if isinstance(unsettled, Mapping) else {}
-    apart = 0 if isinstance(unsettled, Mapping) else int(unsettled)
     # Read after the recovery above: a batch it has just settled counts as paid.
-    held = bound_left(bounds, reconciled_rao(journal))
-    # Task by task, the larger of the detail and the bound: neither covers for the other across tasks.
-    by_task = {}
-    for task in sorted(set(owed) | set(awaiting) | set(held)):
-        entry = dict(held.get(task) or {"bound_rao": 0})
-        entry.update({"owed_rao": owed.get(task, 0), "unsettled_rao": awaiting.get(task, 0)})
-        entry["kept_rao"] = max(entry["owed_rao"] + entry["unsettled_rao"], entry["bound_rao"])
-        by_task[task] = entry
-    kept = apart + sum(entry["kept_rao"] for entry in by_task.values())
+    held = kept(obligations, journal, rails, now, unsettled=unsettled, bounds=bounds)
     # Without a liability bound the entire balance must be retained.
-    surplus = 0 if cannot_know else max(0, stake - kept - in_flight - config.reserve_rao)
+    surplus = 0 if cannot_know else max(0, stake - held["kept_rao"] - in_flight - config.reserve_rao)
     today = journal.burned_on(day)
     amount = min(surplus, max(0, cap_rao - today))
-    receipt.update({"finalized_block": head, "collector_stake_rao": stake, "owed_rao": sum(owed.values()),
-                    "unsettled_rao": apart + sum(awaiting.values()),
-                    "rail_bound_rao": sum(entry["bound_rao"] for entry in by_task.values()), "kept_rao": kept,
-                    "kept_by_task": by_task, "in_flight_rao": in_flight, "surplus_rao": surplus,
-                    "burned_today_rao": today, "planned_rao": amount, "planned_alpha": amount / RAO_PER_ALPHA})
+    receipt.update({"finalized_block": head, "collector_stake_rao": stake, **held, "in_flight_rao": in_flight,
+                    "surplus_rao": surplus, "burned_today_rao": today, "planned_rao": amount,
+                    "planned_alpha": amount / RAO_PER_ALPHA})
     if receipt["stopped"] is not None or not execute or amount <= 0:
         return close_receipt(receipt)
     if confirm_rao != amount:
@@ -460,5 +473,5 @@ async def record_burn(*, journal: Journal, chain: PayoutChain, config: PayoutCon
 
 
 __all__ = ["DEFAULT_AHEAD_DAYS", "DEFAULT_UNSETTLED_DAYS", "RAILS_CHANGED", "REGISTRY_NOT_READ",
-           "SURPLUS_RECEIPT_SCHEMA", "RailBound", "bound_left", "owed_by_task", "owed_rao", "rail_bounds",
+           "SURPLUS_RECEIPT_SCHEMA", "RailBound", "bound_left", "kept", "owed_by_task", "owed_rao", "rail_bounds",
            "reconciled_rao", "record_burn", "run_burn", "unsettled_by_task", "unsettled_rao"]

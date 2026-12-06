@@ -24,7 +24,7 @@ RUN pip install --require-hashes --no-deps \
       --shell /usr/sbin/nologin reliquary-payer
 
 WORKDIR /opt/reliquary
-COPY reliquary/__init__.py /opt/reliquary/reliquary/__init__.py
+COPY reliquary/__init__.py reliquary/payout_burn_account.py /opt/reliquary/reliquary/
 COPY reliquary/signer /opt/reliquary/reliquary/signer
 COPY reliquary/services/__init__.py reliquary/services/publication.py /opt/reliquary/reliquary/services/
 COPY reliquary/shared/__init__.py reliquary/shared/ckpt_index.py reliquary/shared/task_id.py /opt/reliquary/reliquary/shared/

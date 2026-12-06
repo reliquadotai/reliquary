@@ -831,3 +831,80 @@ def test_the_timers_second_pass_runs_while_the_firsts_announcements_can_still_be
     # An announcement the first pass left with no published receipt is 450 blocks old at most when the second
     # begins: it has 150 blocks left to publish one and read its proof.
     assert (passes[1] - passes[0]) // 12 == 450 and PUBLICATION_GRACE_BLOCKS - 450 == 150
+
+
+# --- the move of the collector's surplus to the burn account ----------------------------------
+
+
+BURN = "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y"
+
+
+def test_the_pass_moves_nothing_to_the_burn_account_unless_told_with_the_owners_figure(world, monkeypatch):
+    from reliquary import constants
+
+    calls, state, tmp_path = world
+    assert run(tmp_path).exit_code == 0
+    assert (calls[1][1]["burn_max_rao"], "burn" in json.loads(
+        run(tmp_path).output.strip().splitlines()[-1].removeprefix("pay-auto "))) == (None, False)
+    # No account pinned: --burn is refused before anything is read or published.
+    calls.clear()
+    monkeypatch.setattr(constants, "PAYOUT_BURN_COLDKEY", None)
+    refused = run(tmp_path, "--burn", "--max-burn", "5")
+    assert refused.exit_code != 0 and "pins no burn account" in plain(refused.output) and calls == []
+    monkeypatch.setattr(constants, "PAYOUT_BURN_COLDKEY", BURN)
+    for extra, why in ((("--burn",), "--burn needs --max-burn"), (("--burn", "--max-burn", "0"), "--burn needs"),
+                       (("--burn", "--max-burn", "nan"), "--burn needs"), (("--max-burn", "5"), "goes with --burn"),
+                       (("--burn", "--max-burn", "5", "--burn-day", "someday"), "--burn-day is a weekday")):
+        result = run(tmp_path, *extra)
+        assert result.exit_code != 0 and why in plain(result.output), (extra, plain(result.output))
+    assert calls == []
+    state["receipt"] = receipt(burn={"planned_rao": 4 * 10**9, "left_rao": 10**9, "held": None,
+                                     "batch_id": "2026-12-06-burn-01", "surplus_rao": 9 * 10**9})
+    result = run(tmp_path, "--burn", "--max-burn", "5.5")
+    assert result.exit_code == 0, result.output
+    asked = calls[1][1]
+    # The owner's Monday unless told otherwise; daily only when named.
+    assert (asked["burn_max_rao"], asked["burn_weekday"]) == (5_500_000_000, 0)
+    summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
+    assert summary["burn"] == {"planned_rao": 4 * 10**9, "left_rao": 10**9, "held": None,
+                               "batch_id": "2026-12-06-burn-01"}
+    for word, weekday in (("Tuesday", 1), ("sunday", 6), ("daily", None)):
+        calls.clear()
+        assert run(tmp_path, "--burn", "--max-burn", "5.5", "--burn-day", word).exit_code == 0
+        assert calls[1][1]["burn_weekday"] == weekday
+
+
+def test_a_person_explains_signatures_of_the_burn_account_in_the_journal(tmp_path):
+    journal_path = tmp_path / "journal.sqlite"
+    journal = po.Journal(journal_path)
+    journal.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal", payer=PAYER)
+    journal.close()
+    missing = CliRunner().invoke(cli.ledger_app, ["burn-allow", "1", "--journal", str(journal_path)])
+    assert missing.exit_code != 0
+    blank = CliRunner().invoke(cli.ledger_app, ["burn-allow", "1", "--evidence", " ", "--journal", str(journal_path)])
+    assert blank.exit_code != 0
+    done = CliRunner().invoke(cli.ledger_app, ["burn-allow", "2", "--evidence", "blocks 9700001 and 9700420: two "
+                                               "burn_alpha the chain refused", "--journal", str(journal_path)])
+    assert done.exit_code == 0, done.output
+    journal = po.Journal(journal_path)
+    try:
+        assert journal.burn_signatures_allowed() == 2
+    finally:
+        journal.close()
+
+
+def test_the_pinned_burn_account_is_checked_when_the_release_is_imported():
+    from reliquary import constants
+
+    assert constants.payout_burn_setting(None, "5Hot", "5Cold") is None
+    assert constants.payout_burn_setting(BURN, "5Hot", "5Cold") == BURN
+    for account, why in ((BURN[:-1] + "Z", "valid checksum"), ("not an address", "valid checksum")):
+        with pytest.raises(ValueError, match=why):
+            constants.payout_burn_setting(account, "5Hot", "5Cold")
+    for hotkey, coldkey in ((BURN, "5Cold"), ("5Hot", BURN)):
+        with pytest.raises(ValueError, match="an account of its own"):
+            constants.payout_burn_setting(BURN, hotkey, coldkey)
+    # The release pins none yet: the account is created on the signing host, then pinned by a release.
+    from reliquary import payout_burn_account
+
+    assert payout_burn_account.PAYOUT_BURN_COLDKEY is None and constants.PAYOUT_BURN_COLDKEY is None

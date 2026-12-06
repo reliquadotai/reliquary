@@ -19,6 +19,8 @@ says what is wrong:
 - one call announced more than once: an execution removes every copy whose delay has passed, so
   copies listed in different blocks can be paid once per block;
 - an announcement still standing ``late_blocks`` after its delay: the pass did not execute it;
+- stake left on the burn account ``late_blocks`` after the last move to it landed, or with no move published:
+  the burner did not burn it (``burn_account_check``; it blocks nothing, the payer's pass holds the next move);
 - more alpha open at once than ``max_open_rao`` (the payer service's ``MAX_OPEN``);
 - any proxy of the collector's coldkey but the payer's one ``Transfer`` proxy with its delay:
   another proxy, or a shorter delay, could move stake without an announcement this watch sees;
@@ -67,10 +69,10 @@ from dataclasses import dataclass, field
 from reliquary.ledger.payout import (
     BATCH_ANNOUNCED, BATCH_ANNOUNCING, BATCH_BLOCKED, BATCH_EXPIRED, BATCH_FAILED, BATCH_FINALIZED, BATCH_FOREIGN,
     BATCH_MISMATCH, BATCH_PENDING, BATCH_PREPARED, BATCH_REFUSED, BATCH_SUBMITTED, BATCH_SUSPENDED, BATCH_UNKNOWN,
-    BATCH_UNREADABLE, BATCH_UNSENT, BATCH_VOID, BATCH_WITHDRAWING, BATCH_WITHDRAWN, PAID, PAYER_DELAY_BLOCKS,
-    PAYER_PROXY_TYPE, STAGE_ANNOUNCE)
+    BATCH_UNREADABLE, BATCH_UNSENT, BATCH_VOID, BATCH_WITHDRAWING, BATCH_WITHDRAWN, BURN_RESIDUE_RAO,
+    KIND_BURN_TRANSFER, PAID, PAYER_DELAY_BLOCKS, PAYER_PROXY_TYPE, STAGE_ANNOUNCE)
 from reliquary.ledger.plan_check import (
-    LATE_SECONDS, Plan, check_batch, late, named_obligations, redact)
+    LATE_SECONDS, Plan, batch_alerts, late, named_obligations, redact)
 from reliquary.ledger.receipts import (
     CALL_HASH, INDEX_SCHEMA, RECEIPT_KINDS, announcements_problem, receipt_batches)
 from reliquary.ledger.verify import fetch_json, read_public, verify
@@ -613,8 +615,8 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
             if plan is not None:
                 elsewhere = {oid: f"the batch announced as {other}" for oid, calls in named.items()
                              for other in sorted(calls) if other != call_hash}
-                for problem in check_batch(batch.get("transfers") or [], plan=plan, announced_block=height,
-                                           collector_coldkey=collector_coldkey, paid=plan.paid, elsewhere=elsewhere):
+                for problem in batch_alerts(batch, plan=plan, announced_block=height,
+                                            collector_coldkey=collector_coldkey, paid=plan.paid, elsewhere=elsewhere):
                     bore_out = False
                     watch.alert(f"{label}: {problem}. Reject it from the collector's coldkey before block "
                                 f"{height + delay}", RECONCILIATION)
@@ -690,14 +692,16 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
                 fetch=fetch_json, min_delay: int = PAYER_DELAY_BLOCKS, grace_blocks: int = GRACE_BLOCKS,
                 late_blocks: int = LATE_BLOCKS, max_open_rao: int | None = None,
                 timeout: float = CHAIN_TIMEOUT_SECONDS, plan: PlanReader | None = None,
-                plan_timeout: float = PLAN_TIMEOUT_SECONDS, late_seconds: float = LATE_SECONDS) -> Watch:
+                plan_timeout: float = PLAN_TIMEOUT_SECONDS, late_seconds: float = LATE_SECONDS,
+                burn_account: str | None = None) -> Watch:
     """One look: the receipts at ``base_url`` (none given: not read), the chain through ``chain``
     (``finalized_block``, ``collector_proxies``, ``payer_announcements``, as ``SubtensorPayoutChain``
     reads them; the payer's announcements only with a ``payer``). Each read stands alone, within
     ``timeout`` seconds for all of the chain's. With a payer and a ``plan`` reader
     (``reliquary.ledger.plan_check.recompute``, bound to the archives, the registry and an archive
     node), the watch recomputes the plan itself, within ``plan_timeout`` seconds; a plan that cannot
-    be recomputed is reported, and checks nothing."""
+    be recomputed is reported, and checks nothing. ``burn_account``: the burn account this release pins, read
+    against the moves to it the receipts publish (``burn_account_check``); None: not read."""
     unread: list[str] = []
     index, receipts = None, None
     if base_url:
@@ -719,6 +723,9 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
         return Watch(unread=unread)
     proxies = await read("the collector's proxies", chain.collector_proxies(head))
     announcements = (await read("the payer's announcements", chain.payer_announcements(head)) if payer else []) or []
+    burned = None if burn_account is None else (
+        await read("the burn account's stake", chain.account_stake_rao(burn_account, head)),
+        await read("the burn account's nonce", chain.account_nonce(burn_account, head)))
     # The form of every receipt's entries, before anything reads them: the plan, the checks and the receipts' own
     # verification read only what is well formed.
     malformed: list[str] = []
@@ -747,6 +754,9 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
                          collector_coldkey=collector_coldkey, compose=compose, min_delay=min_delay,
                          grace_blocks=grace_blocks, late_blocks=late_blocks, max_open_rao=max_open_rao,
                          plan=recomputed, late_seconds=late_seconds)
+    if burned is not None and None not in burned and receipts is not None:
+        burn_account_check(result, head=head, account=burn_account, stake_rao=burned[0], nonce=burned[1],
+                           receipts=receipts, late_blocks=late_blocks)
     result.unread = unread + result.unread
     for text in malformed:
         result.alert(f"receipts: {text}", RECEIPTS)
@@ -755,6 +765,37 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
         for problem in verdict.problems:
             result.alert(f"receipts: {problem}", RECEIPTS)
     return result
+
+
+def burn_account_check(result: Watch, *, head: int, account: str, stake_rao: int, nonce: int,
+                       receipts: Mapping[str, Mapping], late_blocks: int = LATE_BLOCKS,
+                       residue_rao: int = BURN_RESIDUE_RAO) -> None:
+    """The burn account (``constants.PAYOUT_BURN_COLDKEY``) against the moves to it the receipts publish. The burner
+    burns each move's credit: stake past the residue ``late_blocks`` after the last move landed, or with no move
+    published, was not burned, and is an alert. It blocks nothing here: the payer's pass moves nothing more to the
+    account while it holds that stake, or while its nonce is past one burn per move and what a person explained
+    (``payout.burn_account_state``), which the journal holds and the receipts do not. The nonce is said, as a note."""
+    moved: dict[str, int] = {}
+    for receipt in receipts.values():
+        for batch in receipt_batches(receipt):
+            block, digest = batch.get("block_number"), str(batch.get("extrinsic_hash") or "").lower()
+            if batch.get("kind") == KIND_BURN_TRANSFER and batch.get("state") in PAID and digest \
+                    and _whole(block, least=1):
+                moved.setdefault(digest, int(block))
+    last = max(moved.values(), default=None)
+    result.notes.append(f"burn account {account}: {_alpha(stake_rao)} alpha staked on the collector's hotkey and "
+                        f"{nonce} signature(s) at block {head}; {len(moved)} move(s) to it published"
+                        + (f", the last landed in block {last}" if last is not None else ""))
+    if stake_rao <= residue_rao:
+        return
+    if last is None:
+        result.alert(f"the burn account {account} holds {_alpha(stake_rao)} alpha at block {head} and no published "
+                     "receipt moved any to it", None)
+    elif head - last >= late_blocks:
+        result.alert(f"the burn account {account} holds {_alpha(stake_rao)} alpha at block {head}, {head - last} "
+                     f"blocks after the last move to it landed (block {last}): the burner has not burned it", None)
+    else:
+        result.notes.append(f"the burn account holds the credit of the move of block {last}: the burner burns it")
 
 
 class ConfigurationError(Exception):
@@ -799,6 +840,7 @@ def _parser() -> argparse.ArgumentParser:
 async def _run(args) -> Watch:
     import bittensor as bt
 
+    from reliquary.constants import PAYOUT_BURN_COLDKEY
     from reliquary.ledger.payout_chain import SubtensorPayoutChain
 
     subtensor = bt.AsyncSubtensor(network=args.network)
@@ -830,7 +872,8 @@ async def _run(args) -> Watch:
             base_url=args.base_url, chain=chain, payer=args.payer, collector_coldkey=args.collector_coldkey,
             compose=batch_composer(subtensor, netuid=args.netuid, collector_hotkey=args.collector_hotkey),
             min_delay=args.min_delay, grace_blocks=args.grace_blocks, late_blocks=args.late_blocks,
-            max_open_rao=None if args.max_open is None else round(args.max_open * RAO_PER_ALPHA), plan=plan)
+            max_open_rao=None if args.max_open is None else round(args.max_open * RAO_PER_ALPHA), plan=plan,
+            burn_account=PAYOUT_BURN_COLDKEY if args.payer else None)
     finally:
         for node in (subtensor, archive_node):
             if node is not None:

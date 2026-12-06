@@ -831,6 +831,26 @@ def payout_coldkey_setting(coldkey: str | None, hotkey: str | None, tiers) -> st
 PAYOUT_HOTKEY, PAYOUT_TIERS = payout_settings(PAYOUT_HOTKEY, PAYOUT_TIERS)
 PAYOUT_COLDKEY = payout_coldkey_setting(PAYOUT_COLDKEY, PAYOUT_HOTKEY, PAYOUT_TIERS)
 
+# The account the collector's surplus is burned through (docs/runbooks/collector-payouts.md, "Automatic burn"),
+# pinned in reliquary/payout_burn_account.py: the signing host's image carries that module, not this one. None,
+# the default: no burn transfer is planned, signed or burned.
+from reliquary.payout_burn_account import PAYOUT_BURN_COLDKEY  # noqa: E402
+
+
+def payout_burn_setting(account: str | None, hotkey: str | None, coldkey: str | None) -> str | None:
+    """``PAYOUT_BURN_COLDKEY`` checked: None, or an SS58 account with a valid checksum that is neither the
+    collector's hotkey nor its coldkey. Anything else refuses to import."""
+    if account is None:
+        return None
+    if not is_ss58_account(account):
+        raise ValueError(f"PAYOUT_BURN_COLDKEY={account!r} is not an SS58 address with a valid checksum")
+    if account in (hotkey, coldkey):
+        raise ValueError("PAYOUT_BURN_COLDKEY is an account of its own, not the collector's hotkey or coldkey")
+    return account
+
+
+PAYOUT_BURN_COLDKEY = payout_burn_setting(PAYOUT_BURN_COLDKEY, PAYOUT_HOTKEY, PAYOUT_COLDKEY)
+
 # The fixed share (docs/design/2026-11-29-base-task-design.md section 8): a reserve of every weight-set, split
 # by the output tokens of the period archives entered in each period, every model alike for now (R34), every rail
 # (the collector's and the base's included), and replayed on the archives' own schedule. The global clamp never touches it: the tasks are scaled
