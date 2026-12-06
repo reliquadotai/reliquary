@@ -1,13 +1,16 @@
 """The payer's chain adapter refuses what it cannot trust: a block number the
-node has no hash for, a storage read that decodes as the empty default (what a
-node's JSON-RPC error becomes), a block that cannot be fetched, a zero time;
-and an extrinsic's outcome is read from its events, never assumed."""
+node has no hash for, a storage read the node answers with an error (which the
+SDK's query decodes as the empty default), a value that decodes as that default
+where it cannot be one, a block that cannot be fetched, a zero time; and an
+extrinsic's outcome is read from its events, never assumed."""
 
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
 import hashlib
+import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -20,39 +23,116 @@ COLLECTOR_PUBLIC = "0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a5
 PAYER = "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
 
 
+# What each storage item reads as when the node says it is not set, as the runtime defines it.
+DEFAULTS = {"Account": {"nonce": 0, "consumers": 0, "providers": 0, "sufficients": 0, "data": {}},
+            "Proxies": ([], 0), "Announcements": ([], 0), "SubnetOwner": pc.ZERO_ACCOUNT,
+            "SubnetOwnerHotkey": pc.ZERO_ACCOUNT}
+DISCARDED = "Client error: UnknownBlock: State already discarded for 0x" + "ee" * 32
+# The fewest zero bytes the runtime decodes as an empty ``(Vec<_>, Balance)``: no proxy, no announcement (a compact
+# length of zero, then a u64 deposit of zero; read with the runtime of Finney's finalized head, 2026-12-05).
+EMPTY_BYTES = 9
+
+
+class _Undecodable(Exception):
+    """What the runtime's decoder raises for bytes it cannot decode: not a ``ValueError``."""
+
+
+class _Item:
+    """A storage item as the runtime's metadata describes it: its value's type, its modifier, its default."""
+
+    def __init__(self, function, modifier="Default"):
+        self.function = function
+        self.value = {"modifier": modifier}
+        self.value_object = {"default": SimpleNamespace(value_object=b"default:" + function.encode())}
+
+    def get_value_type_string(self):
+        return f"Value<{self.function}>"
+
+
 class _Substrate:
+    """A node read as the SDK reads it. Its storage is read with ``state_getStorage`` and decoded by the
+    runtime's types; ``errors``: the items whose read the node answers with an error, ``unset``: the ones it
+    says are not set. The SDK's ``query``, which decodes an error as the item's default, is never used."""
+
     def __init__(self, *, hashes=None, account=None, owner=COLLECTOR, owner_hotkey=None, blocks=None, events=(),
-                 proxies=([], 0), announcements=([], 0)):
+                 proxies=([], 0), announcements=([], 0), errors=(), unset=(), items=None, optional=()):
         self.hashes, self.proxies, self.asked = ({} if hashes is None else hashes), proxies, []
         self.announcements = announcements
         self.account = {"nonce": 7, "consumers": 0, "providers": 1, "sufficients": 0, "data": {}} \
             if account is None else account
         self.owner, self.owner_hotkey, self.blocks, self.events = owner, owner_hotkey, blocks or {}, events
-        self.queries = []
+        self.errors, self.unset, self.items = set(errors), set(unset), items
+        # The items the runtime keeps as optional: with no default of their own.
+        self.optional = set(optional)
+        self.queries, self.answered = [], []
+        # What the node answers for its finalized head.
+        self.head = "0x" + "ab" * 32
 
     async def get_block_hash(self, number):
         return self.hashes.get(number, f"0x{number:064x}")
 
     async def get_chain_finalised_head(self):
-        return "0xhead"
+        return self.head
 
     async def get_block_number(self, block_hash):
-        return 100
+        # Given no hash, a node answers for its best block.
+        return 102 if block_hash is None else 100
 
     async def query(self, module, storage, params, block_hash=None):
-        self.queries.append((module, storage, block_hash))
-        self.asked.append((storage, list(params)))
+        raise AssertionError(f"{module}.{storage} was read with the SDK's query, which decodes an error as a default")
+
+    def _value(self, storage):
         if storage == "Proxies":
-            return SimpleNamespace(value=self.proxies)
+            return self.proxies
         if storage == "Announcements":
-            return SimpleNamespace(value=self.announcements)
+            return self.announcements
         if storage == "Account":
-            return SimpleNamespace(value=self.account)
+            return self.account
         if storage == "SubnetOwner":
-            return SimpleNamespace(value=self.owner)
+            return self.owner
         if storage == "SubnetOwnerHotkey":
-            return SimpleNamespace(value=self.owner_hotkey or pc.ZERO_ACCOUNT)
+            return self.owner_hotkey or pc.ZERO_ACCOUNT
         raise AssertionError(storage)
+
+    async def init_runtime(self, block_hash=None):
+        items, optional = self.items, self.optional
+
+        def pallet(module):
+            def function(name):
+                modifier = "Optional" if name in optional else "Default"
+                return _Item(name, modifier) if items is None or name in items else None
+            return SimpleNamespace(get_storage_function=function)
+
+        return SimpleNamespace(block_hash=block_hash, metadata=SimpleNamespace(get_metadata_pallet=pallet))
+
+    async def create_storage_key(self, module, function, params, block_hash=None):
+        key = json.dumps([module, function, params])
+        return SimpleNamespace(to_hex=lambda: key)
+
+    async def rpc_request(self, method, params):
+        assert method == "state_getStorage", method
+        (module, storage, args), block_hash = json.loads(params[0]), params[1]
+        self.queries.append((module, storage, block_hash))
+        self.asked.append((storage, list(args)))
+        if storage in self.errors:
+            from async_substrate_interface.errors import SubstrateRequestException
+
+            raise SubstrateRequestException(DISCARDED)
+        if storage in self.unset:
+            return {"jsonrpc": "2.0", "result": None}
+        self.answered.append(self._value(storage))
+        return {"jsonrpc": "2.0", "result": "0x" + (len(self.answered) - 1).to_bytes(4, "big").hex()}
+
+    async def decode_scale(self, type_string, data, runtime=None):
+        assert runtime is not None and type_string.startswith("Value<")
+        if data.startswith(b"default:"):
+            assert type_string == f"Value<{data[8:].decode()}>"
+            return SimpleNamespace(value=DEFAULTS[data[8:].decode()])
+        if type_string in ("Value<Proxies>", "Value<Announcements>") and data == bytes(EMPTY_BYTES):
+            return SimpleNamespace(value=([], 0))
+        if len(data) != 4 or int.from_bytes(data, "big") >= len(self.answered):
+            raise _Undecodable(f"{data!r} does not decode as {type_string}")
+        return SimpleNamespace(value=self.answered[int.from_bytes(data, "big")])
 
     async def get_block(self, block_number=None):
         return self.blocks.get(block_number)
@@ -244,6 +324,8 @@ def test_the_per_extrinsic_weight_limit_is_read_from_the_runtime():
     ("Immediately Dropped", True),
     ("Transaction Already Imported", False),      # in the pool: its fate is the chain's to tell
     ("Transaction is temporarily banned", False),
+    # A rate limit on a submission is the submission's fate, judged as any other: not a read to ask again.
+    ("Historical work rate limit exceeded", False),
 ])
 def test_a_submission_the_pool_refuses_raises_pool_rejected(message, refused):
     from async_substrate_interface.errors import SubstrateRequestException
@@ -411,6 +493,147 @@ def test_announcements_that_do_not_read_as_such_are_refused(stored):
         asyncio.run(_payer_chain(_Substrate(announcements=stored)).payer_announcements(42))
 
 
+# -- a node's error is never read as the storage's default ---------------------------------------------------------
+
+
+READS = {
+    "Account": lambda chain: chain.payer_nonce(42),
+    "Proxies": lambda chain: chain.collector_proxies(42),
+    "Announcements": lambda chain: chain.payer_announcements(42),
+    "SubnetOwner": lambda chain: chain.subnet_owner(42),
+    "SubnetOwnerHotkey": lambda chain: chain.subnet_owner(42),
+}
+
+
+@pytest.mark.parametrize("item", sorted(READS))
+def test_a_storage_read_the_node_answers_with_an_error_is_refused_not_read_as_its_default(item):
+    """A node that pruned a block's state answers its storage reads with an error, which the SDK's ``query``
+    decodes as the item's empty default: no announcement, no proxy. Each read here raises instead."""
+    substrate = _Substrate(errors={item})
+    with pytest.raises(po.ChainReadError) as refused:
+        asyncio.run(READS[item](_payer_chain(substrate)))
+    module = {"Account": "System", "Proxies": "Proxy", "Announcements": "Proxy"}.get(item, "SubtensorModule")
+    assert str(refused.value) == (f"{module}.{item} could not be read at block 42: the node answered an error "
+                                  f"({DISCARDED})")
+    assert substrate.asked[-1][0] == item
+
+
+def test_the_payers_account_read_at_a_block_does_not_vouch_for_its_announcements_read_there():
+    """The account's read succeeds, the announcements' read at the same block fails: the announcements are
+    not taken as none."""
+    substrate = _Substrate(errors={"Announcements"},
+                           announcements=([{"real": COLLECTOR, "call_hash": CALL_HASH, "height": 40}], 1))
+    chain = _payer_chain(substrate)
+    assert asyncio.run(chain.payer_nonce(42)) == 7
+    with pytest.raises(po.ChainReadError, match="Proxy.Announcements could not be read at block 42"):
+        asyncio.run(chain.payer_announcements(42))
+    assert substrate.asked == [("Account", [PAYER]), ("Account", [PAYER]), ("Announcements", [PAYER])]
+
+
+@pytest.mark.parametrize("item, read", [
+    ("Announcements", []),
+    ("Proxies", []),
+    ("SubnetOwnerHotkey", (COLLECTOR, None)),
+    ("Account", po.ChainReadError),
+    ("SubnetOwner", po.ChainReadError),
+])
+def test_an_item_the_node_says_is_not_set_reads_as_its_default(item, read):
+    """Only the node's answer that an item is not set reads as its default; where that default cannot be the
+    chain's (an account that pays, a subnet's owner), it is refused as before."""
+    chain = _payer_chain(_Substrate(unset={item}))
+    if read is po.ChainReadError:
+        with pytest.raises(po.ChainReadError):
+            asyncio.run(READS[item](chain))
+    else:
+        assert asyncio.run(READS[item](chain)) == read
+
+
+@pytest.mark.parametrize("item", ["Announcements", "Proxies"])
+def test_an_unset_item_the_runtime_keeps_as_optional_is_nothing_and_is_refused(item):
+    """An item the runtime keeps as optional has no default of its own: unset, it reads as nothing, never as the
+    empty pair a default decodes to, and the reader refuses nothing as no announcement or no proxy."""
+    substrate = _Substrate(unset={item}, optional={item})
+    with pytest.raises(po.ChainReadError, match=r" read None at block 42: not \("):
+        asyncio.run(READS[item](_payer_chain(substrate)))
+
+
+def test_a_storage_read_is_keyed_and_decoded_by_the_runtime_of_its_block():
+    substrate = _Substrate(announcements=([{"real": COLLECTOR, "call_hash": CALL_HASH, "height": 40}], 1))
+    assert asyncio.run(_payer_chain(substrate).payer_announcements(42)) == [
+        {"real": COLLECTOR, "call_hash": CALL_HASH, "height": 40}]
+    assert substrate.queries == [("System", "Account", f"0x{42:064x}"), ("Proxy", "Announcements", f"0x{42:064x}")]
+    # A runtime with no such item, an answer with no result, bytes that are not hex: refused.
+    with pytest.raises(po.ChainReadError, match="has no storage Proxy.Announcements"):
+        asyncio.run(_payer_chain(_Substrate(items={"Account"})).payer_announcements(42))
+
+    class Odd(_Substrate):
+        def __init__(self, answer):
+            super().__init__()
+            self.answer = answer
+
+        async def rpc_request(self, method, params):
+            if json.loads(params[0])[1] == "Account":
+                return await super().rpc_request(method, params)
+            return self.answer
+
+    for answer in ({"jsonrpc": "2.0"}, {"error": {"message": "no"}, "result": None}, None, "0x00",
+                   {"result": "0xzz"}):
+        with pytest.raises(po.ChainReadError):
+            asyncio.run(_payer_chain(Odd(answer)).payer_announcements(42))
+
+
+class _Answering(_Substrate):
+    """A node that answers ``answer`` for one item and reads every other as it is stored."""
+
+    def __init__(self, item, answer, **kwargs):
+        super().__init__(**kwargs)
+        self.item, self.answer = item, answer
+
+    async def rpc_request(self, method, params):
+        if json.loads(params[0])[1] == self.item:
+            self.queries.append(tuple(json.loads(params[0])[:2]) + (params[1],))
+            return self.answer
+        return await super().rpc_request(method, params)
+
+
+@pytest.mark.parametrize("item", sorted(READS))
+def test_a_stored_value_that_is_not_null_or_hex_is_refused(item):
+    """A value is an explicit null or a string of hex with its ``0x`` and whole bytes. Anything else is refused: turned
+    into bytes, a list of nine zeros, the number 9 or twenty zeros without their prefix read as an empty
+    ``(Vec, Balance)``: no announcement standing, no proxy."""
+    for value in ([0] * EMPTY_BYTES, [], EMPTY_BYTES, 0, True, {}, "", "0" * (2 * EMPTY_BYTES + 2), "0x000", "0xzz",
+                  "0x 00", " 0x00", "0X00"):
+        chain = _payer_chain(_Answering(item, {"jsonrpc": "2.0", "id": 1, "result": value}))
+        with pytest.raises(po.ChainReadError, match=rf"^\w+\.{item} could not be read at block 42: the node answered "
+                                                     rf"{re.escape(repr(value))} as its value, not null or hex$"):
+            asyncio.run(READS[item](chain))
+    # Hex the runtime does not decode: its decoder's own error is not a ValueError, and is still refused.
+    chain = _payer_chain(_Answering(item, {"jsonrpc": "2.0", "id": 1, "result": "0xffffffff"}))
+    with pytest.raises(po.ChainReadError, match=rf"^\w+\.{item} at block 42 does not decode as Value<{item}>$"):
+        asyncio.run(READS[item](chain))
+
+
+@pytest.mark.parametrize("item", ["Announcements", "Proxies"])
+def test_a_stored_value_reads_as_the_runtime_decodes_its_bytes(item):
+    """Prefixed hex is decoded as it is: the empty ``(Vec, Balance)`` the runtime reads from nine zero bytes."""
+    chain = _payer_chain(_Answering(item, {"jsonrpc": "2.0", "id": 1, "result": "0x" + "00" * EMPTY_BYTES}))
+    assert asyncio.run(READS[item](chain)) == []
+
+
+@pytest.mark.parametrize("head", [None, "", "0x", "0x12", "0x" + "zz" * 32, "ab" * 32, "0x" + "ab" * 33, 5,
+                                  b"\xab" * 32], ids=lambda head: repr(head)[:12])
+def test_the_finalized_block_is_read_only_from_a_block_hash(head):
+    """Given no hash, a node answers for its best block, which may not be finalized: anything but a block hash for
+    the finalized head is refused, and no block number is read for it."""
+    substrate = _Substrate()
+    chain = _payer_chain(substrate)
+    assert asyncio.run(chain.finalized_block()) == 100
+    substrate.head = head
+    with pytest.raises(po.ChainReadError, match=rf"^the node gave no finalized head: it answered "
+                                                 rf"{re.escape(repr(head))}$"):
+        asyncio.run(chain.finalized_block())
+
+
 def test_a_hash_is_read_from_each_decoded_shape_or_not_at_all():
     raw = bytes(range(32))
     for shape in (raw, bytearray(raw), "0x" + raw.hex(), raw.hex().upper(), tuple(raw), [list(raw)],
@@ -418,6 +641,46 @@ def test_a_hash_is_read_from_each_decoded_shape_or_not_at_all():
         assert pc.hash_hex(shape) == "0x" + raw.hex()
     for shape in (None, 5, "0x12", raw[:31], tuple(raw[:31]), (256,) * 32, (True,) * 32, "zz" * 32):
         assert pc.hash_hex(shape) is None
+
+
+def test_the_proxy_signer_composes_an_announcement_ahead_and_signs_that_one_without_asking_the_node_again():
+    asked = []
+
+    class Subtensor:
+        def __init__(self):
+            self.substrate = self
+
+        async def compose_call(self, module, function, params):
+            asked.append((module, function, params))
+            return (function, params["call_hash"], len(asked))
+
+        async def create_signed_extrinsic(self, *, call, keypair, era, nonce):
+            asked.append(("signed", call))
+            return SimpleNamespace(extrinsic_hash=bytes.fromhex("ef"))
+
+    wallet = SimpleNamespace(coldkeypub=SimpleNamespace(ss58_address=PAYER), coldkey="the payer's key")
+    signer = pc.ProxySigner(Subtensor(), wallet, netuid=81, collector_coldkey=COLLECTOR,
+                            collector_hotkey=COLLECTOR_HOT)
+    era = {"nonce": 4, "era_block": 1000, "era_period": 64}
+    one, other = "0xAB" + "cd" * 31, "0x" + "ef" * 32
+    # Composed ahead: the node is asked then, and nothing is signed.
+    assert asyncio.run(signer.prepare_announcement(one)) is None
+    assert asked == [("Proxy", "announce", {"real": COLLECTOR, "call_hash": one})]
+    # Signed: that very call, and the node is asked nothing more. The hash is matched whatever its case.
+    asyncio.run(signer.sign_announcement(one.lower(), **era))
+    assert asked[1:] == [("signed", ("announce", one, 1))]
+    # It is spent: a second signature of the same hash composes anew.
+    del asked[:]
+    asyncio.run(signer.sign_announcement(one, **era))
+    assert asked == [("Proxy", "announce", {"real": COLLECTOR, "call_hash": one}), ("signed", ("announce", one, 1))]
+    # A call composed for one hash is not signed for another, and waits for its own.
+    del asked[:]
+    asyncio.run(signer.prepare_announcement(one))
+    asyncio.run(signer.sign_announcement(other, **era))
+    asyncio.run(signer.sign_announcement(one, **era))
+    assert asked == [("Proxy", "announce", {"real": COLLECTOR, "call_hash": one}),
+                     ("Proxy", "announce", {"real": COLLECTOR, "call_hash": other}),
+                     ("signed", ("announce", other, 2)), ("signed", ("announce", one, 1))]
 
 
 def test_the_proxy_signer_announces_a_batch_by_its_hash_then_executes_or_removes_it():
@@ -554,3 +817,413 @@ def test_an_extrinsics_signer_and_call_are_read_from_its_block_or_refused():
         asyncio.run(chain.extrinsic_origin("0x03", 11))       # unsigned: nobody's burn
     with pytest.raises(po.ChainReadError):
         asyncio.run(chain.extrinsic_origin("0x02", 13))       # a block that cannot be fetched
+
+
+def _encoded(raw, *, call=("Proxy", "proxy_announced"), signer=PAYER, digest=None, args=None):
+    """An extrinsic as a decoded block holds it: its bytes, their hash, who signed it and its outermost call."""
+    value = {"call": {"call_module": call[0], "call_function": call[1]}} if call else {}
+    if args is not None:
+        value["call"]["call_args"] = [{"name": name, "value": held} for name, held in args.items()]
+    if signer:
+        value["address"] = signer
+    return SimpleNamespace(data=SimpleNamespace(data=bytearray(raw)), value=value,
+                           extrinsic_hash=hashlib.blake2b(raw, digest_size=32).digest() if digest is None else digest)
+
+
+def test_the_extrinsics_of_a_block_that_hold_given_bytes_are_read_with_their_events_and_no_fee(monkeypatch):
+    import async_substrate_interface.async_substrate as asi
+
+    built = []
+
+    class Receipt:
+        def __init__(self, substrate, **kwargs):
+            built.append(kwargs)
+
+        @property
+        async def triggered_events(self):
+            return [{"event": {"module_id": "Proxy", "event_id": "ProxyExecuted", "attributes": {"result": {"Ok": ()}}}},
+                    {"event": {"module_id": "System", "event_id": "ExtrinsicSuccess", "attributes": {}}}]
+
+        @property
+        async def total_fee_amount(self):
+            raise AssertionError("another account's fee is not this journal's to read")
+
+        @property
+        async def error_message(self):
+            raise AssertionError("it succeeded")
+
+    monkeypatch.setattr(asi, "AsyncExtrinsicReceipt", Receipt)
+    call = bytes(range(40, 90))
+    inherent = _encoded(b"\x0b\x01", call=("Timestamp", "set"), signer=None)
+    theirs = _encoded(b"\x84 signature and extra " + call,
+                      args={"delegate": {"Id": PAYER}, "real": COLLECTOR, "force_proxy_type": "Transfer",
+                            "call": {"call_module": "Utility", "call_function": "batch_all"}})
+    remark = _encoded(b"\x84 a remark that quotes " + call + b" in passing", call=("System", "remark"), signer=COLLECTOR)
+    other = _encoded(b"\x84 something else entirely", call=("Balances", "transfer_keep_alive"))
+    block = {"extrinsics": [inherent, theirs, remark, other], "header": {"hash": "0x10"}}
+    chain = _chain(_Substrate(blocks={10: block}))
+    found = asyncio.run(chain.extrinsics_holding(10, ["0x" + call.hex(), "ab" * 32]))
+    assert [(x["index"], x["call"], x["signer"]) for x in found] == [
+        (1, "Proxy.proxy_announced", PAYER), (2, "System.remark", COLLECTOR)]
+    first = found[0]
+    # The accounts the outermost call names, decoded; a call that names none has none.
+    assert (first["delegate"], first["real"]) == (PAYER, COLLECTOR)
+    assert (found[1]["delegate"], found[1]["real"]) == (None, None)
+    assert first["bytes"] == "0x" + bytes(theirs.data.data).hex() and bytes.fromhex(first["bytes"][2:]).endswith(call)
+    assert first["extrinsic_hash"] == "0x" + hashlib.blake2b(bytes(theirs.data.data), digest_size=32).hexdigest()
+    inclusion = first["inclusion"]
+    assert (inclusion.block_number, inclusion.block_hash, inclusion.success, inclusion.fee_rao) == (10, "0x10", True,
+                                                                                                    None)
+    assert po.proxy_results(inclusion.events) == [(True, {"Ok": ()})]
+    # Events are read only of the extrinsics that hold the bytes, each at its own index in the block.
+    assert [(kwargs["extrinsic_idx"], kwargs["block_hash"], kwargs["block_number"]) for kwargs in built] == [
+        (1, "0x10", 10), (2, "0x10", 10)]
+    # A hash is looked for the same way; what no extrinsic holds finds none.
+    assert asyncio.run(chain.extrinsics_holding(10, ["0x" + "ab" * 32])) == []
+
+
+def test_a_block_whose_extrinsics_cannot_be_trusted_is_refused_not_searched(monkeypatch):
+    import async_substrate_interface.async_substrate as asi
+
+    class Receipt:
+        def __init__(self, substrate, **kwargs):
+            pass
+
+        @property
+        async def triggered_events(self):
+            return []
+
+    monkeypatch.setattr(asi, "AsyncExtrinsicReceipt", Receipt)
+    needle = b"the announced call"
+
+    def search(extrinsics, needles=("0x" + needle.hex(),), block=10):
+        chain = _chain(_Substrate(blocks={10: {"extrinsics": extrinsics, "header": {"hash": "0x10"}}}))
+        return asyncio.run(chain.extrinsics_holding(block, needles))
+
+    with pytest.raises(po.ChainReadError, match="could not be fetched"):
+        search([], block=11)
+    # Bytes that are not the ones the extrinsic's hash is of, even on an extrinsic that does not hold the needle.
+    with pytest.raises(po.ChainReadError, match="does not read as the bytes its hash is of"):
+        search([_encoded(b"\x84 something else", digest=b"\x00" * 32)])
+    with pytest.raises(po.ChainReadError, match="does not read as the bytes its hash is of"):
+        search([SimpleNamespace(extrinsic_hash=b"\x01" * 32, value={})])
+    # One that holds the needle and whose call cannot be read.
+    with pytest.raises(po.ChainReadError, match="has no call that can be read"):
+        search([_encoded(b"\x84 " + needle, call=None)])
+    for needles in ((), ("0x",), ("not hex",)):
+        with pytest.raises(po.ChainReadError):
+            search([], needles=needles)
+    # An extrinsic that holds it and whose events say nothing: found, its outcome unreadable.
+    (found,) = search([_encoded(b"\x84 " + needle)])
+    assert found["inclusion"].success is None and found["inclusion"].events == ()
+
+
+# -- a block read whole, as a settlement scans it ----------------------------------------------------------------------
+
+
+class _Node(_Substrate):
+    """A node that answers ``chain_getBlock`` and the events of a block."""
+
+    def __init__(self, *, body, events, **kwargs):
+        super().__init__(**kwargs)
+        self.body, self.block_events, self.requests = body, events, []
+
+    async def rpc_request(self, method, params):
+        if method == "state_getStorage":
+            return await super().rpc_request(method, params)
+        self.requests.append((method, list(params)))
+        return self.body
+
+    async def get_events(self, block_hash=None):
+        self.requests.append(("events", block_hash))
+        return self.block_events
+
+
+def _kept(*extrinsics, number="0xa", parent=f"0x{9:064x}"):
+    """A block as ``chain_getBlock`` answers it: its header, and its extrinsics in hex."""
+    return {"result": {"block": {"header": {"number": number, "parentHash": parent},
+                                 "extrinsics": ["0x" + raw.hex() for raw in extrinsics]}}}
+
+
+_TIME, _THEIRS = b"\x0b\x01 the time", b"\x84 signed, then the call"
+_SET = {"phase": "ApplyExtrinsic", "extrinsic_idx": 0,
+        "event": {"module_id": "System", "event_id": "ExtrinsicSuccess", "attributes": {}}}
+_MOVED = {"phase": "ApplyExtrinsic", "extrinsic_idx": 1, "module_id": "SubtensorModule",
+          "event_id": "StakeTransferred", "attributes": (COLLECTOR, PAYER, COLLECTOR_HOT, 81, 81, 5)}
+_BLOCKWIDE = {"phase": "Initialization", "extrinsic_idx": None, "module_id": "SubtensorModule",
+              "event_id": "EpochRan", "attributes": {"netuid": 81}}
+
+
+def test_a_block_is_read_whole_with_the_hash_and_bytes_of_each_extrinsic_and_every_event():
+    node = _Node(body=_kept(_TIME, _THEIRS), events=[_BLOCKWIDE, _SET, _MOVED])
+    read = asyncio.run(_chain(node).block_read(10))
+    # Each extrinsic as the node keeps it: its bytes, and the hash they have. Nothing is decoded.
+    assert read["extrinsics"] == [
+        {"extrinsic_hash": "0x" + hashlib.blake2b(raw, digest_size=32).hexdigest(), "bytes": "0x" + raw.hex()}
+        for raw in (_TIME, _THEIRS)]
+    # Every event, with the extrinsic it belongs to, None for one that belongs to none.
+    assert read["events"] == [
+        {"index": None, "module": "SubtensorModule", "event": "EpochRan", "attributes": {"netuid": 81}},
+        {"index": 0, "module": "System", "event": "ExtrinsicSuccess", "attributes": {}},
+        {"index": 1, "module": "SubtensorModule", "event": "StakeTransferred",
+         "attributes": [COLLECTOR, PAYER, COLLECTOR_HOT, 81, 81, 5]}]
+    # Both are asked at the block's hash, which the read names, with the hash of its parent.
+    block_hash = f"0x{10:064x}"
+    assert sorted(node.requests, key=str) == sorted([("chain_getBlock", [block_hash]), ("events", block_hash)], key=str)
+    assert (read["hash"], read["parent_hash"]) == (block_hash, f"0x{9:064x}")
+
+
+def test_a_block_read_names_its_hash_and_its_parents_in_lower_case_hex():
+    node = _Node(body=_kept(_TIME, parent=tuple(range(32))), events=[_SET], hashes={10: "0x" + "AB" * 32})
+    read = asyncio.run(_chain(node).block_read(10))
+    assert (read["hash"], read["parent_hash"]) == ("0x" + "ab" * 32, "0x" + bytes(range(32)).hex())
+    assert asyncio.run(_chain(node).block_hash(10)) == "0x" + "ab" * 32
+
+
+@pytest.mark.parametrize("given", ["0x10", "0x" + "zz" * 32, "0x" + "ab" * 33])
+def test_a_block_whose_hash_is_not_one_is_not_read(given):
+    node = _Node(body=_kept(_TIME), events=[_SET], hashes={10: given})
+    with pytest.raises(po.ChainReadError, match=f"the node's hash for block 10 is not one: {re.escape(repr(given))}"):
+        asyncio.run(_chain(node).block_read(10))
+    assert node.requests == []
+    with pytest.raises(po.ChainReadError, match="the node's hash for block 10 is not one"):
+        asyncio.run(_chain(node).block_hash(10))
+
+
+@pytest.mark.parametrize(("body", "events", "why"), [
+    (None, [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": None}, [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": None}}, [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": {"extrinsics": ["0x0401"]}}}, [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(_TIME, number="0xb"), [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(_TIME, number="ten"), [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(), [_SET], "block 10 could not be read as the node keeps it"),
+    (_kept(_TIME, b""), [_SET], "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": {"header": {"number": "0xa"}, "extrinsics": ["0x04zz"]}}}, [_SET],
+     "block 10 could not be read as the node keeps it"),
+    ({"result": {"block": {"header": {"number": "0xa"}, "extrinsics": "0x0401"}}}, [_SET],
+     "block 10 could not be read as the node keeps it"),
+    # A node that has dropped a block's state answers with no events.
+    (_kept(_TIME), [], "the events of block 10 could not be read"),
+    (_kept(_TIME), None, "the events of block 10 could not be read"),
+    (_kept(_TIME), ["an event"], "an event of block 10 reads 'an event'"),
+    (_kept(_TIME), [{**_SET, "extrinsic_idx": 1}], "an event of block 10 belongs to extrinsic 1, which the block "
+                                                   "does not hold"),
+    (_kept(_TIME), [{**_SET, "extrinsic_idx": -1}], "belongs to extrinsic -1"),
+    (_kept(_TIME, _THEIRS), [{**_SET, "extrinsic_idx": True}], "belongs to extrinsic True"),
+    (_kept(_TIME), [{**_SET, "extrinsic_idx": "0"}], "belongs to extrinsic '0'"),
+    # A header that names no parent the scan can link the block to.
+    (_kept(_TIME, parent=None), [_SET], "block 10's header names no parent hash that can be read"),
+    (_kept(_TIME, parent="0x12"), [_SET], "block 10's header names no parent hash that can be read"),
+])
+def test_a_block_that_does_not_read_whole_is_refused_not_scanned(body, events, why):
+    with pytest.raises(po.ChainReadError) as refused:
+        asyncio.run(_chain(_Node(body=body, events=events)).block_read(10))
+    assert why in str(refused.value)
+
+
+@pytest.mark.parametrize("where", ["hash", "body", "events", "storage"])
+def test_a_read_the_node_refuses_for_its_rate_limit_is_chain_rate_limited(where):
+    from async_substrate_interface.errors import SubstrateRequestException
+
+    limited = SubstrateRequestException("Historical work rate limit exceeded")
+
+    class Limited(_Node):
+        async def get_block_hash(self, number):
+            if where == "hash":
+                raise limited
+            return await super().get_block_hash(number)
+
+        async def rpc_request(self, method, params):
+            if (where, method) in (("body", "chain_getBlock"), ("storage", "state_getStorage")):
+                raise limited
+            return await super().rpc_request(method, params)
+
+        async def get_events(self, block_hash=None):
+            if where == "events":
+                raise limited
+            return await super().get_events(block_hash)
+
+    chain = _chain(Limited(body=_kept(_TIME), events=[_SET]))
+    read = chain.payer_announcements(42) if where == "storage" else chain.block_read(10)
+    with pytest.raises(po.ChainRateLimited, match="the node refused the read for its rate limit: Historical work "
+                                                  "rate limit exceeded") as refused:
+        asyncio.run(read)
+    assert refused.value.__cause__ is limited and isinstance(refused.value, po.ChainReadError)
+
+
+def test_a_node_error_that_is_not_its_rate_limit_is_not_a_read_to_wait_out():
+    from async_substrate_interface.errors import SubstrateRequestException
+
+    other = SubstrateRequestException("Client error: Execution failed: Other: Exhausted resources")
+
+    class Failing(_Node):
+        async def rpc_request(self, method, params):
+            if method == "chain_getBlock":
+                raise other
+            return await super().rpc_request(method, params)
+
+    with pytest.raises(SubstrateRequestException) as raised:
+        asyncio.run(_chain(Failing(body=_kept(_TIME), events=[_SET])).block_read(10))
+    assert raised.value is other and not isinstance(raised.value, po.ChainRateLimited)
+
+
+def test_a_block_the_node_has_no_hash_for_is_not_read_whole():
+    node = _Node(body=_kept(_TIME), events=[_SET], hashes={10: None})
+    with pytest.raises(po.ChainReadError, match="the node has no hash for block 10"):
+        asyncio.run(_chain(node).block_read(10))
+    assert node.requests == []
+
+
+# -- the proxy calls of an extrinsic, as the scan attributes an execution ------------------------------------------------
+
+
+def _call(module, function, **args):
+    return {"call_module": module, "call_function": function,
+            "call_args": [{"name": name, "value": value} for name, value in args.items()]}
+
+
+def _scale(value):
+    """What the fake runtime encodes a call to."""
+    return b"call:" + json.dumps(value, sort_keys=True, default=str).encode()
+
+
+def _plain(value):
+    if isinstance(value, dict) and "call_module" in value:
+        return {"call_module": value["call_module"], "call_function": value["call_function"],
+                "call_args": {a["name"]: _plain(a["value"]) for a in value["call_args"]}}
+    return [_plain(item) for item in value] if isinstance(value, list) else value
+
+
+def _bytes_of(call):
+    return _scale(_plain(call))
+
+
+def _decoded(call):
+    """A call as the decoder gives it: with its index, a hash of its own, and each argument's type."""
+    if isinstance(call, list):
+        return [_decoded(item) for item in call]
+    if not isinstance(call, dict) or "call_module" not in call:
+        return call
+    return {**call, "call_index": "0x1000", "call_hash": "0x" + "ee" * 32,
+            "call_args": [{**a, "type": "RuntimeCall", "value": _decoded(a["value"])} for a in call["call_args"]]}
+
+
+def _call_hash(call):
+    return "0x" + hashlib.blake2b(_bytes_of(call), digest_size=32).hexdigest()
+
+
+class _Decoding(_Substrate):
+    """A node whose runtime encodes a decoded call back to its bytes; one of the pallet ``Unknown`` or
+    ``Unencodable`` it cannot."""
+
+    async def init_runtime(self, block_hash=None):
+        runtime = await super().init_runtime(block_hash)
+
+        def scale(name, metadata=None):
+            assert name == "Call" and metadata is runtime.metadata
+
+            def encode(value):
+                if value["call_module"] == "Unknown":
+                    raise ValueError("no such call in this runtime")
+                if value["call_module"] == "Unencodable":
+                    raise NotImplementedError("the encoder does not take this call")
+                if "call_index" in json.dumps(value) or not isinstance(value["call_args"], dict):
+                    raise NotImplementedError("the encoder takes a call as module, function and arguments by name")
+                return SimpleNamespace(data=_scale(value))
+            return SimpleNamespace(encode=encode)
+
+        runtime.runtime_config = SimpleNamespace(create_scale_object=scale)
+        return runtime
+
+
+INNER = _call("SubtensorModule", "transfer_stake", destination_coldkey=PAYER, hotkey=COLLECTOR_HOT, origin_netuid=81,
+              destination_netuid=81, alpha_amount=5)
+OTHER_INNER = _call("Balances", "transfer_keep_alive", dest=PAYER, value=7)
+
+
+def _proxy_calls(call, *, raw=None, signer=PAYER, index=0, digest=None):
+    raw = b"\x84 signed " + (raw if raw is not None else _bytes_of(INNER))
+    extrinsic = SimpleNamespace(data=SimpleNamespace(data=bytearray(raw)), value={"address": signer, "call": call},
+                                extrinsic_hash=hashlib.blake2b(raw, digest_size=32).digest() if digest is None
+                                else digest)
+    chain = _chain(_Decoding(blocks={10: {"extrinsics": [extrinsic], "header": {"hash": "0x10"}}}))
+    return asyncio.run(chain.proxy_calls(10, index))
+
+
+def test_a_proxy_call_is_attributed_to_the_account_it_runs_for_with_the_hash_of_the_call_it_runs():
+    assert _proxy_calls(_call("Proxy", "proxy", real={"Id": COLLECTOR_PUBLIC}, force_proxy_type=None, call=INNER)) == [
+        {"call": "Proxy.proxy", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)}]
+    # An announced call names its delegate; whoever signs it.
+    assert _proxy_calls(_call("Proxy", "proxy_announced", delegate=PAYER, real=COLLECTOR, force_proxy_type=None,
+                              call=INNER), signer="5Stranger") == [
+        {"call": "Proxy.proxy_announced", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)}]
+    # One whose delegate does not read names none: its signer is not its delegate.
+    assert _proxy_calls(_call("Proxy", "proxy_announced", delegate=7, real=COLLECTOR, force_proxy_type=None,
+                              call=INNER), signer="5Stranger") == [
+        {"call": "Proxy.proxy_announced", "real": COLLECTOR, "delegate": None, "call_hash": _call_hash(INNER)}]
+
+
+def test_nested_proxy_calls_are_told_inner_first_and_a_batchs_in_its_order():
+    middle = _call("Proxy", "proxy", real=COLLECTOR, force_proxy_type=None, call=INNER)
+    nested = _call("Proxy", "proxy", real=PAYER, force_proxy_type=None, call=middle)
+    # The runtime's bytes of a call hold those of the call it nests.
+    assert _proxy_calls(nested, raw=_bytes_of(middle) + _bytes_of(INNER), signer="5Stranger") == [
+        {"call": "Proxy.proxy", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)},
+        {"call": "Proxy.proxy", "real": PAYER, "delegate": "5Stranger", "call_hash": _call_hash(middle)}]
+    second = _call("Proxy", "proxy", real=PAYER, force_proxy_type=None, call=OTHER_INNER)
+    for batch in ("batch", "batch_all", "force_batch"):
+        calls = [_call("Proxy", "proxy", real=COLLECTOR, force_proxy_type=None, call=INNER), OTHER_INNER, second]
+        assert _proxy_calls(_call("Utility", batch, calls=calls), raw=_bytes_of(INNER) + _bytes_of(OTHER_INNER)) == [
+            {"call": "Proxy.proxy", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)},
+            {"call": "Proxy.proxy", "real": PAYER, "delegate": PAYER, "call_hash": _call_hash(OTHER_INNER)}]
+    # A call that nests none runs no proxy call.
+    assert _proxy_calls(OTHER_INNER) == []
+
+
+def test_a_nested_call_is_hashed_from_its_own_bytes_not_from_the_hash_the_decoder_gives_it():
+    """The decoder gives each call it decodes an index, a hash and its arguments' types; the encoder takes none of
+    them, at any depth, and the hash the decoder gives a nested call is not its own when anything follows it."""
+    first = _call("Proxy", "proxy", real=COLLECTOR, force_proxy_type="Staking", call=INNER)
+    second = _call("Proxy", "proxy", real=PAYER, force_proxy_type="Staking", call=OTHER_INNER)
+    outer = _call("Proxy", "proxy", real=PAYER, force_proxy_type="Any",
+                  call=_call("Utility", "force_batch", calls=[first, second]))
+    raw = b"".join(_bytes_of(c) for c in (outer, first, INNER, second, OTHER_INNER,
+                                           _call("Utility", "force_batch", calls=[first, second])))
+    assert _proxy_calls(_decoded(outer), raw=raw, signer="5Stranger") == [
+        {"call": "Proxy.proxy", "real": COLLECTOR, "delegate": PAYER, "call_hash": _call_hash(INNER)},
+        {"call": "Proxy.proxy", "real": PAYER, "delegate": PAYER, "call_hash": _call_hash(OTHER_INNER)},
+        {"call": "Proxy.proxy", "real": PAYER, "delegate": "5Stranger",
+         "call_hash": _call_hash(_call("Utility", "force_batch", calls=[first, second]))}]
+
+
+@pytest.mark.parametrize("call, raw", [
+    # A call of another pallet that runs a call for an account: its origin cannot be followed.
+    (_call("Utility", "as_derivative", index=0, call=_call("Proxy", "proxy", real=COLLECTOR, call=INNER)), None),
+    (_call("Multisig", "as_multi_threshold_1", other_signatories=[], call=INNER), None),
+    (_call("Utility", "batch", calls=[_call("Sudo", "sudo", call=INNER)]), None),
+    # A proxy call whose account is not one, or whose call is not one.
+    (_call("Proxy", "proxy", real=5, call=INNER), None),
+    (_call("Proxy", "proxy", real=COLLECTOR, call="0x1234"), None),
+    (_call("Proxy", "proxy", call=INNER), None),
+    # A call the runtime does not encode back, or whose bytes the extrinsic does not hold.
+    (_call("Proxy", "proxy", real=COLLECTOR, call=_call("Unknown", "call")), None),
+    (_call("Proxy", "proxy", real=COLLECTOR, call=_call("Unencodable", "call")), None),
+    (_call("Proxy", "proxy", real=COLLECTOR, call=INNER), b"other bytes"),
+    (_call("Utility", "batch", calls="not a list"), None),
+    # A batch one of whose calls the decoder left as bytes: what it runs cannot be read.
+    (_call("Utility", "batch_all", calls=[_call("Proxy", "proxy", real=COLLECTOR, call=INNER), "0x0700"]), None),
+    # A call of another pallet that runs a list of calls.
+    (_call("Scheduler", "schedule_batch", when=10, calls=[_call("Proxy", "proxy", real=COLLECTOR, call=INNER)]), None),
+], ids=["as_derivative", "multisig", "sudo in a batch", "real not an account", "call not a call", "no real",
+        "not encoded back", "the encoder's own refusal", "not in the bytes", "calls not a list", "a call in a batch not decoded",
+        "a list of calls in another pallet"])
+def test_an_extrinsic_whose_proxy_calls_cannot_be_attributed_reads_as_none(call, raw):
+    assert _proxy_calls(call, raw=raw) is None
+
+
+def test_an_extrinsic_that_is_not_the_one_its_hash_names_is_refused_and_one_out_of_the_block_is_none():
+    with pytest.raises(po.ChainReadError, match="extrinsic 0 of block 10 does not read as the bytes its hash is of"):
+        _proxy_calls(_call("Proxy", "proxy", real=COLLECTOR, call=INNER), digest=b"\x00" * 32)
+    assert _proxy_calls(_call("Proxy", "proxy", real=COLLECTOR, call=INNER), index=1) is None
+    assert _proxy_calls(_call("Proxy", "proxy", real=COLLECTOR, call=INNER), index=-1) is None

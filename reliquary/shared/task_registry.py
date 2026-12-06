@@ -86,6 +86,14 @@ RL_START_POOL_PARAM = "rl_start_pool"
 # (``reliquary.ledger.payout``) pays their settled obligations from the
 # collector's stake at J+2. Only a task settled by period can be paid by the
 # collector: the payer pays period archives.
+#
+# What such an order pays under is named when it is declared and no write changes it after
+# (``order_terms``, ``require_order_terms_unchanged``): its price ceiling as converted (the pool
+# share one token may pay, the alpha it came from, the miner alpha per period used, when), its
+# input price, the USD prices kept beside them, and how it is priced. The payer values an archive
+# at the rate of the ceiling its price was set with, and reads that ceiling in the registry: with
+# one set of terms per order, the registry read on any later day holds the terms of the day the
+# work was done. Another price, mode or rate is another order. The cap stays the operator's.
 PAYOUT_RAIL_PARAM = "payout_rail"
 PAYOUT_RAIL_FROM_PARAM = "payout_rail_from"
 PAYOUT_RAIL_NATIVE = "native"
@@ -374,6 +382,56 @@ def require_payout_rail_unchanged(before: Mapping[str, TaskEntry], after: Mappin
             if old.params.get(key) != new.params.get(key):
                 raise RegistryError(f"task {task_id!r}: {key} cannot change once the task exists "
                                     f"({old.params.get(key)!r} -> {new.params.get(key)!r})")
+
+
+def order_terms(params) -> dict:
+    """What an order pays under, as the registry holds it: each of its price ceiling's values
+    (``MAX_PRICE_PARAMS``), its input price, the USD prices and rates kept to audit them, and how
+    it is priced (``corpus.token_auction``: the mode, the auction's and the contract's own
+    parameters). Only the names the params hold."""
+    from reliquary.corpus.token_auction import AUCTION_PARAMS, CONTRACT_PARAMS
+
+    if not isinstance(params, Mapping):
+        return {}
+    names = (*MAX_PRICE_PARAMS, *MAX_PRICE_INPUT_PARAMS, *MAX_PRICE_USD_PARAMS, *AUCTION_PARAMS, *CONTRACT_PARAMS)
+    return {name: params[name] for name in names if name in params}
+
+
+def require_order_terms_unchanged(before: Mapping[str, TaskEntry], after: Mapping[str, TaskEntry]) -> None:
+    """Refuse a registry write that changes what an order on the collector rail pays under
+    (``order_terms``): the payer values each archive at the rate of the ceiling its price was set
+    with, read in the registry when it pays, days after the work. A ceiling replaced in between
+    would leave that work with no rate, or with another's.
+
+    The values are compared as the registry holds them, each one: the same alpha per million
+    tokens converted again at another emission, or at the same one on another day, is another
+    ceiling. A term added or removed is a change too. The cap is not a term: it bounds what the
+    periods still to be worked may pay."""
+    for task_id, old in before.items():
+        new = after.get(task_id)
+        if new is None or payout_rail(old.params) != PAYOUT_RAIL_COLLECTOR:
+            continue
+        was, now = order_terms(old.params), order_terms(new.params)
+        changed = sorted(name for name in was.keys() | now.keys()
+                         if name not in was or name not in now or was[name] != now[name])
+        if changed:
+            raise RegistryError(
+                f"task {task_id!r} is paid by the collector: what it pays under ({', '.join(changed)}) cannot "
+                f"change once it is declared. The payer values its past work at the rate of the ceiling in "
+                f"the registry. Declare another order for another price, mode or rate; the cap can change.")
+
+
+def require_collector_order_names_its_price(entry: TaskEntry) -> None:
+    """Refuse to declare an order on the collector rail with no price ceiling: the payer pays at
+    the rate frozen with it, and no write adds one after (``require_order_terms_unchanged``), so
+    the order's work would never be paid. A precondition of the declaration, not an invariant of
+    the object: a registry that already holds such an order still reads."""
+    if payout_rail(entry.params) != PAYOUT_RAIL_COLLECTOR or all(f in entry.params for f in MAX_PRICE_PARAMS):
+        return
+    raise RegistryError(
+        f"refusing to declare {entry.task_id!r} on the collector rail with no price ceiling: the payer pays "
+        f"at the rate frozen with the ceiling, and none can be added once the order exists. Declare the "
+        f"order with its ceiling.")
 
 
 def require_fleet_knows_payout_rail(entry: TaskEntry, *, acknowledged: bool) -> None:
@@ -700,6 +758,8 @@ def set_cap(
     sets a period task's price ceiling, None removes it, omitted keeps it.
     ``pricing`` (``corpus.token_auction``: ``{"pricing": "auction" | "contract", ...}``) prices it by auction or contract, None removes the
     auction, omitted keeps it. A serving validator reads it when it wires the job.
+    Neither changes anything on an order paid by the collector (``require_order_terms_unchanged``):
+    its cap alone can change.
 
     The contract and its digest stay as they are: a cap is what the task may
     pay, not how it generates. A corpus task's price follows its cap unless a
@@ -772,6 +832,7 @@ def set_cap(
         if pricing is not None:
             params.update({f: pricing[f] for f in (*AUCTION_PARAMS, *CONTRACT_PARAMS) if f in pricing})
     updated = {**entries, task_id: replace(entry, params=params)}
+    require_order_terms_unchanged(entries, updated)
     validate_registry(updated)
     return updated
 

@@ -33,10 +33,10 @@ Each tempo every validator builds the same weights from the settled periods: wha
 
 ## What it pays
 
-Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. The weights give such an order no share; the collector pays it instead:
+Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. It names its price ceiling then, and never changes that either: the price per token, how the order is priced, and the miner emission the price was converted at stay those of its declaration. Another price is another order. Its cap can change. The weights give such an order no share; the collector pays it instead:
 
-- to each hotkey, what its verified work earned in each settled period, at the rate frozen when the order was priced;
-- fixed two UTC days after the work, at the pass of 12:00 UTC, and announced on chain; the transfer, one `transfer_stake` per coldkey, lands at the pass of the next day, once the payer's delay has passed;
+- to each hotkey, what its verified work earned in each settled period, at the rate frozen when the order was declared;
+- fixed two UTC days after the work, normally due at 12:00 UTC and announced at a subsequent pass, on chain; the transfer, one `transfer_stake` per coldkey, lands at a pass of the next day, once the payer's delay has passed;
 - with a receipt for every batch.
 
 The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses) are in [`miner-payouts.md`](miner-payouts.md).
@@ -55,13 +55,13 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 1. **An order is paid what it is worth, once.** The weights pay a share of a pool: one vector for the whole subnet, set once per tempo, smoothed over periods and settled by consensus. An order priced per verified token needs an amount: a rate times the tokens that passed, frozen when the order is priced and paid one time. The collector rail pays exactly that.
 2. **The unpaid share becomes the orders' budget.** Until now the part of the miners' emission that no order earned was destroyed every tempo. On the collector it is stake that pays priced orders: the more orders run, the more of it reaches miners and the less is burned.
 3. **The subnet's share of TAO emission.** The chain withholds the miner incentive that validators send to the subnet owner's hotkeys, records the proportion (`MinerBurned`), and scales the subnet's share of TAO emission by one minus it. At block 9,648,594 that proportion was 92.8 % on subnet 81, and its TAO emission was 68 rao per block. Routed to the collector, the unpaid share is no longer withheld. This page is what that routing answers to: every alpha the collector receives is paid to a miner for verified work or burned, with a receipt.
-4. **One pass a day pays everything.** A pass reads the settled periods, and sends one transfer per coldkey in batches of 16. Its cost grows with the number of coldkeys paid that day, not with the number of orders, periods or tokens, and it needs no validator.
+4. **A daily plan groups payments by coldkey.** A pass reads the settled periods, and sends one transfer per coldkey in batches of 16. Its cost grows with the number of coldkeys paid that day, not with the number of orders, periods or tokens, and it needs no validator.
 
 ## Why two days
 
-- **The check finishes after the work.** A period owes nothing until it is settled, and it is settled once its audit is. Two days leave the audit time to finish before the pass, so that a day's work is paid once and in full. Work settled later is paid at the first pass after it settles.
+- **The check finishes after the work.** A period owes nothing until it is settled, and it is settled once its audit is. Two days leave the audit time to finish before the obligations become due, so that a day's work is paid once and in full. Work settled after its original due time becomes due at the next 12:00 UTC and can be announced by a subsequent pass.
 - **A charge can only be taken from pay not yet sent.** A contract charges a lease that was taken and not delivered. The two unpaid days are the pay such a charge can be taken from. No charge is netted yet: today the payer holds the obligations of a contract order until its debts are reconciled ([`mining-orders.md`](mining-orders.md), "Debts in the period archives").
-- **Amounts are public before they move.** At the pass of D+2 the payer announces each batch on chain, by the hash of its call, and the receipt of that pass, once published, lists every transfer of the batch. The transfer executes at the pass of D+3, 7,200 blocks later. In between, anyone can read both, and the collector's coldkey can reject the announcement. The payer's key alone moves nothing without a day's notice on chain.
+- **Amounts are public before they move.** At a pass of D+2 the payer announces each batch on chain, by the hash of its call, and the receipt of that pass, once published, lists every transfer of the batch. The transfer executes at a pass of D+3, at least 7,200 blocks later. In between, anyone can read both, and the collector's coldkey can reject the announcement. The payer's key alone moves nothing without a day's notice on chain.
 
 ## What runs by itself
 
@@ -69,19 +69,22 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 |---|---|---|
 | Routing the unpaid share | every validator's weight setter, in the same epoch | no |
 | What is owed | computed from the settled period archives (`reliquary ledger report`) | no |
-| Paying | a payer account that holds one `Transfer` proxy on the collector's coldkey, with a delay of at least 7,200 blocks (about 24 hours) | today a person confirms each pass; the pass that runs alone is in review (#653, #658) |
-| Receipts | published after each pass (`reliquary ledger publish`) | today a person runs it; in review with the pass that runs alone |
-| Watching the announcements | a scheduled check outside the payer's machine | no; in review (#659) |
+| Paying | a payer account that holds one `Transfer` proxy on the collector's coldkey, with a delay of at least 7,200 blocks (about 24 hours). Its key is to sit behind a signing service that signs announced batches only, within ceilings per batch, per day and open at once | no: a pass on a timer (`reliquary ledger pay-auto`) announces what is due and executes what is past its delay. Obligations normally become due two UTC days after the work, at 12:00 UTC. The repository's timer runs the pass at 12:10 and 13:40 UTC (`docker/reliquary-payout.timer`). A plan above the amount the pass may announce alone waits for a person |
+| Receipts | published by the same pass (`reliquary ledger publish`). The unattended pass executes a batch only if the public index records proof of publication less than 600 blocks after the announcement. Otherwise, once the deadline passes, it withdraws the standing announcement and can announce it again after the withdrawal is final | no |
+| Watching the announcements | an hourly check outside the payer's machine (`.github/workflows/payout-watch.yml`): the proxies of the collector's coldkey, the payer's announcements against the published receipts, and each announced batch against a plan it recomputes from the period archives. A second workflow reports when the watch has stopped observing | no |
 | Rejecting a batch | the collector's coldkey, during the delay | yes, and only to stop something |
 | Burning the surplus | the collector's coldkey | yes: the one signature of the loop |
 
+This table is how the loop is built. The paying pass, its receipts and the watch are in the code and not in service yet: "State" says what runs today.
+
 ## State
 
-Updated with each step. On 2026-12-04, at block 9,648,627:
+Updated with each step. On 2026-12-04 (UTC), at block 9,651,206:
 
-- **Routing**: released in commit `579f9d2`. 1 % from block 9,649,458, 100 % from block 9,649,819.
-- **Orders on the collector rail**: none. Nothing is owed, and no two-day count is running: it starts with the first work period of the first order created on the rail.
-- **Payer**: none. No account holds a proxy on the collector's coldkey, so only the hardware wallet can move its stake.
+- **Routing**: released in commit `579f9d2`, and both tiers are in effect (1 % from block 9,649,458, 100 % from block 9,649,819). `MinerBurned(81)` is 0.3 %, from 92.8 % at block 9,648,594, and the collector's hotkey holds 214.2 alpha.
+- **Orders on the collector rail**: none. The admin can declare one (`payout_rail: collector`) once its deployment confirms that every validator's weight setter gives the rail no weight. Nothing is owed, and no two-day count is running: it starts with the first work period of the first order created on the rail.
+- **Payer**: `5CiWjNaE54U8A47g4LbP4PzYkf7VxmMuKftNw7foqfyX2zP8` holds the one proxy on the collector's coldkey, of type `Transfer`, with a delay of 7,200 blocks. It is not in service: its signing service is not running and the account holds no TAO, so it has announced nothing and cannot. The signing service, the pass and the watch are in the code; the pass is not installed.
+- **Watch**: its two workflows are on `main`, and no scheduled run has happened yet. It has run once, by hand, at block 9,650,024, and raised the alert it should: a proxy on the collector's coldkey while the watch is not yet told who the payer is (issue #667, open until it is).
 - **Receipts**: none. Their public address is written here with the first one.
 - **Burns**: none.
 
@@ -100,6 +103,6 @@ Until a payer is in service the collector only receives: its stake grows and not
    ```
    reliquary ledger verify-receipts --base-url <public address of the receipts>
    ```
-   It checks every receipt against itself and its index line, that no announced batch was paid before its delay had passed, and finds each extrinsic in the block its receipt names. On chain, a payout is a `StakeTransferred` event from the collector's coldkey, and a burn an `AlphaBurned` event.
+   It checks every receipt against itself and its index line, that no announced batch was paid before its delay had passed, and finds each extrinsic in the block its receipt names. It exits 1 on a problem, and 5 (`INCOMPLETE`) when there is none but a block it names could not be read: that check is not complete. On chain, a payout is a `StakeTransferred` event from the collector's coldkey, and a burn an `AlphaBurned` event.
 5. **What is owed.** The amounts come from the settled period archives, the documents every validator reads to set its weights. A validator can recompute them: `reliquary ledger report` (read-only).
-6. **That nothing else left.** Every exit of the collector's stake is an extrinsic signed by its coldkey or by its proxy, and each is in a receipt. An exit with no receipt breaks this policy. The chain does not enforce it: a `Transfer` proxy can send the coldkey's stake to any account, and its free TAO. What holds the payer to the amounts owed is its signing service (in review, #653) and the day's notice on chain. What shows a breach is this check.
+6. **That nothing else left.** Every permitted outflow must have a receipt. Any account can submit the execution of an announced payment after its delay. The signing service limits the calls and amounts it signs. The independent watch checks those transfers against what is owed, and the collector's coldkey can reject a batch during the delay. An exit with no receipt breaks this policy. The chain does not enforce it: a `Transfer` proxy can send the coldkey's stake to any account, and its free TAO. What shows a breach is this check.

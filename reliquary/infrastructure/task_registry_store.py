@@ -28,6 +28,8 @@ from reliquary.shared.task_registry import (
     require_default_declared_first,
     retire_task,
     release_cap,
+    require_collector_order_names_its_price,
+    require_order_terms_unchanged,
     require_payout_rail_unchanged,
     set_cap,
     set_admission,
@@ -162,8 +164,9 @@ async def write_registry(
     return response.get("ETag")
 
 
-async def _mutate(change, *, attempts: int, **client_kwargs) -> None:
+async def _mutate(change, *, attempts: int, **client_kwargs) -> dict[str, TaskEntry]:
     """Read, apply, write conditionally; on a lost race read again and REAPPLY.
+    Returns the registry it wrote.
 
     Re-applying is what enforces the invariant: the change runs against the
     winner's registry, so a task that no longer fits is refused rather than
@@ -176,9 +179,11 @@ async def _mutate(change, *, attempts: int, **client_kwargs) -> None:
         updated = change(entries)
         # A task's payout rail is chosen when it is added: no change may move one.
         require_payout_rail_unchanged(entries, updated)
+        # Nor what an order on the collector rail pays under: the payer reads it here, days after the work.
+        require_order_terms_unchanged(entries, updated)
         try:
             await write_registry(updated, etag, **client_kwargs)
-            return
+            return updated
         except ClientError as exc:
             if _error_code(exc) not in _CONFLICT_CODES:
                 raise
@@ -196,6 +201,8 @@ def _create(entries: Mapping[str, TaskEntry], entry: TaskEntry, guard=None):
     # re-applies it against the winner of a lost race, so two operators
     # racing cannot slip a non-`default` first entry past each other.
     require_default_declared_first(entries, entry)
+    # An order on the collector rail is declared with its price ceiling: none can be added after.
+    require_collector_order_names_its_price(entry)
     updated = add_task(entries, entry)
     start = payout_rail_from(entry.params)
     if start is not None:
@@ -217,8 +224,11 @@ def _guarded(before, updated, guard):
 
 
 async def create_task(entry: TaskEntry, *, attempts: int = 5, guard=None,
-                      **client_kwargs) -> None:
-    await _mutate(lambda e: _create(e, entry, guard), attempts=attempts, **client_kwargs)
+                      **client_kwargs) -> TaskEntry:
+    """Adds ``entry`` and returns it as the registry holds it: the first period of a task on
+    the collector rail is the one of the write (``_create``), not always the one asked."""
+    written = await _mutate(lambda e: _create(e, entry, guard), attempts=attempts, **client_kwargs)
+    return written[entry.task_id]
 
 
 async def retire_task_entry(

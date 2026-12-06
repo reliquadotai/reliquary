@@ -18,7 +18,10 @@ RUN pip install --require-hashes --no-deps \
  && rm -f /tmp/signer-requirements.lock \
  && groupadd --gid 10001 reliquary-signer \
  && useradd --uid 10001 --gid 10001 --no-create-home \
-      --shell /usr/sbin/nologin reliquary-signer
+      --shell /usr/sbin/nologin reliquary-signer \
+ && groupadd --gid 10002 reliquary-payer \
+ && useradd --uid 10002 --gid 10002 --no-create-home \
+      --shell /usr/sbin/nologin reliquary-payer
 
 WORKDIR /opt/reliquary
 COPY reliquary/__init__.py /opt/reliquary/reliquary/__init__.py
@@ -33,6 +36,7 @@ LABEL org.opencontainers.image.title="Reliquary semantic hotkey signer" \
       org.opencontainers.image.revision="${RELIQUARY_BUILD_REVISION}" \
       org.opencontainers.image.source="https://github.com/reliqua-ai/reliquary"
 
+# The payout signing service runs from this image as 10002 (docker-compose.payout-signer.yml).
 USER 10001:10001
-EXPOSE 8444
+EXPOSE 8444 8445
 ENTRYPOINT ["python", "-m", "reliquary.signer.server"]

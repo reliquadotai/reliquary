@@ -54,6 +54,27 @@ def enforce_envelope(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _the_announcement_watch_is_not_read_on_github(request, monkeypatch):
+    """No test reaches GitHub: a payout pass that reads the announcement watch's runs
+    (``watch_proof.read``) is told they could not be read, unless the test hands it a reader.
+    A test of the fetcher itself requests ``real_watch_http`` and answers for ``urlopen``."""
+    if "real_watch_http" in request.fixturenames:
+        return
+    import reliquary.ledger.watch_proof as watch_proof
+
+    def unreachable(url, **kwargs):
+        raise OSError("a test reads nothing on GitHub")
+
+    monkeypatch.setattr(watch_proof, "http_json", unreachable)
+
+
+@pytest.fixture
+def real_watch_http():
+    """Keep the announcement watch's real fetcher for this test."""
+    return None
+
+
+@pytest.fixture(autouse=True)
 def _fixed_share_off_by_default(monkeypatch):
     """Tests see the fixed share off unless they set an activation block (the shipped one is pinned apart)."""
     import reliquary.constants as C

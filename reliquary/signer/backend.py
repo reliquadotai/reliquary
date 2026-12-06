@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import Callable, Mapping, Protocol, Sequence
 
 
 # The chain refills what a deposit's daily spend cap allows by the cap over this many blocks.
 GAMMA_REFILL_BLOCKS = 7200
+# A storage value as a node answers it: hex with its prefix, whole bytes. ``null`` says the item is not set.
+_STORED_HEX = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
+# A block hash as a node answers it: 32 bytes of hex with their prefix.
+_BLOCK_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,65 @@ def _service_url(value) -> str | None:
     if not isinstance(url, str) or not url:
         raise RuntimeError("gamma service entry is unreadable")
     return url
+
+
+def _finalized_hash(value) -> str:
+    """The finalized head's hash as the node answered it, checked before anything is read at it.
+
+    Anything but a block hash raises. Given no hash (``null``), the SDK reads the block number,
+    the runtime and storage at the node's best block, which may not be finalized.
+    """
+    if not isinstance(value, str) or not _BLOCK_HASH.fullmatch(value):
+        raise RuntimeError(f"the node gave no finalized head: it answered {value!r}")
+    return value
+
+
+async def _stored(substrate, runtime, module: str, function: str, params: Sequence, block_hash: str):
+    """The value of storage item ``module.function`` (keyed by ``params``) at ``block_hash``,
+    decoded with that block's ``runtime`` as the SDK's ``query`` decodes it.
+
+    It is read with ``state_getStorage``. ``query`` decodes a node's JSON-RPC error (a limit it
+    applies, a state it pruned) as the item's default: no deposit, nothing spent, no service.
+    Here such an answer raises, and so does an answer that is not a mapping with a ``result``
+    and no ``error``, or a value that is not an explicit ``null`` or a string of hex with its
+    ``0x`` and whole bytes. Only an item the node answers is not set (``null``) reads as its
+    default, as the runtime defines it, or as None for an item without one.
+    """
+    from async_substrate_interface.errors import SubstrateRequestException
+
+    pallet = runtime.metadata.get_metadata_pallet(module)
+    item = pallet.get_storage_function(function) if pallet else None
+    if item is None:
+        raise RuntimeError(f"the runtime at the finalized head has no storage {module}.{function}")
+    try:
+        key = await substrate.create_storage_key(module, function, list(params), block_hash=block_hash)
+        answer = await substrate.rpc_request("state_getStorage", [key.to_hex(), block_hash])
+    except SubstrateRequestException as exc:
+        raise RuntimeError(
+            f"gamma {function} could not be read at the finalized head: the node answered an error ({exc})"
+        ) from exc
+    if not isinstance(answer, Mapping) or "result" not in answer or "error" in answer:
+        raise RuntimeError(
+            f"gamma {function} could not be read at the finalized head: the node answered {answer!r}"
+        )
+    raw, type_string = answer["result"], item.get_value_type_string()
+    if raw is not None and not (isinstance(raw, str) and _STORED_HEX.fullmatch(raw)):
+        raise RuntimeError(
+            f"gamma {function} could not be read at the finalized head: the node answered {raw!r} "
+            f"as its value, not null or hex"
+        )
+    try:
+        if raw is None:
+            if item.value["modifier"] != "Default":
+                return None
+            # The runtime's own default, from its metadata.
+            default = item.value_object["default"].value_object
+            data = bytes.fromhex(default[2:]) if isinstance(default, str) else bytes(default)
+        else:
+            data = bytes.fromhex(raw[2:])
+        return await substrate.decode_scale(type_string, data, runtime=runtime)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(f"gamma {function} at the finalized head does not decode as {type_string}") from exc
 
 
 def _extrinsic_hash(extrinsic) -> str:
@@ -274,29 +338,37 @@ class BittensorSignerBackend:
             await self._close(subtensor)
 
     async def gamma_state(self, *, netuid: int, service: str) -> GammaChainState:
-        """One consistent read at the finalized head: service entry, deposit, spent total."""
+        """One consistent read at the finalized head: service entry, deposit, spent total.
+
+        A finalized head that is not a block hash, a read the node answers with an error, or
+        a value that is not null or hex raises before anything is decided: the pass stops there,
+        an open payment stays as it is, and the next pass reads again.
+        """
         subtensor = await self._subtensor()
         try:
             substrate = subtensor.substrate
-            block_hash = await asyncio.wait_for(
+            block_hash = _finalized_hash(await asyncio.wait_for(
                 substrate.get_chain_finalised_head(), timeout=30.0,
-            )
+            ))
             block_number = await asyncio.wait_for(
                 substrate.get_block_number(block_hash), timeout=30.0,
             )
+            runtime = await asyncio.wait_for(
+                substrate.init_runtime(block_hash=block_hash), timeout=60.0,
+            )
             deposit, spent, registered = await asyncio.wait_for(
                 asyncio.gather(
-                    substrate.query(
-                        "SubtensorModule", "GammaDeposits",
-                        [int(netuid), self.hotkey_address], block_hash=block_hash,
+                    _stored(
+                        substrate, runtime, "SubtensorModule", "GammaDeposits",
+                        [int(netuid), self.hotkey_address], block_hash,
                     ),
-                    substrate.query(
-                        "SubtensorModule", "GammaSpent",
-                        [int(netuid), service, self.hotkey_address], block_hash=block_hash,
+                    _stored(
+                        substrate, runtime, "SubtensorModule", "GammaSpent",
+                        [int(netuid), service, self.hotkey_address], block_hash,
                     ),
-                    substrate.query(
-                        "SubtensorModule", "Services",
-                        [int(netuid), service], block_hash=block_hash,
+                    _stored(
+                        substrate, runtime, "SubtensorModule", "Services",
+                        [int(netuid), service], block_hash,
                     ),
                 ),
                 timeout=60.0,

@@ -971,7 +971,10 @@ def tasks_set_cap(
         help="How long a ban lasts",
     ),
 ) -> None:
-    """Change a live task's cap or price ceiling; its contract and digest are untouched."""
+    """Change a live task's cap or price ceiling; its contract and digest are untouched.
+
+    An order paid by the collector keeps the price ceiling, the pricing and the conversion rate it was
+    declared with: only its cap changes here."""
     from reliquary.infrastructure import task_registry_store as store
     from reliquary.shared.task_registry import RegistryError
 
@@ -1740,12 +1743,31 @@ def jobs_create(
         hidden=True,
         help="Accepted and ignored: every validator now settles period-ema-v1.",
     ),
+    max_price_alpha_per_mtoken: float = typer.Option(
+        None,
+        "--max-price-alpha-per-mtoken",
+        help="The order's price ceiling, named now: the most a period pays per million verified tokens, in "
+        "alpha. Required with --payout-rail collector, where no later write changes it.",
+    ),
+    max_price_input_alpha_per_mtoken: float = typer.Option(
+        None,
+        "--max-price-input-alpha-per-mtoken",
+        help="With --max-price-alpha-per-mtoken (then the output price): the most a period pays per million "
+        "prompt tokens, in alpha.",
+    ),
+    miner_emission_alpha_per_day: float = typer.Option(
+        None,
+        "--miner-emission-alpha-per-day",
+        help="With --max-price-alpha-per-mtoken: miner alpha emitted per day, to convert the price to a pool "
+        "share; omitted, use the subnet's finalized miner emission per block.",
+    ),
     payout_rail: str = typer.Option(
         "native",
         "--payout-rail",
         help="How the order's miners are paid, chosen now and never changed: 'native' (the weights) or "
         "'collector' (the payer pays its obligations at J+2 from the collector's stake; the weights give it "
-        "none). Collector needs --fleet-skips-collector-rail.",
+        "none). Collector needs --fleet-skips-collector-rail and --max-price-alpha-per-mtoken: its price "
+        "ceiling, its pricing and the rate they were converted at never change either.",
     ),
     fleet_skips_collector_rail: bool = typer.Option(
         False,
@@ -1846,6 +1868,20 @@ def jobs_create(
     if payout_rail not in ("native", "collector"):
         typer.echo(f"error: --payout-rail is 'native' or 'collector', got {payout_rail!r}", err=True)
         raise typer.Exit(code=2)
+    if max_price_alpha_per_mtoken is not None:
+        from dataclasses import replace as _priced
+
+        try:
+            token_price, _ = _token_price(max_price_alpha_per_mtoken, miner_emission_alpha_per_day,
+                                          input_alpha_per_mtoken=max_price_input_alpha_per_mtoken)
+        except ValueError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        entry = _priced(entry, params={**entry.params, **token_price})
+    elif max_price_input_alpha_per_mtoken is not None or miner_emission_alpha_per_day is not None:
+        typer.echo("error: --max-price-input-alpha-per-mtoken and --miner-emission-alpha-per-day go with "
+                   "--max-price-alpha-per-mtoken", err=True)
+        raise typer.Exit(code=1)
     if payout_rail == "collector":
         from dataclasses import replace as _replace
 
@@ -1853,6 +1889,7 @@ def jobs_create(
             PAYOUT_RAIL_COLLECTOR,
             PAYOUT_RAIL_FROM_PARAM,
             PAYOUT_RAIL_PARAM,
+            require_collector_order_names_its_price,
             require_fleet_knows_payout_rail,
         )
         from reliquary.validator import corpus_periods as _cp
@@ -1860,6 +1897,12 @@ def jobs_create(
         # The rail starts with the task: every period it will ever work in is the collector's to pay.
         entry = _replace(entry, params={**entry.params, PAYOUT_RAIL_PARAM: PAYOUT_RAIL_COLLECTOR,
                                         PAYOUT_RAIL_FROM_PARAM: _cp.period_of(_time.time())})
+        try:
+            # What the order pays under is named now: no later write adds or changes it.
+            require_collector_order_names_its_price(entry)
+        except RegistryError as exc:
+            typer.echo(f"error: {exc} Pass --max-price-alpha-per-mtoken.", err=True)
+            raise typer.Exit(code=1) from exc
         try:
             require_fleet_knows_payout_rail(entry, acknowledged=fleet_skips_collector_rail)
         except RegistryError as exc:
@@ -3816,6 +3859,10 @@ def corpus_mine_agentic(
         _corpus_exit(validator_url, exit_job, wallet_name=wallet_name, hotkey=hotkey, wallet_path=wallet_path)
         return
     startup_check(sync_envs=sync_envs)
+    from reliquary.customer_env.frozen import EVAL_CONTROL_URL_ENV
+
+    # A customer version's frozen tasks come from the order control serving its job (a miner has no env hub).
+    os.environ[EVAL_CONTROL_URL_ENV] = validator_url.rstrip("/")
 
     if job_id is None:
         _follow_agentic_orders(
@@ -3891,12 +3938,14 @@ def corpus_mine_agentic(
         from reliquary.corpus.job import is_signed_sandbox
         from reliquary.environment.agentic_swe import (
             episode_support_refusal,
+            job_customer_tasks,
             sandbox_support_refusal,
         )
 
         signed = is_signed_sandbox(job)
         refusal = episode_support_refusal(job.episode, need_verifiers=True) or (
-            sandbox_support_refusal(job.episode, need_bridge=True) if signed else None)
+            sandbox_support_refusal(job.episode, need_bridge=True, read_tasks=job_customer_tasks(job))
+            if signed else None)
         if refusal:
             typer.echo(f"error: {refusal}", err=True)
             raise typer.Exit(code=4)

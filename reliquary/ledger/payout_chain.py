@@ -6,11 +6,15 @@ archive node, for blocks days back), and sends a signed batch without waiting:
 the payer reads what became of it from the chain (``payout.resolve_batch``).
 
 Every read is made at an explicit block hash, and a value that cannot be right
-raises ``ChainReadError`` instead of being returned: the SDK's storage reads
-do not check a node's JSON-RPC errors, and decode one as the storage's empty
-default (a nonce of 0, no events, a time of 0). A block number with no hash on
-the node answering, a block that cannot be fetched, an account with no
-provider and a zero time are all refused.
+raises ``ChainReadError`` instead of being returned. The SDK's storage reads
+(``query``) do not check a node's JSON-RPC errors: they decode one as the
+storage's empty default (a nonce of 0, no announcement, no proxy, no events).
+A state the node has pruned answers with such an error. So the storage this
+module reads is read with ``state_getStorage`` itself (``_stored``): an error
+raises, a value that is not null or prefixed hex of whole bytes raises, and
+only an item the node says is not set reads as its default. A
+block number with no hash on the node answering, a block that cannot be
+fetched, an account with no provider and a zero time are refused as well.
 
 ``WalletSigner`` signs one ``Utility.batch_all`` of
 ``SubtensorModule.transfer_stake`` calls with the collector's coldkey, at the
@@ -26,10 +30,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 from collections.abc import Mapping, Sequence
 
 from reliquary.ledger.payout import (
     PAYER_PROXY_TYPE,
+    ChainRateLimited,
     ChainReadError,
     Inclusion,
     PayoutError,
@@ -39,11 +45,18 @@ from reliquary.ledger.payout import (
 )
 
 READ_TIMEOUT_SECONDS = 120.0
+# A storage value as a node answers it: hex with its prefix, whole bytes. ``null`` says the item is not set.
+_STORED_HEX = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
+# A block hash as a node answers it: 32 bytes of hex with their prefix.
+_BLOCK_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 BLOCK_SECONDS = 12.0
 # A submission the node refused into its pool, by the error message author_submitExtrinsic answers with
 # (Substrate's author RPC: invalid, unknown validity, priority too low for a transaction of the same nonce,
 # immediately dropped). None of them is imported or gossiped. Every other error leaves the fate to the chain.
 POOL_REFUSALS = ("Invalid Transaction", "Unknown Transaction Validity", "Priority is too low", "Immediately Dropped")
+# How a node that limits the history it serves refuses a read past its burst ("Historical work rate limit
+# exceeded" on the public archive node), lower-cased.
+RATE_LIMITED = "rate limit"
 # The account every unset AccountId storage decodes to.
 ZERO_ACCOUNT = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM"
 
@@ -68,6 +81,21 @@ def ss58(value, ss58_format: int = 42):
     if isinstance(value, (list, tuple)) and len(value) == 32 and all(isinstance(b, int) for b in value):
         return ss58_encode(bytes(value), ss58_format=ss58_format)
     return value
+
+
+def _named_accounts(call: Mapping) -> dict:
+    """``delegate`` and ``real`` of a decoded call, as SS58: the accounts a Proxy call acts for. None for
+    one the call does not name, or whose value is not an account (a MultiAddress of another kind)."""
+    named: dict = {"delegate": None, "real": None}
+    for argument in call.get("call_args") or []:
+        if not isinstance(argument, Mapping) or argument.get("name") not in named:
+            continue
+        value = argument.get("value")
+        if isinstance(value, Mapping) and set(value) == {"Id"}:
+            value = value["Id"]
+        account = ss58(value)
+        named[argument["name"]] = account if isinstance(account, str) and account else None
+    return named
 
 
 # The attributes of an event that are 32-byte hashes, not accounts: their names where the event names its
@@ -140,7 +168,65 @@ class SubtensorPayoutChain:
         self._times: dict[int, float] = {}
 
     async def _read(self, coro):
-        return await asyncio.wait_for(coro, timeout=READ_TIMEOUT_SECONDS)
+        """``coro``'s answer, within READ_TIMEOUT_SECONDS. A node that refuses the read for its
+        rate limit raises ``ChainRateLimited``: nothing was read, and the read may be asked again."""
+        from async_substrate_interface.errors import SubstrateRequestException
+
+        try:
+            return await asyncio.wait_for(coro, timeout=READ_TIMEOUT_SECONDS)
+        except SubstrateRequestException as exc:
+            if RATE_LIMITED in str(exc).lower():
+                raise ChainRateLimited(f"the node refused the read for its rate limit: {exc}") from exc
+            raise
+
+    async def _stored(self, module: str, function: str, params: Sequence, block: int):
+        """The value of storage item ``module.function`` (keyed by ``params``)
+        at block ``block``, decoded as the SDK's ``query`` decodes it. It is
+        read with ``state_getStorage`` at the block's hash: a node's JSON-RPC
+        error (a state it pruned, a block it does not hold) raises
+        ``ChainReadError``, where ``query`` would decode it as the item's
+        empty default. So does a value that is not an explicit ``null`` or a
+        string of hex with its ``0x`` and whole bytes (a list, a number, hex
+        without its prefix or of an odd length), and one the runtime does not
+        decode. Only an item the node answers is not set (``null``) reads as
+        its default, as the runtime defines it: no announcement, no proxy."""
+        from async_substrate_interface.errors import SubstrateRequestException
+
+        substrate = self.subtensor.substrate
+        block_hash = await self._hash(block)
+        try:
+            runtime = await self._read(substrate.init_runtime(block_hash=block_hash))
+            pallet = runtime.metadata.get_metadata_pallet(module)
+            item = pallet.get_storage_function(function) if pallet else None
+            if item is None:
+                raise ChainReadError(f"the runtime at block {block} has no storage {module}.{function}")
+            key = await self._read(substrate.create_storage_key(module, function, list(params),
+                                                                block_hash=block_hash))
+            answer = await self._read(substrate.rpc_request("state_getStorage", [key.to_hex(), block_hash]))
+        except SubstrateRequestException as exc:
+            raise ChainReadError(f"{module}.{function} could not be read at block {block}: the node answered "
+                                 f"an error ({exc})") from exc
+        if not isinstance(answer, Mapping) or "result" not in answer or "error" in answer:
+            raise ChainReadError(f"{module}.{function} could not be read at block {block}: the node answered "
+                                 f"{answer!r}")
+        raw, type_string = answer["result"], item.get_value_type_string()
+        if raw is not None and not (isinstance(raw, str) and _STORED_HEX.fullmatch(raw)):
+            raise ChainReadError(f"{module}.{function} could not be read at block {block}: the node answered "
+                                 f"{raw!r} as its value, not null or hex")
+        try:
+            if raw is None:
+                if item.value["modifier"] != "Default":
+                    return None
+                # The runtime's own default, from its metadata.
+                default = item.value_object["default"].value_object
+                data = bytes.fromhex(default[2:]) if isinstance(default, str) else bytes(default)
+            else:
+                data = bytes.fromhex(raw[2:])
+            return await self._read(substrate.decode_scale(type_string, data, runtime=runtime))
+        except ChainReadError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the decoder's own errors are not ValueError
+            raise ChainReadError(f"{module}.{function} at block {block} does not decode as {type_string}") from exc
 
     async def _hash(self, block: int) -> str:
         """The hash of block ``block``; refused when the node has none (it
@@ -153,8 +239,9 @@ class SubtensorPayoutChain:
     async def finalized_block(self) -> int:
         substrate = self.subtensor.substrate
         head = await self._read(substrate.get_chain_finalised_head())
-        if not head:
-            raise ChainReadError("the node gave no finalized head")
+        if not isinstance(head, str) or not _BLOCK_HASH.fullmatch(head):
+            # Given no hash, a node answers for its best block, which may not be finalized.
+            raise ChainReadError(f"the node gave no finalized head: it answered {head!r}")
         number = await self._read(substrate.get_block_number(head))
         if number is None or int(number) <= 0:
             raise ChainReadError(f"the finalized head {head} has no block number")
@@ -167,8 +254,7 @@ class SubtensorPayoutChain:
 
     async def payer_nonce(self, block: int) -> int:
         """The nonce of the account that signs: the collector's coldkey, or its payer."""
-        account = await self._read(self.subtensor.substrate.query("System", "Account", [self.signing_account],
-                                                                  block_hash=await self._hash(block)))
+        account = await self._stored("System", "Account", [self.signing_account], block)
         value = getattr(account, "value", account)
         nonce = value.get("nonce") if isinstance(value, Mapping) else None
         providers = value.get("providers") if isinstance(value, Mapping) else None
@@ -185,8 +271,7 @@ class SubtensorPayoutChain:
         definitions, then the deposit): ``{"delegate", "proxy_type", "delay"}``
         each, delegates as SS58. A value that is not that pair is refused: a
         node's error decodes as none at all."""
-        stored = await self._read(self.subtensor.substrate.query("Proxy", "Proxies", [self.collector_coldkey],
-                                                                 block_hash=await self._hash(block)))
+        stored = await self._stored("Proxy", "Proxies", [self.collector_coldkey], block)
         value = getattr(stored, "value", stored)
         if not isinstance(value, (list, tuple)) or len(value) != 2 or not isinstance(value[0], (list, tuple)):
             raise ChainReadError(f"the collector's proxies read {value!r} at block {block}: not (definitions, "
@@ -206,12 +291,11 @@ class SubtensorPayoutChain:
         """The calls the signing account has announced and that stand on the
         chain (``Proxy.Announcements``: the announcements, then the deposit):
         ``{"real", "call_hash", "height"}`` each, the account as SS58, the
-        hash in lower-case hex. None at all is the storage's empty default,
-        which is also what a node's error decodes to: the account is read at
-        the same block first, and that read refuses a default."""
+        hash in lower-case hex. None at all is the storage's empty default:
+        the node said the item is not set (``_stored``), and the account is
+        read at the same block first, which refuses a default."""
         await self.payer_nonce(block)
-        stored = await self._read(self.subtensor.substrate.query("Proxy", "Announcements", [self.signing_account],
-                                                                 block_hash=await self._hash(block)))
+        stored = await self._stored("Proxy", "Announcements", [self.signing_account], block)
         value = getattr(stored, "value", stored)
         if not isinstance(value, (list, tuple)) or len(value) != 2 or not isinstance(value[0], (list, tuple)):
             raise ChainReadError(f"the payer's announcements read {value!r} at block {block}: not (announcements, "
@@ -233,12 +317,8 @@ class SubtensorPayoutChain:
 
     async def subnet_owner(self, block: int) -> tuple[str, str | None]:
         """(the subnet owner's coldkey, its owner hotkey or None when unset)."""
-        substrate = self.subtensor.substrate
-        block_hash = await self._hash(block)
-        coldkey = _account(await self._read(substrate.query("SubtensorModule", "SubnetOwner", [self.netuid],
-                                                            block_hash=block_hash)))
-        hotkey = _account(await self._read(substrate.query("SubtensorModule", "SubnetOwnerHotkey", [self.netuid],
-                                                           block_hash=block_hash)))
+        coldkey = _account(await self._stored("SubtensorModule", "SubnetOwner", [self.netuid], block))
+        hotkey = _account(await self._stored("SubtensorModule", "SubnetOwnerHotkey", [self.netuid], block))
         if coldkey is None:
             raise ChainReadError(f"subnet {self.netuid}'s owner reads unset at block {block}")
         return coldkey, hotkey
@@ -281,13 +361,26 @@ class SubtensorPayoutChain:
             raise ChainReadError(f"block {number} could not be fetched")
         return block
 
+    async def _inclusion(self, number: int, block_hash: str, index: int, extrinsic_hash: str, *,
+                         fee: bool = True) -> Inclusion:
+        """What the extrinsic at ``index`` of a block did, from its events. ``fee``: read what it cost its
+        signer too."""
+        from async_substrate_interface.async_substrate import AsyncExtrinsicReceipt
+
+        receipt = AsyncExtrinsicReceipt(self.subtensor.substrate, extrinsic_hash=extrinsic_hash,
+                                        block_hash=block_hash, block_number=number, extrinsic_idx=index,
+                                        finalized=True)
+        events = tuple(normalize_event(e) for e in await self._read(receipt.triggered_events))
+        success = outcome(events)
+        paid = await self._read(receipt.total_fee_amount) if fee and success is not None else None
+        error = str(await self._read(receipt.error_message)) if success is False else None
+        return Inclusion(block_number=number, block_hash=str(block_hash), success=success, events=events,
+                         fee_rao=None if paid is None else int(paid), error=error)
+
     async def find_extrinsic(self, extrinsic_hash: str, first_block: int, last_block: int) -> Inclusion | None:
         """Where the extrinsic of this hash landed in the blocks given, with its
         events; None if none of them holds it. A block that cannot be fetched
         raises: an extrinsic is never declared absent from a block not read."""
-        from async_substrate_interface.async_substrate import AsyncExtrinsicReceipt
-
-        substrate = self.subtensor.substrate
         want = _hex(extrinsic_hash)
         for number in range(int(first_block), int(last_block) + 1):
             block = await self._block(number)
@@ -295,16 +388,183 @@ class SubtensorPayoutChain:
                 got = getattr(extrinsic, "extrinsic_hash", None)
                 if got is None or _hex(got) != want:
                     continue
-                block_hash = block["header"]["hash"]
-                receipt = AsyncExtrinsicReceipt(substrate, extrinsic_hash=want, block_hash=block_hash,
-                                                block_number=number, extrinsic_idx=index, finalized=True)
-                events = tuple(normalize_event(e) for e in await self._read(receipt.triggered_events))
-                success = outcome(events)
-                fee = await self._read(receipt.total_fee_amount) if success is not None else None
-                error = str(await self._read(receipt.error_message)) if success is False else None
-                return Inclusion(block_number=number, block_hash=str(block_hash), success=success, events=events,
-                                 fee_rao=None if fee is None else int(fee), error=error)
+                return await self._inclusion(number, block["header"]["hash"], index, want)
         return None
+
+    async def extrinsics_holding(self, block: int, needles: Sequence[str]) -> list[dict]:
+        """The extrinsics of block ``block`` whose bytes hold one of
+        ``needles`` (hex), in the block's order: who signed each, its
+        outermost call (``Module.function``) with the accounts that call
+        names as its ``delegate`` and its ``real`` (None where it names
+        none, or one that does not read as an account), its bytes in hex,
+        and what it did (its events and outcome; no fee: it is another
+        account's). The bytes are the ones the block holds, checked against
+        the extrinsic's hash: one whose bytes do not hash to it is refused,
+        not skipped."""
+        wanted = []
+        for needle in needles:
+            try:
+                wanted.append(bytes.fromhex(_hex(needle)[2:]))
+            except ValueError as exc:
+                raise ChainReadError(f"not hex: {str(needle)[:40]!r}") from exc
+        if not wanted or not all(wanted):
+            raise ChainReadError("no bytes to look for")
+        data = await self._block(int(block))
+        found = []
+        for index, extrinsic in enumerate(data.get("extrinsics") or []):
+            encoded = getattr(getattr(extrinsic, "data", None), "data", None)
+            digest = getattr(extrinsic, "extrinsic_hash", None)
+            if not isinstance(encoded, (bytes, bytearray)) or digest is None \
+                    or "0x" + hashlib.blake2b(bytes(encoded), digest_size=32).hexdigest() != _hex(digest):
+                raise ChainReadError(f"extrinsic {index} of block {block} does not read as the bytes its hash is of")
+            if not any(needle in bytes(encoded) for needle in wanted):
+                continue
+            value = getattr(extrinsic, "value", None)
+            call = value.get("call") if isinstance(value, Mapping) else None
+            if not isinstance(call, Mapping) or not call.get("call_module") or not call.get("call_function"):
+                raise ChainReadError(f"extrinsic {index} of block {block} has no call that can be read")
+            signer = ss58(value.get("address"))
+            block_hash = data["header"]["hash"]
+            found.append({"extrinsic_hash": _hex(digest), "index": index,
+                          "signer": signer if isinstance(signer, str) and signer else None,
+                          "call": f"{call['call_module']}.{call['call_function']}",
+                          **_named_accounts(call),
+                          "bytes": "0x" + bytes(encoded).hex(),
+                          "inclusion": await self._inclusion(int(block), block_hash, index, _hex(digest), fee=False)})
+        return found
+
+    async def block_read(self, block: int) -> dict:
+        """Block ``block`` as a settlement scans it: every extrinsic, in the
+        block's order, with its hash and its bytes in hex, as the node keeps
+        them (``chain_getBlock``: nothing is decoded), and every event of the
+        block with the index of the extrinsic it belongs to, None for one
+        that belongs to none. A block that does not read as that block, with
+        at least one extrinsic and one event, is refused: a node that has
+        dropped a block's state answers with no events."""
+        number = int(block)
+        block_hash = await self._hash(number)
+        own = hash_hex(block_hash)
+        if own is None:
+            raise ChainReadError(f"the node's hash for block {number} is not one: {block_hash!r}")
+        substrate = self.subtensor.substrate
+        answer, events = await asyncio.gather(self._read(substrate.rpc_request("chain_getBlock", [block_hash])),
+                                              self._read(substrate.get_events(block_hash=block_hash)))
+        body = answer.get("result") if isinstance(answer, Mapping) else None
+        body = body.get("block") if isinstance(body, Mapping) else None
+        header = body.get("header") if isinstance(body, Mapping) else None
+        raw = body.get("extrinsics") if isinstance(body, Mapping) else None
+        try:
+            held = int(str(header.get("number")), 16) if isinstance(header, Mapping) else None
+            encoded = [bytes.fromhex(str(x).removeprefix("0x")) for x in raw] if isinstance(raw, list) else []
+        except ValueError as exc:
+            raise ChainReadError(f"block {number} could not be read as the node keeps it") from exc
+        if held != number or not encoded or not all(encoded):
+            raise ChainReadError(f"block {number} could not be read as the node keeps it")
+        if not isinstance(events, (list, tuple)) or not events:
+            raise ChainReadError(f"the events of block {number} could not be read")
+        found = []
+        for event in events:
+            if not isinstance(event, Mapping):
+                raise ChainReadError(f"an event of block {number} reads {event!r}")
+            index = event.get("extrinsic_idx")
+            if index is not None and (isinstance(index, bool) or not isinstance(index, int)
+                                      or not 0 <= index < len(encoded)):
+                raise ChainReadError(f"an event of block {number} belongs to extrinsic {index!r}, which the block "
+                                     "does not hold")
+            found.append({"index": index, **normalize_event(event)})
+        parent = hash_hex(header.get("parentHash"))
+        if parent is None:
+            raise ChainReadError(f"block {number}'s header names no parent hash that can be read")
+        return {"hash": own, "parent_hash": parent,
+                "extrinsics": [{"extrinsic_hash": "0x" + hashlib.blake2b(x, digest_size=32).hexdigest(),
+                                "bytes": "0x" + x.hex()} for x in encoded],
+                "events": found}
+
+    async def block_hash(self, block: int) -> str:
+        """The hash the node gives for block ``block``, in lower-case hex; refused when it has none."""
+        given = await self._hash(int(block))
+        found = hash_hex(given)
+        if found is None:
+            raise ChainReadError(f"the node's hash for block {block} is not one: {given!r}")
+        return found
+
+    async def proxy_calls(self, block: int, index: int) -> list[dict] | None:
+        """The proxy calls of the extrinsic at ``index`` of block ``block``, as ``PayoutChain.proxy_calls`` says.
+        The block is decoded by the SDK, and the extrinsic's bytes are checked against its hash. A call that
+        nests another call and is not a proxy call or a batch of the ``Utility`` pallet (whose origin the scan
+        cannot follow), or an inner call that this block's runtime does not encode back to bytes the extrinsic
+        holds, makes the whole extrinsic one that cannot be attributed: None.
+
+        The hash of each inner call is that of its bytes, encoded again by the block's runtime and found in the
+        extrinsic. The ``call_hash`` the decoder gives a nested call is not used: it hashes the bytes from the call
+        to the end of the extrinsic, which are the call's own only when nothing follows it (read on Finney,
+        2026-12-05, on calls nested in ``Utility.force_batch``)."""
+        data = await self._block(int(block))
+        extrinsics = data.get("extrinsics") or []
+        if not 0 <= int(index) < len(extrinsics):
+            return None
+        extrinsic = extrinsics[int(index)]
+        encoded = getattr(getattr(extrinsic, "data", None), "data", None)
+        digest = getattr(extrinsic, "extrinsic_hash", None)
+        if not isinstance(encoded, (bytes, bytearray)) or digest is None \
+                or "0x" + hashlib.blake2b(bytes(encoded), digest_size=32).hexdigest() != _hex(digest):
+            raise ChainReadError(f"extrinsic {index} of block {block} does not read as the bytes its hash is of")
+        value = getattr(extrinsic, "value", None)
+        call = value.get("call") if isinstance(value, Mapping) else None
+        signer = ss58(value.get("address")) if isinstance(value, Mapping) else None
+        if not isinstance(call, Mapping):
+            return None
+        runtime = await self._read(self.subtensor.substrate.init_runtime(block_hash=data["header"]["hash"]))
+        found: list[dict] = []
+
+        def plain(value):
+            """A decoded call as the runtime's encoder takes one: its module, its function and its arguments by
+            name, and so for each call it nests. The decoder's own keys (its index, its hash, each argument's
+            type) are left out: the encoder does not take a nested call that holds them."""
+            if isinstance(value, Mapping) and "call_module" in value and "call_function" in value:
+                return {"call_module": value.get("call_module"), "call_function": value.get("call_function"),
+                        "call_args": {a.get("name"): plain(a.get("value")) for a in value.get("call_args") or []
+                                      if isinstance(a, Mapping)}}
+            if isinstance(value, list):
+                return [plain(item) for item in value]
+            return value
+
+        def encode(inner: Mapping) -> bytes:
+            scale = runtime.runtime_config.create_scale_object("Call", metadata=runtime.metadata)
+            return bytes(scale.encode(plain(inner)).data)
+
+        def walk(node: Mapping, origin) -> bool:
+            name = f"{node.get('call_module')}.{node.get('call_function')}"
+            arguments = {a.get("name"): a.get("value") for a in node.get("call_args") or [] if isinstance(a, Mapping)}
+            if name in ("Proxy.proxy", "Proxy.proxy_announced"):
+                inner, named = arguments.get("call"), _named_accounts(node)
+                if not isinstance(inner, Mapping) or named["real"] is None:
+                    return False
+                if not walk(inner, named["real"]):
+                    return False
+                try:
+                    raw = encode(inner)
+                except Exception:  # noqa: BLE001 - a call the runtime does not encode back is not attributed
+                    return False
+                if not raw or raw not in bytes(encoded):
+                    return False
+                found.append({"call": name, "real": named["real"],
+                              "delegate": origin if name == "Proxy.proxy" else named["delegate"],
+                              "call_hash": "0x" + hashlib.blake2b(raw, digest_size=32).hexdigest()})
+                return True
+            if name in ("Utility.batch", "Utility.batch_all", "Utility.force_batch"):
+                calls = arguments.get("calls")
+                return isinstance(calls, list) and all(isinstance(c, Mapping) and walk(c, origin) for c in calls)
+            # Any other call that nests one runs it with an origin the scan cannot follow.
+            return not any(isinstance(v, Mapping) and "call_module" in v
+                           or isinstance(v, list) and any(isinstance(c, Mapping) and "call_module" in c for c in v)
+                           for v in arguments.values())
+
+        try:
+            readable = walk(call, signer if isinstance(signer, str) and signer else None)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return found if readable else None
 
     async def extrinsic_origin(self, extrinsic_hash: str, block: int) -> dict | None:
         """Who signed the extrinsic of this hash in block ``block``, and the
@@ -373,8 +633,9 @@ class SubtensorPayoutChain:
         from async_substrate_interface.errors import SubstrateRequestException
 
         try:
-            await self._read(self.subtensor.substrate.submit_extrinsic(signed.payload, wait_for_inclusion=False,
-                                                                       wait_for_finalization=False))
+            # Not a read: whatever the node answers is the submission's own fate, and is judged here.
+            await asyncio.wait_for(self.subtensor.substrate.submit_extrinsic(
+                signed.payload, wait_for_inclusion=False, wait_for_finalization=False), timeout=READ_TIMEOUT_SECONDS)
         except SubstrateRequestException as exc:
             message = str(exc.args[0] if exc.args else exc)
             if any(message.startswith(refusal) for refusal in POOL_REFUSALS):
@@ -454,6 +715,8 @@ class ProxySigner(WalletSigner):
         if self.account == collector_coldkey:
             raise PayoutError("this wallet is the collector's coldkey itself: it signs directly, not as its proxy")
         self.coldkey = collector_coldkey
+        # The ``Proxy.announce`` of each call hash composed ahead of its signature (``prepare_announcement``).
+        self._announces: dict[str, object] = {}
 
     async def _call(self, transfers: Sequence[Transfer]):
         return await self.subtensor.compose_call("Proxy", "proxy", {
@@ -491,10 +754,26 @@ class ProxySigner(WalletSigner):
         return await self._weigh(await self._announced(transfers), nonce=nonce, era_block=era_block,
                                  era_period=era_period)
 
+    async def _announce(self, call_hash: str):
+        """``Proxy.announce(real: the collector's coldkey, call_hash)``: the one composed ahead for this hash
+        (``prepare_announcement``), which is then spent, or a new one."""
+        call = self._announces.pop(str(call_hash).lower(), None)
+        if call is None:
+            call = await self.subtensor.compose_call("Proxy", "announce",
+                                                     {"real": self.coldkey, "call_hash": call_hash})
+        return call
+
+    async def prepare_announcement(self, call_hash: str) -> None:
+        """Compose the announcement of ``call_hash`` ahead of its signature. Composing asks the node; a pass
+        does it before its last look at the announcement watch, so that ``sign_announcement`` asks for the
+        signature at once. Nothing is signed."""
+        self._announces[str(call_hash).lower()] = await self.subtensor.compose_call(
+            "Proxy", "announce", {"real": self.coldkey, "call_hash": call_hash})
+
     async def sign_announcement(self, call_hash: str, *, nonce: int, era_block: int, era_period: int) -> SignedBatch:
         """``Proxy.announce(real: the collector's coldkey, call_hash)``."""
-        call = await self.subtensor.compose_call("Proxy", "announce", {"real": self.coldkey, "call_hash": call_hash})
-        return await self._sign(call, nonce=nonce, era_block=era_block, era_period=era_period)
+        return await self._sign(await self._announce(call_hash), nonce=nonce, era_block=era_block,
+                                era_period=era_period)
 
     async def sign_announced(self, transfers: Sequence[Transfer], *, nonce: int, era_block: int,
                              era_period: int) -> SignedBatch:
