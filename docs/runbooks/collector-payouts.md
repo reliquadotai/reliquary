@@ -42,7 +42,7 @@ One command runs with no person, on a timer: `reliquary ledger pay-auto` (sectio
    ```
    reliquary ledger journal-init --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> [--payer <payer>] [--bucket <the bucket the pass publishes to>] --reason "first journal"
    ```
-   It refuses if the bucket's published receipts, or the local ones, list a paid batch this journal does not hold. It reads the published index where the pass reads it: name the pass's `--bucket` if the pass is given one, and run it in the pass's environment, where the publishing identity is set (`RELIQUARY_PAYOUT_PUBLISH_*`): journal-init then reads the index with it, as the pass does. With none of those variables set, it reads with the environment's `R2_*` identity; with a part of them, it refuses. A refusal of the credentials leaves the journal as it was.
+   It refuses if the bucket's published receipts, or the local ones, list a paid batch this journal does not hold. It reads the published index where the pass reads it: run it in the pass's environment, where the publishing identity is set (`RELIQUARY_PAYOUT_PUBLISH_*`): journal-init then reads the index with it, as the pass does. It names the bucket as the pass does: `--bucket`, else `RELIQUARY_PAYOUT_PUBLISH_BUCKET`, else `R2_BUCKET_ID`. With the publishing identity and `RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID`, `--bucket` or that variable must name the receipts' bucket: it is refused before it reads anything when neither does. With none of those variables set, it reads with the environment's `R2_*` identity; with a part of them, it refuses. A refusal of the credentials leaves the journal as it was.
 
 ## 2. Register the hotkey on the subnet, when tier 1 is ready
 
