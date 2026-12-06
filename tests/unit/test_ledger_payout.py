@@ -1581,9 +1581,9 @@ def test_a_pass_with_a_corpus_and_an_rl_collector_order_plans_both(journal):
 def test_a_contract_priced_rl_order_is_held_beside_a_paid_corpus_order(journal):
     corpus, rl = _corpus_and_rl("contract")
     chain = FakeChain(stake_rao=10**12, owners=OWNERS)
-    receipt = _pass(corpus + rl, journal, chain, collector=(PAID, RL), contract_tasks=(RL,))
-    assert sorted(receipt["held"]["contract_debt_unreconciled"]["obligation_ids"]) == sorted(
-        o.obligation_id for o in rl)
+    # Held whole until its closing is read (#683), as a corpus contract order is.
+    receipt = _pass(corpus + rl, journal, chain, collector=(PAID, RL), contract_holds={RL: ob.CLOSING_MISSING})
+    assert sorted(receipt["held"][ob.CLOSING_MISSING]["obligation_ids"]) == sorted(o.obligation_id for o in rl)
     assert list(_states(journal, corpus + rl)) == [corpus[0].obligation_id]
 
 
@@ -1640,7 +1640,7 @@ def test_ledger_pay_values_an_rl_collector_order_from_the_registry_beside_a_corp
     planned = {t["coldkey"]: t["amount_rao"] for t in receipt["planned_transfers"]}
     if rl_pricing == "contract":
         assert planned == {"5ColdA": ob.amount_rao(0.01, E)}
-        assert receipt["held"]["contract_debt_unreconciled"]["obligations"] == 1
+        assert receipt["held"][ob.CLOSING_MISSING]["obligations"] == 1          # until its closing (#683)
     else:
         assert planned == {"5ColdA": ob.amount_rao(0.01, E), "5ColdB": ob.amount_rao(0.02, E)}
         (rl_row,) = [row for row in receipt["valued_under"] if row["task_id"] == RL]
