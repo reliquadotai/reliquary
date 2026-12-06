@@ -1,5 +1,6 @@
 """A training order declared on the collector rail: the weights give it none, and the payer pays it at J+2. Only
-once the deployment confirms the fleet reads RL orders on the rail (``RELIQUARY_ADMIN_FLEET_KNOWS_RL_COLLECTOR_RAIL``)."""
+once the deployment confirms the fleet skips the rail (``RELIQUARY_ADMIN_FLEET_SKIPS_COLLECTOR_RAIL``) and reads RL
+orders on it (``RELIQUARY_ADMIN_FLEET_KNOWS_RL_COLLECTOR_RAIL``): the RL acknowledgement adds to the corpus one."""
 from __future__ import annotations
 
 import time
@@ -22,7 +23,9 @@ RAIL = {"payout_rail": "collector"}
 
 @pytest.fixture
 def fleet(monkeypatch):
-    """The deployment's word that every permit validator and registry reader accepts RL orders on the rail."""
+    """The deployment's word that every permit validator skips the rail and every registry reader accepts RL
+    orders on it."""
+    monkeypatch.setenv(service.COLLECTOR_RAIL_ENV, "1")
     monkeypatch.setenv(training.RL_COLLECTOR_RAIL_ENV, "1")
 
 
@@ -74,6 +77,20 @@ def test_nothing_goes_on_the_collector_rail_until_the_deployment_says_the_fleet_
     assert on("GET", f"{TRAIN}/profiles").json()["capabilities"]["collector_rail"] is False
 
 
+def test_the_rl_acknowledgement_does_not_replace_the_corpus_one(on, rates, fleet, monkeypatch):  # noqa: F811
+    # Without the corpus word, a weight setter that predates the rail could still pay the order through the weights.
+    monkeypatch.delenv(service.COLLECTOR_RAIL_ENV)
+    declared, reads = dict(on.registry["entries"]), rates["reads"]
+    refused = on("POST", TRAIN, _order(**RAIL))
+    assert refused.status_code == 409 and service.COLLECTOR_RAIL_ENV in refused.text
+    assert on.registry["entries"] == declared and rates["reads"] == reads
+    assert on("GET", f"{TRAIN}/capabilities").json()["collector_rail"] is False
+    assert on("GET", f"{TRAIN}/profiles").json()["capabilities"]["collector_rail"] is False
+    assert training.rl_collector_rail_acknowledged({training.RL_COLLECTOR_RAIL_ENV: "1"}) is False
+    assert training.rl_collector_rail_acknowledged({training.RL_COLLECTOR_RAIL_ENV: "1",
+                                                    service.COLLECTOR_RAIL_ENV: "1"}) is True
+
+
 def test_the_capabilities_advertise_the_rail_with_the_acknowledgement(on, fleet):  # noqa: F811
     assert on("GET", f"{TRAIN}/capabilities").json()["collector_rail"] is True
     assert on("GET", f"{TRAIN}/profiles").json()["capabilities"]["collector_rail"] is True
@@ -107,6 +124,14 @@ def test_an_order_on_the_weights_is_not_moved_to_the_collector_by_a_replay(on, f
     moved = on("POST", TRAIN, _order(**RAIL))
     assert moved.status_code == 409 and "task_exists_on_another_payout_rail" in moved.text
     assert payout_rail(on.registry["entries"][TASK].params) == "native"
+
+
+@pytest.mark.parametrize("stored", [RAIL, {}])
+def test_another_order_under_the_id_on_the_other_rail_reused_the_id(on, fleet, stored):  # noqa: F811
+    assert on("POST", TRAIN, _order(**stored)).status_code == 201
+    other = {} if stored else RAIL
+    reused = on("POST", TRAIN, _order(batch_groups=64, **other))
+    assert reused.status_code == 409 and "training_id_reused" in reused.text
 
 
 def test_the_answer_names_the_first_period_the_registry_wrote(on, fleet, monkeypatch):  # noqa: F811

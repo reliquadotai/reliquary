@@ -1961,10 +1961,15 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     return None
                 from reliquary.shared.task_registry import PAYOUT_RAIL_NATIVE, payout_rail
 
-                # The rail is chosen once: the same order asked on the other one is another order.
-                if payout_rail(existing.params) != (body.payout_rail or PAYOUT_RAIL_NATIVE):
-                    raise HTTPException(status_code=409, detail="task_exists_on_another_payout_rail")
-                if (existing.params.get("training_order") or {}).get("order_sha256") != digest:
+                stored = (existing.params.get("training_order") or {}).get("order_sha256")
+                rail = payout_rail(existing.params)
+                # The rail is chosen once: the same order asked on the other one is refused as such; any
+                # other order under the id reused it.
+                if rail != (body.payout_rail or PAYOUT_RAIL_NATIVE):
+                    same = body.model_copy(update={"payout_rail": None if rail == PAYOUT_RAIL_NATIVE else rail})
+                    raise HTTPException(status_code=409, detail="task_exists_on_another_payout_rail"
+                                        if order_digest(same) == stored else "training_id_reused")
+                if stored != digest:
                     raise HTTPException(status_code=409, detail="training_id_reused")
                 response.status_code = 200
                 return {**(await training_answer(existing)), "created": False}
@@ -1976,8 +1981,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 raise HTTPException(status_code=409, detail=(
                     f"refusing to declare {task_id!r} on the collector rail: a registry reader that predates RL "
                     f"orders on the rail refuses the whole registry, and its weight setter abstains. This admin "
-                    f"declares it once every permit validator and registry reader is upgraded and "
-                    f"{RL_COLLECTOR_RAIL_ENV}=1."))
+                    f"declares it once every permit validator and registry reader is upgraded and both "
+                    f"{RL_COLLECTOR_RAIL_ENV}=1 and {COLLECTOR_RAIL_ENV}=1."))
             customer_env = (customer_env_admin.order_resolver(customer_envs_served)
                             if customer_env_admin is not None else None)
             refusal = training_refusal(body, customer_env=customer_env)

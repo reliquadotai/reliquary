@@ -41,7 +41,12 @@ RL_COLLECTOR_RAIL_ENV = "RELIQUARY_ADMIN_FLEET_KNOWS_RL_COLLECTOR_RAIL"
 
 
 def rl_collector_rail_acknowledged(env: Mapping[str, str] | None = None) -> bool:
-    return (os.environ if env is None else env).get(RL_COLLECTOR_RAIL_ENV, "").strip() == "1"
+    """Both acknowledgements: the corpus rail's (every weight setter skips the rail, ``admin.service``) and RL's
+    (every registry reader accepts an RL auction on it). The RL one adds to the corpus one, never replaces it."""
+    from reliquary.admin.service import COLLECTOR_RAIL_ENV
+
+    env = os.environ if env is None else env
+    return all(env.get(name, "").strip() == "1" for name in (COLLECTOR_RAIL_ENV, RL_COLLECTOR_RAIL_ENV))
 
 
 def training_capabilities(env: Mapping[str, str] | None = None) -> dict:
@@ -332,7 +337,7 @@ def training_view(entry) -> dict:
 
 
 __all__ = ["CreateTraining", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "order_digest",
-           "rl_collector_rail_acknowledged","training_enabled", "training_entry", "training_refusal",
+           "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
            "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
            "training_view"]
 
