@@ -342,10 +342,17 @@ def test_the_order_control_wires_a_contract_order(monkeypatch):
     contracts = job_set._router_for(w).auction
     assert isinstance(contracts, OrderContracts)
     assert contracts._order_q == 0.25 and contracts._op("5A") == "coldkey:5COLD"
-    assert contracts._outage() is False
+    assert contracts._outage() is False and contracts._bids_refused() is False
     job_set._routes.stop_lease_clock_on(str(job.job_id), "held")
     job_set._routes.hold(str(job.job_id), lambda: False, why=lambda: "held")
     assert contracts._outage() is True
+    # Held: every ask is refused (admission), so its window waits.
+    assert contracts._bids_refused() is True
+    later = contracts.view()["window_ends_at"] + 600
+    contracts._clock = lambda: later
+    contracts.tick()
+    assert contracts.phase == "bidding"
+    assert contracts.view()["window_ends_at"] == pytest.approx(later + contracts._window_seconds)
     contracts.note_progress(1, 3)
     assert contracts._remaining_tokens() == pytest.approx(2 * contracts.mean_tokens)
     assert contracts._demand._backlog() == pytest.approx(3 * contracts.mean_tokens)

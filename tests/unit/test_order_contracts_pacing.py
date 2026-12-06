@@ -341,3 +341,62 @@ def test_topup_bidder_from_waitlist_holds_one_contract():
     _pace(c, clock)
     live = [k for k in c.snapshot()["contracts"] if k["hotkey"] == "W" and k["state"] != "ended"]
     assert len(live) == 1
+
+
+# -- a window waits while the order refuses bids ----------------------------------------------------------------------------
+
+class Outage:
+    def __init__(self, on=False):
+        self.on = on
+
+    def __call__(self):
+        return self.on
+
+
+def test_the_bidding_window_waits_while_the_order_refuses_bids_and_then_runs_its_full_length():
+    # An order held awaiting its audit card refuses every bid: its window must not close empty meanwhile.
+    outage = Outage(True)
+    c, clock, _, _ = make_contracts(bids_refused=outage)
+    length = c.view()["window_ends_at"] - clock.now
+    for _ in range(5):                                          # held well past the window's length
+        clock.now += length
+        c.tick()
+        assert c.phase == "bidding"
+    outage.on = False                                           # the card is up: the order admits miners
+    clock.now += 1
+    c.tick()
+    assert c.phase == "bidding" and c.view()["window_ends_at"] == pytest.approx(clock.now - 1 + length)
+    assert c.post_ask("A", 0.1, 6) is None
+    clock.now += length
+    c.tick()
+    assert c.phase == "running" and _contract(c, "A") is not None
+
+
+def test_a_window_with_no_outage_closes_on_time():
+    c, clock, _, _ = make_contracts(bids_refused=Outage(False))
+    ends = c.view()["window_ends_at"]
+    c.post_ask("A", 0.1, 6)
+    clock.now = ends + 1
+    c.tick()
+    assert c.phase == "running"
+
+
+def test_a_topup_window_waits_while_bids_are_refused_too():
+    outage = Outage(False)
+    clock = Clock()
+    demand = ShortDemand(10, clock)
+    c, clock, _, _ = make_contracts(demand=demand, clock=clock, bids_refused=outage)
+    c.post_ask("A", 0.1, 4)
+    close_window(c, clock)
+    _pace(c, clock, TOPUP_AFTER_SECONDS + PACE_SECONDS)         # a lasting shortfall opens a top-up
+    if c.phase != "topup":
+        _pace(c, clock)
+    assert c.phase == "topup"
+    outage.on = True
+    _pace(c, clock, TOPUP_WINDOW_SECONDS + 1)
+    assert c.phase == "topup"                                   # held open while we are down
+    outage.on = False
+    c.post_ask("B", 0.2, 6)
+    _pace(c, clock, TOPUP_WINDOW_SECONDS + 1)
+    # It closed once the order admitted bids again, and took B (a later shortfall may open another).
+    assert _contract(c, "B") is not None and _contract(c, "B")["state"] == "active"

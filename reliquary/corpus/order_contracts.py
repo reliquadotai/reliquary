@@ -219,7 +219,8 @@ class OrderContracts:
                  held_of: Callable[[str], float | None] | None = None,
                  holdings: Callable[[], Mapping[str, int]] | None = None,
                  outage: Callable[[], bool] | None = None, clock: Callable[[], float] = time.time,
-                 mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None) -> None:
+                 mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None,
+                 bids_refused: Callable[[], bool] | None = None) -> None:
         if kind not in ("order", "rl"):
             raise ValueError(f"unknown contract kind {kind!r}")
         self.params = params
@@ -236,6 +237,9 @@ class OrderContracts:
         self._held_of = held_of
         self._holdings = holdings
         self._outage = outage
+        # True while the task refuses every bid (an order paused, or held awaiting its audit card): a window does
+        # not run then (``tick``). None: bids are always taken (RL, whose trainer start is no reason to wait).
+        self._bids_refused = bids_refused
         self._clock = clock
         self._lock = threading.RLock()
         self._phase: str = BIDDING
@@ -362,9 +366,19 @@ class OrderContracts:
         return self._opened_at + self._window_seconds
 
     def tick(self) -> None:
-        """The task's clock: closes a window when due, paces the contracts at most every ``PACE_SECONDS``."""
+        """The task's clock: closes a window when due, paces the contracts at most every ``PACE_SECONDS``.
+
+        A window does not run while the task refuses every bid (``bids_refused``: an order paused, or held awaiting
+        its audit card): it opens again for its full length at each tick that sees it, and runs its whole length
+        once the task takes bids. Else a window could close with nobody, every bid refused, and the order wait
+        for a top-up."""
         now = self._clock()
+        stopped = self._phase in (BIDDING, TOPUP) and bool(_guarded(self._bids_refused, what="bids refused"))
         with self._lock:
+            if stopped and self._phase == BIDDING:
+                self._opened_at = max(self._opened_at, now)
+            elif stopped and self._phase == TOPUP:
+                self._topup_opened_at = max(self._topup_opened_at, now)
             closing = self._phase in (BIDDING, TOPUP) and now >= self._window_ends_at()
             phase = self._phase
             bids = dict(self._bids)
