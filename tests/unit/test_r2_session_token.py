@@ -21,6 +21,7 @@ from botocore.exceptions import ClientError
 from typer.testing import CliRunner
 
 from reliquary.infrastructure import storage
+from reliquary.infrastructure.corpus_closing_store import CLOSINGS_PREFIX, closing_key
 from reliquary.infrastructure.corpus_period_store import period_archive_key, read_period_archive
 from reliquary.infrastructure import task_registry_store
 from reliquary.infrastructure.task_registry_store import ADMISSION_KEY, ADMISSION_SCHEMA, REGISTRY_KEY, read_registry
@@ -522,9 +523,10 @@ def _publisher_scope(r2, identity=PUBLISHER, **kwargs):
 
 
 def _reader_scope(r2, **kwargs):
-    """The pass's reading delegation: LIST of the archives, GET of an archive, GET of the registry and of the
-    admissions, each by its exact key. It writes nothing."""
-    r2.issue(READER, get=(ARCHIVES, REGISTRY_KEY, ADMISSION_KEY), list=(ARCHIVES,), **kwargs)
+    """The pass's reading delegation: LIST of the archives and of the closings, GET of an archive and of a
+    closing, GET of the registry and of the admissions, each by its exact key. It writes nothing."""
+    r2.issue(READER, get=(ARCHIVES, CLOSINGS_PREFIX, REGISTRY_KEY, ADMISSION_KEY), list=(ARCHIVES, CLOSINGS_PREFIX),
+             **kwargs)
 
 
 def _registry() -> bytes:
@@ -680,6 +682,32 @@ def test_archives_given_an_identity_are_listed_and_read_with_it_and_with_nothing
     r2.built.clear()
     assert len(asyncio.run(sources.BucketArchives().refs(work_from=0))) == 1
     assert r2.built == [{"aws_access_key_id": "wide-id", "aws_secret_access_key": "wide-secret"}] * 2
+
+
+def test_closings_are_listed_and_read_with_the_reading_identity_and_refused_without_its_scope(r2, monkeypatch):
+    """A contract order's pay waits for its closing: the reading identity lists and reads the closings, and an
+    identity without them is refused, with no fallback to the environment's key."""
+    r2.issue(WIDE, get=("",), put=("",), list=("",))
+    _reader_scope(r2)
+    _environment(monkeypatch, WIDE)
+    key = closing_key("order-gen-a")
+    r2.store(key, b"{}")
+    read = asyncio.run(sources.BucketArchives(**_handed_in(READER)).closings(["order-gen-a"]))
+    assert read.found == {} and read.unreadable == ("order-gen-a",)       # read, and this body does not parse
+    assert r2.requests == [("read-id", "ListObjectsV2", CLOSINGS_PREFIX, "ok"), ("read-id", "GetObject", key, "ok")]
+    # The pass's reading identity as #677 issued it, before the closings: refused at the listing.
+    r2.requests.clear()
+    r2.issue(READER, get=(ARCHIVES, REGISTRY_KEY, ADMISSION_KEY), list=(ARCHIVES,))
+    with pytest.raises(ClientError) as refused:
+        asyncio.run(sources.BucketArchives(**_handed_in(READER)).closings(["order-gen-a"]))
+    assert cli.credentials_refused(refused.value) == "AccessDenied, HTTP 403, on ListObjectsV2"
+    assert set(r2.keys_asked()) == {"read-id"}
+    # Listed but not readable: refused at the GET, never taken as absent.
+    r2.requests.clear()
+    r2.issue(READER, get=(ARCHIVES,), list=(ARCHIVES, CLOSINGS_PREFIX))
+    with pytest.raises(ClientError) as refused:
+        asyncio.run(sources.BucketArchives(**_handed_in(READER)).closings(["order-gen-a"]))
+    assert cli.credentials_refused(refused.value) == "AccessDenied, HTTP 403, on GetObject"
 
 
 def test_an_archive_whose_read_is_refused_to_the_identity_given_is_not_read_with_the_environments(r2, monkeypatch):

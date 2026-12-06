@@ -1686,6 +1686,40 @@ def test_an_orders_settler_asks_its_auditor_what_to_hold_and_what_to_keep_within
     _run(go)
 
 
+def test_only_the_control_process_settler_writes_a_contract_orders_closing(monkeypatch):
+    """The judge process wires its settler with no residual: the control process alone writes the closing."""
+    from reliquary.corpus.miner_standing import STATE_DIR_ENV
+    from reliquary.validator.eval_control import wire_order_judge
+
+    monkeypatch.delenv(STATE_DIR_ENV, raising=False)
+
+    async def go():
+        settlers = {}
+        for writes_closing in (True, False):
+            job = SimpleNamespace(job_id="order-gen-x", episode=None, prompt_source="x",
+                                  sampling=SimpleNamespace(draw=None), checkpoint_repo=MODEL[0],
+                                  checkpoint_revision=MODEL[1])
+            w = SimpleNamespace(entry=SimpleNamespace(task_id="order-gen-x",
+                                                      params={"cap": 0.1, "pricing": "contract", "max_price_per_token": 1e-8,
+                                                              "max_price_miner_alpha_per_period": 150.0}),
+                                cap=0.1, job=job, tokenizer=_Tokenizer(), proof=PROOF, vocab_size=100,
+                                stats=SimpleNamespace(observe=lambda *a, **k: None))
+            wire_order_judge(w, records=_Records({}), job_store=None, remote=_Remote(),
+                             params=AuditParams(q=0.5), miner_states=None, beacon=None, round_at=None,
+                             writes_closing=writes_closing)
+            settlers[writes_closing] = w.settler
+        assert settlers[True]._residual is not None and settlers[False]._residual is None
+    _run(go)
+
+
+def test_the_judge_process_wires_its_settler_without_a_residual():
+    import inspect
+
+    from reliquary.validator import order_judge_process
+
+    assert "writes_closing=False" in inspect.getsource(order_judge_process.OrderJudgeHost._wire)
+
+
 # -- the split judge's stream --------------------------------------------------
 
 
