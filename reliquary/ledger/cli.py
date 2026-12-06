@@ -1256,9 +1256,11 @@ def burn_surplus_command(
     cap: float = typer.Option(None, "--cap", help="the most burned per UTC day, in alpha (needed to execute)"),
     reserve: float = typer.Option(0.0, "--reserve", help="alpha of the collector's stake never burned"),
     unsettled_days: float = typer.Option(7.0, "--unsettled-days", help="days back collector-rail work awaiting its "
-                                                                        "audit is held back, at its pay ceiling"),
+                                                                        "audit is held back, at its period ceiling "
+                                                                        "(the audit window)"),
     ahead_days: float = typer.Option(2.0, "--ahead-days", help="days past now each collector-rail task's work "
-                                                               "periods are kept, at its period ceiling"),
+                                                               "periods to come are kept, at the most one of its "
+                                                               "periods of the last --unsettled-days owed"),
     journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal", help="the payer's one journal (shared with pay)"),
     receipts: Path = typer.Option(DEFAULT_RECEIPTS, "--receipts", help="directory the receipt is written to"),
     as_of: str = typer.Option(None, "--as-of", help="dry run only: ISO time; default: now"),
@@ -1287,10 +1289,13 @@ def burn_surplus_command(
 ) -> None:
     """Burn the collector's surplus (burn_alpha): its stake beyond what it owes and its reserve, up to a cap.
 
-    For each task on the collector rail the command keeps the larger of what the task is owed in detail and
-    the bound of its work periods: every period from the rail's first to --ahead-days past now, at the most
-    a period may ever pay, less what the journal shows paid for it. A task on the rail with no cap or no
-    frozen rate has no bound, and nothing is burned.
+    For each task on the collector rail the command keeps three terms: what it is owed in detail for the
+    periods before the last --unsettled-days; what that window keeps (owed in detail, and each period with no
+    archive yet at the most a period may ever pay); and its periods to come, up to --ahead-days past now, each
+    at the most one of its periods of the window owed (at its ceiling while none has an archive). A late part
+    of a period that has an archive already, and work awaiting audit past the window, are not kept: they are
+    paid from what the collector holds when they come. A task on the rail with no cap or no frozen rate has no
+    bound, and nothing is burned.
 
     Only the collector's coldkey can sign a burn: a payer's Transfer proxy does not allow burn_alpha. With
     --payer this is a dry run that reads the payer's journal and prints the amount; the burn of that amount is
@@ -1351,7 +1356,7 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
     run with no amount to sign goes on without it. ``index``: where, and with what identity, the published index
     of receipts is read (``_burn_index``); none: the archives' bucket, with the environment's identity."""
     from reliquary.ledger.obligations import PayTerms, utc_day
-    from reliquary.ledger.surplus import REGISTRY_NOT_READ, closed_rails, rail_bounds, unsettled_by_task
+    from reliquary.ledger.surplus import REGISTRY_NOT_READ, closed_rails, rail_bounds, recent_most, unsettled_by_task
 
     def frozen_rates(registry) -> dict[str, float]:
         return {task: max(c.miner_alpha_per_period for c in found)
@@ -1379,24 +1384,27 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
         cannot_know.append(f"{len(unknown)} archive(s) of collector-rail tasks could not be valued "
                            f"(first: {unknown[0]})")
     rates = {} if view is None else frozen_rates(view)
-    # An ended order works no more periods: its bound stops at its last audited one, and is released once
-    # ``unsettled_days`` have passed since with no later archive (``surplus.closed_rails``). Ended: the registry
-    # retired its task or capped it at 0, or its closing document was written.
+    # An ended order works no more periods: it keeps none to come, and nothing of it awaits audit once
+    # ``unsettled_days`` have passed since its last audited one with no later archive (``surplus.closed_rails``).
+    # Ended: the registry retired its task or capped it at 0, or its closing document was written.
     ended = set(used.get("closings") or ()) | set(() if view is None else view.ended_tasks)
     closed = closed_rails(rails, ended=ended, settled=used["settled"], now=now, days=unsettled_days)
     used["ended_orders"] = {task: {"last_period": c.last, "released": c.released} for task, c in closed.items()}
-    unsettled, unbounded = unsettled_by_task(rails, used["settled"], pay_ceilings={} if view is None
-                                             else view.pay_ceilings, rates=rates, now=now, days=unsettled_days,
-                                             closed=closed)
+    # Work awaiting audit is kept at the most a period may ever pay: the settler pays it at the cap the task
+    # holds when it settles, which a sized cap may raise up to the cap its order asked for.
+    ceilings = {} if view is None else view.period_ceilings
+    unsettled, unbounded = unsettled_by_task(rails, used["settled"], period_ceilings=ceilings, rates=rates,
+                                             now=now, days=unsettled_days, closed=closed)
     cannot_know += [f"collector-rail task {task} has no frozen rate or cap to bound its unsettled work"
                     for task in unbounded]
-    # Every period of each rail, at the most it may ever pay: what holds a late part of a period that has
-    # an archive already, which no archive can rule out. The registry says which periods: a task's rail
-    # and its first period never change once the task exists, and a period task is retired, never removed.
-    # Nor does a period's ceiling rise (``task_registry.require_rail_ceiling_not_raised``): a late part of a
-    # period is never paid more than this burn keeps for it.
-    bounds, boundless = rail_bounds(rails, period_ceilings={} if view is None else view.period_ceilings,
-                                    rates=rates, now=now, ahead_days=ahead_days, closed=closed)
+    # The periods to come of each rail, at the most one of its periods of the audit window owed, paid or not
+    # (the ledger's obligations, not the journal's payments, which lag the work by days); at its ceiling while
+    # none of them has an archive. Nor does a period's ceiling rise
+    # (``task_registry.require_rail_ceiling_not_raised``): work awaiting audit is never paid more than this
+    # burn keeps for it.
+    recent = recent_most(ledger.obligations, rails, now=now, days=unsettled_days)
+    bounds, boundless = rail_bounds(rails, period_ceilings=ceilings, rates=rates, now=now, ahead_days=ahead_days,
+                                    days=unsettled_days, recent=recent, closed=closed)
     cannot_know += [f"collector-rail task {task} has no cap or no frozen rate: nothing bounds what it may "
                     "still be owed" for task in boundless if task not in unbounded]
     if view is None:
@@ -1600,6 +1608,22 @@ def _index_unread(exc: BaseException) -> str:
     return f"{type(exc).__name__}, the bucket's answer left out"
 
 
+def _kept_terms(entry: Mapping, alpha) -> str:
+    """A task's three kept terms (``surplus.kept``), as a dry run prints them."""
+    start = entry.get("window_from_period")
+    window = (f"owed {alpha(entry['window_owed_rao'])} + awaiting audit {alpha(entry['unsettled_rao'])}")
+    if "ahead_periods" not in entry:
+        ahead = "no bound"
+    elif entry.get("ended"):
+        ahead = "order ended, none"
+    else:
+        ahead = (f"{entry['ahead_periods']} x {alpha(entry['ahead_per_period_rao'])} ({entry['ahead_basis']}), "
+                 f"periods {entry['ahead_first_period']} to {entry['ahead_last_period']}")
+    return (f"owed before period {start} {alpha(entry['owed_before_window_rao'])}"
+            f" + window {alpha(entry['window_rao'])} ({window})"
+            f" + to come {alpha(entry['ahead_rao'])} ({ahead})")
+
+
 def render_burn(receipt, *, capped: bool) -> str:
     from reliquary.ledger.obligations import RAO_PER_ALPHA
 
@@ -1614,17 +1638,14 @@ def render_burn(receipt, *, capped: bool) -> str:
     if "collector_stake_rao" in receipt:
         nonce = receipt.get("nonce") or {}
         lines += [f"  stake {alpha(receipt['collector_stake_rao'])} alpha at block {receipt['finalized_block']}: "
-                  f"owed {alpha(receipt['owed_rao'])}, awaiting audit {alpha(receipt['unsettled_rao'])}, bound of "
-                  f"the rails' periods {alpha(receipt.get('rail_bound_rao'))}, kept for the rails "
+                  f"owed {alpha(receipt['owed_rao'])}, awaiting audit {alpha(receipt['unsettled_rao'])}, periods "
+                  f"to come {alpha(receipt.get('ahead_rao'))}, kept for the rails "
                   f"{alpha(receipt.get('kept_rao'))}, in flight "
                   f"{alpha(receipt['in_flight_rao'])}, reserve {alpha(receipt['reserve_rao'])}, surplus "
                   f"{alpha(receipt['surplus_rao'])}; nonce {nonce.get('chain')} on chain, {nonce.get('journal')} "
                   "expected by the journal"]
         for task, entry in sorted((receipt.get("kept_by_task") or {}).items()):
-            periods = (f"periods {entry['first_period']} to {entry['last_period']} at {alpha(entry['per_period_rao'])} "
-                       f"each, {alpha(entry['paid_rao'])} paid" if "periods" in entry else "no bound")
-            lines.append(f"    {task}: keeps {alpha(entry['kept_rao'])} (bound {alpha(entry['bound_rao'])}: {periods}; "
-                         f"owed {alpha(entry['owed_rao'])}, awaiting audit {alpha(entry['unsettled_rao'])})")
+            lines.append(f"    {task}: keeps {alpha(entry['kept_rao'])} = " + _kept_terms(entry, alpha))
         lines.append(f"  already burned on {receipt['pass_day']} (UTC) {alpha(receipt['burned_today_rao'])}; this "
                      f"pass burns {alpha(receipt['planned_rao'])} alpha ({receipt['planned_rao']} rao)"
                      + ("" if capped else " -- no --cap given: nothing"))
