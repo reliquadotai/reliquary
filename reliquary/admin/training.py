@@ -34,13 +34,27 @@ DEFAULT_PLANNED_TOKENS_PER_PERIOD = 2e8
 # The limits the order carries: the RL auction leases nothing once one is reached (``rl_auction.RlAuctions.stopped``).
 TRAINING_PARAM = "training_order"
 BILLING_BASIS = "matched_token_ceiling_and_trainer_time_v1"
+# "1": the deployment confirms every permit validator and registry reader runs a registry that accepts an RL
+# auction on the collector rail (``task_registry._validate_payout_rail``). Without it no training order is
+# declared on the rail: an older reader refuses the whole registry, and its weight setter abstains.
+RL_COLLECTOR_RAIL_ENV = "RELIQUARY_ADMIN_FLEET_KNOWS_RL_COLLECTOR_RAIL"
 
 
-def training_capabilities() -> dict:
-    """Declaration is available; it does not establish a managed, billable training service."""
+def rl_collector_rail_acknowledged(env: Mapping[str, str] | None = None) -> bool:
+    """Both acknowledgements: the corpus rail's (every weight setter skips the rail, ``admin.service``) and RL's
+    (every registry reader accepts an RL auction on it). The RL one adds to the corpus one, never replaces it."""
+    from reliquary.admin.service import COLLECTOR_RAIL_ENV
+
+    env = os.environ if env is None else env
+    return all(env.get(name, "").strip() == "1" for name in (COLLECTOR_RAIL_ENV, RL_COLLECTOR_RAIL_ENV))
+
+
+def training_capabilities(env: Mapping[str, str] | None = None) -> dict:
+    """Declaration is available; it does not establish a managed, billable training service. ``collector_rail``:
+    an order may ask ``payout_rail: collector``."""
     return {"schema": "reliquary/training-capabilities/v1", "task_declaration": True,
             "runtime_orchestration": False, "final_usage": False, "checkpoint_delivery": False,
-            "paid_admission": False}
+            "paid_admission": False, "collector_rail": rl_collector_rail_acknowledged(env)}
 
 
 def training_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -88,6 +102,8 @@ class CreateTraining(BaseModel):
     # Optional private telemetry identity; the platform supplies both together.
     order_id: str | None = Field(default=None, min_length=1, max_length=128)
     wandb: dict[str, str] | None = None
+    # Paid by the collector at J+2 instead of the weights (``task_registry.PAYOUT_RAIL_PARAM``); absent: the weights.
+    payout_rail: Literal["collector"] | None = None
 
     @model_validator(mode="after")
     def _shares(self) -> CreateTraining:
@@ -159,7 +175,7 @@ def order_digest(body: CreateTraining) -> str:
     from reliquary.protocol.release_contract import canonical_sha256
 
     document = body.model_dump(mode="json")
-    for key in ("quote_id", "quote_sha256", "billing_basis", "account", "order_id", "wandb"):
+    for key in ("quote_id", "quote_sha256", "billing_basis", "account", "order_id", "wandb", "payout_rail"):
         if document[key] is None:
             document.pop(key)  # Existing declarations retain their original replay digest.
     for env in document["environments"]:
@@ -213,19 +229,26 @@ def _gateway_identity() -> str:
 
 def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapping[str, Any],
                    created_at: float, customer_env=None, model_architecture: str | None = None,
-                   customer_identity=None):
+                   customer_identity=None, pricing: str | None = None):
     """The registry entry of a training order (``price_params``: the ceiling in the task's alpha, as an order's,
-    with the USD rate it was converted at). ValueError on an order the registry would refuse."""
+    with the USD rate it was converted at; ``pricing``: ``auction`` when None, or ``contract``, which only the
+    collector rail takes). ValueError on an order the registry would refuse."""
     from dataclasses import replace
 
     from reliquary.cli.main import build_task_entry, with_rl_async_params
-    from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_PARAM
+    from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_CONTRACT, PRICING_PARAM
     from reliquary.validator.rl_async_service import BATCH_GROUPS_PARAM
     from reliquary.validator.rl_auction import LAG_TARGET_PARAM
 
     refusal = training_refusal(body, customer_env=customer_env)
     if refusal is not None:
         raise ValueError(refusal)
+    pricing = PRICING_AUCTION if pricing is None else pricing
+    if pricing not in (PRICING_AUCTION, PRICING_CONTRACT):
+        raise ValueError(f"a training order is priced by {PRICING_AUCTION} or {PRICING_CONTRACT}, not {pricing!r}")
+    if pricing == PRICING_CONTRACT and body.payout_rail is None:
+        raise ValueError("a training order priced by contract goes on the collector rail: its debts are taken from "
+                         "its J+2 pay")
     from reliquary.customer_env.rl_episodes import episode_block, is_agentic, version_alias
     from reliquary.protocol.profiles import PROFILES
 
@@ -275,9 +298,16 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
 
         binding = validate_private_wandb_binding(body.order_id, entry.task_id, body.wandb)
         order.update(order_id=body.order_id, wandb=binding)
-    return replace(entry, params={**entry.params, **price_params, PRICING_PARAM: PRICING_AUCTION,
+    rail = {}
+    if body.payout_rail is not None:
+        from reliquary.shared.task_registry import PAYOUT_RAIL_FROM_PARAM, PAYOUT_RAIL_PARAM
+        from reliquary.validator.corpus_periods import period_of
+
+        # The store moves the first period to the one of its write (``task_registry_store._create``).
+        rail = {PAYOUT_RAIL_PARAM: body.payout_rail, PAYOUT_RAIL_FROM_PARAM: period_of(float(created_at))}
+    return replace(entry, params={**entry.params, **price_params, PRICING_PARAM: pricing,
                                   LAG_TARGET_PARAM: body.lag_target, BATCH_GROUPS_PARAM: body.batch_groups,
-                                  TRAINING_PARAM: order})
+                                  TRAINING_PARAM: order, **rail})
 
 
 def training_spend(entry, summary: Mapping[str, Any], *, retired_time: float | None) -> dict:
@@ -313,7 +343,8 @@ def training_view(entry) -> dict:
             "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
 
 
-__all__ = ["CreateTraining", "TRAINING_ORDERS_ENV", "order_digest", "training_enabled", "training_entry", "training_refusal",
+__all__ = ["CreateTraining", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "order_digest",
+           "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
            "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
            "training_view"]
 
@@ -334,5 +365,6 @@ def training_profiles(*, task_prefix: str | None = None) -> dict:
             profiles.append({"id": profile_id, "model": profile.model_id, "revision": profile.model_revision,
                              "environments": environments})
     return {"schema": "reliquary/training-profiles/v1", "profiles": profiles,
-            "capabilities": {"private_training_wandb": PRIVATE_TRAINING_WANDB_SCHEMA},
+            "capabilities": {"private_training_wandb": PRIVATE_TRAINING_WANDB_SCHEMA,
+                             "collector_rail": rl_collector_rail_acknowledged()},
             **({"training_task_prefix": task_prefix + TRAINING_ID_INFIX} if task_prefix is not None else {})}

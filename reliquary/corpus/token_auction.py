@@ -994,7 +994,8 @@ def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | N
                 state_path: str | os.PathLike | None = None, job=None, demand=None,
                 coldkey_of: Callable[[str], str | None] | None = None, order_q: float = 1.0,
                 remaining_tokens: Callable[[], float | None] | None = None,
-                outage: Callable[[], bool] | None = None) -> TokenAuction | OrderContracts | BaseOrder | None:
+                outage: Callable[[], bool] | None = None,
+                bids_refused: Callable[[], bool] | None = None) -> TokenAuction | OrderContracts | BaseOrder | None:
     """The auction a job's registry params declare, or None (an invalid declaration is logged and not run: the
     registry refuses it, so this only guards an older registry read). ``job``: its spec, which names its market.
     ``pricing: contract`` gets ``OrderContracts`` on ``demand`` (``order_demand``; none: no measure, the initial
@@ -1026,7 +1027,8 @@ def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | N
         return OrderContracts(declared, kind="order", job_id=job_id, market=market_key(job) or job_id,
                               demand=demand, standing=shared_standing(), coldkey_of=coldkey_of, order_q=order_q,
                               audit_cost=audit_cost, window_seconds=window, remaining_tokens=remaining_tokens,
-                              outage=outage, clock=clock, mean_tokens=mean_tokens, state_path=state_path)
+                              outage=outage, clock=clock, mean_tokens=mean_tokens, state_path=state_path,
+                              bids_refused=bids_refused)
     return TokenAuction(declared, clock=clock, backlog=backlog, mean_tokens=mean_tokens, state_path=state_path,
                         market_name=market_key(job), job_id=job_id)
 

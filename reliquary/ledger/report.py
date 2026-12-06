@@ -115,8 +115,12 @@ def daily_report(ledger: Ledger, *, now: float, pay_day: date, terms: PayTerms, 
                "collector": [o for o in in_pass if o.task_id in collector]}
     owed = by_hotkey(in_pass)
     by_order: dict[str, int] = defaultdict(int)
+    # What the pass pays for: corpus tokens, RL rollouts (``rl_rollouts``), or a period share.
+    by_unit: dict[str, dict[str, int]] = defaultdict(lambda: {"obligations": 0, "rao": 0})
     for obligation in in_pass:
         by_order[obligation.task_id] += obligation.amount_rao
+        by_unit[obligation.unit_type]["obligations"] += 1
+        by_unit[obligation.unit_type]["rao"] += obligation.amount_rao
     states = {state: {"obligations": 0, "rao": 0} for state in LEDGER_STATES}
     for obligation in visible:
         row = states[state_at(obligation, now)]
@@ -143,6 +147,7 @@ def daily_report(ledger: Ledger, *, now: float, pay_day: date, terms: PayTerms, 
             "by_order": [{"task_id": task, "rail": "collector" if task in collector else "native", "rao": rao,
                           "alpha": rao / RAO_PER_ALPHA}
                          for task, rao in sorted(by_order.items(), key=lambda kv: (-kv[1], kv[0]))],
+            "by_unit": dict(sorted(by_unit.items())),
             "by_rail": {rail: {"obligations": len(rows), "rao": sum(o.amount_rao for o in rows),
                                "paid_by": "the weights" if rail == "native" else "the collector (a payer)"}
                         for rail, rows in by_rail.items()},
@@ -181,6 +186,9 @@ def render_text(report: Mapping, *, top: int = 15) -> str:
     lines.append(f"  {pay['obligations']} obligations, {pay['hotkeys']} hotkeys, {pay['alpha']:.9f} alpha "
                  f"({pay['rao']} rao); work days {', '.join(pay['work_days']) or '-'}; "
                  f"{pay['late_obligations']} late")
+    if pay.get("by_unit"):
+        lines.append("  by unit: " + ", ".join(f"{unit} {row['obligations']} ({row['rao'] / RAO_PER_ALPHA:.9f} alpha)"
+                                               for unit, row in pay["by_unit"].items()))
     for row in pay["by_hotkey"][:top]:
         lines.append(f"    {row['hotkey']}  {row['alpha']:.9f}")
     if len(pay["by_hotkey"]) > top:

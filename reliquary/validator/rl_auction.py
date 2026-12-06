@@ -243,6 +243,19 @@ class RlAuctions:
                 if contracts.phase != ENDED:
                     contracts.end()
 
+    def residual_debts_by_hotkey(self) -> dict[str, float] | None:
+        """A contract task's debts not taken from its pay, per hotkey, in pool share, summed over its envs'
+        contracts once they are ended (open exit claims resolved first): what its closing carries. None for a
+        task priced by auction."""
+        if not self.contracts:
+            return None
+        self._end_contracts()
+        out: dict[str, float] = {}
+        for contracts in self.auctions.values():
+            for hotkey, debt in contracts.debt_by_hotkey().items():
+                out[hotkey] = out.get(hotkey, 0.0) + float(debt)
+        return out
+
     # -- reads of the lease book (the auction calls them before taking its own lock) --------------------------
 
     def _holdings(self, env: str) -> Mapping[str, int]:

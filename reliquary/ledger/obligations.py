@@ -38,7 +38,11 @@ Valuation is strict: in ``frozen`` mode an archive is valued only at the
 ceiling its own price was set with. With no such ceiling it is ``unvalued``
 (an anomaly, no obligation) unless a fallback (the order's latest ceiling, the
 chain's rate) is opted into, and then each obligation says so in
-``rate_source``. An order budget is spent in settlement order, so a part that
+``rate_source``. An RL archive (``rl_ledger``) is valued the same way when it
+records its order's price (``max_price_per_token``, pool share per token) and
+pricing (auction or contract); one that records neither (written before RL
+orders could be on the collector rail) stays unvalued, and RL never falls back
+to the order's latest ceiling. An order budget is spent in settlement order, so a part that
 settles later never takes budget from work already allocated.
 
 Two instants per obligation: ``earned_at``, when its archive settled (the due
@@ -70,7 +74,8 @@ UNIT_OUTPUT_TOKENS = "output_tokens"
 # split together by value (the archive keeps no per-hotkey split of the two).
 UNIT_OUTPUT_AND_PROMPT_TOKENS = "output_and_prompt_tokens"
 # An RL period: accepted rollouts at their lease price and first scans at their own rule,
-# settled together by the RL ledger (the archive keeps no per-hotkey split of the two).
+# settled together by the RL ledger (the archive keeps no per-hotkey split of the two). Still a
+# pool share of the period, valued at the order's ceiling rate like a corpus period's.
 UNIT_RL_ROLLOUTS = "rl_rollouts"
 # No price ceiling: the period's cap split by verified tokens.
 UNIT_PERIOD_SHARE = "period_share"
@@ -79,6 +84,8 @@ UNIT_TYPES = (UNIT_OUTPUT_TOKENS, UNIT_OUTPUT_AND_PROMPT_TOKENS, UNIT_RL_ROLLOUT
 # The RL ledger's archives (``rl_ledger.RL_PERIOD_ARCHIVE_SCHEMA``).
 RL_ARCHIVE_SCHEMA = "reliquary/rl-async-period/v1"
 RL_MECHANISM = "rl-async"
+# The pricings under which an RL archive records the ceiling it was settled under.
+RL_PRICED = ("auction", "contract")
 
 EARNED, HELD, DUE = "earned", "held", "due"
 RESERVED, SUBMITTED, FINALIZED, RECONCILED = "reserved", "submitted", "finalized", "reconciled"
@@ -424,17 +431,21 @@ def valued_under(document: Mapping, ceilings: Sequence[Ceiling],
     ceiling it is the rate of (None for a rate given or read on the chain, and for no rate). A
     frozen rate is the rate of a ceiling whose prices the archive records, both of them
     (``settled_under``): an archive at a ceiling's output price and another input price was not
-    settled under it, and is unvalued unless a fallback is allowed."""
+    settled under it, and is unvalued unless a fallback is allowed. An RL archive is valued so only
+    when it also records how its order was priced (``RL_PRICED``); a legacy one, with no price, is not,
+    and never at the order's latest ceiling."""
     if policy.mode == RATE_FIXED:
         return float(policy.alpha_per_period), RATE_FIXED, None
     if policy.mode == RATE_CHAIN:
         return float(policy.alpha_per_period), RATE_CHAIN, None
-    if document.get("max_price_per_token") is not None and unit_type_of(document) != UNIT_RL_ROLLOUTS:
+    rl = unit_type_of(document) == UNIT_RL_ROLLOUTS
+    if document.get("max_price_per_token") is not None and (not rl or document.get("pricing") in RL_PRICED):
         same = [c for c in ceilings if settled_under(document, c)]
         if same:
             ceiling = _latest(same)
             return float(ceiling.miner_alpha_per_period), RATE_FROZEN, ceiling
-    if FALLBACK_LATEST in policy.fallbacks and ceilings and unit_type_of(document) != UNIT_RL_ROLLOUTS:
+    # Never RL: its shares came from lease prices, not from any one ceiling.
+    if FALLBACK_LATEST in policy.fallbacks and ceilings and not rl:
         ceiling = _latest(ceilings)
         return float(ceiling.miner_alpha_per_period), RATE_FROZEN_LATEST, ceiling
     if FALLBACK_CHAIN in policy.fallbacks and policy.alpha_per_period is not None:

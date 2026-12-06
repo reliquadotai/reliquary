@@ -160,13 +160,14 @@ def test_status_and_retire(on):
     assert on("GET", "/admin/v1/training/default").status_code == 409
 
 
-def test_capabilities_do_not_claim_a_managed_paid_runtime(on):
+def test_capabilities_do_not_claim_a_managed_paid_runtime(on, monkeypatch):
+    monkeypatch.delenv(training.RL_COLLECTOR_RAIL_ENV, raising=False)
     assert on.client.get("/admin/v1/training/capabilities").status_code == 401
     response = on("GET", "/admin/v1/training/capabilities")
     assert response.status_code == 200
     assert response.json() == {"schema": "reliquary/training-capabilities/v1", "task_declaration": True,
                                "runtime_orchestration": False, "final_usage": False,
-                               "checkpoint_delivery": False, "paid_admission": False}
+                               "checkpoint_delivery": False, "paid_admission": False, "collector_rail": False}
 
 
 def test_admin_retirement_fences_a_live_training_book_without_cancelling_issued_work(on, tmp_path):
@@ -415,7 +416,7 @@ def test_legacy_order_digest_does_not_change_when_optional_telemetry_fields_are_
     from reliquary.protocol.release_contract import canonical_sha256
 
     request = training.CreateTraining(**_order())
-    legacy = request.model_dump(mode="json", exclude={"order_id", "wandb", "quote_id", "quote_sha256",
+    legacy = request.model_dump(mode="json", exclude={"order_id", "wandb", "quote_id", "quote_sha256", "payout_rail",
                                                       "billing_basis", "account"})
     for env in legacy["environments"]:
         for key in ("max_new_tokens", "thinking", "max_turns"):
