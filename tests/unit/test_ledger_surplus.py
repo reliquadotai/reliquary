@@ -1,8 +1,7 @@
 """The collector's surplus burn: burn_alpha of its stake beyond what it owes
 collector-rail work (whatever its age), what that work awaiting audit may
-owe, the bound of every work period of each rail (what a late archive part
-may still bring), what is in flight and its reserve, at most a cap per real
-UTC day; once,
+owe, each rail's work periods to come (at its recent pay), what is in flight
+and its reserve, at most a cap per real UTC day; once,
 on the owner's confirmed amount; a dry run by default; nothing at all when
 what is owed cannot be known. And the read-only collector status a tier
 release is checked against."""
@@ -194,6 +193,8 @@ def test_owed_counts_due_journal_rows_the_ledger_no_longer_lists_and_the_larger_
     assert sp.owed_rao([replace(obligations[0], amount_rao=amount * 2)], journal, (PAID,), NOW) == amount * 2
     # Work before the rail's first period is the weights' to pay: not owed.
     assert sp.owed_rao(_ledger({PAID: {"5B": 0.01}}, work=WORK - 1), journal, {PAID: WORK}, NOW) == amount
+    # Each is owed for its own work period, the one the journal holds: so it is split at the window like any other.
+    assert sp.owed_by_period([], journal, (PAID,), NOW) == {(PAID, WORK): amount}
 
 
 def test_native_rail_work_is_not_owed_by_the_collector(journal):
@@ -203,14 +204,14 @@ def test_native_rail_work_is_not_owed_by_the_collector(journal):
     assert receipt["owed_rao"] == 0 and receipt["planned_rao"] == 3 * ALPHA
 
 
-def test_work_awaiting_audit_is_held_back_at_its_pay_ceiling():
+def test_work_awaiting_audit_is_held_back_at_its_period_ceiling():
     now = cp.period_end(WORK + 3) - 60                      # inside work period WORK + 3
     held, unbounded = sp.unsettled_rao({PAID: WORK, "order-b": WORK + 2}, [(PAID, WORK), (PAID, WORK + 2)],
-                                       pay_ceilings={PAID: 0.05, "order-b": 0.1}, rates={PAID: 100.0}, now=now,
+                                       period_ceilings={PAID: 0.05, "order-b": 0.1}, rates={PAID: 100.0}, now=now,
                                        days=1)
     # PAID: periods WORK+1 and WORK+3 have no archive; order-b has no frozen rate to bound it.
     assert held == 2 * ob.amount_rao(0.05, 100.0) and unbounded == ["order-b"]
-    assert sp.unsettled_by_task({PAID: WORK}, [(PAID, WORK), (PAID, WORK + 2)], pay_ceilings={PAID: 0.05},
+    assert sp.unsettled_by_task({PAID: WORK}, [(PAID, WORK), (PAID, WORK + 2)], period_ceilings={PAID: 0.05},
                                 rates={PAID: 100.0}, now=now, days=1) == ({PAID: held}, [])
     chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS)
     snapshot = po.Journal(":memory:", read_only=True)
@@ -224,37 +225,75 @@ def test_nothing_is_burned_when_what_is_owed_cannot_be_known(journal):
     assert "cannot be known" in receipt["stopped"] and chain.submitted == [] and journal.batches() == []
 
 
-# -- the bound of a rail's work periods ---------------------------------------------------------------------------------
+# -- what a rail keeps: owed before the window, the window, the periods to come ----------------------------------------
 
 
-def test_a_rails_bound_is_every_period_from_its_first_at_the_period_ceiling():
+def _owes(task, work, rao, *, earned=None):
+    return SimpleNamespace(task_id=task, work_period=work, amount_rao=rao,
+                           earned_at=cp.period_end(work) + 600 if earned is None else earned)
+
+
+def test_a_tasks_recent_pay_is_the_most_one_period_of_the_window_owed_every_part_together():
+    now = cp.period_end(WORK + 20) - 60                      # inside work period WORK + 20; a window of a day
+    first = sp.window_from(now, 1.0)
+    assert first == cp.period_of(now - 86_400) == WORK
+    owes = [
+        _owes(PAID, WORK, 5), _owes(PAID, WORK, 4),           # two parts (or two hotkeys) of one period: 9
+        _owes(PAID, WORK + 3, 8),
+        _owes(PAID, WORK - 1, 50),                            # before the window
+        _owes(PAID, WORK + 21, 60, earned=now - 1),           # a period after the clock's
+        _owes(PAID, WORK + 5, 70, earned=now + 1),            # settled after the clock
+        _owes("order-b", WORK + 2, 3), _owes("order-b", WORK + 1, 1),
+        _owes("order-c", WORK + 1, 3),                        # before its rail's first
+        _owes("order-native", WORK, 90),                      # not on the rail
+    ]
+    rails = {PAID: WORK - 5, "order-b": WORK, "order-c": WORK + 2, "order-d": WORK}
+    assert sp.recent_most(owes, rails, now=now, days=1.0) == {PAID: 9, "order-b": 3}
+    # The clock's own period counts; a window of no days is that period alone.
+    assert sp.recent_most([_owes(PAID, WORK + 20, 2, earned=now - 1)], rails, now=now, days=0.0) == {PAID: 2}
+    assert sp.recent_most(owes, rails, now=now, days=0.0) == {}
+
+
+def test_the_periods_to_come_are_kept_at_the_tasks_recent_pay_never_past_its_ceiling():
     now = cp.period_end(WORK + 3) - 60                      # inside work period WORK + 3
     known = {"period_ceilings": {PAID: 0.05}, "rates": {PAID: 100.0}}
+    most = ob.amount_rao(0.05, 100.0) + 1
     bounds, unbounded = sp.rail_bounds({PAID: WORK, "order-b": WORK + 2, "order-c": WORK},
                                        period_ceilings={PAID: 0.05, "order-b": 0.1},
-                                       rates={PAID: 100.0, "order-c": 100.0}, now=now)
-    # Two days ahead by default, twenty periods a day; one rao a period above the ceiling at the rate.
-    # order-b has no frozen rate, order-c no cap: nothing bounds them.
-    assert bounds == {PAID: sp.RailBound(first=WORK, last=WORK + 43, per_period_rao=ob.amount_rao(0.05, 100.0) + 1)}
+                                       rates={PAID: 100.0, "order-c": 100.0}, now=now, days=1.0)
+    # From the period after the clock's to two days ahead, twenty periods a day. With no recent pay read, at the
+    # ceiling, one rao a period above it at the rate. order-b has no frozen rate, order-c no cap: nothing bounds them.
+    assert bounds == {PAID: sp.RailBound(first=WORK + 4, last=WORK + 43, per_period_rao=most, window_from=WORK,
+                                         basis=sp.BASIS_CEILING)}
     assert unbounded == ["order-b", "order-c"]
-    # No day ahead: up to the period the clock is in.
-    assert sp.rail_bounds({PAID: WORK}, now=now, ahead_days=0, **known)[0][PAID].last == WORK + 3
-    # A task named without its first period is kept from the first period there is.
-    assert sp.rail_bounds((PAID,), now=now, **known)[0][PAID].first == 0
+    recent = sp.rail_bounds({PAID: WORK}, now=now, recent={PAID: 7}, **known)[0][PAID]
+    assert (recent.per_period_rao, recent.basis) == (7, sp.BASIS_RECENT)
+    assert sp.rail_bounds({PAID: WORK}, now=now, recent={PAID: most + 5}, **known)[0][PAID].per_period_rao == most
+    assert sp.rail_bounds({PAID: WORK}, now=now, recent={PAID: 0}, **known)[0][PAID].per_period_rao == 0
+    # The window starts where the rail does when it is younger than the window.
+    assert sp.rail_bounds({PAID: WORK}, now=now, **known)[0][PAID].window_from == WORK
+    # No day ahead: no period to come.
+    none = sp.rail_bounds({PAID: WORK}, now=now, ahead_days=0, **known)[0][PAID]
+    assert (none.first, none.last) == (WORK + 4, WORK + 3)
+    # A rail whose first period is still to come is kept from it.
+    assert sp.rail_bounds({PAID: WORK + 10}, now=now, **known)[0][PAID].first == WORK + 10
+    # A task named without its first period: from the period after the clock's.
+    named = sp.rail_bounds((PAID,), now=now, days=1.0, **known)[0][PAID]
+    assert (named.first, named.window_from) == (WORK + 4, sp.window_from(now, 1.0))
     for bad in (-1, float("nan"), float("inf"), True):
         with pytest.raises(po.PayoutError):
             sp.rail_bounds({PAID: WORK}, now=now, ahead_days=bad, **known)
+        with pytest.raises(po.PayoutError):
+            sp.rail_bounds({PAID: WORK}, now=now, days=bad, **known)
 
 
-def test_a_bound_holds_each_period_less_what_was_paid_for_it():
-    bound = sp.RailBound(first=WORK, last=WORK + 2, per_period_rao=10)
-    paid = {(PAID, WORK): 4, (PAID, WORK + 1): 25, (PAID, WORK - 1): 7, (PAID, WORK + 3): 7, ("order-b", WORK): 9}
-    # WORK keeps 6. WORK + 1 was paid past its ceiling: it keeps nothing, and gives no credit to WORK + 2,
-    # which keeps 10. A payment for a period outside the bound, or for another task, counts for nothing.
-    assert sp.bound_left({PAID: bound}, paid) == {PAID: {
-        "first_period": WORK, "last_period": WORK + 2, "periods": 3, "per_period_rao": 10, "paid_rao": 14,
-        "bound_rao": 16, "ended": False}}
-    assert sp.bound_left({PAID: NO_PERIODS}, paid)[PAID]["bound_rao"] == 0
+def test_the_periods_to_come_are_each_kept_whole():
+    bound = sp.RailBound(first=WORK, last=WORK + 2, per_period_rao=10, window_from=WORK - 5, basis=sp.BASIS_RECENT)
+    assert sp.bound_left({PAID: bound}) == {PAID: {
+        "window_from_period": WORK - 5, "ahead_first_period": WORK, "ahead_last_period": WORK + 2,
+        "ahead_periods": 3, "ahead_per_period_rao": 10, "ahead_basis": sp.BASIS_RECENT, "ahead_rao": 30,
+        "ended": False}}
+    assert sp.bound_left({PAID: NO_PERIODS})[PAID]["ahead_rao"] == 0
 
 
 # -- an ended order ---------------------------------------------------------------------------------------------------
@@ -279,29 +318,29 @@ def test_an_ended_order_is_known_by_its_last_audited_period_and_released_after_t
             sp.closed_rails(rails, ended=[PAID], settled=settled, now=end, days=bad)
 
 
-def test_an_ended_orders_bound_stops_at_its_last_audited_period_and_holds_nothing_once_released():
+def test_an_ended_order_keeps_no_period_to_come_and_its_work_awaiting_audit_until_it_is_released():
     now = cp.period_end(WORK + 4) + 86_400
     known = {"period_ceilings": {PAID: 0.05, "order-b": 0.05}, "rates": {PAID: 100.0, "order-b": 100.0}}
     per = ob.amount_rao(0.05, 100.0) + 1
     rails = {PAID: WORK, "order-b": WORK}
     ended = {PAID: sp.Closed(last=WORK + 4, released=False)}
-    bounds, _ = sp.rail_bounds(rails, now=now, closed=ended, **known)
-    assert bounds[PAID] == sp.RailBound(first=WORK, last=WORK + 4, per_period_rao=per, ended=True)
-    # An open order keeps every period up to two days ahead.
-    assert bounds["order-b"] == sp.RailBound(first=WORK, last=cp.period_of(now + 2 * 86_400), per_period_rao=per)
-    released = {PAID: sp.Closed(last=WORK + 4, released=True)}
-    bounds, _ = sp.rail_bounds(rails, now=now, closed=released, **known)
-    assert bounds[PAID] == sp.RailBound(first=WORK, last=WORK - 1, per_period_rao=per, ended=True)
-    assert sp.bound_left(bounds, {})[PAID] == {"first_period": WORK, "last_period": WORK - 1, "periods": 0,
-                                               "per_period_rao": per, "paid_rao": 0, "bound_rao": 0, "ended": True}
+    after = cp.period_of(now) + 1
+    for closed in (ended, {PAID: sp.Closed(last=WORK + 4, released=True)}):
+        bounds, _ = sp.rail_bounds(rails, now=now, closed=closed, **known)
+        assert bounds[PAID] == sp.RailBound(first=after, last=after - 1, per_period_rao=per, ended=True,
+                                            window_from=WORK)
+        assert sp.bound_left(bounds)[PAID]["ahead_rao"] == 0
+        # An open order keeps its periods to come, up to two days ahead.
+        assert bounds["order-b"] == sp.RailBound(first=after, last=cp.period_of(now + 2 * 86_400),
+                                                 per_period_rao=per, window_from=WORK)
     # Its work awaiting audit: counted as for an open order until it is released, then nothing.
-    caps = {"pay_ceilings": {PAID: 0.05, "order-b": 0.05}, "rates": {PAID: 100.0, "order-b": 100.0}}
-    open_ones, _ = sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, **caps)
+    open_ones, _ = sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, **known)
     assert open_ones[PAID] > 0 and open_ones["order-b"] > 0
-    assert sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, closed=ended, **caps)[0] == open_ones
-    held, _ = sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, closed=released, **caps)
+    assert sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, closed=ended, **known)[0] == open_ones
+    released = {PAID: sp.Closed(last=WORK + 4, released=True)}
+    held, _ = sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, closed=released, **known)
     assert held == {"order-b": open_ones["order-b"]}
-    assert sp.unsettled_rao(rails, [(PAID, WORK)], now=now, closed=released, **caps)[0] == open_ones["order-b"]
+    assert sp.unsettled_rao(rails, [(PAID, WORK)], now=now, closed=released, **known)[0] == open_ones["order-b"]
 
 
 def test_the_registry_view_names_the_orders_that_ended():
@@ -322,34 +361,35 @@ def test_the_registry_view_names_the_orders_that_ended():
     assert view.ended_tasks == ("drained", "retired", "zero") and view.retired_tasks == ("retired",)
 
 
-def test_only_a_payment_whose_events_match_its_plan_counts_as_paid(journal):
-    obligations = _ledger({PAID: {"5A": 0.01}})
-    chain = FakeChain(stake_rao=10**12, owners=OWNERS, on_submit="drop")
-    _pass(obligations, journal, chain, wait_seconds=1.0)
-    # Sent, its fate not known: nothing is paid yet.
-    assert sp.reconciled_rao(journal) == {}
-    (signed,) = chain.submitted
-    chain.land(signed, events=[{"module": "System", "event": "ExtrinsicSuccess", "attributes": {}}])
-    _pass(obligations, journal, chain)
-    # Final, and its events do not match the plan: it waits for a person, and takes nothing out of a bound.
-    assert journal.batches()[0]["state"] == po.BATCH_MISMATCH and sp.reconciled_rao(journal) == {}
-
-
-def test_the_bound_is_kept_when_it_is_larger_than_the_detail(journal):
+def test_a_tasks_three_terms_are_added(journal):
     obligations = _ledger({PAID: {"5A": 0.01}})
     owed = obligations[0].amount_rao
-    bounds = {PAID: sp.RailBound(first=WORK, last=WORK + 9, per_period_rao=owed + ALPHA)}       # ten periods
-    kept = 10 * (owed + ALPHA)
+    # Ten periods to come at 1 alpha each, and 2 alpha awaiting audit.
+    bounds = {PAID: sp.RailBound(first=WORK + 1, last=WORK + 10, per_period_rao=ALPHA, window_from=WORK)}
+    kept = owed + 2 * ALPHA + 10 * ALPHA
     chain = FakeChain(stake_rao=kept + 3 * ALPHA, owners=OWNERS)
-    receipt = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds)
-    assert receipt["owed_rao"] == owed and receipt["rail_bound_rao"] == kept == receipt["kept_rao"]
-    assert receipt["surplus_rao"] == 3 * ALPHA == receipt["planned_rao"]
-    # Executed: the collector is left with the bound.
-    burned = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, bounds=bounds)
+    receipt = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds,
+                    unsettled={PAID: 2 * ALPHA})
+    assert receipt["kept_by_task"] == {PAID: {
+        "window_from_period": WORK, "ahead_first_period": WORK + 1, "ahead_last_period": WORK + 10,
+        "ahead_periods": 10, "ahead_per_period_rao": ALPHA, "ahead_basis": sp.BASIS_CEILING,
+        "ahead_rao": 10 * ALPHA, "ended": False, "owed_rao": owed, "owed_before_window_rao": 0,
+        "unsettled_rao": 2 * ALPHA, "window_owed_rao": owed, "window_rao": owed + 2 * ALPHA, "kept_rao": kept}}
+    assert (receipt["owed_rao"], receipt["unsettled_rao"], receipt["ahead_rao"]) == (owed, 2 * ALPHA, 10 * ALPHA)
+    assert receipt["kept_rao"] == kept and receipt["surplus_rao"] == 3 * ALPHA == receipt["planned_rao"]
+    # What is owed for periods before the window is its own term; the sum is the same.
+    later = {PAID: replace(bounds[PAID], window_from=WORK + 1)}
+    split = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=later,
+                  unsettled={PAID: 2 * ALPHA})["kept_by_task"][PAID]
+    assert (split["owed_before_window_rao"], split["window_owed_rao"], split["window_rao"]) == (owed, 0, 2 * ALPHA)
+    assert split["kept_rao"] == kept
+    # Executed: the collector is left with what is kept.
+    burned = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, bounds=bounds,
+                   unsettled={PAID: 2 * ALPHA})
     assert burned["burned"]["rao"] == 3 * ALPHA and chain.stake == kept
 
 
-def test_the_detail_is_kept_when_it_is_larger_and_no_task_covers_for_another(journal):
+def test_no_task_covers_for_another(journal):
     obligations = _ledger({PAID: {"5A": 0.01}})
     owed = obligations[0].amount_rao
     bounds = {PAID: sp.RailBound(first=WORK, last=WORK, per_period_rao=1),
@@ -358,38 +398,39 @@ def test_the_detail_is_kept_when_it_is_larger_and_no_task_covers_for_another(jou
     receipt = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False,
                     collector=(PAID, "order-b"), bounds=bounds)
     by_task = receipt["kept_by_task"]
-    # PAID is owed more than its bound holds: its detail is kept. order-b's bound is kept whole beside it:
-    # the larger of the two totals would have kept less.
-    assert (by_task[PAID]["kept_rao"], by_task["order-b"]["kept_rao"]) == (owed, 4 * ALPHA)
-    assert receipt["rail_bound_rao"] == 4 * ALPHA + 1 and receipt["kept_rao"] == owed + 4 * ALPHA
-    assert receipt["surplus_rao"] == 2 * ALPHA
+    assert (by_task[PAID]["kept_rao"], by_task["order-b"]["kept_rao"]) == (owed + 1, 4 * ALPHA)
+    assert receipt["ahead_rao"] == 4 * ALPHA + 1 and receipt["kept_rao"] == owed + 4 * ALPHA + 1
+    assert receipt["surplus_rao"] == 2 * ALPHA - 1
 
 
-def test_a_reconciled_payment_takes_its_period_out_of_the_bound(journal):
+def test_a_paid_obligation_leaves_what_is_kept_and_the_stake_alike(journal):
     obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
     paid = sum(o.amount_rao for o in obligations)
-    bounds = {PAID: sp.RailBound(first=WORK, last=WORK + 1, per_period_rao=paid + ALPHA)}
+    bounds = {PAID: sp.RailBound(first=WORK + 1, last=WORK + 2, per_period_rao=ALPHA)}
     chain = FakeChain(stake_rao=50 * ALPHA, owners=OWNERS)
     before = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds)
-    assert before["kept_by_task"][PAID]["paid_rao"] == 0 and before["kept_rao"] == 2 * (paid + ALPHA)
+    assert before["kept_by_task"][PAID]["owed_rao"] == paid and before["kept_rao"] == paid + 2 * ALPHA
     _pass(obligations, journal, chain)
     after = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds)
-    assert after["kept_by_task"][PAID]["paid_rao"] == paid and after["kept_rao"] == before["kept_rao"] - paid
-    # The stake fell by what was paid, and the bound with it: the surplus is what it was.
-    assert after["surplus_rao"] == before["surplus_rao"] == 50 * ALPHA - 2 * (paid + ALPHA)
+    assert after["kept_by_task"][PAID]["owed_rao"] == 0 and after["kept_rao"] == 2 * ALPHA
+    # The stake fell by what was paid, and what is kept with it: the surplus is what it was.
+    assert after["surplus_rao"] == before["surplus_rao"] == 50 * ALPHA - paid - 2 * ALPHA
 
 
-def test_an_order_whose_every_period_is_paid_to_its_ceiling_keeps_nothing(journal):
-    # A closed order: its one work period was paid up to the ceiling. Nothing is kept for it any more.
+def test_an_ended_order_paid_in_full_keeps_nothing(journal):
+    # Its one work period was paid, and it works no more periods. A late part of that period is not kept for:
+    # it would be paid from what the collector holds when it comes.
     obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
     paid = sum(o.amount_rao for o in obligations)
-    bounds = {PAID: sp.RailBound(first=WORK, last=WORK, per_period_rao=paid)}
+    bounds = {PAID: sp.RailBound(first=WORK + 1, last=WORK, per_period_rao=paid, ended=True, window_from=WORK)}
     chain = FakeChain(stake_rao=paid + 3 * ALPHA, owners=OWNERS)
     _pass(obligations, journal, chain)
     receipt = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds)
     assert receipt["kept_by_task"] == {PAID: {
-        "first_period": WORK, "last_period": WORK, "periods": 1, "per_period_rao": paid, "paid_rao": paid,
-        "bound_rao": 0, "ended": False, "owed_rao": 0, "unsettled_rao": 0, "kept_rao": 0}}
+        "window_from_period": WORK, "ahead_first_period": WORK + 1, "ahead_last_period": WORK, "ahead_periods": 0,
+        "ahead_per_period_rao": paid, "ahead_basis": sp.BASIS_CEILING, "ahead_rao": 0, "ended": True,
+        "owed_rao": 0, "owed_before_window_rao": 0, "unsettled_rao": 0, "window_owed_rao": 0, "window_rao": 0,
+        "kept_rao": 0}}
     assert receipt["kept_rao"] == 0 and receipt["surplus_rao"] == 3 * ALPHA == chain.stake
 
 
@@ -404,15 +445,15 @@ def test_a_rail_task_nothing_bounds_stops_the_burn(journal):
     assert "the registry was not read" in silent["stopped"] and silent["planned_rao"] == 0
 
 
-def test_work_awaiting_audit_no_task_is_named_for_is_kept_on_top_of_the_bounds():
+def test_work_awaiting_audit_is_kept_on_top_of_the_periods_to_come_named_for_its_task_or_not():
     chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS)
     snapshot = po.Journal(":memory:", read_only=True)
     bounds = {PAID: sp.RailBound(first=WORK, last=WORK + 1, per_period_rao=ALPHA)}
     apart = _burn(snapshot, chain, execute=False, cap=100 * ALPHA, unsettled=3 * ALPHA, bounds=bounds)
     assert apart["kept_rao"] == 5 * ALPHA and apart["unsettled_rao"] == 3 * ALPHA
-    # Named for its task, it is inside what the task's bound may hold: the larger of the two.
     named = _burn(snapshot, chain, execute=False, cap=100 * ALPHA, unsettled={PAID: 3 * ALPHA}, bounds=bounds)
-    assert named["kept_rao"] == 3 * ALPHA and named["unsettled_rao"] == 3 * ALPHA
+    assert named["kept_rao"] == 5 * ALPHA and named["unsettled_rao"] == 3 * ALPHA
+    assert named["kept_by_task"][PAID]["window_rao"] == 3 * ALPHA
 
 
 def test_a_payout_in_flight_holds_the_burn_and_a_burn_in_flight_holds_the_payer(journal):
@@ -716,18 +757,22 @@ def test_collect_burn_fails_closed_when_what_is_owed_cannot_be_known(tmp_path, m
     _view(monkeypatch, rails={PAID: 0})
     receipt, _ = _collect(tmp_path, journal.path, archives)
     assert "could not be valued" in receipt["stopped"]
-    # A priced first part establishes an obligation, without proving all later parts have arrived: every
-    # period since the rail's first is kept at the ceiling, here far more than the collector holds.
+    # A priced part establishes an obligation. With no archive in the window (here the clock's period alone)
+    # to read the task's recent pay from, its periods to come are kept at the ceiling: far more than the
+    # collector holds.
     _view(monkeypatch, rails={PAID: 0}, ceilings=priced)
     receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=0.0)
     assert receipt["stopped"] is None and receipt["planned_rao"] == 0 == receipt["surplus_rao"]
     assert receipt["owed_rao"] == ob.amount_rao(0.01, 147.6)
-    assert receipt["unsettled_rao"] > 0
-    assert receipt["rail_bound_rao"] == receipt["kept_rao"] > 20 * ALPHA
-    # A collector-rail task with no period ceiling (no cap, or a requested cap that does not read).
+    assert receipt["unsettled_rao"] == ob.amount_rao(0.05, 147.6)            # the clock's period, at the ceiling
+    assert receipt["ahead_rao"] == 40 * (ob.amount_rao(0.05, 147.6) + 1) > 20 * ALPHA
+    assert receipt["kept_rao"] == receipt["owed_rao"] + receipt["unsettled_rao"] + receipt["ahead_rao"]
+    assert receipt["kept_by_task"][PAID]["ahead_basis"] == sp.BASIS_CEILING
+    # A collector-rail task with no period ceiling (no cap, or a requested cap that does not read): nothing
+    # bounds its work awaiting audit, nor its periods to come.
     _view(monkeypatch, rails={PAID: 0}, ceilings=priced, period_ceilings={})
     receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=0.0)
-    assert f"collector-rail task {PAID} has no cap or no frozen rate" in receipt["stopped"]
+    assert f"collector-rail task {PAID} has no frozen rate or cap to bound its unsettled work" in receipt["stopped"]
     assert receipt["planned_rao"] == 0
     # The registry was not read at all.
     receipt, _ = _collect(tmp_path, journal.path, archives, prices="none")
@@ -943,28 +988,55 @@ def test_an_extrinsic_signed_between_the_check_and_the_burn_stops_it(journal):
     assert "another extrinsic was signed" in receipt["stopped"] and chain.submitted == [] and journal.batches() == []
 
 
-def test_a_bounded_rail_burns_what_its_periods_do_not_keep(tmp_path, monkeypatch, journal):
+def test_a_rail_keeps_its_three_terms_and_the_rest_is_burned(tmp_path, monkeypatch, journal):
     body = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
             "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
     archives = _archives(tmp_path, [(PAID, WORK, body)])
     priced = {PAID: [ob.Ceiling(miner_alpha_per_period=147.6, max_price_pool_share_per_token=1e-8)]}
     journal.close()
     _view(monkeypatch, rails={PAID: WORK}, ceilings=priced)
-    per = ob.amount_rao(0.05, 147.6) + 1
-    periods = cp.period_of(NOW + 2 * 86_400) - WORK + 1          # from the rail's first to two days ahead
-    cli = _quiet_chain(monkeypatch, FakeChain(stake_rao=periods * per + 3 * ALPHA, owners=OWNERS))
+    owed, ceiling = ob.amount_rao(0.01, 147.6), ob.amount_rao(0.05, 147.6)
+    current = cp.period_of(NOW)
+    assert current == WORK + 40
+    # The window (seven days) starts at the rail's first period. WORK is settled: it keeps its detail and no more,
+    # so a late part of it is not kept for. The forty periods since have no archive: each awaits its audit at the
+    # ceiling. The forty periods to come (two days) are each kept at the most one period of the window owed.
+    unsettled, ahead = 40 * ceiling, 40 * owed
+    kept = owed + unsettled + ahead
+    cli = _quiet_chain(monkeypatch, FakeChain(stake_rao=kept + 3 * ALPHA, owners=OWNERS))
     receipt, _ = _collect(tmp_path, journal.path, archives)
-    # The rail no longer stops the burn: its periods are kept, and the rest is surplus.
     assert receipt["stopped"] is None and receipt["surplus_rao"] == 3 * ALPHA == receipt["planned_rao"]
-    kept = receipt["kept_by_task"][PAID]
-    assert (kept["first_period"], kept["periods"], kept["per_period_rao"], kept["paid_rao"]) == (WORK, periods, per, 0)
-    assert kept["owed_rao"] == ob.amount_rao(0.01, 147.6) and 0 < kept["unsettled_rao"] < kept["bound_rao"]
-    assert kept["kept_rao"] == kept["bound_rao"] == periods * per == receipt["kept_rao"]
-    assert receipt["sources"]["ahead_days"] == 2.0
-    assert f"{PAID}: keeps" in cli.render_burn(receipt, capped=True)
-    # No day ahead keeps forty periods fewer.
+    assert receipt["kept_by_task"][PAID] == {
+        "window_from_period": WORK, "ahead_first_period": current + 1, "ahead_last_period": current + 40,
+        "ahead_periods": 40, "ahead_per_period_rao": owed, "ahead_basis": sp.BASIS_RECENT, "ahead_rao": ahead,
+        "ended": False, "owed_rao": owed, "owed_before_window_rao": 0, "unsettled_rao": unsettled,
+        "window_owed_rao": owed, "window_rao": owed + unsettled, "kept_rao": kept}
+    assert receipt["kept_rao"] == kept and receipt["ahead_rao"] == ahead
+    assert receipt["sources"]["ahead_days"] == 2.0 and receipt["sources"]["unsettled_days"] == 7.0
+    printed = cli.render_burn(receipt, capped=True)
+    assert (f"{PAID}: keeps {kept / ALPHA:.9f} = owed before period {WORK} 0.000000000 + window "
+            f"{(owed + unsettled) / ALPHA:.9f} (owed {owed / ALPHA:.9f} + awaiting audit {unsettled / ALPHA:.9f}) "
+            f"+ to come {ahead / ALPHA:.9f} (40 x {owed / ALPHA:.9f} (recent), periods {current + 1} to "
+            f"{current + 40})") in printed
+    # No day ahead keeps no period to come.
     receipt, _ = _collect(tmp_path, journal.path, archives, ahead_days=0.0)
-    assert receipt["kept_rao"] == (periods - 40) * per and receipt["surplus_rao"] == 3 * ALPHA + 40 * per
+    assert receipt["kept_rao"] == kept - ahead and receipt["surplus_rao"] == 3 * ALPHA + ahead
+    # A window of one day: WORK is before it, its detail kept as owed before the window. No archive in the
+    # window: the periods to come at the ceiling. Twenty-one periods of the window await their audit.
+    receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=1.0)
+    task = receipt["kept_by_task"][PAID]
+    assert (task["window_from_period"], task["owed_before_window_rao"], task["window_owed_rao"]) == (WORK + 20, owed, 0)
+    assert (task["unsettled_rao"], task["ahead_basis"], task["ahead_per_period_rao"]) == (
+        21 * ceiling, sp.BASIS_CEILING, ceiling + 1)
+    assert task["kept_rao"] == owed + 21 * ceiling + 40 * (ceiling + 1)
+    assert "(ceiling)" in cli.render_burn(receipt, capped=True)
+    # Work awaiting audit is kept at the period ceiling (the cap the order asked for, here above its sized cap):
+    # the settler pays a period at the cap the task holds when it settles.
+    _view(monkeypatch, rails={PAID: WORK}, ceilings=priced, period_ceilings={PAID: 0.25})
+    receipt, _ = _collect(tmp_path, journal.path, archives)
+    assert receipt["kept_by_task"][PAID]["unsettled_rao"] == 40 * ob.amount_rao(0.25, 147.6)
+    assert receipt["kept_by_task"][PAID]["ahead_per_period_rao"] == owed
+    _view(monkeypatch, rails={PAID: WORK}, ceilings=priced)
 
     # Transfers in the published receipts are what a rail the registry shows is expected to have paid.
     async def two_paid(*, strict, **_):
@@ -975,34 +1047,37 @@ def test_a_bounded_rail_burns_what_its_periods_do_not_keep(tmp_path, monkeypatch
     assert receipt["stopped"] is None and receipt["sources"]["published_transfers"] == 2
 
 
-def test_an_ended_order_keeps_its_audited_periods_then_only_what_it_is_owed(tmp_path, monkeypatch, journal):
+def test_an_ended_order_keeps_no_period_to_come_then_only_what_it_is_owed(tmp_path, monkeypatch, journal):
     body = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
             "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
     archives = _archives(tmp_path, [(PAID, WORK, body)])
     priced = {PAID: [ob.Ceiling(miner_alpha_per_period=147.6, max_price_pool_share_per_token=1e-8)]}
     journal.close()
-    per, owed = ob.amount_rao(0.05, 147.6) + 1, ob.amount_rao(0.01, 147.6)
+    ceiling, owed = ob.amount_rao(0.05, 147.6), ob.amount_rao(0.01, 147.6)
     _quiet_chain(monkeypatch, FakeChain(stake_rao=50 * ALPHA, owners=OWNERS))
-    # Its order ended (retired, or capped at 0): the bound stops at its last audited period; its work awaiting
-    # audit is still kept.
+    # Its order ended (retired, or capped at 0): no period to come; its work awaiting audit is still kept.
     _view(monkeypatch, rails={PAID: WORK}, ceilings=priced, ended=(PAID,))
     receipt, _ = _collect(tmp_path, journal.path, archives)
     kept = receipt["kept_by_task"][PAID]
-    assert (kept["first_period"], kept["last_period"], kept["periods"], kept["ended"]) == (WORK, WORK, 1, True)
-    assert kept["bound_rao"] == per and kept["unsettled_rao"] > 0 and kept["owed_rao"] == owed
+    assert (kept["ahead_periods"], kept["ahead_rao"], kept["ended"]) == (0, 0, True)
+    assert kept["unsettled_rao"] == 40 * ceiling and kept["owed_rao"] == owed
+    assert kept["kept_rao"] == owed + 40 * ceiling == receipt["kept_rao"]
     assert receipt["sources"]["ended_orders"] == {PAID: {"last_period": WORK, "released": False}}
+    from reliquary.ledger import cli
+
+    assert "+ to come 0.000000000 (order ended, none)" in cli.render_burn(receipt, capped=True)
     # Past the audit days (one here) with no later archive: released, it keeps what it is owed and no more.
     receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=1.0)
     kept = receipt["kept_by_task"][PAID]
-    assert (kept["periods"], kept["bound_rao"], kept["unsettled_rao"]) == (0, 0, 0)
-    assert kept["kept_rao"] == owed == receipt["kept_rao"]
+    assert (kept["ahead_periods"], kept["ahead_rao"], kept["unsettled_rao"]) == (0, 0, 0)
+    assert kept["kept_rao"] == owed == kept["owed_before_window_rao"] == receipt["kept_rao"]
     assert receipt["sources"]["ended_orders"] == {PAID: {"last_period": WORK, "released": True}}
     assert receipt["surplus_rao"] == 50 * ALPHA - owed and receipt["planned_rao"] == 5 * ALPHA
-    # The same order open: every period up to two days ahead, whatever the audit days.
+    # The same order open: its periods to come again, whatever the audit days.
     _view(monkeypatch, rails={PAID: WORK}, ceilings=priced)
     receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=1.0)
     assert receipt["kept_by_task"][PAID]["ended"] is False and receipt["sources"]["ended_orders"] == {}
-    assert receipt["kept_by_task"][PAID]["bound_rao"] == (cp.period_of(NOW + 2 * 86_400) - WORK + 1) * per
+    assert receipt["kept_by_task"][PAID]["ahead_rao"] == 40 * (ceiling + 1)
 
 
 def test_a_closing_document_ends_an_order_the_registry_still_shows_open(monkeypatch, journal):

@@ -44,12 +44,19 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 ## What it burns, and what it keeps
 
 - What the collector holds beyond what it owes is surplus. What it owes counts the obligations due, the work still awaiting its audit and the batches in flight.
-- For each order on the collector rail it also keeps a bound: every work period since the order's first, at the most a period may pay, less what was paid for it. The larger of the bound and of what the order is owed in detail is kept. A late part of an old period is then funded whenever it comes: it is paid at the cap the order holds when it settles, and the registry refuses any write that raises the most a period of the order may pay.
+- For each order on the collector rail it keeps three terms, and a dry run of `reliquary ledger burn-surplus` prints them order by order:
+  - what the order is owed in detail for its periods before the last 7 days (the audit window, `--unsettled-days`);
+  - what the window keeps: what is owed in detail for its settled periods, and each period with no archive yet at the most a period may pay (its period ceiling, the cap its order asked for included, at its frozen rate). The registry refuses any write that raises that ceiling, so work still awaiting its audit is never paid more than a burn kept for it;
+  - its periods to come, up to 2 days past now (`--ahead-days`): each at the most one of its periods of the window owed in its archives, paid or not, and at its ceiling while none of them has an archive yet. An order that has ended keeps none.
 - The surplus is burned from the collector's own stake (`burn_alpha`), within a daily cap, and each burn has a receipt. A burn never reaches the alpha a miner holds on the collector's hotkey.
 - A burn is signed by the collector's coldkey: the payer's proxy cannot burn. It is the one step of the loop that a person signs.
 - An automatic path is built and off: once a release pins a burn account, the payer can move the surplus there with one announced transfer of its own, which stands 7,200 blocks like a payment and is executed only while the surplus is still there; a burner on the signing host then burns exactly what that transfer credited. Each move and each burn is on the chain, and each move is in a receipt ([`runbooks/collector-payouts.md`](runbooks/collector-payouts.md#automatic-burn)).
 - The collector keeps no reserve of its own. Its stake is not unstaked, sold or sent to anyone but the miners it owes.
-- The bound goes down only when a payment is reconciled on the chain: a period that paid less than its ceiling keeps the difference. An order that has ended (its task retired or capped at 0 in the registry, or a closing document written) stops counting periods at its last audited one, and 7 days after that period, with no later archive, keeps only what it is still owed in detail. A limit today: no total per order bounds it, as the registry carries none.
+- An order that has ended (its task retired or capped at 0 in the registry, or a closing document written) keeps no period to come, and 7 days after its last audited period, with no later archive, keeps only what it is still owed in detail.
+- Limits, as they stand:
+  - A late part of a period that has settled is not kept for. It comes from an order's record that no executor could audit: its period settles without it two periods (2 h 24) after its receipt, and its verdict, whenever it comes, is paid in a later part, within what is left of that period's cap. No delay bounds it. It is paid from what the collector holds when it arrives, and may wait a pass.
+  - Work awaiting its audit for longer than the window is not kept for either: the pass escalates it to a person (`--escalate-days`, 7), and it is paid the same way.
+  - No total per order bounds what is kept: the registry carries none.
 
 ## Why a collector
 

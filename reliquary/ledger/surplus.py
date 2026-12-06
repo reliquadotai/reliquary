@@ -5,8 +5,8 @@ pay. While every order is on the native rail it owes nothing by transfer, and
 what it holds beyond its operating reserve is surplus. Once orders are on the
 collector rail, what it may still owe them comes first:
 
-    kept    = for each collector-rail task, the larger of what it is owed in
-              detail (owed + unsettled) and the bound of its work periods
+    kept    = for each collector-rail task, what it is owed in detail
+              + what its work awaiting audit may owe + its periods to come
     surplus = stake at the finalized head - kept - in flight - reserve      (never below 0)
     burned  = min(surplus, cap - already burned that UTC day)
 
@@ -14,30 +14,37 @@ collector rail, what it may still owe them comes first:
   work period on (its archives read over the task's whole history), earned
   and not yet paid or in flight, at the larger of its ledger amount and the
   amount first reserved; and every obligation the journal holds as due whose
-  archive the ledger no longer lists.
+  archive the ledger no longer lists. A receipt splits it at the audit window
+  (the last ``unsettled_days``): what the periods before it are owed, and
+  what the window's are.
 - ``unsettled``: what collector-rail work still awaiting its audit may owe.
-  For each work period of the last ``unsettled_days`` with no archive yet,
-  the most the period may pay: the task's pay ceiling at its frozen rate.
-  The collector receives that work's share every tempo, long before it
-  settles; burning it would leave the obligations unfunded when they come.
-- the bound of a task's work periods (``rail_bounds``): every period from
-  the rail's first to the one ``ahead_days`` past the clock, at the most a
-  period may ever pay (the task's period ceiling at its frozen rate: the
-  ledger holds every part of a period's archives to it), less what the
-  journal shows paid and reconciled for that period. No archive enters it,
-  so it holds what the detail cannot see: a late part of a period that has
-  an archive already, and a period whose audit is older than
-  ``unsettled_days``. It goes down only when a payment is reconciled on the
-  chain, period by period: a period paid past its ceiling gives no credit to
-  another, and a task's bound gives none to another task.
+  For each work period of the window with no archive yet, the most the
+  period may ever pay: the task's period ceiling at its frozen rate (the
+  settler pays a period at the cap the task holds when it settles, which a
+  sized cap may raise up to the cap its order asked for). The collector
+  receives that work's share every tempo, long before it settles; burning it
+  would leave the obligations unfunded when they come.
+- the periods to come (``rail_bounds``): each period after the clock's, up
+  to the one ``ahead_days`` past it, at the most one of the task's periods
+  of the window owed in its archives, paid or not (``recent_most``), never
+  past its period ceiling; at that ceiling while none of its periods of the
+  window has an archive. The tasks keep working while a burn is computed,
+  moved and included.
 - an ended order (``closed_rails``: the registry retired its task or set its
   cap to 0, or a closing document was written for it) works no more periods:
-  its bound stops at its last audited work period, the latest an archive was
-  settled for, and its work awaiting audit is counted up to the clock as
-  before. Once ``unsettled_days`` have passed since the end of that period
-  with no later archive, its bound is released and nothing of it awaits
+  it keeps no period to come, and its work awaiting audit is counted as
+  before until ``unsettled_days`` have passed since the end of its last
+  audited work period with no later archive. Then nothing of it awaits
   audit: it keeps what it is owed in detail, nothing more. An archive that
-  comes later moves its last period, and the bound with it.
+  comes later moves its last audited period.
+- what is not kept: a late part of a period that has an archive already,
+  and work awaiting audit for longer than ``unsettled_days``. A late part
+  comes from an order's record no executor could audit: its period settles
+  without it two periods after its receipt, and its verdict, whenever it
+  comes, is paid in a later part, within what is left of the period's cap
+  (no delay bounds it). Work awaiting audit past the window is escalated to
+  a person by the pass. Either is paid from what the collector holds when
+  it comes, and may wait a pass.
 - ``in flight``: transfers and burns sent whose fate is not known.
 - ``cap``: the most burned per UTC day, an owner setting, needed to execute.
   The day is the clock's when the burn is reserved, never a day given: a
@@ -52,11 +59,11 @@ paid is no longer on the rail, a collector-rail task has no cap or no frozen
 rate (nothing bounds it), or the rails changed in the registry while the
 balance was read.
 
-The bound is what the registry declares when the burn is computed, and no
-registry write raises a period's ceiling on the collector rail afterwards
-(``task_registry.require_rail_ceiling_not_raised``): a late part of a period,
-paid at the cap the task holds when it settles, is never paid more than a burn
-kept for it. An order declared afterwards is a new commitment: its periods are
+The ceilings are what the registry declares when the burn is computed, and
+no registry write raises a period's ceiling on the collector rail afterwards
+(``task_registry.require_rail_ceiling_not_raised``): work awaiting audit, paid
+at the cap the task holds when it settles, is never paid more than a burn kept
+for it. An order declared afterwards is a new commitment: its periods are
 funded by what the collector receives from then on, not by what was burned.
 
 Who signs: the collector's coldkey, and no other key. ``burn_alpha`` burns the
@@ -90,7 +97,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 
-from reliquary.ledger.obligations import DUE, RAO_PER_ALPHA, RECONCILED, Obligation, amount_rao, utc_day
+from reliquary.ledger.obligations import DUE, RAO_PER_ALPHA, Obligation, amount_rao, utc_day
 from reliquary.ledger.payout import (
     BATCH_FINALIZED,
     KIND_BURN,
@@ -118,12 +125,17 @@ from reliquary.validator import corpus_periods as cp
 logger = logging.getLogger(__name__)
 
 SURPLUS_RECEIPT_SCHEMA = "reliquary/surplus-burn-receipt/v1"
-# How far back work awaiting its audit is held back from the burn (the ledger escalates older work to a person).
+# The audit window: how far back work awaiting its audit is held back from the burn (the pass escalates older
+# work to a person), and the periods a task's recent pay is read from.
 DEFAULT_UNSETTLED_DAYS = 7
-# How far past the clock a collector-rail task's work periods are kept. A burn is computed, confirmed and
-# included some time after the balance is read (with a payer, a person signs it with the collector's
-# coldkey), and the tasks keep working meanwhile. An owner setting.
+# How far past the clock a collector-rail task's work periods to come are kept. A burn is computed, moved and
+# included some time after the balance is read (a payer's proxy delays its transfer), and the tasks keep working
+# meanwhile. An owner setting.
 DEFAULT_AHEAD_DAYS = 2.0
+# What a task's periods to come are each kept at: the most one of its periods of the audit window owed, or its
+# period ceiling while none of them has an archive.
+BASIS_RECENT = "recent"
+BASIS_CEILING = "ceiling"
 # Why nothing is burned on the word of a caller that read no registry (``run_burn``'s default).
 REGISTRY_NOT_READ = "the registry was not read: the collector rails, their ceilings and their rates are not known"
 RAILS_CHANGED = ("the collector rails, their first periods, their ceilings or their rates changed in the "
@@ -132,26 +144,36 @@ RAILS_CHANGED = ("the collector rails, their first periods, their ceilings or th
 CLOCK_SLACK_SECONDS = 300.0
 
 
-def owed_by_task(obligations: Iterable[Obligation], journal: Journal,
-                 collector_tasks: Mapping[str, int] | Sequence[str], now: float) -> dict[str, int]:
-    """What the collector still owes each task's collector-rail work
+def owed_by_period(obligations: Iterable[Obligation], journal: Journal,
+                   collector_tasks: Mapping[str, int] | Sequence[str], now: float) -> dict[tuple[str, int], int]:
+    """What the collector still owes each (task, work period) of collector-rail work
     (in-flight transfers count apart, in ``in_flight_rao``)."""
     rails = collector_rails(collector_tasks)
     obligations = list(obligations)
     mine = [o for o in obligations if o.task_id in rails and o.work_period >= rails[o.task_id]
             and o.earned_at <= now]
     rows = journal.rows(o.obligation_id for o in mine)
-    owed: dict[str, int] = defaultdict(int)
+    owed: dict[tuple[str, int], int] = defaultdict(int)
     for obligation in mine:
         row = rows.get(obligation.obligation_id)
+        at = (str(obligation.task_id), int(obligation.work_period))
         if row is None:
-            owed[str(obligation.task_id)] += obligation.amount_rao
+            owed[at] += obligation.amount_rao
         elif row["state"] == DUE:
-            owed[str(obligation.task_id)] += max(obligation.amount_rao, int(row["amount_rao"]))
+            owed[at] += max(obligation.amount_rao, int(row["amount_rao"]))
     listed = {o.obligation_id for o in obligations}
     for oid, row in journal.due_rows().items():
         if oid not in listed:
-            owed[str(row["task_id"])] += int(row["amount_rao"])
+            owed[(str(row["task_id"]), int(row["work_period"]))] += int(row["amount_rao"])
+    return dict(owed)
+
+
+def owed_by_task(obligations: Iterable[Obligation], journal: Journal,
+                 collector_tasks: Mapping[str, int] | Sequence[str], now: float) -> dict[str, int]:
+    """``owed_by_period``, by task."""
+    owed: dict[str, int] = defaultdict(int)
+    for (task, _), rao in owed_by_period(obligations, journal, collector_tasks, now).items():
+        owed[task] += rao
     return dict(owed)
 
 
@@ -161,24 +183,31 @@ def owed_rao(obligations: Iterable[Obligation], journal: Journal, collector_task
     return sum(owed_by_task(obligations, journal, collector_tasks, now).values())
 
 
+def window_from(now: float, days: float = DEFAULT_UNSETTLED_DAYS) -> int:
+    """The first work period of the audit window: the one ``days`` before ``now``."""
+    return cp.period_of(float(now) - float(days) * 86_400)
+
+
 def unsettled_by_task(collector_tasks: Mapping[str, int], settled: Iterable[tuple[str, int]], *,
-                      pay_ceilings: Mapping[str, float], rates: Mapping[str, float], now: float,
+                      period_ceilings: Mapping[str, float], rates: Mapping[str, float], now: float,
                       days: float = DEFAULT_UNSETTLED_DAYS,
                       closed: Mapping[str, Closed] | None = None) -> tuple[dict[str, int], list[str]]:
     """(What each task's collector-rail work awaiting its audit may still owe,
     the tasks it cannot be bounded for): for each task, each work period from
     the rail's first, over the last ``days`` up to the current one, with no
-    settled archive, at the task's pay ceiling and frozen rate. An ended order
-    whose bound is released (``closed``) has nothing awaiting audit."""
+    settled archive, at the most the period may ever pay (the task's period
+    ceiling, ``sources.RegistryView``) at its frozen rate. An ended order
+    whose last audited period is older than ``days`` (``closed``) has nothing
+    awaiting audit."""
     have = {(str(task), int(work)) for task, work in settled}
     current = cp.period_of(now)
-    first = cp.period_of(now - days * 86_400)
+    first = window_from(now, days)
     held: dict[str, int] = {}
     unbounded = []
     for task, start in sorted(collector_tasks.items()):
         if (closed or {}).get(task) is not None and closed[task].released:
             continue
-        ceiling, rate = pay_ceilings.get(task), rates.get(task)
+        ceiling, rate = period_ceilings.get(task), rates.get(task)
         open_periods = [w for w in range(max(int(start), first), current + 1) if (task, w) not in have]
         if not open_periods:
             continue
@@ -190,26 +219,49 @@ def unsettled_by_task(collector_tasks: Mapping[str, int], settled: Iterable[tupl
 
 
 def unsettled_rao(collector_tasks: Mapping[str, int], settled: Iterable[tuple[str, int]], *,
-                  pay_ceilings: Mapping[str, float], rates: Mapping[str, float], now: float,
+                  period_ceilings: Mapping[str, float], rates: Mapping[str, float], now: float,
                   days: float = DEFAULT_UNSETTLED_DAYS, closed: Mapping[str, Closed] | None = None
                   ) -> tuple[int, list[str]]:
     """``unsettled_by_task``, over every task."""
-    held, unbounded = unsettled_by_task(collector_tasks, settled, pay_ceilings=pay_ceilings, rates=rates, now=now,
-                                        days=days, closed=closed)
+    held, unbounded = unsettled_by_task(collector_tasks, settled, period_ceilings=period_ceilings, rates=rates,
+                                        now=now, days=days, closed=closed)
     return sum(held.values()), unbounded
+
+
+def recent_most(obligations: Iterable[Obligation], collector_tasks: Mapping[str, int] | Sequence[str], *,
+                now: float, days: float = DEFAULT_UNSETTLED_DAYS) -> dict[str, int]:
+    """Each collector-rail task -> the most one of its work periods of the audit window (the last ``days``, from
+    the rail's first, up to the current one) owes in the archives settled by ``now``, every part and hotkey
+    together, paid or not. A task none of whose periods of the window has an archive is left out."""
+    rails = collector_rails(collector_tasks)
+    first, current = window_from(now, days), cp.period_of(now)
+    totals: dict[tuple[str, int], int] = defaultdict(int)
+    for obligation in obligations:
+        task, work = str(obligation.task_id), int(obligation.work_period)
+        if task in rails and max(rails[task], first) <= work <= current and obligation.earned_at <= now:
+            totals[(task, work)] += int(obligation.amount_rao)
+    most: dict[str, int] = {}
+    for (task, _), rao in totals.items():
+        most[task] = max(most.get(task, 0), rao)
+    return most
 
 
 @dataclass(frozen=True, slots=True)
 class RailBound:
-    """The most a collector-rail task's work periods ``first`` to ``last``
-    may ever pay: ``per_period_rao`` each (``last`` below ``first``: no
-    period). ``ended``: the task's order ended (``closed_rails``): ``last`` is
-    its last audited period, or below ``first`` once its bound is released."""
+    """What a collector-rail task keeps for its work periods to come: ``first``
+    to ``last`` (``last`` below ``first``: none), ``per_period_rao`` each,
+    read from ``basis`` (``BASIS_RECENT``: the most one of its periods of the
+    audit window owed; ``BASIS_CEILING``: its period ceiling). ``window_from``:
+    the audit window's first period, where its owed detail is split (None: not
+    split). ``ended``: the task's order ended (``closed_rails``): no period to
+    come."""
 
     first: int
     last: int
     per_period_rao: int
     ended: bool = False
+    window_from: int | None = None
+    basis: str = BASIS_CEILING
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,7 +281,7 @@ def closed_rails(collector_tasks: Mapping[str, int] | Sequence[str], *, ended: I
     """Each collector-rail task of ``ended`` (its order ended: retired or its cap set to 0 in the registry, or a
     closing document written for it) -> its ``Closed``. ``settled``: the (task, work period) of every archive
     settled by ``now``. A task not on the rail is left out, and so is every other task: an order that is still
-    open keeps its bound up to the clock."""
+    open keeps its periods to come."""
     if isinstance(days, bool) or not math.isfinite(days) or days < 0:
         raise PayoutError(f"the days an ended order is kept are a number >= 0, got {days!r}")
     rails = collector_rails(collector_tasks)
@@ -247,20 +299,25 @@ def closed_rails(collector_tasks: Mapping[str, int] | Sequence[str], *, ended: I
 
 def rail_bounds(collector_tasks: Mapping[str, int] | Sequence[str], *, period_ceilings: Mapping[str, float],
                 rates: Mapping[str, float], now: float, ahead_days: float = DEFAULT_AHEAD_DAYS,
+                days: float = DEFAULT_UNSETTLED_DAYS, recent: Mapping[str, int] | None = None,
                 closed: Mapping[str, Closed] | None = None) -> tuple[dict[str, RailBound], list[str]]:
     """(Each collector-rail task's ``RailBound``, the tasks nothing bounds):
-    every work period from the rail's first to the one ``ahead_days`` past
-    ``now``, at the task's period ceiling (``sources.RegistryView``) and
-    frozen rate. A task with no cap or no frozen rate has no bound. An ended
-    order (``closed``) stops at its last audited period, and holds no period
-    once it is released.
+    its work periods to come, from the one after ``now``'s (or the rail's
+    first, if later) to the one ``ahead_days`` past ``now``, each at
+    ``recent[task]`` (``recent_most``: the most one of its periods of the
+    audit window owed), never past its period ceiling
+    (``sources.RegistryView``) at its frozen rate; at that ceiling for a task
+    ``recent`` leaves out. A task with no cap or no frozen rate has no bound.
+    An ended order (``closed``) has no period to come.
 
     The ledger holds the shares of a period's archives to the pay ceiling
     exactly, and an obligation is its share at the rate, rounded down: a
     period never owes past the ceiling at the rate. One rao a period is kept
-    above it all the same, so that the bound never rests on a rounding."""
-    if isinstance(ahead_days, bool) or not math.isfinite(ahead_days) or ahead_days < 0:
-        raise PayoutError(f"the days kept ahead are a number >= 0, got {ahead_days!r}")
+    above it all the same, so that the ceiling never rests on a rounding."""
+    for name, value in (("the days kept ahead", ahead_days), ("the days of the audit window", days)):
+        if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+            raise PayoutError(f"{name} are a number >= 0, got {value!r}")
+    after, window = cp.period_of(now) + 1, window_from(now, days)
     last = cp.period_of(float(now) + float(ahead_days) * 86_400)
     bounds: dict[str, RailBound] = {}
     unbounded = []
@@ -269,38 +326,25 @@ def rail_bounds(collector_tasks: Mapping[str, int] | Sequence[str], *, period_ce
         if ceiling is None or rate is None:
             unbounded.append(task)
             continue
-        per = amount_rao(ceiling, rate) + 1
-        ended = (closed or {}).get(task)
-        if ended is None:
-            bounds[task] = RailBound(first=int(start), last=last, per_period_rao=per)
-        else:
-            stop = int(start) - 1 if ended.released else min(int(ended.last), last)
-            bounds[task] = RailBound(first=int(start), last=stop, per_period_rao=per, ended=True)
+        most = amount_rao(ceiling, rate) + 1
+        seen = (recent or {}).get(task)
+        per, basis = (most, BASIS_CEILING) if seen is None else (min(int(seen), most), BASIS_RECENT)
+        first = max(after, int(start))
+        ended = task in (closed or {})
+        bounds[task] = RailBound(first=first, last=first - 1 if ended else last, per_period_rao=per, ended=ended,
+                                 window_from=max(window, int(start)), basis=basis)
     return bounds, unbounded
 
 
-def reconciled_rao(journal: Journal) -> dict[tuple[str, int], int]:
-    """What the journal shows paid for each (task, work period), by transfers
-    whose events matched their plan. A payment that is final and does not
-    match (``finalized``) waits for a person, and counts for nothing here."""
-    return {(str(task), int(work)): int(total) for task, work, total in journal.db.execute(
-        "SELECT task_id, work_period, SUM(amount_rao) FROM payout_obligations WHERE state=? "
-        "GROUP BY task_id, work_period", (RECONCILED,))}
-
-
-def bound_left(bounds: Mapping[str, RailBound], paid: Mapping[tuple[str, int], int]) -> dict[str, dict]:
-    """What each task's bound still holds: each of its periods at
-    ``per_period_rao``, less what was paid for that period and never below
-    nothing. A period paid past its ceiling gives no credit to another, and
-    a payment for a period outside the bound gives none at all."""
+def bound_left(bounds: Mapping[str, RailBound]) -> dict[str, dict]:
+    """What each task keeps for its periods to come: each of them at ``per_period_rao``."""
     left: dict[str, dict] = {}
     for task, bound in sorted(bounds.items()):
         periods = max(0, bound.last - bound.first + 1)
-        credited = sum(min(max(0, int(amount)), bound.per_period_rao) for (paid_task, work), amount in paid.items()
-                       if paid_task == task and bound.first <= work <= bound.last)
-        left[task] = {"first_period": bound.first, "last_period": bound.last, "periods": periods,
-                      "per_period_rao": bound.per_period_rao, "paid_rao": credited,
-                      "bound_rao": periods * bound.per_period_rao - credited, "ended": bound.ended}
+        left[task] = {"window_from_period": bound.window_from, "ahead_first_period": bound.first,
+                      "ahead_last_period": bound.last, "ahead_periods": periods,
+                      "ahead_per_period_rao": bound.per_period_rao, "ahead_basis": bound.basis,
+                      "ahead_rao": periods * bound.per_period_rao, "ended": bound.ended}
     return left
 
 
@@ -308,26 +352,33 @@ def kept(obligations: Iterable[Obligation], journal: Journal, collector_tasks: M
          now: float, *, unsettled: int | Mapping[str, int] = 0,
          bounds: Mapping[str, RailBound] | None = None) -> dict:
     """What the collector keeps for its collector-rail tasks, read from the journal as it stands:
-    ``{"kept_rao", "kept_by_task", "owed_rao", "unsettled_rao", "rail_bound_rao"}``. Task by task, the
-    larger of what the task is owed in detail (owed + unsettled) and what its bound still holds: neither
-    covers for the other across tasks. ``unsettled``: by task (``unsettled_by_task``), or one amount no
-    task is named for, kept on top of every bound. What is in flight counts apart
-    (``Journal.in_flight_rao``)."""
+    ``{"kept_rao", "kept_by_task", "owed_rao", "unsettled_rao", "ahead_rao"}``. Task by task, three terms
+    added: what it is owed in detail for the periods before its audit window (``RailBound.window_from``),
+    what its window keeps (owed in detail + what its work awaiting audit may owe), and its periods to come
+    (``bound_left``). ``unsettled``: by task (``unsettled_by_task``), or one amount no task is named for,
+    kept on top of every task. What is in flight counts apart (``Journal.in_flight_rao``)."""
     rails = collector_rails(collector_tasks)
-    obligations = list(obligations)
-    owed = owed_by_task(obligations, journal, rails, now)
+    owed = owed_by_period(list(obligations), journal, rails, now)
     awaiting = {str(task): int(rao) for task, rao in unsettled.items()} if isinstance(unsettled, Mapping) else {}
     apart = 0 if isinstance(unsettled, Mapping) else int(unsettled)
-    held = bound_left(dict(bounds or {}), reconciled_rao(journal))
+    bounds = dict(bounds or {})
+    ahead = bound_left(bounds)
     by_task = {}
-    for task in sorted(set(owed) | set(awaiting) | set(held)):
-        entry = dict(held.get(task) or {"bound_rao": 0})
-        entry.update({"owed_rao": owed.get(task, 0), "unsettled_rao": awaiting.get(task, 0)})
-        entry["kept_rao"] = max(entry["owed_rao"] + entry["unsettled_rao"], entry["bound_rao"])
+    for task in sorted({task for task, _ in owed} | set(awaiting) | set(ahead)):
+        start = bounds[task].window_from if task in bounds else None
+        mine = [(work, rao) for (owed_task, work), rao in owed.items() if owed_task == task]
+        before = sum(rao for work, rao in mine if start is not None and work < start)
+        entry = dict(ahead.get(task) or {"window_from_period": None, "ahead_rao": 0})
+        entry.update({"owed_rao": sum(rao for _, rao in mine), "owed_before_window_rao": before,
+                      "unsettled_rao": awaiting.get(task, 0)})
+        entry["window_owed_rao"] = entry["owed_rao"] - before
+        entry["window_rao"] = entry["window_owed_rao"] + entry["unsettled_rao"]
+        entry["kept_rao"] = before + entry["window_rao"] + entry["ahead_rao"]
         by_task[task] = entry
     return {"kept_rao": apart + sum(entry["kept_rao"] for entry in by_task.values()), "kept_by_task": by_task,
-            "owed_rao": sum(owed.values()), "unsettled_rao": apart + sum(awaiting.values()),
-            "rail_bound_rao": sum(entry["bound_rao"] for entry in by_task.values())}
+            "owed_rao": sum(entry["owed_rao"] for entry in by_task.values()),
+            "unsettled_rao": apart + sum(awaiting.values()),
+            "ahead_rao": sum(entry["ahead_rao"] for entry in by_task.values())}
 
 
 async def run_burn(obligations: Iterable[Obligation], *, journal: Journal, chain: PayoutChain, config: PayoutConfig,
@@ -342,7 +393,7 @@ async def run_burn(obligations: Iterable[Obligation], *, journal: Journal, chain
     naming the amount) burn up to what ``cap_rao`` has left of the clock's UTC
     day. ``unsettled``: what work awaiting its audit may owe, by task
     (``unsettled_by_task``); an amount no task is named for is kept on top
-    of every bound. ``bounds``: each collector-rail task's ``RailBound``
+    of every task. ``bounds``: each collector-rail task's ``RailBound``
     (``rail_bounds``); a task on the rail without one stops the burn.
     ``cannot_know``: why what is owed is not known (each stops the burn).
     ``verify_rails``: asked once the finalized balance is read: whether the
@@ -529,6 +580,6 @@ async def record_burn(*, journal: Journal, chain: PayoutChain, config: PayoutCon
 
 
 __all__ = ["DEFAULT_AHEAD_DAYS", "DEFAULT_UNSETTLED_DAYS", "RAILS_CHANGED", "REGISTRY_NOT_READ",
-           "SURPLUS_RECEIPT_SCHEMA", "Closed", "RailBound", "bound_left", "closed_rails", "kept", "owed_by_task",
-           "owed_rao", "rail_bounds",
-           "reconciled_rao", "record_burn", "run_burn", "unsettled_by_task", "unsettled_rao"]
+           "SURPLUS_RECEIPT_SCHEMA", "BASIS_CEILING", "BASIS_RECENT", "Closed", "RailBound", "bound_left",
+           "closed_rails", "kept", "owed_by_period", "owed_by_task", "owed_rao", "rail_bounds", "recent_most",
+           "record_burn", "run_burn", "unsettled_by_task", "unsettled_rao", "window_from"]

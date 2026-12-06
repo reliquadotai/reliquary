@@ -3000,9 +3000,9 @@ async def burn_facts(journal: Journal, chain: PayoutChain, config: PayoutConfig,
                      obligations: Sequence[Obligation], rails: Mapping[str, int], now: float, head: int,
                      besides: Mapping | None = None) -> dict:
     """What the collector holds at ``head`` and keeps, read from the chain and the journal as they then stand:
-    its stake, what is in flight, what its collector-rail tasks keep (``surplus.kept``: the detail or the
-    bound of their work periods, task by task, whichever is larger) and the surplus beyond all three and the
-    operating reserve. ``besides``: a burn transfer whose own amount is left out of what is in flight (the
+    its stake, what is in flight, what its collector-rail tasks keep (``surplus.kept``: task by task, what is
+    owed in detail, what its work awaiting audit may owe and its periods to come) and the surplus beyond all
+    three and the operating reserve. ``besides``: a burn transfer whose own amount is left out of what is in flight (the
     one a pass is about to execute)."""
     from reliquary.ledger.surplus import kept
 

@@ -452,10 +452,11 @@ def require_rail_ceiling_not_raised(before: Mapping[str, TaskEntry], after: Mapp
     (``corpus_periods.period_ceiling``: its cap, the highest cap it was paid at, or the cap its order asked
     for), or that leaves it with none.
 
-    The collector's surplus is burned keeping, for each period of the rail, that ceiling at the order's frozen
-    rate (``ledger.surplus.rail_bounds``), less what was paid for the period. A part of an old period that
-    settles later is paid at the cap the task holds then: a ceiling raised after a burn would pay it more than
-    the burn kept, from a stake the burn has already reduced. So the ceiling only goes down, or stays: a sized
+    The collector's surplus is burned keeping, for each period of the rail still awaiting its audit, that
+    ceiling at the order's frozen rate (``ledger.surplus.unsettled_by_task``), and its periods to come never
+    past it (``ledger.surplus.rail_bounds``). A period that settles later is paid at the cap the task holds
+    then: a ceiling raised after a burn would pay it more than the burn kept, from a stake the burn has already
+    reduced. So the ceiling only goes down, or stays: a sized
     cap still moves up to the cap the order asked for, and any cap may be lowered. A task whose ceiling did not
     read before the write is not held (no burn runs while one is unbounded). A higher ceiling is another order,
     whose periods start with it and enter the next burn's bound."""
