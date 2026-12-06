@@ -67,6 +67,7 @@ from reliquary.ledger.obligations import DUE, RATE_FROZEN, Obligation, PayTerms,
 from reliquary.ledger.payout import (
     DEFAULT_PRICE_MARGIN,
     KIND_BURN,
+    KIND_BURN_TRANSFER,
     PAID,
     ChainReadError,
     proxy_results,
@@ -489,8 +490,8 @@ def settled(executed: Sequence[tuple[str, Mapping, int]], *, plan: Plan,
     twice: dict[str, set[str]] = defaultdict(set)
     for key, batch, height in executed:
         extrinsic, block = batch["extrinsic_hash"], batch["block_number"]
-        wrong = check_batch(batch.get("transfers") or [], plan=plan, announced_block=height,
-                            collector_coldkey=collector_coldkey, paid={}, elsewhere={})
+        wrong = batch_alerts(batch, plan=plan, announced_block=height, collector_coldkey=collector_coldkey,
+                             paid={}, elsewhere={})
         if wrong:
             more = f"; and {len(wrong) - NAMED} more" if len(wrong) > NAMED else ""
             alerts.append(f"{key}, batch {batch.get('batch_id')}, shown {batch.get('state')}: extrinsic {extrinsic} "
@@ -583,6 +584,39 @@ def check_batch(transfers: Sequence[Mapping], *, plan: Plan, announced_block: in
             alerts.append(f"{name} pays {amount} rao for obligations the archives value at {owed} rao "
                           f"({'+' if amount > owed else ''}{amount - owed} rao): {_ids(ids)}")
     return alerts
+
+
+def check_burn_transfer(transfers: Sequence[Mapping], *, burn_account: str | None) -> list[str]:
+    """Alerts on a move of the collector's surplus to the burn account (a ``burn-transfer`` batch); none: it is one
+    the rules allow: one transfer, alone in its batch, of a positive amount, to the burn account this release pins
+    (``constants.PAYOUT_BURN_COLDKEY``), naming no obligation. How much it moves is the pass's computation of the
+    surplus, which this check does not make again: the pass executes the move only while that surplus is still
+    there, and the move counts in the payer's ceilings like any batch."""
+    if burn_account is None:
+        return ["it moves stake to a burn account, and this release pins none: no such move is one the rules allow"]
+    if len(transfers) != 1:
+        return [f"it holds {len(transfers)} transfer(s): a move to the burn account is one, alone in its batch"]
+    transfer = transfers[0] if isinstance(transfers[0], Mapping) else {}
+    coldkey, amount = transfer.get("coldkey"), transfer.get("amount_rao")
+    alerts = []
+    if coldkey != burn_account:
+        alerts.append(f"it goes to {coldkey}, not to the burn account this release pins ({burn_account})")
+    if transfer.get("obligation_ids"):
+        alerts.append("it names obligations: a move to the burn account pays none")
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+        alerts.append(f"its amount is {amount!r}, not a positive number of rao")
+    return alerts
+
+
+def batch_alerts(batch: Mapping, *, plan: Plan, announced_block: int, collector_coldkey: str,
+                 paid: Mapping[str, str], elsewhere: Mapping[str, str]) -> list[str]:
+    """``check_batch`` for a batch of payments, ``check_burn_transfer`` for a move to the burn account."""
+    if batch.get("kind") == KIND_BURN_TRANSFER:
+        from reliquary import constants
+
+        return check_burn_transfer(batch.get("transfers") or [], burn_account=constants.PAYOUT_BURN_COLDKEY)
+    return check_batch(batch.get("transfers") or [], plan=plan, announced_block=announced_block,
+                       collector_coldkey=collector_coldkey, paid=paid, elsewhere=elsewhere)
 
 
 def due_unpaid(plan: Plan, *, covered: Iterable[str]) -> list[Obligation]:
@@ -711,5 +745,6 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     return plan
 
 
-__all__ = ["ArchiveChain", "Plan", "check_batch", "decoded_call", "due_unpaid", "execution_differs",
-           "executions_on_chain", "late", "named_obligations", "paid_obligations", "recompute", "settled"]
+__all__ = ["ArchiveChain", "Plan", "batch_alerts", "check_batch", "check_burn_transfer", "decoded_call", "due_unpaid",
+           "execution_differs", "executions_on_chain", "late", "named_obligations", "paid_obligations", "recompute",
+           "settled"]

@@ -55,6 +55,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import AsyncIterator, Mapping, Protocol, Sequence
 
+from reliquary import payout_burn_account
 from reliquary.signer.backend import _extrinsic_hash, _finalized_hash
 from reliquary.signer.gamma_pay import format_gamma, parse_gamma
 from reliquary.signer.journal import (
@@ -270,6 +271,7 @@ class PayoutSigner:
         self._lock = asyncio.Lock()
         # What the last request read of the payer's announcements on the chain; None before one.
         self._seen: dict | None = None
+        self._listed: tuple[str, ...] = ()
 
     def status(self, limit: int = 10) -> dict:
         """The configuration and the latest announcements, each with what it would move.
@@ -285,6 +287,7 @@ class PayoutSigner:
             # and the announcements this journal does not know (``{"real", "call_hash"}`` each,
             # with ``"listed"`` when the chain lists a call of the collector's more than once).
             "chain": self._seen,
+            "room": self._room(),
             "recent": [
                 {
                     "announcement_id": row.announcement_id,
@@ -305,6 +308,30 @@ class PayoutSigner:
             ],
         }
 
+    def _room(self) -> dict | None:
+        """What one more announcement may still move under the ceilings, at the finalized head the last
+        signing request read and with the journal as it stands now (the announcements recorded since
+        included): the day's ceiling less what was recorded within a day of blocks of that head, the open
+        ceiling less what may still be executed, and the ceiling per batch; ``left_rao``, the least of the
+        three. None before a request has read the chain. A later head only lets older announcements out
+        of the day and executions out of what is open: what is left there is at least this."""
+        if self._seen is None:
+            return None
+        config, head = self.config, int(self._seen["block_number"])
+        day_used = self.journal.payout_window_used_rao(after_block=head - DAY_BLOCKS)
+        open_rao = self.journal.payout_open_rao(block_number=head, listed_calls=self._listed)
+        day_left = max(0, config.max_per_day_rao - day_used)
+        open_left = max(0, config.max_open_rao - open_rao)
+        return {
+            "block_number": head,
+            "day_used_rao": day_used,
+            "day_left_rao": day_left,
+            "open_rao": open_rao,
+            "open_left_rao": open_left,
+            "max_per_batch_rao": config.max_per_batch_rao,
+            "left_rao": min(day_left, open_left, config.max_per_batch_rao),
+        }
+
     def _check_request(self, request: PayoutSignRequest) -> list[tuple[str, int]]:
         config = self.config
         if request.netuid != config.netuid:
@@ -315,6 +342,11 @@ class PayoutSigner:
         own = {config.collector_coldkey, config.collector_hotkey, config.payer}
         if any(coldkey in own for coldkey, _ in transfers):
             raise PayoutRefused("destination_denied")
+        burn = payout_burn_account.PAYOUT_BURN_COLDKEY
+        if burn is not None and len(transfers) > 1 and any(coldkey == burn for coldkey, _ in transfers):
+            # The surplus moved to the burn account is a batch of its own: its announcement settles no
+            # miner's obligation, and a reader tells it from a payment by its single destination.
+            raise PayoutRefused("burn_transfer_not_alone")
         if sum(amount for _, amount in transfers) > config.max_per_batch_rao:
             raise PayoutRefused("batch_ceiling_exceeded")
         return transfers
@@ -335,6 +367,7 @@ class PayoutSigner:
             elif call in strangers:
                 unknown.append({"real": collector, "call_hash": call})
         open_rao = self.journal.payout_open_rao(block_number=view.block_number, listed_calls=listed)
+        self._listed = tuple(listed)
         self._seen = {
             "block_number": view.block_number,
             "listed": len(view.announcements),

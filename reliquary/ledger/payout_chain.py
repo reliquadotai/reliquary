@@ -266,6 +266,22 @@ class SubtensorPayoutChain:
                                  "not an existing account")
         return nonce
 
+    async def account_nonce(self, account: str, block: int) -> int:
+        """The nonce of ``account``: how many extrinsics it has signed. An account the node answers is
+        not set (it holds no TAO yet) has signed none; ``_stored`` already refuses a node's error."""
+        stored = await self._stored("System", "Account", [account], block)
+        value = getattr(stored, "value", stored)
+        nonce = value.get("nonce") if isinstance(value, Mapping) else None
+        if isinstance(nonce, bool) or not isinstance(nonce, int) or nonce < 0:
+            raise ChainReadError(f"the account {account} reads {value!r} at block {block}: no nonce")
+        return nonce
+
+    async def account_stake_rao(self, coldkey: str, block: int) -> int:
+        """The α ``coldkey`` stakes on the collector's hotkey in its subnet, in rao."""
+        stake = await self._read(self.subtensor.get_stake(coldkey, self.collector_hotkey, self.netuid,
+                                                          block_hash=await self._hash(block)))
+        return int(stake.rao)
+
     async def collector_proxies(self, block: int) -> list[dict]:
         """The proxies of the collector's coldkey (``Proxy.Proxies``: the
         definitions, then the deposit): ``{"delegate", "proxy_type", "delay"}``

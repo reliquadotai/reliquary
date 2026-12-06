@@ -40,6 +40,7 @@ from reliquary.ledger.payout import (
     BATCH_ANNOUNCED,
     BATCH_SUSPENDED,
     BATCH_WITHDRAWN,
+    KIND_BURN_TRANSFER,
     KIND_TRANSFERS,
     MODE_EXECUTE,
     PAID,
@@ -157,8 +158,13 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
     paid = [b for b in batches if b.get("state") in PAID and (b.get("kind") or KIND_TRANSFERS) == KIND_TRANSFERS]
     for batch in batches:
         label = f"{name} batch {batch.get('batch_id')}"
-        if (batch.get("kind") or KIND_TRANSFERS) != KIND_TRANSFERS:
+        kind = batch.get("kind") or KIND_TRANSFERS
+        if kind not in (KIND_TRANSFERS, KIND_BURN_TRANSFER):
             continue
+        if kind == KIND_BURN_TRANSFER and (len(batch.get("transfers") or []) != 1 or any(
+                isinstance(t, Mapping) and t.get("obligation_ids") for t in batch.get("transfers") or [])):
+            problems.append(f"{label}: a move to the burn account is one transfer that names no obligation, not "
+                            f"{batch.get('transfers')!r}")
         for transfer in batch.get("transfers") or []:
             amount = _rao(transfer.get("amount_rao"))
             if not isinstance(transfer.get("coldkey"), str) or not transfer.get("coldkey") or not amount \
@@ -219,6 +225,15 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
                                                  or executable is None or batch["block_number"] < executable):
                 problems.append(f"{label}: paid at block {batch.get('block_number')}, before its announcement's "
                                 f"delay had passed (executable from {executable})")
+    # What moved to the burn account is not paid to a miner: it is totalled apart, when the receipt has any.
+    moved = [b for b in batches if b.get("state") in PAID and b.get("kind") == KIND_BURN_TRANSFER]
+    said = receipt.get("moved_to_burn")
+    if moved or said is not None:
+        moved_rao = sum(int(t.get("amount_rao") or 0) for b in moved for t in b.get("transfers") or [])
+        if not isinstance(said, Mapping) or _rao(said.get("rao")) != moved_rao \
+                or _rao(said.get("batches")) != len(moved):
+            problems.append(f"{name}: its total moved to the burn account says {said!r}; its batches add up to "
+                            f"{moved_rao} rao in {len(moved)}")
     totals = receipt.get("paid") or {}
     rao = sum(int(t.get("amount_rao") or 0) for b in paid for t in b.get("transfers") or [])
     count = sum(len(b.get("transfers") or []) for b in paid)

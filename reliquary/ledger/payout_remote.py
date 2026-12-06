@@ -49,6 +49,19 @@ class RemotePayerSigner(ProxySigner):
         the announcement, so that its journal and the payer's can be read together."""
         self._labels[str(call_hash).lower()] = (str(batch_id), str(plan_digest))
 
+    async def burn_room(self) -> int | None:
+        """What the service's ceilings leave for one more announcement, as its status says (the least of
+        what its day, its open ceiling and its ceiling per batch have left, at the head its last request
+        read): a burn transfer is planned within it. None when the service has read no head since it
+        started: its ceilings still refuse an announcement past them."""
+        room = (await self.client.status(1)).get("room")
+        if room is None:
+            return None
+        left = room.get("left_rao") if isinstance(room, dict) else None
+        if isinstance(left, bool) or not isinstance(left, int) or left < 0:
+            raise PayoutError(f"the signing service gave {room!r} as its room, not a whole number of rao left")
+        return left
+
     async def inner_call(self, transfers: Sequence[Transfer]) -> tuple[str, str]:
         call, call_hash = await super().inner_call(transfers)
         self._batches[str(call_hash).lower()] = list(transfers)

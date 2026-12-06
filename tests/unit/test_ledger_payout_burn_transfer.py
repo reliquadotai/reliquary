@@ -1,0 +1,493 @@
+"""The collector's surplus, moved to the burn account by the payer (``pay-auto --burn``): announced after the
+pass's payments, out of the surplus left once they are in flight, one transfer alone in its batch; executed by a
+later pass only while that surplus is still there, withdrawn otherwise; settled like any batch when another
+account executes it; one at a time, at most once a week, and never while the burn account holds a credit not
+burned or has signed what the journal does not explain. The payments never wait on it."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from reliquary.ledger import obligations as ob
+from reliquary.ledger import payout as po
+from reliquary.ledger import surplus as sp
+from tests.unit.test_ledger_payout import (
+    COLLECTOR,
+    COLLECTOR_HOT,
+    DAY_BLOCKS,
+    NOW,
+    OWNERS,
+    PAID,
+    PAYER,
+    WORK,
+    DelayChain,
+    FakeDelaySigner,
+    _delay_pass,
+    _ledger,
+    _sent,
+    _states,
+)
+from tests.unit.test_ledger_payout import _named_accounts  # noqa: F401  (autouse fixture: named accounts)
+
+ALPHA = 10**9
+BURN = "5BurnAccount"
+NO_PERIODS = sp.RailBound(first=WORK, last=WORK - 1, per_period_rao=0)
+WEEK = 7 * 86_400
+
+
+class BurnChain(DelayChain):
+    """The delayed payer's chain, with the burn account: what a transfer to it credits, its nonce."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.burn_stake = 0
+        self.burn_nonce = 0
+        self.burn_reads = []
+
+    async def account_nonce(self, account, block):
+        assert account == BURN
+        self.burn_reads.append(("nonce", block))
+        return self.burn_nonce
+
+    async def account_stake_rao(self, coldkey, block):
+        assert coldkey == BURN
+        self.burn_reads.append(("stake", block))
+        return self.burn_stake
+
+    def _credit(self, transfers, before):
+        moved = before - self.stake
+        if moved > 0:
+            self.burn_stake += sum(int(getattr(t, "amount_rao", None) or t["amount_rao"]) for t in transfers
+                                   if (getattr(t, "coldkey", None) or t["coldkey"]) == BURN)
+
+    def _run(self, signed):
+        before = self.stake
+        super()._run(signed)
+        self._credit(signed.payload.transfers, before)
+
+    def by_another(self, batch, **kwargs):
+        before = self.stake
+        digest = super().by_another(batch, **kwargs)
+        self._credit(batch["transfers"], before)
+        return digest
+
+    def burner_burns(self, amount=None):
+        """The burner burns the credit: one signature of the burn account."""
+        self.burn_stake -= self.burn_stake if amount is None else amount
+        self.burn_nonce += 1
+
+
+class RoomSigner(FakeDelaySigner):
+    """The signing service's payer, whose status says what its ceilings leave."""
+
+    def __init__(self, room):
+        super().__init__()
+        self.room = room
+
+    async def burn_room(self):
+        if isinstance(self.room, Exception):
+            raise self.room
+        return self.room
+
+
+def _rule(*, max_rao=10 * ALPHA, **overrides):
+    values = {"account": BURN, "max_rao": max_rao, "bounds": {PAID: NO_PERIODS}}
+    values.update(overrides)
+    return po.BurnRule(**values)
+
+
+# The journal's clock, which dates each reservation (the cadence is read on it): set to each pass's instant.
+CLOCK = [NOW]
+
+
+def _burn_pass(obligations, journal, chain, *, burn="rule", now=NOW, **kwargs):
+    CLOCK[0] = now
+    return _delay_pass(obligations, journal, chain, now=now, burn=_rule() if burn == "rule" else burn, **kwargs)
+
+
+@pytest.fixture()
+def payer_journal(tmp_path):
+    CLOCK[0] = NOW
+    handle = po.Journal(tmp_path / "payer.sqlite", clock=lambda: CLOCK[0])
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal", payer=PAYER)
+    yield handle
+    handle.close()
+
+
+def _burn_batch(journal):
+    """The first burn transfer the journal holds."""
+    return journal.burn_transfers()[0]
+
+
+def test_the_surplus_is_announced_after_the_payments_and_executed_once_its_delay_has_passed(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    owed = sum(o.amount_rao for o in obligations)
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    first = _burn_pass(obligations, payer_journal, chain)
+    assert first["stopped"] is None
+    # The payments first, then one transfer of the surplus, alone in its batch, to the burn account.
+    payment, moved = first["batches"]
+    assert payment["kind"] == po.KIND_TRANSFERS and moved["kind"] == po.KIND_BURN_TRANSFER
+    assert (payment["state"], moved["state"]) == (po.BATCH_ANNOUNCED, po.BATCH_ANNOUNCED)
+    assert _sent(chain) == [("announce", 0), ("announce", 1)]
+    assert moved["transfers"] == [{"coldkey": BURN, "amount_rao": 10 * ALPHA, "obligation_ids": []}]
+    burn = first["burn"]
+    assert burn["planned_rao"] == 10 * ALPHA and burn["held"] is None and burn["batch_id"] == moved["batch_id"]
+    # Computed once the payments were in flight: the stake less them.
+    assert burn["in_flight_rao"] == owed and burn["surplus_rao"] == 100 * ALPHA - owed
+    # Counted in flight until it is settled, beside the payments: nothing is paid out of it.
+    assert payer_journal.in_flight_rao() == owed + 10 * ALPHA
+    assert set(_states(payer_journal, obligations).values()) == {ob.RESERVED}
+    # A pass before its delay has passed moves nothing more: one is in transit at a time.
+    chain.head += 10
+    between = _burn_pass(obligations, payer_journal, chain, now=NOW + 120)
+    assert between["burn"]["planned_rao"] == 0 and "one is in transit at a time" in between["burn"]["held"]
+    assert len(payer_journal.burn_transfers()) == 1
+    chain.head += DAY_BLOCKS
+    done = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400)
+    assert done["stopped"] is None
+    assert [(b["kind"], b["state"]) for b in done["batches"]] == [
+        (po.KIND_TRANSFERS, po.BATCH_FINALIZED), (po.KIND_BURN_TRANSFER, po.BATCH_FINALIZED)]
+    assert chain.burn_stake == 10 * ALPHA and chain.stake == 100 * ALPHA - owed - 10 * ALPHA
+    # Paid is what miners got; the move is totalled apart.
+    assert done["paid"]["rao"] == owed and done["moved_to_burn"]["rao"] == 10 * ALPHA
+    assert done["moved_to_burn"]["batches"] == 1
+    assert payer_journal.in_flight_rao() == 0 and len(payer_journal.moved_to_burn()) == 1
+    # The credit is not burned yet: no other move while it stands, nor within the week.
+    held = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400 + 60)
+    assert held["burn"]["planned_rao"] == 0 and "one every 7 day(s)" in held["burn"]["held"]
+
+
+def test_a_dry_run_previews_the_move_with_its_planned_payments_in_flight_and_reserves_nothing(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    owed = sum(o.amount_rao for o in obligations)
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    preview = _burn_pass(obligations, payer_journal, chain, execute=False, burn=_rule(max_rao=1_000 * ALPHA))
+    assert preview["burn"]["planned_rao"] == 100 * ALPHA - owed and preview["burn"]["in_flight_rao"] == owed
+    assert payer_journal.burn_transfers() == [] and chain.submitted == []
+
+
+@pytest.mark.parametrize("bound", [NO_PERIODS, sp.RailBound(first=WORK, last=WORK + 9, per_period_rao=5 * ALPHA)])
+def test_a_dry_run_plans_the_move_the_execution_then_makes(payer_journal, bound):
+    # What the collector-rail task keeps is what it is owed (no period bounded), or its bound (ten periods).
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    rule = _rule(max_rao=1_000 * ALPHA, bounds={PAID: bound})
+    preview = _burn_pass(obligations, payer_journal, chain, execute=False, burn=rule)
+    done = _burn_pass(obligations, payer_journal, chain, burn=rule)
+    assert preview["burn"]["planned_rao"] == done["burn"]["planned_rao"] > 0
+    assert (preview["burn"]["kept_rao"], preview["burn"]["in_flight_rao"]) == (
+        done["burn"]["kept_rao"], done["burn"]["in_flight_rao"])
+
+
+def test_the_owners_figure_and_the_signing_services_room_bound_the_move(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    receipt = _burn_pass(obligations, payer_journal, chain, signer=RoomSigner(3 * ALPHA),
+                         burn=_rule(max_rao=50 * ALPHA))
+    assert receipt["burn"]["planned_rao"] == 3 * ALPHA and receipt["burn"]["signer_room_rao"] == 3 * ALPHA
+    assert _burn_batch(payer_journal)["burn_rao"] == 3 * ALPHA
+
+
+def test_a_signing_service_that_does_not_say_its_room_holds_the_move_and_the_payments_go_on(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    receipt = _burn_pass(obligations, payer_journal, chain, signer=RoomSigner(ConnectionError("no answer")))
+    assert receipt["stopped"] is None and [b["kind"] for b in receipt["batches"]] == [po.KIND_TRANSFERS]
+    assert receipt["burn"]["planned_rao"] == 0 and "did not say what its ceilings leave" in receipt["burn"]["held"]
+    assert payer_journal.burn_transfers() == []
+
+
+def test_a_move_another_account_executes_is_settled_from_the_chain_and_counts_as_moved(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _burn_pass(obligations, payer_journal, chain)
+    chain.head += DAY_BLOCKS
+    moved = _burn_batch(payer_journal)
+    theirs = chain.by_another(moved)
+    assert chain.burn_stake == 10 * ALPHA
+    receipt = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400)
+    assert receipt["stopped"] is None
+    (item,) = [a for a in receipt["announced"] if a["batch_id"] == moved["batch_id"]]
+    assert item["status"] == "gone" and "by 5Stranger" in item["detail"] and theirs in item["detail"]
+    settled = _burn_batch(payer_journal)
+    assert (settled["state"], settled["extrinsic_hash"]) == (po.BATCH_FINALIZED, theirs)
+    assert payer_journal.moved_to_burn()[0]["batch_id"] == moved["batch_id"]
+    assert receipt["moved_to_burn"] == {**receipt["moved_to_burn"], "batches": 1, "rao": 10 * ALPHA}
+    # Settled: no longer in flight, and the payer executed its payments only (nonces 0 and 1 announced them).
+    assert _sent(chain) == [("announce", 0), ("announce", 1), ("execute", 2)]
+    assert payer_journal.open_burn_transfers() == [] and payer_journal.in_flight_rao() == 0
+    # The credit it made is the burner's: the next move waits for its burn, and for the week.
+    assert "one every 7 day(s)" in receipt["burn"]["held"]
+
+
+def test_a_move_short_of_its_surplus_when_due_is_withdrawn_never_executed(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    owed = sum(o.amount_rao for o in obligations)
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _burn_pass(obligations, payer_journal, chain)
+    chain.head += DAY_BLOCKS
+    chain.stake -= 95 * ALPHA       # the stake fell (a burn of the coldkey, say): the surplus is not there now
+    receipt = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400)
+    first = _burn_batch(payer_journal)
+    (item,) = [a for a in receipt["announced"] if a["batch_id"] == first["batch_id"]]
+    assert item["status"] == "withdraw" and "never executed short of its surplus" in item["burn_check"]
+    # The payments are executed (nonce 2), the move withdrawn (3), never executed; nothing reached the account.
+    assert _sent(chain)[:4] == [("announce", 0), ("announce", 1), ("execute", 2), ("withdraw", 3)]
+    assert chain.burn_stake == 0 and first["state"] == po.BATCH_WITHDRAWN
+    # Once it is withdrawn, the pass announces what the surplus is now: its own delay again before it moves.
+    again = payer_journal.burn_transfers()[1]
+    assert _sent(chain)[4:] == [("announce", 4)] and again["state"] == po.BATCH_ANNOUNCED
+    assert again["burn_rao"] == 5 * ALPHA - owed == receipt["burn"]["planned_rao"]
+
+
+def test_a_pass_with_no_burn_rule_withdraws_a_standing_move(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _burn_pass(obligations, payer_journal, chain)
+    chain.head += DAY_BLOCKS
+    receipt = _delay_pass(obligations, payer_journal, chain, now=NOW + 86_400)
+    (item,) = [a for a in receipt["announced"] if a["batch_id"] == _burn_batch(payer_journal)["batch_id"]]
+    assert "reads no burn rule" in item["burn_check"] and chain.burn_stake == 0
+    assert receipt["burn"] is None
+
+
+def test_a_move_is_not_executed_while_what_the_collector_owes_cannot_be_known(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _burn_pass(obligations, payer_journal, chain)
+    chain.head += DAY_BLOCKS
+    receipt = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400,
+                         burn=_rule(cannot_know=("the task registry is not in the bucket",)))
+    (item,) = [a for a in receipt["announced"] if a["batch_id"] == _burn_batch(payer_journal)["batch_id"]]
+    assert item["detail"].startswith("not executed this pass") and "registry" in item["burn_check"]
+    # Neither executed nor withdrawn: it stands, still counted in flight.
+    assert _burn_batch(payer_journal)["state"] == po.BATCH_ANNOUNCED and chain.burn_stake == 0
+    assert payer_journal.in_flight_rao() == 10 * ALPHA
+
+
+def test_a_chain_that_cannot_be_read_for_the_move_holds_it_and_sends_the_payments(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+
+    async def unreadable(account, block):
+        raise po.ChainReadError("the node answered an error")
+
+    chain.account_nonce = unreadable
+    receipt = _burn_pass(obligations, payer_journal, chain)
+    assert receipt["stopped"] is None and [b["kind"] for b in receipt["batches"]] == [po.KIND_TRANSFERS]
+    assert "could not be read" in receipt["burn"]["held"] and payer_journal.burn_transfers() == []
+
+
+def _moved_once(journal, chain, obligations):
+    _burn_pass(obligations, journal, chain)
+    chain.head += DAY_BLOCKS
+    _burn_pass(obligations, journal, chain, now=NOW + 86_400)
+    assert chain.burn_stake == 10 * ALPHA
+
+
+def test_the_next_move_waits_for_the_burn_of_the_last_and_for_the_week(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _moved_once(payer_journal, chain, obligations)
+    later = NOW + 86_400 + WEEK
+    held = _burn_pass(obligations, payer_journal, chain, now=later)
+    assert "past the residue" in held["burn"]["held"] and "not burned yet" in held["burn"]["held"]
+    chain.burner_burns()
+    moved = _burn_pass(obligations, payer_journal, chain, now=later)
+    assert moved["burn"]["planned_rao"] == 10 * ALPHA and moved["burn"]["held"] is None
+
+
+def test_a_signature_of_the_burn_account_the_journal_does_not_explain_holds_the_next_move(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _moved_once(payer_journal, chain, obligations)
+    chain.burner_burns()
+    chain.burn_nonce += 1           # a second signature: a refused burn made again, or something else
+    later = NOW + 86_400 + WEEK
+    held = _burn_pass(obligations, payer_journal, chain, now=later)
+    assert "signed 2 extrinsic(s)" in held["burn"]["held"] and "burn-allow" in held["burn"]["held"]
+    with pytest.raises(po.PayoutError):
+        payer_journal.allow_burn_signatures(count=1, evidence=" ")
+    assert payer_journal.allow_burn_signatures(count=1, evidence="block 21500: burn_alpha refused, made again") == 1
+    moved = _burn_pass(obligations, payer_journal, chain, now=later)
+    assert moved["burn"]["planned_rao"] == 10 * ALPHA
+
+
+def test_a_credit_gone_without_a_burn_holds_the_next_move(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _moved_once(payer_journal, chain, obligations)
+    chain.burn_stake = 0            # gone, and the burn account signed nothing
+    held = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400 + WEEK)
+    assert "a credit left it without a burn" in held["burn"]["held"]
+
+
+def test_the_journal_keeps_one_move_open_at_a_time_and_names_no_obligation(payer_journal):
+    with pytest.raises(po.PayoutError, match="names no obligation"):
+        payer_journal.reserve_burn_transfer("b1", po.date(2026, 11, 28),
+                                            po.Transfer(coldkey=BURN, amount_rao=5, obligation_ids=("o1",)))
+    with pytest.raises(po.PayoutError, match="positive"):
+        payer_journal.reserve_burn_transfer("b1", po.date(2026, 11, 28), po.Transfer(BURN, 0, ()))
+    payer_journal.reserve_burn_transfer("b1", po.date(2026, 11, 28), po.Transfer(BURN, 5, ()))
+    with pytest.raises(po.PayoutError, match="one is in transit at a time"):
+        payer_journal.reserve_burn_transfer("b2", po.date(2026, 11, 28), po.Transfer(BURN, 5, ()))
+    assert payer_journal.in_flight_rao() == 5 and payer_journal.burned_on(po.date(2026, 11, 28)) == 0
+
+
+def test_a_burn_account_that_is_the_collectors_or_the_payers_is_refused(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    for account in (COLLECTOR, COLLECTOR_HOT, PAYER):
+        with pytest.raises(po.PayoutError, match="an account of its own"):
+            _burn_pass(obligations, payer_journal, chain, burn=_rule(account=account))
+    with pytest.raises(ValueError):
+        po.BurnRule(account=BURN, max_rao=-1)
+
+
+def test_a_payer_without_a_delay_never_moves_the_surplus(tmp_path):
+    from tests.unit.test_ledger_payout import FakeProxySigner, ProxyChain, _proxy_pass
+
+    journal = po.Journal(tmp_path / "payer.sqlite")
+    journal.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal", payer=PAYER)
+    try:
+        obligations = _ledger({PAID: {"5A": 0.01}})
+        chain = ProxyChain(stake_rao=100 * ALPHA, owners=OWNERS)
+        receipt = _proxy_pass(obligations, journal, chain, signer=FakeProxySigner(), burn=_rule())
+        assert receipt["burn"]["planned_rao"] == 0 and "delay of 7200 blocks" in receipt["burn"]["held"]
+        assert journal.burn_transfers() == []
+    finally:
+        journal.close()
+
+
+def test_a_move_of_the_whole_surplus_is_executed_its_own_amount_not_counted_against_it(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    owed = sum(o.amount_rao for o in obligations)
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    whole = _rule(max_rao=1_000 * ALPHA)
+    first = _burn_pass(obligations, payer_journal, chain, burn=whole)
+    assert first["burn"]["planned_rao"] == 100 * ALPHA - owed
+    chain.head += DAY_BLOCKS
+    done = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400, burn=whole)
+    (item,) = [a for a in done["announced"] if a["batch_id"] == _burn_batch(payer_journal)["batch_id"]]
+    assert item["burn_check"] is None and _burn_batch(payer_journal)["state"] == po.BATCH_FINALIZED
+    assert chain.burn_stake == 100 * ALPHA - owed and chain.stake == 0
+
+
+def test_the_payments_are_executed_before_the_move_whatever_order_the_journal_lists_them_in(payer_journal,
+                                                                                         monkeypatch):
+    class _Id:
+        count = 0
+
+        def __init__(self):
+            _Id.count += 1
+            # "…-burn-f…" sorts before "…-f…": the journal lists the move first.
+            self.hex = f"f{_Id.count:031x}"
+
+    monkeypatch.setattr(po.uuid, "uuid4", _Id)
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _burn_pass(obligations, payer_journal, chain)
+    assert [b["kind"] for b in payer_journal.batches()] == [po.KIND_BURN_TRANSFER, po.KIND_TRANSFERS]
+    chain.head += DAY_BLOCKS
+    done = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400)
+    assert [(b["kind"], b["state"]) for b in done["batches"]] == [
+        (po.KIND_TRANSFERS, po.BATCH_FINALIZED), (po.KIND_BURN_TRANSFER, po.BATCH_FINALIZED)]
+
+
+# -- what a reader checks: the receipt, the watch, the plan check --------------------------------------------------
+
+
+def _moved_and_published(journal, chain):
+    """A pass that announced the payments and the move, then one that executed both: their receipts as published."""
+    import json
+
+    from reliquary.ledger.receipts import PUBLIC_PREFIX
+
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    first = _burn_pass(obligations, journal, chain)
+    chain.head += DAY_BLOCKS
+    done = _burn_pass(obligations, journal, chain, now=NOW + 86_400)
+    return {f"{PUBLIC_PREFIX}transfers/{r['pass_day']}/{n}.json": json.loads(json.dumps(r))
+            for n, r in (("announce", first), ("execute", done))}
+
+
+def test_a_receipt_with_a_move_checks_out_and_one_that_contradicts_it_does_not(payer_journal):
+    import copy
+
+    from reliquary.ledger.verify import check_receipt
+
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    receipts = _moved_and_published(payer_journal, chain)
+    for receipt in receipts.values():
+        assert check_receipt(receipt) == [], check_receipt(receipt)
+    done = list(receipts.values())[1]
+    (index,) = [i for i, b in enumerate(done["batches"]) if b["kind"] == po.KIND_BURN_TRANSFER]
+    for tamper, problem in (
+            (lambda r: r["moved_to_burn"].update(rao=r["moved_to_burn"]["rao"] + 1), "moved to the burn account"),
+            (lambda r: r.pop("moved_to_burn"), "moved to the burn account"),
+            (lambda r: r["batches"][index]["transfers"][0].update(obligation_ids=["o1"]), "names no obligation"),
+            (lambda r: r["batches"][index]["transfers"].append(dict(r["batches"][index]["transfers"][0])),
+             "one transfer"),
+            # A move is not a payment: counted as paid, the totals no longer add up.
+            (lambda r: r["paid"].update(rao=r["paid"]["rao"] + 10 * ALPHA), "add up to")):
+        tampered = copy.deepcopy(done)
+        tamper(tampered)
+        assert any(problem in p for p in check_receipt(tampered)), check_receipt(tampered)
+
+
+def test_the_watch_alerts_on_a_credit_the_burner_has_not_burned_and_blocks_nothing(payer_journal):
+    from reliquary.ledger import watch as w
+    from reliquary.ledger.receipts import index_entry, merge_index
+    from tests.unit.test_ledger_watch import BASE, _fetch, compose
+
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    receipts = _moved_and_published(payer_journal, chain)
+    index = merge_index(None, [index_entry(r, k) for k, r in receipts.items()])
+
+    def look(published=receipts, published_index=index):
+        return asyncio.run(w.watch(base_url=BASE, chain=chain, compose=compose, payer=PAYER,
+                                   collector_coldkey=COLLECTOR, fetch=_fetch(published_index, published),
+                                   burn_account=BURN))
+
+    fresh = look()
+    assert fresh.alerts == [] and any("the burner burns it" in n for n in fresh.notes), fresh.notes
+    chain.head += w.LATE_BLOCKS
+    late = look()
+    (alert,) = late.alerts
+    assert "the burner has not burned it" in alert and late.verdict() == "allowed"
+    chain.burner_burns()
+    assert look().alerts == []
+    # Stake no published move explains is an alert at once.
+    chain.burn_stake = 5 * ALPHA
+    (first_key,) = [k for k in receipts if k.endswith("announce.json")]
+    only = {first_key: receipts[first_key]}
+    unexplained = look(only, merge_index(None, [index_entry(r, k) for k, r in only.items()]))
+    assert any("no published receipt moved any" in a for a in unexplained.alerts)
+    # A watch that reads no burn account says nothing of it.
+    quiet = asyncio.run(w.watch(base_url=BASE, chain=chain, compose=compose, payer=PAYER, collector_coldkey=COLLECTOR,
+                                fetch=_fetch(index, receipts)))
+    assert not any("burn account" in text for text in quiet.alerts + quiet.notes)
+
+
+def test_the_plan_check_allows_one_transfer_to_the_pinned_burn_account_and_nothing_else(monkeypatch):
+    from reliquary import constants
+    from reliquary.ledger import plan_check as pc
+
+    one = [{"coldkey": BURN, "amount_rao": 10 * ALPHA, "obligation_ids": []}]
+    assert pc.check_burn_transfer(one, burn_account=BURN) == []
+    assert "pins none" in pc.check_burn_transfer(one, burn_account=None)[0]
+    assert "holds 2 transfer(s)" in pc.check_burn_transfer(one * 2, burn_account=BURN)[0]
+    assert "not to the burn account" in pc.check_burn_transfer(
+        [{**one[0], "coldkey": "5Elsewhere"}], burn_account=BURN)[0]
+    assert "names obligations" in pc.check_burn_transfer([{**one[0], "obligation_ids": ["o"]}], burn_account=BURN)[0]
+    for amount in (0, -1, True, "10", None):
+        assert "positive" in pc.check_burn_transfer([{**one[0], "amount_rao": amount}], burn_account=BURN)[0]
+    batch = {"kind": po.KIND_BURN_TRANSFER, "transfers": one}
+    monkeypatch.setattr(constants, "PAYOUT_BURN_COLDKEY", BURN)
+    assert pc.batch_alerts(batch, plan=None, announced_block=1, collector_coldkey=COLLECTOR, paid={},
+                           elsewhere={}) == []
+    monkeypatch.setattr(constants, "PAYOUT_BURN_COLDKEY", None)
+    assert pc.batch_alerts(batch, plan=None, announced_block=1, collector_coldkey=COLLECTOR, paid={}, elsewhere={})
