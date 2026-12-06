@@ -9,7 +9,10 @@ import dataclasses
 import hashlib
 import inspect
 import json
+import math
 
+from datetime import datetime, timezone
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
@@ -1172,6 +1175,405 @@ def test_unvaluable_contract_archive_is_cannot_read(payer_journal):
     assert result.code == w.EXIT_UNREAD and result.alerts == []
     said = _one(result.unread, "collector-rail archive(s) cannot be valued")
     assert f"{PAID} period {WORK}" in said
+
+
+# --- a closing against the debt balance its order's archives observed ---------------------------------------------
+
+RATE = 147.60082398718242                       # ``_registry``'s rate: the archives' ceiling values them at it
+CLOSED = cp.period_end(WORK) + 3_600            # an hour after the work period, once its archive was written
+OPERATORS = {"5A": "5Cold-A", "5B": "5Cold-B", "5C": "5Cold-B"}
+
+
+def _owed(debt, *, unit="alpha"):
+    """``outstanding_debts_by_coldkey`` as the order control writes it (``order_contracts.outstanding_debts``) for
+    ``debt``, by hotkey in pool share: each hotkey under its coldkey, in alpha at ``RATE``, or in pool share."""
+    from reliquary.corpus.order_contracts import outstanding_debts
+
+    contracts = [{"hotkey": h, "operator": OPERATORS[h], "contract_id": f"contract-{h}"} for h in sorted(debt)]
+    rows = outstanding_debts({"debt": dict(debt), "contracts": contracts}, job_id=PAID, emission=RATE)
+    if unit == "pool_share":
+        rows = {op: {**{k: v for k, v in row.items() if k != "alpha"}, "unit": "pool_share",
+                     "share": sum(debt[h] for h in row["hotkeys"])} for op, row in rows.items()}
+    return rows
+
+
+def _rao(row):
+    """What a balance's row owes, in rao, read as the watch reads it."""
+    return math.floor(Fraction(row["alpha"]) * 10**9) if "alpha" in row else ob.amount_rao(row["share"], RATE)
+
+
+def _observing(refs, balance, *, at=None, work=WORK):
+    """``refs`` with the order's archive of ``work`` recording ``balance``, observed a minute before it was written
+    (or at ``at``)."""
+    out = []
+    for ref in refs:
+        if ref.task_id == PAID and ref.work_period == work:
+            seen = ref.settled_at - 60 if at is None else at
+            ref = dataclasses.replace(ref, document={**ref.document, "outstanding_debts_by_coldkey": balance,
+                                                     "outstanding_debts_observed_at": seen})
+        out.append(ref)
+    return out
+
+
+def _cross(refs, residual, *, closed_at=CLOSED, rails=(PAID,), rate=RATE, price=1e-8):
+    closings = {PAID: ob.Closing(task_id=PAID, closed_at=closed_at, residual=residual)}
+    ceilings = {PAID: [ob.Ceiling(miner_alpha_per_period=rate, max_price_pool_share_per_token=price)]}
+    return pc.closing_crosscheck(refs, closings, ceilings=ceilings, rails=rails)
+
+
+@pytest.mark.parametrize("unit", ["alpha", "pool_share"])
+@pytest.mark.parametrize("debt", [{"5A": 0.004}, {"5A": 0.0123456789, "5B": 0.0000271828, "5C": 0.003}])
+def test_a_closing_that_takes_what_its_order_observed_owed_says_nothing(debt, unit):
+    refs = _observing(_refs({PAID: {"5A": 0.01, "5B": 0.02}}), _owed(debt, unit=unit))
+    assert _cross(refs, debt) == ([], [])
+    # A hotkey the closing names with no debt is no hotkey it takes from.
+    assert _cross(refs, {**debt, "5Z": 0.0}) == ([], [])
+
+
+@pytest.mark.parametrize("unit", ["alpha", "pool_share"])
+def test_a_closing_that_takes_less_than_a_coldkey_owed_is_an_alert(unit):
+    # 5B and 5C are one coldkey's: the balance is by coldkey, the closing by hotkey.
+    balance = _owed({"5A": 0.004, "5B": 0.002, "5C": 0.001}, unit=unit)
+    refs = _observing(_refs({PAID: {"5A": 0.01, "5B": 0.02}}), balance)
+    alerts, notes = _cross(refs, {"5A": 0.004, "5B": 0.002})
+    (said,) = alerts
+    assert notes == []
+    owed, taken = _rao(balance["5Cold-B"]), ob.amount_rao(0.002, RATE)
+    # A difference to check, not a debt that cannot have shrunk: a submission accepted after the observation takes
+    # from it.
+    assert said == (f"contract order {PAID}: its closing ({pc._utc(CLOSED)}) takes {pc._alpha(taken)} from coldkey "
+                    f"5Cold-B's hotkeys (5B, 5C), {pc._alpha(owed - taken)} less than the {pc._alpha(owed)} the "
+                    f"order's archives last observed it owed ({pc._utc(refs[0].settled_at - 60)}). A difference to "
+                    "check: a submission accepted after that observation takes from the debt. Check what was taken "
+                    "from this coldkey's debt since then before the pass pays this order")
+    assert "shrink" not in said
+    # A coldkey whose hotkeys the closing does not name at all: it takes nothing from what it owed.
+    (said,) = _cross(refs, {"5A": 0.004})[0]
+    assert "takes 0 alpha from coldkey 5Cold-B's hotkeys (5B, 5C)" in said
+
+
+def test_a_closing_that_takes_more_or_names_a_hotkey_no_coldkey_owed_is_a_note():
+    # The order's end resolves its open exit claims, and a lapsed lease adds its penalty: a debt can grow.
+    balance = _owed({"5A": 0.004})
+    refs = _observing(_refs({PAID: {"5A": 0.01, "5B": 0.02}}), balance)
+    alerts, (said,) = _cross(refs, {"5A": 0.005})
+    assert alerts == []
+    grew = ob.amount_rao(0.005, RATE) - _rao(balance["5Cold-A"])
+    taken = pc._alpha(ob.amount_rao(0.005, RATE))
+    assert f"takes {taken} from coldkey 5Cold-A's hotkeys, {pc._alpha(grew)} more" in said
+    assert "The pass takes at most 50% of what each hotkey earned on the order" in said
+    alerts, (said,) = _cross(refs, {"5A": 0.004, "5B": 0.001})
+    assert alerts == []
+    assert said.startswith(f"contract order {PAID}: its closing ({pc._utc(CLOSED)}) takes "
+                           f"{pc._alpha(ob.amount_rao(0.001, RATE))} from hotkey(s) 5B, which no coldkey owed")
+    # An empty balance is a measured zero: every hotkey the closing names is one no coldkey owed.
+    alerts, (said,) = _cross(_observing(_refs({PAID: {"5A": 0.01}}), {}), {"5A": 0.004})
+    assert alerts == [] and "from hotkey(s) 5A, which no coldkey owed" in said
+
+
+@pytest.mark.parametrize("extra, past", [(0, False), (3, False), (4, True)])
+def test_a_rao_of_slack_for_the_balance_and_for_each_hotkey(extra, past):
+    # Two hotkeys under one coldkey: the balance and each hotkey's residual are figures rounded down, three rao.
+    debt = {"5B": 0.002, "5C": 0.001}
+    taken = ob.amount_rao(Fraction(0.002) + Fraction(0.001), RATE)
+
+    def owing(rao):
+        row = {"alpha": (rao + 0.5) / 10**9, "job_id": PAID, "hotkeys": ["5B", "5C"]}
+        assert _rao(row) == rao
+        return _observing(_refs({PAID: {"5B": 0.02}}), {"5Cold-B": row})
+    alerts, notes = _cross(owing(taken + extra), debt)
+    assert (len(alerts) == 1) is past and notes == []
+    # The same slack the other way: a closing that takes more is a note only past it.
+    alerts, notes = _cross(owing(taken - extra), debt)
+    assert alerts == [] and (len(notes) == 1) is past
+
+
+def test_the_balance_read_is_the_latest_observed_by_the_closing_time():
+    two = _refs({PAID: {"5A": 0.01}}, works=(WORK, WORK + 1))
+    first, second = (r.settled_at for r in two)
+    # The later archive observed the debt taken; the earlier one, owed more, is not read.
+    refs = _observing(_observing(two, _owed({"5A": 0.009})), _owed({"5A": 0.004}), work=WORK + 1)
+    assert _cross(refs, {"5A": 0.004}, closed_at=second + 60) == ([], [])
+    # Written after the closing, the later archive is not read: the earlier balance is, and the closing takes less.
+    (said,) = _cross(refs, {"5A": 0.004}, closed_at=second - 1)[0]
+    assert f"last observed it owed ({pc._utc(first - 60)})" in said
+    # Observed later but written earlier than another, an archive's balance is still the latest.
+    refs = _observing(_observing(two, _owed({"5A": 0.004}), at=second), _owed({"5A": 0.009}), work=WORK + 1,
+                      at=first)
+    assert _cross(refs, {"5A": 0.004}, closed_at=second + 60) == ([], [])
+    # An archive with no time is taken as written by then, as the ledger takes its debts.
+    refs = [dataclasses.replace(r, settled_at=None) for r in _observing(two, _owed({"5A": 0.009}), at=5.0,
+                                                                         work=WORK + 1)]
+    assert len(_cross(refs, {"5A": 0.004}, closed_at=10.0)[0]) == 1
+
+
+def test_the_balance_read_is_the_closed_order_s_own():
+    # Two contract orders on the rail: the other order's archive observed a later balance, and a different one.
+    refs = _refs({PAID: {"5A": 0.01}, OTHER: {"5A": 0.01}})
+    other = next(r for r in refs if r.task_id == OTHER)
+    refs = _observing([r for r in refs if r is not other] + [dataclasses.replace(other, document={
+        **other.document, "outstanding_debts_by_coldkey": _owed({"5A": 0.009}),
+        "outstanding_debts_observed_at": other.settled_at - 30})], _owed({"5A": 0.004}))
+    paid = next(r for r in refs if r.task_id == PAID)
+    assert paid.document["outstanding_debts_observed_at"] < other.settled_at - 30 <= CLOSED
+    assert _cross(refs, {"5A": 0.004}, rails=(PAID, OTHER)) == ([], [])
+
+
+def test_an_observation_later_than_the_closing_is_not_read_even_when_its_archive_has_no_time():
+    two = [dataclasses.replace(r, settled_at=None) for r in _refs({PAID: {"5A": 0.01}}, works=(WORK, WORK + 1))]
+    # Before the closing: what the closing takes. After it, in an archive with no time: more, which is not read.
+    refs = _observing(_observing(two, _owed({"5A": 0.004}), at=CLOSED - 60), _owed({"5A": 0.009}), work=WORK + 1,
+                      at=CLOSED + 60)
+    assert _cross(refs, {"5A": 0.004}) == ([], [])
+    # Observed at the closing's very time: read.
+    refs = _observing(two, _owed({"5A": 0.009}), at=CLOSED)
+    assert len(_cross(refs, {"5A": 0.004})[0]) == 1
+    # Alone after the closing: nothing to read against, a note.
+    refs = _observing(two, _owed({"5A": 0.009}), at=CLOSED + 60)
+    alerts, (said,) = _cross(refs, {"5A": 0.004})
+    assert alerts == [] and "is not cross-checked: none of the order's archives written by then observed" in said
+
+
+@pytest.mark.parametrize("seen", [math.inf, -math.inf, math.nan, -1.0, 2.6e11, 1e300, "2026-11-26", True],
+                         ids=["inf", "-inf", "nan", "negative", "past year 9999", "huge", "text", "a boolean"])
+def test_an_observation_time_that_is_not_a_time_leaves_the_closing_not_cross_checked(seen):
+    # Beside a balance read and in agreement with the closing: the archive whose time is not one could be the latest.
+    two = _refs({PAID: {"5A": 0.01}}, works=(WORK, WORK + 1))
+    refs = _observing(_observing(two, _owed({"5A": 0.004})), _owed({"5A": 0.009}), work=WORK + 1, at=seen)
+    alerts, (said,) = _cross(refs, {"5A": 0.004}, closed_at=two[1].settled_at + 60)
+    assert alerts == []
+    assert said == (f"contract order {PAID}: its closing ({pc._utc(two[1].settled_at + 60)}) is not cross-checked: "
+                    "an archive of the order written by then gives its debt balance an observation time that is not "
+                    f"a time ({pc._shown(seen)})")
+
+
+@pytest.mark.parametrize("closed_at", [math.inf, 1e300, -1.0])
+def test_a_closing_time_that_is_not_a_time_leaves_it_not_cross_checked(closed_at):
+    refs = _observing(_refs({PAID: {"5A": 0.01}}), _owed({"5A": 0.009}))
+    assert _cross(refs, {"5A": 0.004}, closed_at=closed_at) == (
+        [], [f"contract order {PAID}: its closing is not cross-checked: its time ({closed_at!r}) is not a time"])
+
+
+@pytest.mark.parametrize("balance, residual", [
+    ({"5Cold-A": {"alpha": 1e300, "hotkeys": ["5A"]}}, {"5A": 0.004}),
+    ({"5Cold-A": {"alpha": 2e10, "hotkeys": ["5A"]}}, {"5A": 0.004}),
+    ({"5Cold-A": {"share": 1e308, "unit": "pool_share", "hotkeys": ["5A"]}}, {"5A": 0.004}),
+    ({"5Cold-A": {"share": 1.3e8, "unit": "pool_share", "hotkeys": ["5A"]}}, {"5A": 0.004}),
+    (None, {"5A": 1e308}),
+    (None, {"5A": 1.3e8}),
+    (None, {"5A": math.inf}),
+    (None, {"5A": -0.004}),
+], ids=["alpha huge", "alpha past a u64 of rao", "share huge", "share past a u64 of rao", "residual huge",
+        "residual past a u64 of rao", "residual inf", "residual negative"])
+def test_an_amount_that_is_not_one_leaves_the_closing_not_cross_checked(balance, residual):
+    refs = _observing(_refs({PAID: {"5A": 0.01}}), _owed({"5A": 0.004}) if balance is None else balance)
+    alerts, (said,) = _cross(refs, residual)
+    assert alerts == []
+    assert said.startswith(f"contract order {PAID}: its closing ({pc._utc(CLOSED)}) is not cross-checked")
+    assert ("a residual debt in it is not an amount" if balance is None
+            else "it cannot be read, or an amount in it is not one") in said
+
+
+def test_a_balance_or_a_residual_up_to_a_u64_of_rao_is_read():
+    # 18 alpha short of the bound in the balance, a residual just under it: both read, the closing takes less.
+    under = (pc.MAX_RAO - 18 * 10**9) / 10**9
+    refs = _observing(_refs({PAID: {"5A": 0.01}}), {"5Cold-A": {"alpha": under, "hotkeys": ["5A"]}})
+    (said,) = _cross(refs, {"5A": 0.004})[0]
+    assert "less than the" in said
+    residual = float(Fraction(pc.MAX_RAO - 10**9, 10**9) / Fraction(RATE))
+    assert ob.amount_rao(residual, RATE) <= pc.MAX_RAO
+    alerts, (said,) = _cross(_observing(_refs({PAID: {"5A": 0.01}}), _owed({"5A": 0.004})), {"5A": residual})
+    assert alerts == [] and "more than the" in said
+
+
+def test_the_bounds_are_a_utc_date_s_and_a_chain_balance_s():
+    # The last instant a UTC date can show, and a u64 of rao: the chain keeps every balance in one.
+    assert pc.LATEST_TIME == datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc).timestamp()
+    assert pc.MAX_RAO == 2**64 - 1
+    # A closing and an observation at that last instant are times, and read.
+    refs = _observing([dataclasses.replace(r, settled_at=None) for r in _refs({PAID: {"5A": 0.01}})],
+                      _owed({"5A": 0.009}), at=pc.LATEST_TIME)
+    (said,) = _cross(refs, {"5A": 0.004}, closed_at=pc.LATEST_TIME)[0]
+    assert f"({pc._utc(pc.LATEST_TIME)})" in said and "less than the" in said
+
+
+BIG = 10**400                                   # an int past the float range: made a float, it raises OverflowError
+
+
+@pytest.mark.parametrize("value", [BIG, -1], ids=["past the float range", "negative"])
+@pytest.mark.parametrize("change", ["observation time", "closing time", "balance in alpha", "balance in pool share",
+                                    "residual"])
+def test_an_integer_that_is_not_a_figure_leaves_the_closing_not_cross_checked(change, value):
+    # Compared as an int, never made a float: past the float range, or below 0, it is a note of the check's own.
+    why = {"observation time": "is not cross-checked: an archive of the order written by then gives its debt balance "
+                               f"an observation time that is not a time ({pc._shown(value)})",
+           "closing time": f"its closing is not cross-checked: its time ({pc._shown(value)}) is not a time",
+           "residual": "is not cross-checked: a residual debt in it is not an amount",
+           }.get(change, "is not cross-checked against the debt balance observed at")
+    balance = {"balance in alpha": {"5Cold-A": {"alpha": value, "hotkeys": ["5A"]}},
+               "balance in pool share": {"5Cold-A": {"share": value, "unit": "pool_share", "hotkeys": ["5A"]}},
+               }.get(change, _owed({"5A": 0.004}))
+    refs = _observing(_refs({PAID: {"5A": 0.01}}), balance, at=value if change == "observation time" else None)
+    alerts, (said,) = _cross(refs, {"5A": value if change == "residual" else 0.004},
+                             closed_at=value if change == "closing time" else CLOSED)
+    assert alerts == [] and why in said, said
+    if change.startswith("balance"):
+        assert said.endswith("it cannot be read, or an amount in it is not one")
+    assert "cannot be read (" not in said       # the check's own note, not the guard's
+
+
+def test_an_integer_in_range_is_read_as_it_is():
+    # An observation time, a balance and a residual given as ints are figures: only past the bounds is one not.
+    refs = _observing(_refs({PAID: {"5A": 0.01}}), {"5Cold-A": {"alpha": 1, "hotkeys": ["5A"]}}, at=int(CLOSED) - 60)
+    (said,) = _cross(refs, {"5A": 0})[0]
+    assert "takes 0 alpha from coldkey 5Cold-A's hotkeys (5A), 1 alpha less than the 1 alpha" in said
+    refs = _observing(_refs({PAID: {"5A": 0.01}}), {"5Cold-A": {"share": 1, "unit": "pool_share", "hotkeys": ["5A"]}},
+                      at=int(CLOSED) - 60)
+    assert _cross(refs, {"5A": 1}) == ([], [])
+    assert len(_cross(refs, {"5A": 0})[0]) == 1
+
+
+@pytest.mark.parametrize("field", ["max_price_per_token", "max_price_input_per_token"])
+def test_an_archive_price_that_is_not_one_leaves_the_closing_not_cross_checked(field):
+    # An archive with no rewards: the ledger values none, so its price never reaches the ledger. The check values the
+    # archive that observed the balance: a price it cannot convert leaves the closing not cross-checked, a note.
+    (base,) = _refs({PAID: {"5A": 0.01}})
+    empty = dataclasses.replace(base, document={**base.document, "rewards_by_hotkey": {}, field: BIG})
+    assert ob.build_ledger([empty], ceilings=_ceilings(PAID), rails={PAID: 0}).obligations == ()
+    refs = _observing([empty], _owed({"5A": 0.004}))
+    assert _cross(refs, {"5A": 0.004}) == ([], [
+        f"contract order {PAID}: its closing ({pc._utc(CLOSED)}) is not cross-checked against the debt balance "
+        f"observed at {pc._utc(empty.settled_at - 60)}: the archive that observed it gives a price that is not one"])
+
+
+@pytest.mark.parametrize("error", [OverflowError, ZeroDivisionError, ValueError, TypeError])
+def test_any_other_figure_the_check_cannot_read_leaves_that_order_alone_not_cross_checked(monkeypatch, error):
+    # Whatever an archive or a closing holds, one order's check stops neither the others' nor the plan: an error it
+    # did not foresee is a note naming the error's type, and not what the error said.
+    read = pc._balance
+
+    def balance(rows, rate):
+        if "5Cold-X" in rows:
+            raise error("a detail the note does not give")
+        return read(rows, rate)
+    monkeypatch.setattr(pc, "_balance", balance)
+    refs = [dataclasses.replace(r, document={
+        **r.document, "outstanding_debts_observed_at": r.settled_at - 60,
+        "outstanding_debts_by_coldkey": ({"5Cold-X": {"alpha": 1, "hotkeys": ["5A"]}} if r.task_id == PAID
+                                         else _owed({"5A": 0.009}))}) for r in _refs({PAID: {"5A": 0.01},
+                                                                                      OTHER: {"5A": 0.01}})]
+    closings = {t: ob.Closing(task_id=t, closed_at=CLOSED, residual={"5A": 0.004}) for t in (PAID, OTHER)}
+    alerts, notes = pc.closing_crosscheck(refs, closings, ceilings=_ceilings(PAID, OTHER) | {
+        t: [ob.Ceiling(miner_alpha_per_period=RATE, max_price_pool_share_per_token=1e-8)] for t in (PAID, OTHER)},
+        rails=(PAID, OTHER))
+    assert notes == [f"contract order {PAID}: its closing is not cross-checked: a figure in it or in the order's "
+                     f"archives cannot be read ({error.__name__})"]
+    (said,) = alerts
+    assert said.startswith(f"contract order {OTHER}: its closing ({pc._utc(CLOSED)}) takes") and "less than" in said
+
+
+def test_the_guard_is_narrow_an_error_of_the_code_itself_is_not_a_note(monkeypatch):
+    def balance(rows, rate):
+        raise KeyError("a mistake in the code, not a figure")
+    monkeypatch.setattr(pc, "_balance", balance)
+    with pytest.raises(KeyError):
+        _cross(_observing(_refs({PAID: {"5A": 0.01}}), _owed({"5A": 0.009})), {"5A": 0.004})
+
+
+@pytest.mark.parametrize("change", ["a time past year 9999", "a share past what a float can show",
+                                    "an int past the float range as the time", "an archive price past the float range"])
+def test_a_figure_that_is_not_one_leaves_the_watch_s_plan_whole(payer_journal, change):
+    # The plan is given, with a note: a figure the check cannot read never leaves the watch without a verdict.
+    debt = {"5A": 0.004}
+    closings = {PAID: ob.Closing(task_id=PAID, closed_at=CLOSED, residual=debt)}
+    case = Case(payer_journal, closings=closings)
+    if change == "a time past year 9999":
+        refs = _observing(case.refs, _owed(debt), at=1e300)
+    elif change == "a share past what a float can show":
+        refs = _observing(case.refs, {"5Cold-A": {"share": 1e308, "unit": "pool_share", "hotkeys": ["5A"]}})
+    elif change == "an int past the float range as the time":
+        refs = _observing(case.refs, _owed(debt), at=BIG)
+    else:
+        # An archive with no rewards, written before the closing, that observed the balance last: the ledger never
+        # values it, the check does.
+        (paid,) = case.refs
+        empty = dataclasses.replace(paid, work_period=WORK - 1, entry_period=WORK, settled_at=CLOSED - 60,
+                                    document={**paid.document, "rewards_by_hotkey": {}, "max_price_per_token": BIG})
+        refs = _observing([paid, empty], _owed(debt), work=WORK - 1, at=CLOSED - 120)
+    result = case.watch(archives=Archives(refs, closings=closings), registry=_registry(contract=(PAID,),
+                                                                                        retired=(PAID,)))
+    assert result.code == w.EXIT_OK and result.unread == [] and result.alerts == [], result
+    assert result.verdict() == "allowed"
+    _one(result.notes, f"contract order {PAID}: its closing ({pc._utc(CLOSED)}) is not cross-checked")
+
+
+@pytest.mark.parametrize("case, why", [
+    ("none observed","is not cross-checked: none of the order's archives written by then observed its debt balance"),
+    ("no time", "is not cross-checked: none of the order's archives written by then observed its debt balance"),
+    ("two at once", "is not cross-checked: the order's archives observed two different debt balances at"),
+    ("not an object", "cannot be read"),
+    ("no hotkeys", "cannot be read"),
+    ("two units", "cannot be read"),
+    ("negative", "cannot be read"),
+    ("a hotkey under two coldkeys", "cannot be read"),
+    ("unvalued", "no ceiling of the order values the archive that observed it"),
+])
+def test_a_closing_with_no_balance_to_read_against_is_a_note_not_cross_checked(case, why):
+    two = _refs({PAID: {"5A": 0.01}}, works=(WORK, WORK + 1))
+    owed = _owed({"5A": 0.009})
+    refs, price = _observing(two, owed), 1e-8
+    if case == "none observed":
+        refs = two
+    elif case == "no time":
+        refs = [dataclasses.replace(r, document={**r.document, "outstanding_debts_observed_at": None}) for r in refs]
+    elif case == "two at once":
+        at = two[0].settled_at - 60
+        refs = _observing(_observing(two, owed, at=at), _owed({"5A": 0.004}), work=WORK + 1, at=at)
+    elif case == "not an object":
+        refs = _observing(two, [owed])
+    elif case == "no hotkeys":
+        refs = _observing(two, {"5Cold-A": {"alpha": 1.0}})
+    elif case == "two units":
+        refs = _observing(two, {"5Cold-A": {"alpha": 1.0, "share": 0.1, "unit": "pool_share", "hotkeys": ["5A"]}})
+    elif case == "negative":
+        refs = _observing(two, {"5Cold-A": {"alpha": -1.0, "hotkeys": ["5A"]}})
+    elif case == "a hotkey under two coldkeys":
+        refs = _observing(two, {"5Cold-A": {"alpha": 1.0, "hotkeys": ["5A"]},
+                                "5Cold-B": {"alpha": 1.0, "hotkeys": ["5A"]}})
+    else:
+        price = 2e-8
+    alerts, (said,) = _cross(refs, {"5A": 0.004}, closed_at=two[1].settled_at + 60, price=price)
+    assert alerts == [] and said.startswith(f"contract order {PAID}: its closing") and why in said
+
+
+def test_only_the_closings_of_collector_rail_orders_are_cross_checked():
+    refs = _observing(_refs({PAID: {"5A": 0.01}}), _owed({"5A": 0.009}))
+    assert len(_cross(refs, {"5A": 0.004})[0]) == 1
+    assert _cross(refs, {"5A": 0.004}, rails=()) == ([], [])
+
+
+def test_the_watch_says_a_closing_that_takes_less_and_leaves_new_announcements_allowed(payer_journal):
+    debt = {"5A": 0.004}
+    closings = {PAID: ob.Closing(task_id=PAID, closed_at=CLOSED, residual=debt)}
+    case = Case(payer_journal, closings=closings)
+    registry = _registry(contract=(PAID,), retired=(PAID,))
+    clean = Archives(_observing(case.refs, _owed(debt)), closings=closings)
+    result = case.watch(archives=clean, registry=registry)
+    assert result.code == w.EXIT_OK and result.alerts == [] and result.verdict() == "allowed", result
+    assert not [n for n in result.notes if "its closing" in n]
+    owed = Archives(_observing(case.refs, _owed({"5A": 0.006})), closings=closings)
+    plan = case.plan(archives=owed, registry=registry)
+    (said,) = plan.closing_alerts
+    assert plan.alerts == [] and case.check(plan=plan) == []
+    result = case.watch(archives=owed, registry=registry)
+    assert result.code == w.EXIT_ALERT and result.alerts == [said] and result.overdue == [said]
+    # It does not block: the pass pays that order's net, which the collector's coldkey can still reject.
+    assert result.blocked_by == set() and result.verdict() == "allowed"
+    # A closing that takes more is a note: the run stays clear.
+    more = Archives(_observing(case.refs, _owed({"5A": 0.003})), closings=closings)
+    result = case.watch(archives=more, registry=registry)
+    assert result.code == w.EXIT_OK and result.alerts == [], result
+    _one(result.notes, f"contract order {PAID}: its closing ({pc._utc(CLOSED)}) takes")
 
 
 @pytest.mark.parametrize("change", [{"obligation_ids": []}, {"amount_rao": 0}, {"amount_rao": True}])

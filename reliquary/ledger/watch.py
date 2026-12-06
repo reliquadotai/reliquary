@@ -38,7 +38,9 @@ Each alert also says whether the payer's pass may announce new batches (``Watch.
 the report as the run's step ``New announcements: allowed`` or ``New announcements: blocked (<classes>)``):
 an unexpected proxy, an unknown or duplicated announcement, a difference in a reconciliation, the open
 ceiling passed or receipts that disagree with themselves block it (``BLOCKING_CLASSES``); a debt late alone,
-or a checked batch only late in its execution, leaves the pass free to announce what settles it.
+or a checked batch only late in its execution, leaves the pass free to announce what settles it, and so does a
+contract order's closing that takes less from a coldkey than the order's archives last observed it owed
+(``plan_check.closing_crosscheck``).
 
 A read that fails is reported too: a watch that cannot see says so, and never passes for a quiet
 day. It vetoes nothing: stopping an announcement is the collector's coldkey's
@@ -113,7 +115,8 @@ class Watch:
     notes: list[str] = field(default_factory=list)
     unread: list[str] = field(default_factory=list)
     # The classes of the alerts that block new announcements, and the alerts that do not: a debt late alone, a checked
-    # batch only late in its execution. An alert in neither leaves no verdict.
+    # batch only late in its execution, a closing that takes less than its order owed. An alert in neither leaves no
+    # verdict.
     blocked_by: set[str] = field(default_factory=set)
     overdue: list[str] = field(default_factory=list)
 
@@ -652,6 +655,10 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
         # The paid batches' reconciliation blocks; a debt late alone does not: the pass may announce what settles it.
         for text in plan.alerts:
             watch.alert(text, RECONCILIATION)
+        # Nor does a closing that takes less than its order's archives last observed owed: the pass pays that
+        # order's net, which the collector's coldkey can still reject.
+        for text in plan.closing_alerts:
+            watch.alert(text, None)
         for text in late_alerts:
             watch.alert(text, None)
         watch.notes += plan.notes + late_notes
