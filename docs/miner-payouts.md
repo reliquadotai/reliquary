@@ -17,13 +17,13 @@ Each settled period of a collector-rail order owes each hotkey one obligation pe
 
 ## When
 
-- The work of UTC day D is paid at the pass of D+2, at 12:00 UTC. A period's day is the day it ended.
+- The work of UTC day D is due at the pass of D+1, at 12:00 UTC. A period's day is the day it ended.
 - A period settled after that pass is paid at the first pass after it settles, however old its work.
 - On a contract order, a debt you left behind (a leased slot you did not deliver, an exit) is taken from your pay not yet sent on that same order, never from another order: at most half of what you earned on it, up to the closing of the order. What is taken is not transferred to anyone; it is burned. See [`mining-orders.md`](mining-orders.md), "Debts at the end of an order".
 - A period that is not settled owes nothing yet. It waits for its audit and is never cancelled. Past 7 days, a person looks at it.
 - If one coldkey is owed less than the floor in a pass, the amount waits and adds up until a later pass. The floor is the chain's minimum stake, 0.002 TAO (`DefaultMinStake`), in alpha at the subnet's price at the pass, raised by 25 % for the price to move before the transfer lands. It is never below the chain's transfer minimum, 0.0001 TAO (`DefaultMinTransfer`): the chain refuses a transfer worth less. Each receipt records the floor, in alpha and in TAO, the price and where it was read.
 - If the collector's stake is short, the oldest obligations are paid first, and nothing younger is paid before them.
-- When the payer signs through a proxy with a delay (see below), the amounts are fixed at the same pass, D+2 at 12:00 UTC, and announced on chain instead of being sent. The transfer lands at the pass of D+3, once the delay has passed: 7,200 blocks, about 24 hours, so a few minutes after 12:00 UTC.
+- When the payer signs through a proxy with a delay (see below), the amounts are fixed at the same pass, D+1 at 12:00 UTC, and announced on chain instead of being sent. The transfer lands at the pass of D+2, once the delay has passed: 7,200 blocks, about 24 hours, so a few minutes after 12:00 UTC.
 
 ## How you receive it
 

@@ -505,10 +505,18 @@ def test_twenty_periods_end_on_every_utc_day():
     assert len(ends) == 20
 
 
-def test_an_obligation_is_due_at_twelve_utc_two_days_after_its_work_day():
+def test_an_obligation_is_due_at_twelve_utc_one_day_after_its_work_day():
     terms = ob.PayTerms()
     settled = cp.period_end(WORK) + 900
-    assert ob.due_at(date(2026, 11, 26), settled, terms) == _utc("2026-11-28T12:00:00")
+    assert ob.due_at(date(2026, 11, 26), settled, terms) == _utc("2026-11-27T12:00:00")
+
+
+def test_the_default_lag_is_the_one_the_pass_pays_at():
+    # The watch's own plan reads the default (plan_check.recompute): it must be the approved lag of a pass.
+    from reliquary.ledger import cli
+
+    assert ob.PayTerms().lag_days == cli.APPROVED_TERMS["lag_days"] == 1
+    assert ob.PayTerms().pay_at_seconds == 12 * 3600 and cli.APPROVED_TERMS["pay_at"] == "12:00"
 
 
 def test_a_late_settlement_is_due_on_the_first_pass_after_it():
@@ -539,8 +547,8 @@ def test_states_go_earned_held_due_and_never_further():
     assert obligation.state_at(_utc("2026-11-26T15:00:00")) == ob.EARNED
     assert obligation.state_at(_utc("2026-11-26T23:59:59")) == ob.EARNED
     assert obligation.state_at(_utc("2026-11-27T00:00:00")) == ob.HELD
-    assert obligation.state_at(_utc("2026-11-28T11:59:59")) == ob.HELD
-    assert obligation.state_at(_utc("2026-11-28T12:00:00")) == ob.DUE
+    assert obligation.state_at(_utc("2026-11-27T11:59:59")) == ob.HELD
+    assert obligation.state_at(_utc("2026-11-27T12:00:00")) == ob.DUE
     assert obligation.state_at(_utc("2027-01-01T00:00:00")) == ob.DUE
     assert set(ob.LEDGER_STATES) == {ob.EARNED, ob.HELD, ob.DUE}
 

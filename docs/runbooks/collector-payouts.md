@@ -139,7 +139,7 @@ A batch paid this way, without an announcement, is out of the announcement watch
 
 ### A day with a delay
 
-1. **The pass of D+2, 12:00 UTC, announces.** The dry run, then `--execute --confirm-rao ... --confirm-plan ...`, with `--payer-delay 7200`. This is where the go is given: the amounts and destinations are fixed in the announcement. The receipt lists each batch's `announcement.call_hash`; the payer's entry in `Proxy.Announcements` holds the same hash.
+1. **The pass of D+1, 12:00 UTC, announces.** The dry run, then `--execute --confirm-rao ... --confirm-plan ...`, with `--payer-delay 7200`. This is where the go is given: the amounts and destinations are fixed in the announcement. The receipt lists each batch's `announcement.call_hash`; the payer's entry in `Proxy.Announcements` holds the same hash.
 2. **The next day's pass executes.** `--execute` alone, with no confirmation, executes every announced batch that is past its delay and due: its plan was confirmed when it was announced. The same pass then announces what became due, which does need its confirmation.
 3. **A pass waits at most `--wait-seconds` (600) for the end of a delay.** An announcement lands a little after its pass began, so the next day's pass, run at the same time, finds it a few blocks short and waits. If it is short by more than that, the batch is left to the next pass: with one pass a day the transfer would land a day late, so schedule a second pass later the same day.
 4. Publish the receipts after each pass that sent anything.
@@ -234,7 +234,7 @@ reliquary ledger scan --reconcile <block>:<event> --evidence "<what explains it>
 
 ### The defaults are the approved ones
 
-- obligations due J+2 at 12:00 UTC, in alpha at each order's frozen rate, from the rail's first work period; with a delay, fixed and announced then, and landed at the pass of J+3;
+- obligations due J+1 at 12:00 UTC, in alpha at each order's frozen rate, from the rail's first work period; with a delay, fixed and announced then, and landed at the pass of J+2;
 - paid to the coldkey that owned the hotkey at the end of the work period;
 - the floor per destination: the chain's minimum stake, 0.002 TAO (`DefaultMinStake`), in alpha at the subnet's price at the pass, raised by 25 %. `--min-transfer` may replace it, but no floor goes below the chain's transfer minimum, 0.0001 TAO (`DefaultMinTransfer`), at the same price and margin;
 - batches of at most 16 transfers, never more than 28. Each batch is also cut to 90 % of what one extrinsic may weigh: under `Proxy.proxy_announced`, 16 transfers declare about 56 % of that limit at runtime spec 497 and 28 about 99 %, so a batch is cut at 25;

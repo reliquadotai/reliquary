@@ -34,6 +34,7 @@ from tests.unit.test_ledger_payout import (
     OWNERS,
     PAID,
     PAYER,
+    TERMS,
     WORK,
     _SUCCESS,
     DelayChain,
@@ -126,7 +127,7 @@ class Case:
     def __init__(self, journal, rewards=None, *, works=(WORK,), owners=None, collector=(PAID,), closings=None):
         self.refs = _refs(rewards or {PAID: {"5A": 0.01, "5B": 0.02}}, works=works)
         self.obligations = ob.build_ledger(self.refs, ceilings=_ceilings(PAID, OTHER, NATIVE), closings=closings,
-                                           rails={task: 0 for task in collector}).obligations
+                                           rails={task: 0 for task in collector}, terms=TERMS).obligations
         self.chain = DelayChain(stake_rao=10**12, owners={**OWNERS, **(owners or {})})
         self.collector = collector
         # The payer's announcements as they stood at the end of each block, and the runtime from a block on: what
@@ -189,7 +190,7 @@ class Case:
             head=self.chain.head, wanted=self.ids if wanted is None else wanted,
             covered=self.ids if covered is None else covered, archives=archives or Archives(self.refs),
             registry=registry or _registry(), chain=self.chain, receipts=receipts,
-            heights=[self.standing["height"]], **KEYS))
+            heights=[self.standing["height"]], terms=TERMS, **KEYS))
 
     def check(self, transfers=None, *, plan=None, paid=None, elsewhere=None):
         return pc.check_batch(self.transfers if transfers is None else transfers, plan=plan or self.plan(),
@@ -217,7 +218,8 @@ class Case:
         archives, registry = kwargs.pop("archives", Archives(self.refs)), kwargs.pop("registry", _registry())
 
         async def plan(**reads):
-            return await pc.recompute(archives=archives, registry=registry, chain=self.chain, **KEYS, **reads)
+            return await pc.recompute(archives=archives, registry=registry, chain=self.chain, terms=TERMS, **KEYS,
+                                      **reads)
         return asyncio.run(w.watch(base_url=BASE, chain=self.chain, compose=compose, payer=PAYER,
                                    collector_coldkey=COLLECTOR, fetch=_fetch(index, receipts), max_open_rao=10**15,
                                    plan=plan, **kwargs))

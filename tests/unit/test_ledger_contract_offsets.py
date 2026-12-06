@@ -22,6 +22,9 @@ HK = "5Leaver"
 P0, P1, P2 = 23_827, 23_847, 23_867
 S = 100.5e-9                    # one period's pool share: 100 rao at one alpha per period
 RATES = ob.RatePolicy(mode=ob.RATE_FIXED, alpha_per_period=1.0)
+# The dates above are those of a two-day lag: the lag is a setting, the one a pass pays at is pinned in
+# test_ledger_obligations.
+TERMS = ob.PayTerms(lag_days=2)
 RAILS = {TASK: P0 - 10, OTHER: P0 - 10}
 
 
@@ -53,6 +56,7 @@ def _closing(debt, *, task=TASK, closed_at=CLOSED, hotkey=HK):
 def _ledger(refs, **kwargs):
     kwargs.setdefault("rates", RATES)
     kwargs.setdefault("rails", RAILS)
+    kwargs.setdefault("terms", TERMS)
     return ob.build_ledger(refs, **kwargs)
 
 

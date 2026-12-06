@@ -36,7 +36,7 @@ Each tempo every validator builds the same weights from the settled periods: wha
 Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. It names its price ceiling then, and never changes that either: the price per token, how the order is priced, and the miner emission the price was converted at stay those of its declaration. Another price is another order. Its cap can change, but the most one of its periods may pay never rises: the cap may be lowered, or move up to the cap the order asked for, and a higher ceiling is another order. The weights give such an order no share; the collector pays it instead:
 
 - to each hotkey, what its verified work earned in each settled period, at the rate frozen when the order was declared;
-- fixed two UTC days after the work, normally due at 12:00 UTC and announced at a subsequent pass, on chain; the transfer, one `transfer_stake` per coldkey, lands at a pass of the next day, once the payer's delay has passed;
+- fixed one UTC day after the work, normally due at 12:00 UTC and announced at a subsequent pass, on chain; the transfer, one `transfer_stake` per coldkey, lands at a pass of the next day, two days after the work, once the payer's delay has passed;
 - with a receipt for every batch.
 
 The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses) are in [`miner-payouts.md`](miner-payouts.md).
@@ -59,9 +59,11 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 
 ## Why two days
 
-- **The check finishes after the work.** A period owes nothing until it is settled, and it is settled once its audit is. Two days leave the audit time to finish before the obligations become due, so that a day's work is paid once and in full. Work settled after its original due time becomes due at the next 12:00 UTC and can be announced by a subsequent pass.
-- **A charge can only be taken from pay not yet sent.** A contract charges a lease that was taken and not delivered. The two unpaid days are the pay such a charge can be taken from. When a contract order ends, its residual debt is taken from the same hotkey's obligations on that order which were not yet announceable at the closing, oldest first, at most half of what the hotkey earned on it. What is taken is not transferred: it stays on the collector and is burned with the surplus. Contract orders are not held for their debts ([`mining-orders.md`](mining-orders.md), "Debts at the end of an order").
-- **Amounts are public before they move.** At a pass of D+2 the payer announces each batch on chain, by the hash of its call, and the receipt of that pass, once published, lists every transfer of the batch. The transfer executes at a pass of D+3, at least 7,200 blocks later. In between, anyone can read both, and the collector's coldkey can reject the announcement. The payer's key alone moves nothing without a day's notice on chain.
+The work of UTC day D is due at 12:00 UTC on D+1, and its transfer lands on D+2.
+
+- **The check finishes after the work.** A period owes nothing until it is settled, and it is settled once its audit is. The pass of D+1 comes at least twelve hours after day D's last period, which leaves its audits time to finish before the obligations become due, so that a day's work is paid once and in full. Work settled after its original due time becomes due at the next 12:00 UTC and can be announced by a subsequent pass.
+- **A charge can only be taken from pay not yet sent.** A contract charges a lease that was taken and not delivered. That is why a contract order's pay is held, all of it, until its closing is read. Its residual debt is then taken from the same hotkey's obligations on that order written by the closing time, oldest first, at most half of what the hotkey earned on it. What is taken is not transferred: it stays on the collector and is burned with the surplus ([`mining-orders.md`](mining-orders.md), "Debts at the end of an order").
+- **Amounts are public before they move.** At a pass of D+1 the payer announces each batch on chain, by the hash of its call, and the receipt of that pass, once published, lists every transfer of the batch. The transfer executes at a pass of D+2, at least 7,200 blocks later. In between, anyone can read both, and the collector's coldkey can reject the announcement. The payer's key alone moves nothing without a day's notice on chain.
 
 ## What runs by itself
 

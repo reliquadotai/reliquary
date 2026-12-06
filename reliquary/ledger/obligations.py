@@ -130,13 +130,15 @@ class PayTerms:
     """When obligations fall due. Every field is a setting, not a protocol rule.
 
     ``lag_days``: an obligation of work day D is due on the pass of D + lag.
+    The default is the approved lag the pass pays at (``cli.APPROVED_TERMS``),
+    which the watch's own plan reads too: the two change together.
     ``pay_at_seconds``: the pass's time of day, in seconds after 00:00 UTC.
     ``hold_seconds``: the least time from settlement to due; a settlement
     later than that before a pass waits for the next one.
     ``escalate_after_seconds``: work awaiting audit longer than this is
     flagged for a manual decision (never cancelled)."""
 
-    lag_days: int = 2
+    lag_days: int = 1
     pay_at_seconds: int = 12 * 3600
     hold_seconds: float = 0.0
     escalate_after_seconds: float = 7 * DAY_SECONDS
