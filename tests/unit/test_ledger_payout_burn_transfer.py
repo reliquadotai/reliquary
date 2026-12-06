@@ -248,10 +248,14 @@ def test_a_pass_with_no_burn_rule_withdraws_a_standing_move(payer_journal):
     chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
     _burn_pass(obligations, payer_journal, chain)
     chain.head += DAY_BLOCKS
+    CLOCK[0] = NOW + 86_400
     receipt = _delay_pass(obligations, payer_journal, chain, now=NOW + 86_400)
     (item,) = [a for a in receipt["announced"] if a["batch_id"] == _burn_batch(payer_journal)["batch_id"]]
-    assert "reads no burn rule" in item["burn_check"] and chain.burn_stake == 0
-    assert receipt["burn"] is None
+    assert item["status"] == "withdraw" and "reads no burn rule" in item["burn_check"]
+    # The payments executed (2), the move's announcement removed (3), nothing moved and nothing announced again.
+    assert _sent(chain) == [("announce", 0), ("announce", 1), ("execute", 2), ("withdraw", 3)]
+    assert _burn_batch(payer_journal)["state"] == po.BATCH_WITHDRAWN and chain.burn_stake == 0
+    assert receipt["burn"] is None and len(payer_journal.burn_transfers()) == 1
 
 
 def test_a_move_is_not_executed_while_what_the_collector_owes_cannot_be_known(payer_journal):

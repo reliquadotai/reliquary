@@ -367,6 +367,19 @@ def test_the_journal_is_the_burners_alone(tmp_path):
         handle.db.close()
 
 
+def test_the_journal_holds_one_signed_burn_at_a_time(journal):
+    for n in (1, 2):
+        journal.add(_hash(n), 990 + n, batch_id=None, credit_rao=ALPHA, state=pb.FOUND, detail="credited")
+    journal.mark_signed(_hash(1), burn_hash=_hash(0xB1), nonce=0, era_block=1_000, era_period=64, burn_rao=ALPHA)
+    with pytest.raises(pb.BurnerStopped, match="one at a time"):
+        journal.mark_signed(_hash(2), burn_hash=_hash(0xB2), nonce=0, era_block=1_000, era_period=64, burn_rao=ALPHA)
+    with pytest.raises(pb.BurnerStopped, match="not one to burn"):
+        journal.settle(_hash(1), pb.BURNED, detail="burned", burned_rao=ALPHA, burn_block=1_001, spent=False)
+        journal.mark_signed(_hash(1), burn_hash=_hash(0xB3), nonce=1, era_block=1_002, era_period=64,
+                            burn_rao=ALPHA)
+    assert [c["state"] for c in journal.credits()] == [pb.BURNED, pb.FOUND]
+
+
 def test_nothing_is_signed_without_the_tao_for_its_fee(tmp_path, journal):
     config = _config(tmp_path)
     needed = 2 * FEE + pb.EXISTENTIAL_DEPOSIT_RAO
