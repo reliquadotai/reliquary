@@ -1301,8 +1301,20 @@ def test_the_balance_read_is_the_latest_observed_by_the_closing_time():
     assert len(_cross(refs, {"5A": 0.004}, closed_at=0.0)[0]) == 1
 
 
+def test_the_balance_read_is_the_closed_order_s_own():
+    # Two contract orders on the rail: the other order's archive observed a later balance, and a different one.
+    refs = _refs({PAID: {"5A": 0.01}, OTHER: {"5A": 0.01}})
+    other = next(r for r in refs if r.task_id == OTHER)
+    refs = _observing([r for r in refs if r is not other] + [dataclasses.replace(other, document={
+        **other.document, "outstanding_debts_by_coldkey": _owed({"5A": 0.009}),
+        "outstanding_debts_observed_at": other.settled_at - 30})], _owed({"5A": 0.004}))
+    paid = next(r for r in refs if r.task_id == PAID)
+    assert paid.document["outstanding_debts_observed_at"] < other.settled_at - 30 <= CLOSED
+    assert _cross(refs, {"5A": 0.004}, rails=(PAID, OTHER)) == ([], [])
+
+
 @pytest.mark.parametrize("case, why", [
-    ("none observed", "is not cross-checked: none of the order's archives written by then observed its debt balance"),
+    ("none observed","is not cross-checked: none of the order's archives written by then observed its debt balance"),
     ("no time", "is not cross-checked: none of the order's archives written by then observed its debt balance"),
     ("two at once", "is not cross-checked: the order's archives observed two different debt balances at"),
     ("not an object", "cannot be read"),
