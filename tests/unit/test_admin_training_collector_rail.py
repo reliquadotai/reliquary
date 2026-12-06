@@ -112,11 +112,77 @@ def test_a_replay_answers_the_stored_task_without_the_acknowledgement(on, fleet,
     assert on.registry["entries"][TASK].params == stored
 
 
-def test_the_same_order_asked_on_the_other_rail_is_refused(on, fleet):  # noqa: F811
+def test_the_same_order_naming_no_rail_answers_its_task_on_the_collector_rail(on, fleet):  # noqa: F811
+    # As a corpus order: a replay that names no rail is asked on its task's (it may have been the default's).
     assert on("POST", TRAIN, _order(**RAIL)).status_code == 201
-    native = on("POST", TRAIN, _order())
-    assert native.status_code == 409 and "task_exists_on_another_payout_rail" in native.text
+    replay = on("POST", TRAIN, _order())
+    assert replay.status_code == 200 and replay.json()["created"] is False, replay.text
     assert payout_rail(on.registry["entries"][TASK].params) == "collector"
+
+
+# -- the deployment's defaults: RELIQUARY_ADMIN_DEFAULT_PAYOUT_RAIL and RELIQUARY_ORDER_PRICING ---------------------
+
+@pytest.mark.parametrize("pricing, expected", [("contract", "contract"), ("auction", "auction"), (None, "auction")])
+def test_an_order_naming_no_rail_goes_on_the_default_collector_rail_and_its_pricing(  # noqa: F811
+        on, fleet, monkeypatch, pricing, expected):
+    monkeypatch.setenv(service.DEFAULT_RAIL_ENV, "collector")
+    if pricing is None:
+        monkeypatch.delenv(service.ORDER_PRICING_ENV, raising=False)
+    else:
+        monkeypatch.setenv(service.ORDER_PRICING_ENV, pricing)
+    created = on("POST", TRAIN, _order())
+    assert created.status_code == 201, created.text
+    params = on.registry["entries"][TASK].params
+    assert payout_rail(params) == "collector" and params["pricing"] == expected
+    validate_entry(on.registry["entries"][TASK])
+    # The order it stored is the one asked on the rail: its replay, with or without the rail, is the same order.
+    assert params["training_order"]["order_sha256"] == training.order_digest(
+        training.CreateTraining.model_validate(_order(**RAIL)))
+    for replay in (_order(), _order(**RAIL)):
+        again = on("POST", TRAIN, replay)
+        assert again.status_code == 200 and again.json()["created"] is False, again.text
+    # Once the default is off, the same order still answers its task: a replay never moves.
+    monkeypatch.delenv(service.DEFAULT_RAIL_ENV)
+    assert on("POST", TRAIN, _order()).status_code == 200
+
+
+def test_the_default_rail_waits_for_the_rl_acknowledgement(on, monkeypatch):  # noqa: F811
+    monkeypatch.setenv(service.DEFAULT_RAIL_ENV, "collector")
+    monkeypatch.setenv(service.ORDER_PRICING_ENV, "contract")
+    monkeypatch.setenv(service.COLLECTOR_RAIL_ENV, "1")         # the corpus acknowledgement alone
+    created = on("POST", TRAIN, _order())
+    assert created.status_code == 201, created.text
+    params = on.registry["entries"][TASK].params
+    # On the weights, so by auction: a contract's debts are taken from J+2 pay only.
+    assert payout_rail(params) == "native" and params["pricing"] == "auction"
+
+
+def test_contract_pricing_alone_leaves_a_training_order_on_the_weights_by_auction(on, fleet, monkeypatch):  # noqa: F811
+    monkeypatch.setenv(service.ORDER_PRICING_ENV, "contract")
+    monkeypatch.delenv(service.DEFAULT_RAIL_ENV, raising=False)
+    assert on("POST", TRAIN, _order()).status_code == 201
+    params = on.registry["entries"][TASK].params
+    assert payout_rail(params) == "native" and params["pricing"] == "auction"
+
+
+def test_an_order_asking_the_collector_rail_is_priced_by_contract_where_the_deployment_says_so(  # noqa: F811
+        on, fleet, monkeypatch):
+    monkeypatch.setenv(service.ORDER_PRICING_ENV, "contract")
+    assert on("POST", TRAIN, _order(**RAIL)).status_code == 201
+    assert on.registry["entries"][TASK].params["pricing"] == "contract"
+
+
+def test_a_misconfigured_pricing_declares_nothing(on, fleet, monkeypatch):  # noqa: F811
+    monkeypatch.setenv(service.ORDER_PRICING_ENV, "contracts")
+    refused = on("POST", TRAIN, _order(**RAIL))
+    assert refused.status_code == 503 and "order_pricing_misconfigured" in refused.text
+    assert TASK not in on.registry["entries"]
+
+
+def test_a_contract_entry_off_the_collector_rail_is_refused_where_it_is_built():
+    with pytest.raises(ValueError, match="collector rail"):
+        training.training_entry(training.CreateTraining.model_validate(_order()), task_prefix="order-",
+                                price_params={}, created_at=0.0, pricing="contract")
 
 
 def test_an_order_on_the_weights_is_not_moved_to_the_collector_by_a_replay(on, fleet):  # noqa: F811

@@ -229,19 +229,26 @@ def _gateway_identity() -> str:
 
 def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapping[str, Any],
                    created_at: float, customer_env=None, model_architecture: str | None = None,
-                   customer_identity=None):
+                   customer_identity=None, pricing: str | None = None):
     """The registry entry of a training order (``price_params``: the ceiling in the task's alpha, as an order's,
-    with the USD rate it was converted at). ValueError on an order the registry would refuse."""
+    with the USD rate it was converted at; ``pricing``: ``auction`` when None, or ``contract``, which only the
+    collector rail takes). ValueError on an order the registry would refuse."""
     from dataclasses import replace
 
     from reliquary.cli.main import build_task_entry, with_rl_async_params
-    from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_PARAM
+    from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_CONTRACT, PRICING_PARAM
     from reliquary.validator.rl_async_service import BATCH_GROUPS_PARAM
     from reliquary.validator.rl_auction import LAG_TARGET_PARAM
 
     refusal = training_refusal(body, customer_env=customer_env)
     if refusal is not None:
         raise ValueError(refusal)
+    pricing = PRICING_AUCTION if pricing is None else pricing
+    if pricing not in (PRICING_AUCTION, PRICING_CONTRACT):
+        raise ValueError(f"a training order is priced by {PRICING_AUCTION} or {PRICING_CONTRACT}, not {pricing!r}")
+    if pricing == PRICING_CONTRACT and body.payout_rail is None:
+        raise ValueError("a training order priced by contract goes on the collector rail: its debts are taken from "
+                         "its J+2 pay")
     from reliquary.customer_env.rl_episodes import episode_block, is_agentic, version_alias
     from reliquary.protocol.profiles import PROFILES
 
@@ -298,7 +305,7 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
 
         # The store moves the first period to the one of its write (``task_registry_store._create``).
         rail = {PAYOUT_RAIL_PARAM: body.payout_rail, PAYOUT_RAIL_FROM_PARAM: period_of(float(created_at))}
-    return replace(entry, params={**entry.params, **price_params, PRICING_PARAM: PRICING_AUCTION,
+    return replace(entry, params={**entry.params, **price_params, PRICING_PARAM: pricing,
                                   LAG_TARGET_PARAM: body.lag_target, BATCH_GROUPS_PARAM: body.batch_groups,
                                   TRAINING_PARAM: order, **rail})
 

@@ -1568,6 +1568,20 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             chosen = PRICING_AUCTION
         return {PRICING_PARAM: chosen} if chosen else {}
 
+    def training_pricing(on_collector: bool, task_id: str) -> str:
+        """A training order's pricing: by contract where ``RELIQUARY_ORDER_PRICING`` says ``contract`` and the order
+        is on the collector rail (whose J+2 pay its debts are taken from), else by auction, as RL always was."""
+        from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_CONTRACT
+
+        chosen = os.environ.get(ORDER_PRICING_ENV, "").strip()
+        if chosen not in ("", PRICING_AUCTION, PRICING_CONTRACT):
+            raise HTTPException(status_code=503, detail="order_pricing_misconfigured")
+        if chosen == PRICING_CONTRACT and on_collector:
+            return PRICING_CONTRACT
+        if chosen == PRICING_CONTRACT:
+            logger.info("admin: training %s priced by auction: contract needs the collector rail", task_id)
+        return PRICING_AUCTION
+
     def task_document(entry) -> dict:
         from reliquary.shared.task_registry import render_registry
 
@@ -1987,7 +2001,6 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             A replay of the same order answers its task (200); another order under a used id is refused (409)."""
             task_id = training_task_id(body, task_prefix)
             in_scope(task_id)
-            digest = order_digest(body)
 
             async def replayed() -> dict | None:
                 entries, _ = await registry_store.read_registry(strict=False)
@@ -1998,20 +2011,27 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
                 stored = (existing.params.get("training_order") or {}).get("order_sha256")
                 rail = payout_rail(existing.params)
+                held = None if rail == PAYOUT_RAIL_NATIVE else rail
                 # The rail is chosen once: the same order asked on the other one is refused as such; any
-                # other order under the id reused it.
-                if rail != (body.payout_rail or PAYOUT_RAIL_NATIVE):
-                    same = body.model_copy(update={"payout_rail": None if rail == PAYOUT_RAIL_NATIVE else rail})
+                # other order under the id reused it. An order that names no rail is asked on its task's,
+                # whatever the default is now: it may have been declared on the default's.
+                asked = held if body.payout_rail is None else body.payout_rail
+                if asked != held:
                     raise HTTPException(status_code=409, detail="task_exists_on_another_payout_rail"
-                                        if order_digest(same) == stored else "training_id_reused")
-                if stored != digest:
+                                        if order_digest(body.model_copy(update={"payout_rail": held})) == stored
+                                        else "training_id_reused")
+                if order_digest(body.model_copy(update={"payout_rail": asked})) != stored:
                     raise HTTPException(status_code=409, detail="training_id_reused")
                 response.status_code = 200
                 return {**(await training_answer(existing)), "created": False}
 
             if (answer := await replayed()) is not None:
                 return answer
-            # A replay needs no acknowledgement: it declares nothing.
+            # A replay needs no acknowledgement: it declares nothing. An order that names no rail goes on the
+            # collector's where the deployment makes it the default and the fleet knows RL orders there.
+            if (body.payout_rail is None and os.environ.get(DEFAULT_RAIL_ENV, "").strip() == "collector"
+                    and rl_collector_rail_acknowledged()):
+                body = body.model_copy(update={"payout_rail": "collector"})
             if body.payout_rail is not None and not rl_collector_rail_acknowledged():
                 raise HTTPException(status_code=409, detail=(
                     f"refusing to declare {task_id!r} on the collector rail: a registry reader that predates RL "
@@ -2037,7 +2057,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                                        price_params=await token_price(
                                            TokenCeiling(input=0.0, output=body.max_price_usd_per_mtoken)),
                                        created_at=clock(), customer_env=customer_env,
-                                       model_architecture=architecture)
+                                       model_architecture=architecture,
+                                       pricing=training_pricing(body.payout_rail == "collector", task_id))
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             try:
