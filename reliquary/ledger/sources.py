@@ -292,6 +292,11 @@ class RegistryView:
     # the job is full and drained, ``corpus_autoclose``). Read again at each computation: a cap raised again
     # makes the task open again (``surplus.closed_rails``).
     ended_tasks: tuple[str, ...] = ()
+    # Period tasks retired in the registry, and the job each names (None: none). The validator stops admitting
+    # and drains a retired task's job at the cap it held when it was retired, whatever the registry writes since
+    # (``corpus_hot_jobs`` updates the cap of active tasks only): only the job's public status says when it has
+    # drained (``job_drained``).
+    retired_jobs: dict[str, str | None] = field(default_factory=dict)
     # The most one work period of each capped period task may ever pay, in pool share
     # (``corpus_periods.period_ceiling``): its pay ceiling, or the cap its order asked for (``cap_max``) when
     # that is higher. A sized cap moves up to it, and the settler pays a period with the cap the task holds when
@@ -338,6 +343,7 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
     contracts: list[str] = []
     retired: list[str] = []
     ended: list[str] = []
+    retired_jobs: dict[str, str | None] = {}
     collector_from: dict[str, int] = {}
     for task_id, entry in (declared or {}).items():
         params = getattr(entry, "params", None)
@@ -348,6 +354,8 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
         if getattr(entry, "status", None) == "retired":
             retired.append(str(task_id))
             ended.append(str(task_id))
+            job = getattr(entry, "job_id", None)
+            retired_jobs[str(task_id)] = None if job is None else str(job)
         elif _capped_at_zero(params.get("cap")):
             ended.append(str(task_id))
         view = cp.price_view(params)
@@ -371,7 +379,7 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
                         collector_tasks=sorted(collector), collector_from=collector_from,
                         present=bool(declared), contract_tasks=tuple(sorted(contracts)),
                         retired_tasks=tuple(sorted(retired)), ended_tasks=tuple(sorted(ended)),
-                        period_ceilings=period_ceilings)
+                        retired_jobs=dict(sorted(retired_jobs.items())), period_ceilings=period_ceilings)
 
 
 async def read_registry_ceilings(**client_kwargs) -> RegistryView:
@@ -408,6 +416,24 @@ def api_ceilings(api: str, job_ids: Iterable[str], *, pricing: Mapping[str, str]
         if view and view.get("miner_alpha_per_period") is not None:
             out[job_id] = [Ceiling.from_view(view, pricing=(pricing or {}).get(job_id))]
     return out
+
+
+def job_drained(api: str, job_id: str | None, *, fetch=http_json) -> tuple[bool, str]:
+    """Whether a job's public status (``/corpus/jobs/<job>/status``) reads drained, and what was read: its
+    ``state``, or why none was. The validator writes ``drained`` once its own drain check passed (every
+    submission audited, no record pending, every verdict settled, no settlement window open:
+    ``corpus_job_status.stored_job_counts``), and keeps that final status before it unwires the job. Anything
+    else is not drained: a job still ``retired``, no status, a status that cannot be read."""
+    if job_id is None:
+        return False, "no job named in the registry"
+    try:
+        status = fetch(f"{api.rstrip('/')}/corpus/jobs/{urllib.parse.quote(job_id, safe='')}/status")
+    except Exception as exc:  # noqa: BLE001 - unread is not drained
+        return False, f"status unreadable: {type(exc).__name__}: {exc}"[:300]
+    if not isinstance(status, Mapping):
+        return False, "no status"
+    state = status.get("state")
+    return state == "drained", f"state {state!r}"
 
 
 def api_pending(api: str, *, now: float, settled: Iterable[tuple[str, int]] = (), fetch=http_json,
@@ -663,6 +689,7 @@ __all__ = [
     "contract_tasks_of",
     "epoch_pay_from_info",
     "http_json",
+    "job_drained",
     "list_bucket_archives",
     "read_collector_status",
     "read_epoch_pays",

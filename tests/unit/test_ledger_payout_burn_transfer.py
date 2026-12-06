@@ -7,7 +7,8 @@ burned or has signed what the journal does not explain. The payments never wait 
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -21,12 +22,15 @@ from tests.unit.test_ledger_payout import (
     NOW,
     OWNERS,
     PAID,
+    PASS_DAY,
     PAYER,
     WORK,
     DelayChain,
+    FakeChain,
     FakeDelaySigner,
     _delay_pass,
     _ledger,
+    _pass,
     _sent,
     _states,
 )
@@ -91,6 +95,32 @@ class RoomSigner(FakeDelaySigner):
         if isinstance(self.room, Exception):
             raise self.room
         return self.room
+
+
+class DaySigner(FakeDelaySigner):
+    """The signing service's payer under its day's ceiling (``payout_sign``): each announcement it signs stays in
+    its day until a day of blocks has passed (a test takes it out), its status says what the day has left, and it
+    refuses an announcement past that. Its status is read ``blocks`` after the pass's last announcement."""
+
+    def __init__(self, ceiling, *, chain=None, blocks=0):
+        super().__init__()
+        self.ceiling, self.day, self.calls, self.chain, self.blocks = ceiling, [], {}, chain, blocks
+
+    async def inner_call(self, transfers):
+        call, call_hash = await super().inner_call(transfers)
+        self.calls[call_hash] = sum(t.amount_rao for t in transfers)
+        return call, call_hash
+
+    async def burn_room(self):
+        if self.chain is not None:
+            self.chain.head += self.blocks
+        return self.ceiling - sum(self.day)
+
+    async def sign_announcement(self, call_hash, *, nonce, era_block, era_period):
+        if sum(self.day) + self.calls[call_hash] > self.ceiling:
+            raise po.PayoutError("the signing service refused to announce this batch: day_ceiling_exceeded")
+        self.day.append(self.calls[call_hash])
+        return await super().sign_announcement(call_hash, nonce=nonce, era_block=era_block, era_period=era_period)
 
 
 def _rule(*, max_rao=10 * ALPHA, **overrides):
@@ -197,13 +227,86 @@ def test_the_owners_figure_and_the_signing_services_room_bound_the_move(payer_jo
                                                                                                     47 * ALPHA)
 
 
-def test_a_signing_service_that_does_not_say_its_room_holds_the_move_and_the_payments_go_on(payer_journal):
+@pytest.mark.parametrize(("room", "why"), [(ConnectionError("no answer"), "did not say what its ceilings leave"),
+                                            (None, "has read no head since it started")])
+def test_a_signing_service_that_does_not_say_its_room_holds_the_move_and_the_payments_go_on(payer_journal, room,
+                                                                                            why):
     obligations = _ledger({PAID: {"5A": 0.01}})
     chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
-    receipt = _burn_pass(obligations, payer_journal, chain, signer=RoomSigner(ConnectionError("no answer")))
+    receipt = _burn_pass(obligations, payer_journal, chain, signer=RoomSigner(room))
     assert receipt["stopped"] is None and [b["kind"] for b in receipt["batches"]] == [po.KIND_TRANSFERS]
-    assert receipt["burn"]["planned_rao"] == 0 and "did not say what its ceilings leave" in receipt["burn"]["held"]
+    assert receipt["burn"]["planned_rao"] == 0 and why in receipt["burn"]["held"]
     assert payer_journal.burn_transfers() == []
+
+
+def test_the_next_pass_is_expected_to_announce_what_falls_due_by_its_instant_in_no_batch_yet(tmp_path):
+    def journal_at(name):
+        handle = po.Journal(tmp_path / name)
+        handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal")
+        return handle
+
+    journal, reserved = journal_at("refused.sqlite"), journal_at("reserved.sqlite")
+    today, tomorrow = _ledger({PAID: {"5A": 0.01}}), _ledger({PAID: {"5B": 0.02}}, work=WORK + 20)
+    later, native = _ledger({PAID: {"5C": 0.03}}, work=WORK + 40), _ledger({"order-native": {"5A": 0.04}})
+    every, rails, by = today + tomorrow + later + native, {PAID: WORK}, tomorrow[0].due_at
+
+    def rao(obligations):
+        return sum(o.amount_rao for o in obligations)
+
+    # Due by the next pass's instant (a second before it, not), on the rail from its first period.
+    assert po.next_pass_due_rao(every, journal, rails, by=by) == rao(today + tomorrow)
+    assert po.next_pass_due_rao(every, journal, rails, by=by - 1) == rao(today)
+    assert po.next_pass_due_rao(every, journal, {PAID: WORK + 1}, by=by) == rao(tomorrow)
+    # Refused once, today's is due again in the journal, at the larger of the two amounts; listed or not.
+    _pass(today, journal, FakeChain(stake_rao=50 * ALPHA, owners=OWNERS, on_submit="fail"))
+    assert po.next_pass_due_rao(every, journal, rails, by=by) == rao(today + tomorrow)
+    half = [replace(o, amount_rao=o.amount_rao // 2) for o in today]
+    assert po.next_pass_due_rao([*half, *tomorrow], journal, rails, by=by) == rao(today + tomorrow)
+    assert po.next_pass_due_rao(tomorrow, journal, rails, by=by) == rao(today + tomorrow)
+    # Once a pass reserved it: in a batch, no longer expected.
+    _pass(today, reserved, FakeChain(stake_rao=50 * ALPHA, owners=OWNERS))
+    assert po.next_pass_due_rao(every, reserved, rails, by=by) == rao(tomorrow)
+    journal.close()
+    reserved.close()
+
+
+def test_with_a_lead_the_next_pass_is_expected_to_announce_ahead_as_this_one_does(payer_journal):
+    today, tomorrow = _ledger({PAID: {"5A": 0.01}}), _ledger({PAID: {"5B": 0.02}}, work=WORK + 20)
+    later = _ledger({PAID: {"5C": 0.03}}, work=WORK + 40)
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    receipt = _burn_pass(today + tomorrow + later, payer_journal, chain, signer=RoomSigner(30 * ALPHA),
+                         burn=_rule(max_rao=1_000 * ALPHA), announce_lead_seconds=86_400)
+    # A day's lead: this pass announces what falls due by tomorrow's pass, the next what falls due by the one after.
+    assert set(_states(payer_journal, today + tomorrow).values()) == {ob.RESERVED}
+    ahead = sum(o.amount_rao for o in later)
+    assert receipt["burn"]["next_pass_due_rao"] == ahead
+    assert receipt["burn"]["planned_rao"] == 30 * ALPHA - ahead
+
+
+def test_the_move_leaves_the_next_passs_payments_room_in_the_signing_services_day(payer_journal):
+    # Monday: what is due now, and what the next pass announces (a day of work later), known already.
+    today, tomorrow = _ledger({PAID: {"5A": 0.01}}), _ledger({PAID: {"5B": 0.02}}, work=WORK + 20)
+    paid, next_due = sum(o.amount_rao for o in today), sum(o.amount_rao for o in tomorrow)
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    # The move is announced 300 blocks (an hour) after the payments: the pass waited for them.
+    signer = DaySigner(10 * ALPHA, chain=chain, blocks=300)
+    monday = _burn_pass(today + tomorrow, payer_journal, chain, signer=signer, burn=_rule(max_rao=1_000 * ALPHA))
+    burn = monday["burn"]
+    assert (burn["signer_room_rao"], burn["next_pass_due_rao"]) == (10 * ALPHA - paid, next_due)
+    assert burn["planned_rao"] == 10 * ALPHA - paid - next_due and signer.day == [paid, burn["planned_rao"]]
+    # Tuesday: Monday's payments have left the service's day and passed their delay; the move is an hour short
+    # of its own, more than the pass waits, so it is still announced and in the day. The next pass's payments
+    # fit beside it.
+    signer.day.pop(0)
+    chain.head = chain.announcements[0]["height"] + DAY_BLOCKS
+    tuesday = _burn_pass(today + tomorrow, payer_journal, chain, signer=signer, now=NOW + 86_400,
+                         day=PASS_DAY + timedelta(days=1))
+    assert tuesday["stopped"] is None
+    payments = [b for b in tuesday["batches"] if b["kind"] == po.KIND_TRANSFERS]
+    assert [b["state"] for b in payments] == [po.BATCH_FINALIZED, po.BATCH_ANNOUNCED]
+    assert sum(t["amount_rao"] for t in payments[1]["transfers"]) == next_due
+    assert _burn_batch(payer_journal)["state"] == po.BATCH_ANNOUNCED
+    assert signer.day == [burn["planned_rao"], next_due] and sum(signer.day) <= 10 * ALPHA
 
 
 def test_a_move_another_account_executes_is_settled_from_the_chain_and_counts_as_moved(payer_journal):
@@ -247,6 +350,24 @@ def test_a_move_short_of_its_surplus_when_due_is_withdrawn_never_executed(payer_
     again = payer_journal.burn_transfers()[1]
     assert _sent(chain)[4:] == [("announce", 4)] and again["state"] == po.BATCH_ANNOUNCED
     assert again["burn_rao"] == 5 * ALPHA - owed == receipt["burn"]["planned_rao"]
+
+
+@pytest.mark.parametrize(("short", "state", "burned"), [(0, po.BATCH_FINALIZED, 10 * ALPHA),
+                                                        (1, po.BATCH_WITHDRAWN, 0)])
+def test_a_move_is_executed_while_its_surplus_is_its_amount_and_withdrawn_a_rao_short(payer_journal, short, state,
+                                                                                    burned):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    owed = sum(o.amount_rao for o in obligations)
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _burn_pass(obligations, payer_journal, chain)
+    chain.head += DAY_BLOCKS
+    # Once the payments are executed, the surplus besides the move is its 10 alpha, or a rao less.
+    chain.stake -= 90 * ALPHA - owed + short
+    receipt = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400)
+    first = _burn_batch(payer_journal)
+    (item,) = [a for a in receipt["announced"] if a["batch_id"] == first["batch_id"]]
+    assert first["state"] == state and chain.burn_stake == burned
+    assert (item["burn_check"] is None) == (short == 0)
 
 
 def test_a_pass_with_no_burn_rule_withdraws_a_standing_move(payer_journal):
