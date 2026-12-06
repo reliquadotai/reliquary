@@ -1920,8 +1920,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     if training_enabled():
         from reliquary.admin.training import (
-            order_digest, training_capabilities, training_entry, training_refusal, training_spend,
-            training_task_id, training_view,
+            RL_COLLECTOR_RAIL_ENV, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
+            training_refusal, training_spend, training_task_id, training_view,
         )
         from reliquary.rl_orders.finalize import TrainingRuntimeStore
 
@@ -1930,7 +1930,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             training_runtime_store = TrainingRuntimeStore(runtime_root)
 
         async def training_answer(entry):
-            answer = {**training_view(entry), "final_usage": None}
+            answer = {**training_view(entry), **rail_of(entry), "final_usage": None}
             if training_runtime_store is not None:
                 try:
                     answer.update(await asyncio.to_thread(training_runtime_store.view, entry))
@@ -1959,6 +1959,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 existing = entries.get(task_id)
                 if existing is None:
                     return None
+                from reliquary.shared.task_registry import PAYOUT_RAIL_NATIVE, payout_rail
+
+                # The rail is chosen once: the same order asked on the other one is another order.
+                if payout_rail(existing.params) != (body.payout_rail or PAYOUT_RAIL_NATIVE):
+                    raise HTTPException(status_code=409, detail="task_exists_on_another_payout_rail")
                 if (existing.params.get("training_order") or {}).get("order_sha256") != digest:
                     raise HTTPException(status_code=409, detail="training_id_reused")
                 response.status_code = 200
@@ -1966,6 +1971,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
             if (answer := await replayed()) is not None:
                 return answer
+            # A replay needs no acknowledgement: it declares nothing.
+            if body.payout_rail is not None and not rl_collector_rail_acknowledged():
+                raise HTTPException(status_code=409, detail=(
+                    f"refusing to declare {task_id!r} on the collector rail: a registry reader that predates RL "
+                    f"orders on the rail refuses the whole registry, and its weight setter abstains. This admin "
+                    f"declares it once every permit validator and registry reader is upgraded and "
+                    f"{RL_COLLECTOR_RAIL_ENV}=1."))
             customer_env = (customer_env_admin.order_resolver(customer_envs_served)
                             if customer_env_admin is not None else None)
             refusal = training_refusal(body, customer_env=customer_env)
@@ -1989,7 +2001,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             try:
-                await registry_store.create_task(entry, guard=await draining_limits(float(entry.params["cap"])))
+                # As written: the store may move the collector rail's first period to the one of the write.
+                entry = await registry_store.create_task(entry,
+                                                         guard=await draining_limits(float(entry.params["cap"])))
             except (RegistryError, registry_store.RegistryConflict) as exc:
                 if (answer := await replayed()) is not None:      # a concurrent replay created it first
                     return answer

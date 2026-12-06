@@ -1,0 +1,124 @@
+"""A training order declared on the collector rail: the weights give it none, and the payer pays it at J+2. Only
+once the deployment confirms the fleet reads RL orders on the rail (``RELIQUARY_ADMIN_FLEET_KNOWS_RL_COLLECTOR_RAIL``)."""
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from reliquary.admin import service, training
+from reliquary.shared.task_registry import payout_rail, payout_rail_from, validate_entry
+from reliquary.validator import corpus_periods as cp
+from tests.unit.test_admin_eval_jobs import admin  # noqa: F401
+from tests.unit.test_admin_token_ceilings import rates  # noqa: F401
+from tests.unit.test_admin_training import _order, on  # noqa: F401
+from tests.unit.test_jobs_cli import registry  # noqa: F401
+
+TRAIN, TASK = "/admin/v1/training", "order-train-t1"
+LEGACY_DIGEST = "33a31835ba45c4f5eaa0904cd701b016eabd6377351a608f00edd735ce688bb0"
+RAIL = {"payout_rail": "collector"}
+
+
+@pytest.fixture
+def fleet(monkeypatch):
+    """The deployment's word that every permit validator and registry reader accepts RL orders on the rail."""
+    monkeypatch.setenv(training.RL_COLLECTOR_RAIL_ENV, "1")
+
+
+def test_an_order_without_the_field_is_unchanged(on, monkeypatch):  # noqa: F811
+    monkeypatch.delenv(training.RL_COLLECTOR_RAIL_ENV, raising=False)
+    assert training.order_digest(training.CreateTraining(**_order())) == LEGACY_DIGEST
+    assert training.order_digest(training.CreateTraining(**_order(payout_rail=None))) == LEGACY_DIGEST
+    created = on("POST", TRAIN, _order())
+    assert created.status_code == 201, created.text
+    params = on.registry["entries"][TASK].params
+    assert "payout_rail" not in params and "payout_rail_from" not in params
+    assert params["training_order"]["order_sha256"] == LEGACY_DIGEST
+    assert "payout_rail" not in created.json() and "payout_rail" not in on("GET", f"{TRAIN}/{TASK}").json()
+
+
+def test_an_order_is_declared_on_the_collector_rail_from_the_current_period(on, fleet):  # noqa: F811
+    before = cp.period_of(time.time())
+    created = on("POST", TRAIN, _order(**RAIL))
+    assert created.status_code == 201, created.text
+    entry = on.registry["entries"][TASK]
+    validate_entry(entry)
+    params = entry.params
+    assert entry.mechanism == "rl-discovered-price" and params["pricing"] == "auction"
+    assert payout_rail(params) == "collector"
+    assert before <= payout_rail_from(params) <= cp.period_of(time.time())
+    # The rate the payer pays at is frozen with the ceiling, in the same write.
+    assert cp.max_price(params) is not None and cp.price_view(params)["miner_alpha_per_period"] is not None
+    # The rail is part of the order: its digest is not the native order's.
+    assert params["training_order"]["order_sha256"] == training.order_digest(training.CreateTraining(**_order(**RAIL)))
+    assert params["training_order"]["order_sha256"] != LEGACY_DIGEST
+    for answer in (created.json(), on("GET", f"{TRAIN}/{TASK}").json()):
+        assert (answer["payout_rail"], answer["payout_rail_from"]) == ("collector", payout_rail_from(params))
+
+
+@pytest.mark.parametrize("word", [None, "0", "true", "yes"])
+def test_nothing_goes_on_the_collector_rail_until_the_deployment_says_the_fleet_reads_it(
+        on, rates, monkeypatch, word):  # noqa: F811
+    if word is None:
+        monkeypatch.delenv(training.RL_COLLECTOR_RAIL_ENV, raising=False)
+    else:
+        monkeypatch.setenv(training.RL_COLLECTOR_RAIL_ENV, word)
+    # The corpus rail's acknowledgement says nothing about RL orders on the rail.
+    monkeypatch.setenv(service.COLLECTOR_RAIL_ENV, "1")
+    declared, reads = dict(on.registry["entries"]), rates["reads"]
+    refused = on("POST", TRAIN, _order(**RAIL))
+    assert refused.status_code == 409 and training.RL_COLLECTOR_RAIL_ENV in refused.text
+    assert on.registry["entries"] == declared and rates["reads"] == reads
+    assert on("GET", f"{TRAIN}/capabilities").json()["collector_rail"] is False
+    assert on("GET", f"{TRAIN}/profiles").json()["capabilities"]["collector_rail"] is False
+
+
+def test_the_capabilities_advertise_the_rail_with_the_acknowledgement(on, fleet):  # noqa: F811
+    assert on("GET", f"{TRAIN}/capabilities").json()["collector_rail"] is True
+    assert on("GET", f"{TRAIN}/profiles").json()["capabilities"]["collector_rail"] is True
+
+
+@pytest.mark.parametrize("rail", ["native", "Collector", "", 1])
+def test_only_the_collector_is_named(on, fleet, rail):  # noqa: F811
+    assert on("POST", TRAIN, _order(payout_rail=rail)).status_code == 422
+    assert TASK not in on.registry["entries"]
+
+
+def test_a_replay_answers_the_stored_task_without_the_acknowledgement(on, fleet, monkeypatch):  # noqa: F811
+    assert on("POST", TRAIN, _order(**RAIL)).status_code == 201
+    stored = dict(on.registry["entries"][TASK].params)
+    monkeypatch.delenv(training.RL_COLLECTOR_RAIL_ENV)
+    replay = on("POST", TRAIN, _order(**RAIL))
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["created"] is False and replay.json()["payout_rail_from"] == stored["payout_rail_from"]
+    assert on.registry["entries"][TASK].params == stored
+
+
+def test_the_same_order_asked_on_the_other_rail_is_refused(on, fleet):  # noqa: F811
+    assert on("POST", TRAIN, _order(**RAIL)).status_code == 201
+    native = on("POST", TRAIN, _order())
+    assert native.status_code == 409 and "task_exists_on_another_payout_rail" in native.text
+    assert payout_rail(on.registry["entries"][TASK].params) == "collector"
+
+
+def test_an_order_on_the_weights_is_not_moved_to_the_collector_by_a_replay(on, fleet):  # noqa: F811
+    assert on("POST", TRAIN, _order()).status_code == 201
+    moved = on("POST", TRAIN, _order(**RAIL))
+    assert moved.status_code == 409 and "task_exists_on_another_payout_rail" in moved.text
+    assert payout_rail(on.registry["entries"][TASK].params) == "native"
+
+
+def test_the_answer_names_the_first_period_the_registry_wrote(on, fleet, monkeypatch):  # noqa: F811
+    from reliquary.infrastructure import task_registry_store as store
+
+    prepared = cp.period_of(time.time())
+    # The registry write happens in the next period: the request crossed a boundary since it was prepared.
+    later = cp.period_end(prepared) + 1.0
+    monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: later))
+    created = on("POST", TRAIN, _order(**RAIL))
+    assert created.status_code == 201, created.text
+    written = payout_rail_from(on.registry["entries"][TASK].params)
+    assert written == cp.period_of(later) > prepared
+    assert created.json()["payout_rail_from"] == written
+    assert on("GET", f"{TRAIN}/{TASK}").json()["payout_rail_from"] == written
