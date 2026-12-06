@@ -69,6 +69,28 @@ def test_an_async_task_is_declared_paid_by_period_with_its_mix():
         with_rl_async_params(entry, planned_tokens_per_period=None)
 
 
+def test_the_ledger_reads_the_registrys_payout_rail(tmp_path):
+    from dataclasses import replace
+
+    from reliquary.cli.main import build_task_entry, with_rl_async_params
+    from reliquary.constants import PROTOCOL_PROFILE_ID
+    from reliquary.protocol.profiles import resolve_protocol_profile
+    from reliquary.validator.rl_submit import GroupGrader
+
+    envs = sorted(resolve_protocol_profile(PROTOCOL_PROFILE_ID).environments)
+    split = {env: (1.0 if i == 0 else 0.0) for i, env in enumerate(envs)}
+    declared = with_rl_async_params(build_task_entry(task_id="rl-async", profile_id=PROTOCOL_PROFILE_ID, cap=0.4,
+                                                     overrides={}, env_split=split), planned_tokens_per_period=2e8)
+    assert rl_async_settings(declared, 0.4, max_tokens=lambda env: 4000).payout_rail_from is None
+    railed = replace(declared, params={**declared.params, "payout_rail": "collector", "payout_rail_from": 23_817})
+    assert rl_async_settings(railed, 0.4, max_tokens=lambda env: 4000).payout_rail_from == 23_817
+    grader = GroupGrader({ENV: MathEnv()}, Tokenizer(), eos_token_ids=(1,))
+    rl = build_rl_async(settings_for(payout_rail_from=23_817), path=tmp_path / "rl-async.sqlite3", grader=grader,
+                        prompt_range={ENV: (0, 50)}, collector_interval_s=0.0)
+    assert rl.ledger.config.collector_from == 23_817
+    rl.close()
+
+
 def test_an_async_task_declares_a_start_pool_under_its_cap():
     from dataclasses import replace
 

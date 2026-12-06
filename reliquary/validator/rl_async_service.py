@@ -199,6 +199,7 @@ class RlAsyncSettings:
     auction: Mapping[str, Any] | None = None
     order_id: str | None = None                 # private platform identity, trainer-authenticated config only
     wandb: Mapping[str, str] | None = None       # fixed private telemetry target, never credentials
+    payout_rail_from: int | None = None         # the registry's first collector-paid period (None: native)
 
     def lane_reserves(self) -> dict[str, int]:
         """env -> buffered groups kept for it: ``lane_reserve`` x the cap, split by the target shares."""
@@ -329,7 +330,9 @@ def rl_async_settings(entry, cap: float, *, run: str | None = None,
         from reliquary.shared.private_training_wandb import validate_private_wandb_binding
 
         wandb = validate_private_wandb_binding(order_id, str(entry.task_id), wandb)
-    return RlAsyncSettings(auction=auction, order_id=order_id, wandb=wandb,
+    from reliquary.shared.task_registry import payout_rail_from
+
+    return RlAsyncSettings(auction=auction, order_id=order_id, wandb=wandb, payout_rail_from=payout_rail_from(params),
                            task_id=str(entry.task_id), cap=float(cap),
                            run=run or os.environ.get(RUN_ENV) or str(entry.task_id), targets=targets,
                            planned_tokens_per_period=float(params[PLANNED_TOKENS_PARAM]), lease_expiry_s=expiry,
@@ -427,7 +430,8 @@ def build_rl_async(settings: RlAsyncSettings, *, path: str | os.PathLike[str], g
                                           carry_max_caps=getattr(settings, "pay_carry_max_caps", 2.0),
                                           outage_fill=getattr(settings, "pay_outage_fill", False),
                                           outage_grace_s=getattr(settings, "pay_outage_grace_s", 600.0),
-                                          outage_max_s=getattr(settings, "pay_outage_max_s", 86_400.0)),
+                                          outage_max_s=getattr(settings, "pay_outage_max_s", 86_400.0),
+                                          collector_from=getattr(settings, "payout_rail_from", None)),
                              clock=clock)
     except BaseException:
         book.close()

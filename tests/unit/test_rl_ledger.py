@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from reliquary.corpus.token_auction import AuctionParams
 from reliquary.validator import corpus_periods as cp
 from reliquary.validator.emission_price import PriceState
 from reliquary.validator.rl_ledger import FORFEITED, LedgerConfig, RlPayLedger
@@ -659,6 +660,9 @@ def test_beats_are_throttled_and_old_outages_pruned(book):
     assert book.db.execute("SELECT COUNT(*) FROM rl_trainer_outages").fetchone()[0] == 0
 
 
+CEILING = 2 * NOMINAL                       # the registry's price ceiling, pool share per token
+
+
 class _Debtor:
     """An auction's debit side: ``owed`` pool share per hotkey, taken from the next accruals."""
 
@@ -666,7 +670,7 @@ class _Debtor:
 
     def __init__(self, owed, coldkeys):
         self.owed, self.coldkey_of = dict(owed), coldkeys.get
-        self.params = SimpleNamespace(miner_alpha_per_period=10.0)
+        self.params = AuctionParams(ceiling=CEILING, miner_alpha_per_period=10.0)
 
     def outstanding_debts_by_coldkey(self):
         left = {h: v for h, v in self.owed.items() if v > 1e-12}
@@ -718,6 +722,9 @@ def test_rl_auction_task_lists_no_debts_nor_debit_table(book):
     doc = ledger.settle(cp.period_end(cp.period_of(NOW)) + 200)[0]
     assert "debts_by_coldkey" not in doc and "outstanding_debts_by_coldkey" not in doc
     assert not book.db.execute("SELECT 1 FROM sqlite_master WHERE name='rl_accrual_debits'").fetchone()
+    # What the payer values it at: the registry ceiling, not a recomputed one; no rail declared, none recorded.
+    assert doc["pricing"] == "auction" and doc["max_price_per_token"] == CEILING and doc["job_id"] == "rl-async"
+    assert "payout_rail" not in doc and "tokens_by_hotkey" not in doc
 
 
 def test_rl_period_with_zero_outstanding_debt_records_an_empty_balance(book):
@@ -732,6 +739,93 @@ def test_rl_period_with_zero_outstanding_debt_records_an_empty_balance(book):
     now = cp.period_end(cp.period_of(NOW)) + 200
     doc = ledger.settle(now)[0]
     assert "debts_by_coldkey" not in doc
-    assert doc["pricing"] == "contract"
+    assert doc["pricing"] == "contract" and doc["max_price_per_token"] == CEILING
     assert doc["outstanding_debts_by_coldkey"] == {}
     assert doc["outstanding_debts_observed_at"] == now
+
+
+# The keys an RL archive held before it recorded what the collector's payer needs (origin/main 6458dc96).
+LEGACY_KEYS = {"schema", "task_id", "mechanism", "work_period", "entry_period", "rewards_by_hotkey",
+               "accrued_by_hotkey", "accrued_total", "scale", "cap", "groups", "matched_tokens"}
+PAYER_KEYS = {"job_id", "pricing", "max_price_per_token", "payout_rail"}
+
+
+def _two_auction_periods(book, *, collector_from):
+    """An auction task's archives of two work periods (A + B, then B), published."""
+    subs = service(book, probation_groups=0)
+    period = cp.period_of(NOW)
+    debtor = _Debtor({}, {})
+    debtor.contracts = False
+    ledger = ledger_for(book, subs, collector_from=collector_from)
+    ledger.auctions = debtor
+    trained(book, subs, 1, hotkey="A")
+    trained(book, subs, 2, hotkey="B")
+    book.db.execute("UPDATE rl_leases SET price=?", (NOMINAL,))
+    book.db.commit()
+    ledger.ingest()
+    first = ledger.settle(cp.period_end(period) + 200)
+    trained(book, subs, 3, hotkey="B", now=NOW + 1)             # lands after its period settled: the next one
+    book.db.execute("UPDATE rl_leases SET price=?", (NOMINAL,))
+    book.db.commit()
+    ledger.ingest()
+    second = ledger.settle(cp.period_end(period + 1) + 200)
+    archives = Archives()
+    assert asyncio.run(ledger.publish(archives, now=cp.period_end(period + 1) + 200)) == 2
+    return period, first + second, archives
+
+
+def test_an_archive_records_its_rail_from_the_registrys_first_collector_period(book):
+    period, docs, _ = _two_auction_periods(book, collector_from=cp.period_of(NOW) + 1)
+    assert [(d["work_period"], d["payout_rail"]) for d in docs] == [(period, "native"), (period + 1, "collector")]
+    assert all(set(d) == LEGACY_KEYS | PAYER_KEYS for d in docs)
+    assert all(d["max_price_per_token"] == CEILING and d["pricing"] == "auction" and d["job_id"] == "rl-async"
+               for d in docs)
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError):
+            LedgerConfig(task_id="t", cap=CAP, collector_from=bad)
+
+
+@pytest.mark.parametrize("rail_from", [None, "first", "second"])
+def test_the_payer_fields_leave_every_weight_unchanged(book, rail_from):
+    """The weight setter reads an RL archive's rewards, cap and entry (``_period_weights``) and its
+    ``tokens_by_hotkey`` (the fixed share): the new fields change neither, whatever rail the registry declares."""
+    from reliquary.validator.weight_only import WeightOnlyValidator
+
+    period, docs, archives = _two_auction_periods(book, collector_from=cp.period_of(NOW) + 1)
+    legacy = Archives()
+    legacy.docs = {key: {k: v for k, v in doc.items() if k not in PAYER_KEYS} for key, doc in archives.docs.items()}
+    assert all(set(doc) == LEGACY_KEYS for doc in legacy.docs.values())
+    assert all(set(doc) - LEGACY_KEYS == PAYER_KEYS for doc in archives.docs.values())
+    params = {"settlement": cp.SETTLEMENT_PERIOD_EMA, "cap": CAP}
+    if rail_from is not None:
+        params.update(payout_rail="collector", payout_rail_from=period + (1 if rail_from == "second" else 0))
+    declared = {"rl-async": SimpleNamespace(params=params)}
+    now = cp.period_end(max(entry for _, _, entry in archives.docs) + 1)
+
+    def weights(source):
+        task = asyncio.run(WeightOnlyValidator._period_weights(declared, archives=source, now=now,
+                                                               genesis=cp.PERIOD_EPOCH))
+        fixed = asyncio.run(WeightOnlyValidator._fixed_share_split(declared, share=0.1, archives=source, now=now,
+                                                                   genesis=cp.PERIOD_EPOCH))
+        return task, fixed
+
+    new = weights(archives)
+    assert new == weights(legacy)
+    task, fixed = new
+    assert fixed == []                                     # no tokens_by_hotkey: RL stays out of the fixed share
+    # The registry's rail decides what the weights pay, never the archive's own mark.
+    assert set(task.get("rl-async", {})) == {None: {"A", "B"}, "second": {"A", "B"}, "first": set()}[rail_from]
+    if rail_from == "second":                              # B's later group is the collector's to pay
+        assert task["rl-async"]["A"] == pytest.approx(task["rl-async"]["B"]) and task["rl-async"]["A"] > 0
+        assert docs[1]["rewards_by_hotkey"] == {"B": pytest.approx(GROUP_TOKENS * NOMINAL)}
+
+
+def test_the_pay_board_names_the_rail_of_the_current_period(book):
+    subs = service(book, probation_groups=0)
+    period = cp.period_of(NOW)
+    plain = ledger_for(book, subs).board(NOW)
+    assert plain["payout_rail"] == "native" and "payout_rail_from" not in plain
+    native = ledger_for(book, subs, collector_from=period + 1).board(NOW)
+    assert native["payout_rail"] == "native" and native["payout_rail_from"] == period + 1
+    paid = ledger_for(book, subs, collector_from=period).board(NOW)
+    assert paid["payout_rail"] == "collector" and "collector" in paid["payout_note"]
