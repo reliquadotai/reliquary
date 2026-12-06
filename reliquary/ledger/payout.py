@@ -214,6 +214,17 @@ PAYER_PROXY_TYPE = "Transfer"
 DELAYED_FROM_FRACTION = 0.10
 PAYER_DELAY_BLOCKS = 7_200
 BLOCK_SECONDS = 12.0
+# The most blocks a settlement reads to tell which executions of a batch's call paid (``read_episode``): three
+# days of chain. Each is fetched whole, with its events; more is asked for by name. ``SCAN_GROUP``: how many
+# are asked of the node at a time.
+SCAN_BLOCKS = 3 * PAYER_DELAY_BLOCKS
+SCAN_GROUP = 16
+# A node that limits how much history it serves refuses reads past a burst (the public archive node: about 1,300
+# blocks, then a refusal for about 20 s). A scan waits RATE_LIMIT_PAUSE_SECONDS and asks the whole group again,
+# and stops at the RATE_LIMIT_REFUSALS-th refusal in a row. Measured on 2026-12-05: about 60 blocks a minute
+# sustained that way, two hours for a delay's 7,200 blocks.
+RATE_LIMIT_PAUSE_SECONDS = 30.0
+RATE_LIMIT_REFUSALS = 10
 # How long after an announcement landed its receipt may be published for the first time, and still count: the
 # announcement watch's own grace (``watch.GRACE_BLOCKS``). A pass publishes minutes after it announces; two hours
 # leave it room, and leave about 6,600 blocks of the delay to read what the batch pays and to say no. A receipt
@@ -237,6 +248,10 @@ PUBLICATION_GRACE_BLOCKS = 600
 BATCH_PREPARED, BATCH_SUBMITTED = "prepared", "submitted"
 BATCH_ANNOUNCING, BATCH_ANNOUNCED = "announcing", "announced"
 BATCH_WITHDRAWING, BATCH_WITHDRAWN = "withdrawing", "withdrawn"
+# ``suspended``: its announcement was removed because the chain held an announcement of its call that this
+# journal did not make. No copy stands any more and it pays nothing; its obligations stay reserved, never
+# announced again, until a person settles it.
+BATCH_SUSPENDED = "suspended"
 BATCH_FINALIZED, BATCH_FAILED, BATCH_EXPIRED, BATCH_BLOCKED = "finalized", "failed", "expired", "blocked"
 BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH, BATCH_VOID = "foreign", "unknown", "mismatch", "void"
 # Resolutions, never stored: still inside its window and not final; or the chain could not be read.
@@ -250,7 +265,7 @@ NOT_FINAL = (*UNRESOLVED, BATCH_ANNOUNCED)
 NEEDS_PERSON = (BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH)
 # Batches whose nonce is spent on chain, by their own extrinsic or (``foreign``, ``void``) another's.
 NONCE_SPENT = (BATCH_FINALIZED, BATCH_FAILED, BATCH_BLOCKED, BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH,
-               BATCH_VOID, BATCH_WITHDRAWN)
+               BATCH_VOID, BATCH_WITHDRAWN, BATCH_SUSPENDED)
 # What a pass reads off a sent extrinsic that spent its nonce.
 SPENT_RESOLUTIONS = (*NONCE_SPENT, BATCH_ANNOUNCED, BATCH_REFUSED)
 # What a receipt lists without reporting it as settled.
@@ -261,6 +276,9 @@ STAGE_ANNOUNCE, STAGE_EXECUTE, STAGE_WITHDRAW = "announce", "execute", "withdraw
 # executable yet; executable.
 ANNOUNCEMENT_GONE, ANNOUNCEMENT_WITHDRAW = "gone", "withdraw"
 ANNOUNCEMENT_WAITING, ANNOUNCEMENT_READY = "waiting", "ready"
+# ``held``: its call stands announced, and the journal does not hold the block its own announcement was
+# finalized in. Which announcement is its own cannot be told: this pass neither executes nor removes it.
+ANNOUNCEMENT_HELD = "held"
 # The calls that take an announcement off the chain: its execution (by any account, once its delay has
 # passed), its rejection (by the collector's coldkey) and its removal (by the payer).
 CALL_EXECUTE, CALL_REJECT, CALL_REMOVE = ("Proxy.proxy_announced", "Proxy.reject_announcement",
@@ -289,7 +307,18 @@ CREATE TABLE IF NOT EXISTS payout_extrinsics(
     spent INTEGER NOT NULL, era_block INTEGER, era_period INTEGER, extrinsic_hash TEXT NOT NULL,
     block_number INTEGER, block_hash TEXT, fee_rao INTEGER, detail TEXT, at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS payout_extrinsics_batch ON payout_extrinsics(batch_id);
+CREATE TABLE IF NOT EXISTS payout_scan(
+    collector TEXT PRIMARY KEY, start_block INTEGER NOT NULL, start_hash TEXT NOT NULL, cursor_block INTEGER NOT NULL,
+    cursor_hash TEXT NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS payout_scan_findings(
+    collector TEXT NOT NULL, block_hash TEXT NOT NULL, event_index INTEGER NOT NULL, block_number INTEGER NOT NULL,
+    extrinsic_index INTEGER, kind TEXT NOT NULL, detail TEXT NOT NULL, reconciled TEXT, at REAL NOT NULL,
+    PRIMARY KEY(collector, block_hash, event_index));
+CREATE INDEX IF NOT EXISTS payout_scan_findings_block ON payout_scan_findings(collector, block_number);
 """
+# ``payout_scan`` and ``payout_scan_findings``: the blocks the scan of the collector holds, and what they hold of
+# it (``reliquary.ledger.payout_scan``).
+#
 # ``payout_extrinsics``: the settled extrinsics of an announced batch other than the one its row holds (its
 # announcement once made, an execution or a withdrawal that did not happen): a batch's row holds one extrinsic
 # at a time. ``spent``: it was included, so its nonce is gone.
@@ -317,6 +346,13 @@ _ADDED_COLUMNS = (
     ("payout_batches", "gone_block", "INTEGER"),
     ("payout_batches", "kind", "TEXT NOT NULL DEFAULT 'transfers'"),
     ("payout_batches", "burn_rao", "INTEGER"),
+    # ``suspend``: why, once its announcement is removed, its obligations wait on a person instead of being
+    # due again: the chain held an announcement of its call that this journal did not make.
+    ("payout_batches", "suspend", "TEXT"),
+    # ``consumed_blocks``: for a batch settled on an execution read on the chain (``execution_that_paid``), the
+    # blocks of the announcements of its call that execution consumed, a JSON list: the journal's own, or an
+    # older copy, which ``announced_block`` is not. NULL for any other batch.
+    ("payout_batches", "consumed_blocks", "TEXT"),
 )
 # A batch's kind: transfers to miners (``transfers``), or one ``burn_alpha`` of the collector's surplus
 # (``burn``, ``reliquary.ledger.surplus``). Both take the collector's nonces, so both share one journal.
@@ -339,6 +375,11 @@ class JournalBusy(PayoutError):
 class ChainReadError(PayoutError):
     """A chain read that cannot be right (a node's error decodes as the storage's
     empty default, a block that cannot be fetched): nothing is settled on it."""
+
+
+class ChainRateLimited(ChainReadError):
+    """The node refused a read for its rate limit: nothing was read. The same read can
+    be asked again once the node has had time (``RATE_LIMIT_PAUSE_SECONDS``)."""
 
 
 class PoolRejected(PayoutError):
@@ -521,6 +562,31 @@ class PayoutChain(Protocol):
         none); ``bytes``: the extrinsic as the block holds it, in hex;
         ``inclusion``: its events and outcome, with no fee (another account
         paid it)."""
+        ...
+
+    async def block_read(self, block: int) -> Mapping:
+        """Block ``block`` as a settlement scans it, with nothing decoded but
+        its events: ``{"hash", "parent_hash", "extrinsics": [{"extrinsic_hash",
+        "bytes"}], "events": [{"index", "module", "event", "attributes"}]}``.
+        ``hash``: the one the node gives for its number, which it was read
+        by; ``parent_hash``: the one its header names. Every extrinsic, in
+        the block's order, with its bytes in hex; every event of the block,
+        with the index of the extrinsic it belongs to, None for one that
+        belongs to none (the block's own, before or after its extrinsics)."""
+        ...
+
+    async def block_hash(self, block: int) -> str:
+        """The hash the node gives for block ``block``; refused when it has none."""
+        ...
+
+    async def proxy_calls(self, block: int, index: int) -> Sequence[Mapping] | None:
+        """The proxy calls (``Proxy.proxy``, ``Proxy.proxy_announced``) of the
+        extrinsic at ``index`` in block ``block``, in the order their
+        executions are told (an inner one before the call that holds it):
+        ``{"call", "real", "delegate", "call_hash"}`` each, ``call_hash`` the
+        hash of the call it runs, encoded again by the block's runtime and
+        found in the extrinsic's bytes. None when the extrinsic does not
+        decode to calls that can be attributed so."""
         ...
 
     async def alpha_price_rao(self, block: int) -> int: ...
@@ -937,16 +1003,96 @@ class Journal:
             "SELECT extrinsic_hash FROM payout_batches WHERE extrinsic_hash IS NOT NULL "
             "UNION SELECT extrinsic_hash FROM payout_extrinsics")}
 
-    def settle_by_hand(self, batch_id: str, *, landed: bool, evidence: str) -> None:
+    def paid_elsewhere(self, batch_id: str) -> dict[str, dict]:
+        """The extrinsics that paid this journal's other batches as planned,
+        each with what the journal holds of that payment: ``{extrinsic hash:
+        {"batch_id", "block_number", "transfers"}}``. Only batches settled as
+        paid as planned (``finalized``; a ``mismatch`` one paid what the
+        journal did not plan, and waits on a person) none of whose obligations
+        is one of ``batch_id``'s: what one of those paid is its own, also when
+        its call is the same as this batch's. A scan leaves one out only where
+        the block it reads shows that payment as the journal holds it
+        (``read_episode``)."""
+        mine = self.batch(batch_id)
+        held = {i for t in (mine or {}).get("transfers") or () for i in t.get("obligation_ids") or ()}
+        found = {}
+        for other in self.batches("state=? AND batch_id != ? AND extrinsic_hash IS NOT NULL",
+                                  (BATCH_FINALIZED, batch_id)):
+            theirs = {i for t in other["transfers"] for i in t.get("obligation_ids") or ()}
+            if other.get("stage") in (None, STAGE_EXECUTE) and not held & theirs:
+                found[str(other["extrinsic_hash"]).lower()] = {"batch_id": other["batch_id"],
+                                                               "block_number": other.get("block_number"),
+                                                               "transfers": other["transfers"]}
+        return found
+
+    def settle_by_hand(self, batch_id: str, *, landed: bool, evidence: str,
+                       execution: Mapping | None = None, absence: Mapping | None = None) -> None:
         """A person's decision on a batch that stopped the payer, after reading
         the chain: it ``landed`` (its transfers were made: paid) or not (it
         paid nothing: its obligations are due again). A ``mismatch`` batch
-        landed by definition: it is settled once its destinations are checked."""
+        landed by definition: it is settled once its destinations are checked.
+        Also on a ``suspended`` batch, which stops no pass: its announcement
+        was removed beside one this journal did not make, and the person says
+        whether an execution of that call paid its transfers meanwhile
+        (``landed``) or not (they are due again, and announced again).
+
+        A batch whose row holds no execution of its own, and whose
+        announcement was removed or left the chain beside one this journal
+        did not make (``needs_execution_proof``), landed only on the proof of
+        the finalized execution that paid it: ``execution``, read on the chain
+        (``execution_that_paid``). The removal its row holds moves to the
+        batch's history with its nonce; the row then holds that execution, and
+        no nonce (it spent none of the payer's through this journal); a
+        receipt lists the batch again.
+
+        Such a batch paid nothing on the person's word and on what the chain
+        shows, both: ``absence``, the read of this batch that no copy of its
+        announcement stands and that no execution of its call paid
+        (``no_execution_paid``). What was read is kept with the decision."""
         batch = self.batch(batch_id)
-        if batch is None or batch["state"] not in NEEDS_PERSON:
+        if batch is None or batch["state"] not in (*NEEDS_PERSON, BATCH_SUSPENDED):
             raise PayoutError(f"batch {batch_id} is not waiting on a decision")
         if not str(evidence).strip():
             raise PayoutError("say what was read on the chain (extrinsic, block, events)")
+        proved = needs_execution_proof(batch)
+        if execution is not None and not (landed and proved):
+            raise PayoutError(f"batch {batch_id} is not settled on another execution: "
+                              + ("an execution proves that a batch landed" if not landed else
+                                 "its row holds its own extrinsic, and it is settled on what was read of that one"))
+        if landed and proved and execution is None:
+            raise PayoutError(f"batch {batch_id}: its announcement was removed, or left the chain, beside one this "
+                              "journal did not make, and its row holds no execution. It landed only if an "
+                              "execution of its call paid its transfers: name the finalized block of that "
+                              f"execution (reliquary ledger settle {batch_id} --landed --execution-block N), and "
+                              "the command reads it on the chain")
+        if absence is not None and (landed or not proved):
+            raise PayoutError(f"batch {batch_id} is not settled on a read that no execution paid: "
+                              + ("that read is of a batch that paid nothing" if landed else
+                                 "its announcement did not stand beside one this journal did not make"))
+        if not landed and proved and batch.get("gone_block") is not None:
+            if absence is None:
+                raise PayoutError(f"batch {batch_id}: its announcement was removed, or left the chain, beside one "
+                                  "this journal did not make. It paid nothing only if no copy of it stands and "
+                                  "no execution of its call paid: the command reads both on the chain "
+                                  f"(reliquary ledger settle {batch_id} --not-landed)")
+            if absence.get("batch_id") != batch_id or absence.get("call_hash") != str(batch["call_hash"]).lower() \
+                    or absence.get("gone_block") != batch["gone_block"] or absence.get("executions") != [] \
+                    or not str(absence.get("detail") or "").strip():
+                raise PayoutError(f"what was read on the chain is not that batch {batch_id}, as the journal holds "
+                                  "it now, paid nothing: read it again")
+        if execution is not None:
+            paid = str(execution.get("extrinsic_hash") or "").strip().lower()
+            if not paid or execution.get("state") not in (BATCH_FINALIZED, BATCH_MISMATCH):
+                raise PayoutError("an execution that paid has a hash, and was read as paid")
+            if paid in self.known_hashes():
+                raise PayoutError(f"extrinsic {paid} is one this journal already holds: it does not settle "
+                                  f"batch {batch_id} too")
+            consumed, executed = execution.get("consumed"), getattr(execution.get("inclusion"), "block_number", None)
+            if not isinstance(consumed, (list, tuple)) or not consumed or not all(
+                    isinstance(b, int) and not isinstance(b, bool) and isinstance(executed, int)
+                    and 0 <= b < executed for b in consumed):
+                raise PayoutError("an execution that paid consumed one announcement or more, each in a block "
+                                  "before its own: the blocks of those it consumed are not told")
         if batch["state"] == BATCH_MISMATCH and not landed:
             raise PayoutError(f"batch {batch_id} landed (its events are on chain): settle it as landed once its "
                               "destinations are checked")
@@ -961,16 +1107,33 @@ class Journal:
                               "obligations are due again only then")
         now = self.clock()
         with self._transaction() as db:
-            if landed:
+            if execution is not None:
+                state, inclusion = execution["state"], execution["inclusion"]
+                # The removal the row holds is settled: it goes to the batch's history with its nonce, and
+                # the row is free for the execution that paid.
+                self._log_extrinsic(db, batch_id,
+                                    BATCH_WITHDRAWN if batch["state"] == BATCH_SUSPENDED else batch["state"],
+                                    spent=True, inclusion=None, detail=batch.get("detail"), now=now)
+                db.execute("UPDATE payout_batches SET stage=?, nonce=NULL, era_block=NULL, era_period=NULL, "
+                           "extrinsic_hash=?, consumed_blocks=?, receipted=0 WHERE batch_id=?",
+                           (STAGE_EXECUTE, paid, json.dumps(sorted(consumed)), batch_id))
+                self._land(db, batch_id, state, inclusion,
+                           f"{batch['detail']}; settled by hand as landed, on the execution read on the chain: "
+                           f"{execution.get('detail')}: {evidence}", now)
+                db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=? AND state IN (?,?)",
+                           (RECONCILED if state == BATCH_FINALIZED else FINALIZED, now, batch_id, RESERVED,
+                            SUBMITTED))
+            elif landed:
                 db.execute("UPDATE payout_batches SET state=?, detail=?, updated_at=? WHERE batch_id=?",
                            (BATCH_FINALIZED, f"{batch['detail']}; settled by hand as landed: {evidence}", now,
                             batch_id))
                 db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=? AND state IN (?,?)",
                            (FINALIZED, now, batch_id, RESERVED, SUBMITTED))
             else:
+                read = "" if absence is None else f", on the chain read ({absence['detail']})"
                 db.execute("UPDATE payout_batches SET state=?, detail=?, updated_at=? WHERE batch_id=?",
-                           (BATCH_VOID, f"{batch['detail']}; settled by hand as paying nothing: {evidence}", now,
-                            batch_id))
+                           (BATCH_VOID, f"{batch['detail']}; settled by hand as paying nothing{read}: {evidence}",
+                            now, batch_id))
                 db.execute("UPDATE payout_obligations SET state=?, batch_id=NULL, updated_at=? WHERE batch_id=?",
                            (DUE, now, batch_id))
             self._decide(db, "settle", batch_id, "landed" if landed else "paid nothing", str(evidence))
@@ -979,13 +1142,14 @@ class Journal:
         columns = ("batch_id", "pass_day", "state", "transfers", "nonce", "era_block", "era_period",
                    "extrinsic_hash", "block_number", "block_hash", "fee_rao", "events", "detail", "created_at",
                    "receipted", "payer", "stage", "call", "call_hash", "delay", "not_before", "announced_block",
-                   "withdraw", "gone_block", "kind", "burn_rao")
+                   "withdraw", "gone_block", "kind", "burn_rao", "suspend", "consumed_blocks")
         out = []
         for row in self.db.execute(f"SELECT {', '.join(columns)} FROM payout_batches WHERE {where} "
                                    f"ORDER BY created_at, batch_id", tuple(args)).fetchall():
             item = dict(zip(columns, row))
             item["transfers"] = json.loads(item["transfers"])
             item["events"] = None if item["events"] is None else json.loads(item["events"])
+            item["consumed_blocks"] = None if item["consumed_blocks"] is None else json.loads(item["consumed_blocks"])
             item["history"] = [] if item["call_hash"] is None else self.history(item["batch_id"])
             out.append(item)
         return out
@@ -1130,13 +1294,15 @@ class Journal:
             db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=?",
                        (RESERVED, now, batch_id))
 
-    def withdraw(self, batch_id: str, *, reason: str, by_person: bool = False) -> None:
+    def withdraw(self, batch_id: str, *, reason: str, by_person: bool = False, suspend: str | None = None) -> None:
         """A batch's announcement is to be removed from the chain, never
         executed: the next pass sends the removal, and the batch's
         obligations are due again once it landed. Asked by a pass (the
         runtime no longer composes the call announced), or by a person: then
         also on a batch that waits on one (``foreign``, ``unknown``), whose
-        announcement may still stand."""
+        announcement may still stand. ``suspend``: why its obligations are
+        not due again once it landed, and wait on a person instead
+        (``mark_suspended``); once said, it is kept."""
         batch = self.batch(batch_id)
         states = (BATCH_ANNOUNCED, BATCH_FOREIGN, BATCH_UNKNOWN) if by_person else (BATCH_ANNOUNCED,)
         if batch is None or batch.get("call_hash") is None or batch["state"] not in states:
@@ -1149,8 +1315,9 @@ class Journal:
                 # The extrinsic that stopped the payer was included, or another took its nonce: it is spent.
                 self._log_extrinsic(db, batch_id, batch["state"], spent=True, inclusion=None,
                                     detail=batch.get("detail"), now=now)
-            db.execute(f"UPDATE payout_batches SET state=?, {self._NOTHING_IN_FLIGHT}, withdraw=?, gone_block=NULL, "
-                       "receipted=0, updated_at=? WHERE batch_id=?", (BATCH_ANNOUNCED, str(reason), now, batch_id))
+            db.execute(f"UPDATE payout_batches SET state=?, {self._NOTHING_IN_FLIGHT}, withdraw=?, "
+                       "suspend=COALESCE(?, suspend), gone_block=NULL, receipted=0, updated_at=? WHERE batch_id=?",
+                       (BATCH_ANNOUNCED, str(reason), suspend, now, batch_id))
             db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=?",
                        (RESERVED, now, batch_id))
             if by_person:
@@ -1228,6 +1395,35 @@ class Journal:
             self._land(db, batch_id, state, inclusion, detail, now)
             db.execute("UPDATE payout_obligations SET state=?, batch_id=NULL, attempts=attempts+?, updated_at=? "
                        "WHERE batch_id=?", (DUE, 1 if state == BATCH_FAILED else 0, now, batch_id))
+
+    def keep_reserved(self, batch_id: str, *, suspend: str) -> None:
+        """An announced batch's obligations are not due again once its
+        announcement is gone, whatever takes it off the chain: they wait on a
+        person (``suspend``: why). Said without asking for its removal."""
+        with self._transaction() as db:
+            changed = db.execute("UPDATE payout_batches SET suspend=?, updated_at=? WHERE batch_id=? AND state=? "
+                                 "AND call_hash IS NOT NULL",
+                                 (str(suspend), self.clock(), batch_id, BATCH_ANNOUNCED)).rowcount
+            if changed != 1:
+                raise PayoutError(f"batch {batch_id} is not an announced batch")
+
+    def mark_suspended(self, batch_id: str, detail: str, inclusion: Inclusion | None, *, gone_block: int) -> None:
+        """The batch's announcement was removed, and no announcement of its
+        call stands at finalized block ``gone_block``; the chain had held one
+        this journal did not make. It pays nothing. Its obligations stay
+        reserved, never announced again, until a person settles the batch
+        (``settle_by_hand``)."""
+        now = self.clock()
+        with self._transaction() as db:
+            self._land(db, batch_id, BATCH_SUSPENDED, inclusion, detail, now)
+            db.execute("UPDATE payout_batches SET gone_block=? WHERE batch_id=?", (int(gone_block), batch_id))
+            db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=?",
+                       (RESERVED, now, batch_id))
+
+    def suspended(self) -> list[dict]:
+        """Batches whose announcement was removed beside one this journal did
+        not make: each holds its obligations until a person settles it."""
+        return self.batches("state = ?", (BATCH_SUSPENDED,))
 
     def mark_unknown(self, batch_id: str, inclusion: Inclusion, detail: str) -> None:
         """Included, its outcome unreadable: its obligations stay sent (never
@@ -1542,6 +1738,558 @@ async def resolve_batch(batch: Mapping, chain: PayoutChain) -> tuple[str, Inclus
                                   "paid: a person must read the block")
 
 
+def announcement_copies(batch: Mapping, on_chain: Sequence[Mapping], *, collector_coldkey: str) -> list[int]:
+    """The block of every announcement of a batch's call the payer holds for
+    the collector (``on_chain``), oldest first."""
+    want = str(batch["call_hash"]).lower()
+    return sorted(int(entry["height"]) for entry in on_chain
+                  if str(entry.get("real")) == collector_coldkey and str(entry.get("call_hash")).lower() == want)
+
+
+def announced_in(batch: Mapping) -> int | None:
+    """The block this journal's own announcement of a batch was finalized in: the one its row
+    keeps, else the one its log keeps for the announcement extrinsic that landed. None: the
+    journal does not hold it, and no announcement on the chain can be attached to it."""
+    own = batch.get("announced_block")
+    if own is not None:
+        return int(own)
+    landed = [entry["block_number"] for entry in batch.get("history") or ()
+              if entry.get("stage") == STAGE_ANNOUNCE and entry.get("outcome") == "landed"
+              and entry.get("block_number") is not None]
+    return int(landed[-1]) if landed else None
+
+
+def copies_not_made(batch: Mapping, copies: Sequence[int]) -> list[int]:
+    """Among the blocks a batch's call stands announced in (``copies``, one
+    entry for each announcement), those of the announcements this journal
+    did not make. The journal announces a batch once, in the block its
+    announcement was finalized in (``announced_in``): at most one
+    announcement in that block is its own, and a second one there is not. A
+    journal that does not hold that block has none it can name: the age of a
+    copy does not say whose it is. ``Proxy.announce`` adds a copy each time
+    it is called, and an execution consumes only the copies past their
+    delay: a younger one stays, executable again by any account with the
+    same transfers."""
+    left = list(copies)
+    own = announced_in(batch)
+    if own is not None and own in left:
+        left.remove(own)
+    return left
+
+
+# What an announcement of a batch's call that this journal did not make is, beside the journal's own.
+COPY_DUPLICATE = "duplicate"        # the journal's announcement stands, and the same call stands again
+COPY_REPLACEMENT = "replacement"    # the journal's announcement is gone, and the same call stands elsewhere
+# The journal does not hold the block its announcement was finalized in: whose each copy is cannot be told.
+COPY_UNDETERMINED = "undetermined"
+
+
+def copy_kind(batch: Mapping, copies: Sequence[int]) -> str | None:
+    """What the announcements of a batch's call that the journal did not make are (``copies``: the
+    blocks its call stands in): a ``duplicate`` while the journal's own announcement stands among
+    them (a second one in the journal's own block included), a ``replacement`` when it does not:
+    the journal's is gone and another of the same call stands in its place, in a block that does
+    not match the journal's. Both are removed and suspend the batch; the reason kept says which.
+    ``undetermined``: the journal does not hold the block its own announcement was finalized in
+    (``announced_in``), so no copy can be attached to it. None: the one copy is the journal's, or
+    none stands."""
+    if not copies_not_made(batch, copies):
+        return None
+    own = announced_in(batch)
+    if own is None:
+        return COPY_UNDETERMINED
+    return COPY_DUPLICATE if own in copies else COPY_REPLACEMENT
+
+
+def needs_execution_proof(batch: Mapping) -> bool:
+    """Whether an announced batch is settled as landed only on the proof of the execution that paid
+    it: its row holds no execution, and its announcement was removed or left the chain beside one
+    this journal did not make (``suspend``), or the row holds that removal."""
+    return (batch.get("call_hash") is not None and batch.get("stage") != STAGE_EXECUTE
+            and (bool(batch.get("suspend")) or batch.get("stage") == STAGE_WITHDRAW))
+
+
+def episode(batch: Mapping) -> tuple[int, int]:
+    """The two blocks that attach what the chain holds to a batch: the one this journal announced
+    it in (``announced_in``), and the finalized one a pass read every copy of its announcement
+    gone at (``gone_block``), which closes its episode. Raises ``PayoutError`` when the journal
+    does not hold one of them: nothing on the chain is then attached to the batch, it is not
+    settled, and its obligations stay reserved."""
+    name, own, gone = batch.get("batch_id"), announced_in(batch), batch.get("gone_block")
+    if own is None:
+        raise PayoutError(f"batch {name}: this journal does not hold the block its announcement was finalized "
+                          "in, so nothing on the chain can be attached to it. It is not settled, and its "
+                          "obligations stay reserved")
+    if gone is None:
+        raise PayoutError(f"batch {name}: no pass has read every copy of its announcement gone from the chain, "
+                          "so the blocks an execution of it can be in have no end. Withdraw it (reliquary "
+                          "ledger withdraw): the next pass removes its announcement, or reads it gone")
+    if int(gone) < own:
+        raise PayoutError(f"batch {name}: the journal holds its announcement in block {own} and read it gone at "
+                          f"block {int(gone)}, before it: nothing is settled on blocks that do not follow")
+    return own, int(gone)
+
+
+async def _copies(batch: Mapping, chain: PayoutChain, config: PayoutConfig, block: int) -> list[int]:
+    return announcement_copies(batch, await chain.payer_announcements(block),
+                               collector_coldkey=config.collector_coldkey)
+
+
+async def episode_blocks(batch: Mapping, chain: PayoutChain, config: PayoutConfig) -> tuple[int, int, list[int]]:
+    """Where a batch's episode begins and ends on the chain: (its first block, the block that
+    closes it, the older copies). It begins where ``episode_start`` reads, and ends at
+    ``gone_block``.
+
+    Raises ``PayoutError`` when the journal does not hold those two blocks (``episode``), or when
+    the chain does not show where the episode begins: the batch stays as it is. Reads state at
+    past blocks."""
+    own, gone = episode(batch)
+    first, older = await episode_start(batch, chain, config, own)
+    return first, gone, older
+
+
+async def episode_start(batch: Mapping, chain: PayoutChain, config: PayoutConfig, own: int) -> tuple[int, list[int]]:
+    """Where a batch's episode begins on the chain: (its first block, the older copies). It
+    begins at the block this journal announced the batch in (``own``), or, when copies of its
+    call already stood then (``older``: the blocks they were announced in), at the oldest of
+    them: one of those can be executed before the journal's own, in that very block included.
+
+    The announcements read are those of the payer that announced the batch: the chain is read for
+    that payer (``config.payer``), or nothing is attached.
+
+    Raises ``PayoutError`` when the chain does not show the journal's announcement in its block,
+    or when the call stood announced before the oldest of those copies too: the episode then has
+    no beginning the chain shows, and the batch stays as it is. Reads state at past blocks."""
+    name = batch.get("batch_id")
+    if not batch.get("payer") or batch["payer"] != config.payer:
+        raise PayoutError(f"batch {name} was announced by payer {batch.get('payer')}, and the chain is read here "
+                          f"for payer {config.payer}: an announcement is attached to a batch under the payer that "
+                          "made it. Nothing is settled")
+    at_own = await _copies(batch, chain, config, own)
+    if own not in at_own:
+        raise PayoutError(f"batch {name}: at block {own}, where this journal holds its announcement, the chain "
+                          f"shows its call announced in block(s) {', '.join(map(str, at_own)) or 'none'}: what "
+                          "the journal holds and what the chain holds differ, and nothing is settled on them")
+    older = await _copies(batch, chain, config, own - 1)
+    first = min([own, *older])
+    if older:
+        earlier = await _copies(batch, chain, config, first - 1)
+        if earlier:
+            raise PayoutError(f"batch {name}: its call already stood announced when this journal announced it "
+                              f"(block(s) {', '.join(map(str, older))}), and before the oldest of those too "
+                              f"(block(s) {', '.join(map(str, earlier))} at block {first - 1}): where its "
+                              "episode begins is not told, and the batch stays as it is")
+    return first, older
+
+
+async def closed_episode(batch: Mapping, chain: PayoutChain, config: PayoutConfig, *,
+                         head: int | None = None) -> tuple[int, int, list[int], int]:
+    """A batch's episode (``episode_blocks``), as the chain shows it closed: ``(first, gone,
+    older, head)``, ``head`` the finalized block (read, unless handed in). The finalized block is
+    at or past ``gone_block``, and no copy of the batch's announcement stands at ``gone_block``,
+    where a pass read every copy gone, nor at the finalized block.
+
+    Raises ``PayoutError`` otherwise: a node behind proves nothing, a copy at ``gone_block``
+    says the journal and the chain differ, and a copy standing now may still be executed.
+    Nothing is then settled, and the batch's obligations stay reserved."""
+    name = batch.get("batch_id")
+    first, gone, older = await episode_blocks(batch, chain, config)
+    head = int(await chain.finalized_block()) if head is None else int(head)
+    if head < gone:
+        raise PayoutError(f"the finalized block read is {head}, before block {gone}, where a pass read the copies "
+                          f"of batch {name} gone: this node is behind, and proves nothing")
+    at_gone = await _copies(batch, chain, config, gone)
+    if at_gone:
+        raise PayoutError(f"batch {name}: at block {gone}, where a pass read every copy of its announcement gone, "
+                          f"the chain shows its call announced in block(s) {', '.join(map(str, at_gone))}: what the "
+                          "journal holds and what the chain holds differ, and nothing is settled on them")
+    standing = at_gone if head == gone else await _copies(batch, chain, config, head)
+    if standing:
+        raise PayoutError(f"batch {name}: its call stands announced again at finalized block {head} (block(s) "
+                          f"{', '.join(map(str, standing))}). While it stands, any account may execute it once "
+                          "it is past its delay: the collector's coldkey rejects it "
+                          "(Proxy.reject_announcement), and the batch is settled once it is gone")
+    return first, gone, older, head
+
+
+async def read_episode(batch: Mapping, chain: PayoutChain, config: PayoutConfig, *, first: int, last: int,
+                       others: Mapping[str, Mapping], max_blocks: int = SCAN_BLOCKS) -> dict:
+    """Every execution of a batch's call that paid in blocks ``first`` to ``last``, both included,
+    each read whole (``PayoutChain.block_read``), none skipped: ``{"first", "last", "blocks",
+    "executions": [{"block", "extrinsic_hash", "signer"}]}``.
+
+    In each block, two things are looked for. An extrinsic whose bytes hold the batch's call:
+    it is read decoded (``PayoutChain.extrinsics_holding``), and is a plain execution of the
+    call for this payer and this collector (``Proxy.proxy_announced``, whoever signed it), or
+    it is not told apart. A plain execution paid (one ``ProxyExecuted`` that says so), or it
+    moved nothing: it failed outright, or its proxied call failed. And any transfer of the
+    collector's stake to one of the batch's destinations (``StakeTransferred``), among all the
+    block's events, those of no extrinsic included: it must be the doing of one of those
+    executions.
+
+    ``others``: the payments of this journal's other batches (``Journal.paid_elsewhere``). What
+    one of them carries or transfers is its own batch's, and is left out, where the block shows
+    that payment as the journal holds it: in the block the journal holds it in, once, successful,
+    its events that batch's transfers (``reconcile_events``).
+
+    Raises ``PayoutError`` for anything else, which is not told apart from here: the call
+    wrapped in another call, sent as it is, or executed for another delegate or another account;
+    an execution whose events do not say what it did; a transfer to one of the batch's
+    destinations that no such extrinsic explains; another batch's payment that the block does not
+    show as the journal holds it; a block that cannot be read; more than ``max_blocks`` blocks.
+    Nothing is then settled."""
+    name = batch.get("batch_id")
+    if isinstance(max_blocks, bool) or not isinstance(max_blocks, int) or max_blocks < 0:
+        raise PayoutError(f"the most blocks to read is a whole number >= 0, got {max_blocks!r}")
+    blocks = last - first + 1
+    if blocks > max_blocks:
+        raise PayoutError(f"batch {name}: {blocks} blocks are to be read (blocks {first} to {last}) to tell "
+                          f"which executions of its call paid, more than {max_blocks}. Run the command again "
+                          f"with --scan-blocks {blocks}: each block is fetched whole, which takes time")
+    call = _raw(batch["call"])
+    destinations = {str(t["coldkey"]) for t in batch["transfers"]}
+    theirs = {str(digest).lower(): other for digest, other in others.items()}
+    paid: list[dict] = []
+    for start in range(first, last + 1, SCAN_GROUP):
+        numbers = range(start, min(start + SCAN_GROUP, last + 1))
+        reads = await _patiently(functools.partial(_group_read, chain, numbers),
+                                 f"batch {name}: blocks {numbers[0]} to {numbers[-1]}")
+        for number, read in zip(numbers, reads):
+            paid += await _patiently(functools.partial(_paid_in_block, batch, chain, config, number, read, call=call,
+                                                       destinations=destinations, others=theirs),
+                                     f"batch {name}: block {number}")
+    return {"first": first, "last": last, "blocks": blocks, "executions": paid}
+
+
+async def _group_read(chain: PayoutChain, numbers: Sequence[int]) -> list[dict]:
+    """Blocks ``numbers``, read at once (``PayoutChain.block_read``). Every read of the group has
+    finished before anything is judged, so that none is still running when the group is asked
+    again. An error other than the node's rate limit is raised first."""
+    results = await asyncio.gather(*(chain.block_read(n) for n in numbers), return_exceptions=True)
+    errors = [result for result in results if isinstance(result, BaseException)]
+    for error in errors:
+        if not isinstance(error, ChainRateLimited):
+            raise error
+    if errors:
+        raise errors[0]
+    return results
+
+
+async def _patiently(read, what: str):
+    """``await read()``, asked again while the node refuses it for its rate limit
+    (``ChainRateLimited``): RATE_LIMIT_PAUSE_SECONDS after each refusal, until the
+    RATE_LIMIT_REFUSALS-th in a row, which stops the scan (``PayoutError``). Any other error stops
+    it at once. Nothing read before a refusal is kept: the read is asked again whole."""
+    refused = 0
+    while True:
+        try:
+            return await read()
+        except ChainRateLimited as exc:
+            refused += 1
+            if refused >= RATE_LIMIT_REFUSALS:
+                raise PayoutError(f"{what}: the node refused the read for its rate limit {refused} times in a row, "
+                                  f"{RATE_LIMIT_PAUSE_SECONDS:g} s apart. Nothing is settled: run the command "
+                                  "again later, or on a node without that limit") from exc
+            logger.warning("%s: the node refused the read for its rate limit (%d in a row); asked again in %g s",
+                           what, refused, RATE_LIMIT_PAUSE_SECONDS)
+            await asyncio.sleep(RATE_LIMIT_PAUSE_SECONDS)
+
+
+def _other_payment(other: Mapping, digest: str, number: int, hashes: Sequence[str], events: Sequence[Mapping],
+                   config: PayoutConfig) -> str | None:
+    """None when extrinsic ``digest`` of block ``number`` reads as the payment this journal holds
+    for another batch (``other``, from ``Journal.paid_elsewhere``): the journal holds it in this
+    block, the block holds it once, and its events there say that it succeeded and are that
+    batch's transfers (``reconcile_events``). Else why it does not."""
+    if other.get("block_number") != number:
+        return f"the journal holds that payment in block {other.get('block_number')}, not in this one"
+    places = [index for index, held in enumerate(hashes) if held == digest]
+    if len(places) != 1:
+        return f"this block holds it {len(places)} times"
+    own = tuple(event for event in events if event.get("index") == places[0])
+    if not any(event.get("module") == "System" and event.get("event") == "ExtrinsicSuccess" for event in own):
+        return "its events in this block do not say that it succeeded"
+    if not other.get("transfers"):
+        return "the journal holds no transfer of that batch"
+    reconciled, how = reconcile_events(other["transfers"], Inclusion(block_number=number, block_hash="",
+                                                                     success=True, events=own),
+                                       collector_coldkey=config.collector_coldkey,
+                                       collector_hotkey=config.collector_hotkey, netuid=config.netuid)
+    return None if reconciled else f"its events in this block are not that batch's transfers ({how})"
+
+
+async def _paid_in_block(batch: Mapping, chain: PayoutChain, config: PayoutConfig, number: int, read: Mapping, *,
+                         call: bytes, destinations: Collection[str], others: Mapping[str, Mapping]) -> list[dict]:
+    """The executions of a batch's call that paid in one block (``read_episode``)."""
+    name = batch.get("batch_id")
+    extrinsics, events = read.get("extrinsics"), read.get("events")
+    if not isinstance(extrinsics, (list, tuple)) or not extrinsics or not isinstance(events, (list, tuple)) \
+            or not events:
+        raise ChainReadError(f"block {number} does not read as a block with its extrinsics and its events")
+    hashes = [str(x.get("extrinsic_hash")).lower() for x in extrinsics]
+    carriers = sorted(digest for digest, x in zip(hashes, extrinsics) if call in _raw(x.get("bytes") or ""))
+    moves = []
+    for event in events:
+        if event.get("module") != "SubtensorModule" or event.get("event") != "StakeTransferred":
+            continue
+        fields = _event_fields(event, ("origin_coldkey", "destination_coldkey"))
+        if fields is None or fields[0] is None or fields[1] is None:
+            raise PayoutError(f"batch {name}: a StakeTransferred event of block {number} could not be read "
+                              f"({event.get('attributes')!r}): whether it paid the batch is not told, and the "
+                              "batch stays as it is")
+        if str(fields[0]) == config.collector_coldkey and str(fields[1]) in destinations:
+            index = event.get("index")
+            inside = isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(hashes)
+            moves.append((hashes[index] if inside else None, str(fields[1])))
+    if not carriers and not moves:
+        return []
+    # What paid another batch of this journal is left out where this block shows that payment as the journal
+    # holds it (None); otherwise, why it does not.
+    theirs = {digest: _other_payment(others[digest], digest, number, hashes, events, config)
+              for digest in {*carriers, *(digest for digest, _ in moves)} if digest in others}
+    paid, explained = [], set()
+    if carriers:
+        found = await chain.extrinsics_holding(number, (batch["call"],))
+        if sorted(str(x.get("extrinsic_hash")).lower() for x in found) != carriers:
+            raise ChainReadError(f"block {number}, read twice, does not hold the same extrinsics with the "
+                                 "batch's call")
+        for extrinsic in found:
+            digest = str(extrinsic["extrinsic_hash"]).lower()
+            named = f"extrinsic {digest} of block {number}, signed by {extrinsic.get('signer')}"
+            if digest in theirs:
+                if theirs[digest] is None:
+                    continue
+                raise PayoutError(f"batch {name}: {named}, holds its call and is the payment this journal holds for "
+                                  f"batch {others[digest].get('batch_id')}, and {theirs[digest]}: what it paid is "
+                                  "not told apart from here. A person reads that block, and the batch stays as it is")
+            if not (extrinsic.get("call") == CALL_EXECUTE and _raw(extrinsic.get("bytes") or "").endswith(call)
+                    and config.payer is not None and extrinsic.get("delegate") == config.payer
+                    and extrinsic.get("real") == config.collector_coldkey):
+                raise PayoutError(f"batch {name}: {named}, holds its call and is not a plain execution of it as "
+                                  f"an announcement of payer {config.payer} for the collector's coldkey "
+                                  f"({extrinsic.get('call')}). What it did is not told from here: a person "
+                                  "reads it, and the batch stays as it is")
+            inclusion = extrinsic["inclusion"]
+            results = proxy_results(inclusion.events)
+            if inclusion.success is True and len(results) == 1 and results[0][0] is True:
+                paid.append({"block": number, "extrinsic_hash": digest, "signer": extrinsic.get("signer")})
+                explained.add(digest)
+                continue
+            failed = inclusion.success is False and not results and failed_on_chain(inclusion)
+            reverted = inclusion.success is True and len(results) == 1 and results[0][0] is False
+            if not (failed or reverted) or moved_stake(inclusion):
+                raise PayoutError(f"batch {name}: {named}, executed its call, and its {len(results)} "
+                                  "ProxyExecuted event(s) do not say whether the proxied call paid: a person "
+                                  "reads that block, and the batch stays as it is")
+    for digest, destination in moves:
+        if digest is not None and (digest in explained or (digest in theirs and theirs[digest] is None)):
+            continue
+        if digest is None:
+            what = "that belongs to no extrinsic"
+        elif digest in theirs:
+            what = (f"made by extrinsic {digest}, the payment this journal holds for batch "
+                    f"{others[digest].get('batch_id')}, and {theirs[digest]}")
+        else:
+            what = (f"made by extrinsic {digest}, which is neither an execution of its call that paid nor the "
+                    "payment of another batch of this journal")
+        raise PayoutError(f"batch {name}: block {number} holds a transfer of the collector's stake to {destination}, "
+                          f"one of its destinations, {what}. It may have paid the batch: a person reads that block, "
+                          "and the batch stays as it is")
+    return paid
+
+
+def _paid_as(executions: Sequence[Mapping]) -> str:
+    return ", ".join(f"extrinsic {e['extrinsic_hash']} of block {e['block']}" for e in executions) or "none"
+
+
+async def execution_that_paid(batch: Mapping, chain: PayoutChain, config: PayoutConfig, *, block: int,
+                              others: Mapping[str, Mapping] | None = None, max_blocks: int = SCAN_BLOCKS) -> dict:
+    """The proof that a batch whose announcement was removed or left the chain landed all the same:
+    the one plain execution of its call in finalized block ``block``, read on the chain. It is an
+    extrinsic whose outermost call is ``Proxy.proxy_announced``, which names the payer as its
+    delegate and the collector's coldkey as its real account (whoever signed it), whose bytes end
+    with the announced call's, and whose one ``ProxyExecuted`` event says the transfers were made.
+
+    It is attached to the batch by three reads more. The block is one of the batch's episode
+    (``episode_blocks``): from the first announcement of its call, the journal's or an older copy
+    that stood when the journal announced it, to the block a pass read every copy gone at; the
+    chain shows that episode closed (``closed_episode``): no copy stands at that block, nor at
+    the finalized one. An announcement of the call that stood in the block before left the chain
+    in ``block``, past the batch's delay: that is the one the execution consumed. And every block
+    from the episode's first to the finalized one is read (``read_episode``): this execution is
+    the only one of the call that paid in them, and no transfer there is left unexplained.
+    ``others``: the payments of the journal's other batches, which are left out where the block
+    shows them as the journal holds them.
+
+    Returns ``{"state", "extrinsic_hash", "inclusion", "signer", "consumed", "episode", "detail"}``:
+    ``finalized`` when its events are the batch's transfers, ``mismatch`` when they are not (paid,
+    not as planned). Raises ``PayoutError`` when the chain does not prove it, or the journal does
+    not hold the two blocks of the episode: nothing is then settled, and the batch's obligations
+    stay reserved."""
+    name = batch.get("batch_id")
+    if batch.get("call") is None or batch.get("call_hash") is None:
+        raise PayoutError(f"batch {name} was never announced: no execution of an announcement paid it")
+    block = int(block)
+    head = int(await chain.finalized_block())
+    if not 0 <= block <= head:
+        raise PayoutError(f"block {block} is not finalized (the finalized block is {head}): it proves nothing yet")
+    first, gone, older, head = await closed_episode(batch, chain, config, head=head)
+    if not first <= block <= gone:
+        raise PayoutError(f"block {block} is not one of blocks {first} to {gone}, from the first announcement of "
+                          "the batch's call to the block a pass read every copy of it gone at: an execution "
+                          "there is of another announcement")
+    found = await chain.extrinsics_holding(block, (batch["call"], batch["call_hash"]))
+    call = _raw(batch["call"])
+    ran = [x for x in found
+           if x.get("call") == CALL_EXECUTE and x.get("extrinsic_hash") and _raw(x.get("bytes") or "").endswith(call)
+           and config.payer is not None and x.get("delegate") == config.payer
+           and x.get("real") == config.collector_coldkey]
+    if len(ran) != 1:
+        raise PayoutError(f"block {block} holds {len(ran)} plain execution(s) of the batch's call as an "
+                          f"announcement of payer {config.payer} for the collector's coldkey: one, and only one, "
+                          "proves that it landed")
+    inclusion = ran[0]["inclusion"]
+    results = proxy_results(inclusion.events)
+    named = f"extrinsic {ran[0]['extrinsic_hash']} of block {block}, signed by {ran[0].get('signer')}"
+    if not (inclusion.success is True and len(results) == 1 and results[0][0] is True):
+        raise PayoutError(f"{named}, executed the batch's call and does not show that it paid: its "
+                          f"{len(results)} ProxyExecuted event(s) do not say that the proxied call succeeded")
+    # The announcement it consumed: one that stood in the block before, and does not in this one.
+    delay = batch.get("delay")
+    if isinstance(delay, bool) or not isinstance(delay, int) or delay <= 0:
+        raise PayoutError(f"batch {name}: the journal does not hold the delay its announcement had, so the "
+                          "announcement an execution consumed is not told. It is not settled")
+    before, after = await _copies(batch, chain, config, block - 1), await _copies(batch, chain, config, block)
+    consumed = sorted((Counter(before) - Counter(after)).elements())
+    stood = f"it stood in block(s) {', '.join(map(str, before)) or 'none'} at block {block - 1}"
+    if not consumed or [copy for copy in consumed if block - copy < delay]:
+        raise PayoutError(f"{named}, executed the batch's call, and the chain does not show which announcement "
+                          f"of it that consumed: {stood} and in block(s) {', '.join(map(str, after)) or 'none'} "
+                          f"at block {block}, with a delay of {delay} blocks. The execution is not attached to "
+                          "the batch")
+    scan = await read_episode(batch, chain, config, first=first, last=head, others=others or {},
+                              max_blocks=max_blocks)
+    digest = str(ran[0]["extrinsic_hash"]).lower()
+    if [(e["block"], e["extrinsic_hash"]) for e in scan["executions"]] != [(block, digest)]:
+        raise PayoutError(f"blocks {first} to {head}, the batch's episode ({first} to {gone}) and every block since, "
+                          f"up to the finalized one, hold {len(scan['executions'])} execution(s) of its call that "
+                          f"paid ({_paid_as(scan['executions'])}): one, and only one, the one of block {block}, "
+                          "proves that it landed once. The batch stays as it is, and its obligations stay reserved")
+    reconciled, how = reconcile_events(batch["transfers"], inclusion, collector_coldkey=config.collector_coldkey,
+                                       collector_hotkey=config.collector_hotkey, netuid=config.netuid)
+    detail = (f"{named}, executed its announcement and its proxied call succeeded; {how}; it consumed the "
+              f"announcement of block(s) {', '.join(map(str, consumed))}, and is the one execution of the call "
+              f"that paid in the {scan['blocks']} block(s) read, {first} to {head}: the batch's episode ({first} to "
+              f"{gone}) and every block since, up to the finalized one")
+    if not reconciled:
+        detail = f"{detail}: landed, not as planned; a person must check where the stake went"
+    return {"state": BATCH_FINALIZED if reconciled else BATCH_MISMATCH, "extrinsic_hash": digest,
+            "inclusion": inclusion, "signer": ran[0].get("signer"), "consumed": consumed,
+            "episode": {"first": first, "gone": gone, "older": older, "head": head, "blocks": scan["blocks"]},
+            "detail": detail}
+
+
+async def settle_on_execution(journal: Journal, chain: PayoutChain, config: PayoutConfig, batch_id: str, *,
+                              block: int, evidence: str, max_blocks: int = SCAN_BLOCKS) -> dict:
+    """A person settles as landed a batch whose announcement was removed or left the chain, on the
+    execution of its call in finalized block ``block``: read on the chain (``execution_that_paid``),
+    then written (``Journal.settle_by_hand``). Returns what was read."""
+    batch = journal.batch(batch_id)
+    if batch is None:
+        raise PayoutError(f"batch {batch_id} is not waiting on a decision")
+    if not str(evidence).strip():
+        raise PayoutError("say what was read on the chain (extrinsic, block, events)")
+    execution = await execution_that_paid(batch, chain, config, block=block,
+                                          others=journal.paid_elsewhere(batch_id), max_blocks=max_blocks)
+    journal.settle_by_hand(batch_id, landed=True, evidence=evidence, execution=execution)
+    return execution
+
+
+async def no_execution_paid(batch: Mapping, chain: PayoutChain, config: PayoutConfig, *,
+                            others: Mapping[str, Mapping], max_blocks: int = SCAN_BLOCKS) -> dict:
+    """What the chain shows before a person settles as paying nothing a batch whose announcement
+    was removed or left the chain beside one this journal did not make: its episode closed
+    (``closed_episode``: no copy of its announcement stands at the block a pass read them gone
+    at, nor at the finalized one), and no execution of its call paid, in the batch's episode or
+    since: every block from its first to the finalized one is read (``read_episode``), none
+    skipped. ``others``: the payments of the journal's other batches, which are left out where
+    the block shows them as the journal holds them.
+
+    Returns what was read: ``{"batch_id", "call_hash", "announced_block", "gone_block", "head",
+    "first", "older", "blocks", "executions", "detail"}``, ``executions`` empty. Raises
+    ``PayoutError`` when a copy stands, when an execution paid (in the episode: the batch landed,
+    ``settle_on_execution``; after it: it is attached to no batch), or when the chain or the
+    journal does not say: nothing is settled, and the batch's obligations stay reserved."""
+    name = batch.get("batch_id")
+    if batch.get("call") is None or batch.get("call_hash") is None:
+        raise PayoutError(f"batch {name} was never announced: the chain holds no announcement of it to read")
+    first, gone, older, head = await closed_episode(batch, chain, config)
+    scan = await read_episode(batch, chain, config, first=first, last=head, others=others, max_blocks=max_blocks)
+    for execution in scan["executions"]:
+        said = (f"batch {name}: extrinsic {execution['extrinsic_hash']} of block {execution['block']}, signed by "
+                f"{execution['signer']}, executed its call and its proxied call succeeded")
+        if execution["block"] <= gone:
+            raise PayoutError(f"{said}: the batch did not pay nothing. Settle it as landed on that execution "
+                              f"(reliquary ledger settle {name} --landed --execution-block {execution['block']})")
+        raise PayoutError(f"{said}, after block {gone}, where a pass read every copy of its announcement gone: "
+                          "that payment is attached to no batch of this journal, and may be this one's "
+                          "transfers made once. The batch stays as it is: a person reads that block")
+    own = announced_in(batch)
+    detail = (f"at finalized block {head} no announcement of its call stands, and no execution of it paid in "
+              f"the {scan['blocks']} block(s) read, {first} to {head}: from the first announcement of its call "
+              + (f"(an older copy, announced in block(s) {', '.join(map(str, older))}; this journal's in block "
+                 f"{own})" if older else f"(this journal's, in block {own})")
+              + f", past block {gone}, where every copy was read gone")
+    return {"batch_id": name, "call_hash": str(batch["call_hash"]).lower(), "announced_block": own,
+            "gone_block": gone, "head": head, "first": first, "older": older, "blocks": scan["blocks"],
+            "executions": [], "detail": detail}
+
+
+async def settle_on_no_execution(journal: Journal, chain: PayoutChain, config: PayoutConfig, batch_id: str, *,
+                                 evidence: str, max_blocks: int = SCAN_BLOCKS) -> dict:
+    """A person settles as paying nothing a batch whose announcement was removed or left the chain
+    beside one this journal did not make: the chain is read first (``no_execution_paid``), then
+    the decision is written (``Journal.settle_by_hand``). Returns what was read."""
+    batch = journal.batch(batch_id)
+    if batch is None:
+        raise PayoutError(f"batch {batch_id} is not waiting on a decision")
+    if not str(evidence).strip():
+        raise PayoutError("say what was read on the chain (extrinsic, block, events)")
+    read = await no_execution_paid(batch, chain, config, others=journal.paid_elsewhere(batch_id),
+                                   max_blocks=max_blocks)
+    journal.settle_by_hand(batch_id, landed=False, evidence=evidence, absence=read)
+    return read
+
+
+async def checked_removal(batch: Mapping, chain: PayoutChain, config: PayoutConfig, state: str,
+                          inclusion: Inclusion | None, detail: str) -> tuple[str, str, int | None]:
+    """A removal that landed, of a batch whose call stood announced in a
+    block this journal did not announce it in (``suspend``): every copy must
+    be gone at a finalized block at or after the removal's. Then the batch
+    is ``suspended``. A copy that still stands leaves it to a person
+    (``unknown``); a chain that cannot say leaves the removal unsettled, and
+    the next pass reads again. Any other resolution is returned as it is.
+    Returns (the state, why, the finalized block read)."""
+    if state != BATCH_WITHDRAWN or not batch.get("suspend") or inclusion is None:
+        return state, detail, None
+    try:
+        head = int(await chain.finalized_block())
+        left = announcement_copies(batch, await chain.payer_announcements(head),
+                                   collector_coldkey=config.collector_coldkey)
+    except Exception as exc:  # noqa: BLE001 - what cannot be read settles nothing
+        return BATCH_UNREADABLE, f"{detail}; whether a copy of it still stands could not be read ({exc})", None
+    if head < int(inclusion.block_number):
+        return BATCH_UNREADABLE, (f"{detail}; the finalized block read ({head}) is before that removal: whether a "
+                                  "copy of it still stands is not known yet"), None
+    if left:
+        return BATCH_UNKNOWN, (f"{detail}; yet its call still stands announced at finalized block {head} (block(s) "
+                               f"{', '.join(map(str, left))}): a person must read the chain, and the collector's "
+                               "coldkey rejects it (Proxy.reject_announcement)"), head
+    return BATCH_SUSPENDED, (f"{detail}; no announcement of its call stands at finalized block {head}. Its "
+                             f"obligations are not announced again ({batch['suspend']}) until a person settles "
+                             "the batch (reliquary ledger settle)"), head
+
+
 def announcement_status(batch: Mapping, on_chain: Sequence[Mapping], *, collector_coldkey: str, head: int,
                         delay: int | None, now: float) -> tuple[str, str, int | None]:
     """What a pass does with an announced batch at finalized block ``head``:
@@ -1706,6 +2454,13 @@ async def settle_gone(journal: Journal, chain: PayoutChain, config: PayoutConfig
             detail = what if extrinsic is not None else f"{why}. {what}"
     except ChainReadError as exc:
         extrinsic, detail = None, f"{why}. What took it off the chain could not be read: {exc}"
+    if extrinsic is not None and batch.get("suspend"):
+        # The chain held an announcement of its call that this journal did not make. One execution read
+        # here does not say that no other ran: whatever took the last copy off the chain, a failure
+        # included, its obligations are neither paid nor due again by this pass.
+        extrinsic, detail = None, (f"{detail}. It is not settled by this pass ({batch['suspend']}): its "
+                                   "obligations stay reserved until a person settles the batch (reliquary "
+                                   "ledger settle), as landed only on the execution that paid it")
     if extrinsic is None:
         journal.mark_gone(batch["batch_id"], block, detail)
         return None, detail
@@ -1740,8 +2495,10 @@ async def wait_for_block(chain: PayoutChain, block: int, *, wait_seconds: float,
 
 
 def _settle(journal: Journal, batch: Mapping, state: str, inclusion: Inclusion | None, detail: str,
-            config: PayoutConfig) -> dict:
-    """Write a resolution down; what the receipt says of it."""
+            config: PayoutConfig, *, gone_block: int | None = None) -> dict:
+    """Write a resolution down; what the receipt says of it. ``gone_block``:
+    for a ``suspended`` batch, the finalized block no copy of its
+    announcement stood at (``checked_removal``)."""
     if state == BATCH_FINALIZED:
         if batch.get("kind") == KIND_BURN:
             reconciled, why = reconcile_burn(batch, inclusion, collector_coldkey=config.collector_coldkey,
@@ -1755,6 +2512,10 @@ def _settle(journal: Journal, batch: Mapping, state: str, inclusion: Inclusion |
             state = BATCH_MISMATCH
             detail = f"{detail}: landed, not as planned; a person must check where the stake went"
         journal.mark_paid(batch["batch_id"], inclusion, reconciled=reconciled, detail=detail)
+    elif state == BATCH_SUSPENDED:
+        journal.mark_suspended(batch["batch_id"], detail, inclusion, gone_block=gone_block)
+        # The receipt of the pass that suspends it says where its copies were read gone, as the journal now does.
+        batch = {**batch, "gone_block": int(gone_block)}
     elif state in (BATCH_FAILED, BATCH_BLOCKED, BATCH_EXPIRED, BATCH_WITHDRAWN):
         journal.mark_released(batch["batch_id"], state, detail, inclusion)
     elif state == BATCH_ANNOUNCED:
@@ -1776,8 +2537,12 @@ def _settle(journal: Journal, batch: Mapping, state: str, inclusion: Inclusion |
 def _announcement(batch: Mapping, announced_block: int | None = None) -> dict | None:
     """What a receipt says of a batch's announcement: the hash anyone can
     compare with the payer's announcements on the chain, where it landed, the
-    delay its proxy had then, and its other extrinsics. None for a batch paid
-    in one extrinsic."""
+    delay its proxy had then, and its other extrinsics. ``announced_block`` is
+    the block this journal's announcement landed in; ``consumed_blocks``, for
+    a batch settled on an execution read on the chain, the blocks of the
+    announcements of its call that execution consumed (an older copy's
+    included), and None for any other. None for a batch paid in one
+    extrinsic."""
     if batch.get("call_hash") is None:
         return None
     announced = batch.get("announced_block") if announced_block is None else announced_block
@@ -1785,7 +2550,7 @@ def _announcement(batch: Mapping, announced_block: int | None = None) -> dict | 
     return {"call_hash": batch["call_hash"], "delay": delay, "announced_block": announced,
             "executable_from_block": None if announced is None or delay is None else int(announced) + int(delay),
             "not_before": batch.get("not_before"), "withdraw": batch.get("withdraw"),
-            "gone_block": batch.get("gone_block"),
+            "gone_block": batch.get("gone_block"), "consumed_blocks": batch.get("consumed_blocks"),
             "extrinsics": [{"stage": e["stage"], "outcome": e["outcome"], "nonce": e["nonce"],
                             "extrinsic_hash": e["extrinsic_hash"], "block_number": e["block_number"],
                             "fee_tao_rao": e["fee_rao"], "detail": e["detail"]}
@@ -1886,12 +2651,13 @@ async def recover(journal: Journal, chain: PayoutChain, config: PayoutConfig, re
     pending = unreadable = 0
     for batch in journal.unresolved():
         state, inclusion, detail = await resolve_batch(batch, chain)
+        state, detail, gone = await checked_removal(batch, chain, config, state, inclusion, detail)
         if state in (BATCH_PENDING, BATCH_UNREADABLE):
             pending += state == BATCH_PENDING
             unreadable += state == BATCH_UNREADABLE
             receipt["recovered"].append(_batch_receipt(batch, state, None, detail))
             continue
-        entry = _settle(journal, batch, state, inclusion, detail, config)
+        entry = _settle(journal, batch, state, inclusion, detail, config, gone_block=gone)
         if not execute:
             entry["detail"] = f"(would settle) {entry['detail']}"
         receipt["recovered"].append(entry)
@@ -2050,8 +2816,9 @@ async def send_batch(journal: Journal, chain: PayoutChain, config: PayoutConfig,
     while True:
         batch = journal.batch(batch_id)
         state, inclusion, detail = await resolve_batch(batch, chain)
+        state, detail, gone = await checked_removal(batch, chain, config, state, inclusion, detail)
         if state not in (BATCH_PENDING, BATCH_UNREADABLE):
-            return _settle(journal, batch, state, inclusion, detail, config), True
+            return _settle(journal, batch, state, inclusion, detail, config, gone_block=gone), True
         if clock() >= deadline:
             return _batch_receipt(batch, state, None, f"not final after {wait_seconds:.0f} s ({detail}): the next "
                                                     "pass settles it"), False
@@ -2222,6 +2989,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         strays = [dict(a) for a in on_chain
                   if str(a.get("real")) == config.collector_coldkey and str(a.get("call_hash")).lower() not in known]
         receipt["stray_announcements"] = strays
+        receipt["foreign_copies"] = []
         if strays:
             _stop(receipt, f"the payer holds {len(strays)} announcement(s) on the collector's coldkey at block "
                            f"{head} that this journal does not hold as open "
@@ -2252,6 +3020,53 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                     journal.withdraw(batch["batch_id"], reason=reason)
                     batch = journal.batch(batch["batch_id"])
                 status, why, executable = ANNOUNCEMENT_WITHDRAW, f"its announcement is to be removed: {reason}", None
+            copies = [] if status == ANNOUNCEMENT_GONE else announcement_copies(
+                batch, on_chain, collector_coldkey=config.collector_coldkey)
+            foreign = copies_not_made(batch, copies)
+            kind = copy_kind(batch, copies)
+            own = announced_in(batch)
+            if kind == COPY_UNDETERMINED:
+                # The journal does not hold the block its own announcement was finalized in: no copy can be
+                # attached to it, and the age of one does not say whose it is. It is not executed, and this
+                # pass removes nothing by itself. Whatever then takes the copies off the chain, its
+                # obligations stay reserved until a person settles the batch. (A dry run marks its snapshot
+                # of the journal, never the file.)
+                reason = (f"undetermined: its call stands announced at finalized block {head} in block(s) "
+                          f"{', '.join(map(str, copies))}, and this journal does not hold the block its own "
+                          "announcement was finalized in. Which announcement is its own cannot be told: the age "
+                          "of a copy does not say")
+                journal.keep_reserved(batch["batch_id"], suspend=reason)
+                batch = journal.batch(batch["batch_id"])
+                if status != ANNOUNCEMENT_WITHDRAW:     # a removal a person asked for goes on
+                    status, why, executable = ANNOUNCEMENT_HELD, f"it is neither executed nor removed: {reason}", None
+            elif kind is not None:
+                # The chain holds an announcement of this call that this journal did not make. One execution
+                # would consume only the copies past their delay, and any other could be executed again: every
+                # copy is removed now, whatever its age, and the batch is not announced again by itself.
+                if kind == COPY_REPLACEMENT:
+                    reason = (f"a replacement that does not match: its call stands announced at finalized block "
+                              f"{head} in block(s) {', '.join(map(str, foreign))}, not in block "
+                              f"{own} where this journal announced it. The journal's "
+                              "announcement is gone, and another of the same call stands in its place, made "
+                              "with the payer's key outside this journal")
+                else:
+                    reason = (f"a duplicate: its call stands announced {len(copies)} time(s) at finalized block "
+                              f"{head}, in block(s) {', '.join(map(str, copies))}, and this journal announced it "
+                              f"once, in block {own}: block(s) "
+                              f"{', '.join(map(str, foreign))} hold an announcement made with the payer's key "
+                              "outside this journal")
+                # Said in the journal even when this pass sends nothing (a journal that does not know its
+                # nonce): whatever then takes the copies off the chain, the batch's obligations stay reserved.
+                # (A dry run marks its snapshot of the journal, never the file.)
+                journal.withdraw(batch["batch_id"], reason=reason, suspend=reason)
+                batch = journal.batch(batch["batch_id"])
+                status, why, executable = ANNOUNCEMENT_WITHDRAW, f"its announcement is to be removed: {reason}", None
+            if kind is not None:
+                receipt["foreign_copies"].append({
+                    "batch_id": batch["batch_id"], "call_hash": batch["call_hash"], "kind": kind,
+                    "announced_block": own, "standing_blocks": copies,
+                    # None: the journal cannot tell which of them it did not make.
+                    "not_made_blocks": None if kind == COPY_UNDETERMINED else foreign})
             receipt["announced"].append({
                 "batch_id": batch["batch_id"], "status": status, "detail": why, "payer": batch.get("payer"),
                 "announcement": {**_announcement(batch), "executable_from_block": executable},
@@ -2259,6 +3074,43 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 # Whether the public index shows its announcement listed in time; None: the index was not read.
                 "published": published,
                 "transfers": list(batch["transfers"])})
+    untold = [item for item in receipt.get("foreign_copies") or () if item["kind"] == COPY_UNDETERMINED]
+    told = [item for item in receipt.get("foreign_copies") or () if item["kind"] != COPY_UNDETERMINED]
+    if untold:
+        named = ", ".join(f"batch {item['batch_id']} (call {item['call_hash']}, standing in block(s) "
+                          f"{', '.join(map(str, item['standing_blocks']))})" for item in untold)
+        unattached = (f"{len(untold)} announced batch(es) stand on the chain and this journal does not hold the "
+                      f"block it announced them in: {named}. Which announcement is the journal's own cannot be "
+                      "told (the age of one does not say), so none is executed, and this pass removes none by "
+                      "itself. Their obligations stay reserved. A person reads the chain, has the announcement "
+                      "removed (reliquary ledger withdraw: the removal takes every copy off the chain), then "
+                      "settles the batch (reliquary ledger settle). Nothing is executed or announced this pass")
+        receipt["stopped"] = unattached if receipt["stopped"] is None else f"{receipt['stopped']}. Also: {unattached}"
+    if told:
+        named = ", ".join(f"batch {item['batch_id']} (call {item['call_hash']}, "
+                          + ("replaced by an announcement that does not match the journal's, in"
+                             if item["kind"] == COPY_REPLACEMENT else "announced again, in")
+                          + f" block(s) {', '.join(map(str, item['not_made_blocks']))})"
+                          for item in told)
+        copied = (f"{len(told)} announced batch(es) stand on the chain in a block this "
+                  f"journal did not announce them in: {named}. Made with the payer's key outside this journal; an "
+                  "execution consumes only the copies past their delay, and any account could execute another, "
+                  "again or in the journal's place. "
+                  + ("This pass sends nothing: the collector's coldkey rejects the announcement "
+                     "(Proxy.reject_announcement), which takes every copy off the chain" if blind else
+                     "Every copy is removed now (Proxy.remove_announcement removes them all), and the batch's "
+                     "obligations are not announced again until a person settles it (reliquary ledger settle). "
+                     "If the removal fails, the collector's coldkey rejects the announcement "
+                     "(Proxy.reject_announcement)")
+                  + ". Nothing is executed or announced this pass")
+        # Said whatever stopped the pass first: this one is an alert of its own.
+        receipt["stopped"] = copied if receipt["stopped"] is None else f"{receipt['stopped']}. Also: {copied}"
+    # Batches removed beside an announcement this journal did not make: said by every pass until a person
+    # settles each. They stop nothing.
+    receipt["suspended_batches"] = [] if mismatch is not None else [
+        {"batch_id": b["batch_id"], "call_hash": b.get("call_hash"), "transfers": len(b["transfers"]),
+         "rao": sum(int(t["amount_rao"]) for t in b["transfers"]), "why": b.get("suspend"),
+         "gone_block": b.get("gone_block")} for b in journal.suspended()]
     receipt["unpublished_announcements"] = (None if published_announcements is None else sorted(
         item["batch_id"] for item in receipt["announced"] if not item["published"]))
 
@@ -2385,10 +3237,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         """Nothing more is sent, and the receipt says why: after what already stopped the pass, if anything."""
         receipt["stopped"] = why if receipt["stopped"] is None else f"{receipt['stopped']}. Then: {why}"
 
-    async def next_nonce() -> tuple[int, int] | None:
-        """(the finalized head, the signing account's nonce there), or None, the pass stopped: the nonce is
-        not the one the journal expects."""
-        tip = await chain.finalized_block()
+    async def next_nonce(at: int | None = None) -> tuple[int, int] | None:
+        """(the finalized head, or block ``at``, the signing account's nonce there), or None, the pass stopped:
+        the nonce is not the one the journal expects."""
+        tip = await chain.finalized_block() if at is None else int(at)
         nonce = await chain.payer_nonce(tip)
         if nonce == expected:
             return tip, nonce
@@ -2476,6 +3328,30 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 journal.withdraw(batch["batch_id"], reason="the call this runtime composes for its transfers is "
                                  "not the one announced (the runtime changed since)")
                 withdraw = True
+        if not withdraw:
+            # Nothing the journal and the head's storage show says whether the collector paid this batch's
+            # destinations otherwise since it was announced: the scan of every block since does.
+            from reliquary.ledger.payout_scan import DEFER, HOLD, SUSPEND, gate
+
+            scanned, head = await gate(journal, chain, config, batch, tip)
+            if scanned is not None:
+                kind, why = scanned
+                item.update({"scan": kind, "detail": why})
+                if kind in (DEFER, HOLD):
+                    # Not executed this pass: the batch stays announced and its obligations reserved.
+                    continue
+                if kind != SUSPEND:
+                    halt(why)
+                    break
+                journal.withdraw(batch["batch_id"], reason=why, suspend=why)
+                withdraw = True
+            if head != tip:
+                # The scan covers the blocks up to a finalized head past the one this pass read: the extrinsic
+                # is signed there, its era's block, with the signing account's nonce read there.
+                where = await next_nonce(head)
+                if where is None:
+                    break
+                tip, nonce = where
         if withdraw:
             signed = await signer.sign_withdrawal(batch["call_hash"], nonce=nonce, era_block=tip,
                                                   era_period=config.era_period)
@@ -2773,6 +3649,7 @@ def write_receipt(receipt: Mapping, directory: str | Path, *, prefix: str = "pay
 
 __all__ = [
     "ANNOUNCEMENT_GONE",
+    "ANNOUNCEMENT_HELD",
     "ANNOUNCEMENT_READY",
     "ANNOUNCEMENT_WAITING",
     "ANNOUNCEMENT_WITHDRAW",
@@ -2789,6 +3666,7 @@ __all__ = [
     "BATCH_PREPARED",
     "BATCH_REFUSED",
     "BATCH_SUBMITTED",
+    "BATCH_SUSPENDED",
     "BATCH_UNKNOWN",
     "BATCH_UNREADABLE",
     "BATCH_UNSENT",
@@ -2799,6 +3677,7 @@ __all__ = [
     "CALL_REJECT",
     "CALL_REMOVE",
     "DELAYED_FROM_FRACTION",
+    "ChainRateLimited",
     "ChainReadError",
     "Inclusion",
     "Journal",
@@ -2814,6 +3693,7 @@ __all__ = [
     "PAYER_DELAY_BLOCKS",
     "PUBLICATION_GRACE_BLOCKS",
     "PAYER_PROXY_TYPE",
+    "SCAN_BLOCKS",
     "PAYOUT_RECEIPT_SCHEMA",
     "PoolRejected",
     "PayoutChain",

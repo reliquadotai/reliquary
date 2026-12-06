@@ -64,9 +64,9 @@ from dataclasses import dataclass, field
 
 from reliquary.ledger.payout import (
     BATCH_ANNOUNCED, BATCH_ANNOUNCING, BATCH_BLOCKED, BATCH_EXPIRED, BATCH_FAILED, BATCH_FINALIZED, BATCH_FOREIGN,
-    BATCH_MISMATCH, BATCH_PENDING, BATCH_PREPARED, BATCH_REFUSED, BATCH_SUBMITTED, BATCH_UNKNOWN, BATCH_UNREADABLE,
-    BATCH_UNSENT, BATCH_VOID, BATCH_WITHDRAWING, BATCH_WITHDRAWN, PAID, PAYER_DELAY_BLOCKS, PAYER_PROXY_TYPE,
-    STAGE_ANNOUNCE)
+    BATCH_MISMATCH, BATCH_PENDING, BATCH_PREPARED, BATCH_REFUSED, BATCH_SUBMITTED, BATCH_SUSPENDED, BATCH_UNKNOWN,
+    BATCH_UNREADABLE, BATCH_UNSENT, BATCH_VOID, BATCH_WITHDRAWING, BATCH_WITHDRAWN, PAID, PAYER_DELAY_BLOCKS,
+    PAYER_PROXY_TYPE, STAGE_ANNOUNCE)
 from reliquary.ledger.plan_check import (
     LATE_SECONDS, Plan, check_batch, late, named_obligations, redact)
 from reliquary.ledger.receipts import (
@@ -188,15 +188,16 @@ def _names(batch: Mapping) -> set[str]:
 # found standing (``announced``).
 RECEIPT_SECTIONS = ("unreported", "recovered", "batches", "announced")
 # States a batch with an announcement reaches only once that announcement landed (``payout``): standing, being
-# executed or removed, executed (paid or reverted), removed, or kept after an execution refused or never sent.
-LANDED_STATES = (BATCH_ANNOUNCED, BATCH_SUBMITTED, BATCH_WITHDRAWING, BATCH_WITHDRAWN, BATCH_FAILED, BATCH_REFUSED,
-                 BATCH_UNSENT, *PAID)
+# executed or removed, executed (paid or reverted), removed (beside a copy the journal did not make included:
+# ``suspended``), or kept after an execution refused or never sent.
+LANDED_STATES = (BATCH_ANNOUNCED, BATCH_SUBMITTED, BATCH_WITHDRAWING, BATCH_WITHDRAWN, BATCH_SUSPENDED, BATCH_FAILED,
+                 BATCH_REFUSED, BATCH_UNSENT, *PAID)
 # Every state a pass writes of a batch it lists (``payout``): stored in its journal, or a resolution its receipt
 # shows. The entries of ``announced`` carry a status instead.
 BATCH_STATES = frozenset({
     BATCH_PREPARED, BATCH_SUBMITTED, BATCH_ANNOUNCING, BATCH_ANNOUNCED, BATCH_WITHDRAWING, BATCH_WITHDRAWN,
     BATCH_FINALIZED, BATCH_FAILED, BATCH_EXPIRED, BATCH_BLOCKED, BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_MISMATCH,
-    BATCH_VOID, BATCH_PENDING, BATCH_UNREADABLE, BATCH_REFUSED, BATCH_UNSENT})
+    BATCH_VOID, BATCH_PENDING, BATCH_UNREADABLE, BATCH_REFUSED, BATCH_UNSENT, BATCH_SUSPENDED})
 
 
 def published_entries(receipts: Mapping[str, Mapping]) -> dict[str, list[dict]]:
@@ -255,7 +256,8 @@ def _entry_problem(entry, section: str, head: int) -> str | None:
     but in ``announced``, a state a pass writes. Its transfers are a list
     of objects, each with a coldkey, a positive whole amount and a list of obligation ids; an announcement it claims
     (any in ``announced``) has its call hash and, once it says it landed, its block: a whole number from 1 to the
-    finalized ``head``. An attempt whose announcement did not land names no block, and none is wanted."""
+    finalized ``head``, and the blocks of the announcements its execution consumed, if it names them, are a list of
+    such numbers. An attempt whose announcement did not land names no block, and none is wanted."""
     if not isinstance(entry, Mapping):
         return f"it is a {type(entry).__name__}, not an object"
     batch_id, state = entry.get("batch_id"), entry.get("state")
@@ -293,6 +295,11 @@ def _entry_problem(entry, section: str, head: int) -> str | None:
     if not isinstance(block, int) or isinstance(block, bool) or not 0 < block <= head:
         return (f"its announcement's block is {block!r}, not a whole number from 1 to the finalized head "
                 f"{head}")
+    consumed = announcement.get("consumed_blocks")
+    if consumed is not None and (not isinstance(consumed, list) or not consumed
+                                 or not all(_whole(b, least=1) and b <= head for b in consumed)):
+        return (f"its announcement's consumed blocks are {consumed!r}, not a list of one whole number or more from "
+                f"1 to the finalized head {head}")
     return None
 
 

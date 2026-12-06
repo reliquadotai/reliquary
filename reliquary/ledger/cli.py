@@ -23,6 +23,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import time
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
@@ -49,9 +50,30 @@ APPROVED_TERMS = {"lag_days": 2, "pay_at": "12:00", "hold_hours": 0.0, "announce
 # What a pass exits with besides 0 (nothing to look at) and an error's 1: it stopped and a person must read
 # its receipt; another pass holds the journal, and this one did nothing.
 EXIT_STOPPED, EXIT_BUSY = 3, 4
+# verify-receipts: nothing contradicts the receipts, and a block they name could not be read.
+EXIT_INCOMPLETE = 5
 # The credentials an unattended pass publishes its receipts with: ones that can write the public payouts
 # prefix and nothing else, read from variables of their own so that nothing else in the pass uses them.
 PUBLISH_KEY_VARIABLES = ("RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID", "RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY")
+# Their session token, when they are temporary credentials (issued for a time, for that prefix alone). Unset or
+# empty: none. The token of the bucket's reading credentials (R2_SESSION_TOKEN) is never taken in its place.
+PUBLISH_TOKEN_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN"
+# The storage account they publish in, when it is not the one the archives are read in (R2_ACCOUNT_ID): an R2
+# account id, 32 hexadecimal characters. Unset or empty: R2_ACCOUNT_ID's, as before. It is never said: an error
+# whose text names it is said without it (``plan_check.redact``).
+PUBLISH_ACCOUNT_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID"
+# The bucket they publish to, when --bucket does not name it: the default of pay-auto's --bucket before
+# R2_BUCKET_ID (the archives'). With a publishing account of their own, --bucket or this variable must name it.
+PUBLISH_BUCKET_VARIABLE = "RELIQUARY_PAYOUT_PUBLISH_BUCKET"
+# What the bucket answers when it refuses the credentials a request was signed with: a session token that
+# expired or does not read, a key it does not know, a signature that does not match, a scope that does not
+# cover the request. Any 401 or 403 is one too, whatever its code.
+CREDENTIALS_REFUSED = frozenset({"AccessDenied", "ExpiredToken", "InvalidAccessKeyId", "InvalidToken",
+                                 "SignatureDoesNotMatch", "TokenRefreshRequired", "Unauthorized"})
+# The receipts the unattended pass publishes, by their folder in the bucket: its publishing credentials hold
+# the index and that folder. A burn's receipt is published by a person, with credentials that hold its own.
+PASS_PUBLISHES = ("transfers",)
+READ_KEY_VARIABLES = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_SESSION_TOKEN")
 
 
 @contextlib.contextmanager
@@ -572,11 +594,14 @@ def pay_auto_command(
     wait_seconds: float = typer.Option(600.0, "--wait-seconds", help="how long to wait for a batch to be final"),
     publish: bool = typer.Option(True, "--publish/--no-publish",
                                  help="publish the receipts before and after the pass, with the credentials in "
-                                      f"{PUBLISH_KEY_VARIABLES[0]} and {PUBLISH_KEY_VARIABLES[1]}. With "
+                                      f"{PUBLISH_KEY_VARIABLES[0]} and {PUBLISH_KEY_VARIABLES[1]} (and their "
+                                      f"session token in {PUBLISH_TOKEN_VARIABLE} when they are temporary). With "
                                       "--no-publish, reliquary ledger publish --execute runs after each pass: "
                                       "a pass stops while an earlier paid batch is not published"),
     bucket: str = typer.Option(None, "--bucket", help="the bucket receipts are published to, and where the pass "
-                                                      "reads the published index (default: R2_BUCKET_ID)"),
+                                                      f"reads the published index (default: {PUBLISH_BUCKET_VARIABLE}, "
+                                                      "else R2_BUCKET_ID; with "
+                                                      f"{PUBLISH_ACCOUNT_VARIABLE}, one of the two must name it)"),
 ) -> None:
     """The daily pass with no person: what a timer runs.
 
@@ -595,6 +620,21 @@ def pay_auto_command(
     published while it stands: the pass removes its announcement, and its obligations are announced again
     once the removal is final.
 
+    The identity it reads the bucket with is the environment's, whole: a key without its secret, or a session
+    token without both, is refused before the pass does anything.
+
+    The publishing credentials are sent to the storage account RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID names when it
+    is set (the receipts' bucket in another account than the archives'), and to R2_ACCOUNT_ID's otherwise. The
+    registry and the archives are always read in R2_ACCOUNT_ID's. The bucket it publishes to is --bucket, else
+    RELIQUARY_PAYOUT_PUBLISH_BUCKET, else R2_BUCKET_ID; with a publishing account set, --bucket or that variable
+    must name it, and the pass is refused before it asks anything when neither does.
+
+    A pass that publishes first reads the public index with its publishing credentials, in the bucket it
+    publishes to, also when no receipt waits. Credentials the bucket refuses there (a session token that
+    expired), or an index that does not read as one, end the pass before it sends anything; credentials
+    refused later end it once it has published what it could. No other credentials are tried. It publishes
+    the transfers' receipts only: a burn's receipt is left to the credentials that hold its folder.
+
     One pass runs at a time on a journal. Exit status: 0, nothing to look at; 3, the pass stopped and a
     person must read its receipt; 4, another pass was running and this one did nothing; 1, an error."""
     from reliquary.ledger.obligations import RAO_PER_ALPHA, PayTerms, pass_day
@@ -610,6 +650,8 @@ def pay_auto_command(
         if value is not None and (not math.isfinite(value) or value < 0):
             raise typer.BadParameter(f"{name} must be a finite alpha amount >= 0")
     credentials = _publish_credentials() if publish else None
+    bucket = _publish_bucket(bucket, credentials)
+    _reading_identity()
     journal_path, receipts_dir = journal.expanduser(), receipts.expanduser()
     terms = PayTerms(lag_days=APPROVED_TERMS["lag_days"], pay_at_seconds=_parse_clock(APPROVED_TERMS["pay_at"]),
                      hold_seconds=APPROVED_TERMS["hold_hours"] * 3600)
@@ -617,11 +659,15 @@ def pay_auto_command(
     with single_pass(journal_path) as held:
         if held is None:
             raise _busy(journal_path)
-        # First what an earlier pass wrote and did not publish (it died in between): a pass stops while a
-        # paid batch is not in the public index.
+        # First the publishing identity: a pass that could not publish what it announces sends nothing. Then
+        # what an earlier pass wrote and did not publish (it died in between): a pass stops while a paid batch
+        # is not in the public index.
         if publish:
-            summary["published"], _ = _publish_receipts(receipts_dir, bucket, credentials, network=network)
+            _publishing_answers(bucket, credentials)
+            summary["published"], _ = _publish_receipts(receipts_dir, bucket, credentials, network=network,
+                                                        say_left=True)
         now = time.time()
+        refused = None
         try:
             receipt, path = asyncio.run(collect_payout(
                 now=now, pay_day=pass_day(now, terms), terms=terms, archives="r2", prices="registry", api=None,
@@ -635,6 +681,11 @@ def pay_auto_command(
                 signing_service=True, auto_confirm_rao=math.floor(max_announce * RAO_PER_ALPHA),
                 # The index is read where it is written, with the key that writes it.
                 bucket=bucket, publish_with=credentials, journal=held))
+        except Exception as exc:
+            refused = credentials_refused(exc)
+            if refused is None:
+                _raise_unnamed(exc)
+                raise
         finally:
             # Whatever the pass wrote, also a receipt marked incomplete by an error, is published now. What is
             # held then lists an announcement that still stands and was not published in time.
@@ -642,6 +693,16 @@ def pay_auto_command(
                 written, summary["held_receipts"] = _publish_receipts(receipts_dir, bucket, credentials,
                                                                       network=network)
                 summary["published"] += written
+    if refused is not None:
+        # The pass reads the registry and the archives with the bucket's reading credentials, and the index
+        # with the publishing ones: the operation says which request was refused.
+        typer.echo(f"pay-auto: the bucket refused the credentials a request of the pass was signed with ({refused}). "
+                   f"The registry and the archives are read with {', '.join(READ_KEY_VARIABLES)}; the index with "
+                   f"{', '.join((*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE))}{_publish_account_said()}. "
+                   "Temporary credentials "
+                   "expire: issue new ones, of the same scope, and run the pass again. No other credentials "
+                   "were tried", err=True)
+        raise typer.Exit(code=1)
     typer.echo(render_payout(receipt))
     typer.echo(f"receipt: {path}")
     batches = receipt.get("batches") or []
@@ -660,6 +721,9 @@ def pay_auto_command(
         # Batches another account executed, which this pass settled from the chain.
         "executed_elsewhere": sorted(str(b.get("batch_id")) for b in receipt.get("recovered") or []
                                      if b.get("executed_by")),
+        # Batches removed beside an announcement the journal did not make: each holds its obligations until
+        # a person settles it.
+        "suspended_batches": sorted(str(b.get("batch_id")) for b in receipt.get("suspended_batches") or []),
         "receipt": str(path)})
     # One line a log reader can parse, last.
     typer.echo("pay-auto " + json.dumps(summary, sort_keys=True))
@@ -667,23 +731,168 @@ def pay_auto_command(
         raise typer.Exit(code=EXIT_STOPPED)
 
 
+def credentials_refused(exc: BaseException) -> str | None:
+    """What the bucket answered, when ``exc`` is its refusal of the credentials a request was signed with
+    (``CREDENTIALS_REFUSED``, or any 401 or 403): the error's code and the operation. None for anything else.
+    The answer's message is left out: it can name the storage account. The code is the bucket's text too, and is
+    said as ``plan_check.redact`` says it."""
+    from botocore.exceptions import ClientError
+
+    from reliquary.ledger.plan_check import redact
+
+    if not isinstance(exc, ClientError):
+        return None
+    code = str((exc.response.get("Error") or {}).get("Code") or "")
+    status = (exc.response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    if code not in CREDENTIALS_REFUSED and status not in (401, 403):
+        return None
+    return redact(f"{code or 'no code'}, HTTP {status}, on {exc.operation_name}")
+
+
 def _publish_credentials() -> dict:
+    """The publishing identity, from variables of its own: a key, its secret and, for temporary
+    credentials, their session token. Never the bucket's reading credentials, nor their token."""
     values = [os.environ.get(name, "").strip() for name in PUBLISH_KEY_VARIABLES]
     if not all(values):
         raise typer.BadParameter(f"pay-auto publishes its receipts with credentials of their own: set "
-                                 f"{PUBLISH_KEY_VARIABLES[0]} and {PUBLISH_KEY_VARIABLES[1]} (write access to the "
-                                 "public payouts prefix, and nothing else), or pass --no-publish")
-    return {"access_key_id": values[0], "secret_access_key": values[1]}
+                                 f"{PUBLISH_KEY_VARIABLES[0]} and {PUBLISH_KEY_VARIABLES[1]} (read and write access "
+                                 "to the public index and to the transfers' receipts, and nothing else; "
+                                 f"{PUBLISH_TOKEN_VARIABLE} too when they are temporary credentials), or pass "
+                                 "--no-publish")
+    token = os.environ.get(PUBLISH_TOKEN_VARIABLE, "").strip()
+    account = os.environ.get(PUBLISH_ACCOUNT_VARIABLE, "").strip()
+    if account and not re.fullmatch(r"[0-9a-fA-F]{32}", account):
+        raise typer.BadParameter(f"{PUBLISH_ACCOUNT_VARIABLE} names the storage account the receipts are published "
+                                 "to: an R2 account id, 32 hexadecimal characters, or unset for R2_ACCOUNT_ID's")
+    if account and os.environ.get("R2_ENDPOINT_URL", "").strip():
+        # The client's endpoint would replace the account's, and the receipts would go to another account.
+        raise typer.BadParameter(f"R2_ENDPOINT_URL names one endpoint for every request, and {PUBLISH_ACCOUNT_VARIABLE} "
+                                 "another account for the receipts: unset R2_ENDPOINT_URL, or "
+                                 f"{PUBLISH_ACCOUNT_VARIABLE} to publish where R2_ENDPOINT_URL points")
+    return {"access_key_id": values[0], "secret_access_key": values[1],
+            **({"session_token": token} if token else {}), **({"account_id": account} if account else {})}
 
 
-def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, network: str) -> tuple[int, list]:
-    """Publish every receipt of ``receipts`` not yet in the bucket, the chain read first for each that shows
-    an announced call, and again once it and its line are public; returns (how many were written, the file
-    names held)."""
+def _publish_bucket(given: str | None, credentials: Mapping | None) -> str | None:
+    """The bucket the pass publishes to and reads the published index in: ``--bucket``, else
+    ``PUBLISH_BUCKET_VARIABLE``; None when neither names one (R2_BUCKET_ID's, as before). Publishing in an account
+    of its own (``PUBLISH_ACCOUNT_VARIABLE``), one of them must name it: R2_BUCKET_ID names the archives' bucket,
+    in R2_ACCOUNT_ID's account, and is never taken for it. Said before anything is asked, by the variables'
+    names, never their values."""
+    named = (given or "").strip() or os.environ.get(PUBLISH_BUCKET_VARIABLE, "").strip()
+    if named:
+        return named
+    if credentials is not None and credentials.get("account_id"):
+        raise typer.BadParameter(f"{PUBLISH_ACCOUNT_VARIABLE} sends the publishing credentials to a storage account "
+                                 "of their own: name the receipts' bucket there, with --bucket or "
+                                 f"{PUBLISH_BUCKET_VARIABLE}. R2_BUCKET_ID names the archives' bucket, in "
+                                 "R2_ACCOUNT_ID's account, and is not taken for it")
+    return None
+
+
+def _publish_account_said() -> str:
+    """Where the publishing credentials were sent, by the variable that names it: never the account itself."""
+    if os.environ.get(PUBLISH_ACCOUNT_VARIABLE, "").strip():
+        return f", in the storage account {PUBLISH_ACCOUNT_VARIABLE} names"
+    return ""
+
+
+def _raise_unnamed(exc: BaseException) -> None:
+    """Raise ``exc`` again without what its text says of the bucket: when it names a storage account (either:
+    an endpoint's address names its account), the bucket's endpoint or R2_ENDPOINT_URL's address, and always
+    for an index that does not read as one (``NotAnIndex``: its text quotes what the index holds). Its type and
+    its text, masked as ``plan_check.redact`` masks what the watch publishes, and not the error it was raised
+    from. Nothing otherwise: the caller raises ``exc`` as it is."""
+    from reliquary.ledger.plan_check import names_storage, redact
+    from reliquary.ledger.receipts import NotAnIndex
+
+    text = str(exc)
+    if not isinstance(exc, NotAnIndex) and not names_storage(text):
+        return
+    raise MaskedError(f"{type(exc).__name__}: {redact(text)}") from None
+
+
+class MaskedError(RuntimeError):
+    """An error raised again without what its text said of the bucket (``_raise_unnamed``)."""
+
+
+def _reading_identity() -> None:
+    """The identity the pass reads the registry and the archives with is the environment's. A part of one (a
+    token without its key and its secret, a key without its secret) is said here, before the pass holds its
+    journal: no client is built with it."""
+    from reliquary.infrastructure.storage import r2_identity
+
+    try:
+        r2_identity()
+    except ValueError as exc:
+        raise typer.BadParameter(f"pay-auto reads the registry and the archives with "
+                                 f"{', '.join(READ_KEY_VARIABLES)}: {exc}") from exc
+
+
+def _publishing_refused(exc: BaseException) -> typer.Exit | None:
+    """The exit of a pass whose publishing credentials the bucket refused, said on the way; None when ``exc``
+    is anything else, which its caller raises again."""
+    refused = credentials_refused(exc)
+    if refused is None:
+        return None
+    typer.echo(f"pay-auto: the bucket refused the publishing credentials ({refused}): "
+               f"{', '.join((*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE))}."
+               + (f" They were sent to the storage account {PUBLISH_ACCOUNT_VARIABLE} names." if _publish_account_said()
+                  else "")
+               + " Temporary credentials expire: "
+               "issue new ones, for the public index and the transfers' receipts alone, and run the pass again. "
+               "No other credentials were tried, the bucket's reading ones included", err=True)
+    return typer.Exit(code=1)
+
+
+def _publishing_answers(bucket: str | None, credentials: dict) -> None:
+    """Before a pass publishes or asks for a signature, the public index is read in the bucket it publishes
+    to, with the publishing credentials, and must read as an index (``receipts.sound_index``), also when
+    there is no local receipt to publish. A pass the bucket would refuse to publish for (temporary
+    credentials that expired) announces and executes nothing; nor does one whose index cannot be read for
+    another reason, or does not read as one. A read does not show that a write is allowed: credentials
+    that may only read are refused at the first receipt."""
+    from reliquary.ledger.plan_check import redact
+    from reliquary.ledger.receipts import INDEX_KEY, NotAnIndex, read_index
+
+    try:
+        asyncio.run(read_index(bucket=bucket, **credentials))
+    except NotAnIndex as exc:
+        # What the index holds is said as the watch says it: no storage account, URL or endpoint.
+        typer.echo(f"pay-auto: {INDEX_KEY} in the bucket the pass publishes to does not read as the index of "
+                   f"published receipts: {redact(exc.problem)}. Nothing was announced, executed or published. A "
+                   "person reads that object before the pass runs again", err=True)
+        raise typer.Exit(code=1) from None
+    except Exception as exc:
+        stop = _publishing_refused(exc)
+        if stop is None:
+            _raise_unnamed(exc)
+            raise
+        raise stop from exc
+
+
+def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, network: str,
+                      say_left: bool = False) -> tuple[int, list]:
+    """Publish every transfers' receipt of ``receipts`` not yet in the bucket, the chain read first for each
+    that shows an announced call, and again once it and its line are public; returns (how many were written,
+    the file names held). A receipt of another kind (a burn's) is left, with no request to the bucket: the
+    pass's credentials do not hold its folder. ``say_left``: name each one left."""
     from reliquary.ledger.receipts import publish
 
-    results = asyncio.run(publish(sorted(receipts.glob("*.json")), execute=True, bucket=bucket,
-                                  view=_standing_view(network), **credentials))
+    try:
+        results = asyncio.run(publish(sorted(receipts.glob("*.json")), execute=True, bucket=bucket,
+                                      view=_standing_view(network), kinds=PASS_PUBLISHES, **credentials))
+    except Exception as exc:
+        stop = _publishing_refused(exc)
+        if stop is None:
+            _raise_unnamed(exc)
+            raise
+        raise stop from exc
+    for result in results if say_left else ():
+        if result["action"] == "left":
+            typer.echo(f"pay-auto: {Path(result['path']).name} is a receipt under {result['kind']}/, which the pass "
+                       "does not publish: publish it with `reliquary ledger publish --execute` and credentials "
+                       "that hold that folder", err=True)
     return (sum(1 for result in results if result["action"] == "written"),
             sorted(Path(result["path"]).name for result in results if result["action"] == "held"))
 
@@ -1327,32 +1536,74 @@ def journal_init_command(
                                                                        "journal"),
     network: str = typer.Option("archive", "--network"),
     netuid: int = typer.Option(81, "--netuid"),
+    bucket: str = typer.Option(None, "--bucket", help="the bucket the pass publishes its receipts to, as the pass "
+                                                      "names it: the published index is read there (default: "
+                                                      "R2_BUCKET_ID)"),
 ) -> None:
     """Start the payer's journal at the signing account's nonce on chain, re-align it (--resync), or hand it
     over to another signing account (--change-payer).
 
     Refused while the bucket's published receipts, or the local ones, list a paid batch the journal does not
-    hold: that journal is not the one that paid it (restore the one that did). It reads the chain and the
-    bucket, and writes only the journal."""
+    hold: that journal is not the one that paid it (restore the one that did). The published index is read
+    where the pass reads it: in --bucket, with the publishing identity when its variables are set (the
+    environment's identity when none is). It reads the chain and the bucket, and writes only the journal."""
     if resync and change_payer:
         raise typer.BadParameter("--resync keeps the signing account, --change-payer replaces it: one at a time")
     if payer is not None and payer in (collector_coldkey, collector_hotkey):
         raise typer.BadParameter("--payer is an account other than the collector's: leave it out when the "
                                  "collector's coldkey signs")
+    index_with = _index_identity("journal-init")
     result = asyncio.run(collect_journal_init(
         collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey, reason=reason, resync=resync,
         journal_path=journal.expanduser(), receipts=receipts.expanduser(), network=network, netuid=netuid,
-        payer=payer, change_payer=change_payer))
+        payer=payer, change_payer=change_payer, bucket=bucket, index_with=index_with))
     typer.echo(result)
+
+
+def _index_identity(command: str) -> dict:
+    """The identity a command run beside the pass reads the published index with, the one the pass reads it
+    with: the publishing identity (``PUBLISH_KEY_VARIABLES``, and its token) when one of its variables is set;
+    the environment's (``READ_KEY_VARIABLES``) when none is. A part of the publishing identity is refused: the
+    environment's does not stand in for it."""
+    names = (*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE)
+    if not any(os.environ.get(name, "").strip() for name in names):
+        return {}
+    if not all(os.environ.get(name, "").strip() for name in PUBLISH_KEY_VARIABLES):
+        raise typer.BadParameter(f"{command} reads the published index with the publishing identity once one of "
+                                 f"{', '.join(names)} is set: set {PUBLISH_KEY_VARIABLES[0]} and "
+                                 f"{PUBLISH_KEY_VARIABLES[1]} ({PUBLISH_TOKEN_VARIABLE} too for temporary "
+                                 "credentials), or none of them to read with the environment's identity")
+    return _publish_credentials()
 
 
 async def collect_journal_init(*, collector_coldkey: str, collector_hotkey: str, reason: str, resync: bool,
                                journal_path: Path, receipts: Path, network: str, netuid: int,
-                               published=None, payer: str | None = None, change_payer: bool = False) -> str:
+                               published=None, payer: str | None = None, change_payer: bool = False,
+                               bucket: str | None = None, index_with: Mapping | None = None) -> str:
+    """``bucket`` and ``index_with``: where the published index is read, and with what identity (none: the
+    environment's), as the pass reads it."""
     from reliquary.ledger.payout import Journal, PayoutError
-    from reliquary.ledger.receipts import local_paid_hashes, published_batches
+    from reliquary.ledger.receipts import NotAnIndex, local_paid_hashes, published_batches
 
-    paid = set(await published_batches()) if published is None else set(published)
+    try:
+        paid = (set(await published_batches(bucket=bucket, **(index_with or {}))) if published is None
+                else set(published))
+    except NotAnIndex as exc:
+        from reliquary.ledger.plan_check import redact
+
+        raise typer.BadParameter(f"{redact(str(exc))}. The paid batches it lists are not known, so {journal_path} is "
+                                 "not checked against them and is left as it is. A person reads that object "
+                                 "first") from None
+    except Exception as exc:
+        refused = credentials_refused(exc)
+        if refused is None:
+            _raise_unnamed(exc)
+            raise
+        variables = (*PUBLISH_KEY_VARIABLES, PUBLISH_TOKEN_VARIABLE) if index_with else READ_KEY_VARIABLES
+        raise typer.BadParameter(f"the bucket refused the credentials the published index was read with "
+                                 f"({refused}): {', '.join(variables)}. The paid batches it lists are not known, so "
+                                 f"{journal_path} is not checked against them and is left as it is. No other "
+                                 "credentials were tried") from exc
     paid |= local_paid_hashes(receipts)
     subtensor = await _subtensor(network)
     try:
@@ -1393,6 +1644,105 @@ async def collect_journal_init(*, collector_coldkey: str, collector_hotkey: str,
         journal.close()
 
 
+@ledger_app.command("scan")
+def scan_command(
+    collector_hotkey: str = typer.Option(None, "--collector-hotkey", help="the collector's hotkey (SS58), as the "
+                                         "pass names it: needed to read the chain"),
+    journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal", help="the payer's one journal (SQLite)"),
+    network: str = typer.Option("archive", "--network", help="the chain endpoint (an archive node: the first runs "
+                                                             "read blocks as old as the oldest open batch)"),
+    max_blocks: int = typer.Option(None, "--max-blocks", help="the most blocks this run reads (default: 1200)"),
+    reconcile: str = typer.Option(None, "--reconcile", help="BLOCK:EVENT, a finding a pass named (its block's "
+                                  "number or hash, and the event's index in it), explained by --evidence. "
+                                  "Reads nothing on the chain"),
+    evidence: str = typer.Option(None, "--evidence", help="with --reconcile: what explains the finding"),
+) -> None:
+    """Read the finalized blocks the scan of the collector does not hold yet, under the journal's lock.
+
+    A pass signs an execution only once the scan covers every block from the first of the batch's episode (its
+    announcement's, or that of an older copy of its call standing before it) to the head it signs at, linked
+    block by block by hash, and finds there no other execution of the batch's call, no unexplained transfer to
+    its destinations, and no change of the collector's coldkey. A pass brings the scan the last blocks itself
+    (at most 600); this command, run by its timer every 15 minutes, reads the rest,
+    at most --max-blocks per run: back to the oldest open batch, then forward to the finalized head.
+
+    Exits 4 when a pass holds the journal (nothing read), 3 when the kept blocks no longer link to the chain
+    the node reads (a person looks), 1 on a read that failed (the next run reads again)."""
+    from reliquary.ledger.payout import PayoutError
+    from reliquary.ledger.payout_scan import SCAN_RUN_BLOCKS, ScanBroken
+
+    if reconcile is not None:
+        block, _, index = reconcile.rpartition(":")
+        if not block or not index.isdigit():
+            raise typer.BadParameter("--reconcile is BLOCK:EVENT: the block's number or hash, the event's index")
+        if not evidence or not evidence.strip():
+            raise typer.BadParameter("--reconcile needs --evidence: what explains the finding")
+        with single_pass(journal.expanduser()) as held:
+            if held is None:
+                raise _busy(journal)
+            try:
+                done = _reconcile(held, int(block) if block.isdigit() else block, int(index), evidence)
+            except PayoutError as exc:
+                raise typer.BadParameter(str(exc)) from exc
+        typer.echo(f"block {done['block_hash']}, event {done['event_index']}: reconciled ({done['reconciled']}). It "
+                   "no longer holds a batch")
+        return
+    if not collector_hotkey:
+        raise typer.BadParameter("name the collector's hotkey (--collector-hotkey): the chain is read for it")
+    most = SCAN_RUN_BLOCKS if max_blocks is None else max_blocks
+    if most < 1:
+        raise typer.BadParameter("--max-blocks is a number of blocks, at least 1")
+    with single_pass(journal.expanduser()) as held:
+        if held is None:
+            raise _busy(journal)
+        try:
+            done = asyncio.run(collect_scan(held, collector_hotkey=collector_hotkey, network=network,
+                                            max_blocks=most))
+        except ScanBroken as exc:
+            typer.echo(f"the scan stopped: {exc}")
+            raise typer.Exit(code=EXIT_STOPPED) from exc
+        except PayoutError as exc:
+            typer.echo(f"the scan read nothing more: {exc}. The next run reads again")
+            raise typer.Exit(code=1) from exc
+    typer.echo(f"the scan holds blocks {done['start_block']} to {done['cursor_block']} ({done['read_back']} read "
+               f"back, {done['read_forward']} read forward); the finalized head is {done['head']}"
+               + ("" if done["caught_up"] else ". The next run goes on"))
+
+
+def _reconcile(handle, block, index: int, evidence: str) -> dict:
+    from reliquary.ledger.payout import PayoutConfig, PayoutError
+    from reliquary.ledger.payout_scan import reconcile
+
+    meta = handle.meta()
+    if "collector_coldkey" not in meta:
+        raise PayoutError("this journal is not initialised")
+    # The scan is the collector's: the hotkey is not read.
+    config = PayoutConfig(netuid=int(meta["netuid"]), collector_coldkey=meta["collector_coldkey"],
+                          collector_hotkey=meta["collector_coldkey"], payer=handle.payer())
+    return reconcile(handle, config, block, index, evidence=evidence)
+
+
+async def collect_scan(handle, *, collector_hotkey: str, network: str, max_blocks: int) -> dict:
+    """One run of the scan of the journal's collector, on the journal the command holds."""
+    from reliquary.ledger.payout import PayoutConfig, PayoutError
+    from reliquary.ledger.payout_scan import scan
+
+    meta = handle.meta()
+    if "collector_coldkey" not in meta:
+        raise PayoutError("this journal is not initialised")
+    config = PayoutConfig(netuid=int(meta["netuid"]), collector_coldkey=meta["collector_coldkey"],
+                          collector_hotkey=collector_hotkey, payer=handle.payer())
+    subtensor = await _subtensor(network)
+    try:
+        chain = _payout_chain(subtensor, netuid=config.netuid, collector_coldkey=config.collector_coldkey,
+                              collector_hotkey=config.collector_hotkey, payer=config.payer)
+        return await scan(handle, chain, config, max_blocks=max_blocks)
+    finally:
+        from reliquary.infrastructure.chain import close_subtensor
+
+        await close_subtensor(subtensor)
+
+
 @ledger_app.command("settle")
 def settle_command(
     batch_id: str = typer.Argument(..., help="the batch that stopped the payer"),
@@ -1400,22 +1750,160 @@ def settle_command(
                                                                     "were made, as read on the chain"),
     evidence: str = typer.Option(..., "--evidence", help="what was read: the extrinsic, its block, its events"),
     journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal"),
+    execution_block: int = typer.Option(None, "--execution-block", help="with --landed, for a batch whose "
+                                        "announcement was removed or left the chain beside one the journal did "
+                                        "not make: the finalized block of the execution that paid it. The "
+                                        "command reads that block on the chain"),
+    collector_hotkey: str = typer.Option(None, "--collector-hotkey", help="when the command reads the chain: "
+                                         "the collector's hotkey (SS58). With --execution-block, the transfers "
+                                         "read in that block must name it"),
+    network: str = typer.Option("archive", "--network", help="when the command reads the chain: its endpoint (an "
+                                                             "archive node: it reads blocks days back, with "
+                                                             "their state)"),
+    scan_blocks: int = typer.Option(None, "--scan-blocks", help="when the command reads the chain: the most "
+                                    "blocks it reads to tell which executions of the batch's call paid "
+                                    "(default: 21600, three days of chain)"),
 ) -> None:
     """Decide a batch that stopped the payer (foreign, unknown or mismatch), once the chain is read.
 
-    --landed marks its obligations paid; --not-landed makes them due again. There is no default."""
-    from reliquary.ledger.payout import Journal, PayoutError
+    --landed marks its obligations paid; --not-landed makes them due again. There is no default.
+
+    Also a suspended batch, which stops no pass: its announcement was removed beside one the journal did
+    not make. For such a batch, and for any whose row holds the removal of its announcement or whose
+    announcement left the chain beside one the journal did not make, the person's word is not enough: the
+    command reads the chain (--collector-hotkey, and --network for an archive node), for the payer that
+    announced the batch, and settles nothing on a read that is incomplete or that it cannot tell apart.
+
+    It reads every block of the batch's episode, with its events: from the first announcement of the
+    batch's call (the journal's, or an older copy that stood then) to the block a pass read every copy gone
+    at. --landed needs one execution of the call that paid there, and only one: --execution-block names its
+    finalized block (a plain execution of the batch's call for the journal's payer and collector, whoever
+    signed it, that consumed an announcement of the episode, and whose events are the batch's transfers).
+    The removal and its nonce stay in the batch's history, and the next receipt lists the batch with that
+    execution. --not-landed needs none, there or in any block since, and no copy of the announcement
+    standing: the next pass then announces its transfers again."""
+    from reliquary.ledger.payout import SCAN_BLOCKS, Journal, PayoutError, needs_execution_proof
 
     if landed is None:
         raise typer.BadParameter("say --landed or --not-landed: there is no default")
+    if scan_blocks is not None and scan_blocks < 1:
+        raise typer.BadParameter("--scan-blocks is a number of blocks, at least 1")
+    most = SCAN_BLOCKS if scan_blocks is None else scan_blocks
+    if execution_block is not None:
+        if not landed:
+            raise typer.BadParameter("--execution-block names the execution that paid: it goes with --landed")
+        if not collector_hotkey:
+            raise typer.BadParameter("--execution-block reads the transfers made in that block: name the "
+                                     "collector's hotkey (--collector-hotkey)")
+        try:
+            said = asyncio.run(collect_settle_landed(batch_id, journal_path=journal.expanduser(),
+                                                     block=execution_block, evidence=evidence,
+                                                     collector_hotkey=collector_hotkey, network=network,
+                                                     max_blocks=most))
+        except PayoutError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(said)
+        return
     handle = Journal(journal.expanduser())
     try:
-        handle.settle_by_hand(batch_id, landed=landed, evidence=evidence)
+        held = handle.batch(batch_id)
+        # A batch that paid nothing beside an announcement the journal did not make: the chain says so too.
+        reads = not landed and held is not None and needs_execution_proof(held) and held.get("gone_block") is not None
+        if not reads:
+            handle.settle_by_hand(batch_id, landed=landed, evidence=evidence)
     except PayoutError as exc:
         raise typer.BadParameter(str(exc)) from exc
     finally:
         handle.close()
+    if reads:
+        if not collector_hotkey:
+            raise typer.BadParameter(f"batch {batch_id} stood announced beside an announcement this journal did "
+                                     "not make: it paid nothing only if the chain shows it too. The command "
+                                     "reads the chain as a pass does: name the collector's hotkey "
+                                     "(--collector-hotkey)")
+        try:
+            said = asyncio.run(collect_settle_unpaid(batch_id, journal_path=journal.expanduser(), evidence=evidence,
+                                                     collector_hotkey=collector_hotkey, network=network,
+                                                     max_blocks=most))
+        except PayoutError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        typer.echo(said)
+        return
     typer.echo(f"batch {batch_id} settled as {'landed' if landed else 'paying nothing'}")
+
+
+def _batch_payer(journal, batch_id: str) -> str | None:
+    """The payer a settlement reads the chain for: the one that announced the batch, which is the journal's
+    unless it changed payer since."""
+    held = journal.batch(batch_id)
+    return (held or {}).get("payer") or journal.payer()
+
+
+async def collect_settle_unpaid(batch_id: str, *, journal_path: Path, evidence: str, collector_hotkey: str,
+                                network: str, max_blocks: int) -> str:
+    """Settle as paying nothing a batch whose announcement stood beside one the journal did not make, once the
+    chain shows that no copy of it stands and that no execution of its call paid. The collector's coldkey
+    and the subnet are the journal's own, the payer the one that announced the batch."""
+    from reliquary.ledger.payout import Journal, PayoutConfig, PayoutError, settle_on_no_execution
+
+    handle = Journal(journal_path)
+    try:
+        meta = handle.meta()
+        if "collector_coldkey" not in meta:
+            raise PayoutError("this journal is not initialised")
+        config = PayoutConfig(netuid=int(meta["netuid"]), collector_coldkey=meta["collector_coldkey"],
+                              collector_hotkey=collector_hotkey, payer=_batch_payer(handle, batch_id))
+        subtensor = await _subtensor(network)
+        try:
+            chain = _payout_chain(subtensor, netuid=config.netuid, collector_coldkey=config.collector_coldkey,
+                                  collector_hotkey=config.collector_hotkey, payer=config.payer)
+            read = await settle_on_no_execution(handle, chain, config, batch_id, evidence=evidence,
+                                                max_blocks=max_blocks)
+        finally:
+            from reliquary.infrastructure.chain import close_subtensor
+
+            await close_subtensor(subtensor)
+    finally:
+        handle.close()
+    return (f"batch {batch_id} settled as paying nothing: {read['detail']}. The next pass announces its "
+            "transfers again")
+
+
+async def collect_settle_landed(batch_id: str, *, journal_path: Path, block: int, evidence: str,
+                                collector_hotkey: str, network: str, max_blocks: int) -> str:
+    """Settle a batch as landed on the execution of its call in finalized block ``block``, read on the chain.
+    The collector's coldkey and the subnet are the journal's own, the payer the one that announced the batch."""
+    from reliquary.ledger.payout import Journal, PayoutConfig, PayoutError, settle_on_execution
+
+    handle = Journal(journal_path)
+    try:
+        meta = handle.meta()
+        if "collector_coldkey" not in meta:
+            raise PayoutError("this journal is not initialised")
+        config = PayoutConfig(netuid=int(meta["netuid"]), collector_coldkey=meta["collector_coldkey"],
+                              collector_hotkey=collector_hotkey, payer=_batch_payer(handle, batch_id))
+        subtensor = await _subtensor(network)
+        try:
+            chain = _payout_chain(subtensor, netuid=config.netuid, collector_coldkey=config.collector_coldkey,
+                                  collector_hotkey=collector_hotkey, payer=config.payer)
+            execution = await settle_on_execution(handle, chain, config, batch_id, block=block, evidence=evidence,
+                                                  max_blocks=max_blocks)
+        finally:
+            from reliquary.infrastructure.chain import close_subtensor
+
+            await close_subtensor(subtensor)
+    finally:
+        handle.close()
+    return (f"batch {batch_id} settled as landed ({_settled_as(execution)}), on {execution['detail']}. The next "
+            "receipt lists it with that execution")
+
+
+def _settled_as(execution) -> str:
+    """How a batch settled on an execution read on the chain stands: paid as planned, or paid otherwise."""
+    from reliquary.ledger.payout import BATCH_FINALIZED
+
+    return ("paid as planned" if execution["state"] == BATCH_FINALIZED
+            else "paid, not as planned: a person must check where the stake went, then settle it again")
 
 
 @ledger_app.command("withdraw")
@@ -1512,8 +2000,12 @@ def publish_command(
     from reliquary.ledger.receipts import publish
 
     paths = sorted(receipts.expanduser().glob("*.json"))
-    results = asyncio.run(publish(paths, execute=execute, bucket=bucket,
-                                  view=_standing_view(network) if execute else None))
+    try:
+        results = asyncio.run(publish(paths, execute=execute, bucket=bucket,
+                                      view=_standing_view(network) if execute else None))
+    except Exception as exc:
+        _raise_unnamed(exc)
+        raise
     for result in results:
         said = result["action"] == "held" or result.get("proof") in ("late", "missing")
         typer.echo(f"{result['action']:<18} {result.get('key') or result['path']}"
@@ -1533,13 +2025,24 @@ def verify_receipts_command(
                                                                 "announcement's extrinsic in its block"),
     as_json: bool = typer.Option(False, "--json", help="print the verdict as JSON"),
 ) -> None:
-    """Check the collector's public payout receipts, with no credential: each receipt against itself and its
-    index line, and (default) every extrinsic it names against the block it names. Exit 1 on any problem."""
-    from reliquary.ledger.verify import chain_blocks, read_public, verify
+    """Check the collector's public payout receipts, with no credential: the index, read as the publisher and
+    the pass read it (its schema, its lines, each an object naming one receipt once), each receipt against
+    itself and its index line, and (default) every extrinsic it names against the block it names. Exit 1 on
+    any problem: an index that does not read as one verifies nothing, and is one. Exit 5 when there is none
+    and a block it names could not be read: the verification is incomplete (INCOMPLETE; in JSON, ``complete``
+    false), and is not OK."""
+    from reliquary.ledger.receipts import NotAnIndex
+    from reliquary.ledger.verify import Verdict, chain_blocks, fetch_index, read_public, verify
 
-    index, receipts = read_public(base_url)
+    refused = None
+    try:
+        index, receipts = read_public(base_url, index_with=fetch_index)
+    except NotAnIndex as exc:
+        refused = Verdict(problems=[f"{exc}: no receipt it names is verified"])
 
     async def run():
+        if refused is not None:
+            return refused
         if not chain:
             return await verify(index, receipts)
         subtensor = await _subtensor(network)
@@ -1559,9 +2062,11 @@ def verify_receipts_command(
             typer.echo(f"  unread: {line}")
         for line in verdict.problems:
             typer.echo(f"  PROBLEM: {line}")
-        typer.echo("OK" if verdict.ok else "NOT OK")
+        typer.echo("NOT OK" if not verdict.ok else "INCOMPLETE" if not verdict.complete else "OK")
     if not verdict.ok:
         raise typer.Exit(code=1)
+    if not verdict.complete:
+        raise typer.Exit(code=EXIT_INCOMPLETE)
 
 
 def render_payout(receipt) -> str:
@@ -1614,6 +2119,12 @@ def render_payout(receipt) -> str:
                         + (f" ({', '.join(seen['blocked_by'])})" if seen.get("blocked_by") else "")
                         if seen else "no observation read")
                      + (f"; nothing is announced: {watch['refusal']}" if watch.get("refusal") else ""))
+    for held in receipt.get("suspended_batches") or []:
+        lines.append(f"  suspended batch {held['batch_id']} ({held['transfers']} transfer(s), {alpha(held['rao'])} "
+                     f"alpha, call {held['call_hash']}): removed beside an announcement this journal did not make, "
+                     f"no copy left at block {held['gone_block']}. Its obligations are not announced again until "
+                     f"a person settles it (reliquary ledger settle {held['batch_id']} --not-landed, or --landed "
+                     "--execution-block N on the execution that paid it)")
     for batch in receipt.get("announced", []):
         total = sum(int(t["amount_rao"]) for t in batch["transfers"])
         lines.append(f"  announced batch {batch['batch_id']} ({len(batch['transfers'])} transfer(s), {alpha(total)} "
