@@ -85,7 +85,8 @@ RL_START_POOL_PARAM = "rl_start_pool"
 # weight setter gives the task's archives no weight and the payer
 # (``reliquary.ledger.payout``) pays their settled obligations from the
 # collector's stake at J+2. Only a task settled by period can be paid by the
-# collector: the payer pays period archives.
+# collector (the payer pays period archives), and only at a frozen rate: a corpus
+# task, or an async RL task priced by auction with its full price ceiling.
 #
 # What such an order pays under is named when it is declared and no write changes it after
 # (``order_terms``, ``require_order_terms_unchanged``): its price ceiling as converted (the pool
@@ -358,11 +359,23 @@ def _validate_payout_rail(entry: TaskEntry) -> None:
         if isinstance(start, bool) or not isinstance(start, int) or start < 0:
             raise RegistryError(f"task {entry.task_id!r}: the collector rail needs {PAYOUT_RAIL_FROM_PARAM}, "
                                 f"the first work period it pays, got {start!r}")
-        # The payer pays only at the rate frozen in a corpus task's price ceiling: an RL task's
-        # rollouts have none, and would only ever be held.
-        if entry.mechanism != MECHANISM_CORPUS_GENERATION:
-            raise RegistryError(f"task {entry.task_id!r}: only a corpus task ({MECHANISM_CORPUS_GENERATION}) can be "
-                                "paid by the collector: the payer pays the rate frozen in its price ceiling")
+        # The payer pays only at the rate frozen in a price ceiling: a corpus task's, or an async RL
+        # auction's. A contract RL task (the payer does not reconcile its debts yet) or a service RL
+        # task would only ever be held.
+        if entry.mechanism == MECHANISM_RL_DISCOVERED_PRICE:
+            from reliquary.corpus.token_auction import PRICING_AUCTION
+
+            if _pricing_mode_or_none(entry.params) != PRICING_AUCTION:
+                raise RegistryError(f"task {entry.task_id!r}: an RL task is paid by the collector only when "
+                                    f"priced by auction (pricing: {PRICING_AUCTION})")
+            missing = [f for f in MAX_PRICE_PARAMS if f not in entry.params]
+            if missing:
+                raise RegistryError(f"task {entry.task_id!r}: an RL task on the collector rail needs its full "
+                                    f"price ceiling, missing {', '.join(missing)}")
+        elif entry.mechanism != MECHANISM_CORPUS_GENERATION:
+            raise RegistryError(f"task {entry.task_id!r}: only a corpus task ({MECHANISM_CORPUS_GENERATION}) or an "
+                                f"RL auction ({MECHANISM_RL_DISCOVERED_PRICE}) can be paid by the collector: "
+                                "the payer pays the rate frozen in its price ceiling")
     elif start is not None:
         raise RegistryError(f"task {entry.task_id!r}: {PAYOUT_RAIL_FROM_PARAM} goes with the collector rail only")
 

@@ -36,7 +36,7 @@ def _collector(task_id=PAID, start=WORK, **params):
 PRICE = cp.price_params(0.9, 100.0, 0.0)
 
 
-def test_the_payout_rail_is_native_or_collector_and_the_collector_pays_corpus_period_tasks_only():
+def test_the_payout_rail_is_native_or_collector_and_the_collector_pays_period_tasks_only():
     from reliquary.shared.task_registry import RegistryError, payout_rail, payout_rail_from, validate_entry
 
     validate_entry(_entry())
@@ -54,6 +54,93 @@ def test_the_payout_rail_is_native_or_collector_and_the_collector_pays_corpus_pe
                 _entry(payout_rail_from=WORK)):
         with pytest.raises(RegistryError):
             validate_entry(bad)
+
+
+RL = "order-train-rl"
+
+
+def _rl(task_id=RL, mechanism="rl-discovered-price", **params):
+    """An async RL task priced by auction with its ceiling (an admin training order's shape), on the collector rail."""
+    from dataclasses import replace
+
+    base = {"pricing": "auction", "payout_rail": "collector", "payout_rail_from": WORK, **PRICE, **params}
+    return replace(_entry(task_id, mechanism=mechanism, **base), job_id=None)
+
+
+def test_an_rl_auction_with_its_ceiling_can_be_paid_by_the_collector():
+    from reliquary.shared.task_registry import payout_rail, payout_rail_from, validate_entry
+
+    validate_entry(_rl())
+    validate_entry(_rl(payout_rail=None, payout_rail_from=None))      # the same order on the weights
+    assert payout_rail(_rl().params) == "collector" and payout_rail_from(_rl().params) == WORK
+
+
+@pytest.mark.parametrize("bad, why", [
+    ({"pricing": "contract"}, "priced by auction"),                  # the payer does not reconcile its debts yet
+    ({"pricing": None}, "priced by auction"),
+    ({"max_price_set_at": None}, "full price ceiling"),
+    ({key: None for key in PRICE}, "full price ceiling"),
+    ({"mechanism": "rl-service-policy/v1"}, "only a corpus task"),
+    ({"mechanism": "rl-discovered-price", "settlement": None}, "settled by period"),
+])
+def test_no_other_rl_task_goes_on_the_collector_rail(bad, why):
+    from reliquary.shared.task_registry import RegistryError, _validate_payout_rail, validate_entry
+
+    entry = _rl(**bad)
+    # The rail's own rule names why; the whole entry is refused too (some by an earlier rule).
+    with pytest.raises(RegistryError, match=why):
+        _validate_payout_rail(entry)
+    with pytest.raises(RegistryError):
+        validate_entry(entry)
+
+
+def test_an_rl_order_on_the_collector_rail_keeps_its_rail_and_its_terms():
+    from dataclasses import replace
+
+    from reliquary.shared.task_registry import (
+        RegistryError, require_order_terms_unchanged, require_payout_rail_unchanged, set_cap,
+    )
+
+    paid = _rl()
+    before = {RL: paid}
+    require_payout_rail_unchanged(before, before)
+    require_order_terms_unchanged(before, before)
+    raised = set_cap(before, RL, 0.08)
+    require_payout_rail_unchanged(before, raised)
+    require_order_terms_unchanged(before, raised)                    # the cap is not a term
+    for moved in ({RL: replace(paid, params={k: v for k, v in paid.params.items()
+                                             if not k.startswith("payout_rail")})},
+                  {RL: replace(paid, params={**paid.params, "payout_rail_from": WORK + 1})}, {}):
+        with pytest.raises(RegistryError):
+            require_payout_rail_unchanged(before, moved)
+    for changed in ({**paid.params, **cp.price_params(1.8, 100.0, 0.0)},
+                    {**paid.params, "pricing": "contract"},
+                    {**paid.params, "auction_initial_leases": 8}):
+        with pytest.raises(RegistryError, match="paid by the collector"):
+            require_order_terms_unchanged(before, {RL: replace(paid, params=changed)})
+
+
+def test_the_registry_store_keeps_an_rl_orders_rail_and_terms(monkeypatch):
+    from dataclasses import replace
+
+    from reliquary.infrastructure import task_registry_store as store
+    from reliquary.shared.task_registry import RegistryError
+
+    paid, written = _rl(), []
+
+    async def read_registry(**_):
+        return {RL: paid}, "etag"
+
+    async def write_registry(entries, etag, **_):
+        written.append(entries)
+
+    monkeypatch.setattr(store, "read_registry", read_registry)
+    monkeypatch.setattr(store, "write_registry", write_registry)
+    for params in ({k: v for k, v in paid.params.items() if not k.startswith("payout_rail")},
+                   {**paid.params, **cp.price_params(1.8, 100.0, 0.0)}):
+        with pytest.raises(RegistryError):
+            asyncio.run(store._mutate(lambda entries, p=params: {RL: replace(paid, params=p)}, attempts=1))
+    assert written == []
 
 
 def test_a_collector_rail_task_without_a_valid_start_is_read_alike_by_weights_and_payer():
@@ -171,6 +258,30 @@ def test_the_weight_setter_gives_a_collector_rail_task_no_weight_from_its_first_
     declared[PAID] = SimpleNamespace(params={**_collector(start=WORK).params})
     weights = asyncio.run(WeightOnlyValidator._period_weights(declared, archives=_Archives(docs), now=now))
     assert not weights.get(PAID)
+
+
+def test_the_weight_setter_gives_an_rl_order_on_the_collector_rail_no_weight_from_its_first_period():
+    from reliquary.shared.task_registry import validate_entry
+    from reliquary.validator.weight_only import WeightOnlyValidator
+
+    def archive(work, hotkey):
+        # An RL ledger archive (``rl_ledger.RlPayLedger.settle``): pool share by hotkey, no tokens.
+        return {"schema": "reliquary/rl-async-period/v1", "task_id": RL, "mechanism": "rl-async",
+                "work_period": work, "entry_period": work + 1, "rewards_by_hotkey": {hotkey: 0.01},
+                "cap": 0.05, "scale": 1.0}
+
+    docs = {(RL, WORK, WORK + 1): archive(WORK, "5Before"), (RL, WORK + 1, WORK + 2): archive(WORK + 1, "5After"),
+            (NATIVE, WORK + 1, WORK + 2): {"rewards_by_hotkey": {"5Native": 0.01}, "cap": 0.05}}
+    paid = _rl(payout_rail_from=WORK + 1)
+    validate_entry(paid)
+    assert paid.mechanism == "rl-discovered-price" and cp.is_period_task(paid)
+    declared = {RL: paid, NATIVE: _entry(NATIVE)}
+    now = cp.period_end(WORK + 2) + 60
+    weights = asyncio.run(WeightOnlyValidator._period_weights(declared, archives=_Archives(docs), now=now))
+    assert set(weights[RL]) == {"5Before"} and set(weights[NATIVE]) == {"5Native"}
+    declared[RL] = _rl()
+    weights = asyncio.run(WeightOnlyValidator._period_weights(declared, archives=_Archives(docs), now=now))
+    assert not weights.get(RL) and set(weights[NATIVE]) == {"5Native"}
 
 
 def test_jobs_create_declares_the_collector_rail_only_with_the_fleet_acknowledged(bucket, registry):  # noqa: F811
