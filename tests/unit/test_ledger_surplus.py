@@ -253,8 +253,73 @@ def test_a_bound_holds_each_period_less_what_was_paid_for_it():
     # which keeps 10. A payment for a period outside the bound, or for another task, counts for nothing.
     assert sp.bound_left({PAID: bound}, paid) == {PAID: {
         "first_period": WORK, "last_period": WORK + 2, "periods": 3, "per_period_rao": 10, "paid_rao": 14,
-        "bound_rao": 16}}
+        "bound_rao": 16, "ended": False}}
     assert sp.bound_left({PAID: NO_PERIODS}, paid)[PAID]["bound_rao"] == 0
+
+
+# -- an ended order ---------------------------------------------------------------------------------------------------
+
+
+def test_an_ended_order_is_known_by_its_last_audited_period_and_released_after_the_audit_days():
+    settled = [(PAID, WORK), (PAID, WORK + 4), (PAID, WORK - 3), ("order-b", WORK + 9), ("order-c", WORK + 1),
+               ("order-d", WORK - 2)]
+    rails = {PAID: WORK, "order-b": WORK, "order-d": WORK}
+    end = cp.period_end(WORK + 4)
+    closed = sp.closed_rails(rails, ended=[PAID, "order-d", "order-z"], settled=settled, now=end + 7 * 86_400 - 1)
+    # Its last audited period (an archive before its rail's first counts for nothing), or the period before its
+    # first with none. An open order (order-b) and a task not on the rail (order-z) are not there.
+    assert closed == {PAID: sp.Closed(last=WORK + 4, released=False),
+                      "order-d": sp.Closed(last=WORK - 1, released=True)}
+    # Released once the audit days have passed since the end of that period, not a second before.
+    assert sp.closed_rails(rails, ended=[PAID], settled=settled, now=end + 7 * 86_400)[PAID].released
+    assert sp.closed_rails(rails, ended=[PAID], settled=settled, now=end + 86_400, days=1.0)[PAID].released
+    assert not sp.closed_rails(rails, ended=[PAID], settled=settled, now=end + 86_399, days=1.0)[PAID].released
+    for bad in (-1, float("nan"), float("inf"), True):
+        with pytest.raises(po.PayoutError):
+            sp.closed_rails(rails, ended=[PAID], settled=settled, now=end, days=bad)
+
+
+def test_an_ended_orders_bound_stops_at_its_last_audited_period_and_holds_nothing_once_released():
+    now = cp.period_end(WORK + 4) + 86_400
+    known = {"period_ceilings": {PAID: 0.05, "order-b": 0.05}, "rates": {PAID: 100.0, "order-b": 100.0}}
+    per = ob.amount_rao(0.05, 100.0) + 1
+    rails = {PAID: WORK, "order-b": WORK}
+    ended = {PAID: sp.Closed(last=WORK + 4, released=False)}
+    bounds, _ = sp.rail_bounds(rails, now=now, closed=ended, **known)
+    assert bounds[PAID] == sp.RailBound(first=WORK, last=WORK + 4, per_period_rao=per, ended=True)
+    # An open order keeps every period up to two days ahead.
+    assert bounds["order-b"] == sp.RailBound(first=WORK, last=cp.period_of(now + 2 * 86_400), per_period_rao=per)
+    released = {PAID: sp.Closed(last=WORK + 4, released=True)}
+    bounds, _ = sp.rail_bounds(rails, now=now, closed=released, **known)
+    assert bounds[PAID] == sp.RailBound(first=WORK, last=WORK - 1, per_period_rao=per, ended=True)
+    assert sp.bound_left(bounds, {})[PAID] == {"first_period": WORK, "last_period": WORK - 1, "periods": 0,
+                                               "per_period_rao": per, "paid_rao": 0, "bound_rao": 0, "ended": True}
+    # Its work awaiting audit: counted as for an open order until it is released, then nothing.
+    caps = {"pay_ceilings": {PAID: 0.05, "order-b": 0.05}, "rates": {PAID: 100.0, "order-b": 100.0}}
+    open_ones, _ = sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, **caps)
+    assert open_ones[PAID] > 0 and open_ones["order-b"] > 0
+    assert sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, closed=ended, **caps)[0] == open_ones
+    held, _ = sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, closed=released, **caps)
+    assert held == {"order-b": open_ones["order-b"]}
+    assert sp.unsettled_rao(rails, [(PAID, WORK)], now=now, closed=released, **caps)[0] == open_ones["order-b"]
+
+
+def test_the_registry_view_names_the_orders_that_ended():
+    from reliquary.ledger import sources
+
+    period = {"settlement": cp.SETTLEMENT_PERIOD_EMA}
+    entries = {
+        "open": SimpleNamespace(params={**period, "cap": 0.05}, status="active"),
+        "drained": SimpleNamespace(params={**period, "cap": 0.0, cp.TAIL_CAP_PARAM: 0.05}, status="active"),
+        "zero": SimpleNamespace(params={**period, "cap": 0}, status="active"),
+        "retired": SimpleNamespace(params={**period, "cap": 0.05}, status="retired"),
+        "no-cap": SimpleNamespace(params=dict(period), status="active"),
+        "odd-cap": SimpleNamespace(params={**period, "cap": "0"}, status="active"),
+        "flag-cap": SimpleNamespace(params={**period, "cap": False}, status="active"),
+        "not-a-period-task": SimpleNamespace(params={"cap": 0.0}, status="active"),
+    }
+    view = sources.registry_ceilings(entries)
+    assert view.ended_tasks == ("drained", "retired", "zero") and view.retired_tasks == ("retired",)
 
 
 def test_only_a_payment_whose_events_match_its_plan_counts_as_paid(journal):
@@ -324,7 +389,7 @@ def test_an_order_whose_every_period_is_paid_to_its_ceiling_keeps_nothing(journa
     receipt = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds)
     assert receipt["kept_by_task"] == {PAID: {
         "first_period": WORK, "last_period": WORK, "periods": 1, "per_period_rao": paid, "paid_rao": paid,
-        "bound_rao": 0, "owed_rao": 0, "unsettled_rao": 0, "kept_rao": 0}}
+        "bound_rao": 0, "ended": False, "owed_rao": 0, "unsettled_rao": 0, "kept_rao": 0}}
     assert receipt["kept_rao"] == 0 and receipt["surplus_rao"] == 3 * ALPHA == chain.stake
 
 
@@ -611,7 +676,7 @@ def _archives(tmp_path, docs):
     return folder
 
 
-def _view(monkeypatch, *, present=True, rails=None, ceilings=None, period_ceilings=None):
+def _view(monkeypatch, *, present=True, rails=None, ceilings=None, period_ceilings=None, ended=()):
     from reliquary.ledger import sources
 
     async def read(**_):
@@ -619,7 +684,8 @@ def _view(monkeypatch, *, present=True, rails=None, ceilings=None, period_ceilin
         return sources.RegistryView(ceilings=ceilings or {}, pay_ceilings=caps,
                                     floored=[], collector_tasks=sorted(rails or {}),
                                     collector_from=dict(rails or {}), present=present,
-                                    period_ceilings=caps if period_ceilings is None else period_ceilings)
+                                    period_ceilings=caps if period_ceilings is None else period_ceilings,
+                                    ended_tasks=tuple(ended))
 
     monkeypatch.setattr(sources, "read_registry_ceilings", read)
 
@@ -682,7 +748,8 @@ def test_collect_burn_fails_closed_when_what_is_owed_cannot_be_known(tmp_path, m
 @pytest.mark.parametrize("execute", [True, False])
 @pytest.mark.parametrize("before, change", [
     ("native", None), ("native", "a rail"), ("a rail", None), ("a rail", "a rail"), ("a rail", "its first period"),
-    ("a rail", "its ceiling"), ("a rail", "its rate")])
+    ("a rail", "its ceiling"), ("a rail", "its rate"), ("a rail", "its order ending"), ("an ended rail", None),
+    ("an ended rail", "its order reopening")])
 def test_the_registry_is_read_again_after_the_finalized_balance(tmp_path, monkeypatch, journal, before, change,
                                                                 execute):
     # A dry run reads it again too: with a payer, the amount it prints is the one the collector's coldkey signs.
@@ -708,8 +775,13 @@ def test_the_registry_is_read_again_after_the_finalized_balance(tmp_path, monkey
 
     def view(changed):
         # A ceiling so small that every period since the rail's first keeps far less than an alpha.
-        rails, ceiling, rate = ({PAID: WORK} if before == "a rail" else {}), 1e-9, 100.0
-        if changed == "a rail":
+        rails, ceiling, rate = ({PAID: WORK} if before in ("a rail", "an ended rail") else {}), 1e-9, 100.0
+        ended = (PAID,) if before == "an ended rail" else ()
+        if changed == "its order ending":
+            ended = (PAID,)
+        elif changed == "its order reopening":
+            ended = ()
+        elif changed == "a rail":
             rails = {**rails, "order-b": WORK}
         elif changed == "its first period":
             rails = {PAID: WORK - 1}
@@ -721,7 +793,8 @@ def test_the_registry_is_read_again_after_the_finalized_balance(tmp_path, monkey
         priced = {task: [ob.Ceiling(miner_alpha_per_period=rate, max_price_pool_share_per_token=1e-8)]
                   for task in rails}
         return sources.RegistryView(ceilings=priced, pay_ceilings=caps, floored=[], collector_tasks=sorted(rails),
-                                    collector_from=rails, present=True, period_ceilings=dict(caps))
+                                    collector_from=rails, present=True, period_ceilings=dict(caps),
+                                    ended_tasks=ended)
 
     async def registry():
         found = view(change if "balance" in observed else None)
@@ -900,6 +973,86 @@ def test_a_bounded_rail_burns_what_its_periods_do_not_keep(tmp_path, monkeypatch
     monkeypatch.setattr(cli, "_published_transfers", two_paid)
     receipt, _ = _collect(tmp_path, journal.path, archives)
     assert receipt["stopped"] is None and receipt["sources"]["published_transfers"] == 2
+
+
+def test_an_ended_order_keeps_its_audited_periods_then_only_what_it_is_owed(tmp_path, monkeypatch, journal):
+    body = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
+            "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
+    archives = _archives(tmp_path, [(PAID, WORK, body)])
+    priced = {PAID: [ob.Ceiling(miner_alpha_per_period=147.6, max_price_pool_share_per_token=1e-8)]}
+    journal.close()
+    per, owed = ob.amount_rao(0.05, 147.6) + 1, ob.amount_rao(0.01, 147.6)
+    _quiet_chain(monkeypatch, FakeChain(stake_rao=50 * ALPHA, owners=OWNERS))
+    # Its order ended (retired, or capped at 0): the bound stops at its last audited period; its work awaiting
+    # audit is still kept.
+    _view(monkeypatch, rails={PAID: WORK}, ceilings=priced, ended=(PAID,))
+    receipt, _ = _collect(tmp_path, journal.path, archives)
+    kept = receipt["kept_by_task"][PAID]
+    assert (kept["first_period"], kept["last_period"], kept["periods"], kept["ended"]) == (WORK, WORK, 1, True)
+    assert kept["bound_rao"] == per and kept["unsettled_rao"] > 0 and kept["owed_rao"] == owed
+    assert receipt["sources"]["ended_orders"] == {PAID: {"last_period": WORK, "released": False}}
+    # Past the audit days (one here) with no later archive: released, it keeps what it is owed and no more.
+    receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=1.0)
+    kept = receipt["kept_by_task"][PAID]
+    assert (kept["periods"], kept["bound_rao"], kept["unsettled_rao"]) == (0, 0, 0)
+    assert kept["kept_rao"] == owed == receipt["kept_rao"]
+    assert receipt["sources"]["ended_orders"] == {PAID: {"last_period": WORK, "released": True}}
+    assert receipt["surplus_rao"] == 50 * ALPHA - owed and receipt["planned_rao"] == 5 * ALPHA
+    # The same order open: every period up to two days ahead, whatever the audit days.
+    _view(monkeypatch, rails={PAID: WORK}, ceilings=priced)
+    receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=1.0)
+    assert receipt["kept_by_task"][PAID]["ended"] is False and receipt["sources"]["ended_orders"] == {}
+    assert receipt["kept_by_task"][PAID]["bound_rao"] == (cp.period_of(NOW + 2 * 86_400) - WORK + 1) * per
+
+
+def test_a_closing_document_ends_an_order_the_registry_still_shows_open(monkeypatch, journal):
+    from reliquary.ledger import cli, sources
+
+    priced = {PAID: [ob.Ceiling(miner_alpha_per_period=147.6, max_price_pool_share_per_token=1e-8)]}
+    view = sources.RegistryView(ceilings=priced, pay_ceilings={PAID: 0.05}, floored=[], collector_tasks=[PAID],
+                                collector_from={PAID: WORK}, present=True, period_ceilings={PAID: 0.05})
+    for closings, ended in (([], {}), ([PAID], {PAID: {"last_period": WORK + 2, "released": True}})):
+        async def read(**_):
+            used = {"settled": [(PAID, WORK), (PAID, WORK + 2)], "closings": list(closings)}
+            return SimpleNamespace(anomalies=[], obligations=[]), {PAID: WORK}, view, used
+
+        async def none_paid(*, strict, **_):
+            return 0
+
+        monkeypatch.setattr(cli, "_collector_ledger", read)
+        monkeypatch.setattr(cli, "_published_transfers", none_paid)
+        held = asyncio.run(cli.surplus_inputs(journal, now=NOW, archives="r2", prices="registry", strict=True,
+                                              unsettled_days=1.0))
+        assert held["used"]["ended_orders"] == ended and held["bounds"][PAID].ended is bool(ended)
+        assert (PAID in held["unsettled"]) is not bool(ended)
+
+
+def test_the_ledger_read_names_the_orders_whose_closing_document_is_there(tmp_path, monkeypatch):
+    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
+    from reliquary.ledger import cli, sources
+
+    body = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
+            "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
+    archives = _archives(tmp_path, [(PAID, WORK, body)])
+    priced = {PAID: [ob.Ceiling(miner_alpha_per_period=147.6, max_price_pool_share_per_token=1e-8)]}
+
+    async def read(**_):
+        return sources.RegistryView(ceilings=priced, pay_ceilings={PAID: 0.05}, floored=[], collector_tasks=[PAID],
+                                    collector_from={PAID: WORK}, present=True, contract_tasks=(PAID,),
+                                    period_ceilings={PAID: 0.05})
+
+    monkeypatch.setattr(sources, "read_registry_ceilings", read)
+
+    def used():
+        return asyncio.run(cli._collector_ledger(now=NOW, pay_day=ob.utc_day(NOW), terms=ob.PayTerms(),
+                                                 archives=str(archives), prices="registry", api=None,
+                                                 history_days=0, only_collector=True))[3]
+
+    assert used()["closings"] == [] and used()["settled"] == [(PAID, WORK)]
+    (archives / "closings").mkdir()
+    (archives / "closings" / f"{PAID}.json").write_text(json.dumps({
+        "schema": CLOSING_SCHEMA, "task_id": PAID, "residual_debts_by_hotkey": {}, "closed_at": NOW - 3600}))
+    assert used()["closings"] == [PAID]
 
 
 def test_published_transfers_stop_the_burn_when_the_registry_shows_no_rail(tmp_path, monkeypatch, journal):

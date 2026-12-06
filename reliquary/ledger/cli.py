@@ -1244,7 +1244,8 @@ async def _collector_ledger(*, now: float, pay_day: date, terms, archives: str, 
             "registry_present": None if view is None else view.present, "rate": policy.to_dict(),
             "collector_rails": rails, "assumed_collector_tasks": sorted(set(assume_collector)),
             "ledger_anomalies": len(ledger.anomalies),
-            "settled": sorted({(ref.task_id, int(ref.work_period)) for ref in refs if ref.task_id in whole})}
+            "settled": sorted({(ref.task_id, int(ref.work_period)) for ref in refs if ref.task_id in whole}),
+            "closings": sorted(closings)}
     return ledger, rails, view, used
 
 
@@ -1350,18 +1351,19 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
     run with no amount to sign goes on without it. ``index``: where, and with what identity, the published index
     of receipts is read (``_burn_index``); none: the archives' bucket, with the environment's identity."""
     from reliquary.ledger.obligations import PayTerms, utc_day
-    from reliquary.ledger.surplus import REGISTRY_NOT_READ, rail_bounds, unsettled_by_task
+    from reliquary.ledger.surplus import REGISTRY_NOT_READ, closed_rails, rail_bounds, unsettled_by_task
 
     def frozen_rates(registry) -> dict[str, float]:
         return {task: max(c.miner_alpha_per_period for c in found)
                 for task, found in registry.ceilings.items() if found}
 
     def declared(registry):
-        """What the bounds are computed from: the rails, their first periods, their ceilings and their rates."""
+        """What the bounds are computed from: the rails, their first periods, their ceilings, their rates, and
+        which of their orders ended (a cap raised again reopens one)."""
         on_rail = dict(registry.collector_from)
         rates = frozen_rates(registry)
         return (registry.present, on_rail, {task: registry.period_ceilings.get(task) for task in on_rail},
-                {task: rates.get(task) for task in on_rail})
+                {task: rates.get(task) for task in on_rail}, sorted(set(registry.ended_tasks) & set(on_rail)))
 
     paid_tasks = journal.paid_tasks()
     ledger, rails, view, used = await _collector_ledger(
@@ -1377,8 +1379,15 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
         cannot_know.append(f"{len(unknown)} archive(s) of collector-rail tasks could not be valued "
                            f"(first: {unknown[0]})")
     rates = {} if view is None else frozen_rates(view)
+    # An ended order works no more periods: its bound stops at its last audited one, and is released once
+    # ``unsettled_days`` have passed since with no later archive (``surplus.closed_rails``). Ended: the registry
+    # retired its task or capped it at 0, or its closing document was written.
+    ended = set(used.get("closings") or ()) | set(() if view is None else view.ended_tasks)
+    closed = closed_rails(rails, ended=ended, settled=used["settled"], now=now, days=unsettled_days)
+    used["ended_orders"] = {task: {"last_period": c.last, "released": c.released} for task, c in closed.items()}
     unsettled, unbounded = unsettled_by_task(rails, used["settled"], pay_ceilings={} if view is None
-                                             else view.pay_ceilings, rates=rates, now=now, days=unsettled_days)
+                                             else view.pay_ceilings, rates=rates, now=now, days=unsettled_days,
+                                             closed=closed)
     cannot_know += [f"collector-rail task {task} has no frozen rate or cap to bound its unsettled work"
                     for task in unbounded]
     # Every period of each rail, at the most it may ever pay: what holds a late part of a period that has
@@ -1387,7 +1396,7 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
     # Nor does a period's ceiling rise (``task_registry.require_rail_ceiling_not_raised``): a late part of a
     # period is never paid more than this burn keeps for it.
     bounds, boundless = rail_bounds(rails, period_ceilings={} if view is None else view.period_ceilings,
-                                    rates=rates, now=now, ahead_days=ahead_days)
+                                    rates=rates, now=now, ahead_days=ahead_days, closed=closed)
     cannot_know += [f"collector-rail task {task} has no cap or no frozen rate: nothing bounds what it may "
                     "still be owed" for task in boundless if task not in unbounded]
     if view is None:
