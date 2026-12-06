@@ -523,6 +523,14 @@ class CorpusJobSet:
             except Exception:
                 logger.exception("corpus job %s: final status not written; retrying", job_id)
                 return
+        closing = getattr(getattr(wiring, "settler", None), "write_closing", None)
+        if callable(closing):
+            try:
+                # A contract task's residual debts, once, before anything stops.
+                await closing()
+            except Exception:
+                logger.exception("corpus job %s: closing not written; retrying", job_id)
+                return
         await self._stop_jobs(job_id)
         self._routes.remove(job_id)
         del self.served[job_id]

@@ -262,7 +262,7 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
             "first_work_period": 0, "history_days": history_days, "prices": prices,
             "reconciliation_first_entry": first_work, "full_history_tasks": sorted({ref.task_id for ref in refs})}
 
-    ceilings, pay_ceilings, floored, collector_tasks = {}, {}, [], []
+    ceilings, pay_ceilings, floored, collector_tasks, rails, registered, retired = {}, {}, [], [], {}, (), ()
     pending_items, pricing = [], {}
     if pending:
         settled = {(ref.task_id, ref.work_period) for ref in refs}
@@ -281,6 +281,7 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
     if prices == "registry":
         view = await sources.read_registry_ceilings()
         ceilings, pay_ceilings, floored = view.ceilings, view.pay_ceilings, view.floored
+        rails, registered, retired = dict(view.collector_from), view.contract_tasks, view.retired_tasks
         # Paid by the collector, not by the weights: left out of the reconciliation with the chain.
         collector_tasks = list(view.collector_tasks)
         used["collector_tasks"] = collector_tasks
@@ -304,8 +305,11 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
             if "chain" in fallbacks and chain_rate is None:
                 raise typer.BadParameter("--fallback chain needs the chain (drop --no-chain)")
             policy = RatePolicy(mode=RATE_FROZEN, alpha_per_period=chain_rate, fallbacks=fallbacks)
+        contract_tasks = sources.contract_tasks_of(refs, registered)
+        closings = await source.closings(contract_tasks, as_of=now)
         ledger = build_ledger(refs, ceilings=ceilings, rates=policy, terms=terms, pay_ceilings=pay_ceilings,
-                              order_budgets_rao=budgets)
+                              order_budgets_rao=budgets, closings=closings.found, rails=rails,
+                              contracts=contract_tasks, unreadable=closings.unreadable)
         reconciliation = None
         if chain:
             end = day_start(pay_day)
@@ -338,6 +342,11 @@ async def collect_report(*, now: float, pay_day: date, terms, archives: str, pri
                           collector_tasks=collector_tasks)
     if debts := contract_debt_summary(refs):
         report["contract_debts"] = debts
+    # Contract orders whose pay is held whole until a valid closing is read, and why; among them, retired ones
+    # with no closing yet, and closings that cannot be parsed.
+    report["contract_holds"] = dict(ledger.contract_holds)
+    report["contract_closing_late"] = list(sources.closing_late(contract_tasks, retired=retired, read=closings))
+    report["contract_closing_unreadable"] = list(closings.unreadable)
     return report, ledger
 
 
@@ -993,17 +1002,15 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
     from reliquary.ledger import sources, watch_proof
     from reliquary.ledger.obligations import RATE_FROZEN, RatePolicy, build_ledger, day_start
     from reliquary.ledger.payout import Journal, PayoutConfig, incomplete_receipt, run_pass, write_receipt
-    from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
     from reliquary.validator import corpus_periods as cp
 
     first_work = cp.period_of(day_start(pay_day - timedelta(days=history_days)))
-    ceilings, pay_ceilings, rails, registry_present = {}, {}, {}, None
-    contract_tasks: set[str] = set()
+    ceilings, pay_ceilings, rails, registry_present, registered, retired = {}, {}, {}, None, (), ()
     if prices == "registry":
         view = await sources.read_registry_ceilings()
         ceilings, pay_ceilings = view.ceilings, view.pay_ceilings
         rails, registry_present = dict(view.collector_from), view.present
-        contract_tasks.update(view.contract_tasks)
+        registered, retired = view.contract_tasks, view.retired_tasks
     rails.update({str(task): 0 for task in assume_collector if str(task) not in rails})
     source = sources.BucketArchives() if archives == "r2" else sources.DirectoryArchives(archives)
     refs = [ref for ref in await source.refs(work_from=first_work, full_tasks=rails)
@@ -1012,12 +1019,16 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         jobs = {str(ref.document.get("job_id") or ref.task_id): ref.task_id for ref in refs}
         by_job = await asyncio.to_thread(sources.api_ceilings, api or sources.DEFAULT_API, list(jobs))
         ceilings = {jobs[job]: found for job, found in by_job.items()}
-    contract_tasks.update(ref.task_id for ref in refs if ref.document.get("pricing") == "contract"
-                          or SETTLEMENT_DEBTS in ref.document or OUTSTANDING_DEBTS in ref.document)
+    contract_tasks = sources.contract_tasks_of(refs, registered)
+    # Closed by the pass's time, as the archives are: the watch reads them at its head's.
+    closings = await source.closings(contract_tasks, as_of=now)
+    closing_late = sources.closing_late(contract_tasks, retired=retired, read=closings)
     # The rate frozen in each order's ceiling, and no fallback: an archive priced under no known ceiling owes
     # nothing the payer may pay (an anomaly), and the payer holds anything not valued at its frozen rate.
     policy = RatePolicy(mode=RATE_FROZEN)
-    ledger = build_ledger(refs, ceilings=ceilings, rates=policy, terms=terms, pay_ceilings=pay_ceilings)
+    ledger = build_ledger(refs, ceilings=ceilings, rates=policy, terms=terms, pay_ceilings=pay_ceilings,
+                          closings=closings.found, rails=rails, contracts=contract_tasks,
+                          unreadable=closings.unreadable)
     opened, journal = journal, None
     subtensor = await _subtensor(network)
     try:
@@ -1050,7 +1061,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         watch = await watch_proof.read() if payer_delay > 0 else None
         try:
             receipt = await run_pass(ledger.obligations, journal=journal, chain=chain, config=config,
-                                     collector_tasks=rails, contract_tasks=contract_tasks,
+                                     collector_tasks=rails, closing_late=closing_late,
+                                     contract_holds=ledger.contract_holds, contract_offsets=ledger.offsets,
                                      pass_day=pay_day, terms=terms, now=now,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
                                      confirm_plan=confirm_plan, wait_seconds=wait_seconds, unpublished=unpublished,
@@ -1196,18 +1208,24 @@ async def _collector_ledger(*, now: float, pay_day: date, terms, archives: str, 
         ceilings, pay_ceilings, rails = view.ceilings, view.pay_ceilings, dict(view.collector_from)
     rails.update({str(task): 0 for task in assume_collector if str(task) not in rails})
     whole = set(rails) | {str(task) for task in extra_tasks}
-    refs = []
+    refs, closings, contracts, unreadable = [], {}, set(), ()
     if whole or not only_collector:
         source = sources.BucketArchives() if archives == "r2" else sources.DirectoryArchives(archives)
         refs = [ref for ref in await source.refs(work_from=first_work, full_tasks=whole,
                                                  tasks=whole if only_collector else None)
                 if ref.settled_at is None or ref.settled_at <= now]
+        # The payer's offsets, closed by ``now`` as the archives are: what a closing takes is never owed.
+        registered = () if view is None else view.contract_tasks
+        contracts = sources.contract_tasks_of(refs, registered)
+        read = await source.closings(contracts, as_of=now)
+        closings, unreadable = read.found, read.unreadable
     if prices == "api" and refs:
         jobs = {str(ref.document.get("job_id") or ref.task_id): ref.task_id for ref in refs}
         by_job = await asyncio.to_thread(sources.api_ceilings, api or sources.DEFAULT_API, list(jobs))
         ceilings = {jobs[job]: found for job, found in by_job.items()}
     policy = RatePolicy(mode=RATE_FROZEN)
-    ledger = build_ledger(refs, ceilings=ceilings, rates=policy, terms=terms, pay_ceilings=pay_ceilings)
+    ledger = build_ledger(refs, ceilings=ceilings, rates=policy, terms=terms, pay_ceilings=pay_ceilings,
+                          closings=closings, rails=rails, contracts=contracts, unreadable=unreadable)
     used = {"archives": archives if archives == "r2" else f"directory {archives}", "archives_read": len(refs),
             "first_work_period": first_work, "history_days": history_days, "prices": prices,
             "registry_present": None if view is None else view.present, "rate": policy.to_dict(),
@@ -2280,6 +2298,9 @@ def render_payout(receipt) -> str:
         lines.append("  held for a person: " + ", ".join(f"{name.replace('_', ' ')} {int(v.get('obligations') or 0)}"
                                                          for name, v in held.items())
                      + f"; due in the journal but in no archive {count('journal_only')}")
+        if receipt.get("contract_closing_late"):
+            lines.append("  retired contract orders with no closing yet (their pay held whole): "
+                         + ", ".join(receipt["contract_closing_late"]))
     watch = receipt.get("watch")
     if watch:
         seen = watch.get("observation")

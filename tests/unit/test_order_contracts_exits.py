@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import pytest
 
-from tests.unit.contract_helpers import EMISSION, Clock, FakeDemand, close_window, lease, make_contracts, share
+from tests.unit import contract_helpers
+from tests.unit.contract_helpers import EMISSION, Clock, FakeDemand, close_window, lease, share
 from reliquary.corpus.miner_standing import Standing
 from reliquary.corpus.order_contracts import (
     DISAPPEAR_SECONDS,
@@ -18,6 +19,14 @@ from reliquary.corpus.order_contracts import (
 
 V = 1_000_000.0                       # tokens left on the order
 MEAN = 1000.0                         # the contracts' starting mean record (tokens)
+
+
+def make_contracts(**kw):
+    """The helper's contracts, with every test miner's free abandon already spent: these tests price the debt."""
+    built = contract_helpers.make_contracts(**kw)
+    for hotkey in "ABCW":
+        built[2].take_free_abandon(f"hotkey:{hotkey}", built[1].now)
+    return built
 
 
 def _contract(c, hotkey):

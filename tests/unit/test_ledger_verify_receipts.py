@@ -12,7 +12,7 @@ import pytest
 from reliquary.ledger import payout as po
 from reliquary.ledger import receipts as rc
 
-from reliquary.ledger.receipts import INDEX_KEY, PUBLIC_PREFIX, index_entry, merge_index
+from reliquary.ledger.receipts import INDEX_KEY, PUBLIC_PREFIX, index_entry, merge_index, receipt_batches
 from reliquary.ledger.verify import NotAnObject, check_receipt, public_url, read_public, verify
 from tests.unit.test_ledger_payout import (
     DAY_BLOCKS, OWNERS, PAID, DelayChain, _delay_pass, _ledger,
@@ -208,6 +208,74 @@ def test_the_command_says_ok_or_exits_1(payer_journal, monkeypatch):
                                                  "--json"])
     assert result.exit_code == 1 and json.loads(result.output)["ok"] is False
 
+
+# -- contract offsets ---------------------------------------------------------------------------------------------
+
+OID = "a" * 64
+
+
+def _offset(oid=OID, gross=100, taken=40, **changes):
+    return {"obligation_id": oid, "task_id": PAID, "hotkey": "5A", "gross_rao": gross, "offset_rao": taken, **changes}
+
+
+def _with_offsets(payer_journal, *listed, published=None):
+    index, receipts, _ = copy.deepcopy(published) if published is not None else _published(payer_journal)
+    for receipt, offsets in zip(receipts.values(), listed):
+        if offsets is None:
+            receipt.pop("contract_offsets", None)
+        else:
+            receipt["contract_offsets"] = offsets
+    return asyncio.run(verify(index, receipts))
+
+
+def test_receipts_list_their_contract_offsets_and_older_ones_none(payer_journal):
+    _, receipts, _ = _published(payer_journal)
+    assert all(r["contract_offsets"] == [] for r in receipts.values())
+    # Taken in part, and taken whole from an obligation no transfer pays; a receipt older than offsets lists none.
+    verdict = _with_offsets(payer_journal, None, [_offset(), _offset("b" * 64, gross=70, taken=70)])
+    assert verdict.ok, verdict.problems
+
+
+@pytest.mark.parametrize("listed, problem", [
+    ({"obligation_id": OID}, "not a list"),
+    (["x"], "not an object"),
+    ([_offset(oid="")], "names the obligation id ''"),
+    ([_offset(oid=7)], "names the obligation id 7"),
+    ([_offset(task_id=None)], "names the task id None"),
+    ([_offset(hotkey="")], "names the hotkey ''"),
+    ([_offset(gross=0, taken=0)], "not whole numbers"),
+    ([_offset(taken=0)], "not whole numbers"),
+    ([_offset(taken=101)], "not whole numbers"),
+    ([_offset(taken=-1)], "not whole numbers"),
+    ([_offset(gross=True, taken=True)], "not whole numbers"),
+    ([_offset(taken=40.0)], "not whole numbers"),
+    ([_offset(), _offset(taken=30)], "listed more than once"),
+])
+def test_a_contract_offset_that_does_not_read_is_a_problem(payer_journal, listed, problem):
+    verdict = _with_offsets(payer_journal, listed)
+    assert not verdict.ok and len(verdict.problems) == 1, verdict.problems
+    assert problem in verdict.problems[0]
+
+
+def test_an_obligation_taken_whole_and_paid_is_a_problem(payer_journal):
+    published = _published(payer_journal)
+    first = next(iter(published[1].values()))
+    oid = next(oid for batch in receipt_batches(first) for t in batch.get("transfers") or []
+               for oid in t["obligation_ids"])
+    verdict = _with_offsets(payer_journal, [_offset(oid, gross=50, taken=50)], published=published)
+    assert not verdict.ok and len(verdict.problems) == 1
+    assert f"obligation {oid} was taken whole by a contract debt, and a transfer of the receipt pays it" in \
+        verdict.problems[0]
+    # Taken in part, it is paid what is left: no problem here (the watch checks the amount against the archives).
+    assert _with_offsets(payer_journal, [_offset(oid, gross=50, taken=20)], published=published).ok
+
+
+def test_what_a_debt_takes_never_moves_from_one_receipt_to_the_next(payer_journal):
+    assert _with_offsets(payer_journal, [_offset()], [_offset()]).ok
+    for moved in (_offset(taken=41), _offset(gross=101)):
+        verdict = _with_offsets(payer_journal, [_offset()], [moved])
+        assert not verdict.ok and len(verdict.problems) == 1
+        assert "never moves once published" in verdict.problems[0]
 
 def _announcing(index, receipts):
     """The announcing pass's receipt alone, and the index of it alone."""

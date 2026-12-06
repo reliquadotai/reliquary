@@ -146,7 +146,8 @@ On an order with `"pricing": "auction"`:
   same price. An offer under your real cost only wins you work at moments that pay less than that cost, so
   offer your real cost.
 - **Keep your word.** A lease you take and do not deliver is charged against your next payouts, and halves your
-  capacity for an hour.
+  capacity for an hour. On an order paid at J+2 (the collector rail) the charge is taken from pay not yet sent
+  ([Debts at the end of an order](#debts-at-the-end-of-an-order)).
 - **Late is still paid.** A lease past its time reopens its slot to others, but you may still deliver it for one
   more lease time: while nobody else has taken the slot, it is accepted at its price and not charged. It is
   charged only once another miner takes the slot or that time runs out.
@@ -164,6 +165,8 @@ price, budget and audit queue.
 
 On an order with `"pricing": "contract"` (and an RL task priced the same way) work is sold once, before the task
 starts, in a short sealed auction; the miners it picks keep their price and their place until the task ends.
+Contract pricing applies only to orders paid at J+2 (the collector rail), whose pay its debts are taken from; any
+other priced order is priced by auction.
 
 ### The cycle
 
@@ -221,7 +224,13 @@ starts, in a short sealed auction; the miners it picks keep their price and thei
   contract for 900 s, or you take no lease for 900 s after the contract starts. Everything an exit costs applies,
   plus a lapse penalty per lapsed lease, and all your committed volume left counts as not delivered in `r`.
 - Leases last `max(300 s, 2 x your median delivery)` (15 min until you have 8 deliveries), not an hour.
-- Your delivered work stays paid, minus the debt; debts are taken from your next accruals.
+- Your delivered work stays paid, minus the debt; debts are taken from your next accruals on the order. A debt
+  still left when an order ends is taken at J+2 from that order's pay not yet sent, at most half of what you earned
+  on it ([Debts at the end of an order](#debts-at-the-end-of-an-order)).
+- **The first exit of the week is free.** Per coldkey, the first exit claim (an announced exit or a
+  disappearance) in a rolling 7 days whose debt is above zero owes nothing, on a contract order. It does not apply
+  to RL tasks. It still counts in `r`, and lapse penalties are not waived. Every later exit in those 7 days owes
+  its debt in full.
 
 **Our outages never count.** A validator restart, a validator fault, a trainer down: no lapse penalty, no
 reliability loss, no disappearance. A window interrupted by our restart reopens for its full length.
@@ -282,12 +291,11 @@ reliquary mine-async --validator-url URL --validator-hotkey V --environments mat
 
 Each posts the exit once, withdraws the standing offer on the market and prints the validator's answer.
 
-### Debts in the period archives
+### Debts at the end of an order
 
 A task priced by contract lists two debt sections in each period archive (orders:
 `reliquary/corpus-periods/...`; RL: `reliquary/rl-async-period/v1`). The J+2 report displays archive deductions
-and dated balances separately. The J+2 payer holds collector-rail contract obligations under
-`contract_debt_unreconciled` until retained balances and recovery can be verified.
+and dated balances separately.
 
 - `debts_by_coldkey` records lease debits before the settlement cap. The report sums the recorded debits
   once per archive. A cap can reduce a debit's effect on pay. Rows contain `alpha`, or `share` with unit
@@ -299,6 +307,28 @@ and dated balances separately. The J+2 payer holds collector-rail contract oblig
   even when their balance could not be read.
 
 Auction-priced tasks list neither section.
+
+**The closing document.** When a contract order ends, its order control writes once a closing document at
+`reliquary/corpus-closings/<task>.json`. It lists each hotkey's residual debt, as a pool share: the debt not yet
+taken from that order's later submissions. It closed at the time of the object in the bucket; the document also
+keeps that time (`closed_at`) for a copy read outside the bucket.
+
+**Paid once the order has closed.** On an order paid at J+2 (the collector rail), a contract order's pay is held,
+all of it, until its closing is read: nothing of it is paid while the order runs, nor after it ends until the
+closing is there and can be parsed. A closing that is missing or cannot be parsed holds that order only.
+
+**What J+2 takes.** Once the closing is read, the ledger takes a hotkey's residual debt from that same hotkey's
+obligations on the same order, in the archives written by the closing time, oldest first, whatever their due time:
+none of them was paid. It takes at most half of what the hotkey earned on that order in those archives. It never
+takes from another order, nor from an archive written after the closing: what was taken never moves once paid.
+What is taken is never transferred: it stays on the collector and is burned with the surplus. The pay receipt lists
+under `contract_offsets` each obligation due at its pass that a debt took from, with `gross_rao` (what it earned)
+and `offset_rao` (what was taken from it); one taken whole is in no transfer, and `reliquary ledger verify-receipts`
+checks both, and that two receipts never show different amounts for one obligation.
+
+The receipt lists the held orders' obligations under `held` (`contract_closing_missing`,
+`contract_closing_unreadable`), and `contract_closing_late` names the retired orders with no closing yet;
+`reliquary ledger report` lists them under `contract_holds`.
 
 ## Base task
 
