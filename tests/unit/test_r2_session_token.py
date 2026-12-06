@@ -1837,3 +1837,55 @@ def test_journal_init_reads_the_index_in_the_bucket_it_is_given(monkeypatch, tmp
     _publishing(monkeypatch, (None, None, None))
     assert _init(monkeypatch, tmp_path, "--resync").exit_code == 0
     assert asked[-1] == {"bucket": None}
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_journal_init_beside_a_publishing_account_with_no_bucket_named_is_refused_before_it_reads_anything(
+        r2, monkeypatch, tmp_path, value):
+    _receipts_account(r2, monkeypatch, set_bucket=False)
+    if value is not None:
+        monkeypatch.setenv(cli.PUBLISH_BUCKET_VARIABLE, value)
+    result = _init(monkeypatch, tmp_path, chain=False)
+    assert result.exit_code == 2, result.output
+    said = said_plainly(result)
+    assert (f"{cli.PUBLISH_ACCOUNT_VARIABLE} sends the publishing credentials to a storage account of their own: "
+            f"name the receipts' bucket there, with --bucket or {cli.PUBLISH_BUCKET_VARIABLE}") in said
+    assert RECEIPTS_ACCOUNT not in result.output
+    assert r2.requests == [] and r2.built == [] and not (tmp_path / "journal.sqlite").exists()
+    # Named on the command line, it reads there.
+    r2.store(rc.INDEX_KEY, json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": []}).encode())
+    result = _init(monkeypatch, tmp_path, "--bucket", RECEIPTS_BUCKET)
+    assert result.exit_code == 0, result.output
+    assert [(a, b, w, op) for a, b, w, op, name, _ in r2.accounts if name == rc.INDEX_KEY] == [
+        (RECEIPTS_ACCOUNT, RECEIPTS_BUCKET, "publish-id", "GetObject")]
+
+
+def test_journal_init_reads_the_index_in_the_bucket_and_the_account_the_pass_publishes_to(r2, monkeypatch, tmp_path):
+    _receipts_account(r2, monkeypatch)
+    r2.store(rc.INDEX_KEY, json.dumps({"schema": rc.INDEX_SCHEMA, "receipts": [LINE]}).encode())
+    # The index lists a paid batch a new journal does not hold: read where the pass publishes, it refuses.
+    refused = _init(monkeypatch, tmp_path)
+    assert refused.exit_code == 2, refused.output
+    assert "1 paid batch(es) in the published or local receipts are not in" in said_plainly(refused)
+    assert [(a, b, w, op, answer) for a, b, w, op, name, answer in r2.accounts] == [
+        (RECEIPTS_ACCOUNT, RECEIPTS_BUCKET, "publish-id", "GetObject", "ok")]
+    assert RECEIPTS_ACCOUNT not in refused.output
+
+
+def test_journal_init_takes_the_bucket_option_over_the_bucket_variable(monkeypatch, tmp_path):
+    asked = []
+
+    async def published_batches(**kwargs):
+        asked.append(kwargs["bucket"])
+        return set()
+
+    monkeypatch.setattr(rc, "published_batches", published_batches)
+    monkeypatch.delenv(cli.PUBLISH_ACCOUNT_VARIABLE, raising=False)
+    _publishing(monkeypatch, PUBLISHER)
+    monkeypatch.setenv(cli.PUBLISH_BUCKET_VARIABLE, " receipts-bucket ")
+    assert _init(monkeypatch, tmp_path).exit_code == 0
+    assert _init(monkeypatch, tmp_path, "--resync", "--bucket", "payouts").exit_code == 0
+    # Without a publishing account, the variable alone names it; neither, R2_BUCKET_ID's, as before.
+    monkeypatch.delenv(cli.PUBLISH_BUCKET_VARIABLE)
+    assert _init(monkeypatch, tmp_path, "--resync").exit_code == 0
+    assert asked == ["receipts-bucket", "payouts", None]
