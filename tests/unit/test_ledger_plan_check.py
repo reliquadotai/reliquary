@@ -9,7 +9,9 @@ import dataclasses
 import hashlib
 import inspect
 import json
+import math
 
+from fractions import Fraction
 from types import SimpleNamespace
 
 import pytest
@@ -1172,6 +1174,200 @@ def test_unvaluable_contract_archive_is_cannot_read(payer_journal):
     assert result.code == w.EXIT_UNREAD and result.alerts == []
     said = _one(result.unread, "collector-rail archive(s) cannot be valued")
     assert f"{PAID} period {WORK}" in said
+
+
+# --- a closing against the debt balance its order's archives observed ---------------------------------------------
+
+RATE = 147.60082398718242                       # ``_registry``'s rate: the archives' ceiling values them at it
+CLOSED = cp.period_end(WORK) + 3_600            # an hour after the work period, once its archive was written
+OPERATORS = {"5A": "5Cold-A", "5B": "5Cold-B", "5C": "5Cold-B"}
+
+
+def _owed(debt, *, unit="alpha"):
+    """``outstanding_debts_by_coldkey`` as the order control writes it (``order_contracts.outstanding_debts``) for
+    ``debt``, by hotkey in pool share: each hotkey under its coldkey, in alpha at ``RATE``, or in pool share."""
+    from reliquary.corpus.order_contracts import outstanding_debts
+
+    contracts = [{"hotkey": h, "operator": OPERATORS[h], "contract_id": f"contract-{h}"} for h in sorted(debt)]
+    rows = outstanding_debts({"debt": dict(debt), "contracts": contracts}, job_id=PAID, emission=RATE)
+    if unit == "pool_share":
+        rows = {op: {**{k: v for k, v in row.items() if k != "alpha"}, "unit": "pool_share",
+                     "share": sum(debt[h] for h in row["hotkeys"])} for op, row in rows.items()}
+    return rows
+
+
+def _rao(row):
+    """What a balance's row owes, in rao, read as the watch reads it."""
+    return math.floor(Fraction(row["alpha"]) * 10**9) if "alpha" in row else ob.amount_rao(row["share"], RATE)
+
+
+def _observing(refs, balance, *, at=None, work=WORK):
+    """``refs`` with the order's archive of ``work`` recording ``balance``, observed a minute before it was written
+    (or at ``at``)."""
+    out = []
+    for ref in refs:
+        if ref.task_id == PAID and ref.work_period == work:
+            seen = ref.settled_at - 60 if at is None else at
+            ref = dataclasses.replace(ref, document={**ref.document, "outstanding_debts_by_coldkey": balance,
+                                                     "outstanding_debts_observed_at": seen})
+        out.append(ref)
+    return out
+
+
+def _cross(refs, residual, *, closed_at=CLOSED, rails=(PAID,), rate=RATE, price=1e-8):
+    closings = {PAID: ob.Closing(task_id=PAID, closed_at=closed_at, residual=residual)}
+    ceilings = {PAID: [ob.Ceiling(miner_alpha_per_period=rate, max_price_pool_share_per_token=price)]}
+    return pc.closing_crosscheck(refs, closings, ceilings=ceilings, rails=rails)
+
+
+@pytest.mark.parametrize("unit", ["alpha", "pool_share"])
+@pytest.mark.parametrize("debt", [{"5A": 0.004}, {"5A": 0.0123456789, "5B": 0.0000271828, "5C": 0.003}])
+def test_a_closing_that_takes_what_its_order_observed_owed_says_nothing(debt, unit):
+    refs = _observing(_refs({PAID: {"5A": 0.01, "5B": 0.02}}), _owed(debt, unit=unit))
+    assert _cross(refs, debt) == ([], [])
+    # A hotkey the closing names with no debt is no hotkey it takes from.
+    assert _cross(refs, {**debt, "5Z": 0.0}) == ([], [])
+
+
+@pytest.mark.parametrize("unit", ["alpha", "pool_share"])
+def test_a_closing_that_takes_less_than_a_coldkey_owed_is_an_alert(unit):
+    # 5B and 5C are one coldkey's: the balance is by coldkey, the closing by hotkey.
+    balance = _owed({"5A": 0.004, "5B": 0.002, "5C": 0.001}, unit=unit)
+    refs = _observing(_refs({PAID: {"5A": 0.01, "5B": 0.02}}), balance)
+    alerts, notes = _cross(refs, {"5A": 0.004, "5B": 0.002})
+    (said,) = alerts
+    assert notes == []
+    owed, taken = _rao(balance["5Cold-B"]), ob.amount_rao(0.002, RATE)
+    assert said.startswith(f"contract order {PAID}: its closing ({pc._utc(CLOSED)}) takes {pc._alpha(taken)} from "
+                           f"coldkey 5Cold-B's hotkeys (5B, 5C), less than the {pc._alpha(owed)} the order's archives "
+                           "last observed it owed")
+    assert f"its miners would keep {pc._alpha(owed - taken)}" in said
+    # A coldkey whose hotkeys the closing does not name at all: it takes nothing from what it owed.
+    (said,) = _cross(refs, {"5A": 0.004})[0]
+    assert "takes 0 alpha from coldkey 5Cold-B's hotkeys (5B, 5C)" in said
+
+
+def test_a_closing_that_takes_more_or_names_a_hotkey_no_coldkey_owed_is_a_note():
+    # The order's end resolves its open exit claims, and a lapsed lease adds its penalty: a debt can grow.
+    balance = _owed({"5A": 0.004})
+    refs = _observing(_refs({PAID: {"5A": 0.01, "5B": 0.02}}), balance)
+    alerts, (said,) = _cross(refs, {"5A": 0.005})
+    assert alerts == []
+    grew = ob.amount_rao(0.005, RATE) - _rao(balance["5Cold-A"])
+    assert f"takes {pc._alpha(ob.amount_rao(0.005, RATE))} from coldkey 5Cold-A's hotkeys, {pc._alpha(grew)} more" in said
+    assert "The pass takes at most 50% of what each hotkey earned on the order" in said
+    alerts, (said,) = _cross(refs, {"5A": 0.004, "5B": 0.001})
+    assert alerts == []
+    assert said.startswith(f"contract order {PAID}: its closing ({pc._utc(CLOSED)}) takes "
+                           f"{pc._alpha(ob.amount_rao(0.001, RATE))} from hotkey(s) 5B, which no coldkey owed")
+    # An empty balance is a measured zero: every hotkey the closing names is one no coldkey owed.
+    alerts, (said,) = _cross(_observing(_refs({PAID: {"5A": 0.01}}), {}), {"5A": 0.004})
+    assert alerts == [] and "from hotkey(s) 5A, which no coldkey owed" in said
+
+
+@pytest.mark.parametrize("extra, past", [(0, False), (3, False), (4, True)])
+def test_a_rao_of_slack_for_the_balance_and_for_each_hotkey(extra, past):
+    # Two hotkeys under one coldkey: the balance and each hotkey's residual are figures rounded down, three rao.
+    debt = {"5B": 0.002, "5C": 0.001}
+    taken = ob.amount_rao(Fraction(0.002) + Fraction(0.001), RATE)
+
+    def owing(rao):
+        row = {"alpha": (rao + 0.5) / 10**9, "job_id": PAID, "hotkeys": ["5B", "5C"]}
+        assert _rao(row) == rao
+        return _observing(_refs({PAID: {"5B": 0.02}}), {"5Cold-B": row})
+    alerts, notes = _cross(owing(taken + extra), debt)
+    assert (len(alerts) == 1) is past and notes == []
+    # The same slack the other way: a closing that takes more is a note only past it.
+    alerts, notes = _cross(owing(taken - extra), debt)
+    assert alerts == [] and (len(notes) == 1) is past
+
+
+def test_the_balance_read_is_the_latest_observed_by_the_closing_time():
+    two = _refs({PAID: {"5A": 0.01}}, works=(WORK, WORK + 1))
+    first, second = (r.settled_at for r in two)
+    # The later archive observed the debt taken; the earlier one, owed more, is not read.
+    refs = _observing(_observing(two, _owed({"5A": 0.009})), _owed({"5A": 0.004}), work=WORK + 1)
+    assert _cross(refs, {"5A": 0.004}, closed_at=second + 60) == ([], [])
+    # Written after the closing, the later archive is not read: the earlier balance is, and the closing takes less.
+    (said,) = _cross(refs, {"5A": 0.004}, closed_at=second - 1)[0]
+    assert f"last observed it owed ({pc._utc(first - 60)})" in said
+    # Observed later but written earlier than another, an archive's balance is still the latest.
+    refs = _observing(_observing(two, _owed({"5A": 0.004}), at=second), _owed({"5A": 0.009}), work=WORK + 1,
+                      at=first)
+    assert _cross(refs, {"5A": 0.004}, closed_at=second + 60) == ([], [])
+    # An archive with no time is taken as written by then, as the ledger takes its debts.
+    refs = [dataclasses.replace(r, settled_at=None) for r in _observing(two, _owed({"5A": 0.009}), at=5.0,
+                                                                         work=WORK + 1)]
+    assert len(_cross(refs, {"5A": 0.004}, closed_at=0.0)[0]) == 1
+
+
+@pytest.mark.parametrize("case, why", [
+    ("none observed", "is not cross-checked: none of the order's archives written by then observed its debt balance"),
+    ("no time", "is not cross-checked: none of the order's archives written by then observed its debt balance"),
+    ("two at once", "is not cross-checked: the order's archives observed two different debt balances at"),
+    ("not an object", "cannot be read"),
+    ("no hotkeys", "cannot be read"),
+    ("two units", "cannot be read"),
+    ("negative", "cannot be read"),
+    ("a hotkey under two coldkeys", "cannot be read"),
+    ("unvalued", "no ceiling of the order values the archive that observed it"),
+])
+def test_a_closing_with_no_balance_to_read_against_is_a_note_not_cross_checked(case, why):
+    two = _refs({PAID: {"5A": 0.01}}, works=(WORK, WORK + 1))
+    owed = _owed({"5A": 0.009})
+    refs, price = _observing(two, owed), 1e-8
+    if case == "none observed":
+        refs = two
+    elif case == "no time":
+        refs = [dataclasses.replace(r, document={**r.document, "outstanding_debts_observed_at": None}) for r in refs]
+    elif case == "two at once":
+        at = two[0].settled_at - 60
+        refs = _observing(_observing(two, owed, at=at), _owed({"5A": 0.004}), work=WORK + 1, at=at)
+    elif case == "not an object":
+        refs = _observing(two, [owed])
+    elif case == "no hotkeys":
+        refs = _observing(two, {"5Cold-A": {"alpha": 1.0}})
+    elif case == "two units":
+        refs = _observing(two, {"5Cold-A": {"alpha": 1.0, "share": 0.1, "unit": "pool_share", "hotkeys": ["5A"]}})
+    elif case == "negative":
+        refs = _observing(two, {"5Cold-A": {"alpha": -1.0, "hotkeys": ["5A"]}})
+    elif case == "a hotkey under two coldkeys":
+        refs = _observing(two, {"5Cold-A": {"alpha": 1.0, "hotkeys": ["5A"]},
+                                "5Cold-B": {"alpha": 1.0, "hotkeys": ["5A"]}})
+    else:
+        price = 2e-8
+    alerts, (said,) = _cross(refs, {"5A": 0.004}, closed_at=two[1].settled_at + 60, price=price)
+    assert alerts == [] and said.startswith(f"contract order {PAID}: its closing") and why in said
+
+
+def test_only_the_closings_of_collector_rail_orders_are_cross_checked():
+    refs = _observing(_refs({PAID: {"5A": 0.01}}), _owed({"5A": 0.009}))
+    assert len(_cross(refs, {"5A": 0.004})[0]) == 1
+    assert _cross(refs, {"5A": 0.004}, rails=()) == ([], [])
+
+
+def test_the_watch_says_a_closing_that_takes_less_and_leaves_new_announcements_allowed(payer_journal):
+    debt = {"5A": 0.004}
+    closings = {PAID: ob.Closing(task_id=PAID, closed_at=CLOSED, residual=debt)}
+    case = Case(payer_journal, closings=closings)
+    registry = _registry(contract=(PAID,), retired=(PAID,))
+    clean = Archives(_observing(case.refs, _owed(debt)), closings=closings)
+    result = case.watch(archives=clean, registry=registry)
+    assert result.code == w.EXIT_OK and result.alerts == [] and result.verdict() == "allowed", result
+    assert not [n for n in result.notes if "its closing" in n]
+    owed = Archives(_observing(case.refs, _owed({"5A": 0.006})), closings=closings)
+    plan = case.plan(archives=owed, registry=registry)
+    (said,) = plan.closing_alerts
+    assert plan.alerts == [] and case.check(plan=plan) == []
+    result = case.watch(archives=owed, registry=registry)
+    assert result.code == w.EXIT_ALERT and result.alerts == [said] and result.overdue == [said]
+    # It does not block: the pass pays that order's net, which the collector's coldkey can still reject.
+    assert result.blocked_by == set() and result.verdict() == "allowed"
+    # A closing that takes more is a note: the run stays clear.
+    more = Archives(_observing(case.refs, _owed({"5A": 0.003})), closings=closings)
+    result = case.watch(archives=more, registry=registry)
+    assert result.code == w.EXIT_OK and result.alerts == [], result
+    _one(result.notes, f"contract order {PAID}: its closing ({pc._utc(CLOSED)}) takes")
 
 
 @pytest.mark.parametrize("change", [{"obligation_ids": []}, {"amount_rao": 0}, {"amount_rao": True}])

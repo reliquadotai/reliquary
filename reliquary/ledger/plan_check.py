@@ -46,6 +46,11 @@ Owed and not paid (``late``): an obligation due for ``late_seconds`` that no bat
 of its own, never a reason to reject anything. One the pass holds for a person (its hotkey had no owner, the
 subnet owner's coldkey) or that waits under the floor is a note.
 
+A contract order's closing (``closing_crosscheck``) is set against the debt balance its archives last observed
+before it, coldkey by coldkey: one that takes less than a coldkey owed is an alert that does not block (a debt does
+not shrink once the order's periods are settled); one that takes more, or names a hotkey no coldkey owed, is a note
+(the order's end can add debt).
+
 A plan that leaves a collector-rail debt unknown is not given (``recompute`` raises, the watch cannot read): an
 archive of a collector-rail task, from its first period on, that is invalid or that no ceiling values.
 
@@ -57,21 +62,32 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import math
 import os
 import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 
 from reliquary.ledger.obligations import (
     CLOSING_UNREADABLE,
     DUE,
+    MAX_TASK_SHARE,
+    RAO_PER_ALPHA,
     RATE_FROZEN,
+    ArchiveRef,
+    Ceiling,
+    Closing,
     Obligation,
     PayTerms,
+    RatePolicy,
+    amount_rao,
     day_start,
     state_at,
+    valued_under,
 )
 from reliquary.ledger.payout import (
     DEFAULT_PRICE_MARGIN,
@@ -84,6 +100,7 @@ from reliquary.ledger.payout import (
 )
 from reliquary.ledger.payout_chain import SubtensorPayoutChain, hash_hex, ss58
 from reliquary.ledger.receipts import receipt_batches
+from reliquary.ledger.report import DEBT_OBSERVED_AT, OUTSTANDING_DEBTS
 
 # How long a due obligation may stay in no batch before it is late: the day's two passes (12:10 and 14:10 UTC) and
 # room after them.
@@ -169,6 +186,9 @@ class Plan:
     # batches.
     alerts: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    # Closings that take less from a coldkey than its order's archives last observed it owed
+    # (``closing_crosscheck``): alerts that do not block new announcements.
+    closing_alerts: list[str] = field(default_factory=list)
 
 
 def _utc(t: float) -> str:
@@ -636,6 +656,110 @@ def late(plan: Plan, *, covered: Iterable[str], late_seconds: float = LATE_SECON
     return alerts, notes
 
 
+def _nonnegative(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _balance(balance, rate: float) -> dict[str, tuple[tuple[str, ...], int]] | None:
+    """An archive's ``outstanding_debts_by_coldkey`` as each coldkey's hotkeys and what it owed, in rao at ``rate``
+    (a row in alpha as it is, one in pool share at ``rate``); None when it is not one: a row that is not an object, no
+    list of hotkeys, a hotkey under two coldkeys, or not exactly one amount that is a finite number >= 0."""
+    if not isinstance(balance, Mapping):
+        return None
+    rows: dict[str, tuple[tuple[str, ...], int]] = {}
+    owners: set[str] = set()
+    for coldkey, row in balance.items():
+        if not isinstance(row, Mapping):
+            return None
+        hotkeys = row.get("hotkeys")
+        if (not isinstance(hotkeys, list) or not all(isinstance(h, str) and h for h in hotkeys)
+                or len(set(hotkeys)) != len(hotkeys) or owners & set(hotkeys)):
+            return None
+        owners |= set(hotkeys)
+        if "alpha" in row and "share" not in row and _nonnegative(row["alpha"]):
+            owed = math.floor(Fraction(row["alpha"]) * RAO_PER_ALPHA)
+        elif "alpha" not in row and row.get("unit") == "pool_share" and _nonnegative(row.get("share")):
+            owed = amount_rao(row["share"], rate)
+        else:
+            return None
+        rows[str(coldkey)] = (tuple(hotkeys), owed)
+    return rows
+
+
+def closing_crosscheck(refs: Iterable[ArchiveRef], closings: Mapping[str, Closing], *,
+                       ceilings: Mapping[str, Sequence[Ceiling]], rails: Iterable[str]) -> tuple[list[str], list[str]]:
+    """Each collector-rail order's closing set against the debt balance its archives last observed before it.
+
+    The closing gives each hotkey's residual debt, in pool share; an archive of a contract order gives the balance
+    by coldkey, each with its hotkeys (``outstanding_debts_by_coldkey``), observed at ``outstanding_debts_observed_at``.
+    The balance read is the latest observed among the order's archives written by the closing time (as the ledger
+    takes debts only from those). Each coldkey's hotkeys' residuals are summed and set against its balance, in rao at
+    the rate that archive is valued at, one rao of slack for each figure rounded.
+
+    Between that observation and the closing a debt can grow (the order's end resolves the exit claims still open,
+    and a lease that lapses adds its penalty), never shrink: no submission is taken from once the order's periods
+    are settled. So a closing that takes less from a coldkey than it owed is an alert: its miners would keep what
+    the archives say they owe. One that takes more, or that names a hotkey no coldkey owed, is a note with both
+    figures: the end can add it, and the pass takes at most ``MAX_TASK_SHARE`` of what each hotkey earned on the
+    order. A closing with no balance to read against (none observed, two that differ at the latest time, one that
+    cannot be read, an archive no ceiling values) is a note: not cross-checked. Returns (alerts, notes)."""
+    refs = list(refs)
+    alerts: list[str] = []
+    notes: list[str] = []
+    for task in sorted(set(closings) & {str(t) for t in rails}):
+        closing = closings[task]
+        closed_at = float(closing.closed_at)
+        said = f"contract order {task}: its closing ({_utc(closed_at)})"
+        observed: dict[float, list[ArchiveRef]] = defaultdict(list)
+        for ref in refs:
+            doc = ref.document
+            if (str(ref.task_id) == task and OUTSTANDING_DEBTS in doc and _nonnegative(doc.get(DEBT_OBSERVED_AT))
+                    and (ref.settled_at is None or float(ref.settled_at) <= closed_at)):
+                observed[float(doc[DEBT_OBSERVED_AT])].append(ref)
+        if not observed:
+            notes.append(f"{said} is not cross-checked: none of the order's archives written by then observed "
+                         "its debt balance")
+            continue
+        at = max(observed)
+        last = observed[at]
+        if len({json.dumps(ref.document[OUTSTANDING_DEBTS], sort_keys=True, default=repr) for ref in last}) > 1:
+            notes.append(f"{said} is not cross-checked: the order's archives observed two different debt balances "
+                         f"at {_utc(at)}")
+            continue
+        rate, _, _ = valued_under(last[0].document, ceilings.get(task, ()), RatePolicy(mode=RATE_FROZEN))
+        rows = None if rate is None else _balance(last[0].document[OUTSTANDING_DEBTS], rate)
+        if rows is None:
+            why = ("no ceiling of the order values the archive that observed it" if rate is None
+                   else "it cannot be read")
+            notes.append(f"{said} is not cross-checked against the debt balance observed at {_utc(at)}: {why}")
+            continue
+        residual = {str(h): Fraction(share) for h, share in closing.residual.items() if share > 0}
+        named = {h for hotkeys, _ in rows.values() for h in hotkeys}
+        for coldkey, (hotkeys, owed) in sorted(rows.items()):
+            taken = amount_rao(sum((residual[h] for h in hotkeys if h in residual), Fraction(0)), rate)
+            slack = len(hotkeys) + 1
+            if taken + slack < owed:
+                alerts.append(f"{said} takes {_alpha(taken)} from coldkey {coldkey}'s hotkeys ({_ids(hotkeys)}), "
+                              f"less than the {_alpha(owed)} the order's archives last observed it owed "
+                              f"({_utc(at)}). A debt does not shrink once the order's periods are settled: its "
+                              f"miners would keep {_alpha(owed - taken)} the archives say they owe. Check the "
+                              "closing before the pass pays this order")
+            elif taken > owed + slack:
+                notes.append(f"{said} takes {_alpha(taken)} from coldkey {coldkey}'s hotkeys, {_alpha(taken - owed)} "
+                             f"more than the {_alpha(owed)} the order's archives last observed it owed "
+                             f"({_utc(at)}): the order's end resolves its open exit claims, and a lapsed lease adds "
+                             f"its penalty. The pass takes at most {MAX_TASK_SHARE:.0%} of what each hotkey earned "
+                             "on the order")
+        unowed = sorted(set(residual) - named)
+        if unowed:
+            extra = amount_rao(sum((residual[h] for h in unowed), Fraction(0)), rate)
+            notes.append(f"{said} takes {_alpha(extra)} from hotkey(s) {_ids(unowed)}, which no coldkey owed in "
+                         f"the debt balance the order's archives last observed ({_utc(at)}): the order's end can "
+                         f"add that debt. The pass takes at most {MAX_TASK_SHARE:.0%} of what each hotkey earned "
+                         "on the order")
+    return alerts, notes
+
+
 async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str], archives,
                     registry: Callable[[], Awaitable], chain, payer: str, collector_coldkey: str,
                     collector_hotkey: str, netuid: int, receipts: Mapping[str, Mapping] | None = None,
@@ -684,6 +808,8 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                           "collector owes is not known")
     plan = Plan(obligations={o.obligation_id: o for o in ledger.obligations}, rails=rails, owners={},
                 subnet_owner=None, head=head, head_time=head_time, contract_holds=dict(ledger.contract_holds))
+    # Each closing read, against the debt balance its order's archives last observed before it.
+    plan.closing_alerts, plan.notes = closing_crosscheck(refs, closings.found, ceilings=view.ceilings, rails=rails)
     plan.subnet_owner = (await chain.subnet_owner(head))[0]
     plan.announced_at = {height: float(await chain.block_time(height)) for height in sorted({int(h) for h in heights})}
     executed, plan.alerts = await executions_on_chain(
