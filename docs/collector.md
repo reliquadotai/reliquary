@@ -49,7 +49,7 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 - A burn is signed by the collector's coldkey: the payer's proxy cannot burn. It is the one step of the loop that a person signs.
 - An automatic path is built and off: once a release pins a burn account, the payer can move the surplus there with one announced transfer of its own, which stands 7,200 blocks like a payment and is executed only while the surplus is still there; a burner on the signing host then burns exactly what that transfer credited. Each move and each burn is on the chain, and each move is in a receipt ([`runbooks/collector-payouts.md`](runbooks/collector-payouts.md#automatic-burn)).
 - The collector keeps no reserve of its own. Its stake is not unstaked, sold or sent to anyone but the miners it owes.
-- A limit today: the bound goes down only when a payment is reconciled on the chain. A period that paid less than its ceiling keeps the difference, and an order that has ended keeps counting its periods, because no rule yet says an order is closed. That part stays on the collector, unburned and unspent.
+- The bound goes down only when a payment is reconciled on the chain: a period that paid less than its ceiling keeps the difference. An order that has ended (its task retired or capped at 0 in the registry, or a closing document written) stops counting periods at its last audited one, and 7 days after that period, with no later archive, keeps only what it is still owed in detail. A limit today: no total per order bounds it, as the registry carries none.
 
 ## Why a collector
 

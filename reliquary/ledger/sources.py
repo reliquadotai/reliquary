@@ -288,6 +288,10 @@ class RegistryView:
     contract_tasks: tuple[str, ...] = ()
     # Period tasks whose registry entry is retired.
     retired_tasks: tuple[str, ...] = ()
+    # Period tasks whose order ended: retired (for good), or capped at 0 (what the corpus validator writes once
+    # the job is full and drained, ``corpus_autoclose``). Read again at each computation: a cap raised again
+    # makes the task open again (``surplus.closed_rails``).
+    ended_tasks: tuple[str, ...] = ()
     # The most one work period of each capped period task may ever pay, in pool share
     # (``corpus_periods.period_ceiling``): its pay ceiling, or the cap its order asked for (``cap_max``) when
     # that is higher. A sized cap moves up to it, and the settler pays a period with the cap the task holds when
@@ -313,6 +317,13 @@ def closing_late(contract: Iterable[str], *, retired: Iterable[str], read: Closi
     return tuple(sorted((set(map(str, contract)) & set(map(str, retired))) - seen))
 
 
+def _capped_at_zero(cap) -> bool:
+    """A cap that reads as 0; one absent or that does not read as a number is not."""
+    if isinstance(cap, bool) or not isinstance(cap, (int, float)):
+        return False
+    return float(cap) == 0.0
+
+
 def registry_ceilings(declared: Mapping) -> RegistryView:
     """The ``RegistryView`` of the registry's entries. A contract task is valued as an auction (each lease its own
     price)."""
@@ -326,6 +337,7 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
     collector: list[str] = []
     contracts: list[str] = []
     retired: list[str] = []
+    ended: list[str] = []
     collector_from: dict[str, int] = {}
     for task_id, entry in (declared or {}).items():
         params = getattr(entry, "params", None)
@@ -335,6 +347,9 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
             contracts.append(str(task_id))
         if getattr(entry, "status", None) == "retired":
             retired.append(str(task_id))
+            ended.append(str(task_id))
+        elif _capped_at_zero(params.get("cap")):
+            ended.append(str(task_id))
         view = cp.price_view(params)
         if view is not None and view.get("miner_alpha_per_period") is not None:
             priced = params.get("pricing") in (PRICING_AUCTION, PRICING_CONTRACT)
@@ -355,7 +370,7 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
     return RegistryView(ceilings=ceilings, pay_ceilings=pay_ceilings, floored=sorted(floored),
                         collector_tasks=sorted(collector), collector_from=collector_from,
                         present=bool(declared), contract_tasks=tuple(sorted(contracts)),
-                        retired_tasks=tuple(sorted(retired)),
+                        retired_tasks=tuple(sorted(retired)), ended_tasks=tuple(sorted(ended)),
                         period_ceilings=period_ceilings)
 
 
