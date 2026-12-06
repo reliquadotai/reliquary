@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS rl_pay_periods(work_period INTEGER PRIMARY KEY, entry
 CREATE TABLE IF NOT EXISTS rl_trainer_beat(id INTEGER PRIMARY KEY CHECK(id=0), last_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS rl_trainer_outages(start REAL NOT NULL, end REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS rl_order_stop(id INTEGER PRIMARY KEY CHECK(id=0), at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS rl_order_closing(id INTEGER PRIMARY KEY CHECK(id=0), at REAL NOT NULL);
 """
 # Archives a period's outage fill is averaged over (only those with less than half the period in outage).
 OUTAGE_REFERENCE_PERIODS = 6
@@ -400,6 +401,58 @@ class RlPayLedger:
                        "DO UPDATE SET last_at=MAX(last_at, excluded.last_at)", (now,))
             db.execute("DELETE FROM rl_trainer_outages WHERE end<?", (now - OUTAGE_KEEP_S,))
         self._beat_at = now
+
+    def closing_ready(self, now: float | None = None) -> bool:
+        """Whether a contract task on the collector rail writes its closing (``corpus_closing_store``) now, once:
+        its order stopped for good (``stopped_at``), the period holding the stop closed and settled past the settle
+        margin, nothing left that could still pay (no unsettled accrual, no carry, no open lease, no event not
+        ledgered, and, while its trainer may still send them, no buffered group and no pending audit) and every
+        archive published. The payer takes a closing's debts only from archives written by its time, and holds
+        the task's pay until it reads one: written early, later pay would escape the debts; never, it would
+        stay held."""
+        auctions = self.auctions
+        if (self.config.collector_from is None or auctions is None or not getattr(auctions, "contracts", False)
+                or self.closing_written_at() is not None):
+            return False
+        now = float(self.clock()) if now is None else now
+        stop = self.stopped_at(now)
+        if stop is None:
+            return False
+        period = cp.period_of(float(stop), self.config.genesis)
+        settled = getattr(self, "settled_through", None)
+        if (now <= cp.period_end(period, self.config.genesis) + self.config.slack_s or settled is None
+                or int(settled) < period):
+            return False
+        with self.book.lock:
+            db = self.book.db
+            beat = db.execute("SELECT last_at FROM rl_trainer_beat WHERE id=0").fetchone()
+            trainer_gone = now - (float(stop) if beat is None else max(float(beat[0]), float(stop))) \
+                > self.config.outage_grace_s
+            checks = ["SELECT COUNT(*) FROM rl_accruals WHERE status='accrued'",
+                      "SELECT COUNT(*) FROM rl_pay_carry",
+                      "SELECT COUNT(*) FROM rl_pay_periods WHERE published<>1",
+                      "SELECT COUNT(*) FROM rl_leases WHERE state='open'",
+                      ("SELECT COUNT(*) FROM rl_events WHERE seq > (SELECT seq FROM rl_pay_cursor WHERE id=0) "
+                       f"AND kind IN ('{TRAINED}', '{FIRST_SCAN}')")]
+            if not trainer_gone:
+                checks += ["SELECT COUNT(*) FROM rl_buffer", "SELECT COUNT(*) FROM rl_audits WHERE body IS NOT NULL"]
+            for sql in checks:
+                try:
+                    if int(db.execute(sql).fetchone()[0] or 0):
+                        return False
+                except sqlite3.OperationalError:      # a book without the table holds nothing of it
+                    continue
+        return True
+
+    def closing_written_at(self) -> float | None:
+        with self.book.lock:
+            row = self.book.db.execute("SELECT at FROM rl_order_closing WHERE id=0").fetchone()
+        return None if row is None else float(row[0])
+
+    def mark_closing_written(self, now: float | None = None) -> None:
+        now = float(self.clock()) if now is None else now
+        with self.book.transaction():
+            self.book.db.execute("INSERT OR IGNORE INTO rl_order_closing(id, at) VALUES(0, ?)", (now,))
 
     def stopped_at(self, now: float | None = None) -> float | None:
         """When the training order first reached a limit or was retired (``RlAuctions.stopped``; a deadline at the

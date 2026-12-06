@@ -898,13 +898,15 @@ async def _every(step: Callable[[], Any], period: float, name: str) -> None:
 def rl_async_loops(rl: RlAsync, *, archives, audit_model: AuditModel | None = None, audit_limit: int = AUDIT_LIMIT,
                    clock: Callable[[], float] = time.time, every: Mapping[str, float] | None = None,
                    publisher=None, trainer_audits: bool = False, cards=None, spend=None,
-                   registry_status=None) -> list:
+                   registry_status=None, closings=None) -> list:
     """The background coroutines of the service (run until cancelled). ``publisher``: the scan log's
     ``ObservationPublisher`` (``rl_observations.scan_publisher``). ``trainer_audits``: the trainer judges the audits
     (``RlSubmissions.take_audits``); the loop here only drops the stale ones. ``cards``: the declared hardware
     broken down per card in the metrics row (``rl_metrics.CardFeed``). ``spend``: a training order's
     ``rl_spend.SpendPublisher``, written after the ledger's settle. ``registry_status``: async, the task's registry
-    status; once ``retired`` the auction leases nothing (``RlAuctions.retire``)."""
+    status; once ``retired`` the auction leases nothing (``RlAuctions.retire``). ``closings``: where a contract
+    task on the collector rail writes its closing once nothing can still pay (``RlPayLedger.closing_ready``;
+    ``corpus_closing_store.R2ClosingStore``), after the ledger publishes its archives."""
     from reliquary.validator import telemetry
     from reliquary.validator.rl_metrics import METRICS_EVERY_S, controller_metrics
     from reliquary.validator.rl_observations import FLUSH_EVERY_S
@@ -945,6 +947,14 @@ def rl_async_loops(rl: RlAsync, *, archives, audit_model: AuditModel | None = No
                 logger.exception("rl spend summary write failed")
         if archives is not None:
             await rl.ledger.publish(archives)
+        if closings is not None and await asyncio.to_thread(rl.ledger.closing_ready):
+            from reliquary.validator.corpus_period_settlement import write_closing_document
+
+            task_id = rl.ledger.config.task_id
+            # Written once (a conditional put): an object already there is the same task's closing.
+            await write_closing_document(closings, rl.ledger.auctions.residual_debts_by_hotkey, task_id, task_id)
+            await asyncio.to_thread(rl.ledger.mark_closing_written)
+            logger.info("rl task %s: closing written", task_id)
 
     async def price() -> None:
         now = float(clock())
@@ -1277,10 +1287,13 @@ async def run_rl_async_validator(*, wallet, netuid: int, signer_client, http_hos
             entries, _ = await task_registry_store.read_registry(strict=False)
             found = entries.get(settings.task_id)
             return None if found is None else found.status
+    from reliquary.infrastructure.corpus_closing_store import R2ClosingStore
+
+    closings = R2ClosingStore(guard=R2Archives(served=lambda: (settings.task_id,), served_only=True))
     background = rl_async_loops(rl, archives=archives, audit_model=audit_model, publisher=publisher,
                                 trainer_audits=source == "trainer",
                                 cards=CardFeed(setups, state_dir / "rl-card-models.json"), spend=spend,
-                                registry_status=registry_status)
+                                registry_status=registry_status, closings=closings)
     if training_admission is not None:
         background.append(training_admission.refresh_forever())
     if rl.runtime is not None:
