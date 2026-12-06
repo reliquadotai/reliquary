@@ -372,21 +372,22 @@ def _validate_payout_rail(entry: TaskEntry) -> None:
             raise RegistryError(f"task {entry.task_id!r}: the collector rail needs {PAYOUT_RAIL_FROM_PARAM}, "
                                 f"the first work period it pays, got {start!r}")
         # The payer pays only at the rate frozen in a price ceiling: a corpus task's, or an async RL
-        # auction's. A contract RL task (the payer does not reconcile its debts yet) or a service RL
-        # task would only ever be held.
+        # task's priced by auction or by contract (a contract's pay is held until its closing takes its
+        # debts). A service RL task would only ever be held.
         if entry.mechanism == MECHANISM_RL_DISCOVERED_PRICE:
-            from reliquary.corpus.token_auction import PRICING_AUCTION
+            from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_CONTRACT
 
-            if _pricing_mode_or_none(entry.params) != PRICING_AUCTION:
+            if _pricing_mode_or_none(entry.params) not in (PRICING_AUCTION, PRICING_CONTRACT):
                 raise RegistryError(f"task {entry.task_id!r}: an RL task is paid by the collector only when "
-                                    f"priced by auction (pricing: {PRICING_AUCTION})")
+                                    f"priced by auction or by contract (pricing: {PRICING_AUCTION} or "
+                                    f"{PRICING_CONTRACT})")
             missing = [f for f in MAX_PRICE_PARAMS if f not in entry.params]
             if missing:
                 raise RegistryError(f"task {entry.task_id!r}: an RL task on the collector rail needs its full "
                                     f"price ceiling, missing {', '.join(missing)}")
         elif entry.mechanism != MECHANISM_CORPUS_GENERATION:
-            raise RegistryError(f"task {entry.task_id!r}: only a corpus task ({MECHANISM_CORPUS_GENERATION}) or an "
-                                f"RL auction ({MECHANISM_RL_DISCOVERED_PRICE}) can be paid by the collector: "
+            raise RegistryError(f"task {entry.task_id!r}: only a corpus task ({MECHANISM_CORPUS_GENERATION}) or a "
+                                f"priced RL task ({MECHANISM_RL_DISCOVERED_PRICE}) can be paid by the collector: "
                                 "the payer pays the rate frozen in its price ceiling")
     elif start is not None:
         raise RegistryError(f"task {entry.task_id!r}: {PAYOUT_RAIL_FROM_PARAM} goes with the collector rail only")

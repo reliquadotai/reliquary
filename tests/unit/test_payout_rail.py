@@ -71,13 +71,14 @@ def test_an_rl_auction_with_its_ceiling_can_be_paid_by_the_collector():
     from reliquary.shared.task_registry import payout_rail, payout_rail_from, validate_entry
 
     validate_entry(_rl())
+    validate_entry(_rl(pricing="contract"))      # its pay held until a closing takes its debts
     validate_entry(_rl(payout_rail=None, payout_rail_from=None))      # the same order on the weights
     assert payout_rail(_rl().params) == "collector" and payout_rail_from(_rl().params) == WORK
 
 
 @pytest.mark.parametrize("bad, why", [
-    ({"pricing": "contract"}, "priced by auction"),                  # the payer does not reconcile its debts yet
-    ({"pricing": None}, "priced by auction"),
+    ({"pricing": None}, "priced by auction or by contract"),
+    ({"pricing": "first-come"}, "priced by auction or by contract"),
     ({"max_price_set_at": None}, "full price ceiling"),
     ({key: None for key in PRICE}, "full price ceiling"),
     ({"mechanism": "rl-service-policy/v1"}, "only a corpus task"),
@@ -105,9 +106,9 @@ def test_an_rl_order_on_the_collector_rail_keeps_its_rail_and_its_terms():
     before = {RL: paid}
     require_payout_rail_unchanged(before, before)
     require_order_terms_unchanged(before, before)
-    raised = set_cap(before, RL, 0.08)
-    require_payout_rail_unchanged(before, raised)
-    require_order_terms_unchanged(before, raised)                    # the cap is not a term
+    lowered = set_cap(before, RL, 0.03, floor=0.03)                  # a raise is refused on the rail (#664)
+    require_payout_rail_unchanged(before, lowered)
+    require_order_terms_unchanged(before, lowered)                   # the cap is not a term
     for moved in ({RL: replace(paid, params={k: v for k, v in paid.params.items()
                                              if not k.startswith("payout_rail")})},
                   {RL: replace(paid, params={**paid.params, "payout_rail_from": WORK + 1})}, {}):
