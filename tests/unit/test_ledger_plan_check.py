@@ -1709,6 +1709,62 @@ def test_a_collector_debt_the_ledger_cannot_value_cannot_read_even_with_no_annou
         assert case.watch(receipts={}, registry=other, late_seconds=0).code != w.EXIT_UNREAD
 
 
+RL_ORDER = "order-rl-collector"
+
+
+def _with_rl(refs, **recorded):
+    """``refs`` and an RL ledger archive of a collector-rail order (``rl_ledger.settle``); ``recorded``: what it
+    records of its order's price."""
+    doc = {"schema": ob.RL_ARCHIVE_SCHEMA, "task_id": RL_ORDER, "mechanism": ob.RL_MECHANISM, "work_period": WORK,
+           "entry_period": WORK + 1, "rewards_by_hotkey": {"5B": 0.02, "5C": 0.01}, "cap": 0.5, "groups": 4,
+           "matched_tokens": 10**5, **recorded}
+    return [*refs, ob.ArchiveRef(task_id=RL_ORDER, work_period=WORK, entry_period=WORK + 1, document=doc,
+                                 settled_at=cp.period_end(WORK) + 900)]
+
+
+def _rl_registry(*, contract=()):
+    corpus = _registry(collector=(PAID, RL_ORDER), contract=contract)
+
+    async def read():
+        view = await corpus()
+        auction = ob.Ceiling(miner_alpha_per_period=147.60082398718242, max_price_pool_share_per_token=1e-8,
+                             pricing=ob.PRICING_AUCTION)
+        return dataclasses.replace(view, ceilings={**view.ceilings, RL_ORDER: [auction]})
+    return read
+
+
+@pytest.mark.parametrize("pricing", ["auction", "contract"])
+def test_an_rl_collector_archive_at_its_orders_price_is_recomputed_beside_a_corpus_one(payer_journal, pricing):
+    case = Case(payer_journal)
+    refs = _with_rl(case.refs, max_price_per_token=1e-8, pricing=pricing, payout_rail="collector")
+    plan = case.plan(archives=Archives(refs), registry=_rl_registry())
+    rl = [o for o in plan.obligations.values() if o.task_id == RL_ORDER]
+    assert sorted(o.hotkey for o in rl) == ["5B", "5C"]
+    assert all(o.unit_type == ob.UNIT_RL_ROLLOUTS and o.rate_source == ob.RATE_FROZEN for o in rl)
+    assert {o.hotkey: o.amount_rao for o in rl} == {"5B": ob.amount_rao(0.02, 147.60082398718242),
+                                                    "5C": ob.amount_rao(0.01, 147.60082398718242)}
+    # An archive that says it was priced by contract holds its order for a person; an auction's is payable.
+    assert {pc._payable_reason(o, plan) is None for o in rl} == {pricing == "auction"}
+    # The corpus order's announced batch still checks out, and the watch reads.
+    assert case.check(plan=plan) == []
+    case.chain.announcements = []
+    result = case.watch(receipts={}, archives=Archives(refs), registry=_rl_registry(), late_seconds=0)
+    assert result.code != w.EXIT_UNREAD, result
+
+
+def test_a_legacy_rl_collector_archive_with_no_price_cannot_read_even_under_contract(payer_journal):
+    case = Case(payer_journal)
+    case.chain.announcements = []
+    refs = _with_rl(case.refs)
+    result = case.watch(receipts={}, archives=Archives(refs), registry=_rl_registry(), late_seconds=0)
+    assert result.code == w.EXIT_UNREAD
+    assert f"{RL_ORDER} period {WORK} (unvalued)" in _one(result.unread, "collector-rail archive(s) cannot be valued")
+    # Under contract too (#683): its pay is held until its closing, and what the closing leaves cannot be valued.
+    held = case.watch(receipts={}, archives=Archives(refs), registry=_rl_registry(contract=(RL_ORDER,)),
+                      late_seconds=0)
+    assert held.code == w.EXIT_UNREAD, held
+
+
 def test_an_archive_node_that_cannot_say_an_owner_cannot_read(payer_journal):
     # U3.
     case = Case(payer_journal)

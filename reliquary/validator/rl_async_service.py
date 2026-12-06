@@ -199,6 +199,7 @@ class RlAsyncSettings:
     auction: Mapping[str, Any] | None = None
     order_id: str | None = None                 # private platform identity, trainer-authenticated config only
     wandb: Mapping[str, str] | None = None       # fixed private telemetry target, never credentials
+    payout_rail_from: int | None = None         # the registry's first collector-paid period (None: native)
 
     def lane_reserves(self) -> dict[str, int]:
         """env -> buffered groups kept for it: ``lane_reserve`` x the cap, split by the target shares."""
@@ -298,13 +299,18 @@ def rl_async_settings(entry, cap: float, *, run: str | None = None,
         mode=str(_switch(params, operator_env, PRICE_MODE_PARAM, PRICE_MODE_ENV, "per_env")), **tuning)
     lane_max = _switch(params, operator_env, LANE_MAX_PARAM, LANE_MAX_ENV)
     batch_factor = _switch(params, operator_env, BATCH_FACTOR_PARAM, BATCH_FACTOR_ENV)
+    from reliquary.shared.task_registry import payout_rail_from
+
+    rail_from = payout_rail_from(params)
     switches = dict(
         pay_carry_periods=int(_switch(params, operator_env, CARRY_PARAM, CARRY_ENV, 0)),
         pay_carry_max_caps=float(_switch(params, operator_env, CARRY_CAPS_PARAM, CARRY_CAPS_ENV, 2.0)),
         lane_max_batches=None if lane_max is None else float(lane_max),
         batch_env_factor=None if batch_factor is None else float(batch_factor),
         batch_groups=int(_switch(params, operator_env, BATCH_GROUPS_PARAM, BATCH_GROUPS_ENV, 512)),
-        pay_outage_fill=str(_switch(params, operator_env, OUTAGE_FILL_PARAM, OUTAGE_FILL_ENV, "1")).strip().lower()
+        # Off by default on the collector rail (below).
+        pay_outage_fill=str(_switch(params, operator_env, OUTAGE_FILL_PARAM, OUTAGE_FILL_ENV,
+                                    "1" if rail_from is None else "0")).strip().lower()
         not in ("0", "false", "off", "no"),
         pay_outage_grace_s=float(_switch(params, operator_env, OUTAGE_GRACE_PARAM, OUTAGE_GRACE_ENV, 600.0)),
         pay_outage_max_s=float(_switch(params, operator_env, OUTAGE_MAX_PARAM, OUTAGE_MAX_ENV, 86_400.0)),
@@ -315,6 +321,11 @@ def rl_async_settings(entry, cap: float, *, run: str | None = None,
     if switches["pay_outage_grace_s"] <= 0 or switches["pay_outage_max_s"] < 0 \
             or not 0.0 <= switches["probation_repeat_audit_rate"] <= 1.0:
         raise ValueError("outage grace > 0, outage max >= 0, probation repeat audit rate in [0, 1]")
+    if rail_from is not None and switches["pay_outage_fill"]:
+        # The fill lands in rewards_by_hotkey and the collector's payer pays it at the ceiling rate: real alpha
+        # for rollouts nobody trained on. Refused rather than ignored, so the operator sees the switch is dead.
+        raise ValueError(f"task {entry.task_id!r} is paid by the collector: trainer-outage fill would be paid as "
+                         f"work; turn it off ({OUTAGE_FILL_ENV}=0 / {OUTAGE_FILL_PARAM}: false)")
     from reliquary.validator.rl_auction import auction_settings
 
     auction = auction_settings(params, targets, batch_groups=switches["batch_groups"])
@@ -329,7 +340,7 @@ def rl_async_settings(entry, cap: float, *, run: str | None = None,
         from reliquary.shared.private_training_wandb import validate_private_wandb_binding
 
         wandb = validate_private_wandb_binding(order_id, str(entry.task_id), wandb)
-    return RlAsyncSettings(auction=auction, order_id=order_id, wandb=wandb,
+    return RlAsyncSettings(auction=auction, order_id=order_id, wandb=wandb, payout_rail_from=rail_from,
                            task_id=str(entry.task_id), cap=float(cap),
                            run=run or os.environ.get(RUN_ENV) or str(entry.task_id), targets=targets,
                            planned_tokens_per_period=float(params[PLANNED_TOKENS_PARAM]), lease_expiry_s=expiry,
@@ -381,6 +392,10 @@ def build_rl_async(settings: RlAsyncSettings, *, path: str | os.PathLike[str], g
 
     from reliquary.validator.rl_env_shares import EnvGroupCaps
 
+    if getattr(settings, "payout_rail_from", None) is not None and getattr(settings, "auction", None) is None:
+        # Its archives would carry no price: the payer could not value them, and plan_check refuses every order.
+        raise ValueError(f"task {settings.task_id!r} is paid by the collector but has no RL auction: the payer "
+                         "values only an archive priced under its ceiling")
     cooldown = AdaptiveCooldown(prompt_range=prompt_range, overrides=settings.cooldown_k)
     limits: list = []                       # the per-env limits read the book's own file: bound once it is open
     lane_max = (lambda: limits[0].lane_max() if limits else {}) if settings.lane_max_batches is not None else None
@@ -427,7 +442,8 @@ def build_rl_async(settings: RlAsyncSettings, *, path: str | os.PathLike[str], g
                                           carry_max_caps=getattr(settings, "pay_carry_max_caps", 2.0),
                                           outage_fill=getattr(settings, "pay_outage_fill", False),
                                           outage_grace_s=getattr(settings, "pay_outage_grace_s", 600.0),
-                                          outage_max_s=getattr(settings, "pay_outage_max_s", 86_400.0)),
+                                          outage_max_s=getattr(settings, "pay_outage_max_s", 86_400.0),
+                                          collector_from=getattr(settings, "payout_rail_from", None)),
                              clock=clock)
     except BaseException:
         book.close()
@@ -882,13 +898,15 @@ async def _every(step: Callable[[], Any], period: float, name: str) -> None:
 def rl_async_loops(rl: RlAsync, *, archives, audit_model: AuditModel | None = None, audit_limit: int = AUDIT_LIMIT,
                    clock: Callable[[], float] = time.time, every: Mapping[str, float] | None = None,
                    publisher=None, trainer_audits: bool = False, cards=None, spend=None,
-                   registry_status=None) -> list:
+                   registry_status=None, closings=None) -> list:
     """The background coroutines of the service (run until cancelled). ``publisher``: the scan log's
     ``ObservationPublisher`` (``rl_observations.scan_publisher``). ``trainer_audits``: the trainer judges the audits
     (``RlSubmissions.take_audits``); the loop here only drops the stale ones. ``cards``: the declared hardware
     broken down per card in the metrics row (``rl_metrics.CardFeed``). ``spend``: a training order's
     ``rl_spend.SpendPublisher``, written after the ledger's settle. ``registry_status``: async, the task's registry
-    status; once ``retired`` the auction leases nothing (``RlAuctions.retire``)."""
+    status; once ``retired`` the auction leases nothing (``RlAuctions.retire``). ``closings``: where a contract
+    task on the collector rail writes its closing once nothing can still pay (``RlPayLedger.closing_ready``;
+    ``corpus_closing_store.R2ClosingStore``), after the ledger publishes its archives."""
     from reliquary.validator import telemetry
     from reliquary.validator.rl_metrics import METRICS_EVERY_S, controller_metrics
     from reliquary.validator.rl_observations import FLUSH_EVERY_S
@@ -929,6 +947,14 @@ def rl_async_loops(rl: RlAsync, *, archives, audit_model: AuditModel | None = No
                 logger.exception("rl spend summary write failed")
         if archives is not None:
             await rl.ledger.publish(archives)
+        if closings is not None and await asyncio.to_thread(rl.ledger.closing_ready):
+            from reliquary.validator.corpus_period_settlement import write_closing_document
+
+            task_id = rl.ledger.config.task_id
+            # Written once (a conditional put): an object already there is the same task's closing.
+            await write_closing_document(closings, rl.ledger.auctions.residual_debts_by_hotkey, task_id, task_id)
+            await asyncio.to_thread(rl.ledger.mark_closing_written)
+            logger.info("rl task %s: closing written", task_id)
 
     async def price() -> None:
         now = float(clock())
@@ -1261,10 +1287,13 @@ async def run_rl_async_validator(*, wallet, netuid: int, signer_client, http_hos
             entries, _ = await task_registry_store.read_registry(strict=False)
             found = entries.get(settings.task_id)
             return None if found is None else found.status
+    from reliquary.infrastructure.corpus_closing_store import R2ClosingStore
+
+    closings = R2ClosingStore(guard=R2Archives(served=lambda: (settings.task_id,), served_only=True))
     background = rl_async_loops(rl, archives=archives, audit_model=audit_model, publisher=publisher,
                                 trainer_audits=source == "trainer",
                                 cards=CardFeed(setups, state_dir / "rl-card-models.json"), spend=spend,
-                                registry_status=registry_status)
+                                registry_status=registry_status, closings=closings)
     if training_admission is not None:
         background.append(training_admission.refresh_forever())
     if rl.runtime is not None:

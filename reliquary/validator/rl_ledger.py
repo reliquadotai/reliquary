@@ -28,7 +28,10 @@ holding a step end is cut to the cap while the periods between steps pay nothing
 period archive, so the unchanged weight setter (``weight_only._period_weights``: EMA decayed per period, capped
 per task) pays it once the task is declared with ``params.settlement = "period-ema-v1"``. Archives are kept in the
 ledger (``rl_pay_periods``) until ``publish`` writes them (``R2PeriodArchives``); an accrual that lands after its
-period settled moves to the next open period. Nothing here talks to the chain.
+period settled moves to the next open period. Nothing here talks to the chain. An archive also records what the
+collector's payer values it at (``job_id``; ``pricing`` and the registry ceiling ``max_price_per_token`` on a task
+priced by auction or contract; ``payout_rail`` on a task the registry puts on a rail); the weight setter reads none
+of them, and the rail it skips is the registry's, not the archive's.
 
 Trainer outages (``outage_fill``): miners are paid when the trainer reports a step, so a dead trainer used to leave
 its periods empty and their emission burned (teutonic-rl-async-v1, 2026-10-27: ~5 periods). The trainer now sends a
@@ -84,6 +87,7 @@ CREATE TABLE IF NOT EXISTS rl_pay_periods(work_period INTEGER PRIMARY KEY, entry
 CREATE TABLE IF NOT EXISTS rl_trainer_beat(id INTEGER PRIMARY KEY CHECK(id=0), last_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS rl_trainer_outages(start REAL NOT NULL, end REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS rl_order_stop(id INTEGER PRIMARY KEY CHECK(id=0), at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS rl_order_closing(id INTEGER PRIMARY KEY CHECK(id=0), at REAL NOT NULL);
 """
 # Archives a period's outage fill is averaged over (only those with less than half the period in outage).
 OUTAGE_REFERENCE_PERIODS = 6
@@ -105,13 +109,28 @@ class LedgerConfig:
     outage_fill: bool = False        # pay the recent mean for the time the trainer was down (module docstring)
     outage_grace_s: float = 600.0    # a heartbeat silence longer than this is an outage
     outage_max_s: float = 86_400.0   # an outage is filled for at most this long
+    # The registry's ``payout_rail_from``: archives of work periods from it on are the collector's to pay (None:
+    # a native task). Recorded on each archive; the weight setter reads the registry, not this.
+    collector_from: int | None = None
 
     def __post_init__(self) -> None:
         if not (0 < self.cap <= 1 and 0 <= self.floor <= 1 and self.reference_groups > 0
                 and self.default_group_tokens > 0 and self.slack_s >= 0
                 and (self.env_pay_k is None or self.env_pay_k > 0) and self.carry_periods >= 0
-                and self.carry_max_caps >= 0 and self.outage_grace_s > 0 and self.outage_max_s >= 0):
+                and self.carry_max_caps >= 0 and self.outage_grace_s > 0 and self.outage_max_s >= 0
+                and (self.collector_from is None or (isinstance(self.collector_from, int)
+                                                     and not isinstance(self.collector_from, bool)
+                                                     and self.collector_from >= 0))):
             raise ValueError("invalid ledger config")
+        if self.collector_from is not None and self.outage_fill:
+            # The fill lands in rewards_by_hotkey: the collector's payer would pay it as work.
+            raise ValueError("a task paid by the collector takes no trainer-outage fill")
+
+    def payout_rail(self, period: int) -> str | None:
+        """Who pays a work period's archive: ``collector`` or ``native``; None on a task without a rail."""
+        if self.collector_from is None:
+            return None
+        return "collector" if period >= self.collector_from else "native"
 
 
 def paid_tokens(detail: dict, floor: float) -> int:
@@ -133,6 +152,8 @@ _CONTRACT_NOTE = ("Units are fractions of the task's emission cap. A trained rol
                   "out-of-zone first scan earns 25 % of that price x the env's mean matched tokens per trained group. "
                   "A lease not delivered is charged its price x that mean, taken from the next pay on the env, as is "
                   "a leaver's replacement debt. A period pays at most the cap.")
+_COLLECTOR_NOTE = ("Work periods from payout_rail_from on get no weight: the collector pays each settled period's "
+                   "share at the order's frozen ceiling rate, at J+2, to the hotkey's coldkey at the period's end.")
 _DEBITS_TABLE = "CREATE TABLE IF NOT EXISTS rl_accrual_debits(seq INTEGER PRIMARY KEY, debit REAL NOT NULL)"
 
 
@@ -288,7 +309,15 @@ class RlPayLedger:
                        "rewards_by_hotkey": {h: accrued[h] * scale for h in sorted(accrued) if accrued[h] > 0},
                        "accrued_by_hotkey": {h: accrued[h] for h in sorted(accrued)}, "accrued_total": total,
                        "scale": scale, "cap": self.config.cap, "groups": len(rows),
-                       "matched_tokens": sum(r[2] for r in rows)}
+                       "matched_tokens": sum(r[2] for r in rows), "job_id": self.config.task_id}
+                # What the payer values an archive at; the weight setter reads none of these (nor job_id).
+                rail = self.config.payout_rail(period)
+                if rail is not None:
+                    doc["payout_rail"] = rail
+                if self.auctions is not None:
+                    # The registry ceiling the auction runs under, pool share per token (never recomputed).
+                    doc["max_price_per_token"] = float(self.auctions.params.ceiling)
+                    doc["pricing"] = "auction"
                 debts = self._debts_by_coldkey(period)
                 if debts:
                     doc["debts_by_coldkey"] = debts
@@ -372,6 +401,58 @@ class RlPayLedger:
                        "DO UPDATE SET last_at=MAX(last_at, excluded.last_at)", (now,))
             db.execute("DELETE FROM rl_trainer_outages WHERE end<?", (now - OUTAGE_KEEP_S,))
         self._beat_at = now
+
+    def closing_ready(self, now: float | None = None) -> bool:
+        """Whether a contract task on the collector rail writes its closing (``corpus_closing_store``) now, once:
+        its order stopped for good (``stopped_at``), the period holding the stop closed and settled past the settle
+        margin, nothing left that could still pay (no unsettled accrual, no carry, no open lease, no event not
+        ledgered, and, while its trainer may still send them, no buffered group and no pending audit) and every
+        archive published. The payer takes a closing's debts only from archives written by its time, and holds
+        the task's pay until it reads one: written early, later pay would escape the debts; never, it would
+        stay held."""
+        auctions = self.auctions
+        if (self.config.collector_from is None or auctions is None or not getattr(auctions, "contracts", False)
+                or self.closing_written_at() is not None):
+            return False
+        now = float(self.clock()) if now is None else now
+        stop = self.stopped_at(now)
+        if stop is None:
+            return False
+        period = cp.period_of(float(stop), self.config.genesis)
+        settled = getattr(self, "settled_through", None)
+        if (now <= cp.period_end(period, self.config.genesis) + self.config.slack_s or settled is None
+                or int(settled) < period):
+            return False
+        with self.book.lock:
+            db = self.book.db
+            beat = db.execute("SELECT last_at FROM rl_trainer_beat WHERE id=0").fetchone()
+            trainer_gone = now - (float(stop) if beat is None else max(float(beat[0]), float(stop))) \
+                > self.config.outage_grace_s
+            checks = ["SELECT COUNT(*) FROM rl_accruals WHERE status='accrued'",
+                      "SELECT COUNT(*) FROM rl_pay_carry",
+                      "SELECT COUNT(*) FROM rl_pay_periods WHERE published<>1",
+                      "SELECT COUNT(*) FROM rl_leases WHERE state='open'",
+                      ("SELECT COUNT(*) FROM rl_events WHERE seq > (SELECT seq FROM rl_pay_cursor WHERE id=0) "
+                       f"AND kind IN ('{TRAINED}', '{FIRST_SCAN}')")]
+            if not trainer_gone:
+                checks += ["SELECT COUNT(*) FROM rl_buffer", "SELECT COUNT(*) FROM rl_audits WHERE body IS NOT NULL"]
+            for sql in checks:
+                try:
+                    if int(db.execute(sql).fetchone()[0] or 0):
+                        return False
+                except sqlite3.OperationalError:      # a book without the table holds nothing of it
+                    continue
+        return True
+
+    def closing_written_at(self) -> float | None:
+        with self.book.lock:
+            row = self.book.db.execute("SELECT at FROM rl_order_closing WHERE id=0").fetchone()
+        return None if row is None else float(row[0])
+
+    def mark_closing_written(self, now: float | None = None) -> None:
+        now = float(self.clock()) if now is None else now
+        with self.book.transaction():
+            self.book.db.execute("INSERT OR IGNORE INTO rl_order_closing(id, at) VALUES(0, ?)", (now,))
 
     def stopped_at(self, now: float | None = None) -> float | None:
         """When the training order first reached a limit or was retired (``RlAuctions.stopped``; a deadline at the
@@ -613,13 +694,18 @@ class RlPayLedger:
             environments = self.prices.board()
         for name, entry in environments.items():
             entry["recent"] = self._recent(name)
+        period = cp.period_of(now, self.config.genesis)
+        # Who pays the current period: the weights (native) or the collector, at J+2 (miner-payouts.md).
+        rail = {"payout_rail": self.config.payout_rail(period) or "native"}
+        if self.config.collector_from is not None:
+            rail.update(payout_rail_from=self.config.collector_from, payout_note=_COLLECTOR_NOTE)
         if self.auctions is not None:
             return {"policy": "pay-per-matched-token/v1", "pricing": pricing, "floor": self.config.floor,
-                    "cap": self.config.cap, "period": cp.period_of(now, self.config.genesis),
+                    "cap": self.config.cap, "period": period,
                     "period_seconds": cp.PERIOD_SECONDS, "environments": environments, "hotkeys": balances,
                     "settled_periods": [{"work_period": w, "entry_period": e, "published": p == 1}
                                         for w, e, p in periods],
-                    "note": _CONTRACT_NOTE if pricing == "contract" else _AUCTION_NOTE}
+                    "note": _CONTRACT_NOTE if pricing == "contract" else _AUCTION_NOTE, **rail}
         return {"policy": "pay-per-matched-token/v1", "floor": self.config.floor, "cap": self.config.cap,
                 "start_pool": getattr(self.prices, "start_pool", self.config.cap),
                 "period": cp.period_of(now, self.config.genesis), "period_seconds": cp.PERIOD_SECONDS,
@@ -631,7 +717,7 @@ class RlPayLedger:
                          "token_price x the env's mean matched tokens per trained group. At multiplier 1 and the "
                          "target mix a 72-minute period pays start_pool; it pays at most the cap (scaled down when "
                          "over) and enters the weights through the per-period EMA; a ban forfeits what is not "
-                         "settled.")}
+                         "settled."), **rail}
 
 
 __all__ = ["ACCRUED", "FORFEITED", "LedgerConfig", "RL_PERIOD_ARCHIVE_SCHEMA", "RlPayLedger", "SETTLED",

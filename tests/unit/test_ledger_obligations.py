@@ -386,6 +386,68 @@ def test_without_a_ceiling_nothing_is_valued_unless_the_chain_rate_is_opted_into
     assert ledger.obligations == () and ledger.anomalies[0]["kind"] == "unvalued"
 
 
+RL_TASK = "order-rl-3ecb8fb8"
+AUCTION = ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=PRICE,
+                     max_price_alpha_per_mtoken=2.13463950106075, set_at=1_795_685_015.5,
+                     pricing=ob.PRICING_AUCTION)
+
+
+def _rl_doc(rewards, *, price=PRICE, pricing="auction", **extra):
+    """An RL ledger archive (``rl_ledger.settle``); with a price, as the collector rail writes it."""
+    doc = {"schema": ob.RL_ARCHIVE_SCHEMA, "task_id": RL_TASK, "mechanism": ob.RL_MECHANISM, "work_period": WORK,
+           "entry_period": WORK + 1, "rewards_by_hotkey": dict(rewards), "accrued_total": sum(rewards.values()),
+           "scale": 1.0, "cap": 0.05, "groups": 12, "matched_tokens": 400_000}
+    if price is not None:
+        doc.update(max_price_per_token=price, pricing=pricing, payout_rail="collector")
+    doc.update(extra)
+    return doc
+
+
+@pytest.mark.parametrize("pricing", ["auction", "contract"])
+def test_an_rl_archive_that_records_its_orders_price_is_valued_at_its_frozen_rate(pricing):
+    doc = _rl_doc({"5A": 0.01, "5B": 0.0123456789}, pricing=pricing)
+    assert ob.valued_under(doc, [AUCTION], ob.RatePolicy()) == (E, ob.RATE_FROZEN, AUCTION)
+    ledger = ob.build_ledger([_ref(doc, task=RL_TASK)], ceilings={RL_TASK: [AUCTION]})
+    assert ledger.anomalies == ()
+    by_hotkey = {o.hotkey: o for o in ledger.obligations}
+    for hotkey, share in doc["rewards_by_hotkey"].items():
+        o = by_hotkey[hotkey]
+        # A pool share of the period at the order's frozen miner alpha per period, as a corpus period's.
+        assert o.amount_rao == ob.amount_rao(share, E) == math.floor(Fraction(share) * Fraction(E) * 10**9)
+        assert (o.unit_type, o.units, o.rate_source, o.price_ceiling) == (
+            ob.UNIT_RL_ROLLOUTS, None, ob.RATE_FROZEN, AUCTION)
+        assert o.archived_rail == "collector" and o.alpha_per_share == E
+        assert o.obligation_id == ob.obligation_id(RL_TASK, WORK, hotkey, ob.UNIT_RL_ROLLOUTS, WORK + 1)
+
+
+def test_an_rl_archive_is_held_to_its_periods_cap():
+    ledger = ob.build_ledger([_ref(_rl_doc({"5A": 0.04, "5B": 0.04}), task=RL_TASK)],
+                             ceilings={RL_TASK: [AUCTION]})
+    assert sum(o.pool_share for o in ledger.obligations) == pytest.approx(0.05)
+    assert [a["kind"] for a in ledger.anomalies] == ["over_period_budget"]
+
+
+def test_an_rl_archive_at_another_price_or_with_no_pricing_is_unvalued_and_never_falls_back_to_the_latest():
+    latest = ob.RatePolicy(fallbacks=("latest",))
+    for doc in (_rl_doc({"5A": 0.01}, price=PRICE * 2), _rl_doc({"5A": 0.01}, pricing=None),
+                _rl_doc({"5A": 0.01}, pricing="fixed")):
+        for policy in (ob.RatePolicy(), latest):
+            assert ob.valued_under(doc, [AUCTION], policy) == (None, "unvalued", None)
+        ledger = ob.build_ledger([_ref(doc, task=RL_TASK)], ceilings={RL_TASK: [AUCTION]}, rates=latest)
+        assert ledger.obligations == () and [a["kind"] for a in ledger.anomalies] == ["unvalued"]
+    # An archive that records an input price its auction ceiling does not declare was not settled under it.
+    assert ob.valued_under(_rl_doc({}, max_price_input_per_token=PRICE / 4), [AUCTION], ob.RatePolicy()) == (
+        None, "unvalued", None)
+
+
+def test_a_legacy_rl_archive_with_no_price_stays_unvalued_even_beside_its_orders_ceiling():
+    legacy = _rl_doc({"5A": 0.01}, price=None)
+    for policy in (ob.RatePolicy(), ob.RatePolicy(fallbacks=("latest",))):
+        assert ob.valued_under(legacy, [AUCTION], policy) == (None, "unvalued", None)
+        ledger = ob.build_ledger([_ref(legacy, task=RL_TASK)], ceilings={RL_TASK: [AUCTION]}, rates=policy)
+        assert ledger.obligations == () and [a["kind"] for a in ledger.anomalies] == ["unvalued"]
+
+
 def test_the_chain_and_fixed_modes_need_a_rate():
     with pytest.raises(ValueError):
         ob.RatePolicy(mode=ob.RATE_CHAIN)
