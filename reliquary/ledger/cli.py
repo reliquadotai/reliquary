@@ -1607,7 +1607,9 @@ def journal_init_command(
     netuid: int = typer.Option(81, "--netuid"),
     bucket: str = typer.Option(None, "--bucket", help="the bucket the pass publishes its receipts to, as the pass "
                                                       "names it: the published index is read there (default: "
-                                                      "R2_BUCKET_ID)"),
+                                                      f"{PUBLISH_BUCKET_VARIABLE}, else R2_BUCKET_ID; with "
+                                                      f"{PUBLISH_ACCOUNT_VARIABLE} and the publishing identity, "
+                                                      "one of the two must name it)"),
 ) -> None:
     """Start the payer's journal at the signing account's nonce on chain, re-align it (--resync), or hand it
     over to another signing account (--change-payer).
@@ -1615,13 +1617,18 @@ def journal_init_command(
     Refused while the bucket's published receipts, or the local ones, list a paid batch the journal does not
     hold: that journal is not the one that paid it (restore the one that did). The published index is read
     where the pass reads it: in --bucket, with the publishing identity when its variables are set (the
-    environment's identity when none is). It reads the chain and the bucket, and writes only the journal."""
+    environment's identity when none is). The bucket is named as the pass names it: --bucket, else
+    RELIQUARY_PAYOUT_PUBLISH_BUCKET, else R2_BUCKET_ID; with the publishing identity and
+    RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID, --bucket or that variable must name it, and the command is refused
+    before it reads anything when neither does. It reads the chain and the bucket, and writes only the
+    journal."""
     if resync and change_payer:
         raise typer.BadParameter("--resync keeps the signing account, --change-payer replaces it: one at a time")
     if payer is not None and payer in (collector_coldkey, collector_hotkey):
         raise typer.BadParameter("--payer is an account other than the collector's: leave it out when the "
                                  "collector's coldkey signs")
     index_with = _index_identity("journal-init")
+    bucket = _publish_bucket(bucket, index_with)
     result = asyncio.run(collect_journal_init(
         collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey, reason=reason, resync=resync,
         journal_path=journal.expanduser(), receipts=receipts.expanduser(), network=network, netuid=netuid,
