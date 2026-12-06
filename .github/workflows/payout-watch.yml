@@ -15,7 +15,8 @@ name: Payout announcement watch
 #   PAYOUT_WATCH_R2_BUNDLE     secret: the bucket key, one JSON object its renewal replaces whole
 #                              (account_id, access_key_id, secret_access_key, session_token,
 #                              expires_at in UTC): a key that can only GET and LIST the period
-#                              archives (reliquary/corpus-periods/) and GET the task registry
+#                              archives (reliquary/corpus-periods/) and the contract orders'
+#                              closings (reliquary/corpus-closings/), and GET the task registry
 #                              (reliquary/tasks/registry.json) and its corpus tasks' admission
 #                              (reliquary/tasks/admission.json). The read step loads it
 #                              (scripts/payout_watch_r2_bundle.py): each value masked in the log first,

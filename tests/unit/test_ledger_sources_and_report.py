@@ -201,6 +201,93 @@ def test_the_registry_is_read_never_written(monkeypatch):
     assert all(c[0] == "get_object" for c in client.calls if not isinstance(c, str))
 
 
+def _registry_entry(task, *, pricing, status="active"):
+    from reliquary.shared.task_registry import TaskEntry
+
+    params = {"start": 0.05, "decay": 0.98, "rounds_per_step": 1, "deadband": 0.0, "snap": 0.0, "floor": 0.05,
+              "cap": 0.05, "median_rounds": 1, "last_good_fills": 1, "settlement": cp.SETTLEMENT_PERIOD_EMA,
+              "pricing": pricing, **cp.price_params(2.0, E, 1_795_685_015.0)}
+    return TaskEntry(task_id=task, profile_id="p", profile_sha256="0" * 64, mechanism="corpus-generation",
+                     params=params, status=status, retired_at=None if status == "active" else 7, job_id=task)
+
+
+def test_registry_values_a_contract_task_like_an_auction():
+    view = sources.registry_ceilings({TASK: _registry_entry(TASK, pricing="contract")})
+    (ceiling,) = view.ceilings[TASK]
+    assert ceiling.pricing == ob.PRICING_AUCTION and view.contract_tasks == (TASK,)
+
+
+def test_registry_lists_retired_tasks():
+    view = sources.registry_ceilings({TASK: _registry_entry(TASK, pricing="contract", status="retired"),
+                                      "order-gen-live": _registry_entry("order-gen-live", pricing="contract")})
+    assert view.retired_tasks == (TASK,)
+    assert sources.RegistryView(ceilings={}, pay_ceilings={}, floored=[], collector_tasks=[]).retired_tasks == ()
+
+
+def test_contract_tasks_come_from_the_registry_and_the_archives():
+    refs = [ob.ArchiveRef(task_id=task, work_period=WORK, entry_period=WORK + 1, document=doc, settled_at=0.0)
+            for task, doc in (("t-priced", _doc({}, pricing="contract")), ("t-debts", _doc({}, debts_by_coldkey={})),
+                              ("t-owed", _doc({}, outstanding_debts_by_coldkey={})), ("t-plain", _doc({})))]
+    assert sources.contract_tasks_of(refs, registered=("t-registry",)) == {"t-registry", "t-priced", "t-debts",
+                                                                            "t-owed"}
+
+
+def test_a_retired_contract_task_with_no_closing_document_is_late():
+    read = sources.ClosingsRead(found={"t-closed": ob.Closing(task_id="t-closed", closed_at=1.0, residual={})},
+                                unreadable=("t-corrupt",))
+    late = sources.closing_late({"t-closed", "t-open", "t-live", "t-corrupt"},
+                                retired=("t-closed", "t-open", "t-native", "t-corrupt"), read=read)
+    assert late == ("t-open",)
+
+
+def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
+    async def registry(**_):
+        return sources.RegistryView(ceilings={}, pay_ceilings={}, floored=[], collector_tasks=[TASK],
+                                    collector_from={TASK: 0}, contract_tasks=(TASK, "order-gen-late"),
+                                    retired_tasks=(TASK, "order-gen-late"))
+    monkeypatch.setattr(sources, "read_registry_ceilings", registry)
+    folder = tmp_path / TASK
+    folder.mkdir()
+    (folder / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(
+        _doc({"5A": 0.01}, pricing="contract", settled_at=cp.period_end(WORK) + 300)))
+    (tmp_path / "closings").mkdir()
+    (tmp_path / "closings" / f"{TASK}.json").write_text("{not json")
+    result = CliRunner().invoke(ledger_app, [
+        "report", "--archives", str(tmp_path), "--prices", "registry", "--rate", str(E),
+        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", "--json"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["contract_closing_late"] == ["order-gen-late"]
+    assert report["contract_closing_unreadable"] == [TASK]
+    # Each held whole by the payer until a valid closing is read, and only these.
+    assert report["contract_holds"] == {TASK: ob.CLOSING_UNREADABLE, "order-gen-late": ob.CLOSING_MISSING}
+    assert report["pass"]["obligations"] == 1
+
+
+def test_a_period_ceiling_is_the_most_a_work_period_may_ever_pay():
+    from reliquary.admin.cap_sizing import CAP_MAX_PARAM
+    from reliquary.shared.task_registry import TaskEntry
+
+    def view(**params):
+        entry = TaskEntry(task_id=TASK, profile_id="p", profile_sha256="0" * 64, mechanism="corpus-generation",
+                          params={"settlement": cp.SETTLEMENT_PERIOD_EMA, **params}, status="active",
+                          retired_at=None, job_id=TASK)
+        return sources.registry_ceilings({TASK: entry})
+
+    # Without a requested cap: the pay ceiling.
+    assert view(cap=0.004).period_ceilings == {TASK: 0.004}
+    # A sized cap moves up to the cap its order asked for: a late part may be paid at it.
+    assert view(cap=0.004, **{CAP_MAX_PARAM: 0.01}).period_ceilings == {TASK: 0.01}
+    # A cap the task was once paid at, higher than both.
+    assert view(cap=0.004, **{CAP_MAX_PARAM: 0.01, cp.TAIL_CAP_PARAM: 0.02}).period_ceilings == {TASK: 0.02}
+    # A requested cap that does not read as a number bounds nothing: the task is left without a period ceiling.
+    for unread in ("0.01", True, float("inf")):
+        found = view(cap=0.004, **{CAP_MAX_PARAM: unread})
+        assert found.period_ceilings == {} and found.pay_ceilings == {TASK: 0.004}
+    # No cap, no ceiling of any kind.
+    assert view().period_ceilings == {} == view().pay_ceilings
+
+
 def test_selection_keeps_recent_work_late_parts_of_older_work_and_whole_histories():
     window = WORK - 320                       # 16 days back
     assert sources.selected(TASK, WORK, WORK + 1, work_from=window)

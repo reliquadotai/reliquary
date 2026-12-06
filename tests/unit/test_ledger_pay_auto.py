@@ -16,7 +16,7 @@ import pytest
 from botocore.exceptions import ClientError
 from typer.testing import CliRunner
 
-from reliquary.ledger import cli
+from reliquary.ledger import cli, sources
 from reliquary.ledger import payout as po
 
 COLLECTOR = "5CollectorColdkey"
@@ -251,11 +251,14 @@ def real_journal(monkeypatch, tmp_path):
     path = tmp_path / "journal.sqlite"
 
     class Registry:
-        ceilings, pay_ceilings, collector_from, present, contract_tasks = {}, {}, {}, True, ()
+        ceilings, pay_ceilings, collector_from, present, contract_tasks, retired_tasks = {}, {}, {}, True, (), ()
 
     class Archives:
         async def refs(self, **kwargs):
             return []
+
+        async def closings(self, tasks, **kwargs):
+            return sources.ClosingsRead({})
 
     async def registry():
         return Registry()

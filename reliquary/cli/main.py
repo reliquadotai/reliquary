@@ -1046,6 +1046,14 @@ def tasks_set_cap(
         from reliquary.validator.corpus_autoclose import one_base_guard
 
         base_guard = {"guard": one_base_guard(task_id)}      # one live base order at a time
+    elif pricing == "contract":
+        from reliquary.shared.task_registry import require_contract_order_on_collector_rail
+
+        def contract_guard(before, updated=None) -> None:
+            if task_id in before:
+                require_contract_order_on_collector_rail(before[task_id])
+
+        base_guard = {"guard": contract_guard}
     try:
         asyncio.run(store.set_task_cap(
             task_id, cap, floor=floor, min_incentive_share=min_incentive_share, audit_q=audit_q,

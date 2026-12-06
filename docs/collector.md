@@ -33,7 +33,7 @@ Each tempo every validator builds the same weights from the settled periods: wha
 
 ## What it pays
 
-Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. It names its price ceiling then, and never changes that either: the price per token, how the order is priced, and the miner emission the price was converted at stay those of its declaration. Another price is another order. Its cap can change. The weights give such an order no share; the collector pays it instead:
+Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. It names its price ceiling then, and never changes that either: the price per token, how the order is priced, and the miner emission the price was converted at stay those of its declaration. Another price is another order. Its cap can change, but the most one of its periods may pay never rises: the cap may be lowered, or move up to the cap the order asked for, and a higher ceiling is another order. The weights give such an order no share; the collector pays it instead:
 
 - to each hotkey, what its verified work earned in each settled period, at the rate frozen when the order was declared;
 - fixed two UTC days after the work, normally due at 12:00 UTC and announced at a subsequent pass, on chain; the transfer, one `transfer_stake` per coldkey, lands at a pass of the next day, once the payer's delay has passed;
@@ -44,10 +44,11 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 ## What it burns, and what it keeps
 
 - What the collector holds beyond what it owes is surplus. What it owes counts the obligations due, the work still awaiting its audit and the batches in flight.
+- For each order on the collector rail it also keeps a bound: every work period since the order's first, at the most a period may pay, less what was paid for it. The larger of the bound and of what the order is owed in detail is kept. A late part of an old period is then funded whenever it comes: it is paid at the cap the order holds when it settles, and the registry refuses any write that raises the most a period of the order may pay.
 - The surplus is burned from the collector's own stake (`burn_alpha`), within a daily cap, and each burn has a receipt. A burn never reaches the alpha a miner holds on the collector's hotkey.
 - A burn is signed by the collector's coldkey: the payer's proxy cannot burn. It is the one step of the loop that a person signs.
 - The collector keeps no reserve of its own. Its stake is not unstaked, sold or sent to anyone but the miners it owes.
-- A limit today: once an order exists on the collector rail, the tool that computes the surplus keeps the whole balance, because no rule yet bounds everything the collector may still owe. Until that rule exists the surplus stays on the collector, unburned and unspent.
+- A limit today: the bound goes down only when a payment is reconciled on the chain. A period that paid less than its ceiling keeps the difference, and an order that has ended keeps counting its periods, because no rule yet says an order is closed. That part stays on the collector, unburned and unspent.
 
 ## Why a collector
 
@@ -59,7 +60,7 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 ## Why two days
 
 - **The check finishes after the work.** A period owes nothing until it is settled, and it is settled once its audit is. Two days leave the audit time to finish before the obligations become due, so that a day's work is paid once and in full. Work settled after its original due time becomes due at the next 12:00 UTC and can be announced by a subsequent pass.
-- **A charge can only be taken from pay not yet sent.** A contract charges a lease that was taken and not delivered. The two unpaid days are the pay such a charge can be taken from. No charge is netted yet: today the payer holds the obligations of a contract order until its debts are reconciled ([`mining-orders.md`](mining-orders.md), "Debts in the period archives").
+- **A charge can only be taken from pay not yet sent.** A contract charges a lease that was taken and not delivered. The two unpaid days are the pay such a charge can be taken from. When a contract order ends, its residual debt is taken from the same hotkey's obligations on that order which were not yet announceable at the closing, oldest first, at most half of what the hotkey earned on it. What is taken is not transferred: it stays on the collector and is burned with the surplus. Contract orders are not held for their debts ([`mining-orders.md`](mining-orders.md), "Debts at the end of an order").
 - **Amounts are public before they move.** At a pass of D+2 the payer announces each batch on chain, by the hash of its call, and the receipt of that pass, once published, lists every transfer of the batch. The transfer executes at a pass of D+3, at least 7,200 blocks later. In between, anyone can read both, and the collector's coldkey can reject the announcement. The payer's key alone moves nothing without a day's notice on chain.
 
 ## What runs by itself

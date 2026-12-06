@@ -3,6 +3,10 @@
 - period archives: the bucket's ``reliquary/corpus-periods/`` prefix
   (``corpus_period_store``), listed once with each object's time (when it was
   settled), or a local directory laid out the same way;
+- closing documents of ended contract tasks: the bucket's
+  ``reliquary/corpus-closings/`` prefix (``corpus_closing_store``), listed once
+  with each object's time (when the task closed) and each listed one fetched,
+  or ``<root>/closings/``, where the time is the document's ``closed_at``;
 - price ceilings: the task registry (each task's params), or the public job
   status (``pay.price_ceiling``);
 - work awaiting audit: the public ``/corpus/pay`` and job statuses;
@@ -18,6 +22,7 @@ import asyncio
 import gzip
 import json
 import logging
+import math
 import os
 import urllib.parse
 import urllib.request
@@ -30,6 +35,7 @@ from reliquary.ledger.obligations import (
     PRICING_FIXED,
     ArchiveRef,
     Ceiling,
+    Closing,
     PendingWork,
 )
 from reliquary.ledger.reconcile import EpochPay
@@ -124,6 +130,16 @@ class BucketArchives:
 
         return list(await asyncio.gather(*(one(*row) for row in listed)))
 
+    async def closings(self, tasks: Iterable[str], *, as_of: float | None = None) -> ClosingsRead:
+        """The closing documents of ``tasks`` closed by ``as_of`` (None: any), those well formed and those that are
+        not: one listing of the prefix, then each listed one of ``tasks`` fetched. The listing and every fetch
+        raise on any error, a refusal (403) included: only a closing the listing does not show is absent."""
+        from reliquary.infrastructure import corpus_closing_store
+
+        listed = await corpus_closing_store.list_closings(**self._client_kwargs)
+        store = corpus_closing_store.R2ClosingStore(**self._client_kwargs)
+        return await _read_closings(store.get, tasks, self._concurrency, as_of=as_of, listed_at=listed)
+
 
 class DirectoryArchives:
     """Period archives copied to a local directory, laid out as in the bucket:
@@ -157,6 +173,98 @@ class DirectoryArchives:
                                   settled_at=float(settled)))
         return out
 
+    async def closings(self, tasks: Iterable[str], *, as_of: float | None = None) -> ClosingsRead:
+        """The closing documents of ``tasks`` in ``<root>/closings/`` closed by ``as_of`` (None: any), those well
+        formed and those that are not. When each closed is the document's own ``closed_at``, never a file's time:
+        one without it cannot be parsed."""
+        from reliquary.infrastructure.corpus_closing_store import DirectoryClosings
+
+        store = DirectoryClosings(self._root)
+        listed = set(store.listed())
+        return await _read_closings(store.get, [t for t in tasks if str(t) in listed], ARCHIVE_READ_CONCURRENCY,
+                                    as_of=as_of)
+
+
+@dataclass(frozen=True, slots=True)
+class ClosingsRead:
+    """The closing documents read: those the ledger takes, by task, and the tasks whose document is there but
+    cannot be parsed (bad JSON, schema, task, residual map or, outside the bucket, close time). Neither kind is a
+    reason to stop: a task with no closing taken holds its own pay, and only its own (``obligations.contract_holds``)."""
+
+    found: dict[str, Closing]
+    unreadable: tuple[str, ...] = ()
+
+
+# A closing whose body cannot be read as a document.
+_NOT_JSON = object()
+
+
+async def _read_closings(get, tasks: Iterable[str], concurrency: int, *, as_of: float | None,
+                         listed_at: Mapping[str, float | None] | None = None) -> ClosingsRead:
+    """``get``: a listed closing's document by task. ``listed_at``: each closing the bucket lists, with its
+    object's time, which is when it closed: one of ``tasks`` it does not list is absent, one closed after
+    ``as_of`` is not read yet (as an archive written after it), one listed with no time cannot be parsed. Without
+    it (``tasks`` are those listed outside the bucket), when it closed is the document's ``closed_at``."""
+    wanted = sorted({str(task) for task in tasks})
+    unreadable: list[str] = []
+    if listed_at is not None:
+        unreadable = [task for task in wanted if task in listed_at and listed_at[task] is None]
+        wanted = [task for task in wanted if listed_at.get(task) is not None
+                  and (as_of is None or listed_at[task] <= as_of)]
+    gate = asyncio.Semaphore(concurrency)
+
+    async def one(task: str):
+        async with gate:
+            try:
+                return task, await get(task)
+            except ValueError as exc:      # not JSON, or an unusable task id; any other error still raises
+                logger.warning("closing of %s skipped: %s", task, exc)
+                return task, _NOT_JSON
+
+    found: dict[str, Closing] = {}
+    for task, document in await asyncio.gather(*(one(t) for t in wanted)):
+        closed_at = listed_at[task] if listed_at is not None else _closed_at(task, document)
+        if closed_at is not None and as_of is not None and closed_at > as_of:
+            continue
+        closing = None if document is _NOT_JSON or closed_at is None else closing_of(task, document, closed_at)
+        if closing is None:
+            unreadable.append(task)
+        else:
+            found[task] = closing
+    return ClosingsRead(found=found, unreadable=tuple(sorted(unreadable)))
+
+
+def _closed_at(task: str, document) -> float | None:
+    """When a closing kept outside the bucket says its task closed (``closed_at``, a finite number); None (logged)
+    when it does not."""
+    at = document.get("closed_at") if isinstance(document, Mapping) else None
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        if document is not _NOT_JSON:
+            logger.warning("closing of %s skipped: closed_at is %r, not a time", task, at)
+        return None
+    return float(at)
+
+
+def closing_of(task: str, document, closed_at: float) -> Closing | None:
+    """A closing document as the ledger takes it; None (logged) when its schema, task or residual map is not
+    what the order control writes."""
+    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
+
+    if not isinstance(document, Mapping) or document.get("schema") != CLOSING_SCHEMA:
+        logger.warning("closing of %s skipped: schema is not %s", task, CLOSING_SCHEMA)
+        return None
+    if document.get("task_id") not in (None, task):
+        logger.warning("closing of %s skipped: it names task %r", task, document.get("task_id"))
+        return None
+    raw = document.get("residual_debts_by_hotkey")
+    if not isinstance(raw, Mapping) or not all(
+            isinstance(hotkey, str) and hotkey and not isinstance(share, bool) and isinstance(share, (int, float))
+            and math.isfinite(share) and share >= 0 for hotkey, share in raw.items()):
+        logger.warning("closing of %s skipped: residual_debts_by_hotkey is not a map of finite shares >= 0", task)
+        return None
+    return Closing(task_id=task, closed_at=float(closed_at),
+                   residual={hotkey: float(share) for hotkey, share in sorted(raw.items())})
+
 
 # -- price ceilings --------------------------------------------------------------------------------------------
 
@@ -178,18 +286,46 @@ class RegistryView:
     # Whether the registry object was there at all (absent reads as no task).
     present: bool = True
     contract_tasks: tuple[str, ...] = ()
+    # Period tasks whose registry entry is retired.
+    retired_tasks: tuple[str, ...] = ()
+    # The most one work period of each capped period task may ever pay, in pool share
+    # (``corpus_periods.period_ceiling``): its pay ceiling, or the cap its order asked for (``cap_max``) when
+    # that is higher. A sized cap moves up to it, and the settler pays a period with the cap the task holds when
+    # the period settles: a late part of an old period may be paid at a cap the task did not hold yet when the
+    # period was worked. On the collector rail no registry write raises it (``task_registry``).
+    period_ceilings: dict[str, float] = field(default_factory=dict)
+
+
+def contract_tasks_of(refs: Iterable[ArchiveRef], registered: Iterable[str] = ()) -> set[str]:
+    """Tasks priced by contract: ``registered`` (the registry's) and those whose archives say so or carry debts."""
+    from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
+
+    out = {str(task) for task in registered}
+    out.update(str(ref.task_id) for ref in refs if ref.document.get("pricing") == "contract"
+               or SETTLEMENT_DEBTS in ref.document or OUTSTANDING_DEBTS in ref.document)
+    return out
+
+
+def closing_late(contract: Iterable[str], *, retired: Iterable[str], read: ClosingsRead) -> tuple[str, ...]:
+    """Contract tasks retired in the registry with no closing document yet (listed, never held: what is due by
+    the time a later closing is written was announceable before it, so it could never be offset)."""
+    seen = set(read.found) | set(read.unreadable)
+    return tuple(sorted((set(map(str, contract)) & set(map(str, retired))) - seen))
 
 
 def registry_ceilings(declared: Mapping) -> RegistryView:
-    """The ``RegistryView`` of the registry's entries."""
+    """The ``RegistryView`` of the registry's entries. A contract task is valued as an auction (each lease its own
+    price)."""
     from reliquary.corpus.token_auction import PRICING_CONTRACT
     from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail, payout_rail_from
 
     ceilings: dict[str, list[Ceiling]] = {}
     pay_ceilings: dict[str, float] = {}
+    period_ceilings: dict[str, float] = {}
     floored: list[str] = []
     collector: list[str] = []
     contracts: list[str] = []
+    retired: list[str] = []
     collector_from: dict[str, int] = {}
     for task_id, entry in (declared or {}).items():
         params = getattr(entry, "params", None)
@@ -197,13 +333,20 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
             continue
         if params.get("pricing") == PRICING_CONTRACT:
             contracts.append(str(task_id))
+        if getattr(entry, "status", None) == "retired":
+            retired.append(str(task_id))
         view = cp.price_view(params)
         if view is not None and view.get("miner_alpha_per_period") is not None:
-            pricing = PRICING_AUCTION if params.get("pricing") == PRICING_AUCTION else PRICING_FIXED
+            priced = params.get("pricing") in (PRICING_AUCTION, PRICING_CONTRACT)
+            pricing = PRICING_AUCTION if priced else PRICING_FIXED
             ceilings[str(task_id)] = [Ceiling.from_view(view, pricing=pricing)]
         bound = cp.pay_ceiling(params)
         if bound is not None:
             pay_ceilings[str(task_id)] = bound
+        # A requested cap that does not read as a number bounds nothing: the task is left without one.
+        most = cp.period_ceiling(params)
+        if most is not None:
+            period_ceilings[str(task_id)] = most
         if float(params.get("min_incentive_share") or 0.0) > 0:
             floored.append(str(task_id))
         if payout_rail(params) == PAYOUT_RAIL_COLLECTOR:
@@ -211,7 +354,9 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
             collector_from[str(task_id)] = int(payout_rail_from(params))
     return RegistryView(ceilings=ceilings, pay_ceilings=pay_ceilings, floored=sorted(floored),
                         collector_tasks=sorted(collector), collector_from=collector_from,
-                        present=bool(declared), contract_tasks=tuple(sorted(contracts)))
+                        present=bool(declared), contract_tasks=tuple(sorted(contracts)),
+                        retired_tasks=tuple(sorted(retired)),
+                        period_ceilings=period_ceilings)
 
 
 async def read_registry_ceilings(**client_kwargs) -> RegistryView:
@@ -491,12 +636,16 @@ async def chain_alpha_per_period(subtensor, netuid: int) -> float:
 
 __all__ = [
     "BucketArchives",
+    "ClosingsRead",
     "DEFAULT_API",
     "DirectoryArchives",
     "RegistryView",
     "api_ceilings",
     "api_pending",
     "chain_alpha_per_period",
+    "closing_late",
+    "closing_of",
+    "contract_tasks_of",
     "epoch_pay_from_info",
     "http_json",
     "list_bucket_archives",
