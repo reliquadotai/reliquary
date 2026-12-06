@@ -299,13 +299,18 @@ def rl_async_settings(entry, cap: float, *, run: str | None = None,
         mode=str(_switch(params, operator_env, PRICE_MODE_PARAM, PRICE_MODE_ENV, "per_env")), **tuning)
     lane_max = _switch(params, operator_env, LANE_MAX_PARAM, LANE_MAX_ENV)
     batch_factor = _switch(params, operator_env, BATCH_FACTOR_PARAM, BATCH_FACTOR_ENV)
+    from reliquary.shared.task_registry import payout_rail_from
+
+    rail_from = payout_rail_from(params)
     switches = dict(
         pay_carry_periods=int(_switch(params, operator_env, CARRY_PARAM, CARRY_ENV, 0)),
         pay_carry_max_caps=float(_switch(params, operator_env, CARRY_CAPS_PARAM, CARRY_CAPS_ENV, 2.0)),
         lane_max_batches=None if lane_max is None else float(lane_max),
         batch_env_factor=None if batch_factor is None else float(batch_factor),
         batch_groups=int(_switch(params, operator_env, BATCH_GROUPS_PARAM, BATCH_GROUPS_ENV, 512)),
-        pay_outage_fill=str(_switch(params, operator_env, OUTAGE_FILL_PARAM, OUTAGE_FILL_ENV, "1")).strip().lower()
+        # Off by default on the collector rail (below).
+        pay_outage_fill=str(_switch(params, operator_env, OUTAGE_FILL_PARAM, OUTAGE_FILL_ENV,
+                                    "1" if rail_from is None else "0")).strip().lower()
         not in ("0", "false", "off", "no"),
         pay_outage_grace_s=float(_switch(params, operator_env, OUTAGE_GRACE_PARAM, OUTAGE_GRACE_ENV, 600.0)),
         pay_outage_max_s=float(_switch(params, operator_env, OUTAGE_MAX_PARAM, OUTAGE_MAX_ENV, 86_400.0)),
@@ -316,6 +321,11 @@ def rl_async_settings(entry, cap: float, *, run: str | None = None,
     if switches["pay_outage_grace_s"] <= 0 or switches["pay_outage_max_s"] < 0 \
             or not 0.0 <= switches["probation_repeat_audit_rate"] <= 1.0:
         raise ValueError("outage grace > 0, outage max >= 0, probation repeat audit rate in [0, 1]")
+    if rail_from is not None and switches["pay_outage_fill"]:
+        # The fill lands in rewards_by_hotkey and the collector's payer pays it at the ceiling rate: real alpha
+        # for rollouts nobody trained on. Refused rather than ignored, so the operator sees the switch is dead.
+        raise ValueError(f"task {entry.task_id!r} is paid by the collector: trainer-outage fill would be paid as "
+                         f"work; turn it off ({OUTAGE_FILL_ENV}=0 / {OUTAGE_FILL_PARAM}: false)")
     from reliquary.validator.rl_auction import auction_settings
 
     auction = auction_settings(params, targets, batch_groups=switches["batch_groups"])
@@ -330,9 +340,7 @@ def rl_async_settings(entry, cap: float, *, run: str | None = None,
         from reliquary.shared.private_training_wandb import validate_private_wandb_binding
 
         wandb = validate_private_wandb_binding(order_id, str(entry.task_id), wandb)
-    from reliquary.shared.task_registry import payout_rail_from
-
-    return RlAsyncSettings(auction=auction, order_id=order_id, wandb=wandb, payout_rail_from=payout_rail_from(params),
+    return RlAsyncSettings(auction=auction, order_id=order_id, wandb=wandb, payout_rail_from=rail_from,
                            task_id=str(entry.task_id), cap=float(cap),
                            run=run or os.environ.get(RUN_ENV) or str(entry.task_id), targets=targets,
                            planned_tokens_per_period=float(params[PLANNED_TOKENS_PARAM]), lease_expiry_s=expiry,
@@ -384,6 +392,10 @@ def build_rl_async(settings: RlAsyncSettings, *, path: str | os.PathLike[str], g
 
     from reliquary.validator.rl_env_shares import EnvGroupCaps
 
+    if getattr(settings, "payout_rail_from", None) is not None and getattr(settings, "auction", None) is None:
+        # Its archives would carry no price: the payer could not value them, and plan_check refuses every order.
+        raise ValueError(f"task {settings.task_id!r} is paid by the collector but has no RL auction: the payer "
+                         "values only an archive priced under its ceiling")
     cooldown = AdaptiveCooldown(prompt_range=prompt_range, overrides=settings.cooldown_k)
     limits: list = []                       # the per-env limits read the book's own file: bound once it is open
     lane_max = (lambda: limits[0].lane_max() if limits else {}) if settings.lane_max_batches is not None else None

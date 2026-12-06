@@ -85,10 +85,46 @@ def test_the_ledger_reads_the_registrys_payout_rail(tmp_path):
     railed = replace(declared, params={**declared.params, "payout_rail": "collector", "payout_rail_from": 23_817})
     assert rl_async_settings(railed, 0.4, max_tokens=lambda env: 4000).payout_rail_from == 23_817
     grader = GroupGrader({ENV: MathEnv()}, Tokenizer(), eos_token_ids=(1,))
-    rl = build_rl_async(settings_for(payout_rail_from=23_817), path=tmp_path / "rl-async.sqlite3", grader=grader,
+    # No auction: its archives would carry no price the payer can value. Refused before anything is opened.
+    with pytest.raises(ValueError, match="no RL auction"):
+        build_rl_async(settings_for(payout_rail_from=23_817), path=tmp_path / "rl-async.sqlite3", grader=grader,
+                       prompt_range={ENV: (0, 50)}, collector_interval_s=0.0)
+    assert not (tmp_path / "rl-async.sqlite3").exists()
+    rl = build_rl_async(settings_for(), path=tmp_path / "native.sqlite3", grader=grader,
                         prompt_range={ENV: (0, 50)}, collector_interval_s=0.0)
-    assert rl.ledger.config.collector_from == 23_817
+    assert rl.ledger.config.collector_from is None
     rl.close()
+
+
+def test_a_collector_rail_task_never_fills_a_trainer_outage():
+    """The fill lands in rewards_by_hotkey, which the collector's payer pays at the ceiling rate: off by default on
+    the rail, and refused when asked for."""
+    from dataclasses import replace
+
+    from reliquary.cli.main import build_task_entry, with_rl_async_params
+    from reliquary.constants import PROTOCOL_PROFILE_ID
+    from reliquary.protocol.profiles import resolve_protocol_profile
+    from reliquary.validator.rl_async_service import OUTAGE_FILL_ENV, OUTAGE_FILL_PARAM
+    from reliquary.validator.rl_ledger import LedgerConfig
+
+    envs = sorted(resolve_protocol_profile(PROTOCOL_PROFILE_ID).environments)
+    split = {env: (1.0 if i == 0 else 0.0) for i, env in enumerate(envs)}
+    native = with_rl_async_params(build_task_entry(task_id="rl-async", profile_id=PROTOCOL_PROFILE_ID, cap=0.4,
+                                                   overrides={}, env_split=split), planned_tokens_per_period=2e8)
+    railed = replace(native, params={**native.params, "payout_rail": "collector", "payout_rail_from": 23_817})
+
+    def fill(entry, **environ):
+        return rl_async_settings(entry, 0.4, max_tokens=lambda env: 4000, environ=environ).pay_outage_fill
+
+    assert fill(native) is True and fill(railed) is False
+    assert fill(railed, **{OUTAGE_FILL_ENV: "off"}) is False
+    for asked in ({"environ": {OUTAGE_FILL_ENV: "1"}},
+                  {"params": {OUTAGE_FILL_PARAM: True}}, {"params": {OUTAGE_FILL_PARAM: "on"}}):
+        entry = replace(railed, params={**railed.params, **asked.get("params", {})})
+        with pytest.raises(ValueError, match="paid by the collector"):
+            fill(entry, **asked.get("environ", {}))
+    with pytest.raises(ValueError, match="no trainer-outage fill"):
+        LedgerConfig(task_id="t", cap=0.4, outage_fill=True, collector_from=23_817)
 
 
 def test_an_async_task_declares_a_start_pool_under_its_cap():

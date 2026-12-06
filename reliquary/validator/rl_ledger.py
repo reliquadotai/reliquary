@@ -121,6 +121,9 @@ class LedgerConfig:
                                                      and not isinstance(self.collector_from, bool)
                                                      and self.collector_from >= 0))):
             raise ValueError("invalid ledger config")
+        if self.collector_from is not None and self.outage_fill:
+            # The fill lands in rewards_by_hotkey: the collector's payer would pay it as work.
+            raise ValueError("a task paid by the collector takes no trainer-outage fill")
 
     def payout_rail(self, period: int) -> str | None:
         """Who pays a work period's archive: ``collector`` or ``native``; None on a task without a rail."""
