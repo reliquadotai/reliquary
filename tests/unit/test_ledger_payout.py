@@ -1344,6 +1344,110 @@ def test_attempts_count_only_failures_on_chain(journal):
     assert journal.rows([obligations[0].obligation_id])[obligations[0].obligation_id]["attempts"] == 0
 
 
+# -- RL orders on the collector rail ----------------------------------------------------------------------------------
+
+RL = "order-rl-collector"
+
+
+def _rl_refs(rewards, *, task=RL, work=WORK, pricing="auction", price=1e-8):
+    """An RL ledger archive of a collector-rail order (``rl_ledger.settle``), at its order's price."""
+    doc = {"schema": ob.RL_ARCHIVE_SCHEMA, "task_id": task, "mechanism": ob.RL_MECHANISM, "work_period": work,
+           "entry_period": work + 1, "rewards_by_hotkey": rewards, "cap": 0.5, "groups": 4,
+           "matched_tokens": 10**5, "max_price_per_token": price, "pricing": pricing, "payout_rail": "collector"}
+    return [ob.ArchiveRef(task_id=task, work_period=work, entry_period=work + 1, document=doc,
+                          settled_at=cp.period_end(work) + 900)]
+
+
+def _corpus_and_rl(rl_pricing="auction"):
+    corpus = _ledger({PAID: {"5A": 0.01}})
+    auction = ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8, pricing=ob.PRICING_AUCTION)
+    rl = ob.build_ledger(_rl_refs({"5B": 0.02, "5C": 0.004}, pricing=rl_pricing), ceilings={RL: [auction]})
+    assert rl.anomalies == ()
+    return list(corpus), list(rl.obligations)
+
+
+def test_a_pass_with_a_corpus_and_an_rl_collector_order_plans_both(journal):
+    corpus, rl = _corpus_and_rl()
+    assert {o.unit_type for o in rl} == {ob.UNIT_RL_ROLLOUTS}
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    receipt = _pass(corpus + rl, journal, chain, collector=(PAID, RL))
+    paid = {oid for b in receipt["batches"] for t in b["transfers"] for oid in t["obligation_ids"]}
+    assert paid == {o.obligation_id for o in corpus + rl}
+    assert receipt["paid"]["rao"] == ob.amount_rao(0.01, E) + ob.amount_rao(0.02, E) + ob.amount_rao(0.004, E)
+    assert {row["task_id"] for row in receipt["valued_under"]} == {PAID, RL}
+    assert set(_states(journal, corpus + rl).values()) == {ob.RECONCILED}
+
+
+def test_a_contract_priced_rl_order_is_held_beside_a_paid_corpus_order(journal):
+    corpus, rl = _corpus_and_rl("contract")
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+    receipt = _pass(corpus + rl, journal, chain, collector=(PAID, RL), contract_tasks=(RL,))
+    assert sorted(receipt["held"]["contract_debt_unreconciled"]["obligation_ids"]) == sorted(
+        o.obligation_id for o in rl)
+    assert list(_states(journal, corpus + rl)) == [corpus[0].obligation_id]
+
+
+@pytest.mark.parametrize("rl_pricing", ["auction", "contract"])
+def test_ledger_pay_values_an_rl_collector_order_from_the_registry_beside_a_corpus_one(tmp_path, monkeypatch,
+                                                                                        rl_pricing):
+    """The registry's RL training order (auction-priced, its ceiling frozen in its params) on the collector rail:
+    the pass plans its archive at that ceiling's rate with the corpus order's; under contract, it is held."""
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli, sources
+
+    def params(**extra):
+        return {"settlement": cp.SETTLEMENT_PERIOD_EMA, "cap": 0.5, "max_price_per_token": 1e-8,
+                "max_price_alpha_per_mtoken": 1e-8 * 1e6 * E, "max_price_miner_alpha_per_period": E,
+                "max_price_set_at": 1_795_000_000.0, "payout_rail": "collector", "payout_rail_from": WORK, **extra}
+    declared = {PAID: SimpleNamespace(params=params(pricing="auction")),
+                RL: SimpleNamespace(params=params(pricing=rl_pricing))}
+
+    async def read(**_):
+        return sources.registry_ceilings(declared)
+    monkeypatch.setattr(sources, "read_registry_ceilings", read)
+    archives = tmp_path / "archives"
+    corpus = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
+              "budget": 0.5, "max_price_per_token": 1e-8, "payout_rail": "collector",
+              "settled_at": cp.period_end(WORK) + 600}
+    (rl_ref,) = _rl_refs({"5B": 0.02}, pricing=rl_pricing)
+    for task, doc in ((PAID, corpus), (RL, {**rl_ref.document, "settled_at": cp.period_end(WORK) + 900})):
+        (archives / task).mkdir(parents=True)
+        (archives / task / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS)
+
+    class _Subtensor:
+        async def close(self):
+            return None
+
+    async def fake_subtensor(network):
+        return _Subtensor()
+
+    monkeypatch.setattr(cli, "_subtensor", fake_subtensor)
+    monkeypatch.setattr(cli, "_payout_chain", lambda subtensor, **kwargs: chain)
+    journal = tmp_path / "journal.sqlite"
+    handle = po.Journal(journal)
+    handle.initialise(collector_coldkey=COLLECTOR, netuid=81, nonce=0, reason="a first journal")
+    handle.close()
+    args = ["pay", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--journal", str(journal),
+            "--receipts", str(tmp_path / "receipts"), "--archives", str(archives), "--as-of", "2026-11-28T12:05:00"]
+    result = CliRunner().invoke(cli.ledger_app, args)
+    assert result.exit_code == 0, result.output
+    (path,) = (tmp_path / "receipts").glob("payout-2026-11-28-dry-run-*.json")
+    receipt = json.loads(path.read_text())
+    assert receipt["sources"]["collector_rails"] == {PAID: WORK, RL: WORK}
+    assert receipt["sources"]["ledger_anomalies"] == 0
+    planned = {t["coldkey"]: t["amount_rao"] for t in receipt["planned_transfers"]}
+    if rl_pricing == "contract":
+        assert planned == {"5ColdA": ob.amount_rao(0.01, E)}
+        assert receipt["held"]["contract_debt_unreconciled"]["obligations"] == 1
+    else:
+        assert planned == {"5ColdA": ob.amount_rao(0.01, E), "5ColdB": ob.amount_rao(0.02, E)}
+        (rl_row,) = [row for row in receipt["valued_under"] if row["task_id"] == RL]
+        assert rl_row["rate_source"] == ob.RATE_FROZEN and rl_row["price_ceiling"]["pricing"] == ob.PRICING_AUCTION
+    assert chain.submitted == []
+
+
 # -- what is held, and what is not the collector's to pay -----------------------------------------------------------------
 
 
