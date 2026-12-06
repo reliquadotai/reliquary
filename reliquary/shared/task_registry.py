@@ -93,7 +93,11 @@ RL_START_POOL_PARAM = "rl_start_pool"
 # input price, the USD prices kept beside them, and how it is priced. The payer values an archive
 # at the rate of the ceiling its price was set with, and reads that ceiling in the registry: with
 # one set of terms per order, the registry read on any later day holds the terms of the day the
-# work was done. Another price, mode or rate is another order. The cap stays the operator's.
+# work was done. Another price, mode or rate is another order. The cap stays the operator's,
+# below one bound: no write raises the most one of the order's periods may pay
+# (``corpus_periods.period_ceiling``, ``require_rail_ceiling_not_raised``). The collector's surplus is
+# burned keeping each period at that ceiling, so a later raise would pay a late part of a period more
+# than was kept for it. A higher ceiling is another order.
 PAYOUT_RAIL_PARAM = "payout_rail"
 PAYOUT_RAIL_FROM_PARAM = "payout_rail_from"
 PAYOUT_RAIL_NATIVE = "native"
@@ -427,6 +431,38 @@ def require_order_terms_unchanged(before: Mapping[str, TaskEntry], after: Mappin
                 f"task {task_id!r} is paid by the collector: what it pays under ({', '.join(changed)}) cannot "
                 f"change once it is declared. The payer values its past work at the rate of the ceiling in "
                 f"the registry. Declare another order for another price, mode or rate; the cap can change.")
+
+
+def require_rail_ceiling_not_raised(before: Mapping[str, TaskEntry], after: Mapping[str, TaskEntry]) -> None:
+    """Refuse a registry write that raises the most one work period of a task on the collector rail may pay
+    (``corpus_periods.period_ceiling``: its cap, the highest cap it was paid at, or the cap its order asked
+    for), or that leaves it with none.
+
+    The collector's surplus is burned keeping, for each period of the rail, that ceiling at the order's frozen
+    rate (``ledger.surplus.rail_bounds``), less what was paid for the period. A part of an old period that
+    settles later is paid at the cap the task holds then: a ceiling raised after a burn would pay it more than
+    the burn kept, from a stake the burn has already reduced. So the ceiling only goes down, or stays: a sized
+    cap still moves up to the cap the order asked for, and any cap may be lowered. A task whose ceiling did not
+    read before the write is not held (no burn runs while one is unbounded). A higher ceiling is another order,
+    whose periods start with it and enter the next burn's bound."""
+    from reliquary.validator.corpus_periods import period_ceiling
+
+    for task_id, old in before.items():
+        new = after.get(task_id)
+        if new is None or payout_rail(old.params) != PAYOUT_RAIL_COLLECTOR:
+            continue
+        was = period_ceiling(old.params)
+        if was is None:
+            continue
+        now = period_ceiling(new.params)
+        if now is None or now > was:
+            raise RegistryError(
+                f"task {task_id!r} is paid by the collector: the most one of its work periods may pay (its cap, "
+                f"the highest cap it was paid at, or the cap its order asked for) cannot rise once declared "
+                f"({was!r} -> {'none' if now is None else repr(now)}). The collector's surplus was burned keeping "
+                f"each of its periods at that ceiling, and a late part of a period is paid at the cap the task "
+                f"holds when it settles. Lower the cap, or move it up to the cap the order asked for; declare "
+                f"another order for a higher ceiling.")
 
 
 def require_collector_order_names_its_price(entry: TaskEntry) -> None:
@@ -841,6 +877,7 @@ def set_cap(
             params.update({f: pricing[f] for f in (*AUCTION_PARAMS, *CONTRACT_PARAMS) if f in pricing})
     updated = {**entries, task_id: replace(entry, params=params)}
     require_order_terms_unchanged(entries, updated)
+    require_rail_ceiling_not_raised(entries, updated)
     validate_registry(updated)
     return updated
 

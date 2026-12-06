@@ -1,6 +1,8 @@
 """The collector's surplus burn: burn_alpha of its stake beyond what it owes
 collector-rail work (whatever its age), what that work awaiting audit may
-owe, what is in flight and its reserve, at most a cap per real UTC day; once,
+owe, the bound of every work period of each rail (what a late archive part
+may still bring), what is in flight and its reserve, at most a cap per real
+UTC day; once,
 on the owner's confirmed amount; a dry run by default; nothing at all when
 what is owed cannot be known. And the read-only collector status a tier
 release is checked against."""
@@ -9,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
@@ -52,11 +55,19 @@ def journal(tmp_path):
     handle.close()
 
 
+# A rail whose work periods keep nothing: what the tests of the detail (owed, awaiting audit, in flight) give
+# their rails, so that the detail alone decides.
+NO_PERIODS = sp.RailBound(first=WORK, last=WORK - 1, per_period_rao=0)
+
+
 def _burn(journal, chain, *, obligations=(), cap=5 * ALPHA, execute=True, confirm="dry run", reserve=0,
-          collector=(PAID,), now=NOW, wait_seconds=600.0, unsettled=0, cannot_know=(), signer=None):
+          collector=(PAID,), now=NOW, wait_seconds=600.0, unsettled=0, cannot_know=(), signer=None, bounds=None):
     """One burn at ``now``, the clock reading ``now`` too; executing confirms
-    the amount a dry run just printed and marks what its receipt reports."""
+    the amount a dry run just printed and marks what its receipt reports.
+    ``bounds``: each rail's ``RailBound``; by default none keeps anything."""
     clock = SimpleNamespace(t=float(now))
+    if bounds is None:
+        bounds = {task: NO_PERIODS for task in po.collector_rails(collector)}
 
     async def sleep(seconds):
         clock.t += seconds
@@ -65,7 +76,8 @@ def _burn(journal, chain, *, obligations=(), cap=5 * ALPHA, execute=True, confir
     def run(execute, confirm_rao):
         return asyncio.run(sp.run_burn(
             obligations, journal=journal, chain=chain, config=_config(reserve_rao=reserve),
-            collector_tasks=collector, now=now, cap_rao=cap, unsettled=unsettled, cannot_know=cannot_know,
+            collector_tasks=collector, now=now, cap_rao=cap, unsettled=unsettled, bounds=bounds,
+            cannot_know=cannot_know,
             execute=execute, signer=(signer or FakeSigner()) if execute else None, confirm_rao=confirm_rao,
             wait_seconds=wait_seconds, poll_seconds=12.0, clock=lambda: clock.t, sleep=sleep))
 
@@ -198,6 +210,8 @@ def test_work_awaiting_audit_is_held_back_at_its_pay_ceiling():
                                        days=1)
     # PAID: periods WORK+1 and WORK+3 have no archive; order-b has no frozen rate to bound it.
     assert held == 2 * ob.amount_rao(0.05, 100.0) and unbounded == ["order-b"]
+    assert sp.unsettled_by_task({PAID: WORK}, [(PAID, WORK), (PAID, WORK + 2)], pay_ceilings={PAID: 0.05},
+                                rates={PAID: 100.0}, now=now, days=1) == ({PAID: held}, [])
     chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS)
     snapshot = po.Journal(":memory:", read_only=True)
     receipt = _burn(snapshot, chain, execute=False, cap=100 * ALPHA, unsettled=held)
@@ -208,6 +222,132 @@ def test_nothing_is_burned_when_what_is_owed_cannot_be_known(journal):
     chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS)
     receipt = _burn(journal, chain, cannot_know=["the task registry is not in the bucket"], confirm=5 * ALPHA)
     assert "cannot be known" in receipt["stopped"] and chain.submitted == [] and journal.batches() == []
+
+
+# -- the bound of a rail's work periods ---------------------------------------------------------------------------------
+
+
+def test_a_rails_bound_is_every_period_from_its_first_at_the_period_ceiling():
+    now = cp.period_end(WORK + 3) - 60                      # inside work period WORK + 3
+    known = {"period_ceilings": {PAID: 0.05}, "rates": {PAID: 100.0}}
+    bounds, unbounded = sp.rail_bounds({PAID: WORK, "order-b": WORK + 2, "order-c": WORK},
+                                       period_ceilings={PAID: 0.05, "order-b": 0.1},
+                                       rates={PAID: 100.0, "order-c": 100.0}, now=now)
+    # Two days ahead by default, twenty periods a day; one rao a period above the ceiling at the rate.
+    # order-b has no frozen rate, order-c no cap: nothing bounds them.
+    assert bounds == {PAID: sp.RailBound(first=WORK, last=WORK + 43, per_period_rao=ob.amount_rao(0.05, 100.0) + 1)}
+    assert unbounded == ["order-b", "order-c"]
+    # No day ahead: up to the period the clock is in.
+    assert sp.rail_bounds({PAID: WORK}, now=now, ahead_days=0, **known)[0][PAID].last == WORK + 3
+    # A task named without its first period is kept from the first period there is.
+    assert sp.rail_bounds((PAID,), now=now, **known)[0][PAID].first == 0
+    for bad in (-1, float("nan"), float("inf"), True):
+        with pytest.raises(po.PayoutError):
+            sp.rail_bounds({PAID: WORK}, now=now, ahead_days=bad, **known)
+
+
+def test_a_bound_holds_each_period_less_what_was_paid_for_it():
+    bound = sp.RailBound(first=WORK, last=WORK + 2, per_period_rao=10)
+    paid = {(PAID, WORK): 4, (PAID, WORK + 1): 25, (PAID, WORK - 1): 7, (PAID, WORK + 3): 7, ("order-b", WORK): 9}
+    # WORK keeps 6. WORK + 1 was paid past its ceiling: it keeps nothing, and gives no credit to WORK + 2,
+    # which keeps 10. A payment for a period outside the bound, or for another task, counts for nothing.
+    assert sp.bound_left({PAID: bound}, paid) == {PAID: {
+        "first_period": WORK, "last_period": WORK + 2, "periods": 3, "per_period_rao": 10, "paid_rao": 14,
+        "bound_rao": 16}}
+    assert sp.bound_left({PAID: NO_PERIODS}, paid)[PAID]["bound_rao"] == 0
+
+
+def test_only_a_payment_whose_events_match_its_plan_counts_as_paid(journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = FakeChain(stake_rao=10**12, owners=OWNERS, on_submit="drop")
+    _pass(obligations, journal, chain, wait_seconds=1.0)
+    # Sent, its fate not known: nothing is paid yet.
+    assert sp.reconciled_rao(journal) == {}
+    (signed,) = chain.submitted
+    chain.land(signed, events=[{"module": "System", "event": "ExtrinsicSuccess", "attributes": {}}])
+    _pass(obligations, journal, chain)
+    # Final, and its events do not match the plan: it waits for a person, and takes nothing out of a bound.
+    assert journal.batches()[0]["state"] == po.BATCH_MISMATCH and sp.reconciled_rao(journal) == {}
+
+
+def test_the_bound_is_kept_when_it_is_larger_than_the_detail(journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    owed = obligations[0].amount_rao
+    bounds = {PAID: sp.RailBound(first=WORK, last=WORK + 9, per_period_rao=owed + ALPHA)}       # ten periods
+    kept = 10 * (owed + ALPHA)
+    chain = FakeChain(stake_rao=kept + 3 * ALPHA, owners=OWNERS)
+    receipt = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds)
+    assert receipt["owed_rao"] == owed and receipt["rail_bound_rao"] == kept == receipt["kept_rao"]
+    assert receipt["surplus_rao"] == 3 * ALPHA == receipt["planned_rao"]
+    # Executed: the collector is left with the bound.
+    burned = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, bounds=bounds)
+    assert burned["burned"]["rao"] == 3 * ALPHA and chain.stake == kept
+
+
+def test_the_detail_is_kept_when_it_is_larger_and_no_task_covers_for_another(journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    owed = obligations[0].amount_rao
+    bounds = {PAID: sp.RailBound(first=WORK, last=WORK, per_period_rao=1),
+              "order-b": sp.RailBound(first=WORK, last=WORK + 3, per_period_rao=ALPHA)}
+    chain = FakeChain(stake_rao=owed + 6 * ALPHA, owners=OWNERS)
+    receipt = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False,
+                    collector=(PAID, "order-b"), bounds=bounds)
+    by_task = receipt["kept_by_task"]
+    # PAID is owed more than its bound holds: its detail is kept. order-b's bound is kept whole beside it:
+    # the larger of the two totals would have kept less.
+    assert (by_task[PAID]["kept_rao"], by_task["order-b"]["kept_rao"]) == (owed, 4 * ALPHA)
+    assert receipt["rail_bound_rao"] == 4 * ALPHA + 1 and receipt["kept_rao"] == owed + 4 * ALPHA
+    assert receipt["surplus_rao"] == 2 * ALPHA
+
+
+def test_a_reconciled_payment_takes_its_period_out_of_the_bound(journal):
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    paid = sum(o.amount_rao for o in obligations)
+    bounds = {PAID: sp.RailBound(first=WORK, last=WORK + 1, per_period_rao=paid + ALPHA)}
+    chain = FakeChain(stake_rao=50 * ALPHA, owners=OWNERS)
+    before = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds)
+    assert before["kept_by_task"][PAID]["paid_rao"] == 0 and before["kept_rao"] == 2 * (paid + ALPHA)
+    _pass(obligations, journal, chain)
+    after = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds)
+    assert after["kept_by_task"][PAID]["paid_rao"] == paid and after["kept_rao"] == before["kept_rao"] - paid
+    # The stake fell by what was paid, and the bound with it: the surplus is what it was.
+    assert after["surplus_rao"] == before["surplus_rao"] == 50 * ALPHA - 2 * (paid + ALPHA)
+
+
+def test_an_order_whose_every_period_is_paid_to_its_ceiling_keeps_nothing(journal):
+    # A closed order: its one work period was paid up to the ceiling. Nothing is kept for it any more.
+    obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
+    paid = sum(o.amount_rao for o in obligations)
+    bounds = {PAID: sp.RailBound(first=WORK, last=WORK, per_period_rao=paid)}
+    chain = FakeChain(stake_rao=paid + 3 * ALPHA, owners=OWNERS)
+    _pass(obligations, journal, chain)
+    receipt = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False, bounds=bounds)
+    assert receipt["kept_by_task"] == {PAID: {
+        "first_period": WORK, "last_period": WORK, "periods": 1, "per_period_rao": paid, "paid_rao": paid,
+        "bound_rao": 0, "owed_rao": 0, "unsettled_rao": 0, "kept_rao": 0}}
+    assert receipt["kept_rao"] == 0 and receipt["surplus_rao"] == 3 * ALPHA == chain.stake
+
+
+def test_a_rail_task_nothing_bounds_stops_the_burn(journal):
+    chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS)
+    receipt = _burn(journal, chain, bounds={}, confirm=5 * ALPHA)
+    assert f"nothing bounds what collector-rail task {PAID} may still be owed" in receipt["stopped"]
+    assert receipt["surplus_rao"] == 0 and chain.submitted == [] and journal.batches() == []
+    # A caller that says nothing of the registry burns nothing either.
+    silent = asyncio.run(sp.run_burn((), journal=journal, chain=chain, config=_config(), collector_tasks=(),
+                                     now=NOW, cap_rao=5 * ALPHA))
+    assert "the registry was not read" in silent["stopped"] and silent["planned_rao"] == 0
+
+
+def test_work_awaiting_audit_no_task_is_named_for_is_kept_on_top_of_the_bounds():
+    chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS)
+    snapshot = po.Journal(":memory:", read_only=True)
+    bounds = {PAID: sp.RailBound(first=WORK, last=WORK + 1, per_period_rao=ALPHA)}
+    apart = _burn(snapshot, chain, execute=False, cap=100 * ALPHA, unsettled=3 * ALPHA, bounds=bounds)
+    assert apart["kept_rao"] == 5 * ALPHA and apart["unsettled_rao"] == 3 * ALPHA
+    # Named for its task, it is inside what the task's bound may hold: the larger of the two.
+    named = _burn(snapshot, chain, execute=False, cap=100 * ALPHA, unsettled={PAID: 3 * ALPHA}, bounds=bounds)
+    assert named["kept_rao"] == 3 * ALPHA and named["unsettled_rao"] == 3 * ALPHA
 
 
 def test_a_payout_in_flight_holds_the_burn_and_a_burn_in_flight_holds_the_payer(journal):
@@ -432,7 +572,7 @@ def _quiet_chain(monkeypatch, chain):
     async def fake_subtensor(network):
         return _Subtensor()
 
-    async def none_published(*, strict):
+    async def none_published(*, strict, **_):
         return 0
 
     monkeypatch.setattr(cli, "_subtensor", fake_subtensor)
@@ -471,13 +611,15 @@ def _archives(tmp_path, docs):
     return folder
 
 
-def _view(monkeypatch, *, present=True, rails=None, ceilings=None):
+def _view(monkeypatch, *, present=True, rails=None, ceilings=None, period_ceilings=None):
     from reliquary.ledger import sources
 
     async def read(**_):
-        return sources.RegistryView(ceilings=ceilings or {}, pay_ceilings={task: 0.05 for task in (rails or {})},
+        caps = {task: 0.05 for task in (rails or {})}
+        return sources.RegistryView(ceilings=ceilings or {}, pay_ceilings=caps,
                                     floored=[], collector_tasks=sorted(rails or {}),
-                                    collector_from=dict(rails or {}), present=present)
+                                    collector_from=dict(rails or {}), present=present,
+                                    period_ceilings=caps if period_ceilings is None else period_ceilings)
 
     monkeypatch.setattr(sources, "read_registry_ceilings", read)
 
@@ -486,10 +628,10 @@ def _collect(tmp_path, journal_path, archives, **kwargs):
     from reliquary.ledger import cli
 
     return asyncio.run(cli.collect_burn(
-        now=NOW, archives=str(archives), prices="registry", network="test", netuid=81, collector_coldkey=COLLECTOR,
+        now=NOW, archives=str(archives), network="test", netuid=81, collector_coldkey=COLLECTOR,
         collector_hotkey=COLLECTOR_HOT, journal_path=journal_path, receipts=tmp_path / "r", cap_rao=5 * ALPHA,
         reserve_rao=0, era_period=64, assume_collector=[], execute=False, confirm_rao=None, wallet_name=None,
-        wallet_path=None, wait_seconds=1.0, **kwargs))
+        wallet_path=None, wait_seconds=1.0, **{"prices": "registry", **kwargs}))
 
 
 def test_collect_burn_fails_closed_when_what_is_owed_cannot_be_known(tmp_path, monkeypatch, journal):
@@ -508,12 +650,22 @@ def test_collect_burn_fails_closed_when_what_is_owed_cannot_be_known(tmp_path, m
     _view(monkeypatch, rails={PAID: 0})
     receipt, _ = _collect(tmp_path, journal.path, archives)
     assert "could not be valued" in receipt["stopped"]
-    # A priced first part establishes an obligation, without proving all later parts have arrived.
+    # A priced first part establishes an obligation, without proving all later parts have arrived: every
+    # period since the rail's first is kept at the ceiling, here far more than the collector holds.
     _view(monkeypatch, rails={PAID: 0}, ceilings=priced)
     receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=0.0)
-    assert "settlement finality" in receipt["stopped"] and receipt["planned_rao"] == 0
+    assert receipt["stopped"] is None and receipt["planned_rao"] == 0 == receipt["surplus_rao"]
     assert receipt["owed_rao"] == ob.amount_rao(0.01, 147.6)
     assert receipt["unsettled_rao"] > 0
+    assert receipt["rail_bound_rao"] == receipt["kept_rao"] > 20 * ALPHA
+    # A collector-rail task with no period ceiling (no cap, or a requested cap that does not read).
+    _view(monkeypatch, rails={PAID: 0}, ceilings=priced, period_ceilings={})
+    receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=0.0)
+    assert f"collector-rail task {PAID} has no cap or no frozen rate" in receipt["stopped"]
+    assert receipt["planned_rao"] == 0
+    # The registry was not read at all.
+    receipt, _ = _collect(tmp_path, journal.path, archives, prices="none")
+    assert "the registry was not read" in receipt["stopped"] and receipt["planned_rao"] == 0
     # A task the journal paid that the registry no longer puts on the rail.
     handle = po.Journal(journal.path)
     obligations = _ledger({PAID: {"5A": 0.01}})
@@ -527,8 +679,13 @@ def test_collect_burn_fails_closed_when_what_is_owed_cannot_be_known(tmp_path, m
     assert f"task {PAID} was paid by the collector" in receipt["stopped"]
 
 
-@pytest.mark.parametrize("starts_rail", [False, True])
-def test_native_registry_is_checked_after_the_finalized_balance(tmp_path, monkeypatch, journal, starts_rail):
+@pytest.mark.parametrize("execute", [True, False])
+@pytest.mark.parametrize("before, change", [
+    ("native", None), ("native", "a rail"), ("a rail", None), ("a rail", "a rail"), ("a rail", "its first period"),
+    ("a rail", "its ceiling"), ("a rail", "its rate")])
+def test_the_registry_is_read_again_after_the_finalized_balance(tmp_path, monkeypatch, journal, before, change,
+                                                                execute):
+    # A dry run reads it again too: with a payer, the amount it prints is the one the collector's coldkey signs.
     from typer.testing import CliRunner
     from reliquary.ledger import sources
 
@@ -542,26 +699,53 @@ def test_native_registry_is_checked_after_the_finalized_balance(tmp_path, monkey
         observed.append("balance")
         return await read_balance(block)
 
-    async def registry():
-        rails = {PAID: WORK} if starts_rail and "balance" in observed else {}
-        observed.append("registry")
-        return sources.RegistryView({}, {}, [], list(rails), rails, present=True)
+    class NoArchives:
+        async def refs(self, **_):
+            return []
 
+        async def closings(self, tasks, **_):
+            return sources.ClosingsRead(found={})
+
+    def view(changed):
+        # A ceiling so small that every period since the rail's first keeps far less than an alpha.
+        rails, ceiling, rate = ({PAID: WORK} if before == "a rail" else {}), 1e-9, 100.0
+        if changed == "a rail":
+            rails = {**rails, "order-b": WORK}
+        elif changed == "its first period":
+            rails = {PAID: WORK - 1}
+        elif changed == "its ceiling":
+            ceiling = 2e-9
+        elif changed == "its rate":
+            rate = 101.0
+        caps = {task: ceiling for task in rails}
+        priced = {task: [ob.Ceiling(miner_alpha_per_period=rate, max_price_pool_share_per_token=1e-8)]
+                  for task in rails}
+        return sources.RegistryView(ceilings=priced, pay_ceilings=caps, floored=[], collector_tasks=sorted(rails),
+                                    collector_from=rails, present=True, period_ceilings=dict(caps))
+
+    async def registry():
+        found = view(change if "balance" in observed else None)
+        observed.append("registry")
+        return found
+
+    monkeypatch.setattr(sources, "BucketArchives", NoArchives)
     monkeypatch.setattr(chain, "collector_stake_rao", balance)
     monkeypatch.setattr(sources, "read_registry_ceilings", registry)
     monkeypatch.setattr(cli, "_wallet_signer", lambda *a, **kw: FakeSigner())
+    signing = ["--execute", "--wallet-name", "test", "--confirm-rao", str(5 * ALPHA)] if execute else []
     result = CliRunner().invoke(cli.ledger_app, [
-        "burn-surplus", "--execute", "--wallet-name", "test", "--collector-coldkey", COLLECTOR,
-        "--collector-hotkey", COLLECTOR_HOT, "--cap", "5", "--confirm-rao", str(5 * ALPHA),
-        "--journal", str(journal.path), "--receipts", str(tmp_path / "receipts")])
+        "burn-surplus", *signing, "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT,
+        "--cap", "5", "--journal", str(journal.path), "--receipts", str(tmp_path / "receipts")])
     assert observed[:3] == ["registry", "balance", "registry"]
     receipt = json.loads(next((tmp_path / "receipts").glob("*.json")).read_text())
-    if starts_rail:
-        assert result.exit_code == 3 and "historical rail coverage" in result.output
+    if change is not None:
+        assert result.exit_code == 3 and "changed in the registry while the balance was read" in result.output
         assert receipt["planned_rao"] == 0 and not chain.submitted
-    else:
+    elif execute:
         assert result.exit_code == 0 and len(chain.submitted) == 1
         assert receipt["burned"]["rao"] == 5 * ALPHA
+    else:
+        assert result.exit_code == 0 and receipt["planned_rao"] == 5 * ALPHA and not chain.submitted
 
 
 def test_collector_status_says_whether_a_tier_landed(monkeypatch):
@@ -686,7 +870,39 @@ def test_an_extrinsic_signed_between_the_check_and_the_burn_stops_it(journal):
     assert "another extrinsic was signed" in receipt["stopped"] and chain.submitted == [] and journal.batches() == []
 
 
-def test_published_transfers_stop_the_burn_though_the_registry_is_all_native(tmp_path, monkeypatch, journal):
+def test_a_bounded_rail_burns_what_its_periods_do_not_keep(tmp_path, monkeypatch, journal):
+    body = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
+            "budget": 0.5, "max_price_per_token": 1e-8, "settled_at": cp.period_end(WORK) + 600}
+    archives = _archives(tmp_path, [(PAID, WORK, body)])
+    priced = {PAID: [ob.Ceiling(miner_alpha_per_period=147.6, max_price_pool_share_per_token=1e-8)]}
+    journal.close()
+    _view(monkeypatch, rails={PAID: WORK}, ceilings=priced)
+    per = ob.amount_rao(0.05, 147.6) + 1
+    periods = cp.period_of(NOW + 2 * 86_400) - WORK + 1          # from the rail's first to two days ahead
+    cli = _quiet_chain(monkeypatch, FakeChain(stake_rao=periods * per + 3 * ALPHA, owners=OWNERS))
+    receipt, _ = _collect(tmp_path, journal.path, archives)
+    # The rail no longer stops the burn: its periods are kept, and the rest is surplus.
+    assert receipt["stopped"] is None and receipt["surplus_rao"] == 3 * ALPHA == receipt["planned_rao"]
+    kept = receipt["kept_by_task"][PAID]
+    assert (kept["first_period"], kept["periods"], kept["per_period_rao"], kept["paid_rao"]) == (WORK, periods, per, 0)
+    assert kept["owed_rao"] == ob.amount_rao(0.01, 147.6) and 0 < kept["unsettled_rao"] < kept["bound_rao"]
+    assert kept["kept_rao"] == kept["bound_rao"] == periods * per == receipt["kept_rao"]
+    assert receipt["sources"]["ahead_days"] == 2.0
+    assert f"{PAID}: keeps" in cli.render_burn(receipt, capped=True)
+    # No day ahead keeps forty periods fewer.
+    receipt, _ = _collect(tmp_path, journal.path, archives, ahead_days=0.0)
+    assert receipt["kept_rao"] == (periods - 40) * per and receipt["surplus_rao"] == 3 * ALPHA + 40 * per
+
+    # Transfers in the published receipts are what a rail the registry shows is expected to have paid.
+    async def two_paid(*, strict, **_):
+        return 2
+
+    monkeypatch.setattr(cli, "_published_transfers", two_paid)
+    receipt, _ = _collect(tmp_path, journal.path, archives)
+    assert receipt["stopped"] is None and receipt["sources"]["published_transfers"] == 2
+
+
+def test_published_transfers_stop_the_burn_when_the_registry_shows_no_rail(tmp_path, monkeypatch, journal):
     journal.close()
     cli = _quiet_chain(monkeypatch, FakeChain(stake_rao=8 * ALPHA, owners=OWNERS))
     _view(monkeypatch)
@@ -695,7 +911,7 @@ def test_published_transfers_stop_the_burn_though_the_registry_is_all_native(tmp
     assert receipt["stopped"] is None and receipt["planned_rao"] == 5 * ALPHA
     assert receipt["sources"]["published_transfers"] == 0
 
-    async def two_paid(*, strict):
+    async def two_paid(*, strict, **_):
         return 2
 
     monkeypatch.setattr(cli, "_published_transfers", two_paid)
@@ -736,6 +952,154 @@ def test_the_index_says_how_many_transfers_were_paid_and_an_execution_must_read_
     assert asyncio.run(cli._published_transfers(strict=False)) is None    # a dry run goes on, unchecked
     with pytest.raises(ConnectionError):
         asyncio.run(cli._published_transfers(strict=True))                # an execution does not
+
+
+# -- where the burn reads the published index, and when it must have read it ---------------------------------------
+
+ACCOUNT = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+PUBLISH_ENV = {"RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID": "publish-key",
+               "RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY": "publish-secret",
+               "RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN": "publish-token",
+               "RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID": ACCOUNT,
+               "RELIQUARY_PAYOUT_PUBLISH_BUCKET": "receipts-bucket"}
+
+
+@pytest.fixture()
+def no_publishing(monkeypatch):
+    """No publishing identity, account or bucket in the environment, and no endpoint."""
+    for name in (*PUBLISH_ENV, "R2_ENDPOINT_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _unreadable(kind):
+    """An index read that fails as the bucket fails, each answer naming the storage account."""
+    from botocore.exceptions import ClientError
+
+    from reliquary.ledger.receipts import NotAnIndex
+
+    error, said = {
+        "refused": (ClientError({"Error": {"Code": "AccessDenied", "Message": f"no access in {ACCOUNT}"},
+                                 "ResponseMetadata": {"HTTPStatusCode": 403}}, "GetObject"),
+                    "the bucket refused the credentials it was read with: AccessDenied, HTTP 403, on GetObject"),
+        "away": (ConnectionError(f"Could not connect to https://{ACCOUNT}.r2.cloudflarestorage.com/reliquary"),
+                 "ConnectionError, the bucket's answer left out"),
+        "not an index": (NotAnIndex(f"its receipts are not a list (read in {ACCOUNT})"),
+                         "the object does not read as the index of published receipts"),
+    }[kind]
+
+    async def read(**_):
+        raise error
+
+    return read, said
+
+
+def _burn_cli(tmp_path, monkeypatch, chain, journal_path, *extra, read):
+    """burn-surplus through its command, no task on the rail, the published index read by ``read``: (the
+    command's result, the receipt it wrote, or None)."""
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli, receipts, sources
+
+    real = cli._published_transfers
+    _quiet_chain(monkeypatch, chain)
+    monkeypatch.setattr(cli, "_published_transfers", real)
+    monkeypatch.setattr(receipts, "published_transfers", read)
+    _view(monkeypatch)
+
+    class NoArchives:
+        async def refs(self, **_):
+            return []
+
+        async def closings(self, tasks, **_):
+            return sources.ClosingsRead(found={})
+
+    monkeypatch.setattr(sources, "BucketArchives", NoArchives)
+    monkeypatch.setattr(cli, "_wallet_signer", lambda *a, **kw: FakeSigner())
+    folder = tmp_path / f"receipts-{len(list(tmp_path.iterdir()))}"
+    result = CliRunner().invoke(cli.ledger_app, [
+        "burn-surplus", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--cap", "5",
+        "--journal", str(journal_path), "--receipts", str(folder), *extra])
+    written = sorted(folder.glob("*.json"))
+    return result, (json.loads(written[-1].read_text()) if written else None)
+
+
+@pytest.mark.parametrize("kind", ["refused", "away", "not an index"])
+def test_an_amount_to_sign_is_given_only_once_the_published_index_is_read(tmp_path, monkeypatch, journal,
+                                                                         no_publishing, kind):
+    read, said = _unreadable(kind)
+    journal.close()
+    # A dry run with a payer: the amount it prints is the one the collector's coldkey signs.
+    payers = _payer_journal(tmp_path)
+    payers.close()
+    result, receipt = _burn_cli(tmp_path, monkeypatch, ProxyChain(stake_rao=8 * ALPHA, owners=OWNERS), payers.path,
+                                "--payer", PAYER, read=read)
+    assert result.exit_code == 3, result.output
+    assert receipt["stopped"] == ("what the collector owes cannot be known: the published index of receipts could "
+                                  f"not be read where the pass publishes it ({said}): the transfers the collector "
+                                  "paid are not known. Nothing is burned")
+    assert receipt["planned_rao"] == 0 == receipt["surplus_rao"] and receipt["sources"]["published_transfers"] is None
+    assert receipt["collector_stake_rao"] == 8 * ALPHA and "this pass burns 0.000000000 alpha" in result.output
+    # An execution: nothing is signed.
+    chain = FakeChain(stake_rao=8 * ALPHA, owners=OWNERS)
+    executed, burned = _burn_cli(tmp_path, monkeypatch, chain, journal.path, "--execute", "--wallet-name", "test",
+                                 "--confirm-rao", str(5 * ALPHA), read=read)
+    assert executed.exit_code == 3 and said in burned["stopped"] and burned["planned_rao"] == 0
+    assert chain.submitted == []
+    # The bucket's own answer is never said: it names the storage account.
+    for output, written in ((result.output, receipt), (executed.output, burned)):
+        assert ACCOUNT not in output and ACCOUNT not in json.dumps(written)
+    # A dry run without a payer is a preview: it goes on without the index, unchecked.
+    preview, seen = _burn_cli(tmp_path, monkeypatch, FakeChain(stake_rao=8 * ALPHA, owners=OWNERS), journal.path,
+                              read=read)
+    assert preview.exit_code == 0 and seen["stopped"] is None and seen["planned_rao"] == 5 * ALPHA
+    assert seen["sources"]["published_transfers"] is None
+
+
+def test_the_burn_reads_the_index_where_the_pass_publishes_it(tmp_path, monkeypatch, journal, no_publishing):
+    journal.close()
+    asked = []
+
+    async def read(**index):
+        asked.append(index)
+        return 0
+
+    def run(*extra):
+        return _burn_cli(tmp_path, monkeypatch, FakeChain(stake_rao=8 * ALPHA, owners=OWNERS), journal.path, *extra,
+                         read=read)
+
+    def said(result) -> str:
+        # The error's box, its colours and its line breaks taken out: the words alone.
+        return "".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).replace("│", " ").split())
+
+    # No publishing identity: the archives' bucket, with the environment's identity, as the pass reads it then.
+    result, receipt = run()
+    assert result.exit_code == 0 and asked == [{"bucket": None}], result.output
+    # With one: in its storage account and its bucket, with its key, its secret and its token.
+    for name, value in PUBLISH_ENV.items():
+        monkeypatch.setenv(name, value)
+    result, receipt = run()
+    assert result.exit_code == 0 and receipt["stopped"] is None, result.output
+    assert asked[-1] == {"bucket": "receipts-bucket", "access_key_id": "publish-key",
+                         "secret_access_key": "publish-secret", "session_token": "publish-token",
+                         "account_id": ACCOUNT}
+    result, _ = run("--bucket", "named-bucket")
+    assert result.exit_code == 0 and asked[-1]["bucket"] == "named-bucket" and asked[-1]["account_id"] == ACCOUNT
+    # Refused before anything is read: the publishing account with no bucket named for it, or without the whole
+    # publishing identity (the environment's credentials are the archives'), or with an endpoint of its own.
+    read_so_far = len(asked)
+    refusals = [({"RELIQUARY_PAYOUT_PUBLISH_BUCKET": None}, "RELIQUARY_PAYOUT_PUBLISH_BUCKET"),
+                ({"RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID": None, "RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY": None,
+                  "RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN": None}, "notwiththearchives'credentials"),
+                ({"RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY": None}, "RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY"),
+                ({"R2_ENDPOINT_URL": "https://elsewhere.example"}, "R2_ENDPOINT_URL")]
+    for changes, named in refusals:
+        with monkeypatch.context() as env:
+            for name, value in changes.items():
+                env.delenv(name) if value is None else env.setenv(name, value)
+            refused, written = run()
+        assert refused.exit_code == 2 and named in said(refused), refused.output
+        assert written is None and ACCOUNT not in refused.output
+    assert len(asked) == read_so_far
 
 
 # -- a burn the collector's coldkey signed outside the journal, recorded from the chain -------------------------------

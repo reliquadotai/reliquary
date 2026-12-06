@@ -1177,6 +1177,8 @@ def burn_surplus_command(
     reserve: float = typer.Option(0.0, "--reserve", help="alpha of the collector's stake never burned"),
     unsettled_days: float = typer.Option(7.0, "--unsettled-days", help="days back collector-rail work awaiting its "
                                                                         "audit is held back, at its pay ceiling"),
+    ahead_days: float = typer.Option(2.0, "--ahead-days", help="days past now each collector-rail task's work "
+                                                               "periods are kept, at its period ceiling"),
     journal: Path = typer.Option(DEFAULT_JOURNAL, "--journal", help="the payer's one journal (shared with pay)"),
     receipts: Path = typer.Option(DEFAULT_RECEIPTS, "--receipts", help="directory the receipt is written to"),
     as_of: str = typer.Option(None, "--as-of", help="dry run only: ISO time; default: now"),
@@ -1198,15 +1200,26 @@ def burn_surplus_command(
     wallet_name: str = typer.Option(None, "--wallet-name", help="with --execute: the collector's wallet"),
     wallet_path: str = typer.Option(None, "--wallet-path", help="with --execute: where the wallet lives"),
     wait_seconds: float = typer.Option(600.0, "--wait-seconds", help="how long to wait for the burn to be final"),
+    bucket: str = typer.Option(None, "--bucket", help="the bucket the pass publishes its receipts to, as the pass "
+                                                      "names it: the published index is read there (default: "
+                                                      f"{PUBLISH_BUCKET_VARIABLE}, else R2_BUCKET_ID; with "
+                                                      f"{PUBLISH_ACCOUNT_VARIABLE}, one of the two must name it)"),
 ) -> None:
     """Burn the collector's surplus (burn_alpha): its stake beyond what it owes and its reserve, up to a cap.
 
-    A confirmed burn requires a canonical all-native registry. Once a collector rail starts,
-    outstanding work requires settlement finality, and the command retains the full balance.
+    For each task on the collector rail the command keeps the larger of what the task is owed in detail and
+    the bound of its work periods: every period from the rail's first to --ahead-days past now, at the most
+    a period may ever pay, less what the journal shows paid for it. A task on the rail with no cap or no
+    frozen rate has no bound, and nothing is burned.
 
     Only the collector's coldkey can sign a burn: a payer's Transfer proxy does not allow burn_alpha. With
     --payer this is a dry run that reads the payer's journal and prints the amount; the burn of that amount is
-    then signed with the collector's coldkey, outside this command."""
+    then signed with the collector's coldkey, outside this command.
+
+    The published index of receipts is read where the pass publishes it: in --bucket, with the publishing
+    identity (and in the storage account RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID names, when set), as the pass reads
+    it. An execution, and a dry run with --payer, whose amount is the one signed, give no amount when that index
+    cannot be read; a dry run without --payer goes on without it."""
     from reliquary.ledger.obligations import RAO_PER_ALPHA
 
     if confirm_rao is not None and not execute:
@@ -1229,17 +1242,20 @@ def burn_surplus_command(
                                      "--prices registry, --archives r2, no --assume-collector")
         if as_of:
             raise typer.BadParameter("--execute burns as of now: --as-of is for a dry run")
-    for name, value in (("--cap", cap), ("--reserve", reserve), ("--unsettled-days", unsettled_days)):
+    for name, value in (("--cap", cap), ("--reserve", reserve), ("--unsettled-days", unsettled_days),
+                        ("--ahead-days", ahead_days)):
         if value is not None and (not math.isfinite(value) or value < 0):
             raise typer.BadParameter(f"{name} must be a finite amount >= 0")
     now = _parse_instant(as_of)
+    index = _burn_index(bucket)
     receipt, path = asyncio.run(collect_burn(
         now=now, as_of_supplied=bool(as_of), archives=archives, prices=prices, network=network, netuid=netuid,
         collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey, journal_path=journal.expanduser(),
         receipts=receipts.expanduser(), cap_rao=0 if cap is None else math.floor(cap * RAO_PER_ALPHA),
-        reserve_rao=math.floor(reserve * RAO_PER_ALPHA), unsettled_days=unsettled_days, era_period=era_period,
-        assume_collector=assume_collector, execute=execute, confirm_rao=confirm_rao, wallet_name=wallet_name,
-        wallet_path=wallet_path, wait_seconds=wait_seconds, payer=payer, payer_delay=payer_delay))
+        reserve_rao=math.floor(reserve * RAO_PER_ALPHA), unsettled_days=unsettled_days, ahead_days=ahead_days,
+        era_period=era_period, assume_collector=assume_collector, execute=execute, confirm_rao=confirm_rao,
+        wallet_name=wallet_name, wallet_path=wallet_path, wait_seconds=wait_seconds, payer=payer,
+        payer_delay=payer_delay, index=index))
     typer.echo(render_burn(receipt, capped=cap is not None))
     typer.echo(f"receipt: {path}")
     if receipt.get("stopped"):
@@ -1251,12 +1267,31 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
                        era_period: int, assume_collector: list[str], execute: bool, confirm_rao: int | None,
                        wallet_name: str | None, wallet_path: str | None, wait_seconds: float,
                        unsettled_days: float = 7.0, as_of_supplied: bool = False, payer: str | None = None,
-                       payer_delay: int = 0):
+                       payer_delay: int = 0, ahead_days: float = 2.0, index: Mapping | None = None):
     """What the collector owes (read-only), then one surplus burn; returns (receipt, receipt path). ``payer``:
-    the account the journal belongs to when it is not the collector's coldkey; a dry run only."""
+    the account the journal belongs to when it is not the collector's coldkey; a dry run only. ``index``: where,
+    and with what identity, the published index of receipts is read (``_burn_index``); none: the archives'
+    bucket, with the environment's identity."""
     from reliquary.ledger.obligations import PayTerms, utc_day
     from reliquary.ledger.payout import Journal, PayoutConfig, incomplete_receipt, write_receipt
-    from reliquary.ledger.surplus import LIABILITY_HISTORY_UNVERIFIED, SURPLUS_RECEIPT_SCHEMA, run_burn, unsettled_rao
+    from reliquary.ledger.surplus import (
+        REGISTRY_NOT_READ,
+        SURPLUS_RECEIPT_SCHEMA,
+        rail_bounds,
+        run_burn,
+        unsettled_by_task,
+    )
+
+    def frozen_rates(registry) -> dict[str, float]:
+        return {task: max(c.miner_alpha_per_period for c in found)
+                for task, found in registry.ceilings.items() if found}
+
+    def declared(registry):
+        """What the bounds are computed from: the rails, their first periods, their ceilings and their rates."""
+        on_rail = dict(registry.collector_from)
+        rates = frozen_rates(registry)
+        return (registry.present, on_rail, {task: registry.period_ceilings.get(task) for task in on_rail},
+                {task: rates.get(task) for task in on_rail})
 
     journal = Journal(journal_path, read_only=not execute)
     subtensor = None
@@ -1274,28 +1309,40 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
         if unknown:
             cannot_know.append(f"{len(unknown)} archive(s) of collector-rail tasks could not be valued "
                                f"(first: {unknown[0]})")
-        rates = {task: max(c.miner_alpha_per_period for c in found)
-                 for task, found in (view.ceilings.items() if view is not None else ()) if found}
-        unsettled, unbounded = unsettled_rao(rails, used["settled"], pay_ceilings={} if view is None
-                                             else view.pay_ceilings, rates=rates, now=now, days=unsettled_days)
+        rates = {} if view is None else frozen_rates(view)
+        unsettled, unbounded = unsettled_by_task(rails, used["settled"], pay_ceilings={} if view is None
+                                                 else view.pay_ceilings, rates=rates, now=now, days=unsettled_days)
         cannot_know += [f"collector-rail task {task} has no frozen rate or cap to bound its unsettled work"
                         for task in unbounded]
-        # Retired tasks retain their declarations. A nonempty canonical all-native registry
-        # certifies that no transfer rail had started; an archive part cannot certify closure.
-        if view is None or rails:
-            cannot_know.append(LIABILITY_HISTORY_UNVERIFIED)
-        # A second witness that no collector rail ever ran, besides the registry: the public index of
-        # receipts lists no transfer. An execution that cannot read it burns nothing.
-        published = await _published_transfers(strict=execute)
-        if published:
-            cannot_know.append(f"the published receipts list {published} transfer(s) the collector paid: a "
-                               "collector rail has run")
+        # Every period of each rail, at the most it may ever pay: what holds a late part of a period that has
+        # an archive already, which no archive can rule out. The registry says which periods: a task's rail
+        # and its first period never change once the task exists, and a period task is retired, never removed.
+        # Nor does a period's ceiling rise (``task_registry.require_rail_ceiling_not_raised``): a late part of a
+        # period is never paid more than this burn keeps for it.
+        bounds, boundless = rail_bounds(rails, period_ceilings={} if view is None else view.period_ceilings,
+                                        rates=rates, now=now, ahead_days=ahead_days)
+        cannot_know += [f"collector-rail task {task} has no cap or no frozen rate: nothing bounds what it may "
+                        "still be owed" for task in boundless if task not in unbounded]
+        if view is None:
+            cannot_know.append(REGISTRY_NOT_READ)
+        # A second witness beside the registry: the public index of receipts, read where the pass publishes
+        # it. Transfers it lists while the registry shows no rail were paid for a task the bounds do not hold.
+        # An execution, or a dry run whose amount a person signs (--payer), that cannot read it gives no amount.
+        try:
+            published = await _published_transfers(strict=execute or payer is not None, **(index or {}))
+        except Exception as exc:
+            published = None
+            cannot_know.append(f"the published index of receipts could not be read where the pass publishes it "
+                               f"({_index_unread(exc)}): the transfers the collector paid are not known")
+        if published and not rails:
+            cannot_know.append(f"the published receipts list {published} transfer(s) the collector paid and the "
+                               "registry shows no task on the collector rail: a collector rail has run")
+        seen = None if view is None else declared(view)
 
-        async def still_native():
+        async def rails_unchanged():
             from reliquary.ledger.sources import read_registry_ceilings
 
-            current = await read_registry_ceilings()
-            return current.present and not current.collector_from
+            return seen is not None and declared(await read_registry_ceilings()) == seen
 
         subtensor = await _subtensor(network)
         config = PayoutConfig(netuid=netuid, collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
@@ -1308,8 +1355,9 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
         try:
             receipt = await run_burn(ledger.obligations, journal=journal, chain=chain, config=config,
                                      collector_tasks=rails, now=now, cap_rao=cap_rao, unsettled=unsettled,
-                                     cannot_know=cannot_know, verify_native_rails=still_native, execute=execute, signer=signer,
-                                     confirm_rao=confirm_rao, wait_seconds=wait_seconds)
+                                     bounds=bounds, cannot_know=cannot_know, verify_rails=rails_unchanged,
+                                     execute=execute, signer=signer, confirm_rao=confirm_rao,
+                                     wait_seconds=wait_seconds)
         except (Exception, asyncio.CancelledError) as exc:
             if execute:
                 partial = incomplete_receipt(journal, config=config, pass_day=utc_day(now), now=now, execute=True,
@@ -1318,9 +1366,9 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
                 journal.mark_receipted(partial["reported_batch_ids"])
             raise
         used.pop("settled", None)
-        receipt["sources"] = {**used, "unsettled_days": unsettled_days, "as_of_supplied": as_of_supplied,
-                              "journal": str(journal_path), "paid_tasks": sorted(paid_tasks),
-                              "published_transfers": published}
+        receipt["sources"] = {**used, "unsettled_days": unsettled_days, "ahead_days": ahead_days,
+                              "as_of_supplied": as_of_supplied, "journal": str(journal_path),
+                              "paid_tasks": sorted(paid_tasks), "published_transfers": published}
         path = write_receipt(receipt, receipts, prefix="burn")
         if execute:
             journal.mark_receipted(receipt["reported_batch_ids"])
@@ -1403,18 +1451,50 @@ async def collect_burn_record(*, extrinsic_hash: str, block: int, collector_cold
     return receipt, path
 
 
-async def _published_transfers(*, strict: bool) -> int | None:
+async def _published_transfers(*, strict: bool, **index) -> int | None:
     """How many transfers the public index says the collector paid. ``strict``
-    (an execution): an index that cannot be read raises; otherwise (a dry
-    run, possibly without the bucket) None, not checked."""
+    (an execution, or a dry run with a payer): an index that cannot be read
+    raises; otherwise (a dry run, possibly without the bucket) None, not
+    checked. ``index``: where and with which credentials it is read
+    (``bucket``, and the storage client's own arguments); by default the
+    bucket of the archives, with its reading credentials."""
     from reliquary.ledger.receipts import published_transfers
 
     try:
-        return await published_transfers()
+        return await published_transfers(**index)
     except Exception:
         if strict:
             raise
         return None
+
+
+def _burn_index(bucket: str | None) -> dict:
+    """Where burn-surplus reads the published index, and with what identity: where the pass publishes it. The
+    publishing identity when one of its variables is set, the environment's when none is (``_index_identity``);
+    the bucket as the pass names it (``_publish_bucket``). With a publishing account
+    (``PUBLISH_ACCOUNT_VARIABLE``), the index is in that account: refused before anything is read without the
+    publishing identity, whose credentials are the ones sent there (the environment's are the archives')."""
+    index_with = _index_identity("burn-surplus")
+    if not index_with and os.environ.get(PUBLISH_ACCOUNT_VARIABLE, "").strip():
+        raise typer.BadParameter(f"{PUBLISH_ACCOUNT_VARIABLE} names the storage account the receipts are published "
+                                 f"in: burn-surplus reads the published index there with the publishing identity "
+                                 f"({PUBLISH_KEY_VARIABLES[0]} and {PUBLISH_KEY_VARIABLES[1]}, "
+                                 f"{PUBLISH_TOKEN_VARIABLE} too for temporary credentials), not with the archives' "
+                                 "credentials")
+    return {"bucket": _publish_bucket(bucket, index_with), **index_with}
+
+
+def _index_unread(exc: BaseException) -> str:
+    """Why the published index could not be read, said without the bucket's own text: it can name the storage
+    account."""
+    from reliquary.ledger.receipts import NotAnIndex
+
+    if isinstance(exc, NotAnIndex):
+        return "the object does not read as the index of published receipts"
+    refused = credentials_refused(exc)
+    if refused is not None:
+        return f"the bucket refused the credentials it was read with: {refused}"
+    return f"{type(exc).__name__}, the bucket's answer left out"
 
 
 def render_burn(receipt, *, capped: bool) -> str:
@@ -1431,13 +1511,20 @@ def render_burn(receipt, *, capped: bool) -> str:
     if "collector_stake_rao" in receipt:
         nonce = receipt.get("nonce") or {}
         lines += [f"  stake {alpha(receipt['collector_stake_rao'])} alpha at block {receipt['finalized_block']}: "
-                  f"owed {alpha(receipt['owed_rao'])}, awaiting audit {alpha(receipt['unsettled_rao'])}, in flight "
+                  f"owed {alpha(receipt['owed_rao'])}, awaiting audit {alpha(receipt['unsettled_rao'])}, bound of "
+                  f"the rails' periods {alpha(receipt.get('rail_bound_rao'))}, kept for the rails "
+                  f"{alpha(receipt.get('kept_rao'))}, in flight "
                   f"{alpha(receipt['in_flight_rao'])}, reserve {alpha(receipt['reserve_rao'])}, surplus "
                   f"{alpha(receipt['surplus_rao'])}; nonce {nonce.get('chain')} on chain, {nonce.get('journal')} "
-                  "expected by the journal",
-                  f"  already burned on {receipt['pass_day']} (UTC) {alpha(receipt['burned_today_rao'])}; this pass "
-                  f"burns {alpha(receipt['planned_rao'])} alpha ({receipt['planned_rao']} rao)"
-                  + ("" if capped else " -- no --cap given: nothing")]
+                  "expected by the journal"]
+        for task, entry in sorted((receipt.get("kept_by_task") or {}).items()):
+            periods = (f"periods {entry['first_period']} to {entry['last_period']} at {alpha(entry['per_period_rao'])} "
+                       f"each, {alpha(entry['paid_rao'])} paid" if "periods" in entry else "no bound")
+            lines.append(f"    {task}: keeps {alpha(entry['kept_rao'])} (bound {alpha(entry['bound_rao'])}: {periods}; "
+                         f"owed {alpha(entry['owed_rao'])}, awaiting audit {alpha(entry['unsettled_rao'])})")
+        lines.append(f"  already burned on {receipt['pass_day']} (UTC) {alpha(receipt['burned_today_rao'])}; this "
+                     f"pass burns {alpha(receipt['planned_rao'])} alpha ({receipt['planned_rao']} rao)"
+                     + ("" if capped else " -- no --cap given: nothing"))
     for batch in receipt.get("unreported", []) + receipt.get("recovered", []) + receipt.get("batches", []):
         lines.append(f"  {batch['kind']} {batch['batch_id']} {batch['state']} nonce {batch['nonce']} "
                      f"block {batch['block_number']}: {batch['detail']}")
