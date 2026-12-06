@@ -329,6 +329,48 @@ def test_the_report_of_a_pass_lists_what_falls_due_that_day():
     assert len(rows) == 3 and {row["state"] for row in rows} == {"due"}
 
 
+def test_an_rl_training_order_on_the_collector_rail_is_valued_at_its_registry_ceiling_and_reported_by_unit():
+    from reliquary.shared.task_registry import MECHANISM_RL_DISCOVERED_PRICE, TaskEntry
+
+    rl_task = "order-rl-src"
+    params = {"cap": 0.05, "settlement": cp.SETTLEMENT_PERIOD_EMA, "pricing": "auction",
+              "payout_rail": "collector", "payout_rail_from": WORK,
+              **cp.price_params(2.0, E, 1_795_685_015.0)}
+    entry = TaskEntry(task_id=rl_task, profile_id="p", profile_sha256="0" * 64,
+                      mechanism=MECHANISM_RL_DISCOVERED_PRICE, params=params, status="active", retired_at=None)
+    view = sources.registry_ceilings({TASK: _corpus_entry(), rl_task: entry})
+    (ceiling,) = view.ceilings[rl_task]
+    assert ceiling.pricing == ob.PRICING_AUCTION and ceiling.miner_alpha_per_period == E
+    assert view.collector_tasks == [rl_task] and view.collector_from == {rl_task: WORK}
+    # The RL ledger's archive records the registry's price as is: its shares are valued at that ceiling's rate.
+    rl_doc = {"schema": ob.RL_ARCHIVE_SCHEMA, "task_id": rl_task, "mechanism": ob.RL_MECHANISM,
+              "work_period": WORK, "rewards_by_hotkey": {"5C": 0.03}, "cap": 0.05, "pricing": "auction",
+              "max_price_per_token": params["max_price_per_token"], "payout_rail": "collector"}
+    settled = _utc("2026-11-26T15:00:00")
+    refs = [ob.ArchiveRef(task_id=TASK, work_period=WORK, entry_period=WORK + 1, document=_doc({"5A": 0.01}),
+                          settled_at=settled),
+            ob.ArchiveRef(task_id=rl_task, work_period=WORK, entry_period=WORK + 1, document=rl_doc,
+                          settled_at=settled)]
+    ceilings = {**view.ceilings, TASK: [ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8)]}
+    ledger = ob.build_ledger(refs, ceilings=ceilings, pay_ceilings=view.pay_ceilings)
+    assert ledger.anomalies == ()
+    report = daily_report(ledger, now=_utc("2026-11-28T12:30:00"), pay_day=date(2026, 11, 28),
+                          terms=ob.PayTerms(), rates=ob.RatePolicy(), collector_tasks=view.collector_tasks)
+    assert report["pass"]["by_unit"] == {
+        ob.UNIT_OUTPUT_TOKENS: {"obligations": 1, "rao": ob.amount_rao(0.01, E)},
+        ob.UNIT_RL_ROLLOUTS: {"obligations": 1, "rao": ob.amount_rao(0.03, E)}}
+    assert report["pass"]["by_rail"]["collector"]["obligations"] == 1
+    assert "rl_rollouts 1" in render_text(report)
+
+
+def _corpus_entry():
+    from reliquary.shared.task_registry import TaskEntry
+
+    return TaskEntry(task_id=TASK, profile_id="p", profile_sha256="0" * 64, mechanism="corpus-generation",
+                     params={"cap": 0.05, "settlement": cp.SETTLEMENT_PERIOD_EMA}, status="active",
+                     retired_at=None, job_id=TASK)
+
+
 def test_a_report_before_the_pass_is_a_preview_and_a_late_settlement_joins_the_next_pass():
     ledger, _ = _ledger()
     terms = ob.PayTerms()
