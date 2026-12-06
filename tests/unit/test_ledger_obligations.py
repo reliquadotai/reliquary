@@ -487,7 +487,7 @@ def test_a_requeued_archive_replaces_the_one_it_names_and_keeps_its_ids():
     assert both.obligations[0].entry_period == WORK + 2
 
 
-# -- the J+2 calendar and the states ----------------------------------------------------------------------------------
+# -- the pay calendar and the states ----------------------------------------------------------------------------------
 
 
 def test_the_work_day_is_the_utc_day_a_period_ended():

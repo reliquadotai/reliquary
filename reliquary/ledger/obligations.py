@@ -1,4 +1,4 @@
-"""Miner pay obligations, due two UTC days after the work.
+"""Miner pay obligations, due one UTC day after the work.
 
 A settled period archive (``corpus_period_settlement``, or the RL ledger's,
 of the same shape) says what each hotkey earned in that period of work:
@@ -21,7 +21,7 @@ Each (order, period, hotkey, unit type) is one obligation:
   payer can pay each one once;
 - states: ``earned`` (the period settled, so its audit is final) while its UTC
   day is still open, ``held`` (the day closed: the dispute window), then
-  ``due`` on the first pass at or after J+2 12:00 UTC, or the first pass after
+  ``due`` on the first pass at or after J+1 12:00 UTC, or the first pass after
   a late settlement. ``reserved``, ``submitted``, ``finalized`` and
   ``reconciled`` belong to a payer: this ledger stops at ``due``;
 - a period that ended unsettled owes nothing yet: it is listed as awaiting
@@ -461,7 +461,7 @@ def resolve_rate(document: Mapping, ceilings: Sequence[Ceiling], policy: RatePol
     return rate, source
 
 
-# -- the J+2 calendar -------------------------------------------------------------------------------------------
+# -- the pay calendar -------------------------------------------------------------------------------------------
 
 
 def utc_day(t: float) -> date:

@@ -33,7 +33,7 @@ import typer
 
 ledger_app = typer.Typer(
     name="ledger",
-    help="Payout ledger: miner obligations due at J+2, computed read-only (it pays nothing)",
+    help="Payout ledger: miner obligations due at J+1, computed read-only (it pays nothing)",
     no_args_is_help=True,
 )
 
@@ -102,7 +102,7 @@ def _busy(journal: Path) -> typer.Exit:
 
 @ledger_app.callback()
 def _ledger() -> None:
-    """Payout ledger: miner obligations due at J+2, computed read-only (it pays nothing)."""
+    """Payout ledger: miner obligations due at J+1, computed read-only (it pays nothing)."""
 
 
 def _parse_clock(value: str) -> int:
