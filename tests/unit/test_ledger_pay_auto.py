@@ -854,18 +854,24 @@ def test_the_pass_moves_nothing_to_the_burn_account_unless_told_with_the_owners_
     monkeypatch.setattr(constants, "PAYOUT_BURN_COLDKEY", BURN)
     for extra, why in ((("--burn",), "--burn needs --max-burn"), (("--burn", "--max-burn", "0"), "--burn needs"),
                        (("--burn", "--max-burn", "nan"), "--burn needs"), (("--max-burn", "5"), "goes with --burn"),
-                       (("--burn", "--max-burn", "5", "--burn-every-days", "-1"), "--burn-every-days")):
+                       (("--burn", "--max-burn", "5", "--burn-day", "someday"), "--burn-day is a weekday")):
         result = run(tmp_path, *extra)
         assert result.exit_code != 0 and why in plain(result.output), (extra, plain(result.output))
     assert calls == []
-    state["receipt"] = receipt(burn={"planned_rao": 4 * 10**9, "held": None, "batch_id": "2026-12-06-burn-01",
-                                     "surplus_rao": 9 * 10**9})
-    result = run(tmp_path, "--burn", "--max-burn", "5.5", "--burn-every-days", "14")
+    state["receipt"] = receipt(burn={"planned_rao": 4 * 10**9, "left_rao": 10**9, "held": None,
+                                     "batch_id": "2026-12-06-burn-01", "surplus_rao": 9 * 10**9})
+    result = run(tmp_path, "--burn", "--max-burn", "5.5")
     assert result.exit_code == 0, result.output
     asked = calls[1][1]
-    assert (asked["burn_max_rao"], asked["burn_every_seconds"]) == (5_500_000_000, 14 * 86_400)
+    # The owner's Monday unless told otherwise; daily only when named.
+    assert (asked["burn_max_rao"], asked["burn_weekday"]) == (5_500_000_000, 0)
     summary = json.loads(result.output.strip().splitlines()[-1].removeprefix("pay-auto "))
-    assert summary["burn"] == {"planned_rao": 4 * 10**9, "held": None, "batch_id": "2026-12-06-burn-01"}
+    assert summary["burn"] == {"planned_rao": 4 * 10**9, "left_rao": 10**9, "held": None,
+                               "batch_id": "2026-12-06-burn-01"}
+    for word, weekday in (("Tuesday", 1), ("sunday", 6), ("daily", None)):
+        calls.clear()
+        assert run(tmp_path, "--burn", "--max-burn", "5.5", "--burn-day", word).exit_code == 0
+        assert calls[1][1]["burn_weekday"] == weekday
 
 
 def test_a_person_explains_signatures_of_the_burn_account_in_the_journal(tmp_path):

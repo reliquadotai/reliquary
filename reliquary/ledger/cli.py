@@ -105,6 +105,19 @@ def _ledger() -> None:
     """Payout ledger: miner obligations due at J+2, computed read-only (it pays nothing)."""
 
 
+def _burn_weekday(value: str) -> int | None:
+    """``--burn-day``: the weekday each weekly cycle of moves to the burn account opens (0 Monday ... 6 Sunday),
+    or None for ``daily`` (``payout.burn_cycle``)."""
+    from reliquary.ledger.payout import BURN_DAYS
+
+    word = value.strip().lower()
+    if word == "daily":
+        return None
+    if word not in BURN_DAYS:
+        raise typer.BadParameter(f"--burn-day is a weekday ({', '.join(BURN_DAYS)}) or daily, not {value!r}")
+    return BURN_DAYS.index(word)
+
+
 def _parse_clock(value: str) -> int:
     hours, _, minutes = value.partition(":")
     try:
@@ -609,8 +622,10 @@ def pay_auto_command(
     max_burn: float = typer.Option(None, "--max-burn", help="alpha one pass moves to the burn account at most: the "
                                                             "owner's figure, required with --burn. The signing "
                                                             "service's ceilings bound it again"),
-    burn_every_days: float = typer.Option(7.0, "--burn-every-days", help="days between two moves to the burn "
-                                                                         "account, at least"),
+    burn_day: str = typer.Option("monday", "--burn-day", help="the weekday each weekly cycle of moves to the burn "
+                                                              "account opens, 00:00 UTC: the owner's Monday by "
+                                                              "default; daily, one cycle a day, only on the owner's "
+                                                              "word naming it"),
 ) -> None:
     """The daily pass with no person: what a timer runs.
 
@@ -624,7 +639,8 @@ def pay_auto_command(
 
     With --burn, once its payments are announced, it announces one more batch: one transfer of the collector's
     surplus (its stake beyond everything in flight, what the collector-rail tasks keep and the reserve) to the
-    burn account, at most --max-burn and what the signing service's ceilings leave, one every --burn-every-days.
+    burn account, at most --max-burn and what the signing service's ceilings leave, once a week from --burn-day
+    (the rest the next pass when those ceilings cut it short).
     A later pass executes it only while that surplus is still there, and removes its announcement otherwise; a
     pass without --burn removes it too. Burning is the burner's, on the signing host
     (docs/runbooks/collector-payouts.md, "Automatic burn").
@@ -665,7 +681,7 @@ def pay_auto_command(
     for name, value in (("--min-transfer", min_transfer), ("--reserve", reserve)):
         if value is not None and (not math.isfinite(value) or value < 0):
             raise typer.BadParameter(f"{name} must be a finite alpha amount >= 0")
-    burn_max_rao = None
+    burn_max_rao, burn_weekday = None, 0
     if burn:
         from reliquary.constants import PAYOUT_BURN_COLDKEY
 
@@ -673,8 +689,7 @@ def pay_auto_command(
             raise typer.BadParameter("--burn: this release pins no burn account (reliquary/payout_burn_account.py)")
         if max_burn is None or not math.isfinite(max_burn) or max_burn <= 0:
             raise typer.BadParameter("--burn needs --max-burn, a finite alpha amount > 0")
-        if not math.isfinite(burn_every_days) or burn_every_days < 0:
-            raise typer.BadParameter("--burn-every-days must be a finite number of days >= 0")
+        burn_weekday = _burn_weekday(burn_day)
         burn_max_rao = math.floor(max_burn * RAO_PER_ALPHA)
     elif max_burn is not None:
         raise typer.BadParameter("--max-burn goes with --burn")
@@ -710,7 +725,7 @@ def pay_auto_command(
                 signing_service=True, auto_confirm_rao=math.floor(max_announce * RAO_PER_ALPHA),
                 # The index is read where it is written, with the key that writes it.
                 bucket=bucket, publish_with=credentials, journal=held, burn_max_rao=burn_max_rao,
-                burn_every_seconds=burn_every_days * 86_400))
+                burn_weekday=burn_weekday))
         except Exception as exc:
             refused = credentials_refused(exc)
             if refused is None:
@@ -757,7 +772,7 @@ def pay_auto_command(
         "receipt": str(path)})
     if receipt.get("burn") is not None:
         # With --burn: what this pass moved toward the burn account, or why it moved nothing.
-        summary["burn"] = {name: receipt["burn"].get(name) for name in ("planned_rao", "held", "batch_id")}
+        summary["burn"] = {name: receipt["burn"].get(name) for name in ("planned_rao", "left_rao", "held", "batch_id")}
     # One line a log reader can parse, last.
     typer.echo("pay-auto " + json.dumps(summary, sort_keys=True))
     if receipt.get("stopped"):
@@ -975,7 +990,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                          announce_lead_seconds: float = 0.0, signing_service: bool = False,
                          auto_confirm_rao: int | None = None, bucket: str | None = None,
                          publish_with: Mapping | None = None, journal=None, burn_max_rao: int | None = None,
-                         burn_every_seconds: float = 7 * 86_400.0):
+                         burn_weekday: int | None = 0):
     """Build the ledger (read-only), then run one pass; returns (receipt, receipt path).
 
     ``burn_max_rao``: the pass moves the collector's surplus to the burn account, at most this much
@@ -1055,7 +1070,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         if burn_max_rao is not None:
             burn = await burn_rule(journal, now=now, archives=archives, prices=prices,
                                    assume_collector=assume_collector, index=index, max_rao=burn_max_rao,
-                                   every_seconds=burn_every_seconds)
+                                   weekday=burn_weekday)
         # Read last. The time passed since is counted from this reading, on the host's two clocks, which the
         # reading reads itself as it starts.
         watch = await watch_proof.read() if payer_delay > 0 else None
@@ -1097,7 +1112,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
 
 
 async def burn_rule(journal, *, now: float, archives: str, prices: str, assume_collector, index: Mapping | None,
-                    max_rao: int, every_seconds: float):
+                    max_rao: int, weekday: int | None = 0):
     """The rule a pass moves the collector's surplus to the burn account by (``payout.BurnRule``): what the
     collector-rail tasks keep, read as a surplus burn reads it (``surplus_inputs``). What cannot be read is a reason
     not to know what the collector owes: the pass then moves nothing, and executes no move that stands, and its
@@ -1112,11 +1127,9 @@ async def burn_rule(journal, *, now: float, archives: str, prices: str, assume_c
                                     assume_collector=assume_collector, strict=True, index=index)
     except Exception as exc:  # noqa: BLE001 - the payments go on; the move to the burn account waits
         why = f"what the collector-rail tasks keep could not be read: {type(exc).__name__}: {exc}"
-        return BurnRule(account=PAYOUT_BURN_COLDKEY, max_rao=max_rao, cannot_know=(why[:500],),
-                        every_seconds=every_seconds)
+        return BurnRule(account=PAYOUT_BURN_COLDKEY, max_rao=max_rao, cannot_know=(why[:500],), weekday=weekday)
     return BurnRule(account=PAYOUT_BURN_COLDKEY, max_rao=max_rao, bounds=held["bounds"], unsettled=held["unsettled"],
-                    cannot_know=tuple(held["cannot_know"]), verify_rails=held["verify_rails"],
-                    every_seconds=every_seconds)
+                    cannot_know=tuple(held["cannot_know"]), verify_rails=held["verify_rails"], weekday=weekday)
 
 
 async def unpublished_paid_batches(receipts: Path, *, strict: bool, **index) -> list[str] | None:

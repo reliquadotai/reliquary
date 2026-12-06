@@ -7,6 +7,7 @@ burned or has signed what the journal does not explain. The payments never wait 
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 
 import pytest
 
@@ -155,9 +156,11 @@ def test_the_surplus_is_announced_after_the_payments_and_executed_once_its_delay
     assert done["paid"]["rao"] == owed and done["moved_to_burn"]["rao"] == 10 * ALPHA
     assert done["moved_to_burn"]["batches"] == 1
     assert payer_journal.in_flight_rao() == 0 and len(payer_journal.moved_to_burn()) == 1
-    # The credit is not burned yet: no other move while it stands, nor within the week.
+    # No other move this week (from Monday 00:00 UTC): the next cycle opens on Monday 11-30.
     held = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400 + 60)
-    assert held["burn"]["planned_rao"] == 0 and "one every 7 day(s)" in held["burn"]["held"]
+    assert held["burn"]["planned_rao"] == 0
+    assert f"burn transfer {moved['batch_id']} closed this cycle's move (monday)" in held["burn"]["held"]
+    assert "the next cycle opens 2026-11-30 00:00 UTC" in held["burn"]["held"]
 
 
 def test_a_dry_run_previews_the_move_with_its_planned_payments_in_flight_and_reserves_nothing(payer_journal):
@@ -188,7 +191,10 @@ def test_the_owners_figure_and_the_signing_services_room_bound_the_move(payer_jo
     receipt = _burn_pass(obligations, payer_journal, chain, signer=RoomSigner(3 * ALPHA),
                          burn=_rule(max_rao=50 * ALPHA))
     assert receipt["burn"]["planned_rao"] == 3 * ALPHA and receipt["burn"]["signer_room_rao"] == 3 * ALPHA
-    assert _burn_batch(payer_journal)["burn_rao"] == 3 * ALPHA
+    # What the room left of the owner's figure, for a later pass of the week.
+    assert receipt["burn"]["left_rao"] == 47 * ALPHA
+    assert (_burn_batch(payer_journal)["burn_rao"], _burn_batch(payer_journal)["burn_left_rao"]) == (3 * ALPHA,
+                                                                                                    47 * ALPHA)
 
 
 def test_a_signing_service_that_does_not_say_its_room_holds_the_move_and_the_payments_go_on(payer_journal):
@@ -219,8 +225,8 @@ def test_a_move_another_account_executes_is_settled_from_the_chain_and_counts_as
     # Settled: no longer in flight, and the payer executed its payments only (nonces 0 and 1 announced them).
     assert _sent(chain) == [("announce", 0), ("announce", 1), ("execute", 2)]
     assert payer_journal.open_burn_transfers() == [] and payer_journal.in_flight_rao() == 0
-    # The credit it made is the burner's: the next move waits for its burn, and for the week.
-    assert "one every 7 day(s)" in receipt["burn"]["held"]
+    # It closed this week's move: the next one waits for Monday.
+    assert "closed this cycle's move (monday)" in receipt["burn"]["held"]
 
 
 def test_a_move_short_of_its_surplus_when_due_is_withdrawn_never_executed(payer_journal):
@@ -335,10 +341,82 @@ def test_the_journal_keeps_one_move_open_at_a_time_and_names_no_obligation(payer
                                             po.Transfer(coldkey=BURN, amount_rao=5, obligation_ids=("o1",)))
     with pytest.raises(po.PayoutError, match="positive"):
         payer_journal.reserve_burn_transfer("b1", po.date(2026, 11, 28), po.Transfer(BURN, 0, ()))
-    payer_journal.reserve_burn_transfer("b1", po.date(2026, 11, 28), po.Transfer(BURN, 5, ()))
+    for left in (-1, True, 1.5):
+        with pytest.raises(po.PayoutError, match="whole number of rao"):
+            payer_journal.reserve_burn_transfer("b1", po.date(2026, 11, 28), po.Transfer(BURN, 5, ()), left_rao=left)
+    assert payer_journal.burn_transfers() == []
+    payer_journal.reserve_burn_transfer("b1", po.date(2026, 11, 28), po.Transfer(BURN, 5, ()), left_rao=3)
+    assert _burn_batch(payer_journal)["burn_left_rao"] == 3
     with pytest.raises(po.PayoutError, match="one is in transit at a time"):
         payer_journal.reserve_burn_transfer("b2", po.date(2026, 11, 28), po.Transfer(BURN, 5, ()))
     assert payer_journal.in_flight_rao() == 5 and payer_journal.burned_on(po.date(2026, 11, 28)) == 0
+
+
+def _at(*when):
+    return datetime(*when, tzinfo=timezone.utc).timestamp()
+
+
+def test_a_cycle_opens_on_the_owners_day_at_midnight_utc_whatever_the_hour_of_the_pass():
+    monday = po.burn_cycle(_at(2026, 12, 7), 0)
+    assert po.burn_cycle(_at(2026, 12, 6, 23, 59, 59), 0) == monday - 1
+    assert po.burn_cycle(_at(2026, 12, 13, 23, 59, 59), 0) == monday
+    assert po.burn_cycle_opens(monday, 0) == _at(2026, 12, 7) and po.burn_cycle_opens(monday + 1, 0) == _at(2026, 12, 14)
+    # A pass a minute earlier than last week's is in the next cycle all the same.
+    assert po.burn_cycle(_at(2026, 12, 14, 12, 9), 0) == po.burn_cycle(_at(2026, 12, 7, 12, 10), 0) + 1
+    tuesday = po.burn_cycle(_at(2026, 12, 8), 1)
+    assert po.burn_cycle(_at(2026, 12, 7, 23, 59), 1) == tuesday - 1 and po.burn_cycle_opens(tuesday, 1) == _at(2026, 12, 8)
+    # Daily: one cycle a UTC day.
+    day = po.burn_cycle(_at(2026, 12, 8, 13), None)
+    assert po.burn_cycle(_at(2026, 12, 7, 23, 59), None) == day - 1 and po.burn_cycle_opens(day, None) == _at(2026, 12, 8)
+    assert [po.burn_day_name(d) for d in (0, 6, None)] == ["monday", "sunday", "daily"]
+    assert po.BurnRule(account=BURN, max_rao=1).weekday == po.BURN_WEEKDAY == 0
+    assert po.BurnRule(account=BURN, max_rao=1, weekday=None).weekday is None
+    for bad in (7, -1, True, 0.0, "monday"):
+        with pytest.raises(ValueError, match="weekday"):
+            po.BurnRule(account=BURN, max_rao=1, weekday=bad)
+
+
+def test_a_move_the_signing_services_room_cut_short_leaves_the_rest_to_a_later_pass_of_the_week(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    signer = RoomSigner(4 * ALPHA)
+    monday = _at(2026, 11, 30, 12, 10)
+    first = _burn_pass(obligations, payer_journal, chain, signer=signer, now=monday)
+    assert (first["burn"]["planned_rao"], first["burn"]["left_rao"]) == (4 * ALPHA, 6 * ALPHA)
+    assert _burn_batch(payer_journal)["burn_left_rao"] == 6 * ALPHA
+    chain.head += DAY_BLOCKS
+    tuesday = _burn_pass(obligations, payer_journal, chain, signer=signer, now=monday + 86_400)
+    assert chain.burn_stake == 4 * ALPHA and tuesday["moved_to_burn"]["rao"] == 4 * ALPHA
+    # Not before its credit is burned.
+    assert "not burned yet" in tuesday["burn"]["held"]
+    chain.burner_burns()
+    signer.room = 50 * ALPHA
+    rest = _burn_pass(obligations, payer_journal, chain, signer=signer, now=monday + 86_400 + 5_400)
+    # The surplus as it then stands, up to the owner's figure: this one closes the week.
+    assert rest["burn"]["held"] is None and (rest["burn"]["planned_rao"], rest["burn"]["left_rao"]) == (10 * ALPHA, 0)
+    chain.head += DAY_BLOCKS
+    _burn_pass(obligations, payer_journal, chain, signer=signer, now=monday + 2 * 86_400)
+    chain.burner_burns()
+    closed = _burn_pass(obligations, payer_journal, chain, signer=signer, now=monday + 2 * 86_400 + 60)
+    assert len(payer_journal.moved_to_burn()) == 2 and closed["burn"]["planned_rao"] == 0
+    assert "the next cycle opens 2026-12-07 00:00 UTC" in closed["burn"]["held"]
+    # Next Monday, whatever the hour: the next cycle's move.
+    following = _burn_pass(obligations, payer_journal, chain, signer=signer, now=_at(2026, 12, 7, 0, 5))
+    assert following["burn"]["held"] is None and following["burn"]["planned_rao"] == 10 * ALPHA
+
+
+def test_a_daily_cycle_moves_again_the_next_day_once_the_last_is_burned(payer_journal):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    daily = _rule(weekday=None)
+    _burn_pass(obligations, payer_journal, chain, burn=daily)
+    chain.head += DAY_BLOCKS
+    done = _burn_pass(obligations, payer_journal, chain, burn=daily, now=NOW + 86_400)
+    assert chain.burn_stake == 10 * ALPHA and "not burned yet" in done["burn"]["held"]
+    chain.burner_burns()
+    again = _burn_pass(obligations, payer_journal, chain, burn=daily, now=NOW + 86_400 + 60)
+    assert again["burn"]["held"] is None and again["burn"]["planned_rao"] == 10 * ALPHA
+    assert again["burn"]["day"] == "daily"
 
 
 def test_a_burn_account_that_is_the_collectors_or_the_payers_is_refused(payer_journal):

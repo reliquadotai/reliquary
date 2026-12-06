@@ -155,7 +155,7 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Protocol
@@ -346,6 +346,9 @@ _ADDED_COLUMNS = (
     ("payout_batches", "gone_block", "INTEGER"),
     ("payout_batches", "kind", "TEXT NOT NULL DEFAULT 'transfers'"),
     ("payout_batches", "burn_rao", "INTEGER"),
+    # ``burn_left_rao``: for a burn transfer, what the signing service's room left of the surplus its pass would
+    # have moved (0: nothing, the move closes its cycle; ``burn_cycle``).
+    ("payout_batches", "burn_left_rao", "INTEGER"),
     # ``suspend``: why, once its announcement is removed, its obligations wait on a person instead of being
     # due again: the chain held an announcement of its call that this journal did not make.
     ("payout_batches", "suspend", "TEXT"),
@@ -373,8 +376,10 @@ BURN_TRANSFER_OPEN = (*NOT_FINAL, BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_SUSPENDED)
 # The burner burns a transfer's credit, never the account's whole balance; past this residue a pass plans no
 # burn transfer, and a person reads the account.
 BURN_RESIDUE_RAO = 1_000
-# How often a pass moves the surplus, at most: the owner's weekly cadence.
-BURN_EVERY_SECONDS = 7 * 86_400.0
+# When a pass moves the surplus: one cycle a week, from this weekday 00:00 UTC (0 Monday ... 6 Sunday), the owner's
+# weekly Monday burn; None, one cycle a day (only on the owner's word naming it). ``burn_cycle``.
+BURN_WEEKDAY = 0
+BURN_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 class PayoutError(RuntimeError):
@@ -467,9 +472,9 @@ class BurnRule:
     the owner's figure; the payer's signing service bounds it again with what its day and its open ceiling
     have left. ``bounds``, ``unsettled``, ``cannot_know`` and ``verify_rails``: as for a surplus burn
     (``reliquary.ledger.surplus.run_burn``), read before the pass; the surplus itself is computed by the pass,
-    after its payments, from the journal and the chain as they then stand. ``every_seconds``: at most one
-    burn transfer in that time. ``residue_rao``: what may stay on the burn account once its transfers are
-    burned."""
+    after its payments, from the journal and the chain as they then stand. ``weekday``: the day each weekly
+    cycle opens (``burn_cycle``; None: one a day). ``residue_rao``: what may stay on the burn account once its
+    transfers are burned."""
 
     account: str
     max_rao: int
@@ -477,7 +482,7 @@ class BurnRule:
     unsettled: Mapping | int = 0
     cannot_know: tuple[str, ...] = ()
     verify_rails: Callable[[], Awaitable[bool]] | None = None
-    every_seconds: float = BURN_EVERY_SECONDS
+    weekday: int | None = BURN_WEEKDAY
     residue_rao: int = BURN_RESIDUE_RAO
 
     def __post_init__(self) -> None:
@@ -487,9 +492,27 @@ class BurnRule:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a whole number of rao >= 0, got {value!r}")
-        every = self.every_seconds
-        if isinstance(every, bool) or not isinstance(every, (int, float)) or not 0 <= every < math.inf:
-            raise ValueError(f"every_seconds must be a number of seconds >= 0, got {every!r}")
+        day = self.weekday
+        if day is not None and (isinstance(day, bool) or not isinstance(day, int) or not 0 <= day <= 6):
+            raise ValueError(f"weekday must be 0 (Monday) to 6 (Sunday), or None for every day, got {day!r}")
+
+
+def burn_cycle(at: float, weekday: int | None) -> int:
+    """The cycle of moves to the burn account the instant ``at`` (seconds, UTC) falls in: one a week from
+    ``weekday`` 00:00 UTC (0 Monday ... 6 Sunday), or one a UTC day with None. Counted in calendar days, not
+    from the last move: a pass that starts a little earlier than last week's is in the next cycle all the same."""
+    day = math.floor(at / 86_400)
+    return day if weekday is None else (day - 4 - weekday) // 7  # 1970-01-05, day 4, was a Monday
+
+
+def burn_cycle_opens(cycle: int, weekday: int | None) -> float:
+    """The instant (seconds, UTC) cycle ``cycle`` opens: ``burn_cycle``'s inverse."""
+    return float(cycle if weekday is None else cycle * 7 + 4 + weekday) * 86_400
+
+
+def burn_day_name(weekday: int | None) -> str:
+    """``--burn-day``'s word for a cycle: the weekday it opens on, or ``daily``."""
+    return "daily" if weekday is None else BURN_DAYS[weekday]
 
 
 def alpha_worth(tao_rao: int, price_rao: int, margin: float) -> int:
@@ -933,12 +956,15 @@ class Journal:
 
     # -- transfers of the surplus to the burn account
 
-    def reserve_burn_transfer(self, batch_id: str, pass_day: date, transfer: Transfer) -> None:
+    def reserve_burn_transfer(self, batch_id: str, pass_day: date, transfer: Transfer, left_rao: int = 0) -> None:
         """One transfer of the collector's surplus to the burn account, reserved (not signed yet), as a batch
         of its own (``KIND_BURN_TRANSFER``). It names no obligation: whatever becomes of it, no miner's
         obligation is settled, released or held by it. Refused while another stands (``open_burn_transfers``):
-        one is in transit at a time."""
+        one is in transit at a time. ``left_rao``: what the signing service's room left of the surplus the pass
+        would have moved; above 0, a later pass of the same cycle moves the rest (``burn_cycle``)."""
         amount = transfer.amount_rao
+        if isinstance(left_rao, bool) or not isinstance(left_rao, int) or left_rao < 0:
+            raise PayoutError(f"what a burn transfer leaves is a whole number of rao >= 0, got {left_rao!r}")
         if transfer.obligation_ids:
             raise PayoutError("a burn transfer names no obligation")
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
@@ -951,9 +977,10 @@ class Journal:
             if standing is not None:
                 raise PayoutError(f"burn transfer {standing[0]} is not settled: one is in transit at a time")
             db.execute("INSERT INTO payout_batches(batch_id, pass_day, state, transfers, created_at, updated_at, kind, "
-                       "burn_rao) VALUES(?,?,?,?,?,?,?,?)",
+                       "burn_rao, burn_left_rao) VALUES(?,?,?,?,?,?,?,?,?)",
                        (batch_id, pass_day.isoformat(), BATCH_PREPARED,
-                        json.dumps([transfer.to_dict()], sort_keys=True), now, now, KIND_BURN_TRANSFER, amount))
+                        json.dumps([transfer.to_dict()], sort_keys=True), now, now, KIND_BURN_TRANSFER, amount,
+                        left_rao))
 
     def burn_transfers(self) -> list[dict]:
         """Every burn transfer the journal holds, oldest first."""
@@ -1254,7 +1281,7 @@ class Journal:
         columns = ("batch_id", "pass_day", "state", "transfers", "nonce", "era_block", "era_period",
                    "extrinsic_hash", "block_number", "block_hash", "fee_rao", "events", "detail", "created_at",
                    "receipted", "payer", "stage", "call", "call_hash", "delay", "not_before", "announced_block",
-                   "withdraw", "gone_block", "kind", "burn_rao", "suspend", "consumed_blocks")
+                   "withdraw", "gone_block", "kind", "burn_rao", "suspend", "consumed_blocks", "burn_left_rao")
         out = []
         for row in self.db.execute(f"SELECT {', '.join(columns)} FROM payout_batches WHERE {where} "
                                    f"ORDER BY created_at, batch_id", tuple(args)).fetchall():
@@ -3034,8 +3061,8 @@ async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: Payou
     tasks keep, and the reserve; then bounded by the owner's figure (``burn.max_rao``) and by what the payer's
     signing service has left under its ceilings (``room``: an awaitable that reads it, None when it cannot be
     asked). A dry run plans it on a copy of its journal in which its planned payments are reserved."""
-    plan: dict = {"account": burn.account, "max_rao": burn.max_rao, "every_seconds": burn.every_seconds,
-                  "planned_rao": 0, "held": None}
+    plan: dict = {"account": burn.account, "max_rao": burn.max_rao, "day": burn_day_name(burn.weekday),
+                  "planned_rao": 0, "left_rao": 0, "held": None}
 
     def hold(why: str) -> dict:
         plan["held"] = why
@@ -3051,12 +3078,15 @@ async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: Payou
     if standing:
         return hold(f"burn transfer {standing[0]['batch_id']} is {standing[0]['state']}: one is in transit at a "
                     "time, until it is settled")
-    # On the journal's clock, which dated each reservation: ``now`` may be an instant a person named.
-    moved = [float(b["created_at"]) for b in journal.moved_to_burn()]
-    since = journal.clock() - max(moved) if moved else None
-    if since is not None and since < burn.every_seconds:
-        return hold(f"the last burn transfer was reserved {since / 3600:.1f} h ago: one every "
-                    f"{burn.every_seconds / 86_400:g} day(s) at most")
+    # One cycle a week from the owner's day, on the journal's clock, which dated each reservation (``now`` may be
+    # an instant a person named). A move the signing service's room cut short leaves the rest of its surplus to
+    # the next pass of the cycle, once it is burned; any other closes the cycle.
+    cycle = burn_cycle(journal.clock(), burn.weekday)
+    made = [b for b in journal.moved_to_burn() if burn_cycle(float(b["created_at"]), burn.weekday) == cycle]
+    if made and not int(made[-1].get("burn_left_rao") or 0):
+        opens = datetime.fromtimestamp(burn_cycle_opens(cycle + 1, burn.weekday), timezone.utc)
+        return hold(f"burn transfer {made[-1]['batch_id']} closed this cycle's move ({burn_day_name(burn.weekday)}): "
+                    f"the next cycle opens {opens:%Y-%m-%d} 00:00 UTC")
     unknown = _unknowable(burn, rails)
     if unknown:
         return hold(f"what the collector owes cannot be known: {unknown[0]}")
@@ -3080,10 +3110,13 @@ async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: Payou
     except Exception as exc:  # noqa: BLE001 - the payments are sent: the burn transfer waits for a later pass
         return hold(f"the payer's signing service did not say what its ceilings leave: {exc}")
     plan["signer_room_rao"] = left
-    amount = min(facts["surplus_rao"], burn.max_rao, *(() if left is None else (int(left),)))
+    wanted = min(facts["surplus_rao"], burn.max_rao)
+    amount = wanted if left is None else min(wanted, int(left))
     if amount < floor_rao:
         return hold(f"{amount} rao is less than the {floor_rao} rao a transfer must be worth")
     plan["planned_rao"] = amount
+    # Cut short by the signing service's room: the next pass of the cycle moves the rest, once this is burned.
+    plan["left_rao"] = wanted - amount
     return plan
 
 
@@ -3523,8 +3556,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             receipt["burn"] = (await plan_burn_transfer(preview, chain, config, burn, obligations=obligations,
                                                         rails=rails, now=now, head=head, floor_rao=floor["alpha_rao"])
                                if unreserved is None else
-                               {"account": burn.account, "max_rao": burn.max_rao, "every_seconds": burn.every_seconds,
-                                "planned_rao": 0, "held": unreserved})
+                               {"account": burn.account, "max_rao": burn.max_rao, "day": burn_day_name(burn.weekday),
+                                "planned_rao": 0, "left_rao": 0, "held": unreserved})
         finally:
             preview.close()
     if blind or not execute:
@@ -3819,7 +3852,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 halt(f"the burn transfer makes the very call batch {twin} announced, and that one is not settled: "
                      "nothing is moved to the burn account this pass")
             elif unannounced(group) is None:
-                journal.reserve_burn_transfer(batch_id, pass_day, group[0])
+                journal.reserve_burn_transfer(batch_id, pass_day, group[0], left_rao=receipt["burn"]["left_rao"])
                 receipt["burn"]["batch_id"] = batch_id
                 label = getattr(signer, "label_batch", None)
                 if label is not None:
@@ -4040,7 +4073,8 @@ __all__ = [
     "BATCH_VOID",
     "BATCH_WITHDRAWING",
     "BATCH_WITHDRAWN",
-    "BURN_EVERY_SECONDS",
+    "BURN_DAYS",
+    "BURN_WEEKDAY",
     "BURN_RESIDUE_RAO",
     "BURN_TRANSFER_OPEN",
     "BurnRule",
@@ -4081,6 +4115,9 @@ __all__ = [
     "announcement_status",
     "batches_of",
     "burn_account_state",
+    "burn_cycle",
+    "burn_cycle_opens",
+    "burn_day_name",
     "burn_facts",
     "burn_transfer_check",
     "burned_rao",
