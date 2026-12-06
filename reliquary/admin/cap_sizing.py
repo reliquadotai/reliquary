@@ -18,7 +18,7 @@ from reliquary.validator import corpus_periods as cp
 # ``on``: order jobs with a price ceiling get a sized cap at creation, resized every RESIZE_SECONDS.
 SIZING_ENV = "RELIQUARY_ORDER_CAP_SIZING"
 # The cap the order asked for: the most a resize may give it.
-CAP_MAX_PARAM = "cap_max"
+CAP_MAX_PARAM = cp.CAP_MAX_PARAM
 HEADROOM = 1.5
 CAP_FLOOR = 0.002
 # Audit tokens per second one card scores, for a model not measured yet: high on purpose, so an unmeasured

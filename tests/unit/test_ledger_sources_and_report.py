@@ -201,6 +201,30 @@ def test_the_registry_is_read_never_written(monkeypatch):
     assert all(c[0] == "get_object" for c in client.calls if not isinstance(c, str))
 
 
+def test_a_period_ceiling_is_the_most_a_work_period_may_ever_pay():
+    from reliquary.admin.cap_sizing import CAP_MAX_PARAM
+    from reliquary.shared.task_registry import TaskEntry
+
+    def view(**params):
+        entry = TaskEntry(task_id=TASK, profile_id="p", profile_sha256="0" * 64, mechanism="corpus-generation",
+                          params={"settlement": cp.SETTLEMENT_PERIOD_EMA, **params}, status="active",
+                          retired_at=None, job_id=TASK)
+        return sources.registry_ceilings({TASK: entry})
+
+    # Without a requested cap: the pay ceiling.
+    assert view(cap=0.004).period_ceilings == {TASK: 0.004}
+    # A sized cap moves up to the cap its order asked for: a late part may be paid at it.
+    assert view(cap=0.004, **{CAP_MAX_PARAM: 0.01}).period_ceilings == {TASK: 0.01}
+    # A cap the task was once paid at, higher than both.
+    assert view(cap=0.004, **{CAP_MAX_PARAM: 0.01, cp.TAIL_CAP_PARAM: 0.02}).period_ceilings == {TASK: 0.02}
+    # A requested cap that does not read as a number bounds nothing: the task is left without a period ceiling.
+    for unread in ("0.01", True, float("inf")):
+        found = view(cap=0.004, **{CAP_MAX_PARAM: unread})
+        assert found.period_ceilings == {} and found.pay_ceilings == {TASK: 0.004}
+    # No cap, no ceiling of any kind.
+    assert view().period_ceilings == {} == view().pay_ceilings
+
+
 def test_selection_keeps_recent_work_late_parts_of_older_work_and_whole_histories():
     window = WORK - 320                       # 16 days back
     assert sources.selected(TASK, WORK, WORK + 1, work_from=window)
