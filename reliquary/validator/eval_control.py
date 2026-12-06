@@ -2876,7 +2876,9 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                     coldkey_of=operator_of, order_q=float(params.get("audit_q") or 1.0),
                     remaining_tokens=lambda: w.auction.progress_tokens(),
                     # Its leases' clock stopped by this control (a restart's seed, a judge down): our outage.
-                    outage=functools.partial(routes.lease_clock_stopped, job_id))
+                    outage=functools.partial(routes.lease_clock_stopped, job_id),
+                    # Every ask refused (``CorpusJobRoutes.admission``): its window waits until it admits miners.
+                    bids_refused=lambda: job_id in routes.paused or routes.is_held(job_id))
                 if w.auction is not None:
                     bind(w.auction)
             if w.auction is not None and w.auction.measures and job is not None:
