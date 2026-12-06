@@ -60,6 +60,9 @@ SHORT_TOLERANCE = 0.10                 # a contract is short past max(1, ceil(10
 SHORT_PASSES = 2                       # ...on this many paces in a row (a submit-then-lease gap is no shortfall)
 TOPUP_AFTER_SECONDS = 900
 TOPUP_WINDOW_SECONDS = 120
+# A running task with nobody under contract opens a top-up after this long: its demand may never be measured (a
+# card measures only what it audits), and nobody works on it meanwhile.
+EMPTY_TOPUP_AFTER_SECONDS = 120
 TAIL_SHARE = 0.02                      # an order's last share of slots: a lapsed prompt goes to two miners at once
 TAIL_RELIABILITY = 0.8                 # the reliability a twin's holder needs
 
@@ -259,6 +262,7 @@ class OrderContracts:
         self._committed_at: float | None = None             # not saved: a restart counts nothing before it
         self._topup_opened_at = 0.0
         self._topup_needed = 0
+        self._empty_since: float | None = None              # running with nobody under contract since (not saved)
         self._mean_tokens = float(mean_tokens)
         self._claims: list[ExitClaim] = []
         self._leaving: list[str] = []                       # claims (contract ids) whose hole awaits ``_refill``
@@ -528,7 +532,10 @@ class OrderContracts:
         return allowances, left, True
 
     def _waited(self, now: float) -> bool:
-        """Demand has gone unmet for ``TOPUP_AFTER_SECONDS``, by the demand's own measure."""
+        """Demand has gone unmet for ``TOPUP_AFTER_SECONDS``, by the demand's own measure, or the task has run with
+        nobody under contract for ``EMPTY_TOPUP_AFTER_SECONDS``."""
+        if self._empty_since is not None and now - self._empty_since >= EMPTY_TOPUP_AFTER_SECONDS:
+            return True
         waited = _guarded(self._demand.waiting_seconds, now, what="demand wait") or 0.0
         return waited >= TOPUP_AFTER_SECONDS
 
@@ -575,6 +582,15 @@ class OrderContracts:
             self._commit(now, outage, held)
             self._check_rates(now, outage, held)
             self._keep_reserved(held)
+            nobody = not self._live_hotkeys()
+            if not nobody or self._phase != RUNNING:
+                self._empty_since = None
+            elif self._empty_since is None:
+                self._empty_since = now
+            if target is None and nobody:
+                # A card measures only what it audits: with nobody under contract the demand stays unknown, and the
+                # task would wait for it forever. Ask for its initial leases, as the window's close does.
+                target = self.params.initial_leases
             if target is None:
                 self._end_released(held)
                 self._changed()
@@ -717,6 +733,7 @@ class OrderContracts:
                 self._wait(waitlist)
                 self._bids.clear()
                 self._phase = RUNNING
+                self._empty_since = None                        # an empty task waits the delay again
                 logger.info("contracts top-up closed job=%s needed=%d contracted=%d slots=%d", self._job, needed,
                             len(written), sum(c.slots for c in written))
                 self._changed(force=True)

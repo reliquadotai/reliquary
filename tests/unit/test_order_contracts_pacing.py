@@ -12,6 +12,7 @@ from reliquary.corpus.order_contracts import (
     PACE_SECONDS,
     TOPUP_AFTER_SECONDS,
     TOPUP_WINDOW_SECONDS,
+    EMPTY_TOPUP_AFTER_SECONDS,
 )
 from reliquary.corpus.token_auction import ALLOWANCE_FULL, Terms
 
@@ -400,3 +401,40 @@ def test_a_topup_window_waits_while_bids_are_refused_too():
     _pace(c, clock, TOPUP_WINDOW_SECONDS + 1)
     # It closed once the order admitted bids again, and took B (a later shortfall may open another).
     assert _contract(c, "B") is not None and _contract(c, "B")["state"] == "active"
+
+
+class Unmeasured(FakeDemand):
+    """``OrderDemand`` on a card that has audited nothing yet: no measure, so no demand and no wait."""
+    def __init__(self):
+        super().__init__(None)
+
+
+def test_an_order_with_nobody_under_contract_and_no_measure_tops_up_for_its_initial_leases():
+    # The window closed with nobody; the card measures only what it audits, so the demand stays unknown.
+    c, clock, _, _ = make_contracts(demand=Unmeasured())
+    close_window(c, clock)
+    assert c.phase == "running" and c.view()["contracts"] == 0
+    _pace(c, clock)                                             # nobody since now
+    assert c.phase == "running"
+    _pace(c, clock, EMPTY_TOPUP_AFTER_SECONDS)
+    assert c.phase == "topup"
+    c.post_ask("A", 0.1, 6)
+    _pace(c, clock, TOPUP_WINDOW_SECONDS + 1)
+    assert _contract(c, "A") is not None and _contract(c, "A")["state"] == "active"
+    # Someone under contract: no more empty top-ups.
+    _pace(c, clock, EMPTY_TOPUP_AFTER_SECONDS + PACE_SECONDS)
+    assert c.phase == "running"
+
+
+def test_an_empty_top_up_that_takes_nobody_opens_again_later():
+    c, clock, _, _ = make_contracts(demand=Unmeasured())
+    close_window(c, clock)
+    _pace(c, clock)
+    _pace(c, clock, EMPTY_TOPUP_AFTER_SECONDS)
+    assert c.phase == "topup"
+    _pace(c, clock, TOPUP_WINDOW_SECONDS + 1)                   # nobody bid
+    assert c.phase == "running"
+    _pace(c, clock)
+    assert c.phase == "running"                                 # not at once: after the empty delay again
+    _pace(c, clock, EMPTY_TOPUP_AFTER_SECONDS)
+    assert c.phase == "topup"
