@@ -47,9 +47,10 @@ of its own, never a reason to reject anything. One the pass holds for a person (
 subnet owner's coldkey) or that waits under the floor is a note.
 
 A contract order's closing (``closing_crosscheck``) is set against the debt balance its archives last observed
-before it, coldkey by coldkey: one that takes less than a coldkey owed is an alert that does not block (a debt does
-not shrink once the order's periods are settled); one that takes more, or names a hotkey no coldkey owed, is a note
-(the order's end can add debt).
+before it, coldkey by coldkey: one that takes less than a coldkey owed is a difference to check, an alert that does
+not block (a submission accepted after the observation takes from the debt); one that takes more, or names a hotkey
+no coldkey owed, is a note (the order's end can add debt). A figure that is not a time or not an amount leaves the
+closing not cross-checked, a note: the plan is still given.
 
 A plan that leaves a collector-rail debt unknown is not given (``recompute`` raises, the watch cannot read): an
 archive of a collector-rail task, from its first period on, that is invalid or that no ceiling values.
@@ -656,14 +657,33 @@ def late(plan: Plan, *, covered: Iterable[str], late_seconds: float = LATE_SECON
     return alerts, notes
 
 
+# The bounds of what the check reads as a time and as an amount: a time a UTC date can show (up to the end of year
+# 9999), and an amount the chain can hold (it keeps every balance in a u64 of rao). Past them a figure is not one.
+LATEST_TIME = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc).timestamp()
+MAX_RAO = 2**64 - 1
+
+
 def _nonnegative(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _time(value) -> bool:
+    return _nonnegative(value) and value <= LATEST_TIME
+
+
+def _amount(share, rate: float) -> int | None:
+    """``share`` (pool share) in rao at ``rate``; None when it is not a finite number >= 0 or past ``MAX_RAO``."""
+    if not _nonnegative(share):
+        return None
+    rao = amount_rao(share, rate)
+    return rao if rao <= MAX_RAO else None
 
 
 def _balance(balance, rate: float) -> dict[str, tuple[tuple[str, ...], int]] | None:
     """An archive's ``outstanding_debts_by_coldkey`` as each coldkey's hotkeys and what it owed, in rao at ``rate``
     (a row in alpha as it is, one in pool share at ``rate``); None when it is not one: a row that is not an object, no
-    list of hotkeys, a hotkey under two coldkeys, or not exactly one amount that is a finite number >= 0."""
+    list of hotkeys, a hotkey under two coldkeys, or not exactly one amount that is a finite number >= 0 and at most
+    ``MAX_RAO``."""
     if not isinstance(balance, Mapping):
         return None
     rows: dict[str, tuple[tuple[str, ...], int]] = {}
@@ -678,12 +698,19 @@ def _balance(balance, rate: float) -> dict[str, tuple[tuple[str, ...], int]] | N
         owners |= set(hotkeys)
         if "alpha" in row and "share" not in row and _nonnegative(row["alpha"]):
             owed = math.floor(Fraction(row["alpha"]) * RAO_PER_ALPHA)
-        elif "alpha" not in row and row.get("unit") == "pool_share" and _nonnegative(row.get("share")):
-            owed = amount_rao(row["share"], rate)
+        elif "alpha" not in row and row.get("unit") == "pool_share":
+            owed = _amount(row.get("share"), rate)
         else:
+            return None
+        if owed is None or owed > MAX_RAO:
             return None
         rows[str(coldkey)] = (tuple(hotkeys), owed)
     return rows
+
+
+def _shown(value) -> str:
+    text = repr(value)
+    return text if len(text) <= 40 else text[:37] + "..."
 
 
 def closing_crosscheck(refs: Iterable[ArchiveRef], closings: Mapping[str, Closing], *,
@@ -692,33 +719,53 @@ def closing_crosscheck(refs: Iterable[ArchiveRef], closings: Mapping[str, Closin
 
     The closing gives each hotkey's residual debt, in pool share; an archive of a contract order gives the balance
     by coldkey, each with its hotkeys (``outstanding_debts_by_coldkey``), observed at ``outstanding_debts_observed_at``.
-    The balance read is the latest observed among the order's archives written by the closing time (as the ledger
-    takes debts only from those). Each coldkey's hotkeys' residuals are summed and set against its balance, in rao at
-    the rate that archive is valued at, one rao of slack for each figure rounded.
+    The balance read is the latest observed by the closing time among the order's archives written by then (as the
+    ledger takes debts only from those): an observation later than the closing is not read, whether or not its
+    archive's time is known. Each coldkey's hotkeys' residuals are summed and set against its balance, in rao at the
+    rate that archive is valued at, one rao of slack for each figure rounded.
 
     Between that observation and the closing a debt can grow (the order's end resolves the exit claims still open,
-    and a lease that lapses adds its penalty), never shrink: no submission is taken from once the order's periods
-    are settled. So a closing that takes less from a coldkey than it owed is an alert: its miners would keep what
-    the archives say they owe. One that takes more, or that names a hotkey no coldkey owed, is a note with both
-    figures: the end can add it, and the pass takes at most ``MAX_TASK_SHARE`` of what each hotkey earned on the
-    order. A closing with no balance to read against (none observed, two that differ at the latest time, one that
-    cannot be read, an archive no ceiling values) is a note: not cross-checked. Returns (alerts, notes)."""
+    and a lease that lapses adds its penalty) and shrink (a submission accepted after the observation takes from it).
+    A closing that takes less from a coldkey than it owed is a difference to check, said as an alert: a person checks
+    what was taken from that debt since the observation before the pass pays the order. One that takes more, or that
+    names a hotkey no coldkey owed, is a note with both figures: the end can add it, and the pass takes at most
+    ``MAX_TASK_SHARE`` of what each hotkey earned on the order.
+
+    A closing with no balance to read against is a note, not cross-checked, and nothing raises: none observed by
+    then; an observation time of the order's archives written by then that is not a time (``LATEST_TIME``); two
+    different balances at the latest time; a balance that cannot be read, or an amount in it or in the closing that
+    is not one (``MAX_RAO``); an archive no ceiling values; a closing time that is not a time. Returns (alerts,
+    notes)."""
     refs = list(refs)
     alerts: list[str] = []
     notes: list[str] = []
     for task in sorted(set(closings) & {str(t) for t in rails}):
         closing = closings[task]
-        closed_at = float(closing.closed_at)
+        closed_at = closing.closed_at
+        if not _time(closed_at):
+            notes.append(f"contract order {task}: its closing is not cross-checked: its time ({_shown(closed_at)}) "
+                         "is not a time")
+            continue
         said = f"contract order {task}: its closing ({_utc(closed_at)})"
         observed: dict[float, list[ArchiveRef]] = defaultdict(list)
+        not_times = []
         for ref in refs:
             doc = ref.document
-            if (str(ref.task_id) == task and OUTSTANDING_DEBTS in doc and _nonnegative(doc.get(DEBT_OBSERVED_AT))
-                    and (ref.settled_at is None or float(ref.settled_at) <= closed_at)):
-                observed[float(doc[DEBT_OBSERVED_AT])].append(ref)
+            if (str(ref.task_id) != task or OUTSTANDING_DEBTS not in doc or doc.get(DEBT_OBSERVED_AT) is None
+                    or (ref.settled_at is not None and float(ref.settled_at) > closed_at)):
+                continue
+            seen = doc[DEBT_OBSERVED_AT]
+            if not _time(seen):
+                not_times.append(seen)
+            elif seen <= closed_at:
+                observed[float(seen)].append(ref)
+        if not_times:
+            notes.append(f"{said} is not cross-checked: an archive of the order written by then gives its debt "
+                         f"balance an observation time that is not a time ({_shown(not_times[0])})")
+            continue
         if not observed:
             notes.append(f"{said} is not cross-checked: none of the order's archives written by then observed "
-                         "its debt balance")
+                         "its debt balance by then")
             continue
         at = max(observed)
         last = observed[at]
@@ -730,8 +777,11 @@ def closing_crosscheck(refs: Iterable[ArchiveRef], closings: Mapping[str, Closin
         rows = None if rate is None else _balance(last[0].document[OUTSTANDING_DEBTS], rate)
         if rows is None:
             why = ("no ceiling of the order values the archive that observed it" if rate is None
-                   else "it cannot be read")
+                   else "it cannot be read, or an amount in it is not one")
             notes.append(f"{said} is not cross-checked against the debt balance observed at {_utc(at)}: {why}")
+            continue
+        if not all(_amount(share, rate) is not None for share in closing.residual.values()):
+            notes.append(f"{said} is not cross-checked: a residual debt in it is not an amount")
             continue
         residual = {str(h): Fraction(share) for h, share in closing.residual.items() if share > 0}
         named = {h for hotkeys, _ in rows.values() for h in hotkeys}
@@ -740,10 +790,10 @@ def closing_crosscheck(refs: Iterable[ArchiveRef], closings: Mapping[str, Closin
             slack = len(hotkeys) + 1
             if taken + slack < owed:
                 alerts.append(f"{said} takes {_alpha(taken)} from coldkey {coldkey}'s hotkeys ({_ids(hotkeys)}), "
-                              f"less than the {_alpha(owed)} the order's archives last observed it owed "
-                              f"({_utc(at)}). A debt does not shrink once the order's periods are settled: its "
-                              f"miners would keep {_alpha(owed - taken)} the archives say they owe. Check the "
-                              "closing before the pass pays this order")
+                              f"{_alpha(owed - taken)} less than the {_alpha(owed)} the order's archives last "
+                              f"observed it owed ({_utc(at)}). A difference to check: a submission accepted after "
+                              "that observation takes from the debt. Check what was taken from this coldkey's debt "
+                              "since then before the pass pays this order")
             elif taken > owed + slack:
                 notes.append(f"{said} takes {_alpha(taken)} from coldkey {coldkey}'s hotkeys, {_alpha(taken - owed)} "
                              f"more than the {_alpha(owed)} the order's archives last observed it owed "
