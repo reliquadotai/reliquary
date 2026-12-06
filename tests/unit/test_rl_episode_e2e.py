@@ -785,7 +785,14 @@ async def test_two_miners_one_window_precommit_sessions_choice_proof_audit_settl
         # 4. The forged group: exploration, forced to audit (probation); the audit's forward finds model
         # tokens the forced draw never picked: deterministic (R31), banned, its window forfeited.
         CLOCK["round"] += 100                                  # its draw round is due
-        await until(lambda: (b.service_exploration_tick(), rt.exploration_banned(FORGER.ss58_address))[1], 180,
+
+        def forger_status():
+            # The audit's thread records the verdict (the ban) before the batcher writes its row's status.
+            forged = [p for p in b.pending_submissions() if p.hotkey == FORGER.ss58_address]
+            return forged and b.difficulty_auction_metadata_by_id.get(id(forged[0]), {}).get("status")
+
+        await until(lambda: (b.service_exploration_tick(), rt.exploration_banned(FORGER.ss58_address)
+                             and forger_status() == "exploration_forfeited")[1], 180,
                     "the forger's audit", lambda: {"rows": rt.ledger.rows(1, environment=EPISODE),
                                                    "proofs": proof_state(b)})
         (row,) = rt.ledger.rows(1, environment=EPISODE)
