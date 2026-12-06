@@ -1182,6 +1182,10 @@ def burn_surplus_command(
     wallet_name: str = typer.Option(None, "--wallet-name", help="with --execute: the collector's wallet"),
     wallet_path: str = typer.Option(None, "--wallet-path", help="with --execute: where the wallet lives"),
     wait_seconds: float = typer.Option(600.0, "--wait-seconds", help="how long to wait for the burn to be final"),
+    bucket: str = typer.Option(None, "--bucket", help="the bucket the pass publishes its receipts to, as the pass "
+                                                      "names it: the published index is read there (default: "
+                                                      f"{PUBLISH_BUCKET_VARIABLE}, else R2_BUCKET_ID; with "
+                                                      f"{PUBLISH_ACCOUNT_VARIABLE}, one of the two must name it)"),
 ) -> None:
     """Burn the collector's surplus (burn_alpha): its stake beyond what it owes and its reserve, up to a cap.
 
@@ -1192,7 +1196,12 @@ def burn_surplus_command(
 
     Only the collector's coldkey can sign a burn: a payer's Transfer proxy does not allow burn_alpha. With
     --payer this is a dry run that reads the payer's journal and prints the amount; the burn of that amount is
-    then signed with the collector's coldkey, outside this command."""
+    then signed with the collector's coldkey, outside this command.
+
+    The published index of receipts is read where the pass publishes it: in --bucket, with the publishing
+    identity (and in the storage account RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID names, when set), as the pass reads
+    it. An execution, and a dry run with --payer, whose amount is the one signed, give no amount when that index
+    cannot be read; a dry run without --payer goes on without it."""
     from reliquary.ledger.obligations import RAO_PER_ALPHA
 
     if confirm_rao is not None and not execute:
@@ -1220,6 +1229,7 @@ def burn_surplus_command(
         if value is not None and (not math.isfinite(value) or value < 0):
             raise typer.BadParameter(f"{name} must be a finite amount >= 0")
     now = _parse_instant(as_of)
+    index = _burn_index(bucket)
     receipt, path = asyncio.run(collect_burn(
         now=now, as_of_supplied=bool(as_of), archives=archives, prices=prices, network=network, netuid=netuid,
         collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey, journal_path=journal.expanduser(),
@@ -1227,7 +1237,7 @@ def burn_surplus_command(
         reserve_rao=math.floor(reserve * RAO_PER_ALPHA), unsettled_days=unsettled_days, ahead_days=ahead_days,
         era_period=era_period, assume_collector=assume_collector, execute=execute, confirm_rao=confirm_rao,
         wallet_name=wallet_name, wallet_path=wallet_path, wait_seconds=wait_seconds, payer=payer,
-        payer_delay=payer_delay))
+        payer_delay=payer_delay, index=index))
     typer.echo(render_burn(receipt, capped=cap is not None))
     typer.echo(f"receipt: {path}")
     if receipt.get("stopped"):
@@ -1239,9 +1249,11 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
                        era_period: int, assume_collector: list[str], execute: bool, confirm_rao: int | None,
                        wallet_name: str | None, wallet_path: str | None, wait_seconds: float,
                        unsettled_days: float = 7.0, as_of_supplied: bool = False, payer: str | None = None,
-                       payer_delay: int = 0, ahead_days: float = 2.0):
+                       payer_delay: int = 0, ahead_days: float = 2.0, index: Mapping | None = None):
     """What the collector owes (read-only), then one surplus burn; returns (receipt, receipt path). ``payer``:
-    the account the journal belongs to when it is not the collector's coldkey; a dry run only."""
+    the account the journal belongs to when it is not the collector's coldkey; a dry run only. ``index``: where,
+    and with what identity, the published index of receipts is read (``_burn_index``); none: the archives'
+    bucket, with the environment's identity."""
     from reliquary.ledger.obligations import PayTerms, utc_day
     from reliquary.ledger.payout import Journal, PayoutConfig, incomplete_receipt, write_receipt
     from reliquary.ledger.surplus import (
@@ -1287,16 +1299,23 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
         # Every period of each rail, at the most it may ever pay: what holds a late part of a period that has
         # an archive already, which no archive can rule out. The registry says which periods: a task's rail
         # and its first period never change once the task exists, and a period task is retired, never removed.
+        # Nor does a period's ceiling rise (``task_registry.require_rail_ceiling_not_raised``): a late part of a
+        # period is never paid more than this burn keeps for it.
         bounds, boundless = rail_bounds(rails, period_ceilings={} if view is None else view.period_ceilings,
                                         rates=rates, now=now, ahead_days=ahead_days)
         cannot_know += [f"collector-rail task {task} has no cap or no frozen rate: nothing bounds what it may "
                         "still be owed" for task in boundless if task not in unbounded]
         if view is None:
             cannot_know.append(REGISTRY_NOT_READ)
-        # A second witness beside the registry: the public index of receipts. Transfers it lists while the
-        # registry shows no rail were paid for a task the bounds do not hold. An execution that cannot read
-        # it burns nothing.
-        published = await _published_transfers(strict=execute)
+        # A second witness beside the registry: the public index of receipts, read where the pass publishes
+        # it. Transfers it lists while the registry shows no rail were paid for a task the bounds do not hold.
+        # An execution, or a dry run whose amount a person signs (--payer), that cannot read it gives no amount.
+        try:
+            published = await _published_transfers(strict=execute or payer is not None, **(index or {}))
+        except Exception as exc:
+            published = None
+            cannot_know.append(f"the published index of receipts could not be read where the pass publishes it "
+                               f"({_index_unread(exc)}): the transfers the collector paid are not known")
         if published and not rails:
             cannot_know.append(f"the published receipts list {published} transfer(s) the collector paid and the "
                                "registry shows no task on the collector rail: a collector rail has run")
@@ -1414,18 +1433,50 @@ async def collect_burn_record(*, extrinsic_hash: str, block: int, collector_cold
     return receipt, path
 
 
-async def _published_transfers(*, strict: bool) -> int | None:
+async def _published_transfers(*, strict: bool, **index) -> int | None:
     """How many transfers the public index says the collector paid. ``strict``
-    (an execution): an index that cannot be read raises; otherwise (a dry
-    run, possibly without the bucket) None, not checked."""
+    (an execution, or a dry run with a payer): an index that cannot be read
+    raises; otherwise (a dry run, possibly without the bucket) None, not
+    checked. ``index``: where and with which credentials it is read
+    (``bucket``, and the storage client's own arguments); by default the
+    bucket of the archives, with its reading credentials."""
     from reliquary.ledger.receipts import published_transfers
 
     try:
-        return await published_transfers()
+        return await published_transfers(**index)
     except Exception:
         if strict:
             raise
         return None
+
+
+def _burn_index(bucket: str | None) -> dict:
+    """Where burn-surplus reads the published index, and with what identity: where the pass publishes it. The
+    publishing identity when one of its variables is set, the environment's when none is (``_index_identity``);
+    the bucket as the pass names it (``_publish_bucket``). With a publishing account
+    (``PUBLISH_ACCOUNT_VARIABLE``), the index is in that account: refused before anything is read without the
+    publishing identity, whose credentials are the ones sent there (the environment's are the archives')."""
+    index_with = _index_identity("burn-surplus")
+    if not index_with and os.environ.get(PUBLISH_ACCOUNT_VARIABLE, "").strip():
+        raise typer.BadParameter(f"{PUBLISH_ACCOUNT_VARIABLE} names the storage account the receipts are published "
+                                 f"in: burn-surplus reads the published index there with the publishing identity "
+                                 f"({PUBLISH_KEY_VARIABLES[0]} and {PUBLISH_KEY_VARIABLES[1]}, "
+                                 f"{PUBLISH_TOKEN_VARIABLE} too for temporary credentials), not with the archives' "
+                                 "credentials")
+    return {"bucket": _publish_bucket(bucket, index_with), **index_with}
+
+
+def _index_unread(exc: BaseException) -> str:
+    """Why the published index could not be read, said without the bucket's own text: it can name the storage
+    account."""
+    from reliquary.ledger.receipts import NotAnIndex
+
+    if isinstance(exc, NotAnIndex):
+        return "the object does not read as the index of published receipts"
+    refused = credentials_refused(exc)
+    if refused is not None:
+        return f"the bucket refused the credentials it was read with: {refused}"
+    return f"{type(exc).__name__}, the bucket's answer left out"
 
 
 def render_burn(receipt, *, capped: bool) -> str:

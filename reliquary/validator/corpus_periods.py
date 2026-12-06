@@ -57,6 +57,27 @@ def pay_ceiling(params) -> float | None:
     return ceiling
 
 
+# The cap an order asked for, kept beside its sized cap (``admin.cap_sizing``): the most a resize may give it.
+CAP_MAX_PARAM = "cap_max"
+
+
+def period_ceiling(params) -> float | None:
+    """The most one work period of a capped period task may ever pay, in pool share: its pay ceiling
+    (``pay_ceiling``), or the cap its order asked for (``CAP_MAX_PARAM``) when that is higher. A sized cap moves
+    up to it, and the settler pays a period with the cap the task holds when the period settles: a late part of
+    an old period may be paid at a cap the task did not hold yet when the period was worked. None without a cap,
+    or with a requested cap that does not read as a number: nothing bounds the task."""
+    bound = pay_ceiling(params)
+    if bound is None:
+        return None
+    asked = params.get(CAP_MAX_PARAM)
+    if asked is None:
+        return bound
+    if isinstance(asked, bool) or not isinstance(asked, (int, float)) or not math.isfinite(asked):
+        return None
+    return max(bound, float(asked))
+
+
 # A period task's price ceiling (``task_registry.set_cap(token_price=...)``):
 # a period pays min(cap, price x its verified tokens), the rest burns. The
 # settler reads only the pool-share price; the alpha price it came from, the
@@ -257,6 +278,7 @@ __all__ = [
     "CATCHUP_ENTRIES",
     "MAX_PRICE_INPUT_ALPHA_PARAM",
     "MAX_PRICE_INPUT_PARAM",
+    "CAP_MAX_PARAM",
     "MAX_PRICE_INPUT_PARAMS",
     "MAX_PRICE_USD_PARAMS",
     "MAX_PRICE_ALPHA_PARAM",
@@ -279,6 +301,7 @@ __all__ = [
     "max_price",
     "pay_ceiling",
     "period_budget",
+    "period_ceiling",
     "period_end",
     "period_of",
     "price_params",

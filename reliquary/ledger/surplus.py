@@ -44,8 +44,11 @@ paid is no longer on the rail, a collector-rail task has no cap or no frozen
 rate (nothing bounds it), or the rails changed in the registry while the
 balance was read.
 
-The bound is what the registry declares when the burn is computed. A cap
-raised afterwards is a new commitment: the periods it then pays more for are
+The bound is what the registry declares when the burn is computed, and no
+registry write raises a period's ceiling on the collector rail afterwards
+(``task_registry.require_rail_ceiling_not_raised``): a late part of a period,
+paid at the cap the task holds when it settles, is never paid more than a burn
+kept for it. An order declared afterwards is a new commitment: its periods are
 funded by what the collector receives from then on, not by what was burned.
 
 Who signs: the collector's coldkey, and no other key. ``burn_alpha`` burns the

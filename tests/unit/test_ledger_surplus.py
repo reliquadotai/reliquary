@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
@@ -531,7 +532,7 @@ def _quiet_chain(monkeypatch, chain):
     async def fake_subtensor(network):
         return _Subtensor()
 
-    async def none_published(*, strict):
+    async def none_published(*, strict, **_):
         return 0
 
     monkeypatch.setattr(cli, "_subtensor", fake_subtensor)
@@ -850,7 +851,7 @@ def test_a_bounded_rail_burns_what_its_periods_do_not_keep(tmp_path, monkeypatch
     assert receipt["kept_rao"] == (periods - 40) * per and receipt["surplus_rao"] == 3 * ALPHA + 40 * per
 
     # Transfers in the published receipts are what a rail the registry shows is expected to have paid.
-    async def two_paid(*, strict):
+    async def two_paid(*, strict, **_):
         return 2
 
     monkeypatch.setattr(cli, "_published_transfers", two_paid)
@@ -867,7 +868,7 @@ def test_published_transfers_stop_the_burn_when_the_registry_shows_no_rail(tmp_p
     assert receipt["stopped"] is None and receipt["planned_rao"] == 5 * ALPHA
     assert receipt["sources"]["published_transfers"] == 0
 
-    async def two_paid(*, strict):
+    async def two_paid(*, strict, **_):
         return 2
 
     monkeypatch.setattr(cli, "_published_transfers", two_paid)
@@ -908,6 +909,151 @@ def test_the_index_says_how_many_transfers_were_paid_and_an_execution_must_read_
     assert asyncio.run(cli._published_transfers(strict=False)) is None    # a dry run goes on, unchecked
     with pytest.raises(ConnectionError):
         asyncio.run(cli._published_transfers(strict=True))                # an execution does not
+
+
+# -- where the burn reads the published index, and when it must have read it ---------------------------------------
+
+ACCOUNT = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+PUBLISH_ENV = {"RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID": "publish-key",
+               "RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY": "publish-secret",
+               "RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN": "publish-token",
+               "RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID": ACCOUNT,
+               "RELIQUARY_PAYOUT_PUBLISH_BUCKET": "receipts-bucket"}
+
+
+@pytest.fixture()
+def no_publishing(monkeypatch):
+    """No publishing identity, account or bucket in the environment, and no endpoint."""
+    for name in (*PUBLISH_ENV, "R2_ENDPOINT_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _unreadable(kind):
+    """An index read that fails as the bucket fails, each answer naming the storage account."""
+    from botocore.exceptions import ClientError
+
+    from reliquary.ledger.receipts import NotAnIndex
+
+    error, said = {
+        "refused": (ClientError({"Error": {"Code": "AccessDenied", "Message": f"no access in {ACCOUNT}"},
+                                 "ResponseMetadata": {"HTTPStatusCode": 403}}, "GetObject"),
+                    "the bucket refused the credentials it was read with: AccessDenied, HTTP 403, on GetObject"),
+        "away": (ConnectionError(f"Could not connect to https://{ACCOUNT}.r2.cloudflarestorage.com/reliquary"),
+                 "ConnectionError, the bucket's answer left out"),
+        "not an index": (NotAnIndex(f"its receipts are not a list (read in {ACCOUNT})"),
+                         "the object does not read as the index of published receipts"),
+    }[kind]
+
+    async def read(**_):
+        raise error
+
+    return read, said
+
+
+def _burn_cli(tmp_path, monkeypatch, chain, journal_path, *extra, read):
+    """burn-surplus through its command, no task on the rail, the published index read by ``read``: (the
+    command's result, the receipt it wrote, or None)."""
+    from typer.testing import CliRunner
+
+    from reliquary.ledger import cli, receipts, sources
+
+    real = cli._published_transfers
+    _quiet_chain(monkeypatch, chain)
+    monkeypatch.setattr(cli, "_published_transfers", real)
+    monkeypatch.setattr(receipts, "published_transfers", read)
+    _view(monkeypatch)
+
+    class NoArchives:
+        async def refs(self, **_):
+            return []
+
+    monkeypatch.setattr(sources, "BucketArchives", NoArchives)
+    monkeypatch.setattr(cli, "_wallet_signer", lambda *a, **kw: FakeSigner())
+    folder = tmp_path / f"receipts-{len(list(tmp_path.iterdir()))}"
+    result = CliRunner().invoke(cli.ledger_app, [
+        "burn-surplus", "--collector-coldkey", COLLECTOR, "--collector-hotkey", COLLECTOR_HOT, "--cap", "5",
+        "--journal", str(journal_path), "--receipts", str(folder), *extra])
+    written = sorted(folder.glob("*.json"))
+    return result, (json.loads(written[-1].read_text()) if written else None)
+
+
+@pytest.mark.parametrize("kind", ["refused", "away", "not an index"])
+def test_an_amount_to_sign_is_given_only_once_the_published_index_is_read(tmp_path, monkeypatch, journal,
+                                                                         no_publishing, kind):
+    read, said = _unreadable(kind)
+    journal.close()
+    # A dry run with a payer: the amount it prints is the one the collector's coldkey signs.
+    payers = _payer_journal(tmp_path)
+    payers.close()
+    result, receipt = _burn_cli(tmp_path, monkeypatch, ProxyChain(stake_rao=8 * ALPHA, owners=OWNERS), payers.path,
+                                "--payer", PAYER, read=read)
+    assert result.exit_code == 3, result.output
+    assert receipt["stopped"] == ("what the collector owes cannot be known: the published index of receipts could "
+                                  f"not be read where the pass publishes it ({said}): the transfers the collector "
+                                  "paid are not known. Nothing is burned")
+    assert receipt["planned_rao"] == 0 == receipt["surplus_rao"] and receipt["sources"]["published_transfers"] is None
+    assert receipt["collector_stake_rao"] == 8 * ALPHA and "this pass burns 0.000000000 alpha" in result.output
+    # An execution: nothing is signed.
+    chain = FakeChain(stake_rao=8 * ALPHA, owners=OWNERS)
+    executed, burned = _burn_cli(tmp_path, monkeypatch, chain, journal.path, "--execute", "--wallet-name", "test",
+                                 "--confirm-rao", str(5 * ALPHA), read=read)
+    assert executed.exit_code == 3 and said in burned["stopped"] and burned["planned_rao"] == 0
+    assert chain.submitted == []
+    # The bucket's own answer is never said: it names the storage account.
+    for output, written in ((result.output, receipt), (executed.output, burned)):
+        assert ACCOUNT not in output and ACCOUNT not in json.dumps(written)
+    # A dry run without a payer is a preview: it goes on without the index, unchecked.
+    preview, seen = _burn_cli(tmp_path, monkeypatch, FakeChain(stake_rao=8 * ALPHA, owners=OWNERS), journal.path,
+                              read=read)
+    assert preview.exit_code == 0 and seen["stopped"] is None and seen["planned_rao"] == 5 * ALPHA
+    assert seen["sources"]["published_transfers"] is None
+
+
+def test_the_burn_reads_the_index_where_the_pass_publishes_it(tmp_path, monkeypatch, journal, no_publishing):
+    journal.close()
+    asked = []
+
+    async def read(**index):
+        asked.append(index)
+        return 0
+
+    def run(*extra):
+        return _burn_cli(tmp_path, monkeypatch, FakeChain(stake_rao=8 * ALPHA, owners=OWNERS), journal.path, *extra,
+                         read=read)
+
+    def said(result) -> str:
+        # The error's box, its colours and its line breaks taken out: the words alone.
+        return "".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).replace("│", " ").split())
+
+    # No publishing identity: the archives' bucket, with the environment's identity, as the pass reads it then.
+    result, receipt = run()
+    assert result.exit_code == 0 and asked == [{"bucket": None}], result.output
+    # With one: in its storage account and its bucket, with its key, its secret and its token.
+    for name, value in PUBLISH_ENV.items():
+        monkeypatch.setenv(name, value)
+    result, receipt = run()
+    assert result.exit_code == 0 and receipt["stopped"] is None, result.output
+    assert asked[-1] == {"bucket": "receipts-bucket", "access_key_id": "publish-key",
+                         "secret_access_key": "publish-secret", "session_token": "publish-token",
+                         "account_id": ACCOUNT}
+    result, _ = run("--bucket", "named-bucket")
+    assert result.exit_code == 0 and asked[-1]["bucket"] == "named-bucket" and asked[-1]["account_id"] == ACCOUNT
+    # Refused before anything is read: the publishing account with no bucket named for it, or without the whole
+    # publishing identity (the environment's credentials are the archives'), or with an endpoint of its own.
+    read_so_far = len(asked)
+    refusals = [({"RELIQUARY_PAYOUT_PUBLISH_BUCKET": None}, "RELIQUARY_PAYOUT_PUBLISH_BUCKET"),
+                ({"RELIQUARY_PAYOUT_PUBLISH_ACCESS_KEY_ID": None, "RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY": None,
+                  "RELIQUARY_PAYOUT_PUBLISH_SESSION_TOKEN": None}, "notwiththearchives'credentials"),
+                ({"RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY": None}, "RELIQUARY_PAYOUT_PUBLISH_SECRET_ACCESS_KEY"),
+                ({"R2_ENDPOINT_URL": "https://elsewhere.example"}, "R2_ENDPOINT_URL")]
+    for changes, named in refusals:
+        with monkeypatch.context() as env:
+            for name, value in changes.items():
+                env.delenv(name) if value is None else env.setenv(name, value)
+            refused, written = run()
+        assert refused.exit_code == 2 and named in said(refused), refused.output
+        assert written is None and ACCOUNT not in refused.output
+    assert len(asked) == read_so_far
 
 
 # -- a burn the collector's coldkey signed outside the journal, recorded from the chain -------------------------------

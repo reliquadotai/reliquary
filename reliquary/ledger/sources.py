@@ -18,7 +18,6 @@ import asyncio
 import gzip
 import json
 import logging
-import math
 import os
 import urllib.parse
 import urllib.request
@@ -179,16 +178,16 @@ class RegistryView:
     # Whether the registry object was there at all (absent reads as no task).
     present: bool = True
     contract_tasks: tuple[str, ...] = ()
-    # The most one work period of each capped period task may ever pay, in pool share: its pay ceiling, or
-    # the cap its order asked for (``cap_max``) when that is higher. A sized cap moves up to it, and the
-    # settler pays a period with the cap the task holds when the period settles: a late part of an old
-    # period may be paid at a cap the task did not hold yet when the period was worked.
+    # The most one work period of each capped period task may ever pay, in pool share
+    # (``corpus_periods.period_ceiling``): its pay ceiling, or the cap its order asked for (``cap_max``) when
+    # that is higher. A sized cap moves up to it, and the settler pays a period with the cap the task holds when
+    # the period settles: a late part of an old period may be paid at a cap the task did not hold yet when the
+    # period was worked. On the collector rail no registry write raises it (``task_registry``).
     period_ceilings: dict[str, float] = field(default_factory=dict)
 
 
 def registry_ceilings(declared: Mapping) -> RegistryView:
     """The ``RegistryView`` of the registry's entries."""
-    from reliquary.admin.cap_sizing import CAP_MAX_PARAM
     from reliquary.corpus.token_auction import PRICING_CONTRACT
     from reliquary.shared.task_registry import PAYOUT_RAIL_COLLECTOR, payout_rail, payout_rail_from
 
@@ -212,12 +211,10 @@ def registry_ceilings(declared: Mapping) -> RegistryView:
         bound = cp.pay_ceiling(params)
         if bound is not None:
             pay_ceilings[str(task_id)] = bound
-            asked = params.get(CAP_MAX_PARAM)
-            # A requested cap that does not read as a number bounds nothing: the task is left without one.
-            if asked is None:
-                period_ceilings[str(task_id)] = bound
-            elif not isinstance(asked, bool) and isinstance(asked, (int, float)) and math.isfinite(asked):
-                period_ceilings[str(task_id)] = max(bound, float(asked))
+        # A requested cap that does not read as a number bounds nothing: the task is left without one.
+        most = cp.period_ceiling(params)
+        if most is not None:
+            period_ceilings[str(task_id)] = most
         if float(params.get("min_incentive_share") or 0.0) > 0:
             floored.append(str(task_id))
         if payout_rail(params) == PAYOUT_RAIL_COLLECTOR:

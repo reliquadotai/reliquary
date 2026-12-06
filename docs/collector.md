@@ -33,7 +33,7 @@ Each tempo every validator builds the same weights from the settled periods: wha
 
 ## What it pays
 
-Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. It names its price ceiling then, and never changes that either: the price per token, how the order is priced, and the miner emission the price was converted at stay those of its declaration. Another price is another order. Its cap can change. The weights give such an order no share; the collector pays it instead:
+Orders on the collector rail, and nothing else. An order chooses its rail when it is created (`payout_rail: collector` in the task registry) and never changes it. It names its price ceiling then, and never changes that either: the price per token, how the order is priced, and the miner emission the price was converted at stay those of its declaration. Another price is another order. Its cap can change, but the most one of its periods may pay never rises: the cap may be lowered, or move up to the cap the order asked for, and a higher ceiling is another order. The weights give such an order no share; the collector pays it instead:
 
 - to each hotkey, what its verified work earned in each settled period, at the rate frozen when the order was declared;
 - fixed two UTC days after the work, normally due at 12:00 UTC and announced at a subsequent pass, on chain; the transfer, one `transfer_stake` per coldkey, lands at a pass of the next day, once the payer's delay has passed;
@@ -44,7 +44,7 @@ The rules a miner needs (amounts, timing, the floor, a coldkey the chain refuses
 ## What it burns, and what it keeps
 
 - What the collector holds beyond what it owes is surplus. What it owes counts the obligations due, the work still awaiting its audit and the batches in flight.
-- For each order on the collector rail it also keeps a bound: every work period since the order's first, at the most a period may pay, less what was paid for it. The larger of the bound and of what the order is owed in detail is kept. A late part of an old period is then funded whenever it comes.
+- For each order on the collector rail it also keeps a bound: every work period since the order's first, at the most a period may pay, less what was paid for it. The larger of the bound and of what the order is owed in detail is kept. A late part of an old period is then funded whenever it comes: it is paid at the cap the order holds when it settles, and the registry refuses any write that raises the most a period of the order may pay.
 - The surplus is burned from the collector's own stake (`burn_alpha`), within a daily cap, and each burn has a receipt. A burn never reaches the alpha a miner holds on the collector's hotkey.
 - A burn is signed by the collector's coldkey: the payer's proxy cannot burn. It is the one step of the loop that a person signs.
 - The collector keeps no reserve of its own. Its stake is not unstaked, sold or sent to anyone but the miners it owes.

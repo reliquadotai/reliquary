@@ -78,7 +78,7 @@ The collector's hotkey and its policy are published in [`docs/collector.md`](../
 For each task on the collector rail the command keeps the larger of two amounts:
 
 - what the task is owed in detail: its obligations not yet paid, and its work still awaiting its audit over the last `--unsettled-days` (7), at its pay ceiling;
-- the bound of its work periods: every period from the rail's first to `--ahead-days` (2) past now, at the most a period may ever pay, less what the journal shows paid for that period by a transfer whose events matched its plan. The most a period may pay is the task's cap at its frozen rate; for an order whose cap is sized, the cap the order asked for.
+- the bound of its work periods: every period from the rail's first to `--ahead-days` (2) past now, at the most a period may ever pay, less what the journal shows paid for that period by a transfer whose events matched its plan. The most a period may pay is the task's cap at its frozen rate (or the highest cap it was paid at); for an order whose cap is sized, the cap the order asked for when it is higher. The registry refuses any write that raises it for a task on the collector rail, or removes it: a late part of a period is paid at the cap the task holds when it settles, and is never paid more than a burn kept for it. A sized cap still moves up to the cap the order asked for, and any cap may be lowered; a higher ceiling is another order.
 
 The bound holds what no archive can rule out: a late part of a period that is settled already. It goes down only when a payment is reconciled on the chain, period by period. A period paid less than its ceiling keeps the difference, and a task keeps counting periods after its order has ended: no rule yet says a period, or an order, is closed.
 
@@ -86,10 +86,11 @@ Nothing is burned when:
 
 - a task on the collector rail has no cap or no frozen rate: nothing bounds it;
 - the registry, read again after the finalized balance (by a dry run too), no longer declares the same rails, first periods, ceilings and rates;
-- the public index of receipts lists transfers the collector paid while the registry shows no task on the collector rail, or an execution cannot read that index;
+- the public index of receipts lists transfers the collector paid while the registry shows no task on the collector rail;
+- an execution, or a dry run with `--payer`, cannot read that index. It is read where the pass publishes it: in `--bucket` (else `RELIQUARY_PAYOUT_PUBLISH_BUCKET`, else `R2_BUCKET_ID`), with the publishing identity when its variables are set, and in the storage account `RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID` names when it is set (the command is refused before it reads anything if that account is set without the publishing identity, or without a bucket named for it). The reason is said without the bucket's own text. A dry run without `--payer` goes on without the index;
 - a task the journal paid is no longer on the rail, or one of its archives cannot be valued.
 
-The bound is what the registry declares when the burn is computed. A cap raised afterwards is a new commitment, funded by what the collector receives from then on.
+The bound is what the registry declares when the burn is computed. An order declared afterwards is a new commitment: its periods start with it, and are funded by what the collector receives from then on.
 
 ```
 reliquary ledger burn-surplus --collector-coldkey <collector coldkey> --collector-hotkey <collector hotkey> --cap <alpha per day>

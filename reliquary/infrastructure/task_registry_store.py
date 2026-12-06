@@ -31,6 +31,7 @@ from reliquary.shared.task_registry import (
     require_collector_order_names_its_price,
     require_order_terms_unchanged,
     require_payout_rail_unchanged,
+    require_rail_ceiling_not_raised,
     set_cap,
     set_admission,
     validate_registry,
@@ -181,6 +182,8 @@ async def _mutate(change, *, attempts: int, **client_kwargs) -> dict[str, TaskEn
         require_payout_rail_unchanged(entries, updated)
         # Nor what an order on the collector rail pays under: the payer reads it here, days after the work.
         require_order_terms_unchanged(entries, updated)
+        # Nor raise the most one of its periods may pay: the collector's surplus was burned keeping that much.
+        require_rail_ceiling_not_raised(entries, updated)
         try:
             await write_registry(updated, etag, **client_kwargs)
             return updated
