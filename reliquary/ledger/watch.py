@@ -86,6 +86,11 @@ LATE_BLOCKS = 1_800
 CHAIN_TIMEOUT_SECONDS = 300.0
 # Reading a day's archives and the owners at an archive node takes longer than the head's reads.
 PLAN_TIMEOUT_SECONDS = 600.0
+# The head is read on one node and the plan recomputed on another, the archive node, which may not have that block yet
+# (2026-12-07, block 9668721). It is asked ARCHIVE_ASKS times, with ARCHIVE_PAUSE_SECONDS after each empty answer:
+# three blocks' time in all.
+ARCHIVE_ASKS = 9
+ARCHIVE_PAUSE_SECONDS = 4.0
 RAO_PER_ALPHA = 10**9
 EXIT_OK, EXIT_ALERT, EXIT_UNREAD, EXIT_MISCONFIGURED = 0, 1, 2, 64
 
@@ -837,6 +842,17 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+async def archive_reaches(chain, head: int) -> None:
+    """Wait, a short while, for the archive node behind ``chain`` (``plan_check.ArchiveChain``) to have block
+    ``head``. Only an empty answer for its hash is asked again; an error is raised at once. A node that still has none
+    after the last pause is left to the plan's own first read, which asks once more and says it: the plan is
+    recomputed at ``head`` or not at all."""
+    for _ in range(ARCHIVE_ASKS):
+        if await chain._read(chain.subtensor.substrate.get_block_hash(int(head))):
+            return
+        await asyncio.sleep(ARCHIVE_PAUSE_SECONDS)
+
+
 async def _run(args) -> Watch:
     import bittensor as bt
 
@@ -864,6 +880,7 @@ async def _run(args) -> Watch:
 
             async def plan(**reads):
                 await archive_node.initialize()
+                await archive_reaches(archive_chain, reads["head"])
                 return await recompute(archives=archives, registry=sources.read_registry_ceilings,
                                        chain=archive_chain, history_days=args.history_days, payer=args.payer,
                                        collector_coldkey=args.collector_coldkey,
