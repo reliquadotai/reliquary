@@ -169,3 +169,41 @@ def test_an_openenv_record_reads_as_an_env_server_envelope():
     assert envelope.requirements.tier == "env-server" and envelope.requirements.memory_gb == 2.0
     assert envelope.protocol.image == image and envelope.protocol.path == "/ws"
     assert "amount" in envelope.protocol.action_schema["properties"]
+
+
+def _native(lines, **record):
+    body = b"".join(json.dumps(line, sort_keys=True, separators=(",", ":")).encode() + b"\n" for line in lines)
+    sha = hashlib.sha256(body).hexdigest()
+    base = {"env_id": str(env_id("reliquary", "sets", sha)), "status": "qualified", "kind": "agentic",
+            "format": "native", "uses": ["eval"], "license": "unknown", "source": {"hub": "reliquary"},
+            "image_digest": None, "prompt_set": {"count": len(lines), "sha256": sha, "verified": True}}
+    return {**base, **record}, body
+
+
+def test_a_native_record_reads_as_a_native_envelope():
+    signed = {"execution": "signed_sandbox", "source_policy_sha256": None}
+    record, body = _native([{"ref": "episode-set", "key": "tmax", "image_lock_sha256": "c" * 64,
+                             "source_policy": signed},
+                            {"ref": "episode-set", "key": "swe", "image_lock_sha256": None, "source_policy": signed}])
+    envelope = from_record(record, body)
+    assert (envelope.format, envelope.interaction, envelope.requirements.tier) == ("native", "terminal", "terminal")
+    assert envelope.images == () and envelope.image_locks == ("c" * 64,)
+    assert envelope.to_json()["image_locks"] == ("c" * 64,)
+    single, body = _native([{"ref": "eval-set", "key": "math"}], kind="single_turn")
+    envelope = from_record(single, body)
+    assert (envelope.interaction, envelope.requirements.tier, envelope.image_locks) == ("single-turn", "none", ())
+    assert "image_locks" not in envelope.to_json()  # an envelope without locks hashes as before them
+    suite, body = _native([{"ref": "subnet-env", "key": "telecom", "kind": "suite"}], uses=["rl"],
+                          prompt_set={"count": 1, "sha256": hashlib.sha256(
+                              json.dumps({"ref": "subnet-env", "key": "telecom", "kind": "suite"}, sort_keys=True,
+                                         separators=(",", ":")).encode() + b"\n").hexdigest(), "verified": False})
+    assert from_record(suite, body).interaction == "tools"
+
+
+def test_only_a_native_version_pins_image_locks():
+    record, body = _version([_task("t1")])
+    with pytest.raises(EnvelopeInvalid, match="only a native version"):
+        validate(dataclasses.replace(from_record(record, body), image_locks=("c" * 64,)))
+    record, body = _native([{"ref": "eval-set", "key": "math"}], kind="single_turn")
+    with pytest.raises(EnvelopeInvalid, match="sha256"):
+        validate(dataclasses.replace(from_record(record, body), image_locks=("nope",)))
