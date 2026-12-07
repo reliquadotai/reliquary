@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -29,6 +30,14 @@ Q_T0 = 5_000_000
 Q_LAMBDA = 1.0
 NEW_COLDKEY_SLOTS = 16
 CAP_FACTOR = 1.5
+# A slot is one sample in flight, one sequence of the miner's batch. A new coldkey on a single-turn market of a model
+# of size N (billions of parameters) may take about half a GPU's batch: FLOOR_PARAMS_B / N slots, between 16 and
+# FLOOR_MAX_SLOTS (9B: 128, 27B: 43). Markets without a known size (episodes, RL, unnamed) keep NEW_COLDKEY_SLOTS.
+FLOOR_PARAMS_B = 1152
+FLOOR_MAX_SLOTS = 128
+# The cap proven on another single-turn market carries over at this share, scaled by the models' sizes.
+TRANSFER_SHARE = 0.5
+_SIZE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)[bB](?![a-zA-Z])")
 
 STALE_ASK = "stale_ask"
 # A reservation its contract has not refreshed for this long belongs to a task no process runs any more: dropped.
@@ -53,6 +62,25 @@ def operator_id(hotkey: str, coldkey_of: Callable[[str], str | None] | None) -> 
         except Exception:
             logger.warning("coldkey of %s unavailable; standing kept by hotkey", hotkey[:12], exc_info=True)
     return f"coldkey:{coldkey}" if isinstance(coldkey, str) and coldkey else f"hotkey:{hotkey}"
+
+
+def market_size_b(market: str) -> float | None:
+    """A single-turn market's model size in billions of parameters (``Qwen/Qwen3.5-9B|turn`` -> 9.0), from the
+    first ``<n>B`` of the repo's name; None for any other market or a name without one."""
+    repo, sep, kind = str(market).rpartition("|")
+    if not sep or kind != "turn":
+        return None
+    found = _SIZE.search(repo.rsplit("/", 1)[-1])
+    size = float(found.group(1)) if found else 0.0
+    return size if size > 0 else None
+
+
+def floor_slots(market: str) -> int:
+    """A new coldkey's slots on ``market``: about half a GPU's batch for a sized single-turn market, else 16."""
+    size = market_size_b(market)
+    if size is None:
+        return NEW_COLDKEY_SLOTS
+    return max(NEW_COLDKEY_SLOTS, min(FLOOR_MAX_SLOTS, round(FLOOR_PARAMS_B / size)))
 
 
 def _empty() -> dict:
@@ -190,10 +218,24 @@ class Standing:
             data["peaks"][key] = days
 
     def cap_slots(self, op: str, market: str) -> int:
+        """``op``'s cap on ``market``: the largest of the market's floor, 1.5 x its 7-day peak there, and, for a sized
+        single-turn market, ``TRANSFER_SHARE`` of the cap it proved on another such market, scaled by the sizes."""
         now = self._clock()
-        days = self._read()["peaks"].get(f"{op}|{market}", [])
-        peak = max((s for t, s in days if t > now - _PEAK_WINDOW), default=0)
-        return max(NEW_COLDKEY_SLOTS, math.ceil(CAP_FACTOR * peak))
+        peaks = self._read()["peaks"]
+
+        def proven(key: str) -> int:
+            peak = max((s for t, s in peaks.get(key, []) if t > now - _PEAK_WINDOW), default=0)
+            return math.ceil(CAP_FACTOR * peak)
+
+        cap = max(floor_slots(market), proven(f"{op}|{market}"))
+        size = market_size_b(market)
+        if size is not None:
+            for key in peaks:
+                owner, _, other = key.partition("|")
+                other_size = market_size_b(other)
+                if owner == op and other != market and other_size is not None:
+                    cap = max(cap, math.floor(TRANSFER_SHARE * proven(key) * other_size / size))
+        return cap
 
     def reserve(self, op: str, market: str, contract_id: str, slots: int, *, hotkey: str | None = None) -> None:
         with self._write() as data:
