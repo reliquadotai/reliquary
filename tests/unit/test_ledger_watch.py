@@ -8,11 +8,14 @@ import copy
 import hashlib
 import json
 import subprocess
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import bittensor as bt
 import pytest
+from async_substrate_interface.errors import SubstrateRequestException
 
+from reliquary.ledger import payout_chain, plan_check
 from reliquary.ledger import watch as w
 from reliquary.ledger.payout_chain import ProxySigner
 from reliquary.ledger.receipts import INDEX_KEY, PUBLIC_PREFIX, index_entry, merge_index
@@ -489,6 +492,123 @@ def test_a_payer_watched_without_its_receipts_or_its_ceiling_is_refused_and_said
     assert w.main([*_argv(**changes), "--json"], run=run) == w.EXIT_MISCONFIGURED
     printed = json.loads(capsys.readouterr().out)
     assert printed["code"] == w.EXIT_MISCONFIGURED and any(said in a for a in printed["alerts"]), printed
+
+
+# --- the archive node, which may not have the head yet ------------------------------------------------------------------
+
+GIVEN = "0x" + "cd" * 32
+
+
+class _ArchiveNode:
+    """The archive node as the SDK reads it: each ask for a block's hash takes the next of ``answers`` (an exception
+    is raised), the last one from then on."""
+
+    def __init__(self, answers):
+        self.answers, self.asked, self.times_at, self.substrate = list(answers), [], [], self
+
+    async def initialize(self):
+        pass
+
+    close = initialize
+
+    async def get_block_hash(self, number):
+        self.asked.append(number)
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    async def get_timestamp(self, block_hash=None):
+        self.times_at.append(block_hash)
+        return datetime.fromtimestamp(1_795_000_000, tz=timezone.utc)
+
+
+def _run_with_archive(monkeypatch, tmp_path, answers):
+    """The command's own run (``_run``), with nothing owed or standing: what it found, the archive node, the blocks the
+    plan was recomputed at and the pauses taken. The plan's first read is the real one, the head's time."""
+    head, node, recomputed, pauses, sleep = 9_668_721, _ArchiveNode(answers), [], [], asyncio.sleep
+    live = SimpleNamespace(initialize=node.initialize, close=node.close)
+    chain = DelayChain(stake_rao=0, owners={})
+    chain.head = head
+
+    async def recompute(*, head, chain, **reads):
+        at = await chain.block_time(head)
+        recomputed.append(head)
+        return plan_check.Plan(obligations={}, rails={}, owners={}, subnet_owner=None, head=head, head_time=at)
+
+    async def pause(seconds, result=None):
+        if seconds:
+            pauses.append(seconds)
+        return await sleep(0, result)
+
+    monkeypatch.setattr(bt, "AsyncSubtensor", lambda network: {"finney": live, "archive": node}[network])
+    monkeypatch.setattr(payout_chain, "SubtensorPayoutChain", lambda *args, **kwargs: chain)
+    monkeypatch.setattr(plan_check, "recompute", recompute)
+    monkeypatch.setattr(w, "read_public", lambda base_url, fetch: (merge_index(None, []), {}))
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    args = w._parser().parse_args(["--payer", PAYER, "--collector-coldkey", COLLECTOR, "--collector-hotkey", "5Hot",
+                                   "--base-url", BASE, "--max-open", "50", "--archives", str(tmp_path)])
+    result = asyncio.run(w._run(args))
+    assert result.head == head and set(node.asked) == {head}
+    return result, node, recomputed, pauses
+
+
+@pytest.mark.parametrize("empty", [0, 1, w.ARCHIVE_ASKS])
+def test_the_plan_waits_for_the_archive_node_to_have_the_head(monkeypatch, tmp_path, empty):
+    result, node, recomputed, pauses = _run_with_archive(monkeypatch, tmp_path, [None] * empty + [GIVEN])
+    assert (result.code, result.unread, result.alerts) == (w.EXIT_OK, [], [])
+    # At the head the watch read, by the hash the archive node gave for it.
+    assert recomputed == [result.head] and node.times_at == [GIVEN]
+    assert pauses == [w.ARCHIVE_PAUSE_SECONDS] * empty
+
+
+def test_an_archive_node_that_never_has_the_head_leaves_the_plan_unread(monkeypatch, tmp_path):
+    result, node, recomputed, pauses = _run_with_archive(monkeypatch, tmp_path, [None])
+    assert result.code == w.EXIT_UNREAD and result.alerts == []
+    assert result.unread == ["the plan could not be recomputed from the archives: ChainReadError: the node has no hash "
+                             f"for block {result.head}"]
+    assert recomputed == [] and node.times_at == []
+    # The last ask, after the last pause, is the plan's own.
+    assert len(node.asked) == w.ARCHIVE_ASKS + 1 and pauses == [w.ARCHIVE_PAUSE_SECONDS] * w.ARCHIVE_ASKS
+    # More than two blocks' time, and far from the time the plan has.
+    assert 2 * payout_chain.BLOCK_SECONDS < sum(pauses) <= 60 < w.PLAN_TIMEOUT_SECONDS / 5
+
+
+@pytest.mark.parametrize("empty", [0, 1])
+@pytest.mark.parametrize("error, said", [
+    (SubstrateRequestException("Internal error"), "SubstrateRequestException: Internal error"),
+    (SubstrateRequestException("Historical work rate limit exceeded"), "ChainRateLimited: the node refused the read"),
+    (ConnectionError("closed"), "ConnectionError: closed"),
+])
+def test_an_error_of_the_archive_node_is_said_at_once_never_asked_again(monkeypatch, tmp_path, error, said, empty):
+    result, node, recomputed, pauses = _run_with_archive(monkeypatch, tmp_path, [None] * empty + [error, GIVEN])
+    assert result.code == w.EXIT_UNREAD and recomputed == []
+    (unread,) = result.unread
+    assert unread.startswith(f"the plan could not be recomputed from the archives: {said}")
+    assert len(node.asked) == empty + 1 and len(pauses) == empty
+
+
+def test_the_sdk_keeps_no_empty_hash_so_asking_again_asks_the_node(monkeypatch):
+    from async_substrate_interface.async_substrate import AsyncSubstrateInterface
+
+    given, requests, sleep = [None, None, GIVEN], [], asyncio.sleep
+
+    async def wait():
+        substrate = AsyncSubstrateInterface("ws://127.0.0.1:1", _mock=True)
+
+        async def rpc_request(method, params, *args, **kwargs):
+            requests.append((method, params))
+            return {"result": given[len(requests) - 1]}
+
+        substrate.rpc_request = rpc_request
+        chain = plan_check.ArchiveChain(SimpleNamespace(substrate=substrate), netuid=81, collector_coldkey=COLLECTOR,
+                                        collector_hotkey="5Hot", payer=PAYER)
+        await w.archive_reaches(chain, 42)
+        # The hash it gave is kept: the plan's reads are at it.
+        return await chain.block_hash(42)
+
+    monkeypatch.setattr(asyncio, "sleep", lambda seconds, result=None: sleep(0, result))
+    assert asyncio.run(wait()) == GIVEN and requests == [("chain_getBlockHash", [42])] * 3
 
 
 # --- the report: one issue, no repeat, a run that fails while something is wrong ----------------------------------
