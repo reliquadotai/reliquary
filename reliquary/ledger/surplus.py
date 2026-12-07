@@ -36,7 +36,10 @@ collector rail, what it may still owe them comes first:
   before until ``unsettled_days`` have passed since the end of its last
   audited work period with no later archive. Then nothing of it awaits
   audit: it keeps what it is owed in detail, nothing more. An archive that
-  comes later moves its last audited period.
+  comes later moves its last audited period. A retired order is drained by
+  the validator at the cap it held when it was retired, whatever the registry
+  writes since: it is released only once its job's public status also reads
+  drained.
 - what is not kept: a late part of a period that has an archive already,
   and work awaiting audit for longer than ``unsettled_days``. A late part
   comes from an order's record no executor could audit: its period settles
@@ -276,12 +279,14 @@ class Closed:
 
 
 def closed_rails(collector_tasks: Mapping[str, int] | Sequence[str], *, ended: Iterable[str],
-                 settled: Iterable[tuple[str, int]], now: float,
-                 days: float = DEFAULT_UNSETTLED_DAYS) -> dict[str, Closed]:
+                 settled: Iterable[tuple[str, int]], now: float, days: float = DEFAULT_UNSETTLED_DAYS,
+                 undrained: Iterable[str] = ()) -> dict[str, Closed]:
     """Each collector-rail task of ``ended`` (its order ended: retired or its cap set to 0 in the registry, or a
     closing document written for it) -> its ``Closed``. ``settled``: the (task, work period) of every archive
-    settled by ``now``. A task not on the rail is left out, and so is every other task: an order that is still
-    open keeps its periods to come."""
+    settled by ``now``. ``undrained``: tasks whose order was retired and whose job's public status does not
+    read drained (``sources.job_drained``): the validator still drains the job at the cap it held when it was
+    retired, so it is never released, however long ago its last audited period. A task not on the rail is left
+    out, and so is every other task: an order that is still open keeps its periods to come."""
     if isinstance(days, bool) or not math.isfinite(days) or days < 0:
         raise PayoutError(f"the days an ended order is kept are a number >= 0, got {days!r}")
     rails = collector_rails(collector_tasks)
@@ -290,10 +295,12 @@ def closed_rails(collector_tasks: Mapping[str, int] | Sequence[str], *, ended: I
         task = str(task)
         if task in rails and int(work) >= rails[task]:
             audited[task] = max(audited.get(task, int(work)), int(work))
+    draining = {str(task) for task in undrained}
     out = {}
     for task in sorted({str(task) for task in ended} & set(rails)):
         last = audited.get(task, rails[task] - 1)
-        out[task] = Closed(last=last, released=float(now) >= cp.period_end(last) + float(days) * 86_400)
+        out[task] = Closed(last=last, released=task not in draining
+                           and float(now) >= cp.period_end(last) + float(days) * 86_400)
     return out
 
 

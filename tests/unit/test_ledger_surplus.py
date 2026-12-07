@@ -351,14 +351,81 @@ def test_the_registry_view_names_the_orders_that_ended():
         "open": SimpleNamespace(params={**period, "cap": 0.05}, status="active"),
         "drained": SimpleNamespace(params={**period, "cap": 0.0, cp.TAIL_CAP_PARAM: 0.05}, status="active"),
         "zero": SimpleNamespace(params={**period, "cap": 0}, status="active"),
-        "retired": SimpleNamespace(params={**period, "cap": 0.05}, status="retired"),
+        "retired": SimpleNamespace(params={**period, "cap": 0.05}, status="retired", job_id="job-retired"),
+        "retired-zero": SimpleNamespace(params={**period, "cap": 0.0}, status="retired"),
         "no-cap": SimpleNamespace(params=dict(period), status="active"),
         "odd-cap": SimpleNamespace(params={**period, "cap": "0"}, status="active"),
         "flag-cap": SimpleNamespace(params={**period, "cap": False}, status="active"),
         "not-a-period-task": SimpleNamespace(params={"cap": 0.0}, status="active"),
     }
     view = sources.registry_ceilings(entries)
-    assert view.ended_tasks == ("drained", "retired", "zero") and view.retired_tasks == ("retired",)
+    assert view.ended_tasks == ("drained", "retired", "retired-zero", "zero")
+    assert view.retired_tasks == ("retired", "retired-zero")
+    # Every retired task, whatever its cap now, and the job it names: the validator drains that job at the cap
+    # the task held when it was retired.
+    assert view.retired_jobs == {"retired": "job-retired", "retired-zero": None}
+
+
+def test_a_job_reads_drained_only_when_its_public_status_says_so():
+    from reliquary.ledger import sources
+
+    asked = []
+
+    def answer(state):
+        def fetch(url):
+            asked.append(url)
+            if isinstance(state, Exception):
+                raise state
+            return state
+        return fetch
+
+    assert sources.job_drained("https://api.test/", "job a/1", fetch=answer({"state": "drained"})) == (
+        True, "state 'drained'")
+    assert asked == ["https://api.test/corpus/jobs/job%20a%2F1/status"]
+    assert sources.job_drained("https://api.test", "j", fetch=answer({"state": "retired"})) == (
+        False, "state 'retired'")
+    assert sources.job_drained("https://api.test", "j", fetch=answer({})) == (False, "state None")
+    assert sources.job_drained("https://api.test", "j", fetch=answer(None)) == (False, "no status")
+    assert sources.job_drained("https://api.test", "j", fetch=answer(["drained"])) == (False, "no status")
+    drained, why = sources.job_drained("https://api.test", "j", fetch=answer(TimeoutError("slow")))
+    assert not drained and why == "status unreadable: TimeoutError: slow"
+    asked.clear()
+    assert sources.job_drained("https://api.test", None, fetch=answer({"state": "drained"})) == (
+        False, "no job named in the registry")
+    assert asked == []
+
+
+def test_a_retired_order_whose_job_has_not_drained_is_never_released():
+    rails, settled = {PAID: WORK, "order-b": WORK}, [(PAID, WORK), ("order-b", WORK)]
+    long_after = cp.period_end(WORK) + 30 * 86_400
+    closed = sp.closed_rails(rails, ended=[PAID, "order-b"], settled=settled, now=long_after, undrained=[PAID])
+    assert closed == {PAID: sp.Closed(last=WORK, released=False), "order-b": sp.Closed(last=WORK, released=True)}
+    # Drained, it is released once the audit days have passed since its last audited period, not before.
+    assert not sp.closed_rails(rails, ended=[PAID], settled=settled, now=cp.period_end(WORK) + 86_399,
+                               days=1.0)[PAID].released
+
+
+def test_a_period_the_validator_settles_after_a_cap_0_it_has_not_read_yet_is_kept(journal):
+    # The registry caps the order at 0 (not retired) once WORK + 4 is audited. The validator reads the 0 at its
+    # next refresh, minutes later: in between it settles WORK + 5 at the cap it still holds.
+    rails, known = {PAID: WORK}, {"period_ceilings": {PAID: 0.05}, "rates": {PAID: 147.6}}
+    before, capped_at = [(PAID, WORK), (PAID, WORK + 4)], cp.period_end(WORK + 5) + 60
+    closed = sp.closed_rails(rails, ended=[PAID], settled=before, now=capped_at)
+    assert closed == {PAID: sp.Closed(last=WORK + 4, released=False)}
+    # Before its archive, WORK + 5 awaits audit: kept at its period ceiling.
+    waiting, _ = sp.unsettled_by_task(rails, before, now=capped_at, closed=closed, **known)
+    audited, _ = sp.unsettled_by_task(rails, [*before, (PAID, WORK + 5)], now=capped_at, closed=closed, **known)
+    assert waiting[PAID] - audited[PAID] == ob.amount_rao(0.05, 147.6)
+    # Its archive lands ten minutes after the period's end: its pay is owed in detail, and it is the last audited
+    # period, which the order is released a week after, not before.
+    late = _ledger({PAID: {"5A": 0.01}}, work=WORK + 5)
+    after = [*before, (PAID, WORK + 5)]
+    closed = sp.closed_rails(rails, ended=[PAID], settled=after, now=late[0].earned_at)
+    assert closed == {PAID: sp.Closed(last=WORK + 5, released=False)}
+    assert sp.owed_by_task(late, journal, rails, late[0].earned_at) == {PAID: late[0].amount_rao}
+    week = cp.period_end(WORK + 5) + 7 * 86_400
+    assert not sp.closed_rails(rails, ended=[PAID], settled=after, now=week - 1)[PAID].released
+    assert sp.closed_rails(rails, ended=[PAID], settled=after, now=week)[PAID].released
 
 
 def test_a_tasks_three_terms_are_added(journal):
@@ -1100,6 +1167,52 @@ def test_a_closing_document_ends_an_order_the_registry_still_shows_open(monkeypa
                                               unsettled_days=1.0))
         assert held["used"]["ended_orders"] == ended and held["bounds"][PAID].ended is bool(ended)
         assert (PAID in held["unsettled"]) is not bool(ended)
+
+
+def test_a_retired_order_is_released_only_once_its_jobs_public_status_reads_drained(monkeypatch, journal):
+    from reliquary.ledger import cli, sources
+
+    priced = {PAID: [ob.Ceiling(miner_alpha_per_period=147.6, max_price_pool_share_per_token=1e-8)]}
+    read = []
+
+    def status(state):
+        def job_drained(api, job_id):
+            read.append((api, job_id))
+            if isinstance(state, Exception):
+                return False, f"status unreadable: {state}"
+            return state == "drained", f"state {state!r}"
+        return job_drained
+
+    # Retired, its last audited period more than a day before NOW, one audit day: its job still drains, its status
+    # cannot be read, it has drained, or its closing document is written. With seven, the days have not passed:
+    # nothing is read, nothing released.
+    for days, closings, state, released in ((1.0, [], "retired", False), (1.0, [], OSError("down"), False),
+                                            (1.0, [], "drained", True), (1.0, [PAID], "retired", True),
+                                            (7.0, [], "drained", False)):
+        view = sources.RegistryView(ceilings=priced, pay_ceilings={PAID: 0.05}, floored=[], collector_tasks=[PAID],
+                                    collector_from={PAID: WORK}, present=True, period_ceilings={PAID: 0.05},
+                                    retired_tasks=(PAID,), ended_tasks=(PAID,), retired_jobs={PAID: "job-paid"})
+
+        async def ledger(**_):
+            used = {"settled": [(PAID, WORK)], "closings": list(closings)}
+            return SimpleNamespace(anomalies=[], obligations=[]), {PAID: WORK}, view, used
+
+        async def none_paid(*, strict, **_):
+            return 0
+
+        read.clear()
+        monkeypatch.setattr(cli, "_collector_ledger", ledger)
+        monkeypatch.setattr(cli, "_published_transfers", none_paid)
+        monkeypatch.setattr(sources, "job_drained", status(state))
+        held = asyncio.run(cli.surplus_inputs(journal, now=NOW, archives="r2", prices="registry", strict=True,
+                                              unsettled_days=days, api="https://api.test"))
+        ended = held["used"]["ended_orders"][PAID]
+        assert (ended["last_period"], ended["released"]) == (WORK, released), (days, closings, state)
+        # Not released, its work awaiting audit is still kept; a closing document is written after the drain: no
+        # status is read for it.
+        assert (PAID in held["unsettled"]) is not released
+        reads = [] if closings or days == 7.0 else [("https://api.test", "job-paid")]
+        assert read == reads and ("job_status" in ended) is bool(reads)
 
 
 def test_the_ledger_read_names_the_orders_whose_closing_document_is_there(tmp_path, monkeypatch):

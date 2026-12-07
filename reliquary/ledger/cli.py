@@ -1070,7 +1070,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
         if burn_max_rao is not None:
             burn = await burn_rule(journal, now=now, archives=archives, prices=prices,
                                    assume_collector=assume_collector, index=index, max_rao=burn_max_rao,
-                                   weekday=burn_weekday)
+                                   weekday=burn_weekday, api=api)
         # Read last. The time passed since is counted from this reading, on the host's two clocks, which the
         # reading reads itself as it starts.
         watch = await watch_proof.read() if payer_delay > 0 else None
@@ -1112,7 +1112,7 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
 
 
 async def burn_rule(journal, *, now: float, archives: str, prices: str, assume_collector, index: Mapping | None,
-                    max_rao: int, weekday: int | None = 0):
+                    max_rao: int, weekday: int | None = 0, api: str | None = None):
     """The rule a pass moves the collector's surplus to the burn account by (``payout.BurnRule``): what the
     collector-rail tasks keep, read as a surplus burn reads it (``surplus_inputs``). What cannot be read is a reason
     not to know what the collector owes: the pass then moves nothing, and executes no move that stands, and its
@@ -1124,7 +1124,7 @@ async def burn_rule(journal, *, now: float, archives: str, prices: str, assume_c
         raise ValueError("this release pins no burn account (reliquary/payout_burn_account.py)")
     try:
         held = await surplus_inputs(journal, now=now, archives=archives, prices=prices,
-                                    assume_collector=assume_collector, strict=True, index=index)
+                                    assume_collector=assume_collector, strict=True, index=index, api=api)
     except Exception as exc:  # noqa: BLE001 - the payments go on; the move to the burn account waits
         why = f"what the collector-rail tasks keep could not be read: {type(exc).__name__}: {exc}"
         return BurnRule(account=PAYOUT_BURN_COLDKEY, max_rao=max_rao, cannot_know=(why[:500],), weekday=weekday)
@@ -1348,13 +1348,16 @@ def burn_surplus_command(
 
 
 async def surplus_inputs(journal, *, now: float, archives: str, prices: str, assume_collector=(), strict: bool,
-                         index: Mapping | None = None, unsettled_days: float = 7.0, ahead_days: float = 2.0) -> dict:
+                         index: Mapping | None = None, unsettled_days: float = 7.0, ahead_days: float = 2.0,
+                         api: str | None = None) -> dict:
     """What a surplus burn, or a burn transfer of a pass (``pay-auto --burn``), keeps for the collector-rail tasks,
     read before it (read-only): ``{"ledger", "rails", "used", "published", "cannot_know", "unsettled", "bounds",
     "verify_rails", "paid_tasks"}``. ``cannot_know``: why what the collector owes is not known; any one of them
     holds every burn. ``strict``: an index of receipts that cannot be read is a reason not to know, where a dry
     run with no amount to sign goes on without it. ``index``: where, and with what identity, the published index
-    of receipts is read (``_burn_index``); none: the archives' bucket, with the environment's identity."""
+    of receipts is read (``_burn_index``); none: the archives' bucket, with the environment's identity. ``api``:
+    the public order routes, where the status of a retired order's job is read (default ``sources.DEFAULT_API``)."""
+    from reliquary.ledger import sources
     from reliquary.ledger.obligations import PayTerms, utc_day
     from reliquary.ledger.surplus import REGISTRY_NOT_READ, closed_rails, rail_bounds, recent_most, unsettled_by_task
 
@@ -1387,9 +1390,23 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
     # An ended order works no more periods: it keeps none to come, and nothing of it awaits audit once
     # ``unsettled_days`` have passed since its last audited one with no later archive (``surplus.closed_rails``).
     # Ended: the registry retired its task or capped it at 0, or its closing document was written.
-    ended = set(used.get("closings") or ()) | set(() if view is None else view.ended_tasks)
+    closings = set(used.get("closings") or ())
+    ended = closings | set(() if view is None else view.ended_tasks)
     closed = closed_rails(rails, ended=ended, settled=used["settled"], now=now, days=unsettled_days)
-    used["ended_orders"] = {task: {"last_period": c.last, "released": c.released} for task, c in closed.items()}
+    # A retired order is drained by the validator at the cap it held when it was retired, whatever the registry
+    # writes since: it is released only once its job's public status reads drained, and not while that status
+    # cannot be read. It is read once the audit days have passed, the only time it decides anything. A closing
+    # document, when there is one, is written after that drain: nothing more to read. An order capped at 0 and
+    # not retired is paid nothing more once the validator reads the 0, a refresh later.
+    draining = {} if view is None else {task: job for task, job in view.retired_jobs.items()
+                                        if task in closed and closed[task].released and task not in closings}
+    drains = {task: await asyncio.to_thread(sources.job_drained, api or sources.DEFAULT_API, job)
+              for task, job in sorted(draining.items())}
+    closed = closed_rails(rails, ended=ended, settled=used["settled"], now=now, days=unsettled_days,
+                          undrained=[task for task, (drained, _) in drains.items() if not drained])
+    used["ended_orders"] = {task: {"last_period": c.last, "released": c.released,
+                                   **({"job_status": drains[task][1]} if task in drains else {})}
+                            for task, c in closed.items()}
     # Work awaiting audit is kept at the most a period may ever pay: the settler pays it at the cap the task
     # holds when it settles, which a sized cap may raise up to the cap its order asked for.
     ceilings = {} if view is None else view.period_ceilings

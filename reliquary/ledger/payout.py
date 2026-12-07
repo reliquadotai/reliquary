@@ -155,7 +155,7 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Protocol
@@ -3052,15 +3052,38 @@ async def burn_account_state(journal: Journal, chain: PayoutChain, burn: BurnRul
     return state, None
 
 
+def next_pass_due_rao(obligations: Iterable[Obligation], journal: Journal, rails: Mapping[str, int], *,
+                      by: float) -> int:
+    """What the next pass is expected to announce, as known now: every collector-rail obligation due by ``by``
+    (that pass's instant, its lead included) that is in no batch yet, and the journal's due rows that no
+    obligation lists. An obligation held back (no owner found, a rate not frozen, a closing missing) counts too:
+    the next pass tries it again."""
+    obligations = list(obligations)
+    mine = [o for o in obligations if o.task_id in rails and o.work_period >= rails[o.task_id] and o.due_at <= by]
+    rows = journal.rows(o.obligation_id for o in mine)
+    due = 0
+    for obligation in mine:
+        row = rows.get(obligation.obligation_id)
+        if row is None:
+            due += obligation.amount_rao
+        elif row["state"] == DUE:
+            due += max(obligation.amount_rao, int(row["amount_rao"]))
+    listed = {o.obligation_id for o in obligations}
+    return due + sum(int(row["amount_rao"]) for oid, row in journal.due_rows().items() if oid not in listed)
+
+
 async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: PayoutConfig, burn: BurnRule, *,
                              obligations: Sequence[Obligation], rails: Mapping[str, int], now: float, head: int,
-                             floor_rao: int, room=None) -> dict:
+                             floor_rao: int, next_due_by: float, room=None) -> dict:
     """What a pass moves to the burn account now, and what held it back: ``planned_rao`` (0: nothing) and
     ``held`` (why, or None), with what was read. The miners go first: it is computed once the pass's payments
     are reserved, from the stake less everything in flight (those payments included), what the collector-rail
     tasks keep, and the reserve; then bounded by the owner's figure (``burn.max_rao``) and by what the payer's
     signing service has left under its ceilings (``room``: an awaitable that reads it, None when it cannot be
-    asked). A dry run plans it on a copy of its journal in which its planned payments are reserved."""
+    asked) less what the next pass is expected to announce (``next_pass_due_rao``, due by ``next_due_by``). The
+    move's announcement counts in the service's day for a day of blocks: if its execution has not passed its
+    delay when the next pass announces, the next pass's payments still fit beside it. A dry run plans it on a
+    copy of its journal in which its planned payments are reserved."""
     plan: dict = {"account": burn.account, "max_rao": burn.max_rao, "day": burn_day_name(burn.weekday),
                   "planned_rao": 0, "left_rao": 0, "held": None}
 
@@ -3110,8 +3133,12 @@ async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: Payou
     except Exception as exc:  # noqa: BLE001 - the payments are sent: the burn transfer waits for a later pass
         return hold(f"the payer's signing service did not say what its ceilings leave: {exc}")
     plan["signer_room_rao"] = left
+    plan["next_pass_due_rao"] = due_next = next_pass_due_rao(obligations, journal, rails, by=next_due_by)
+    if room is not None and left is None:
+        return hold("the payer's signing service has read no head since it started: what its ceilings leave is "
+                    "not known, nor whether the next pass's payments would still fit under them beside this move")
     wanted = min(facts["surplus_rao"], burn.max_rao)
-    amount = wanted if left is None else min(wanted, int(left))
+    amount = wanted if left is None else min(wanted, max(0, int(left) - due_next))
     if amount < floor_rao:
         return hold(f"{amount} rao is less than the {floor_rao} rao a transfer must be worth")
     plan["planned_rao"] = amount
@@ -3268,6 +3295,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     obligations = list(obligations)
     rails = collector_rails(collector_tasks)
     at = pay_instant(pass_day, terms)
+    # What the next pass announces is due by its instant and its lead: a move to the burn account leaves it room.
+    next_due_by = pay_instant(pass_day + timedelta(days=1), terms) + lead
     receipt: dict = {"schema": PAYOUT_RECEIPT_SCHEMA, "mode": MODE_EXECUTE if execute else MODE_DRY_RUN,
                      "pass_day": pass_day.isoformat(), "pass_at": at, "as_of": float(now), **config.to_dict(),
                      "terms": terms_dict(terms), "announce_lead_seconds": lead, "collector_rails": rails,
@@ -3554,7 +3583,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 except PayoutError as exc:
                     unreserved = f"the planned payments could not be reserved: {exc}"
             receipt["burn"] = (await plan_burn_transfer(preview, chain, config, burn, obligations=obligations,
-                                                        rails=rails, now=now, head=head, floor_rao=floor["alpha_rao"])
+                                                        rails=rails, now=now, head=head, floor_rao=floor["alpha_rao"],
+                                                        next_due_by=next_due_by)
                                if unreserved is None else
                                {"account": burn.account, "max_rao": burn.max_rao, "day": burn_day_name(burn.weekday),
                                 "planned_rao": 0, "left_rao": 0, "held": unreserved})
@@ -3838,7 +3868,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     if burn is not None and receipt["stopped"] is None:
         receipt["burn"] = await plan_burn_transfer(journal, chain, config, burn, obligations=obligations, rails=rails,
                                                    now=now, head=await chain.finalized_block(),
-                                                   floor_rao=floor["alpha_rao"],
+                                                   floor_rao=floor["alpha_rao"], next_due_by=next_due_by,
                                                    room=getattr(signer, "burn_room", None))
         amount = receipt["burn"]["planned_rao"]
         group = [Transfer(coldkey=burn.account, amount_rao=amount, obligation_ids=())] if amount else []
