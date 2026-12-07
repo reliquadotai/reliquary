@@ -304,11 +304,24 @@ def build_corpus_audit_wiring(*, entry, job, records, trust_id: str | None = Non
     miner_states = MinerStates(records, job.job_id, trust_id=trust_id,
                                trust_cap=params.probation_submissions)
 
-    async def is_banned(hotkey: str) -> bool:
-        state = await miner_states.get(hotkey)
-        return effective_state(state, time.time(), params) == "banned"
+    return params, miner_states, ban_check(miner_states, params), drand_beacon, LazyRoundAt()
 
-    return params, miner_states, is_banned, drand_beacon, LazyRoundAt()
+
+# How old the miners document a lease's ban check reads may be. Each lease asks (2026-12-07: one full R2 read
+# each was a quarter of the order control's loop at ~350 leases); a ban this process writes is seen at once.
+BAN_CHECK_MAX_AGE_SECONDS = 5.0
+
+
+def ban_check(miner_states, params, *, clock=time.time):
+    """``is_banned(hotkey)``: whether ``hotkey`` is banned, from a miners document at most
+    BAN_CHECK_MAX_AGE_SECONDS old."""
+    from reliquary.corpus.audit_policy import effective_state
+
+    async def is_banned(hotkey: str) -> bool:
+        state, _ = await miner_states.state_at_most(hotkey, BAN_CHECK_MAX_AGE_SECONDS)
+        return effective_state(state, clock(), params) == "banned"
+
+    return is_banned
 
 
 WINDOW_SETTLED = ("it is settled by RL window, which corpus tasks no longer are (design "
