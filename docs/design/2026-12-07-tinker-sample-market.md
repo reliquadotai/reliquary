@@ -14,7 +14,9 @@ Decided (user, 2026-12-07):
 
 - only `match_floor` is exposed; the lag between the weights a miner holds and the ones requested stays internal;
 - billing as an RL task: matched tokens at the market price, plus the trainer's GPU-hours;
-- LoRA first (several customers share a base model at the miners), Qwen3-8B first.
+- LoRA first (several customers share a base model at the miners), Qwen3-8B first;
+- every training run is public: the miner who samples holds the customer's sampler weights, by construction. The
+  terms say so. No private tier at launch.
 
 ## 2. Flow
 
@@ -98,9 +100,9 @@ the latest one, and staleness costs match (hence pay). This is where the interna
 
 ## 7. Risks and open questions (for the user)
 
-1. **The customer's adapter goes to miners.** Their fine-tune is readable by any contracted miner. Acceptable for
-   open research; a blocker for private fine-tunes. Options: opt-in per run ("public adapter"), a private tier on
-   our GPUs only (fallback path, priced per GPU-hour), or both. **To decide.**
+1. **The customer's adapter goes to miners.** Unavoidable: whoever samples needs the weights. Decided: all runs
+   are public at launch. A private tier, if ever, never uses the market: it samples on our GPUs (the fallback
+   path), priced per GPU-hour.
 2. **Substitution at sample time** (section 3). Proposed: no.
 3. **Base models:** Qwen3-8B first; which next (Qwen3.5-9B is the cookbook 0.8 default model).
 4. **Verifier capacity:** one GPU of prefill per pod; enough for one customer's 8B LoRA run, to be measured.
