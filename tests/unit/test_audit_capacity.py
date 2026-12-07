@@ -81,3 +81,52 @@ def test_model_cards_sum_the_tasks_and_round_once():
     assert model_cards([None, 1.5], max_executors=3) == 2
     assert model_cards([None, None], max_executors=3) is None
     assert model_cards([], max_executors=3) is None
+
+
+from reliquary.corpus.audit_capacity import CapacityBook, TaskFacts  # noqa: E402
+
+
+def _facts(job, model="m@r", *, cap=1, target=None, q=0.5, supply=800.0, validated=0.0, produced=0.0):
+    return TaskFacts(job_id=job, model=model, cap=cap, target_per_minute=target, q=q, supply_tps=supply,
+                     validated_tokens=validated, produced_tokens=produced)
+
+
+def test_book_sums_a_models_tasks_and_publishes_each_tasks_numbers():
+    clock = [0.0]
+    book = CapacityBook(clock=lambda: clock[0])
+    # Two tasks on one 400 tok/s card: each 800 tok/s at q 0.5 → 1 card each (cap 1) → 2 cards.
+    jobs, models = book.assess([_facts("a"), _facts("b")], {"m@r": 400.0}, max_executors=3)
+    assert models == {"m@r": 2}
+    assert jobs["a"]["cards_wanted"] == pytest.approx(1.0) and jobs["a"]["cards_cap"] == 1
+    assert jobs["a"]["validated_tokens_per_minute"] is None
+    clock[0] = 600.0
+    jobs, _ = book.assess([_facts("a", validated=30_000, produced=60_000), _facts("b")], {"m@r": 400.0},
+                          max_executors=3)
+    assert jobs["a"]["validated_tokens_per_minute"] == pytest.approx(3_000)
+    assert jobs["a"]["validation_rate"] == pytest.approx(0.5)
+    assert jobs["a"]["produced_tokens_per_second"] == pytest.approx(100)
+
+
+def test_book_unknown_card_speed_wants_nothing_new():
+    book = CapacityBook(clock=lambda: 0.0)
+    jobs, models = book.assess([_facts("a")], {"m@r": None}, max_executors=3)
+    assert models == {"m@r": None} and jobs["a"]["cards_wanted"] is None
+
+
+def test_book_target_uses_the_measured_validation_rate():
+    clock = [0.0]
+    book = CapacityBook(clock=lambda: clock[0])
+    book.assess([_facts("a", cap=3, target=12_000, supply=1e6)], {"m@r": 400.0}, max_executors=3)
+    clock[0] = 600.0
+    jobs, models = book.assess([_facts("a", cap=3, target=12_000, supply=1e6, validated=60_000,
+                                       produced=240_000)], {"m@r": 400.0}, max_executors=3)
+    # 12,000/min = 200 tok/s validated at v 0.25 → 800 produced at q 0.5 → 400 audited → 1 card.
+    assert jobs["a"]["cards_wanted"] == pytest.approx(1.0) and models == {"m@r": 1}
+    assert jobs["a"]["target_validated_tokens_per_minute"] == 12_000
+
+
+def test_book_forgets_ended_tasks():
+    book = CapacityBook(clock=lambda: 0.0)
+    book.assess([_facts("a"), _facts("b")], {"m@r": 400.0}, max_executors=3)
+    jobs, models = book.assess([_facts("b")], {"m@r": 400.0}, max_executors=3)
+    assert set(jobs) == {"b"} and models == {"m@r": 1}
