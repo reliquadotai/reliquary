@@ -197,8 +197,12 @@ other priced order is priced by auction.
   is global per market: what you hold across your contracts never exceeds it, so you are never contracted twice
   for the same cards. A contract keeps its slots reserved until its task ends (finished, retired or cancelled); an
   order with no slot left to fill gives them back for as long as that lasts.
-- **Cap per coldkey.** A coldkey is given at most 1.5 x the most leases it held at once on the market over the
-  last 7 days (all its hotkeys, all the market's tasks), never under 16 slots: a new coldkey grows as it delivers.
+- **Cap per coldkey.** A slot is one sample in flight (one sequence of your batch). A coldkey is given at most 1.5 x
+  the most leases it held at once on the market over the last 7 days (all its hotkeys, all the market's tasks), never
+  under the market's floor: about half a GPU's batch on a single-turn market (1152 / the model's size in billions,
+  between 16 and 128: 9B 128, 27B 43), 16 elsewhere (episodes, RL). On a single-turn market it is also given half the
+  cap it proved on another single-turn market, scaled by the models' sizes (a cap of 396 on a 9B gives 66 on a 27B).
+  A new coldkey grows as it delivers.
 
 ### Reliability `r` and audit share `q`
 
