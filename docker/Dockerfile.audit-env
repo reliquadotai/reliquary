@@ -1,0 +1,23 @@
+# A relocatable audit environment: standalone CPython 3.12 (/opt/py) and a venv (/opt/av) with the validator image's
+# exact numerical stack (root Dockerfile; tests/unit/test_audit_env_stack.py keeps them equal) and this repo.
+# Unpacked at / on any glibc >= 2.36 image, such as Lium's cached PyTorch image (docker/audit-boot.sh): an audit card
+# then needs no 30 GB image pull. The torch wheels carry their own CUDA libraries.
+#   docker build -f docker/Dockerfile.audit-env -t audit-env . && docker create audit-env -> /out/audit-env.tar.zst
+FROM python:3.12-slim-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends wget ca-certificates git zstd && rm -rf /var/lib/apt/lists/*
+RUN pip install uv==0.8.17
+ENV UV_PYTHON_INSTALL_DIR=/opt/py UV_LINK_MODE=copy
+# GitHub's release download fails now and then: retried.
+RUN for i in 1 2 3 4 5; do uv python install 3.12.11 && break; sleep 10; done && uv venv /opt/av --python 3.12.11 --relocatable
+ENV VIRTUAL_ENV=/opt/av
+RUN uv pip install --python /opt/av/bin/python torch==2.7.0 --index-url https://download.pytorch.org/whl/cu128
+RUN wget -q https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.7cxx11abiTRUE-cp312-cp312-linux_x86_64.whl -P /tmp/ \
+ && wget -q https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.5.2/causal_conv1d-1.5.2+cu12torch2.7cxx11abiTRUE-cp312-cp312-linux_x86_64.whl -P /tmp/ \
+ && uv pip install --python /opt/av/bin/python /tmp/flash_attn-*.whl /tmp/causal_conv1d-*.whl flash-linear-attention==0.5.0 "transformers==5.10.4" \
+ && rm /tmp/*.whl
+COPY . /opt/reliquary-src
+# zstandard: docker/audit-boot.sh unpacks with the env's own Python on images without zstd (only for the next env:
+# the first unpack uses the base image's python3).
+RUN uv pip install --python /opt/av/bin/python /opt/reliquary-src boto3 hf_transfer zstandard \
+ && /opt/av/bin/python -c "import reliquary.validator.corpus_audit_executor, flash_attn, fla, causal_conv1d; print('IMPORT_OK')"
+RUN mkdir /out && tar -C / -cf - opt/py opt/av | zstd -T0 -6 -o /out/audit-env.tar.zst && ls -la /out
