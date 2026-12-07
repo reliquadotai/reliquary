@@ -357,3 +357,21 @@ def test_view_after_end_publishes_distribution_only():
     assert standing.free_slots("hotkey:A", "m", 4) == 4
     assert c.admit("A") == NOT_CONTRACTED
     assert c.post_ask("A", 0.1, 4) == WINDOW_CLOSED
+
+
+def test_capacity_facts_count_produced_and_validated_tokens():
+    """What sizes the task's audit cards (``corpus.audit_capacity``): every token delivered on its leases, ended
+    contracts included, and its filled slots at its mean record."""
+    c, clock, _, book = make_contracts()
+    assert c.capacity_facts() == {"validated_tokens": None, "produced_tokens": 0.0}
+    c.post_ask("A", 0.2, 4)
+    c.post_ask("B", 0.3, 4)
+    close_window(c, clock)
+    lease(c, book, "A")
+    lease(c, book, "B")
+    c.observe_delivery("A", 60.0, offer=share(0.2), tokens=1000)
+    c.observe_delivery("B", 60.0, offer=share(0.3), tokens=500)
+    c.note_progress(3, 10)
+    facts = c.capacity_facts()
+    assert facts["produced_tokens"] == pytest.approx(1500.0)
+    assert facts["validated_tokens"] == pytest.approx(3 * c.mean_tokens)
