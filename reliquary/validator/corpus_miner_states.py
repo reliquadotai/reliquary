@@ -230,6 +230,8 @@ class MinerStates:
                 written = {**document,
                            **{hotkey: state.to_dict() for hotkey, state in updated.items()}}
                 await self._records.write_miners(self._job_id, written, etag)
+                # What this process wrote is the latest: a ban decided here is seen by the next check at once.
+                self._mirror = (written, self._clock())
             except CorpusStoreConflict:
                 continue
             except _TRANSIENT_ERRORS:

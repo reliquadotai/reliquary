@@ -260,3 +260,46 @@ def test_update_many_writes_every_hotkey_in_one_write(r2):
     assert store.write_attempts == 1
     assert out["A"].audited_passed == 2 and out["B"].banned_until == 5.0
     assert asyncio.run(states.get("B")).banned_until == 5.0
+
+
+class _CountingReads:
+    """A ``BucketRecordStore`` that counts ``read_miners`` calls."""
+
+    def __init__(self, inner):
+        self._inner, self.reads = inner, 0
+
+    async def read_miners(self, job_id):
+        self.reads += 1
+        return await self._inner.read_miners(job_id)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_the_ban_check_reads_the_document_at_most_every_few_seconds(r2):
+    """Every lease asks whether its hotkey is banned (2026-12-07: one full R2 read each, a quarter of the order
+    control's loop at ~350 leases). A read at most BAN_CHECK_MAX_AGE_SECONDS old answers, and a ban this process
+    writes is seen at once."""
+    from reliquary.corpus.audit_policy import AuditParams
+    from reliquary.infrastructure.corpus_record_store import BucketRecordStore
+    from reliquary.validator.corpus_miner_states import MinerStates
+    from reliquary.validator.corpus_validator import BAN_CHECK_MAX_AGE_SECONDS, ban_check
+
+    clock = [1000.0]
+    store = _CountingReads(BucketRecordStore())
+    states = MinerStates(store, "job-x", clock=lambda: clock[0])
+    is_banned = ban_check(states, AuditParams(), clock=lambda: clock[0])
+    assert not asyncio.run(is_banned("A")) and not asyncio.run(is_banned("B"))
+    assert store.reads == 1
+    # A ban written here: the next check sees it without waiting for the mirror to age.
+    asyncio.run(states.update("A", lambda m: replace(m, banned_until=clock[0] + 3600)))
+    reads = store.reads
+    assert asyncio.run(is_banned("A"))
+    assert store.reads == reads
+    # Written by another process: seen once the mirror is older than the bound.
+    other = MinerStates(BucketRecordStore(), "job-x")
+    asyncio.run(other.update("B", lambda m: replace(m, banned_until=clock[0] + 3600)))
+    assert not asyncio.run(is_banned("B"))
+    clock[0] += BAN_CHECK_MAX_AGE_SECONDS + 0.1
+    assert asyncio.run(is_banned("B"))
+    assert BAN_CHECK_MAX_AGE_SECONDS <= 5
