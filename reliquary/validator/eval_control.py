@@ -234,6 +234,41 @@ def order_audit_executors(declared: dict | None) -> int:
     return int(value) if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else 1
 
 
+def order_target_tokens_per_minute(declared: dict | None) -> float | None:
+    """An order's target in validated tokens per minute (``target_validated_tokens_per_minute`` in its record, set
+    from the delay it was quoted), None without a positive number."""
+    value = (declared or {}).get("target_validated_tokens_per_minute")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
+def task_capacity_facts(job_id: str, w) -> "TaskFacts | None":
+    """A served order's numbers for its audit cards (``corpus.audit_capacity``): its contracts' supply and
+    produced and validated tokens, the auditor's measured audit share, its cap and target. None for an order
+    without contracts (merit-order or base orders keep the backlog's sizing)."""
+    from reliquary.corpus.audit_capacity import TaskFacts
+
+    auction, job = getattr(w, "auction", None), getattr(w, "job", None)
+    if job is None or not hasattr(auction, "capacity_facts") or not hasattr(auction, "pace_facts"):
+        return None
+    pace, facts = auction.pace_facts(), auction.capacity_facts()
+    auditor = getattr(w, "auditor", None)
+    q = auditor.audit_share() if auditor is not None else pace["q"]
+    return TaskFacts(job_id=job_id, model=f"{job.checkpoint_repo}@{job.checkpoint_revision}",
+                     cap=int(getattr(w, "audit_executors", 1)),
+                     target_per_minute=getattr(w, "target_tokens_per_minute", None), q=float(q),
+                     supply_tps=pace.get("supply"), validated_tokens=facts["validated_tokens"],
+                     produced_tokens=facts["produced_tokens"])
+
+
+def combined_executor_target(backlog: int | None, capacity: int | None) -> int | None:
+    """A model's executors wanted: what its audit backlog needs and what its tasks' capacity needs, the larger;
+    None only when neither is known (the fleet keeps what it has)."""
+    known = [n for n in (backlog, capacity) if n is not None]
+    return max(known) if known else None
+
+
 def executors_for_backlog(backlog: float, items_per_second: float | None, *, drain_seconds: float,
                           max_executors: int) -> int | None:
     """Executors that audit ``backlog`` items within ``drain_seconds`` at the measured rate of one: 0 with
@@ -2933,6 +2968,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
         await warm_drand_chain(None)
         w = SimpleNamespace(entry=entry, cap=cap, job=job, tokenizer=tokenizer,
                             audit_executors=order_audit_executors(declared),
+                            target_tokens_per_minute=order_target_tokens_per_minute(declared),
                             vocab_size=vocab_size, proof=proof, renderer=renderer,
                             prompt_job_for=prompt_job_for, seen_index=seen_index,
                             is_banned=is_banned, suspect_until=_suspect_reader(miner_states, params),
@@ -3197,6 +3233,9 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
     drain_seconds = order_audit_drain_seconds()
     max_executors = order_max_audit_executors()
     sizing = ExecutorSizing(clock=clock)
+    from reliquary.corpus.audit_capacity import CapacityBook
+
+    capacity = CapacityBook(clock=clock)
     sandbox_models: dict[str, tuple[str, str]] = {}   # signed episode job -> its model, while it may forecast
 
     async def control_status() -> dict:
@@ -3216,7 +3255,8 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                 continue
             model = (w.job.checkpoint_repo, w.job.checkpoint_revision)
             backlog.setdefault(model, 0.0)
-            allowed[model] = max(allowed.get(model, 1), getattr(w, "audit_executors", 1))
+            # A model's tasks add up: each may keep the cards it chose (`audit_executors`), within the control's cap.
+            allowed[model] = allowed.get(model, 0) + getattr(w, "audit_executors", 1)
         for job_id in list(served):
             try:
                 status = await job_set.status(job_id)
@@ -3268,15 +3308,28 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                     backlog[model] = None
                 else:
                     backlog[model] += expected
+        # Each task's cards from what its miners produce (and its target), a model's the sum (`audit_capacity`).
+        facts = [f for f in (task_capacity_facts(job_id, w) for job_id, w in list(served.items())
+                             if job_id not in dispatcher.reuse_only_jobs) if f is not None]
+        card_tps = {}
+        for model in backlog:
+            measured = dispatcher.tokens_per_second(model)
+            card_tps[f"{model[0]}@{model[1]}"] = None if measured is None else measured[0]
+        task_capacity, model_capacity = capacity.assess(facts, card_tps, max_executors=max_executors)
+        for job_id, numbers in task_capacity.items():
+            document["jobs"].setdefault(
+                job_id, {"needs_attention": False, "parked_batches": 0, "reasons": []})["capacity"] = numbers
         for model, expected in backlog.items():
             key = f"{model[0]}@{model[1]}"
             live, idle = dispatcher.executor_ids(model)
             rate = dispatcher.items_per_second(model)
             tokens = dispatcher.tokens_per_second(model)
             # Unknown backlog (a job seeding, a status unreadable): what is wanted stays as it was.
+            cap = min(max_executors, allowed.get(model, 1))
             target = None if expected is None else executors_for_backlog(
-                expected, rate, drain_seconds=drain_seconds,
-                max_executors=min(max_executors, allowed.get(model, 1)))
+                expected, rate, drain_seconds=drain_seconds, max_executors=cap)
+            by_tasks = model_capacity.get(key)
+            target = combined_executor_target(target, None if by_tasks is None else min(cap, by_tasks))
             wanted = sizing.update(key, target)
             entry = document["models"].setdefault(key, {"executors_needed": 0, "live_executors": len(live)})
             entry["reusable_draw_auditor"] = dispatcher.reusable_auditor(model, AUDIT_PROTOCOL_V3)
@@ -3287,7 +3340,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
             released.extend(releasing)
             entry.update({"executors_allowed": min(max_executors, allowed.get(model, 1)),
                           "expected_audits": None if expected is None else round(expected),
-                          "items_per_second": rate, "executors_wanted": wanted,
+                          "items_per_second": rate, "executors_wanted": wanted, "capacity_cards": by_tasks,
                           "audit_tokens_per_second": None if tokens is None else tokens[0],
                           "audit_prompt_tokens_per_second": None if tokens is None else tokens[1],
                           "executors": live, "idle_executors": idle, "releasing": releasing})

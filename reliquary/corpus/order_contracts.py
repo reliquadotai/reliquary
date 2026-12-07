@@ -1351,6 +1351,15 @@ class OrderContracts:
             return {"q": q, "remaining_tokens": remaining, "supply": slots * self._slot_rate(),
                     "lag_seconds": statistics.median(recent) if recent else None}
 
+    def capacity_facts(self) -> dict:
+        """What sizes this task's audit cards (``corpus.audit_capacity``): the tokens delivered on its leases (every
+        contract, ended ones included) and its filled slots at its mean record (None before any progress)."""
+        with self._lock:
+            produced = sum(c.delivered_tokens for c in self._contracts)
+            progress = self._progress
+        return {"validated_tokens": None if progress is None else progress[0] * self._mean_tokens,
+                "produced_tokens": float(produced)}
+
     def progress_tokens(self) -> float | None:
         """The order's slots left (``note_progress``) x its mean record, None before any progress."""
         with self._lock:
