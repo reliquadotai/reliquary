@@ -69,6 +69,8 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "pytest-timeout>=2.3",
     "pytest-xdist>=3.5",
+    # tests/unit/test_audit_boot.py builds the audit env's tar.zst fixtures
+    "zstandard>=0.22",
 ]
 wandb = [
     "wandb>=0.16",
