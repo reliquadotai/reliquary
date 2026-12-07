@@ -115,6 +115,11 @@ class Registry:
                                 " AND json_extract(body, '$.public') = 1 AND json_extract(body, '$.listed') = 1")
         return sorted((Record(**json.loads(r[0])) for r in rows), key=lambda r: r.published_at or 0, reverse=True)
 
+    def qualified(self) -> list[Record]:
+        """Every qualified version, public or not, by id: what an order may name (the registry snapshot)."""
+        rows = self._db.execute("SELECT body FROM customer_envs WHERE status = 'qualified' ORDER BY env_id")
+        return [Record(**json.loads(r[0])) for r in rows]
+
     def publish(self, env_id: str, *, account: str, public: bool | None, listed: bool | None) -> Record:
         """The owner's change of visibility, or ValueError: public needs a qualified version with a license and
         is final; listed needs public."""
