@@ -2453,6 +2453,7 @@ def rl_supervise(
     """Run one async RL controller per training task of the registry and keep the front's map file current."""
     import time
 
+    from reliquary.customer_env import registry_watch
     from reliquary.rl_orders.pod_delivery import PodDeliveries
     from reliquary.validator import rl_supervisor as sup
 
@@ -2471,10 +2472,13 @@ def rl_supervise(
     except sup.StateLocked as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+    watch = registry_watch.from_environment(state_dir, network)
+    child_env = {**os.environ, **(watch.child_env() if watch is not None else {})}
     supervisor = sup.Supervisor(
-        sup.read_registry_entries, sup.subprocess_spawn(command, state_dir, dict(os.environ)), ports=port_range,
+        sup.read_registry_entries, sup.subprocess_spawn(command, state_dir, child_env), ports=port_range,
         map_path=map_path, final_of=sup.admin_final, default_task=os.getenv(sup.DEFAULT_TASK_ENV),
-        order_path=state_dir / "task-order.json", has_spend=sup.has_spend, deliveries=PodDeliveries())
+        order_path=state_dir / "task-order.json", has_spend=sup.has_spend, deliveries=PodDeliveries(),
+        registry_watch=watch)
     try:
         while True:
             supervisor.tick()

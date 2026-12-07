@@ -93,9 +93,10 @@ def _qualified(registry, bucket, account, name, body, *, uses, aliases=(), froze
     return str(env)
 
 
-def _native_lines(env, rows):
-    line = {"schema": snap.NATIVE_REFERENCE_SCHEMA, "format": "native", "ref": "subnet-env", "key": env, "env": env,
-            "rows": rows}
+def _native_lines(e):
+    line = {"schema": snap.NATIVE_REFERENCE_SCHEMA, "format": "native", "ref": "subnet-env", "key": e["name"],
+            "env": e["name"], "kind": e["kind"], "lengths": e["lengths"], "orders": e["orders"],
+            "bridged": e["bridged"], "rows": [{k: r[k] for k in snap.ROW_IDENTITY if k in r} for r in e["rows"]]}
     return json.dumps(line, sort_keys=True, separators=(",", ":")).encode() + b"\n"
 
 
@@ -126,9 +127,8 @@ def test_the_shadow_read_finds_where_the_snapshot_and_the_code_disagree(tmp_path
     registry, bucket = Registry(str(tmp_path / "envs.sqlite")), Bucket()
     served = [e for e in catalog["environments"] if set(e["live_uses"]) & {"rl", "batch"}]
     for e in served:
-        rows = [{k: r[k] for k in snap.ROW_IDENTITY if k in r} for r in e["rows"]]
         uses = [u for u in ("rl", "batch") if u in e["live_uses"]]
-        _qualified(registry, bucket, "reliquary", e["name"].replace("_", "-"), _native_lines(e["name"], rows),
+        _qualified(registry, bucket, "reliquary", e["name"].replace("_", "-"), _native_lines(e),
                    uses=uses, aliases=[{"type": "env", "alias": e["name"]}])
     asyncio.run(snap.publish(registry, bucket, activate_at_block=1, signer_ss58=KEY.ss58_address, signer=signer()))
     report = asyncio.run(snap.shadow_check(bucket, KEY.ss58_address, catalog=catalog))

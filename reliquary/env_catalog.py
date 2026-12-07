@@ -25,6 +25,8 @@ This module imports nothing from the package: every other layer may read it.
 
 from __future__ import annotations
 
+import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -236,7 +238,54 @@ _ENTRIES = (
          Rows("eval", ANY_SPLIT, what="eval only"), bridged=True),
 )
 
-CATALOG: Mapping[str, CatalogEnv] = MappingProxyType({e.name: e for e in _ENTRIES})
+CODE_CATALOG: Mapping[str, CatalogEnv] = MappingProxyType({e.name: e for e in _ENTRIES})
+
+# The served catalog file (``customer_env.snapshot.served_catalog``, written by the RL supervisor from the signed
+# registry snapshot in force). Unset: the catalog is the code's.
+CATALOG_FILE_ENV = "RELIQUARY_ENV_CATALOG_FILE"
+
+
+def _serves_training(env: CatalogEnv) -> bool:
+    return bool({r.use for r in env.rows if r.live} & {"rl", "batch"})
+
+
+def from_document(document: Mapping[str, Any], code: Mapping[str, CatalogEnv] = CODE_CATALOG) -> dict[str, CatalogEnv]:
+    """The catalog a served document gives: its envs as it lists them, the code's prose (descriptions, what a
+    range is for, a ``shared`` ruling) kept by name, and the code's envs that serve no RL or batch rows (eval
+    only: their sets are sealed cards) kept as they are. ValueError when the document is not a catalog, misses an
+    env the code serves RL or batch rows of, or breaks ``check_catalog``."""
+    if not isinstance(document, Mapping) or document.get("schema") != CATALOG_SCHEMA:
+        raise ValueError("not an environment catalog")
+    served: dict[str, CatalogEnv] = {}
+    for e in document["environments"]:
+        mine = code.get(e["name"])
+        what = {(r.use, r.split, r.start, r.end): r.what for r in mine.rows} if mine else {}
+        rows = tuple(Rows(use=r["use"], split=r["split"], start=int(r["start"]),
+                          count=None if r.get("end") is None else int(r["end"]) - int(r["start"]),
+                          what=what.get((r["use"], r["split"], int(r["start"]), r.get("end")), ""),
+                          live=bool(r.get("live", True)), eval_set=r.get("eval_set"))
+                     for r in e["rows"])
+        served[e["name"]] = CatalogEnv(
+            name=e["name"], kind=e["kind"], description=mine.description if mine else "", rows=rows,
+            lengths=MappingProxyType({str(k): int(v) for k, v in (e.get("lengths") or {}).items()}),
+            shared=mine.shared if mine else None, orders=bool(e.get("orders")), bridged=bool(e.get("bridged")))
+    missing = sorted(n for n, env in code.items() if n not in served and _serves_training(env))
+    if missing:
+        raise ValueError(f"the served catalog has no version of {', '.join(missing)}")
+    out = {**{n: env for n, env in code.items() if n not in served}, **served}
+    check_catalog(out)
+    return out
+
+
+def _load() -> Mapping[str, CatalogEnv]:
+    path = os.environ.get(CATALOG_FILE_ENV)
+    if not path:
+        return CODE_CATALOG
+    try:
+        document = json.loads(open(path, encoding="utf-8").read())
+        return MappingProxyType(from_document(document))
+    except (OSError, ValueError, KeyError, TypeError) as exc:   # fail closed: never serve the code's by mistake
+        raise RuntimeError(f"{CATALOG_FILE_ENV}={path}: {exc}") from exc
 
 # Registry environments left out on purpose: legacy profiles' environments, which keep the rules they ran under.
 LEGACY_ENVIRONMENTS = frozenset({
@@ -250,10 +299,10 @@ def _intervals(rows: tuple[Rows, ...], length: int | None) -> list[tuple[int, fl
     return sorted(r.bounds(length) for r in rows)
 
 
-def check_catalog(catalog: Mapping[str, CatalogEnv] = CATALOG) -> None:
+def check_catalog(catalog: Mapping[str, CatalogEnv] | None = None) -> None:
     """ValueError unless, in every split, eval rows overlap nothing and RL rows overlap batch rows only under a
     ``shared`` ruling; a bounded range must fit the split's pinned length."""
-    for env in catalog.values():
+    for env in (CATALOG if catalog is None else catalog).values():
         splits = {r.split for r in env.rows}
         for split in splits:
             mine = [r for r in env.rows if r.split in (split, ANY_SPLIT)]
@@ -359,8 +408,10 @@ def refuse_rl_rows(name: str, split: str, intervals: list[tuple[int, int]], *, w
             raise ValueError(f"{name!r} split {split!r}: rows [{start}, {end}) are not RL rows")
 
 
-def catalog_document() -> dict:
-    """The catalog as the platform reads it: one entry per environment, its flags and its ranges."""
+def catalog_document(catalog: Mapping[str, CatalogEnv] | None = None) -> dict:
+    """The catalog as the platform reads it: one entry per environment, its flags and its ranges (``CATALOG``, the
+    served one, unless ``catalog`` is given)."""
+    catalog = CATALOG if catalog is None else catalog
     return {
         "schema": CATALOG_SCHEMA,
         "environments": [
@@ -376,13 +427,14 @@ def catalog_document() -> dict:
                     for r in env.rows
                 ],
             }
-            for env in sorted(CATALOG.values(), key=lambda e: e.name)
+            for env in sorted(catalog.values(), key=lambda e: e.name)
         ],
     }
 
 
-check_catalog()
+check_catalog(CODE_CATALOG)
+CATALOG: Mapping[str, CatalogEnv] = _load()
 
-__all__ = ["ANY_SPLIT", "CATALOG", "CATALOG_SCHEMA", "LEGACY_ENVIRONMENTS", "USES", "CatalogEnv", "Rows",
+__all__ = ["ANY_SPLIT", "CATALOG", "CATALOG_FILE_ENV", "CATALOG_SCHEMA", "CODE_CATALOG", "from_document", "LEGACY_ENVIRONMENTS", "USES", "CatalogEnv", "Rows",
            "catalog_document", "check_catalog", "entry", "inside", "package_name", "refuse_batch_rows",
            "refuse_order_rows", "refuse_rl_rows", "uses_split"]

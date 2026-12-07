@@ -10,8 +10,9 @@ verified.
     reliquary/registry-snapshots/<number, 8 digits>.json   create-only, one per number
     reliquary/registry-snapshots/head.json                 the latest, overwritten
 
-While the catalog still lives in code (``env_catalog``), a validator reads the snapshot in shadow: ``divergences``
-lists where the two disagree, and nothing is served from the snapshot yet.
+The RL supervisor reads it (``customer_env.registry_watch``): in shadow, ``divergences`` lists where it disagrees
+with the catalog in code; serving, ``served_catalog`` of the snapshot in force (``active_at``) is the file the
+controllers load as their catalog (``env_catalog.CATALOG_FILE_ENV``).
 """
 from __future__ import annotations
 
@@ -119,42 +120,92 @@ def active(snapshots: Iterable[Mapping[str, Any]], block: int) -> Mapping[str, A
     return max(due, key=lambda s: s["number"]) if due else None
 
 
+ENTRY_FIELDS = ("kind", "lengths", "orders", "bridged")
+
+
+def _native_env(version: Mapping[str, Any]) -> str | None:
+    """The catalog env a native version stands for (its env alias), or None."""
+    if version.get("account") != NATIVE_ACCOUNT:
+        return None
+    return next((a["alias"] for a in version.get("aliases") or () if a["type"] == "env"), None)
+
+
+def _reference(version: Mapping[str, Any], env: str, data: bytes | None) -> tuple[dict | None, str | None]:
+    """The version's subnet-env reference line for ``env`` from its ``tasks.jsonl``, or why there is none."""
+    if data is None:
+        return None, "tasks.jsonl is not in the bucket"
+    if hashlib.sha256(data).hexdigest() != version["env_id"].rsplit("@", 1)[-1]:
+        return None, "tasks.jsonl does not hash to the version"
+    lines = [json.loads(line) for line in data.splitlines() if line.strip()]
+    refs = [line for line in lines if line.get("schema") == NATIVE_REFERENCE_SCHEMA
+            and line.get("ref") == "subnet-env" and line.get("env") == env]
+    if len(refs) != 1:
+        return None, f"it holds {len(refs)} subnet-env references of {env!r}"
+    return refs[0], None
+
+
+def _code_entry(env: Mapping[str, Any]) -> dict:
+    return {"kind": env.get("kind"), "lengths": dict(env.get("lengths") or {}), "orders": bool(env.get("orders")),
+            "bridged": bool(env.get("bridged")),
+            "rows": [{k: r[k] for k in ROW_IDENTITY if k in r} for r in env["rows"]]}
+
+
 def divergences(body: Mapping[str, Any], *, catalog: Mapping[str, Any],
                 read_tasks: Callable[[str], bytes | None]) -> list[str]:
     """Where the snapshot's native versions disagree with the catalog in code (``env_catalog.catalog_document()``):
-    an env with live RL or batch rows and no version, a version of an env the code does not know, or other rows.
-    ``read_tasks(env_id)`` gives a version's frozen ``tasks.jsonl``. Empty: they agree."""
+    an env with live RL or batch rows and no version, a version of an env the code does not know, other rows, or
+    another kind, pinned lengths, order or bridge flag. ``read_tasks(env_id)`` gives a version's frozen
+    ``tasks.jsonl``. Empty: they agree."""
     out: list[str] = []
     code = {e["name"]: e for e in catalog["environments"]}
     wanted = {name for name, e in code.items() if set(e.get("live_uses") or ()) & {"rl", "batch"}}
     seen: set[str] = set()
     for version in body["versions"]:
-        envs = [a["alias"] for a in version.get("aliases") or () if a["type"] == "env"]
-        if version["account"] != NATIVE_ACCOUNT or not envs:
+        env = _native_env(version)
+        if env is None:
             continue
-        env = envs[0]
         seen.add(env)
         if env not in code:
             out.append(f"{version['env_id']}: the code has no env {env!r}")
             continue
-        data = read_tasks(version["env_id"])
-        if data is None:
-            out.append(f"{version['env_id']}: tasks.jsonl is not in the bucket")
+        ref, why = _reference(version, env, read_tasks(version["env_id"]))
+        if ref is None:
+            out.append(f"{version['env_id']}: {why}")
             continue
-        if hashlib.sha256(data).hexdigest() != version["env_id"].rsplit("@", 1)[-1]:
-            out.append(f"{version['env_id']}: tasks.jsonl does not hash to the version")
-            continue
-        lines = [json.loads(line) for line in data.splitlines() if line.strip()]
-        rows = [line.get("rows") for line in lines if line.get("schema") == NATIVE_REFERENCE_SCHEMA
-                and line.get("ref") == "subnet-env" and line.get("env") == env]
-        mine = [{k: r[k] for k in ROW_IDENTITY if k in r} for r in code[env]["rows"]]
-        if rows != [mine]:
+        mine = _code_entry(code[env])
+        if ref.get("rows") != mine["rows"]:
             out.append(f"{version['env_id']}: its rows of {env!r} are not the code's")
+        for name in ENTRY_FIELDS:
+            theirs = ref.get(name) if name in ("kind", "lengths") else bool(ref.get(name))
+            if name == "lengths":
+                theirs = dict(theirs or {})
+            if theirs != mine[name]:
+                out.append(f"{version['env_id']}: {name} {theirs!r} where the code has {mine[name]!r}")
         uses = [u for u in USES if u in set(code[env].get("live_uses") or ()) & {"rl", "batch"}]
         if version["uses"] != uses:
             out.append(f"{version['env_id']}: uses {version['uses']} where the code serves {uses}")
     out += [f"{env}: serves RL or batch rows in code and has no version" for env in sorted(wanted - seen)]
     return out
+
+
+def served_catalog(body: Mapping[str, Any], *, read_tasks: Callable[[str], bytes | None]) -> dict:
+    """The catalog document (``env_catalog.CATALOG_SCHEMA``) of the snapshot's native versions: one entry per env a
+    version stands for, from its reference line. ``env_catalog`` serves it when ``RELIQUARY_ENV_CATALOG_FILE``
+    names it. SnapshotInvalid when a version cannot be read: a partial catalog is never served."""
+    environments = []
+    for version in body["versions"]:
+        env = _native_env(version)
+        if env is None:
+            continue
+        ref, why = _reference(version, env, read_tasks(version["env_id"]))
+        if ref is None:
+            raise SnapshotInvalid(f"{version['env_id']}: {why}")
+        environments.append({
+            "name": env, "version": version["env_id"], "kind": ref["kind"], "lengths": dict(ref.get("lengths") or {}),
+            "orders": bool(ref.get("orders")), "bridged": bool(ref.get("bridged")),
+            "rows": [{k: r[k] for k in ROW_IDENTITY if k in r} for r in ref["rows"]]})
+    return {"schema": "reliquary/env-catalog/v1", "snapshot": body["number"],
+            "environments": sorted(environments, key=lambda e: e["name"])}
 
 
 async def publish(registry, store, *, activate_at_block: int, signer_ss58: str, wallet=None,
@@ -187,25 +238,49 @@ async def publish(registry, store, *, activate_at_block: int, signer_ss58: str, 
             "sha256": hashlib.sha256(published).hexdigest()}
 
 
-async def shadow_check(store, signer_ss58: str, *, catalog: Mapping[str, Any] | None = None) -> dict:
-    """The validator's shadow read: the head snapshot verified, and its divergences from the catalog in code."""
+async def active_at(store, signer_ss58: str, block: int) -> dict | None:
+    """The verified snapshot in force at ``block``: the head, or the one before it while the head's block has not
+    come (each one checked against the ``previous_sha256`` the next names). None: none is in force yet."""
+    head = await store.get_bytes(HEAD_KEY)
+    if head is None:
+        return None
+    body = verify(head, signer_ss58)
+    while body["activate_at_block"] > block:
+        if body["number"] == 1 or body.get("previous_sha256") is None:
+            return None
+        data = await store.get_bytes(snapshot_key(body["number"] - 1))
+        if data is None or hashlib.sha256(data).hexdigest() != body["previous_sha256"]:
+            raise SnapshotInvalid(f"snapshot {body['number'] - 1} is missing or not the one {body['number']} follows")
+        body = verify(data, signer_ss58)
+    return body
+
+
+async def read_versions(store, body: Mapping[str, Any]) -> Callable[[str], bytes | None]:
+    """``read_tasks`` for ``body``: the native versions' ``tasks.jsonl``, read once from ``store``."""
     from reliquary.customer_env import parse_env_id
     from reliquary.customer_env.registry import subnet_key
 
-    if catalog is None:
-        from reliquary.env_catalog import catalog_document
+    tasks = {}
+    for version in body["versions"]:
+        if _native_env(version) is not None:
+            tasks[version["env_id"]] = await store.get_bytes(subnet_key(parse_env_id(version["env_id"]), "tasks.jsonl"))
+    return tasks.get
 
-        catalog = catalog_document()
+
+async def shadow_check(store, signer_ss58: str, *, catalog: Mapping[str, Any] | None = None) -> dict:
+    """The validator's shadow read: the head snapshot verified, and its divergences from the catalog in code (the
+    code's entries, also while the catalog is served from a snapshot)."""
+    if catalog is None:
+        from reliquary.env_catalog import CODE_CATALOG, catalog_document
+
+        catalog = catalog_document(CODE_CATALOG)
     head = await store.get_bytes(HEAD_KEY)
     if head is None:
         return {"snapshot": None, "divergences": ["no snapshot is published"]}
     body = verify(head, signer_ss58)
-    tasks = {}
-    for version in body["versions"]:
-        if version["account"] == NATIVE_ACCOUNT and any(a["type"] == "env" for a in version.get("aliases") or ()):
-            tasks[version["env_id"]] = await store.get_bytes(subnet_key(parse_env_id(version["env_id"]), "tasks.jsonl"))
+    read_tasks = await read_versions(store, body)
     return {"snapshot": body["number"], "activate_at_block": body["activate_at_block"],
-            "versions": len(body["versions"]), "divergences": divergences(body, catalog=catalog, read_tasks=tasks.get)}
+            "versions": len(body["versions"]), "divergences": divergences(body, catalog=catalog, read_tasks=read_tasks)}
 
 
 def main(argv: list[str] | None = None) -> int:  # pragma: no cover - operator command

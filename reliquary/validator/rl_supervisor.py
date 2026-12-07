@@ -7,7 +7,10 @@ A retired task keeps its controller until its bill is final (its last period set
 
 The default task (bare paths) is ``RELIQUARY_RL_DEFAULT_TASK`` when kept, else the one already chosen while it is
 kept (running or restarting: the front answers 503 meanwhile), else the first task seen (``order_path`` keeps that
-order across supervisor restarts)."""
+order across supervisor restarts).
+
+``registry_watch`` (``customer_env.registry_watch``): checks the registry snapshot against the code each tick it is
+due; serving from it, no controller starts before its catalog is written, and all restart when it changes."""
 from __future__ import annotations
 
 import json
@@ -49,7 +52,8 @@ class Supervisor:
                  ports: range, map_path: Path, clock: Callable[[], float] = time.time,
                  final_of: Callable[[Any], bool], default_task: str | None = None,
                  order_path: Path | None = None, has_spend: Callable[[Any], bool] | None = None,
-                 deliveries: Any = None) -> None:
+                 deliveries: Any = None, registry_watch: Any = None) -> None:
+        self._registry_watch = registry_watch
         self._registry_reader = registry_reader
         self._spawn = spawn
         self._ports = ports
@@ -87,8 +91,10 @@ class Supervisor:
             logger.warning("rl supervisor: registry unreadable (%r); keeping what runs", exc)
             entries = None
         steps = [lambda: self._reap_stopping(now), lambda: self._revive_dead(now)]
+        if self._registry_watch is not None:
+            steps.insert(0, lambda: self._watch_registry(now))
         if entries is not None:
-            steps = [steps[0], lambda: self._stop_finished(entries, now), steps[1],
+            steps = [*steps[:-1], lambda: self._stop_finished(entries, now), steps[-1],
                      lambda: self._start_missing(entries, now), lambda: self._read_models(entries),
                      lambda: self._note_order(entries), lambda: self._alert_unbilled(entries, now),
                      lambda: self._deliver_finished(entries)]
@@ -97,6 +103,15 @@ class Supervisor:
                 step()
             except Exception:                  # one failed step must not take the controllers down with us
                 logger.exception("rl supervisor: a tick step failed; continuing")
+
+    def _watch_registry(self, now: float) -> None:
+        if not self._registry_watch.tick():
+            return
+        for task_id, run in list(self._running.items()):
+            logger.info("rl supervisor: restarting %s on the new registry snapshot", task_id)
+            run.proc.terminate()
+            del self._running[task_id]
+            self._stopping[task_id] = (run, now + KILL_AFTER_S)
 
     def _reap_stopping(self, now: float) -> None:
         for task_id, (run, kill_at) in list(self._stopping.items()):
@@ -150,6 +165,9 @@ class Supervisor:
             del self._running[task_id]
 
     def _start_missing(self, entries: Mapping[str, Any], now: float) -> None:
+        if self._registry_watch is not None and not self._registry_watch.ready:
+            logger.warning("rl supervisor: no registry catalog served yet; no controller starts")
+            return
         for task_id, entry in sorted(entries.items()):
             if (entry.status not in ("active", "retired") or TRAINING_PARAM not in entry.params
                     or requires_owned_training_runtime(entry.params[TRAINING_PARAM])
