@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -113,11 +114,42 @@ def test_a_missing_triton_cache_is_not_fatal(card):
     assert (tmp / "exec.args").read_text().splitlines()[0].split() == EXECUTOR_ARGS
 
 
-def test_a_failed_weights_download_stops_the_boot(card):
+def test_a_failed_weights_prefetch_leaves_the_weights_to_the_executor(card):
+    # The executor fetches what is missing, under its own slow-download and disk guards.
     tmp, environ = card
     _exe(tmp / "bin" / "hf", '#!/bin/bash\ncase "$2" in Qwen/*) exit 1;; esac\n' + HF_STUB.split("\n", 1)[1])
     done = _boot(environ)
-    assert done.returncode != 0 and not (tmp / "exec.args").exists()
+    assert done.returncode == 0, done.stderr
+    assert (tmp / "exec.args").read_text().splitlines()[0].split() == EXECUTOR_ARGS
+
+
+def test_the_executor_starts_before_the_weights_are_down(card):
+    tmp, environ = card
+    _exe(tmp / "bin" / "hf", '#!/bin/bash\ncase "$2" in Qwen/*) sleep 3;; esac\n' + HF_STUB.split("\n", 1)[1])
+    done = _boot(environ)
+    assert done.returncode == 0, done.stderr
+    exec_time = (tmp / "exec.args").stat().st_mtime
+    assert f"end {MODEL}" not in (tmp / "hf.log").read_text()
+    for _ in range(100):  # the prefetch goes on under the executor
+        if f"end {MODEL}" in (tmp / "hf.log").read_text():
+            break
+        time.sleep(0.1)
+    assert f"end {MODEL}" in (tmp / "hf.log").read_text() and exec_time < (tmp / "hf.log").stat().st_mtime
+
+
+@pytest.mark.parametrize("stub, code, said", [
+    ('#!/bin/bash\ncase "$2" in ReliquaryForge/*) case "$3" in audit-env*) exit 1;; esac;; esac\n', 4,
+     "audit-boot: the env download failed or hung"),
+    ('#!/bin/bash\ncase "$2" in ReliquaryForge/*) case "$3" in audit-env*) sleep 30;; esac;; esac\n', 4,
+     "audit-boot: the env download failed or hung"),
+])
+def test_an_env_download_that_fails_or_hangs_stops_the_boot_and_says_so(card, stub, code, said):
+    tmp, environ = card
+    _exe(tmp / "bin" / "hf", stub + HF_STUB.split("\n", 1)[1])
+    environ["AUDIT_BOOT_DOWNLOAD_TIMEOUT"] = "3"
+    done = _boot(environ)
+    assert done.returncode == code and said in done.stderr
+    assert not (tmp / "exec.args").exists()
 
 
 def test_extraction_needs_no_zstd_binary(card, tmp_path):
@@ -140,7 +172,7 @@ def test_exec_override_and_phase_lines(card):
     done = _boot(environ)
     assert done.returncode == 0, done.stderr
     assert (tmp / "override").read_text().strip() == "override" and not (tmp / "exec.args").exists()
-    for phase in ("env", "weights", "triton", "extract", "total"):
+    for phase in ("env", "triton", "extract", "total"):
         assert f"audit-boot phase={phase} secs=" in done.stdout
 
 
