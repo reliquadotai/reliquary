@@ -172,6 +172,35 @@ def pin_kernel_configs(env=None) -> bool:
     return True
 
 
+# A card's capacity, measured once after its load: one full batch of synthetic draw rows (CAPACITY_ROW_TOKENS each, a
+# CAPACITY_PROMPT_TOKENS prompt), timed on its second pass (the first compiles). The control sizes leases and cards on
+# it: the throughput leases happen to give depends on their size and the round trips (2026-12-08: a 27B card measured
+# 3,525 tok/s while ~80 % idle, ~7,500 at full load).
+CAPACITY_ROW_TOKENS = 2048
+CAPACITY_PROMPT_TOKENS = 256
+
+
+def calibrate_capacity(score: Callable[[list, int], Any], *, vocab: int, batch_tokens: int,
+                       clock: Callable[[], float] = time.perf_counter) -> float:
+    """Completion tokens per second ``score(rows, batch_tokens)`` checks on one full batch of draw rows, the second of
+    two passes."""
+    import random
+
+    from reliquary.corpus.draw_audit import DrawSpec
+
+    spec = DrawSpec(randomness="ab" * 32, prompt_idx=0, checkpoint_hash="0" * 64, rollout_index=0,
+                    domain="capacity")
+    rng = random.Random(0)
+    low = min(1000, max(0, vocab - 1))
+    rows = [([rng.randrange(low, vocab) for _ in range(CAPACITY_ROW_TOKENS)], CAPACITY_PROMPT_TOKENS, None, None,
+             spec) for _ in range(max(1, batch_tokens // CAPACITY_ROW_TOKENS))]
+    score(rows, batch_tokens)
+    start = clock()
+    score(rows, batch_tokens)
+    elapsed = max(clock() - start, 1e-6)
+    return sum(len(tokens) - prompt for tokens, prompt, *_ in rows) / elapsed
+
+
 def load_public_model(model_id: str, revision: str):
     """The checkpoint from the public HF repo at the pinned revision, with no
     credential at all (``token=False``), on the pod's volume when it has one."""
@@ -227,9 +256,14 @@ class AuditExecutor(LeaseExecutor):
         # An older control refuses a protocol it does not know: the executor steps down, and offers all again later.
         self._draws = 2
         self._draws_retry_at = 0.0
+        # Completion tokens per second at full load (``calibrate_capacity``), None until measured.
+        self._capacity: float | None = None
 
     def heartbeat_detail(self) -> dict:
-        return {"leases": self.leases, "loaded": self._model is not None}
+        detail = {"leases": self.leases, "loaded": self._model is not None}
+        if self._capacity is not None:
+            detail["capacity_tokens_per_second"] = round(self._capacity)
+        return detail
 
     async def start(self) -> None:
         """Learn the registered model from the control when not given, then load it."""
@@ -255,6 +289,26 @@ class AuditExecutor(LeaseExecutor):
             self._batch_tokens = batch_tokens_for(free, self._batch_tokens)
             logger.info("audit executor %s: %s GB free after the load, batches of %d tokens",
                         self._executor_id, "?" if free is None else round(free / 1e9, 1), self._batch_tokens)
+        try:
+            self._capacity = await asyncio.to_thread(self._calibrate)
+            logger.info("audit executor %s: capacity %.0f completion tok/s at full load", self._executor_id,
+                        self._capacity)
+        except Exception:
+            # The control falls back to what it measures: never a reason not to serve.
+            logger.exception("audit executor %s: capacity not measured", self._executor_id)
+
+    def _calibrate(self) -> float:
+        import torch
+
+        from reliquary.protocol.toploc import MIN_CHUNK_TOKENS
+        from reliquary.validator.corpus_audit import score_sequences
+
+        def score(rows, batch_tokens):
+            score_sequences(self._model, rows, chunk_tokens=MIN_CHUNK_TOKENS, topk=8, batch_tokens=batch_tokens)
+            torch.cuda.synchronize()
+
+        return calibrate_capacity(score, vocab=self._model.get_input_embeddings().num_embeddings,
+                                  batch_tokens=self._batch_tokens)
 
     async def _load_heartbeating(self):
         """Load the model while heartbeating, so a slow 27B download is not taken for a dead pod;
