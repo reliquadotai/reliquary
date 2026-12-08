@@ -111,11 +111,14 @@ RUN pip install --target /opt/evalsets-site --no-deps \
       /tmp/reliquary-tasksets/scicode_steps \
  && pip install "tiktoken>=0.7" && rm -rf /tmp/reliquary-tasksets
 
+# IFBench requires setuptools<78, and the venv takes precedence over /opt/evalsets-site.
 # Fails the build unless bittensor_drand (the partial audit's draw), the hub
 # and tokenizer libraries import, every package verifies against the
 # catalog digest orders are qualified on, and every env a training order may
 # name is built in or installed at the artifact the registry pins.
-RUN reliquary corpus order-control-check
+RUN python -m pip install --no-deps "setuptools==77.0.3" \
+ && python -m pip check \
+ && reliquary corpus order-control-check
 
 # Fails the build unless what the three services of this image import when they start loads
 # with /opt/evalsets-site on the path: the order control, the admin, `reliquary rl supervise`.
