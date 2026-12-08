@@ -332,16 +332,23 @@ def test_standing_asks_and_exits_are_signed_under_their_own_domains():
         assert build_corpus_standing_ask_binding(ask.model_copy(update=change)) != build_corpus_standing_ask_binding(ask)
 
 
-def test_the_order_control_wires_a_contract_order(monkeypatch):
+@pytest.mark.parametrize("restored_full", [False, True])
+def test_the_order_control_wires_a_contract_order(monkeypatch, tmp_path, restored_full):
     from unittest.mock import MagicMock
 
     from reliquary.corpus import miner_standing
+    from reliquary.corpus.token_auction import state_path_for
     from reliquary.validator.eval_control import build_eval_control
     from tests.unit.test_corpus_body_cap_routers import _big_job
 
     monkeypatch.setattr(miner_standing, "_shared", {})
     monkeypatch.delenv("RELIQUARY_AUCTION_STATE_DIR", raising=False)
     job = _big_job()
+    if restored_full:
+        monkeypatch.setenv("RELIQUARY_AUCTION_STATE_DIR", str(tmp_path))
+        state_path_for(job.job_id).write_text(json.dumps({
+            "phase": "topup", "topup_needed": 2, "needed": 2, "bids": {"5A": [1e-10, 2]},
+        }))
     dispatcher = MagicMock()
     dispatcher.audit_pace.return_value = (1000.0, 0.5)
     dispatcher.pending_items.return_value = 0
@@ -351,9 +358,16 @@ def test_the_order_control_wires_a_contract_order(monkeypatch):
     w = SimpleNamespace(entry=SimpleNamespace(job_id=job.job_id, params=_contract_params(audit_q=0.25)),
                         tokenizer=MagicMock(), renderer=None, prompt_job_for=None, on_accepted=None, job=job,
                         proof=SimpleNamespace(chunk_tokens=32), vocab_size=None, is_banned=None, seen_index=None,
-                        auditor=SimpleNamespace(audit_backlog=lambda: 3))
-    contracts = job_set._router_for(w).auction
+                        auditor=SimpleNamespace(audit_backlog=lambda: 3),
+                        initial_progress=(3, 3) if restored_full else None)
+    router = job_set._router_for(w)
+    contracts = router.auction
     assert isinstance(contracts, OrderContracts)
+    if restored_full:
+        view = router.auction_view()
+        assert view["phase"] == "running" and view["budget"] == 0 and view["contracts"] == 0
+        assert contracts.snapshot()["bids"] == {}
+        return
     assert contracts._order_q == 0.25 and contracts._op("5A") == "coldkey:5COLD"
     assert contracts._outage() is False and contracts._bids_refused() is False
     job_set._routes.stop_lease_clock_on(str(job.job_id), "held")
