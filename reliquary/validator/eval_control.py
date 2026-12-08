@@ -243,7 +243,7 @@ def order_target_tokens_per_minute(declared: dict | None) -> float | None:
     return float(value)
 
 
-def task_capacity_facts(job_id: str, w) -> "TaskFacts | None":
+def task_capacity_facts(job_id: str, w, *, complete: bool = False) -> "TaskFacts | None":
     """A served order's numbers for its audit cards (``corpus.audit_capacity``): its contracts' supply and
     produced and validated tokens, the auditor's measured audit share, its cap and target. None for an order
     without contracts (merit-order or base orders keep the backlog's sizing)."""
@@ -259,7 +259,7 @@ def task_capacity_facts(job_id: str, w) -> "TaskFacts | None":
                      cap=int(getattr(w, "audit_executors", 1)),
                      target_per_minute=getattr(w, "target_tokens_per_minute", None), q=float(q),
                      supply_tps=pace.get("supply"), validated_tokens=facts["validated_tokens"],
-                     produced_tokens=facts["produced_tokens"])
+                     produced_tokens=facts["produced_tokens"], complete=complete)
 
 
 def combined_executor_target(backlog: int | None, capacity: int | None) -> int | None:
@@ -3309,7 +3309,9 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                 else:
                     backlog[model] += expected
         # Each task's cards from what its miners produce (and its target), a model's the sum (`audit_capacity`).
-        facts = [f for f in (task_capacity_facts(job_id, w) for job_id, w in list(served.items())
+        facts = [f for f in (task_capacity_facts(job_id, w,
+                                                 complete=statuses.get(job_id, {}).get("complete") is True)
+                             for job_id, w in list(served.items())
                              if job_id not in dispatcher.reuse_only_jobs) if f is not None]
         card_tps = {}
         for model in backlog:

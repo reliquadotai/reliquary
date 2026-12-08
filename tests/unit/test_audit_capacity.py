@@ -130,3 +130,33 @@ def test_book_forgets_ended_tasks():
     book.assess([_facts("a"), _facts("b")], {"m@r": 400.0}, max_executors=3)
     jobs, models = book.assess([_facts("b")], {"m@r": 400.0}, max_executors=3)
     assert set(jobs) == {"b"} and models == {"m@r": 1}
+
+
+def test_a_complete_task_wants_no_card():
+    """A task whose prompts are all complete leases nothing more: its card share is 0, whatever its waitlist
+    offers (2026-12-07: order 1738, complete, still counted ~0.95 card)."""
+    book = CapacityBook(clock=lambda: 0.0)
+    done = TaskFacts(job_id="a", model="m@r", cap=1, target_per_minute=None, q=1.0, supply_tps=60_000.0,
+                     validated_tokens=0.0, produced_tokens=0.0, complete=True)
+    jobs, models = book.assess([done], {"m@r": 400.0}, max_executors=3)
+    assert jobs["a"]["cards_wanted"] == 0.0 and models == {"m@r": 1}
+
+
+def test_measured_production_bounds_the_supply_a_task_is_sized_on():
+    """The supply counts waitlists and open offers, which need not deliver (2026-12-08: 64,000 tok/s supply against
+    1,900 produced kept three cards ~30 % busy). Once production is measured, a task is sized on at most
+    SUPPLY_HEADROOM times it: room to grow, not the whole waitlist."""
+    from reliquary.corpus.audit_capacity import SUPPLY_HEADROOM
+
+    clock = [0.0]
+    book = CapacityBook(clock=lambda: clock[0])
+    facts = lambda produced: _facts("a", cap=3, q=1.0, supply=60_000.0, produced=produced)  # noqa: E731
+    # Not measured yet: the supply sizes it (a task with no card produces nothing).
+    jobs, _ = book.assess([facts(0.0)], {"m@r": 4000.0}, max_executors=3)
+    assert jobs["a"]["cards_wanted"] == pytest.approx(3.0)
+    clock[0] = 600.0
+    jobs, models = book.assess([facts(600.0 * 1000)], {"m@r": 4000.0}, max_executors=3)
+    # 1,000 tok/s produced: sized on 1,000 x SUPPLY_HEADROOM.
+    assert jobs["a"]["sizing_tokens_per_second"] == pytest.approx(1000 * SUPPLY_HEADROOM)
+    assert jobs["a"]["cards_wanted"] == pytest.approx(1000 * SUPPLY_HEADROOM / 4000.0)
+    assert models == {"m@r": 1}
