@@ -10,18 +10,24 @@ from reliquary.validator.eval_control import PairedAuditDispatcher
 from tests.unit.test_audit_executor_sizing import MODEL_A, MODEL_B, _Clock, _dispatcher
 
 
-def test_capacity_is_the_completion_tokens_per_second_of_the_second_full_batch():
+def test_capacity_is_timed_on_a_short_pass_after_a_two_row_warm_up():
+    from reliquary.validator.corpus_audit_executor import CAPACITY_BATCH_TOKENS, CAPACITY_ROW_TOKENS
+
     calls, clock = [], _Clock()
 
     def score(rows, batch_tokens):
-        calls.append(sum(len(t) - p for t, p, *_ in rows))
-        clock.now += 30.0 if len(calls) == 1 else 8.0        # the first run compiles
+        calls.append(len(rows))
+        clock.now += 5.0 if len(calls) == 1 else 2.0          # the warm-up compiles
         return None
 
     got = calibrate_capacity(score, vocab=1000, batch_tokens=65536, clock=clock)
-    assert len(calls) == 2
-    assert got == pytest.approx(calls[1] / 8.0)
-    assert calls[1] >= 0.5 * 65536                               # a full batch of completions
+    rows = CAPACITY_BATCH_TOKENS // CAPACITY_ROW_TOKENS
+    assert calls == [2, rows]                                   # a few seconds, not two full batches
+    assert got == pytest.approx(rows * (CAPACITY_ROW_TOKENS - 256) / 2.0)
+    # A card whose batches are smaller than the timed pass times one batch.
+    calls.clear()
+    calibrate_capacity(score, vocab=1000, batch_tokens=8192, clock=clock)
+    assert calls == [2, 8192 // CAPACITY_ROW_TOKENS]
 
 
 def test_the_control_sizes_on_the_capacity_its_cards_announce():
