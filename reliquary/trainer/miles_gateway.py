@@ -304,7 +304,11 @@ def create_full_training_client(base_url: str, base_model: str, api_key: str = A
             if time.monotonic() > deadline:
                 raise TimeoutError("create_model timed out")
             time.sleep(1)
-    return tinker.TrainingClient(service.holder, model_seq_id=model_seq_id, model_id=created["model_id"])
+    from tinker.lib.public_interfaces.training_client import fetch_training_info
+
+    model_id = created["model_id"]
+    info = service.holder.run_coroutine_threadsafe(fetch_training_info(service.holder, model_id)).result()
+    return tinker.TrainingClient(service.holder, model_seq_id=model_seq_id, model_id=model_id, info=info)
 
 
 class _WatchedFuture:

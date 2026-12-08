@@ -10,11 +10,12 @@
 # (``trainer/miles_gateway.py``), and the protocol profile comes from the controller (``/rl/trainer/config``).
 #
 #   docker build -f Dockerfile.trainer-miles -t reliquary-trainer-miles:<tag> .
-ARG MILES_IMAGE=radixark/miles:dev-202611142055
+# A release tag: Docker Hub drops radixark/miles dev-* tags after ~3 weeks (dev-202611142055 is gone).
+ARG MILES_IMAGE=radixark/miles:v0.2.0
 FROM ${MILES_IMAGE}
 
 ARG MILES_REPO=https://github.com/reliquadotai/miles.git
-ARG MILES_COMMIT=df9efc86cd7559d4d68b8b066206759932b6df32
+ARG MILES_COMMIT=adbd8d6badc0e067853b708407bdd7a437b482e1
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 
@@ -27,7 +28,7 @@ COPY . /opt/reliquary
 
 # Gateway side: Miles' stack stays as the image built it. miles-python execs it (a symlink would lose its venv).
 RUN pip install --no-deps -e /opt/reliquary \
- && pip install "tinker==0.36.0" \
+ && pip install "tinker==0.42.0" \
  && printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v python)" > /usr/local/bin/miles-python \
  && chmod +x /usr/local/bin/miles-python \
  && miles-python -c "import torch, miles, reliquary.trainer.miles_gateway"
