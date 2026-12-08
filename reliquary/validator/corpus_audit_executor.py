@@ -172,18 +172,20 @@ def pin_kernel_configs(env=None) -> bool:
     return True
 
 
-# A card's capacity, measured once after its load: one full batch of synthetic draw rows (CAPACITY_ROW_TOKENS each, a
-# CAPACITY_PROMPT_TOKENS prompt), timed on its second pass (the first compiles). The control sizes leases and cards on
-# it: the throughput leases happen to give depends on their size and the round trips (2026-12-08: a 27B card measured
-# 3,525 tok/s while ~80 % idle, ~7,500 at full load).
+# A card's capacity, measured once after its load, in a few seconds: a 2-row pass compiles the kernels, then a timed
+# pass over CAPACITY_BATCH_TOKENS of synthetic draw rows (CAPACITY_ROW_TOKENS each, a CAPACITY_PROMPT_TOKENS prompt).
+# Per-token speed is flat from ~14k tokens a pass up to a full batch (27B bench 2026-12-08: 10,499 tok/s at 8 rows,
+# 10,468 at 37). The control sizes leases and cards on it: the throughput leases happen to give depends on their size and
+# the round trips (2026-12-08: a 27B card measured 3,525 tok/s while ~80 % idle, ~7,500 at full load).
 CAPACITY_ROW_TOKENS = 2048
 CAPACITY_PROMPT_TOKENS = 256
+CAPACITY_BATCH_TOKENS = 16384
 
 
 def calibrate_capacity(score: Callable[[list, int], Any], *, vocab: int, batch_tokens: int,
                        clock: Callable[[], float] = time.perf_counter) -> float:
-    """Completion tokens per second ``score(rows, batch_tokens)`` checks on one full batch of draw rows, the second of
-    two passes."""
+    """Completion tokens per second ``score(rows, batch_tokens)`` checks on CAPACITY_BATCH_TOKENS (at most a batch) of
+    draw rows, after a 2-row pass that compiles."""
     import random
 
     from reliquary.corpus.draw_audit import DrawSpec
@@ -193,8 +195,8 @@ def calibrate_capacity(score: Callable[[list, int], Any], *, vocab: int, batch_t
     rng = random.Random(0)
     low = min(1000, max(0, vocab - 1))
     rows = [([rng.randrange(low, vocab) for _ in range(CAPACITY_ROW_TOKENS)], CAPACITY_PROMPT_TOKENS, None, None,
-             spec) for _ in range(max(1, batch_tokens // CAPACITY_ROW_TOKENS))]
-    score(rows, batch_tokens)
+             spec) for _ in range(max(1, min(batch_tokens, CAPACITY_BATCH_TOKENS) // CAPACITY_ROW_TOKENS))]
+    score(rows[:2], batch_tokens)
     start = clock()
     score(rows, batch_tokens)
     elapsed = max(clock() - start, 1e-6)
