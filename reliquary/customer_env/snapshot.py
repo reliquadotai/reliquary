@@ -44,10 +44,14 @@ def snapshot_key(number: int) -> str:
 
 
 def entry(record: Mapping[str, Any], record_bytes: bytes) -> dict:
-    """One version of the snapshot, from its registry view and the bytes of its frozen ``record.json``."""
+    """One version of the snapshot, from its registry view and the bytes of its frozen ``record.json``. The env hub
+    records a native version's aliases as names (``source.aliases``): a subnet env's name its catalog env, any
+    other its set ids."""
     source = record.get("source") or {}
-    aliases = sorted({(str(a.get("type")), str(a.get("alias"))) for a in source.get("aliases") or ()
-                      if isinstance(a, Mapping) and a.get("alias")})
+    named = "env" if source.get("kind") == "subnet-env" else "set_id"
+    aliases = sorted({(named, a) if isinstance(a, str) else (str(a.get("type")), str(a.get("alias")))
+                      for a in source.get("aliases") or ()
+                      if (isinstance(a, str) and a) or (isinstance(a, Mapping) and a.get("alias"))})
     return {"env_id": record["env_id"], "account": record["account"], "format": record.get("format"),
             "kind": record.get("kind"), "uses": [u for u in USES if u in set(record.get("uses") or ())],
             "record_sha256": hashlib.sha256(record_bytes).hexdigest(),
@@ -212,7 +216,7 @@ async def publish(registry, store, *, activate_at_block: int, signer_ss58: str, 
                   signer: Callable[[bytes], str] | None = None) -> dict:
     """The admin's step: the next snapshot of ``registry``'s qualified versions, written create-only under its
     number, then as the head. ``store`` is the subnet bucket (async ``get_bytes``, ``create_bytes``,
-    ``put_bytes``). A version whose ``record.json`` is not in the bucket is left out and named in ``skipped``."""
+    ``replace_bytes``). A version whose ``record.json`` is not in the bucket is left out and named in ``skipped``."""
     from reliquary.customer_env import parse_env_id
     from reliquary.customer_env.registry import subnet_key
 
@@ -233,7 +237,7 @@ async def publish(registry, store, *, activate_at_block: int, signer_ss58: str, 
     published = sign(body, wallet=wallet, signer=signer)
     if not await store.create_bytes(snapshot_key(body["number"]), published):
         raise ValueError(f"snapshot {body['number']} is already published")
-    await store.put_bytes(HEAD_KEY, published)
+    await store.replace_bytes(HEAD_KEY, published)
     return {"number": body["number"], "versions": len(entries), "skipped": skipped,
             "sha256": hashlib.sha256(published).hexdigest()}
 

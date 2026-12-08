@@ -63,6 +63,17 @@ class SubnetEvalStore:
     async def put_bytes(self, key: str, body: bytes) -> None:
         await self.create_bytes(key, body)
 
+    async def replace_bytes(self, key: str, body: bytes) -> None:
+        """Overwrite ``key`` (or create it), unless someone wrote it between our read and our write: then
+        ``SetConflict``. For a pointer such as the registry snapshot's head, never for a set's files."""
+        from reliquary.infrastructure.corpus_job_store import CorpusStoreConflict, _get, _put
+
+        _, etag = await _get(key, **dict(self._client_kwargs))
+        try:
+            await _put(key, body, etag, **dict(self._client_kwargs))
+        except CorpusStoreConflict:
+            raise SetConflict(f"{key} changed while it was being replaced") from None
+
 
 class PlatformEvalStore(R2DeliverySink):
     """Set publication uses a conditional create, never the delivery overwrite API."""

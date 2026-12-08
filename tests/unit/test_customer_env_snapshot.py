@@ -11,6 +11,7 @@ from reliquary.customer_env import parse_env_id
 from reliquary.customer_env import snapshot as snap
 from reliquary.customer_env.registry import Registry, subnet_key
 from reliquary.env_catalog import catalog_document
+from tests.unit.test_corpus_job_store import _r2_client  # noqa: F401 - the fake subnet bucket
 
 KEY = Keypair.create_from_mnemonic(Keypair.generate_mnemonic())
 OTHER = Keypair.create_from_mnemonic(Keypair.generate_mnemonic())
@@ -77,7 +78,7 @@ class Bucket:
         self.objects[key] = body
         return True
 
-    async def put_bytes(self, key, body):
+    async def replace_bytes(self, key, body):
         self.objects[key] = body
 
 
@@ -86,7 +87,7 @@ def _qualified(registry, bucket, account, name, body, *, uses, aliases=(), froze
     env = parse_env_id(f"customer:{account}/{name}@{sha}")
     registry.submit(env, f"x/{name}")
     registry.update(str(env), status="qualified", uses=list(uses), format="native", kind="single_turn",
-                    source={"hub": "reliquary", "aliases": list(aliases)})
+                    source={"hub": "reliquary", "catalog": "subnet", "kind": "subnet-env", "aliases": list(aliases)})
     bucket.objects[subnet_key(env, "tasks.jsonl")] = body
     if frozen:
         bucket.objects[subnet_key(env, "record.json")] = json.dumps(registry.get(str(env)).view()).encode()
@@ -129,7 +130,7 @@ def test_the_shadow_read_finds_where_the_snapshot_and_the_code_disagree(tmp_path
     for e in served:
         uses = [u for u in ("rl", "batch") if u in e["live_uses"]]
         _qualified(registry, bucket, "reliquary", e["name"].replace("_", "-"), _native_lines(e),
-                   uses=uses, aliases=[{"type": "env", "alias": e["name"]}])
+                   uses=uses, aliases=[e["name"]])
     asyncio.run(snap.publish(registry, bucket, activate_at_block=1, signer_ss58=KEY.ss58_address, signer=signer()))
     report = asyncio.run(snap.shadow_check(bucket, KEY.ss58_address, catalog=catalog))
     assert report["divergences"] == [] and report["versions"] == len(served)
@@ -150,3 +151,43 @@ def test_the_shadow_read_finds_where_the_snapshot_and_the_code_disagree(tmp_path
 def test_no_snapshot_is_a_divergence():
     report = asyncio.run(snap.shadow_check(Bucket(), KEY.ss58_address, catalog=catalog_document()))
     assert report == {"snapshot": None, "divergences": ["no snapshot is published"]}
+
+
+def test_an_entry_reads_the_alias_names_the_env_hub_records():
+    view = {"env_id": "customer:reliquary/x@" + "a" * 64, "account": "reliquary", "format": "native",
+            "kind": "single_turn", "uses": ["batch", "rl"]}
+    env = snap.entry({**view, "source": {"hub": "reliquary", "kind": "subnet-env", "aliases": ["reliquary_x_v1"]}}, b"{}")
+    sets = snap.entry({**view, "source": {"hub": "reliquary", "kind": "eval-set", "aliases": ["b-set", "a-set"]}}, b"{}")
+    assert env["aliases"] == [{"type": "env", "alias": "reliquary_x_v1"}] and env["uses"] == ["rl", "batch"]
+    assert sets["aliases"] == [{"type": "set_id", "alias": "a-set"}, {"type": "set_id", "alias": "b-set"}]
+
+
+def test_the_head_moves_on_the_real_subnet_store_and_a_race_is_refused(tmp_path, _r2_client):  # noqa: F811
+    from reliquary.eval.storage import SetConflict, SubnetEvalStore
+
+    store, registry = SubnetEvalStore(), Registry(str(tmp_path / "envs.sqlite"))
+    for name, body in (("a", b"a\n"), ("b", b"b\n")):
+        env = parse_env_id(f"customer:cat/{name}@{hashlib.sha256(body).hexdigest()}")
+        registry.submit(env, f"x/{name}")
+        registry.update(str(env), status="qualified", uses=["eval"], format="harbor", kind="agentic")
+        asyncio.run(store.create_bytes(subnet_key(env, "record.json"), json.dumps(registry.get(str(env)).view()).encode()))
+    for number in (1, 2):
+        published = asyncio.run(snap.publish(registry, store, activate_at_block=number, signer_ss58=KEY.ss58_address,
+                                             signer=signer()))
+        assert published["number"] == number
+        head = asyncio.run(store.get_bytes(snap.HEAD_KEY))
+        assert snap.verify(head, KEY.ss58_address)["number"] == number
+    stale = _r2_client.objects[snap.HEAD_KEY][1]
+    asyncio.run(store.replace_bytes(snap.HEAD_KEY, b"someone else"))
+
+    async def read_stale(key, **kwargs):
+        return b"", stale
+
+    import reliquary.infrastructure.corpus_job_store as raw
+    original, raw._get = raw._get, read_stale
+    try:
+        with pytest.raises(SetConflict, match="changed while"):
+            asyncio.run(store.replace_bytes(snap.HEAD_KEY, b"ours"))
+    finally:
+        raw._get = original
+    assert _r2_client.objects[snap.HEAD_KEY][0] == b"someone else"
