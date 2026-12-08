@@ -152,6 +152,14 @@ def _burn_batch(journal):
     return journal.burn_transfers()[0]
 
 
+def test_the_burn_transfers_announcement_is_signed_with_an_era_begun_before_the_head(payer_journal):
+    chain, signer = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS), FakeDelaySigner()
+    head = chain.head
+    receipt = _burn_pass([], payer_journal, chain, signer=signer)
+    assert [(b["kind"], b["state"]) for b in receipt["batches"]] == [(po.KIND_BURN_TRANSFER, po.BATCH_ANNOUNCED)]
+    assert [s.era_block for s in signer.signed] == [head - po.BIRTH_LAG_BLOCKS]
+
+
 def test_the_surplus_is_announced_after_the_payments_and_executed_once_its_delay_has_passed(payer_journal):
     obligations = _ledger({PAID: {"5A": 0.01, "5B": 0.02}})
     owed = sum(o.amount_rao for o in obligations)

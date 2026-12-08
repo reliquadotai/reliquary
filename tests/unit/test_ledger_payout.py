@@ -1871,6 +1871,91 @@ def test_a_batch_the_nodes_pool_refuses_was_never_sent(journal):
     assert paid["paid"]["transfers"] == 2 and [s.nonce for s in chain.submitted] == [0, 0]
 
 
+BAD_PROOF = "Invalid Transaction: Transaction has a bad signature"
+
+
+def _node_behind(chain, blocks):
+    """``chain`` sent to through a node whose head is ``blocks`` behind the finalized one the pass reads. It takes an
+    extrinsic for its next block: one whose era begins past its head, or is over by that block, has no valid
+    signature there."""
+    submit = chain.submit
+
+    async def judged(signed):
+        at = chain.head - blocks
+        if not signed.era_block <= at or at + 1 >= signed.era_block + signed.era_period:
+            chain.submitted.append(signed)
+            raise po.PoolRejected(BAD_PROOF)
+        await submit(signed)
+
+    chain.submit = judged
+
+
+@pytest.mark.parametrize("period, lag", [(4, 0), (8, 1), (16, 2), (32, 4), (64, 8), (128, 8), (256, 8)])
+def test_an_era_begins_a_few_blocks_before_the_head_and_is_never_half_spent(period, lag):
+    config = _config(era_period=period)
+    assert config.birth_block(21_000) == 21_000 - lag and lag <= po.BIRTH_LAG_BLOCKS
+    # Seven eighths of it are left at the head, and it never begins before the first block.
+    assert 8 * (config.birth_block(21_000) + period - 21_000) >= 7 * period
+    assert config.birth_block(1) == config.birth_block(2 if lag else 1) == 1
+
+
+@pytest.mark.parametrize("behind", [0, 1, po.BIRTH_LAG_BLOCKS, po.BIRTH_LAG_BLOCKS + 1])
+def test_a_batch_is_taken_by_a_node_a_few_blocks_behind_the_head_it_was_signed_on(journal, behind):
+    obligations = _ledger({PAID: {"5A": 0.01}})
+    chain, signer, eras = FakeChain(stake_rao=10**12, owners=OWNERS), FakeSigner(), []
+    chain.max_weight, declared, head = (10**12, None), signer.declared_weight, chain.head
+    nonces, payer_nonce = [], chain.payer_nonce
+
+    async def declared_weight(transfers, **at):
+        eras.append(at["era_block"])
+        return await declared(transfers, **at)
+
+    async def read_nonce(block):
+        nonces.append(block)
+        return await payer_nonce(block)
+
+    signer.declared_weight, chain.payer_nonce = declared_weight, read_nonce
+    _node_behind(chain, behind)
+    receipt = _pass(obligations, journal, chain, signer=signer)
+    (batch,), (signed,) = receipt["batches"], chain.submitted
+    # Weighed and signed with the same era; the nonce stays read at the head.
+    assert eras == [signed.era_block] == [batch["era_block"]] == [head - po.BIRTH_LAG_BLOCKS]
+    assert head in nonces and min(nonces) == head
+    if behind <= po.BIRTH_LAG_BLOCKS:
+        assert batch["state"] == po.BATCH_FINALIZED and receipt["stopped"] is None
+    else:
+        assert batch["state"] == po.BATCH_EXPIRED and batch["refused_by_pool"]
+        # The node's reason is in the receipt, where the batch and the stop say what happened.
+        assert batch["detail"] == f"refused by the node's transaction pool, never sent: {BAD_PROOF}"
+        assert BAD_PROOF in receipt["stopped"] and BAD_PROOF in journal.batch(batch["batch_id"])["detail"]
+
+
+@pytest.mark.parametrize("period", [4, 8, 64])
+def test_an_extrinsic_is_found_anywhere_in_its_era_and_expires_only_past_it(period):
+    tip, digest = 21_000, "0x" + "ab" * 32
+    birth = _config(era_period=period).birth_block(tip)
+    batch = {"nonce": 0, "era_block": birth, "era_period": period, "extrinsic_hash": digest}
+
+    def located(*, head, nonce, at=None):
+        chain = FakeChain(stake_rao=0, owners={}, head=head)
+        chain.nonce = nonce
+        if at is not None:
+            chain.blocks[at] = [(digest, po.Inclusion(block_number=at, block_hash="0x", success=True, events=(),
+                                                      fee_rao=0))]
+        return asyncio.run(po._locate(batch, chain))
+
+    # Every block that can hold it: from the one after the head it was signed on to the last of its era.
+    last = birth + period - 1
+    assert last > tip
+    for at in {tip + 1, last}:
+        for head in (at, last + 500):
+            state, found, _ = located(head=head, nonce=1, at=at)
+            assert state is None and found.block_number == at
+    assert located(head=last, nonce=0)[0] == po.BATCH_PENDING
+    assert located(head=birth + period + 1, nonce=0)[0] == po.BATCH_EXPIRED
+    assert located(head=last + 500, nonce=1)[0] == po.BATCH_FOREIGN
+
+
 def test_ledger_pay_refuses_a_batch_size_above_the_cap(tmp_path):
     from typer.testing import CliRunner
 
@@ -2660,7 +2745,8 @@ def test_an_execution_is_signed_at_the_head_the_scan_read_to_with_the_nonce_read
         assert receipt["batches"] == [] and signer.signed == []
         return
     assert [b["state"] for b in receipt["batches"]] == [po.BATCH_FINALIZED]
-    assert [(s.payload.kind, s.era_block, s.nonce) for s in signer.signed] == [("execute", tip + 20, 1)]
+    era = tip + 20 - po.BIRTH_LAG_BLOCKS
+    assert [(s.payload.kind, s.era_block, s.nonce) for s in signer.signed] == [("execute", era, 1)]
     # The nonce is read at the pass's head, then again at the one the scan read to, before the signature.
     assert tip + 20 in reads and reads[reads.index(tip + 20) - 1] == tip
 
@@ -2688,7 +2774,8 @@ def test_the_pass_signs_at_the_head_the_gate_covered_not_at_a_later_one(payer_jo
         assert f"the payer's nonce is 7 at block {tip + 20}; this journal expects 1" in receipt["stopped"]
         assert signer.signed == [] and receipt["batches"] == []
         return
-    assert [(s.payload.kind, s.era_block, s.nonce) for s in signer.signed] == [("execute", tip + 20, 1)]
+    era = tip + 20 - po.BIRTH_LAG_BLOCKS
+    assert [(s.payload.kind, s.era_block, s.nonce) for s in signer.signed] == [("execute", era, 1)]
 
 
 def test_an_execution_the_scan_cannot_bring_to_the_head_is_deferred_to_the_next_pass(payer_journal):
@@ -3069,6 +3156,83 @@ def test_a_send_that_raised_and_a_pool_that_refuses_leave_an_announced_batch_as_
     refused = _delay_pass(more, payer_journal, chain)
     assert refused["batches"][0]["state"] == po.BATCH_EXPIRED and "due again" in refused["stopped"]
     assert set(_states(payer_journal, more).values()) == {ob.DUE} and chain.announcements == []
+
+
+@pytest.mark.parametrize("behind", [po.BIRTH_LAG_BLOCKS, po.BIRTH_LAG_BLOCKS + 1])
+@pytest.mark.parametrize("kind", ["announce", "execute", "withdraw"])
+def test_an_announcement_its_execution_and_its_removal_are_taken_by_a_node_a_few_blocks_behind(
+        payer_journal, kind, behind):
+    chain = DelayChain(stake_rao=10**12, owners=OWNERS)
+    obligations = _ledger({PAID: {"5A": 0.01}}) if kind == "announce" else _announced(payer_journal, chain)
+    if kind == "withdraw":
+        payer_journal.withdraw(payer_journal.batches()[0]["batch_id"], reason="a person took it back")
+    head, submit = chain.head, chain.submit
+    _node_behind(chain, behind)
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    entry, signed = receipt["batches"][0], next(s for s in chain.submitted if s.payload.kind == kind)
+    assert signed.era_block == head - po.BIRTH_LAG_BLOCKS
+    if behind <= po.BIRTH_LAG_BLOCKS:
+        assert entry["state"] == {"announce": po.BATCH_ANNOUNCED, "execute": po.BATCH_FINALIZED,
+                                  "withdraw": po.BATCH_WITHDRAWN}[kind]
+        return
+    assert entry["refused_by_pool"] and BAD_PROOF in entry["detail"] and BAD_PROOF in receipt["stopped"]
+    assert entry["state"] == (po.BATCH_EXPIRED if kind == "announce" else po.BATCH_UNSENT)
+    assert [s.payload.kind for s in chain.submitted].count(kind) == 1      # not sent again in the same pass
+    if kind == "execute":
+        # As on 2026-12-08: the announcement stands, and the next pass, on a node at the head, pays it once.
+        chain.submit = submit
+        assert [b["state"] for b in _delay_pass(obligations, payer_journal, chain)["batches"]] == [po.BATCH_FINALIZED]
+        assert chain.stake == 10**12 - obligations[0].amount_rao
+
+
+@pytest.mark.parametrize("kind", ["announce", "execute"])
+@pytest.mark.parametrize("data", ["Transaction has a bad signature", None])
+def test_the_nodes_reason_for_a_refusal_reads_in_the_receipt_and_on_the_stopped_line(payer_journal, tmp_path, kind,
+                                                                                     data):
+    """From the node's answer to what a person reads: nothing else keeps it, the SDK's log least of all."""
+    from reliquary.ledger.cli import render_payout
+    from tests.unit.test_ledger_payout_chain import submit_to_a_node
+
+    chain, requests = DelayChain(stake_rao=10**12, owners=OWNERS), []
+    obligations = _ledger({PAID: {"5A": 0.01}}) if kind == "announce" else _announced(payer_journal, chain)
+    error = {"code": 1010, "message": "Invalid Transaction", **({} if data is None else {"data": data})}
+
+    async def refused(signed):
+        assert signed.payload.kind == kind
+        await submit_to_a_node({"error": error}, requests)
+
+    chain.submit = refused
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    said = "never sent: Invalid Transaction" + (f": {data}" if data else "")
+    written = json.loads(po.write_receipt(receipt, tmp_path / "receipts").read_text())
+    (batch,), (line,) = written["batches"], [ln for ln in render_payout(receipt).splitlines() if "STOPPED: " in ln]
+    assert said in batch["detail"] and said in written["stopped"] and said in line
+    assert payer_journal.batch(batch["batch_id"])["detail"] == batch["detail"]
+    assert len(requests) == 1      # sent once, and not again in the same pass
+
+
+@pytest.mark.parametrize("included", [True, False])
+def test_an_error_that_is_no_refusal_leaves_the_executions_fate_to_the_chain(payer_journal, included):
+    from tests.unit.test_ledger_payout_chain import submit_to_a_node
+
+    chain, requests = DelayChain(stake_rao=10**12, owners=OWNERS), []
+    obligations, submit = _announced(payer_journal, chain), chain.submit
+
+    async def answered(signed):
+        if included:
+            await submit(signed)
+        await submit_to_a_node({"error": {"code": -32603, "message": "Internal error", "data": "busy"}}, requests)
+
+    chain.submit = answered
+    receipt = _delay_pass(obligations, payer_journal, chain)
+    (batch,) = receipt["batches"]
+    assert not batch.get("refused_by_pool") and len(requests) == 1
+    if included:
+        assert batch["state"] == po.BATCH_FINALIZED and chain.stake == 10**12 - obligations[0].amount_rao
+    else:
+        # Not on the node's word: only once the chain is past its era with its nonce unused.
+        assert batch["state"] == po.BATCH_UNSENT and chain.stake == 10**12
+        assert "past its window" in batch["detail"] and chain.head > batch["era_block"] + batch["era_period"]
 
 
 def test_a_pass_that_died_after_announcing_is_settled_by_the_next_one(payer_journal):

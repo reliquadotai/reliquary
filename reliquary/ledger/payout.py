@@ -197,6 +197,10 @@ DEFAULT_MIN_TRANSFER_TAO_RAO = 100_000
 DEFAULT_PRICE_MARGIN = 0.25
 # Blocks a signed batch stays valid (a power of two, as mortal eras are).
 DEFAULT_ERA_PERIOD = 64
+# How many blocks before the finalized head it read a pass begins the era of what it signs. The node that is sent the
+# extrinsic judges its signature at its own head: one whose head is still before the era's first block refuses it as
+# invalid. Begun at the head itself, a node one block behind refuses it.
+BIRTH_LAG_BLOCKS = 8
 # A coldkey whose transfers failed on chain this many times (the chain refuses
 # it: a coldkey reserved by a swap announcement, say, and one refused transfer
 # reverts a whole batch_all) has all its obligations held until a person
@@ -456,6 +460,12 @@ class PayoutConfig:
         if self.payer_delay and self.payer is None:
             raise ValueError("payer_delay is the delay of a payer's proxy: the collector's coldkey, signing "
                              "itself, has none")
+
+    def birth_block(self, tip: int) -> int:
+        """The first block of the era of an extrinsic signed on what was read at finalized block ``tip``:
+        BIRTH_LAG_BLOCKS before it, and at most an eighth of the era, so that a short one is not spent before it
+        is sent (at 4 blocks, ``tip`` itself)."""
+        return max(1, int(tip) - min(BIRTH_LAG_BLOCKS, self.era_period // 8))
 
     def to_dict(self) -> dict:
         return {"netuid": self.netuid, "collector_coldkey": self.collector_coldkey,
@@ -3727,16 +3737,18 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 withdraw = True
             if head != tip:
                 # The scan covers the blocks up to a finalized head past the one this pass read: the extrinsic
-                # is signed there, its era's block, with the signing account's nonce read there.
+                # is signed on that head (its era begins ``birth_block`` of it), with the signing account's nonce
+                # read there.
                 where = await next_nonce(head)
                 if where is None:
                     break
                 tip, nonce = where
         if withdraw:
-            signed = await signer.sign_withdrawal(batch["call_hash"], nonce=nonce, era_block=tip,
+            signed = await signer.sign_withdrawal(batch["call_hash"], nonce=nonce, era_block=config.birth_block(tip),
                                                   era_period=config.era_period)
         else:
-            signed = await signer.sign_announced(group, nonce=nonce, era_block=tip, era_period=config.era_period)
+            signed = await signer.sign_announced(group, nonce=nonce, era_block=config.birth_block(tip),
+                                                 era_period=config.era_period)
         entry, known = await send_batch(journal, chain, config, batch["batch_id"], signed, **send,
                                         mark=journal.mark_withdrawing if withdraw else journal.mark_executing)
         if not goes_on(batch["batch_id"], entry, known, nonce):
@@ -3806,8 +3818,9 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             break
         tip, nonce = where
         if shared:
-            group, weight = await fit_batch(shared[:config.batch_size], signer, limit, nonce=nonce, era_block=tip,
-                                            era_period=config.era_period, measure=measure)
+            group, weight = await fit_batch(shared[:config.batch_size], signer, limit, nonce=nonce,
+                                            era_block=config.birth_block(tip), era_period=config.era_period,
+                                            measure=measure)
             shared = shared[len(group):]
         else:
             group, weight = [solo.pop(0)], None
@@ -3852,10 +3865,11 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 halt(f"batch {batch_id} was reserved and never signed: it is released ({BATCH_EXPIRED}), and its "
                      "obligations are due again")
                 break
-            signed = await signer.sign_announcement(call_hash, nonce=nonce, era_block=tip,
+            signed = await signer.sign_announcement(call_hash, nonce=nonce, era_block=config.birth_block(tip),
                                                     era_period=config.era_period)
         else:
-            signed = await signer.sign(group, nonce=nonce, era_block=tip, era_period=config.era_period)
+            signed = await signer.sign(group, nonce=nonce, era_block=config.birth_block(tip),
+                                       era_period=config.era_period)
         entry, known = await send_batch(journal, chain, config, batch_id, signed, **send, mark=mark)
         entry["declared_weight"] = None if weight is None else list(weight)
         if not goes_on(batch_id, entry, known, nonce):
@@ -3897,7 +3911,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                     journal.mark_released(batch_id, BATCH_EXPIRED, detail)
                     receipt["batches"].append(_batch_receipt(journal.batch(batch_id), BATCH_EXPIRED, None, detail))
                 else:
-                    signed = await signer.sign_announcement(call_hash, nonce=nonce, era_block=tip,
+                    signed = await signer.sign_announcement(call_hash, nonce=nonce, era_block=config.birth_block(tip),
                                                             era_period=config.era_period)
                     entry, known = await send_batch(
                         journal, chain, config, batch_id, signed, **send,

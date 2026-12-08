@@ -816,6 +816,26 @@ def test_a_signature_is_mortal_from_a_block_the_signer_has_seen(journal, era_blo
         asyncio.run(payer.sign(request(transfers=((miner, ALPHA),), era_block=current, nonce=current)))
 
 
+@pytest.mark.parametrize("period", [4, 8, 64, 256])
+@pytest.mark.parametrize("action", ["announce", "execute", "withdraw"])
+def test_the_era_a_pass_asks_for_is_one_the_service_signs(journal, action, period):
+    """The pass begins its eras a few blocks before its head (``PayoutConfig.birth_block``): the service signs them
+    as it is, its own head at the pass's, behind it or ahead of it."""
+    from reliquary.ledger.payout import PayoutConfig
+
+    era_block = PayoutConfig(netuid=81, collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT,
+                             era_period=period).birth_block(HEAD)
+    payer, chain = signer(journal)
+    if action != "announce":
+        asyncio.run(payer.sign(request()))
+    for nonce, block in enumerate((HEAD, HEAD - 5, HEAD + period // 2), start=1):
+        chain.block = block
+        transfers = ((MINER_A, ALPHA + nonce),) if action == "announce" else ((MINER_A, 10 * ALPHA),)
+        asyncio.run(payer.sign(request(action, transfers, nonce=nonce, era_block=era_block, era_period=period,
+                                       call_hash=request().call_hash if action == "withdraw" else None)))
+        assert chain.signed[-1][0] == action and chain.signed[-1][2] == nonce
+
+
 def test_a_failure_before_any_signature_leaves_nothing_counted_and_may_be_retried(journal):
     payer, chain = signer(journal, chain=FakeChain(fail_sign=True))
     req = request()

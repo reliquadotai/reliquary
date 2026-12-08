@@ -487,7 +487,8 @@ async def _burn(obligations, *, journal: Journal, chain: PayoutChain, config: Pa
         return close_receipt(receipt)
     batch_id = f"burn-{day.isoformat()}-{uuid.uuid4().hex[:12]}"
     journal.reserve_burn(batch_id, day, amount)
-    signed = await signer.sign_burn(amount, nonce=nonce, era_block=tip, era_period=config.era_period)
+    signed = await signer.sign_burn(amount, nonce=nonce, era_block=config.birth_block(tip),
+                                    era_period=config.era_period)
     entry, known = await send_batch(journal, chain, config, batch_id, signed, wait_seconds=wait_seconds,
                                     poll_seconds=poll_seconds, clock=clock, sleep=sleep)
     receipt["batches"].append(entry)

@@ -462,7 +462,7 @@ def verdict(journal: Journal, config: PayoutConfig, batch: Mapping, *, first: in
 async def gate(journal: Journal, chain, config: PayoutConfig, batch: Mapping,
                tip: int) -> tuple[tuple[str, str] | None, int]:
     """What a pass reads before it signs the execution of ``batch``: (``verdict``, the finalized head the
-    execution is signed at, its era's block). ``tip``: the finalized head the pass read.
+    execution is signed on). ``tip``: the finalized head the pass read.
 
     The batch's episode begins where the chain shows it (``payout.episode_start``). The scan is brought from there
     to the head (at most ``SCAN_CATCH_UP_BLOCKS`` read), the transfers another batch's payment explains are read
