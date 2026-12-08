@@ -20,6 +20,9 @@ MIN_PRODUCED_TOKENS = 50_000
 V_FLOOR = 0.05
 # A model's summed need is rounded up past this slack only: 2.0000001 cards is 2.
 ROUND_SLACK = 0.05
+# Once a task's production is measured, the supply it is sized on is at most this many times it: room to grow (the
+# fleet adds cards, the leases follow), never the whole waitlist and open offers, which need not deliver.
+SUPPLY_HEADROOM = 2.0
 
 
 class TaskRates:
@@ -97,6 +100,8 @@ class TaskFacts:
     supply_tps: float | None
     validated_tokens: float | None
     produced_tokens: float
+    # Every prompt complete: it leases nothing more and wants no card.
+    complete: bool = False
 
 
 class CapacityBook:
@@ -120,13 +125,18 @@ class CapacityBook:
             rates.observe(now, validated_tokens=t.validated_tokens, produced_tokens=t.produced_tokens)
             v = rates.validation_rate()
             card = card_tps.get(t.model)
-            cards = task_cards(card_tps=card, q=t.q, supply_tps=t.supply_tps, v=v,
-                               target_per_minute=t.target_per_minute, cap=t.cap)
+            produced = rates.produced_per_second()
+            sizing = t.supply_tps
+            if sizing is not None and produced:
+                sizing = min(sizing, produced * SUPPLY_HEADROOM)
+            cards = 0.0 if t.complete else task_cards(
+                card_tps=card, q=t.q, supply_tps=sizing, v=v, target_per_minute=t.target_per_minute, cap=t.cap)
             needs.setdefault(t.model, []).append(cards)
             jobs[t.job_id] = {
                 "target_validated_tokens_per_minute": t.target_per_minute,
                 "validated_tokens_per_minute": rates.validated_per_minute(),
-                "produced_tokens_per_second": rates.produced_per_second(),
+                "produced_tokens_per_second": produced, "sizing_tokens_per_second": sizing,
+                "complete": t.complete,
                 "validation_rate": v, "audit_share": t.q, "supply_tokens_per_second": t.supply_tps,
                 "card_tokens_per_second": card, "cards_wanted": cards, "cards_cap": t.cap,
             }
@@ -135,5 +145,5 @@ class CapacityBook:
         return jobs, {model: model_cards(n, max_executors=max_executors) for model, n in needs.items()}
 
 
-__all__ = ["MIN_PRODUCED_TOKENS", "ROUND_SLACK", "V_FLOOR", "WINDOW_SECONDS", "CapacityBook", "TaskFacts",
+__all__ = ["MIN_PRODUCED_TOKENS", "ROUND_SLACK", "SUPPLY_HEADROOM", "V_FLOOR", "WINDOW_SECONDS", "CapacityBook", "TaskFacts",
            "TaskRates", "model_cards", "task_cards"]

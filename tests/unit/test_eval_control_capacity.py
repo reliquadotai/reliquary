@@ -58,3 +58,9 @@ def test_no_facts_without_contracts():
 ])
 def test_combined_target(backlog, capacity, expected):
     assert combined_executor_target(backlog, capacity) == expected
+
+
+def test_a_complete_order_is_marked_complete():
+    facts = task_capacity_facts("order-gen-1", _served(_Contracts()), complete=True)
+    assert facts.complete is True
+    assert task_capacity_facts("order-gen-1", _served(_Contracts())).complete is False
