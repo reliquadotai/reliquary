@@ -27,6 +27,7 @@ import json
 import itertools
 import logging
 import math
+import re
 import os
 import random
 import secrets
@@ -124,6 +125,19 @@ DEFAULT_MAX_EXECUTORS = 3
 SCALE_DOWN_SECONDS = 600.0
 # Busy seconds measured before a rate is trusted.
 MIN_MEASURED_BUSY_SECONDS = 120.0
+# An audit card's completion tokens per second before it was ever measured: this over its size in billions (Qwen3.5-9B
+# measured 5,586 tok/s busy on 2026-12-07), within [100, 20,000]. A card too idle to be measured otherwise sizes no
+# lease and stays idle (2026-12-08: a 27B card under one order at ~23 % audited).
+AUDIT_PRIOR_TOKENS_PER_SECOND_BILLIONS = 50_000.0
+_MODEL_SIZE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)[bB](?![a-zA-Z])")
+
+
+def prior_audit_tokens_per_second(repo: str) -> float | None:
+    """The prior audit speed of a model named ``repo`` (its size read from the name), None without a size."""
+    sizes = [float(m) for m in _MODEL_SIZE.findall(repo.rsplit("/", 1)[-1])]
+    if not sizes or sizes[-1] <= 0:
+        return None
+    return min(20_000.0, max(100.0, AUDIT_PRIOR_TOKENS_PER_SECOND_BILLIONS / sizes[-1]))
 # A card that lost this many results in a row (leases expired) is set aside; a scored result clears the count
 # only after CLEAN_STREAK of them, so a card failing one call in two does not keep its work.
 LOST_RESULT_STRIKES = 2
@@ -550,6 +564,8 @@ class PairedAuditDispatcher:
         self._max_leases = max_leases_per_executor
         self._strikes_limit = expiry_strikes
         self._ids = itertools.count()
+        # Per model, the completion tokens per second one executor last measured at (``audit_speed``).
+        self._last_speed: dict[ModelKey, float] = {}
         self._queues: dict[ModelKey, collections.deque[_Batch]] = collections.defaultdict(
             collections.deque)
         self._leases: dict[str, _Lease] = {}
@@ -1148,7 +1164,24 @@ class PairedAuditDispatcher:
         busy += sum(now - max(since, start) for since, m in self._busy_since.values() if m == model)
         if busy < MIN_MEASURED_BUSY_SECONDS or items <= 0:
             return None
-        return items, sum(row[2] for row in scored), sum(row[3] for row in scored), busy
+        completion = sum(row[2] for row in scored)
+        self._last_speed[model] = completion / busy
+        return items, completion, sum(row[3] for row in scored), busy
+
+    def _busy_seconds(self, model: ModelKey) -> float:
+        """Seconds the executors of ``model`` held a lease over the window, measured or not."""
+        now = self._clock()
+        start = now - THROUGHPUT_WINDOW_SECONDS
+        busy = sum(min(seconds, end - start) for end, seconds in self._busy_spans[model] if end >= start)
+        return busy + sum(now - max(since, start) for since, m in self._busy_since.values() if m == model)
+
+    def audit_speed(self, model: ModelKey) -> float | None:
+        """The completion tokens per second one executor of ``model`` audits, to size its leases and cards on: the
+        measure (``tokens_per_second``), else the last one taken, else the prior from its size; None without any."""
+        measured = self._scored_per_second(model)
+        if measured is not None:
+            return measured[1] / measured[3]
+        return self._last_speed.get(model, prior_audit_tokens_per_second(model[0]))
 
     def items_per_second(self, model: ModelKey) -> float | None:
         """Items one executor of ``model`` scores per second it holds a lease (`_scored_per_second`)."""
@@ -1167,8 +1200,16 @@ class PairedAuditDispatcher:
         over the window; None until measured."""
         measured = self._scored_per_second(model)
         live = self.live_executors(model)
-        if measured is None or not live:
+        if not live:
             return None
+        if measured is None:
+            # Too idle to be measured: its last or prior speed, and the busy share it shows (a card that idles has room).
+            speed = self.audit_speed(model)
+            if speed is None:
+                return None
+            now = self._clock()
+            seen = sum(min(THROUGHPUT_WINDOW_SECONDS, now - self._first_seen.get(d["executor_id"], now)) for d in live)
+            return speed * len(live), min(1.0, self._busy_seconds(model) / max(seen, MIN_MEASURED_BUSY_SECONDS))
         busy = measured[3]
         # Busy over the time each live executor was seen within the window, not the whole window: after a restart
         # (or for a card just arrived) the window is not covered yet, and its idle share would read far too high.
@@ -3315,8 +3356,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                              if job_id not in dispatcher.reuse_only_jobs) if f is not None]
         card_tps = {}
         for model in backlog:
-            measured = dispatcher.tokens_per_second(model)
-            card_tps[f"{model[0]}@{model[1]}"] = None if measured is None else measured[0]
+            card_tps[f"{model[0]}@{model[1]}"] = dispatcher.audit_speed(model)
         task_capacity, model_capacity = capacity.assess(facts, card_tps, max_executors=max_executors)
         for job_id, numbers in task_capacity.items():
             document["jobs"].setdefault(

@@ -188,3 +188,47 @@ def test_an_executor_to_release_is_leased_nothing_more():
         scoring.cancel()
 
     asyncio.run(go())
+
+
+def test_a_card_too_idle_to_measure_still_has_a_speed():
+    """2026-12-08: a 27B card auditing ~23 % of one order's ~1,000 tok/s worked under MIN_MEASURED_BUSY_SECONDS per
+    window, so it was never measured, the order's lease demand never rose, and the card stayed idle. The speed the
+    leases and cards are sized on is the measure, else the last one taken, else a prior from the model's size."""
+    from reliquary.validator.eval_control import AUDIT_PRIOR_TOKENS_PER_SECOND_BILLIONS, prior_audit_tokens_per_second
+
+    clock = _Clock()
+    big = ("acme/Qwen3.8-27B", "r" * 40)
+
+    async def go():
+        d = _dispatcher(clock)
+        # Never measured: the prior from its size; a model whose name gives no size has none.
+        assert d.audit_speed(big) == pytest.approx(AUDIT_PRIOR_TOKENS_PER_SECOND_BILLIONS / 27)
+        assert d.audit_speed(MODEL_B) == prior_audit_tokens_per_second(MODEL_B[0])
+        await _lease(d, clock, 100)
+        await _lease(d, clock, 100)
+        assert d.audit_speed(MODEL_A) == pytest.approx(8 / 200)        # measured: 2 batches of 4 in 200 s
+        clock.now += THROUGHPUT_WINDOW_SECONDS + 1
+        assert d.tokens_per_second(MODEL_A) is None                    # the measure left the window
+        assert d.audit_speed(MODEL_A) == pytest.approx(8 / 200)        # its last value stands
+
+    asyncio.run(go())
+
+
+def test_the_audit_pace_of_an_unmeasured_card_uses_its_speed():
+    clock = _Clock()
+    big = ("acme/Qwen3.8-27B", "r" * 40)
+    d = _dispatcher(clock)
+    d.live_executors = lambda model: [{"executor_id": "x"}] if model == big else []
+    rate, busy = d.audit_pace(big)
+    assert rate == pytest.approx(d.audit_speed(big)) and busy == 0.0
+    assert d.audit_pace(MODEL_A) is None                               # no live card
+
+
+@pytest.mark.parametrize("repo, size", [("Qwen/Qwen3.5-9B", 9), ("org/Llama-3.1-70B-Instruct", 70),
+                                         ("x/model-0.6b", 0.6), ("x/no-size", None)])
+def test_the_prior_reads_the_size_from_the_repo_name(repo, size):
+    from reliquary.validator.eval_control import AUDIT_PRIOR_TOKENS_PER_SECOND_BILLIONS, prior_audit_tokens_per_second
+
+    got = prior_audit_tokens_per_second(repo)
+    assert got is None if size is None else got == pytest.approx(
+        min(20_000.0, max(100.0, AUDIT_PRIOR_TOKENS_PER_SECOND_BILLIONS / size)))
