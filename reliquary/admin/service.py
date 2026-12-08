@@ -71,6 +71,27 @@ GEN_AUDIT_PARAMS = {"audit_q": 1.0, "audit_probation_submissions": 20,
                     "audit_hold_seconds": 600, "audit_suspect_seconds": 86400,
                     "audit_ban_after_failures": 3, "audit_ban_window_seconds": 604800,
                     "audit_ban_seconds": 604800}
+# A generation order's audit share when it names none: the platform's (worker/dataset-any.ts, DATASET_AUDIT_Q), so an
+# order created on the admin directly is sampled as a customer's is (2026-12-08: admin-direct orders audited every
+# record and the per-miner share never applied). RELIQUARY_ADMIN_DEFAULT_ORDER_AUDIT_Q sets it; evaluations stay at 1.
+DEFAULT_ORDER_AUDIT_Q = 0.2
+DEFAULT_ORDER_AUDIT_Q_ENV = "RELIQUARY_ADMIN_DEFAULT_ORDER_AUDIT_Q"
+
+
+def default_order_audit_q(env=None) -> float:
+    """The audit share of a generation order that names none; ValueError on a value outside (0, 1]."""
+    raw = (os.environ if env is None else env).get(DEFAULT_ORDER_AUDIT_Q_ENV)
+    if raw is None or raw == "":
+        return DEFAULT_ORDER_AUDIT_Q
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{DEFAULT_ORDER_AUDIT_Q_ENV}={raw!r} is not a number") from None
+    if not 0 < value <= 1:
+        raise ValueError(f"{DEFAULT_ORDER_AUDIT_Q_ENV}={raw!r} is not in (0, 1]")
+    return value
+
+
 # Renderer of a catalog source's rows: the model's own chat template.
 THINKING_RENDERERS = {False: "chat-template-v1", True: "chat-template-thinking-v1"}
 # An order's token ceiling is given in USD and converted at job creation with
@@ -979,7 +1000,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             # Its miners submit on its own route (the order control has no legacy one).
             submit="scoped",
             audit_params={**GEN_AUDIT_PARAMS,
-                          **({"audit_q": body.audit_q} if body.audit_q is not None else {})},
+                          "audit_q": body.audit_q if body.audit_q is not None else default_order_audit_q()},
             temperature=body.sampling.temperature, top_p=body.sampling.top_p,
             top_k=body.sampling.top_k, **draw_arguments(body),
             # A draw order's stream is keyed on its seed: the client's, else one derived from the job id.
@@ -1195,7 +1216,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         hold), with the asked ``audit_q``."""
         from reliquary.corpus.base_order import BASE_AUDIT_HOLD_SECONDS, BASE_AUDIT_Q
 
-        audit = dict(GEN_AUDIT_PARAMS)
+        audit = {**GEN_AUDIT_PARAMS, "audit_q": default_order_audit_q()}
         if is_base_order(body):
             audit.update(audit_q=BASE_AUDIT_Q, audit_hold_seconds=BASE_AUDIT_HOLD_SECONDS)
         if body.audit_q is not None:
