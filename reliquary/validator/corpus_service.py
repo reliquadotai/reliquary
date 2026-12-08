@@ -1358,6 +1358,7 @@ class TurnPlan(NamedTuple):
     after: dict[str, Any] | None
     # Segment bodies to seal, in the order the sequential path sealed them.
     chunks: list[list[str]]
+    slots: SlotLedger
 
 
 def plan_turn(
@@ -1417,11 +1418,11 @@ def plan_turn(
                 pending = set()
         else:
             if not moved:
-                return TurnPlan(outcomes, None, [])
+                return TurnPlan(outcomes, None, [], slots)
             return TurnPlan(
                 outcomes, ledger_snapshot(slots, cursors, pending, state.segments,
                     pending_records=tuple(record_refs.values())
-                    if state.schema == LEDGER_SCHEMA_V3 or record_refs else None), chunks
+                    if state.schema == LEDGER_SCHEMA_V3 or record_refs else None), chunks, slots
             )
         state = rebuild_ledgers(job, snapshot)
 
@@ -1959,6 +1960,8 @@ def build_corpus_router(
         seen_index = SeenIndex(store, job_id)
     # One rebuilt ledger state, keyed by the ETag it was read under (`_read_state`).
     read_cache: dict[str, Any] = {}
+    # A read started before a confirmed local ledger write cannot replace its contract progress.
+    progress_version = 0
     # The last open map (`corpus_open`): when it was built, from which state.
     open_cache: dict[str, Any] = {}
     open_lock = asyncio.Lock()
@@ -2816,6 +2819,7 @@ def build_corpus_router(
         """One read, every entry decided in order, at most one seal and one
         compare-and-swap; then each entry gets its own verdict. A conflict
         decides the whole batch again from a fresh read."""
+        nonlocal progress_version
         began = time.perf_counter()
         job = batch[0].job
         live = list(batch)
@@ -2928,6 +2932,9 @@ def build_corpus_router(
                     continue
                 finally:
                     timing["ledger_write"] += time.perf_counter() - mark
+                if _priced_by_contract(auction):
+                    progress_version += 1
+                    auction.note_progress(plan.slots.filled, plan.slots.total)
                 for entry, verdict in decided:
                     settle(entry, verdict)
                 return
@@ -2949,12 +2956,16 @@ def build_corpus_router(
         cursor and next routes (and the skip's pre-check), so a miner polling
         does not parse the ledger again. Callers must not mutate it; every
         write path rebuilds its own copy under the lock."""
+        version = progress_version
         snapshot, etag = await _from_store(store.read_ledgers(job_id), "ledger read")
         if etag is not None and read_cache.get("etag") == etag:
-            return read_cache["state"]
-        state = await asyncio.to_thread(_rebuild_ledgers_checked, job, snapshot)
-        if etag is not None:
-            read_cache.update(etag=etag, state=state)
+            state = read_cache["state"]
+        else:
+            state = await asyncio.to_thread(_rebuild_ledgers_checked, job, snapshot)
+            if etag is not None:
+                read_cache.update(etag=etag, state=state)
+        if version == progress_version and _priced_by_contract(auction):
+            auction.note_progress(state.slots.filled, state.slots.total)
         return state
 
     async def _read_job_checked() -> JobSpec | None:
@@ -3165,7 +3176,7 @@ def build_corpus_router(
                 auction.note_progress(state.slots.filled, state.slots.total)   # its view says ended
             return _lease_refused(CorpusRejectReason.JOB_COMPLETE)
         wanted = 1 if request.count is None else int(request.count)
-        if auction is not None:
+        if auction is not None and not _priced_by_contract(auction):
             auction.note_progress(state.slots.filled, state.slots.total)
         # A contract order's tail: the twin leases kept for this hotkey come first, on top of its allowance.
         twins = (await asyncio.to_thread(_leases(job).take_twins, request.miner_hotkey, wanted)

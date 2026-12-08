@@ -94,6 +94,17 @@ def _contract_params(**extra):
     return {"settlement": "period-ema-v1", "pricing": "contract", **price_params(0.5, EMISSION, 1.0), **extra}
 
 
+def test_the_last_submission_updates_contract_demand_without_another_lease_request(fake_r2):  # noqa: F811
+    clock = Clock(time.time())
+    contracts = _contracts(clock, slots=4)
+    client, _ = _app(fake_r2, contracts, _Records(), prompts=1)
+    assert _ask(client, "5A", 0.3)["accepted"]
+    clock.now += 121
+    lease = _lease(client, "5A")
+    assert _submit_as(client, "5A", lease["prompt_index"], lease["slot"])["accepted"]
+    assert contracts.progress_tokens() == 0
+
+
 def test_contract_job_builds_order_contracts():
     job = SimpleNamespace(job_id="swe-v1", checkpoint_repo="org/Frozen", episode=None)
     demand = FakeDemand(3)
