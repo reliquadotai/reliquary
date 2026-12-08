@@ -1,7 +1,7 @@
 import pytest
 
 from reliquary.corpus.miner_standing import (
-    Q_MIN, Standing, floor_slots, market_size_b, operator_id, shared_standing,
+    Q_MIN, Standing, operator_id, shared_standing, single_turn,
 )
 
 
@@ -69,45 +69,27 @@ def test_cap_slots_new_and_peak(standing, clock):
     assert standing.cap_slots("coldkey:A", "m") == 16
 
 
-@pytest.mark.parametrize("market, size", [
-    ("Qwen/Qwen3.5-9B|turn", 9.0), ("Qwen/Qwen3.8-27B|turn", 27.0), ("Qwen/Qwen3-30B-A3B|turn", 30.0),
-    ("Qwen/Qwen3.5-9B|episode", None), ("rl|gsm8k", None), ("m", None), ("org/model|turn", None),
+@pytest.mark.parametrize("market, turn", [
+    ("Qwen/Qwen3.5-9B|turn", True), ("org/model|turn", True), ("Qwen/Qwen3.5-9B|episode", False),
+    ("rl|gsm8k", False), ("m", False), (None, False),
 ])
-def test_market_size(market, size):
-    assert market_size_b(market) == size
+def test_single_turn(market, turn):
+    assert single_turn(market) is turn
 
 
-def test_floor_is_half_a_gpu_batch_on_sized_single_turn_markets():
-    assert floor_slots("Qwen/Qwen3.5-9B|turn") == 128
-    assert floor_slots("Qwen/Qwen3.8-27B|turn") == 43
-    assert floor_slots("org/Big-405B|turn") == 16
-    assert floor_slots("Qwen/Qwen3.5-9B|episode") == 16
-    assert floor_slots("rl|gsm8k") == 16
+def test_no_operator_cap_on_single_turn_markets(standing):
+    """Each hotkey there is bounded by the batch it really runs (``order_contracts.working_share``)."""
+    standing.note_busy("coldkey:A", "Qwen/Qwen3.5-9B|turn", 264)
+    assert standing.cap_slots("coldkey:A", "Qwen/Qwen3.5-9B|turn") is None
+    assert standing.cap_slots("coldkey:B", "Qwen/Qwen3.8-27B|turn") is None
 
 
-def test_new_coldkey_starts_at_the_floor_and_grows_past_it(standing):
-    assert standing.cap_slots("coldkey:A", "Qwen/Qwen3.5-9B|turn") == 128
-    standing.note_busy("coldkey:A", "Qwen/Qwen3.5-9B|turn", 120)
-    assert standing.cap_slots("coldkey:A", "Qwen/Qwen3.5-9B|turn") == 180
-
-
-def test_cap_carries_over_between_single_turn_markets_scaled_by_size(standing, clock):
-    standing.note_busy("coldkey:A", "Qwen/Qwen3.5-9B|turn", 264)            # cap 396 on the 9B
-    assert standing.cap_slots("coldkey:A", "Qwen/Qwen3.8-27B|turn") == 66   # floor(0.5 x 396 x 9 / 27)
-    assert standing.cap_slots("coldkey:B", "Qwen/Qwen3.8-27B|turn") == 43   # another coldkey: the floor
-    standing.note_busy("coldkey:A", "Qwen/Qwen3.8-27B|turn", 100)
-    assert standing.cap_slots("coldkey:A", "Qwen/Qwen3.8-27B|turn") == 150  # its own peak wins
-    assert standing.cap_slots("coldkey:A", "Qwen/Qwen3.5-9B|turn") == 396   # its own 396 > floor(0.5 x 150 x 27 / 9) = 225
-    clock.now += 8 * 86400
-    assert standing.cap_slots("coldkey:A", "Qwen/Qwen3.8-27B|turn") == 43
-
-
-def test_no_carry_over_to_or_from_episodes_and_rl(standing):
+def test_episodes_and_rl_keep_the_cap(standing):
     standing.note_busy("coldkey:A", "Qwen/Qwen3.5-9B|turn", 264)
     assert standing.cap_slots("coldkey:A", "Qwen/Qwen3.5-9B|episode") == 16
     assert standing.cap_slots("coldkey:A", "rl|gsm8k") == 16
     standing.note_busy("coldkey:B", "Qwen/Qwen3.5-9B|episode", 200)
-    assert standing.cap_slots("coldkey:B", "Qwen/Qwen3.8-27B|turn") == 43
+    assert standing.cap_slots("coldkey:B", "Qwen/Qwen3.5-9B|episode") == 300
 
 
 def test_capacity_reserved_across_contracts(standing):
