@@ -64,3 +64,14 @@ def test_a_complete_order_is_marked_complete():
     facts = task_capacity_facts("order-gen-1", _served(_Contracts()), complete=True)
     assert facts.complete is True
     assert task_capacity_facts("order-gen-1", _served(_Contracts())).complete is False
+
+
+def test_an_orders_own_cards_are_its_cap_times_a_cards_capacity():
+    from reliquary.validator.eval_control import own_cards_audit
+
+    speeds = {("m", "r"): 6800.0}
+    dispatcher = SimpleNamespace(audit_speed=lambda model: speeds.get(model))
+    assert own_cards_audit(dispatcher, ("m", "r"), 1) == (6800.0, None)
+    assert own_cards_audit(dispatcher, ("m", "r"), 3) == (3 * 6800.0, None)
+    assert own_cards_audit(dispatcher, ("m", "r"), 0) == (6800.0, None)        # at least one card
+    assert own_cards_audit(dispatcher, ("x", "r"), 2) is None                  # no speed known: no signal

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import secrets
 import time
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from reliquary.corpus.miner_standing import Standing
+from reliquary.corpus.contract_demand import QUEUE_TARGET_CARD_SECONDS, QUEUE_TAU_SECONDS
 from reliquary.corpus.order_contracts import OrderContracts, order_demand
 from reliquary.corpus.token_auction import AuctionParams, TokenAuction, job_auction
 from reliquary.validator.corpus_periods import price_params
@@ -127,8 +129,8 @@ def test_order_demand_reports_to_the_market_pace_and_takes_its_share():
     assert report.remaining_tokens == pytest.approx(100 * 100)
     assert report.backlog_tokens == pytest.approx(2 * 100)
     assert report.q == 1.0
-    # Before the close, the window's offers are the supply.
-    assert report.supply == pytest.approx(4 * contracts.slot_rate())
+    # Unsigned offers are no supply: an order holds no audit share for miners it has not contracted.
+    assert report.supply == pytest.approx(0.0)
     # One card split between both: the auction order keeps at least its deadline floor, never the whole of it.
     assert pace.target("a1") >= 100.0
     assert 0 < pace.target("o1") < 1000.0
@@ -424,3 +426,25 @@ def test_the_corpus_validator_refuses_contract_pricing():
         refuse_contract_pricing({"pricing": "contract"})
     refuse_contract_pricing({"pricing": "auction"})
     refuse_contract_pricing(None)
+
+
+def test_an_order_sized_on_its_own_cards_ignores_its_market_share():
+    """``own_audit``: the order's cards (K x a card's capacity) size its leases; its share of the market's live cards
+    (crowded by other orders, or by an eval with no miners) does not cap it, though it still reports to the pace."""
+    from reliquary.corpus import lease_allocator as la
+
+    clock = Clock()
+    market = f"org/Own-{secrets.token_hex(4)}|turn"
+    demand, bind = order_demand(job_id="own", market=market, audit=lambda: (100.0, 1.0),
+                                own_audit=lambda: (5000.0, None), backlog_records=lambda: 0, clock=clock)
+    contracts = _contracts(clock, slots=4)
+    bind(contracts)
+    contracts.note_progress(10, 110)
+    pace = la.market_pace(market, clock)
+    pace.report("hog", q=1.0, remaining_tokens=1e9, deadline=clock.now + 600, supply=1e9, backlog_tokens=0.0,
+                unmet_at=None)
+    needed = demand.needed_slots(clock.now)
+    rate = 5000.0 / contracts.q_avg() + QUEUE_TARGET_CARD_SECONDS * 5000.0 / QUEUE_TAU_SECONDS
+    assert needed == math.ceil(rate / contracts.slot_rate())
+    assert "own" in pace._jobs                      # still reported
+    assert pace.target("own") < rate                # its share would have capped it

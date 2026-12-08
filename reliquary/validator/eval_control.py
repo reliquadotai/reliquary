@@ -276,6 +276,13 @@ def task_capacity_facts(job_id: str, w, *, complete: bool = False) -> "TaskFacts
                      produced_tokens=facts["produced_tokens"], complete=complete)
 
 
+def own_cards_audit(dispatcher, model, cards: int) -> tuple[float, None] | None:
+    """An order's own audit capacity: its cap of cards (``audit_executors``) x one card's capacity
+    (``audit_speed``), what its leases are sized on; None while no speed is known."""
+    speed = dispatcher.audit_speed(model)
+    return None if speed is None else (speed * max(1, int(cards)), None)
+
+
 def combined_executor_target(backlog: int | None, capacity: int | None) -> int | None:
     """A model's executors wanted: what its audit backlog needs and what its tasks' capacity needs, the larger;
     None only when neither is known (the fleet keeps what it has)."""
@@ -2960,6 +2967,9 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                 demand, bind = order_demand(
                     job_id=job_id, market=market_key(job),
                     audit=None if card is None else (lambda: dispatcher.audit_pace(card)),
+                    # Its leases follow its own cards (K x a card's capacity), not its share of the live ones.
+                    own_audit=None if card is None else (
+                        lambda: own_cards_audit(dispatcher, card, getattr(w, "audit_executors", 1))),
                     backlog_records=backlog)
                 w.auction = job_auction(
                     params, backlog=backlog, state_path=state_path_for(job_id), job=job, demand=demand,
