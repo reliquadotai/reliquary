@@ -68,6 +68,14 @@ def parse_open_map(body) -> OpenMap:
     return OpenMap(start, count, opened, bitmap)
 
 
+# A ``failed`` entry written by ``exhaust_slot``: no submission behind it, so it neither consumed nor reopened a slot.
+UNSERVABLE_ID = "unserv"
+
+
+def _unservable(entry: str) -> bool:
+    return entry.startswith(UNSERVABLE_ID)
+
+
 def _failure_id(entry: str) -> str:
     """The submission id prefix of a ``failed`` entry (``<id12>`` or ``<id12>@<slot>@<hotkey>``)."""
     return entry.split("@", 1)[0]
@@ -142,6 +150,8 @@ class SlotLedger:
         all but the one that used its last attempt (that slot never fills again)."""
         legacy, per_slot = 0, {}
         for entry in self._failed.get(position, ()):
+            if _unservable(entry):
+                continue
             parts = entry.split("@", 2)
             if len(parts) == 3:
                 per_slot[parts[1]] = per_slot.get(parts[1], 0) + 1
@@ -197,6 +207,27 @@ class SlotLedger:
     def slot_exhausted(self, index: int, slot: int) -> bool:
         return self.slot_attempt(index, slot) >= ATTEMPTS_PER_SLOT
 
+    def exhaust_slot(self, index: int, slot: int) -> bool:
+        """Use up a draw slot's attempts without a submission: a prompt no miner can serve (a base prompt past
+        every miner's context) is exhausted, so its job can complete. True when it changed the ledger."""
+        position = self._check(index)
+        if self.slot_exhausted(position, slot):
+            return False
+        failed = self._failed.setdefault(position, [])
+        used = {_failure_id(entry) for entry in failed}
+        n = 0
+        while not self.slot_exhausted(position, slot):
+            while f"{UNSERVABLE_ID}{n}" in used:
+                n += 1
+            failed.append(f"{UNSERVABLE_ID}{n}@{int(slot)}@")
+            used.add(f"{UNSERVABLE_ID}{n}")
+        return True
+
+    def _unservable_slots(self, position: int) -> int:
+        """Draw slots ``exhaust_slot`` used up: never filled, so out of the job's total."""
+        return len({entry.split("@", 2)[1] for entry in self._failed.get(position, ())
+                    if _unservable(entry) and entry.count("@") == 2})
+
     def _exhausted_slots(self, position: int) -> int:
         slots = set()
         for entry in self._failed.get(position, ()):
@@ -208,7 +239,8 @@ class SlotLedger:
     def passing(self, index: int) -> int:
         """Slots holding work not known to have failed (passed or pending)."""
         position = self._check(index)
-        return self._consumed.get(position, 0) - len(self._failed.get(position, ()))
+        return self._consumed.get(position, 0) - sum(1 for entry in self._failed.get(position, ())
+                                                     if not _unservable(entry))
 
     def prompt_state(self, index: int) -> str:
         """``complete`` (V slots of work not failed), ``exhausted`` (every
@@ -275,7 +307,7 @@ class SlotLedger:
     @property
     def total(self) -> int:
         extra = sum(min(self._reopened(position), self.attempt_limit - self._slots_per_prompt)
-                    for position in self._failed)
+                    - self._unservable_slots(position) for position in self._failed)
         return self._prompt_count * self._slots_per_prompt + extra
 
     @property
