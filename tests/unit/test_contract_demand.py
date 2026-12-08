@@ -115,3 +115,16 @@ def test_trainer_waiting_missing_table_or_file_is_zero(tmp_path, clock):
     db = tmp_path / "b.sqlite"
     sqlite3.connect(db).close()
     assert rl_trainer_waiting(db, clock)() == 0
+
+
+def test_a_share_that_does_not_cap_is_still_reported(clock):
+    """An order sized on its own cards reports to its market's pace (the merit orders on the card share by it) but
+    is not capped by its share there (2026-12-08: a 27B order held to ~500 slots by an eval with no miners)."""
+    asked = []
+
+    def share():
+        asked.append(1)
+        return 500.0
+
+    d = _order(clock, market_share=share, share_caps=False)
+    assert d.needed_slots(clock()) == 20 and asked

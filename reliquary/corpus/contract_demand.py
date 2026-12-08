@@ -52,8 +52,12 @@ class OrderDemand:
     def __init__(self, *, audit: Callable[[], tuple[float, float | None] | None],
                  backlog_tokens: Callable[[], float | None], q_avg: Callable[[], float],
                  slot_rate: Callable[[], float | None],
-                 market_share: Callable[[], float | None] | None = None, clock: Callable[[], float]):
+                 market_share: Callable[[], float | None] | None = None, clock: Callable[[], float],
+                 share_caps: bool = True):
+        """``share_caps=False``: ``market_share`` is still asked (the order reports to its market's pace) but does not
+        cap the rate; the order is sized on ``audit``, its own cards."""
         self._audit, self._backlog, self._q_avg = audit, backlog_tokens, q_avg
+        self._share_caps = share_caps
         self._slot_rate, self._market_share, self._clock = slot_rate, market_share, clock
         self._a_avg: float | None = None
         self._sampled_at: float | None = None
@@ -86,7 +90,7 @@ class OrderDemand:
         rate = a / max(self._q_avg(), 1e-9) + (target - queue) / QUEUE_TAU_SECONDS
         if self._market_share is not None:
             share = self._market_share()
-            if share is not None:
+            if share is not None and self._share_caps:
                 rate = min(rate, share)
         self._needed = self._limiter.apply(now, math.ceil(max(rate, 0.0) / slot_rate))
         self._track(now)
