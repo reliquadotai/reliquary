@@ -1332,21 +1332,15 @@ class OrderContracts:
 
     def pace_facts(self) -> dict:
         """What this order reports to its market's pace (``MarketPace.report``), as ``TokenAuction._report``:
-        its remaining tokens (from its progress), its supply (tokens per second its live contracts, waitlist and,
-        while a window is open, its offers can deliver) and its median lease time."""
+        its remaining tokens (from its progress), its supply (tokens per second its live contracts and waitlist can
+        deliver) and its median lease time. Unsigned offers are no supply: an order open to every standing offer of
+        its market held audit share for miners that never contracted (2026-12-08: an eval with no miners took most of
+        a 27B card's split)."""
         q = self.q_avg()
         remaining = self.progress_tokens()
         with self._lock:
-            window = self._phase in (BIDDING, TOPUP)
-        # Read before this object's lock (the standing takes a file lock).
-        standing = self._standing.standing_offers(self._market) if window else {}
-        with self._lock:
             slots = (sum(c.slots for c in self._contracts if c.state in LIVE_STATES)
                      + sum(w.capacity for w in self._waitlist))
-            if window:
-                # The window's close asks the demand before any contract exists: its offers are the supply.
-                slots += sum(cap for _, cap in self._bids.values())
-                slots += sum(int(cap) for hotkey, (_, cap) in standing.items() if hotkey not in self._bids)
             recent = [t for times in self._deliveries.values() for t in list(times)[-32:]]
             return {"q": q, "remaining_tokens": remaining, "supply": slots * self._slot_rate(),
                     "lag_seconds": statistics.median(recent) if recent else None}
@@ -1512,6 +1506,7 @@ def outstanding_from_file(path: str | os.PathLike | None, *, job_id: str, emissi
 def order_demand(*, job_id: str, market: str | None,
                  audit: Callable[[], tuple[float, float | None] | None] | None,
                  backlog_records: Callable[[], int | None] | None = None,
+                 own_audit: Callable[[], tuple[float, float | None] | None] | None = None,
                  clock: Callable[[], float] = time.time) -> tuple[OrderDemand, Callable[[OrderContracts], None]]:
     """An order's demand on its market's audit card, and the call that binds it to its ``OrderContracts`` once
     built. Each read reports the order to the market's ``MarketPace`` (as ``TokenAuction._report``) and caps the
@@ -1538,8 +1533,11 @@ def order_demand(*, job_id: str, market: str | None,
                     unmet_at=now if demand.waiting_seconds(now) > 0 else None, lag_seconds=facts["lag_seconds"])
         return pace.target(job_id)
 
-    demand = OrderDemand(audit=audit or (lambda: None), backlog_tokens=backlog_tokens,
+    # ``own_audit``: the order's own cards (its cap K x a card's capacity) size its leases; it still reports to its
+    # market's pace, which merit orders on the card share by, but is not capped by its share there (2026-12-08: a 27B
+    # order held to ~500 slots of ~2,000 by an eval with no miners crowding the split).
+    demand = OrderDemand(audit=own_audit or audit or (lambda: None), backlog_tokens=backlog_tokens,
                          q_avg=lambda: bound[0].q_avg() if bound else 1.0,
                          slot_rate=lambda: bound[0].slot_rate() if bound else None,
-                         market_share=share, clock=clock)
+                         market_share=share, clock=clock, share_caps=own_audit is None)
     return demand, bound.append
