@@ -29,7 +29,7 @@ from typing import Callable, Literal, Mapping
 
 from reliquary.corpus import lease_allocator as la
 from reliquary.corpus.contract_demand import Demand, OrderDemand
-from reliquary.corpus.miner_standing import Standing, operator_id
+from reliquary.corpus.miner_standing import Standing, operator_id, single_turn
 from reliquary.corpus.token_auction import (
     ALLOWANCE_FULL,
     ASK_ABOVE_PRICE,
@@ -49,6 +49,16 @@ logger = logging.getLogger(__name__)
 LEASE_FLOOR_SECONDS = 300.0
 LEASE_NO_HISTORY_SECONDS = 900.0
 LEASE_HISTORY_NEEDED = 8               # deliveries before the lease follows the hotkey's median
+# Working share (single-turn markets): a lease's time is ``wait + tokens / v``. Over a hotkey's last WORK_DELIVERIES
+# deliveries, the share of its lease time spent generating is ``sum(tokens / v) / sum(seconds)``, with ``1 / v`` the
+# slope of seconds on tokens. Honest cards sit at 94-99 % (order d903874f, 2026-12-08); a hotkey holding twice its
+# batch waits one generation per lease, ~50 %. Under WORK_SHARE_MIN its allowance is cut to the leases it works
+# (held x share); at WORK_SHARE_GROW or more a cut one grows by WORK_GROW per verdict, up to its contract.
+WORK_DELIVERIES = 30
+WORK_SHARE_MIN = 0.8
+WORK_SHARE_GROW = 0.9
+WORK_GROW = 1.25
+WORK_MIN_SPREAD = 0.2                  # lengths' coefficient of variation needed for a slope (no verdict under it)
 EXIT_NOTICE_SECONDS = 600
 EXIT_HORIZON_SECONDS = 7200            # RL: the volume left of a leaver is its rate over this horizon
 DISAPPEAR_SECONDS = 900
@@ -94,6 +104,7 @@ class Contract:
     replaces: str | None = None
     deliveries: int = 0                 # deliveries with a token count, and their lease-seconds: the slot rate
     lease_seconds: float = 0.0
+    work_cap: int | None = None         # its allowance's cap from its working share (None: its slots)
 
 
 @dataclass
@@ -152,6 +163,25 @@ def adjusted_price(offer: Candidate | Contract, standing: Standing, *, order_q: 
     return offer.price * (2.0 - standing.reliability(offer.operator)) + q * audit_cost
 
 
+def working_share(samples: list[tuple[float, float]]) -> float | None:
+    """The share of a hotkey's lease time spent generating, from ``(tokens, seconds)`` deliveries: the slope of
+    seconds on tokens is ``1 / v``, its pure generation time per token, so the share is ``sum(tokens / v) /
+    sum(seconds)``. None with fewer than ``WORK_DELIVERIES``, lengths too alike to give a slope, or no slope."""
+    if len(samples) < WORK_DELIVERIES:
+        return None
+    tokens = [float(t) for t, _ in samples]
+    seconds = [float(s) for _, s in samples]
+    n = len(tokens)
+    mean_t, mean_s = sum(tokens) / n, sum(seconds) / n
+    var = sum((t - mean_t) ** 2 for t in tokens) / n
+    if mean_t <= 0 or mean_s <= 0 or math.sqrt(var) < WORK_MIN_SPREAD * mean_t:
+        return None
+    slope = sum((t - mean_t) * (s - mean_s) for t, s in zip(tokens, seconds)) / n / var
+    if slope <= 0:
+        return None
+    return min(1.0, slope * sum(tokens) / sum(seconds))
+
+
 def select(candidates: list[Candidate], needed: int, standing: Standing, *, market: str, order_q: float,
            audit_cost: float, kind: str, held_of=None) -> tuple[list[Contract], list[Candidate]]:
     """Rank by ``price * (2 - r) + q * audit_cost`` (q = 0 for RL) and contract the cheapest until ``needed`` slots
@@ -165,15 +195,15 @@ def select(candidates: list[Candidate], needed: int, standing: Standing, *, mark
     ranked = sorted(candidates, key=lambda c: (adjusted(c), c.hotkey))
     chosen: list[Contract] = []
     waitlist: list[Candidate] = []
-    cap_left = {op: standing.cap_slots(op, market) - standing.held(market, op=op)
-                for op in {c.operator for c in candidates}}
+    caps = {op: standing.cap_slots(op, market) for op in {c.operator for c in candidates}}
+    cap_left = {op: math.inf if cap is None else cap - standing.held(market, op=op) for op, cap in caps.items()}
     left = max(0, int(needed))
     for cand in ranked:
         if left > 0:
             op = cand.operator
             usable = min(cand.capacity - standing.held(market, hotkey=cand.hotkey), cap_left[op])
             if usable > 0:
-                slots = min(usable, left)
+                slots = int(min(usable, left))
                 chosen.append(Contract("", cand.hotkey, cand.operator, cand.price, slots, 0.0, "active",
                                        allowance=slots))
                 cap_left[op] -= slots
@@ -257,6 +287,7 @@ class OrderContracts:
         self._reserved: collections.Counter = collections.Counter()
         self._debt: dict[str, float] = {}
         self._deliveries: dict[str, collections.deque] = {}
+        self._work: dict[str, collections.deque] = {}          # hotkey -> its last (tokens, seconds), not saved
         self._progress: tuple[int, int] | None = None
         self._paced_at = 0.0
         self._committed_at: float | None = None             # not saved: a restart counts nothing before it
@@ -527,7 +558,8 @@ class OrderContracts:
                                                              held_of=self._held_of), c.started_at, c.hotkey))
         allowances, left = {}, target
         for contract in ranked:
-            allowances[contract.contract_id] = min(contract.slots, left)
+            cap = contract.slots if contract.work_cap is None else min(contract.slots, contract.work_cap)
+            allowances[contract.contract_id] = min(cap, left)
             left -= allowances[contract.contract_id]
         return allowances, left, True
 
@@ -1181,9 +1213,35 @@ class OrderContracts:
                             (self._clock(), float(tokens)))
                     self._standing.delivered(contract.operator, float(tokens))
                     self._standing.showed_up(hotkey, self._market)
+                    if contract.state == "active" and single_turn(self._market):
+                        self._judge_work(contract, float(tokens), float(seconds), held)
                 # The coldkey's cap counts its leases on the market over all its hotkeys and tasks.
                 self._standing.note_busy(contract.operator, self._market, held, contract_id=contract.contract_id)
             self._changed()
+
+    def _judge_work(self, contract: Contract, tokens: float, seconds: float, held: int) -> None:
+        """Add a delivery to its hotkey's working share; every ``WORK_DELIVERIES`` a verdict: under
+        ``WORK_SHARE_MIN`` its allowance is cut to the leases it works (``held x share``), at ``WORK_SHARE_GROW`` or
+        more a cut one grows by ``WORK_GROW``, up to its contract. Each verdict starts a fresh sample. Under the lock."""
+        samples = self._work.setdefault(contract.hotkey, collections.deque(maxlen=WORK_DELIVERIES))
+        samples.append((tokens, seconds))
+        if len(samples) < WORK_DELIVERIES:
+            return
+        share = working_share(list(samples))
+        samples.clear()
+        if share is None:
+            return
+        cap = contract.slots if contract.work_cap is None else contract.work_cap
+        new = cap
+        if share < WORK_SHARE_MIN:
+            new = max(1, min(cap, round((held if held > 0 else cap) * share)))
+        elif share >= WORK_SHARE_GROW and contract.work_cap is not None:
+            new = min(contract.slots, max(cap + 1, int(cap * WORK_GROW)))
+        if new == cap:
+            return
+        contract.work_cap = None if new >= contract.slots else new
+        logger.info("contracts working share job=%s hotkey=%s share=%.2f held=%d allowance cap %d -> %d", self._job,
+                    contract.hotkey[:12], share, held, cap, new)
 
     def lease_ended(self, hotkey: str, price: float | None, held_fraction: float) -> None:
         """A lease ended without a submission (expired: ``held_fraction`` 1; released: the share of its time held).
