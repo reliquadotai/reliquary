@@ -330,8 +330,8 @@ def test_a_generation_job_on_any_model_is_declared_from_its_qualification(admin,
             job.sampling.max_new_tokens) == (0.7, 0.95, 0, 1024)
     assert job.seed is None and job.submit == "scoped"
     entry = admin.registry["entries"]["order-gen-11"]
-    # Every submission audited unless the order asks for a share; then sampled after a probation of 20.
-    assert entry.params["audit_q"] == 1.0
+    # The platform's default share unless the order asks for another; sampled after a probation of 20.
+    assert entry.params["audit_q"] == 0.2
     assert entry.params["audit_probation_submissions"] == 20
     assert entry.contract["model_architecture"] == "Qwen3_5ForConditionalGeneration"
     toploc = [p for p in entry.contract["proofs"] if p["scheme"] == "toploc-v1"][0]
@@ -569,9 +569,9 @@ def test_one_order_control_serves_a_generation_job_on_a_third_model_next_to_eval
         await job_set.refresh()
         assert sorted(job_set.served) == ["order-eval-a", "order-eval-b", "order-gen-c"]
         served = app.state.eval_served["order-gen-c"]
-        # Every submission audited by default (an order asks for a share), every batch through the pair.
+        # The platform's default audit share (an order may ask for another), every batch through the pair.
         assert (served.auditor._params.q, served.auditor._params.probation_submissions) == (
-            1.0, 20)
+            0.2, 20)
         assert served.auditor.reopen_slots is False
         assert app.state.eval_served["order-eval-a"].auditor.reopen_slots is True
         transport = httpx.ASGITransport(app=app)
@@ -652,3 +652,30 @@ def test_a_miner_opens_an_order_jobs_sandbox_sessions_on_its_scoped_path():
     sessions.close("s-1", {})
     assert posted == ["/corpus/jobs/order-eval-swe-1/sandbox/sessions",
                       "/corpus/jobs/order-eval-swe-1/sandbox/sessions/s-1/close"]
+
+
+def test_an_admin_order_takes_the_deployments_default_audit_share(admin, monkeypatch):  # noqa: F811
+    """Orders created on the admin directly behave as the platform's (2026-12-08: admin-direct generation orders
+    audited every record, so the per-miner share never applied): RELIQUARY_ADMIN_DEFAULT_ORDER_AUDIT_Q, 0.2 unset,
+    as the platform's DATASET_AUDIT_Q; an order's own audit_q still wins."""
+    stub_catalog_env(monkeypatch)
+    _qualify_gen(admin)
+    monkeypatch.setenv("RELIQUARY_ADMIN_DEFAULT_ORDER_AUDIT_Q", "0.35")
+    assert admin("POST", "/admin/v1/jobs", _gen_job()).status_code == 201
+    assert admin.registry["entries"]["order-gen-11"].params["audit_q"] == 0.35
+    assert admin("POST", "/admin/v1/jobs", {**_gen_job(), "job_id": "order-gen-12", "audit_q": 1.0}).status_code == 201
+    assert admin.registry["entries"]["order-gen-12"].params["audit_q"] == 1.0
+
+
+def test_an_unreadable_default_audit_share_refuses_rather_than_guessing(monkeypatch):
+    from reliquary.admin.service import default_order_audit_q
+
+    for bad in ("0", "1.5", "x", "-0.2"):
+        monkeypatch.setenv("RELIQUARY_ADMIN_DEFAULT_ORDER_AUDIT_Q", bad)
+        try:
+            default_order_audit_q()
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    monkeypatch.delenv("RELIQUARY_ADMIN_DEFAULT_ORDER_AUDIT_Q")
+    assert default_order_audit_q() == 0.2
