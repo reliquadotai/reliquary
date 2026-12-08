@@ -6,12 +6,21 @@ compiled profiles keep their own literals: this catalog is read only when a
 task is declared, never by a running validator.
 
 A model that needs another budget gets a per-task override, not a new default.
+
+``RELIQUARY_ENV_CATALOG_FILE`` (``env_catalog.CATALOG_FILE_ENV``) serves the bodies of the registry snapshot in
+force instead (``customer_env.snapshot.served_catalog``): every env the file serves takes the body its version
+pins, verified there against the version's digest and here to parse back to the same bytes; the code's other
+bodies stay. A file that is unreadable, or serves an env the code has a body for without one, stops the process:
+the code's bodies are never served by mistake. ``CODE_ENVIRONMENT_CATALOG`` is the code's, the shadow reference.
 """
 
 from __future__ import annotations
 
+import json
+import os
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import Any
 
 from reliquary.protocol.profiles import (
     EnvironmentProfile,
@@ -47,7 +56,7 @@ def _jsonl_tools_episode(max_turns: int) -> EpisodeProfile:
     )
 
 
-ENVIRONMENT_CATALOG: Mapping[str, EnvironmentProfile] = MappingProxyType({
+CODE_ENVIRONMENT_CATALOG: Mapping[str, EnvironmentProfile] = MappingProxyType({
     "openmathinstruct": EnvironmentProfile(
         max_new_tokens=8192,
         bft=None,
@@ -249,7 +258,7 @@ ENVIRONMENT_CATALOG: Mapping[str, EnvironmentProfile] = MappingProxyType({
 
 # Environment -> the compiled profile its body was taken from: the newest one
 # declaring it, which for OMI/OCI is also the first with a prompt template.
-CATALOG_PROVENANCE: Mapping[str, str] = MappingProxyType({
+CODE_PROVENANCE: Mapping[str, str] = MappingProxyType({
     "openmathinstruct": "qwen3-4b-base-dapo-reliquary-v1",
     "opencodeinstruct": "qwen3-4b-base-dapo-reliquary-v1",
     "reliquary_logic_v2": "qwen3-4b-base-dapo-reliquary-v1",
@@ -269,8 +278,8 @@ CATALOG_PROVENANCE: Mapping[str, str] = MappingProxyType({
 })
 
 
-def environment_body_contract(name: str) -> dict:
-    """A catalog body exactly as a contract writes it under ``environments``.
+def body_contract(name: str, profile: EnvironmentProfile) -> dict:
+    """``profile`` exactly as a contract writes it under ``environments``.
 
     Serialized through a throwaway profile, so there is one writer for the bytes.
     """
@@ -278,14 +287,68 @@ def environment_body_contract(name: str) -> dict:
         profile_id="catalog", model_id="-", model_revision="-", protocol_version=0,
         collection_seconds=0, upload_grace_seconds=0, prompt_encoding="raw",
         sampling=SamplingProfile(rollouts=1, temperature=1.0, top_p=1.0, top_k=0, do_sample=False),
-        environments={name: ENVIRONMENT_CATALOG[name]},
+        environments={name: profile},
     )
     return holder.to_generation_contract()["environments"][name]
 
 
+def environment_body_contract(name: str) -> dict:
+    """A catalog body exactly as a contract writes it under ``environments``."""
+    return body_contract(name, ENVIRONMENT_CATALOG[name])
+
+
+def from_document(document: Mapping[str, Any], code: Mapping[str, EnvironmentProfile] = CODE_ENVIRONMENT_CATALOG,
+                  provenance: Mapping[str, str] = CODE_PROVENANCE
+                  ) -> tuple[dict[str, EnvironmentProfile], dict[str, str]]:
+    """The bodies and provenance a served catalog document gives: each served env's ``runtime.body``, parsed and
+    written back byte for byte; the code's bodies of the envs it does not serve. ValueError when a body does not
+    parse back to itself, or an env the code has a body for is served without one."""
+    from reliquary.protocol.profiles import _environment_from_contract
+    from reliquary.protocol.release_contract import canonical_json_bytes
+
+    if not isinstance(document, Mapping) or document.get("schema") != "reliquary/env-catalog/v1":
+        raise ValueError("not an environment catalog")
+    bodies, origin = dict(code), dict(provenance)
+    for env in document["environments"]:
+        name, runtime = env["name"], env.get("runtime")
+        if runtime is None:
+            if name in code:
+                raise ValueError(f"{name} is served without its runtime body (the code has one)")
+            continue
+        body = runtime["body"]
+        profile = _environment_from_contract(name, body)
+        if canonical_json_bytes(body_contract(name, profile)) != canonical_json_bytes(body):
+            raise ValueError(f"{name}: its runtime body does not parse back to itself")
+        bodies[name] = profile
+        if runtime.get("provenance"):
+            origin[name] = runtime["provenance"]
+        else:
+            origin.pop(name, None)
+    return bodies, origin
+
+
+def _load() -> tuple[Mapping[str, EnvironmentProfile], Mapping[str, str]]:
+    path = os.environ.get("RELIQUARY_ENV_CATALOG_FILE")          # env_catalog.CATALOG_FILE_ENV
+    if not path:
+        return CODE_ENVIRONMENT_CATALOG, CODE_PROVENANCE
+    try:
+        with open(path, encoding="utf-8") as f:
+            bodies, origin = from_document(json.load(f))
+    except (OSError, ValueError, KeyError, TypeError) as exc:   # fail closed: never serve the code's by mistake
+        raise RuntimeError(f"RELIQUARY_ENV_CATALOG_FILE={path}: {exc}") from exc
+    return MappingProxyType(bodies), MappingProxyType(origin)
+
+
+ENVIRONMENT_CATALOG, CATALOG_PROVENANCE = _load()
+
+
 __all__ = [
     "CATALOG_PROVENANCE",
+    "CODE_ENVIRONMENT_CATALOG",
+    "CODE_PROVENANCE",
     "ENVIRONMENT_CATALOG",
     "TUNABLE_FIELDS",
+    "body_contract",
     "environment_body_contract",
+    "from_document",
 ]

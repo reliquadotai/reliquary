@@ -102,6 +102,8 @@ class RegistryWatch:
 
     def _serve(self) -> bool:
         from reliquary.env_catalog import from_document
+        from reliquary.environment.served_specs import served_specs
+        from reliquary.protocol import environment_catalog
 
         try:
             block = int(self._block_of())
@@ -111,6 +113,8 @@ class RegistryWatch:
                 return False
             document = snap.served_catalog(body, read_tasks=asyncio.run(snap.read_versions(self._store, body)))
             from_document(document)                     # what the controllers will load must load
+            environment_catalog.from_document(document)
+            served_specs(document)
         except Exception as exc:
             logger.error("registry snapshot not served (%s: %s); keeping the last served catalog",
                          type(exc).__name__, exc)
