@@ -1178,6 +1178,14 @@ class PairedAuditDispatcher:
     def audit_speed(self, model: ModelKey) -> float | None:
         """The completion tokens per second one executor of ``model`` audits, to size its leases and cards on: the
         measure (``tokens_per_second``), else the last one taken, else the prior from its size; None without any."""
+        # The capacity its live cards announce (their speed at full load), else what leases measured.
+        announced = sorted(
+            float(c) for d in self.live_executors(model)
+            if isinstance(c := self._detail.get(d["executor_id"], {}).get("capacity_tokens_per_second"), (int, float))
+            and not isinstance(c, bool) and c > 0)
+        if announced:
+            mid = len(announced) // 2
+            return announced[mid] if len(announced) % 2 else (announced[mid - 1] + announced[mid]) / 2
         measured = self._scored_per_second(model)
         if measured is not None:
             return measured[1] / measured[3]
@@ -1202,6 +1210,12 @@ class PairedAuditDispatcher:
         live = self.live_executors(model)
         if not live:
             return None
+        announced = self.audit_speed(model)
+        if measured is not None and announced is not None and announced > measured[1] / measured[3]:
+            # Its cards' capacity, not what light leases measured; the busy share as measured.
+            now = self._clock()
+            seen = sum(min(THROUGHPUT_WINDOW_SECONDS, now - self._first_seen.get(d["executor_id"], now)) for d in live)
+            return announced * len(live), min(1.0, measured[3] / max(seen, MIN_MEASURED_BUSY_SECONDS))
         if measured is None:
             # Too idle to be measured: its last or prior speed, and the busy share it shows (a card that idles has room).
             speed = self.audit_speed(model)
