@@ -1,123 +1,125 @@
-# Tinker-compatible RL API: `sample` served by the miner market
+# Tinker mode: Tinker-compatible LoRA training, sampled by the miner market
 
-Status: draft 2026-12-07, not approved. Step 2 of the Tinker-compatible RL API (step 1: the Miles gateway serves
-tinker SDK 0.42 / tinker-cookbook 0.8, PR #706).
+Status: draft 2026-12-08, not approved. Replaces the 2026-12-07 draft (verification before delivery, no substitution,
+fallback sampling on the gateway). Step 1 (the Miles gateway serves tinker SDK 0.42 / tinker-cookbook 0.8) is PR #706,
+merged.
 
-## 1. What the customer sees
+## 1. Product
 
-The customer runs a Tinker loop on their machine (environments, rewards, the loop itself) and points the official
-`tinker` SDK at our gateway. `forward_backward`, `optim_step`, `save_*` and `load_*` run on our trainer GPUs (Miles,
-Megatron). `sample` runs on the miner market, verified before delivery. Nothing in their code changes except
-`base_url`, plus one optional extension: `match_floor` on the sampling client.
+Two modes for the customer:
 
-Decided (user, 2026-12-07):
+- **Hosted training** (exists): we run the loop, the environments and the grading; full fine-tuning; miners sample.
+- **Tinker mode** (this doc): the customer runs the loop, environments and rewards on their machine with the official
+  `tinker` SDK and cookbook, pointed at our `base_url`. We train a LoRA; miners sample.
 
-- only `match_floor` is exposed; the lag between the weights a miner holds and the ones requested stays internal;
-- billing as an RL task: matched tokens at the market price, plus the trainer's GPU-hours;
-- LoRA first (several customers share a base model at the miners), Qwen3-8B first;
-- every training run is public: the miner who samples holds the customer's sampler weights, by construction. The
-  terms say so. No private tier at launch.
+Logic kept from hosted training: miners generate the data, the trainer trains and verifies in the same forward,
+everything runs asynchronously, and the trainer is always full.
 
-## 2. Flow
+Decided (user, 2026-12-07/08):
+
+- fully Tinker-compatible API, including custom losses (`forward_backward_custom`);
+- LoRA, on a trainer shared between customers; Qwen3-8B first;
+- miners serve several customers' adapters and other tasks on the same base in the same batch;
+- forced Gumbel draw and substitution, as in hosted training;
+- every run is public: the miner who samples holds the customer's adapter. No private tier at launch;
+- only `match_floor` is exposed; lag stays internal;
+- billing: verified tokens at the market price, plus trainer time per use.
+
+## 2. API
+
+| Call | Where | What changes vs Tinker |
+|---|---|---|
+| `create_lora_training_client` | shared trainer | a slot on a shared multi-LoRA trainer |
+| `save_weights_for_sampler` | trainer -> R2 | adapter exported, ref (sha256, URL) published to the market |
+| `sample` | miners | forced Gumbel draw; response carries a `sample_id` per sequence |
+| `forward_backward` (built-in losses) | trainer | the same forward verifies `sample_id` rows, substitutes v*, masks rejected rows; verdicts returned |
+| `forward_backward_custom` | trainer + customer | same verification in the forward that returns logprobs; then the customer's gradient |
+| `optim_step`, `save_state`, `load_state` | trainer | unchanged |
+
+Rows without a `sample_id` (the customer's own data: SFT, DPO, tokens sampled elsewhere) are trained as given, with
+no verification: no miner is paid for them.
+
+## 3. Flow
 
 ```
-customer                gateway (our trainer pod)               controller / market            miners
---------                -------------------------               -------------------            ------
-save_weights_for_sampler -> export LoRA adapter
-                          -> upload to R2 (session prefix)  ->  adapter ref (sha256, URL)
-sample(prompt, n, params) -> sample job: prompt ids, n,
-                             params, adapter ref,
-                             nonce = H(secret, job id)      ->  lease to a contracted miner  -> base + adapter
-                                                                                                (vLLM multi-LoRA),
-                                                                                                forced Gumbel draw
-                          <- tokens                         <-  submission                  <-
-                          verify: one prefill with the
-                          requested weights -> picks, match,
-                          gaps, logprobs
-                          floor/gap fail -> re-lease, same nonce
-<- SampleResponse (tokens, logprobs from the verifier)
+customer                       trainer (shared, multi-LoRA)          market                     miners (multi-LoRA vLLM)
+--------                       ----------------------------          ------                     ------------------------
+save_weights_for_sampler  ->   export adapter -> R2, ref       ->    tinker:<base> jobs
+sample(prompt, n)         ->                                   ->    lease (nonce = H(secret,  -> base + adapter (LRU),
+                                                                     job))                        forced Gumbel draw
+                          <-   tokens, logprobs, sample_id     <-    submission (registry)     <-
+grade locally, build Datums
+forward_backward(datums)  ->   queue (fair, all customers)
+                               forward: fp32 head, picks for the
+                               nonce, match / gap / EOS gap;
+                               substitute v* (gap <= 3, trained
+                               with the original reward), mask
+                               rows over 8; loss; backward
+                          <-   loss outputs + verdicts          ->   pay verified tokens
+optim_step                ->   step on this customer's adapter
 ```
 
-- **One lease = one `sample` call** (the n samples of one prompt), so a group comes from one miner and one draw.
-- **The requested weights are immutable** (a sampler path names one export), so a miner either holds them or
-  downloads them: there is no lag on `sample`. The internal lag only appears with `kind="inflight"`, see section 6.
-- **A re-lease reuses the nonce.** Another honest miner draws the same tokens, so a refused job costs latency but
-  never biases which samples the customer sees (same rule as the eval/batch draw).
+- One lease = one `sample` call (the n sequences of a prompt), one miner, one draw.
+- A sampler path names one immutable export, so a miner holds it or downloads it: no lag on `sample`. With
+  `kind="inflight"`, a miner may sample with an export up to `lag_target` behind, verified against the one it declared.
+- A re-lease reuses the nonce: a refused job costs latency, never biases which samples the customer sees.
 
-## 3. Verification
+## 4. Verification and pay (same rules as hosted training)
 
-Every sample is verified before delivery (not an audit share: the customer trains on all of it).
+- The verification is the training forward: no extra GPU pass for built-in losses.
+- Gap per mismatch <= `RL_SUBSTITUTE_GAP` (3): v* substituted, trained with the original reward, miner paid.
+- 3 < gap <= `RL_GAP_TOLERANCE` (8): substituted, trained, not paid.
+- Gap > 8, final-EOS gap > 1, or match below `match_floor`: row masked (zero loss weight), not paid; miner strike as
+  in hosted.
+- Grading before verification is the same as in hosted training (re-grade after the step). Prod substitution rate:
+  0.64 % of positions.
+- A sample never used in `forward_backward` within the session TTL is paid on a spot check (5 % prefill audit), so
+  a customer who discards samples does not starve honest miners.
 
-- **Where:** the gateway's rollout GPU, which today runs SGLang to sample, becomes the verifier: a prefill of prompt
-  + completion with the requested adapter, fp32 LM head, the Gumbel picks for the job's nonce, then the match rate,
-  the Gumbel gap per mismatch and the final-EOS gap (`RL_GAP_TOLERANCE`, `RL_TERMINAL_GAP`). A prefill costs about
-  a third of the `forward_backward` that follows on the same tokens.
-- **Alternative considered:** verify inside `forward_backward` (our RL design: training forward = verification),
-  which saves the prefill. Set aside: the customer would have graded tokens we later refuse, and their loss would
-  silently drop rows.
-- **Logprobs returned to the customer are the verifier's**, under the exact requested weights. Their importance
-  ratio (`importance_sampling`, `ppo`, `cispo`, `gspo`) is then computed against the true sampler logprobs, with no
-  vLLM/Megatron mismatch, which Tinker itself does not offer.
+`match_floor`: per sampling client, default 0.90, range [0.80, 0.99]. Rollouts with fewer than 20 drawn positions are
+judged by the gap tests only.
 
-### Substitution: proposed NOT at sample time
+## 5. Cost: the trainer is always full
 
-Our RL loss substitutes the validator's pick v* at mismatched positions because it has no importance ratio (one step
-per checkpoint, ratio 1). Here:
+- **Shared trainer:** N LoRA slots on one base model. Tinker calls are futures; the queue mixes operations of all
+  customers, so while one waits for samples or computes a custom loss, another trains. Packing several customers'
+  rows in one forward/backward (multi-LoRA batch) is the target; per-customer micro-batches are the fallback.
+- **Custom loss:** `forward_backward_custom` needs a forward, a round trip to the customer, then a backward. About
+  1.5x a built-in loss, as at Tinker; billed accordingly.
+- **Miners:** one base model in memory, many adapters in an LRU, mixed in one vLLM batch with requests on the bare
+  base (batch/eval orders on that base). A miner of `tinker:Qwen3-8B` sells to every customer and order on Qwen3-8B.
+  Hosted training (full fine-tuning) cannot share them: its weights diverge from the base after one step.
+- **Scaling:** trainer pods added on queue wait, removed when idle; adapters evicted to R2.
 
-- a substituted token makes the rest of the sequence a continuation the miner drew for another prefix;
-- the customer's loss carries an importance ratio already, and the residual mismatches are honest numeric noise
-  bounded by the gap tests;
-- so we deliver the miner's tokens that pass the gap tests, with the verifier's logprobs. A sample that fails the
-  floor or a gap is re-leased, never patched.
+## 6. Billing
 
-This differs from the earlier idea of substituting before delivery: **to decide**.
+- Sampling: verified tokens at the `tinker:<base>` market price.
+- Training: tokens processed by `forward_backward` (x1.5 for custom), plus `optim_step`, priced per model size.
+- Storage: saved states and exports past a free quota. Checkpoint download included.
 
-## 4. `match_floor`
+## 7. Risks and open questions
 
-- Per sampling client, default 0.90 (`RL_ROLLOUT_MATCH_FLOOR`), range [0.80, 0.99]; set through the extension
-  field, or per API key.
-- A higher floor costs more re-leases (latency, and miners with fp8/quantized kernels drop out of the job). The
-  price per matched token does not change.
-- Rollouts with fewer than 20 drawn positions are judged by the gap tests only (as in RL).
+1. **`sample` latency** (lease, adapter fetch, warm LRU). The main product risk; measured at step 0.
+2. **vLLM multi-LoRA throughput** with 8-32 adapters in one batch, and the match rate of LoRA kernels against the
+   trainer's forward.
+3. **Miles multi-LoRA mixed batches**: not in Miles today; per-customer micro-batches as a fallback cost fill rate.
+4. **Async cookbook** (`AsyncConfig`, `sampling_steps_ahead`) never run against our gateway.
+5. **`stable_reinforce`** needs `record_stability_info`, undocumented: refused with a clear message for now.
+6. **Adapter exposure**: decided, every run public.
+7. **Next base models** after Qwen3-8B (Qwen3.5-9B is the cookbook 0.8 default).
 
-## 5. Market and latency
-
-- **Supply:** contracted miners of a task `tinker:<base model>` (order contracts, `corpus/order_contracts.py`):
-  sealed price per miner, capacity reserved, replacement of a miner who leaves. Demand signal: the queue of open
-  sample jobs.
-- **Latency is the main risk.** A Tinker `sample` returns in seconds; a lease round trip, an adapter download
-  (~100-350 MB for rank 32 on 8B) and the verification add to that. Targets to measure: adapter fetch once per
-  export per miner, warm adapters kept by LRU, lease pull long-polling.
-- **Fallback:** if no miner takes a job within T seconds, the gateway's own GPU samples it (it holds the weights).
-  Billed as trainer GPU-hours, logged as `sample/fallback_share`. The product works with zero miners.
-
-## 6. Inflight weights
-
-`save_weights_for_sampler(kind="inflight")` (SDK 0.42) asks for mutable weights without a version per token: the
-async recipes. Today the gateway treats it as a snapshot (contract respected). With miners, inflight maps to our
-lag model: a miner may sample with any export of the session up to `lag_target` behind, verification runs against
-the latest one, and staleness costs match (hence pay). This is where the internal lag lives.
-
-## 7. Risks and open questions (for the user)
-
-1. **The customer's adapter goes to miners.** Unavoidable: whoever samples needs the weights. Decided: all runs
-   are public at launch. A private tier, if ever, never uses the market: it samples on our GPUs (the fallback
-   path), priced per GPU-hour.
-2. **Substitution at sample time** (section 3). Proposed: no.
-3. **Base models:** Qwen3-8B first; which next (Qwen3.5-9B is the cookbook 0.8 default model).
-4. **Verifier capacity:** one GPU of prefill per pod; enough for one customer's 8B LoRA run, to be measured.
-5. **`stable_reinforce`** (cookbook 0.8's default loss) needs `record_stability_info` on `sample`: its semantics are
-   undocumented. Refused with a clear message for now.
-
-## 8. Work plan (estimates)
+## 8. Plan (estimates)
 
 | # | Piece | Where | Days |
 |---|---|---|---|
-| 1 | Adapter export -> R2, ref in `save_weights_for_sampler` | fork (gateway) + Catalyst | 1 |
-| 2 | Sample job queue + lease path for `tinker:<model>` on order contracts | Catalyst controller | 2-3 |
-| 3 | Miner: multi-LoRA vLLM, adapter cache, forced draw per job | Catalyst miner | 2 |
-| 4 | Verifier on the gateway rollout GPU (prefill, fp32 head, picks, gaps, logprobs) | fork | 2-3 |
-| 5 | `match_floor`, re-lease with the same nonce, fallback sampling | fork + Catalyst | 1-2 |
-| 6 | GPU end-to-end: cookbook rl_loop with 2 local miners, latency measured | lab | 1 |
+| 0 | GPU measurements: vLLM mixed LoRAs, Miles multi-LoRA, cookbook async vs gateway, latency | lab, 8xH100 ~20-40 $ | 1 |
+| 1 | Shared trainer: N LoRA slots, fair queue, R2 eviction | fork (gateway) | 4-5 |
+| 2 | Sample registry + in-forward verification, substitution, masking, verdicts | fork + Catalyst | 3-4 |
+| 3 | `tinker:<base>` task: jobs, leases, same-nonce re-lease, pay per verified token, spot checks | Catalyst controller | 3 |
+| 4 | Miner: multi-LoRA vLLM, adapter LRU, forced draw per request | Catalyst miner | 2-3 |
+| 5 | Adapter export -> R2, `inflight` lag | fork + Catalyst | 1-2 |
+| 6 | Platform: keys, sessions, per-use billing, checkpoint download, hosted/Tinker choice | platform | 3-4 |
+| 7 | Trainer autoscaling on queue wait | platform + Catalyst | 2 |
+| 8 | End-to-end: cookbook rl_loop (sync and async), 2 customers, local miners | lab | 1-2 |
 
-Then the public gateway (keys, sessions, billing, checkpoint download): step 3.
+About 4 weeks after step 0.
