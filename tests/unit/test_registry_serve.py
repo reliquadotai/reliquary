@@ -214,3 +214,69 @@ def test_the_supervisor_waits_for_a_catalog_and_restarts_controllers_on_a_new_on
     rig.sup.tick()
     rig.sup.tick()
     assert [t for t, _ in rig.spawned] == ["t-a", "t-a"]
+
+
+# -- the sync other hosts run next to their services ---------------------------------------------------------
+
+from reliquary.customer_env.registry_watch import sync  # noqa: E402
+
+
+class Stop(Exception):
+    pass
+
+
+def test_sync_once_in_shadow_reports_and_serves_nothing(tmp_path):
+    bucket = Bucket()
+    publish(tmp_path, bucket, served_envs())
+    watch = RegistryWatch(bucket, KEY.ss58_address, state_dir=tmp_path)
+    restarts = []
+    assert sync(watch, on_change=lambda: restarts.append(1), once=True) is True
+    assert json.loads((tmp_path / SHADOW_FILE).read_text())["divergences"] == []
+    assert not (tmp_path / CATALOG_FILE).exists() and restarts == []
+
+
+def test_sync_once_in_serve_writes_the_catalog_or_says_it_cannot(tmp_path):
+    bucket, block = Bucket(), [50]
+    watch = RegistryWatch(bucket, KEY.ss58_address, state_dir=tmp_path, mode="serve", block_of=lambda: block[0])
+    assert sync(watch, once=True) is False                 # nothing published: the host may not serve
+    publish(tmp_path, bucket, served_envs(), block=50)
+    watch = RegistryWatch(bucket, KEY.ss58_address, state_dir=tmp_path, mode="serve", block_of=lambda: block[0])
+    restarts = []
+    assert sync(watch, on_change=lambda: restarts.append(1), once=True) is True
+    assert from_document(json.loads((tmp_path / CATALOG_FILE).read_text())) and restarts == [1]
+
+
+def test_sync_restarts_the_services_on_a_new_snapshot_and_survives_a_failed_restart(tmp_path):
+    bucket, clock, block = Bucket(), Clock(), [100]
+    envs = served_envs()
+    publish(tmp_path, bucket, envs, block=100)
+    watch = RegistryWatch(bucket, KEY.ss58_address, state_dir=tmp_path, mode="serve", every_s=600, clock=clock,
+                          block_of=lambda: block[0])
+    moved = [e for e in envs if e["name"] != "reliquary_code_v1"] + [
+        {**next(e for e in envs if e["name"] == "reliquary_code_v1"), "orders": False}]
+    calls, steps = [], iter(range(10))
+
+    def restart():
+        calls.append(clock.now)
+        if len(calls) == 2:
+            raise RuntimeError("systemctl failed")
+
+    def sleep(_):
+        step = next(steps)
+        if step == 0:                                       # a new snapshot, in force at the next check
+            publish(tmp_path, bucket, moved, block=100)
+        if step == 3:
+            raise Stop
+        clock.now += 600
+
+    with pytest.raises(Stop):
+        sync(watch, on_change=restart, sleep=sleep)
+    assert calls == [0.0, 600.0]                            # first write, then the new snapshot (failed: logged)
+    assert '"orders": false' in (tmp_path / CATALOG_FILE).read_text().replace("\n ", "")
+
+
+def test_the_sync_command_refuses_to_run_without_a_signer(tmp_path):
+    env = {k: v for k, v in os.environ.items() if k != "RELIQUARY_REGISTRY_SIGNER"}
+    out = subprocess.run([sys.executable, "-m", "reliquary.cli.main", "registry", "sync", "--state-dir",
+                          str(tmp_path), "--once"], env=env, capture_output=True, text=True)
+    assert out.returncode == 2 and "RELIQUARY_REGISTRY_SIGNER is not set" in out.stderr

@@ -2542,6 +2542,46 @@ def rl_front(
     uvicorn.run(front, host=host, port=port, log_level=log_level.lower(), proxy_headers=False)
 
 
+registry_app = typer.Typer(name="registry", help="The env registry's signed snapshots on this host")
+app.add_typer(registry_app)
+
+
+@registry_app.command("sync")
+def registry_sync(
+    state_dir: Path = typer.Option(..., "--state-dir", help="Where registry-shadow.json and env-catalog.json go"),
+    network: str = typer.Option("finney", help="Bittensor network (the block a snapshot activates at)"),
+    every: float = typer.Option(600.0, "--every", help="Seconds between checks"),
+    on_change: str = typer.Option("", "--on-change", help="Shell command run when env-catalog.json is written"),
+    once: bool = typer.Option(False, "--once", help="Check once; exit 1 in serve mode when no catalog is ready"),
+    log_level: str = typer.Option("INFO", help="Log level"),
+):
+    """Keep this host's catalog file current from the registry snapshot in force.
+
+    RELIQUARY_REGISTRY_SIGNER (required) and RELIQUARY_REGISTRY_MODE (shadow or serve) as for `rl supervise`.
+    Services on the host read the catalog with RELIQUARY_ENV_CATALOG_FILE=<state-dir>/env-catalog.json."""
+    from reliquary.customer_env import registry_watch
+
+    setup_logging(log_level)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        watch = registry_watch.from_environment(state_dir, network, every_s=every)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    if watch is None:
+        typer.echo(f"error: {registry_watch.SIGNER_ENV} is not set", err=True)
+        raise typer.Exit(code=2)
+
+    def restart() -> None:
+        subprocess.run(on_change, shell=True, check=True)
+
+    ready = registry_watch.sync(watch, on_change=restart if on_change else None, once=once,
+                                poll_s=min(30.0, every))
+    if once and not ready:
+        typer.echo(f"error: no registry catalog is in force yet ({watch.catalog_path} not written)", err=True)
+        raise typer.Exit(code=1)
+
+
 eval_app = typer.Typer(name="eval", help="Evaluation orders: frozen sets and the pod runner")
 app.add_typer(eval_app)
 
