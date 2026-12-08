@@ -155,9 +155,9 @@ def _with_overrides(
 def _check_against_spec(name: str, body: EnvironmentProfile) -> None:
     """The pure part of ``resolve_environment_mix``: the wheel need not be here."""
     # Imported here so the protocol layer stays importable without environment code.
-    from reliquary.environment.registry import ENVIRONMENT_SPECS
+    from reliquary.environment.served_specs import SERVED_SPECS
 
-    spec = ENVIRONMENT_SPECS.get(name)
+    spec = SERVED_SPECS.get(name)
     if spec is None:
         raise ValueError(f"environment {name!r} is not installed in this image")
     if (
