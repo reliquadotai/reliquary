@@ -213,6 +213,129 @@ def test_empty_window_opens_topup():
     assert isinstance(c.admit("D"), Terms)
 
 
+def test_a_full_order_stops_opening_topups_until_a_slot_reopens():
+    demand = FakeDemand(None)
+    c, clock, _, _ = make_contracts(demand=demand)
+    close_window(c, clock)
+    c.note_progress(10, 10)
+    _pace(c, clock)
+    _pace(c, clock, EMPTY_TOPUP_AFTER_SECONDS)
+    assert c.phase == "running"
+    assert c.view()["budget"] == 0
+
+    c.note_progress(9, 10)
+    _pace(c, clock)
+    _pace(c, clock, EMPTY_TOPUP_AFTER_SECONDS)
+    assert c.phase == "topup"
+
+
+def test_a_full_order_cancels_an_open_topup_without_taking_its_bids():
+    demand = FakeDemand(4, waiting=TOPUP_AFTER_SECONDS)
+    c, clock, _, _ = make_contracts(demand=demand)
+    close_window(c, clock)
+    _pace(c, clock)
+    assert c.phase == "topup"
+    assert c.post_ask("A", 0.1, 4) is None
+    c.note_progress(10, 10)
+    _pace(c, clock, TOPUP_WINDOW_SECONDS)
+    assert c.phase == "running"
+    assert c.snapshot()["contracts"] == []
+    assert c.view()["budget"] == 0
+
+
+def test_completion_after_selection_prevents_a_new_contract(monkeypatch):
+    demand = FakeDemand(1, waiting=TOPUP_AFTER_SECONDS)
+    c, clock, _, _ = make_contracts(demand=demand)
+    c.post_ask("A", 0.1, 1)
+    c.post_ask("B", 0.2, 1)
+    close_window(c, clock)
+    c.note_progress(9, 10)
+    choose = c._choose_fill
+
+    def finish_during_selection(*args):
+        chosen = choose(*args)
+        assert [bid.hotkey for bid in chosen] == ["B"]
+        c.note_progress(10, 10)
+        return chosen
+
+    monkeypatch.setattr(c, "_choose_fill", finish_during_selection)
+    demand.slots = 2
+    _pace(c, clock)
+    assert _contract(c, "B") is None
+    assert c.phase == "running"
+    assert c.view()["budget"] == 0
+
+
+def test_a_partial_award_competes_with_the_waitlist_at_its_frozen_price():
+    demand = FakeDemand(1, waiting=TOPUP_AFTER_SECONDS)
+    market = "org/Frozen|turn"
+    c, clock, standing, _ = make_contracts(demand=demand, market=market)
+    c.post_ask("A", 0.1, 96)
+    c.post_ask("B", 0.2, 96)
+    close_window(c, clock)
+    original = c.snapshot()["contracts"][0]["contract_id"]
+    assert _contract(c, "A")["slots"] == 1
+
+    demand.slots = 98
+    _pace(c, clock)
+    assert c.phase == "running"
+    assert _contract(c, "A")["slots"] == 96
+    assert _contract(c, "B")["slots"] == 2
+    assert c.snapshot()["contracts"][0]["contract_id"] == original
+    assert c.admit("A").price == pytest.approx(share(0.1))
+    assert standing.held(market, hotkey="A") == 96
+
+
+def test_partial_award_growth_uses_only_unreserved_market_capacity(tmp_path):
+    path = tmp_path / "job.json"
+    demand = FakeDemand(1, waiting=TOPUP_AFTER_SECONDS)
+    market = "org/Frozen|turn"
+    c, clock, standing, _ = make_contracts(demand=demand, state_path=path, market=market)
+    c.post_ask("A", 0.1, 96)
+    close_window(c, clock)
+    standing.reserve("hotkey:A", market, "other:A:0", 90, hotkey="A")
+    again, _, _, _ = make_contracts(demand=demand, state_path=path, standing=standing, clock=clock, market=market)
+    demand.slots = 20
+    _pace(again, clock)
+    assert _contract(again, "A")["slots"] == 6
+    assert standing.held(market, hotkey="A") == 96
+    assert again.phase == "topup"
+    assert again.snapshot()["topup_needed"] == 14
+
+
+def test_partial_award_growth_respects_other_hotkeys_under_the_same_cap():
+    demand = FakeDemand(1, waiting=TOPUP_AFTER_SECONDS)
+    c, clock, standing, _ = make_contracts(demand=demand, coldkey_of=lambda _: "5Cold")
+    c.post_ask("A", 0.1, 96)
+    c.post_ask("B", 0.2, 96)
+    close_window(c, clock)
+    operator = c.snapshot()["contracts"][0]["operator"]
+    cap = standing.cap_slots(operator, "m")
+    assert cap is not None and cap > 2
+    standing.reserve(operator, "m", "other:C:0", cap - 2, hotkey="C")
+    demand.slots = 20
+    _pace(c, clock)
+    assert _contract(c, "A")["slots"] == 2
+    assert _contract(c, "B") is None
+    assert standing.held("m", op=operator) == cap
+    assert c.snapshot()["topup_needed"] == 18
+
+
+def test_a_standing_offer_can_withdraw_its_unassigned_remainder():
+    demand = FakeDemand(1, waiting=TOPUP_AFTER_SECONDS)
+    c, clock, standing, _ = make_contracts(demand=demand)
+    standing.post_standing("A", "hotkey:A", "m", 0.1, 8)
+    c.post_ask("B", 0.2, 8)
+    close_window(c, clock)
+    assert _contract(c, "A")["slots"] == 1
+
+    standing.post_standing("A", "hotkey:A", "m", 0.1, 0)
+    demand.slots = 5
+    _pace(c, clock)
+    assert _contract(c, "A")["slots"] == 1
+    assert _contract(c, "B")["slots"] == 4
+
+
 def test_topup_never_replaces_contracted_miner():
     clock = Clock()
     c, clock, _, book = make_contracts(demand=ShortDemand(4, clock), clock=clock)

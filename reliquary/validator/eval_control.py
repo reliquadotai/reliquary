@@ -2842,9 +2842,11 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
     from reliquary.validator.corpus_job_status import JobStats
     from reliquary.validator.corpus_service import (
         CorpusJobRoutes,
+        STARTUP_LEDGER_TIMEOUT_SECONDS,
         build_corpus_jobs_router,
         build_corpus_router,
         migrate_ledgers_at_startup,
+        rebuild_ledgers,
         recover_pending_records,
         prompt_job_for_spec,
         renderer_for_job,
@@ -2886,6 +2888,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
     def router_for(w):
         from reliquary.validator.corpus_validator import _lease_verifier
 
+        auction = _auction_of(w)
         router = build_corpus_router(
             job_id=str(w.entry.job_id), store=store, tokenizer=w.tokenizer,
             renderer=w.renderer, verify_signature=verify_signature,
@@ -2896,12 +2899,14 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
             proof_chunk_tokens=None if has_draw(w.job) else w.proof.chunk_tokens, vocab_size=w.vocab_size,
             is_banned=w.is_banned, registration=registration, seen_index=w.seen_index,
             suspect_until=getattr(w, "suspect_until", None),
-            job=getattr(w, "job", None), durable_records=False, auction=_auction_of(w),
+            job=getattr(w, "job", None), durable_records=False, auction=auction,
             lease_fault=_lease_fault_of(w),
             # Held by this control for its audit (a restart's seed, a judge down): no lease runs out meanwhile.
             lease_held=functools.partial(routes.lease_clock_stopped, str(w.entry.job_id)),
             episode_intake=getattr(w, "episode_intake", None), coldkey_of=operator_of)
         w.sync_lease_clock = router.sync_lease_clock
+        if auction is not None and getattr(w, "initial_progress", None) is not None:
+            auction.note_progress(*w.initial_progress)
         return router
 
     def _lease_fault_of(w):
@@ -3024,6 +3029,24 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
         # This lane has no shared sampled-coverage fence, so it cannot enable
         # v3 writers. Finish any committed bodies before constructing readers.
         await recover_pending_records(store, records, job)
+        from reliquary.corpus.token_auction import PRICING_CONTRACT, pricing_mode
+
+        try:
+            contract_pricing = pricing_mode(getattr(entry, "params", None)) == PRICING_CONTRACT
+        except ValueError:
+            contract_pricing = False
+        initial_progress = None
+        if contract_pricing:
+            # A restored bidding window may advance on the first public auction read.
+            try:
+                async with asyncio.timeout(STARTUP_LEDGER_TIMEOUT_SECONDS):
+                    snapshot, _ = await store.read_ledgers(job.job_id)
+                    state = await asyncio.to_thread(rebuild_ledgers, job, snapshot)
+            except ValueError as exc:
+                # CorpusJobSet retries storage and snapshot failures. A wiring
+                # ValueError would instead mark the job permanently refused.
+                raise RuntimeError("contract startup ledger unavailable") from exc
+            initial_progress = (state.slots.filled, state.slots.total)
         params, miner_states, is_banned, beacon, round_at = build_corpus_audit_wiring(
             entry=entry, job=job, records=records, trust_id=ORDER_TRUST_ID)
         # The drand chain once, off the loop, before the job's first pass: left to that pass,
@@ -3037,7 +3060,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                             vocab_size=vocab_size, proof=proof, renderer=renderer,
                             prompt_job_for=prompt_job_for, seen_index=seen_index,
                             is_banned=is_banned, suspect_until=_suspect_reader(miner_states, params),
-                            stats=JobStats())
+                            stats=JobStats(), initial_progress=initial_progress)
         if job.episode is not None:
             # Published to the session issuer only at the end, once the whole job is wired.
             await wire_episode(w)

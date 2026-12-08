@@ -99,7 +99,8 @@ adjusted_i = offer_i x (1 + (1 - r_i)) + q_i x audit_cost_per_token
 - `audit_cost_per_token`: card cost per hour over its measured audited tokens per hour, per model (a table value
   until measured).
 - Walk the ranking and give each miner `min(capacity_i, cap_i)` until the needed rate is covered (orders: section 7,
-  RL: section 8). The last one taken may be partial. Everyone after it forms the waitlist, in ranking order.
+  RL: section 8). A partial award preserves the miner's declared capacity at its contract price. When more slots
+  are needed, the available remainder ranks alongside the waitlist. A standing offer must still cover any addition.
 - `cap_i`: 1.5 x what the coldkey delivered over the last 7 days, never under `NEW_COLDKEY_SLOTS`. A coldkey's
   capacity is the sum over its hotkeys.
 
@@ -119,8 +120,9 @@ needed_rate = min( sum of contracted miners' measured rates,
   miners' `q_i`. `tau` ~15 min. The queue is bounded (`QUEUE_MAX_CARD_SECONDS`, default 1800 s of card work).
 - A short slowdown (judge stall, a burst of long records) grows the queue, leases do not move.
 - A lasting change moves the needed rate by at most 10 % per 5 min, with a ±10 % dead band. Going down releases the
-  dearest contract first (state `releasing`: no new leases, held ones finish, no penalty). Going up takes the next
-  offers on the waitlist at their own price.
+  dearest contract first (state `releasing`: no new leases, held ones finish, no penalty). Going up ranks unused
+  capacity from existing contracts at their frozen prices with the waitlist at its own prices. A top-up opens for
+  the remaining shortfall. An order with no slots left has no demand for additional contracts.
 - Several orders on one model share the card through the existing `MarketPace` split (deadline floor, surplus to
   the order closest to done); a `contract` order takes its needed rate from its share, exactly like an `auction`
   order does today, so both modes can run on one card without promising it twice. *(Builder call.)*
@@ -199,9 +201,9 @@ Then:
 
 1. Its held leases are taken back; lapsed ones go back to the pool. Leases last `max(300 s, 2 x median delivery)`,
    not 1 h.
-2. The hole is filled from the waitlist, next by adjusted price, at that miner's own price. If the waitlist is
-   empty, the gap is offered to contracted miners up to their capacity, at their price. If that is not enough
-   (orders only), a new window opens for the remainder.
+2. Candidates from the waitlist and available capacity from live contracts fill the hole in adjusted-price order.
+   Each miner keeps its own price. Existing reservations and the shared capacity limits still apply. A new window
+   opens for the remaining shortfall on orders.
 3. The leaver owes `max(0, replacement_price - own_price) x committed volume left`, capped by what it has held.
    *(Builder calls.)* `committed volume left` = its contracted rate x the remaining time, where the remaining time is
    the order's remaining tokens over its total contracted rate, and for RL a fixed horizon `EXIT_HORIZON_SECONDS`

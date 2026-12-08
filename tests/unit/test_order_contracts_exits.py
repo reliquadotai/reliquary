@@ -133,6 +133,29 @@ def test_exit_debt_is_price_gap_times_volume_left():
     assert taken == pytest.approx((share(0.3) - share(0.1)) * V)
 
 
+def test_a_leavers_slots_are_refilled_at_the_existing_contract_price():
+    c, clock, _, _ = make_contracts(slots=6, held_of=lambda h: 1.0, remaining_tokens=lambda: V)
+    c.post_ask("A", 0.1, 5)
+    c.post_ask("B", 0.2, 12)
+    c.post_ask("C", 0.4, 12)
+    close_window(c, clock)
+    assert _contract(c, "B")["slots"] == 1
+
+    _announce(c, clock)
+    assert _contract(c, "B")["slots"] == 6
+    assert _contract(c, "C") is None
+    assert _fills(_claims(c)[0]) == [(5, share(0.2))]
+
+
+def test_an_exit_on_a_full_order_does_not_take_a_waitlisted_bid():
+    c, clock, _, _ = _two_miners()
+    c.note_progress(10, 10)
+    _announce(c, clock)
+    assert c.phase == "running"
+    assert _contract(c, "B") is None
+    assert _claims(c)[0]["fills"] == []
+
+
 def test_volume_left_is_contract_share_of_remaining():
     c, clock, _, _ = make_contracts(slots=10, held_of=lambda h: 1.0, remaining_tokens=lambda: V)
     c.post_ask("A", 0.1, 6)

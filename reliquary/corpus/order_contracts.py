@@ -105,6 +105,8 @@ class Contract:
     deliveries: int = 0                 # deliveries with a token count, and their lease-seconds: the slot rate
     lease_seconds: float = 0.0
     work_cap: int | None = None         # its allowance's cap from its working share (None: its slots)
+    offered_slots: int | None = None    # declared capacity at its frozen price (None for older saved contracts)
+    standing_offer: bool = False
 
 
 @dataclass
@@ -183,12 +185,14 @@ def working_share(samples: list[tuple[float, float]]) -> float | None:
 
 
 def select(candidates: list[Candidate], needed: int, standing: Standing, *, market: str, order_q: float,
-           audit_cost: float, kind: str, held_of=None) -> tuple[list[Contract], list[Candidate]]:
+           audit_cost: float, kind: str, held_of=None,
+           incumbents: Mapping[str, Contract] | None = None) -> tuple[list[Contract], list[Candidate]]:
     """Rank by ``price * (2 - r) + q * audit_cost`` (q = 0 for RL) and contract the cheapest until ``needed`` slots
     are covered, the last one maybe in part. A hotkey's capacity is its own GPUs: it takes at most that, net of
     what it holds in other contracts on the market; a coldkey's cap is shared by its hotkeys, net of what the
     coldkey holds in other contracts and of what its other hotkeys take here. Pure: the contracts come back without id or start
-    (the caller writes and reserves them); the rest is the waitlist, in ranking order."""
+    (the caller writes and reserves them); the rest is the waitlist, in ranking order. An incumbent's unused
+    reservation can be assigned first within its bid without taking additional capacity from its hotkey or operator."""
     def adjusted(c: Candidate) -> float:
         return adjusted_price(c, standing, order_q=order_q, audit_cost=audit_cost, kind=kind, held_of=held_of)
 
@@ -201,12 +205,21 @@ def select(candidates: list[Candidate], needed: int, standing: Standing, *, mark
     for cand in ranked:
         if left > 0:
             op = cand.operator
-            usable = min(cand.capacity - standing.held(market, hotkey=cand.hotkey), cap_left[op])
+            current = (incumbents or {}).get(cand.hotkey)
+            extra = max(0, min(cand.capacity - standing.held(market, hotkey=cand.hotkey), cap_left[op]))
+            reserved = 0
+            if current is not None:
+                reserved = max(0, current.slots - current.allowance)
+                extra = min(extra, max(0, cand.capacity - current.slots))
+                if current.work_cap is not None:
+                    reserved = min(reserved, max(0, current.work_cap - current.allowance))
+                    extra = min(extra, max(0, current.work_cap - current.slots))
+            usable = reserved + extra
             if usable > 0:
                 slots = int(min(usable, left))
                 chosen.append(Contract("", cand.hotkey, cand.operator, cand.price, slots, 0.0, "active",
-                                       allowance=slots))
-                cap_left[op] -= slots
+                                       allowance=slots, offered_slots=cand.capacity, standing_offer=cand.standing))
+                cap_left[op] -= max(0, slots - reserved)
                 left -= slots
                 continue
         waitlist.append(cand)
@@ -339,6 +352,13 @@ class OrderContracts:
     def note_progress(self, filled: int, total: int) -> None:
         with self._lock:
             self._progress = (int(filled), int(total))
+            if self._order_full():
+                self._needed = 0
+                self._empty_since = None
+
+    def _order_full(self) -> bool:
+        """The last observed ledger has no slots left. Read under the contract lock."""
+        return self._kind == "order" and self._progress is not None and self._progress[0] >= self._progress[1]
 
     def swaps(self, hotkey: str) -> bool:
         return False
@@ -410,6 +430,11 @@ class OrderContracts:
         now = self._clock()
         stopped = self._phase in (BIDDING, TOPUP) and bool(_guarded(self._bids_refused, what="bids refused"))
         with self._lock:
+            if self._phase == TOPUP and self._order_full():
+                self._phase = RUNNING
+                self._topup_needed = 0
+                self._bids.clear()
+                self._changed(force=True)
             if stopped and self._phase == BIDDING:
                 self._opened_at = max(self._opened_at, now)
             elif stopped and self._phase == TOPUP:
@@ -474,6 +499,8 @@ class OrderContracts:
             with self._lock:
                 if self._phase != BIDDING:
                     return                                      # another caller closed it first
+                if self._order_full():
+                    needed, chosen, waitlist = 0, [], []
                 for contract in chosen:
                     self._write_contract(contract, now)
                 self._waitlist = waitlist
@@ -574,11 +601,53 @@ class OrderContracts:
     def _live_hotkeys(self) -> set[str]:
         return {c.hotkey for c in self._contracts if c.state in LIVE_STATES}
 
-    def _take(self, chosen: list[Contract], now: float, claim: ExitClaim | None = None) -> list[Contract]:
-        """Write the contracts ``select`` chose, except for a hotkey that got a live one meanwhile; the hotkeys
-        taken leave the current waitlist. They fill ``claim`` when given (a refill), else the open holes."""
-        live = self._live_hotkeys()
-        written = [self._write_contract(c, now) for c in chosen if c.hotkey not in live]
+    def _choose_fill(self, waitlist: list[Candidate], incumbents: Mapping[str, Contract],
+                     missing: int) -> list[Contract]:
+        """Rank the waitlist and live contracts' spare slots together. Hold the market lock."""
+        candidates = self._eligible(waitlist)
+        offers = self._standing.standing_offers(self._market) if any(c.standing_offer for c in incumbents.values()) else {}
+        for c in incumbents.values():
+            declared = c.offered_slots if c.offered_slots is not None else c.slots
+            if c.standing_offer:
+                offer = offers.get(c.hotkey)
+                declared = (min(declared, offer[1]) if offer and self.params.share_of(offer[0]) <= c.price
+                            else c.slots)
+            if c.allowance < c.slots or declared > c.slots:
+                candidates.append(Candidate(c.hotkey, c.operator, c.price, declared, standing=c.standing_offer))
+        chosen, _ = select(candidates, missing, self._standing, market=self._market, order_q=self._order_q,
+                           audit_cost=self._audit_cost, kind=self._kind, held_of=self._held_of, incumbents=incumbents)
+        return chosen
+
+    def _take(self, chosen: list[Contract], now: float, claim: ExitClaim | None = None,
+              *, incumbents: Mapping[str, Contract] | None = None) -> list[Contract]:
+        """Reserve new contracts or extend the selected live contracts under both locks. Record only the slots
+        added, at their price, on ``claim`` when given (a refill), else on the open holes."""
+        live = {c.hotkey: c for c in self._contracts if c.state in LIVE_STATES}
+        written = []
+        for c in chosen:
+            current, before = live.get(c.hotkey), (incumbents or {}).get(c.hotkey)
+            if before is None:
+                if current is None:
+                    written.append(self._write_contract(c, now))
+                continue
+            if (current is None or current.contract_id != before.contract_id or current.state != "active"
+                    or current.contract_id in self._idle):
+                continue
+            limit = max(current.slots, c.offered_slots or 0)
+            if current.work_cap is not None:
+                limit = min(limit, current.work_cap)
+            added = min(c.slots, max(0, limit - current.allowance))
+            if not added:
+                continue
+            allowance = current.allowance + added
+            if allowance > current.slots:
+                self._standing.reserve(current.operator, self._market, current.contract_id, allowance,
+                                       hotkey=current.hotkey)
+                current.slots = allowance
+            if current.allowance <= 0:
+                self._woke_at[current.contract_id] = now
+            current.allowance = allowance
+            written.append(replace(current, slots=added, allowance=added))
         taken = {c.hotkey for c in written}
         self._waitlist = [w for w in self._waitlist if w.hotkey not in taken]
         if claim is not None:
@@ -614,6 +683,11 @@ class OrderContracts:
             self._commit(now, outage, held)
             self._check_rates(now, outage, held)
             self._keep_reserved(held)
+            if self._order_full():
+                # Keep live contracts idle while pending audits can still reopen a slot.
+                self._end_released(held)
+                self._changed()
+                return
             nobody = not self._live_hotkeys()
             if not nobody or self._phase != RUNNING:
                 self._empty_since = None
@@ -630,6 +704,7 @@ class OrderContracts:
             target = max(0, int(target))
             self._needed = target
             paced = [replace(c) for c in self._contracts if c.state in ("active", "releasing")]
+            idle = set(self._idle)
             # An exiting contract keeps its place through the notice, a leaver's until ``_refill``: only that fills it.
             leaving = set(self._leaving)
             target = max(0, target - sum(c.allowance for c in self._contracts
@@ -638,13 +713,11 @@ class OrderContracts:
             waitlist = [w for w in self._waitlist if w.hotkey not in live]
         allowances, missing, take = self._plan(now, target, paced)
         with _market_lock(self._market):
-            chosen: list[Contract] = []
-            waitlist = self._eligible(waitlist) if missing > 0 and take else []
-            if waitlist:
-                chosen, _ = select(waitlist, missing, self._standing, market=self._market, order_q=self._order_q,
-                                   audit_cost=self._audit_cost, kind=self._kind, held_of=self._held_of)
+            incumbents = {c.hotkey: replace(c, allowance=allowances[c.contract_id]) for c in paced
+                          if c.contract_id not in idle and allowances[c.contract_id] > 0}
+            chosen = self._choose_fill(waitlist, incumbents, missing) if missing > 0 and take else []
             with self._lock:
-                if self._phase not in (RUNNING, TOPUP):
+                if self._phase not in (RUNNING, TOPUP) or self._order_full():
                     return
                 states = [c.state for c in self._contracts]
                 released: set[str] = set()
@@ -658,13 +731,13 @@ class OrderContracts:
                             if state == "releasing" and contract.state == "active":
                                 released.add(contract.contract_id)
                             contract.state = state
-                written = self._take(chosen, now)
+                written = self._take(chosen, now, incumbents=incumbents)
                 missing -= sum(c.slots for c in written)
                 # ``held`` was read before this pace: a contract released now ends at a later one.
                 self._end_released(held, skip=released)
                 committed = sum(c.slots for c in self._contracts if c.state == "active")
                 if written:
-                    logger.info("contracts took job=%s from waitlist=%d slots=%d", self._job, len(written),
+                    logger.info("contracts took job=%s from available offers=%d slots=%d", self._job, len(written),
                                 sum(c.slots for c in written))
                 self._changed(force=bool(written) or states != [c.state for c in self._contracts[:len(states)]])
         note = getattr(self._demand, "note_committed", None)
@@ -677,7 +750,7 @@ class OrderContracts:
         """The live contracts hold their reservations (written again if lost, refreshed so no sweep drops them);
         an order with no slot left to fill (every one filled, the hotkey holding none) gives a contract's back for
         now, so its GPUs may serve another order of the market. Under this object's lock."""
-        full = self._kind == "order" and self._progress is not None and self._progress[0] >= self._progress[1] > 0
+        full = self._order_full()
         now = self._clock()
         for contract in list(self._contracts):
             cid, busy = contract.contract_id, held.get(contract.hotkey, 0) > 0
@@ -730,6 +803,8 @@ class OrderContracts:
         """Slots the waitlist could not fill have been missing for ``TOPUP_AFTER_SECONDS`` (or a leaver's slots
         nobody could refill): a short window opens for them only."""
         with self._lock:
+            if self._order_full():
+                return
             if refill and self._phase == TOPUP:
                 self._topup_needed += missing                   # the open window takes them too
                 self._changed(force=True)
@@ -761,6 +836,8 @@ class OrderContracts:
             with self._lock:
                 if self._phase != TOPUP:
                     return
+                if self._order_full():
+                    needed, chosen, waitlist = 0, [], []
                 written = self._take(chosen, now)
                 self._wait(waitlist)
                 self._bids.clear()
@@ -934,8 +1011,8 @@ class OrderContracts:
             self._resolve(due, target)
 
     def _refill(self, now: float, cid: str, target: int | None) -> None:
-        """Fill the leaver's hole, recorded on its own claim: the waitlist at its own prices, then contracted miners
-        with room at theirs, then (orders) a top-up window for the rest."""
+        """Fill the leaver's hole at ranked prices from the waitlist and contracted miners with room, then open
+        a top-up for the rest (orders only). Record each fill on the leaver's claim."""
         with self._lock:
             claim = next((c for c in self._claims if c.claim_id == cid), None)
             leaver = next((c for c in self._contracts if c.contract_id == cid), None)
@@ -944,37 +1021,22 @@ class OrderContracts:
                     self._leaving.remove(cid)
                 return
             in_use = sum(c.allowance for c in self._contracts if c.state in LIVE_STATES)
+            if self._order_full():
+                target = 0
             missing = claim.slots if target is None else min(claim.slots, max(0, target - in_use))
             live = self._live_hotkeys()
             waitlist = [w for w in self._waitlist if w.hotkey not in live and w.hotkey != claim.hotkey]
-            room = [replace(c) for c in self._contracts if c.state == "active" and c.allowance < c.slots]
-        room.sort(key=lambda c: (adjusted_price(c, self._standing, order_q=self._order_q,
-                                                audit_cost=self._audit_cost, kind=self._kind,
-                                                held_of=self._held_of), c.started_at, c.hotkey))
+            incumbents = {c.hotkey: replace(c) for c in self._contracts
+                          if c.state == "active" and c.contract_id not in self._idle and c.hotkey != claim.hotkey}
         with _market_lock(self._market):
-            chosen: list[Contract] = []
-            waitlist = self._eligible(waitlist) if missing > 0 else []
-            if waitlist:
-                chosen, _ = select(waitlist, missing, self._standing, market=self._market, order_q=self._order_q,
-                                   audit_cost=self._audit_cost, kind=self._kind, held_of=self._held_of)
+            chosen = self._choose_fill(waitlist, incumbents, missing) if missing > 0 else []
             with self._lock:
                 if cid not in self._leaving:
                     return                                      # the task ended meanwhile
-                written = self._take(chosen, now, claim)
+                if self._order_full():
+                    missing, chosen = 0, []
+                written = self._take(chosen, now, claim, incumbents=incumbents)
                 missing -= sum(c.slots for c in written)
-                by_id = {c.contract_id: c for c in self._contracts}
-                for row in room:
-                    contract = by_id.get(row.contract_id)
-                    if missing <= 0:
-                        break
-                    if contract is None or contract.state != "active" or contract.allowance >= contract.slots:
-                        continue
-                    raised = min(contract.slots - contract.allowance, missing)
-                    if contract.allowance <= 0:
-                        self._woke_at[contract.contract_id] = now
-                    contract.allowance += raised
-                    claim.fills.append((raised, contract.price))
-                    missing -= raised
                 leaver.allowance = 0
                 self._leaving.remove(cid)
                 logger.info("contracts leaver job=%s hotkey=%s announced=%s slots=%d volume_left=%.0f "
@@ -1009,7 +1071,7 @@ class OrderContracts:
         owed: list[tuple[ExitClaim, float, float]] = []
         with self._lock:
             in_use = sum(c.allowance for c in self._contracts if c.state in LIVE_STATES)
-            shortfall = 0 if target is None else max(0, target - in_use)
+            shortfall = 0 if target is None or self._order_full() else max(0, target - in_use)
             by_id = {c.contract_id: c for c in self._contracts}
             for claim in due:
                 if claim not in self._claims:
@@ -1095,7 +1157,7 @@ class OrderContracts:
         self.tick()
         price = self.params.share_of(alpha)
         with self._lock:
-            if self._phase not in (BIDDING, TOPUP):
+            if self._phase not in (BIDDING, TOPUP) or self._order_full():
                 return WINDOW_CLOSED
             if not self._within_ceiling(price):
                 return ASK_ABOVE_PRICE
