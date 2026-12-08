@@ -60,6 +60,12 @@ EPISODE_LEASE_MARGIN_SECONDS = 300.0
 # After a hold, how long a lapsed lease is not charged for losing its slot: three of a miner's longest retry waits
 # (30 s, ``corpus_miner._TRANSIENT_BACKOFF_SECONDS``), so a delivery the hold refused has come back by then.
 HOLD_GRACE_SECONDS = 90.0
+# A base slot handed back within QUICK_RELEASE_SECONDS of its grant by UNSERVABLE_RELEASES distinct hotkeys is a
+# prompt no miner can serve (2026-12-08: WildChat prompts of 100-750 KB, past every miner's context, leased and
+# handed back for hours, so their shard never filled and the base plan never moved on): never leased again, and
+# exhausted in the ledger (``take_unservable``) so its order completes.
+QUICK_RELEASE_SECONDS = 120.0
+UNSERVABLE_RELEASES = 5
 
 
 def episode_lease_floor(job: Any) -> float:
@@ -175,6 +181,11 @@ class DrawLeases:
         # When the clock stopped (None: running), and until when each lapsed lease is spared after a hold.
         self._stopped_at: float | None = None
         self._spared: dict[str, float] = {}
+        # Base books: per (prompt, slot), the hotkeys that handed it back quickly; the slots found unservable, and
+        # those not yet written to the ledger.
+        self._quick: dict[tuple[int, int], set[str]] = {}
+        self._unservable: set[tuple[int, int]] = set()
+        self._unservable_new: list[tuple[int, int]] = []
         self._load()
         with self._lock:
             self._sync_clock()
@@ -558,6 +569,7 @@ class DrawLeases:
             self._drop(lease_id)
             if self._free_drops:
                 self._log("dropped free", lease, " released")
+                self._note_quick_release(lease)
                 self.save()
                 return True
             span = lease.expires_at - lease.granted_at
@@ -573,6 +585,34 @@ class DrawLeases:
             self._unused_lease(lease, held)
             self.save()
             return True
+
+    def _note_quick_release(self, lease: Lease) -> None:
+        """A base lease handed back: quickly, by enough distinct hotkeys, its slot is unservable. Under the lock."""
+        if self._clock() - lease.granted_at > QUICK_RELEASE_SECONDS:
+            return
+        key = (lease.prompt_index, lease.slot)
+        hotkeys = self._quick.setdefault(key, set())
+        hotkeys.add(lease.hotkey)
+        if len(hotkeys) >= UNSERVABLE_RELEASES and key not in self._unservable:
+            self._unservable.add(key)
+            self._unservable_new.append(key)
+            self._log("unservable", lease, f" handed back by {len(hotkeys)} hotkeys")
+
+    def unservable(self, prompt_index: int, slot: int) -> bool:
+        """This base slot is one no miner serves: it is not leased any more."""
+        with self._lock:
+            return (prompt_index, slot) in self._unservable
+
+    def take_unservable(self) -> list[tuple[int, int]]:
+        """The slots found unservable since the last call, for the ledger to exhaust (``requeue_unservable`` the
+        ones its write failed)."""
+        with self._lock:
+            found, self._unservable_new = self._unservable_new, []
+            return found
+
+    def requeue_unservable(self, slots: Iterable[tuple[int, int]]) -> None:
+        with self._lock:
+            self._unservable_new.extend(slot for slot in slots if slot not in self._unservable_new)
 
     # -- the submission's side -----------------------------------------------
 

@@ -1131,6 +1131,28 @@ async def record_prompt_failures(store: Any, job: JobSpec,
                               f"{failures[0][1][:12]}, kept losing their ledger race")
 
 
+async def exhaust_draw_slots(store: Any, job: JobSpec, slots: Sequence[tuple[int, int]],
+                             *, attempts: int = DEFAULT_WRITE_ATTEMPTS) -> int:
+    """Exhaust these draw slots in the ledger (``SlotLedger.exhaust_slot``), in one compare-and-swap write: slots
+    no miner can serve, so the job completes without them. How many changed."""
+    if not slots:
+        return 0
+    for _ in range(attempts):
+        snapshot, etag = await store.read_ledgers(job.job_id)
+        state = await asyncio.to_thread(rebuild_ledgers, job, snapshot)
+        changed = sum(1 for prompt, slot in slots if job.owns(prompt) and state.slots.exhaust_slot(prompt, slot))
+        if not changed:
+            return 0
+        after = ledger_snapshot(state.slots, state.cursors, state.pending, state.segments,
+                                pending_records=state.records if state.schema == LEDGER_SCHEMA_V3 else None)
+        try:
+            await store.write_ledgers(job.job_id, after, etag)
+        except CorpusStoreConflict:
+            continue
+        return changed
+    raise CorpusStoreConflict(f"job {job.job_id!r}: {len(slots)} unservable slot(s) kept losing their ledger race")
+
+
 async def recorded_failure_ids(store: Any, job: JobSpec) -> set[str]:
     """The submission id prefixes (the first 12 hex, as ``SlotLedger`` keys a failure) the job's ledger records
     as failed, on any prompt."""
@@ -3057,7 +3079,8 @@ def build_corpus_router(
             leases = _leases(job)
 
             def taken(prompt: int, slot: int) -> bool:
-                return slot_key(prompt, slot, ledger.slot_attempt(prompt, slot)) in seen
+                return (leases.unservable(prompt, slot)
+                        or slot_key(prompt, slot, ledger.slot_attempt(prompt, slot)) in seen)
 
             granted = []
             for _ in range(wanted):
@@ -3265,7 +3288,19 @@ def build_corpus_router(
         job = await _read_job_checked()
         if job is None:
             return _lease_refused(CorpusRejectReason.JOB_UNKNOWN, {"job_id": job_id})
-        released = _leases(job).release(request.miner_hotkey, request.lease_id)
+        leases = _leases(job)
+        released = leases.release(request.miner_hotkey, request.lease_id)
+        unservable = leases.take_unservable()
+        if unservable:
+            # Prompts every miner hands back (a base prompt past their context): exhausted, so the order completes.
+            try:
+                changed = await exhaust_draw_slots(store, job, unservable)
+                logger.warning("corpus job %s: %d unservable slot(s) exhausted: %s", job_id, changed,
+                               unservable[:8])
+            except Exception:
+                logger.exception("corpus job %s: unservable slots %s not written; retried at the next release",
+                                 job_id, unservable[:8])
+                leases.requeue_unservable(unservable)
         return CorpusLeaseResponse(leased=False, reason="released" if released else "lease_unknown")
 
     # Mounted like submit when this router serves alone (tests, a single job); the jobs router dispatches to them.
