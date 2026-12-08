@@ -182,7 +182,7 @@ other priced order is priced by auction.
    task still counts). After 3 no-shows in a row on a market (contracted, no lease taken for 900 s) the validator
    withdraws your standing offer there; post it again when your miner is back.
 4. **Selection.** At the close, offers are ranked by `offer x (1 + (1 - r)) + q x audit cost per token`, cheapest
-   first (`r` and `q` below), and each one taken gets `min(capacity, cap)` until the task's rate is covered. The
+   first (`r` and `q` below), and each one taken gets its capacity (`min(capacity, cap)` on episodes and RL) until the task's rate is covered. The
    last one taken may be partial; everyone after it is on the **waitlist**, in ranking order.
 5. **The contract.** Your offer is frozen: every lease you hold on the task is paid your own price
    (pay-as-bid). No market price, no other miner's offer ever changes your pay. The view shows `"phase":
@@ -197,12 +197,17 @@ other priced order is priced by auction.
   is global per market: what you hold across your contracts never exceeds it, so you are never contracted twice
   for the same cards. A contract keeps its slots reserved until its task ends (finished, retired or cancelled); an
   order with no slot left to fill gives them back for as long as that lasts.
-- **Cap per coldkey.** A slot is one sample in flight (one sequence of your batch). A coldkey is given at most 1.5 x
-  the most leases it held at once on the market over the last 7 days (all its hotkeys, all the market's tasks), never
-  under the market's floor: about half a GPU's batch on a single-turn market (1152 / the model's size in billions,
-  between 16 and 128: 9B 128, 27B 43), 16 elsewhere (episodes, RL). On a single-turn market it is also given half the
-  cap it proved on another single-turn market, scaled by the models' sizes (a cap of 396 on a 9B gives 66 on a 27B).
-  A new coldkey grows as it delivers.
+- **Single-turn markets: no cap, but only the leases you work count.** A slot is one sample in flight (one
+  sequence of your batch). Declare the capacity you really run: you get it whole when you are among the needed.
+  Every 30 deliveries the validator fits your lease times against their lengths (`seconds = wait + tokens / v`):
+  `1 / v` is your pure generation time per token, and `sum(tokens / v) / sum(seconds)` the share of your lease time
+  spent generating. A GPU that works every lease it holds sits at 94-99 %, fast or slow. Holding more leases than
+  your batch makes each one wait before it starts, even a short one: under 80 % your allowance is cut to the leases
+  you work (held x share). Back at 90 % or more it grows by 25 % per verdict, up to your contract. Leases you let
+  lapse are still charged.
+- **Cap per coldkey (episodes, RL).** There a lease's time does not follow its length, so a coldkey is given at
+  most 1.5 x the most leases it held at once on the market over the last 7 days (all its hotkeys, all the market's
+  tasks), never under 16. A new coldkey grows as it delivers.
 
 ### Reliability `r` and audit share `q`
 
