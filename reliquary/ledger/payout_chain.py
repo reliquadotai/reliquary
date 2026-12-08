@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 
@@ -54,11 +55,20 @@ BLOCK_SECONDS = 12.0
 # (Substrate's author RPC: invalid, unknown validity, priority too low for a transaction of the same nonce,
 # immediately dropped). None of them is imported or gossiped. Every other error leaves the fate to the chain.
 POOL_REFUSALS = ("Invalid Transaction", "Unknown Transaction Validity", "Priority is too low", "Immediately Dropped")
+# The most characters kept of each text a node gives with an error (its message, its reason): they go in receipts.
+NODE_TEXT_CHARS = 200
 # How a node that limits the history it serves refuses a read past its burst ("Historical work rate limit
 # exceeded" on the public archive node), lower-cased.
 RATE_LIMITED = "rate limit"
 # The account every unset AccountId storage decodes to.
 ZERO_ACCOUNT = "5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM"
+
+
+def _node_text(value) -> str:
+    """What a node said, on one line of printable characters, NODE_TEXT_CHARS of them at most."""
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    text = "".join(c if c.isprintable() else "?" for c in " ".join(text.split()))
+    return text if len(text) <= NODE_TEXT_CHARS else text[:NODE_TEXT_CHARS - 3] + "..."
 
 
 def _hex(value) -> str:
@@ -645,18 +655,31 @@ class SubtensorPayoutChain:
 
     async def submit(self, signed: SignedBatch) -> None:
         """Send without waiting. A refusal into the node's pool raises
-        ``PoolRejected``: the batch was never sent."""
+        ``PoolRejected``: the batch was never sent.
+
+        The request is the one the SDK's ``submit_extrinsic`` makes
+        (``author_submitExtrinsic``, async-substrate-interface 2.2.1), made
+        here once, because the SDK raises an error's ``message`` alone
+        ("Invalid Transaction") and drops its ``data``, the only place the
+        node says why: a bad signature, an outdated nonce, no TAO for the fee.
+        The message alone says whether it is a refusal (``POOL_REFUSALS``)."""
         from async_substrate_interface.errors import SubstrateRequestException
 
-        try:
-            # Not a read: whatever the node answers is the submission's own fate, and is judged here.
-            await asyncio.wait_for(self.subtensor.substrate.submit_extrinsic(
-                signed.payload, wait_for_inclusion=False, wait_for_finalization=False), timeout=READ_TIMEOUT_SECONDS)
-        except SubstrateRequestException as exc:
-            message = str(exc.args[0] if exc.args else exc)
-            if any(message.startswith(refusal) for refusal in POOL_REFUSALS):
-                raise PoolRejected(message) from exc
-            raise
+        substrate = self.subtensor.substrate
+        request = substrate.make_payload("submit", "author_submitExtrinsic", [str(signed.payload.data)])
+        # Not a read: whatever the node answers is the submission's own fate, and is judged here.
+        answers = await asyncio.wait_for(substrate._make_rpc_request([request]), timeout=READ_TIMEOUT_SECONDS)
+        answer = answers["submit"][0]
+        error = answer.get("error")
+        if error is None and "result" in answer:
+            return
+        if not isinstance(error, Mapping) or not isinstance(error.get("message"), str):
+            raise SubstrateRequestException(f"the node's answer to the submission reads {_node_text(answer)}")
+        message, reason = error["message"], error.get("data")
+        said = _node_text(message) + ("" if reason in (None, "") else f": {_node_text(reason)}")
+        if any(message.startswith(refusal) for refusal in POOL_REFUSALS):
+            raise PoolRejected(said)
+        raise SubstrateRequestException(said)
 
 
 class WalletSigner:

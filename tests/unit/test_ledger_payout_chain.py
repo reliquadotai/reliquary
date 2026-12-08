@@ -327,18 +327,113 @@ def test_the_per_extrinsic_weight_limit_is_read_from_the_runtime():
     # A rate limit on a submission is the submission's fate, judged as any other: not a read to ask again.
     ("Historical work rate limit exceeded", False),
 ])
-def test_a_submission_the_pool_refuses_raises_pool_rejected(message, refused):
+@pytest.mark.parametrize("reason", [{}, {"data": None}, {"data": ""}, {"data": "Transaction has a bad signature"},
+                                    {"data": "Invalid Transaction"}])
+def test_a_submission_the_pool_refuses_raises_pool_rejected_with_the_nodes_reason(message, refused, reason):
     from async_substrate_interface.errors import SubstrateRequestException
 
-    class Substrate(_Substrate):
-        async def submit_extrinsic(self, payload, wait_for_inclusion=False, wait_for_finalization=False):
-            raise SubstrateRequestException(message)
+    raised, requests = _submit({"error": {"code": 1010, "message": message, **reason}})
+    # The message alone says whether the pool refused it; the reason is said after it.
+    assert type(raised) is (po.PoolRejected if refused else SubstrateRequestException)
+    assert str(raised) == message + (f": {reason['data']}" if reason.get("data") else "")
+    assert requests == [SUBMISSION]
 
-    signed = po.SignedBatch(extrinsic_hash="0xab", nonce=0, era_block=1, era_period=64, payload=object())
-    expected = po.PoolRejected if refused else SubstrateRequestException
-    with pytest.raises(expected) as raised:
-        asyncio.run(_chain(Substrate()).submit(signed))
-    assert isinstance(raised.value, po.PoolRejected) is refused
+
+# What the node is sent: the extrinsic's bytes, once.
+SUBMISSION = ("author_submitExtrinsic", ["0xc0de"])
+
+
+async def submit_to_a_node(answer, requests):
+    """A submission through the SDK's own client to a node on a local socket, which adds each request it receives to
+    ``requests`` and gives it ``answer`` (None: it never answers)."""
+    from async_substrate_interface.async_substrate import AsyncSubstrateInterface
+    from websockets.asyncio.server import serve
+
+    async def node(socket):
+        async for frame in socket:
+            request = json.loads(frame)
+            requests.append((request["method"], request["params"]))
+            if answer is not None:
+                await socket.send(json.dumps({"jsonrpc": "2.0", "id": request["id"], **answer}))
+
+    async with serve(node, "127.0.0.1", 0) as server:
+        substrate = AsyncSubstrateInterface(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}", _mock=False)
+        try:
+            await _chain(substrate).submit(po.SignedBatch(extrinsic_hash="0xab", nonce=0, era_block=1, era_period=64,
+                                                          payload=SimpleNamespace(data="0xc0de")))
+        finally:
+            await substrate.close()
+
+
+def _submit(answer):
+    """(What ``submit`` raised on ``answer``, or None; the requests the node received.)"""
+    requests = []
+    try:
+        asyncio.run(submit_to_a_node(answer, requests))
+    except Exception as exc:  # noqa: BLE001 - what the caller judges
+        return exc, requests
+    return None, requests
+
+
+def test_a_submission_the_node_takes_is_sent_once_with_the_bytes_the_sdk_sends():
+    from async_substrate_interface.async_substrate import AsyncSubstrateInterface
+    from scalecodec.base import ScaleBytes
+
+    assert _submit({"result": "0x" + "ab" * 32}) == (None, [SUBMISSION])
+    # The SDK's own submission gives the node the same request.
+    asked = []
+
+    class Extrinsic:
+        data, extrinsic_hash = ScaleBytes("0xc0de"), b"\xab" * 32
+
+    async def rpc_request(method, params):
+        asked.append((method, params))
+        return {"result": "0x" + "ab" * 32}
+
+    async def by_the_sdk(monkeypatch):
+        import async_substrate_interface.async_substrate as sdk
+
+        monkeypatch.setattr(sdk, "GenericExtrinsic", Extrinsic)
+        substrate = AsyncSubstrateInterface("ws://127.0.0.1:1", _mock=True)
+        substrate.rpc_request = rpc_request
+        await substrate.submit_extrinsic(Extrinsic())
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        asyncio.run(by_the_sdk(monkeypatch))
+    assert asked == [SUBMISSION] and str(Extrinsic.data) == "0xc0de"
+
+
+@pytest.mark.parametrize("answer", [{}, {"error": None}, {"error": "Invalid Transaction"}, {"error": {"code": 1010}},
+                                    {"error": {"message": 1010}}, {"result": "0xab", "error": {"code": 1}}])
+def test_an_answer_to_a_submission_that_says_neither_is_no_refusal(answer):
+    from async_substrate_interface.errors import SubstrateRequestException
+
+    # Its fate is the chain's to tell: the batch is neither taken for sent nor for never sent.
+    raised, requests = _submit(answer)
+    assert type(raised) is SubstrateRequestException and "the node's answer to the submission reads" in str(raised)
+    assert requests == [SUBMISSION]
+
+
+def test_a_node_that_never_answers_a_submission_is_waited_for_a_limited_time(monkeypatch):
+    monkeypatch.setattr(pc, "READ_TIMEOUT_SECONDS", 0.5)
+    raised, requests = _submit(None)
+    # It may have taken it: no refusal.
+    assert type(raised) is TimeoutError and requests == [SUBMISSION]
+
+
+@pytest.mark.parametrize("data, said", [
+    ("x" * pc.NODE_TEXT_CHARS, "x" * pc.NODE_TEXT_CHARS),
+    ("x" * (pc.NODE_TEXT_CHARS + 1), "x" * (pc.NODE_TEXT_CHARS - 3) + "..."),
+    ("two\n lines\tand \x1b[31m a colour", "two lines and ?[31m a colour"),
+    ({"Custom": 3}, '{"Custom": 3}'),
+    (0, "0"),
+])
+def test_a_nodes_reason_is_kept_on_one_bounded_line(data, said):
+    raised, _ = _submit({"error": {"code": 1010, "message": "Invalid Transaction", "data": data}})
+    assert type(raised) is po.PoolRejected and str(raised) == f"Invalid Transaction: {said}"
+    # The message is bounded too, and still judged whole.
+    raised, _ = _submit({"error": {"message": "Priority is too low: " + "9" * 5_000, "data": data}})
+    assert type(raised) is po.PoolRejected and len(str(raised)) <= 2 * pc.NODE_TEXT_CHARS + 2
 
 
 def test_the_signer_weighs_a_batch_with_the_public_key_only():

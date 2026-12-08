@@ -949,6 +949,13 @@ def test_collector_status_says_whether_a_tier_landed(monkeypatch):
         assert CliRunner().invoke(cli.ledger_app, base + bad).exit_code != 0, bad
 
 
+def test_a_burn_is_signed_with_an_era_begun_before_the_head(journal):
+    chain, signer = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS), FakeSigner()
+    head = chain.head
+    assert _burn(journal, chain, signer=signer)["burned"]["rao"] == 5 * ALPHA
+    assert [s.era_block for s in signer.signed] == [head - po.BIRTH_LAG_BLOCKS]
+
+
 def test_a_burn_the_nodes_pool_refuses_was_never_sent(journal):
     chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS, on_submit="reject")
     receipt = _burn(journal, chain)
