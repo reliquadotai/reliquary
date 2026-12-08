@@ -37,7 +37,7 @@ class Bucket:
         self.objects[key] = body
         return True
 
-    async def put_bytes(self, key, body):
+    async def replace_bytes(self, key, body):
         self.objects[key] = body
 
 
@@ -63,7 +63,7 @@ def publish(tmp_path, bucket, envs, *, block=1, db="envs.sqlite"):
             registry.submit(env, f"x/{e['name']}")
         registry.update(str(env), status="qualified", uses=[u for u in ("rl", "batch") if u in e["live_uses"]],
                         format="native", kind="single_turn",
-                        source={"hub": "reliquary", "aliases": [{"type": "env", "alias": e["name"]}]})
+                        source={"hub": "reliquary", "catalog": "subnet", "kind": "subnet-env", "aliases": [e["name"]]})
         bucket.objects[subnet_key(env, "tasks.jsonl")] = body
         bucket.objects[subnet_key(env, "record.json")] = json.dumps(registry.get(str(env)).view()).encode()
     for record in registry.qualified():               # what this snapshot drops is no longer qualified
