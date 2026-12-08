@@ -143,6 +143,35 @@ def too_slow(started: float, first: tuple[float, int], now: float, done: int, to
     return rate <= 0 or (now - started) + (total - done) / rate > budget
 
 
+# Triton kernels run at one fixed config here: their first. Autotuning every new batch shape (rows x length) cost 5-31 s
+# per shape on Qwen3.8-27B's linear-attention kernels (fla) and cut a card's throughput 2-3x, while the first config
+# runs as fast once compiled (bench 2026-12-08: unseen shapes ~9,400 tok/s at once vs 366-2,153 autotuned). "1"
+# keeps autotuning.
+AUTOTUNE_ENV = "RELIQUARY_AUDIT_AUTOTUNE"
+
+
+def pin_kernel_configs(env=None) -> bool:
+    """Run every Triton autotuner, built or still to be built, at its first config (trimmed when it first runs);
+    whether they are pinned. No Triton, or RELIQUARY_AUDIT_AUTOTUNE=1: nothing changes."""
+    if (os.environ if env is None else env).get(AUTOTUNE_ENV) == "1":
+        return False
+    try:
+        from triton.runtime.autotuner import Autotuner
+    except ImportError:
+        return False
+    if not getattr(Autotuner.run, "_reliquary_pinned", False):
+        tuned = Autotuner.run
+
+        def first_config(self, *args, **kwargs):
+            if len(self.configs) > 1:
+                self.configs = self.configs[:1]
+            return tuned(self, *args, **kwargs)
+
+        first_config._reliquary_pinned = True
+        Autotuner.run = first_config
+    return True
+
+
 def load_public_model(model_id: str, revision: str):
     """The checkpoint from the public HF repo at the pinned revision, with no
     credential at all (``token=False``), on the pod's volume when it has one."""
@@ -159,6 +188,7 @@ def load_public_model(model_id: str, revision: str):
     except Exception:
         _check_disk(model_id, revision, cache_dir)
         directory = snapshot_download(model_id, revision=revision, token=False, cache_dir=cache_dir)
+    pin_kernel_configs()
     return load_text_only_model(
         directory, torch_dtype=torch.bfloat16, attn_implementation=ATTN_IMPLEMENTATION,
     ).to("cuda").eval()
