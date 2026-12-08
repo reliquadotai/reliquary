@@ -126,7 +126,34 @@ class RegistryWatch:
         return not first
 
 
-def from_environment(state_dir: Path, network: str) -> RegistryWatch | None:
+def sync(watch: RegistryWatch, *, on_change: Callable[[], None] | None = None, once: bool = False,
+         sleep: Callable[[float], None] = time.sleep, poll_s: float = 30.0) -> bool:
+    """Keep a host's catalog file current for services that are not the RL supervisor's controllers (admin, eval
+    host, corpus, validator): they point ``RELIQUARY_ENV_CATALOG_FILE`` at ``watch.catalog_path`` and
+    ``on_change`` restarts them whenever the file is (re)written, the first write included. An ``on_change`` that
+    fails is logged and the watch goes on. ``once``: one check, then True when the host may serve (shadow mode,
+    or a catalog file is written)."""
+    while True:
+        before = _text(watch.catalog_path) if watch.serving else None
+        watch.tick()
+        if watch.serving and on_change is not None and _text(watch.catalog_path) != before:
+            try:
+                on_change()
+            except Exception as exc:
+                logger.error("registry catalog changed but the restart failed (%s: %s)", type(exc).__name__, exc)
+        if once:
+            return watch.ready
+        sleep(poll_s)
+
+
+def _text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def from_environment(state_dir: Path, network: str, every_s: float = EVERY_S) -> RegistryWatch | None:
     """The watch the environment asks for, or None (``RELIQUARY_REGISTRY_SIGNER`` unset)."""
     signer = os.getenv(SIGNER_ENV, "").strip()
     if not signer:
@@ -143,7 +170,8 @@ def from_environment(state_dir: Path, network: str) -> RegistryWatch | None:
             subtensor.append(bt.Subtensor(network=network))
         return int(subtensor[0].get_current_block())
 
-    return RegistryWatch(SubnetEvalStore(), signer, state_dir=state_dir, mode=mode, block_of=block_of)
+    return RegistryWatch(SubnetEvalStore(), signer, state_dir=state_dir, mode=mode, block_of=block_of,
+                         every_s=every_s)
 
 
-__all__ = ["CATALOG_FILE", "MODE_ENV", "SHADOW_FILE", "SIGNER_ENV", "RegistryWatch", "from_environment"]
+__all__ = ["CATALOG_FILE", "MODE_ENV", "SHADOW_FILE", "SIGNER_ENV", "RegistryWatch", "from_environment", "sync"]
