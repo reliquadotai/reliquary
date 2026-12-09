@@ -160,12 +160,14 @@ class TinkerMiner:
                                           for i in range(job["num_samples"])], job["max_tokens"])
                   for job in ready]
         logprobs: list = []
+        stops = [list(job.get("stop") or []) or None for job in ready]
         completions = self.generator.generate_batch(groups, eos_ids=self.eos_ids, lora_requests=loras,
-                                                    logprobs_out=logprobs)
+                                                    logprobs_out=logprobs, stop_ids_per_group=stops)
         done = 0
-        for job, seqs, lps in zip(ready, completions, logprobs, strict=True):
+        for job, seqs, lps, stop in zip(ready, completions, logprobs, stops, strict=True):
+            stop_set = set(stop or self.eos_ids)
             sequences = [{"tokens": list(tokens), "logprobs": list(lp),
-                          "stop_reason": "stop" if tokens and tokens[-1] in self.eos_ids else "length"}
+                          "stop_reason": "stop" if tokens and tokens[-1] in stop_set else "length"}
                          for tokens, lp in zip(seqs, lps, strict=True)]
             reply = self.submit(job["job_id"], sequences)
             if reply.get("ok"):

@@ -32,8 +32,9 @@ class FakeGenerator:
     def __init__(self):
         self.calls = []
 
-    def generate_batch(self, groups, *, eos_ids, lora_requests=None, logprobs_out=None):
+    def generate_batch(self, groups, *, eos_ids, lora_requests=None, logprobs_out=None, stop_ids_per_group=None):
         self.calls.append((groups, lora_requests))
+        self.stops = stop_ids_per_group
         answer = []
         for _prompt, extra, max_new in groups:
             answer.append([[10 + i, 2] if i % 2 == 0 else [11] * max_new for i in range(len(extra))])
