@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS verdicts (job_id TEXT, idx INTEGER, miner TEXT NOT NU
 CREATE INDEX IF NOT EXISTS verdicts_by_miner ON verdicts (miner, at);
 CREATE TABLE IF NOT EXISTS strikes (miner TEXT PRIMARY KEY, after_row INTEGER NOT NULL, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (submission_id TEXT PRIMARY KEY, doc TEXT NOT NULL, received_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS stop (id INTEGER PRIMARY KEY CHECK (id = 0), at REAL NOT NULL, reason TEXT NOT NULL);
 """
 
 
@@ -142,6 +143,22 @@ class TinkerLedger:
         self.db.execute("INSERT INTO strikes(miner, after_row, at) VALUES(?,?,?) ON CONFLICT(miner) "
                         "DO UPDATE SET after_row=excluded.after_row, at=excluded.at", (miner, recent[0][0], now))
         return True
+
+    def stopped_at(self) -> float | None:
+        """When the order stopped for good (retired, deadline, token limit), once recorded; None while it runs."""
+        with self.lock:
+            row = self.db.execute("SELECT at FROM stop WHERE id=0").fetchone()
+        return None if row is None else float(row[0])
+
+    def record_stop(self, reason: str, now: float | None = None) -> float:
+        now = float(self.clock()) if now is None else now
+        with _Tx(self):
+            self.db.execute("INSERT OR IGNORE INTO stop(id, at, reason) VALUES(0, ?, ?)", (now, reason))
+        return self.stopped_at()
+
+    def unwritten(self) -> int:
+        with self.lock:
+            return int(self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
 
     def oldest_unwritten(self) -> float | None:
         """When the oldest verdict document not yet in the store was received: what holds a period's close."""

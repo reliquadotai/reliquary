@@ -171,6 +171,10 @@ def test_the_market_pays_through_the_corpus_settler_and_bans_through_the_miners_
         assert asyncio.run(pay.settler.settle_once()) == cp.period_of(T0)
         [doc] = archives.docs.values()
         assert doc["rewards_by_hotkey"] == {"5Miner": pytest.approx(3 * PRICE)}, "min(cap, price x tokens)"
+        summary = asyncio.run(app.state.spend_summary(clock.t))
+        [period] = summary["periods"]
+        assert period["settled"] and period["paid_alpha"] == pytest.approx(3 * PRICE)   # emission 1 alpha/period
+        assert period["buckets"] == {"tinker": [[pytest.approx(PRICE), 3.0]]} and not summary["stopped"]
 
         # a cheat: its samples refused, three strikes (audit_policy's ban_after_failures) and it is banned
         for k in range(3):
@@ -180,3 +184,44 @@ def test_the_market_pays_through_the_corpus_settler_and_bans_through_the_miners_
                         json={"verdicts": [_verdict(f"c{k}{i}", 0, admitted=False) for i in range(2)]})
         banned = client.post("/rl/tinker/lease", json={"at": at, "max_jobs": 1, "miner_hotkey": "5Cheat"})
         assert banned.status_code == 403 and "banned" in banned.json()["error"]
+
+
+def test_a_retired_order_stops_admitting_and_its_spend_says_when(tmp_path):
+    from dataclasses import replace
+
+    clock = Clock()
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=clock)
+    task = tinker_task(build_tinker_task_entry(task_id="order-tinker-t", job_id="order-tinker-t", model_id="Q",
+                                               model_revision="m", cap=0.05,
+                                               overrides=cp.price_params(1.0, 1.0, 0) | {"pricing": "auction"}))
+    pay = Pay(task, records=Records(), archives=Archives(), oldest_pending=ledger.oldest_unwritten, clock=clock)
+    app = build_market(_args(tmp_path), gateway_auth=_auth("t"), pay=pay, registered=Registered(), ledger=ledger)
+    lease = {"at": int(time.time()), "max_jobs": 1, "miner_hotkey": "5Miner"}
+    with TestClient(app) as client:
+        assert client.post("/rl/tinker/lease", json=lease).status_code == 200
+        pay.update(replace(task, active=False))
+        closed = client.post("/rl/tinker/lease", json=lease)
+        assert closed.status_code == 403 and "order closed" in closed.json()["error"]
+        assert ledger.stopped_at() == T0
+        assert asyncio.run(app.state.spend_summary(clock.t))["stopped_at"] == T0
+
+
+def test_the_spend_summary_is_final_by_the_hosted_rule():
+    from types import SimpleNamespace
+
+    from reliquary.admin.training import training_spend
+    from reliquary.tinker_market.spend import tinker_spend_summary
+
+    work = cp.period_of(T0)
+    stopped = T0 + 100
+    after = cp.period_end(work) + 600
+    summary = tinker_spend_summary(task_id="order-tinker-t", max_price=PRICE, emission=2.0,
+                                   state={"period_paid": {str(work): 3 * PRICE}, "period_tokens": {str(work): 3}},
+                                   open_periods={}, stopped_at=stopped, settled_through=work, settle_margin_s=420.0,
+                                   pending={"open_jobs": 0, "unwritten": 0}, now=after)
+    entry = SimpleNamespace(status="retired", params={"training_order": {"usd_per_alpha": 5.0}})
+    answer = training_spend(entry, summary, retired_time=stopped)
+    assert answer["final"] is True and answer["usd_per_alpha"] == 5.0
+    assert summary["periods"][0]["paid_alpha"] == pytest.approx(6 * PRICE)
+    busy = {**summary, "pending": {"open_jobs": 1, "unwritten": 0}}
+    assert training_spend(entry, busy, retired_time=stopped)["final"] is False

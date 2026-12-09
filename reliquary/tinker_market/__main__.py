@@ -58,10 +58,23 @@ class Pay:
         entries, _ = await read_registry()
         entry = entries.get(self.task.task_id)
         if entry is None:
-            logger.error("tinker market: task %s left the registry; admission closed", self.task.task_id)
-            self.update(replace(self.task, open=False))
+            logger.error("tinker market: task %s left the registry; the order stops", self.task.task_id)
+            self.update(replace(self.task, active=False))
             return
         self.update(tinker_task(entry))
+
+    def stop_reason(self, now: float) -> str | None:
+        """Why the order stopped for good, or None: retired, past its deadline, or its token limit verified (a
+        paused admission is not a stop)."""
+        task = self.task
+        if not task.active:
+            return "retired"
+        if task.deadline_at is not None and now >= float(task.deadline_at):
+            return "deadline"
+        verified = int((self.settler.totals or {}).get("verified_tokens", 0))
+        if task.max_tokens is not None and verified >= int(task.max_tokens):
+            return "max_tokens"
+        return None
 
     async def strike(self, hotkey: str) -> None:
         """One confirmed failure (``audit_policy``): suspect, banned after ``ban_after_failures``."""
@@ -90,7 +103,7 @@ def lab_gateway_auth():
 
 
 def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None, ledger=None,
-                 read_registry=None):
+                 read_registry=None, spend_put=None):
     """The app and its upkeep (sweep, outbox flush, settlement), from parsed ``serve`` args. Without ``pay`` (the
     lab) nothing is written or paid."""
     from fastapi import FastAPI
@@ -104,10 +117,27 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     state.mkdir(parents=True, exist_ok=True)
     ledger = ledger or TinkerLedger(state / "tinker-market.sqlite3")
     log = Path(args.verdicts) if args.verdicts else None
+    spend = None
+    if pay is not None and spend_put is not None:
+        from reliquary.tinker_market.spend import TinkerSpendPublisher
+
+        spend = TinkerSpendPublisher(lambda now: spend_summary(now), spend_put, task_id=pay.task.task_id)
+
+    def stopped() -> bool:
+        """The order stopped for good (recorded once: its spend summary's ``stopped_at``)."""
+        if pay is None:
+            return False
+        if ledger.stopped_at() is None:
+            reason = pay.stop_reason(pay.clock())
+            if reason is None:
+                return False
+            ledger.record_stop(reason)
+            logger.info("tinker market: order %s stopped (%s)", pay.task.task_id, reason)
+        return True
 
     async def admit(hotkey: str):
-        if pay is not None and not pay.task.open:
-            return "task closed"
+        if pay is not None and (stopped() or not pay.task.admitting):
+            return "order closed"
         if pay is not None and await pay.is_banned(hotkey):
             return "banned"
         if registered is None:
@@ -146,13 +176,46 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             except Exception:  # noqa: BLE001 - the next pass retries; a stopped loop would stop pay
                 logger.exception("tinker market upkeep failed")
 
+    async def spend_summary(now: float) -> dict:
+        from reliquary.tinker_market.spend import tinker_spend_summary
+        from reliquary.validator.corpus_period_settlement import ADMISSION_SLACK_SECONDS
+
+        state, _ = await pay.records.read_settlement(pay.job_id)
+        stats = board.stats()
+        return tinker_spend_summary(
+            task_id=pay.task.task_id, max_price=float(pay.task.max_price or 0.0), emission=float(pay.task.emission or 0.0),
+            state=state or {}, open_periods=pay.settler.open_periods, stopped_at=ledger.stopped_at(),
+            settled_through=settled["through"], settle_margin_s=ADMISSION_SLACK_SECONDS,
+            pending={"open_jobs": stats["queued"] + stats["leased"], "unwritten": ledger.unwritten()}, now=now)
+
+    settled: dict = {"through": None}
+
+    async def settle() -> None:
+        """The corpus settler's pass, then the spend summary (after a settle, else at most every 5 min)."""
+        from reliquary.validator import corpus_periods as cp
+        from reliquary.validator.corpus_period_settlement import ADMISSION_SLACK_SECONDS
+
+        while True:
+            try:
+                stopped()
+                oldest = ledger.oldest_unwritten()
+                window = await pay.settler.settle_once()
+                if ledger.oldest_unwritten() == oldest:
+                    settled["through"] = cp.closed_through(now=time.time(), oldest_pending=oldest,
+                                                           genesis=cp.PERIOD_EPOCH, slack=ADMISSION_SLACK_SECONDS)
+                if window is not None:
+                    logger.info("tinker market %s settled period %d", pay.task.task_id, window)
+                if spend is not None:
+                    await spend.write(settled=window is not None)
+            except Exception:  # noqa: BLE001 - retried next pass
+                logger.exception("tinker market settlement failed; retrying")
+            await asyncio.sleep(SETTLE_EVERY_S)
+
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         tasks = [asyncio.create_task(upkeep())]
         if pay is not None:
-            from reliquary.validator.corpus_validator import settle_forever
-
-            tasks.append(asyncio.create_task(settle_forever(pay.task.task_id, pay.settler, SETTLE_EVERY_S)))
+            tasks.append(asyncio.create_task(settle()))
         if registered is not None:
             await registered.refresh()
             tasks.append(asyncio.create_task(registered.refresh_forever()))
@@ -168,6 +231,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
                                     admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
                                     verify=not args.no_verify))
     app.state.board, app.state.ledger, app.state.pay = board, ledger, pay
+    app.state.spend_summary = spend_summary
     return app
 
 
@@ -204,8 +268,12 @@ def serve(args) -> None:
                   archives=R2PeriodArchives(guard=R2Archives(served=lambda: (task.task_id,), served_only=True)))
         from reliquary.validator.rl_async_service import executor_trainer_auth
 
+        from reliquary.infrastructure.storage import public_checkpoint_bucket, public_checkpoint_client
+        from reliquary.validator.rl_observations import bucket_io
+
+        put, _ = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
         app = build_market(args, gateway_auth=executor_trainer_auth(task.task_id), pay=pay, ledger=ledger,
-                           read_registry=read_registry,
+                           read_registry=read_registry, spend_put=put,
                            registered=RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid)))
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 

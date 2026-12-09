@@ -51,7 +51,15 @@ class TinkerTask:
     cap: float
     max_price: float | None
     audit_params: Mapping
-    open: bool                       # active and admitting
+    active: bool                     # not retired
+    admitting: bool                  # admission open (a pause is not a stop)
+    emission: float | None = None    # the miner alpha per period its ceiling was declared at
+    deadline_at: float | None = None
+    max_tokens: int | None = None
+
+    @property
+    def open(self) -> bool:
+        return self.active and self.admitting
 
 
 def tinker_task(entry) -> TinkerTask:
@@ -68,11 +76,15 @@ def tinker_task(entry) -> TinkerTask:
     contract = entry.contract or {}
     if contract.get("schema") != TINKER_CONTRACT_SCHEMA:
         raise ValueError(f"task {entry.task_id!r} carries no Tinker market contract")
+    order = entry.params.get("training_order") or {}
+    emission = entry.params.get(cp.MAX_PRICE_EMISSION_PARAM)
     return TinkerTask(task_id=entry.task_id, job_id=entry.job_id, model_id=contract["model_id"],
                       model_revision=contract["model_revision"], cap=float(entry.params["cap"]),
                       max_price=cp.max_price(entry.params),
                       audit_params={k: v for k, v in entry.params.items() if k in AUDIT_PARAM_KEYS},
-                      open=entry.status == "active" and entry.admission == "open")
+                      active=entry.status == "active", admitting=entry.admission == "open",
+                      emission=None if emission is None else float(emission),
+                      deadline_at=order.get("deadline_at"), max_tokens=order.get("max_tokens"))
 
 
 def is_tinker_entry(entry) -> bool:
