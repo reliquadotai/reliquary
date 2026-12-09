@@ -540,13 +540,13 @@ def test_watch_rejects_a_move_based_on_a_faulty_release_rule(payer_journal, monk
     from reliquary.validator import corpus_periods as cp
 
     monkeypatch.setattr(constants, "PAYOUT_BURN_COLDKEY", BURN)
-    monkeypatch.setattr(sp, "proven_drains", lambda *_args, **_kwargs: {PAID})
+    monkeypatch.setattr(sp, "archive_drain_proofs", lambda *_args, **_kwargs: ({PAID}, {}))
     chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
     rails = {PAID: cp.period_of(NOW)}
     view = sources.RegistryView({PAID: [ob.Ceiling(miner_alpha_per_period=100.0)]}, {}, [], [PAID],
                                 collector_from=rails, ended_tasks=(PAID,), period_ceilings={PAID: 0.1})
     jobs = {PAID: (True, "drained", 1)}  # The validator reports a settled verdict, but no archive accounts for it.
-    faulty = sp.proven_drains([], {}, jobs, now=NOW)
+    faulty, _ = sp.archive_drain_proofs([], {}, jobs, now=NOW)
     unsettled, bounds, _, _ = sp.reserve_terms(rails, view, [], settled=[], closings={}, jobs=jobs, drained=faulty,
                                                 now=NOW)
     first = _burn_pass([], payer_journal, chain, collector=rails, burn=_rule(
@@ -741,6 +741,28 @@ def test_the_catchup_pass_can_execute_a_mature_daily_burn(payer_journal):
                         day=PASS_DAY + timedelta(days=1), burn=burn)
     assert [(b["kind"], b["state"]) for b in second["batches"]] == [(po.KIND_BURN_TRANSFER, po.BATCH_FINALIZED)]
     assert chain.burn_stake == 10 * ALPHA
+
+
+def test_burn_release_evidence_survives_rebuilt_and_execution_receipts(payer_journal):
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    initial = {PAID: {"type": "drained", "settled": 2}}
+    updated = {PAID: {"type": "closing", "closed_at": NOW + 600}}
+    first = _burn_pass([], payer_journal, chain, burn=_rule(weekday=None, release_evidence=initial))
+    announced = {"as_of": NOW, "orders": initial}
+    assert first["batches"][0]["burn_release_evidence"] == {"announcement": announced}
+    saved = _burn_batch(payer_journal)
+    rebuilt = po.announcement_receipt(saved, payer_journal.meta())
+    assert rebuilt["unreported"][0]["burn_release_evidence"] == {"announcement": announced}
+    chain.head += DAY_BLOCKS
+    after = NOW + 86_400
+    second = _burn_pass([], payer_journal, chain, now=after, day=PASS_DAY + timedelta(days=1),
+                        burn=_rule(weekday=None, release_evidence=updated))
+    (execution,) = second["batches"]
+    assert execution["burn_release_evidence"] == {
+        "announcement": announced,
+        "execution": {"as_of": after, "orders": updated, "extrinsic_hash": execution["extrinsic_hash"]},
+    }
+    assert po.announcement_receipt(_burn_batch(payer_journal), payer_journal.meta()) == rebuilt
 
 
 def test_a_daily_cycle_waits_until_the_day_after_the_previous_move_settled(payer_journal):

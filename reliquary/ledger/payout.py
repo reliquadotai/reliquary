@@ -350,6 +350,8 @@ _ADDED_COLUMNS = (
     # ``burn_left_rao``: for a burn transfer, what the signing service's room left of the surplus its pass would
     # have moved (0: nothing, the move closes its cycle; ``burn_cycle``).
     ("payout_batches", "burn_left_rao", "INTEGER"),
+    ("payout_batches", "burn_announcement_evidence", "TEXT"),
+    ("payout_batches", "burn_execution_evidence", "TEXT"),
     # ``suspend``: why, once its announcement is removed, its obligations wait on a person instead of being
     # due again: the chain held an announcement of its call that this journal did not make.
     ("payout_batches", "suspend", "TEXT"),
@@ -496,6 +498,7 @@ class BurnRule:
     weekday: int | None = BURN_WEEKDAY
     residue_rao: int = BURN_RESIDUE_RAO
     obligations: Sequence[Obligation] | None = None
+    release_evidence: Mapping[str, Mapping] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.account, str) or not self.account:
@@ -969,7 +972,8 @@ class Journal:
 
     # -- transfers of the surplus to the burn account
 
-    def reserve_burn_transfer(self, batch_id: str, pass_day: date, transfer: Transfer, left_rao: int = 0) -> None:
+    def reserve_burn_transfer(self, batch_id: str, pass_day: date, transfer: Transfer, left_rao: int = 0, *,
+                              release_evidence: Mapping | None = None) -> None:
         """One transfer of the collector's surplus to the burn account, reserved (not signed yet), as a batch
         of its own (``KIND_BURN_TRANSFER``). It names no obligation: whatever becomes of it, no miner's
         obligation is settled, released or held by it. Refused while another stands (``open_burn_transfers``):
@@ -990,10 +994,10 @@ class Journal:
             if standing is not None:
                 raise PayoutError(f"burn transfer {standing[0]} is not settled: one is in transit at a time")
             db.execute("INSERT INTO payout_batches(batch_id, pass_day, state, transfers, created_at, updated_at, kind, "
-                       "burn_rao, burn_left_rao) VALUES(?,?,?,?,?,?,?,?,?)",
+                       "burn_rao, burn_left_rao, burn_announcement_evidence) VALUES(?,?,?,?,?,?,?,?,?,?)",
                        (batch_id, pass_day.isoformat(), BATCH_PREPARED,
                         json.dumps([transfer.to_dict()], sort_keys=True), now, now, KIND_BURN_TRANSFER, amount,
-                        left_rao))
+                        left_rao, None if release_evidence is None else json.dumps(release_evidence, sort_keys=True)))
 
     def burn_transfers(self) -> list[dict]:
         """Every burn transfer the journal holds, oldest first."""
@@ -1295,7 +1299,7 @@ class Journal:
                    "extrinsic_hash", "block_number", "block_hash", "fee_rao", "events", "detail", "created_at",
                    "receipted", "payer", "stage", "call", "call_hash", "delay", "not_before", "announced_block",
                    "withdraw", "gone_block", "kind", "burn_rao", "suspend", "consumed_blocks", "burn_left_rao",
-                   "updated_at")
+                   "updated_at", "burn_announcement_evidence", "burn_execution_evidence")
         out = []
         for row in self.db.execute(f"SELECT {', '.join(columns)} FROM payout_batches WHERE {where} "
                                    f"ORDER BY created_at, batch_id", tuple(args)).fetchall():
@@ -1303,6 +1307,10 @@ class Journal:
             item["transfers"] = json.loads(item["transfers"])
             item["events"] = None if item["events"] is None else json.loads(item["events"])
             item["consumed_blocks"] = None if item["consumed_blocks"] is None else json.loads(item["consumed_blocks"])
+            for key in ("burn_announcement_evidence", "burn_execution_evidence"):
+                value = item.pop(key)
+                if value is not None:
+                    item[key] = json.loads(value)
             item["history"] = [] if item["call_hash"] is None else self.history(item["batch_id"])
             out.append(item)
         return out
@@ -1404,25 +1412,29 @@ class Journal:
             if changed != 1:
                 raise PayoutError(f"batch {batch_id} is not being announced")
 
-    def _step(self, batch_id: str, signed: SignedBatch, state: str, stage: str) -> None:
+    def _step(self, batch_id: str, signed: SignedBatch, state: str, stage: str, *,
+              release_evidence: Mapping | None = None) -> None:
         now = self.clock()
         wants = "withdraw IS NOT NULL" if stage == STAGE_WITHDRAW else "withdraw IS NULL"
+        evidence = None if release_evidence is None else json.dumps(
+            {**release_evidence, "extrinsic_hash": signed.extrinsic_hash}, sort_keys=True)
         with self._transaction() as db:
             changed = db.execute(
                 "UPDATE payout_batches SET state=?, stage=?, nonce=?, era_block=?, era_period=?, extrinsic_hash=?, "
+                "burn_execution_evidence=COALESCE(?, burn_execution_evidence), "
                 f"updated_at=? WHERE batch_id=? AND state=? AND call_hash IS NOT NULL AND {wants}",
-                (state, stage, signed.nonce, signed.era_block, signed.era_period, signed.extrinsic_hash, now,
-                 batch_id, BATCH_ANNOUNCED)).rowcount
+                (state, stage, signed.nonce, signed.era_block, signed.era_period, signed.extrinsic_hash,
+                 evidence, now, batch_id, BATCH_ANNOUNCED)).rowcount
             if changed != 1:
                 raise PayoutError(f"batch {batch_id} is not an announced batch to {stage}")
             if stage == STAGE_EXECUTE:
                 db.execute("UPDATE payout_obligations SET state=?, updated_at=? WHERE batch_id=?",
                            (SUBMITTED, now, batch_id))
 
-    def mark_executing(self, batch_id: str, signed: SignedBatch) -> None:
+    def mark_executing(self, batch_id: str, signed: SignedBatch, *, release_evidence: Mapping | None = None) -> None:
         """Before an announced batch's execution is sent. Refused for a batch
         whose announcement is to be removed."""
-        self._step(batch_id, signed, BATCH_SUBMITTED, STAGE_EXECUTE)
+        self._step(batch_id, signed, BATCH_SUBMITTED, STAGE_EXECUTE, release_evidence=release_evidence)
 
     def mark_withdrawing(self, batch_id: str, signed: SignedBatch) -> None:
         """Before the removal of a batch's announcement is sent."""
@@ -2710,6 +2722,16 @@ def _announcement(batch: Mapping, announced_block: int | None = None) -> dict | 
                            for e in batch.get("history") or []]}
 
 
+def _burn_release_evidence(batch: Mapping) -> dict:
+    evidence = {}
+    if "burn_announcement_evidence" in batch:
+        evidence["announcement"] = batch["burn_announcement_evidence"]
+    execution = batch.get("burn_execution_evidence")
+    if execution is not None and execution["extrinsic_hash"] == batch.get("extrinsic_hash"):
+        evidence["execution"] = execution
+    return {"burn_release_evidence": evidence} if evidence else {}
+
+
 def _batch_receipt(batch: Mapping, state: str, inclusion: Inclusion | None, detail: str) -> dict:
     return {"batch_id": batch["batch_id"], "kind": batch.get("kind") or KIND_TRANSFERS,
             "burn_rao": batch.get("burn_rao"), "state": state, "nonce": batch.get("nonce"),
@@ -2721,7 +2743,7 @@ def _batch_receipt(batch: Mapping, state: str, inclusion: Inclusion | None, deta
             "fee_tao_rao": None if inclusion is None else inclusion.fee_rao,
             "events": None if inclusion is None else list(inclusion.events),
             "announcement": _announcement(batch, inclusion.block_number if state == BATCH_ANNOUNCED else None),
-            "transfers": list(batch["transfers"]), "detail": detail}
+            "transfers": list(batch["transfers"]), "detail": detail, **_burn_release_evidence(batch)}
 
 
 def _row_receipt(row: Mapping) -> dict:
@@ -2733,7 +2755,7 @@ def _row_receipt(row: Mapping) -> dict:
             "era_period": row.get("era_period"), "block_number": row.get("block_number"),
             "block_hash": row.get("block_hash"), "fee_tao_rao": row.get("fee_rao"), "events": row.get("events"),
             "announcement": _announcement(row),
-            "transfers": list(row["transfers"]), "detail": row.get("detail")}
+            "transfers": list(row["transfers"]), "detail": row.get("detail"), **_burn_release_evidence(row)}
 
 
 async def destinations(obligations: Sequence[Obligation], chain: PayoutChain,
@@ -3713,6 +3735,11 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         journal.withdraw(batch["batch_id"], reason=why)
         item.update({"status": ANNOUNCEMENT_WITHDRAW, "detail": why})
 
+    def release_evidence() -> dict | None:
+        if burn is None or burn.release_evidence is None:
+            return None
+        return {"as_of": float(now), "orders": burn.release_evidence}
+
     # Miner executions and announcements both take priority over the burn. Each group preserves journal order.
     unlisted: list[dict] = []
     miner_items, burn_items = [], []
@@ -3843,8 +3870,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                     raise
                 item["detail"] = f"the burn signature was not obtained: {exc}"
                 continue
-            entry, known = await send_batch(journal, chain, config, batch["batch_id"], signed, **send,
-                                            mark=journal.mark_withdrawing if withdraw else journal.mark_executing)
+            mark = journal.mark_withdrawing if withdraw else journal.mark_executing
+            if moving and not withdraw:
+                mark = functools.partial(journal.mark_executing, release_evidence=release_evidence())
+            entry, known = await send_batch(journal, chain, config, batch["batch_id"], signed, **send, mark=mark)
             if not goes_on(batch["batch_id"], entry, known, nonce):
                 break
 
@@ -4000,7 +4029,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 halt(f"the burn transfer makes the very call batch {twin} announced, and that one is not settled: "
                      "nothing is moved to the burn account this pass")
             elif unannounced(group) is None:
-                journal.reserve_burn_transfer(batch_id, pass_day, group[0], left_rao=receipt["burn"]["left_rao"])
+                journal.reserve_burn_transfer(batch_id, pass_day, group[0], left_rao=receipt["burn"]["left_rao"],
+                                              release_evidence=release_evidence())
                 receipt["burn"]["batch_id"] = batch_id
                 label = getattr(signer, "label_batch", None)
                 if label is not None:
@@ -4145,6 +4175,8 @@ def announcement_receipt(batch: Mapping, meta: Mapping) -> dict:
     happened to the batch since."""
     settled = {name: batch.get(name) for name in ("batch_id", "kind", "burn_rao", "payer", "call_hash", "delay",
                                                   "not_before", "announced_block", "transfers")}
+    if "burn_announcement_evidence" in batch:
+        settled["burn_announcement_evidence"] = batch["burn_announcement_evidence"]
     entry = _row_receipt({**settled, "state": BATCH_ANNOUNCED,
                           "history": [e for e in batch.get("history") or [] if e["stage"] == STAGE_ANNOUNCE],
                           "detail": f"announced in block {batch.get('announced_block')}; no receipt listed the "

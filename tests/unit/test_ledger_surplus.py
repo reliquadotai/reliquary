@@ -1214,11 +1214,21 @@ def test_a_retired_corpus_order_needs_drain_and_its_archives_for_early_release(
                                          strict=True, api="https://api.test"))
     assert held["used"]["ended_orders"][PAID]["released"] is released
     assert (PAID in held["unsettled"]) is not released
+    assert (PAID in held["used"]["release_evidence"]) is released
     if released:
+        from reliquary.infrastructure.corpus_period_store import period_archive_key
+
         assert sum(o.amount_rao for o in held["ledger"].obligations) == ob.amount_rao(0.01, 147.6)
+        assert held["used"]["release_evidence"][PAID] == {
+            "type": "drained", "job_id": "job-paid", "state": "drained", "counts_complete": True, "settled": 3,
+            "last_work_period": WORK, "archived_verdicts": 3, "last_archive_at": NOW - 60,
+            "last_archive_key": period_archive_key(PAID, WORK, WORK + 1),
+        }
 
 
 def test_the_ledger_read_names_the_orders_whose_closing_document_is_there(tmp_path, monkeypatch):
+    import hashlib
+
     from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
     from reliquary.ledger import cli, sources
 
@@ -1241,9 +1251,12 @@ def test_the_ledger_read_names_the_orders_whose_closing_document_is_there(tmp_pa
 
     assert used()["closings"] == [] and used()["settled"] == [(PAID, WORK)]
     (archives / "closings").mkdir()
-    (archives / "closings" / f"{PAID}.json").write_text(json.dumps({
-        "schema": CLOSING_SCHEMA, "task_id": PAID, "residual_debts_by_hotkey": {}, "closed_at": NOW - 3600}))
-    assert used()["closings"] == [PAID]
+    document = {"schema": CLOSING_SCHEMA, "task_id": PAID, "residual_debts_by_hotkey": {}, "closed_at": NOW - 3600}
+    (archives / "closings" / f"{PAID}.json").write_text(json.dumps(document))
+    found = used()
+    assert found["closings"] == [PAID]
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    assert found["release_closings"][PAID].document_sha256 == hashlib.sha256(canonical).hexdigest()
 
 
 def test_published_transfers_stop_the_burn_when_the_registry_shows_no_rail(tmp_path, monkeypatch, journal):

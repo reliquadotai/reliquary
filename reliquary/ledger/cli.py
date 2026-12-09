@@ -738,6 +738,9 @@ def pay_auto_command(
                 written, summary["held_receipts"] = _publish_receipts(receipts_dir, bucket, credentials,
                                                                       network=network)
                 summary["published"] += written
+                _publish_automatic_burns(held.moved_to_burn(), receipts_dir, bucket, credentials, network=network,
+                                         netuid=netuid, collector_coldkey=collector_coldkey,
+                                         collector_hotkey=collector_hotkey, payer=payer)
     if refused is not None:
         # The pass reads the registry and the archives with the bucket's reading credentials, and the index
         # with the publishing ones: the operation says which request was refused.
@@ -945,6 +948,32 @@ def _publish_receipts(receipts: Path, bucket: str | None, credentials: dict, *, 
             sorted(Path(result["path"]).name for result in results if result["action"] == "held"))
 
 
+def _publish_automatic_burns(moves: list[dict], receipts: Path, bucket: str | None, credentials: dict, *,
+                             network: str, netuid: int, collector_coldkey: str, collector_hotkey: str,
+                             payer: str) -> None:
+    from reliquary.constants import PAYOUT_BURN_COLDKEY
+
+    if not moves or PAYOUT_BURN_COLDKEY is None:
+        return
+    from reliquary.infrastructure.chain import close_subtensor
+    from reliquary.ledger.burn_receipts import publish_burn_receipts
+    from reliquary.signer.payout_burn import BurnConfig
+
+    async def run():
+        config = BurnConfig(netuid=netuid, collector_coldkey=collector_coldkey, collector_hotkey=collector_hotkey,
+                            account=PAYOUT_BURN_COLDKEY, network=network, key_file="", state_dir="", payer=payer)
+        subtensor = await _subtensor(network)
+        try:
+            await publish_burn_receipts(moves, receipts, subtensor, config, bucket=bucket, credentials=credentials)
+        finally:
+            await close_subtensor(subtensor)
+
+    try:
+        asyncio.run(asyncio.wait_for(run(), timeout=45.0))
+    except Exception as exc:  # noqa: BLE001 - a later pass retries publication without delaying payments
+        typer.echo(f"pay-auto: burn receipt publication will retry ({type(exc).__name__})", err=True)
+
+
 def _standing_view(network: str):
     """What ``receipts.publish`` asks of the chain (``receipts.StandingView``), read on ``network`` each
     time it is asked (before a receipt that shows an announced call is written, and again for the proof of
@@ -1132,7 +1161,8 @@ async def burn_rule(journal, *, now: float, archives: str, prices: str, assume_c
         held["cannot_know"].append("the collector rails changed after the payments were read")
     return BurnRule(account=PAYOUT_BURN_COLDKEY, max_rao=max_rao, bounds=held["bounds"], unsettled=held["unsettled"],
                     cannot_know=tuple(held["cannot_know"]), verify_rails=held["verify_rails"], weekday=weekday,
-                    obligations=tuple(held["ledger"].obligations))
+                    obligations=tuple(held["ledger"].obligations),
+                    release_evidence=held["used"]["release_evidence"])
 
 
 async def unpublished_paid_batches(receipts: Path, *, strict: bool, **index) -> list[str] | None:
@@ -1215,7 +1245,7 @@ async def _collector_ledger(*, now: float, pay_day: date, terms, archives: str, 
     ceiling is an anomaly, and the payer holds anything not frozen."""
     from reliquary.ledger import sources
     from reliquary.ledger.obligations import RATE_FROZEN, RatePolicy, build_ledger, day_start
-    from reliquary.ledger.surplus import drain_evidence, proven_drains
+    from reliquary.ledger.surplus import archive_drain_proofs, drain_evidence
     from reliquary.validator import corpus_periods as cp
 
     first_work = cp.period_of(day_start(pay_day - timedelta(days=history_days)))
@@ -1227,12 +1257,14 @@ async def _collector_ledger(*, now: float, pay_day: date, terms, archives: str, 
     whole = set(rails) | {str(task) for task in extra_tasks}
     refs, closings, contracts, unreadable = [], {}, set(), ()
     jobs, drained = {}, set()
+    archive_proofs, release_closings = {}, {}
     if whole or not only_collector:
         source = sources.BucketArchives() if archives == "r2" else sources.DirectoryArchives(archives)
         early, jobs = await drain_evidence(source, view, rails, now=now, api=api)
         listed = await source.refs(work_from=first_work, full_tasks=whole, tasks=whole if only_collector else None)
         refs = [ref for ref in listed if ref.settled_at is None or ref.settled_at <= now]
-        drained = proven_drains(listed, early.found, jobs, now=now)
+        drained, archive_proofs = archive_drain_proofs(listed, early.found, jobs, now=now)
+        release_closings = early.found
         # The payer's offsets, closed by ``now`` as the archives are: what a closing takes is never owed.
         registered = () if view is None else view.contract_tasks
         contracts = sources.contract_tasks_of(refs, registered)
@@ -1252,7 +1284,8 @@ async def _collector_ledger(*, now: float, pay_day: date, terms, archives: str, 
             "collector_rails": rails, "assumed_collector_tasks": sorted(set(assume_collector)),
             "ledger_anomalies": len(ledger.anomalies),
             "settled": sorted({(ref.task_id, int(ref.work_period)) for ref in refs if ref.task_id in whole}),
-            "closings": sorted(closings), "job_drains": jobs, "proven_drains": drained}
+            "closings": sorted(closings), "job_drains": jobs, "proven_drains": drained,
+            "archive_proofs": archive_proofs, "release_closings": release_closings}
     return ledger, rails, view, used
 
 
@@ -1364,6 +1397,7 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
     run with no amount to sign goes on without it. ``index``: where, and with what identity, the published index
     of receipts is read (``_burn_index``); none: the archives' bucket, with the environment's identity. ``api``:
     the public order routes, where the status of a retired order's job is read (default ``sources.DEFAULT_API``)."""
+    from reliquary.infrastructure.corpus_closing_store import closing_key
     from reliquary.ledger import sources
     from reliquary.ledger.obligations import PayTerms, utc_day
     from reliquary.ledger.surplus import REGISTRY_NOT_READ, reserve_terms
@@ -1382,12 +1416,31 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
         cannot_know.append(f"{len(unknown)} archive(s) of collector-rail tasks could not be valued "
                            f"(first: {unknown[0]})")
     drains = used.pop("job_drains", {})
+    proven = used.pop("proven_drains", ())
+    archive_proofs = used.pop("archive_proofs", {})
+    release_closings = used.pop("release_closings", {})
     unsettled, bounds, unbounded, closed = reserve_terms(
         rails, view, ledger.obligations, settled=used["settled"], closings=used["closings"], jobs=drains,
-        drained=used.pop("proven_drains", ()), now=now, unsettled_days=unsettled_days, ahead_days=ahead_days)
+        drained=proven, now=now, unsettled_days=unsettled_days, ahead_days=ahead_days)
     used["ended_orders"] = {task: {"last_period": c.last, "released": c.released,
                                    **({"job_status": drains[task][1]} if task in drains else {})}
                             for task, c in closed.items()}
+    release_evidence = {}
+    for task, ended in closed.items():
+        if not ended.released:
+            continue
+        proof = {"last_work_period": ended.last, **archive_proofs.get(task, {})}
+        closing = release_closings.get(task)
+        if task in proven and closing is not None:
+            proof.update(type="closing", closing_key=closing_key(task), closed_at=closing.closed_at,
+                         closing_sha256=closing.document_sha256)
+        elif task in proven:
+            proof.update(type="drained", job_id=view.retired_jobs[task], state="drained",
+                         counts_complete=True, settled=drains[task][2])
+        else:
+            proof.update(type="audit_window", audit_window_days=unsettled_days)
+        release_evidence[task] = proof
+    used["release_evidence"] = release_evidence
     cannot_know += [f"collector-rail task {task} has no cap or no frozen rate: nothing bounds what it may "
                     "still be owed" for task in unbounded]
     if view is None:
@@ -2256,6 +2309,7 @@ def verify_receipts_command(
     any problem: an index that does not read as one verifies nothing, and is one. Exit 5 when there is none
     and a block it names could not be read: the verification is incomplete (INCOMPLETE; in JSON, ``complete``
     false), and is not OK."""
+    from reliquary.ledger.burn_receipts import check_burn_link
     from reliquary.ledger.receipts import NotAnIndex
     from reliquary.ledger.verify import Verdict, chain_blocks, fetch_index, read_public, verify
 
@@ -2272,7 +2326,10 @@ def verify_receipts_command(
             return await verify(index, receipts)
         subtensor = await _subtensor(network)
         try:
-            return await verify(index, receipts, blocks=chain_blocks(subtensor))
+            async def check(receipt, batch):
+                return await check_burn_link(subtensor, receipt, batch)
+
+            return await verify(index, receipts, blocks=chain_blocks(subtensor), burn_check=check)
         finally:
             with contextlib.suppress(Exception):
                 await subtensor.close()
