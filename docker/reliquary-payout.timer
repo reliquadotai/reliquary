@@ -5,14 +5,17 @@
 # hour the next day finds it a few blocks short of its delay and waits for them. Each later pass executes what an
 # earlier one left, announces again what an earlier one could not (a refusal, an unreachable node, a payer short of
 # TAO for a deposit), and announces nothing twice: a failure costs an hour, not a day. Passes run 300 blocks apart:
-# a receipt one pass did not publish can still be public within 600 blocks of its announcement.
+# a receipt one pass did not publish can still be public within 600 blocks of its announcement. The night is the
+# exception: 13 hours pass between 23:10 and 12:10 UTC (docs/runbooks/collector-payouts.md).
 [Unit]
 Description=Reliquary collector payouts, every hour from 12:10 to 23:10 UTC
 
 [Timer]
 OnCalendar=*-*-* 12..23:10:00 UTC
-# A pass missed while the machine was down runs when it is back.
-Persistent=true
+# A pass missed while the machine was down is not run when it is back: the next one, within the hour, does its work.
+# So the timer starts no pass before 12:10 UTC, and of its passes only the one at 12:10 UTC can announce a move to
+# the burn account (daily announcements close at 13:00 UTC).
+Persistent=false
 AccuracySec=1min
 
 [Install]

@@ -834,6 +834,11 @@ def test_the_timers_next_pass_runs_while_a_passs_announcements_can_still_be_list
     # An announcement a pass left with no published receipt is 300 blocks old at most when the next one begins:
     # it has 300 blocks left to publish one and read its proof.
     assert {(b - a) // 12 for a, b in zip(passes, passes[1:])} == {300} and PUBLICATION_GRACE_BLOCKS - 300 == 300
+    # The night is the exception (the runbook says so): the next day's first pass comes 3,900 blocks after the
+    # last one, too late to execute an announcement the last pass left with no published receipt.
+    assert (24 * 3600 - passes[-1] + passes[0]) // 12 == 3_900 > PUBLICATION_GRACE_BLOCKS
+    # Not persistent: a pass missed while the machine was down is not run at boot, before 12:10 UTC.
+    assert re.findall(r"^Persistent=(.*)$", timer, re.M) == ["false"]
 
 
 # --- the move of the collector's surplus to the burn account ----------------------------------
