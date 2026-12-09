@@ -1,0 +1,139 @@
+"""HTTP routes of a ``tinker:<base>`` market.
+
+Miners (signed, ``signing.py``): ``POST /tinker/lease`` (long poll, up to ``MAX_WAIT_S``) and ``POST /tinker/submit``.
+Gateway (bearer token, the trainer link's rule): ``POST /tinker/jobs``, ``GET /tinker/jobs/{id}/result`` (long poll),
+``DELETE /tinker/jobs/{id}``, ``POST /tinker/verdicts`` (the training forward's verdict per sample, for pay) and
+``GET /tinker/stats``.
+"""
+from __future__ import annotations
+
+import hmac
+import time
+from collections.abc import Callable
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from reliquary.tinker_market import signing
+from reliquary.tinker_market.jobs import Adapter, JobBoard, JobError, JobResult, SampleJob
+
+MAX_WAIT_S = 20.0
+MAX_JOBS_PER_LEASE = 64
+CLOCK_SKEW_S = 120
+
+
+def _error(status: int, message: str) -> JSONResponse:
+    return JSONResponse({"error": message}, status_code=status)
+
+
+def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
+                 admit: Callable[[str], bool] = lambda hotkey: True,
+                 on_verdicts: Callable[[list[dict]], None] = lambda verdicts: None,
+                 verify: bool = True, now: Callable[[], float] = time.time) -> APIRouter:
+    """``admit``: may this hotkey mine here (registered, not banned). ``on_verdicts``: the pay ledger's intake."""
+    router = APIRouter()
+
+    def gateway(request: Request) -> bool:
+        header = request.headers.get("authorization", "")
+        return bool(gateway_token) and hmac.compare_digest(header, f"Bearer {gateway_token}")
+
+    def miner_error(body: dict, path: str, check) -> JSONResponse | None:
+        hotkey = body.get("miner_hotkey")
+        if not isinstance(hotkey, str) or not hotkey:
+            return _error(400, "miner_hotkey required")
+        at = body.get("at")
+        if type(at) is not int or abs(now() - at) > CLOCK_SKEW_S:
+            return _error(401, "stale or missing 'at'")
+        if verify and not check(body, validator_hotkey=validator_hotkey, path=path):
+            return _error(401, "bad signature")
+        if not admit(hotkey):
+            return _error(403, "hotkey not admitted")
+        return None
+
+    @router.post("/tinker/lease")
+    async def lease(request: Request):
+        body = await request.json()
+        refused = miner_error(body, "/tinker/lease", signing.verify_lease)
+        if refused is not None:
+            return refused
+        max_jobs = body.get("max_jobs")
+        if type(max_jobs) is not int or not 1 <= max_jobs <= MAX_JOBS_PER_LEASE:
+            return _error(400, f"max_jobs in [1, {MAX_JOBS_PER_LEASE}]")
+        held = [str(a) for a in body.get("adapters_held") or []]
+        wait_s = min(float(body.get("wait_s") or 0.0), MAX_WAIT_S)
+        deadline = time.monotonic() + wait_s
+        while True:
+            jobs = board.lease(body["miner_hotkey"], max_jobs=max_jobs, adapters_held=held)
+            remaining = deadline - time.monotonic()
+            if jobs or remaining <= 0:
+                return {"jobs": jobs}
+            await board.wait_for_jobs(remaining)
+
+    @router.post("/tinker/submit")
+    async def submit(request: Request):
+        body = await request.json()
+        refused = miner_error(body, "/tinker/submit", signing.verify_submit)
+        if refused is not None:
+            return refused
+        try:
+            board.submit_result(body["miner_hotkey"], str(body.get("job_id")), body.get("sequences") or [])
+        except JobError as error:
+            return _error(409, str(error))
+        return {"ok": True}
+
+    @router.post("/tinker/jobs")
+    async def submit_job(request: Request):
+        if not gateway(request):
+            return _error(401, "gateway token required")
+        body = await request.json()
+        try:
+            adapter = body.get("adapter")
+            board.submit(SampleJob(
+                job_id=str(body["job_id"]), prompt_tokens=tuple(int(t) for t in body["prompt_tokens"]),
+                num_samples=int(body["num_samples"]), max_tokens=int(body["max_tokens"]),
+                temperature=float(body.get("temperature", 1.0)), stop=tuple(body.get("stop") or ()),
+                adapter=None if adapter is None else Adapter(str(adapter["sha256"]), str(adapter["url"]),
+                                                             int(adapter.get("rank", 32))),
+                nonce=str(body["nonce"])))
+        except (KeyError, TypeError, ValueError) as error:
+            return _error(400, str(error))
+        return {"ok": True}
+
+    @router.get("/tinker/jobs/{job_id}/result")
+    async def job_result(job_id: str, request: Request, wait_s: float = 0.0):
+        if not gateway(request):
+            return _error(401, "gateway token required")
+        try:
+            result = await board.result(job_id, min(max(wait_s, 0.0), MAX_WAIT_S))
+        except JobError as error:
+            return _error(404, str(error))
+        if result is None:
+            return {"state": "pending"}
+        if isinstance(result, str):
+            return {"state": "failed", "error": result}
+        assert isinstance(result, JobResult)
+        return {"state": "done", "miner": result.miner, "sequences": result.sequences}
+
+    @router.delete("/tinker/jobs/{job_id}")
+    async def cancel(job_id: str, request: Request):
+        if not gateway(request):
+            return _error(401, "gateway token required")
+        board.cancel(job_id)
+        return {"ok": True}
+
+    @router.post("/tinker/verdicts")
+    async def verdicts(request: Request):
+        if not gateway(request):
+            return _error(401, "gateway token required")
+        body = await request.json()
+        rows = body.get("verdicts")
+        if not isinstance(rows, list):
+            return _error(400, "verdicts: a list")
+        on_verdicts(rows)
+        return {"ok": True, "received": len(rows)}
+
+    @router.get("/tinker/stats")
+    async def stats():
+        return board.stats()
+
+    return router
