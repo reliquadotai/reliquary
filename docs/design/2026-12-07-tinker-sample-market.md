@@ -31,13 +31,34 @@ Decided (user, 2026-12-07/08):
 |---|---|---|
 | `create_lora_training_client` | shared trainer | a slot on a shared multi-LoRA trainer |
 | `save_weights_for_sampler` | trainer -> R2 | adapter exported, ref (sha256, URL) published to the market |
-| `sample` | miners | forced Gumbel draw; response carries a `sample_id` per sequence |
-| `forward_backward` (built-in losses) | trainer | the same forward verifies `sample_id` rows, substitutes v*, masks rejected rows; verdicts returned |
+| `sample` | miners | forced Gumbel draw; each sequence registered in the session's sample registry |
+| `forward_backward` (built-in losses) | trainer | the same forward verifies registered spans, substitutes v*, masks rejected rows; verdicts returned |
 | `forward_backward_custom` | trainer + customer | same verification in the forward that returns logprobs; then the customer's gradient |
 | `optim_step`, `save_state`, `load_state` | trainer | unchanged |
 
-Rows without a `sample_id` (the customer's own data: SFT, DPO, tokens sampled elsewhere) are trained as given, with
-no verification: no miner is paid for them.
+### Recognising miner samples without changing the customer's code
+
+The cookbook builds its `Datum`s itself (prompt tokens + sampled tokens, several turns for multi-turn envs) and
+passes no sample id. The gateway finds the samples by content:
+
+- `sample` registers each returned sequence under `(len(prompt), H(prompt ids))`, with its completion ids, nonce
+  and the export it was drawn for;
+- `forward_backward` computes the prefix hashes of each datum's tokens (one rolling pass), looks up every prefix
+  length in the registry, and keeps a hit when the datum's next tokens equal the registered completion (a completion
+  may end before the datum does: multi-turn, observations follow);
+- matched spans are drawn positions for the verification (keys from the nonce, in draw order); everything else in
+  the datum (prompt, observations, the customer's own tokens) is trained as given;
+- a span that diverges from its registered completion (the customer edited the tokens) is not a match: trained as
+  given, not paid.
+
+So rows the customer brings (SFT, DPO, tokens sampled elsewhere) are trained without verification and no miner is
+paid for them. Registry entries live for the session (TTL), in the gateway's memory, bounded per customer.
+
+### Built-in losses on substituted spans
+
+At a substituted position the target becomes v*. The sampler logprob the customer passed belongs to the miner's
+token, not v*: there the importance ratio is taken as 1 (old logprob = the policy's own, detached), as in the hosted
+substitution loss. Elsewhere the customer's loss runs unchanged.
 
 ## 3. Flow
 
@@ -116,6 +137,16 @@ base: 0.0086); the cookbook 0.8 async recipe runs against the gateway.
 8. **Next base models** after Qwen3-8B (Qwen3.5-9B is the cookbook 0.8 default).
 
 ## 8. Plan (estimates)
+
+Order: each increment runs end to end before the next.
+
+- **A. Shared LoRA trainer** (Miles `--mode lora`, SGLang sampling on the pod, as T17): the Tinker API works, for us
+  only (internal key). Base for the rest.
+- **B. Verification in `forward_backward`**: registry + content matching + gate composed with the built-in losses,
+  with samples still from the pod's SGLang under the forced draw (all should match): tests the verification alone.
+- **C. `sample` on miners**: `tinker:<base>` jobs, multi-LoRA miner, pay. SGLang on the pod removed.
+- **D. Platform**: customer keys, isolation between sessions, per-use billing, hosted/Tinker choice.
+
 
 | # | Piece | Where | Days |
 |---|---|---|---|
