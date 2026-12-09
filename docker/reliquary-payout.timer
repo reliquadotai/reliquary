@@ -1,15 +1,16 @@
-# systemd timer for reliquary-payout.service: the unattended daily pass of collector payouts.
+# systemd timer for reliquary-payout.service: the unattended pass of collector payouts, every hour from 12:10 to
+# 23:10 UTC.
 #
-# Obligations are due at 12:00 UTC. An announcement lands a little after its pass began, so the next day's
-# first pass finds it a few blocks short of its delay and waits for them; the second pass executes what the
-# first one left, and announces nothing twice. It runs 450 blocks after the first: a receipt the first pass
-# did not publish can still be public within 600 blocks of its announcement.
+# Obligations are due at 12:00 UTC. An announcement lands a little after its pass began, so the pass at the same
+# hour the next day finds it a few blocks short of its delay and waits for them. Each later pass executes what an
+# earlier one left, announces again what an earlier one could not (a refusal, an unreachable node, a payer short of
+# TAO for a deposit), and announces nothing twice: a failure costs an hour, not a day. Passes run 300 blocks apart:
+# a receipt one pass did not publish can still be public within 600 blocks of its announcement.
 [Unit]
-Description=Reliquary collector payouts, twice a day after 12:00 UTC
+Description=Reliquary collector payouts, every hour from 12:10 to 23:10 UTC
 
 [Timer]
-OnCalendar=*-*-* 12:10:00 UTC
-OnCalendar=*-*-* 13:40:00 UTC
+OnCalendar=*-*-* 12..23:10:00 UTC
 # A pass missed while the machine was down runs when it is back.
 Persistent=true
 AccuracySec=1min

@@ -80,7 +80,7 @@ from reliquary.ledger.verify import fetch_json, read_public, verify
 # A pass publishes its receipt minutes after its announcement lands; two hours leave it room and
 # still leave about 6,600 blocks (22 hours) of the delay to say no.
 GRACE_BLOCKS = 600
-# The day's passes run at 12:10 and 14:10 UTC: six hours past its delay, an announcement still
+# The day's passes run every hour from 12:10 to 23:10 UTC: six hours past its delay, an announcement still
 # standing was not executed by them.
 LATE_BLOCKS = 1_800
 CHAIN_TIMEOUT_SECONDS = 300.0

@@ -1,8 +1,8 @@
 # systemd timer for reliquary-payout-scan.service: the scan of the collector's coldkey, every 15 minutes.
 #
-# The pass starts at 12:10 and 13:40 UTC (reliquary-payout.timer) and finds the journal held if a scan runs then:
-# it would exit 4 and wait for its next start. The scan starts at 2, 17, 32 and 47 minutes past each hour, and a
-# run is stopped after 6 minutes (TimeoutStartSec), so none runs at 10 or 40 past. A pass brings the scan the
+# The pass starts at ten past each hour from 12:10 to 23:10 UTC (reliquary-payout.timer) and finds the journal
+# held if a scan runs then: it would exit 4 and wait for its next start. The scan starts at 2, 17, 32 and 47
+# minutes past each hour, and a run is stopped after 6 minutes (TimeoutStartSec), so none runs at 10 past. A pass brings the scan the
 # blocks since its last run itself.
 [Unit]
 Description=Reliquary collector payouts, scan of the collector's coldkey every 15 minutes

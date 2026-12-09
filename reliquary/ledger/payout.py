@@ -382,7 +382,7 @@ BURN_BUFFER_RAO = 1_000 * RAO_PER_ALPHA
 # When a pass moves the surplus: one cycle a week, from this weekday 00:00 UTC (0 Monday ... 6 Sunday), the owner's
 # weekly Monday burn; None, one cycle a day (only on the owner's word naming it). ``burn_cycle``.
 BURN_WEEKDAY = 0
-# Leave time for a daily announcement to mature before the next day's 13:40 UTC pass.
+# Only the 12:10 UTC pass announces a daily move: it matures while the next day's hourly passes run.
 DAILY_BURN_ANNOUNCE_CUTOFF_HOUR = 13
 BURN_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
