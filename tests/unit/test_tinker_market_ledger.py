@@ -16,6 +16,13 @@ T0 = cp.PERIOD_EPOCH + 1000 * cp.PERIOD_SECONDS + 10.0
 PRICE = 1e-6
 
 
+def _auth(token):
+    async def auth(given):
+        return given == token
+
+    return auth
+
+
 class Clock:
     def __init__(self, t=T0):
         self.t = t
@@ -131,7 +138,6 @@ class Registered:
 
 
 def test_the_market_pays_through_the_corpus_settler_and_bans_through_the_miners_document(tmp_path, monkeypatch):
-    monkeypatch.setenv("RELIQUARY_TINKER_MARKET_TOKEN", "t")
     clock = Clock()
     records, archives = Records(), Archives()
     ledger = TinkerLedger(tmp_path / "l.sqlite3", LedgerConfig(strike_min=2), clock=clock)
@@ -140,24 +146,24 @@ def test_the_market_pays_through_the_corpus_settler_and_bans_through_the_miners_
         model_revision="main", cap=0.05, overrides=cp.price_params(PRICE * 1e6 * 1.0, 1.0, 0)
         | {"pricing": "auction"}, audit_params={"audit_ban_after_failures": 3}))
     pay = Pay(task, records=records, archives=archives, oldest_pending=ledger.oldest_unwritten, clock=clock)
-    app = build_market(_args(tmp_path), pay=pay, registered=Registered(), ledger=ledger)
+    app = build_market(_args(tmp_path), gateway_auth=_auth("t"), pay=pay, registered=Registered(), ledger=ledger)
     gw = {"Authorization": "Bearer t"}
     at = int(time.time())
 
     def deliver(client, job_id, miner, tokens):
-        client.post("/tinker/jobs", headers=gw, json={
+        client.post("/rl/trainer/tinker/jobs", headers=gw, json={
             "job_id": job_id, "prompt_tokens": [1, 2], "num_samples": 1, "max_tokens": 8, "temperature": 1.0,
             "adapter": None, "nonce": "ab" * 16})
-        [job] = client.post("/tinker/lease", json={"at": at, "max_jobs": 1, "miner_hotkey": miner}).json()["jobs"]
-        reply = client.post("/tinker/submit", json={"miner_hotkey": miner, "at": at, "job_id": job_id, "sequences": [
+        [job] = client.post("/rl/tinker/lease", json={"at": at, "max_jobs": 1, "miner_hotkey": miner}).json()["jobs"]
+        reply = client.post("/rl/tinker/submit", json={"miner_hotkey": miner, "at": at, "job_id": job_id, "sequences": [
             {"tokens": list(range(tokens)), "logprobs": [-1.0] * tokens, "stop_reason": "length"}]})
         assert reply.json() == {"ok": True}
 
     with TestClient(app) as client:
-        refused = client.post("/tinker/lease", json={"at": at, "max_jobs": 1, "miner_hotkey": "Xunregistered"})
+        refused = client.post("/rl/tinker/lease", json={"at": at, "max_jobs": 1, "miner_hotkey": "Xunregistered"})
         assert refused.status_code == 403 and "not_registered" in refused.json()["error"]
         deliver(client, "j1", "5Miner", 3)
-        reply = client.post("/tinker/verdicts", headers=gw, json={"verdicts": [_verdict("j1", 0)]}).json()
+        reply = client.post("/rl/trainer/tinker/verdicts", headers=gw, json={"verdicts": [_verdict("j1", 0)]}).json()
         assert reply["paid"] == 1
 
         asyncio.run(ledger.flush(records, task.job_id, pay.settler.observe))
@@ -170,7 +176,7 @@ def test_the_market_pays_through_the_corpus_settler_and_bans_through_the_miners_
         for k in range(3):
             for i in range(2):
                 deliver(client, f"c{k}{i}", "5Cheat", 4)
-            client.post("/tinker/verdicts", headers=gw,
+            client.post("/rl/trainer/tinker/verdicts", headers=gw,
                         json={"verdicts": [_verdict(f"c{k}{i}", 0, admitted=False) for i in range(2)]})
-        banned = client.post("/tinker/lease", json={"at": at, "max_jobs": 1, "miner_hotkey": "5Cheat"})
+        banned = client.post("/rl/tinker/lease", json={"at": at, "max_jobs": 1, "miner_hotkey": "5Cheat"})
         assert banned.status_code == 403 and "banned" in banned.json()["error"]

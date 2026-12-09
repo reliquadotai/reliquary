@@ -76,7 +76,21 @@ class Pay:
 
 
 
-def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None, read_registry=None):
+def lab_gateway_auth():
+    """The lab's gateway bearer: ``RELIQUARY_TINKER_MARKET_TOKEN`` (an order's market takes its pod's executor
+    token instead, ``executor_trainer_auth``)."""
+    import hmac
+
+    token = os.environ["RELIQUARY_TINKER_MARKET_TOKEN"]
+
+    async def auth(given: str) -> bool:
+        return bool(token) and hmac.compare_digest(given, token)
+
+    return auth
+
+
+def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None, ledger=None,
+                 read_registry=None):
     """The app and its upkeep (sweep, outbox flush, settlement), from parsed ``serve`` args. Without ``pay`` (the
     lab) nothing is written or paid."""
     from fastapi import FastAPI
@@ -85,7 +99,6 @@ def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None, 
     from reliquary.tinker_market.ledger import TinkerLedger
     from reliquary.tinker_market.routes import build_router
 
-    token = os.environ["RELIQUARY_TINKER_MARKET_TOKEN"]
     board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s)
     state = Path(args.state_dir)
     state.mkdir(parents=True, exist_ok=True)
@@ -151,7 +164,7 @@ def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None, 
             ledger.close()
 
     app = FastAPI(lifespan=lifespan)
-    app.include_router(build_router(board, gateway_token=token, validator_hotkey=args.validator_hotkey,
+    app.include_router(build_router(board, gateway_auth=gateway_auth, validator_hotkey=args.validator_hotkey,
                                     admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
                                     verify=not args.no_verify))
     app.state.board, app.state.ledger, app.state.pay = board, ledger, pay
@@ -162,7 +175,7 @@ def serve(args) -> None:
     import uvicorn
 
     if args.admit_all:
-        app = build_market(args)
+        app = build_market(args, gateway_auth=lab_gateway_auth())
     else:
         from reliquary.infrastructure import task_registry_store
         from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
@@ -183,7 +196,10 @@ def serve(args) -> None:
         ledger = TinkerLedger(Path(args.state_dir) / "tinker-market.sqlite3")
         pay = Pay(task, records=BucketRecordStore(), oldest_pending=ledger.oldest_unwritten,
                   archives=R2PeriodArchives(guard=R2Archives(served=lambda: (task.task_id,), served_only=True)))
-        app = build_market(args, pay=pay, ledger=ledger, read_registry=read_registry,
+        from reliquary.validator.rl_async_service import executor_trainer_auth
+
+        app = build_market(args, gateway_auth=executor_trainer_auth(task.task_id), pay=pay, ledger=ledger,
+                           read_registry=read_registry,
                            registered=RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid)))
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
@@ -229,7 +245,7 @@ def main(argv=None) -> None:
     s.add_argument("--admit-all", action="store_true", help="lab only: no registration check, nothing published")
     s.add_argument("--no-verify", action="store_true", help="lab only: skip miner signatures")
     m = sub.add_parser("mine")
-    m.add_argument("--market-url", required=True)
+    m.add_argument("--market-url", required=True, help="<validator front>/rl/<task> (the lab: <market>/rl)")
     m.add_argument("--validator-hotkey", required=True)
     m.add_argument("--wallet-name", default="default")
     m.add_argument("--wallet-hotkey", default="default")

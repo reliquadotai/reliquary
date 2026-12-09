@@ -1,13 +1,14 @@
-"""HTTP routes of a ``tinker:<base>`` market.
+"""HTTP routes of a Tinker market, laid out as an RL order controller's so the RL front serves it unchanged
+(``/rl/<task>/<rest>`` -> this process's ``/rl/<rest>``; ``/rl/<task>/trainer/*`` over TLS only).
 
-Miners (signed, ``signing.py``): ``POST /tinker/lease`` (long poll, up to ``MAX_WAIT_S``) and ``POST /tinker/submit``.
-Gateway (bearer token, the trainer link's rule): ``POST /tinker/jobs``, ``GET /tinker/jobs/{id}/result`` (long poll),
-``DELETE /tinker/jobs/{id}``, ``POST /tinker/verdicts`` (the training forward's verdict per sample, for pay) and
-``GET /tinker/stats``.
+Miners (signed, ``signing.py``): ``POST /rl/tinker/lease`` (long poll, up to ``MAX_WAIT_S``) and
+``POST /rl/tinker/submit``. The order's gateway pod (bearer: its trainer executor token, ``executor_trainer_auth``,
+as a hosted order's trainer pod): ``POST /rl/trainer/tinker/jobs``, ``GET /rl/trainer/tinker/jobs/{id}/result``
+(long poll), ``DELETE /rl/trainer/tinker/jobs/{id}``, ``POST /rl/trainer/tinker/verdicts`` (the training forward's
+verdict per sample, for pay). ``GET /rl/tinker/stats``: the queue.
 """
 from __future__ import annotations
 
-import hmac
 import inspect
 import time
 from collections.abc import Awaitable, Callable
@@ -27,19 +28,23 @@ def _error(status: int, message: str) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status)
 
 
-def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
+MINER_PREFIX = "/rl/tinker"
+GATEWAY_PREFIX = "/rl/trainer/tinker"
+
+
+def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[bool]], validator_hotkey: str,
                  admit: Callable[[str], bool | str | None | Awaitable] = lambda hotkey: True,
                  on_verdicts: Callable[[list[dict]], object] = lambda verdicts: None,
                  on_delivery: Callable[[str, str, list[int]], None] = lambda job_id, miner, counts: None,
                  verify: bool = True, now: Callable[[], float] = time.time) -> APIRouter:
-    """``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
+    """``gateway_auth(token)``: the gateway pod's bearer (``executor_trainer_auth`` of the task). ``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
     async. ``on_delivery(job_id, miner, tokens per sequence)``: a submission accepted (the ledger's record of who
     delivered what). ``on_verdicts``: the pay ledger's intake; its return value is sent back to the gateway."""
     router = APIRouter()
 
-    def gateway(request: Request) -> bool:
+    async def gateway(request: Request) -> bool:
         header = request.headers.get("authorization", "")
-        return bool(gateway_token) and hmac.compare_digest(header, f"Bearer {gateway_token}")
+        return header.startswith("Bearer ") and await gateway_auth(header[7:])
 
     async def miner_error(body: dict, path: str, check) -> JSONResponse | None:
         hotkey = body.get("miner_hotkey")
@@ -57,7 +62,7 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
             return _error(403, f"hotkey not admitted: {verdict or 'refused'}")
         return None
 
-    @router.post("/tinker/lease")
+    @router.post(f"{MINER_PREFIX}/lease")
     async def lease(request: Request):
         body = await request.json()
         refused = await miner_error(body, "/tinker/lease", signing.verify_lease)
@@ -76,7 +81,7 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
                 return {"jobs": jobs}
             await board.wait_for_jobs(remaining)
 
-    @router.post("/tinker/submit")
+    @router.post(f"{MINER_PREFIX}/submit")
     async def submit(request: Request):
         body = await request.json()
         refused = await miner_error(body, "/tinker/submit", signing.verify_submit)
@@ -89,9 +94,9 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
         on_delivery(result.job_id, result.miner, [len(seq["tokens"]) for seq in result.sequences])
         return {"ok": True}
 
-    @router.post("/tinker/jobs")
+    @router.post(f"{GATEWAY_PREFIX}/jobs")
     async def submit_job(request: Request):
-        if not gateway(request):
+        if not await gateway(request):
             return _error(401, "gateway token required")
         body = await request.json()
         try:
@@ -107,9 +112,9 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
             return _error(400, str(error))
         return {"ok": True}
 
-    @router.get("/tinker/jobs/{job_id}/result")
+    @router.get(f"{GATEWAY_PREFIX}/jobs/{{job_id}}/result")
     async def job_result(job_id: str, request: Request, wait_s: float = 0.0):
-        if not gateway(request):
+        if not await gateway(request):
             return _error(401, "gateway token required")
         try:
             result = await board.result(job_id, min(max(wait_s, 0.0), MAX_WAIT_S))
@@ -122,16 +127,16 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
         assert isinstance(result, JobResult)
         return {"state": "done", "miner": result.miner, "sequences": result.sequences}
 
-    @router.delete("/tinker/jobs/{job_id}")
+    @router.delete(f"{GATEWAY_PREFIX}/jobs/{{job_id}}")
     async def cancel(job_id: str, request: Request):
-        if not gateway(request):
+        if not await gateway(request):
             return _error(401, "gateway token required")
         board.cancel(job_id)
         return {"ok": True}
 
-    @router.post("/tinker/verdicts")
+    @router.post(f"{GATEWAY_PREFIX}/verdicts")
     async def verdicts(request: Request):
-        if not gateway(request):
+        if not await gateway(request):
             return _error(401, "gateway token required")
         body = await request.json()
         rows = body.get("verdicts")
@@ -142,7 +147,7 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
             counts = await counts
         return {"ok": True, "received": len(rows)} | (counts if isinstance(counts, dict) else {})
 
-    @router.get("/tinker/stats")
+    @router.get(f"{MINER_PREFIX}/stats")
     async def stats():
         return board.stats()
 
