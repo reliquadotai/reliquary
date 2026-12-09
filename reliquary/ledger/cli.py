@@ -1051,7 +1051,8 @@ async def collect_payout(*, now: float, pay_day: date, terms, archives: str, pri
                               min_transfer_rao=min_transfer_rao, batch_size=batch_size, reserve_rao=reserve_rao,
                               era_period=era_period, payer=payer, payer_delay=payer_delay)
         chain = _payout_chain(subtensor, netuid=netuid, collector_coldkey=collector_coldkey,
-                              collector_hotkey=collector_hotkey, payer=payer)
+                              collector_hotkey=collector_hotkey, payer=payer,
+                              retry_bad_proof=signing_service and network == "archive")
         journal = opened if opened is not None else Journal(journal_path, read_only=not execute)
         index = {"bucket": bucket, **(publish_with or {})}
         standing = await standing_announcements(journal, receipts, config=config, execute=execute, chain=chain,

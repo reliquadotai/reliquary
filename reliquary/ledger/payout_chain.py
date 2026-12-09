@@ -171,10 +171,11 @@ class SubtensorPayoutChain:
     by nonce; the stake read stays the collector's."""
 
     def __init__(self, subtensor, *, netuid: int, collector_coldkey: str, collector_hotkey: str,
-                 payer: str | None = None) -> None:
+                 payer: str | None = None, retry_bad_proof: bool = False) -> None:
         self.subtensor, self.netuid = subtensor, int(netuid)
         self.collector_coldkey, self.collector_hotkey = collector_coldkey, collector_hotkey
         self.signing_account = payer or collector_coldkey
+        self.retry_bad_proof = retry_bad_proof
         self._times: dict[int, float] = {}
 
     async def _read(self, coro):
@@ -654,19 +655,54 @@ class SubtensorPayoutChain:
         return int(most["ref_time"]), None if most.get("proof_size") is None else int(most["proof_size"])
 
     async def submit(self, signed: SignedBatch) -> None:
-        """Send without waiting. A refusal into the node's pool raises
-        ``PoolRejected``: the batch was never sent.
+        """Submit once, with a fresh Finney check after a definitive bad-proof refusal from archive."""
+        extrinsic = str(signed.payload.data)
+        try:
+            await self._submit_on(self.subtensor.substrate, extrinsic)
+        except PoolRejected as rejected:
+            if not self.retry_bad_proof or str(rejected) != "Invalid Transaction: Transaction has a bad signature":
+                raise
+            await self._retry_on_finney(extrinsic, signed, rejected)
 
-        The request is the one the SDK's ``submit_extrinsic`` makes
-        (``author_submitExtrinsic``, async-substrate-interface 2.2.1), made
-        here once, because the SDK raises an error's ``message`` alone
-        ("Invalid Transaction") and drops its ``data``, the only place the
-        node says why: a bad signature, an outdated nonce, no TAO for the fee.
-        The message alone says whether it is a refusal (``POOL_REFUSALS``)."""
+    async def _retry_on_finney(self, extrinsic: str, signed: SignedBatch, rejected: PoolRejected) -> None:
+        from bittensor import AsyncSubtensor
+        from reliquary.infrastructure.chain import close_subtensor
+
+        backup = AsyncSubtensor(network="finney")
+        try:
+            async def ready() -> bool:
+                await backup.initialize()
+                substrate = backup.substrate
+                birth = hash_hex(await self._hash(signed.era_block))
+                if birth is None or birth != hash_hex(await substrate.get_block_hash(signed.era_block)):
+                    return False
+                head = hash_hex((await substrate.rpc_request("chain_getFinalizedHead", [])).get("result"))
+                if head is None:
+                    return False
+                # TransactionSource::External, the exact SCALE extrinsic, then the block hash.
+                checked = await substrate.rpc_request("state_call", [
+                    "TaggedTransactionQueue_validate_transaction", "0x02" + extrinsic[2:] + head[2:], head,
+                ])
+                result = checked.get("result")
+                return isinstance(result, str) and result.startswith("0x00")
+
+            try:
+                valid = await asyncio.wait_for(ready(), timeout=30.0)
+            except Exception as exc:  # noqa: BLE001 - no retry was submitted
+                raise PoolRejected(f"{rejected}. Finney preflight could not be read ({type(exc).__name__})") from None
+            if not valid:
+                raise PoolRejected(f"{rejected}. Finney could not validate the same signed transaction")
+            # A transport error from this submission is ambiguous and must reach the journal's recovery.
+            await self._submit_on(backup.substrate, extrinsic)
+        finally:
+            await close_subtensor(backup)
+
+    @staticmethod
+    async def _submit_on(substrate, extrinsic: str) -> None:
+        """Preserve the node's refusal reason and let transport errors reach journal recovery."""
         from async_substrate_interface.errors import SubstrateRequestException
 
-        substrate = self.subtensor.substrate
-        request = substrate.make_payload("submit", "author_submitExtrinsic", [str(signed.payload.data)])
+        request = substrate.make_payload("submit", "author_submitExtrinsic", [extrinsic])
         # Not a read: whatever the node answers is the submission's own fate, and is judged here.
         answers = await asyncio.wait_for(substrate._make_rpc_request([request]), timeout=READ_TIMEOUT_SECONDS)
         answer = answers["submit"][0]
