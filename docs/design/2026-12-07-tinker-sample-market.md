@@ -99,23 +99,28 @@ judged by the gap tests only.
 
 ## 7. Risks and open questions
 
-1. **`sample` latency** (lease, adapter fetch, warm LRU). The main product risk; measured at step 0.
-2. **vLLM multi-LoRA throughput** with 8-32 adapters in one batch, and the match rate of LoRA kernels against the
-   trainer's forward.
-3. **Miles multi-LoRA mixed batches**: upstream Miles already serves Tinker with N adapter slots
-   (`--multi-lora-n-adapters`, tokens routed per slot in one batch); our gateway runs `--mode full` only. To measure:
-   fill rate and throughput with mixed customers, and our patches (fp32 head, picks) on the LoRA path.
-4. **Async cookbook** (`AsyncConfig`, `sampling_steps_ahead`) never run against our gateway.
-5. **`stable_reinforce`** needs `record_stability_info`, undocumented: refused with a clear message for now.
-6. **Adapter exposure**: decided, every run public.
-7. **Next base models** after Qwen3-8B (Qwen3.5-9B is the cookbook 0.8 default).
+Step 0 measured (T17, 8xH200, Qwen3-8B, rank 32, 2026-12-09): the Miles gateway mixes several customers' rows in
+one training batch and merges their `optim_step` (37.1k tok/s for 1 client, 34.4k aggregated for 4 on TP1xDP4); the
+export is a standard PEFT adapter (177 MB, 0.3 s, includes an `lm_head` LoRA); vLLM 0.29 loses 21 % throughput with
+one adapter and 36 % with 32 mixed ones (cold load 0.25 s); vLLM LoRA vs trainer logprob gap 0.0103 mean (base vs
+base: 0.0086); the cookbook 0.8 async recipe runs against the gateway.
+
+1. **`sample` latency** end to end through a lease (not measured yet). The main product risk.
+2. **Miner cost of LoRA**: -21 % to -36 % throughput; the `tinker:<base>` price per token must carry it.
+3. **Forced-draw match rate under LoRA**: logprob gaps match full fine-tuning; to confirm with the real miner draw.
+4. **`lm_head` LoRA**: the fp32-head verification must include it; check vLLM 0.30 (miners) loads it.
+5. **Sharing fills idle time, it does not add throughput**: one customer with large batches already fills the
+   trainer; sharing pays while customers wait for samples or compute custom losses.
+6. **`stable_reinforce`** needs `record_stability_info`, undocumented: refused with a clear message for now.
+7. **Adapter exposure**: decided, every run public.
+8. **Next base models** after Qwen3-8B (Qwen3.5-9B is the cookbook 0.8 default).
 
 ## 8. Plan (estimates)
 
 | # | Piece | Where | Days |
 |---|---|---|---|
-| 0 | GPU measurements: vLLM mixed LoRAs, Miles multi-LoRA, cookbook async vs gateway, latency | lab, 8xH100 ~20-40 $ | 1 |
-| 1 | Shared trainer: enable Miles multi-LoRA slots, fair queue, R2 eviction | fork (gateway) | 3-4 |
+| 0 | GPU measurements (done, T17, 9.31 $) | lab | - |
+| 1 | Shared trainer: LoRA mode in `gateway_command`, fair queue, R2 eviction | fork + Catalyst | 2-3 |
 | 2 | Sample registry + in-forward verification, substitution, masking, verdicts | fork + Catalyst | 3-4 |
 | 3 | `tinker:<base>` task: jobs, leases, same-nonce re-lease, pay per verified token, spot checks | Catalyst controller | 3 |
 | 4 | Miner: multi-LoRA vLLM, adapter LRU, forced draw per request | Catalyst miner | 2-3 |
@@ -124,4 +129,4 @@ judged by the gap tests only.
 | 7 | Trainer autoscaling on queue wait | platform + Catalyst | 2 |
 | 8 | End-to-end: cookbook rl_loop (sync and async), 2 customers, local miners | lab | 1-2 |
 
-About 4 weeks after step 0.
+About 3.5-4 weeks.
