@@ -2553,6 +2553,9 @@ def registry_sync(
     every: float = typer.Option(600.0, "--every", help="Seconds between checks"),
     on_change: str = typer.Option("", "--on-change", help="Shell command run when env-catalog.json is written"),
     once: bool = typer.Option(False, "--once", help="Check once; exit 1 in serve mode when no catalog is ready"),
+    packages: Path | None = typer.Option(
+        None, "--packages",
+        help="Serve mode: install the grader packages the snapshot pins here (else RELIQUARY_REGISTRY_PACKAGES_DIR)"),
     log_level: str = typer.Option("INFO", help="Log level"),
 ):
     """Keep this host's catalog file current from the registry snapshot in force.
@@ -2564,7 +2567,7 @@ def registry_sync(
     setup_logging(log_level)
     state_dir.mkdir(parents=True, exist_ok=True)
     try:
-        watch = registry_watch.from_environment(state_dir, network, every_s=every)
+        watch = registry_watch.from_environment(state_dir, network, every_s=every, packages_dir=packages)
     except ValueError as exc:
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
