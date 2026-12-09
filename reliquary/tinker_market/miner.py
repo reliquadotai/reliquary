@@ -170,6 +170,10 @@ class TinkerMiner:
                           "stop_reason": "stop" if tokens and tokens[-1] in stop_set else "length"}
                          for tokens, lp in zip(seqs, lps, strict=True)]
             reply = self.submit(job["job_id"], sequences)
+            adapter = (job.get("adapter") or {}).get("sha256", "base")[:12]
+            logger.info("job %s adapter=%s T=%s samples=%d tokens=%d -> %s", job["job_id"][:12], adapter,
+                        job["temperature"], len(sequences), sum(len(s["tokens"]) for s in sequences),
+                        "ok" if reply.get("ok") else "refused")
             if reply.get("ok"):
                 done += 1
             else:

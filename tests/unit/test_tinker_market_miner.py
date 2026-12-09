@@ -71,7 +71,8 @@ def test_adapter_cache_checks_the_hash_and_evicts(tmp_path):
         cache.get("0" * 64, "u0")
 
 
-def test_a_miner_serves_two_customers_in_one_batch(tmp_path):
+def test_a_miner_serves_two_customers_in_one_batch(tmp_path, caplog):
+    caplog.set_level("INFO", logger="reliquary.tinker_market.miner")
     board = JobBoard(vocab_size=1000, lease_s=60)
     app = FastAPI()
     app.include_router(build_router(board, gateway_token="t", validator_hotkey="5V", verify=False))
@@ -94,6 +95,8 @@ def test_a_miner_serves_two_customers_in_one_batch(tmp_path):
     a = client.get("/tinker/jobs/ja/result", headers={"Authorization": "Bearer t"}).json()
     assert a["state"] == "done" and [s["stop_reason"] for s in a["sequences"]] == ["stop", "length"]
     assert a["sequences"][0] == {"tokens": [10, 2], "logprobs": [-0.5, -0.5], "stop_reason": "stop"}
+    logged = [r.getMessage() for r in caplog.records if r.getMessage().startswith("job ")]
+    assert [f"adapter={sha[k][:12]}" in line for k, line in zip(("ua", "ub"), logged)] == [True, True]
 
 
 def test_a_job_with_a_broken_adapter_is_left_to_expire(tmp_path):
