@@ -6,8 +6,8 @@ whose image carries the signer's package and this module, not the constants. It 
 
 The payer moves the surplus there with one announced ``transfer_stake`` of the collector's stake, on the collector's
 hotkey and subnet; the burner on the signing host, the only holder of this account's key, burns what each such
-transfer credited. It is code, never the environment. None, the default: no burn transfer is planned, signed or
-burned. Set by a release once the account exists on the signing host and its address was read there.
+transfer credited. It is code, never the environment. None disables the path. The pinned address was independently read back from the
+credential on the signing host.
 """
 
-PAYOUT_BURN_COLDKEY: str | None = None
+PAYOUT_BURN_COLDKEY: str | None = "5FC8bAhVaLTNuEVWJ4NrHsPmSjLYe6Dm4wkiDe8Y8WL1wJW1"
