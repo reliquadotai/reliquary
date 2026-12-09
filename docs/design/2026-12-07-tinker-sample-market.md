@@ -102,7 +102,9 @@ judged by the gap tests only.
 1. **`sample` latency** (lease, adapter fetch, warm LRU). The main product risk; measured at step 0.
 2. **vLLM multi-LoRA throughput** with 8-32 adapters in one batch, and the match rate of LoRA kernels against the
    trainer's forward.
-3. **Miles multi-LoRA mixed batches**: not in Miles today; per-customer micro-batches as a fallback cost fill rate.
+3. **Miles multi-LoRA mixed batches**: upstream Miles already serves Tinker with N adapter slots
+   (`--multi-lora-n-adapters`, tokens routed per slot in one batch); our gateway runs `--mode full` only. To measure:
+   fill rate and throughput with mixed customers, and our patches (fp32 head, picks) on the LoRA path.
 4. **Async cookbook** (`AsyncConfig`, `sampling_steps_ahead`) never run against our gateway.
 5. **`stable_reinforce`** needs `record_stability_info`, undocumented: refused with a clear message for now.
 6. **Adapter exposure**: decided, every run public.
@@ -113,7 +115,7 @@ judged by the gap tests only.
 | # | Piece | Where | Days |
 |---|---|---|---|
 | 0 | GPU measurements: vLLM mixed LoRAs, Miles multi-LoRA, cookbook async vs gateway, latency | lab, 8xH100 ~20-40 $ | 1 |
-| 1 | Shared trainer: N LoRA slots, fair queue, R2 eviction | fork (gateway) | 4-5 |
+| 1 | Shared trainer: enable Miles multi-LoRA slots, fair queue, R2 eviction | fork (gateway) | 3-4 |
 | 2 | Sample registry + in-forward verification, substitution, masking, verdicts | fork + Catalyst | 3-4 |
 | 3 | `tinker:<base>` task: jobs, leases, same-nonce re-lease, pay per verified token, spot checks | Catalyst controller | 3 |
 | 4 | Miner: multi-LoRA vLLM, adapter LRU, forced draw per request | Catalyst miner | 2-3 |
