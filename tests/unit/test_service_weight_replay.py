@@ -1,5 +1,6 @@
 """Weight replay of service-contract/v2 archives: validated from their own fields, abstain on a forgery."""
 import copy
+import gc
 import json
 from types import SimpleNamespace
 
@@ -183,8 +184,15 @@ def test_a_hostile_duplicate_drops_the_window_whatever_the_order():
     good = settled()
     bad = copy.deepcopy(good)
     bad["batch"][0]["junk"] = deep()
-    assert check([good, bad]) == [] == check([bad, good])
-    assert len(check([good, bad, settled(window=4)])) == 1
+    # An unrelated event loop's cyclic finalizer needs stack space while JSON is near the recursion limit.
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert check([good, bad]) == [] == check([bad, good])
+        assert len(check([good, bad, settled(window=4)])) == 1
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def test_canonical_json_is_not_computed_without_a_duplicate(monkeypatch):
