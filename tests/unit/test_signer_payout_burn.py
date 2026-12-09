@@ -493,15 +493,15 @@ def test_published_receipts_name_the_burn_transfers_that_landed():
         f"{base}/reliquary/public/payouts/transfers/a.json": {
             "batches": [
                 {"kind": "burn-transfer", "state": "finalized", "extrinsic_hash": _hash(1).upper().replace("0X", "0x"),
-                 "block_number": 990, "batch_id": "b1"},
+                 "block_number": 990, "batch_id": "b1", "burn_rao": ALPHA},
                 {"kind": "transfers", "state": "finalized", "extrinsic_hash": _hash(2), "block_number": 991},
                 {"kind": "burn-transfer", "state": "announced", "extrinsic_hash": _hash(3), "block_number": 992},
                 {"kind": "burn-transfer", "state": "finalized", "extrinsic_hash": "0xbad", "block_number": 993},
             ],
             "recovered": [{"kind": "burn-transfer", "state": "mismatch", "extrinsic_hash": _hash(4),
-                           "block_number": 980, "batch_id": "b0"},
+                           "block_number": 980, "batch_id": "b0", "burn_rao": 5 * ALPHA},
                           {"kind": "burn-transfer", "state": "finalized", "extrinsic_hash": _hash(1),
-                           "block_number": 990}]},
+                           "block_number": 990, "burn_rao": ALPHA}]},
     }
     read = []
 
@@ -510,11 +510,25 @@ def test_published_receipts_name_the_burn_transfers_that_landed():
         return pages[url]
 
     found = pb.published_credits(base, days=21, now=now, fetch=fetch)
-    assert found == [{"block": 980, "extrinsic_hash": _hash(4), "batch_id": "b0", "mismatch": True},
-                     {"block": 990, "extrinsic_hash": _hash(1), "batch_id": "b1"}]
+    assert found == [{"block": 980, "extrinsic_hash": _hash(4), "batch_id": "b0", "amount_rao": 5 * ALPHA,
+                      "mismatch": True},
+                     {"block": 990, "extrinsic_hash": _hash(1), "batch_id": "b1", "amount_rao": ALPHA}]
     assert read == [f"{base}/reliquary/public/payouts/index.json", f"{base}/reliquary/public/payouts/transfers/a.json"]
     # The base may name the receipts' folder itself.
     assert pb.published_credits(f"{base}/reliquary/public/payouts", days=21, now=now, fetch=fetch) == found
+
+
+@pytest.mark.parametrize("difference", [1, 2])
+def test_the_burner_stops_if_the_finalized_credit_differs_from_the_receipt(tmp_path, journal, difference):
+    chain = FakeChain()
+    hint = chain.credit(990, 10 * ALPHA + difference, _hash(1))
+    hint["amount_rao"] = 10 * ALPHA
+    if difference == 1:
+        assert _run(journal, chain, _config(tmp_path), [hint])["settled"][0]["state"] == pb.BURNED
+    else:
+        with pytest.raises(pb.BurnerStopped, match="the chain credited"):
+            _run(journal, chain, _config(tmp_path), [hint])
+        assert journal.credit(_hash(1))["state"] == pb.REFUSED and not chain.signed
 
 
 def test_a_person_names_a_credit_as_block_and_extrinsic():

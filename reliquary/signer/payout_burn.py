@@ -428,7 +428,7 @@ def _public(base_url: str, key: str) -> str:
 
 def published_credits(base_url: str, *, days: int, now: float, fetch=fetch_json) -> list[dict]:
     """The burn transfers the published receipts of the last ``days`` days show landed: ``{"block",
-    "extrinsic_hash", "batch_id"}`` each, each once. A hint only: every one is read on the chain."""
+    "extrinsic_hash", "batch_id", "amount_rao"}`` each, each once. Every credit is checked on the chain."""
     index = fetch(_public(base_url, f"{RECEIPTS_PREFIX}index.json"))
     since = time.strftime("%Y-%m-%d", time.gmtime(now - days * 86_400))
     found: dict[str, dict] = {}
@@ -446,9 +446,12 @@ def published_credits(base_url: str, *, days: int, now: float, fetch=fetch_json)
                     continue
                 digest, block = str(batch.get("extrinsic_hash") or "").lower(), batch.get("block_number")
                 if _HASH.fullmatch(digest) and type(block) is int and block > 0:
-                    entry = found.setdefault(digest, {"block": block, "extrinsic_hash": digest, "batch_id": None})
+                    amount = batch.get("burn_rao")
+                    entry = found.setdefault(digest, {"block": block, "extrinsic_hash": digest, "batch_id": None,
+                                                      "amount_rao": amount})
                     entry["batch_id"] = entry["batch_id"] or str(batch.get("batch_id") or "") or None
-                    if batch.get("state") == "mismatch":
+                    if batch.get("state") == "mismatch" or type(amount) is not int or amount <= 0 \
+                            or (block, amount) != (entry["block"], entry["amount_rao"]):
                         entry["mismatch"] = True
     return sorted(found.values(), key=lambda c: (c["block"], c["extrinsic_hash"]))
 
@@ -548,6 +551,9 @@ async def run_once(journal: BurnJournal, chain: BurnChain, config: BurnConfig, *
             credit, why = None, "its published receipt reports a transfer mismatch"
         else:
             credit, why = read_credit(await chain.extrinsic_at(block, digest), config)
+            expected_credit = hint.get("amount_rao")
+            if credit is not None and expected_credit is not None and abs(credit - expected_credit) > 1:
+                credit, why = None, f"the chain credited {credit} rao for a published move of {expected_credit} rao"
         journal.add(digest, block, batch_id=hint.get("batch_id"), credit_rao=credit,
                     state=FOUND if credit is not None else REFUSED,
                     detail=why if credit is not None else f"not a credit to burn: {why}")
