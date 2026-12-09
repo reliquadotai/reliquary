@@ -138,6 +138,8 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
         if not isinstance(rows, list):
             return _error(400, "verdicts: a list")
         counts = on_verdicts(rows)
+        if inspect.isawaitable(counts):
+            counts = await counts
         return {"ok": True, "received": len(rows)} | (counts if isinstance(counts, dict) else {})
 
     @router.get("/tinker/stats")

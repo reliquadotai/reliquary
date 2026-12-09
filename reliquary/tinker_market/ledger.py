@@ -1,71 +1,62 @@
-"""The pay ledger of a ``tinker:<base>`` market: verified tokens per miner, settled per 72-min period.
+"""What a ``tinker:<base>`` market adds to the corpus pay path: who delivered which sample, and its verdicts.
 
-* **Deliveries** (``deliver``): the market records who submitted each sequence of a job and how many tokens. It is
-  the only source of the miner and the token count: a verdict names a sample (``meta.job_id``, ``meta.index``) and
-  is credited to the miner that delivered it, never to the one the verdict names.
-* **Verdicts** (``intake``, from the gateway's ``POST /tinker/verdicts``): the training forward's verdict on a
-  sample. The first verdict of a sample counts (a sample trained several times is paid once). ``paid`` (admitted,
-  every gap within the pay gap) accrues the delivered tokens at ``max_price`` (pool share per token).
-* **Unused samples are not paid**: a sample the customer never trains on (a group with equal rewards, a discarded
-  batch) has no verdict. Honest miners lose those at the customers' drop rate whatever they do; the market price
-  carries it.
-* **Bans** (same spirit as the hosted lease bans): a refused verdict is unpaid; a hotkey whose recent verdicts are
-  mostly refused (``ban_rate`` of the last ``ban_window``, at least ``ban_min``) is banned for ``ban_s`` and its
-  unsettled accruals are forfeited. Honest refusals (stale samples on the floor) stay far below the rate.
-* **Settlement** (``settle``, ``publish``): each closed period's accruals, scaled down to the task's ``cap`` if they
-  exceed it, become one period archive (``rewards_by_hotkey``, ``cap``): what the weight setter reads, through the
-  same store as the corpus and RL ledgers.
+Pay, bans and settlement are the corpus job's (the same as an order's generation task):
+
+* the verdict documents go to the job's record store (``records.write_verdict``: ``hotkey``, ``passed``,
+  ``token_count``, ``received_at``), and ``CorpusPeriodSettler`` pays each closed period from them (min(cap, max
+  price x verified tokens), split by tokens) into the period archive the weight setter reads;
+* a strike is ``audit_policy.after_confirmed_failure`` on the job's ``MinerStates``: suspect, then banned after
+  ``ban_after_failures``, with the unpaid work received up to it forfeited; admission is ``ban_check``.
+
+What only this market knows, kept here in a local SQLite file:
+
+* **Deliveries** (``deliver``): who submitted each sequence of a job and its token count. A verdict names a sample
+  (``meta.job_id``, ``meta.index``) and is credited to the miner that delivered it, never to the one it names.
+* **Verdicts** (``intake``): the gateway's training-forward verdict per sample. The first verdict of a sample counts
+  (trained several times, paid once). Paid samples become one verdict document per miner and intake (an outbox,
+  written by ``flush``: a crash delays a write, never loses or repeats it).
+* **Unused samples are not paid**: no verdict, no pay (the cookbook drops groups whose rewards are equal; honest
+  miners lose those at the customers' drop rate, the price carries it).
+* **Strikes**: one refused sample is unpaid, not a strike (stale async samples are refused honestly, ~2 %). A
+  hotkey whose verdicts since its last strike are mostly refused (``strike_rate`` of the last ``strike_window``, at
+  least ``strike_min``) takes one confirmed failure.
 """
 from __future__ import annotations
 
 import json
 import logging
-import math
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from reliquary.validator import corpus_periods as cp
-
 logger = logging.getLogger(__name__)
-
-TINKER_PERIOD_ARCHIVE_SCHEMA = "reliquary/tinker-period/v1"
-ACCRUED, SETTLED, FORFEITED = "accrued", "settled", "forfeited"
-_UNATTEMPTED, _ATTEMPTED, _PUBLISHED = -1, 0, 1
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS deliveries (job_id TEXT, idx INTEGER, miner TEXT NOT NULL, tokens INTEGER NOT NULL,
     at REAL NOT NULL, PRIMARY KEY (job_id, idx));
 CREATE TABLE IF NOT EXISTS verdicts (job_id TEXT, idx INTEGER, miner TEXT NOT NULL, admitted INTEGER NOT NULL,
-    paid INTEGER NOT NULL, at REAL NOT NULL, PRIMARY KEY (job_id, idx));
+    at REAL NOT NULL, PRIMARY KEY (job_id, idx));
 CREATE INDEX IF NOT EXISTS verdicts_by_miner ON verdicts (miner, at);
-CREATE TABLE IF NOT EXISTS accruals (seq INTEGER PRIMARY KEY AUTOINCREMENT, hotkey TEXT NOT NULL,
-    period INTEGER NOT NULL, tokens INTEGER NOT NULL, amount REAL NOT NULL, status TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS bans (hotkey TEXT PRIMARY KEY, until REAL NOT NULL, reason TEXT);
-CREATE TABLE IF NOT EXISTS periods (work_period INTEGER PRIMARY KEY, entry_period INTEGER NOT NULL,
-    doc TEXT NOT NULL, published INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS strikes (miner TEXT PRIMARY KEY, after_row INTEGER NOT NULL, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS outbox (submission_id TEXT PRIMARY KEY, doc TEXT NOT NULL, received_at REAL NOT NULL);
 """
 
 
 @dataclass(frozen=True)
 class LedgerConfig:
-    task_id: str
-    cap: float                       # pool share per period
-    max_price: float                 # pool share per verified token
-    ban_window: int = 50
-    ban_min: int = 20
-    ban_rate: float = 0.5
-    ban_s: float = 86_400.0
-    delivery_ttl_s: float = 4 * 3600.0   # past the gateway's sample TTL: a later verdict finds nothing
-    slack_s: float = 120.0
-    genesis: float = cp.PERIOD_EPOCH
+    strike_window: int = 50
+    strike_min: int = 20
+    strike_rate: float = 0.5
+    delivery_ttl_s: float = 4 * 3600.0     # past the gateway's sample TTL: a later verdict finds nothing
 
 
 class TinkerLedger:
-    def __init__(self, path: str | Path, config: LedgerConfig, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, path: str | Path, config: LedgerConfig = LedgerConfig(), *,
+                 clock: Callable[[], float] = time.time) -> None:
         self.config = config
         self.clock = clock
         self.lock = threading.RLock()
@@ -76,23 +67,36 @@ class TinkerLedger:
     def close(self) -> None:
         self.db.close()
 
-    def _tx(self):
-        return _Transaction(self)
-
-    # ---- intake ---------------------------------------------------------------------------------------------
     def deliver(self, job_id: str, miner: str, token_counts: Iterable[int], now: float | None = None) -> None:
         now = float(self.clock()) if now is None else now
-        with self._tx():
+        with _Tx(self):
             self.db.executemany("INSERT OR IGNORE INTO deliveries(job_id, idx, miner, tokens, at) VALUES(?,?,?,?,?)",
                                 [(job_id, i, miner, int(n), now) for i, n in enumerate(token_counts)])
 
-    def intake(self, rows: Iterable[dict], now: float | None = None) -> dict:
-        """The gateway's verdicts; returns how many were credited, refused, ignored (unknown or seen)."""
+    def miners_of(self, rows: Iterable[dict]) -> set[str]:
+        """The miners that delivered the samples these verdicts name."""
+        out = set()
+        with self.lock:
+            for row in rows:
+                meta = row.get("meta") if isinstance(row, dict) else None
+                try:
+                    found = self.db.execute("SELECT miner FROM deliveries WHERE job_id=? AND idx=?",
+                                            (str(meta["job_id"]), int(meta["index"]))).fetchone()
+                except (TypeError, KeyError, ValueError):
+                    continue
+                if found is not None:
+                    out.add(found[0])
+        return out
+
+    def intake(self, rows: Iterable[dict], *, forfeited: Callable[[str], bool] = lambda miner: False,
+               now: float | None = None) -> tuple[dict, list[str]]:
+        """The gateway's verdicts. Returns the counts and the hotkeys that just earned a strike. ``forfeited``:
+        a hotkey whose pay is withheld (banned): its samples are recorded, not paid."""
         now = float(self.clock()) if now is None else now
-        period = cp.period_of(now, self.config.genesis)
         counts = {"paid": 0, "unpaid": 0, "refused": 0, "ignored": 0}
+        paid: dict[str, list[int]] = {}
         touched: set[str] = set()
-        with self._tx():
+        with _Tx(self):
             for row in rows:
                 meta = row.get("meta") if isinstance(row, dict) else None
                 try:
@@ -107,139 +111,64 @@ class TinkerLedger:
                     counts["ignored"] += 1
                     continue
                 miner, tokens = found
-                admitted, paid = bool(row.get("admitted")), bool(row.get("paid")) and bool(row.get("admitted"))
-                self.db.execute("INSERT INTO verdicts(job_id, idx, miner, admitted, paid, at) VALUES(?,?,?,?,?,?)",
-                                (job_id, idx, miner, int(admitted), int(paid), now))
+                admitted = bool(row.get("admitted"))
+                self.db.execute("INSERT INTO verdicts(job_id, idx, miner, admitted, at) VALUES(?,?,?,?,?)",
+                                (job_id, idx, miner, int(admitted), now))
                 touched.add(miner)
                 if not admitted:
                     counts["refused"] += 1
-                elif not paid:
+                elif not row.get("paid") or forfeited(miner):
                     counts["unpaid"] += 1
-                elif self.banned_until(miner, now) is None:
+                else:
                     counts["paid"] += 1
-                    self.db.execute("INSERT INTO accruals(hotkey, period, tokens, amount, status) VALUES(?,?,?,?,?)",
-                                    (miner, period, tokens, tokens * self.config.max_price, ACCRUED))
-            for miner in sorted(touched):
-                self._maybe_ban(miner, now)
-        return counts
+                    paid.setdefault(miner, []).append(int(tokens))
+            for miner, tokens in sorted(paid.items()):
+                sid = f"tinker-{int(now * 1000)}-{uuid.uuid4().hex[:12]}"
+                doc = {"hotkey": miner, "passed": True, "token_count": sum(tokens), "samples": len(tokens),
+                       "received_at": now, "source": "tinker"}
+                self.db.execute("INSERT INTO outbox(submission_id, doc, received_at) VALUES(?,?,?)",
+                                (sid, json.dumps(doc, sort_keys=True), now))
+            struck = [m for m in sorted(touched) if self._strike_due(m, now)]
+        return counts, struck
 
-    def _maybe_ban(self, miner: str, now: float) -> None:
+    def _strike_due(self, miner: str, now: float) -> bool:
         c = self.config
-        recent = [a for a, in self.db.execute("SELECT admitted FROM verdicts WHERE miner=? ORDER BY at DESC LIMIT ?",
-                                              (miner, c.ban_window)).fetchall()]
-        if len(recent) < c.ban_min or self.banned_until(miner, now) is not None:
-            return
-        refused = sum(1 for a in recent if not a) / len(recent)
-        if refused > c.ban_rate:
-            self._ban(miner, now + c.ban_s, f"{refused:.0%} of its last {len(recent)} samples refused")
+        row = self.db.execute("SELECT after_row FROM strikes WHERE miner=?", (miner,)).fetchone()
+        recent = self.db.execute("SELECT rowid, admitted FROM verdicts WHERE miner=? AND rowid>? "
+                                 "ORDER BY rowid DESC LIMIT ?", (miner, -1 if row is None else row[0],
+                                                                 c.strike_window)).fetchall()
+        if len(recent) < c.strike_min or sum(1 for _, a in recent if not a) / len(recent) <= c.strike_rate:
+            return False
+        self.db.execute("INSERT INTO strikes(miner, after_row, at) VALUES(?,?,?) ON CONFLICT(miner) "
+                        "DO UPDATE SET after_row=excluded.after_row, at=excluded.at", (miner, recent[0][0], now))
+        return True
 
-    def ban(self, hotkey: str, until: float, reason: str) -> None:
-        """Ban ``hotkey`` until ``until`` and forfeit what it has not been settled yet."""
-        with self._tx():
-            self._ban(hotkey, until, reason)
+    def oldest_unwritten(self) -> float | None:
+        """When the oldest verdict document not yet in the store was received: what holds a period's close."""
+        with self.lock:
+            row = self.db.execute("SELECT MIN(received_at) FROM outbox").fetchone()
+        return None if row is None or row[0] is None else float(row[0])
 
-    def _ban(self, hotkey: str, until: float, reason: str) -> None:
-        self.db.execute("INSERT INTO bans(hotkey, until, reason) VALUES(?,?,?) ON CONFLICT(hotkey) "
-                        "DO UPDATE SET until=MAX(until, excluded.until), reason=excluded.reason",
-                        (hotkey, float(until), reason))
-        self.db.execute("UPDATE accruals SET status=? WHERE hotkey=? AND status=?", (FORFEITED, hotkey, ACCRUED))
-        logger.warning("tinker market: %s banned until %.0f (%s)", hotkey, until, reason)
+    async def flush(self, records, job_id: str, observe: Callable[[str, dict], None] = lambda sid, doc: None) -> int:
+        """Write the outbox to the job's record store (create-only: a retried write is a no-op)."""
+        with self.lock:
+            pending = self.db.execute("SELECT submission_id, doc FROM outbox ORDER BY received_at").fetchall()
+        for sid, raw in pending:
+            doc = json.loads(raw)
+            await records.write_verdict(job_id, sid, doc)
+            observe(sid, doc)
+            with _Tx(self):
+                self.db.execute("DELETE FROM outbox WHERE submission_id=?", (sid,))
+        return len(pending)
 
-    def banned_until(self, hotkey: str, now: float | None = None) -> float | None:
+    def prune(self, now: float | None = None) -> None:
         now = float(self.clock()) if now is None else now
-        with self.lock:
-            row = self.db.execute("SELECT until FROM bans WHERE hotkey=?", (hotkey,)).fetchone()
-        return None if row is None or row[0] <= now else float(row[0])
-
-    # ---- settlement -----------------------------------------------------------------------------------------
-    def settle(self, now: float | None = None) -> list[dict]:
-        """Archive every closed period holding accruals (each once, oldest first); prunes old deliveries."""
-        now = float(self.clock()) if now is None else now
-        c = self.config
-        closed = cp.closed_through(now=now, oldest_pending=None, genesis=c.genesis, slack=c.slack_s)
-        out = []
-        with self._tx():
-            db = self.db
-            for period, in db.execute("SELECT DISTINCT period FROM accruals WHERE status=? AND period<=? "
-                                      "ORDER BY period", (ACCRUED, closed)).fetchall():
-                rows = db.execute("SELECT hotkey, tokens, amount FROM accruals WHERE status=? AND period=?",
-                                  (ACCRUED, period)).fetchall()
-                accrued: dict[str, float] = {}
-                tokens: dict[str, int] = {}
-                for hotkey, n, amount in rows:
-                    accrued[hotkey] = accrued.get(hotkey, 0.0) + amount
-                    tokens[hotkey] = tokens.get(hotkey, 0) + n
-                total = math.fsum(accrued.values())
-                scale = 1.0 if total <= c.cap else c.cap / total
-                entered = [e for e, in db.execute("SELECT entry_period FROM periods").fetchall()]
-                entry = cp.entry_for(cp.period_of(now, c.genesis) + 1, entered)
-                doc = {"schema": TINKER_PERIOD_ARCHIVE_SCHEMA, "task_id": c.task_id, "job_id": c.task_id,
-                       "mechanism": "tinker-market", "work_period": period, "entry_period": entry,
-                       "rewards_by_hotkey": {h: accrued[h] * scale for h in sorted(accrued) if accrued[h] > 0},
-                       "accrued_by_hotkey": {h: accrued[h] for h in sorted(accrued)},
-                       "tokens_by_hotkey": {h: tokens[h] for h in sorted(tokens)}, "accrued_total": total,
-                       "scale": scale, "cap": c.cap, "max_price_per_token": c.max_price,
-                       "matched_tokens": sum(tokens.values())}
-                db.execute("INSERT INTO periods(work_period, entry_period, doc, published) VALUES(?,?,?,?)",
-                           (period, entry, json.dumps(doc, sort_keys=True), _UNATTEMPTED))
-                db.execute("UPDATE accruals SET status=? WHERE status=? AND period=?", (SETTLED, ACCRUED, period))
-                out.append(doc)
-            db.execute("DELETE FROM deliveries WHERE at<?", (now - c.delivery_ttl_s,))
-            db.execute("DELETE FROM verdicts WHERE at<?", (now - max(c.delivery_ttl_s, 7 * 86_400.0),))
-        return out
-
-    def unpublished(self) -> list[dict]:
-        with self.lock:
-            return [json.loads(d) for d, in self.db.execute(
-                "SELECT doc FROM periods WHERE published<>? ORDER BY work_period", (_PUBLISHED,)).fetchall()]
-
-    async def publish(self, archives, now: float | None = None) -> int:
-        """Write the settled archives (``R2PeriodArchives``); an archive never attempted whose entry period has
-        passed moves to the next free one, an attempted one keeps its key (an interrupted write finishes later)."""
-        c = self.config
-        written = 0
-        for doc in self.unpublished():
-            existing = await archives.read(c.task_id, doc["work_period"], doc["entry_period"])
-            if existing is not None and existing != doc:
-                raise RuntimeError("period archive already holds another document")
-            if existing is None:
-                now_ = float(self.clock()) if now is None else now
-                due = cp.period_of(now_, c.genesis) + 1
-                with self._tx():
-                    state, stored = self.db.execute("SELECT published, doc FROM periods WHERE work_period=?",
-                                                    (doc["work_period"],)).fetchone()
-                    if state == _PUBLISHED:
-                        continue
-                    doc = json.loads(stored)
-                    if state == _UNATTEMPTED and doc["entry_period"] < due:
-                        entered = [e for e, in self.db.execute(
-                            "SELECT entry_period FROM periods WHERE work_period<>?", (doc["work_period"],))]
-                        doc = {**doc, "entry_period": cp.entry_for(due, entered)}
-                        self.db.execute("UPDATE periods SET entry_period=?, doc=? WHERE work_period=?",
-                                        (doc["entry_period"], json.dumps(doc, sort_keys=True), doc["work_period"]))
-                    self.db.execute("UPDATE periods SET published=? WHERE work_period=?",
-                                    (_ATTEMPTED, doc["work_period"]))
-                await archives.write(c.task_id, doc["work_period"], doc["entry_period"], doc)
-            with self._tx():
-                self.db.execute("UPDATE periods SET published=? WHERE work_period=?", (_PUBLISHED, doc["work_period"]))
-            written += 1
-        return written
-
-    def balances(self) -> dict[str, dict]:
-        """Per hotkey: tokens and amount accrued (unsettled), settled, forfeited; the ban's end if any."""
-        out: dict[str, dict] = {}
-        with self.lock:
-            for hotkey, status, n, amount in self.db.execute(
-                    "SELECT hotkey, status, SUM(tokens), SUM(amount) FROM accruals GROUP BY hotkey, status"):
-                out.setdefault(hotkey, {})[status] = {"tokens": int(n), "amount": float(amount)}
-        for hotkey in out:
-            until = self.banned_until(hotkey)
-            if until is not None:
-                out[hotkey]["banned_until"] = until
-        return out
+        with _Tx(self):
+            self.db.execute("DELETE FROM deliveries WHERE at<?", (now - self.config.delivery_ttl_s,))
+            self.db.execute("DELETE FROM verdicts WHERE at<?", (now - 7 * 86_400.0,))
 
 
-class _Transaction:
+class _Tx:
     def __init__(self, ledger: TinkerLedger) -> None:
         self.ledger = ledger
 

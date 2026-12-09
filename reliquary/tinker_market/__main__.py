@@ -1,71 +1,119 @@
 """``python -m reliquary.tinker_market serve|mine``: a ``tinker:<base>`` market and its miners.
 
-``serve`` runs the market of one task: miners admitted when registered on ``--netuid`` and not banned by the
-ledger, every sequence they deliver recorded, the gateway's verdicts credited and each closed period published as
-the task's period archive (``ledger.py``). ``--admit-all`` (the lab): every hotkey admitted, nothing published.
-``mine`` runs one miner: a vLLM engine on the base model with multi-LoRA, the wallet's hotkey signing its requests.
+``serve`` runs the market of one task on the corpus pay path (``ledger.py``): miners admitted when registered on
+``--netuid`` and not banned in the job's miners document, paid samples written as the job's verdicts, each closed
+period settled by ``CorpusPeriodSettler`` into the task's period archive. ``--admit-all`` (the lab): every hotkey
+admitted, nothing written or paid. ``mine`` runs one miner: a vLLM engine on the base model with multi-LoRA, the
+wallet's hotkey signing its requests.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import time
+import uuid
 from pathlib import Path
 
+UPKEEP_EVERY_S = 10.0
 SETTLE_EVERY_S = 60.0
 
+logger = logging.getLogger("reliquary.tinker_market")
 
-def build_market(args, *, archives=None, registered=None):
-    """The app and its upkeep coroutine (sweep, settle, publish), from parsed ``serve`` args."""
+
+class Pay:
+    """The corpus pay path of one task: its job's record store, miners document and settler."""
+
+    def __init__(self, *, task_id: str, job_id: str, cap: float, max_price: float | None, records, archives,
+                 oldest_pending, audit_params=None, clock=time.time) -> None:
+        from reliquary.corpus.audit_policy import AuditParams
+        from reliquary.validator.corpus_miner_states import MinerStates
+        from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler
+        from reliquary.validator.corpus_validator import ban_check
+
+        self.job_id, self.records, self.clock = job_id, records, clock
+        self.params = audit_params or AuditParams()
+        self.miner_states = MinerStates(records, job_id, clock=clock)
+        self.is_banned = ban_check(self.miner_states, self.params, clock=clock)
+        self.settler = CorpusPeriodSettler(task_id=task_id, job_id=job_id, cap=cap, records=records,
+                                           archives=archives, oldest_pending=oldest_pending, clock=clock,
+                                           max_price=max_price)
+
+    async def strike(self, hotkey: str) -> None:
+        """One confirmed failure (``audit_policy``): suspect, banned after ``ban_after_failures``."""
+        from reliquary.corpus.audit_policy import after_confirmed_failure
+
+        now = self.clock()
+        # the miners document keys a failure by a 64-hex submission id: one per strike
+        failure = hashlib.sha256(f"tinker-strike:{self.job_id}:{hotkey}:{uuid.uuid4()}".encode()).hexdigest()
+        await self.miner_states.update(hotkey, lambda m: after_confirmed_failure(
+            m, self.params, now, failure, received_at=now))
+        logger.warning("tinker market: strike on %s", hotkey)
+
+
+
+def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None):
+    """The app and its upkeep (sweep, outbox flush, settlement), from parsed ``serve`` args. Without ``pay`` (the
+    lab) nothing is written or paid."""
     from fastapi import FastAPI
 
     from reliquary.tinker_market.jobs import JobBoard
-    from reliquary.tinker_market.ledger import LedgerConfig, TinkerLedger
+    from reliquary.tinker_market.ledger import TinkerLedger
     from reliquary.tinker_market.routes import build_router
 
     token = os.environ["RELIQUARY_TINKER_MARKET_TOKEN"]
     board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s)
     state = Path(args.state_dir)
     state.mkdir(parents=True, exist_ok=True)
-    ledger = TinkerLedger(state / "tinker-market.sqlite3",
-                          LedgerConfig(task_id=args.task_id, cap=args.cap, max_price=args.max_price))
+    ledger = ledger or TinkerLedger(state / "tinker-market.sqlite3")
     log = Path(args.verdicts) if args.verdicts else None
 
     async def admit(hotkey: str):
-        if ledger.banned_until(hotkey) is not None:
+        if pay is not None and await pay.is_banned(hotkey):
             return "banned"
         if registered is None:
             return True
         why = await registered.reason(hotkey)
         return True if why is None else why
 
-    def on_verdicts(rows: list[dict]) -> dict:
+    async def on_verdicts(rows: list[dict]) -> dict:
         if log is not None:
             with log.open("a") as handle:
                 for row in rows:
                     handle.write(json.dumps(row | {"received": time.time()}) + "\n")
-        return ledger.intake(rows)
+        banned: set[str] = set()
+        if pay is not None:
+            for miner in ledger.miners_of(rows):
+                if await pay.is_banned(miner):
+                    banned.add(miner)
+        counts, struck = ledger.intake(rows, forfeited=banned.__contains__)
+        if pay is not None:
+            for hotkey in struck:
+                await pay.strike(hotkey)
+        return counts
 
     async def upkeep() -> None:
         while True:
-            await asyncio.sleep(SETTLE_EVERY_S)
+            await asyncio.sleep(UPKEEP_EVERY_S)
             try:
                 board.sweep()
-                settled = ledger.settle()
-                if settled:
-                    logging.info("tinker market: settled periods %s", [d["work_period"] for d in settled])
-                if archives is not None:
-                    await ledger.publish(archives)
+                ledger.prune()
+                if pay is not None:
+                    await ledger.flush(pay.records, pay.job_id, pay.settler.observe)
             except Exception:  # noqa: BLE001 - the next pass retries; a stopped loop would stop pay
-                logging.exception("tinker market upkeep failed")
+                logger.exception("tinker market upkeep failed")
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         tasks = [asyncio.create_task(upkeep())]
+        if pay is not None:
+            from reliquary.validator.corpus_validator import settle_forever
+
+            tasks.append(asyncio.create_task(settle_forever(args.task_id, pay.settler, SETTLE_EVERY_S)))
         if registered is not None:
             await registered.refresh()
             tasks.append(asyncio.create_task(registered.refresh_forever()))
@@ -80,27 +128,31 @@ def build_market(args, *, archives=None, registered=None):
     app.include_router(build_router(board, gateway_token=token, validator_hotkey=args.validator_hotkey,
                                     admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
                                     verify=not args.no_verify))
-
-    @app.get("/tinker/balances")
-    async def balances():
-        return ledger.balances()
-
-    app.state.board, app.state.ledger = board, ledger
+    app.state.board, app.state.ledger, app.state.pay = board, ledger, pay
     return app
 
 
 def serve(args) -> None:
     import uvicorn
 
-    archives = registered = None
+    pay = registered = None
     if not args.admit_all:
-        from reliquary.infrastructure.corpus_period_store import R2Archives, R2PeriodArchives
+        from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
+        from reliquary.infrastructure.corpus_record_store import BucketRecordStore
+        from reliquary.tinker_market.ledger import TinkerLedger
         from reliquary.validator.corpus_registration import RegisteredHotkeys, load_registered_hotkeys
+        from reliquary.validator.corpus_settlement import R2Archives
 
+        Path(args.state_dir).mkdir(parents=True, exist_ok=True)
+        ledger = TinkerLedger(Path(args.state_dir) / "tinker-market.sqlite3")
         registered = RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid))
-        archives = R2PeriodArchives(guard=R2Archives(served=lambda: (args.task_id,), served_only=True))
-    uvicorn.run(build_market(args, archives=archives, registered=registered), host=args.host, port=args.port,
-                log_level="info")
+        pay = Pay(task_id=args.task_id, job_id=args.job_id or args.task_id, cap=args.cap, max_price=args.max_price or None,
+                  records=BucketRecordStore(), oldest_pending=ledger.oldest_unwritten,
+                  archives=R2PeriodArchives(guard=R2Archives(served=lambda: (args.task_id,), served_only=True)))
+        app = build_market(args, pay=pay, registered=registered, ledger=ledger)
+    else:
+        app = build_market(args)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
 def mine(args) -> None:
@@ -138,6 +190,7 @@ def main(argv=None) -> None:
     s.add_argument("--lease-s", type=float, default=60.0)
     s.add_argument("--validator-hotkey", required=True)
     s.add_argument("--task-id", required=True)
+    s.add_argument("--job-id", default="", help="the corpus job whose records hold the verdicts")
     s.add_argument("--state-dir", default="tinker-market-state")
     s.add_argument("--cap", type=float, default=0.0, help="the task's pool share per period")
     s.add_argument("--max-price", type=float, default=0.0, help="pool share per verified token")
