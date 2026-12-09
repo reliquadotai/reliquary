@@ -12,10 +12,13 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
+from reliquary.environment import pinned_packages
+from reliquary.environment.pinned_packages import PACKAGES_KEY, installed_specs
 from reliquary.environment.registry import ENVIRONMENT_SPECS, EnvironmentSpec
 
-# The specs installed in this image (``environment.registry.ENVIRONMENT_SPECS``).
-INSTALLED_SPECS: Mapping[str, EnvironmentSpec] = ENVIRONMENT_SPECS
+# The specs installed in this image (``environment.registry.ENVIRONMENT_SPECS`` before a served catalog's pinned
+# packages are applied to it: ``environment.pinned_packages``).
+INSTALLED_SPECS: Mapping[str, EnvironmentSpec] = MappingProxyType(dict(installed_specs(ENVIRONMENT_SPECS)))
 
 
 def spec_document(spec: EnvironmentSpec) -> dict[str, Any]:
@@ -27,18 +30,18 @@ def spec_document(spec: EnvironmentSpec) -> dict[str, Any]:
 def spec_from_document(document: Mapping[str, Any]) -> EnvironmentSpec:
     """The spec ``spec_document`` wrote, or ValueError (unknown or missing fields, or a spec its own checks
     refuse)."""
-    fields = set(EnvironmentSpec.__dataclass_fields__)
-    if not isinstance(document, Mapping) or set(document) != fields:
-        raise ValueError("a grader spec names exactly the EnvironmentSpec fields")
-    return EnvironmentSpec(**{**document, "attainable_rewards": tuple(document["attainable_rewards"])})
+    return pinned_packages.spec_from_document(document, EnvironmentSpec)
 
 
 def served_specs(document: Mapping[str, Any],
                  installed: Mapping[str, EnvironmentSpec] = INSTALLED_SPECS) -> dict[str, EnvironmentSpec]:
     """The specs a served catalog document gives: the installed ones, and every served env's pinned spec. A pinned
-    spec of an installed env must be the installed one (its code is this image's); an env no spec is installed for
-    must be an external package (its code is never in this image). ValueError otherwise."""
+    spec of an installed env must be the installed one (its code is this image's), unless the document backs it
+    with a pinned package directory (``packages``: the version's own commit, installed on this host), which wins;
+    an env no spec is installed for must be an external package (its code is never in this image). ValueError
+    otherwise."""
     out = dict(installed)
+    packages = document.get(PACKAGES_KEY) or {}
     for env in document["environments"]:
         pin = (env.get("grader") or {}).get("spec")
         if pin is None:
@@ -46,6 +49,13 @@ def served_specs(document: Mapping[str, Any],
         spec = spec_from_document(pin)
         if spec.name != env["name"]:
             raise ValueError(f"{env['name']}: its grader spec is named {spec.name!r}")
+        backed = packages.get(env["name"])
+        if backed is not None:
+            if spec.external_distribution is None or backed.get("distribution") != spec.external_distribution \
+                    or backed.get("manifest_sha256") != spec.environment_manifest_sha256:
+                raise ValueError(f"{env['name']}: its pinned package is not the one its grader spec names")
+            out[spec.name] = spec
+            continue
         if env["name"] in installed:
             if installed[env["name"]] != spec:
                 raise ValueError(f"{env['name']}: its grader spec is not the installed one")
