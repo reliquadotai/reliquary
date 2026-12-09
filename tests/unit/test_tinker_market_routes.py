@@ -92,3 +92,13 @@ def test_signed_requests_verify_only_for_their_route():
     assert signing.verify_submit(sub, validator_hotkey="5V", path="/tinker/submit")
     tampered = sub | {"sequences": [{"tokens": [2], "logprobs": [0.0], "stop_reason": "stop"}]}
     assert not signing.verify_submit(tampered, validator_hotkey="5V", path="/tinker/submit")
+
+
+def test_the_gateway_pod_reads_its_task():
+    board = JobBoard(vocab_size=1000)
+    app = FastAPI()
+    app.include_router(build_router(board, gateway_auth=_auth(TOKEN), validator_hotkey="5V",
+                                    config=lambda: {"task_id": "order-tinker-t1", "model_id": "Qwen/Qwen3-8B"}))
+    client = TestClient(app)
+    assert client.get("/rl/trainer/tinker/config").status_code == 401
+    assert client.get("/rl/trainer/tinker/config", headers=AUTH).json()["model_id"] == "Qwen/Qwen3-8B"

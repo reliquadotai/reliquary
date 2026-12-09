@@ -1,0 +1,52 @@
+import hashlib
+
+import pytest
+
+from reliquary.tinker_market import gateway_pod
+
+ENV = {"RELIQUARY_RL_TRAINER_URL": "https://v.example/rl/order-tinker-t1/", "RELIQUARY_RL_TRAINER_TOKEN": "tok",
+       "RELIQUARY_TINKER_PUBLIC_URL": "https://pod.example/",
+       "RELIQUARY_TINKER_API_KEY_SHA256S": hashlib.sha256(b"k").hexdigest()}
+
+
+def test_the_pod_takes_the_hosted_trainer_pods_variables():
+    pod = gateway_pod.pod_settings(ENV)
+    assert pod["trainer_url"] == "https://v.example/rl/order-tinker-t1" and pod["public_url"] == "https://pod.example"
+    for name in ENV:
+        with pytest.raises(ValueError, match=name):
+            gateway_pod.pod_settings({k: v for k, v in ENV.items() if k != name})
+
+
+def test_the_config_comes_from_its_market_with_the_executor_token():
+    seen = {}
+
+    class Reply:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"task_id": "order-tinker-t1", "model_id": "Qwen/Qwen3-8B", "model_revision": "a" * 40}
+
+    def get(url, headers, timeout):
+        seen.update(url=url, headers=headers)
+        return Reply()
+
+    config = gateway_pod.read_config(gateway_pod.pod_settings(ENV), get=get)
+    assert config["model_id"] == "Qwen/Qwen3-8B"
+    assert seen == {"url": "https://v.example/rl/order-tinker-t1/trainer/tinker/config",
+                    "headers": {"Authorization": "Bearer tok"}}
+
+
+def test_the_gateway_runs_in_lora_mode_against_its_market():
+    pod = gateway_pod.pod_settings(ENV)
+    settings = {"python": "py", "launcher": "run.py", "model_type": "qwen3-8B", "tp": 1, "gpus": 1, "port": 10613,
+                "output_dir": "/out", "extra_args": ""}
+    cmd = gateway_pod.gateway_command("/m", settings, pod, {"model_id": "Qwen/Qwen3-8B", "max_lora_rank": 16})
+    assert cmd[:5] == ["py", "run.py", "serve", "--mode", "lora"]
+    assert cmd[cmd.index("--lora-rank") + 1] == "16" and cmd[cmd.index("--n-adapters") + 1] == "4"
+    extra = cmd[cmd.index("--extra-args") + 1]
+    assert "--tinker-market-url https://v.example/rl/order-tinker-t1/trainer" in extra
+    assert "--tinker-public-url https://pod.example" in extra
+    env = gateway_pod.gateway_env(pod, {})
+    assert env["RELIQUARY_TINKER_MARKET_TOKEN"] == "tok" and len(env["RELIQUARY_TINKER_NONCE_SECRET"]) == 64
+    assert gateway_pod.gateway_env(pod, {})["RELIQUARY_TINKER_NONCE_SECRET"] != env["RELIQUARY_TINKER_NONCE_SECRET"]

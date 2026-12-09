@@ -14,7 +14,8 @@ from dataclasses import dataclass
 
 TINKER_CONTRACT_SCHEMA = "reliquary/tinker-market/v1"
 # The base models a Tinker gateway serves (its Miles model type, LoRA on every linear): Qwen3-8B first.
-TINKER_BASE_MODELS = frozenset({"Qwen/Qwen3-8B"})
+TINKER_MODEL_TYPES = {"Qwen/Qwen3-8B": "qwen3-8B"}      # HF model -> the Miles model type its gateway runs
+TINKER_BASE_MODELS = frozenset(TINKER_MODEL_TYPES)
 
 
 def build_tinker_task_entry(*, task_id: str, job_id: str, model_id: str, model_revision: str, cap: float,
@@ -54,6 +55,8 @@ class TinkerTask:
     active: bool                     # not retired
     admitting: bool                  # admission open (a pause is not a stop)
     emission: float | None = None    # the miner alpha per period its ceiling was declared at
+    max_lora_rank: int = 32
+    eos_token_id: int | None = None
     deadline_at: float | None = None
     max_tokens: int | None = None
 
@@ -84,7 +87,8 @@ def tinker_task(entry) -> TinkerTask:
                       audit_params={k: v for k, v in entry.params.items() if k in AUDIT_PARAM_KEYS},
                       active=entry.status == "active", admitting=entry.admission == "open",
                       emission=None if emission is None else float(emission),
-                      deadline_at=order.get("deadline_at"), max_tokens=order.get("max_tokens"))
+                      deadline_at=order.get("deadline_at"), max_tokens=order.get("max_tokens"),
+                      max_lora_rank=int(contract.get("max_lora_rank", 32)), eos_token_id=contract.get("eos_token_id"))
 
 
 def is_tinker_entry(entry) -> bool:

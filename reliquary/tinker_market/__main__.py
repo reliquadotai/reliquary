@@ -4,7 +4,7 @@
 ``--netuid`` and not banned in the job's miners document, paid samples written as the job's verdicts, each closed
 period settled by ``CorpusPeriodSettler`` into the task's period archive. ``--admit-all`` (the lab): every hotkey
 admitted, nothing written or paid. ``mine`` runs one miner: a vLLM engine on the base model with multi-LoRA, the
-wallet's hotkey signing its requests.
+wallet's hotkey signing its requests. ``gateway`` runs a Tinker order's gateway pod (``gateway_pod.py``).
 """
 from __future__ import annotations
 
@@ -62,6 +62,12 @@ class Pay:
             self.update(replace(self.task, active=False))
             return
         self.update(tinker_task(entry))
+
+    def config(self) -> dict:
+        """The gateway pod's start (``GET /rl/trainer/tinker/config``)."""
+        task = self.task
+        return {"task_id": task.task_id, "model_id": task.model_id, "model_revision": task.model_revision,
+                "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id}
 
     def stop_reason(self, now: float) -> str | None:
         """Why the order stopped for good, or None: retired, past its deadline, or its token limit verified (a
@@ -229,6 +235,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     app = FastAPI(lifespan=lifespan)
     app.include_router(build_router(board, gateway_auth=gateway_auth, validator_hotkey=args.validator_hotkey,
                                     admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
+                                    config=lambda: {} if pay is None else pay.config(),
                                     verify=not args.no_verify))
     app.state.board, app.state.ledger, app.state.pay = board, ledger, pay
     app.state.spend_summary = spend_summary
@@ -302,6 +309,12 @@ def mine(args) -> None:
             time.sleep(5)
 
 
+def gateway(args) -> None:
+    from reliquary.tinker_market.gateway_pod import run
+
+    raise SystemExit(run())
+
+
 def main(argv=None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="python -m reliquary.tinker_market")
@@ -337,8 +350,9 @@ def main(argv=None) -> None:
     m.add_argument("--max-model-len", type=int, default=16384)
     m.add_argument("--max-num-seqs", type=int, default=256)
     m.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    sub.add_parser("gateway", help="a Tinker order's gateway pod (gateway_pod.py: its variables)")
     args = parser.parse_args(argv)
-    serve(args) if args.command == "serve" else mine(args)
+    {"serve": serve, "mine": mine, "gateway": gateway}[args.command](args)
 
 
 if __name__ == "__main__":

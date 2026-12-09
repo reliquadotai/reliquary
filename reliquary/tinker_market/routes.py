@@ -5,7 +5,8 @@ Miners (signed, ``signing.py``): ``POST /rl/tinker/lease`` (long poll, up to ``M
 ``POST /rl/tinker/submit``. The order's gateway pod (bearer: its trainer executor token, ``executor_trainer_auth``,
 as a hosted order's trainer pod): ``POST /rl/trainer/tinker/jobs``, ``GET /rl/trainer/tinker/jobs/{id}/result``
 (long poll), ``DELETE /rl/trainer/tinker/jobs/{id}``, ``POST /rl/trainer/tinker/verdicts`` (the training forward's
-verdict per sample, for pay). ``GET /rl/tinker/stats``: the queue.
+verdict per sample, for pay), ``GET /rl/trainer/tinker/config`` (the task and its base model). ``GET /rl/tinker/stats``:
+the queue.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                  admit: Callable[[str], bool | str | None | Awaitable] = lambda hotkey: True,
                  on_verdicts: Callable[[list[dict]], object] = lambda verdicts: None,
                  on_delivery: Callable[[str, str, list[int]], None] = lambda job_id, miner, counts: None,
+                 config: Callable[[], dict] = lambda: {},
                  verify: bool = True, now: Callable[[], float] = time.time) -> APIRouter:
     """``gateway_auth(token)``: the gateway pod's bearer (``executor_trainer_auth`` of the task). ``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
     async. ``on_delivery(job_id, miner, tokens per sequence)``: a submission accepted (the ledger's record of who
@@ -133,6 +135,13 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
             return _error(401, "gateway token required")
         board.cancel(job_id)
         return {"ok": True}
+
+    @router.get(f"{GATEWAY_PREFIX}/config")
+    async def gateway_config(request: Request):
+        """What the order's gateway pod starts from: the task and its base model (``config``)."""
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        return config()
 
     @router.post(f"{GATEWAY_PREFIX}/verdicts")
     async def verdicts(request: Request):
