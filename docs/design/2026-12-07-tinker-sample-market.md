@@ -121,13 +121,16 @@ optim_step                ->   step on this customer's adapter
 - A sample never used in `forward_backward` is not paid (no verdict, no pay): the cookbook drops groups whose
   rewards are all equal, so honest miners lose samples at the customers' drop rate whatever they do, and the
   `tinker:<base>` price carries it. No extra GPU audit.
-- The market's ledger (`reliquary/tinker_market/ledger.py`) records who delivered each sequence and its length; the
-  first verdict on a sample credits those tokens to that miner at the task's max price (a sample trained several
-  times is paid once; the verdict's own miner field is ignored). Closed periods settle under the task's cap into
-  the same period archive as the corpus and RL ledgers.
-- Strikes: a refused sample is unpaid. A hotkey with more than half of its last 50 verdicts refused (20 at least) is
-  banned for 24 h and forfeits its unsettled pay; honest refusals (stale async samples) run near 2 %.
-- Admission: hotkeys registered on the subnet and not banned (the registration snapshot the RL lease routes use).
+- Pay is the corpus pay path, as for an order's generation task: paid samples become the job's verdict documents
+  in the corpus record store (one per miner and verdict batch: hotkey, tokens, received_at), and
+  `CorpusPeriodSettler` pays each closed period min(cap, max price x verified tokens) into the task's period
+  archive. The market only adds what it alone knows (`reliquary/tinker_market/ledger.py`): who delivered each
+  sequence and its length (a verdict is credited to the deliverer, never to the miner it names), the first verdict
+  per sample (paid once), and an outbox to the record store.
+- Strikes: a refused sample is unpaid, not a strike. A hotkey with more than half of its last 50 verdicts refused
+  (20 at least) takes one confirmed failure on the job's miners document (`audit_policy`): suspect, banned after
+  `ban_after_failures`, unpaid work forfeited. Honest refusals (stale async samples) run near 2 %.
+- Admission: hotkeys registered on the subnet (the RL lease routes' snapshot) and not banned (`ban_check`).
 
 `match_floor`: per sampling client, default 0.90, range [0.80, 0.99]. Rollouts with fewer than 20 drawn positions are
 judged by the gap tests only.
