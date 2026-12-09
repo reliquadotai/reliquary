@@ -133,12 +133,27 @@ def _check_source(env: str, source: Mapping[str, Any]) -> tuple[str, str, str]:
     return repo, commit, sub
 
 
+def image_held_distributions(document: Mapping[str, Any]) -> dict[str, str]:
+    """``{distribution: env}`` for the served envs whose pinned package is the image's own: a pinned directory of
+    that distribution for another env would shadow it in every process that loads the file."""
+    held: dict[str, str] = {}
+    for env in document["environments"]:
+        spec = (env.get("grader") or {}).get("spec") or {}
+        dist = spec.get("external_distribution")
+        if dist and spec.get("environment_manifest_sha256") and \
+                artifact_digest(dist, spec["external_artifact_resource"]) == spec["environment_manifest_sha256"]:
+            held.setdefault(dist, env["name"])
+    return held
+
+
 def ensure(document: Mapping[str, Any], packages_dir: Path,
            install: Callable[[str, Path], None] = _pip_install) -> dict[str, dict]:
     """Every pinned grader package of ``document`` (a served catalog) ready on this host: ``{env: {distribution,
     commit, path, manifest_sha256, tree_sha256}}`` for the envs whose pinned package is not the one installed in the
     image (``path`` to put first on ``sys.path``). An env this image knows, pinned to the same distribution, which
-    the image does not have at all, is left out: this host does not grade it, as without a served file. PinnedPackageError when one cannot
+    the image does not have at all, is left out: this host does not grade it, as without a served file. So is one
+    whose distribution the image's copy serves for another env (``image_held_distributions``): it is graded as
+    without a served file. PinnedPackageError when one cannot
     be made ready: its source does not install, its manifest is not the pinned one, or it needs a dependency this
     environment lacks."""
     from reliquary.environment.registry import ENVIRONMENT_SPECS
@@ -146,6 +161,7 @@ def ensure(document: Mapping[str, Any], packages_dir: Path,
     known = installed_specs(ENVIRONMENT_SPECS)
     packages_dir = Path(packages_dir)
     out: dict[str, dict] = {}
+    held = image_held_distributions(document)
     for env in document["environments"]:
         grader = env.get("grader") or {}
         spec, source = grader.get("spec"), grader.get("source")
@@ -162,6 +178,12 @@ def ensure(document: Mapping[str, Any], packages_dir: Path,
         if installed is None and mine is not None and mine.external_distribution == dist \
                 and _distribution(dist, None) is None:
             continue                                             # this host never grades it (as without a file)
+        holder = held.get(dist)
+        if holder is not None and holder != name:
+            # One sys.path per process: the pinned copy would replace the image's for `holder` too.
+            logger.warning("%s: its pinned %s would shadow the image's, which %s grades with; left out",
+                           name, dist, holder)
+            continue
         if not source:
             raise PinnedPackageError(f"{name}: the installed {dist} is not the pinned one and no source is pinned")
         repo, commit, sub = _check_source(name, source)
