@@ -191,6 +191,9 @@ class Plan:
     # Closings that take less from a coldkey than its order's archives last observed it owed
     # (``closing_crosscheck``): alerts that do not block new announcements.
     closing_alerts: list[str] = field(default_factory=list)
+    # Read independently for a standing move, at this head. None when its surplus is unknown.
+    burn_surplus_rao: int | None = None
+    burn_unread: str | None = None
 
 
 def _utc(t: float) -> str:
@@ -621,12 +624,12 @@ def check_batch(transfers: Sequence[Mapping], *, plan: Plan, announced_block: in
     return alerts
 
 
-def check_burn_transfer(transfers: Sequence[Mapping], *, burn_account: str | None) -> list[str]:
+def check_burn_transfer(transfers: Sequence[Mapping], *, burn_account: str | None,
+                        surplus_rao: int | None = None) -> list[str]:
     """Alerts on a move of the collector's surplus to the burn account (a ``burn-transfer`` batch); none: it is one
     the rules allow: one transfer, alone in its batch, of a positive amount, to the burn account this release pins
-    (``constants.PAYOUT_BURN_COLDKEY``), naming no obligation. How much it moves is the pass's computation of the
-    surplus, which this check does not make again: the pass executes the move only while that surplus is still
-    there, and the move counts in the payer's ceilings like any batch."""
+    (``constants.PAYOUT_BURN_COLDKEY``), naming no obligation. A standing move's amount is also checked
+    when the watch knows the surplus at its finalized head."""
     if burn_account is None:
         return ["it moves stake to a burn account, and this release pins none: no such move is one the rules allow"]
     if len(transfers) != 1:
@@ -640,6 +643,8 @@ def check_burn_transfer(transfers: Sequence[Mapping], *, burn_account: str | Non
         alerts.append("it names obligations: a move to the burn account pays none")
     if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
         alerts.append(f"its amount is {amount!r}, not a positive number of rao")
+    elif surplus_rao is not None and amount > surplus_rao:
+        alerts.append(f"it moves {amount} rao, above the independently computed surplus of {surplus_rao} rao")
     return alerts
 
 
@@ -872,7 +877,7 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
                     registry: Callable[[], Awaitable], chain, payer: str, collector_coldkey: str,
                     collector_hotkey: str, netuid: int, receipts: Mapping[str, Mapping] | None = None,
                     heights: Iterable[int] = (), terms: PayTerms | None = None, history_days: int = HISTORY_DAYS,
-                    concurrency: int = 8) -> Plan:
+                    concurrency: int = 8, check_surplus: bool = False) -> Plan:
     """The plan at ``head``, as the pass computes it, from the watch's own reads.
 
     ``archives``: the period archives (``refs``) and contract tasks' closing documents (``closings``);
@@ -886,6 +891,7 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     so does a collector-rail debt the ledger cannot value: the plan is whole or not given."""
     from reliquary.ledger.obligations import RatePolicy, build_ledger
     from reliquary.ledger.sources import contract_tasks_of
+    from reliquary.ledger.surplus import drain_evidence
     from reliquary.validator import corpus_periods as cp
 
     terms = terms or PayTerms()
@@ -896,8 +902,14 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     rails = {str(task): int(first) for task, first in dict(view.collector_from).items()}
     first_work = cp.period_of(day_start(datetime.fromtimestamp(head_time, tz=timezone.utc).date()
                                         - timedelta(days=history_days)))
-    refs = [ref for ref in await archives.refs(work_from=first_work, full_tasks=rails)
-            if ref.settled_at is None or ref.settled_at <= head_time]
+    evidence, burn_unread = None, None
+    if check_surplus:
+        try:
+            evidence = await drain_evidence(archives, view, rails, now=head_time)
+        except Exception as exc:  # noqa: BLE001 - a missing burn check does not change the payment plan
+            burn_unread = f"{type(exc).__name__}: {redact(str(exc))}"
+    listed = await archives.refs(work_from=first_work, full_tasks=rails)
+    refs = [ref for ref in listed if ref.settled_at is None or ref.settled_at <= head_time]
     # Closed by the head's time, as the archives are written by it: the pass reads them at its own.
     contracts = contract_tasks_of(refs, view.contract_tasks)
     closings = await archives.closings(contracts, as_of=head_time)
@@ -956,7 +968,39 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     plan.paid, settle_alerts = settled(executed, plan=plan, collector_coldkey=collector_coldkey)
     plan.alerts += settle_alerts
     await read_owners(o.obligation_id for o in due_unpaid(plan, covered=set(covered) | set(plan.paid)))
+    plan.burn_unread = burn_unread
+    if evidence is not None:
+        try:
+            plan.burn_surplus_rao = await read_burn_surplus(plan, ledger, view, listed, refs, evidence,
+                                                           chain=chain, registry=registry)
+        except Exception as exc:  # noqa: BLE001 - the payment checks still count
+            plan.burn_unread = f"{type(exc).__name__}: {redact(str(exc))}"
     return plan
+
+
+async def read_burn_surplus(plan: Plan, ledger, view, listed, refs, evidence, *, chain, registry) -> int:
+    """Reconcile the finalized position against all earned debts, even those with a standing announcement."""
+    from reliquary.ledger.payout import BURN_BUFFER_RAO
+    from reliquary.ledger.surplus import bound_left, proven_drains, reserve_terms
+
+    if any(a.get("kind") in (*UNKNOWN_DEBT, "task_id_mismatch", "valued_by_fallback")
+           and a.get("task_id") in plan.rails for a in ledger.anomalies):
+        raise LookupError("a collector archive could not be valued for the surplus")
+    closings, jobs = evidence
+    unsettled, bounds, unbounded, _ = reserve_terms(
+        plan.rails, view, ledger.obligations, now=plan.head_time, closings=closings.found, jobs=jobs,
+        settled=[(ref.task_id, ref.work_period) for ref in refs],
+        drained=proven_drains(listed, closings.found, jobs, now=plan.head_time))
+    if unbounded:
+        raise LookupError(f"{len(unbounded)} collector-rail task(s) have no bound for their work")
+    owed = sum(o.amount_rao for o in plan.obligations.values()
+               if o.task_id in plan.rails and o.work_period >= plan.rails[o.task_id]
+               and o.earned_at <= plan.head_time and o.obligation_id not in plan.paid)
+    ahead = sum(row["ahead_rao"] for row in bound_left(bounds).values())
+    stake = await chain.collector_stake_rao(plan.head)
+    if await registry() != view:
+        raise LookupError("the task registry changed while the balance was read")
+    return max(0, stake - owed - sum(unsettled.values()) - ahead - BURN_BUFFER_RAO)
 
 
 __all__ = ["ArchiveChain", "Plan", "batch_alerts", "check_batch", "check_burn_transfer", "decoded_call", "due_unpaid",

@@ -1306,7 +1306,8 @@ def test_the_service_signs_with_the_ledgers_own_composition_of_the_batch(journal
          "height": HEAD - 4},
     ]
     assert asyncio.run(session.view()).announcements == (
-        {"real": COLLECTOR, "call_hash": "0x" + raw.hex()}, {"real": MINER_B, "call_hash": "0x" + raw.hex()})
+        {"real": COLLECTOR, "call_hash": "0x" + raw.hex(), "height": HEAD - 5},
+        {"real": MINER_B, "call_hash": "0x" + raw.hex(), "height": HEAD - 4})
     for unreadable in ([{"real": COLLECTOR, "call_hash": "0x12"}], ["not a mapping"], None):
         substrate.announcements = unreadable
         with pytest.raises(RuntimeError, match="unreadable"):
@@ -1617,8 +1618,9 @@ def test_the_signer_imports_only_what_its_image_carries():
     assert any(path.endswith("signer/payout_burn.py") for path in loaded)
     assert "reliquary/payout_burn_account.py" in loaded
     for name in ("payout_sign.py", "payout_burn.py"):
-        assert not re.search(r"^\s*(from|import) reliquary\.(ledger|constants)", (
-            root / "reliquary" / "signer" / name).read_text(), re.M)
+        source = (root / "reliquary" / "signer" / name).read_text()
+        assert not re.search(r"^\s*(from|import) reliquary\.(ledger|constants)", source.replace(
+            "from reliquary.ledger import watch_proof\n", ""), re.M)
     # The validator's signer loads nothing of the payer: its process cannot sign a payout.
     for name in ("service.py", "server.py", "backend.py"):
         assert "payout" not in (root / "reliquary" / "signer" / name).read_text()
@@ -1751,3 +1753,37 @@ def test_the_pass_reads_the_services_room_from_its_status(answer, expected):
             asyncio.run(remote.burn_room())
     else:
         assert asyncio.run(remote.burn_room()) == expected
+
+
+def test_burn_execution_and_cached_signatures_require_the_watch(journal, monkeypatch):
+    import time
+
+    from reliquary import payout_burn_account
+    from reliquary.ledger import watch_proof as wp
+
+    monkeypatch.setattr(payout_burn_account, "PAYOUT_BURN_COLDKEY", MINER_B)
+    payer, chain = signer(journal)
+    transfers = ((MINER_B, ALPHA),)
+    announced = request(transfers=transfers)
+    asyncio.run(payer.sign(announced))
+    chain.announcements = [{"real": COLLECTOR, "call_hash": announced.call_hash, "height": HEAD}]
+    chain.block += DAY_BLOCKS
+    status = "rejected"
+
+    async def reading():
+        now = time.time()
+        return {"read_at": now, "monotonic_at": wp.boot_clock(), "github_at": now, "clock_skew_seconds": 0,
+                "observation": {"at": now, "at_utc": wp._utc(now), "run_created_at": wp._utc(now),
+                                "collector": COLLECTOR, "payer": PAYER, "run_id": 3, "block": chain.block,
+                                "burn": {"hash": announced.call_hash, "block": HEAD, "amount_rao": ALPHA,
+                                         "verdict": status}}}
+
+    monkeypatch.setattr(wp, "read", reading)
+    execution = request("execute", transfers, nonce=1, era_block=chain.block)
+    assert refused(payer, execution) == ("burn_watch_not_approved", 409)
+    assert [kind for kind, _, _ in chain.signed] == ["announce"]
+    status = "approved"
+    execution = request("execute", transfers, nonce=1, era_block=chain.block - 1)
+    assert asyncio.run(payer.sign(execution)).action == "execute"
+    status = "rejected"
+    assert refused(payer, execution) == ("burn_watch_not_approved", 409)

@@ -45,6 +45,8 @@ VERDICT_CLASSES = ("duplicate announcement", "open cap", "receipts", "reconcilia
                    "unknown announcement")
 _CLASS = "|".join(VERDICT_CLASSES)
 VERDICT_NAME = re.compile(rf"{VERDICT}: (allowed|blocked \(({_CLASS})(, ({_CLASS}))*\))")
+BURN_NAME = re.compile(r"Burn transfer: 0x[0-9a-f]{64} block [1-9][0-9]{0,11} "
+                       r"amount [1-9][0-9]{0,19} (approved|rejected)")
 # An SS58 address: base58, no space or line break, so a step name and an output line stay one line.
 SS58 = re.compile(r"[1-9A-HJ-NP-Za-km-z]{46,48}")
 
@@ -131,6 +133,15 @@ def verdict_name(watch: dict) -> str | None:
     return name
 
 
+def burn_name(watch: dict) -> str | None:
+    proof = watch.get("burn")
+    if not isinstance(proof, dict):
+        return None
+    name = (f"Burn transfer: {proof.get('hash')} block {proof.get('block')} "
+            f"amount {proof.get('amount_rao')} {proof.get('verdict')}")
+    return name if BURN_NAME.fullmatch(name) else None
+
+
 def _gh(*args: str) -> str:
     return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
 
@@ -165,6 +176,9 @@ def main(argv: list[str]) -> int:
                 verdict = verdict_name(watch)
                 if verdict is not None:
                     outputs.write(f"verdict_name={verdict}\n")
+                burn = burn_name(watch)
+                if burn is not None:
+                    outputs.write(f"burn_name={burn}\n")
             else:
                 outputs.write("observed=false\n")
     return 0

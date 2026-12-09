@@ -126,6 +126,7 @@ class Watch:
     # verdict.
     blocked_by: set[str] = field(default_factory=set)
     overdue: list[str] = field(default_factory=list)
+    burn: dict | None = None
 
     def alert(self, text: str, blocks: str | None) -> None:
         """Says ``text``; ``blocks``, one of ``BLOCKING_CLASSES``, stops new announcements, None does not."""
@@ -154,7 +155,7 @@ class Watch:
         return {"ok": self.code == EXIT_OK, "code": self.code, "head": self.head,
                 "announcements": self.announcements, "open_alpha": self.open_rao / RAO_PER_ALPHA,
                 "alerts": list(self.alerts), "unread": list(self.unread), "notes": list(self.notes),
-                "new_announcements": self.verdict()}
+                "new_announcements": self.verdict(), "burn": self.burn}
 
 
 def _alpha(rao: int) -> str:
@@ -538,6 +539,8 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
     # check below, and is not contested (``contested`` is taken out of it). A receipt that places the call elsewhere,
     # or nowhere, covers nothing.
     covering: set[str] = set()
+    checked_open: set[tuple[str, int]] = set()
+    moves: list[tuple[str, int, Mapping]] = []
     # Receipts that publish different claims on one announcement, whether it still stands, was withdrawn or was
     # executed: one execution pays one call, so neither says what was paid. Every entry of every section is read, the
     # announcements a pass found standing included, before any is merged by batch id. Blocking until a receipt is
@@ -645,6 +648,10 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
             opened = sum(amount for _, amount in transfers)
             if bore_out and same_block:
                 covering |= named_obligations(batch)
+                if len(claims) == len(copies[call_hash]) == 1:
+                    checked_open.add((call_hash, height))
+                    if batch.get("kind") == KIND_BURN_TRANSFER:
+                        moves.append((call_hash, height, batch))
             if batch.get("state") in PAID:
                 watch.notes.append(f"{label}: shown paid, and its announcement still stands: reconciled as standing")
             if head >= height + delay + late_blocks:
@@ -672,6 +679,22 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
     if max_open_rao is not None and watch.open_rao > max_open_rao:
         watch.alert(f"{_alpha(watch.open_rao)} announced and open at once, above the {_alpha(max_open_rao)} this watch "
                     "allows", OPEN_CAP)
+    if plan is not None and moves:
+        from reliquary.constants import PAYOUT_BURN_COLDKEY
+        from reliquary.ledger.plan_check import check_burn_transfer
+
+        if len(moves) != 1 or len(checked_open) != len(announcements) or watch.blocked_by or watch.unread:
+            watch.alert("the burn transfer cannot be approved while the standing announcements do not reconcile", None)
+        elif plan.burn_surplus_rao is None:
+            watch.alert(f"the burn surplus could not be checked: {plan.burn_unread or 'no independent balance'}", None)
+        else:
+            call_hash, height, batch = moves[0]
+            problems = check_burn_transfer(batch["transfers"], burn_account=PAYOUT_BURN_COLDKEY,
+                                           surplus_rao=plan.burn_surplus_rao)
+            for problem in problems:
+                watch.alert(f"burn announcement {call_hash} (block {height}): {problem}", None)
+            watch.burn = {"hash": call_hash, "block": height, "amount_rao": batch["transfers"][0]["amount_rao"],
+                          "verdict": "rejected" if problems else "approved"}
     return watch
 
 
@@ -716,11 +739,11 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
             unread.append(f"the published receipts could not be read at {base_url}: {type(exc).__name__}: {exc}")
     deadline = asyncio.get_running_loop().time() + timeout
 
-    async def read(what: str, coro):
+    async def read(what: str, coro, errors: list[str] = unread):
         try:
             return await asyncio.wait_for(coro, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
         except Exception as exc:  # noqa: BLE001
-            unread.append(f"the chain could not be read ({what}): {type(exc).__name__}: {exc}")
+            errors.append(f"the chain could not be read ({what}): {type(exc).__name__}: {exc}")
             return None
 
     head = await read("its finalized head", chain.finalized_block())
@@ -728,9 +751,10 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
         return Watch(unread=unread)
     proxies = await read("the collector's proxies", chain.collector_proxies(head))
     announcements = (await read("the payer's announcements", chain.payer_announcements(head)) if payer else []) or []
+    burn_errors: list[str] = []
     burned = None if burn_account is None else (
-        await read("the burn account's stake", chain.account_stake_rao(burn_account, head)),
-        await read("the burn account's nonce", chain.account_nonce(burn_account, head)))
+        await read("the burn account's stake", chain.account_stake_rao(burn_account, head), burn_errors),
+        await read("the burn account's nonce", chain.account_nonce(burn_account, head), burn_errors))
     # The form of every receipt's entries, before anything reads them: the plan, the checks and the receipts' own
     # verification read only what is well formed.
     malformed: list[str] = []
@@ -748,9 +772,12 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
         wanted = {oid for call_hash in standing for batch in published.get(call_hash) or []
                   for oid in named_obligations(batch)}
         heights = {int(a.get("height") or 0) for a in announcements if a.get("real") == collector_coldkey}
+        burn_check = {"check_surplus": True} if burn_account and any(
+            batch.get("kind") == KIND_BURN_TRANSFER
+            for call_hash in standing for batch in published.get(call_hash) or ()) else {}
         try:
             recomputed = await asyncio.wait_for(
-                plan(head=head, wanted=wanted, covered=wanted, receipts=receipts, heights=heights),
+                plan(head=head, wanted=wanted, covered=wanted, receipts=receipts, heights=heights, **burn_check),
                 timeout=plan_timeout)
         except Exception as exc:  # noqa: BLE001 - the archives, the registry or the archive node
             said = redact(str(exc)) or "no message"
@@ -759,9 +786,14 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
                          collector_coldkey=collector_coldkey, compose=compose, min_delay=min_delay,
                          grace_blocks=grace_blocks, late_blocks=late_blocks, max_open_rao=max_open_rao,
                          plan=recomputed, late_seconds=late_seconds)
+    burn_alerts_before = len(result.alerts)
+    for error in burn_errors:
+        result.alert(error, None)
     if burned is not None and None not in burned and receipts is not None:
         burn_account_check(result, head=head, account=burn_account, stake_rao=burned[0], nonce=burned[1],
                            receipts=receipts, late_blocks=late_blocks)
+    if len(result.alerts) != burn_alerts_before and (result.burn or {}).get("verdict") == "approved":
+        result.burn = None
     result.unread = unread + result.unread
     for text in malformed:
         result.alert(f"receipts: {text}", RECEIPTS)
@@ -769,6 +801,8 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
         verdict = await verify(index, receipts)
         for problem in verdict.problems:
             result.alert(f"receipts: {problem}", RECEIPTS)
+    if result.unread or result.blocked_by:
+        result.burn = None
     return result
 
 

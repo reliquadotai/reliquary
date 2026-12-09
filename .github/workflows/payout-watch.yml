@@ -114,6 +114,9 @@ jobs:
       - name: ${{ steps.report.outputs.verdict_name || 'New announcements' }}
         if: ${{ always() && steps.observed.outcome == 'success' && steps.report.outputs.verdict_name != '' }}
         run: echo "what the payout pass may announce next, from this observation"
+      - name: ${{ steps.report.outputs.burn_name || 'Burn transfer' }}
+        if: ${{ always() && steps.observed.outcome == 'success' && steps.report.outputs.burn_name != '' }}
+        run: echo "the result of the independent surplus check for this announcement"
       # Red while something is wrong, so GitHub notifies as for any failed run.
       - name: Fail while something is wrong
         if: ${{ always() && steps.watch.outputs.code != '0' }}

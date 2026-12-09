@@ -839,7 +839,7 @@ def test_collect_burn_fails_closed_when_what_is_owed_cannot_be_known(tmp_path, m
     # bounds its work awaiting audit, nor its periods to come.
     _view(monkeypatch, rails={PAID: 0}, ceilings=priced, period_ceilings={})
     receipt, _ = _collect(tmp_path, journal.path, archives, unsettled_days=0.0)
-    assert f"collector-rail task {PAID} has no frozen rate or cap to bound its unsettled work" in receipt["stopped"]
+    assert f"collector-rail task {PAID} has no cap or no frozen rate" in receipt["stopped"]
     assert receipt["planned_rao"] == 0
     # The registry was not read at all.
     receipt, _ = _collect(tmp_path, journal.path, archives, prices="none")
@@ -1176,50 +1176,46 @@ def test_a_closing_document_ends_an_order_the_registry_still_shows_open(monkeypa
         assert (PAID in held["unsettled"]) is not bool(ended)
 
 
-def test_a_retired_order_is_released_only_once_its_jobs_public_status_reads_drained(monkeypatch, journal):
+@pytest.mark.parametrize(("status", "archive_count", "archive_late", "released"), [
+    ((True, "drained", 3), 3, False, True),
+    ((False, "retired", None), 3, False, False),
+    ((False, "unreadable", None), 3, False, False),
+    ((True, "drained", None), 3, False, False),
+    ((True, "drained", 3), 2, False, False),
+    ((True, "drained", 3), 3, True, False),
+])
+def test_a_retired_corpus_order_needs_drain_and_its_archives_for_early_release(
+        tmp_path, monkeypatch, journal, status, archive_count, archive_late, released):
     from reliquary.ledger import cli, sources
 
     priced = {PAID: [ob.Ceiling(miner_alpha_per_period=147.6, max_price_pool_share_per_token=1e-8)]}
-    read = []
+    view = sources.RegistryView(ceilings=priced, pay_ceilings={PAID: 0.05}, floored=[], collector_tasks=[PAID],
+                                collector_from={PAID: WORK}, period_ceilings={PAID: 0.05}, retired_tasks=(PAID,),
+                                ended_tasks=(PAID,), retired_jobs={PAID: "job-paid"})
+    body = {"task_id": PAID, "job_id": "job-paid", "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01},
+            "cap": 0.05, "budget": 0.05, "max_price_per_token": 1e-8, "verdicts": archive_count,
+            "settled_at": NOW + 1 if archive_late else NOW - 60}
+    archives = _archives(tmp_path, [(PAID, WORK, body)])
 
-    def status(state):
-        def job_drained(api, job_id):
-            read.append((api, job_id))
-            if isinstance(state, Exception):
-                return False, f"status unreadable: {state}"
-            return state == "drained", f"state {state!r}"
-        return job_drained
+    async def registry():
+        return view
 
-    # Retired, its last audited period more than a day before NOW, one audit day: its job still drains, its status
-    # cannot be read, it has drained, or its closing document is written. With seven, the days have not passed:
-    # nothing is read, nothing released.
-    for days, closings, state, released in ((1.0, [], "retired", False), (1.0, [], OSError("down"), False),
-                                            (1.0, [], "drained", True), (1.0, [PAID], "retired", True),
-                                            (7.0, [], "drained", False)):
-        view = sources.RegistryView(ceilings=priced, pay_ceilings={PAID: 0.05}, floored=[], collector_tasks=[PAID],
-                                    collector_from={PAID: WORK}, present=True, period_ceilings={PAID: 0.05},
-                                    retired_tasks=(PAID,), ended_tasks=(PAID,), retired_jobs={PAID: "job-paid"})
+    async def none_paid(**_):
+        return 0
 
-        async def ledger(**_):
-            used = {"settled": [(PAID, WORK)], "closings": list(closings)}
-            return SimpleNamespace(anomalies=[], obligations=[]), {PAID: WORK}, view, used
+    def job_drain(api, job_id):
+        assert (api, job_id) == ("https://api.test", "job-paid")
+        return status
 
-        async def none_paid(*, strict, **_):
-            return 0
-
-        read.clear()
-        monkeypatch.setattr(cli, "_collector_ledger", ledger)
-        monkeypatch.setattr(cli, "_published_transfers", none_paid)
-        monkeypatch.setattr(sources, "job_drained", status(state))
-        held = asyncio.run(cli.surplus_inputs(journal, now=NOW, archives="r2", prices="registry", strict=True,
-                                              unsettled_days=days, api="https://api.test"))
-        ended = held["used"]["ended_orders"][PAID]
-        assert (ended["last_period"], ended["released"]) == (WORK, released), (days, closings, state)
-        # Not released, its work awaiting audit is still kept; a closing document is written after the drain: no
-        # status is read for it.
-        assert (PAID in held["unsettled"]) is not released
-        reads = [] if closings or days == 7.0 else [("https://api.test", "job-paid")]
-        assert read == reads and ("job_status" in ended) is bool(reads)
+    monkeypatch.setattr(sources, "read_registry_ceilings", registry)
+    monkeypatch.setattr(sources, "job_drain", job_drain)
+    monkeypatch.setattr(cli, "_published_transfers", none_paid)
+    held = asyncio.run(cli.surplus_inputs(journal, now=NOW, archives=str(archives), prices="registry",
+                                         strict=True, api="https://api.test"))
+    assert held["used"]["ended_orders"][PAID]["released"] is released
+    assert (PAID in held["unsettled"]) is not released
+    if released:
+        assert sum(o.amount_rao for o in held["ledger"].obligations) == ob.amount_rao(0.01, 147.6)
 
 
 def test_the_ledger_read_names_the_orders_whose_closing_document_is_there(tmp_path, monkeypatch):
