@@ -31,9 +31,9 @@ Decided (user, 2026-12-07/08):
 |---|---|---|
 | `create_lora_training_client` | shared trainer | a slot on a shared multi-LoRA trainer |
 | `save_weights_for_sampler` | trainer -> R2 | adapter exported, ref (sha256, URL) published to the market |
-| `sample` | miners | forced Gumbel draw; each sequence registered in the session's sample registry |
-| `forward_backward` (built-in losses) | trainer | the same forward verifies registered spans, substitutes v*, masks rejected rows; verdicts returned |
-| `forward_backward_custom` | trainer + customer | same verification in the forward that returns logprobs; then the customer's gradient |
+| `sample` | miners | forced Gumbel draw; each sequence registered in the session's sample registry; returned logprobs are the miner's, indicative only |
+| `forward_backward` (built-in losses) | trainer | the same forward verifies registered spans, substitutes v*, masks rejected rows; on-policy on drawn positions (below); verdicts returned |
+| `forward_backward_custom` | trainer + customer | its final `cross_entropy` pass verifies the drawn spans and drops rejected rows (no substitution: the weights are the customer's gradient on those tokens) |
 | `optim_step`, `save_state`, `load_state` | trainer | unchanged |
 
 ### Recognising miner samples without changing the customer's code
@@ -54,11 +54,35 @@ passes no sample id. The gateway finds the samples by content:
 So rows the customer brings (SFT, DPO, tokens sampled elsewhere) are trained without verification and no miner is
 paid for them. Registry entries live for the session (TTL), in the gateway's memory, bounded per customer.
 
-### Built-in losses on substituted spans
+### Built-in losses on drawn positions: on-policy, as in hosted training
 
-At a substituted position the target becomes v*. The sampler logprob the customer passed belongs to the miner's
-token, not v*: there the importance ratio is taken as 1 (old logprob = the policy's own, detached), as in the hosted
-substitution loss. Elsewhere the customer's loss runs unchanged.
+On every position a miner drew, the old (sampling) logprob is the training forward's own, detached: the importance
+ratio is 1, exactly as in the hosted substitution loss. A miner's reported logprobs never reach the loss.
+
+This is not an approximation. The trainer redraws each position with the current weights and the job's Gumbel keys
+(v* = argmax(logits/T + g)): a matching token is the one the policy being trained draws under that noise, a
+mismatch within the gap tolerance is replaced by v*, beyond it the row is masked. Either way the trained token is a
+draw of the current policy, so pi_theta / pi_old = 1 by construction: there is nothing to correct and nothing to
+clip. Staleness (async sampling with an older export) is bounded by the hosted rules (gap tolerance, final-EOS gap,
+`match_floor`), not by the ratio.
+
+What this means for the customer, on market samples:
+
+- whatever the `loss_fn` and its config, the update is advantage x grad log pi: PPO/CISPO clipping and the
+  customer's `sampling_logprobs` have no effect there;
+- several optimizer steps on the same batch redraw v* with the new weights at each `forward_backward`: not a
+  replay with importance correction;
+- the advantage computed on the miner's sequence applies to v* where a token was substituted (0.4-0.8 % of
+  positions in T18);
+- sampling: temperature > 0 and stop token ids only (no top_p/top_k/min_p, no greedy, no prompt logprobs, no
+  string stops).
+
+The customer's own rows (SFT, DPO, tokens sampled elsewhere) keep full Tinker semantics: ratio, clipping and
+corrections apply as given. Off-policy research belongs there.
+
+Each verified datum returns, in `loss_fn_outputs`, what it trained on: `drawn` (1 on a miner's draw, 0 on the
+customer's own tokens), `vstar` (the trained target), `match` (0 on a substituted position), `gap`, and `gate`
+(admitted, stochastic and drawn tallies, max gap, final gap, substitutions).
 
 ## 3. Flow
 
@@ -126,9 +150,16 @@ export is a standard PEFT adapter (177 MB, 0.3 s, includes an `lm_head` LoRA); v
 one adapter and 36 % with 32 mixed ones (cold load 0.25 s); vLLM LoRA vs trainer logprob gap 0.0103 mean (base vs
 base: 0.0086); the cookbook 0.8 async recipe runs against the gateway.
 
-1. **`sample` latency** end to end through a lease (not measured yet). The main product risk.
+End to end measured (T18, 2xH100, Qwen3-8B, rank 32, 2026-12-09): one market, one miner, the LoRA gateway, the
+cookbook. Smoke: 100 % match at T=1, 99.6 % at T=0.7. Sync cookbook: 99.6 % match, 0 rows rejected, 100 % paid.
+Async, 2 customers: 99.2 % match, 7 honest rows rejected (the floor on stale samples, about 1.7 %, as hosted
+training's lag rejects). `sample` latency through a lease: 0.28 s (1 x 32 tokens), 2.11 s (4 x 256). Adapter tar:
+185 MB. Miner logprobs vs trainer: 0.011 mean, 0.06 max per sequence (vLLM `raw_logprobs` are T=1 logprobs). The
+gateway OOMs at 16384 tokens/GPU on 80 GB: LoRA mode defaults to 8192, full recompute, expandable segments.
+
+1. **`sample` latency**: 0.3-2.1 s through a lease (T18); to re-measure with remote miners and cold adapters.
 2. **Miner cost of LoRA**: -21 % to -36 % throughput; the `tinker:<base>` price per token must carry it.
-3. **Forced-draw match rate under LoRA**: logprob gaps match full fine-tuning; to confirm with the real miner draw.
+3. **Forced-draw match rate under LoRA**: confirmed (T18, 99.2-100 %).
 4. **`lm_head` LoRA**: the fp32-head verification must include it; check vLLM 0.30 (miners) loads it.
 5. **Sharing fills idle time, it does not add throughput**: one customer with large batches already fills the
    trainer; sharing pays while customers wait for samples or compute custom losses.
