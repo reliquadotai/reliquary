@@ -526,6 +526,9 @@ class _ArchiveNode:
 def _run_with_archive(monkeypatch, tmp_path, answers):
     """The command's own run (``_run``), with nothing owed or standing: what it found, the archive node, the blocks the
     plan was recomputed at and the pauses taken. The plan's first read is the real one, the head's time."""
+    from reliquary import constants
+
+    monkeypatch.setattr(constants, "PAYOUT_BURN_COLDKEY", None)
     head, node, recomputed, pauses, sleep = 9_668_721, _ArchiveNode(answers), [], [], asyncio.sleep
     live = SimpleNamespace(initialize=node.initialize, close=node.close)
     chain = DelayChain(stake_rao=0, owners={})
