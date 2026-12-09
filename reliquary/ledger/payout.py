@@ -382,6 +382,8 @@ BURN_BUFFER_RAO = 1_000 * RAO_PER_ALPHA
 # When a pass moves the surplus: one cycle a week, from this weekday 00:00 UTC (0 Monday ... 6 Sunday), the owner's
 # weekly Monday burn; None, one cycle a day (only on the owner's word naming it). ``burn_cycle``.
 BURN_WEEKDAY = 0
+# Leave time for a daily announcement to mature before the next day's 13:40 UTC pass.
+DAILY_BURN_ANNOUNCE_CUTOFF_HOUR = 13
 BURN_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
@@ -3096,6 +3098,12 @@ def next_pass_due_rao(obligations: Iterable[Obligation], journal: Journal, rails
     return due + sum(int(row["amount_rao"]) for oid, row in journal.due_rows().items() if oid not in listed)
 
 
+def daily_burn_announcement_refusal(burn: BurnRule, at: float) -> str | None:
+    if burn.weekday is None and datetime.fromtimestamp(at, timezone.utc).hour >= DAILY_BURN_ANNOUNCE_CUTOFF_HOUR:
+        return f"new daily burn announcements close at {DAILY_BURN_ANNOUNCE_CUTOFF_HOUR:02d}:00 UTC"
+    return None
+
+
 async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: PayoutConfig, burn: BurnRule, *,
                              obligations: Sequence[Obligation], rails: Mapping[str, int], now: float, head: int,
                              floor_rao: int, next_due_by: float, room=None) -> dict:
@@ -3125,6 +3133,8 @@ async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: Payou
     if standing:
         return hold(f"burn transfer {standing[0]['batch_id']} is {standing[0]['state']}: one is in transit at a "
                     "time, until it is settled")
+    if (why := daily_burn_announcement_refusal(burn, now)) is not None:
+        return hold(why)
     # A daily cycle closes when a move settles, even if it was announced a day earlier. The next announcement
     # can then use a new cap, and a second pass cannot start another move at the previous trial cap.
     cycle = burn_cycle(journal.clock(), burn.weekday)
@@ -3998,10 +4008,11 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 prepare = getattr(signer, "prepare_announcement", None)
                 if prepare is not None:
                     await prepare(call_hash)
-                why = unannounced(group)
+                why = daily_burn_announcement_refusal(burn, clock()) or unannounced(group)
                 if why is not None:
-                    detail = ("never signed: the watch's proof expired after the burn transfer was reserved, before "
-                              f"its signature was asked for ({why})")
+                    detail = f"never signed the reserved burn transfer: {why}"
+                    receipt["burn"]["held"] = why
+                    receipt["burn"]["planned_rao"] = 0
                     journal.mark_released(batch_id, BATCH_EXPIRED, detail)
                     receipt["batches"].append(_batch_receipt(journal.batch(batch_id), BATCH_EXPIRED, None, detail))
                 else:

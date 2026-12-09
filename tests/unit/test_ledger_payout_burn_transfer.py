@@ -718,6 +718,31 @@ def test_a_move_the_signing_services_room_cut_short_leaves_the_rest_to_a_later_p
     assert following["burn"]["held"] is None and following["burn"]["planned_rao"] == 10 * ALPHA
 
 
+def test_the_catchup_pass_pays_miners_without_announcing_a_new_daily_burn(payer_journal):
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    morning = _at(2026, 11, 28, 12, 10)
+    catchup = _at(2026, 11, 28, 13, 40)
+    rule = _rule(weekday=None)
+    first = _burn_pass([], payer_journal, chain, now=morning, signer=RoomSigner(0), burn=rule)
+    assert first["burn"]["planned_rao"] == 0
+    second = _burn_pass(_ledger({PAID: {"5A": 0.01}}), payer_journal, chain, now=catchup,
+                        signer=RoomSigner(100 * ALPHA), burn=rule)
+    assert [(b["kind"], b["state"]) for b in second["batches"]] == [(po.KIND_TRANSFERS, po.BATCH_ANNOUNCED)]
+    assert second["burn"]["held"] == "new daily burn announcements close at 13:00 UTC"
+    assert not payer_journal.burn_transfers()
+
+
+def test_the_catchup_pass_can_execute_a_mature_daily_burn(payer_journal):
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    burn = _rule(weekday=None)
+    _burn_pass([], payer_journal, chain, now=_at(2026, 11, 28, 12, 10), burn=burn)
+    chain.head += DAY_BLOCKS
+    second = _burn_pass([], payer_journal, chain, now=_at(2026, 11, 29, 13, 40),
+                        day=PASS_DAY + timedelta(days=1), burn=burn)
+    assert [(b["kind"], b["state"]) for b in second["batches"]] == [(po.KIND_BURN_TRANSFER, po.BATCH_FINALIZED)]
+    assert chain.burn_stake == 10 * ALPHA
+
+
 def test_a_daily_cycle_waits_until_the_day_after_the_previous_move_settled(payer_journal):
     obligations = _ledger({PAID: {"5A": 0.01}})
     chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
