@@ -68,6 +68,8 @@ jobs:
           PAYER: ${{ vars.PAYOUT_WATCH_PAYER }}
           RECEIPTS: ${{ vars.PAYOUT_WATCH_RECEIPTS_URL }}
           MAX_OPEN: ${{ vars.PAYOUT_WATCH_MAX_OPEN }}
+          FEE_ANNOUNCEMENTS: ${{ vars.PAYOUT_WATCH_FEE_ANNOUNCEMENTS || '2' }}
+          FEE_BUFFER_RAO: ${{ vars.PAYOUT_WATCH_FEE_BUFFER_RAO }}
           # Set, the bundle is the only key the watch reads; unset, the four below, as before it.
           PAYOUT_WATCH_R2_BUNDLE: ${{ secrets.PAYOUT_WATCH_R2_BUNDLE }}
           R2_ACCOUNT_ID: ${{ secrets.PAYOUT_WATCH_R2_ACCOUNT_ID }}
@@ -79,7 +81,10 @@ jobs:
           COLDKEY=$(python -c "from reliquary.constants import PAYOUT_COLDKEY as c; print(c or '')")
           HOTKEY=$(python -c "from reliquary.constants import PAYOUT_HOTKEY as h; print(h or '')")
           args=(--collector-coldkey "$COLDKEY" --collector-hotkey "$HOTKEY" --network finney --json)
-          if [ -n "$PAYER" ]; then args+=(--payer "$PAYER" --archives r2); fi
+          if [ -n "$PAYER" ]; then
+            args+=(--payer "$PAYER" --archives r2 --payer-fee-announcements "$FEE_ANNOUNCEMENTS")
+            if [ -n "$FEE_BUFFER_RAO" ]; then args+=(--payer-fee-buffer-rao "$FEE_BUFFER_RAO"); fi
+          fi
           if [ -n "$RECEIPTS" ]; then args+=(--base-url "$RECEIPTS"); fi
           if [ -n "$MAX_OPEN" ]; then args+=(--max-open "$MAX_OPEN"); fi
           # The watch, with its bucket key from the bundle or the four secrets; what it prints goes to watch.json.

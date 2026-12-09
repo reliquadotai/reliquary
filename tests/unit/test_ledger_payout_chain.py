@@ -633,6 +633,30 @@ def test_the_payers_announcements_are_read_at_the_blocks_hash_after_its_account(
     assert asyncio.run(_payer_chain(_Substrate()).payer_announcements(42)) == []
 
 
+@pytest.mark.parametrize(("standing", "deposit", "frozen", "available", "required"), [
+    (0, 0, 0, 160_000_000 - 500, 172_000_000),
+    (2, 172_000_000, 0, 160_000_000 - 500, 136_000_000),
+    (2, 160_000_000, 200_000_000, 120_000_000, 148_000_000),
+])
+def test_payer_announcement_funds_use_the_existing_deposit_and_finalized_state(
+        standing, deposit, frozen, available, required):
+    class Substrate(_Substrate):
+        async def get_constant(self, pallet, name, *, block_hash):
+            assert block_hash == f"0x{42:064x}"
+            values = {
+                ("Proxy", "AnnouncementDepositBase"): 36_000_000,
+                ("Proxy", "AnnouncementDepositFactor"): 68_000_000,
+                ("Balances", "ExistentialDeposit"): 500,
+            }
+            return SimpleNamespace(value=values[pallet, name])
+
+    announcement = {"real": COLLECTOR, "call_hash": CALL_HASH, "height": 40}
+    data = {"free": 160_000_000, "reserved": deposit, "frozen": frozen}
+    substrate = Substrate(announcements=([announcement] * standing, deposit), account={"data": data})
+    assert asyncio.run(_payer_chain(substrate).payer_announcement_funds(42, 2)) == (available, required)
+    assert {q[2] for q in substrate.queries} == {f"0x{42:064x}"}
+
+
 def test_no_announcement_at_all_is_not_trusted_from_a_node_whose_account_read_is_a_default():
     # None at all is also what a node's error decodes to: the account read at that block refuses it first.
     empty = {"nonce": 0, "consumers": 0, "providers": 0, "sufficients": 0, "data": {}}

@@ -92,6 +92,9 @@ PLAN_TIMEOUT_SECONDS = 600.0
 ARCHIVE_ASKS = 9
 ARCHIVE_PAUSE_SECONDS = 4.0
 RAO_PER_ALPHA = 10**9
+RAO_PER_TAO = 10**9
+PAYER_FEE_BUFFER_RAO = 11_000_000
+PAYER_FEE_READ_TIMEOUT_SECONDS = 15.0
 EXIT_OK, EXIT_ALERT, EXIT_UNREAD, EXIT_MISCONFIGURED = 0, 1, 2, 64
 
 # The hash of a batch's call, composed from its transfers: ``(coldkey, alpha-rao)`` each.
@@ -723,7 +726,8 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
                 late_blocks: int = LATE_BLOCKS, max_open_rao: int | None = None,
                 timeout: float = CHAIN_TIMEOUT_SECONDS, plan: PlanReader | None = None,
                 plan_timeout: float = PLAN_TIMEOUT_SECONDS, late_seconds: float = LATE_SECONDS,
-                burn_account: str | None = None) -> Watch:
+                burn_account: str | None = None, payer_fee_announcements: int = 0,
+                payer_fee_buffer_rao: int = PAYER_FEE_BUFFER_RAO) -> Watch:
     """One look: the receipts at ``base_url`` (none given: not read), the chain through ``chain``
     (``finalized_block``, ``collector_proxies``, ``payer_announcements``, as ``SubtensorPayoutChain``
     reads them; the payer's announcements only with a ``payer``). Each read stands alone, within
@@ -731,7 +735,9 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
     (``reliquary.ledger.plan_check.recompute``, bound to the archives, the registry and an archive
     node), the watch recomputes the plan itself, within ``plan_timeout`` seconds; a plan that cannot
     be recomputed is reported, and checks nothing. ``burn_account``: the burn account this release pins, read
-    against the moves to it the receipts publish (``burn_account_check``); None: not read."""
+    against the moves to it the receipts publish (``burn_account_check``); None: not read.
+    ``payer_fee_announcements``: if positive, warn when the payer cannot fund this many new announcements
+    and keep the fee buffer, using only TAO available at the observed block."""
     unread: list[str] = []
     index, receipts = None, None
     if base_url:
@@ -757,6 +763,12 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
     burned = None if burn_account is None else (
         await read("the burn account's stake", chain.account_stake_rao(burn_account, head), burn_errors),
         await read("the burn account's nonce", chain.account_nonce(burn_account, head), burn_errors))
+    fee_errors: list[str] = []
+    funds = None
+    if payer and payer_fee_announcements:
+        funds = await read("the payer's TAO balance and announcement deposits", asyncio.wait_for(
+            chain.payer_announcement_funds(head, payer_fee_announcements), timeout=PAYER_FEE_READ_TIMEOUT_SECONDS),
+            fee_errors)
     # The form of every receipt's entries, before anything reads them: the plan, the checks and the receipts' own
     # verification read only what is well formed.
     malformed: list[str] = []
@@ -805,6 +817,16 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
             result.alert(f"receipts: {problem}", RECEIPTS)
     if result.unread or result.blocked_by:
         result.burn = None
+    # This warning is advisory. The usual observations and burn approval keep their own checks.
+    if fee_errors:
+        result.alert("payer fee headroom could not be checked", None)
+    if funds is not None:
+        available, deposit = funds
+        required = deposit + payer_fee_buffer_rao
+        if available < required:
+            result.alert(f"payer fee headroom: {available / RAO_PER_TAO:.9f} TAO available, "
+                         f"{required / RAO_PER_TAO:.9f} TAO needed for {payer_fee_announcements} new "
+                         "announcements and fees", None)
     return result
 
 
@@ -865,6 +887,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-open", type=float, default=None,
                         help="alpha announced and open at once above which to alert: the payer service's MAX_OPEN "
                              "(required with --payer)")
+    parser.add_argument("--payer-fee-announcements", type=int, default=0,
+                        help="warn if spendable TAO cannot fund this many new announcements (0 disables the check)")
+    parser.add_argument("--payer-fee-buffer-rao", type=int, default=PAYER_FEE_BUFFER_RAO,
+                        help="TAO in rao to keep for the next pass's fees, in addition to announcement deposits")
     parser.add_argument("--archives", default=None,
                         help="where the watch reads the period archives and the task registry to recompute the "
                              "plan: 'r2' (the bucket, read-only, R2_* credentials) or a directory of archives "
@@ -926,7 +952,8 @@ async def _run(args) -> Watch:
             compose=batch_composer(subtensor, netuid=args.netuid, collector_hotkey=args.collector_hotkey),
             min_delay=args.min_delay, grace_blocks=args.grace_blocks, late_blocks=args.late_blocks,
             max_open_rao=None if args.max_open is None else round(args.max_open * RAO_PER_ALPHA), plan=plan,
-            burn_account=PAYOUT_BURN_COLDKEY if args.payer else None)
+            burn_account=PAYOUT_BURN_COLDKEY if args.payer else None,
+            payer_fee_announcements=args.payer_fee_announcements, payer_fee_buffer_rao=args.payer_fee_buffer_rao)
     finally:
         for node in (subtensor, archive_node):
             if node is not None:
@@ -955,6 +982,10 @@ def _configuration(args) -> None:
             raise ConfigurationError(f"--{name.replace('_', '-')} is not an SS58 address")
     if len({getattr(args, name) for name in names}) != len(names):
         raise ConfigurationError(f"{', '.join('--' + n.replace('_', '-') for n in names)} are different accounts")
+    if args.payer_fee_announcements < 0 or args.payer_fee_buffer_rao < 0:
+        raise ConfigurationError("payer fee announcements and fee buffer must both be nonnegative")
+    if args.payer_fee_announcements and args.payer is None:
+        raise ConfigurationError("--payer-fee-announcements requires --payer")
     if args.payer is not None:
         if not args.base_url:
             raise ConfigurationError("--base-url is required with --payer: its announcements are checked against "
