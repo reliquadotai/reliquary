@@ -200,3 +200,22 @@ def test_the_watch_serves_a_snapshot_only_once_its_pinned_packages_are_ready(tmp
     watch._install = installer("2.9")                                # the pinned commit builds another manifest
     now[0] = 1200
     assert watch.tick() is False and (tmp_path / CATALOG_FILE).read_text() == before
+
+
+def test_a_pin_that_would_shadow_the_package_another_env_grades_with_is_left_out(tmp_path, monkeypatch):
+    """Two versions of one distribution (telecom solo v1 and v2): the image's copy is v1's. Installing v2's in front
+    of it would make every process grade v1 with v2's code, so v2 is left out, graded as without a served file."""
+    v1, v2 = pins.canonical_digest(artifact("1.0")), pins.canonical_digest(artifact("2.0"))
+    site = tmp_path / "site"
+    write_package(site, "1.0")
+    monkeypatch.syspath_prepend(str(site))
+    source = {"repo": REPO, "commit": COMMIT, "subdirectory": "environments/x/toygrade"}
+    doc = {"schema": "reliquary/env-catalog/v1", "environments": [
+        {"name": n, "rows": [], "grader": {"spec": spec(m, name=n), "source": source, "image": None}}
+        for n, m in (("reliquary_hard_math_v1", v1), ("reliquary_science_v1", v2))]}
+    assert pins.image_held_distributions(doc) == {DIST: "reliquary_hard_math_v1"}
+    calls = []
+    assert pins.ensure(doc, tmp_path / "pkgs", install=installer("2.0", calls=calls)) == {} and calls == []
+    alone = {**doc, "environments": doc["environments"][1:]}               # nobody grades with the image's copy
+    assert list(pins.ensure(alone, tmp_path / "pkgs", install=installer("2.0", calls=calls))) == \
+        ["reliquary_science_v1"] and len(calls) == 1

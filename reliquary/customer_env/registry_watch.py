@@ -123,6 +123,7 @@ class RegistryWatch:
             return {}
         document = json.loads(self._served)
         backed = document.get(pins.PACKAGES_KEY) or {}
+        held = pins.image_held_distributions(document)
         status = {}
         for env in document["environments"]:
             spec = (env.get("grader") or {}).get("spec") or {}
@@ -135,7 +136,9 @@ class RegistryWatch:
                 status[env["name"]] = "pinned dir" if got == want else f"pinned dir differs: {got}"
             else:
                 got = pins.artifact_digest(dist, resource)
-                status[env["name"]] = "image" if got == want else f"image differs: {got}"
+                holder = held.get(dist)
+                status[env["name"]] = ("image" if got == want else f"image's {dist} is {holder}'s: left out"
+                                       if holder not in (None, env["name"]) else f"image differs: {got}")
         return status
 
     def _serve(self) -> bool:
