@@ -375,6 +375,72 @@ def _submit(answer):
     return None, requests
 
 
+@pytest.mark.parametrize("outcome", ["accepted", "bad_proof", "other_birth", "timeout_after_submit"])
+def test_bad_proof_retries_only_the_same_validated_extrinsic(monkeypatch, outcome):
+    import bittensor
+
+    birth, final = "0x" + "a1" * 32, "0x" + "b2" * 32
+    calls = []
+
+    class Substrate:
+        def __init__(self, name):
+            self.name = name
+
+        async def get_block_hash(self, block):
+            assert block == 91
+            return "0x" + "c3" * 32 if self.name == "finney" and outcome == "other_birth" else birth
+
+        def make_payload(self, key, method, params):
+            assert key == "submit"
+            return method, params
+
+        async def _make_rpc_request(self, requests):
+            calls.extend((self.name, method, params) for method, params in requests)
+            if self.name == "archive":
+                return {"submit": [{"error": {"message": "Invalid Transaction",
+                                             "data": "Transaction has a bad signature"}}]}
+            if outcome == "timeout_after_submit":
+                raise TimeoutError
+            return {"submit": [{"result": "0x" + "d4" * 32}]}
+
+        async def rpc_request(self, method, params):
+            calls.append((self.name, method, params))
+            if method == "chain_getFinalizedHead":
+                return {"result": final}
+            assert (method, params) == ("state_call", [
+                "TaggedTransactionQueue_validate_transaction", "0x02c0de" + final[2:], final,
+            ])
+            return {"result": "0x010004" if outcome == "bad_proof" else "0x0001"}
+
+    class Finney:
+        def __init__(self, *, network):
+            assert network == "finney"
+            self.substrate = Substrate(network)
+
+        async def initialize(self):
+            return None
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(bittensor, "AsyncSubtensor", Finney)
+    chain = pc.SubtensorPayoutChain(SimpleNamespace(substrate=Substrate("archive")), netuid=81,
+                                   collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT, retry_bad_proof=True)
+    signed = po.SignedBatch(extrinsic_hash="0x00", nonce=6, era_block=91, era_period=64,
+                            payload=SimpleNamespace(data="0xc0de"))
+    if outcome == "accepted":
+        asyncio.run(chain.submit(signed))
+    elif outcome == "timeout_after_submit":
+        with pytest.raises(TimeoutError):
+            asyncio.run(chain.submit(signed))
+    else:
+        with pytest.raises(po.PoolRejected, match="Finney could not validate"):
+            asyncio.run(chain.submit(signed))
+    sends = [(name, params) for name, method, params in calls if method == "author_submitExtrinsic"]
+    assert sends == ([("archive", ["0xc0de"]), ("finney", ["0xc0de"])]
+                     if outcome in ("accepted", "timeout_after_submit") else [("archive", ["0xc0de"])])
+
+
 def test_a_submission_the_node_takes_is_sent_once_with_the_bytes_the_sdk_sends():
     from async_substrate_interface.async_substrate import AsyncSubstrateInterface
     from scalecodec.base import ScaleBytes
