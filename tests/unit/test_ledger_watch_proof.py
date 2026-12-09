@@ -677,6 +677,22 @@ def test_a_refusal_names_the_observation_it_judged():
     assert f"observed at {wp._utc(NOW - 4 * HOUR)} (block 9649000, run 77)" in said
 
 
+def test_an_incomplete_newer_run_removes_burn_approval_and_preserves_the_payment_verdict():
+    proof = {"hash": "0x" + "ab" * 32, "block": 9_649_000, "amount_rao": 10**10, "verdict": "approved"}
+    report = _load("payout_watch_report")
+    name = report.burn_name({"burn": proof})
+    older = _run(8, ended=NOW - 3800)
+    answers = {SCHEDULED: {"workflow_runs": [older]}, BY_HAND: {"workflow_runs": []},
+               wp.jobs_url(8): {"jobs": _jobs(at=NOW - 3830, verdicts=(ALLOWED, name))}}
+    fetch, _ = _github(answers)
+    assert _read(fetch)["observation"]["burn"] == proof
+    answers[SCHEDULED]["workflow_runs"].append(_run(9, ended=NOW - 200, conclusion="failure"))
+    answers[wp.jobs_url(9)] = {"jobs": _jobs(conclusion="skipped")}
+    reading = _read(fetch)
+    assert "burn" not in reading["observation"]
+    assert _refusal(reading) is None
+
+
 def test_a_pass_with_no_payer_is_never_told_the_watch_watches_it():
     # Only a payer with a delay announces, so only such a pass asks: one that named no payer is refused.
     assert wp.refusal(_reading(payer=None), collector_coldkey=COLLECTOR, payer=None, elapsed=0.0,

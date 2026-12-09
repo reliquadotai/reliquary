@@ -8,8 +8,9 @@ its report, ends with a step named ``Observed: collector <SS58> payer <SS58 or n
 (``scripts/payout_watch_report.py``).
 
 A pass announces nothing unless the newest such observation is less than ``MAX_AGE_SECONDS`` old,
-names the pass's own collector and payer, and allows new announcements (``refusal``). It removes
-announcements and executes announced batches whatever the watch says.
+names the pass's own collector and payer, and allows new announcements (``refusal``). The watch
+does not gate withdrawals or miner executions. Burn execution needs an approval for the exact
+hash, announcement block and amount (``burn_transfer_verdict``).
 
 ``Observed`` proves a complete reading, not that nothing was found. What the watch found is said
 by a second step of the same job, written just after it (``verdict_name`` in the report's script):
@@ -100,6 +101,10 @@ VERDICT_CLASSES = ("duplicate announcement", "open cap", "receipts", "reconcilia
 _CLASS = "(?:" + "|".join(VERDICT_CLASSES) + ")"
 VERDICT_NAME = re.compile(rf"{VERDICT}: (?:(?P<allowed>allowed)|blocked \((?P<classes>{_CLASS}(?:, {_CLASS})*)\))")
 ALLOWED, BLOCKED = "allowed", "blocked"
+BURN_TRANSFER = "Burn transfer"
+BURN_TRANSFER_NAME = re.compile(
+    rf"{BURN_TRANSFER}: (?P<hash>0x[0-9a-f]{{64}}) block (?P<block>[1-9][0-9]{{0,11}}) "
+    r"amount (?P<amount_rao>[1-9][0-9]{0,19}) (?P<verdict>approved|rejected)")
 API = "https://api.github.com"
 # Finished runs a list holds. The schedule's list then goes back twenty hours, for a window of three.
 PER_PAGE = 20
@@ -211,6 +216,12 @@ def observation(run: Mapping, jobs: Sequence[Mapping]) -> dict | None:
                          "run_id": run["id"], "run_attempt": run.get("run_attempt"), "event": run.get("event"),
                          "run_created_at": run.get("created_at"), "head_sha": run.get("head_sha"),
                          "run_url": run.get("html_url"), **verdict(job.get("steps") or ())}
+                burn = [s for s in job.get("steps") or () if str(s.get("name") or "").startswith(BURN_TRANSFER)]
+                if len(burn) == 1 and burn[0].get("conclusion") == "success":
+                    proof = BURN_TRANSFER_NAME.fullmatch(str(burn[0]["name"]))
+                    if proof is not None:
+                        found["burn"] = {"hash": proof["hash"], "block": int(proof["block"]),
+                                         "amount_rao": int(proof["amount_rao"]), "verdict": proof["verdict"]}
     return found
 
 
@@ -260,15 +271,15 @@ def wall_since(reading: Mapping | None, clock: Callable[[], float] = time.time) 
     return None if began is None else float(clock()) - began
 
 
-def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, elapsed: float | None,
-            wall_elapsed: float | None, earlier: float | None = None,
-            max_age: float = MAX_AGE_SECONDS) -> str | None:
-    """Why a pass announces nothing under ``reading`` (what ``read`` returned), ``elapsed`` seconds
+def _freshness_refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, elapsed: float | None,
+                       wall_elapsed: float | None, earlier: float | None = None,
+                       max_age: float = MAX_AGE_SECONDS) -> str | None:
+    """Why ``reading`` (what ``read`` returned) is not usable, ``elapsed`` seconds
     after it began on the host's boot clock (``elapsed_since``) and ``wall_elapsed`` on its wall
     clock (``wall_since``); None: it may announce. The watch must have observed less than
     ``max_age`` ago, in a run created less than ``max_age`` ago, both less a margin
-    (``DATE_MARGIN_SECONDS`` and ``CLOCK_TOLERANCE_SECONDS``), for this collector and this payer,
-    and allow new announcements. Both ages are counted now, not when the reading was made: on
+    (``DATE_MARGIN_SECONDS`` and ``CLOCK_TOLERANCE_SECONDS``), for this collector and this payer.
+    Both ages are counted now, not when the reading was made: on
     GitHub's clock then (``github_at``) plus ``elapsed``, never on the host's wall clock.
     The wall clock only has to have agreed with GitHub's within ``MAX_SKEW_SECONDS`` when each
     answer arrived (``clock_skew_seconds``), and to have gone on as the boot clock did since:
@@ -335,6 +346,18 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
     if age < -MAX_AHEAD_SECONDS:
         return (f"the announcement watch last {said}, {-age:.0f} s after GitHub's own clock ({_utc(now)}): its "
                 "answers do not agree")
+    return None
+
+
+def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | None, elapsed: float | None,
+            wall_elapsed: float | None, earlier: float | None = None, max_age: float = MAX_AGE_SECONDS) -> str | None:
+    """Why a delayed payer cannot announce under its latest observation."""
+    why = _freshness_refusal(reading, collector_coldkey=collector_coldkey, payer=payer, elapsed=elapsed,
+                             wall_elapsed=wall_elapsed, earlier=earlier, max_age=max_age)
+    if why is not None:
+        return why
+    seen = reading["observation"]
+    said = f"observed at {seen['at_utc']} (block {seen['block']}, run {seen['run_id']})"
     allowed = seen.get("new_announcements")
     if allowed == BLOCKED and seen.get("blocked_by"):
         return (f"the announcement watch last {said} and blocks new announcements: "
@@ -347,6 +370,24 @@ def refusal(reading: Mapping | None, *, collector_coldkey: str, payer: str | Non
         return (f"the announcement watch last {said} and what it says of new announcements does not read: "
                 + "; ".join(f"step '{name}' ({conclusion})" for name, conclusion in steps))
     return None
+
+
+def burn_transfer_verdict(reading: Mapping | None, *, collector_coldkey: str, payer: str | None,
+                          elapsed: float | None, wall_elapsed: float | None, earlier: float | None,
+                          call_hash: str, announced_block: int, amount_rao: int,
+                          head: int) -> tuple[str | None, str]:
+    why = _freshness_refusal(reading, collector_coldkey=collector_coldkey, payer=payer, elapsed=elapsed,
+                             wall_elapsed=wall_elapsed, earlier=earlier)
+    if why is not None:
+        return None, why
+    seen = reading["observation"]
+    proof = seen.get("burn")
+    if not isinstance(proof, Mapping) or not announced_block <= seen["block"] <= head or (
+            proof.get("hash"), proof.get("block"), proof.get("amount_rao")
+    ) != (call_hash, announced_block, amount_rao) or proof.get("verdict") not in ("approved", "rejected"):
+        return None, "the watch's latest observation does not validate this burn transfer"
+    verdict = proof["verdict"]
+    return verdict, f"the watch {verdict} this burn transfer at block {seen['block']} (run {seen['run_id']})"
 
 
 def http_json(url: str, *, timeout: float = HTTP_TIMEOUT_SECONDS) -> tuple[object, str | None, str | None]:
@@ -419,6 +460,13 @@ def read_sync(*, fetch: Callable[[str], object] | None = None, max_age: float = 
             return jobs
 
         seen = newest_observation(runs, jobs_of, since=max(dates) - max_age)
+        if seen is not None and "burn" in seen:
+            # A later incomplete run cannot cancel the ordinary payment verdict. It does hold a burn:
+            # a later observation may have been unable to validate this one irreversible move.
+            if any(counted(run) and run["id"] != seen["run_id"]
+                   and (_instant(run.get("created_at")) or 0) >= max(dates) - max_age
+                   and (_instant(run.get("updated_at")) or 0) > seen["at"] for run in runs):
+                del seen["burn"]
         reading["github_at"], reading["clock_skew_seconds"] = max(dates), max(skews, key=abs)
         reading["observation"] = seen
     except urllib.error.HTTPError as exc:

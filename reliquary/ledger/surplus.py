@@ -32,14 +32,11 @@ collector rail, what it may still owe them comes first:
   moved and included.
 - an ended order (``closed_rails``: the registry retired its task or set its
   cap to 0, or a closing document was written for it) works no more periods:
-  it keeps no period to come, and its work awaiting audit is counted as
-  before until ``unsettled_days`` have passed since the end of its last
-  audited work period with no later archive. Then nothing of it awaits
-  audit: it keeps what it is owed in detail, nothing more. An archive that
-  comes later moves its last audited period. A retired order is drained by
-  the validator at the cap it held when it was retired, whatever the registry
-  writes since: it is released only once its job's public status also reads
-  drained.
+  it keeps no period to come. A closing or a corroborated corpus drain
+  releases the audit reserve while its exact obligations stay owed.
+  Otherwise the reserve keeps the audit window. A retired corpus order can
+  still settle at its former cap, so the fallback also requires readable
+  evidence that it drained.
 - what is not kept: a late part of a period that has an archive already,
   and work awaiting audit for longer than ``unsettled_days``. A late part
   comes from an order's record no executor could audit: its period settles
@@ -100,7 +97,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 
-from reliquary.ledger.obligations import DUE, RAO_PER_ALPHA, Obligation, amount_rao, utc_day
+from reliquary.ledger.obligations import DUE, RAO_PER_ALPHA, ArchiveRef, Obligation, amount_rao, archive_parts, utc_day
 from reliquary.ledger.payout import (
     BATCH_FINALIZED,
     KIND_BURN,
@@ -271,8 +268,7 @@ class RailBound:
 class Closed:
     """An ended collector-rail order (``closed_rails``): ``last``, its last
     audited work period (the period before its rail's first when no archive
-    was settled); ``released``, whether ``unsettled_days`` have passed since
-    that period ended, so that nothing but its detail is kept for it."""
+    was settled); ``released``, whether it keeps only the obligations in detail."""
 
     last: int
     released: bool
@@ -280,7 +276,7 @@ class Closed:
 
 def closed_rails(collector_tasks: Mapping[str, int] | Sequence[str], *, ended: Iterable[str],
                  settled: Iterable[tuple[str, int]], now: float, days: float = DEFAULT_UNSETTLED_DAYS,
-                 undrained: Iterable[str] = ()) -> dict[str, Closed]:
+                 undrained: Iterable[str] = (), drained: Iterable[str] = ()) -> dict[str, Closed]:
     """Each collector-rail task of ``ended`` (its order ended: retired or its cap set to 0 in the registry, or a
     closing document written for it) -> its ``Closed``. ``settled``: the (task, work period) of every archive
     settled by ``now``. ``undrained``: tasks whose order was retired and whose job's public status does not
@@ -296,12 +292,71 @@ def closed_rails(collector_tasks: Mapping[str, int] | Sequence[str], *, ended: I
         if task in rails and int(work) >= rails[task]:
             audited[task] = max(audited.get(task, int(work)), int(work))
     draining = {str(task) for task in undrained}
+    proven = set(drained)
     out = {}
     for task in sorted({str(task) for task in ended} & set(rails)):
         last = audited.get(task, rails[task] - 1)
-        out[task] = Closed(last=last, released=task not in draining
-                           and float(now) >= cp.period_end(last) + float(days) * 86_400)
+        released = task in proven or (task not in draining
+                                      and now >= cp.period_end(last) + float(days) * 86_400)
+        out[task] = Closed(last=last, released=released)
     return out
+
+
+async def drain_evidence(archives, view, rails: Mapping[str, int], *, now: float, api: str | None = None):
+    """Read completion evidence before listing the archives that it certifies."""
+    from reliquary.ledger import sources
+
+    closings = await archives.closings(rails, as_of=now)
+    retired = {} if view is None else view.retired_jobs
+    limit = asyncio.Semaphore(8)
+
+    async def read(task, job):
+        async with limit:
+            return task, await asyncio.to_thread(sources.job_drain, api or sources.DEFAULT_API, job)
+
+    jobs = dict(await asyncio.gather(*(read(task, job) for task, job in retired.items()
+                                       if task in rails and task not in closings.found)))
+    return closings, jobs
+
+
+def proven_drains(refs: Iterable[ArchiveRef], closings: Mapping, jobs: Mapping, *, now: float) -> set[str]:
+    """A closing follows archive publication in both settlers. The corpus status also gives the number
+    of verdicts marked settled, which the archive's verdict counts must account for."""
+    late: set[str] = set()
+    verdicts: dict[str, int] = defaultdict(int)
+    refs = list(refs)
+    for ref in refs:
+        task = ref.task_id
+        closing = closings.get(task)
+        cutoff = now if closing is None else closing.closed_at
+        if ref.settled_at is not None and ref.settled_at > cutoff:
+            late.add(task)
+    for ref, _ in archive_parts(refs):
+        count = ref.document.get("verdicts")
+        if type(count) is int and count >= 0:
+            verdicts[ref.task_id] += count
+    counted = {task for task, (drained, _, count) in jobs.items()
+               if drained and count is not None and verdicts[task] >= count}
+    return (set(closings) | counted) - late
+
+
+def reserve_terms(rails: Mapping[str, int], view, obligations: Iterable[Obligation], *,
+                  settled: Iterable[tuple[str, int]], closings: Iterable[str], jobs: Mapping, drained: Iterable[str],
+                  now: float, unsettled_days: float = DEFAULT_UNSETTLED_DAYS,
+                  ahead_days: float = DEFAULT_AHEAD_DAYS) -> tuple[dict, dict, list[str], dict]:
+    """Work awaiting audit and periods to come, by collector-rail task."""
+    ended = set(closings) | set(() if view is None else view.ended_tasks)
+    closed = closed_rails(rails, ended=ended, settled=settled, now=now, days=unsettled_days, drained=drained,
+                          undrained=[task for task, (done, _, _) in jobs.items() if not done])
+    rates = {} if view is None else {task: max(c.miner_alpha_per_period for c in found)
+                                    for task, found in view.ceilings.items() if found}
+    ceilings = {} if view is None else view.period_ceilings
+    unsettled, unbounded = unsettled_by_task(rails, settled, period_ceilings=ceilings, rates=rates,
+                                             now=now, days=unsettled_days, closed=closed)
+    bounds, boundless = rail_bounds(rails, period_ceilings=ceilings, rates=rates, now=now, ahead_days=ahead_days,
+                                   days=unsettled_days, recent=recent_most(obligations, rails, now=now,
+                                                                          days=unsettled_days), closed=closed)
+    return unsettled, bounds, sorted(set(unbounded) | set(boundless)), closed
 
 
 def rail_bounds(collector_tasks: Mapping[str, int] | Sequence[str], *, period_ceilings: Mapping[str, float],

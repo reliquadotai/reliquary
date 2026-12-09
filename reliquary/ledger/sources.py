@@ -418,22 +418,33 @@ def api_ceilings(api: str, job_ids: Iterable[str], *, pricing: Mapping[str, str]
     return out
 
 
-def job_drained(api: str, job_id: str | None, *, fetch=http_json) -> tuple[bool, str]:
+def job_drain(api: str, job_id: str | None, *, fetch=http_json) -> tuple[bool, str, int | None]:
     """Whether a job's public status (``/corpus/jobs/<job>/status``) reads drained, and what was read: its
     ``state``, or why none was. The validator writes ``drained`` once its own drain check passed (every
     submission audited, no record pending, every verdict settled, no settlement window open:
     ``corpus_job_status.stored_job_counts``), and keeps that final status before it unwires the job. Anything
-    else is not drained: a job still ``retired``, no status, a status that cannot be read."""
+    else is not drained: a job still ``retired``, no status, a status that cannot be read. The third
+    result is the settled verdict count from a complete status for this job, for checking its archives."""
     if job_id is None:
-        return False, "no job named in the registry"
+        return False, "no job named in the registry", None
     try:
         status = fetch(f"{api.rstrip('/')}/corpus/jobs/{urllib.parse.quote(job_id, safe='')}/status")
     except Exception as exc:  # noqa: BLE001 - unread is not drained
-        return False, f"status unreadable: {type(exc).__name__}: {exc}"[:300]
+        return False, f"status unreadable: {type(exc).__name__}: {exc}"[:300], None
     if not isinstance(status, Mapping):
-        return False, "no status"
+        return False, "no status", None
+    if status.get("job_id", job_id) != job_id:
+        return False, "status names another job", None
     state = status.get("state")
-    return state == "drained", f"state {state!r}"
+    count = status.get("settled")
+    complete = (state == "drained" and status.get("job_id") == job_id and status.get("counts_complete") is True
+                and type(count) is int and count >= 0)
+    return state == "drained", f"state {state!r}", count if complete else None
+
+
+def job_drained(api: str, job_id: str | None, *, fetch=http_json) -> tuple[bool, str]:
+    drained, detail, _ = job_drain(api, job_id, fetch=fetch)
+    return drained, detail
 
 
 def api_pending(api: str, *, now: float, settled: Iterable[tuple[str, int]] = (), fetch=http_json,

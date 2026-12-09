@@ -56,6 +56,7 @@ from dataclasses import dataclass
 from typing import AsyncIterator, Mapping, Protocol, Sequence
 
 from reliquary import payout_burn_account
+from reliquary.ledger import watch_proof
 from reliquary.signer.backend import _extrinsic_hash, _finalized_hash
 from reliquary.signer.gamma_pay import format_gamma, parse_gamma
 from reliquary.signer.journal import (
@@ -445,6 +446,24 @@ class PayoutSigner:
             raise PayoutRefused("already_announced", 409)
         self._check_era(request, view)
 
+    async def _check_burn_watch(self, request: PayoutSignRequest, view: PayoutChainView,
+                                transfers: Sequence[tuple[str, int]]) -> None:
+        if request.action != "execute" or not any(
+                coldkey == payout_burn_account.PAYOUT_BURN_COLDKEY for coldkey, _ in transfers):
+            return
+        heights = [a.get("height") for a in view.announcements
+                   if a.get("real") == self.config.collector_coldkey and a.get("call_hash") == request.call_hash]
+        if len(heights) != 1 or type(heights[0]) is not int:
+            raise PayoutRefused("burn_announcement_unreadable", 409)
+        reading = await watch_proof.read()
+        verdict, _ = watch_proof.burn_transfer_verdict(
+            reading, collector_coldkey=self.config.collector_coldkey, payer=self.config.payer,
+            elapsed=watch_proof.elapsed_since(reading), wall_elapsed=watch_proof.wall_since(reading),
+            earlier=None, call_hash=request.call_hash, announced_block=heights[0],
+            amount_rao=transfers[0][1], head=view.block_number)
+        if verdict != "approved":
+            raise PayoutRefused("burn_watch_not_approved", 409)
+
     async def _give_again(
         self, request: PayoutSignRequest, kept: PayoutSignResponse, transfers: list[tuple[str, int]]
     ) -> PayoutSignResponse:
@@ -476,6 +495,7 @@ class PayoutSigner:
                 raise PayoutRefused("unknown_announcement_on_chain", 409)
             if await session.call_hash(transfers) != request.call_hash:
                 raise PayoutRefused("call_hash_mismatch", 409)
+            await self._check_burn_watch(request, view, transfers)
         return kept
 
     async def sign(self, request: PayoutSignRequest) -> PayoutSignResponse:
@@ -531,6 +551,7 @@ class PayoutSigner:
                             # An execution now would leave the copies short of their delay on
                             # the chain, executable again. Its removal takes them all.
                             raise PayoutRefused("announced_more_than_once", 409)
+                        await self._check_burn_watch(request, view, transfers)
                     elif self.journal.payout_withdraw(request.call_hash) == 0:
                         # Marked before the signature: once a removal may exist, no execution.
                         raise PayoutRefused("batch_not_announced_here", 409)
@@ -747,7 +768,9 @@ class _ChainSession:
             call_hash = _hash32(announcement.get("call_hash")) if real is not None else None
             if not isinstance(real, str) or call_hash is None:
                 raise RuntimeError("an announcement is unreadable")
-            announcements.append({"real": real, "call_hash": call_hash})
+            height = announcement.get("height")
+            announcements.append({"real": real, "call_hash": call_hash,
+                                  **({"height": height} if type(height) is int and 0 < height <= number else {})})
         return PayoutChainView(
             block_number=int(number), proxies=tuple(proxies), announcements=tuple(announcements),
         )

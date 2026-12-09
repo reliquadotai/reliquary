@@ -25,7 +25,8 @@ FEE = 274_000
 
 def _config(tmp_path, **overrides):
     values = {"netuid": 81, "collector_coldkey": COLLECTOR, "collector_hotkey": HOTKEY, "account": BURN,
-              "network": "test", "key_file": str(tmp_path / "key"), "state_dir": str(tmp_path / "state")}
+              "network": "test", "key_file": str(tmp_path / "key"), "state_dir": str(tmp_path / "state"),
+              "payer": STRANGER}
     values.update(overrides)
     return pb.BurnConfig(**values)
 
@@ -34,11 +35,11 @@ def _hash(n: int) -> str:
     return f"0x{n:064x}"
 
 
-def _transfer(block, alpha, *, real=COLLECTOR, success=True, result=None, origin=COLLECTOR, destination=BURN,
+def _transfer(block, alpha, *, real=COLLECTOR, signer=STRANGER, success=True, result=None, origin=COLLECTOR, destination=BURN,
               hotkey=HOTKEY, nets=(81, 81), removed=None, added=None, call="Proxy.proxy_announced", extra=()):
     """A finalized ``Proxy.proxy_announced`` that moved ``alpha`` of the collector's stake to the burn account, as
     ``BurnChain.extrinsic_at`` reads it (events of runtime 498, attributes in order)."""
-    return {"block": block, "index": 2, "call": call, "real": real, "success": success, "signer": STRANGER,
+    return {"block": block, "index": 2, "call": call, "real": real, "success": success, "signer": signer,
             "events": [
                 {"module": "SubtensorModule", "event": "StakeRemoved",
                  "attributes": removed or [COLLECTOR, HOTKEY, 0, alpha, 81, 0]},
@@ -64,6 +65,7 @@ class FakeChain:
         self.sent: list[dict] = []
         self.pending: list[dict] = []
         self.fee = FEE
+        self.fee_eras = []
         self.outcome = None             # how the next burn lands: None, it burns what it asks
         self.on_submit = None
 
@@ -114,6 +116,7 @@ class FakeChain:
         return None
 
     async def burn_fee_rao(self, amount_rao, *, nonce, era_block, era_period):
+        self.fee_eras.append((era_block, era_period))
         return self.fee
 
     async def sign_burn(self, amount_rao, *, nonce, era_block, era_period):
@@ -151,7 +154,8 @@ def _run(journal, chain, config, hints=(), **kwargs):
 def _env(**overrides):
     env = {"RELIQUARY_PAYOUT_BURNER_MODE": "live", "RELIQUARY_PAYOUT_BURNER_NETUID": "81",
            "RELIQUARY_PAYOUT_BURNER_NETWORK": "finney", "RELIQUARY_PAYOUT_BURNER_COLLECTOR_COLDKEY": COLLECTOR,
-           "RELIQUARY_PAYOUT_BURNER_COLLECTOR_HOTKEY": HOTKEY, "CREDENTIALS_DIRECTORY": "/run/credentials/burner"}
+           "RELIQUARY_PAYOUT_BURNER_COLLECTOR_HOTKEY": HOTKEY, "RELIQUARY_PAYOUT_BURNER_PAYER": STRANGER,
+           "CREDENTIALS_DIRECTORY": "/run/credentials/burner"}
     env.update({f"RELIQUARY_PAYOUT_BURNER_{k}": v for k, v in overrides.items()})
     return {k: v for k, v in env.items() if v is not None}
 
@@ -193,7 +197,7 @@ def test_a_live_burner_reads_the_pinned_account_and_its_key_from_the_credential(
 # -- what a credit is ---------------------------------------------------------------------------------------------
 
 
-def test_a_transfer_another_account_executed_is_a_credit_like_any(tmp_path):
+def test_a_transfer_is_a_credit_once_the_configured_payer_executed_it(tmp_path):
     config = _config(tmp_path)
     found = _transfer(500, 7 * ALPHA)
     assert found["signer"] == STRANGER
@@ -209,6 +213,7 @@ def test_a_transfer_another_account_executed_is_a_credit_like_any(tmp_path):
     (None, "does not hold"),
     (_transfer(5, ALPHA, call="SubtensorModule.transfer_stake"), "not Proxy.proxy_announced"),
     (_transfer(5, ALPHA, real=STRANGER), "not Proxy.proxy_announced for the collector"),
+    (_transfer(5, ALPHA, signer=HOTKEY), "configured payer did not sign"),
     (_transfer(5, ALPHA, success=False), "did not succeed"),
     (_transfer(5, ALPHA, result={"Err": "NotEnoughStake"}), "did not run once and succeed"),
     (_transfer(5, ALPHA, destination=STRANGER), "not the collector's stake to the burn account"),
@@ -275,8 +280,11 @@ def test_a_restart_settles_a_burn_that_landed_and_never_signs_a_second(tmp_path,
     config = _config(tmp_path)
     chain = FakeChain(lands=False)
     hint = chain.credit(990, 7 * ALPHA, _hash(1))
+    era = chain.head - 8
     report = _run(journal, chain, config, [hint])
     assert report["signed"] is not None and report["waiting"] is not None and journal.nonce() == 0
+    assert chain.fee_eras == [(era, config.era_period)]
+    assert chain.signed[0]["era_block"] == journal.credit(_hash(1))["era_block"] == era
     # It landed while the burner was down.
     chain.include(chain.pending.pop())
     after = _run(journal, chain, config, [hint])
@@ -485,15 +493,15 @@ def test_published_receipts_name_the_burn_transfers_that_landed():
         f"{base}/reliquary/public/payouts/transfers/a.json": {
             "batches": [
                 {"kind": "burn-transfer", "state": "finalized", "extrinsic_hash": _hash(1).upper().replace("0X", "0x"),
-                 "block_number": 990, "batch_id": "b1"},
+                 "block_number": 990, "batch_id": "b1", "burn_rao": ALPHA},
                 {"kind": "transfers", "state": "finalized", "extrinsic_hash": _hash(2), "block_number": 991},
                 {"kind": "burn-transfer", "state": "announced", "extrinsic_hash": _hash(3), "block_number": 992},
                 {"kind": "burn-transfer", "state": "finalized", "extrinsic_hash": "0xbad", "block_number": 993},
             ],
             "recovered": [{"kind": "burn-transfer", "state": "mismatch", "extrinsic_hash": _hash(4),
-                           "block_number": 980, "batch_id": "b0"},
+                           "block_number": 980, "batch_id": "b0", "burn_rao": 5 * ALPHA},
                           {"kind": "burn-transfer", "state": "finalized", "extrinsic_hash": _hash(1),
-                           "block_number": 990}]},
+                           "block_number": 990, "burn_rao": ALPHA}]},
     }
     read = []
 
@@ -502,11 +510,25 @@ def test_published_receipts_name_the_burn_transfers_that_landed():
         return pages[url]
 
     found = pb.published_credits(base, days=21, now=now, fetch=fetch)
-    assert found == [{"block": 980, "extrinsic_hash": _hash(4), "batch_id": "b0"},
-                     {"block": 990, "extrinsic_hash": _hash(1), "batch_id": "b1"}]
+    assert found == [{"block": 980, "extrinsic_hash": _hash(4), "batch_id": "b0", "amount_rao": 5 * ALPHA,
+                      "mismatch": True},
+                     {"block": 990, "extrinsic_hash": _hash(1), "batch_id": "b1", "amount_rao": ALPHA}]
     assert read == [f"{base}/reliquary/public/payouts/index.json", f"{base}/reliquary/public/payouts/transfers/a.json"]
     # The base may name the receipts' folder itself.
     assert pb.published_credits(f"{base}/reliquary/public/payouts", days=21, now=now, fetch=fetch) == found
+
+
+@pytest.mark.parametrize("difference", [1, 2])
+def test_the_burner_stops_if_the_finalized_credit_differs_from_the_receipt(tmp_path, journal, difference):
+    chain = FakeChain()
+    hint = chain.credit(990, 10 * ALPHA + difference, _hash(1))
+    hint["amount_rao"] = 10 * ALPHA
+    if difference == 1:
+        assert _run(journal, chain, _config(tmp_path), [hint])["settled"][0]["state"] == pb.BURNED
+    else:
+        with pytest.raises(pb.BurnerStopped, match="the chain credited"):
+            _run(journal, chain, _config(tmp_path), [hint])
+        assert journal.credit(_hash(1))["state"] == pb.REFUSED and not chain.signed
 
 
 def test_a_person_names_a_credit_as_block_and_extrinsic():

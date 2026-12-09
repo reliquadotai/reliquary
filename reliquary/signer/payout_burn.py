@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Mapping, Protocol, Sequence
 
 from reliquary import payout_burn_account
+from reliquary.payout_era import birth_block
 
 logger = logging.getLogger(__name__)
 
@@ -100,14 +101,15 @@ class BurnConfig:
     network: str
     key_file: str
     state_dir: str
+    payer: str
     receipts_url: str | None = None
     receipt_days: int = RECEIPT_DAYS
     residue_rao: int = RESIDUE_RAO
     era_period: int = ERA_PERIOD
 
     def __post_init__(self) -> None:
-        if len({self.collector_coldkey, self.collector_hotkey, self.account}) != 3:
-            raise RuntimeError("the burn account is an account of its own, not the collector's coldkey or hotkey")
+        if len({self.collector_coldkey, self.collector_hotkey, self.account, self.payer}) != 4:
+            raise RuntimeError("the burn account is an account of its own, distinct from the collector and payer")
 
 
 def burn_config_from_env(env: Mapping[str, str]) -> BurnConfig | None:
@@ -155,6 +157,7 @@ def burn_config_from_env(env: Mapping[str, str]) -> BurnConfig | None:
         raise RuntimeError(f"{_PREFIX}KEY_FILE is required when no credential directory is given")
     return BurnConfig(netuid=int(netuid), collector_coldkey=address("COLLECTOR_COLDKEY"),
                       collector_hotkey=address("COLLECTOR_HOTKEY"), account=account, network=required("NETWORK"),
+                      payer=address("PAYER"),
                       key_file=key_file, state_dir=raw("STATE_DIR", "/var/lib/reliquary-payout-burner"),
                       receipts_url=receipts, receipt_days=int(days))
 
@@ -357,6 +360,8 @@ def read_credit(found: Mapping | None, config: BurnConfig) -> tuple[int | None, 
     if found.get("call") != "Proxy.proxy_announced" or found.get("real") != config.collector_coldkey:
         return None, (f"it is {found.get('call')} for {found.get('real')}, not Proxy.proxy_announced for the "
                       "collector's coldkey")
+    if found.get("signer") != config.payer:
+        return None, "the configured payer did not sign this execution"
     if found.get("success") is not True:
         return None, "it did not succeed"
     events = list(found.get("events") or [])
@@ -423,7 +428,7 @@ def _public(base_url: str, key: str) -> str:
 
 def published_credits(base_url: str, *, days: int, now: float, fetch=fetch_json) -> list[dict]:
     """The burn transfers the published receipts of the last ``days`` days show landed: ``{"block",
-    "extrinsic_hash", "batch_id"}`` each, each once. A hint only: every one is read on the chain."""
+    "extrinsic_hash", "batch_id", "amount_rao"}`` each, each once. Every credit is checked on the chain."""
     index = fetch(_public(base_url, f"{RECEIPTS_PREFIX}index.json"))
     since = time.strftime("%Y-%m-%d", time.gmtime(now - days * 86_400))
     found: dict[str, dict] = {}
@@ -441,8 +446,13 @@ def published_credits(base_url: str, *, days: int, now: float, fetch=fetch_json)
                     continue
                 digest, block = str(batch.get("extrinsic_hash") or "").lower(), batch.get("block_number")
                 if _HASH.fullmatch(digest) and type(block) is int and block > 0:
-                    entry = found.setdefault(digest, {"block": block, "extrinsic_hash": digest, "batch_id": None})
+                    amount = batch.get("burn_rao")
+                    entry = found.setdefault(digest, {"block": block, "extrinsic_hash": digest, "batch_id": None,
+                                                      "amount_rao": amount})
                     entry["batch_id"] = entry["batch_id"] or str(batch.get("batch_id") or "") or None
+                    if batch.get("state") == "mismatch" or type(amount) is not int or amount <= 0 \
+                            or (block, amount) != (entry["block"], entry["amount_rao"]):
+                        entry["mismatch"] = True
     return sorted(found.values(), key=lambda c: (c["block"], c["extrinsic_hash"]))
 
 
@@ -481,7 +491,10 @@ async def _settle(journal: BurnJournal, chain: BurnChain, config: BurnConfig, ro
     spent = int((await chain.account(config.account, head))["nonce"])
     nonce, era_block = int(row["nonce"]), int(row["era_block"])
     last = era_block + int(row["era_period"])
-    if spent <= nonce:
+    if spent < nonce:
+        raise BurnerStopped(f"the burn account's nonce is {spent} at finalized block {head}, below the "
+                            f"signed burn's nonce {nonce}")
+    if spent == nonce:
         if head > last:
             journal.expire(row["transfer_hash"], detail=f"burn {row['burn_hash']} unused at finalized block {head}, "
                                                         f"past its era ({last}): signed again")
@@ -534,7 +547,13 @@ async def run_once(journal: BurnJournal, chain: BurnChain, config: BurnConfig, *
         digest, block = str(hint["extrinsic_hash"]).lower(), int(hint["block"])
         if journal.credit(digest) is not None or block > head:
             continue
-        credit, why = read_credit(await chain.extrinsic_at(block, digest), config)
+        if hint.get("mismatch"):
+            credit, why = None, "its published receipt reports a transfer mismatch"
+        else:
+            credit, why = read_credit(await chain.extrinsic_at(block, digest), config)
+            expected_credit = hint.get("amount_rao")
+            if credit is not None and expected_credit is not None and abs(credit - expected_credit) > 1:
+                credit, why = None, f"the chain credited {credit} rao for a published move of {expected_credit} rao"
         journal.add(digest, block, batch_id=hint.get("batch_id"), credit_rao=credit,
                     state=FOUND if credit is not None else REFUSED,
                     detail=why if credit is not None else f"not a credit to burn: {why}")
@@ -555,15 +574,17 @@ async def run_once(journal: BurnJournal, chain: BurnChain, config: BurnConfig, *
                             f"{owed} rao not burned yet: outside {owed - len(pending)} to {owed + config.residue_rao}")
     row = pending[0]
     amount = min(int(row["credit_rao"]), position)
-    fee = await chain.burn_fee_rao(amount, nonce=expected, era_block=head, era_period=config.era_period)
+    era_block = birth_block(head, config.era_period)
+    fee = await chain.burn_fee_rao(amount, nonce=expected, era_block=era_block, era_period=config.era_period)
     needed = 2 * int(fee) + EXISTENTIAL_DEPOSIT_RAO
     report["fee_rao"], report["free_rao"] = int(fee), int(account["free_rao"])
     if int(account["free_rao"]) < needed:
         raise BurnerStopped(f"the burn account holds {account['free_rao']} rao of free TAO at block {head}, under the "
                             f"{needed} a burn needs (its fee, {fee} rao, twice, and the existential deposit): nothing "
                             "is signed until it is funded")
-    burn_hash, extrinsic = await chain.sign_burn(amount, nonce=expected, era_block=head, era_period=config.era_period)
-    journal.mark_signed(row["transfer_hash"], burn_hash=str(burn_hash).lower(), nonce=expected, era_block=head,
+    burn_hash, extrinsic = await chain.sign_burn(amount, nonce=expected, era_block=era_block,
+                                                era_period=config.era_period)
+    journal.mark_signed(row["transfer_hash"], burn_hash=str(burn_hash).lower(), nonce=expected, era_block=era_block,
                         era_period=config.era_period, burn_rao=amount)
     report["signed"] = {"transfer_hash": row["transfer_hash"], "burn_hash": str(burn_hash).lower(),
                         "burn_rao": amount, "nonce": expected}
@@ -688,7 +709,7 @@ class SubtensorBurnChain:
             names = {e["event"] for e in events if e["module"] == "System"}
             success = None if ("ExtrinsicSuccess" in names) == ("ExtrinsicFailed" in names) \
                 else "ExtrinsicSuccess" in names
-            return {"block": int(block), "index": index,
+            return {"block": int(block), "index": index, "signer": _address(value.get("address")),
                     "call": f"{call.get('call_module')}.{call.get('call_function')}", "real": real if isinstance(real, str) else None, "success": success, "events": events}
         return None
 
