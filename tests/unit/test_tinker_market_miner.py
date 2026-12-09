@@ -1,0 +1,112 @@
+import hashlib
+import io
+import json
+import tarfile
+import time
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from reliquary.environment.forced_sampling import gumbel_key, u_at
+from reliquary.miner.vllm_generation import FORCED_SEED_KEY
+from reliquary.tinker_market.jobs import JobBoard
+from reliquary.tinker_market.miner import AdapterCache, TinkerMiner, draw_extra_args, draw_keys
+from reliquary.tinker_market.routes import build_router
+
+NONCE = "ef" * 16
+
+
+def _adapter_tar(extra: bytes = b"") -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, data in (("adapter_config.json", json.dumps({"r": 32}).encode()),
+                           ("adapter_model.safetensors", b"weights" + extra)):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+class FakeGenerator:
+    def __init__(self):
+        self.calls = []
+
+    def generate_batch(self, groups, *, eos_ids, lora_requests=None, logprobs_out=None):
+        self.calls.append((groups, lora_requests))
+        answer = []
+        for _prompt, extra, max_new in groups:
+            answer.append([[10 + i, 2] if i % 2 == 0 else [11] * max_new for i in range(len(extra))])
+            logprobs_out.append([[-0.5] * len(seq) for seq in answer[-1]])
+        return answer
+
+
+class FakeLora:
+    def __init__(self, name, lora_id, path):
+        self.name, self.lora_id, self.path = name, lora_id, path
+
+
+def test_the_draw_is_the_lease_draw_keyed_by_the_job_nonce():
+    extra = draw_extra_args(NONCE, 3, 0.7)[FORCED_SEED_KEY]
+    assert (extra["randomness"], extra["prompt_idx"], extra["checkpoint_hash"], extra["rollout_index"]) == \
+        (NONCE, 0, "k0", 3)
+    assert extra["draw"] == "gumbel_max" and extra["warp"]["t"] == 0.7
+    assert draw_keys(NONCE, 3, 4) == [gumbel_key(u_at(NONCE, 0, "k0", 3, t)) for t in range(4)]
+
+
+def test_adapter_cache_checks_the_hash_and_evicts(tmp_path):
+    blobs = {f"u{i}": _adapter_tar(bytes([i])) for i in range(3)}
+    fetched = []
+    cache = AdapterCache(tmp_path, max_adapters=2, fetch=lambda url: fetched.append(url) or blobs[url])
+    shas = [hashlib.sha256(blobs[f"u{i}"]).hexdigest() for i in range(3)]
+    path = cache.get(shas[0], "u0")
+    assert (path / "adapter_config.json").exists()
+    cache.get(shas[0], "u0")
+    assert fetched == ["u0"], "a held adapter is not fetched again"
+    cache.get(shas[1], "u1")
+    cache.get(shas[2], "u2")
+    assert cache.held() == shas[1:] and not path.exists()
+    with pytest.raises(ValueError, match="hash"):
+        cache.get("0" * 64, "u0")
+
+
+def test_a_miner_serves_two_customers_in_one_batch(tmp_path):
+    board = JobBoard(vocab_size=1000, lease_s=60)
+    app = FastAPI()
+    app.include_router(build_router(board, gateway_token="t", validator_hotkey="5V", verify=False))
+    client = TestClient(app)
+    blobs = {"ua": _adapter_tar(b"a"), "ub": _adapter_tar(b"b")}
+    sha = {k: hashlib.sha256(v).hexdigest() for k, v in blobs.items()}
+    for job_id, url, n in (("ja", "ua", 2), ("jb", "ub", 1)):
+        client.post("/tinker/jobs", headers={"Authorization": "Bearer t"}, json={
+            "job_id": job_id, "prompt_tokens": [1, 2], "num_samples": n, "max_tokens": 3, "temperature": 1.0,
+            "adapter": {"sha256": sha[url], "url": url}, "nonce": NONCE})
+    generator = FakeGenerator()
+    miner = TinkerMiner(market_url="http://market", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=generator, cache=AdapterCache(tmp_path, fetch=blobs.__getitem__), eos_ids=[2],
+                        post=lambda url, body: client.post(url.removeprefix("http://market"), json=body).json(),
+                        wait_s=0, lora_request_class=FakeLora, now=time.time)
+    assert miner.run_once() == 2
+    [(groups, loras)] = generator.calls
+    assert [lora.name for lora in loras] == [sha["ua"][:16], sha["ub"][:16]], "both adapters in ONE engine call"
+    assert [len(extra) for _, extra, _ in groups] == [2, 1]
+    a = client.get("/tinker/jobs/ja/result", headers={"Authorization": "Bearer t"}).json()
+    assert a["state"] == "done" and [s["stop_reason"] for s in a["sequences"]] == ["stop", "length"]
+    assert a["sequences"][0] == {"tokens": [10, 2], "logprobs": [-0.5, -0.5], "stop_reason": "stop"}
+
+
+def test_a_job_with_a_broken_adapter_is_left_to_expire(tmp_path):
+    board = JobBoard(vocab_size=1000, lease_s=60)
+    app = FastAPI()
+    app.include_router(build_router(board, gateway_token="t", validator_hotkey="5V", verify=False))
+    client = TestClient(app)
+    client.post("/tinker/jobs", headers={"Authorization": "Bearer t"}, json={
+        "job_id": "j", "prompt_tokens": [1], "num_samples": 1, "max_tokens": 2,
+        "adapter": {"sha256": "1" * 64, "url": "bad"}, "nonce": NONCE})
+    generator = FakeGenerator()
+    miner = TinkerMiner(market_url="http://m", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=generator, cache=AdapterCache(tmp_path, fetch=lambda url: b"junk"), eos_ids=[2],
+                        post=lambda url, body: client.post(url.removeprefix("http://m"), json=body).json(),
+                        wait_s=0, lora_request_class=FakeLora)
+    assert miner.run_once() == 0 and generator.calls == []
+    assert board.stats()["leased"] == 1
