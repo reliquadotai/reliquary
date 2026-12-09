@@ -371,7 +371,7 @@ BURN_COUNTED = (*BURN_IN_FLIGHT, BATCH_FINALIZED, BATCH_MISMATCH)
 # for, and no other is planned while it stands (one in transit at a time). Any account may execute an
 # announcement once its delay has passed, so an announced one counts until it is settled, not until a pass
 # executes it.
-BURN_TRANSFER_OPEN = (*NOT_FINAL, BATCH_FOREIGN, BATCH_UNKNOWN, BATCH_SUSPENDED)
+BURN_TRANSFER_OPEN = (*NOT_FINAL, *NEEDS_PERSON, BATCH_SUSPENDED)
 # What may stay on the burn account, on the collector's hotkey, once its transfers are burned: a position is
 # stored as pool shares, and reading it back may truncate a rao per credit (subtensor move_stake.rs, spec 498).
 # The burner burns a transfer's credit, never the account's whole balance; past this residue a pass plans no
@@ -962,7 +962,8 @@ class Journal:
         burning = ",".join("?" * len(BURN_IN_FLIGHT))
         burns = int(self.db.execute(f"SELECT COALESCE(SUM(burn_rao), 0) FROM payout_batches WHERE kind=? "
                                     f"AND state IN ({burning})", (KIND_BURN, *BURN_IN_FLIGHT)).fetchone()[0])
-        return transfers + burns + sum(int(b["burn_rao"]) for b in self.open_burn_transfers())
+        return transfers + burns + sum(int(b["burn_rao"]) for b in self.open_burn_transfers()
+                                       if not burn_needs_review(b))
 
     # -- transfers of the surplus to the burn account
 
@@ -2838,14 +2839,24 @@ def journal_mismatch(journal: Journal, config: PayoutConfig) -> str | None:
     return None
 
 
+def burn_needs_review(batch: Mapping) -> bool:
+    """A burn transfer that needs review but has no ambiguous payer extrinsic."""
+    if batch.get("kind") != KIND_BURN_TRANSFER:
+        return False
+    landed = batch.get("block_number") is not None
+    return ((batch["state"] == BATCH_UNKNOWN and
+             (batch.get("gone_block") is not None or (landed and batch.get("stage") == STAGE_WITHDRAW)))
+            or (batch["state"] == BATCH_MISMATCH and landed))
+
+
 async def check_journal(journal: Journal, chain: PayoutChain, config: PayoutConfig, receipt: dict, *,
-                        pending: int, unreadable: int) -> tuple[int, int | None]:
+                        pending: int, unreadable: int, separate_burn: bool = False) -> tuple[int, int | None]:
     """What stops every send: a batch waiting on a person, one the chain could
     not tell, a journal never initialised or kept for another collector or
     signing account, and a signing account's nonce that is not the one the
     journal expects. Returns (the finalized head, the nonce the journal
     expects)."""
-    waiting = journal.needs_person()
+    waiting = [batch for batch in journal.needs_person() if not (separate_burn and burn_needs_review(batch))]
     if waiting:
         _stop(receipt, f"batch(es) {', '.join(b['batch_id'] + ' (' + b['state'] + ')' for b in waiting)} wait on "
                        "a person: nothing is sent until each is settled by hand (reliquary ledger settle), with what "
@@ -3093,7 +3104,7 @@ async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: Payou
     are reserved, from the stake less everything in flight (those payments included), what the collector-rail
     tasks keep, and the reserve; then bounded by the owner's figure (``burn.max_rao``) and by what the payer's
     signing service has left under its ceilings (``room``: an awaitable that reads it, None when it cannot be
-    asked) less what the next pass is expected to announce (``next_pass_due_rao``, due by ``next_due_by``). The
+    asked) less known payments due by ``next_due_by`` and the provision for work that may still settle. The
     move's announcement counts in the service's day for a day of blocks: if its execution has not passed its
     delay when the next pass announces, the next pass's payments still fit beside it. A dry run plans it on a
     copy of its journal in which its planned payments are reserved."""
@@ -3148,11 +3159,12 @@ async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: Payou
     plan["signer_room_rao"] = left
     valued = obligations if burn.obligations is None else burn.obligations
     plan["next_pass_due_rao"] = due_next = next_pass_due_rao(valued, journal, rails, by=next_due_by)
+    plan["next_pass_provision_rao"] = provision = facts["unsettled_rao"] + facts["ahead_rao"]
     if room is not None and left is None:
         return hold("the payer's signing service has read no head since it started: what its ceilings leave is "
                     "not known, nor whether the next pass's payments would still fit under them beside this move")
     wanted = min(facts["surplus_rao"], burn.max_rao)
-    amount = wanted if left is None else min(wanted, max(0, int(left) - due_next))
+    amount = wanted if left is None else min(wanted, max(0, int(left) - due_next - provision))
     if amount < floor_rao:
         return hold(f"{amount} rao is less than the {floor_rao} rao a transfer must be worth")
     plan["planned_rao"] = amount
@@ -3165,8 +3177,8 @@ async def burn_transfer_check(journal: Journal, chain: PayoutChain, config: Payo
                               batch: Mapping, *, obligations: Sequence[Obligation], rails: Mapping[str, int],
                               now: float, head: int) -> tuple[str | None, str | None]:
     """Whether an announced burn transfer may be executed at ``head``: ``(None, None)``, it may;
-    ``("defer", why)``, not by this pass, its announcement standing; ``("withdraw", why)``, its announcement is
-    to be removed and it moves nothing.
+    ``("defer", why)``, the surplus could not be established; ``("withdraw", why)``, the transfer was refused.
+    The pass removes a mature announcement in either case.
 
     It was announced out of a surplus computed when it was reserved, over a bound that holds every period up to
     some days ahead, and its amount has been counted in flight since: no payment was funded from it. It is
@@ -3341,7 +3353,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     else:
         _stop(receipt, mismatch)
         pending = unreadable = 0
-    head, expected = await check_journal(journal, chain, config, receipt, pending=pending, unreadable=unreadable)
+    head, expected = await check_journal(journal, chain, config, receipt, pending=pending, unreadable=unreadable,
+                                         separate_burn=True)
     # A journal that does not know its batches or its nonce sends nothing, a removal included. Any later stop
     # holds executions and announcements only.
     blind = receipt["stopped"] is not None
@@ -3361,6 +3374,9 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         # proxy, and any account may execute it once it is past the delay of the proxy the payer then holds.
         # So every one the payer holds on the collector's coldkey must be a batch this journal holds as open.
         known = journal.open_calls()
+        for batch in journal.needs_person():
+            if burn_needs_review(batch):
+                known.pop(str(batch.get("call_hash")).lower(), None)
         strays = [dict(a) for a in on_chain
                   if str(a.get("real")) == config.collector_coldkey and str(a.get("call_hash")).lower() not in known]
         receipt["stray_announcements"] = strays
@@ -3380,7 +3396,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                 entry, why = await settle_gone(journal, chain, config, batch, head, why, execute=execute)
                 if entry is not None:
                     receipt["recovered"].append(entry)
-                if entry is None or entry["state"] in NEEDS_PERSON:
+                if (entry is None or entry["state"] in NEEDS_PERSON) and not burn_needs_review(
+                        journal.batch(batch["batch_id"])):
                     _stop(receipt, f"batch {batch['batch_id']}: {why}")
             key = announcement_key(batch)
             published = None if published_announcements is None else key in published_announcements
@@ -3657,7 +3674,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
         if entry["state"] in SPENT_RESOLUTIONS:
             expected = nonce + 1
         why = None
-        if entry["state"] in NEEDS_PERSON:
+        if entry["state"] in NEEDS_PERSON and not burn_needs_review(journal.batch(batch_id)):
             why = entry["detail"]
         elif entry["state"] == BATCH_BLOCKED:
             why = (f"batch {batch_id}: {entry['detail']}. Its obligations are due again; nothing more is sent "
@@ -3682,6 +3699,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             earlier=judged["elapsed"], call_hash=batch["call_hash"], announced_block=batch["announced_block"],
             amount_rao=int(batch["burn_rao"]), head=tip)
 
+    def withdraw_burn(batch: Mapping, item: dict, why: str) -> None:
+        journal.withdraw(batch["batch_id"], reason=why)
+        item.update({"status": ANNOUNCEMENT_WITHDRAW, "detail": why})
+
     # Miner executions and announcements both take priority over the burn. Each group preserves journal order.
     unlisted: list[dict] = []
     miner_items, burn_items = [], []
@@ -3696,15 +3717,19 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
             moving = batch.get("kind") == KIND_BURN_TRANSFER
             due = batch.get("not_before") is None or now >= float(batch["not_before"])
             if moving and item["status"] in (ANNOUNCEMENT_WAITING, ANNOUNCEMENT_READY):
+                matures = item["announcement"]["executable_from_block"]
                 if burn is None:
                     verdict, why = "rejected", "this pass reads no burn rule: it withdraws the burn transfer"
+                    mature = False
                 else:
-                    verdict, why = move_verdict(batch, await chain.finalized_block())
+                    tip = await chain.finalized_block()
+                    verdict, why = move_verdict(batch, tip)
+                    mature = matures is not None and tip >= matures
                     item["burn_watch"] = verdict
                 item["burn_check"] = why
-                if verdict == "rejected":
-                    journal.withdraw(batch["batch_id"], reason=why)
-                    item.update({"status": ANNOUNCEMENT_WITHDRAW, "detail": why})
+                if verdict == "rejected" or (verdict != "approved" and mature):
+                    item["hold_burn_announcement"] = True
+                    withdraw_burn(batch, item, why)
                 elif verdict != "approved":
                     item["detail"] = f"not executed this pass: {why}"
                     continue
@@ -3731,7 +3756,8 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                     item["detail"] = why
                     if entry is not None:
                         receipt["recovered"].append(entry)
-                    if entry is None or entry["state"] in NEEDS_PERSON:
+                    if (entry is None or entry["state"] in NEEDS_PERSON) and not burn_needs_review(
+                            journal.batch(batch["batch_id"])):
                         receipt["stopped"] = f"batch {batch['batch_id']}: {why}"
                         break
             if item["status"] not in (ANNOUNCEMENT_READY, ANNOUNCEMENT_WITHDRAW):
@@ -3756,12 +3782,10 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                                                         rails=rails, now=now, head=tip)
                 if why is not None:
                     item["burn_check"] = why
-                if action == "defer":
-                    item["detail"] = f"not executed this pass: {why}"
-                    continue
-                if action == "withdraw":
-                    journal.withdraw(batch["batch_id"], reason=why)
-                    item.update({"status": ANNOUNCEMENT_WITHDRAW, "detail": f"its announcement is to be removed: {why}"})
+                if action in ("defer", "withdraw"):
+                    if action == "defer":
+                        item["hold_burn_announcement"] = True
+                    withdraw_burn(batch, item, why)
                     withdraw = True
             if not withdraw:
                 # Nothing the journal and the head's storage show says whether the collector paid this batch's
@@ -3790,13 +3814,13 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                     tip, nonce = where
             if moving and not withdraw:
                 why = await burn_rails_refusal(burn)
+                if why is None:
+                    verdict, reason = move_verdict(batch, tip)
+                    why = reason if verdict != "approved" else None
                 if why is not None:
-                    item["detail"] = f"not executed this pass: {why}"
-                    continue
-                verdict, why = move_verdict(batch, tip)
-                if verdict != "approved":
-                    item["detail"] = f"not executed this pass: {why}"
-                    continue
+                    item["hold_burn_announcement"] = True
+                    withdraw_burn(batch, item, why)
+                    withdraw = True
             try:
                 if withdraw:
                     signed = await signer.sign_withdrawal(batch["call_hash"], nonce=nonce,
@@ -3949,7 +3973,7 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
     # tasks keep and the reserve. One transfer, alone in its batch, announced like a payment, and executed by a
     # later pass only while that surplus is still there.
     if burn is not None and receipt["stopped"] is None and not any(
-            item.get("burn_watch") == "rejected" for item in burn_items):
+            item.get("hold_burn_announcement") for item in burn_items):
         receipt["burn"] = await plan_burn_transfer(journal, chain, config, burn, obligations=obligations, rails=rails,
                                                    now=now, head=await chain.finalized_block(),
                                                    floor_rao=floor["alpha_rao"], next_due_by=next_due_by,

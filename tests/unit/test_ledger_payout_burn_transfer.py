@@ -328,6 +328,27 @@ def test_the_move_leaves_the_next_passs_payments_room_in_the_signing_services_da
     assert signer.day == [burn["planned_rao"], next_due] and sum(signer.day) <= 10 * ALPHA
 
 
+def test_work_that_settles_between_passes_has_room_under_the_signers_day_cap(payer_journal):
+    today = _ledger({PAID: {"5A": 0.01}})
+    tomorrow = _ledger({PAID: {"5B": 0.02}}, work=WORK + 20)
+    paid, future_due = sum(o.amount_rao for o in today), sum(o.amount_rao for o in tomorrow)
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    signer = DaySigner(10 * ALPHA, chain=chain, blocks=300)
+    first = _burn_pass(today, payer_journal, chain, signer=signer, burn=_rule(
+        weekday=None, unsettled={PAID: future_due // 2},
+        bounds={PAID: sp.RailBound(WORK, WORK, future_due - future_due // 2)}))
+    assert first["burn"]["next_pass_due_rao"] == 0
+    assert first["burn"]["next_pass_provision_rao"] == future_due
+    assert first["burn"]["planned_rao"] == 10 * ALPHA - paid - future_due
+    signer.day.pop(0)
+    chain.head = chain.announcements[0]["height"] + DAY_BLOCKS
+    second = _burn_pass(today + tomorrow, payer_journal, chain, signer=signer, now=NOW + 86_400,
+                        day=PASS_DAY + timedelta(days=1))
+    assert second["stopped"] is None
+    assert [b["state"] for b in second["batches"]] == [po.BATCH_FINALIZED, po.BATCH_ANNOUNCED]
+    assert signer.day == [first["burn"]["planned_rao"], future_due]
+
+
 def test_a_move_another_account_executes_is_settled_from_the_chain_and_counts_as_moved(payer_journal):
     obligations = _ledger({PAID: {"5A": 0.01}})
     chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
@@ -349,6 +370,35 @@ def test_a_move_another_account_executes_is_settled_from_the_chain_and_counts_as
     assert payer_journal.open_burn_transfers() == [] and payer_journal.in_flight_rao() == 0
     # It closed this week's move: the next one waits for Monday.
     assert "closed this cycle's move (monday)" in receipt["burn"]["held"]
+
+
+@pytest.mark.parametrize("extra_nonce", [False, True])
+def test_a_finalized_burn_withdrawal_race_holds_only_burns_while_the_payer_nonce_agrees(
+        payer_journal, monkeypatch, extra_nonce):
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    _burn_pass([], payer_journal, chain)
+    move = _burn_batch(payer_journal)
+    chain.head += DAY_BLOCKS
+    submit = chain.submit
+
+    async def race(signed):
+        if signed.payload.kind == "withdraw":
+            chain.by_another(move)
+        await submit(signed)
+
+    monkeypatch.setattr(chain, "submit", race)
+    _burn_pass([], payer_journal, chain, now=NOW + 86_400, watch=_watching(
+        _config(payer=PAYER, payer_delay=DAY_BLOCKS), now=NOW + 86_400, block=chain.head))
+    assert _burn_batch(payer_journal)["state"] == po.BATCH_UNKNOWN and chain.burn_stake == 10 * ALPHA
+    chain.nonce += int(extra_nonce)
+    receipt = _burn_pass(_ledger({PAID: {"5A": 0.01}}), payer_journal, chain, now=NOW + 86_400)
+    if extra_nonce:
+        assert "nonce" in receipt["stopped"] and not receipt["batches"]
+    else:
+        assert receipt["stopped"] is None
+        assert [(b["kind"], b["state"]) for b in receipt["batches"]] == [(po.KIND_TRANSFERS, po.BATCH_ANNOUNCED)]
+        assert move["batch_id"] in receipt["burn"]["held"] and receipt["burn"]["planned_rao"] == 0
+    assert len(payer_journal.burn_transfers()) == 1
 
 
 def test_a_move_short_of_its_surplus_when_due_is_withdrawn_never_executed(payer_journal):
@@ -404,7 +454,7 @@ def test_a_pass_with_no_burn_rule_withdraws_a_standing_move(payer_journal):
     assert receipt["burn"] is None and len(payer_journal.burn_transfers()) == 1
 
 
-def test_a_move_is_not_executed_while_what_the_collector_owes_cannot_be_known(payer_journal):
+def test_a_mature_move_is_withdrawn_when_what_the_collector_owes_cannot_be_known(payer_journal):
     obligations = _ledger({PAID: {"5A": 0.01}})
     chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
     _burn_pass(obligations, payer_journal, chain)
@@ -412,26 +462,30 @@ def test_a_move_is_not_executed_while_what_the_collector_owes_cannot_be_known(pa
     receipt = _burn_pass(obligations, payer_journal, chain, now=NOW + 86_400,
                          burn=_rule(cannot_know=("the task registry is not in the bucket",)))
     (item,) = [a for a in receipt["announced"] if a["batch_id"] == _burn_batch(payer_journal)["batch_id"]]
-    assert item["detail"].startswith("not executed this pass") and "registry" in item["burn_check"]
-    # Neither executed nor withdrawn: it stands, still counted in flight.
-    assert _burn_batch(payer_journal)["state"] == po.BATCH_ANNOUNCED and chain.burn_stake == 0
-    assert payer_journal.in_flight_rao() == 10 * ALPHA
+    assert item["status"] == "withdraw" and "registry" in item["burn_check"]
+    assert _burn_batch(payer_journal)["state"] == po.BATCH_WITHDRAWN and chain.burn_stake == 0
+    assert payer_journal.in_flight_rao() == 0
 
 
 @pytest.mark.parametrize("alter", [None, "hash", "block", "amount_rao"])
-def test_a_missing_or_wrong_watch_proof_defers_only_the_burn(payer_journal, alter):
+@pytest.mark.parametrize("mature", [False, True])
+def test_a_missing_or_wrong_watch_proof_withdraws_only_a_mature_burn(payer_journal, alter, mature):
     chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
     _burn_pass([], payer_journal, chain)
     row = _burn_batch(payer_journal)
-    chain.head += DAY_BLOCKS
+    chain.head += DAY_BLOCKS if mature else DAY_BLOCKS - 10
     now = NOW + 86_400
     proof = None if alter is None else {"hash": row["call_hash"], "block": row["announced_block"],
                                        "amount_rao": row["burn_rao"], "verdict": "approved", alter: 0}
     watch = _watching(_config(payer=PAYER, payer_delay=DAY_BLOCKS), now=now, block=chain.head, burn=proof)
     receipt = _burn_pass(_ledger({PAID: {"5A": 0.01}}), payer_journal, chain, now=now, watch=watch)
     assert receipt["stopped"] is None
-    assert [(b["kind"], b["state"]) for b in receipt["batches"]] == [(po.KIND_TRANSFERS, po.BATCH_ANNOUNCED)]
-    assert _burn_batch(payer_journal)["state"] == po.BATCH_ANNOUNCED and chain.burn_stake == 0
+    expected = [(po.KIND_TRANSFERS, po.BATCH_ANNOUNCED)]
+    if mature:
+        expected.append((po.KIND_BURN_TRANSFER, po.BATCH_WITHDRAWN))
+    assert [(b["kind"], b["state"]) for b in receipt["batches"]] == expected
+    assert _burn_batch(payer_journal)["state"] == expected[-1][1] and chain.burn_stake == 0
+    assert len(payer_journal.burn_transfers()) == 1
 
 
 def test_watch_recomputes_surplus_and_refuses_a_move_that_omitted_a_new_order(payer_journal, monkeypatch):
@@ -475,6 +529,57 @@ def test_watch_recomputes_surplus_and_refuses_a_move_that_omitted_a_new_order(pa
                          burn=_rule(max_rao=100 * ALPHA, weekday=None))
     assert receipt["stopped"] is None
     assert _sent(chain) == [("announce", 0), ("announce", 1), ("withdraw", 2)]
+    assert _burn_batch(payer_journal)["state"] == po.BATCH_WITHDRAWN and chain.burn_stake == 0
+
+
+def test_watch_rejects_a_move_based_on_a_faulty_release_rule(payer_journal, monkeypatch):
+    from types import SimpleNamespace
+
+    from reliquary import constants
+    from reliquary.ledger import plan_check as pc, sources, watch as w
+    from reliquary.validator import corpus_periods as cp
+
+    monkeypatch.setattr(constants, "PAYOUT_BURN_COLDKEY", BURN)
+    monkeypatch.setattr(sp, "proven_drains", lambda *_args, **_kwargs: {PAID})
+    chain = BurnChain(stake_rao=100 * ALPHA, owners=OWNERS)
+    rails = {PAID: cp.period_of(NOW)}
+    view = sources.RegistryView({PAID: [ob.Ceiling(miner_alpha_per_period=100.0)]}, {}, [], [PAID],
+                                collector_from=rails, ended_tasks=(PAID,), period_ceilings={PAID: 0.1})
+    jobs = {PAID: (True, "drained", 1)}  # The validator reports a settled verdict, but no archive accounts for it.
+    faulty = sp.proven_drains([], {}, jobs, now=NOW)
+    unsettled, bounds, _, _ = sp.reserve_terms(rails, view, [], settled=[], closings={}, jobs=jobs, drained=faulty,
+                                                now=NOW)
+    first = _burn_pass([], payer_journal, chain, collector=rails, burn=_rule(
+        max_rao=100 * ALPHA, weekday=None, unsettled=unsettled, bounds=bounds))
+    assert first["burn"]["planned_rao"] == 100 * ALPHA
+    chain.head += DAY_BLOCKS
+    now = NOW + 86_400
+    plan = pc.Plan({}, rails, {}, None, chain.head, now)
+
+    async def registry():
+        return view
+
+    async def compose(transfers):
+        _, digest = await FakeDelaySigner().inner_call([po.Transfer(coldkey, amount, ())
+                                                        for coldkey, amount in transfers])
+        return digest
+
+    plan.burn_surplus_rao = asyncio.run(pc.read_burn_surplus(
+        plan, SimpleNamespace(anomalies=[]), view, [], [],
+        (sources.ClosingsRead({}), jobs), chain=chain, registry=registry))
+    assert plan.burn_surplus_rao < first["burn"]["planned_rao"]
+    check = dict(head=chain.head, announcements=chain.announcements, proxies=None, receipts={"receipt": first},
+                 payer=PAYER, collector_coldkey=COLLECTOR, compose=compose, plan=plan)
+    observed = asyncio.run(w.check(**check))
+    assert observed.burn["verdict"] == "rejected" and observed.verdict() == "allowed"
+
+    plan.burn_surplus_rao = first["burn"]["planned_rao"]
+    plan.closing_alerts = ["a collector-rail closing does not account for its debt"]
+    closing_alert = asyncio.run(w.check(**check))
+    assert closing_alert.burn is None and closing_alert.verdict() == "allowed"
+
+    watch = _watching(_config(payer=PAYER, payer_delay=DAY_BLOCKS), now=now, block=chain.head, burn=observed.burn)
+    _burn_pass([], payer_journal, chain, now=now, watch=watch)
     assert _burn_batch(payer_journal)["state"] == po.BATCH_WITHDRAWN and chain.burn_stake == 0
 
 

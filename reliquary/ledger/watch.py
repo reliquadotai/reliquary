@@ -685,6 +685,8 @@ async def check(*, head: int, announcements: Sequence[Mapping], proxies: Sequenc
 
         if len(moves) != 1 or len(checked_open) != len(announcements) or watch.blocked_by or watch.unread:
             watch.alert("the burn transfer cannot be approved while the standing announcements do not reconcile", None)
+        elif plan.closing_alerts:
+            watch.alert("the burn transfer cannot be approved while a collector-rail closing does not reconcile", None)
         elif plan.burn_surplus_rao is None:
             watch.alert(f"the burn surplus could not be checked: {plan.burn_unread or 'no independent balance'}", None)
         else:
