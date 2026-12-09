@@ -17,6 +17,7 @@ import logging
 import os
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 UPKEEP_EVERY_S = 10.0
@@ -26,22 +27,41 @@ logger = logging.getLogger("reliquary.tinker_market")
 
 
 class Pay:
-    """The corpus pay path of one task: its job's record store, miners document and settler."""
+    """The corpus pay path of one task (``task.TinkerTask``): its job's record store, miners document and
+    settler, kept in line with the registry entry by ``update``."""
 
-    def __init__(self, *, task_id: str, job_id: str, cap: float, max_price: float | None, records, archives,
-                 oldest_pending, audit_params=None, clock=time.time) -> None:
-        from reliquary.corpus.audit_policy import AuditParams
+    def __init__(self, task, *, records, archives, oldest_pending, clock=time.time) -> None:
         from reliquary.validator.corpus_miner_states import MinerStates
         from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler
+
+        self.task, self.job_id, self.records, self.clock = task, task.job_id, records, clock
+        self.miner_states = MinerStates(records, task.job_id, clock=clock)
+        self.settler = CorpusPeriodSettler(task_id=task.task_id, job_id=task.job_id, cap=task.cap, records=records,
+                                           archives=archives, oldest_pending=oldest_pending, clock=clock,
+                                           max_price=task.max_price)
+        self.update(task)
+
+    def update(self, task) -> None:
+        """The entry as the registry reads now: cap, price ceiling, audit parameters, admission."""
+        from reliquary.corpus.audit_policy import AuditParams
         from reliquary.validator.corpus_validator import ban_check
 
-        self.job_id, self.records, self.clock = job_id, records, clock
-        self.params = audit_params or AuditParams()
-        self.miner_states = MinerStates(records, job_id, clock=clock)
-        self.is_banned = ban_check(self.miner_states, self.params, clock=clock)
-        self.settler = CorpusPeriodSettler(task_id=task_id, job_id=job_id, cap=cap, records=records,
-                                           archives=archives, oldest_pending=oldest_pending, clock=clock,
-                                           max_price=max_price)
+        self.task = task
+        self.params = AuditParams.from_params(task.audit_params)
+        self.is_banned = ban_check(self.miner_states, self.params, clock=self.clock)
+        self.settler.set_cap(task.cap)
+        self.settler.set_max_price(task.max_price)
+
+    async def refresh(self, read_registry) -> None:
+        from reliquary.tinker_market.task import tinker_task
+
+        entries, _ = await read_registry()
+        entry = entries.get(self.task.task_id)
+        if entry is None:
+            logger.error("tinker market: task %s left the registry; admission closed", self.task.task_id)
+            self.update(replace(self.task, open=False))
+            return
+        self.update(tinker_task(entry))
 
     async def strike(self, hotkey: str) -> None:
         """One confirmed failure (``audit_policy``): suspect, banned after ``ban_after_failures``."""
@@ -56,7 +76,7 @@ class Pay:
 
 
 
-def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None):
+def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None, read_registry=None):
     """The app and its upkeep (sweep, outbox flush, settlement), from parsed ``serve`` args. Without ``pay`` (the
     lab) nothing is written or paid."""
     from fastapi import FastAPI
@@ -73,6 +93,8 @@ def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None):
     log = Path(args.verdicts) if args.verdicts else None
 
     async def admit(hotkey: str):
+        if pay is not None and not pay.task.open:
+            return "task closed"
         if pay is not None and await pay.is_banned(hotkey):
             return "banned"
         if registered is None:
@@ -97,9 +119,13 @@ def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None):
         return counts
 
     async def upkeep() -> None:
+        last_refresh = time.monotonic()
         while True:
             await asyncio.sleep(UPKEEP_EVERY_S)
             try:
+                if pay is not None and read_registry is not None and time.monotonic() - last_refresh >= 60:
+                    last_refresh = time.monotonic()
+                    await pay.refresh(read_registry)
                 board.sweep()
                 ledger.prune()
                 if pay is not None:
@@ -113,7 +139,7 @@ def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None):
         if pay is not None:
             from reliquary.validator.corpus_validator import settle_forever
 
-            tasks.append(asyncio.create_task(settle_forever(args.task_id, pay.settler, SETTLE_EVERY_S)))
+            tasks.append(asyncio.create_task(settle_forever(pay.task.task_id, pay.settler, SETTLE_EVERY_S)))
         if registered is not None:
             await registered.refresh()
             tasks.append(asyncio.create_task(registered.refresh_forever()))
@@ -135,23 +161,30 @@ def build_market(args, *, pay: Pay | None = None, registered=None, ledger=None):
 def serve(args) -> None:
     import uvicorn
 
-    pay = registered = None
-    if not args.admit_all:
+    if args.admit_all:
+        app = build_market(args)
+    else:
+        from reliquary.infrastructure import task_registry_store
         from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
         from reliquary.infrastructure.corpus_record_store import BucketRecordStore
         from reliquary.tinker_market.ledger import TinkerLedger
+        from reliquary.tinker_market.task import tinker_task
         from reliquary.validator.corpus_registration import RegisteredHotkeys, load_registered_hotkeys
         from reliquary.validator.corpus_settlement import R2Archives
 
+        async def read_registry():
+            return await task_registry_store.read_registry(strict=False)
+
+        entries, _ = asyncio.run(read_registry())
+        if args.task_id not in entries:
+            raise SystemExit(f"task {args.task_id!r} is not in the registry")
+        task = tinker_task(entries[args.task_id])
         Path(args.state_dir).mkdir(parents=True, exist_ok=True)
         ledger = TinkerLedger(Path(args.state_dir) / "tinker-market.sqlite3")
-        registered = RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid))
-        pay = Pay(task_id=args.task_id, job_id=args.job_id or args.task_id, cap=args.cap, max_price=args.max_price or None,
-                  records=BucketRecordStore(), oldest_pending=ledger.oldest_unwritten,
-                  archives=R2PeriodArchives(guard=R2Archives(served=lambda: (args.task_id,), served_only=True)))
-        app = build_market(args, pay=pay, registered=registered, ledger=ledger)
-    else:
-        app = build_market(args)
+        pay = Pay(task, records=BucketRecordStore(), oldest_pending=ledger.oldest_unwritten,
+                  archives=R2PeriodArchives(guard=R2Archives(served=lambda: (task.task_id,), served_only=True)))
+        app = build_market(args, pay=pay, ledger=ledger, read_registry=read_registry,
+                           registered=RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid)))
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
@@ -190,10 +223,7 @@ def main(argv=None) -> None:
     s.add_argument("--lease-s", type=float, default=60.0)
     s.add_argument("--validator-hotkey", required=True)
     s.add_argument("--task-id", required=True)
-    s.add_argument("--job-id", default="", help="the corpus job whose records hold the verdicts")
     s.add_argument("--state-dir", default="tinker-market-state")
-    s.add_argument("--cap", type=float, default=0.0, help="the task's pool share per period")
-    s.add_argument("--max-price", type=float, default=0.0, help="pool share per verified token")
     s.add_argument("--netuid", type=int, default=81)
     s.add_argument("--verdicts", default="", help="also append the verdicts to this JSON-lines file")
     s.add_argument("--admit-all", action="store_true", help="lab only: no registration check, nothing published")

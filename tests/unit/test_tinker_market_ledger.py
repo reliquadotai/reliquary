@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from reliquary.infrastructure.corpus_job_store import CorpusStoreConflict
 from reliquary.tinker_market.__main__ import Pay, build_market
 from reliquary.tinker_market.ledger import LedgerConfig, TinkerLedger
+from reliquary.tinker_market.task import build_tinker_task_entry, tinker_task
 from reliquary.validator import corpus_periods as cp
 
 T0 = cp.PERIOD_EPOCH + 1000 * cp.PERIOD_SECONDS + 10.0
@@ -134,8 +135,11 @@ def test_the_market_pays_through_the_corpus_settler_and_bans_through_the_miners_
     clock = Clock()
     records, archives = Records(), Archives()
     ledger = TinkerLedger(tmp_path / "l.sqlite3", LedgerConfig(strike_min=2), clock=clock)
-    pay = Pay(task_id="tinker:qwen3-8b", job_id="tinker-job", cap=0.05, max_price=PRICE, records=records,
-              archives=archives, oldest_pending=ledger.oldest_unwritten, clock=clock)
+    task = tinker_task(build_tinker_task_entry(
+        task_id="order-tinker-qwen3-8b", job_id="order-tinker-qwen3-8b", model_id="Qwen/Qwen3-8B",
+        model_revision="main", cap=0.05, overrides=cp.price_params(PRICE * 1e6 * 1.0, 1.0, 0)
+        | {"pricing": "auction"}, audit_params={"audit_ban_after_failures": 3}))
+    pay = Pay(task, records=records, archives=archives, oldest_pending=ledger.oldest_unwritten, clock=clock)
     app = build_market(_args(tmp_path), pay=pay, registered=Registered(), ledger=ledger)
     gw = {"Authorization": "Bearer t"}
     at = int(time.time())
@@ -156,7 +160,7 @@ def test_the_market_pays_through_the_corpus_settler_and_bans_through_the_miners_
         reply = client.post("/tinker/verdicts", headers=gw, json={"verdicts": [_verdict("j1", 0)]}).json()
         assert reply["paid"] == 1
 
-        asyncio.run(ledger.flush(records, "tinker-job", pay.settler.observe))
+        asyncio.run(ledger.flush(records, task.job_id, pay.settler.observe))
         clock.t += cp.PERIOD_SECONDS + 600
         assert asyncio.run(pay.settler.settle_once()) == cp.period_of(T0)
         [doc] = archives.docs.values()

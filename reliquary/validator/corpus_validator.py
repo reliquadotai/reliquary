@@ -1129,9 +1129,12 @@ async def run_corpus_validator(*, wallet, netuid, signer_client, http_host, http
     served = list(jobs) if jobs is not None else [(entry, cap)]
     if not served and not generation_only:
         raise RuntimeError("the corpus control requires an initial job")
-    from reliquary.eval.prompt_source import is_order_job_id
+    from reliquary.eval.prompt_source import is_order_job_id, is_tinker_job_id
 
     for task_entry, _ in served:
+        if is_tinker_job_id(task_entry.job_id):
+            raise RuntimeError(f"task {task_entry.task_id!r} is a Tinker market's job: its market serves it, "
+                               "never the corpus control")
         if generation_only:
             if generation_entry_screen(task_entry) is not None:
                 raise RuntimeError("the pinned generation control serves generation orders only")
