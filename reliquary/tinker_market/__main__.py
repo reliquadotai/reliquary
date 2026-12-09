@@ -188,6 +188,12 @@ def serve(args) -> None:
         async def read_registry():
             return await task_registry_store.read_registry(strict=False)
 
+        if not args.validator_hotkey:
+            import bittensor as bt
+
+            wallet = (bt.Wallet(name=args.wallet_name, hotkey=args.hotkey, path=args.wallet_path)
+                      if args.wallet_path else bt.Wallet(name=args.wallet_name, hotkey=args.hotkey))
+            args.validator_hotkey = wallet.hotkey.ss58_address
         entries, _ = asyncio.run(read_registry())
         if args.task_id not in entries:
             raise SystemExit(f"task {args.task_id!r} is not in the registry")
@@ -235,9 +241,13 @@ def main(argv=None) -> None:
     s = sub.add_parser("serve")
     s.add_argument("--host", default="0.0.0.0")
     s.add_argument("--port", type=int, default=8790)
-    s.add_argument("--vocab-size", type=int, required=True)
+    s.add_argument("--vocab-size", type=int, default=1 << 20, help="bound on token ids (the gateway checks the rest)")
     s.add_argument("--lease-s", type=float, default=60.0)
-    s.add_argument("--validator-hotkey", required=True)
+    s.add_argument("--validator-hotkey", default="", help="default: the wallet's hotkey")
+    s.add_argument("--network", default="finney")
+    s.add_argument("--wallet-name", default="default")
+    s.add_argument("--hotkey", default="default")
+    s.add_argument("--wallet-path", default="")
     s.add_argument("--task-id", required=True)
     s.add_argument("--state-dir", default="tinker-market-state")
     s.add_argument("--netuid", type=int, default=81)

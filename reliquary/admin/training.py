@@ -327,6 +327,73 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
                                   TRAINING_PARAM: order, **rail})
 
 
+class CreateTinker(BaseModel):
+    """A Tinker-mode order: Tinker API access to a LoRA gateway on ``model``@``model_revision`` (a base the gateway
+    serves, ``tinker_market.task.TINKER_BASE_MODELS``), its
+    samples drawn by the miners of the order's market, paid as a training order's (price ceiling, rail)."""
+    model_config = ConfigDict(extra="forbid")
+    training_id: str = Field(min_length=1, max_length=96, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    model: str = Field(min_length=1, max_length=256)
+    model_revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+    deadline_seconds: int = Field(ge=600, le=60 * 86400)
+    max_tokens: int | None = Field(default=None, ge=1)
+    max_price_usd_per_mtoken: float = Field(gt=0, le=1000)
+    max_lora_rank: int = Field(default=32, ge=1, le=256)
+    cap: float | None = Field(default=None, gt=0, le=1)
+    account: str | None = Field(default=None, min_length=1, max_length=128)
+    order_id: str | None = Field(default=None, min_length=1, max_length=128)
+    payout_rail: Literal["collector"] | None = None
+
+
+def tinker_task_id(body: CreateTinker, task_prefix: str) -> str:
+    """``<prefix>tinker-<id>``: the job id the corpus and order controls leave to the order's market."""
+    from reliquary.eval.prompt_source import tinker_job_prefix
+
+    return f"{tinker_job_prefix(task_prefix)}{body.training_id}"
+
+
+def tinker_order_digest(body: CreateTinker) -> str:
+    from reliquary.protocol.release_contract import canonical_sha256
+
+    return canonical_sha256({k: v for k, v in body.model_dump(mode="json").items() if v is not None})
+
+
+def tinker_entry(body: CreateTinker, *, task_prefix: str, price_params: Mapping[str, Any], created_at: float,
+                 eos_token_id: int):
+    """The registry entry of a Tinker order: its market's task (``tinker_market.task``) carrying the order as a
+    training order's (``training_order``, ``mode: tinker``), priced and railed as one, so the training routes,
+    the trainer-pod executors and the RL supervisor serve it as they serve a hosted order."""
+    from dataclasses import replace
+
+    from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_PARAM
+    from reliquary.tinker_market.task import build_tinker_task_entry
+    from reliquary.validator.corpus_periods import MAX_PRICE_ALPHA_USD_PARAM
+
+    if price_params.get(MAX_PRICE_ALPHA_USD_PARAM) is None:
+        raise ValueError("the order's price was not converted from USD")
+    task_id = tinker_task_id(body, task_prefix)
+    entry = build_tinker_task_entry(task_id=task_id, job_id=task_id, model_id=body.model, model_revision=body.model_revision,
+                                    eos_token_id=eos_token_id, max_lora_rank=body.max_lora_rank,
+                                    cap=DEFAULT_TRAINING_CAP if body.cap is None else float(body.cap))
+    order = {"mode": "tinker", "training_id": body.training_id, "order_sha256": tinker_order_digest(body),
+             "deadline_at": float(created_at) + body.deadline_seconds,
+             "max_price_usd_per_mtoken": float(body.max_price_usd_per_mtoken),
+             "usd_per_alpha": float(price_params[MAX_PRICE_ALPHA_USD_PARAM])}
+    if body.max_tokens is not None:
+        order["max_tokens"] = body.max_tokens
+    if body.order_id is not None:
+        order["order_id"] = body.order_id
+    rail = {}
+    if body.payout_rail is not None:
+        from reliquary.shared.task_registry import PAYOUT_RAIL_FROM_PARAM, PAYOUT_RAIL_PARAM
+        from reliquary.validator.corpus_periods import period_of
+
+        rail = {PAYOUT_RAIL_PARAM: body.payout_rail, PAYOUT_RAIL_FROM_PARAM: period_of(float(created_at))}
+    # Priced by auction, as a training order on either rail: a ceiling the settler pays min(cap, price x tokens) at.
+    return replace(entry, params={**entry.params, **price_params, PRICING_PARAM: PRICING_AUCTION,
+                                  TRAINING_PARAM: order, **rail})
+
+
 def training_spend(entry, summary: Mapping[str, Any], *, retired_time: float | None) -> dict:
     """The spend route's answer: the controller's summary, the order's frozen rate, and ``final``: the task is
     retired and its controller has stopped the order, nothing pending can still pay, every period is settled, and
@@ -360,7 +427,7 @@ def training_view(entry) -> dict:
             "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
 
 
-__all__ = ["CreateTraining", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
+__all__ = ["CreateTinker", "CreateTraining", "tinker_entry", "tinker_order_digest", "tinker_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
            "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
            "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
            "training_view"]

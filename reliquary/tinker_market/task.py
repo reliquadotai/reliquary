@@ -13,11 +13,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 TINKER_CONTRACT_SCHEMA = "reliquary/tinker-market/v1"
+# The base models a Tinker gateway serves (its Miles model type, LoRA on every linear): Qwen3-8B first.
+TINKER_BASE_MODELS = frozenset({"Qwen/Qwen3-8B"})
 
 
 def build_tinker_task_entry(*, task_id: str, job_id: str, model_id: str, model_revision: str, cap: float,
-                            max_lora_rank: int = 32, overrides: Mapping | None = None,
-                            audit_params: Mapping | None = None):
+                            eos_token_id: int | None = None, max_lora_rank: int = 32,
+                            overrides: Mapping | None = None, audit_params: Mapping | None = None):
     """The registry entry of a Tinker market (``add_task`` / ``task_registry_store`` declare it)."""
     from reliquary.cli.main import _registry_price_params
     from reliquary.environment.abi import canonical_sha256
@@ -28,6 +30,8 @@ def build_tinker_task_entry(*, task_id: str, job_id: str, model_id: str, model_r
         raise ValueError(f"job {job_id!r} is not a Tinker market job id")
     contract = {"schema": TINKER_CONTRACT_SCHEMA, "model_id": model_id, "model_revision": model_revision,
                 "max_lora_rank": int(max_lora_rank)}
+    if eos_token_id is not None:
+        contract["eos_token_id"] = int(eos_token_id)
     params = _registry_price_params() | dict(overrides or {})
     params.update({"cap": float(cap), "floor": float(cap), "settlement": SETTLEMENT_PERIOD_EMA,
                    "min_incentive_share": 0.0, "min_incentive_ramp_start": 0.0})
@@ -69,3 +73,35 @@ def tinker_task(entry) -> TinkerTask:
                       max_price=cp.max_price(entry.params),
                       audit_params={k: v for k, v in entry.params.items() if k in AUDIT_PARAM_KEYS},
                       open=entry.status == "active" and entry.admission == "open")
+
+
+def is_tinker_entry(entry) -> bool:
+    """Whether a registry entry is a Tinker market's (its job id and contract)."""
+    from reliquary.eval.prompt_source import is_tinker_job_id
+
+    contract = getattr(entry, "contract", None)
+    return (entry is not None and is_tinker_job_id(getattr(entry, "job_id", None))
+            and isinstance(contract, Mapping) and contract.get("schema") == TINKER_CONTRACT_SCHEMA)
+
+
+def tinker_model(entry) -> dict | None:
+    """The base model a Tinker market's miners load (``{"id", "revision"}``, the RL front's task map), else None."""
+    if not is_tinker_entry(entry):
+        return None
+    return {"id": str(entry.contract["model_id"]), "revision": str(entry.contract["model_revision"])}
+
+
+WALLET_OPTIONS = ("--network", "--netuid", "--wallet-name", "--hotkey", "--wallet-path")
+
+
+def market_command(controller_command: list[str], *, task_id: str, port: int, state_dir) -> list[str]:
+    """The RL supervisor's command for a Tinker order: its market on loopback ``port``, with the wallet options of
+    the controller command it replaces (``reliquary validate ...``)."""
+    import sys
+
+    wallet: list[str] = []
+    for i, arg in enumerate(controller_command):
+        if arg in WALLET_OPTIONS and i + 1 < len(controller_command):
+            wallet += [arg, controller_command[i + 1]]
+    return [sys.executable, "-m", "reliquary.tinker_market", "serve", "--task-id", task_id, "--host", "127.0.0.1",
+            "--port", str(port), "--state-dir", str(state_dir), *wallet]

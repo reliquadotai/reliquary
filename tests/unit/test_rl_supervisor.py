@@ -330,3 +330,23 @@ def test_a_retired_task_without_a_bill_logs_an_error_every_hour_after_a_day(tmp_
     assert len(errors) == 3                                                       # at 24 h, 25 h, 26 h
     assert not [r for r in caplog.records if r.levelno == logging.ERROR and "t-b" in r.getMessage()]
     assert rig.procs["t-a"].signals == []                                         # never stopped for it
+
+
+def test_a_tinker_order_runs_its_market_on_the_controller_port(tmp_path, monkeypatch):
+    from reliquary.tinker_market.task import build_tinker_task_entry
+
+    entry = build_tinker_task_entry(task_id="order-tinker-t1", job_id="order-tinker-t1", model_id="Qwen/Qwen3-8B",
+                                    model_revision="a" * 40, cap=0.05)
+    seen = {}
+    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: seen.update(cmd=cmd, env=kw["env"]) or Proc())
+    base = {"PATH": "/bin", "RELIQUARY_RL_TRAINER_TOKEN": "s" * 32}
+    subprocess_spawn(["reliquary", "validate", "--network", "test", "--netuid", "81", "--wallet-name", "w",
+                      "--hotkey", "h"], tmp_path, base)(entry.task_id, 9100, entry)
+    cmd = seen["cmd"]
+    assert cmd[1:4] == ["-m", "reliquary.tinker_market", "serve"]
+    assert cmd[cmd.index("--port") + 1] == "9100" and cmd[cmd.index("--host") + 1] == "127.0.0.1"
+    assert cmd[cmd.index("--task-id") + 1] == "order-tinker-t1" and cmd[cmd.index("--wallet-name") + 1] == "w"
+    assert "RELIQUARY_RL_TRAINER_TOKEN" not in seen["env"]
+    from reliquary.validator.rl_supervisor import task_model
+
+    assert task_model(entry) == {"id": "Qwen/Qwen3-8B", "revision": "a" * 40}
