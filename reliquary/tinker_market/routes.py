@@ -8,8 +8,9 @@ Gateway (bearer token, the trainer link's rule): ``POST /tinker/jobs``, ``GET /t
 from __future__ import annotations
 
 import hmac
+import inspect
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -27,17 +28,20 @@ def _error(status: int, message: str) -> JSONResponse:
 
 
 def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
-                 admit: Callable[[str], bool] = lambda hotkey: True,
-                 on_verdicts: Callable[[list[dict]], None] = lambda verdicts: None,
+                 admit: Callable[[str], bool | str | None | Awaitable] = lambda hotkey: True,
+                 on_verdicts: Callable[[list[dict]], object] = lambda verdicts: None,
+                 on_delivery: Callable[[str, str, list[int]], None] = lambda job_id, miner, counts: None,
                  verify: bool = True, now: Callable[[], float] = time.time) -> APIRouter:
-    """``admit``: may this hotkey mine here (registered, not banned). ``on_verdicts``: the pay ledger's intake."""
+    """``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
+    async. ``on_delivery(job_id, miner, tokens per sequence)``: a submission accepted (the ledger's record of who
+    delivered what). ``on_verdicts``: the pay ledger's intake; its return value is sent back to the gateway."""
     router = APIRouter()
 
     def gateway(request: Request) -> bool:
         header = request.headers.get("authorization", "")
         return bool(gateway_token) and hmac.compare_digest(header, f"Bearer {gateway_token}")
 
-    def miner_error(body: dict, path: str, check) -> JSONResponse | None:
+    async def miner_error(body: dict, path: str, check) -> JSONResponse | None:
         hotkey = body.get("miner_hotkey")
         if not isinstance(hotkey, str) or not hotkey:
             return _error(400, "miner_hotkey required")
@@ -46,14 +50,17 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
             return _error(401, "stale or missing 'at'")
         if verify and not check(body, validator_hotkey=validator_hotkey, path=path):
             return _error(401, "bad signature")
-        if not admit(hotkey):
-            return _error(403, "hotkey not admitted")
+        verdict = admit(hotkey)
+        if inspect.isawaitable(verdict):
+            verdict = await verdict
+        if verdict is not True:
+            return _error(403, f"hotkey not admitted: {verdict or 'refused'}")
         return None
 
     @router.post("/tinker/lease")
     async def lease(request: Request):
         body = await request.json()
-        refused = miner_error(body, "/tinker/lease", signing.verify_lease)
+        refused = await miner_error(body, "/tinker/lease", signing.verify_lease)
         if refused is not None:
             return refused
         max_jobs = body.get("max_jobs")
@@ -72,13 +79,14 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
     @router.post("/tinker/submit")
     async def submit(request: Request):
         body = await request.json()
-        refused = miner_error(body, "/tinker/submit", signing.verify_submit)
+        refused = await miner_error(body, "/tinker/submit", signing.verify_submit)
         if refused is not None:
             return refused
         try:
-            board.submit_result(body["miner_hotkey"], str(body.get("job_id")), body.get("sequences") or [])
+            result = board.submit_result(body["miner_hotkey"], str(body.get("job_id")), body.get("sequences") or [])
         except JobError as error:
             return _error(409, str(error))
+        on_delivery(result.job_id, result.miner, [len(seq["tokens"]) for seq in result.sequences])
         return {"ok": True}
 
     @router.post("/tinker/jobs")
@@ -129,8 +137,8 @@ def build_router(board: JobBoard, *, gateway_token: str, validator_hotkey: str,
         rows = body.get("verdicts")
         if not isinstance(rows, list):
             return _error(400, "verdicts: a list")
-        on_verdicts(rows)
-        return {"ok": True, "received": len(rows)}
+        counts = on_verdicts(rows)
+        return {"ok": True, "received": len(rows)} | (counts if isinstance(counts, dict) else {})
 
     @router.get("/tinker/stats")
     async def stats():

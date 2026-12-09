@@ -155,7 +155,7 @@ class JobBoard:
         with _suppress_timeout():
             await asyncio.wait_for(self._new_job.wait(), timeout_s)
 
-    def submit_result(self, miner: str, job_id: str, sequences: Sequence[dict]) -> None:
+    def submit_result(self, miner: str, job_id: str, sequences: Sequence[dict]) -> JobResult:
         job = self._jobs.get(job_id)
         if job is None or job.leased_by != miner:
             raise JobError("no such lease")
@@ -163,8 +163,9 @@ class JobBoard:
             raise JobError("lease expired")
         clean = self._check_sequences(job, sequences)
         del self._jobs[job_id]
-        self._results[job_id] = JobResult(job_id, miner, clean, self._clock())
+        result = self._results[job_id] = JobResult(job_id, miner, clean, self._clock())
         self._finish(job_id)
+        return result
 
     def _check_sequences(self, job: SampleJob, sequences: Sequence[dict]) -> list[dict]:
         if len(sequences) != job.num_samples:

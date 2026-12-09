@@ -1,39 +1,106 @@
 """``python -m reliquary.tinker_market serve|mine``: a ``tinker:<base>`` market and its miners.
 
-``serve`` runs the market alone (the lab's end-to-end test; on the platform the controller mounts the same router):
-every hotkey admitted, verdicts appended as JSON lines to ``--verdicts``. ``mine`` runs one miner: a vLLM engine on
-the base model with multi-LoRA, the wallet's hotkey signing its requests.
+``serve`` runs the market of one task: miners admitted when registered on ``--netuid`` and not banned by the
+ledger, every sequence they deliver recorded, the gateway's verdicts credited and each closed period published as
+the task's period archive (``ledger.py``). ``--admit-all`` (the lab): every hotkey admitted, nothing published.
+``mine`` runs one miner: a vLLM engine on the base model with multi-LoRA, the wallet's hotkey signing its requests.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import json
 import logging
 import os
 import time
 from pathlib import Path
 
+SETTLE_EVERY_S = 60.0
 
-def serve(args) -> None:
-    import uvicorn
+
+def build_market(args, *, archives=None, registered=None):
+    """The app and its upkeep coroutine (sweep, settle, publish), from parsed ``serve`` args."""
     from fastapi import FastAPI
 
     from reliquary.tinker_market.jobs import JobBoard
+    from reliquary.tinker_market.ledger import LedgerConfig, TinkerLedger
     from reliquary.tinker_market.routes import build_router
 
     token = os.environ["RELIQUARY_TINKER_MARKET_TOKEN"]
     board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s)
-    out = Path(args.verdicts)
+    state = Path(args.state_dir)
+    state.mkdir(parents=True, exist_ok=True)
+    ledger = TinkerLedger(state / "tinker-market.sqlite3",
+                          LedgerConfig(task_id=args.task_id, cap=args.cap, max_price=args.max_price))
+    log = Path(args.verdicts) if args.verdicts else None
 
-    def record(rows: list[dict]) -> None:
-        with out.open("a") as handle:
-            for row in rows:
-                handle.write(json.dumps(row | {"received": time.time()}) + "\n")
+    async def admit(hotkey: str):
+        if ledger.banned_until(hotkey) is not None:
+            return "banned"
+        if registered is None:
+            return True
+        why = await registered.reason(hotkey)
+        return True if why is None else why
 
-    app = FastAPI()
+    def on_verdicts(rows: list[dict]) -> dict:
+        if log is not None:
+            with log.open("a") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row | {"received": time.time()}) + "\n")
+        return ledger.intake(rows)
+
+    async def upkeep() -> None:
+        while True:
+            await asyncio.sleep(SETTLE_EVERY_S)
+            try:
+                board.sweep()
+                settled = ledger.settle()
+                if settled:
+                    logging.info("tinker market: settled periods %s", [d["work_period"] for d in settled])
+                if archives is not None:
+                    await ledger.publish(archives)
+            except Exception:  # noqa: BLE001 - the next pass retries; a stopped loop would stop pay
+                logging.exception("tinker market upkeep failed")
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        tasks = [asyncio.create_task(upkeep())]
+        if registered is not None:
+            await registered.refresh()
+            tasks.append(asyncio.create_task(registered.refresh_forever()))
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            ledger.close()
+
+    app = FastAPI(lifespan=lifespan)
     app.include_router(build_router(board, gateway_token=token, validator_hotkey=args.validator_hotkey,
-                                    on_verdicts=record, verify=not args.no_verify))
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+                                    admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
+                                    verify=not args.no_verify))
+
+    @app.get("/tinker/balances")
+    async def balances():
+        return ledger.balances()
+
+    app.state.board, app.state.ledger = board, ledger
+    return app
+
+
+def serve(args) -> None:
+    import uvicorn
+
+    archives = registered = None
+    if not args.admit_all:
+        from reliquary.infrastructure.corpus_period_store import R2Archives, R2PeriodArchives
+        from reliquary.validator.corpus_registration import RegisteredHotkeys, load_registered_hotkeys
+
+        registered = RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid))
+        archives = R2PeriodArchives(guard=R2Archives(served=lambda: (args.task_id,), served_only=True))
+    uvicorn.run(build_market(args, archives=archives, registered=registered), host=args.host, port=args.port,
+                log_level="info")
 
 
 def mine(args) -> None:
@@ -70,7 +137,13 @@ def main(argv=None) -> None:
     s.add_argument("--vocab-size", type=int, required=True)
     s.add_argument("--lease-s", type=float, default=60.0)
     s.add_argument("--validator-hotkey", required=True)
-    s.add_argument("--verdicts", default="tinker-verdicts.jsonl")
+    s.add_argument("--task-id", required=True)
+    s.add_argument("--state-dir", default="tinker-market-state")
+    s.add_argument("--cap", type=float, default=0.0, help="the task's pool share per period")
+    s.add_argument("--max-price", type=float, default=0.0, help="pool share per verified token")
+    s.add_argument("--netuid", type=int, default=81)
+    s.add_argument("--verdicts", default="", help="also append the verdicts to this JSON-lines file")
+    s.add_argument("--admit-all", action="store_true", help="lab only: no registration check, nothing published")
     s.add_argument("--no-verify", action="store_true", help="lab only: skip miner signatures")
     m = sub.add_parser("mine")
     m.add_argument("--market-url", required=True)
