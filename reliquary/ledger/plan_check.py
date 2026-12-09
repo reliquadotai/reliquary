@@ -86,6 +86,7 @@ from reliquary.ledger.obligations import (
     PayTerms,
     RatePolicy,
     amount_rao,
+    archive_parts,
     day_start,
     state_at,
     valued_under,
@@ -981,26 +982,65 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
 async def read_burn_surplus(plan: Plan, ledger, view, listed, refs, evidence, *, chain, registry) -> int:
     """Reconcile the finalized position against all earned debts, even those with a standing announcement."""
     from reliquary.ledger.payout import BURN_BUFFER_RAO
-    from reliquary.ledger.surplus import bound_left, proven_drains, reserve_terms
+    from reliquary.ledger.surplus import DEFAULT_AHEAD_DAYS, DEFAULT_UNSETTLED_DAYS
+    from reliquary.validator import corpus_periods as cp
 
     if any(a.get("kind") in (*UNKNOWN_DEBT, "task_id_mismatch", "valued_by_fallback")
            and a.get("task_id") in plan.rails for a in ledger.anomalies):
         raise LookupError("a collector archive could not be valued for the surplus")
     closings, jobs = evidence
-    unsettled, bounds, unbounded, _ = reserve_terms(
-        plan.rails, view, ledger.obligations, now=plan.head_time, closings=closings.found, jobs=jobs,
-        settled=[(ref.task_id, ref.work_period) for ref in refs],
-        drained=proven_drains(listed, closings.found, jobs, now=plan.head_time))
-    if unbounded:
-        raise LookupError(f"{len(unbounded)} collector-rail task(s) have no bound for their work")
-    owed = sum(o.amount_rao for o in plan.obligations.values()
-               if o.task_id in plan.rails and o.work_period >= plan.rails[o.task_id]
-               and o.earned_at <= plan.head_time and o.obligation_id not in plan.paid)
-    ahead = sum(row["ahead_rao"] for row in bound_left(bounds).values())
+    now = plan.head_time
+    settled_periods: dict[str, set[int]] = defaultdict(set)
+    for ref in refs:
+        settled_periods[ref.task_id].add(ref.work_period)
+    archived_verdicts: dict[str, int] = defaultdict(int)
+    for ref, _ in archive_parts(listed):
+        count = ref.document.get("verdicts")
+        if type(count) is int and count >= 0:
+            archived_verdicts[ref.task_id] += count
+    late = set()
+    for ref in listed:
+        closing = closings.found.get(ref.task_id)
+        if ref.settled_at is not None and ref.settled_at > (closing.closed_at if closing else now):
+            late.add(ref.task_id)
+
+    audit_seconds = DEFAULT_UNSETTLED_DAYS * 86_400
+    first, current = cp.period_of(now - audit_seconds), cp.period_of(now)
+    last_ahead = cp.period_of(now + DEFAULT_AHEAD_DAYS * 86_400)
+    recent: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    owed = 0
+    for obligation in plan.obligations.values():
+        task, period = obligation.task_id, obligation.work_period
+        if task not in plan.rails or period < plan.rails[task] or obligation.earned_at > now:
+            continue
+        if obligation.obligation_id not in plan.paid:
+            owed += obligation.amount_rao
+        if first <= period <= current:
+            recent[task][period] += obligation.amount_rao
+
+    reserved = 0
+    for task, starts in plan.rails.items():
+        rates = view.ceilings.get(task)
+        cap = view.period_ceilings.get(task)
+        if not rates or cap is None:
+            raise LookupError("a collector-rail task has no bound for its work")
+        period_cap = amount_rao(cap, max(rate.miner_alpha_per_period for rate in rates))
+        ended = task in view.ended_tasks or task in closings.found
+        done, _, settled_count = jobs.get(task, (True, None, None))
+        proven = task not in late and (task in closings.found or (
+            done and settled_count is not None and archived_verdicts[task] >= settled_count))
+        last = max((p for p in settled_periods[task] if p >= starts), default=starts - 1)
+        aged_out = done and now >= cp.period_end(last) + audit_seconds
+        if not (ended and (proven or aged_out)):
+            missing = set(range(max(starts, first), current + 1)) - settled_periods[task]
+            reserved += len(missing) * period_cap
+        if not ended:
+            future = max(0, last_ahead - max(current + 1, starts) + 1)
+            reserved += future * min(period_cap + 1, max(recent[task].values(), default=period_cap + 1))
     stake = await chain.collector_stake_rao(plan.head)
     if await registry() != view:
         raise LookupError("the task registry changed while the balance was read")
-    return max(0, stake - owed - sum(unsettled.values()) - ahead - BURN_BUFFER_RAO)
+    return max(0, stake - owed - reserved - BURN_BUFFER_RAO)
 
 
 __all__ = ["ArchiveChain", "Plan", "batch_alerts", "check_batch", "check_burn_transfer", "decoded_call", "due_unpaid",
