@@ -23,6 +23,10 @@ from reliquary.validator import corpus_periods as cp
 E = 147.60082398718242
 TASK = "order-gen-src"
 WORK = 23_817
+# These reports' timeline is built on a two-day lag (work of 11-26 due 11-28): the lag is a setting, and the one a
+# pass pays at is pinned in test_ledger_obligations.
+TERMS = ob.PayTerms(lag_days=2)
+LAG = ["--lag-days", "2"]
 
 
 def _utc(text: str) -> float:
@@ -254,7 +258,7 @@ def test_the_report_lists_late_and_unreadable_closings(tmp_path, monkeypatch):
     (tmp_path / "closings" / f"{TASK}.json").write_text("{not json")
     result = CliRunner().invoke(ledger_app, [
         "report", "--archives", str(tmp_path), "--prices", "registry", "--rate", str(E),
-        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", "--json"])
+        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", *LAG, "--json"])
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
     assert report["contract_closing_late"] == ["order-gen-late"]
@@ -391,12 +395,12 @@ def _ledger():
         refs.append(ob.ArchiveRef(task_id=TASK, work_period=work, entry_period=work + 1,
                                   document=_doc(hotkeys, work_period=work), settled_at=_utc(settled)))
     ceilings = {TASK: [ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8)]}
-    return ob.build_ledger(refs, ceilings=ceilings), refs
+    return ob.build_ledger(refs, ceilings=ceilings, terms=TERMS), refs
 
 
 def test_the_report_of_a_pass_lists_what_falls_due_that_day():
     ledger, refs = _ledger()
-    terms = ob.PayTerms()
+    terms = TERMS
     now = _utc("2026-11-28T12:30:00")
     report = daily_report(ledger, now=now, pay_day=date(2026, 11, 28), terms=terms, rates=ob.RatePolicy(),
                           pending=ob.pending_from_archives(refs, now))
@@ -439,10 +443,10 @@ def test_an_rl_training_order_on_the_collector_rail_is_valued_at_its_registry_ce
             ob.ArchiveRef(task_id=rl_task, work_period=WORK, entry_period=WORK + 1, document=rl_doc,
                           settled_at=settled)]
     ceilings = {**view.ceilings, TASK: [ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=1e-8)]}
-    ledger = ob.build_ledger(refs, ceilings=ceilings, pay_ceilings=view.pay_ceilings)
+    ledger = ob.build_ledger(refs, ceilings=ceilings, pay_ceilings=view.pay_ceilings, terms=TERMS)
     assert ledger.anomalies == ()
     report = daily_report(ledger, now=_utc("2026-11-28T12:30:00"), pay_day=date(2026, 11, 28),
-                          terms=ob.PayTerms(), rates=ob.RatePolicy(), collector_tasks=view.collector_tasks)
+                          terms=TERMS, rates=ob.RatePolicy(), collector_tasks=view.collector_tasks)
     assert report["pass"]["by_unit"] == {
         ob.UNIT_OUTPUT_TOKENS: {"obligations": 1, "rao": ob.amount_rao(0.01, E)},
         ob.UNIT_RL_ROLLOUTS: {"obligations": 1, "rao": ob.amount_rao(0.03, E)}}
@@ -460,7 +464,7 @@ def _corpus_entry():
 
 def test_a_report_before_the_pass_is_a_preview_and_a_late_settlement_joins_the_next_pass():
     ledger, _ = _ledger()
-    terms = ob.PayTerms()
+    terms = TERMS
     preview = daily_report(ledger, now=_utc("2026-11-28T09:00:00"), pay_day=date(2026, 11, 28), terms=terms,
                            rates=ob.RatePolicy())
     assert preview["pass"]["preview"] is True and preview["pass"]["obligations"] == 2
@@ -480,7 +484,7 @@ def test_the_cli_builds_a_report_from_a_directory_without_network(tmp_path):
     out = tmp_path / "out"
     result = CliRunner().invoke(ledger_app, [
         "report", "--archives", str(tmp_path / "archives"), "--prices", "none", "--rate", str(E),
-        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", "--out", str(out)])
+        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", *LAG, "--out", str(out)])
     assert result.exit_code == 0, result.output
     assert "Pass of 2026-11-28" in result.output
     report = json.loads((out / "report-2026-11-28.json").read_text())
@@ -491,7 +495,7 @@ def test_the_cli_builds_a_report_from_a_directory_without_network(tmp_path):
     assert len(lines) == 6 and {json.loads(line)["state"] for line in lines} == {"due"}
     again = CliRunner().invoke(ledger_app, [
         "report", "--archives", str(tmp_path / "archives"), "--prices", "none", "--rate", str(E),
-        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", "--json"])
+        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", *LAG, "--json"])
     assert again.exit_code == 0
     assert json.loads(again.output)["pass"] == report["pass"]
 
@@ -537,7 +541,7 @@ def test_report_counts_an_archive_requeue_once_and_keeps_the_latest_dated_debt_b
         os.utime(path, (settled, settled))
     result = CliRunner().invoke(ledger_app, [
         "report", "--archives", str(tmp_path), "--prices", "none", "--rate", str(E),
-        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", "--json"])
+        "--no-pending", "--no-chain", "--as-of", "2026-11-28T12:05:00", *LAG, "--json"])
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
     assert report["contract_debts"] == {

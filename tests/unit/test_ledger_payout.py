@@ -29,7 +29,9 @@ PAID, NATIVE = "order-gen-collector", "order-gen-native"
 WORK = 23_817                       # ended 2026-11-26: due 2026-11-28 12:00 UTC
 PASS_DAY = date(2026, 11, 28)
 NOW = datetime(2026, 11, 28, 12, 5, tzinfo=timezone.utc).timestamp()
-TERMS = ob.PayTerms()
+# This file's timeline is built on a two-day lag (work of 11-26 due 11-28): the lag is a setting, and the one a
+# pass pays at is pinned in test_ledger_obligations.
+TERMS = ob.PayTerms(lag_days=2)
 T0 = cp.period_end(WORK) - 3 * 86_400   # block 0's time in the fake chain
 
 
@@ -51,7 +53,7 @@ def _ledger(rewards_by_task, *, work=WORK, settled_after=600.0):
                "budget": 0.5, "max_price_per_token": 1e-8, "tokens": 10**6}
         refs.append(ob.ArchiveRef(task_id=task, work_period=work, entry_period=work + 1, document=doc,
                                   settled_at=cp.period_end(work) + settled_after + i))
-    return ob.build_ledger(refs, ceilings=_ceilings(*rewards_by_task)).obligations
+    return ob.build_ledger(refs, ceilings=_ceilings(*rewards_by_task), terms=TERMS).obligations
 
 
 class FakeChain:
@@ -1059,7 +1061,7 @@ def test_ledger_pay_executes_only_from_the_registry_with_a_wallet(tmp_path):
     # What an execution pays is pinned: no other source, no other time, no other terms.
     for extra in (["--prices", "none"] + wallet, ["--assume-collector", PAID] + wallet, [],
                   ["--archives", str(tmp_path)] + wallet, ["--as-of", "2026-11-28T12:05:00"] + wallet,
-                  ["--pay-day", "2026-11-28"] + wallet, ["--lag-days", "1"] + wallet, ["--pay-at", "06:00"] + wallet,
+                  ["--pay-day", "2026-11-28"] + wallet, ["--lag-days", "2"] + wallet, ["--pay-at", "06:00"] + wallet,
                   ["--hold-hours", "1"] + wallet):
         result = CliRunner().invoke(cli.ledger_app, base + extra)
         assert result.exit_code != 0, extra

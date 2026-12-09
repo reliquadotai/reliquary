@@ -114,7 +114,7 @@ def test_the_unattended_pass_is_a_delayed_execution_through_the_signing_service_
     asked = calls[1][1]
     # An execution at the approved terms, from the bucket and the registry, as of now.
     assert (asked["execute"], asked["archives"], asked["prices"], asked["assume_collector"]) == (True, "r2", "registry", [])
-    assert (asked["terms"].lag_days, asked["terms"].pay_at_seconds, asked["terms"].hold_seconds) == (2, 12 * 3600, 0.0)
+    assert (asked["terms"].lag_days, asked["terms"].pay_at_seconds, asked["terms"].hold_seconds) == (1, 12 * 3600, 0.0)
     assert isinstance(asked["pay_day"], date) and asked["announce_lead_seconds"] == 0.0
     # Through the payer's key in the signing service, with the full delay, and no wallet on this machine.
     assert (asked["payer"], asked["payer_delay"], asked["signing_service"]) == (PAYER, po.PAYER_DELAY_BLOCKS, True)

@@ -1,7 +1,7 @@
 """``reliquary ledger``: the payout ledger and its payer.
 
 ``reliquary ledger report`` builds the obligations of the settled period
-archives, the pass of one UTC day (J+2 at 12:00 by default), the work awaiting
+archives, the pass of one UTC day (J+1 at 12:00 by default), the work awaiting
 audit, and the reconciliation of the last days with the miner incentive the
 chain paid. It reads the bucket (list and get), the public order routes and
 the chain; it writes only the local files under ``--out``.
@@ -9,7 +9,7 @@ the chain; it writes only the local files under ``--out``.
 ``reliquary ledger pay`` runs one pass of the payer (``payout``) over the same
 obligations: a dry run unless ``--execute`` is given with the collector's
 wallet, and then only for tasks the registry puts on the collector rail, at
-the approved terms (J+2 at 12:00 UTC, frozen rates, the bucket's archives,
+the approved terms (J+1 at 12:00 UTC, frozen rates, the bucket's archives,
 the clock's time). ``journal-init``, ``settle``, ``clear-held`` and
 ``find-nonce`` are the person's side of the payer: starting or re-aligning
 its journal, deciding a batch that stopped it, clearing a refused coldkey,
@@ -33,7 +33,7 @@ import typer
 
 ledger_app = typer.Typer(
     name="ledger",
-    help="Payout ledger: miner obligations due at J+2, computed read-only (it pays nothing)",
+    help="Payout ledger: miner obligations due at J+1, computed read-only (it pays nothing)",
     no_args_is_help=True,
 )
 
@@ -41,12 +41,12 @@ FIRST_SEEN_FILE = "pending_first_seen.json"
 # Where the payer keeps its one journal and its receipts on the machine it runs on (the owner's, for the pilot).
 DEFAULT_JOURNAL = "~/.reliquary/payout/journal.sqlite"
 DEFAULT_RECEIPTS = "~/.reliquary/payout/receipts"
-# The approved terms of a pass (J+2, 12:00 UTC, no extra hold): the only ones an execution pays at.
+# The approved terms of a pass (J+1, 12:00 UTC, no extra hold): the only ones an execution pays at.
 # ``announce_lead_hours``: how long before it is due a payer whose proxy has a delay announces a batch. 0, the
-# approved value: a batch is announced at the pass it is due at, J+2, its amounts fixed then as they are with
-# no delay, and lands at the pass of J+3. Announcing a day ahead would land it at J+2 but fix the amounts a day
-# earlier: a day less of unpaid work to take a contract debt from.
-APPROVED_TERMS = {"lag_days": 2, "pay_at": "12:00", "hold_hours": 0.0, "announce_lead_hours": 0.0}
+# approved value: a batch is announced at the pass it is due at, J+1, its amounts fixed then as they are with
+# no delay, and lands at the pass of J+2, once the delay has passed. Announcing ahead would fix amounts of a
+# work day that has not ended.
+APPROVED_TERMS = {"lag_days": 1, "pay_at": "12:00", "hold_hours": 0.0, "announce_lead_hours": 0.0}
 # What a pass exits with besides 0 (nothing to look at) and an error's 1: it stopped and a person must read
 # its receipt; another pass holds the journal, and this one did nothing.
 EXIT_STOPPED, EXIT_BUSY = 3, 4
@@ -102,7 +102,7 @@ def _busy(journal: Path) -> typer.Exit:
 
 @ledger_app.callback()
 def _ledger() -> None:
-    """Payout ledger: miner obligations due at J+2, computed read-only (it pays nothing)."""
+    """Payout ledger: miner obligations due at J+1, computed read-only (it pays nothing)."""
 
 
 def _burn_weekday(value: str) -> int | None:
@@ -184,7 +184,7 @@ def report_command(
                                                         "default none: it is unvalued"),
     collector_hotkey: str = typer.Option(None, "--collector-hotkey", help="the collector's hotkey: not a miner, "
                                                                           "left out of the reconciliation"),
-    lag_days: int = typer.Option(2, "--lag-days", help="an obligation of work day D is due on the pass of D+lag"),
+    lag_days: int = typer.Option(1, "--lag-days", help="an obligation of work day D is due on the pass of D+lag"),
     pay_at: str = typer.Option("12:00", "--pay-at", help="time of the daily pass, UTC (HH:MM)"),
     hold_hours: float = typer.Option(0.0, "--hold-hours", help="least time from settlement to due"),
     escalate_days: float = typer.Option(7.0, "--escalate-days", help="work awaiting audit longer than this is "
@@ -435,7 +435,7 @@ def pay_command(
                                                           "or, for a dry run, a local directory"),
     prices: str = typer.Option("registry", "--prices", help="'registry' (needed to execute), 'api' or 'none'"),
     api: str = typer.Option(None, "--api", help="the public order routes, for --prices api"),
-    lag_days: int = typer.Option(2, "--lag-days", help="dry run only, other than 2"),
+    lag_days: int = typer.Option(1, "--lag-days", help="dry run only, other than 1"),
     pay_at: str = typer.Option("12:00", "--pay-at", help="time of the daily pass, UTC (HH:MM); dry run only, other "
                                                          "than 12:00"),
     hold_hours: float = typer.Option(0.0, "--hold-hours", help="dry run only, other than 0"),
@@ -527,7 +527,7 @@ def pay_command(
             raise typer.BadParameter("--execute pays as of now: --as-of and --pay-day are for a dry run")
         if (lag_days, pay_at, hold_hours, announce_lead_hours) != (
                 APPROVED_TERMS["lag_days"], APPROVED_TERMS["pay_at"], APPROVED_TERMS["hold_hours"], approved_lead):
-            raise typer.BadParameter("--execute pays at the approved terms (J+2 at 12:00 UTC, no hold, nothing "
+            raise typer.BadParameter("--execute pays at the approved terms (J+1 at 12:00 UTC, no hold, nothing "
                                      "announced before it is due): --lag-days, --pay-at, --hold-hours and "
                                      "--announce-lead-hours are for a dry run")
         if assume_collector:
