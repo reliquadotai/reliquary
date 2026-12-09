@@ -904,7 +904,9 @@ def test_the_pinned_burn_account_is_checked_when_the_release_is_imported():
     for hotkey, coldkey in ((BURN, "5Cold"), ("5Hot", BURN)):
         with pytest.raises(ValueError, match="an account of its own"):
             constants.payout_burn_setting(BURN, hotkey, coldkey)
-    # The release pins none yet: the account is created on the signing host, then pinned by a release.
     from reliquary import payout_burn_account
 
-    assert payout_burn_account.PAYOUT_BURN_COLDKEY is None and constants.PAYOUT_BURN_COLDKEY is None
+    pinned = payout_burn_account.PAYOUT_BURN_COLDKEY
+    assert isinstance(pinned, str)
+    assert constants.PAYOUT_BURN_COLDKEY == pinned
+    assert constants.payout_burn_setting(pinned, constants.PAYOUT_HOTKEY, constants.PAYOUT_COLDKEY) == pinned
