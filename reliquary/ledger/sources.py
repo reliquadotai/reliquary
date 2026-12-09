@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hashlib
 import json
 import logging
 import math
@@ -262,8 +263,10 @@ def closing_of(task: str, document, closed_at: float) -> Closing | None:
             and math.isfinite(share) and share >= 0 for hotkey, share in raw.items()):
         logger.warning("closing of %s skipped: residual_debts_by_hotkey is not a map of finite shares >= 0", task)
         return None
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return Closing(task_id=task, closed_at=float(closed_at),
-                   residual={hotkey: float(share) for hotkey, share in sorted(raw.items())})
+                   residual={hotkey: float(share) for hotkey, share in sorted(raw.items())},
+                   document_sha256=hashlib.sha256(canonical).hexdigest())
 
 
 # -- price ceilings --------------------------------------------------------------------------------------------

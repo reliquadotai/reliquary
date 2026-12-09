@@ -42,8 +42,10 @@ from dataclasses import dataclass, field
 
 from reliquary.ledger.payout import (
     BATCH_ANNOUNCED,
+    BATCH_FINALIZED,
     BATCH_SUSPENDED,
     BATCH_WITHDRAWN,
+    KIND_BURN,
     KIND_BURN_TRANSFER,
     KIND_TRANSFERS,
     MODE_EXECUTE,
@@ -51,7 +53,9 @@ from reliquary.ledger.payout import (
     STAGE_ANNOUNCE,
     STAGE_EXECUTE,
     STAGE_WITHDRAW,
+    burned_rao,
 )
+from reliquary.ledger.payout_chain import hash_hex
 from reliquary.ledger.receipts import (
     INDEX_KEY,
     PUBLIC_PREFIX,
@@ -204,6 +208,22 @@ def _entry_problem(position: int, extrinsic) -> str | None:
     return None
 
 
+def _burn_credit(batch: Mapping) -> tuple[str, int, str, int] | None:
+    credit = batch.get("burn_credit")
+    if not isinstance(credit, Mapping) or batch.get("kind") != KIND_BURN or batch.get("state") != BATCH_FINALIZED:
+        return None
+    digest, block = hash_hex(credit.get("transfer_hash")), _block(credit.get("transfer_block"))
+    account, amount = credit.get("account"), _rao(credit.get("credited_rao"))
+    burn_hash, burn_block = hash_hex(batch.get("extrinsic_hash")), _block(batch.get("block_number"))
+    nonce, burned = _rao(batch.get("nonce")), burned_rao(batch)
+    if (digest is None or block is None or burn_hash is None or burn_hash == digest or burn_block is None
+            or burn_block <= block or not isinstance(account, str) or not account or not amount or amount < 1
+            or nonce is None or nonce < 0 or burned <= 0 or _rao(batch.get("burn_rao")) != burned
+            or abs(burned - amount) > 1):
+        return None
+    return digest, block, account, amount
+
+
 def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
     """What is wrong with one receipt, read alone and against its index line (none: nothing)."""
     name = (entry or {}).get("key") or receipt.get("pass_day") or "receipt"
@@ -218,6 +238,8 @@ def check_receipt(receipt: Mapping, entry: Mapping | None = None) -> list[str]:
     for batch in batches:
         label = f"{name} batch {batch.get('batch_id')}"
         kind = batch.get("kind") or KIND_TRANSFERS
+        if "burn_credit" in batch and _burn_credit(batch) is None:
+            problems.append(f"{label}: its linked burn and transfer do not reconcile")
         if kind not in (KIND_TRANSFERS, KIND_BURN_TRANSFER):
             continue
         if kind == KIND_BURN_TRANSFER and (len(batch.get("transfers") or []) != 1 or any(
@@ -331,6 +353,8 @@ def _extrinsics(receipt: Mapping) -> list[tuple[str, str, int]]:
         announcement = announcement if isinstance(announcement, Mapping) else {}
         if state in PAID:
             add(f"{label} payment", batch.get("extrinsic_hash"), batch.get("block_number"))
+            if (credit := _burn_credit(batch)) is not None:
+                add(f"{label} burn credit", *credit[:2])
         elif state == BATCH_ANNOUNCED and batch.get("stage") == STAGE_ANNOUNCE:
             add(f"{label} announcement", batch.get("extrinsic_hash"), announcement.get("announced_block"))
         elif state in REMOVED and batch.get("stage") == STAGE_WITHDRAW:
@@ -347,7 +371,8 @@ def _extrinsics(receipt: Mapping) -> list[tuple[str, str, int]]:
     return [(what, digest, block) for (digest, block), what in found.items()]
 
 
-async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: BlockReader | None = None) -> Verdict:
+async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: BlockReader | None = None,
+                 burn_check: Callable[[Mapping, Mapping], Awaitable[str | None]] | None = None) -> Verdict:
     """Every receipt the index lists, alone, against its line, and (``blocks``) against the chain. An index that
     is not an object, or whose receipts are not a list (absent, null, anything else), lists none to verify:
     that is a problem. One that does not read as the index of published receipts (``receipts.index_problem``)
@@ -358,6 +383,10 @@ async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: Blo
     cache: dict[int, set[str] | None] = {}
     # Obligation id -> (what it earned, what a contract debt took, the first receipt that lists it).
     offsets: dict[str, tuple[int, int, str]] = {}
+    moves: dict[tuple[str, int], set[tuple[str, int]]] = {}
+    linked: dict[tuple[str, int], tuple[str, int]] = {}
+    burned: dict[tuple[str, int], tuple[str, int]] = {}
+    credits: list[tuple[str, tuple[str, int, str, int]]] = []
     found: set[tuple[str, int]] = set()
     if not isinstance(index, Mapping):
         verdict.problems.append(f"the index is not an object ({type(index).__name__}): no receipt it names is "
@@ -400,6 +429,33 @@ async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: Blo
                                         "takes never moves once published")
         verdict.paid_batches += sum(1 for b in batches if b.get("state") in PAID)
         verdict.announced_batches += sum(1 for b in batches if b.get("state") == BATCH_ANNOUNCED)
+        for batch in batches:
+            if batch.get("kind") == KIND_BURN_TRANSFER and batch.get("state") == BATCH_FINALIZED:
+                digest, block = hash_hex(batch.get("extrinsic_hash")), _block(batch.get("block_number"))
+                transfers = batch.get("transfers") or []
+                if digest is not None and block is not None and len(transfers) == 1:
+                    transfer = transfers[0]
+                    coldkey, amount = transfer.get("coldkey"), _rao(transfer.get("amount_rao"))
+                    if isinstance(coldkey, str) and amount is not None:
+                        moves.setdefault((digest, block), set()).add((coldkey, amount))
+            if (credit := _burn_credit(batch)) is not None:
+                burn = (hash_hex(batch["extrinsic_hash"]), batch["block_number"])
+                first = linked.setdefault(credit[:2], burn)
+                if first != burn:
+                    verdict.problems.append(f"{key}: more than one burn claims the same transfer credit")
+                if burned.setdefault(burn, credit[:2]) != credit[:2]:
+                    verdict.problems.append(f"{key}: one burn is linked to more than one transfer credit")
+                credits.append((key, credit))
+                if burn_check is not None:
+                    try:
+                        mismatch = await burn_check(receipt, batch)
+                    except (KeyError, TypeError, ValueError):
+                        verdict.problems.append(f"{key}: the linked burn account or subnet data is malformed")
+                    except Exception as exc:  # noqa: BLE001 - a read error leaves the verification incomplete
+                        verdict.unread.append(f"{key}: the linked burn could not be read ({type(exc).__name__})")
+                    else:
+                        if mismatch is not None:
+                            verdict.problems.append(f"{key}: {mismatch}")
         if blocks is None:
             continue
         for what, extrinsic_hash, block in extrinsics:
@@ -411,6 +467,11 @@ async def verify(index: Mapping, receipts: Mapping[str, Mapping], *, blocks: Blo
                 found.add((extrinsic_hash, block))
             else:
                 verdict.problems.append(f"{key} {what}: extrinsic {extrinsic_hash} is not in block {block}")
+    for key, (digest, block, account, amount) in credits:
+        sources = moves.get((digest, block), set())
+        if len(sources) != 1 or not any(coldkey == account and abs(moved - amount) <= 1
+                                       for coldkey, moved in sources):
+            verdict.problems.append(f"{key}: its burn credit has no matching published surplus transfer")
     verdict.extrinsics_found = len(found)
     return verdict
 

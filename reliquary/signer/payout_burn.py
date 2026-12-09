@@ -623,11 +623,11 @@ def load_key(path: str):
 
 
 class SubtensorBurnChain:
-    """``BurnChain`` over one connection, with the burn account's key."""
+    """``BurnChain`` over one connection. Pass no key to read receipts."""
 
     def __init__(self, subtensor, keypair, config: BurnConfig) -> None:
         self._subtensor, self._key, self._config = subtensor, keypair, config
-        if str(keypair.ss58_address) != config.account:
+        if keypair is not None and str(keypair.ss58_address) != config.account:
             raise RuntimeError("the key loaded is not the burn account's")
 
     @staticmethod
@@ -725,6 +725,8 @@ class SubtensorBurnChain:
             "hotkey": self._config.collector_hotkey, "amount": int(amount_rao), "netuid": self._config.netuid})
 
     async def burn_fee_rao(self, amount_rao: int, *, nonce: int, era_block: int, era_period: int) -> int:
+        if self._key is None:
+            raise RuntimeError("a read-only burn connection cannot estimate signing fees")
         info = await self._read(self._subtensor.substrate.get_payment_info(
             call=await self._burn_call(amount_rao), keypair=self._key,
             era={"period": int(era_period), "current": int(era_block)}, nonce=int(nonce)))
@@ -736,12 +738,16 @@ class SubtensorBurnChain:
     async def sign_burn(self, amount_rao: int, *, nonce: int, era_block: int, era_period: int) -> tuple[str, object]:
         from reliquary.signer.backend import _extrinsic_hash
 
+        if self._key is None:
+            raise RuntimeError("a read-only burn connection cannot sign")
         extrinsic = await self._read(self._subtensor.substrate.create_signed_extrinsic(
             call=await self._burn_call(amount_rao), keypair=self._key,
             era={"period": int(era_period), "current": int(era_block)}, nonce=int(nonce)))
         return _extrinsic_hash(extrinsic), extrinsic
 
     async def submit(self, extrinsic: object) -> None:
+        if self._key is None:
+            raise RuntimeError("a read-only burn connection cannot submit")
         await self._read(self._subtensor.substrate.submit_extrinsic(
             extrinsic, wait_for_inclusion=False, wait_for_finalization=False))
 

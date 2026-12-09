@@ -319,11 +319,16 @@ async def drain_evidence(archives, view, rails: Mapping[str, int], *, now: float
     return closings, jobs
 
 
-def proven_drains(refs: Iterable[ArchiveRef], closings: Mapping, jobs: Mapping, *, now: float) -> set[str]:
+def archive_drain_proofs(refs: Iterable[ArchiveRef], closings: Mapping, jobs: Mapping, *,
+                         now: float) -> tuple[set[str], dict[str, dict]]:
     """A closing follows archive publication in both settlers. The corpus status also gives the number
-    of verdicts marked settled, which the archive's verdict counts must account for."""
+    of verdicts marked settled, which the archive's verdict counts must account for. Return the proven tasks
+    and the archive facts used to explain each one."""
+    from reliquary.infrastructure.corpus_period_store import period_archive_key
+
     late: set[str] = set()
     verdicts: dict[str, int] = defaultdict(int)
+    latest: dict[str, tuple[float, str]] = {}
     refs = list(refs)
     for ref in refs:
         task = ref.task_id
@@ -331,13 +336,22 @@ def proven_drains(refs: Iterable[ArchiveRef], closings: Mapping, jobs: Mapping, 
         cutoff = now if closing is None else closing.closed_at
         if ref.settled_at is not None and ref.settled_at > cutoff:
             late.add(task)
+        if ref.settled_at is not None:
+            key = period_archive_key(task, ref.work_period, ref.entry_period)
+            candidate = (ref.settled_at, key)
+            if task not in latest or candidate > latest[task]:
+                latest[task] = candidate
     for ref, _ in archive_parts(refs):
         count = ref.document.get("verdicts")
         if type(count) is int and count >= 0:
             verdicts[ref.task_id] += count
     counted = {task for task, (drained, _, count) in jobs.items()
                if drained and count is not None and verdicts[task] >= count}
-    return (set(closings) | counted) - late
+    facts = {task: {"archived_verdicts": verdicts.get(task, 0),
+                    "last_archive_at": latest.get(task, (None, None))[0],
+                    "last_archive_key": latest.get(task, (None, None))[1]}
+             for task in latest.keys() | verdicts.keys() | closings.keys() | jobs.keys()}
+    return (set(closings) | counted) - late, facts
 
 
 def reserve_terms(rails: Mapping[str, int], view, obligations: Iterable[Obligation], *,

@@ -257,6 +257,7 @@ class Closing:
     task_id: str
     closed_at: float
     residual: Mapping[str, float]
+    document_sha256: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
