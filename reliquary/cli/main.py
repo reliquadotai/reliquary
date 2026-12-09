@@ -2006,8 +2006,12 @@ def jobs_list() -> None:
                 f"{job_id:24s} {entry.status:8s} task={entry.task_id} "
                 f"cap={entry.params['cap']:.3f}"
             )
+    from reliquary.eval.prompt_source import is_tinker_job_id
+
     for job_id, entry in sorted(declared.items()):
-        if job_id not in stored:
+        if job_id not in stored and is_tinker_job_id(job_id):
+            typer.echo(f"{job_id:24s} declared by {entry.task_id}, served by its Tinker market")
+        elif job_id not in stored:
             # The mirror image: a task that would refuse its first submission.
             typer.echo(f"{job_id:24s} declared by {entry.task_id}, NO MANIFEST")
 

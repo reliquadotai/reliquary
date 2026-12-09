@@ -1267,10 +1267,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         return True
 
     async def prepare_job(body: CreateJob, rail: Literal["collector"] | None):
-        from reliquary.eval.prompt_source import eval_job_prefix, gen_job_prefix
+        from reliquary.eval.prompt_source import eval_job_prefix, gen_job_prefix, is_tinker_job_id
 
         eval_prefix = eval_job_prefix(task_prefix)
         gen_prefix = gen_job_prefix(task_prefix)
+        if is_tinker_job_id(body.job_id, task_prefix) or is_tinker_job_id(body.task_id or "", task_prefix):
+            # A Tinker market's job is served by its market alone: a corpus manifest under it would hold cap unserved.
+            raise HTTPException(status_code=422, detail="tinker_ids_belong_to_the_tinker_market")
         if not (body.job_id.startswith(task_prefix)
                 and (body.task_id or body.job_id).startswith(task_prefix)):
             raise HTTPException(status_code=422, detail="task_id_outside_admin_scope")
