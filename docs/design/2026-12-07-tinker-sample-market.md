@@ -109,6 +109,28 @@ optim_step                ->   step on this customer's adapter
   `kind="inflight"`, a miner may sample with an export up to `lag_target` behind, verified against the one it declared.
 - A re-lease reuses the nonce: a refused job costs latency, never biases which samples the customer sees.
 
+### Where it runs: a hosted order's path
+
+A Tinker order is a hosted training order with `mode: "tinker"`; every piece of the hosted path is reused.
+
+| Step | Hosted order | Tinker order |
+|---|---|---|
+| Create | `POST /admin/v1/training` | `POST /admin/v1/training/tinker`: same replay digest, USD-per-Mtoken price turned into the ceiling, payout rail, cap guard |
+| Registry | entry with `training_order` | a `corpus-generation`, `period-ema-v1` entry, job id `<prefix>tinker-<id>`, contract `reliquary/tinker-market/v1` (base model, revision, LoRA rank, eos); the corpus control screens it out |
+| Controller | `rl supervise` runs `reliquary validate` | the same supervisor runs the market (`python -m reliquary.tinker_market serve`) on the task's loopback port, behind the same RL front |
+| GPU pod | trainer-miles image, `reliquary train-async` | same image, `python -m reliquary.tinker_market gateway` (the LoRA gateway), same variables plus its public URL and the customer's API key digests |
+| Pod auth | trainer executor token (TLS, heartbeat, revocation) | same |
+| Bill | `rl/<task>/spend.json`, `final` rule | same file and schema, from the corpus settler |
+| Stop | retired, deadline, token limit | same; the supervisor stops the market once its bill is final |
+
+The gateway serves only the API keys whose sha256 the platform gives it (`RELIQUARY_TINKER_API_KEY_SHA256S`); any
+other key gets 403. v1 runs one gateway per order; sharing one gateway between customers is a later optimisation,
+invisible to them.
+
+Miners run `reliquary mine-tinker --base-model Qwen/Qwen3-8B`: the validator is discovered as for `mine-async`, the
+markets are found in `GET /rl/tasks` (a market's view: `kind: tinker`, base model, open, price ceiling), and one vLLM
+engine leases from every open market of its base model, best paid first, in the same batches.
+
 ## 4. Verification and pay (same rules as hosted training)
 
 - The verification is the training forward: no extra GPU pass for built-in losses.
@@ -149,7 +171,9 @@ judged by the gap tests only.
 
 ## 6. Billing
 
-- Sampling: verified tokens at the `tinker:<base>` market price.
+As a hosted order: the miners' spend (`spend.json`, alpha x `usd_per_alpha`) plus the gateway pod's GPU time.
+
+- Sampling: verified tokens at the order's price ceiling (auction pricing, as hosted).
 - Training: tokens processed by `forward_backward` (x1.5 for custom), plus `optim_step`, priced per model size.
 - Storage: saved states and exports past a free quota. Checkpoint download included.
 
@@ -203,3 +227,8 @@ Order: each increment runs end to end before the next.
 | 8 | End-to-end: cookbook rl_loop (sync and async), 2 customers, local miners | lab | 1-2 |
 
 About 3.5-4 weeks.
+
+Status (2026-12-10, branches `feat/tinker-market` and the fork's `feat/tinker-mode-verify`, not pushed): 1-5 and the
+hosted-path integration are written and unit-tested; 8 ran in the lab (T18). Left: the trainer-miles image with the
+fork branch, the platform side of 6 (pod rental for Tinker orders, customer keys and their digests, billing), and a
+GPU run of a real order through the admin, the supervisor and the front.
