@@ -69,6 +69,18 @@ class Pay:
         return {"task_id": task.task_id, "model_id": task.model_id, "model_revision": task.model_revision,
                 "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id}
 
+    def view(self, *, open_: bool) -> dict:
+        """The market's public view (``GET /rl/auction``, listed by the RL front): ``kind`` ``tinker``, its base
+        model, whether it admits miners, and its price ceiling in alpha per million verified tokens. No env: an RL
+        miner reading the list finds nothing it serves here."""
+        task = self.task
+        price = None
+        if task.max_price is not None and task.emission is not None:
+            price = float(task.max_price) * float(task.emission) * 1e6
+        return {"kind": "tinker", "task_id": task.task_id,
+                "model": {"id": task.model_id, "revision": task.model_revision}, "open": bool(open_),
+                "max_lora_rank": task.max_lora_rank, "price_alpha_per_mtoken": price, "environments": {}}
+
     def stop_reason(self, now: float) -> str | None:
         """Why the order stopped for good, or None: retired, past its deadline, or its token limit verified (a
         paused admission is not a stop)."""
@@ -140,6 +152,11 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             ledger.record_stop(reason)
             logger.info("tinker market: order %s stopped (%s)", pay.task.task_id, reason)
         return True
+
+    def view() -> dict:
+        if pay is None:
+            return {"kind": "tinker", "open": True, "environments": {}}
+        return pay.view(open_=pay.task.admitting and not stopped())
 
     async def admit(hotkey: str):
         if pay is not None and (stopped() or not pay.task.admitting):
@@ -236,6 +253,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     app.include_router(build_router(board, gateway_auth=gateway_auth, validator_hotkey=args.validator_hotkey,
                                     admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
                                     config=lambda: {} if pay is None else pay.config(),
+                                    view=view,
                                     verify=not args.no_verify))
     app.state.board, app.state.ledger, app.state.pay = board, ledger, pay
     app.state.spend_summary = spend_summary

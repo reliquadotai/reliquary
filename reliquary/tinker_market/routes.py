@@ -6,7 +6,8 @@ Miners (signed, ``signing.py``): ``POST /rl/tinker/lease`` (long poll, up to ``M
 as a hosted order's trainer pod): ``POST /rl/trainer/tinker/jobs``, ``GET /rl/trainer/tinker/jobs/{id}/result``
 (long poll), ``DELETE /rl/trainer/tinker/jobs/{id}``, ``POST /rl/trainer/tinker/verdicts`` (the training forward's
 verdict per sample, for pay), ``GET /rl/trainer/tinker/config`` (the task and its base model). ``GET /rl/tinker/stats``:
-the queue.
+the queue. ``GET /rl/auction``: the market's public view (``view``; the RL front lists it in ``GET /rl/tasks``, where
+Tinker miners find the markets of their base model).
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ def _error(status: int, message: str) -> JSONResponse:
 
 MINER_PREFIX = "/rl/tinker"
 GATEWAY_PREFIX = "/rl/trainer/tinker"
+AUCTION_PATH = "/rl/auction"     # what the RL front reads of each task for its task list
 
 
 def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[bool]], validator_hotkey: str,
@@ -38,6 +40,7 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                  on_verdicts: Callable[[list[dict]], object] = lambda verdicts: None,
                  on_delivery: Callable[[str, str, list[int]], None] = lambda job_id, miner, counts: None,
                  config: Callable[[], dict] = lambda: {},
+                 view: Callable[[], dict] = lambda: {"kind": "tinker", "open": True, "environments": {}},
                  verify: bool = True, now: Callable[[], float] = time.time) -> APIRouter:
     """``gateway_auth(token)``: the gateway pod's bearer (``executor_trainer_auth`` of the task). ``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
     async. ``on_delivery(job_id, miner, tokens per sequence)``: a submission accepted (the ledger's record of who
@@ -159,5 +162,10 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
     @router.get(f"{MINER_PREFIX}/stats")
     async def stats():
         return board.stats()
+
+    @router.get(AUCTION_PATH)
+    async def auction():
+        """The market as ``GET /rl/tasks`` lists it (``view``), with its queue."""
+        return view() | {"queue": board.stats()}
 
     return router

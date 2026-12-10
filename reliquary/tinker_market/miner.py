@@ -1,6 +1,7 @@
-"""A miner of a ``tinker:<base>`` market: one vLLM engine on the base model, customers' adapters mixed in its batches.
+"""A miner of the Tinker markets of one base model: one vLLM engine on the base model, the adapters of every
+market's customers mixed in its batches.
 
-Loop: lease jobs (signed, long poll, the adapters held named so warm jobs come first), fetch missing adapters (one
+Loop: lease jobs from each market (``markets``, kept current by ``follow.py``) (signed, long poll, the adapters held named so warm jobs come first), fetch missing adapters (one
 uncompressed tar per export, checked against its sha256, kept in an LRU cache), generate every job's sequences in ONE
 engine call under the forced draw (``draw_extra_args``: the lease draw keyed by the job's nonce, at the job's
 temperature), submit each job signed. A job the engine cannot serve (adapter fetch failed) is left to expire: another
@@ -99,11 +100,11 @@ def _http_get(url: str) -> bytes:
 
 
 class TinkerMiner:
-    def __init__(self, *, market_url: str, hotkey: str, sign: Callable[[bytes], str], validator_hotkey: str,
-                 generator: Any, cache: AdapterCache, eos_ids: list[int],
+    def __init__(self, *, hotkey: str, sign: Callable[[bytes], str], validator_hotkey: str, generator: Any,
+                 cache: AdapterCache, eos_ids: list[int], market_url: str | None = None,
                  post: Callable[[str, dict], dict] | None = None, max_jobs: int = 32, wait_s: float = 15.0,
                  lora_request_class: Any = None, now: Callable[[], float] = time.time) -> None:
-        self.url = market_url.rstrip("/")
+        self.markets: list[str] = [] if market_url is None else [market_url.rstrip("/")]
         self.hotkey = hotkey
         self._sign = sign
         self.validator_hotkey = validator_hotkey
@@ -115,6 +116,11 @@ class TinkerMiner:
         self.wait_s = wait_s
         self._lora_request_class = lora_request_class
         self._now = now
+        self._refused: dict[str, str] = {}      # market -> its last refusal, logged once
+
+    def set_markets(self, urls: list[str]) -> None:
+        """The markets to lease from (``<front>/rl/<task>``), best first."""
+        self.markets = [u.rstrip("/") for u in urls]
 
     def _lora(self, sha256: str, path: Path):
         cls = self._lora_request_class
@@ -122,29 +128,50 @@ class TinkerMiner:
             from vllm.lora.request import LoRARequest as cls
         return cls(sha256[:16], self.cache.lora_id(sha256), str(path))
 
-    def lease(self) -> list[dict]:
+    def lease_from(self, url: str, max_jobs: int, wait_s: float) -> list[dict]:
         at = int(self._now())
         held = self.cache.held()
-        body = {"miner_hotkey": self.hotkey, "at": at, "max_jobs": self.max_jobs, "adapters_held": held,
-                "wait_s": self.wait_s}
+        body = {"miner_hotkey": self.hotkey, "at": at, "max_jobs": max_jobs, "adapters_held": held,
+                "wait_s": wait_s}
         body["signature"] = self._sign(signing.build_lease_binding(
-            hotkey=self.hotkey, at=at, max_jobs=self.max_jobs, adapters_held=held,
+            hotkey=self.hotkey, at=at, max_jobs=max_jobs, adapters_held=held,
             validator_hotkey=self.validator_hotkey, path="/tinker/lease"))
-        return self._post(f"{self.url}/tinker/lease", body).get("jobs") or []
+        reply = self._post(f"{url}/tinker/lease", body)
+        if reply.get("error"):
+            if self._refused.get(url) != reply["error"]:
+                logger.warning("market %s refused the lease: %s", url, reply["error"])
+            self._refused[url] = reply["error"]
+            return []
+        self._refused.pop(url, None)
+        return reply.get("jobs") or []
 
-    def submit(self, job_id: str, sequences: list[dict]) -> dict:
+    def lease(self) -> list[tuple[str, dict]]:
+        """Up to ``max_jobs`` jobs across the markets, best market first; only the last one asked waits for work
+        (its long poll), and only when the others gave none."""
+        leased: list[tuple[str, dict]] = []
+        for i, url in enumerate(self.markets):
+            room = self.max_jobs - len(leased)
+            if room <= 0:
+                break
+            wait = self.wait_s if i == len(self.markets) - 1 and not leased else 0.0
+            leased += [(url, job) for job in self.lease_from(url, room, wait)]
+        return leased
+
+    def submit(self, url: str, job_id: str, sequences: list[dict]) -> dict:
         at = int(self._now())
         body = {"miner_hotkey": self.hotkey, "at": at, "job_id": job_id, "sequences": sequences}
         body["signature"] = self._sign(signing.build_submit_binding(
             hotkey=self.hotkey, at=at, job_id=job_id, sequences=sequences, validator_hotkey=self.validator_hotkey,
             path="/tinker/submit"))
-        return self._post(f"{self.url}/tinker/submit", body)
+        return self._post(f"{url}/tinker/submit", body)
 
     def run_once(self) -> int:
         """One lease, generated and submitted; the number of jobs submitted."""
-        jobs = self.lease()
-        ready, loras = [], []
-        for job in jobs:
+        if not self.markets:
+            time.sleep(min(self.wait_s, 5.0))
+            return 0
+        ready, loras, urls = [], [], []
+        for url, job in self.lease():
             adapter = job.get("adapter")
             try:
                 lora = None if adapter is None else self._lora(
@@ -154,6 +181,7 @@ class TinkerMiner:
                 continue
             ready.append(job)
             loras.append(lora)
+            urls.append(url)
         if not ready:
             return 0
         groups = [(job["prompt_tokens"], [draw_extra_args(job["nonce"], i, job["temperature"])
@@ -164,12 +192,12 @@ class TinkerMiner:
         completions = self.generator.generate_batch(groups, eos_ids=self.eos_ids, lora_requests=loras,
                                                     logprobs_out=logprobs, stop_ids_per_group=stops)
         done = 0
-        for job, seqs, lps, stop in zip(ready, completions, logprobs, stops, strict=True):
+        for url, job, seqs, lps, stop in zip(urls, ready, completions, logprobs, stops, strict=True):
             stop_set = set(stop or self.eos_ids)
             sequences = [{"tokens": list(tokens), "logprobs": list(lp),
                           "stop_reason": "stop" if tokens and tokens[-1] in stop_set else "length"}
                          for tokens, lp in zip(seqs, lps, strict=True)]
-            reply = self.submit(job["job_id"], sequences)
+            reply = self.submit(url, job["job_id"], sequences)
             adapter = (job.get("adapter") or {}).get("sha256", "base")[:12]
             logger.info("job %s adapter=%s T=%s samples=%d tokens=%d -> %s", job["job_id"][:12], adapter,
                         job["temperature"], len(sequences), sum(len(s["tokens"]) for s in sequences),

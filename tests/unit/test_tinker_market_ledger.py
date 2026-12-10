@@ -165,6 +165,9 @@ def test_the_market_pays_through_the_corpus_settler_and_bans_through_the_miners_
         deliver(client, "j1", "5Miner", 3)
         reply = client.post("/rl/trainer/tinker/verdicts", headers=gw, json={"verdicts": [_verdict("j1", 0)]}).json()
         assert reply["paid"] == 1
+        view = client.get("/rl/auction").json()
+        assert (view["kind"], view["open"], view["model"]["id"]) == ("tinker", True, "Qwen/Qwen3-8B")
+        assert view["price_alpha_per_mtoken"] == pytest.approx(1.0), "1e-6 per token at 1 alpha per period"
 
         asyncio.run(ledger.flush(records, task.job_id, pay.settler.observe))
         clock.t += cp.PERIOD_SECONDS + 600
@@ -202,6 +205,7 @@ def test_a_retired_order_stops_admitting_and_its_spend_says_when(tmp_path):
         pay.update(replace(task, active=False))
         closed = client.post("/rl/tinker/lease", json=lease)
         assert closed.status_code == 403 and "order closed" in closed.json()["error"]
+        assert client.get("/rl/auction").json()["open"] is False, "the list no longer sends miners here"
         assert ledger.stopped_at() == T0
         assert asyncio.run(app.state.spend_summary(clock.t))["stopped_at"] == T0
 

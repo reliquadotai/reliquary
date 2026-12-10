@@ -121,3 +121,56 @@ def test_a_job_with_a_broken_adapter_is_left_to_expire(tmp_path):
                         wait_s=0, lora_request_class=FakeLora)
     assert miner.run_once() == 0 and generator.calls == []
     assert board.stats()["leased"] == 1
+
+
+def test_one_engine_call_serves_every_market_and_each_job_goes_back_to_its_own(tmp_path):
+    clients = {}
+    for name in ("a", "b"):
+        board = JobBoard(vocab_size=1000, lease_s=60)
+        app = FastAPI()
+        app.include_router(build_router(board, gateway_auth=_auth("t"), validator_hotkey="5V", verify=False))
+        clients[name] = TestClient(app)
+        clients[name].post("/rl/trainer/tinker/jobs", headers={"Authorization": "Bearer t"}, json={
+            "job_id": f"j{name}", "prompt_tokens": [1], "num_samples": 1, "max_tokens": 2, "adapter": None,
+            "nonce": NONCE})
+
+    def post(url, body):     # http://front/rl/<task>/tinker/... -> that market's /rl/tinker/...
+        task, rest = url.removeprefix("http://front/rl/").split("/", 1)
+        return clients[task].post(f"/rl/{rest}", json=body).json()
+
+    generator = FakeGenerator()
+    miner = TinkerMiner(hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V", generator=generator,
+                        cache=AdapterCache(tmp_path), eos_ids=[2], post=post, wait_s=0)
+    miner.set_markets(["http://front/rl/a", "http://front/rl/b"])
+    assert miner.run_once() == 2 and len(generator.calls) == 1
+    for name in ("a", "b"):
+        result = clients[name].get(f"/rl/trainer/tinker/jobs/j{name}/result",
+                                   headers={"Authorization": "Bearer t"}).json()
+        assert result["state"] == "done"
+
+
+def test_a_market_that_refuses_the_lease_leaves_the_others_served(tmp_path):
+    generator = FakeGenerator()
+    job = {"job_id": "j", "prompt_tokens": [1], "num_samples": 1, "max_tokens": 2, "temperature": 1.0,
+           "adapter": None, "nonce": NONCE}
+    sent = []
+
+    def post(url, body):
+        if url.endswith("/lease"):
+            return {"error": "hotkey not admitted: order closed"} if "/closed/" in url else {"jobs": [job]}
+        sent.append(url)
+        return {"ok": True}
+
+    miner = TinkerMiner(hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V", generator=generator,
+                        cache=AdapterCache(tmp_path), eos_ids=[2], post=post, wait_s=0)
+    miner.set_markets(["http://front/rl/closed", "http://front/rl/open"])
+    assert miner.run_once() == 1 and sent == ["http://front/rl/open/tinker/submit"]
+
+
+def test_the_market_view_is_public():
+    board = JobBoard(vocab_size=1000, lease_s=60)
+    app = FastAPI()
+    app.include_router(build_router(board, gateway_auth=_auth("t"), validator_hotkey="5V", verify=False,
+                                    view=lambda: {"kind": "tinker", "open": False, "environments": {}}))
+    view = TestClient(app).get("/rl/auction").json()
+    assert view["kind"] == "tinker" and view["open"] is False and view["queue"]["queued"] == 0
