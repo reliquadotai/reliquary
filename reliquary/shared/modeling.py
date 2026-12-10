@@ -7,6 +7,7 @@ changes do not drift across call sites.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -112,6 +113,7 @@ def _fp32_state_kernel(kernel):
         return out.to(dtype)
 
     setattr(run, _FP32_STATE_ATTR, True)
+    run.reliquary_kernel = kernel
     return run
 
 
@@ -135,6 +137,64 @@ def honour_recurrent_state_dtype(model: Any) -> Any:
             if callable(kernel) and not getattr(kernel, _FP32_STATE_ATTR, False):
                 setattr(module, name, _fp32_state_kernel(kernel))
     return model
+
+
+@contextlib.contextmanager
+def _bf16_recurrent_state(model: Any):
+    """The gated delta rule kernels on the model's own dtype, as before ``honour_recurrent_state_dtype``."""
+    swapped = []
+    for module in model.modules():
+        for name in GATED_DELTA_KERNELS:
+            kernel = getattr(module, name, None)
+            if getattr(kernel, _FP32_STATE_ATTR, False):
+                swapped.append((module, name, kernel))
+                setattr(module, name, kernel.reliquary_kernel)
+    try:
+        yield
+    finally:
+        for module, name, kernel in swapped:
+            setattr(module, name, kernel)
+
+
+@contextlib.contextmanager
+def _attention(model: Any, implementation: str):
+    config = getattr(model, "config", None)
+    before = getattr(config, "_attn_implementation", None)
+    model.set_attn_implementation(implementation)
+    try:
+        yield
+    finally:
+        model.set_attn_implementation(before)
+
+
+@contextlib.contextmanager
+def _both(*contexts):
+    with contextlib.ExitStack() as stack:
+        for context in contexts:
+            stack.enter_context(context())
+        yield
+
+
+def numerics_variants(model: Any) -> list[tuple[str, Any]]:
+    """The model's other honest computations, as ``(name, context factory)``: inside the context the same
+    weights compute the same function by another route (the recurrent state in the model's dtype, the attention
+    through torch's sdpa kernel instead of FlashAttention). The forced-draw audit rescores a far miss under each
+    (``corpus.draw_audit.excuse_fragile``): one they do not all make is a position the model is ill-conditioned
+    at, not an edit. Empty when the model has no other route."""
+    modules = getattr(model, "modules", None)
+    state = callable(modules) and any(getattr(getattr(m, name, None), _FP32_STATE_ATTR, False)
+                                      for m in modules() for name in GATED_DELTA_KERNELS)
+    attention = (getattr(getattr(model, "config", None), "_attn_implementation", None) == "flash_attention_2"
+                 and callable(getattr(model, "set_attn_implementation", None)))
+    variants = []
+    if state:
+        variants.append(("bf16 recurrent state", lambda: _bf16_recurrent_state(model)))
+    if attention:
+        variants.append(("sdpa attention", lambda: _attention(model, "sdpa")))
+    if state and attention:
+        variants.append(("bf16 recurrent state + sdpa attention",
+                         lambda: _both(lambda: _bf16_recurrent_state(model), lambda: _attention(model, "sdpa"))))
+    return variants
 
 
 def _is_qwen35_conditional_config(config: Any) -> bool:

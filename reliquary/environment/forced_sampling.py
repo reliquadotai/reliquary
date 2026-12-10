@@ -588,6 +588,8 @@ def seed_consistency_diagnostics(
     draw: str = DRAW_INVERSE_CDF,
     min_p: float = 0.0,
     edge_margin: float = 0.0,
+    far_out: list | None = None,
+    far_threshold: float = 0.0,
 ) -> SeedConsistencyDiagnostics:
     """Classify exact picks and numerical CDF-boundary misses on GPU.
 
@@ -609,6 +611,10 @@ def seed_consistency_diagnostics(
     impossible (miss 1); inside it, its miss is the score gap to the tight support's best, so a
     token the miner's cut kept where the validator's did not is an ordinary near-tie miss. A warp that keeps one
     token (top_k 1: greedy) scores its misses on the raw logits alone, whatever their rank (``_greedy``).
+
+    ``far_out``, when given, receives one ``({offset: miss}, largest other miss)``: every position whose miss is
+    over ``far_threshold``, keyed by its offset (its index among ``logit_positions`` when those are given), and the
+    largest miss of the rest. Nothing is appended for an empty row.
     """
     check_draw(draw, t=t, top_k=top_k, top_p=top_p, min_p=min_p)
     warp = _warp_of(t, top_k, top_p, min_p)
@@ -703,6 +709,12 @@ def seed_consistency_diagnostics(
             dtype=torch.long,
         )
         hard_offsets = offsets[hard_mismatch]
+        if far_out is not None:
+            # The positions past ``far_threshold`` and their misses, and the largest miss of the others: kept on the
+            # device, read once below.
+            above = miss > float(far_threshold)
+            far_out.append((offsets[above], miss[above],
+                            torch.where(above, torch.zeros_like(miss), miss).max()))
 
         chunk_counts = torch.stack(
             (
@@ -731,6 +743,11 @@ def seed_consistency_diagnostics(
                                      chunk_first, first_hard)
 
     counts = [int(value) for value in counts.tolist()]
+    if far_out is not None:
+        found = [(o.tolist(), m.tolist(), float(r)) for o, m, r in far_out]
+        far_out.clear()
+        far_out.append(({int(p): float(x) for offs, ms, _ in found for p, x in zip(offs, ms)},
+                        max((r for _, _, r in found), default=0.0)))
     max_cdf_miss = float(max_cdf_miss.item())
     first_hard = int(first_hard.item())
     last_miss = float(last_miss.item())
