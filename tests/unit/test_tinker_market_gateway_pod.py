@@ -78,3 +78,10 @@ def test_the_pod_beats_while_its_gateway_lives():
 
     gateway_pod.keep_alive(gateway_pod.pod_settings(ENV), lambda: next(beats), get=get, sleep=lambda s: None)
     assert len(calls) == 3, "a failed beat does not stop the next"
+
+
+def test_a_rented_pod_reaches_its_task_through_the_front_root_and_its_task_id():
+    env = ENV | {"RELIQUARY_RL_TRAINER_URL": "https://v.example/", "RELIQUARY_TASK_ID": "order-tinker-t1"}
+    assert gateway_pod.pod_settings(env)["trainer_url"] == "https://v.example/rl/order-tinker-t1"
+    assert gateway_pod.pod_settings(ENV | {"RELIQUARY_TASK_ID": "order-tinker-t1"})["trainer_url"] == \
+        "https://v.example/rl/order-tinker-t1", "a URL that already names the task is kept"

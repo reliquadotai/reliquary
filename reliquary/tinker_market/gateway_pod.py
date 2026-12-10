@@ -2,7 +2,7 @@
 async trainer (same image, ``reliquary-trainer-miles``; command ``python -m reliquary.tinker_market gateway``).
 
 The platform rents it as it rents a hosted order's trainer pod and gives it the same variables:
-``RELIQUARY_RL_TRAINER_URL`` (the validator front's ``/rl/<task>``) and ``RELIQUARY_RL_TRAINER_TOKEN`` (its trainer
+``RELIQUARY_RL_TRAINER_URL`` (the validator front's root, with ``RELIQUARY_TASK_ID``; or its ``/rl/<task>``) and ``RELIQUARY_RL_TRAINER_TOKEN`` (its trainer
 executor token, ``POST /admin/v1/executors``); plus ``RELIQUARY_TINKER_PUBLIC_URL`` (the pod's own HTTPS URL: the
 customer's Tinker SDK and the miners' adapter downloads reach it there) and ``RELIQUARY_TINKER_API_KEY_SHA256S``
 (the customer's keys, the only ones the gateway serves); optionally ``RELIQUARY_TINKER_TUNNEL_TOKEN``, the order's
@@ -42,7 +42,15 @@ def pod_settings(env: Mapping[str, str] = os.environ) -> dict:
         if not value:
             raise ValueError(f"a Tinker gateway pod needs {name}")
         required[name] = value
-    return {"trainer_url": required["RELIQUARY_RL_TRAINER_URL"].rstrip("/"),
+    trainer_url = required["RELIQUARY_RL_TRAINER_URL"].rstrip("/")
+    task = str(env.get("RELIQUARY_TASK_ID", "")).strip()
+    if task and not trainer_url.endswith(f"/rl/{task}"):
+        # A rented pod gets the controller host's root and its task id, as a trainer pod does: its task's routes
+        # are the front's /rl/<task>.
+        from reliquary.miner.rl_task_choice import task_prefix
+
+        trainer_url += task_prefix(task)
+    return {"trainer_url": trainer_url,
             "token": required["RELIQUARY_RL_TRAINER_TOKEN"],
             "public_url": required["RELIQUARY_TINKER_PUBLIC_URL"].rstrip("/"),
             "adapters": int(env.get("RELIQUARY_TINKER_ADAPTERS", "") or DEFAULT_ADAPTERS),
