@@ -5,12 +5,16 @@ The platform rents it as it rents a hosted order's trainer pod and gives it the 
 ``RELIQUARY_RL_TRAINER_URL`` (the validator front's ``/rl/<task>``) and ``RELIQUARY_RL_TRAINER_TOKEN`` (its trainer
 executor token, ``POST /admin/v1/executors``); plus ``RELIQUARY_TINKER_PUBLIC_URL`` (the pod's own HTTPS URL: the
 customer's Tinker SDK and the miners' adapter downloads reach it there) and ``RELIQUARY_TINKER_API_KEY_SHA256S``
-(the customer's keys, the only ones the gateway serves).
+(the customer's keys, the only ones the gateway serves); optionally ``RELIQUARY_TINKER_TUNNEL_TOKEN``, the order's
+Cloudflare tunnel (its public URL's): once the gateway is ready the pod runs ``cloudflared`` with it, so the pod needs
+no inbound port.
 
 The pod reads its task (base model, LoRA rank) from the market (``GET .../trainer/tinker/config``), downloads the
 base model, and starts the gateway in LoRA mode (``run_reliquary_tinker.py serve --mode lora``) with its market at
 ``<trainer url>/trainer`` and the executor token as the market token; the nonce secret is drawn here, once per pod
-(only this gateway keys its jobs' draws). It runs until the gateway exits or the pod is stopped.
+(only this gateway keys its jobs' draws). It runs until the gateway exits or the pod is stopped. While the gateway
+lives the pod reads its config again every ``KEEPALIVE_S``: the market records the executor's heartbeat on each call,
+which is how the platform tells a live pod from a dead one (an idle gateway calls its market for nothing else).
 """
 from __future__ import annotations
 
@@ -18,12 +22,16 @@ import logging
 import os
 import secrets
 import signal
+import subprocess
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ADAPTERS = 4
+KEEPALIVE_S = 60.0
+TUNNEL_TOKEN_ENV = "RELIQUARY_TINKER_TUNNEL_TOKEN"
 
 
 def pod_settings(env: Mapping[str, str] = os.environ) -> dict:
@@ -37,7 +45,8 @@ def pod_settings(env: Mapping[str, str] = os.environ) -> dict:
     return {"trainer_url": required["RELIQUARY_RL_TRAINER_URL"].rstrip("/"),
             "token": required["RELIQUARY_RL_TRAINER_TOKEN"],
             "public_url": required["RELIQUARY_TINKER_PUBLIC_URL"].rstrip("/"),
-            "adapters": int(env.get("RELIQUARY_TINKER_ADAPTERS", "") or DEFAULT_ADAPTERS)}
+            "adapters": int(env.get("RELIQUARY_TINKER_ADAPTERS", "") or DEFAULT_ADAPTERS),
+            "tunnel_token": str(env.get(TUNNEL_TOKEN_ENV, "")).strip() or None}
 
 
 def read_config(pod: dict, get: Callable[..., object] | None = None) -> dict:
@@ -70,9 +79,29 @@ def gateway_command(model_path, settings: dict, pod: dict, config: dict) -> list
 
 
 def gateway_env(pod: dict, env: Mapping[str, str] = os.environ) -> dict:
-    """The gateway's environment: the market token (the executor token) and a nonce secret drawn for this pod."""
-    return {**env, "RELIQUARY_TINKER_MARKET_TOKEN": pod["token"],
+    """The gateway's environment: the market token (the executor token) and a nonce secret drawn for this pod; never
+    the tunnel token."""
+    out = {k: v for k, v in env.items() if k != TUNNEL_TOKEN_ENV}
+    return {**out, "RELIQUARY_TINKER_MARKET_TOKEN": pod["token"],
             "RELIQUARY_TINKER_NONCE_SECRET": secrets.token_hex(32)}
+
+
+def tunnel_command() -> list[str]:
+    """``cloudflared`` running the order's tunnel (its token in ``TUNNEL_TOKEN``, never on the command line). The
+    tunnel's ingress (its hostname to ``http://127.0.0.1:<gateway port>``) is set by the platform that created it."""
+    return ["cloudflared", "tunnel", "--no-autoupdate", "run"]
+
+
+def keep_alive(pod: dict, alive: Callable[[], bool], *, get: Callable[..., object] | None = None,
+               sleep: Callable[[float], None] = time.sleep, every_s: float = KEEPALIVE_S) -> None:
+    """While ``alive()``: read the config again every ``every_s`` (the executor's heartbeat). A failed read is
+    logged; the platform judges the pod by the heartbeats that arrive."""
+    while alive():
+        try:
+            read_config(pod, get=get)
+        except Exception as exc:  # noqa: BLE001 - the next beat retries
+            logger.warning("tinker gateway pod: heartbeat failed (%s)", exc)
+        sleep(every_s)
 
 
 def run(env: Mapping[str, str] = os.environ) -> int:
@@ -101,8 +130,16 @@ def run(env: Mapping[str, str] = os.environ) -> int:
     gateway = miles_gateway.GatewayProcess(gateway_command(model_path, settings, pod, config),
                                            log_path=Path(settings["output_dir"]) / "gateway.log",
                                            env=gateway_env(pod, env), base_url=f"http://127.0.0.1:{settings['port']}")
+    tunnel = None
     try:
         gateway.wait_ready(timeout_s=settings["ready_s"])
-        return gateway.process.wait()
+        if pod["tunnel_token"]:
+            tunnel = subprocess.Popen(tunnel_command(),
+                                      env={**gateway_env(pod, env), "TUNNEL_TOKEN": pod["tunnel_token"]})
+            logger.info("tinker gateway pod: serving %s through its tunnel", pod["public_url"])
+        keep_alive(pod, lambda: gateway.process.poll() is None and (tunnel is None or tunnel.poll() is None))
+        return gateway.process.poll() or (tunnel.poll() if tunnel is not None else 0) or 1
     finally:
+        if tunnel is not None and tunnel.poll() is None:
+            tunnel.terminate()
         gateway.stop()

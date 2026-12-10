@@ -50,3 +50,31 @@ def test_the_gateway_runs_in_lora_mode_against_its_market():
     env = gateway_pod.gateway_env(pod, {})
     assert env["RELIQUARY_TINKER_MARKET_TOKEN"] == "tok" and len(env["RELIQUARY_TINKER_NONCE_SECRET"]) == 64
     assert gateway_pod.gateway_env(pod, {})["RELIQUARY_TINKER_NONCE_SECRET"] != env["RELIQUARY_TINKER_NONCE_SECRET"]
+
+
+def test_the_tunnel_token_stays_out_of_the_gateway_and_off_the_command_line():
+    pod = gateway_pod.pod_settings(ENV | {"RELIQUARY_TINKER_TUNNEL_TOKEN": "secret-tunnel"})
+    assert pod["tunnel_token"] == "secret-tunnel"
+    env = gateway_pod.gateway_env(pod, ENV | {"RELIQUARY_TINKER_TUNNEL_TOKEN": "secret-tunnel"})
+    assert "RELIQUARY_TINKER_TUNNEL_TOKEN" not in env and env["RELIQUARY_TINKER_MARKET_TOKEN"] == "tok"
+    assert "secret-tunnel" not in " ".join(gateway_pod.tunnel_command())
+    assert gateway_pod.pod_settings(ENV)["tunnel_token"] is None
+
+
+def test_the_pod_beats_while_its_gateway_lives():
+    calls, beats = [], iter([True, True, True, False])
+
+    class Reply:
+        def raise_for_status(self):
+            if len(calls) == 2:
+                raise RuntimeError("market down")
+
+        def json(self):
+            return {"model_id": "Qwen/Qwen3-8B"}
+
+    def get(url, headers, timeout):
+        calls.append(url)
+        return Reply()
+
+    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV), lambda: next(beats), get=get, sleep=lambda s: None)
+    assert len(calls) == 3, "a failed beat does not stop the next"

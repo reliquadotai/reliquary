@@ -24,6 +24,14 @@ RUN rm -rf /root/miles \
  && git clone --filter=blob:none "${MILES_REPO}" /root/miles \
  && git -C /root/miles checkout --detach "${MILES_COMMIT}"
 
+# A Tinker order's gateway pod reaches its customers through its order's Cloudflare tunnel (gateway_pod.py).
+ARG CLOUDFLARED_VERSION=2026.11.2
+ARG CLOUDFLARED_SHA256=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf
+RUN curl -fsSL -o /usr/local/bin/cloudflared \
+      "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
+ && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
+ && chmod +x /usr/local/bin/cloudflared
+
 COPY . /opt/reliquary
 
 # Gateway side: Miles' stack stays as the image built it. miles-python execs it (a symlink would lose its venv).
