@@ -11,6 +11,7 @@ import base64
 import binascii
 from collections.abc import Sequence
 from dataclasses import dataclass
+import logging
 import os
 
 import torch
@@ -18,6 +19,8 @@ import torch
 from reliquary.protocol.profiles import PROOF_SCHEME_TOPLOC, ProofProfile
 from reliquary.protocol.toploc import MIN_CHUNK_TOKENS, ChunkResult, sequence_verdict, span_chunk_count
 from reliquary.protocol.toploc_proof import verify_chunk_proofs, verify_span_proofs
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,7 +232,7 @@ def outcome_from_scores(
 def score_sequences(
     model, sequences: Sequence[tuple], *,
     chunk_tokens: int, topk: int, batch_tokens: int,
-    min_chunk_tokens: int = MIN_CHUNK_TOKENS, observe=None,
+    min_chunk_tokens: int = MIN_CHUNK_TOKENS, observe=None, variants=None,
 ) -> tuple[list[tuple[str, tuple[ChunkResult, ...]]], float, float]:
     """``completion_chunk_scores`` for many ``(tokens, prompt_len, proofs)``,
     packed shortest first into forward passes under ``batch_tokens`` padded
@@ -248,10 +251,16 @@ def score_sequences(
     A draw job's row (``corpus.draw_audit``) is ``(tokens, prompt_len, None, spans or None, draw)``: no proof to
     check (its score is ``(SCORE_OK, ())``), and ``draw`` (a ``DrawSpec`` or its wire dict) makes its score
     ``(status, chunks, diagnostics)``, the draw's diagnostics as wire numbers.
+
+    A single-turn draw row with positions past ``draw_audit.RECHECK_GAP`` is then prefilled again under each of the
+    model's other honest computations (``variants``: ``(name, context factory)``, ``modeling.numerics_variants``
+    by default) and those positions count at their smallest miss (``draw_audit.excuse_fragile``). Only such rows
+    pay for it: an ill-conditioned checkpoint flips near-certain picks at rare positions differently on every route,
+    the miner's vLLM included.
     """
     import time
 
-    from reliquary.corpus.draw_audit import DrawSpec, row_diagnostics
+    from reliquary.corpus.draw_audit import DrawSpec, excuse_fragile, position_misses, row_diagnostics
 
     def spans_of(k):
         return sequences[k][3] if len(sequences[k]) > 3 else None
@@ -264,12 +273,18 @@ def score_sequences(
 
     draws = [draw_of(k) for k in range(len(sequences))]
 
+    flagged: dict[int, dict] = {}
+
     def check(k, rows, chunk_score):
         proofs = sequences[k][2]
         score = (SCORE_OK, ()) if proofs is None else chunk_score(proofs)
         if draws[k] is not None:
             tokens, prompt_len = sequences[k][0], sequences[k][1]
-            score = (*score, row_diagnostics(model.lm_head, rows, tokens, prompt_len, spans_of(k), draws[k]))
+            far = {} if spans_of(k) is None else None
+            score = (*score, row_diagnostics(model.lm_head, rows, tokens, prompt_len, spans_of(k), draws[k],
+                                             flagged=far))
+            if far and any(isinstance(p, int) for p in far):
+                flagged[k] = far
         return score
 
     order = sorted((k for k in range(len(sequences)) if spans_of(k) is None),
@@ -330,7 +345,38 @@ def score_sequences(
             observe(k, rows)
         verify_seconds += time.perf_counter() - mark
         del rows
+    if flagged:
+        if variants is None:
+            from reliquary.shared.modeling import numerics_variants
+
+            variants = numerics_variants(model)
+        mark = time.perf_counter()
+        for k, far in flagged.items():
+            scores[k] = _recheck_fragile(model, sequences[k], draws[k], scores[k], far, variants,
+                                         position_misses, excuse_fragile)
+        forward_seconds += time.perf_counter() - mark
     return scores, forward_seconds, verify_seconds
+
+
+def _recheck_fragile(model, sequence, spec, score, far, variants, position_misses, excuse_fragile):
+    """A flagged single-turn draw row's score with its far positions counted at their smallest miss over the
+    model's other honest computations; the score unchanged when it has none."""
+    tokens, prompt_len = list(sequence[0]), sequence[1]
+    positions = sorted(p for p in far if isinstance(p, int))
+    alternatives = []
+    for name, context in variants:
+        with context():
+            hidden = batch_completion_hidden_states(model, [(tokens, prompt_len)])[0]
+            alternatives.append(position_misses(model.lm_head, hidden, tokens, prompt_len, spec, positions))
+            del hidden
+    if not alternatives:
+        return score
+    wire, lowered = excuse_fragile(score[2], far, alternatives, last_position=len(tokens) - prompt_len - 1)
+    if lowered:
+        logger.info("draw recheck: %d far position(s) of a %d-token sample, %d lowered by another computation "
+                    "(%s); far misses %d -> %d", len(positions), len(tokens) - prompt_len, lowered,
+                    ", ".join(name for name, _ in variants), score[2].get("far_misses", 0), wire.get("far_misses", 0))
+    return (*score[:2], wire)
 
 
 def audit_completion(
