@@ -261,3 +261,91 @@ def test_turn_end_token_prefers_a_declared_turn_terminator():
     # Qwen base: generation_config declares only <|endoftext|>, so the eos stays.
     base = _ChatTokenizer(151643, "<|im_end|>", {"<|im_end|>": 151645, "<|endoftext|>": 151643})
     assert turn_end_token_id(base, [151643]) == 151643
+
+
+def _gated_delta_model(declared):
+    """A text model with one GatedDeltaNet-like module whose chunk kernel records what it is given."""
+    import types
+
+    import torch
+
+    seen = {}
+
+    def kernel(query, key, value, g=None, beta=None, **kw):
+        seen.update(q=query.dtype, k=key.dtype, v=value.dtype, g=g.dtype, beta=beta.dtype, kw=kw)
+        return value.float() * 2, None
+
+    gdn = torch.nn.Module()
+    gdn.chunk_gated_delta_rule = kernel
+    model = torch.nn.Module()
+    model.linear_attn = gdn
+    model.config = types.SimpleNamespace(**({} if declared is None else {"mamba_ssm_dtype": declared}))
+    return model, gdn, seen
+
+
+def _gated_delta_call(gdn):
+    import torch
+
+    bf = torch.bfloat16
+    q, k, v = (torch.ones(1, 4, 2, 8, dtype=bf) for _ in range(3))
+    return gdn.chunk_gated_delta_rule(q, k, v, g=torch.zeros(1, 4, 2), beta=torch.ones(1, 4, 2, dtype=bf),
+                                      initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=True)
+
+
+def test_a_declared_fp32_recurrent_state_runs_the_gated_delta_kernel_on_fp32_inputs():
+    """Qwen3.5 declares ``mamba_ssm_dtype: float32``; fla, given bf16 q/k/v, keeps its per-chunk states in bf16 and
+    the audit left vLLM's answer on an ill-conditioned fine-tune (Affine, 2026-12-10). The kernel gets fp32 inputs
+    and its output comes back in the model's dtype."""
+    import torch
+
+    from reliquary.shared import modeling
+
+    model, gdn, seen = _gated_delta_model("float32")
+    assert modeling.honour_recurrent_state_dtype(model) is model
+    out, state = _gated_delta_call(gdn)
+    assert (seen["q"], seen["k"], seen["v"], seen["beta"]) == (torch.float32,) * 4
+    assert seen["g"] == torch.float32 and seen["kw"]["use_qk_l2norm_in_kernel"] is True
+    assert out.dtype == torch.bfloat16 and state is None
+
+
+def test_a_checkpoint_without_a_declared_state_dtype_keeps_its_kernel():
+    import torch
+
+    from reliquary.shared import modeling
+
+    model, gdn, seen = _gated_delta_model(None)
+    modeling.honour_recurrent_state_dtype(model)
+    out, _ = _gated_delta_call(gdn)
+    assert seen["q"] == torch.bfloat16 and out.dtype == torch.float32
+
+
+def test_the_recurrent_state_dtype_is_honoured_once():
+    from reliquary.shared import modeling
+
+    model, gdn, _ = _gated_delta_model("float32")
+    modeling.honour_recurrent_state_dtype(model)
+    wrapped = gdn.chunk_gated_delta_rule
+    modeling.honour_recurrent_state_dtype(model)
+    assert gdn.chunk_gated_delta_rule is wrapped
+
+
+def test_a_text_only_load_honours_the_declared_recurrent_state_dtype(monkeypatch):
+    import types
+
+    import torch
+    import transformers
+
+    from reliquary.shared import modeling
+
+    model, gdn, seen = _gated_delta_model(None)
+    text_config = types.SimpleNamespace(head_dim=256, hidden_size=4096, num_attention_heads=16,
+                                        mamba_ssm_dtype="float32")
+    model.config = text_config
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained",
+                        classmethod(lambda cls, *a, **k: types.SimpleNamespace(model_type="qwen3_5",
+                                                                               text_config=text_config)))
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
+                        classmethod(lambda cls, source, **k: model))
+    assert modeling.load_text_only_model("/ckpt", torch_dtype=torch.bfloat16) is model
+    _gated_delta_call(gdn)
+    assert seen["q"] == torch.float32
