@@ -88,7 +88,10 @@ def ss58(value, ss58_format: int = 42):
         return ss58_encode(value, ss58_format=ss58_format)
     if isinstance(value, (list, tuple)) and len(value) == 1:
         return ss58(value[0], ss58_format)
-    if isinstance(value, (list, tuple)) and len(value) == 32 and all(isinstance(b, int) for b in value):
+    # A public key decoded as 32 bytes. Any 32 integers are not one: a subnet of 32 UIDs emits its 32 emission amounts
+    # (``IncentiveAlphaEmittedToMiners``), which stay as they are.
+    if (isinstance(value, (list, tuple)) and len(value) == 32
+            and all(isinstance(b, int) and not isinstance(b, bool) and 0 <= b <= 255 for b in value)):
         return ss58_encode(bytes(value), ss58_format=ss58_format)
     return value
 
