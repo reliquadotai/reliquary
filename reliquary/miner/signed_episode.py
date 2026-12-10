@@ -773,9 +773,11 @@ class SignedSweEpisodeRunner:
 
 def signed_trajectory_precheck(renderer, *, max_turns: int, job=None, tokenizer=None,
                                source=None, chunk_tokens: int | None = None,
-                               vocab_size: int | None = None):
+                               vocab_size: int | None = None, bridged: bool | None = None):
     """The validator's own refusals of a signed trajectory, run before it is signed:
-    spans, transcript size, §5.C and §5.D; with `job` (and `chunk_tokens`), the
+    spans, transcript size, §5.C and §5.D (a bridged env, `bridged` or the job's
+    `episode.is_bridged`, submits no state: the gateway signs its archive's hash,
+    and only a submitted diff is refused, as the intake does); with `job` (and `chunk_tokens`), the
     intake's turn shape checks; with `tokenizer` and `source` too, its prompt
     fidelity (when called with `prompt_index`). The intake's own functions
     (`EpisodeIntake._prompt_refusal`, `_shape_refusal`). Returns `(reason, detail)`
@@ -793,6 +795,8 @@ def signed_trajectory_precheck(renderer, *, max_turns: int, job=None, tokenizer=
     from reliquary.corpus.eval_draw import has_draw
 
     drawn = job is not None and has_draw(job)
+    if bridged is None:
+        bridged = bool(getattr(getattr(job, "episode", None), "is_bridged", False))
     intake = None
     if job is not None:
         from reliquary.protocol.profiles import TOPLOC_DEPLOYED_DEFAULTS
@@ -841,7 +845,10 @@ def signed_trajectory_precheck(renderer, *, max_turns: int, job=None, tokenizer=
                                     final=found.final, canonical=not drawn)
         except TrajectoryRefused as refused:
             return refused.reason, dict(refused.detail)
-        if not state_matches(found.final.state_sha256, built.final_diff):
+        if bridged:
+            if built.final_diff:
+                return REASON_SANDBOX_STATE_MISMATCH, {"final_diff": "submitted"}
+        elif not state_matches(found.final.state_sha256, built.final_diff):
             return REASON_SANDBOX_STATE_MISMATCH, {}
         if intake is not None:
             refused = intake._shape_refusal(trajectory, spans, prompt_ids)

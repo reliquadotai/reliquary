@@ -711,6 +711,35 @@ def test_the_precheck_is_the_validators_signed_parse(tmp_path):
     assert precheck(dataclasses.replace(built, transcript=other))[0] == "sandbox_call_mismatch"
 
 
+def test_a_bridged_episode_submits_no_state_and_its_precheck_agrees(tmp_path):
+    """A bridged eval env's graded state is the gateway's archive: the gateway signs its hash and the miner
+    submits no diff (``requires_text_state`` False), which the intake accepts. The precheck compared that empty
+    diff with the signed hash and refused every graded episode ``sandbox_state_mismatch`` (reliquary-deepswe and
+    reliquary-terminal evals, 2026-10-22 to 2026-12-10): it now follows the intake."""
+    import dataclasses
+
+    from reliquary.corpus.trajectory import BuiltTrajectory
+    from reliquary.miner.signed_episode import signed_trajectory_precheck
+    from tests.unit.test_signed_parse import CALL, S, TERM, TEXT
+
+    prompt = S.initial_ids("Fix task 0.")
+    first = [TEXT] * 8 + [CALL, TERM]
+    full = S.next_prompt(prompt, first, ["a.py\n"])
+    tokens = full[len(prompt):] + [TEXT] * 9 + [TERM]
+    signed = transcript(signer(tmp_path, "v", "v1"), signer(tmp_path, "m", "k1"), claims(),
+                        calls=[{"turn": 0, "k": 0, "arguments": {"command": "c0"},
+                                "output": "a.py\n"}], state=b"gateway archive")
+    built = BuiltTrajectory(prompt_ids=tuple(prompt), tokens=tuple(tokens),
+                            spans=((0, len(first)), (len(full) - len(prompt), len(tokens))),
+                            proofs=(("p",), ("p",)), final_diff="", stop="agent_completed",
+                            transcript=signed)
+    bridged = signed_trajectory_precheck(S, max_turns=40, bridged=True)
+    assert bridged(built) is None
+    assert bridged(dataclasses.replace(built, final_diff="d\n"))[0] == "sandbox_state_mismatch"
+    # Off a bridged env the empty diff still has to be the signed state.
+    assert signed_trajectory_precheck(S, max_turns=40)(built)[0] == "sandbox_state_mismatch"
+
+
 TOKENIZER = os.environ.get("RELIQUARY_QWEN38_TOKENIZER")
 
 
