@@ -229,3 +229,13 @@ def test_the_spend_summary_is_final_by_the_hosted_rule():
     assert summary["periods"][0]["paid_alpha"] == pytest.approx(6 * PRICE)
     busy = {**summary, "pending": {"open_jobs": 1, "unwritten": 0}}
     assert training_spend(entry, busy, retired_time=stopped)["final"] is False
+
+
+def test_a_lab_market_announces_its_base_model(tmp_path):
+    args = _args(tmp_path)
+    args.lab_model, args.lab_revision = "Qwen/Qwen3-8B", "r1"
+    app = build_market(args, gateway_auth=_auth("t"))
+    with TestClient(app) as client:
+        assert client.get("/rl/auction").json()["model"] == {"id": "Qwen/Qwen3-8B", "revision": "r1"}
+        config = client.get("/rl/trainer/tinker/config", headers={"Authorization": "Bearer t"}).json()
+        assert (config["model_id"], config["model_revision"]) == ("Qwen/Qwen3-8B", "r1")

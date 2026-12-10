@@ -153,10 +153,21 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             logger.info("tinker market: order %s stopped (%s)", pay.task.task_id, reason)
         return True
 
+    lab_model = getattr(args, "lab_model", "") or ""
+
     def view() -> dict:
         if pay is None:
-            return {"kind": "tinker", "open": True, "environments": {}}
+            lab = {"model": {"id": lab_model, "revision": args.lab_revision}} if lab_model else {}
+            return {"kind": "tinker", "task_id": args.task_id, "open": True, "environments": {}} | lab
         return pay.view(open_=pay.task.admitting and not stopped())
+
+    def config() -> dict:
+        if pay is not None:
+            return pay.config()
+        if not lab_model:
+            return {}
+        return {"task_id": args.task_id, "model_id": lab_model, "model_revision": args.lab_revision,
+                "max_lora_rank": 32, "eos_token_id": None}
 
     async def admit(hotkey: str):
         if pay is not None and (stopped() or not pay.task.admitting):
@@ -252,7 +263,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     app = FastAPI(lifespan=lifespan)
     app.include_router(build_router(board, gateway_auth=gateway_auth, validator_hotkey=args.validator_hotkey,
                                     admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
-                                    config=lambda: {} if pay is None else pay.config(),
+                                    config=config,
                                     view=view,
                                     verify=not args.no_verify))
     app.state.board, app.state.ledger, app.state.pay = board, ledger, pay
@@ -353,6 +364,8 @@ def main(argv=None) -> None:
     s.add_argument("--verdicts", default="", help="also append the verdicts to this JSON-lines file")
     s.add_argument("--admit-all", action="store_true", help="lab only: no registration check, nothing published")
     s.add_argument("--no-verify", action="store_true", help="lab only: skip miner signatures")
+    s.add_argument("--lab-model", default="", help="lab only (--admit-all): the base model the market announces")
+    s.add_argument("--lab-revision", default="main", help="lab only: its revision")
     m = sub.add_parser("mine")
     m.add_argument("--market-url", required=True, help="<validator front>/rl/<task> (the lab: <market>/rl)")
     m.add_argument("--validator-hotkey", required=True)
