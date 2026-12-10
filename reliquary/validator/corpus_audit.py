@@ -260,7 +260,9 @@ def score_sequences(
     """
     import time
 
-    from reliquary.corpus.draw_audit import DrawSpec, excuse_fragile, position_misses, row_diagnostics
+    from reliquary.corpus.draw_audit import (
+        RECHECK_MAX_POSITIONS, DrawSpec, excuse_fragile, position_misses, row_diagnostics,
+    )
 
     def spans_of(k):
         return sequences[k][3] if len(sequences[k]) > 3 else None
@@ -283,7 +285,8 @@ def score_sequences(
             far = {} if spans_of(k) is None else None
             score = (*score, row_diagnostics(model.lm_head, rows, tokens, prompt_len, spans_of(k), draws[k],
                                              flagged=far))
-            if far and any(isinstance(p, int) for p in far):
+            positions = sum(1 for p in far if isinstance(p, int)) if far else 0
+            if 0 < positions <= RECHECK_MAX_POSITIONS:
                 flagged[k] = far
         return score
 

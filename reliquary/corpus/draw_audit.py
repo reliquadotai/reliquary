@@ -86,6 +86,10 @@ def spec_for(job: Any, prompt_index: int, draw_slot: int, completion: int = 0) -
 # 3.0 by default), so every position the judge could hold against a sample is rechecked.
 RECHECK_GAP = 3.0
 RECHECK_MISS = -math.expm1(-RECHECK_GAP)
+# At most this many flagged positions are rescored: fragile positions are rare (one to seven per honest sample on an
+# ill-conditioned fine-tune, Affine 2026-12-10); a sample far at more is another model's or another draw's, judged as
+# is (the capacity calibration's synthetic rows, far everywhere, otherwise paid three prefills each).
+RECHECK_MAX_POSITIONS = 64
 
 
 def _row_inputs(lm_head, rows, tokens, prompt_len, spans):
