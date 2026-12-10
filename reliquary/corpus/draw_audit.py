@@ -81,13 +81,16 @@ def spec_for(job: Any, prompt_index: int, draw_slot: int, completion: int = 0) -
                     0.0 if judge is None else float(judge.edge_margin))
 
 
-def row_diagnostics(lm_head, rows, tokens, prompt_len: int, spans, spec: DrawSpec) -> dict[str, Any]:
-    """One row's diagnostics, on the hidden states the forward produced: a completion's rows, or a trajectory's
-    list of span rows (draw position counted over the model tokens across turns). The LM head runs in fp32."""
+# A position whose Gumbel gap is over this is rescored under the model's other honest computations
+# (``shared.modeling.numerics_variants``) before it counts: under the judge's gap tolerance and terminal gap (4.0 and
+# 3.0 by default), so every position the judge could hold against a sample is rechecked.
+RECHECK_GAP = 3.0
+RECHECK_MISS = -math.expm1(-RECHECK_GAP)
+
+
+def _row_inputs(lm_head, rows, tokens, prompt_len, spans):
     import torch
 
-    from reliquary.environment.forced_sampling import DRAW_GUMBEL_MAX, seed_consistency_diagnostics
-    from reliquary.constants import FORCED_SEED_GUMBEL_BOUNDARY_EPSILON, FORCED_SEED_STOCHASTIC_MAXPROB
     from reliquary.validator.verifier import _LazyLogitRows, _lm_head_vocab_size
 
     if spans is None:
@@ -95,13 +98,71 @@ def row_diagnostics(lm_head, rows, tokens, prompt_len: int, spans, spec: DrawSpe
     else:
         hidden = torch.cat(list(rows), dim=0)
         drawn = [tokens[p] for start, end in spans for p in range(start, end)]
-    logits = _LazyLogitRows(hidden, lm_head, _lm_head_vocab_size(lm_head), fp32_head=True)
+    return _LazyLogitRows(hidden, lm_head, _lm_head_vocab_size(lm_head), fp32_head=True), drawn
+
+
+def _diagnostics(logits, drawn, uniforms, spec: DrawSpec, **kwargs):
+    from reliquary.constants import FORCED_SEED_GUMBEL_BOUNDARY_EPSILON, FORCED_SEED_STOCHASTIC_MAXPROB
+    from reliquary.environment.forced_sampling import DRAW_GUMBEL_MAX, seed_consistency_diagnostics
+
     w = spec.warp
-    d = seed_consistency_diagnostics(
-        logits, drawn, spec.uniforms(len(drawn)), t=w.t, top_k=w.top_k, top_p=w.top_p, min_p=w.min_p,
+    return seed_consistency_diagnostics(
+        logits, drawn, uniforms, t=w.t, top_k=w.top_k, top_p=w.top_p, min_p=w.min_p,
         edge_margin=spec.edge_margin, stochastic_threshold=FORCED_SEED_STOCHASTIC_MAXPROB,
-        boundary_epsilon=FORCED_SEED_GUMBEL_BOUNDARY_EPSILON, draw=DRAW_GUMBEL_MAX)
+        boundary_epsilon=FORCED_SEED_GUMBEL_BOUNDARY_EPSILON, draw=DRAW_GUMBEL_MAX, **kwargs)
+
+
+def row_diagnostics(lm_head, rows, tokens, prompt_len: int, spans, spec: DrawSpec,
+                    flagged: dict | None = None) -> dict[str, Any]:
+    """One row's diagnostics, on the hidden states the forward produced: a completion's rows, or a trajectory's
+    list of span rows (draw position counted over the model tokens across turns). The LM head runs in fp32.
+
+    ``flagged``, when given, receives every drawn position whose miss is over ``RECHECK_MISS`` (position: miss)
+    and, under ``"rest_max"``, the largest miss of the other positions."""
+    logits, drawn = _row_inputs(lm_head, rows, tokens, prompt_len, spans)
+    far: list | None = [] if flagged is not None else None
+    d = _diagnostics(logits, drawn, spec.uniforms(len(drawn)), spec, far_out=far, far_threshold=RECHECK_MISS)
+    if flagged is not None:
+        above, rest = far[0] if far else ({}, 0.0)
+        flagged.update(above)
+        flagged["rest_max"] = rest
     return diagnostics_to_wire(d)
+
+
+def position_misses(lm_head, rows, tokens, prompt_len: int, spec: DrawSpec, positions) -> dict[int, float]:
+    """The miss at each of ``positions`` (drawn positions of a single-turn row), on another forward's rows."""
+    positions = [int(p) for p in positions]
+    if not positions:
+        return {}
+    logits, drawn = _row_inputs(lm_head, rows, tokens, prompt_len, None)
+    uniforms = spec.uniforms(len(drawn))
+    far: list = []
+    _diagnostics(logits, [drawn[p] for p in positions], [uniforms[p] for p in positions], spec,
+                 logit_positions=positions, far_out=far, far_threshold=-1.0)
+    found = far[0][0] if far else {}
+    return {positions[i]: miss for i, miss in found.items()}
+
+
+def excuse_fragile(wire: Mapping, flagged: Mapping, alternatives, *, last_position: int) -> tuple[dict, int]:
+    """``wire`` with each flagged position counted at its smallest miss over the primary forward and the
+    ``alternatives`` (``{position: miss}`` each, from the model's other honest computations), and how many
+    positions an alternative lowered. A position only one computation puts far is fragile, not an edit; one every
+    computation puts far keeps its smallest miss, still far."""
+    from reliquary.environment.forced_sampling import FAR_MISS_GAP
+
+    far_miss = -math.expm1(-FAR_MISS_GAP)
+    primary = {p: m for p, m in flagged.items() if isinstance(p, int)}
+    effective = {p: min([m] + [float(alt[p]) for alt in alternatives if p in alt]) for p, m in primary.items()}
+    lowered = sum(1 for p in primary if effective[p] < primary[p])
+    if not lowered:
+        return dict(wire), 0
+    out = dict(wire)
+    out["max_miss"] = max([float(flagged.get("rest_max", 0.0))] + list(effective.values()))
+    if last_position in effective:
+        out["last_miss"] = effective[last_position]
+    out[_FAR_FIELD] = sum(1 for m in effective.values() if m > far_miss)
+    out["exact"] = int(wire["exact"]) + sum(1 for p in primary if effective[p] == 0.0 and primary[p] > 0.0)
+    return out, lowered
 
 
 def diagnostics_to_wire(d: SeedConsistencyDiagnostics) -> dict[str, Any]:

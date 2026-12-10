@@ -7,6 +7,7 @@ changes do not drift across call sites.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -87,6 +88,115 @@ def mark_logit_softcap(model: Any) -> Any:
     return model
 
 
+# The gated delta rule kernels a linear-attention layer holds (transformers' Qwen3.5 / Qwen3-Next GatedDeltaNet).
+GATED_DELTA_KERNELS = ("chunk_gated_delta_rule", "recurrent_gated_delta_rule")
+_FP32_STATE_ATTR = "reliquary_fp32_state"
+_GATED_DELTA_TENSORS = ("query", "key", "value", "q", "k", "v", "beta")
+
+
+def _fp32_state_kernel(kernel):
+    """``kernel`` called on fp32 q/k/v/beta, its output back in the value's dtype. fla keeps its per-chunk states
+    (``h``) and WY factors (``w``, ``u``) in the dtype of its inputs: given fp32, the recurrent state stays fp32
+    between chunks, as the checkpoint declares and vLLM keeps it."""
+    import torch
+
+    def run(*args, **kwargs):
+        value = args[2] if len(args) > 2 else kwargs.get("value", kwargs.get("v"))
+        dtype = getattr(value, "dtype", None)
+        args = tuple(a.float() if i < 3 and torch.is_tensor(a) else a for i, a in enumerate(args))
+        kwargs = {k: v.float() if k in _GATED_DELTA_TENSORS and torch.is_tensor(v) else v for k, v in kwargs.items()}
+        out = kernel(*args, **kwargs)
+        if dtype is None or dtype == torch.float32:
+            return out
+        if isinstance(out, tuple):
+            return (out[0].to(dtype), *out[1:])
+        return out.to(dtype)
+
+    setattr(run, _FP32_STATE_ATTR, True)
+    run.reliquary_kernel = kernel
+    return run
+
+
+def honour_recurrent_state_dtype(model: Any) -> Any:
+    """Run every gated delta rule kernel with an fp32 recurrent state when the checkpoint declares one
+    (``mamba_ssm_dtype: float32``, Qwen3.5); the model, returned.
+
+    A bf16 model otherwise rounds that state to bf16 at every 64-token chunk. On an ill-conditioned fine-tune the
+    rounding flips near-certain picks that vLLM, which keeps the declared fp32 state, makes the other way: the
+    forced-draw audit refused honest samples (tiny226/affine-v2-mimo-uid685, 2026-12-10). The cost is ~10% of an
+    audit's time and ~11 GB more peak memory at the production batch (H100, Qwen3.5-9B)."""
+    config = getattr(model, "config", None)
+    declared = getattr(config, "mamba_ssm_dtype", None) or getattr(
+        getattr(config, "text_config", None), "mamba_ssm_dtype", None)
+    modules = getattr(model, "modules", None)
+    if str(declared) not in ("float32", "torch.float32") or not callable(modules):
+        return model
+    for module in modules():
+        for name in GATED_DELTA_KERNELS:
+            kernel = getattr(module, name, None)
+            if callable(kernel) and not getattr(kernel, _FP32_STATE_ATTR, False):
+                setattr(module, name, _fp32_state_kernel(kernel))
+    return model
+
+
+@contextlib.contextmanager
+def _bf16_recurrent_state(model: Any):
+    """The gated delta rule kernels on the model's own dtype, as before ``honour_recurrent_state_dtype``."""
+    swapped = []
+    for module in model.modules():
+        for name in GATED_DELTA_KERNELS:
+            kernel = getattr(module, name, None)
+            if getattr(kernel, _FP32_STATE_ATTR, False):
+                swapped.append((module, name, kernel))
+                setattr(module, name, kernel.reliquary_kernel)
+    try:
+        yield
+    finally:
+        for module, name, kernel in swapped:
+            setattr(module, name, kernel)
+
+
+@contextlib.contextmanager
+def _attention(model: Any, implementation: str):
+    config = getattr(model, "config", None)
+    before = getattr(config, "_attn_implementation", None)
+    model.set_attn_implementation(implementation)
+    try:
+        yield
+    finally:
+        model.set_attn_implementation(before)
+
+
+@contextlib.contextmanager
+def _both(*contexts):
+    with contextlib.ExitStack() as stack:
+        for context in contexts:
+            stack.enter_context(context())
+        yield
+
+
+def numerics_variants(model: Any) -> list[tuple[str, Any]]:
+    """The model's other honest computations, as ``(name, context factory)``: inside the context the same
+    weights compute the same function by another route (the recurrent state in the model's dtype, the attention
+    through torch's sdpa kernel instead of FlashAttention). The forced-draw audit rescores a far miss under each
+    (``corpus.draw_audit.excuse_fragile``): one they do not all make is a position the model is ill-conditioned
+    at, not an edit. Empty when the model has no other route."""
+    modules = getattr(model, "modules", None)
+    state = callable(modules) and any(getattr(getattr(m, name, None), _FP32_STATE_ATTR, False)
+                                      for m in modules() for name in GATED_DELTA_KERNELS)
+    attention = (getattr(getattr(model, "config", None), "_attn_implementation", None) == "flash_attention_2"
+                 and callable(getattr(model, "set_attn_implementation", None)))
+    variants = []
+    if state:
+        variants.append(("bf16 recurrent state", lambda: _bf16_recurrent_state(model)))
+    if attention:
+        variants.append(("sdpa attention", lambda: _attention(model, "sdpa")))
+    if state and attention:
+        variants.append(("bf16 recurrent state + sdpa attention",
+                         lambda: _both(lambda: _bf16_recurrent_state(model), lambda: _attention(model, "sdpa"))))
+    return variants
+
+
 def _is_qwen35_conditional_config(config: Any) -> bool:
     if getattr(config, "model_type", None) != "qwen3_5":
         return False
@@ -121,7 +231,7 @@ def load_text_only_model(source: str, **kwargs):
     config = AutoConfig.from_pretrained(source, **_config_kwargs(kwargs))
     text_config = getattr(config, "text_config", None)
     if text_config is None:
-        return load_text_generation_model(source, **kwargs)
+        return honour_recurrent_state_dtype(load_text_generation_model(source, **kwargs))
     if kwargs.get("attn_implementation") == "flash_attention_2" and max_head_dim(text_config) > FLASH_ATTN_MAX_HEAD_DIM:
         # FlashAttention 2 refuses heads over 256 (Gemma 4's global layers: 512): the kernel torch ships instead.
         kwargs["attn_implementation"] = "sdpa"
@@ -129,7 +239,8 @@ def load_text_only_model(source: str, **kwargs):
         # Gemma 4 keeps its text weights under model.language_model.*, which its causal LM does not map itself:
         # loaded as is, every layer would stay at its random init.
         kwargs["key_mapping"] = {r"^model\.language_model\.": "model."}
-    return mark_logit_softcap(AutoModelForCausalLM.from_pretrained(source, config=text_config, **kwargs))
+    return honour_recurrent_state_dtype(
+        mark_logit_softcap(AutoModelForCausalLM.from_pretrained(source, config=text_config, **kwargs)))
 
 
 def load_text_generation_model(source: str, **kwargs):
