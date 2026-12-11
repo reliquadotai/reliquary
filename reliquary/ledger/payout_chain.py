@@ -417,7 +417,9 @@ class SubtensorPayoutChain:
         return low
 
     async def _block(self, number: int) -> Mapping:
-        block = await self._read(self.subtensor.substrate.get_block(block_number=int(number)))
+        from reliquary.infrastructure.chain import read_block
+
+        block = await self._read(read_block(self.subtensor.substrate, await self._hash(number)))
         if not block:
             raise ChainReadError(f"block {number} could not be fetched")
         return block

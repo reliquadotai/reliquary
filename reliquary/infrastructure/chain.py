@@ -51,6 +51,39 @@ async def close_subtensor(subtensor) -> None:
         logger.warning("close_subtensor swallowed error: %s", e)
 
 
+async def read_block(substrate, block_hash: str | None) -> dict | None:
+    """The block of this hash, or None when the node does not have it: its ``header``, with its ``hash``, and its
+    ``extrinsics``, decoded with the types of the block's own runtime.
+
+    The SDK's ``get_block`` may decode them with other types. The process shares the SDK's decoding classes (cyscale
+    0.5.0): each belongs to the runtime it was last looked up for, and a struct looks its fields' classes up only
+    once. So after a block of another runtime, or another connection, a block's calls can be read as what they are
+    not, which raises at best. Here every class is given the block's types, then the block is decoded, and nothing is
+    awaited in between."""
+    from async_substrate_interface.errors import BlockNotFound
+    from scalecodec.base import ScaleBytes
+
+    if not block_hash:
+        return None
+    try:
+        runtime = await substrate.init_runtime(block_hash=block_hash)
+    except BlockNotFound:
+        return None
+    answer = await substrate.rpc_request("chain_getBlock", [block_hash])
+    block = (answer.get("result") or {}).get("block")
+    if not block:
+        return None
+    types, extrinsics = runtime.runtime_config, []
+    for decoder in types.type_registry["types"].values():
+        if decoder is not None and decoder.runtime_config is not types:
+            decoder.runtime_config = types
+    for encoded in block["extrinsics"]:
+        extrinsic = types.create_scale_object("Extrinsic", ScaleBytes(encoded), metadata=runtime.metadata)
+        extrinsic.decode(check_remaining=True)
+        extrinsics.append(extrinsic)
+    return {"header": {**block["header"], "hash": block_hash}, "extrinsics": extrinsics}
+
+
 async def _subnet_emission(subtensor, netuid: int):
     """Read gross alpha and its independent miner and owner shares at one finalized head."""
     from async_substrate_interface.errors import StorageFunctionNotFound

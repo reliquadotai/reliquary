@@ -467,11 +467,12 @@ def read_public(base_url: str, *, fetch=fetch_json, index_with=None) -> tuple[di
 def chain_blocks(subtensor) -> BlockReader:
     """The extrinsic hashes of a block, read from ``subtensor``'s node (an archive node for old blocks),
     the way the payer finds its own extrinsics (``PayoutChain.find_extrinsic``)."""
+    from reliquary.infrastructure.chain import read_block
     from reliquary.ledger.payout_chain import _hex
 
     async def read(number: int) -> set[str] | None:
         try:
-            block = await subtensor.substrate.get_block(block_number=int(number))
+            block = await read_block(subtensor.substrate, await subtensor.substrate.get_block_hash(int(number)))
         except Exception:
             return None
         if not block:

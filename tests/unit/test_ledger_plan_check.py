@@ -589,17 +589,21 @@ def test_the_call_the_node_decodes_and_the_call_the_ledger_composes_read_alike()
 
 
 class _Blocks:
-    """An archive node's blocks, as ``substrate.get_block`` gives them."""
+    """An archive node's blocks, as ``chain.read_block`` gives them, each one's number standing for its hash."""
 
     def __init__(self, blocks):
         self.substrate = self
         self.blocks = blocks
 
-    async def get_block(self, block_number=None):
-        return self.blocks.get(block_number)
+    async def get_block_hash(self, number):
+        return number
+
+    async def read(self, block_hash):
+        return self.blocks.get(int(block_hash))
 
 
-def test_the_archive_chain_reads_the_call_an_extrinsic_carries():
+def test_the_archive_chain_reads_the_call_an_extrinsic_carries(monkeypatch):
+    monkeypatch.setattr("reliquary.infrastructure.chain.read_block", _Blocks.read)
     mine, other = "0x" + "ab" * 32, "0x" + "cd" * 32
     extrinsic = SimpleNamespace(extrinsic_hash=bytes.fromhex("ab" * 32),
                                 value={"address": PAYER, "call": _execution([("5ColdA", 7)])})

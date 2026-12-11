@@ -50,10 +50,26 @@ class _Item:
         return f"Value<{self.function}>"
 
 
+class _Types:
+    """The runtime's types, for what the read of a block asks them: each extrinsic, which the block holds decoded."""
+
+    type_registry = {"types": {}}
+
+    def __init__(self, node):
+        self.node = node
+
+    def create_scale_object(self, name, data, metadata=None):
+        assert name == "Extrinsic"
+        extrinsic = self.node.extrinsics[data.data[0]]
+        extrinsic.decode = lambda check_remaining: None
+        return extrinsic
+
+
 class _Substrate:
     """A node read as the SDK reads it. Its storage is read with ``state_getStorage`` and decoded by the
     runtime's types; ``errors``: the items whose read the node answers with an error, ``unset``: the ones it
-    says are not set. The SDK's ``query``, which decodes an error as the item's default, is never used."""
+    says are not set. The SDK's ``query``, which decodes an error as the item's default, is never used, and
+    neither is its ``get_block`` (``chain.read_block``)."""
 
     def __init__(self, *, hashes=None, account=None, owner=COLLECTOR, owner_hotkey=None, blocks=None, events=(),
                  proxies=([], 0), announcements=([], 0), errors=(), unset=(), items=None, optional=()):
@@ -70,7 +86,8 @@ class _Substrate:
         self.head = "0x" + "ab" * 32
 
     async def get_block_hash(self, number):
-        return self.hashes.get(number, f"0x{number:064x}")
+        held = self.blocks.get(number, {}).get("header", {}).get("hash", f"0x{number:064x}")
+        return self.hashes.get(number, held)
 
     async def get_chain_finalised_head(self):
         return self.head
@@ -104,13 +121,20 @@ class _Substrate:
                 return _Item(name, modifier) if items is None or name in items else None
             return SimpleNamespace(get_storage_function=function)
 
-        return SimpleNamespace(block_hash=block_hash, metadata=SimpleNamespace(get_metadata_pallet=pallet))
+        return SimpleNamespace(block_hash=block_hash, metadata=SimpleNamespace(get_metadata_pallet=pallet),
+                               runtime_config=_Types(self))
 
     async def create_storage_key(self, module, function, params, block_hash=None):
         key = json.dumps([module, function, params])
         return SimpleNamespace(to_hex=lambda: key)
 
     async def rpc_request(self, method, params):
+        if method == "chain_getBlock":
+            block = {await self.get_block_hash(n): held for n, held in self.blocks.items()}.get(params[0])
+            if block is None:
+                return {"result": None}
+            self.extrinsics = block["extrinsics"]
+            return {"result": {"block": {**block, "extrinsics": [f"0x{i:02x}" for i in range(len(self.extrinsics))]}}}
         assert method == "state_getStorage", method
         (module, storage, args), block_hash = json.loads(params[0]), params[1]
         self.queries.append((module, storage, block_hash))
@@ -134,9 +158,6 @@ class _Substrate:
         if len(data) != 4 or int.from_bytes(data, "big") >= len(self.answered):
             raise _Undecodable(f"{data!r} does not decode as {type_string}")
         return SimpleNamespace(value=self.answered[int.from_bytes(data, "big")])
-
-    async def get_block(self, block_number=None):
-        return self.blocks.get(block_number)
 
 
 class _Subtensor:
@@ -1405,8 +1426,11 @@ class _Decoding(_Substrate):
 
     async def init_runtime(self, block_hash=None):
         runtime = await super().init_runtime(block_hash)
+        types = runtime.runtime_config
 
-        def scale(name, metadata=None):
+        def scale(name, *data, metadata=None):
+            if name == "Extrinsic":
+                return types.create_scale_object(name, *data, metadata=metadata)
             assert name == "Call" and metadata is runtime.metadata
 
             def encode(value):
@@ -1419,7 +1443,7 @@ class _Decoding(_Substrate):
                 return SimpleNamespace(data=_scale(value))
             return SimpleNamespace(encode=encode)
 
-        runtime.runtime_config = SimpleNamespace(create_scale_object=scale)
+        runtime.runtime_config = SimpleNamespace(type_registry=types.type_registry, create_scale_object=scale)
         return runtime
 
 
