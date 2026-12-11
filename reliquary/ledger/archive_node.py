@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import re
@@ -106,9 +107,13 @@ def mask_errors(subtensor) -> None:
 
 def backup_node():
     """The second archive node, not opened yet, its requests paced and its errors masked. The SDK logs and prints a node
-    by its ``chain_endpoint``, which its connection no longer reads: that says ``BACKUP_NAME``."""
+    by its ``chain_endpoint``, which its connection no longer reads: that says ``BACKUP_NAME``. The two libraries that
+    open the connection say its whole address at DEBUG: they log from INFO up."""
     import bittensor as bt
 
+    for library in ("async_substrate_interface", "websockets"):
+        logger = logging.getLogger(library)
+        logger.setLevel(max(logger.getEffectiveLevel(), logging.INFO))
     subtensor = bt.AsyncSubtensor(network=backup_address())
     subtensor.chain_endpoint = BACKUP_NAME
     pace(subtensor, BACKUP_REQUESTS_PER_SECOND)

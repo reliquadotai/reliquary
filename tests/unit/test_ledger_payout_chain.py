@@ -7,6 +7,7 @@ extrinsic's outcome is read from its events, never assumed."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -384,7 +385,7 @@ def test_bad_proof_retries_only_the_same_validated_extrinsic(monkeypatch, outcom
 
     class Substrate:
         def __init__(self, name):
-            self.name = name
+            self.name, self.ws = name, contextlib.nullcontext(SimpleNamespace(ws="the socket"))
 
         async def get_block_hash(self, block):
             assert block == 91
@@ -451,7 +452,7 @@ def test_a_node_that_is_only_read_sends_nothing_itself(monkeypatch, outcome):
     class Finney:
         def __init__(self, *, network):
             assert network == "finney"
-            self.substrate = self
+            self.substrate, self.ws = self, contextlib.nullcontext(SimpleNamespace(ws="the socket"))
 
         async def initialize(self):
             calls.append("opened")
@@ -469,7 +470,7 @@ def test_a_node_that_is_only_read_sends_nothing_itself(monkeypatch, outcome):
             if outcome == "cut":
                 raise ConnectionError("the connection was cut")
             if outcome == "refused":
-                return {"submit": [{"error": {"message": "Priority is too low"}}]}
+                return {"submit": [{"error": {"message": "Invalid Transaction", "data": "Transaction is outdated"}}]}
             return {"submit": [{"result": "0x" + "d4" * 32}]}
 
     monkeypatch.setattr(bittensor, "AsyncSubtensor", Finney)
@@ -492,8 +493,53 @@ def test_a_node_that_is_only_read_sends_nothing_itself(monkeypatch, outcome):
         assert isinstance(raised, ConnectionError)
     else:
         assert isinstance(raised, po.PoolRejected)
-        assert str(raised) == ("Priority is too low" if outcome == "refused" else
+        assert str(raised) == ("Invalid Transaction: Transaction is outdated" if outcome == "refused" else
                                "finney, which it is sent on, could not be opened (ConnectionError)")
+
+
+@pytest.mark.parametrize("cut", ["closed", "dropped"])
+@pytest.mark.parametrize("second", [
+    {"error": {"code": 1010, "message": "Invalid Transaction", "data": "Transaction is outdated"}},
+    {"error": {"code": 1014, "message": "Priority is too low: (10 vs 10)"}},
+    {"result": "0x" + "ab" * 32},
+])
+def test_a_refusal_of_a_transaction_sent_again_after_a_cut_is_no_refusal(cut, second):
+    """The node takes the transaction, and its connection is cut before its answer: the SDK sends it again by itself on
+    another one. What the node then refuses is the second one, since it holds the first."""
+    from async_substrate_interface.async_substrate import AsyncSubstrateInterface
+    from async_substrate_interface.errors import SubstrateRequestException
+    from websockets.asyncio.server import serve
+
+    requests = []
+
+    async def node(socket):
+        async for frame in socket:
+            request = json.loads(frame)
+            requests.append((request["method"], request["params"]))
+            if len(requests) == 1:
+                if cut == "closed":
+                    await socket.close(code=1011)
+                else:
+                    socket.transport.abort()
+                return
+            await socket.send(json.dumps({"jsonrpc": "2.0", "id": request["id"], **second}))
+
+    async def submit():
+        async with serve(node, "127.0.0.1", 0) as server:
+            substrate = AsyncSubstrateInterface(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}", _mock=False)
+            try:
+                await _chain(substrate).submit(po.SignedBatch(extrinsic_hash="0xab", nonce=0, era_block=1,
+                                                              era_period=64, payload=SimpleNamespace(data="0xc0de")))
+            finally:
+                await substrate.close()
+
+    if "result" in second:
+        asyncio.run(submit())
+    else:
+        with pytest.raises(SubstrateRequestException, match="sent again after its connection was cut") as raised:
+            asyncio.run(submit())
+        assert not isinstance(raised.value, po.PoolRejected) and second["error"]["message"] in str(raised.value)
+    assert requests == [SUBMISSION, SUBMISSION]
 
 
 def test_a_submission_the_node_takes_is_sent_once_with_the_bytes_the_sdk_sends():
