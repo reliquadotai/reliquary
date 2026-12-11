@@ -101,7 +101,7 @@ from reliquary.ledger.payout import (
     reconcile_events,
     transfer_floor,
 )
-from reliquary.ledger.payout_chain import SubtensorPayoutChain, hash_hex, ss58
+from reliquary.ledger.payout_chain import BLOCK_SECONDS, ZERO_ACCOUNT, SubtensorPayoutChain, hash_hex, ss58
 from reliquary.ledger.receipts import receipt_batches
 from reliquary.ledger.report import DEBT_OBSERVED_AT, OUTSTANDING_DEBTS
 
@@ -116,6 +116,12 @@ UNKNOWN_DEBT = ("invalid_archive", "unvalued")
 # The only call that executes a payer's announcement: the payer's proxy (``delegate``) of the collector's coldkey
 # (``real``) runs the call it announced.
 EXECUTION = ("Proxy", "proxy_announced")
+# Hotkeys whose owners are asked for in one request.
+OWNERS_ASKED = 200
+# Blocks read where the last time read says the one looked for is, before the search halves what is left.
+BLOCK_GUESSES = 5
+# An account as a node answers it: 32 bytes of hex with their prefix.
+_ACCOUNT_HEX = re.compile(r"0x[0-9a-fA-F]{64}")
 # What an error from the bucket can carry that is not published: its endpoint names the storage account.
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
 _ENDPOINT = re.compile(r"[A-Za-z0-9.-]*\.r2\.cloudflarestorage\.com(?::\d+)?", re.IGNORECASE)
@@ -325,6 +331,30 @@ def execution_differs(call: Mapping | None, transfers: Sequence[Mapping], *, pay
     return None
 
 
+def _owners_in(answer, keys: Mapping[str, str], *, block: int, block_hash: str) -> dict[str, str | None]:
+    """The owner of each hotkey of ``keys`` (storage key -> hotkey) in a node's answer to ``state_queryStorageAt`` at
+    ``block_hash``: None where the item is not set, or is the zero account. Raises unless the answer is for that block
+    alone and holds each key asked once, and no other."""
+    sets = answer.get("result") if isinstance(answer, Mapping) else None
+    found = sets[0] if isinstance(sets, list) and len(sets) == 1 and isinstance(sets[0], Mapping) else {}
+    at, changes = hash_hex(found.get("block")), found.get("changes")
+    changes = changes if isinstance(changes, list) else []
+    values = {change[0].lower(): change[1] for change in changes
+              if isinstance(change, (list, tuple)) and len(change) == 2 and isinstance(change[0], str)}
+    if at is None or at != hash_hex(block_hash) or len(changes) != len(keys) or set(values) != set(keys):
+        raise ChainReadError(f"the owners of {len(keys)} hotkey(s) could not be read at block {block}: the node's "
+                             "answer is not one value for each of them at that block")
+    owners: dict[str, str | None] = {}
+    for key, hotkey in keys.items():
+        value = values[key]
+        if value is not None and not (isinstance(value, str) and _ACCOUNT_HEX.fullmatch(value)):
+            raise ChainReadError(f"hotkey {hotkey}'s owner could not be read at block {block}: the node answered "
+                                 f"{str(value)[:80]!r}, not an account or null")
+        owner = None if value is None else ss58(bytes.fromhex(value[2:]))
+        owners[hotkey] = None if owner == ZERO_ACCOUNT else owner
+    return owners
+
+
 class ArchiveChain(SubtensorPayoutChain):
     """The payer's chain reads on an archive node, and the call an extrinsic carries."""
 
@@ -344,6 +374,50 @@ class ArchiveChain(SubtensorPayoutChain):
                 raise ChainReadError(f"extrinsic {want} in block {block} carries a call that cannot be read")
             return call
         return None
+
+    async def block_at(self, at: float) -> int:
+        """The last block whose time is at or before ``at``, as ``SubtensorPayoutChain.block_at`` finds it, in fewer
+        reads. It starts from the nearest blocks whose times were read, and each time says how many blocks away ``at``
+        is, one every ``BLOCK_SECONDS``. Past ``BLOCK_GUESSES`` of them (blocks were skipped), it halves what is left.
+        It ends on two neighbours, both read: one at or before ``at``, the next one after."""
+        before = [block for block, moment in self._times.items() if moment <= at]
+        after = [block for block, moment in self._times.items() if moment > at]
+        if not after:
+            head = await self.finalized_block()
+            if await self._time(head) <= at:
+                return head
+            after = [head]
+        low, high, guesses = max(before, default=1), min(after), 0
+        near = low if before and at - self._times[low] < self._times[high] - at else high
+        while high - low > 1:
+            if guesses < BLOCK_GUESSES:
+                near += math.floor((float(at) - await self._time(near)) / BLOCK_SECONDS)
+            else:
+                near = (low + high) // 2
+            near, guesses = min(max(near, low + 1), high - 1), guesses + 1
+            if await self._time(near) <= at:
+                low = near
+            else:
+                high = near
+        return low
+
+    async def hotkey_owners(self, hotkeys: Iterable[str], block: int) -> dict[str, str | None]:
+        """Each hotkey's owner at block ``block``, None for one that had none: what ``hotkey_owner`` says of each,
+        with one request for up to ``OWNERS_ASKED`` of them. An error the node answers raises, and so does an answer
+        that is not, at that block and for each hotkey asked, one whole account or null (``_owners_in``)."""
+        asked = sorted({str(hotkey) for hotkey in hotkeys})
+        if not asked:
+            return {}
+        substrate, block_hash, owners = self.subtensor.substrate, await self._hash(int(block)), {}
+        for start in range(0, len(asked), OWNERS_ASKED):
+            keys = {}
+            for hotkey in asked[start:start + OWNERS_ASKED]:
+                key = await self._read(substrate.create_storage_key("SubtensorModule", "Owner", [hotkey],
+                                                                    block_hash=block_hash))
+                keys[key.to_hex().lower()] = hotkey
+            answer = await self._read(substrate.rpc_request("state_queryStorageAt", [list(keys), block_hash]))
+            owners.update(_owners_in(answer, keys, block=int(block), block_hash=block_hash))
+        return owners
 
     async def batch_hash_at(self, transfers: Sequence[tuple[str, int]], block: int) -> str:
         """The hash (BlakeTwo256, the one ``Proxy.announce`` names) of ``Utility.batch_all`` of one
@@ -883,7 +957,7 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
 
     ``archives``: the period archives (``refs``) and contract tasks' closing documents (``closings``);
     ``registry``: the task registry's view (``sources.read_registry_ceilings``); ``chain``: an archive node's reads (``block_time``, ``block_at``,
-    ``hotkey_owner``, ``subnet_owner``, ``alpha_price_rao``, ``find_extrinsic``, ``extrinsic_call``: an
+    ``hotkey_owners``, ``subnet_owner``, ``alpha_price_rao``, ``find_extrinsic``, ``extrinsic_call``: an
     ``ArchiveChain``, with ``batch_hash_at``, ``payer_announcements`` and ``collector_proxies``). ``receipts``: the
     batches they show paid are checked on the chain against the ``payer``'s announcements (``executions_on_chain``),
     then against the plan (``settled``); ``heights``: the standing announcements' blocks, whose
@@ -944,25 +1018,23 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
     except Exception as exc:  # noqa: BLE001 - only what waits under the floor is told apart without it
         plan.notes.append(f"the subnet's alpha price could not be read ({type(exc).__name__}: {redact(str(exc))}): "
                           "what waits under the floor is counted late")
-    # The owners the checks need, each (hotkey, block) read once: those the standing batches and the executions
-    # name; then, once what the executions settled is known, those due and in no batch.
-    blocks: dict[float, int] = {}
-    owners: dict[tuple[str, int], str | None] = {}
+    # The owners the checks need, each (hotkey, work period's end) read once, a period's together: those the standing
+    # batches and the executions name; then, once what the executions settled is known, those due and in no batch.
+    owners: dict[float, dict[str, str | None]] = defaultdict(dict)
     gate = asyncio.Semaphore(concurrency)
 
-    async def owner_of(o: Obligation) -> tuple[str, str | None]:
+    async def read_period(earn_at: float, hotkeys: set[str]) -> None:
         async with gate:
-            if o.earn_at not in blocks:
-                blocks[o.earn_at] = int(await chain.block_at(o.earn_at))
-            key = (o.hotkey, blocks[o.earn_at])
-            if key not in owners:
-                found = await chain.hotkey_owner(*key)
-                owners[key] = str(found) if found else None
-            return o.obligation_id, owners[key]
+            owners[earn_at].update(await chain.hotkey_owners(hotkeys, int(await chain.block_at(earn_at))))
 
     async def read_owners(ids: Iterable[str]) -> None:
-        plan.owners.update(await asyncio.gather(*(owner_of(plan.obligations[oid]) for oid in sorted(set(ids))
-                                                  if oid in plan.obligations and oid not in plan.owners)))
+        named = [plan.obligations[oid] for oid in set(ids) if oid in plan.obligations and oid not in plan.owners]
+        periods: dict[float, set[str]] = defaultdict(set)
+        for o in named:
+            if o.hotkey not in owners[o.earn_at]:
+                periods[o.earn_at].add(o.hotkey)
+        await asyncio.gather(*(read_period(at, hotkeys) for at, hotkeys in sorted(periods.items())))
+        plan.owners.update({o.obligation_id: owners[o.earn_at][o.hotkey] for o in named})
 
     await read_owners(set(wanted) | {oid for _, batch, _ in executed for oid in named_obligations(batch)})
     # What the executions paid, checked against the plan recomputed above, which nothing a receipt says entered.

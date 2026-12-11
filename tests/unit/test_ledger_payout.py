@@ -99,6 +99,9 @@ class FakeChain:
         owner = self.owners.get(hotkey)
         return owner(block) if callable(owner) else owner
 
+    async def hotkey_owners(self, hotkeys, block):
+        return {hotkey: await self.hotkey_owner(hotkey, block) for hotkey in hotkeys}
+
     async def block_at(self, at):
         return int((at - T0) // 12)
 

@@ -34,6 +34,7 @@ from tests.unit.test_ledger_payout import (
     OWNERS,
     PAID,
     PAYER,
+    T0,
     TERMS,
     WORK,
     _SUCCESS,
@@ -678,6 +679,134 @@ def test_the_archive_chain_hashes_an_executed_batch_with_the_runtime_that_execut
     with pytest.raises(po.ChainReadError, match="could not be encoded"):
         asyncio.run(pc.ArchiveChain(_Composer({0: 300}, encodes=False), netuid=81, collector_coldkey=COLLECTOR,
                                     collector_hotkey=COLLECTOR_HOT, payer=PAYER).batch_hash_at(pairs, 100))
+
+
+class _Node:
+    """An archive node's blocks, their times and the hotkeys' owners: one storage request answers for several
+    (``state_queryStorageAt``). ``times``: each block's time, from block 1 on; ``spoil`` changes an answer before it
+    is given. What was asked is kept."""
+
+    def __init__(self, *, times=(), owners=None, spoil=None):
+        self.substrate, self.times, self.owners, self.spoil = self, list(times), owners or {}, spoil
+        self.asked, self.timed = [], []
+
+    async def get_block_hash(self, number):
+        return "0x%064x" % number
+
+    async def get_chain_finalised_head(self):
+        return "0x%064x" % len(self.times)
+
+    async def get_block_number(self, block_hash):
+        return int(block_hash, 16)
+
+    async def get_timestamp(self, block_hash=None):
+        self.timed.append(int(block_hash, 16))
+        return datetime.fromtimestamp(self.times[int(block_hash, 16) - 1], tz=timezone.utc)
+
+    async def create_storage_key(self, module, function, params, block_hash=None):
+        assert (module, function) == ("SubtensorModule", "Owner")
+        return SimpleNamespace(to_hex=lambda: "0x" + params[0].encode().hex().upper())
+
+    async def rpc_request(self, method, params):
+        keys, block_hash = params
+        hotkeys = [bytes.fromhex(key[2:]).decode() for key in keys]
+        self.asked.append((method, hotkeys, block_hash))
+        answer = {"jsonrpc": "2.0", "result": [{"block": block_hash, "changes": [
+            [key, self.owners.get(hotkey)] for key, hotkey in zip(keys, hotkeys)]}]}
+        return answer if self.spoil is None else self.spoil(answer)
+
+    def chain(self):
+        return pc.ArchiveChain(self, netuid=81, collector_coldkey=COLLECTOR, collector_hotkey=COLLECTOR_HOT,
+                               payer=PAYER)
+
+
+ALICE, ALICE_KEY = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", (
+    "0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d")
+
+
+def test_the_owners_of_many_hotkeys_are_one_request_at_the_block_s_hash(monkeypatch):
+    node = _Node(owners={"5A": ALICE_KEY, "5B": "0x" + ALICE_KEY[2:].upper(), "5Zero": "0x" + "00" * 32})
+    read = node.chain().hotkey_owners
+    # A hotkey the chain holds no owner for, and one it gives the zero account, had none.
+    assert asyncio.run(read(["5B", "5A", "5Zero", "5None", "5A"], 42)) == {
+        "5A": ALICE, "5B": ALICE, "5None": None, "5Zero": None}
+    assert node.asked == [("state_queryStorageAt", ["5A", "5B", "5None", "5Zero"], "0x%064x" % 42)]
+    # None asked for: the node is not.
+    assert asyncio.run(read([], 42)) == {} and len(node.asked) == 1
+    # Past OWNERS_ASKED of them, as many requests as it takes.
+    monkeypatch.setattr(pc, "OWNERS_ASKED", 2)
+    assert asyncio.run(read(["5A", "5B", "5C", "5D", "5E"], 43)) == {
+        "5A": ALICE, "5B": ALICE, "5C": None, "5D": None, "5E": None}
+    assert [hotkeys for _, hotkeys, _ in node.asked[1:]] == [["5A", "5B"], ["5C", "5D"], ["5E"]]
+
+
+def _changes(change):
+    def spoil(answer):
+        change(answer["result"][0]["changes"])
+        return answer
+    return spoil
+
+
+@pytest.mark.parametrize("spoil", [
+    _changes(lambda changes: changes.pop()),
+    _changes(lambda changes: changes.append(["0x" + b"5C".hex(), ALICE_KEY])),
+    _changes(lambda changes: changes.__setitem__(1, ["0x" + b"5C".hex(), ALICE_KEY])),
+    _changes(lambda changes: changes.__setitem__(1, changes[0])),
+    _changes(lambda changes: changes.append(changes[0])),
+    _changes(lambda changes: changes.__setitem__(1, [changes[1][0]])),
+    _changes(lambda changes: changes.__setitem__(1, None)),
+    _changes(lambda changes: changes[1].__setitem__(1, "0x")),
+    _changes(lambda changes: changes[1].__setitem__(1, ALICE_KEY[:-2])),
+    _changes(lambda changes: changes[1].__setitem__(1, ALICE_KEY[2:])),
+    _changes(lambda changes: changes[1].__setitem__(1, 0)),
+    _changes(lambda changes: changes[1].__setitem__(1, [ALICE_KEY])),
+    lambda answer: {"result": [{**answer["result"][0], "block": "0x%064x" % 41}]},
+    lambda answer: {"result": [{"changes": answer["result"][0]["changes"]}]},
+    lambda answer: {"result": [{**answer["result"][0], "changes": None}]},
+    lambda answer: {"result": answer["result"] * 2},
+    lambda answer: {"result": []},
+    lambda answer: {"result": None},
+    lambda answer: {"jsonrpc": "2.0"},
+    lambda answer: None,
+])
+def test_an_answer_that_is_not_one_owner_for_each_hotkey_at_the_block_cannot_be_read(spoil):
+    # Never read as a hotkey that had no owner: its work would be held for a person, and its batch rejected.
+    node = _Node(owners={"5A": ALICE_KEY, "5B": ALICE_KEY}, spoil=spoil)
+    with pytest.raises(po.ChainReadError, match="could not be read at block 42"):
+        asyncio.run(node.chain().hotkey_owners(["5A", "5B"], 42))
+
+
+def test_an_error_the_node_answers_for_the_owners_is_raised():
+    from async_substrate_interface.errors import SubstrateRequestException
+
+    def refused(answer):
+        raise SubstrateRequestException("Too Many Requests, apply for a higher rate limit")
+    with pytest.raises(po.ChainRateLimited):
+        asyncio.run(_Node(spoil=refused).chain().hotkey_owners(["5A"], 42))
+
+
+@pytest.mark.parametrize("skipped, gap, most", [(0.0, 0, 3), (0.02, 0, 6), (0.0, 3_600, 15), (0.2, 3_600, 18)])
+def test_the_block_at_a_time_is_found_in_few_reads(skipped, gap, most):
+    import bisect
+    import random
+
+    # Blocks 12 s apart, a few a little early or late, some skipped, and none for a while after the 3,000th.
+    draw, times, moment = random.Random(81), [], float(T0)
+    for number in range(6_000):
+        moment += 12.0 * (1 + (draw.random() < skipped) * draw.randint(1, 5)) + gap * (number == 3_000)
+        times.append(moment + draw.choice((0.0, 0.0, 0.0, 0.4, -0.3)))
+    ends = [times[0] + 4_320 * n for n in range(1, int((times[-1] - times[0]) // 4_320))]
+    node = _Node(times=times)
+    chain, reads = node.chain(), []
+    for at in [*ends, times[2_999], times[2_999] + 1, times[3_000] - 0.5, times[3_000], times[-2], times[-1] - 0.1]:
+        before = len(node.timed)
+        assert asyncio.run(chain.block_at(at)) == bisect.bisect_right(times, at)
+        reads.append(len(node.timed) - before)
+    # Each block's time is read once: the next search starts from those read.
+    assert len(node.timed) == len(set(node.timed)) and max(reads) <= most, reads
+    # At the head's time or past it, the head.
+    for at in (times[-1], times[-1] + 60):
+        assert asyncio.run(node.chain().block_at(at)) == len(times)
 
 
 def _replace_events(case, done, events):
@@ -1817,19 +1946,36 @@ def test_the_plan_reads_nothing_the_payer_keeps():
         assert word not in source, word
 
 
-def test_each_owner_is_read_once_per_hotkey_and_block(payer_journal):
-    # I4: a day's archives name many obligations of the same hotkeys; their owners are read once each.
+def test_a_period_s_owners_are_read_together_and_once(payer_journal):
+    # I4: a day's archives name many obligations of the same hotkeys; the owners at a work period's end are one read.
     case = Case(payer_journal, {PAID: {"5A": 0.01, "5B": 0.02}, OTHER: {"5A": 0.01, "5B": 0.01}},
                 works=(WORK - 2, WORK - 1, WORK), collector=(PAID, OTHER))
     reads = []
-    real = case.chain.hotkey_owner
+    real = case.chain.hotkey_owners
 
-    async def counted(hotkey, block):
-        reads.append((hotkey, block))
-        return await real(hotkey, block)
-    case.chain.hotkey_owner = counted
+    async def counted(hotkeys, block):
+        reads.append((sorted(hotkeys), block))
+        return await real(hotkeys, block)
+    case.chain.hotkey_owners = counted
     plan = case.plan(registry=_registry(collector=(PAID, OTHER)), covered=())
-    assert len(plan.owners) == 12 and len(reads) == len(set(reads)) == 6
+    assert len(plan.owners) == 12 and set(plan.owners.values()) == {OWNERS["5A"], OWNERS["5B"]}
+    ends = [asyncio.run(case.chain.block_at(cp.period_end(work))) for work in (WORK - 2, WORK - 1, WORK)]
+    assert sorted(reads) == [(["5A", "5B"], block) for block in ends]
+
+
+def test_only_the_owners_not_read_yet_are_asked_for_again(payer_journal):
+    # The standing batch names 5A's work; 5B's, due and in no batch, is read after it, for the same period.
+    case = Case(payer_journal)
+    reads = []
+    real = case.chain.hotkey_owners
+
+    async def counted(hotkeys, block):
+        reads.append(sorted(hotkeys))
+        return await real(hotkeys, block)
+    case.chain.hotkey_owners = counted
+    (first,) = [o.obligation_id for o in case.obligations if o.hotkey == "5A"]
+    plan = case.plan(wanted=[first], covered=[first])
+    assert reads == [["5A"], ["5B"]] and set(plan.owners) == {o.obligation_id for o in case.obligations}
 
 
 def test_a_batch_announced_again_after_the_chain_paid_it_is_an_alert_at_the_watch(payer_journal):
