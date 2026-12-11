@@ -10,7 +10,7 @@ import pytest
 from async_substrate_interface.errors import SubstrateRequestException
 
 from reliquary.ledger import archive_node as an
-from reliquary.ledger import cli, plan_check
+from reliquary.ledger import cli, payout, plan_check
 
 KEY = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
 SECOND = f"wss://bittensor.provider.example/ws?apikey={KEY}"
@@ -227,3 +227,17 @@ def test_a_key_is_found_where_an_address_holds_it(monkeypatch, address, keys):
         assert key not in an.masked(text) and key not in plan_check.redact(text)
     if not keys:
         assert KEY in an.masked(text)
+
+
+def test_a_receipt_quotes_a_nodes_error_without_the_key(monkeypatch, tmp_path):
+    # Receipts are public, and never rewritten: what the provider answers may name the key it refused.
+    monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, SECOND)
+    receipt = {"pass_day": "2026-12-11", "mode": "execute", "as_of": 1_796_000_000.0,
+               "stopped": f"the pass raised SubstrateRequestException('the key {KEY} is past its daily limit')",
+               "batches": [{"detail": f"refused by the node's transaction pool, never sent: {SECOND}"}]}
+    written = payout.write_receipt(receipt, tmp_path).read_text()
+    assert KEY not in written and json.loads(written) == {
+        **receipt, "stopped": "the pass raised SubstrateRequestException('the key <key> is past its daily limit')",
+        "batches": [{"detail": "refused by the node's transaction pool, never sent: <the second archive node>"}]}
+    monkeypatch.delenv(an.ARCHIVE_BACKUP_VARIABLE)
+    assert json.loads(payout.write_receipt(receipt, tmp_path).read_text()) == receipt
