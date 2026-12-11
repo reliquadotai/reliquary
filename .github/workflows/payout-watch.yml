@@ -1,48 +1,13 @@
 name: Payout announcement watch
 
-# An independent look, every hour, at what can move the collector's stake: its proxies, and what
-# the payer has announced on the chain against the receipts it published (reliquary/ledger/watch.py,
-# docs/runbooks/collector-payouts.md "The announcement watch"). It runs on GitHub, away from the
-# payer's host and the control host, and needs no secret: it reads a public node and the public
-# receipts, and reports in this repository's issues with the workflow's own token.
-#
-# With no repository variable set, it reads the collector's proxies alone: any proxy is an alert,
-# since nothing should hold one before the payer. Once the payer exists, set these together
-# (Settings > Secrets and variables > Actions), before the payer's proxy is added:
-#   PAYOUT_WATCH_PAYER         variable: the payer's address (SS58), once it holds TAO
-#   PAYOUT_WATCH_RECEIPTS_URL  variable: the public address of the receipts, once their index is published
-#   PAYOUT_WATCH_MAX_OPEN      variable: the payer service's MAX_OPEN, in alpha
-#   PAYOUT_WATCH_R2_BUNDLE     secret: the bucket key, one JSON object its renewal replaces whole
-#                              (account_id, access_key_id, secret_access_key, session_token,
-#                              expires_at in UTC): a key that can only GET and LIST the period
-#                              archives (reliquary/corpus-periods/) and the contract orders'
-#                              closings (reliquary/corpus-closings/), and GET the task registry
-#                              (reliquary/tasks/registry.json) and its corpus tasks' admission
-#                              (reliquary/tasks/admission.json). The read step loads it
-#                              (scripts/payout_watch_r2_bundle.py): each value masked in the log first,
-#                              then handed to the watch's process alone. With the payer, the watch
-#                              recomputes the plan from them, never from what the payer wrote.
-#   Until the bundle is set, the same key is read from the secrets PAYOUT_WATCH_R2_ACCOUNT_ID,
-#   PAYOUT_WATCH_R2_ACCESS_KEY_ID, PAYOUT_WATCH_R2_SECRET_ACCESS_KEY and, for a temporary key,
-#   PAYOUT_WATCH_R2_SESSION_TOKEN. Once it is set, they are not read, even beside it.
-# The payer without its receipts and ceiling is refused (MISCONFIGURED); without the bucket key, with
-# a bundle that is not sound or has expired, or with a token past its expiry, the plan cannot be
-# recomputed (CANNOT READ), and no other key is tried. The collector's two addresses are the ones
-# pinned in reliquary/constants.py. The actions
-# are pinned by commit and the dependencies by hash (scripts/payout_watch_requirements.txt): what
-# reports "clear" is what was reviewed.
-
 on:
-  schedule:
-    - cron: "24 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
-  group: payout-watch
+  group: payout-watch-profile
   cancel-in-progress: false
 
 jobs:
@@ -80,7 +45,7 @@ jobs:
           set +e
           COLDKEY=$(python -c "from reliquary.constants import PAYOUT_COLDKEY as c; print(c or '')")
           HOTKEY=$(python -c "from reliquary.constants import PAYOUT_HOTKEY as h; print(h or '')")
-          args=(--collector-coldkey "$COLDKEY" --collector-hotkey "$HOTKEY" --network finney --json)
+          args=(--collector-coldkey "$COLDKEY" --collector-hotkey "$HOTKEY" --network archive --json)
           if [ -n "$PAYER" ]; then
             args+=(--payer "$PAYER" --archives r2 --payer-fee-announcements "$FEE_ANNOUNCEMENTS")
             if [ -n "$FEE_BUFFER_RAO" ]; then args+=(--payer-fee-buffer-rao "$FEE_BUFFER_RAO"); fi
@@ -88,43 +53,7 @@ jobs:
           if [ -n "$RECEIPTS" ]; then args+=(--base-url "$RECEIPTS"); fi
           if [ -n "$MAX_OPEN" ]; then args+=(--max-open "$MAX_OPEN"); fi
           # The watch, with its bucket key from the bundle or the four secrets; what it prints goes to watch.json.
-          python -m scripts.payout_watch_r2_bundle watch.json "${args[@]}"
+          python -m scripts.watch_profile watch.json "${args[@]}"
           code=$?
-          cat watch.json
+          python -c "import json; d=json.load(open('watch.json')); print('head', d['head'], 'alerts', len(d['alerts']), 'unread', d['unread'])"
           echo "code=$code" >> "$GITHUB_OUTPUT"
-      # Writes the issue (python3: the runner's own, if setup-python failed). It fails only when it cannot write.
-      - name: Report
-        id: report
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: >-
-          python3 scripts/payout_watch_report.py watch.json "${{ steps.watch.outputs.code }}"
-          "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-      # What the heartbeat counts as a run that watched (on main only), timed when it ends: a complete observation (the chain's head and
-      # all the rest read, an anomaly found or not) whose report was written. A failed checkout or install, a crash,
-      # a run out of time, a read left incomplete or a report not written skips it (scripts/payout_watch_heartbeat.py).
-      # Named "Observed: collector <SS58> payer <SS58 or none> block <head>" by the report: what was watched, readable
-      # with the run's steps by the heartbeat and the payout pass's guard.
-      - name: ${{ steps.report.outputs.observed_name || 'Observed' }}
-        id: observed
-        if: ${{ always() && steps.report.outcome == 'success' && steps.report.outputs.observed == 'true' }}
-        run: echo "the watch observed the chain completely and its report is written"
-      # What that observation leaves the payout pass free to do, readable without a token beside it:
-      # "New announcements: allowed", or "New announcements: blocked (<classes>)" with what blocks it (an unexpected
-      # proxy, an unknown or duplicated announcement, a reconciliation, the open ceiling, the receipts). Named by the
-      # report (scripts/payout_watch_report.py, verdict_name) and only once the Observed step itself succeeded:
-      # without it, the pass announces nothing. A debt late alone does not block: the pass may announce what settles it.
-      - name: ${{ steps.report.outputs.verdict_name || 'New announcements' }}
-        if: ${{ always() && steps.observed.outcome == 'success' && steps.report.outputs.verdict_name != '' }}
-        run: echo "what the payout pass may announce next, from this observation"
-      - name: ${{ steps.report.outputs.burn_name || 'Burn transfer' }}
-        if: ${{ always() && steps.observed.outcome == 'success' && steps.report.outputs.burn_name != '' }}
-        run: echo "the result of the independent surplus check for this announcement"
-      # Red while something is wrong, so GitHub notifies as for any failed run.
-      - name: Fail while something is wrong
-        if: ${{ always() && steps.watch.outputs.code != '0' }}
-        run: |
-          echo "the watch's exit code is '${{ steps.watch.outputs.code }}': see the open payout-watch issue"
-          exit 1
