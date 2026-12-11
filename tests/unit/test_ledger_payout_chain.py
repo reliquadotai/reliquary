@@ -1513,3 +1513,17 @@ def test_an_extrinsic_that_is_not_the_one_its_hash_names_is_refused_and_one_out_
         _proxy_calls(_call("Proxy", "proxy", real=COLLECTOR, call=INNER), digest=b"\x00" * 32)
     assert _proxy_calls(_call("Proxy", "proxy", real=COLLECTOR, call=INNER), index=1) is None
     assert _proxy_calls(_call("Proxy", "proxy", real=COLLECTOR, call=INNER), index=-1) is None
+
+
+def test_a_32_entry_list_of_non_bytes_is_not_an_account():
+    """A subnet with 32 UIDs emits ``IncentiveAlphaEmittedToMiners`` with 32 emission amounts: read as a public key,
+    the scan raised ``bytes must be in range(0, 256)`` on every run from block 9691073 (netuid 136, 2026-12-10)."""
+    from reliquary.ledger.payout_chain import normalize_event, ss58
+
+    emissions = [0] * 24 + [118799999640] + [0] * 7
+    assert ss58(emissions) == emissions
+    assert ss58(list(range(32))).startswith("5")
+    event = {"module_id": "SubtensorModule", "event_id": "IncentiveAlphaEmittedToMiners",
+             "attributes": {"netuid": 136, "emissions": emissions}}
+    normalized = normalize_event(event)
+    assert normalized is not None
