@@ -71,6 +71,27 @@ def test_a_published_announcement_checks_out(payer_journal):
     assert result.announcements == 1 and result.open_rao == owed and result.head == chain.head
 
 
+@pytest.mark.parametrize("funds", [147_000_000, 146_999_999, None])
+def test_payer_funds_are_an_advisory_and_preserve_the_payment_verdict(funds):
+    chain = DelayChain(stake_rao=0, owners={})
+
+    async def fee_headroom(block, additional):
+        assert (block, additional) == (chain.head, 2)
+        if funds is None:
+            raise OSError("balance read failed")
+        return funds, 136_000_000
+
+    chain.payer_announcement_funds = fee_headroom
+    result = _watch(chain, _fetch(merge_index(None, []), {}), payer_fee_announcements=2,
+                    payer_fee_buffer_rao=11_000_000)
+    assert not result.unread and result.verdict() == "allowed"
+    if funds == 147_000_000:
+        assert result.code == w.EXIT_OK
+    else:
+        assert result.code == w.EXIT_ALERT
+        assert result.alerts[0].startswith("payer fee headroom")
+
+
 def test_an_announcement_no_receipt_names_is_an_alert_once_the_grace_is_over(payer_journal):
     chain, index, receipts, _, _ = _standing(payer_journal)
     stranger = "0x" + "ab" * 32

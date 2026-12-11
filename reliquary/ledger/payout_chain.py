@@ -322,13 +322,9 @@ class SubtensorPayoutChain:
         the node said the item is not set (``_stored``), and the account is
         read at the same block first, which refuses a default."""
         await self.payer_nonce(block)
-        stored = await self._stored("Proxy", "Announcements", [self.signing_account], block)
-        value = getattr(stored, "value", stored)
-        if not isinstance(value, (list, tuple)) or len(value) != 2 or not isinstance(value[0], (list, tuple)):
-            raise ChainReadError(f"the payer's announcements read {value!r} at block {block}: not (announcements, "
-                                 "deposit)")
+        announcements, _ = await self._payer_announcement_storage(block)
         found = []
-        for announcement in value[0]:
+        for announcement in announcements:
             if not isinstance(announcement, Mapping):
                 raise ChainReadError(f"an announcement reads {announcement!r} at block {block}")
             real, call_hash = _account(announcement.get("real")), hash_hex(announcement.get("call_hash"))
@@ -338,6 +334,38 @@ class SubtensorPayoutChain:
                 raise ChainReadError(f"an announcement reads {announcement!r} at block {block}")
             found.append({"real": real, "call_hash": call_hash, "height": height})
         return found
+
+    async def _payer_announcement_storage(self, block: int) -> tuple[Sequence[Mapping], int]:
+        stored = await self._stored("Proxy", "Announcements", [self.signing_account], block)
+        value = getattr(stored, "value", stored)
+        if (not isinstance(value, (list, tuple)) or len(value) != 2 or not isinstance(value[0], (list, tuple))
+                or type(value[1]) is not int or value[1] < 0):
+            raise ChainReadError(f"the payer's announcements read {value!r} at block {block}: not (announcements, "
+                                 "deposit)")
+        return value[0], value[1]
+
+    async def payer_announcement_funds(self, block: int, additional: int) -> tuple[int, int]:
+        """Spendable TAO and the extra proxy deposit, in rao, with existing announcements still standing."""
+        stored = await self._stored("System", "Account", [self.signing_account], block)
+        account = getattr(stored, "value", stored)
+        data = account.get("data") if isinstance(account, Mapping) else None
+        fields = ("free", "reserved", "frozen")
+        if not isinstance(data, Mapping) or any(type(data.get(k)) is not int or data[k] < 0 for k in fields):
+            raise ChainReadError("the payer's account did not return its free, reserved and frozen balances")
+        announcements, deposit = await self._payer_announcement_storage(block)
+        block_hash = await self._hash(block)
+        constants = []
+        for pallet, name in (("Proxy", "AnnouncementDepositBase"), ("Proxy", "AnnouncementDepositFactor"),
+                             ("Balances", "ExistentialDeposit")):
+            constant = await self._read(self.subtensor.substrate.get_constant(pallet, name, block_hash=block_hash))
+            value = getattr(constant, "value", constant)
+            if type(value) is not int or value < 0:
+                raise ChainReadError(f"the runtime did not return a balance for {pallet}.{name}")
+            constants.append(value)
+        base, factor, minimum = constants
+        available = max(0, data["free"] - max(minimum, data["frozen"] - data["reserved"]))
+        required = max(0, base + (len(announcements) + additional) * factor - deposit)
+        return available, required
 
     async def hotkey_owner(self, hotkey: str, block: int) -> str | None:
         return await self._read(self.subtensor.get_hotkey_owner(hotkey, block_hash=await self._hash(block)))
