@@ -726,12 +726,17 @@ class SubtensorPayoutChain:
 
     @staticmethod
     async def _submit_on(substrate, extrinsic: str) -> None:
-        """Preserve the node's refusal reason and let transport errors reach journal recovery."""
+        """Preserve the node's refusal reason and let transport errors reach journal recovery. A refusal says that the
+        transaction was never taken only on the connection that first carried it: once that one is cut, the SDK sends
+        again what had no answer, and a node that took the first one refuses the second."""
         from async_substrate_interface.errors import SubstrateRequestException
 
         request = substrate.make_payload("submit", "author_submitExtrinsic", [extrinsic])
-        # Not a read: whatever the node answers is the submission's own fate, and is judged here.
-        answers = await asyncio.wait_for(substrate._make_rpc_request([request]), timeout=READ_TIMEOUT_SECONDS)
+        async with substrate.ws as connection:
+            carrier = connection.ws
+            # Not a read: whatever the node answers is the submission's own fate, and is judged here.
+            answers = await asyncio.wait_for(substrate._make_rpc_request([request]), timeout=READ_TIMEOUT_SECONDS)
+            sent_again = connection.ws is not carrier
         answer = answers["submit"][0]
         error = answer.get("error")
         if error is None and "result" in answer:
@@ -740,6 +745,8 @@ class SubtensorPayoutChain:
             raise SubstrateRequestException(f"the node's answer to the submission reads {_node_text(answer)}")
         message, reason = error["message"], error.get("data")
         said = _node_text(message) + ("" if reason in (None, "") else f": {_node_text(reason)}")
+        if sent_again:
+            raise SubstrateRequestException(f"{said} (sent again after its connection was cut)")
         if any(message.startswith(refusal) for refusal in POOL_REFUSALS):
             raise PoolRejected(said)
         raise SubstrateRequestException(said)

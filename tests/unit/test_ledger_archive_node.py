@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import time
 from datetime import datetime, timezone
 
@@ -251,6 +252,46 @@ def test_the_key_is_taken_out_of_the_second_nodes_errors_as_they_come_in(monkeyp
         "id": "a", "error": {"code": -32029, "message": 'key <key>: "Too Many" at <the second archive node>'}}
     # What the chain says is not touched, and no answer yet is no answer.
     assert asyncio.run(node.ws.retrieve("b")) is read and asyncio.run(node.ws.retrieve("c")) is None
+
+
+@pytest.mark.parametrize("cut", ["closed", "dropped"])
+def test_a_cut_connection_is_logged_without_the_address(monkeypatch, caplog, cut):
+    """The SDK's own connection, cut on its first request by a real server: it opens another and asks again, and nothing
+    it or the socket library logs, at any level, holds the address or the key."""
+    from websockets.asyncio.server import serve
+
+    asked = []
+
+    async def answer(connection):
+        async for message in connection:
+            asked.append((connection.request.path, json.loads(message)["method"]))
+            if len(asked) == 1:
+                if cut == "closed":
+                    await connection.close(code=1011, reason=f"past the limit of {KEY}")
+                else:
+                    connection.transport.abort()
+                return
+            await connection.send(json.dumps({"jsonrpc": "2.0", "id": json.loads(message)["id"], "result": "0x01"}))
+
+    async def run():
+        async with serve(answer, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, f"ws://127.0.0.1:{port}/ws?apikey={KEY}")
+            async with an.backup_node().substrate.ws as connection:
+                item = await connection.send({"jsonrpc": "2.0", "method": "chain_getBlockHash", "params": [1]})
+                for _ in range(500):
+                    if (found := await connection.retrieve(item)) is not None:
+                        break
+                    await asyncio.sleep(0.01)
+                await connection.shutdown()
+                return found
+
+    for library in ("async_substrate_interface", "websockets"):
+        monkeypatch.setattr(logging.getLogger(library), "level", logging.DEBUG)
+    caplog.set_level(logging.DEBUG)
+    assert asyncio.run(run())["result"] == "0x01"
+    assert asked == [(f"/ws?apikey={KEY}", "chain_getBlockHash")] * 2, "asked again on a second connection"
+    assert KEY not in caplog.text and "apikey" not in caplog.text
 
 
 def test_a_receipt_quotes_a_nodes_error_without_the_key(monkeypatch, tmp_path):
