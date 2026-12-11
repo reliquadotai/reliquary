@@ -86,24 +86,54 @@ def test_what_no_write_may_do_to_a_collector_order_is_told():
     assert "not in the bucket" in sources.terms_changed(view, sources.registry_ceilings({}))
 
 
-def test_a_cap_raised_over_an_archive_that_was_held_to_it_is_told():
+def _archive(registry, *, settled, budget=0.02, recorded: float | None = 0.02):
+    """An archive of ``PAID`` that settled ``settled`` pool share, priced as the registry view ``registry`` says."""
+    rate = registry.ceilings[PAID][0]
+    document = {"task_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": settled}, "cap": recorded,
+                "budget": budget, "max_price_per_token": rate.max_price_pool_share_per_token,
+                "max_price_input_per_token": rate.max_price_input_pool_share_per_token}
+    return ob.ArchiveRef(task_id=PAID, work_period=WORK, entry_period=WORK + 1, document=document, settled_at=0.0)
+
+
+def _owing(registry, **archive):
+    """The ledger of that one archive under ``registry``, and what it owes."""
+    ledger = ob.build_ledger([_archive(registry, **archive)], ceilings=registry.ceilings,
+                             pay_ceilings=registry.pay_ceilings)
+    return ledger, sum(o.amount_rao for o in ledger.obligations)
+
+
+def test_a_cap_raised_over_an_archive_that_the_lower_one_cut_is_told():
     # The sizer raises the cap after the registry was read; the period is settled at the raised cap before the
-    # archives are. Valued at the cap first read, the archive is held to it: what it is owed is not known.
+    # archives are. Valued at the cap first read, the archive is cut to it: what it is owed is not known.
     view, latest = _view(paid=_sized(cap=0.01)), _view(paid=_sized(cap=0.02))
-    document = {"task_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.015}, "cap": 0.02,
-                "budget": 0.02, "max_price_per_token": view.ceilings[PAID][0].max_price_pool_share_per_token,
-                "max_price_input_per_token": view.ceilings[PAID][0].max_price_input_pool_share_per_token}
-    ref = ob.ArchiveRef(task_id=PAID, work_period=WORK, entry_period=WORK + 1, document=document, settled_at=0.0)
+    (short, less), (whole, more) = _owing(view, settled=0.015), _owing(latest, settled=0.015)
+    assert less < more and short.cut_tasks == {PAID} and whole.cut_tasks == frozenset()
+    assert f"that cut an archive of task {PAID} rose" in sources.terms_changed(view, latest, short.cut_tasks)
+    # Not cut by it, the same raise changes nothing it is owed; nor does a cap lowered.
+    assert sources.terms_changed(view, latest, whole.cut_tasks) is None
+    assert sources.terms_changed(latest, _view(paid=_with(_sized(cap=0.005), tail_cap=0.02)), short.cut_tasks) is None
 
-    def ledger(registry):
-        return ob.build_ledger([ref], ceilings=registry.ceilings, pay_ceilings=registry.pay_ceilings)
 
-    short, whole = ledger(view), ledger(latest)
-    assert sum(o.amount_rao for o in short.obligations) < sum(o.amount_rao for o in whole.obligations)
-    assert "was held to rose" in sources.terms_changed(view, latest, short.anomalies)
-    # Not held to it, the same raise changes nothing it is owed; nor does a cap lowered.
-    assert whole.anomalies == () and sources.terms_changed(view, latest, whole.anomalies) is None
-    assert sources.terms_changed(latest, _view(paid=_with(_sized(cap=0.005), tail_cap=0.02)), short.anomalies) is None
+def test_a_cut_under_the_reported_slack_is_told_too():
+    # Too small a cut for an anomaly (``FLOAT_SLACK``), and the archive still owes more under the raised cap.
+    first, raised = 0.01, 0.01 * (1 + 9e-10)
+    view, latest = _view(paid=_sized(cap=first)), _view(paid=_sized(cap=raised))
+    (short, less), (_, more) = _owing(view, settled=raised), _owing(latest, settled=raised)
+    assert 0 < more - less < 10 and short.anomalies == ()
+    assert short.cut_tasks == {PAID} and sources.terms_changed(view, latest, short.cut_tasks) is not None
+    # An archive that kept no cap and no budget is bounded by the registry's alone.
+    assert _owing(view, settled=raised, budget=None, recorded=None)[0].cut_tasks == {PAID}
+
+
+def test_an_archive_at_its_own_cap_or_budget_is_not_cut_by_the_registrys():
+    # Most periods of a busy order end there, the float sum an ulp past it: a cap raised since changes nothing they
+    # are owed, and stops nothing.
+    above = 0.01 * (1 + 4e-16)
+    assert above > 0.01
+    view, latest = _view(paid=_sized(cap=0.01)), _view(paid=_sized(cap=0.02))
+    for kept in ({"recorded": 0.01, "budget": 0.02}, {"recorded": 0.02, "budget": 0.01}, {"recorded": 0.005}):
+        (short, less), (_, more) = _owing(view, settled=above, **kept), _owing(latest, settled=above, **kept)
+        assert less == more and short.cut_tasks == frozenset(), kept
 
 
 # -- what the work to come keeps -------------------------------------------------------------------------------
@@ -234,10 +264,14 @@ def test_a_move_is_planned_out_of_what_an_order_declared_since_leaves(payer_jour
 # -- what the pass and the burn command read -------------------------------------------------------------------
 
 
+class _Views(list):
+    archived = ()
+
+
 @pytest.fixture()
 def registry(monkeypatch):
-    """The registry's views, one a read, the last one kept."""
-    views = []
+    """The registry's views, one a read, the last one kept; ``archived``: the archives the bucket lists."""
+    views = _Views()
 
     async def read(**_):
         return views.pop(0) if len(views) > 1 else views[0]
@@ -247,7 +281,7 @@ def registry(monkeypatch):
 
     class Archives:
         async def refs(self, **_):
-            return []
+            return list(views.archived)
 
         async def closings(self, tasks, **_):
             return sources.ClosingsRead(found={})
@@ -279,6 +313,13 @@ def test_the_rule_a_pass_reads_keeps_for_the_orders_declared_after_its_payments_
     assert why is None and set(latest.bounds) == {PAID, other.task_id, NEW}
     assert _kept(latest.unsettled, latest.bounds) == {
         **_kept(rule.unsettled, rule.bounds), NEW: CEILING + 40 * (CEILING + 1)}
+    # An archive cut by the cap first read, and that cap raised since: what it is owed is not known.
+    registry.archived = (_archive(_view(paid=paid), settled=0.015),)
+    for later, changed in ((paid, None), (_with(paid, cap=0.02), f"that cut an archive of task {PAID} rose")):
+        registry[:] = [_view(paid=paid), _view(paid=later)]
+        _, why = asyncio.run(po.burn_reread(_burn_rule(payer_journal, {PAID: WORK})))
+        assert why is None if changed is None else changed in why
+    registry.archived = ()
     # A rail that left, or started at another period, after the payments were read still holds every move.
     for pay_rails in ({PAID: WORK - 1}, {PAID: WORK, "order-gone": WORK}):
         registry[:] = [_view(paid=paid)]
@@ -288,7 +329,7 @@ def test_the_rule_a_pass_reads_keeps_for_the_orders_declared_after_its_payments_
 # -- the watch -------------------------------------------------------------------------------------------------
 
 
-def _watched(view, latest, *, stake=10_000 * ALPHA, jobs=None, refs=()):
+def _watched(view, latest, *, stake=10_000 * ALPHA, jobs=None, refs=(), cut=frozenset()):
     from reliquary.ledger import plan_check as pc
 
     async def read():
@@ -297,7 +338,7 @@ def _watched(view, latest, *, stake=10_000 * ALPHA, jobs=None, refs=()):
     async def balance(head):
         return stake + po.BURN_BUFFER_RAO
 
-    ledger = SimpleNamespace(anomalies=[], obligations=())
+    ledger = ob.Ledger(obligations=(), cut_tasks=cut)
     plan = pc.Plan({}, dict(view.collector_from), {}, None, 21_000, NOW)
     return asyncio.run(pc.read_burn_surplus(
         plan, ledger, view, list(refs), list(refs), (sources.ClosingsRead(found={}), jobs or {}),
@@ -327,6 +368,10 @@ def test_the_watch_gives_no_surplus_when_past_work_may_be_owed_more_or_a_new_ord
                          (_view(paid=paid, new=_declared(CURRENT - 141)), "before the audit window")):
         with pytest.raises(LookupError, match=said):
             _watched(view, latest)
+    raised = _view(paid=_with(paid, cap=0.02))
+    assert _watched(view, raised) == _watched(view, view)
+    with pytest.raises(LookupError, match="that cut an archive"):
+        _watched(view, raised, cut={PAID})
 
 
 def test_the_watch_does_not_take_a_job_retired_since_for_a_drained_one():

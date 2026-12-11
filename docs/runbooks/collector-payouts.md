@@ -94,7 +94,7 @@ Without proof the seven-day audit window still applies. A retired job with neith
 Nothing is burned when:
 
 - a task on the collector rail has no cap or no frozen rate: nothing bounds it;
-- the registry, read again after the finalized balance (by a dry run too), shows that what past work is owed may have changed: an order off the rail, another first period, another rate or price mode, a higher period ceiling (the registry refuses each of these writes), or a cap raised over an archive that was held to the lower one;
+- the registry, read again after the finalized balance (by a dry run too), shows that what past work is owed may have changed: an order off the rail, another first period, another rate or price mode, a higher period ceiling (the registry refuses each of these writes), or a cap raised over an archive that the lower one cut, by any amount;
 - the public index of receipts lists transfers the collector paid while the registry shows no task on the collector rail;
 - an execution, or a dry run with `--payer`, cannot read that index. It is read where the pass publishes it: in `--bucket` (else `RELIQUARY_PAYOUT_PUBLISH_BUCKET`, else `R2_BUCKET_ID`), with the publishing identity when its variables are set, and in the storage account `RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID` names when it is set (the command is refused before it reads anything if that account is set without the publishing identity, or without a bucket named for it). The reason is said without the bucket's own text. A dry run without `--payer` goes on without the index;
 - a task the journal paid is no longer on the rail, or one of its archives cannot be valued.
