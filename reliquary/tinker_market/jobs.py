@@ -26,7 +26,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
 _HEX = re.compile(r"^[0-9a-f]{16,128}$")
-LEASE_TOKENS_PER_S = 20.0      # the slowest decode a lease allows for (one sequence, in a full batch)
+LEASE_TOKENS_PER_S = 8.0       # the slowest decode a lease allows for (one sequence of a full batch, with an adapter)
 LEASE_MAX_SAMPLES = 256        # sequences in one lease: a miner's batch
 
 

@@ -45,8 +45,8 @@ Useful options: `--max-loras` (adapters in one batch, default 16), `--max-adapte
 ## Leases
 
 A lease asks for up to `--max-jobs` jobs and names the adapters you already hold: jobs on those come first (no
-download), then the oldest. A lease lasts 60 s plus the job's `max_tokens` at 20 tokens per second (an
-8192-token job: about 7 min). A lease not submitted in time goes back to the queue and is not
+download), then the oldest, up to 256 sequences (one batch). A lease lasts 60 s plus the job's `max_tokens` at 8
+tokens per second (a 4096-token job: about 9.5 min). A lease not submitted in time goes back to the queue and is not
 offered to you again; there is no other penalty. The draw is keyed by the gateway's nonce, so whoever mines a job
 draws the same tokens.
 
