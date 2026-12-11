@@ -49,7 +49,10 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
 
     async def gateway(request: Request) -> bool:
         header = request.headers.get("authorization", "")
-        return header.startswith("Bearer ") and await gateway_auth(header[7:])
+        ok = header.startswith("Bearer ") and await gateway_auth(header[7:])
+        if ok:
+            board.note_gateway()                # the gateway's heartbeat (outage())
+        return ok
 
     async def miner_error(body: dict, path: str, check) -> JSONResponse | None:
         hotkey = body.get("miner_hotkey")

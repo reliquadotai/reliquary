@@ -14,20 +14,30 @@ them (the gateway's sample registry), and the miner is paid from that verdict.
   ``LEASE_TOKENS_PER_S`` (a long generation gets the time to finish) goes back to the queue, and the miner that let
   it expire is not given that job again. A lease holds at most ``LEASE_MAX_SAMPLES`` sequences (one vLLM batch at
   its default ``max_num_seqs``), whatever ``max_jobs`` asks: past it a GPU needs a second pass and misses the lease.
-* **Results** wait in memory until the gateway reads them, at most ``result_ttl_s``.
+* **Results** wait until the gateway reads them, at most ``result_ttl_s``.
+* **On disk** (``store``, ``store.py``): jobs, leases and unread results outlive a restart. A gap in the market's own
+  liveness (``note_alive``, called by its upkeep) longer than ``DOWNTIME_GAP_S`` is ours: every lease it found open is
+  extended by it, and if such a lease still expires its miner is not refused that job nor counted an attempt.
+* **The gateway's heartbeat** (``note_gateway``: each authenticated gateway call, the pod reads its config every
+  minute): ``outage()`` while it is older than ``GATEWAY_QUIET_S`` (a lease ending then is not its miner's fault).
 """
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
+logger = logging.getLogger(__name__)
+
 _HEX = re.compile(r"^[0-9a-f]{16,128}$")
 LEASE_TOKENS_PER_S = 8.0       # the slowest decode a lease allows for (one sequence of a full batch, with an adapter)
 LEASE_MAX_SAMPLES = 256        # sequences in one lease: a miner's batch
+DOWNTIME_GAP_S = 30.0          # a longer silence of the market's upkeep is our downtime
+GATEWAY_QUIET_S = 180.0        # three of the gateway pod's config reads (gateway_pod.KEEPALIVE_S)
 
 
 class JobError(ValueError):
@@ -54,9 +64,11 @@ class SampleJob:
     nonce: str
     created: float = 0.0
     leased_by: str | None = None
+    leased_at: float = 0.0
     lease_expires: float = 0.0
     refused_by: set[str] = field(default_factory=set)
     attempts: int = 0
+    free_expiry: bool = False      # its lease lived through our downtime: an expiry is not its miner's
 
     def lease_view(self) -> dict:
         """What a miner needs to generate it."""
@@ -85,7 +97,7 @@ class JobResult:
 class JobBoard:
     def __init__(self, *, vocab_size: int, lease_s: float = 60.0, result_ttl_s: float = 600.0,
                  max_queued: int = 100_000, max_attempts: int = 5,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.time, store=None) -> None:
         self.vocab_size = vocab_size
         self.lease_s = lease_s
         self.result_ttl_s = result_ttl_s
@@ -97,6 +109,76 @@ class JobBoard:
         self._failed: dict[str, str] = {}
         self._waiters: dict[str, asyncio.Event] = {}
         self._new_job = asyncio.Event()
+        self._store = store
+        self._gateway_seen: float | None = None
+        if store is not None:
+            jobs, results, failed = store.load()
+            for job in jobs:
+                self._jobs[job.job_id] = job
+                self._waiters[job.job_id] = asyncio.Event()
+            for result in results:
+                self._results[result.job_id] = result
+            self._failed.update(failed)
+            if any(j.leased_by is None for j in self._jobs.values()):
+                self._new_job.set()
+
+    def _save(self, *jobs: SampleJob) -> None:
+        if self._store is not None:
+            self._store.save_jobs(jobs)
+
+    def _leave(self, job_id: str, *, result: "JobResult | None" = None, failure: str | None = None) -> None:
+        """``job_id`` leaves the queue with its result or failure (on disk too)."""
+        self._jobs.pop(job_id, None)
+        if result is not None:
+            self._results[job_id] = result
+        if failure is not None:
+            self._failed[job_id] = failure
+        if self._store is not None:
+            self._store.finish(job_id, result=result, failure=failure)
+        self._finish(job_id)
+
+    def _read(self, job_id: str):
+        out = self._results.pop(job_id, None)
+        if out is None:
+            out = self._failed.pop(job_id, None)
+        if out is not None and self._store is not None:
+            self._store.drop_result(job_id)
+        return out
+
+    # ---- our liveness ---------------------------------------------------------------------------------------
+    def note_alive(self, now: float | None = None) -> float:
+        """The market is up at ``now`` (its upkeep). A silence since the last call longer than ``DOWNTIME_GAP_S``
+        (a restart, a stall) is ours: the open leases are extended by it and marked free. Returns the gap taken."""
+        now = self._clock() if now is None else now
+        last = self._store.last_alive() if self._store is not None else getattr(self, "_alive_at", None)
+        gap = 0.0 if last is None else max(0.0, now - last)
+        downtime = None
+        if gap > DOWNTIME_GAP_S:
+            touched = []
+            for job in self._jobs.values():
+                if job.leased_by is not None:
+                    job.lease_expires += gap
+                    job.free_expiry = True
+                    touched.append(job)
+            self._save(*touched)
+            downtime = (last, now)
+            logger.warning("tinker market: down %.0f s; %d leases extended", gap, len(touched))
+        else:
+            gap = 0.0
+        if self._store is not None:
+            self._store.mark_alive(now, downtime=downtime)
+        self._alive_at = now
+        return gap
+
+    def note_gateway(self, now: float | None = None) -> None:
+        self._gateway_seen = self._clock() if now is None else now
+
+    def outage(self, now: float | None = None) -> bool:
+        """The gateway has not been heard from for ``GATEWAY_QUIET_S`` (never heard: not an outage)."""
+        if self._gateway_seen is None:
+            return False
+        now = self._clock() if now is None else now
+        return now - self._gateway_seen > GATEWAY_QUIET_S
 
     # ---- gateway side ---------------------------------------------------------------------------------------
     def submit(self, job: SampleJob) -> None:
@@ -112,15 +194,14 @@ class JobBoard:
             raise JobError("the forced draw needs a positive temperature")
         job.created = self._clock()
         self._jobs[job.job_id] = job
+        self._save(job)
         self._waiters.setdefault(job.job_id, asyncio.Event())
         self._new_job.set()
 
     async def result(self, job_id: str, timeout_s: float) -> JobResult | str | None:
         """The job's result, its failure reason (str), or None if neither came within ``timeout_s``."""
-        if job_id in self._results:
-            return self._results.pop(job_id)
-        if job_id in self._failed:
-            return self._failed.pop(job_id)
+        if job_id in self._results or job_id in self._failed:
+            return self._read(job_id)
         event = self._waiters.get(job_id)
         if event is None:
             raise JobError(f"unknown job {job_id}")
@@ -129,14 +210,11 @@ class JobBoard:
         except TimeoutError:
             return None
         self._waiters.pop(job_id, None)
-        if job_id in self._results:
-            return self._results.pop(job_id)
-        return self._failed.pop(job_id, None)
+        return self._read(job_id)
 
     def cancel(self, job_id: str) -> None:
-        if self._jobs.pop(job_id, None) is not None:
-            self._failed[job_id] = "cancelled"
-            self._finish(job_id)
+        if job_id in self._jobs:
+            self._leave(job_id, failure="cancelled")
 
     # ---- miner side -----------------------------------------------------------------------------------------
     def lease(self, miner: str, *, max_jobs: int, adapters_held: Iterable[str] = ()) -> list[dict]:
@@ -145,14 +223,18 @@ class JobBoard:
         held = set(adapters_held)
         free = [j for j in self._jobs.values() if j.leased_by is None and miner not in j.refused_by]
         free.sort(key=lambda j: (j.adapter is not None and j.adapter.sha256 not in held, j.created))
-        out, samples = [], 0
+        out, samples, leased = [], 0, []
         for job in free[:max(0, int(max_jobs))]:
             if out and samples + job.num_samples > LEASE_MAX_SAMPLES:
                 break
             samples += job.num_samples
-            job.leased_by, job.lease_expires = miner, now + self.lease_s + job.max_tokens / LEASE_TOKENS_PER_S
+            job.leased_by, job.leased_at = miner, now
+            job.lease_expires = now + self.lease_s + job.max_tokens / LEASE_TOKENS_PER_S
             job.attempts += 1
+            job.free_expiry = False
+            leased.append(job)
             out.append(job.lease_view())
+        self._save(*leased)
         if not any(j.leased_by is None for j in self._jobs.values()):
             self._new_job.clear()
         return out
@@ -169,9 +251,8 @@ class JobBoard:
         if self._clock() > job.lease_expires:
             raise JobError("lease expired")
         clean = self._check_sequences(job, sequences)
-        del self._jobs[job_id]
-        result = self._results[job_id] = JobResult(job_id, miner, clean, self._clock())
-        self._finish(job_id)
+        result = JobResult(job_id, miner, clean, self._clock())
+        self._leave(job_id, result=result)
         return result
 
     def _check_sequences(self, job: SampleJob, sequences: Sequence[dict]) -> list[dict]:
@@ -198,17 +279,19 @@ class JobBoard:
         now = self._clock() if now is None else now
         for job in list(self._jobs.values()):
             if job.leased_by is not None and now > job.lease_expires:
-                job.refused_by.add(job.leased_by)
-                job.leased_by = None
-                if job.attempts >= self.max_attempts:
-                    del self._jobs[job.job_id]
-                    self._failed[job.job_id] = "no miner completed the job"
-                    self._finish(job.job_id)
+                if job.free_expiry:                 # lived through our downtime: not the miner's, not an attempt
+                    job.attempts = max(0, job.attempts - 1)
                 else:
+                    job.refused_by.add(job.leased_by)
+                job.leased_by, job.free_expiry = None, False
+                if job.attempts >= self.max_attempts:
+                    self._leave(job.job_id, failure="no miner completed the job")
+                else:
+                    self._save(job)
                     self._new_job.set()
         for job_id, res in list(self._results.items()):
             if now - res.finished > self.result_ttl_s:
-                del self._results[job_id]
+                self._read(job_id)
                 self._waiters.pop(job_id, None)
 
     def _finish(self, job_id: str) -> None:

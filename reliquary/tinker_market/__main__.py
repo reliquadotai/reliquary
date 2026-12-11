@@ -130,9 +130,12 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     from reliquary.tinker_market.ledger import TinkerLedger
     from reliquary.tinker_market.routes import build_router
 
-    board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s)
+    from reliquary.tinker_market.store import JobStore
+
     state = Path(args.state_dir)
     state.mkdir(parents=True, exist_ok=True)
+    store = JobStore(state / "tinker-jobs.sqlite3")
+    board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s, store=store)
     ledger = ledger or TinkerLedger(state / "tinker-market.sqlite3")
     log = Path(args.verdicts) if args.verdicts else None
     spend = None
@@ -203,6 +206,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
                 if pay is not None and read_registry is not None and time.monotonic() - last_refresh >= 60:
                     last_refresh = time.monotonic()
                     await pay.refresh(read_registry)
+                board.note_alive()
                 board.sweep()
                 ledger.prune()
                 if pay is not None:
@@ -247,6 +251,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
+        board.note_alive()                      # the time since the last run, if any, is our downtime
         tasks = [asyncio.create_task(upkeep())]
         if pay is not None:
             tasks.append(asyncio.create_task(settle()))
@@ -259,6 +264,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             for task in tasks:
                 task.cancel()
             ledger.close()
+            store.close()
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(build_router(board, gateway_auth=gateway_auth, validator_hotkey=args.validator_hotkey,
