@@ -66,6 +66,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from reliquary.ledger import archive_node
 from reliquary.ledger.payout import (
     BATCH_ANNOUNCED, BATCH_ANNOUNCING, BATCH_BLOCKED, BATCH_EXPIRED, BATCH_FAILED, BATCH_FINALIZED, BATCH_FOREIGN,
     BATCH_MISMATCH, BATCH_PENDING, BATCH_PREPARED, BATCH_REFUSED, BATCH_SUBMITTED, BATCH_SUSPENDED, BATCH_UNKNOWN,
@@ -926,39 +927,55 @@ async def _run(args) -> Watch:
         await asyncio.wait_for(subtensor.initialize(), timeout=CHAIN_TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001
         return Watch(unread=[f"the node {args.network} could not be reached: {type(exc).__name__}: {exc}"])
-    archive_node = None
+    nodes, plan, tries = [subtensor], None, 1 if archive_node.backup_address() is None else 2
     try:
         chain = SubtensorPayoutChain(subtensor, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
                                      collector_hotkey=args.collector_hotkey, payer=args.payer)
-        plan = None
         if args.archives:
             from reliquary.ledger import sources
             from reliquary.ledger.plan_check import ArchiveChain, recompute
 
-            archive_node = bt.AsyncSubtensor(network=args.archive_network)
-            archive_chain = ArchiveChain(archive_node, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
-                                         collector_hotkey=args.collector_hotkey, payer=args.payer)
             archives = sources.BucketArchives() if args.archives == "r2" else sources.DirectoryArchives(args.archives)
 
-            async def plan(**reads):
-                await archive_node.initialize()
+            async def plan_at(node, reads: Mapping) -> Plan:
+                nodes.append(node)
+                archive_chain = ArchiveChain(node, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
+                                             collector_hotkey=args.collector_hotkey, payer=args.payer)
+                await node.initialize()
                 await archive_reaches(archive_chain, reads["head"])
                 return await recompute(archives=archives, registry=sources.read_registry_ceilings,
                                        chain=archive_chain, history_days=args.history_days, payer=args.payer,
                                        collector_coldkey=args.collector_coldkey,
                                        collector_hotkey=args.collector_hotkey, netuid=args.netuid, **reads)
+
+            async def plan(**reads):
+                first = bt.AsyncSubtensor(network=args.archive_network)
+                if tries == 1:
+                    return await plan_at(first, reads)
+                try:
+                    return await asyncio.wait_for(plan_at(first, reads), timeout=PLAN_TIMEOUT_SECONDS)
+                except Exception as exc:  # noqa: BLE001 - late, silent or wrong: the whole plan is the second node's
+                    said = f"{type(exc).__name__}: {str(exc) or 'no message'}"
+                try:
+                    found = await plan_at(archive_node.backup_node(), reads)
+                except Exception as exc:  # noqa: BLE001
+                    raise LookupError(f"neither archive node gave it. {args.archive_network}: {said}. The second: "
+                                      f"{type(exc).__name__}: {str(exc) or 'no message'}") from exc
+                found.notes.append(f"the plan was recomputed on the second archive node: {args.archive_network} did "
+                                   f"not give it ({redact(said)})")
+                return found
         return await watch(
             base_url=args.base_url, chain=chain, payer=args.payer, collector_coldkey=args.collector_coldkey,
             compose=batch_composer(subtensor, netuid=args.netuid, collector_hotkey=args.collector_hotkey),
             min_delay=args.min_delay, grace_blocks=args.grace_blocks, late_blocks=args.late_blocks,
             max_open_rao=None if args.max_open is None else round(args.max_open * RAO_PER_ALPHA), plan=plan,
+            plan_timeout=PLAN_TIMEOUT_SECONDS * tries,
             burn_account=PAYOUT_BURN_COLDKEY if args.payer else None,
             payer_fee_announcements=args.payer_fee_announcements, payer_fee_buffer_rao=args.payer_fee_buffer_rao)
     finally:
-        for node in (subtensor, archive_node):
-            if node is not None:
-                with contextlib.suppress(Exception):
-                    await node.close()
+        for node in nodes:
+            with contextlib.suppress(Exception):
+                await node.close()
 
 
 def render(result: Watch) -> str:

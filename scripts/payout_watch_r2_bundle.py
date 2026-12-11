@@ -22,6 +22,9 @@ token), and ``expires_at`` (when that token expires: ISO 8601, in UTC). No other
 - Unset or empty: the step's ``R2_*`` variables, from the four ``PAYOUT_WATCH_R2_*`` secrets, as before the bundle.
   The two are never mixed.
 
+The address of the watch's second archive node (``PAYOUT_ARCHIVE_BACKUP``), when the step sets it, holds a
+provider's key: that key is masked on its own too, and the watch reads the address from its environment.
+
 The values reach the watch's process alone, as its environment: nothing is written to ``GITHUB_ENV`` or to a step's
 outputs, and the bundle itself leaves that environment once read. What the watch prints goes to ``<watch.json>``, as
 ``> watch.json`` did; this script prints only the masks. Its exit code is the watch's.
@@ -212,7 +215,11 @@ def main(argv: list[str], *, now: datetime | None = None, run=None) -> int:
     for line in masks(text):
         _write(line)
     variables, problem = load(text, now=now)
-    from reliquary.ledger import watch
+    from reliquary.ledger import archive_node, watch
+
+    # The second archive node's address is masked whole, as the secret it comes from; its key, on its own too.
+    for key in archive_node.backup_keys():
+        _write(f"::add-mask::{_escape(key)}")
 
     run = run or watch._run
     if text:

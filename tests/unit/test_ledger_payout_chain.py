@@ -7,6 +7,7 @@ extrinsic's outcome is read from its events, never assumed."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -384,7 +385,7 @@ def test_bad_proof_retries_only_the_same_validated_extrinsic(monkeypatch, outcom
 
     class Substrate:
         def __init__(self, name):
-            self.name = name
+            self.name, self.ws = name, contextlib.nullcontext(SimpleNamespace(ws="the socket"))
 
         async def get_block_hash(self, block):
             assert block == 91
@@ -439,6 +440,106 @@ def test_bad_proof_retries_only_the_same_validated_extrinsic(monkeypatch, outcom
     sends = [(name, params) for name, method, params in calls if method == "author_submitExtrinsic"]
     assert sends == ([("archive", ["0xc0de"]), ("finney", ["0xc0de"])]
                      if outcome in ("accepted", "timeout_after_submit") else [("archive", ["0xc0de"])])
+
+
+@pytest.mark.parametrize("outcome", ["taken", "refused", "not_opened", "cut"])
+def test_a_node_that_is_only_read_sends_nothing_itself(monkeypatch, outcome):
+    """``send_on``: the transaction goes once, on that network's own node; the one read is never asked."""
+    import bittensor
+
+    calls = []
+
+    class Finney:
+        def __init__(self, *, network):
+            assert network == "finney"
+            self.substrate, self.ws = self, contextlib.nullcontext(SimpleNamespace(ws="the socket"))
+
+        async def initialize(self):
+            calls.append("opened")
+            if outcome == "not_opened":
+                raise ConnectionError("refused")
+
+        async def close(self):
+            calls.append("closed")
+
+        def make_payload(self, key, method, params):
+            return method, params
+
+        async def _make_rpc_request(self, requests):
+            calls.extend(requests)
+            if outcome == "cut":
+                raise ConnectionError("the connection was cut")
+            if outcome == "refused":
+                return {"submit": [{"error": {"message": "Invalid Transaction", "data": "Transaction is outdated"}}]}
+            return {"submit": [{"result": "0x" + "d4" * 32}]}
+
+    monkeypatch.setattr(bittensor, "AsyncSubtensor", Finney)
+    # The node read answers nothing: any request to it would raise.
+    chain = pc.SubtensorPayoutChain(SimpleNamespace(substrate=SimpleNamespace()), netuid=81, collector_coldkey=COLLECTOR,
+                                    collector_hotkey=COLLECTOR_HOT, retry_bad_proof=True, send_on="finney")
+    signed = po.SignedBatch(extrinsic_hash="0x00", nonce=6, era_block=91, era_period=64,
+                            payload=SimpleNamespace(data="0xc0de"))
+    raised = None
+    try:
+        asyncio.run(chain.submit(signed))
+    except Exception as exc:  # noqa: BLE001 - what the pass judges
+        raised = exc
+    sent = [("author_submitExtrinsic", ["0xc0de"])]
+    assert calls == ["opened", *(sent if outcome != "not_opened" else []), "closed"]
+    if outcome == "taken":
+        assert raised is None
+    elif outcome == "cut":
+        # It may have been taken: not a refusal, the pass reads the chain for its fate.
+        assert isinstance(raised, ConnectionError)
+    else:
+        assert isinstance(raised, po.PoolRejected)
+        assert str(raised) == ("Invalid Transaction: Transaction is outdated" if outcome == "refused" else
+                               "finney, which it is sent on, could not be opened (ConnectionError)")
+
+
+@pytest.mark.parametrize("cut", ["closed", "dropped"])
+@pytest.mark.parametrize("second", [
+    {"error": {"code": 1010, "message": "Invalid Transaction", "data": "Transaction is outdated"}},
+    {"error": {"code": 1014, "message": "Priority is too low: (10 vs 10)"}},
+    {"result": "0x" + "ab" * 32},
+])
+def test_a_refusal_of_a_transaction_sent_again_after_a_cut_is_no_refusal(cut, second):
+    """The node takes the transaction, and its connection is cut before its answer: the SDK sends it again by itself on
+    another one. What the node then refuses is the second one, since it holds the first."""
+    from async_substrate_interface.async_substrate import AsyncSubstrateInterface
+    from async_substrate_interface.errors import SubstrateRequestException
+    from websockets.asyncio.server import serve
+
+    requests = []
+
+    async def node(socket):
+        async for frame in socket:
+            request = json.loads(frame)
+            requests.append((request["method"], request["params"]))
+            if len(requests) == 1:
+                if cut == "closed":
+                    await socket.close(code=1011)
+                else:
+                    socket.transport.abort()
+                return
+            await socket.send(json.dumps({"jsonrpc": "2.0", "id": request["id"], **second}))
+
+    async def submit():
+        async with serve(node, "127.0.0.1", 0) as server:
+            substrate = AsyncSubstrateInterface(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}", _mock=False)
+            try:
+                await _chain(substrate).submit(po.SignedBatch(extrinsic_hash="0xab", nonce=0, era_block=1,
+                                                              era_period=64, payload=SimpleNamespace(data="0xc0de")))
+            finally:
+                await substrate.close()
+
+    if "result" in second:
+        asyncio.run(submit())
+    else:
+        with pytest.raises(SubstrateRequestException, match="sent again after its connection was cut") as raised:
+            asyncio.run(submit())
+        assert not isinstance(raised.value, po.PoolRejected) and second["error"]["message"] in str(raised.value)
+    assert requests == [SUBMISSION, SUBMISSION]
 
 
 def test_a_submission_the_node_takes_is_sent_once_with_the_bytes_the_sdk_sends():

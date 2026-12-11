@@ -73,6 +73,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 
+from reliquary.ledger import archive_node
 from reliquary.ledger.obligations import (
     CLOSING_UNREADABLE,
     DUE,
@@ -132,9 +133,9 @@ ACCOUNT_VARIABLES = ("R2_ACCOUNT_ID", "RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID")
 
 def redact(text: str) -> str:
     """An error's text as the watch may publish it: without a storage account (``ACCOUNT_VARIABLES``), in any
-    case, any URL, the bucket's endpoint or the host R2_ENDPOINT_URL names. The watch's report is a public issue,
-    and its run's log is public."""
-    text = _ENDPOINT.sub("<endpoint>", _URL.sub("<url>", text))
+    case, any URL, the second archive node's key (``archive_node.masked``), the bucket's endpoint or the host
+    R2_ENDPOINT_URL names. The watch's report is a public issue, and its run's log is public."""
+    text = _ENDPOINT.sub("<endpoint>", _URL.sub("<url>", archive_node.masked(text)))
     host = _endpoint_host()
     if len(host) >= 4:
         text = re.sub(re.escape(host), "<endpoint>", text, flags=re.IGNORECASE)

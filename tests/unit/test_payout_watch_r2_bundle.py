@@ -442,6 +442,15 @@ def test_the_module_runs_from_the_checkout_and_prints_only_masks(tmp_path):
     _says_no_value(done.stderr, path.read_text())
 
 
+def test_the_key_in_the_second_archive_nodes_address_is_masked_on_its_own(step, capsys, monkeypatch):
+    # The step's secret is the whole address: the runner masks it whole, not its key apart.
+    monkeypatch.setenv(b.BUNDLE, _bundle())
+    monkeypatch.setenv("PAYOUT_ARCHIVE_BACKUP", "wss://node.example/ws?apikey=0f1e2d3c-4b5a")
+    code, ran, *_ = _main(step, capsys)
+    assert code == w.EXIT_OK and "::add-mask::0f1e2d3c-4b5a" in ran.printed.splitlines()
+    _masks_only(ran.printed)
+
+
 def test_the_read_step_loads_the_bundle_and_writes_none_of_it_for_another_step():
     import yaml
 
