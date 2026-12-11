@@ -518,11 +518,16 @@ def test_a_payer_watched_without_its_receipts_or_its_ceiling_is_refused_and_said
 # --- the archive node, which may not have the head yet ------------------------------------------------------------------
 
 GIVEN = "0x" + "cd" * 32
+SECOND_KEY = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+SECOND = f"wss://bittensor.provider.example/ws?apikey={SECOND_KEY}"
+
+
+SILENT = object()
 
 
 class _ArchiveNode:
     """The archive node as the SDK reads it: each ask for a block's hash takes the next of ``answers`` (an exception
-    is raised), the last one from then on."""
+    is raised, ``SILENT`` is never answered), the last one from then on."""
 
     def __init__(self, answers):
         self.answers, self.asked, self.times_at, self.substrate = list(answers), [], [], self
@@ -537,6 +542,8 @@ class _ArchiveNode:
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, BaseException):
             raise answer
+        if answer is SILENT:
+            await asyncio.Event().wait()
         return answer
 
     async def get_timestamp(self, block_hash=None):
@@ -544,9 +551,10 @@ class _ArchiveNode:
         return datetime.fromtimestamp(1_795_000_000, tz=timezone.utc)
 
 
-def _run_with_archive(monkeypatch, tmp_path, answers):
+def _run_with_archive(monkeypatch, tmp_path, answers, *, second=None):
     """The command's own run (``_run``), with nothing owed or standing: what it found, the archive node, the blocks the
-    plan was recomputed at and the pauses taken. The plan's first read is the real one, the head's time."""
+    plan was recomputed at and the pauses taken. The plan's first read is the real one, the head's time. ``second``:
+    the node the second archive node's address opens; None: no address is set."""
     from reliquary import constants
 
     monkeypatch.setattr(constants, "PAYOUT_BURN_COLDKEY", None)
@@ -565,7 +573,13 @@ def _run_with_archive(monkeypatch, tmp_path, answers):
             pauses.append(seconds)
         return await sleep(0, result)
 
-    monkeypatch.setattr(bt, "AsyncSubtensor", lambda network: {"finney": live, "archive": node}[network])
+    nodes = {"finney": live, "archive": node}
+    if second is None:
+        monkeypatch.delenv(plan_check.ARCHIVE_BACKUP_VARIABLE, raising=False)
+    else:
+        nodes[SECOND] = second
+        monkeypatch.setenv(plan_check.ARCHIVE_BACKUP_VARIABLE, SECOND + "\n")
+    monkeypatch.setattr(bt, "AsyncSubtensor", lambda network: nodes[network])
     monkeypatch.setattr(payout_chain, "SubtensorPayoutChain", lambda *args, **kwargs: chain)
     monkeypatch.setattr(plan_check, "recompute", recompute)
     monkeypatch.setattr(w, "read_public", lambda base_url, fetch: (merge_index(None, []), {}))
@@ -610,6 +624,85 @@ def test_an_error_of_the_archive_node_is_said_at_once_never_asked_again(monkeypa
     (unread,) = result.unread
     assert unread.startswith(f"the plan could not be recomputed from the archives: {said}")
     assert len(node.asked) == empty + 1 and len(pauses) == empty
+
+
+# --- the second archive node ---------------------------------------------------------------------------------------------
+
+def test_the_first_archive_node_alone_is_asked_when_it_gives_the_plan(monkeypatch, tmp_path):
+    second = _ArchiveNode([GIVEN])
+    result, node, recomputed, pauses = _run_with_archive(monkeypatch, tmp_path, [GIVEN], second=second)
+    assert (result.code, result.unread, result.alerts) == (w.EXIT_OK, [], [])
+    assert recomputed == [result.head] and node.times_at == [GIVEN] and second.asked == [] and pauses == []
+    assert not any("second archive node" in note for note in result.notes)
+
+
+@pytest.mark.parametrize("answer, said", [
+    (None, "archive did not give it (ChainReadError: the node has no hash for block 9668721)"),
+    (SubstrateRequestException("Internal error"), "archive did not give it (SubstrateRequestException: Internal error)"),
+    (ConnectionError(), "archive did not give it (ConnectionError: no message)"),
+])
+def test_a_late_or_failing_archive_node_leaves_the_plan_to_the_second(monkeypatch, tmp_path, answer, said):
+    second = _ArchiveNode([None, GIVEN])
+    result, node, recomputed, pauses = _run_with_archive(monkeypatch, tmp_path, [answer], second=second)
+    assert (result.code, result.unread, result.alerts) == (w.EXIT_OK, [], [])
+    # The whole plan is the second's, at the same head, waited for there as on the first.
+    assert recomputed == [result.head] and node.times_at == [] and second.times_at == [GIVEN]
+    assert set(second.asked) == {result.head} and w.ARCHIVE_PAUSE_SECONDS in pauses
+    (note,) = [note for note in result.notes if "second archive node" in note]
+    assert said in note
+
+
+def test_a_silent_archive_node_leaves_the_second_its_own_time(monkeypatch, tmp_path):
+    second, watch, given = _ArchiveNode([GIVEN]), w.watch, []
+
+    async def timed(**kwargs):
+        given.append(kwargs["plan_timeout"])
+        return await watch(**kwargs)
+    monkeypatch.setattr(w, "PLAN_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(w, "watch", timed)
+    result, node, recomputed, _ = _run_with_archive(monkeypatch, tmp_path, [SILENT], second=second)
+    assert (result.code, result.unread, recomputed) == (w.EXIT_OK, [], [result.head])
+    assert given == [0.4] and len(node.asked) == 1 and second.times_at == [GIVEN]
+    assert any("archive did not give it (TimeoutError: no message)" in note for note in result.notes)
+
+
+def test_two_archive_nodes_that_fail_are_both_said_without_the_address_or_its_key(monkeypatch, tmp_path):
+    second = _ArchiveNode([ConnectionError(f"refused at {SECOND} (path /ws?apikey={SECOND_KEY})")])
+    result, _, recomputed, _ = _run_with_archive(monkeypatch, tmp_path, [None], second=second)
+    assert result.code == w.EXIT_UNREAD and recomputed == []
+    assert result.unread == [
+        "the plan could not be recomputed from the archives: LookupError: neither archive node gave it. archive: "
+        f"ChainReadError: the node has no hash for block {result.head}. The second: ConnectionError: refused at <url> "
+        "(path /ws?apikey=<key>)"]
+    assert SECOND_KEY not in json.dumps(result.to_dict()) and SECOND_KEY not in w.render(result)
+
+
+@pytest.mark.parametrize("address, keys", [
+    (SECOND, [SECOND_KEY]), ("wss://n.provider.example/0f1e2d3c4b5a6978", ["0f1e2d3c4b5a6978"]),
+    ("wss://n.provider.example:443/ws", []), ("", []), (None, []),
+])
+def test_a_key_is_found_where_an_address_holds_it(address, keys):
+    assert plan_check.address_keys(address) == keys
+
+
+def test_the_second_archive_node_is_read_no_faster_than_its_pace(monkeypatch):
+    node, waits, sleep = _ArchiveNode([GIVEN]), [], asyncio.sleep
+
+    async def wait(seconds, result=None):
+        waits.append(round(seconds, 3))
+        return await sleep(0, result)
+
+    async def read(**pace):
+        chain = plan_check.ArchiveChain(SimpleNamespace(substrate=node), netuid=81, collector_coldkey=COLLECTOR,
+                                        collector_hotkey="5Hot", payer=PAYER, **pace)
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: 100.0)
+        return await asyncio.gather(*(chain.block_hash(number) for number in range(4)))
+
+    monkeypatch.setattr(asyncio, "sleep", wait)
+    assert asyncio.run(read(reads_per_second=8.0)) == [GIVEN] * 4
+    assert waits == [0.0, 0.125, 0.25, 0.375]
+    waits.clear()
+    assert asyncio.run(read()) == [GIVEN] * 4 and waits == []
 
 
 def test_the_sdk_keeps_no_empty_hash_so_asking_again_asks_the_node(monkeypatch):
@@ -890,5 +983,6 @@ def test_only_the_watchs_read_step_holds_the_bucket_key_and_its_session_token():
     assert re.findall(r"^          (\w+): \$\{\{ secrets\.(\w+) \}\}$", read, re.MULTILINE) == [
         ("PAYOUT_WATCH_R2_BUNDLE", "PAYOUT_WATCH_R2_BUNDLE"), ("R2_ACCOUNT_ID", "PAYOUT_WATCH_R2_ACCOUNT_ID"), ("R2_ACCESS_KEY_ID", "PAYOUT_WATCH_R2_ACCESS_KEY_ID"),
         ("R2_SECRET_ACCESS_KEY", "PAYOUT_WATCH_R2_SECRET_ACCESS_KEY"),
-        ("R2_SESSION_TOKEN", "PAYOUT_WATCH_R2_SESSION_TOKEN")]
+        ("R2_SESSION_TOKEN", "PAYOUT_WATCH_R2_SESSION_TOKEN"),
+        ("PAYOUT_WATCH_ARCHIVE_BACKUP", "PAYOUT_WATCH_ARCHIVE_BACKUP")]
     assert all("secrets." not in s for s in steps if s is not read)
