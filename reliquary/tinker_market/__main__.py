@@ -288,6 +288,9 @@ def serve(args) -> None:
         async def read_registry():
             return await task_registry_store.read_registry(strict=False)
 
+        # The validator's hotkey: the signer's (the host's controllers sign remotely and hold no wallet), else the
+        # wallet's.
+        args.validator_hotkey = args.validator_hotkey or os.environ.get("RELIQUARY_SIGNER_EXPECTED_HOTKEY", "").strip()
         if not args.validator_hotkey:
             import bittensor as bt
 
@@ -353,7 +356,8 @@ def main(argv=None) -> None:
     s.add_argument("--port", type=int, default=8790)
     s.add_argument("--vocab-size", type=int, default=1 << 20, help="bound on token ids (the gateway checks the rest)")
     s.add_argument("--lease-s", type=float, default=60.0)
-    s.add_argument("--validator-hotkey", default="", help="default: the wallet's hotkey")
+    s.add_argument("--validator-hotkey", default="",
+                   help="default: RELIQUARY_SIGNER_EXPECTED_HOTKEY, else the wallet's hotkey")
     s.add_argument("--network", default="finney")
     s.add_argument("--wallet-name", default="default")
     s.add_argument("--hotkey", default="default")
