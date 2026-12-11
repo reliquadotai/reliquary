@@ -19,7 +19,7 @@ HEAD = "0x" + "ab" * 32
 
 class _Connection:
     def __init__(self):
-        self.sent = []
+        self.sent, self.answers = [], {}
 
     async def send(self, payload):
         self.sent.append((asyncio.get_running_loop().time(), payload))
@@ -27,6 +27,9 @@ class _Connection:
 
     async def send_batch(self, payloads):
         return [await self.send(payload) for payload in payloads]
+
+    async def retrieve(self, item_id):
+        return self.answers.get(item_id)
 
 
 class _Node:
@@ -146,6 +149,14 @@ def test_two_nodes_that_fail_are_both_said(monkeypatch):
                           "second could not be read (PermissionError: HTTP 401)")
 
 
+def test_a_pass_sends_nothing_through_the_second_node(monkeypatch):
+    monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, SECOND)
+    monkeypatch.setattr(bt, "AsyncSubtensor", lambda network: _Node())
+    read = {"netuid": 81, "collector_coldkey": "5Cold", "collector_hotkey": "5Hot", "payer": "5Payer"}
+    assert cli._payout_chain(an.backup_node(), **read).send_on == "finney"
+    assert cli._payout_chain(_Node(), **read, retry_bad_proof=True).send_on is None
+
+
 def test_the_payout_commands_open_their_node_there_and_say_the_choice(monkeypatch, capsys):
     first, second = _Node(age=12_300), _Node(age=45)
     nodes = {"archive": first, SECOND: second}
@@ -202,7 +213,7 @@ def test_the_sdks_own_node_is_paced_and_never_names_its_address(monkeypatch):
     node = an.backup_node()
     connection = node.substrate.ws
     assert isinstance(connection, Websocket) and connection.ws_url == SECOND
-    assert {"send", "send_batch"} <= set(vars(connection))
+    assert {"send", "send_batch", "retrieve"} <= set(vars(connection))
     assert KEY not in f"{node} {node!r}" and an.BACKUP_NAME in str(node)
 
 
@@ -227,6 +238,19 @@ def test_a_key_is_found_where_an_address_holds_it(monkeypatch, address, keys):
         assert key not in an.masked(text) and key not in plan_check.redact(text)
     if not keys:
         assert KEY in an.masked(text)
+
+
+def test_the_key_is_taken_out_of_the_second_nodes_errors_as_they_come_in(monkeypatch):
+    monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, SECOND)
+    node = _Node()
+    read = {"jsonrpc": "2.0", "id": "b", "result": {"block": KEY}}
+    node.ws.answers = {"a": {"id": "a", "error": {"code": -32029, "message": f"key {KEY}: \"Too Many\" at {SECOND}"}},
+                       "b": read}
+    an.mask_errors(node)
+    assert asyncio.run(node.ws.retrieve("a")) == {
+        "id": "a", "error": {"code": -32029, "message": 'key <key>: "Too Many" at <the second archive node>'}}
+    # What the chain says is not touched, and no answer yet is no answer.
+    assert asyncio.run(node.ws.retrieve("b")) is read and asyncio.run(node.ws.retrieve("c")) is None
 
 
 def test_a_receipt_quotes_a_nodes_error_without_the_key(monkeypatch, tmp_path):

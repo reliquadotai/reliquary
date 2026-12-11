@@ -2389,9 +2389,11 @@ async def _subtensor(network: str):
 
 
 def _payout_chain(subtensor, **kwargs):
+    from reliquary.ledger import archive_node
     from reliquary.ledger.payout_chain import SubtensorPayoutChain
 
-    return SubtensorPayoutChain(subtensor, **kwargs)
+    # The second archive node is read only: what a pass signs is sent on Finney.
+    return SubtensorPayoutChain(subtensor, **kwargs, send_on="finney" if archive_node.is_backup(subtensor) else None)
 
 
 def _wallet_signer(subtensor, *, wallet_name: str, wallet_path: str | None, netuid: int, collector_hotkey: str,
