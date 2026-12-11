@@ -473,3 +473,16 @@ def test_an_order_sized_on_its_own_cards_ignores_its_market_share():
     assert needed == math.ceil(rate / contracts.slot_rate())
     assert "own" in pace._jobs                      # still reported
     assert pace.target("own") < rate                # its share would have capped it
+
+
+def test_a_signed_episode_contract_order_measures_disappearances_over_two_of_its_leases():
+    from reliquary.corpus.draw_leases import lease_seconds
+    from reliquary.corpus.order_contracts import DISAPPEAR_SECONDS
+
+    sandbox = SimpleNamespace(budgets=SimpleNamespace(wall_s=7200))
+    job = SimpleNamespace(job_id="agentic-v1", checkpoint_repo="org/Frozen",
+                          episode=SimpleNamespace(max_total_tokens=60000, sandbox=sandbox))
+    built = job_auction(_contract_params(), job=job)
+    assert built._window == 2 * lease_seconds(job) > DISAPPEAR_SECONDS
+    single = SimpleNamespace(job_id="gen-v1", checkpoint_repo="org/Frozen", episode=None)
+    assert job_auction(_contract_params(), job=single)._window == DISAPPEAR_SECONDS

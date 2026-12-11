@@ -503,3 +503,35 @@ def test_an_auction_leases_file_has_no_q_and_a_contract_lease_keeps_its_q(tmp_pa
     back = DrawLeases(job, clock=clock, rng=random.Random(1), seconds=100.0, limit_per_hotkey=False, state_path=path)
     assert back.held("a", plain.prompt_index, plain.slot).q is None
     assert back.held("b", contracted.prompt_index, contracted.slot).q == 0.25
+
+
+def test_a_signed_episode_job_never_leases_a_hotkey_two_slots_of_one_prompt():
+    # The sandbox holds one session per (hotkey, prompt) (`prompt_live_cap`): a second slot of a prompt the hotkey
+    # already leases is a lease it cannot serve.
+    job = _job(prompts=2, slots=4, episode=_episode())
+    ledger = SlotLedger(prompt_start=10, prompt_count=2, slots_per_prompt=4)
+    leases = DrawLeases(job, clock=Clock(), rng=random.Random(0), limit_per_hotkey=False)
+    free = free_draw_slots(job, ledger, lambda p, s: False)
+    first = leases.grant("a", free)
+    second = leases.grant("a", free)
+    assert {first.prompt_index, second.prompt_index} == {10, 11}
+    assert leases.grant("a", free) is None                       # both prompts held: nothing it could serve
+    assert leases.grant("b", free) is not None                   # another hotkey still gets the free slots
+
+
+def test_a_single_turn_job_still_leases_several_slots_of_one_prompt():
+    _, _, _, _, leases, free = _setup(prompts=1, slots=2)
+    assert leases.grant("a", free) is not None
+    assert leases.grant("a", free) is not None
+
+
+def test_a_signed_episode_twin_is_not_granted_on_a_prompt_its_hotkey_leases():
+    job = _job(prompts=2, slots=4, episode=_episode())
+    ledger = SlotLedger(prompt_start=10, prompt_count=2, slots_per_prompt=4)
+    leases = DrawLeases(job, clock=Clock(), rng=random.Random(0), limit_per_hotkey=False)
+    held = leases.grant("a", free_draw_slots(job, ledger, lambda p, s: False))
+    other = 11 if held.prompt_index == 10 else 10
+    terms = {"a": {"price": None, "seconds": None, "offer": None, "q": None}}
+    leases.queue_twins(held.prompt_index, (held.slot + 1) % 4, terms)
+    leases.queue_twins(other, 0, terms)
+    assert [(t.prompt_index, t.slot) for t in leases.take_twins("a")] == [(other, 0)]

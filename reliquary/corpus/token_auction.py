@@ -1021,14 +1021,20 @@ def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | N
         from reliquary.corpus.miner_standing import shared_standing
         from reliquary.corpus.order_contracts import OrderContracts
 
+        from reliquary.corpus.draw_leases import episode_lease_floor, lease_seconds
+        from reliquary.corpus.order_contracts import DISAPPEAR_SECONDS
+
         if demand is None:
             demand = OrderDemand(audit=lambda: None, backlog_tokens=lambda: None, q_avg=lambda: 1.0,
                                  slot_rate=lambda: None, clock=clock)
+        # A signed episode may take hours and delivers at its end: its disappearances are measured over two of its
+        # leases, never the single-turn window.
+        disappear = 2 * lease_seconds(job) if job is not None and episode_lease_floor(job) > 0 else DISAPPEAR_SECONDS
         return OrderContracts(declared, kind="order", job_id=job_id, market=market_key(job) or job_id,
                               demand=demand, standing=shared_standing(), coldkey_of=coldkey_of, order_q=order_q,
                               audit_cost=audit_cost, window_seconds=window, remaining_tokens=remaining_tokens,
                               outage=outage, clock=clock, mean_tokens=mean_tokens, state_path=state_path,
-                              bids_refused=bids_refused)
+                              bids_refused=bids_refused, disappear_seconds=disappear)
     return TokenAuction(declared, clock=clock, backlog=backlog, mean_tokens=mean_tokens, state_path=state_path,
                         market_name=market_key(job), job_id=job_id)
 

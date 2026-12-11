@@ -6,6 +6,7 @@ import pytest
 from tests.unit.contract_helpers import close_window, make_contracts, share
 from tests.unit.test_order_contracts_exits import EMISSION, V, _announce, _keep_up, _resolve
 from reliquary.corpus.miner_standing import FREE_ABANDON_SECONDS, Standing
+from reliquary.corpus.order_contracts import DISAPPEAR_SECONDS
 
 DAY = 86400.0
 GAP = (share(0.3) - share(0.1)) * V             # the replacement debt of a 6-slot leaver
@@ -78,6 +79,7 @@ def test_rl_claims_never_waived():
 def test_reliability_still_drops_on_a_waived_abandon(waived_log):
     c, clock, standing = _setup()
     _keep_up(c, clock, 600)
+    clock.now += DISAPPEAR_SECONDS                  # its deliveries leave the window: two lapses now outnumber them
     for _ in range(2):
         c.lease_ended("A", share(0.1), 1.0)
     c.tick()
