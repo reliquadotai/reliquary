@@ -256,8 +256,8 @@ def test_the_key_is_taken_out_of_the_second_nodes_errors_as_they_come_in(monkeyp
 
 @pytest.mark.parametrize("cut", ["closed", "dropped"])
 def test_a_cut_connection_is_logged_without_the_address(monkeypatch, caplog, cut):
-    """The SDK's own connection, cut on its first request by a real server: it opens another and asks again, and nothing
-    it or the socket library logs, at any level, holds the address or the key."""
+    """The SDK's own node and connection, cut on its first request by a real server: it opens another and asks again.
+    Nothing the SDK, its client or the socket library logs holds the address or the key, with all three at DEBUG."""
     from websockets.asyncio.server import serve
 
     asked = []
@@ -286,8 +286,11 @@ def test_a_cut_connection_is_logged_without_the_address(monkeypatch, caplog, cut
                 await connection.shutdown()
                 return found
 
-    for library in ("async_substrate_interface", "websockets"):
+    for library in ("bittensor", "async_substrate_interface", "websockets"):
         monkeypatch.setattr(logging.getLogger(library), "level", logging.DEBUG)
+        # The SDK's own logger hands nothing to the root one.
+        monkeypatch.setattr(logging.getLogger(library), "handlers", [caplog.handler])
+        monkeypatch.setattr(logging.getLogger(library), "propagate", False)
     caplog.set_level(logging.DEBUG)
     assert asyncio.run(run())["result"] == "0x01"
     assert asked == [(f"/ws?apikey={KEY}", "chain_getBlockHash")] * 2, "asked again on a second connection"
