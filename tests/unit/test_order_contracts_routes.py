@@ -486,3 +486,14 @@ def test_a_signed_episode_contract_order_measures_disappearances_over_two_of_its
     assert built._window == 2 * lease_seconds(job) > DISAPPEAR_SECONDS
     single = SimpleNamespace(job_id="gen-v1", checkpoint_repo="org/Frozen", episode=None)
     assert job_auction(_contract_params(), job=single)._window == DISAPPEAR_SECONDS
+
+
+def test_a_contract_orders_clocks_follow_its_own_lease():
+    from reliquary.corpus.draw_leases import lease_seconds
+    from reliquary.corpus.order_contracts import NO_SHOW_SECONDS
+
+    job = SimpleNamespace(job_id="long-v1", checkpoint_repo="org/Frozen", episode=None,
+                          sampling=SimpleNamespace(max_new_tokens=32768, n=1))
+    built = job_auction(_contract_params(), job=job)
+    assert built.lease_seconds("5A", lease_seconds(job)) == lease_seconds(job) > 900
+    assert built._no_show_seconds == NO_SHOW_SECONDS
