@@ -330,6 +330,9 @@ class Ledger:
     # Each contract order with no valid closing read -> why all its collector-rail obligations are held
     # (``CLOSING_MISSING``, ``CLOSING_UNREADABLE``). The pass and the watch hold them by this one rule.
     contract_holds: Mapping[str, str] = field(default_factory=dict)
+    # Tasks with an archive that its own budget and cap allow more than the task's pay ceiling does, and that
+    # settled more: under a higher ceiling it would owe more, be it by a rao (no tolerance here).
+    cut_tasks: frozenset[str] = frozenset()
 
     def visible_at(self, now: float) -> list[Obligation]:
         """The obligations already earned at ``now``."""
@@ -582,13 +585,14 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
     anomalies: list[dict] = []
     shares: list[tuple[str, int, str, float]] = []
     valued: list[dict] = []
+    cut: set[str] = set()
     spent_share: dict[tuple[str, int], Fraction] = defaultdict(Fraction)
     for ref, part in archive_parts(archives):
         task, doc = str(ref.task_id), ref.document
         where = {"task_id": task, "work_period": int(ref.work_period), "entry_period": int(ref.entry_period)}
         try:
             rewards = _rewards(doc)
-            bound = _archive_bound(doc, pay_ceilings.get(task))
+            bound, own = _archive_bound(doc, pay_ceilings.get(task)), _archive_bound(doc, None)
         except ValueError as exc:
             anomalies.append({"kind": "invalid_archive", **where, "detail": str(exc)})
             continue
@@ -607,6 +611,8 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
                 # it): only an excess past that slack is a cut worth reporting.
                 scale = room / settled if settled > 0 else Fraction(0)
                 paid = {hotkey: share * scale for hotkey, share in rewards.items()}
+                if own is None or bound < own:
+                    cut.add(task)
                 if settled > room * (1 + FLOAT_SLACK):
                     capped = CAPPED_PERIOD_BUDGET
                     anomalies.append({"kind": "over_period_budget", **where, "part": part,
@@ -683,7 +689,8 @@ def build_ledger(archives: Iterable[ArchiveRef], *, ceilings: Mapping[str, Seque
         obligations, offsets = _offset_contract_debts(obligations, written, closings, rails, anomalies)
     return Ledger(obligations=tuple(obligations), anomalies=tuple(anomalies), shares=tuple(shares),
                   offsets=tuple(offsets),
-                  contract_holds=contract_holds(contracts, closings=closings or {}, unreadable=unreadable))
+                  contract_holds=contract_holds(contracts, closings=closings or {}, unreadable=unreadable),
+                  cut_tasks=frozenset(cut))
 
 
 def contract_holds(contracts: Iterable[str], *, closings: Mapping[str, Closing],
