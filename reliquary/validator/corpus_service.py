@@ -73,7 +73,8 @@ from reliquary.protocol.corpus_submission import (
     CorpusSubmissionRequest,
     CorpusSubmissionResponse,
 )
-from reliquary.infrastructure.corpus_record_store import RECORD_SCHEMA_V2
+from reliquary.corpus.trajectory import episode_input_tokens
+from reliquary.infrastructure.corpus_record_store import INPUT_TOKENS, INPUT_TOKENS_CACHED, RECORD_SCHEMA_V2
 from reliquary.validator.agentic_intake import IntakeFacts, ReplayUnavailable
 from reliquary.validator.corpus_text import (
     Renderer,
@@ -209,7 +210,19 @@ def _same_record(standing: Mapping, record: Mapping, arrival) -> bool:
     if "prompt_token_count" not in standing:
         # Accepted by a binary that did not count prompts.
         expected.pop("prompt_token_count", None)
+    if INPUT_TOKENS not in standing:
+        # Accepted by a binary that did not count episode input.
+        expected.pop(INPUT_TOKENS, None)
+        expected.pop(INPUT_TOKENS_CACHED, None)
     return dict(standing) == expected
+
+
+def _episode_input(prompt_length: int, turns) -> tuple[int, int] | None:
+    """An episode's billed input from its turns, or None when they do not read as spans."""
+    try:
+        return episode_input_tokens(prompt_length, [(turn["start"], turn["end"]) for turn in turns or ()])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 async def count_prompt_tokens(tokenizer, rendered_prompt: str) -> int | None:
@@ -1996,8 +2009,10 @@ def build_corpus_router(
             # never the miner's.
             trajectory["prompt_tokens"] = list(episode_facts.prompt_ids)
             schema, token_count, completions = RECORD_SCHEMA_V2, episode_facts.token_count, [trajectory]
+            input_tokens = _episode_input(len(episode_facts.prompt_ids), trajectory.get("turns"))
         else:
             schema = RECORD_SCHEMA
+            input_tokens = None
             token_count = sum(len(c.tokens) for c in request.completions)
             completions = [c.model_dump() for c in request.completions]
         record = {
@@ -2017,6 +2032,9 @@ def build_corpus_router(
             # Single-turn only: what an input-priced ceiling pays the prompt for.
             **({"prompt_token_count": int(prompt_tokens)}
                if prompt_tokens is not None and episode_facts is None else {}),
+            # Episodes only: the input the customer is billed for (every turn's prompt, cached share apart).
+            **({INPUT_TOKENS: input_tokens[0], INPUT_TOKENS_CACHED: input_tokens[1]}
+               if input_tokens is not None else {}),
             "completions": completions,
         }
         return record
