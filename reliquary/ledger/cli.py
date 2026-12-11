@@ -2381,11 +2381,11 @@ def render_payout(receipt) -> str:
 
 
 async def _subtensor(network: str):
-    import bittensor as bt
+    """The node a command reads, opened; for the archive node, the second one named when the first is late or silent
+    (``archive_node.opened``), which is said."""
+    from reliquary.ledger import archive_node
 
-    subtensor = bt.AsyncSubtensor(network=network)
-    await asyncio.wait_for(subtensor.initialize(), timeout=120.0)
-    return subtensor
+    return await archive_node.opened(network, say=lambda choice: typer.echo(choice, err=True))
 
 
 def _payout_chain(subtensor, **kwargs):

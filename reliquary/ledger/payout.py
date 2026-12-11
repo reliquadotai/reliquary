@@ -161,7 +161,7 @@ from pathlib import Path
 from typing import Protocol
 
 from reliquary.constants import payout_fraction
-from reliquary.ledger import watch_proof
+from reliquary.ledger import archive_node, watch_proof
 from reliquary.ledger.obligations import (
     CLOSING_MISSING,
     CLOSING_UNREADABLE,
@@ -4176,9 +4176,15 @@ def rebuild_announcement_receipts(journal: Journal, directory: str | Path, *,
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"payout-{receipt['pass_day']}-announcement-{batch['batch_id']}.json"
         if not path.exists():
-            path.write_text(json.dumps(receipt, indent=1, sort_keys=True, default=str) + "\n")
+            path.write_text(_receipt_text(receipt))
         paths.append(path)
     return paths
+
+
+def _receipt_text(receipt: Mapping) -> str:
+    """A receipt as it is kept, then published. It quotes the errors a node answered: never the second archive node's
+    address or its key (``archive_node.masked``)."""
+    return archive_node.masked(json.dumps(receipt, indent=1, sort_keys=True, default=str)) + "\n"
 
 
 def write_receipt(receipt: Mapping, directory: str | Path, *, prefix: str = "payout") -> Path:
@@ -4192,7 +4198,7 @@ def write_receipt(receipt: Mapping, directory: str | Path, *, prefix: str = "pay
     while path.exists():
         serial += 1
         path = folder / f"{prefix}-{receipt['pass_day']}-{receipt['mode']}-{stamp}-{serial}.json"
-    path.write_text(json.dumps(receipt, indent=1, sort_keys=True, default=str) + "\n")
+    path.write_text(_receipt_text(receipt))
     return path
 
 
