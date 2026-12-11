@@ -128,3 +128,15 @@ def test_cancel_settles_the_wait():
         assert await board.result("j1", timeout_s=1) == "cancelled"
         assert board.lease("m1", max_jobs=1) == []
     asyncio.run(run())
+
+
+def test_a_long_generation_gets_a_longer_lease():
+    from dataclasses import replace
+
+    from reliquary.tinker_market.jobs import LEASE_TOKENS_PER_S
+
+    board, clock = _board()
+    board.submit(replace(_job("short"), max_tokens=4))
+    board.submit(replace(_job("long"), max_tokens=8192))
+    leases = {j["job_id"]: j["lease_expires"] for j in board.lease("m", max_jobs=2)}
+    assert leases["long"] - leases["short"] == pytest.approx((8192 - 4) / LEASE_TOKENS_PER_S)

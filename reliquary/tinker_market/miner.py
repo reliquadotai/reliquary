@@ -82,6 +82,11 @@ class AdapterCache:
         if not (tmp / "adapter_config.json").exists():
             shutil.rmtree(tmp, ignore_errors=True)
             raise ValueError(f"adapter {sha256[:12]}: no adapter_config.json")
+        try:
+            to_vllm_form(tmp)
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
         final = self.root / sha256
         os.replace(tmp, final)
         self._lru[sha256] = final
@@ -89,6 +94,67 @@ class AdapterCache:
             old, path = self._lru.popitem(last=False)
             shutil.rmtree(path, ignore_errors=True)
         return final
+
+
+_SPLIT_QKV = ("in_proj_q", "in_proj_k", "in_proj_v")
+
+
+def to_vllm_form(adapter_dir: Path) -> int:
+    """Rewrite an exported adapter in place into the form vLLM loads, and return its largest module rank.
+
+    Tinker's export (like Thinking Machines') adapts a Qwen3.5 GatedDeltaNet's fused ``in_proj_qkv`` as three LoRAs,
+    ``in_proj_q/k/v``; vLLM knows ``in_proj_qkv`` only. The three become one LoRA on ``in_proj_qkv`` with the same
+    product: their A's stacked and their B's block-diagonal (rank 3r), or, when the three share one A, that A and
+    their B's stacked (rank r). The scaling (``lora_alpha / r`` of the config) is unchanged."""
+    import json
+
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    weights_path = Path(adapter_dir) / "adapter_model.safetensors"
+    config_path = Path(adapter_dir) / "adapter_config.json"
+    if not weights_path.exists():                 # another weights format: vLLM reads it as it is
+        return 0
+    tensors = load_file(str(weights_path))
+    split = sorted({k[: -len(".in_proj_q.lora_A.weight")] for k in tensors if k.endswith(".in_proj_q.lora_A.weight")})
+    for prefix in split:
+        a = [tensors.pop(f"{prefix}.{m}.lora_A.weight") for m in _SPLIT_QKV]
+        b = [tensors.pop(f"{prefix}.{m}.lora_B.weight") for m in _SPLIT_QKV]
+        if all(torch.equal(a[0], x) for x in a[1:]):
+            fused_a, fused_b = a[0], torch.cat(b, dim=0)
+        else:
+            fused_a, fused_b = torch.cat(a, dim=0), torch.block_diag(*b)
+        tensors[f"{prefix}.in_proj_qkv.lora_A.weight"] = fused_a.contiguous()
+        tensors[f"{prefix}.in_proj_qkv.lora_B.weight"] = fused_b.contiguous()
+    if any(".in_proj_k." in k or ".in_proj_v." in k for k in tensors):
+        raise ValueError("an in_proj_k/in_proj_v LoRA without its in_proj_q sibling")
+    if split:
+        save_file(tensors, str(weights_path), metadata={"format": "pt"})
+        config = json.loads(config_path.read_text())
+        targets = config.get("target_modules")
+        if isinstance(targets, list):
+            out = []
+            for name in targets:
+                head, _, leaf = name.rpartition(".")
+                if leaf in _SPLIT_QKV:
+                    name = f"{head}.in_proj_qkv" if head else "in_proj_qkv"
+                if name not in out:
+                    out.append(name)
+            config["target_modules"] = out
+            config_path.write_text(json.dumps(config, indent=1))
+    return max((int(t.shape[0]) for k, t in tensors.items() if k.endswith("lora_A.weight")), default=0)
+
+
+def vllm_max_lora_rank(model_dir: Path | str, max_lora_rank: int) -> int:
+    """The engine's ``max_lora_rank`` for adapters of rank ``max_lora_rank`` on this base: three times it on a model
+    with GatedDeltaNet layers (``to_vllm_form``'s in_proj_qkv), rounded up to a rank vLLM accepts."""
+    import json
+
+    config = json.loads((Path(model_dir) / "config.json").read_text())
+    text = config.get("text_config") or config
+    needed = max_lora_rank * (3 if "linear_attention" in (text.get("layer_types") or []) else 1)
+    allowed = (1, 8, 16, 32, 64, 128, 256, 320, 512)     # vllm.config.lora.MaxLoRARanks
+    return next((r for r in allowed if r >= needed), needed)
 
 
 def _http_get(url: str) -> bytes:
@@ -191,13 +257,21 @@ class TinkerMiner:
         stops = [list(job.get("stop") or []) or None for job in ready]
         completions = self.generator.generate_batch(groups, eos_ids=self.eos_ids, lora_requests=loras,
                                                     logprobs_out=logprobs, stop_ids_per_group=stops)
-        done = 0
-        for url, job, seqs, lps, stop in zip(urls, ready, completions, logprobs, stops, strict=True):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def sequences_of(seqs, lps, stop) -> list[dict]:
             stop_set = set(stop or self.eos_ids)
-            sequences = [{"tokens": list(tokens), "logprobs": list(lp),
-                          "stop_reason": "stop" if tokens and tokens[-1] in stop_set else "length"}
-                         for tokens, lp in zip(seqs, lps, strict=True)]
-            reply = self.submit(url, job["job_id"], sequences)
+            return [{"tokens": list(tokens), "logprobs": list(lp),
+                     "stop_reason": "stop" if tokens and tokens[-1] in stop_set else "length"}
+                    for tokens, lp in zip(seqs, lps, strict=True)]
+
+        batch = [(url, job, sequences_of(seqs, lps, stop))
+                 for url, job, seqs, lps, stop in zip(urls, ready, completions, logprobs, stops, strict=True)]
+        # Submitted together: one after the other, a batch's last jobs would reach the market past their lease.
+        with ThreadPoolExecutor(max_workers=min(16, len(batch))) as pool:
+            replies = list(pool.map(lambda item: self.submit(item[0], item[1]["job_id"], item[2]), batch))
+        done = 0
+        for (url, job, sequences), reply in zip(batch, replies, strict=True):
             adapter = (job.get("adapter") or {}).get("sha256", "base")[:12]
             logger.info("job %s adapter=%s T=%s samples=%d tokens=%d -> %s", job["job_id"][:12], adapter,
                         job["temperature"], len(sequences), sum(len(s["tokens"]) for s in sequences),

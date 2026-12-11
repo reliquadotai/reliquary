@@ -25,10 +25,15 @@ def _auth(token):
 
 
 def _adapter_tar(extra: bytes = b"") -> bytes:
+    import torch
+    from safetensors.torch import save
+
+    weights = save({"lm_head.lora_A.weight": torch.zeros(2, 4), "lm_head.lora_B.weight": torch.zeros(4, 2)},
+                   metadata={"extra": extra.hex()})
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for name, data in (("adapter_config.json", json.dumps({"r": 32}).encode()),
-                           ("adapter_model.safetensors", b"weights" + extra)):
+                           ("adapter_model.safetensors", weights)):
             info = tarfile.TarInfo(name)
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
@@ -174,3 +179,62 @@ def test_the_market_view_is_public():
                                     view=lambda: {"kind": "tinker", "open": False, "environments": {}}))
     view = TestClient(app).get("/rl/auction").json()
     assert view["kind"] == "tinker" and view["open"] is False and view["queue"]["queued"] == 0
+
+
+def _split_qkv_adapter(tmp_path, *, shared_a: bool):
+    import json
+
+    import torch
+    from safetensors.torch import save_file
+
+    torch.manual_seed(0)
+    r, hidden, rows = 4, 16, (6, 6, 10)
+    p = "model.language_model.layers.0.linear_attn"
+    t = {f"{p}.out_proj.lora_A.weight": torch.randn(r, hidden), f"{p}.out_proj.lora_B.weight": torch.randn(hidden, r)}
+    shared = torch.randn(r, hidden)
+    for name, out in zip(("in_proj_q", "in_proj_k", "in_proj_v"), rows):
+        t[f"{p}.{name}.lora_A.weight"] = shared.clone() if shared_a else torch.randn(r, hidden)
+        t[f"{p}.{name}.lora_B.weight"] = torch.randn(out, r)
+    save_file(t, str(tmp_path / "adapter_model.safetensors"))
+    (tmp_path / "adapter_config.json").write_text(json.dumps({
+        "r": r, "lora_alpha": 2 * r, "target_modules": [f"{p}.in_proj_q", f"{p}.in_proj_k", f"{p}.in_proj_v",
+                                                        f"{p}.out_proj", "lm_head"]}))
+    return t, p, r
+
+
+def _product(t, p, name):
+    return t[f"{p}.{name}.lora_B.weight"] @ t[f"{p}.{name}.lora_A.weight"]
+
+
+@pytest.mark.parametrize("shared_a", [False, True])
+def test_a_split_gdn_qkv_adapter_becomes_one_in_proj_qkv_with_the_same_product(tmp_path, shared_a):
+    import json
+
+    import torch
+    from safetensors.torch import load_file
+
+    from reliquary.tinker_market.miner import to_vllm_form
+
+    before, p, r = _split_qkv_adapter(tmp_path, shared_a=shared_a)
+    rank = to_vllm_form(tmp_path)
+    after = load_file(str(tmp_path / "adapter_model.safetensors"))
+    assert not any(".in_proj_q." in k or ".in_proj_k." in k or ".in_proj_v." in k for k in after)
+    expected = torch.cat([_product(before, p, n) for n in ("in_proj_q", "in_proj_k", "in_proj_v")], dim=0)
+    assert torch.allclose(_product(after, p, "in_proj_qkv"), expected, atol=1e-5)
+    assert torch.equal(after[f"{p}.out_proj.lora_A.weight"], before[f"{p}.out_proj.lora_A.weight"])
+    assert rank == (r if shared_a else 3 * r)
+    config = json.loads((tmp_path / "adapter_config.json").read_text())
+    assert config["target_modules"] == [f"{p}.in_proj_qkv", f"{p}.out_proj", "lm_head"]
+    assert (config["r"], config["lora_alpha"]) == (r, 2 * r)     # the scaling vLLM applies is unchanged
+
+
+def test_the_engine_rank_covers_the_fused_gdn_projection(tmp_path):
+    import json
+
+    from reliquary.tinker_market.miner import vllm_max_lora_rank
+
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"model_type": "qwen3_5", "text_config": {"layer_types": ["linear_attention", "full_attention"]}}))
+    assert vllm_max_lora_rank(tmp_path, 32) == 128
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    assert vllm_max_lora_rank(tmp_path, 32) == 32

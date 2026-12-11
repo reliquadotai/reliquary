@@ -5058,10 +5058,12 @@ def mine_tinker(
     unmute_reliquary_loggers()
     wallet_kwargs = {"name": wallet_name, "hotkey": hotkey} | ({"path": wallet_path} if wallet_path else {})
     wallet = bt.Wallet(**wallet_kwargs)
+    from reliquary.tinker_market.miner import vllm_max_lora_rank
+
     model_dir = snapshot_download(base_model, revision=revision)
     generator = VLLMRolloutGenerator(model_dir, max_model_len=max_model_len, max_num_seqs=max_num_seqs,
                                      gpu_memory_utilization=gpu_memory_utilization, max_loras=max_loras,
-                                     max_lora_rank=max_lora_rank)
+                                     max_lora_rank=vllm_max_lora_rank(model_dir, max_lora_rank))
     miner = TinkerMiner(hotkey=wallet.hotkey.ss58_address, sign=lambda binding: wallet.hotkey.sign(binding).hex(),
                         validator_hotkey=validator_hotkey, generator=generator,
                         cache=AdapterCache(Path(work_dir) / "adapters", max_adapters=max_adapters_on_disk),
