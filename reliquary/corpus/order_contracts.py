@@ -63,6 +63,9 @@ EXIT_NOTICE_SECONDS = 600
 EXIT_HORIZON_SECONDS = 7200            # RL: the volume left of a leaver is its rate over this horizon
 DISAPPEAR_SECONDS = 900
 DISAPPEAR_RATE = 0.5
+# A hotkey under a new contract may first have to download and load the order's model: it is a no-show only past
+# this (an order built by ``token_auction``; 15 min otherwise).
+NO_SHOW_SECONDS = 1800.0
 LAPSE_SHARE = 0.5                       # lapses past this share of a contract's ended leases in the window: gone
 LEASE_TAIL_QUANTILE = 0.9               # a lease also covers 1.5 x this quantile of the hotkey's deliveries
 LEASE_TAIL_FACTOR = 1.5
@@ -261,6 +264,14 @@ def schedule_shadow(auction, *, job_id: str, delay: float, **kw) -> threading.Ti
     return timer
 
 
+def _covering(times) -> float:
+    """A lease covering these delivery times: twice their median or ``LEASE_TAIL_FACTOR`` x their
+    ``LEASE_TAIL_QUANTILE`` (a slow tail), at least ``LEASE_FLOOR_SECONDS``."""
+    ordered = sorted(times)
+    tail = ordered[max(0, math.ceil(LEASE_TAIL_QUANTILE * len(ordered)) - 1)]
+    return max(LEASE_FLOOR_SECONDS, 2.0 * statistics.median(ordered), LEASE_TAIL_FACTOR * tail)
+
+
 class OrderContracts:
     def __init__(self, params: AuctionParams, *, kind: Literal["order", "rl"], job_id: str, market: str,
                  demand: Demand, standing: Standing, coldkey_of: Callable[[str], str | None] | None = None,
@@ -271,7 +282,8 @@ class OrderContracts:
                  outage: Callable[[], bool] | None = None, clock: Callable[[], float] = time.time,
                  mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None,
                  bids_refused: Callable[[], bool] | None = None,
-                 disappear_seconds: float = DISAPPEAR_SECONDS) -> None:
+                 disappear_seconds: float = DISAPPEAR_SECONDS, job_lease_seconds: float | None = None,
+                 no_show_seconds: float = DISAPPEAR_SECONDS) -> None:
         if kind not in ("order", "rl"):
             raise ValueError(f"unknown contract kind {kind!r}")
         self.params = params
@@ -294,6 +306,11 @@ class OrderContracts:
         # How far back a disappearance (rate, lapses) is measured: ``DISAPPEAR_SECONDS``, or longer on a signed
         # episode order whose one episode may take hours (``token_auction``: two of its leases).
         self._window = max(float(DISAPPEAR_SECONDS), float(disappear_seconds))
+        # The order's own lease (``draw_leases.lease_seconds``: a slow honest miner's longest sample). Given, a new
+        # hotkey leases for it and a contract's rate and lapses are measured over two of its leases, never less
+        # than the window: an order of 32k-token samples is not judged on a 15 min clock.
+        self._job_lease = float(job_lease_seconds) if job_lease_seconds else None
+        self._no_show_seconds = max(float(DISAPPEAR_SECONDS), float(no_show_seconds))
         self._clock = clock
         self._lock = threading.RLock()
         self._phase: str = BIDDING
@@ -325,7 +342,7 @@ class OrderContracts:
         self._lapses: dict[str, collections.deque] = {}      # contract id -> recent lapse times (not saved)
         self._committed_log: dict[str, collections.deque] = {}   # contract id -> (t, seconds, tokens) committed
         self._delivered_log: dict[str, collections.deque] = {}   # contract id -> (t, tokens) delivered
-        self._lease_default: float | None = None            # the longest lease asked for: the restart grace
+        self._lease_default: float | None = self._job_lease  # the longest lease asked for: the restart grace
         self._restored_at = -math.inf
         self._outage_seen_at = -math.inf                    # the last pace that saw ``outage()`` (not saved)
         self._no_slot_seen_at = -math.inf                   # the last pace with no slot left to lease (not saved)
@@ -880,16 +897,17 @@ class OrderContracts:
                 self._first_lease.setdefault(cid, now)
             start = max(contract.started_at, self._woke_at.get(cid, -math.inf), self._restored_at,
                         self._outage_seen_at, self._no_slot_seen_at)
-            if cid not in self._first_lease and contract.allowance > 0 and now >= start + DISAPPEAR_SECONDS:
+            if cid not in self._first_lease and contract.allowance > 0 and now >= start + self._no_show_seconds:
                 self._vanish(contract, now, "no-show", served)
                 continue
             log = self._committed_log.get(cid)
             if not log:
                 continue
-            while log and log[0][0] <= now - self._window:
+            window = self._window_of(contract)
+            while log and log[0][0] <= now - window:
                 log.popleft()
             delivered = self._delivered_log.get(cid, collections.deque())
-            while delivered and delivered[0][0] <= now - self._window:
+            while delivered and delivered[0][0] <= now - window:
                 delivered.popleft()
             first = self._first_lease.get(cid)
             if first is None or now < first + self._lease_rule(contract.hotkey, self._lease_default
@@ -897,7 +915,7 @@ class OrderContracts:
                 continue
             covered = sum(seconds for _, seconds, _ in log)
             committed = sum(tokens for _, _, tokens in log)
-            if (covered >= self._window - PACE_SECONDS and committed > 0
+            if (covered >= window - PACE_SECONDS and committed > 0
                     and sum(tokens for _, tokens in delivered) < DISAPPEAR_RATE * committed):
                 self._vanish(contract, now, "rate", served)
         self._mark_shorts(now, held)
@@ -1261,11 +1279,22 @@ class OrderContracts:
     def _lease_rule(self, hotkey: str, default: float) -> float:
         times = self._deliveries.get(hotkey)
         if not times or len(times) < LEASE_HISTORY_NEEDED:
-            return min(float(default), LEASE_NO_HISTORY_SECONDS)
-        ordered = sorted(times)
-        tail = ordered[max(0, math.ceil(LEASE_TAIL_QUANTILE * len(ordered)) - 1)]
-        return min(float(default), max(LEASE_FLOOR_SECONDS, 2.0 * statistics.median(ordered),
-                                       LEASE_TAIL_FACTOR * tail))
+            if self._job_lease is None:
+                return min(float(default), LEASE_NO_HISTORY_SECONDS)
+            # Without its own history, on an order that knows its lease: what the order's deliveries take (all
+            # hotkeys), else (a new order) its own lease, the declared limit's.
+            pooled = [s for d in self._deliveries.values() for s in d]
+            if len(pooled) < LEASE_HISTORY_NEEDED:
+                return float(default)
+            return min(float(default), _covering(pooled))
+        return min(float(default), _covering(times))
+
+    def _window_of(self, contract: Contract) -> float:
+        """How far back ``contract``'s rate and lapses are measured: the window, or two of its hotkey's leases on an
+        order that knows its own lease."""
+        if self._job_lease is None:
+            return self._window
+        return max(self._window, 2.0 * self._lease_rule(contract.hotkey, self._lease_default or self._job_lease))
 
     def observe_delivery(self, hotkey: str, seconds: float, offer: float | None = None,
                          tokens: int | None = None) -> None:
@@ -1342,10 +1371,11 @@ class OrderContracts:
             elif contract is not None and fraction >= 1.0 and contract.state == "active":
                 lapses = self._lapses.setdefault(contract.contract_id, collections.deque())
                 lapses.append(now)
-                while lapses and lapses[0] < now - self._window:
+                window = self._window_of(contract)
+                while lapses and lapses[0] < now - window:
                     lapses.popleft()
                 delivered = sum(1 for t, _ in self._delivered_log.get(contract.contract_id, ())
-                                if t >= now - self._window)
+                                if t >= now - window)
                 if len(lapses) >= 2 and len(lapses) > LAPSE_SHARE * (len(lapses) + delivered):
                     self._vanish(contract, now, "lapses")
             self._changed(force=True)
