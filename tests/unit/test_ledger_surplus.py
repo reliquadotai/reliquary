@@ -1180,7 +1180,7 @@ def test_a_closing_document_ends_an_order_the_registry_still_shows_open(monkeypa
     for closings, ended in (([], {}), ([PAID], {PAID: {"last_period": WORK + 2, "released": True}})):
         async def read(**_):
             used = {"settled": [(PAID, WORK), (PAID, WORK + 2)], "closings": list(closings)}
-            return SimpleNamespace(anomalies=[], obligations=[]), {PAID: WORK}, view, used
+            return ob.Ledger(obligations=()), {PAID: WORK}, view, used
 
         async def none_paid(*, strict, **_):
             return 0
