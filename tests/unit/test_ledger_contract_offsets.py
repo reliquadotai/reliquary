@@ -481,7 +481,8 @@ def test_the_listing_and_the_reads_use_the_archives_own_client(monkeypatch):
     from reliquary.infrastructure import storage
 
     seen = []
-    bucket = _Bucket({_key(TASK): (_at(5.0), json.dumps(_document(TASK, {HK: 2e-7})).encode())})
+    bucket = _Bucket({_key(task): (_at(5.0), json.dumps(_document(task, {HK: 2e-7})).encode())
+                      for task in (TASK, OTHER)})
 
     @asynccontextmanager
     async def get_s3_client(**kwargs):
@@ -489,8 +490,10 @@ def test_the_listing_and_the_reads_use_the_archives_own_client(monkeypatch):
         yield bucket
 
     monkeypatch.setattr(storage, "get_s3_client", get_s3_client)
-    assert set(_read_bucket([TASK]).found) == {TASK}
-    assert seen == [{"bucket_name": "b"}, {"bucket_name": "b"}]
+    assert set(_read_bucket([TASK, OTHER]).found) == {TASK, OTHER}
+    # One for the listing, and one that reads every closing, with a connection for each read at once.
+    assert seen == [{"bucket_name": "b"},
+                    {"bucket_name": "b", "max_pool_connections": sources.ARCHIVE_READ_CONCURRENCY}]
 
 
 @pytest.mark.parametrize("key, task", [

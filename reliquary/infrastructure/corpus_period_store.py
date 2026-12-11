@@ -42,13 +42,14 @@ async def write_period_archive(task_id: str, work_period: int, entry_period: int
     await storage.upload_json(period_archive_key(task_id, work_period, entry_period), document)
 
 
-async def read_period_archive(task_id: str, work_period: int, entry_period: int, **client_kwargs) -> dict | None:
+async def read_period_archive(task_id: str, work_period: int, entry_period: int, *, client=None,
+                              **client_kwargs) -> dict | None:
     """One period archive; None when it is absent. ``client_kwargs``: the storage client's own arguments
-    (an identity handed in, a bucket), as for the listing that named it."""
+    (an identity handed in, a bucket), as for the listing that named it. ``client``: an open one to read with."""
     from reliquary.infrastructure import storage
 
     return await storage.download_json(
-        period_archive_key(task_id, work_period, entry_period), strict=True, **client_kwargs)
+        period_archive_key(task_id, work_period, entry_period), strict=True, client=client, **client_kwargs)
 
 
 async def delete_period_archive(task_id: str, work_period: int, entry_period: int,
