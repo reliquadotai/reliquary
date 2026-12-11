@@ -63,6 +63,9 @@ EXIT_NOTICE_SECONDS = 600
 EXIT_HORIZON_SECONDS = 7200            # RL: the volume left of a leaver is its rate over this horizon
 DISAPPEAR_SECONDS = 900
 DISAPPEAR_RATE = 0.5
+LAPSE_SHARE = 0.5                       # lapses past this share of a contract's ended leases in the window: gone
+LEASE_TAIL_QUANTILE = 0.9               # a lease also covers 1.5 x this quantile of the hotkey's deliveries
+LEASE_TAIL_FACTOR = 1.5
 REPLACEMENT_WINDOW_SECONDS = 1800
 PACE_SECONDS = 30                      # allowances move at most this often
 SHORT_TOUCH_SECONDS = 300              # a short mark is written again at most this often while it lasts
@@ -107,6 +110,7 @@ class Contract:
     work_cap: int | None = None         # its allowance's cap from its working share (None: its slots)
     offered_slots: int | None = None    # declared capacity at its frozen price (None for older saved contracts)
     standing_offer: bool = False
+    ended_by: str | None = None         # a disappearance's cause (no-show, rate, lapses), told to its miner
 
 
 @dataclass
@@ -266,7 +270,8 @@ class OrderContracts:
                  holdings: Callable[[], Mapping[str, int]] | None = None,
                  outage: Callable[[], bool] | None = None, clock: Callable[[], float] = time.time,
                  mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None,
-                 bids_refused: Callable[[], bool] | None = None) -> None:
+                 bids_refused: Callable[[], bool] | None = None,
+                 disappear_seconds: float = DISAPPEAR_SECONDS) -> None:
         if kind not in ("order", "rl"):
             raise ValueError(f"unknown contract kind {kind!r}")
         self.params = params
@@ -286,6 +291,9 @@ class OrderContracts:
         # True while the task refuses every bid (an order paused, or held awaiting its audit card): a window does
         # not run then (``tick``). None: bids are always taken (RL, whose trainer start is no reason to wait).
         self._bids_refused = bids_refused
+        # How far back a disappearance (rate, lapses) is measured: ``DISAPPEAR_SECONDS``, or longer on a signed
+        # episode order whose one episode may take hours (``token_auction``: two of its leases).
+        self._window = max(float(DISAPPEAR_SECONDS), float(disappear_seconds))
         self._clock = clock
         self._lock = threading.RLock()
         self._phase: str = BIDDING
@@ -855,8 +863,8 @@ class OrderContracts:
                 if c.state in ("active", "exiting")}
 
     def _check_rates(self, now: float, outage: bool, held: Mapping[str, int]) -> None:
-        """An active contract that delivered under ``DISAPPEAR_RATE`` of its commitment over the last
-        ``DISAPPEAR_SECONDS`` has disappeared. Checked from one lease length after its first lease; the window must
+        """An active contract that delivered under ``DISAPPEAR_RATE`` of its commitment over the last window
+        (``DISAPPEAR_SECONDS``, longer on a signed episode order) has disappeared. Checked from one lease length after its first lease; the window must
         be all commitment, so our outages (and a restart) measure nothing. A contract with an allowance that took no
         lease for ``DISAPPEAR_SECONDS`` since its start, its allowance last rising from 0, our last outage or a
         restart, whichever is latest, has disappeared too. A held lease or a delivery is showing up."""
@@ -878,10 +886,10 @@ class OrderContracts:
             log = self._committed_log.get(cid)
             if not log:
                 continue
-            while log and log[0][0] <= now - DISAPPEAR_SECONDS:
+            while log and log[0][0] <= now - self._window:
                 log.popleft()
             delivered = self._delivered_log.get(cid, collections.deque())
-            while delivered and delivered[0][0] <= now - DISAPPEAR_SECONDS:
+            while delivered and delivered[0][0] <= now - self._window:
                 delivered.popleft()
             first = self._first_lease.get(cid)
             if first is None or now < first + self._lease_rule(contract.hotkey, self._lease_default
@@ -889,7 +897,7 @@ class OrderContracts:
                 continue
             covered = sum(seconds for _, seconds, _ in log)
             committed = sum(tokens for _, _, tokens in log)
-            if (covered >= DISAPPEAR_SECONDS - PACE_SECONDS and committed > 0
+            if (covered >= self._window - PACE_SECONDS and committed > 0
                     and sum(tokens for _, tokens in delivered) < DISAPPEAR_RATE * committed):
                 self._vanish(contract, now, "rate", served)
         self._mark_shorts(now, held)
@@ -942,6 +950,7 @@ class OrderContracts:
         if self._phase not in (RUNNING, TOPUP):
             return
         served = self._served() if served is None else served
+        contract.ended_by = why
         self._end_contract(contract)
         self._open_claim(contract, False, now, served)
         logger.info("contracts disappearance job=%s hotkey=%s by=%s", self._job, contract.hotkey[:12], why)
@@ -1240,8 +1249,9 @@ class OrderContracts:
                 del self._reserved[terms.hotkey]
 
     def lease_seconds(self, hotkey: str, default: float, held: int = 0) -> float:
-        """Short leases: twice the hotkey's median delivery, within [floor, ``default``]; until it has delivered
-        ``LEASE_HISTORY_NEEDED`` times, ``LEASE_NO_HISTORY_SECONDS``."""
+        """Short leases: twice the hotkey's median delivery or ``LEASE_TAIL_FACTOR`` x its ``LEASE_TAIL_QUANTILE``
+        (a slow tail), within [floor, ``default``]; until it has delivered ``LEASE_HISTORY_NEEDED`` times,
+        ``LEASE_NO_HISTORY_SECONDS``."""
         with self._lock:
             if float(default) > (self._lease_default or 0.0):
                 self._lease_default = float(default)
@@ -1252,7 +1262,10 @@ class OrderContracts:
         times = self._deliveries.get(hotkey)
         if not times or len(times) < LEASE_HISTORY_NEEDED:
             return min(float(default), LEASE_NO_HISTORY_SECONDS)
-        return min(float(default), max(LEASE_FLOOR_SECONDS, 2.0 * statistics.median(times)))
+        ordered = sorted(times)
+        tail = ordered[max(0, math.ceil(LEASE_TAIL_QUANTILE * len(ordered)) - 1)]
+        return min(float(default), max(LEASE_FLOOR_SECONDS, 2.0 * statistics.median(ordered),
+                                       LEASE_TAIL_FACTOR * tail))
 
     def observe_delivery(self, hotkey: str, seconds: float, offer: float | None = None,
                          tokens: int | None = None) -> None:
@@ -1308,8 +1321,8 @@ class OrderContracts:
     def lease_ended(self, hotkey: str, price: float | None, held_fraction: float) -> None:
         """A lease ended without a submission (expired: ``held_fraction`` 1; released: the share of its time held).
         Charged ``price x mean_tokens x fraction`` (the lapse penalty), except in our outages: during ``outage()``
-        and within the longest lease after a restart. Two lapses within ``DISAPPEAR_SECONDS`` are a
-        disappearance; a lapse during an exit notice counts its volume as committed and not delivered."""
+        and within the longest lease after a restart. Two lapses or more within the window, past ``LAPSE_SHARE``
+        of the contract's leases ended in it (lapsed or delivered), are a disappearance; a lapse during an exit notice counts its volume as committed and not delivered."""
         if price is None:
             return
         fraction = min(1.0, max(0.0, float(held_fraction)))
@@ -1329,9 +1342,11 @@ class OrderContracts:
             elif contract is not None and fraction >= 1.0 and contract.state == "active":
                 lapses = self._lapses.setdefault(contract.contract_id, collections.deque())
                 lapses.append(now)
-                while lapses and lapses[0] < now - DISAPPEAR_SECONDS:
+                while lapses and lapses[0] < now - self._window:
                     lapses.popleft()
-                if len(lapses) >= 2:
+                delivered = sum(1 for t, _ in self._delivered_log.get(contract.contract_id, ())
+                                if t >= now - self._window)
+                if len(lapses) >= 2 and len(lapses) > LAPSE_SHARE * (len(lapses) + delivered):
                     self._vanish(contract, now, "lapses")
             self._changed(force=True)
 
@@ -1424,6 +1439,7 @@ class OrderContracts:
                         "price_alpha_per_mtoken": alpha(contract.price), "slots": contract.slots,
                         "allowance": contract.allowance, "state": contract.state},
                     waitlisted=any(w.hotkey == hotkey for w in self._waitlist),
+                    ended_by=None if contract is not None else getattr(self._latest(hotkey), "ended_by", None),
                     allowance=0 if contract is None else contract.allowance,
                     held=held.get(hotkey, 0),
                     debt_alpha=self._debt.get(hotkey, 0.0) * self.params.miner_alpha_per_period,

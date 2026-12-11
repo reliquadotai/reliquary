@@ -288,6 +288,9 @@ def test_one_lapse_is_not_a_disappearance():
     assert _contract(c, "A")["state"] == "active"
     assert _debt(c, "A") == pytest.approx(2 * share(0.1) * MEAN)
     _vanish(c, lapses=1)
+    assert _contract(c, "A")["state"] == "active"                # two lapses among its window's deliveries
+    clock.now += DISAPPEAR_SECONDS                               # its deliveries leave the window
+    _vanish(c, lapses=2)
     assert _contract(c, "A") is None
 
 

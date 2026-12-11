@@ -458,8 +458,12 @@ class DrawLeases:
         now = self._clock()
         span = self._job.prompt_count
         start = self._job.prompt_start + self._rng.randrange(span) if span else self._job.prompt_start
+        # A signed episode holds one sandbox session per (hotkey, prompt): never a second slot of a prompt it leases.
+        own = ({lease.prompt_index for lease in self.held_by(hotkey)} if self.floor > 0 else frozenset())
         tail = None
         for prompt_index, slot in free_slots(start):
+            if prompt_index in own:
+                continue
             held = self._by_slot.get((prompt_index, slot), ())
             if not held and f"{prompt_index}:{slot}" in self._queued:
                 continue                      # kept for its twins
@@ -511,9 +515,17 @@ class DrawLeases:
         with self._lock:
             self.expire()
             granted = []
-            keys = [k for k, entry in self._queued.items() if hotkey in entry["terms"]]
+            # A signed episode: never a twin on a prompt the hotkey leases (one sandbox session per prompt); the
+            # queued twin waits for that lease to end.
+            own = {lease.prompt_index for lease in self.held_by(hotkey)} if self.floor > 0 else None
+            keys = [k for k, entry in self._queued.items() if hotkey in entry["terms"]
+                    and (own is None or entry["prompt_index"] not in own)]
             for key in keys if limit is None else keys[:max(0, int(limit))]:
                 entry = self._queued[key]
+                if own is not None:
+                    if entry["prompt_index"] in own:
+                        continue
+                    own.add(entry["prompt_index"])
                 terms = entry["terms"].pop(hotkey)
                 if not entry["terms"]:
                     del self._queued[key]
