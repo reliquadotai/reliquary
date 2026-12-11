@@ -105,8 +105,8 @@ from reliquary.ledger.payout_chain import SubtensorPayoutChain, hash_hex, ss58
 from reliquary.ledger.receipts import receipt_batches
 from reliquary.ledger.report import DEBT_OBSERVED_AT, OUTSTANDING_DEBTS
 
-# How long a due obligation may stay in no batch before it is late: the day's two passes (12:10 and 14:10 UTC) and
-# room after them.
+# How long a due obligation may stay in no batch before it is late: the day's first passes (every hour from 12:10
+# UTC) and room after them.
 LATE_SECONDS = 6 * 3600
 # Days of other tasks' work read back, as the pass reads them; collector-rail tasks are read whole.
 HISTORY_DAYS = 16

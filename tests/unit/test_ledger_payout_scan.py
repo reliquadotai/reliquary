@@ -1105,8 +1105,9 @@ def test_the_scan_command_reconciles_a_finding_by_its_block_number_or_hash(tmp_p
 
 
 def test_the_timer_runs_the_scan_between_the_passes():
-    """The pass starts at 12:10 and 13:40 UTC and exits 4 when it finds the journal held: the scan runs at 2, 17,
-    32 and 47 past the hour and is stopped after 6 minutes, so it never holds the journal at 10 or 40 past."""
+    """The pass starts at ten past each hour from 12:10 to 23:10 UTC and exits 4 when it finds the journal held: the
+    scan runs at 2, 17, 32 and 47 past the hour and is stopped after 6 minutes, so it never holds the journal at 10
+    past."""
     from pathlib import Path
 
     docker = Path(__file__).resolve().parents[2] / "docker"
@@ -1117,6 +1118,5 @@ def test_the_timer_runs_the_scan_between_the_passes():
     assert "TimeoutStartSec=360" in service and "SuccessExitStatus=4" in service
     assert "ledger scan --collector-hotkey ${PAYOUT_COLLECTOR_HOTKEY}" in service
     passes = (docker / "reliquary-payout.timer").read_text()
-    for minute in (10, 40):
-        assert f":{minute}:00 UTC" in passes
-        assert not any(start <= minute < start + 6 for start in starts)
+    assert "OnCalendar=*-*-* 12..23:10:00 UTC" in passes
+    assert not any(start <= 10 < start + 6 for start in starts)

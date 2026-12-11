@@ -819,18 +819,26 @@ def test_the_receipts_of_a_folder_are_published_with_the_chain_read_first_and_th
     assert capsys.readouterr().err.count("pay-auto: e.json is a receipt under burns/, which the pass does not") == 1
 
 
-def test_the_timers_second_pass_runs_while_the_firsts_announcements_can_still_be_listed_in_time():
+def test_the_timers_next_pass_runs_while_a_passs_announcements_can_still_be_listed_in_time():
     import re
 
     from reliquary.ledger.payout import PUBLICATION_GRACE_BLOCKS
 
     timer = (Path(__file__).resolve().parents[2] / "docker" / "reliquary-payout.timer").read_text()
-    passes = [int(hours) * 3600 + int(minutes) * 60 + int(seconds)
-              for hours, minutes, seconds in re.findall(r"^OnCalendar=\*-\*-\* (\d\d):(\d\d):(\d\d) UTC$", timer, re.M)]
-    assert passes == [12 * 3600 + 10 * 60, 13 * 3600 + 40 * 60]
-    # An announcement the first pass left with no published receipt is 450 blocks old at most when the second
-    # begins: it has 150 blocks left to publish one and read its proof.
-    assert (passes[1] - passes[0]) // 12 == 450 and PUBLICATION_GRACE_BLOCKS - 450 == 150
+    calendars = re.findall(r"^OnCalendar=(.*)$", timer, re.M)
+    assert calendars == ["*-*-* 12..23:10:00 UTC"]
+    first, last, minute = map(int, re.fullmatch(r"\*-\*-\* (\d\d)\.\.(\d\d):(\d\d):00 UTC", calendars[0]).groups())
+    passes = [hour * 3600 + minute * 60 for hour in range(first, last + 1)]
+    # Obligations are due at 12:00 UTC: the first pass begins after, and every pass of a day is on that UTC day.
+    assert (passes[0], passes[-1], len(passes)) == (12 * 3600 + 10 * 60, 23 * 3600 + 10 * 60, 12)
+    # An announcement a pass left with no published receipt is 300 blocks old at most when the next one begins:
+    # it has 300 blocks left to publish one and read its proof.
+    assert {(b - a) // 12 for a, b in zip(passes, passes[1:])} == {300} and PUBLICATION_GRACE_BLOCKS - 300 == 300
+    # The night is the exception (the runbook says so): the next day's first pass comes 3,900 blocks after the
+    # last one, too late to execute an announcement the last pass left with no published receipt.
+    assert (24 * 3600 - passes[-1] + passes[0]) // 12 == 3_900 > PUBLICATION_GRACE_BLOCKS
+    # Not persistent: a pass missed while the machine was down is not run at boot, before 12:10 UTC.
+    assert re.findall(r"^Persistent=(.*)$", timer, re.M) == ["false"]
 
 
 # --- the move of the collector's surplus to the burn account ----------------------------------
