@@ -57,10 +57,12 @@ def order_entry_screen(entry) -> tuple[str, str] | None:
     """The corpus control's answer to an order entry (``order-eval-`` or
     ``order-gen-``), before any manifest read: not its job (the order control
     serves it)."""
-    from reliquary.eval.prompt_source import is_order_job_id
+    from reliquary.eval.prompt_source import is_order_job_id, is_tinker_job_id
 
     if is_order_job_id(getattr(entry, "job_id", "")):
         return OTHER_MODEL, "an order job, served by the order control"
+    if is_tinker_job_id(getattr(entry, "job_id", "")):
+        return OTHER_MODEL, "a Tinker market's job, served by its market"
     return None
 
 

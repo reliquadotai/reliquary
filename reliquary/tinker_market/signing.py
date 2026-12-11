@@ -1,0 +1,55 @@
+"""Miner requests to a ``tinker:<base>`` market, signed by the miner's hotkey for one validator and route (the
+sandbox session requests' audience rule): a lease request never verifies as a submission, or at another validator."""
+from __future__ import annotations
+
+import hashlib
+import json
+
+from reliquary.protocol.signatures import _audience, _bound, verify_hotkey_signature
+
+TINKER_LEASE_DOMAIN = b"reliquary/tinker-lease/v1"
+TINKER_SUBMIT_DOMAIN = b"reliquary/tinker-submit/v1"
+
+
+def sequences_digest(sequences) -> bytes:
+    canonical = [{"tokens": [int(t) for t in s["tokens"]], "logprobs": [float(x) for x in s["logprobs"]],
+                  "stop_reason": str(s["stop_reason"])} for s in sequences]
+    return hashlib.sha256(json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode()).digest()
+
+
+def build_lease_binding(*, hotkey: str, at: int, max_jobs: int, adapters_held, validator_hotkey: str,
+                        path: str) -> bytes:
+    held = ",".join(sorted(str(a) for a in adapters_held)).encode()
+    return _bound(TINKER_LEASE_DOMAIN, [str(hotkey).encode(), int(at).to_bytes(8, "big"),
+                                        int(max_jobs).to_bytes(4, "big"), hashlib.sha256(held).digest(),
+                                        *_audience(validator_hotkey, path)])
+
+
+def build_submit_binding(*, hotkey: str, at: int, job_id: str, sequences, validator_hotkey: str,
+                         path: str) -> bytes:
+    return _bound(TINKER_SUBMIT_DOMAIN, [str(hotkey).encode(), int(at).to_bytes(8, "big"), str(job_id).encode(),
+                                         sequences_digest(sequences), *_audience(validator_hotkey, path)])
+
+
+def verify_lease(body: dict, *, validator_hotkey: str, path: str) -> bool:
+    try:
+        binding = build_lease_binding(hotkey=body["miner_hotkey"], at=body["at"], max_jobs=body["max_jobs"],
+                                      adapters_held=body.get("adapters_held") or [],
+                                      validator_hotkey=validator_hotkey, path=path)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return verify_hotkey_signature(str(body["miner_hotkey"]), binding, str(body.get("signature") or ""))
+
+
+def verify_submit(body: dict, *, validator_hotkey: str, path: str) -> bool:
+    try:
+        binding = build_submit_binding(hotkey=body["miner_hotkey"], at=body["at"], job_id=body["job_id"],
+                                       sequences=body["sequences"], validator_hotkey=validator_hotkey, path=path)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return verify_hotkey_signature(str(body["miner_hotkey"]), binding, str(body.get("signature") or ""))
+
+
+def sign(wallet_hotkey, binding: bytes) -> str:
+    """The miner side: ``wallet.hotkey`` signs the binding (hex)."""
+    return wallet_hotkey.sign(binding).hex()

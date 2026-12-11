@@ -406,6 +406,7 @@ class VLLMRolloutGenerator:
         max_num_seqs: int = 256, enforce_eager: bool = False,
         engine: Any | None = None, sampling_params_class: Any | None = None,
         lm_head_fp32: bool | None = None, quantization: str | None = None,
+        max_loras: int = 0, max_lora_rank: int = 32,
     ) -> None:
         self.model_path = model_path
         self.revision = revision
@@ -418,6 +419,11 @@ class VLLMRolloutGenerator:
         if quantization:
             # vLLM's own weight format (e.g. "fp8" on Ada/Hopper): the miner's choice, the draw is unchanged.
             self._settings["quantization"] = quantization
+        if max_loras > 0:
+            # Tinker mode: customers' adapters mixed in one batch (vLLM multi-LoRA); the draw is per request.
+            # Raw logprobs: the model's own, before the forced draw's processor rewrites the row.
+            self._settings.update(enable_lora=True, max_loras=int(max_loras), max_lora_rank=int(max_lora_rank),
+                                  logprobs_mode="raw_logprobs")
         if default_lm_head_fp32() if lm_head_fp32 is None else lm_head_fp32:
             self._settings["hf_overrides"] = dict(FP32_HEAD_OVERRIDES)
         self._sampling_params_class = sampling_params_class
@@ -494,6 +500,8 @@ class VLLMRolloutGenerator:
 
     def generate_batch(
         self, groups: list[tuple[list[int], list[dict[str, Any]], int]], *, eos_ids: list[int],
+        lora_requests: list[Any] | None = None, logprobs_out: list | None = None,
+        stop_ids_per_group: list[list[int] | None] | None = None,
     ) -> list[list[list[int]]]:
         """Many groups in ONE engine call (the async miner's batch of leases): ``groups`` is
         ``[(prompt tokens, per-rollout extra_args, max new tokens)]``; the answer is, per group, its
@@ -503,34 +511,53 @@ class VLLMRolloutGenerator:
         (its lease's randomness, prompt, checkpoint tag and rollout index), which the
         runner-keyed processor reads by request id at its runner-reported position,
         whatever else shares the batch. vLLM answers in request order.
+
+        ``lora_requests``: one per group (None: the base model). ``logprobs_out``: a list this call fills with, per
+        group, each rollout's per-token raw logprobs (the engine needs ``logprobs_mode="raw_logprobs"``).
+        ``stop_ids_per_group``: a group's own stop token ids (None: ``eos_ids``).
         """
         sampling_params = self._sampling_params_class
         if sampling_params is None:
             from vllm import SamplingParams as sampling_params
 
         stop_ids = sorted(int(token) for token in eos_ids)
-        requests, sampling, sizes = [], [], []
-        for prompt_tokens, extra_args, max_new_tokens in groups:
+        if lora_requests is not None and len(lora_requests) != len(groups):
+            raise ValueError("one lora request (or None) per group")
+        want_logprobs = logprobs_out is not None
+        requests, sampling, sizes, loras, stops = [], [], [], [], []
+        for g, (prompt_tokens, extra_args, max_new_tokens) in enumerate(groups):
             sizes.append(len(extra_args))
+            own = stop_ids_per_group[g] if stop_ids_per_group is not None else None
+            group_stop = stop_ids if own is None else sorted(int(t) for t in own)
             for extra in extra_args:
                 requests.append({"prompt_token_ids": list(prompt_tokens)})
+                loras.append(None if lora_requests is None else lora_requests[g])
+                stops.append(set(group_stop))
                 sampling.append(sampling_params(
                     temperature=0.0, max_tokens=int(max_new_tokens), detokenize=False,
-                    stop_token_ids=stop_ids or None, extra_args=extra,
+                    stop_token_ids=group_stop or None, extra_args=extra,
+                    **({"logprobs": 0} if want_logprobs else {}),
                 ))
-        outputs = self._llm.generate(requests, sampling, use_tqdm=False) if requests else []
+        kwargs = {"lora_request": loras} if lora_requests is not None else {}
+        outputs = self._llm.generate(requests, sampling, use_tqdm=False, **kwargs) if requests else []
         if len(outputs) != len(requests):
             raise RuntimeError(f"vLLM answered {len(outputs)} of {len(requests)} requests")
         completions: list[list[int]] = []
-        for output in outputs:
+        token_logprobs: list[list[float]] = []
+        for output, request_stop in zip(outputs, stops, strict=True):
             completion = list(output.outputs[0].token_ids)
-            end = first_eos_index(completion, set(stop_ids))
+            end = first_eos_index(completion, request_stop)
             if end is not None:
                 completion = completion[: end + 1]
             completions.append(completion)
+            if want_logprobs:
+                rows = output.outputs[0].logprobs or []
+                token_logprobs.append([float(rows[i][tok].logprob) for i, tok in enumerate(completion)])
         answer, start = [], 0
         for size in sizes:
             answer.append(completions[start:start + size])
+            if want_logprobs:
+                logprobs_out.append(token_logprobs[start:start + size])
             start += size
         return answer
 

@@ -1155,6 +1155,14 @@ def test_a_job_or_task_outside_the_admin_prefix_cannot_be_created(admin):
     assert set(admin.registry["entries"]) == {"default"}
 
 
+def test_a_tinker_market_id_cannot_become_a_corpus_order(admin):
+    for body in (_job("math-tinker-a"), _job("math-a", task_id="math-tinker-a")):
+        response = admin("POST", "/admin/v1/jobs", body)
+        assert response.status_code == 422
+        assert response.json()["detail"] == "tinker_ids_belong_to_the_tinker_market"
+    assert set(admin.registry["entries"]) == {"default"}
+
+
 @pytest.mark.parametrize("task_id", ["default", "logic", "corpus-code-v1"])
 def test_operator_tasks_and_jobs_are_outside_the_admin_scope(admin, task_id):
     from dataclasses import replace

@@ -25,7 +25,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from reliquary.admin.training import CreateTraining  # a route body model: FastAPI resolves it from globals
+from reliquary.admin.training import CreateTinker, CreateTraining  # route body models: FastAPI resolves them from globals
 from reliquary.admin.auth import (
     NONCE_HEADER,
     SIGNATURE_HEADER,
@@ -1267,10 +1267,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         return True
 
     async def prepare_job(body: CreateJob, rail: Literal["collector"] | None):
-        from reliquary.eval.prompt_source import eval_job_prefix, gen_job_prefix
+        from reliquary.eval.prompt_source import eval_job_prefix, gen_job_prefix, is_tinker_job_id
 
         eval_prefix = eval_job_prefix(task_prefix)
         gen_prefix = gen_job_prefix(task_prefix)
+        if is_tinker_job_id(body.job_id, task_prefix) or is_tinker_job_id(body.task_id or "", task_prefix):
+            # A Tinker market's job is served by its market alone: a corpus manifest under it would hold cap unserved.
+            raise HTTPException(status_code=422, detail="tinker_ids_belong_to_the_tinker_market")
         if not (body.job_id.startswith(task_prefix)
                 and (body.task_id or body.job_id).startswith(task_prefix)):
             raise HTTPException(status_code=422, detail="task_id_outside_admin_scope")
@@ -1990,7 +1993,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     if training_enabled():
         from reliquary.admin.training import (
-            RL_COLLECTOR_RAIL_ENV, native_names, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
+            RL_COLLECTOR_RAIL_ENV, TRAINING_PARAM, native_names, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
             training_refusal, training_spend, training_task_id, training_view,
         )
         from reliquary.rl_orders.finalize import TrainingRuntimeStore
@@ -2098,6 +2101,66 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 status = 409 if isinstance(exc, RegistryError) else 503
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
             logger.info("admin: declared training %s as task %s", body.training_id, task_id)
+            response.status_code = 201
+            return {**(await training_answer(entry)), "created": True}
+
+        @router.post("/training/tinker")
+        async def create_tinker(body: CreateTinker, response: Response) -> dict:
+            """A Tinker-mode order (``admin.training.CreateTinker``): declared as a training order is (replay, price
+            ceiling from USD, rail, cap guard), on a model of the admin's catalog; its task is its market's."""
+            from reliquary.admin.training import tinker_entry, tinker_order_digest, tinker_task_id
+
+            task_id = tinker_task_id(body, task_prefix)
+            in_scope(task_id)
+
+            async def replayed() -> dict | None:
+                entries, _ = await registry_store.read_registry(strict=False)
+                existing = entries.get(task_id)
+                if existing is None:
+                    return None
+                stored = (existing.params.get(TRAINING_PARAM) or {}).get("order_sha256")
+                if stored != tinker_order_digest(body):
+                    raise HTTPException(status_code=409, detail="training_id_reused")
+                response.status_code = 200
+                return {**(await training_answer(existing)), "created": False}
+
+            # The default rail first: the order is stored (and replayed) as declared, on its rail.
+            if (body.payout_rail is None and os.environ.get(DEFAULT_RAIL_ENV, "").strip() == "collector"
+                    and rl_collector_rail_acknowledged()):
+                body = body.model_copy(update={"payout_rail": "collector"})
+            if (answer := await replayed()) is not None:
+                return answer
+            if body.payout_rail is not None and not rl_collector_rail_acknowledged():
+                raise HTTPException(status_code=409, detail=(
+                    f"refusing to declare {task_id!r} on the collector rail before the fleet knows RL orders "
+                    f"there ({RL_COLLECTOR_RAIL_ENV}=1 and {COLLECTOR_RAIL_ENV}=1)"))
+            from reliquary.tinker_market import task as tinker
+
+            if body.model not in tinker.TINKER_BASE_MODELS:
+                raise HTTPException(status_code=422, detail="model_not_served_by_tinker")
+            try:
+                facts = await model_facts(body.model, body.model_revision)    # as an order's model: its own files
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"model_files_unreadable: {exc}"[:500]) from exc
+            except Exception as exc:
+                logger.warning("model files of %s@%s unavailable", body.model, body.model_revision, exc_info=True)
+                raise HTTPException(status_code=503, detail="model_files_unavailable") from exc
+            try:
+                entry = tinker_entry(body, task_prefix=task_prefix, created_at=clock(),
+                                     price_params=await token_price(
+                                         TokenCeiling(input=0.0, output=body.max_price_usd_per_mtoken)),
+                                     eos_token_id=int(facts["eos_token_id"]))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            try:
+                entry = await registry_store.create_task(entry,
+                                                         guard=await draining_limits(float(entry.params["cap"])))
+            except (RegistryError, registry_store.RegistryConflict) as exc:
+                if (answer := await replayed()) is not None:
+                    return answer
+                status = 409 if isinstance(exc, RegistryError) else 503
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
+            logger.info("admin: declared Tinker order %s as task %s", body.training_id, task_id)
             response.status_code = 201
             return {**(await training_answer(entry)), "created": True}
 

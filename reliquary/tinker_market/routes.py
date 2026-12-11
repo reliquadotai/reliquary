@@ -1,0 +1,171 @@
+"""HTTP routes of a Tinker market, laid out as an RL order controller's so the RL front serves it unchanged
+(``/rl/<task>/<rest>`` -> this process's ``/rl/<rest>``; ``/rl/<task>/trainer/*`` over TLS only).
+
+Miners (signed, ``signing.py``): ``POST /rl/tinker/lease`` (long poll, up to ``MAX_WAIT_S``) and
+``POST /rl/tinker/submit``. The order's gateway pod (bearer: its trainer executor token, ``executor_trainer_auth``,
+as a hosted order's trainer pod): ``POST /rl/trainer/tinker/jobs``, ``GET /rl/trainer/tinker/jobs/{id}/result``
+(long poll), ``DELETE /rl/trainer/tinker/jobs/{id}``, ``POST /rl/trainer/tinker/verdicts`` (the training forward's
+verdict per sample, for pay), ``GET /rl/trainer/tinker/config`` (the task and its base model). ``GET /rl/tinker/stats``:
+the queue. ``GET /rl/auction``: the market's public view (``view``; the RL front lists it in ``GET /rl/tasks``, where
+Tinker miners find the markets of their base model).
+"""
+from __future__ import annotations
+
+import inspect
+import time
+from collections.abc import Awaitable, Callable
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from reliquary.tinker_market import signing
+from reliquary.tinker_market.jobs import Adapter, JobBoard, JobError, JobResult, SampleJob
+
+MAX_WAIT_S = 20.0
+MAX_JOBS_PER_LEASE = 64
+CLOCK_SKEW_S = 120
+
+
+def _error(status: int, message: str) -> JSONResponse:
+    return JSONResponse({"error": message}, status_code=status)
+
+
+MINER_PREFIX = "/rl/tinker"
+GATEWAY_PREFIX = "/rl/trainer/tinker"
+AUCTION_PATH = "/rl/auction"     # what the RL front reads of each task for its task list
+
+
+def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[bool]], validator_hotkey: str,
+                 admit: Callable[[str], bool | str | None | Awaitable] = lambda hotkey: True,
+                 on_verdicts: Callable[[list[dict]], object] = lambda verdicts: None,
+                 on_delivery: Callable[[str, str, list[int]], None] = lambda job_id, miner, counts: None,
+                 config: Callable[[], dict] = lambda: {},
+                 view: Callable[[], dict] = lambda: {"kind": "tinker", "open": True, "environments": {}},
+                 verify: bool = True, now: Callable[[], float] = time.time) -> APIRouter:
+    """``gateway_auth(token)``: the gateway pod's bearer (``executor_trainer_auth`` of the task). ``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
+    async. ``on_delivery(job_id, miner, tokens per sequence)``: a submission accepted (the ledger's record of who
+    delivered what). ``on_verdicts``: the pay ledger's intake; its return value is sent back to the gateway."""
+    router = APIRouter()
+
+    async def gateway(request: Request) -> bool:
+        header = request.headers.get("authorization", "")
+        return header.startswith("Bearer ") and await gateway_auth(header[7:])
+
+    async def miner_error(body: dict, path: str, check) -> JSONResponse | None:
+        hotkey = body.get("miner_hotkey")
+        if not isinstance(hotkey, str) or not hotkey:
+            return _error(400, "miner_hotkey required")
+        at = body.get("at")
+        if type(at) is not int or abs(now() - at) > CLOCK_SKEW_S:
+            return _error(401, "stale or missing 'at'")
+        if verify and not check(body, validator_hotkey=validator_hotkey, path=path):
+            return _error(401, "bad signature")
+        verdict = admit(hotkey)
+        if inspect.isawaitable(verdict):
+            verdict = await verdict
+        if verdict is not True:
+            return _error(403, f"hotkey not admitted: {verdict or 'refused'}")
+        return None
+
+    @router.post(f"{MINER_PREFIX}/lease")
+    async def lease(request: Request):
+        body = await request.json()
+        refused = await miner_error(body, "/tinker/lease", signing.verify_lease)
+        if refused is not None:
+            return refused
+        max_jobs = body.get("max_jobs")
+        if type(max_jobs) is not int or not 1 <= max_jobs <= MAX_JOBS_PER_LEASE:
+            return _error(400, f"max_jobs in [1, {MAX_JOBS_PER_LEASE}]")
+        held = [str(a) for a in body.get("adapters_held") or []]
+        wait_s = min(float(body.get("wait_s") or 0.0), MAX_WAIT_S)
+        deadline = time.monotonic() + wait_s
+        while True:
+            jobs = board.lease(body["miner_hotkey"], max_jobs=max_jobs, adapters_held=held)
+            remaining = deadline - time.monotonic()
+            if jobs or remaining <= 0:
+                return {"jobs": jobs}
+            await board.wait_for_jobs(remaining)
+
+    @router.post(f"{MINER_PREFIX}/submit")
+    async def submit(request: Request):
+        body = await request.json()
+        refused = await miner_error(body, "/tinker/submit", signing.verify_submit)
+        if refused is not None:
+            return refused
+        try:
+            result = board.submit_result(body["miner_hotkey"], str(body.get("job_id")), body.get("sequences") or [])
+        except JobError as error:
+            return _error(409, str(error))
+        on_delivery(result.job_id, result.miner, [len(seq["tokens"]) for seq in result.sequences])
+        return {"ok": True}
+
+    @router.post(f"{GATEWAY_PREFIX}/jobs")
+    async def submit_job(request: Request):
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        body = await request.json()
+        try:
+            adapter = body.get("adapter")
+            board.submit(SampleJob(
+                job_id=str(body["job_id"]), prompt_tokens=tuple(int(t) for t in body["prompt_tokens"]),
+                num_samples=int(body["num_samples"]), max_tokens=int(body["max_tokens"]),
+                temperature=float(body.get("temperature", 1.0)), stop=tuple(body.get("stop") or ()),
+                adapter=None if adapter is None else Adapter(str(adapter["sha256"]), str(adapter["url"]),
+                                                             int(adapter.get("rank", 32))),
+                nonce=str(body["nonce"])))
+        except (KeyError, TypeError, ValueError) as error:
+            return _error(400, str(error))
+        return {"ok": True}
+
+    @router.get(f"{GATEWAY_PREFIX}/jobs/{{job_id}}/result")
+    async def job_result(job_id: str, request: Request, wait_s: float = 0.0):
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        try:
+            result = await board.result(job_id, min(max(wait_s, 0.0), MAX_WAIT_S))
+        except JobError as error:
+            return _error(404, str(error))
+        if result is None:
+            return {"state": "pending"}
+        if isinstance(result, str):
+            return {"state": "failed", "error": result}
+        assert isinstance(result, JobResult)
+        return {"state": "done", "miner": result.miner, "sequences": result.sequences}
+
+    @router.delete(f"{GATEWAY_PREFIX}/jobs/{{job_id}}")
+    async def cancel(job_id: str, request: Request):
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        board.cancel(job_id)
+        return {"ok": True}
+
+    @router.get(f"{GATEWAY_PREFIX}/config")
+    async def gateway_config(request: Request):
+        """What the order's gateway pod starts from: the task and its base model (``config``)."""
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        return config()
+
+    @router.post(f"{GATEWAY_PREFIX}/verdicts")
+    async def verdicts(request: Request):
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        body = await request.json()
+        rows = body.get("verdicts")
+        if not isinstance(rows, list):
+            return _error(400, "verdicts: a list")
+        counts = on_verdicts(rows)
+        if inspect.isawaitable(counts):
+            counts = await counts
+        return {"ok": True, "received": len(rows)} | (counts if isinstance(counts, dict) else {})
+
+    @router.get(f"{MINER_PREFIX}/stats")
+    async def stats():
+        return board.stats()
+
+    @router.get(AUCTION_PATH)
+    async def auction():
+        """The market as ``GET /rl/tasks`` lists it (``view``), with its queue."""
+        return view() | {"queue": board.stats()}
+
+    return router

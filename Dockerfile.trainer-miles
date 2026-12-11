@@ -15,7 +15,7 @@ ARG MILES_IMAGE=radixark/miles:v0.2.0
 FROM ${MILES_IMAGE}
 
 ARG MILES_REPO=https://github.com/reliquadotai/miles.git
-ARG MILES_COMMIT=adbd8d6badc0e067853b708407bdd7a437b482e1
+ARG MILES_COMMIT=10984b1f2c863c36cda5a36bfd191e5fdd26a2bf
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 
@@ -23,6 +23,14 @@ ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN rm -rf /root/miles \
  && git clone --filter=blob:none "${MILES_REPO}" /root/miles \
  && git -C /root/miles checkout --detach "${MILES_COMMIT}"
+
+# A Tinker order's gateway pod reaches its customers through its order's Cloudflare tunnel (gateway_pod.py).
+ARG CLOUDFLARED_VERSION=2026.11.2
+ARG CLOUDFLARED_SHA256=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf
+RUN curl -fsSL -o /usr/local/bin/cloudflared \
+      "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
+ && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
+ && chmod +x /usr/local/bin/cloudflared
 
 COPY . /opt/reliquary
 

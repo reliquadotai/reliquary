@@ -1,0 +1,87 @@
+import hashlib
+
+import pytest
+
+from reliquary.tinker_market import gateway_pod
+
+ENV = {"RELIQUARY_RL_TRAINER_URL": "https://v.example/rl/order-tinker-t1/", "RELIQUARY_RL_TRAINER_TOKEN": "tok",
+       "RELIQUARY_TINKER_PUBLIC_URL": "https://pod.example/",
+       "RELIQUARY_TINKER_API_KEY_SHA256S": hashlib.sha256(b"k").hexdigest()}
+
+
+def test_the_pod_takes_the_hosted_trainer_pods_variables():
+    pod = gateway_pod.pod_settings(ENV)
+    assert pod["trainer_url"] == "https://v.example/rl/order-tinker-t1" and pod["public_url"] == "https://pod.example"
+    for name in ENV:
+        with pytest.raises(ValueError, match=name):
+            gateway_pod.pod_settings({k: v for k, v in ENV.items() if k != name})
+
+
+def test_the_config_comes_from_its_market_with_the_executor_token():
+    seen = {}
+
+    class Reply:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"task_id": "order-tinker-t1", "model_id": "Qwen/Qwen3-8B", "model_revision": "a" * 40}
+
+    def get(url, headers, timeout):
+        seen.update(url=url, headers=headers)
+        return Reply()
+
+    config = gateway_pod.read_config(gateway_pod.pod_settings(ENV), get=get)
+    assert config["model_id"] == "Qwen/Qwen3-8B"
+    assert seen == {"url": "https://v.example/rl/order-tinker-t1/trainer/tinker/config",
+                    "headers": {"Authorization": "Bearer tok"}}
+
+
+def test_the_gateway_runs_in_lora_mode_against_its_market():
+    pod = gateway_pod.pod_settings(ENV)
+    settings = {"python": "py", "launcher": "run.py", "model_type": "qwen3-8B", "tp": 1, "gpus": 1, "port": 10613,
+                "output_dir": "/out", "extra_args": ""}
+    cmd = gateway_pod.gateway_command("/m", settings, pod, {"model_id": "Qwen/Qwen3-8B", "max_lora_rank": 16})
+    assert cmd[:5] == ["py", "run.py", "serve", "--mode", "lora"]
+    assert cmd[cmd.index("--lora-rank") + 1] == "16" and cmd[cmd.index("--n-adapters") + 1] == "4"
+    extra = cmd[cmd.index("--extra-args") + 1]
+    assert "--tinker-market-url https://v.example/rl/order-tinker-t1/trainer" in extra
+    assert "--tinker-public-url https://pod.example" in extra
+    env = gateway_pod.gateway_env(pod, {})
+    assert env["RELIQUARY_TINKER_MARKET_TOKEN"] == "tok" and len(env["RELIQUARY_TINKER_NONCE_SECRET"]) == 64
+    assert gateway_pod.gateway_env(pod, {})["RELIQUARY_TINKER_NONCE_SECRET"] != env["RELIQUARY_TINKER_NONCE_SECRET"]
+
+
+def test_the_tunnel_token_stays_out_of_the_gateway_and_off_the_command_line():
+    pod = gateway_pod.pod_settings(ENV | {"RELIQUARY_TINKER_TUNNEL_TOKEN": "secret-tunnel"})
+    assert pod["tunnel_token"] == "secret-tunnel"
+    env = gateway_pod.gateway_env(pod, ENV | {"RELIQUARY_TINKER_TUNNEL_TOKEN": "secret-tunnel"})
+    assert "RELIQUARY_TINKER_TUNNEL_TOKEN" not in env and env["RELIQUARY_TINKER_MARKET_TOKEN"] == "tok"
+    assert "secret-tunnel" not in " ".join(gateway_pod.tunnel_command())
+    assert gateway_pod.pod_settings(ENV)["tunnel_token"] is None
+
+
+def test_the_pod_beats_while_its_gateway_lives():
+    calls, beats = [], iter([True, True, True, False])
+
+    class Reply:
+        def raise_for_status(self):
+            if len(calls) == 2:
+                raise RuntimeError("market down")
+
+        def json(self):
+            return {"model_id": "Qwen/Qwen3-8B"}
+
+    def get(url, headers, timeout):
+        calls.append(url)
+        return Reply()
+
+    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV), lambda: next(beats), get=get, sleep=lambda s: None)
+    assert len(calls) == 3, "a failed beat does not stop the next"
+
+
+def test_a_rented_pod_reaches_its_task_through_the_front_root_and_its_task_id():
+    env = ENV | {"RELIQUARY_RL_TRAINER_URL": "https://v.example/", "RELIQUARY_TASK_ID": "order-tinker-t1"}
+    assert gateway_pod.pod_settings(env)["trainer_url"] == "https://v.example/rl/order-tinker-t1"
+    assert gateway_pod.pod_settings(ENV | {"RELIQUARY_TASK_ID": "order-tinker-t1"})["trainer_url"] == \
+        "https://v.example/rl/order-tinker-t1", "a URL that already names the task is kept"

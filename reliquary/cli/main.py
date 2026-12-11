@@ -2006,8 +2006,12 @@ def jobs_list() -> None:
                 f"{job_id:24s} {entry.status:8s} task={entry.task_id} "
                 f"cap={entry.params['cap']:.3f}"
             )
+    from reliquary.eval.prompt_source import is_tinker_job_id
+
     for job_id, entry in sorted(declared.items()):
-        if job_id not in stored:
+        if job_id not in stored and is_tinker_job_id(job_id):
+            typer.echo(f"{job_id:24s} declared by {entry.task_id}, served by its Tinker market")
+        elif job_id not in stored:
             # The mirror image: a task that would refuse its first submission.
             typer.echo(f"{job_id:24s} declared by {entry.task_id}, NO MANIFEST")
 
@@ -4981,6 +4985,114 @@ def miner_setups(
         note = f"  ({'; '.join(line['notes'])})" if line["notes"] else ""
         typer.echo(f"{line['hotkey']}  {line['instances']} process(es)  {gpus}{note}")
     typer.echo(f"{len(lines)} hotkey(s), {total} GPU(s)")
+
+
+@app.command("mine-tinker")
+def mine_tinker(
+    validator_url: str = typer.Option(
+        "", "--validator-url", help="The validator's RL front (default: the validator's axon on the metagraph)"),
+    validator_hotkey: str = typer.Option(
+        "", "--validator-hotkey", help="The validator's ss58 hotkey, leases and submissions are signed for it "
+        "(default: the discovered validator's)"),
+    wallet_name: str = typer.Option("default", help="Wallet name"),
+    hotkey: str = typer.Option("default", help="Hotkey name"),
+    wallet_path: str = typer.Option(os.getenv("BT_WALLET_PATH", ""), help="Optional wallet base path"),
+    base_model: str = typer.Option("Qwen/Qwen3-8B", "--base-model",
+                                   help="The base model this GPU serves: every open Tinker market of it"),
+    rl_task: str = typer.Option("", "--rl-task", help="Serve this Tinker task only"),
+    work_dir: str = typer.Option("tinker-work", "--work-dir", help="Customers' adapters (an LRU cache)"),
+    max_adapters_on_disk: int = typer.Option(64, "--max-adapters-on-disk", min=1),
+    max_loras: int = typer.Option(16, "--max-loras", min=1, help="vLLM: adapters in one batch"),
+    max_lora_rank: int = typer.Option(32, "--max-lora-rank", min=1, help="vLLM: the largest adapter rank served"),
+    max_jobs: int = typer.Option(32, "--max-jobs", min=1, help="Most jobs per generation batch"),
+    gpu_memory_utilization: float = typer.Option(0.85, "--gpu-memory-utilization", help="vLLM's GPU share"),
+    max_num_seqs: int = typer.Option(256, "--max-num-seqs", help="vLLM's concurrent sequences"),
+    max_model_len: int = typer.Option(16384, "--max-model-len", min=1, help="vLLM's context length"),
+    log_level: str = typer.Option("INFO", help="Log level"),
+) -> None:
+    """Mine the Tinker markets: sample for customers' LoRA adapters on one base model, every open market of it in
+    the same vLLM batches, under the forced draw of each job (paid per verified token, as a corpus task)."""
+    import httpx
+
+    from reliquary.tinker_market.follow import TinkerFollower, first_revision
+
+    setup_logging(log_level)
+    if validator_url and not validator_hotkey:
+        typer.echo("error: --validator-url needs --validator-hotkey (or give neither: discovery)", err=True)
+        raise typer.Exit(code=2)
+    if not validator_url:
+        try:
+            validator_url, discovered = asyncio.run(_discover_rl_validator())
+        except Exception as exc:
+            typer.echo(f"error: no validator discovered on the metagraph ({exc}); pass --validator-url and "
+                       "--validator-hotkey", err=True)
+            raise typer.Exit(code=2) from exc
+        validator_hotkey = validator_hotkey or discovered or ""
+        if not validator_hotkey:
+            typer.echo("error: the discovered validator has no hotkey; pass --validator-hotkey", err=True)
+            raise typer.Exit(code=2)
+    validator_url = validator_url.rstrip("/")
+
+    def fetch() -> list:
+        response = httpx.get(f"{validator_url}/rl/tasks", timeout=30)
+        response.raise_for_status()
+        return response.json()
+
+    revision = None
+    while revision is None:
+        try:
+            revision = first_revision(fetch(), model_id=base_model, pinned=rl_task or None)
+        except httpx.HTTPError as exc:
+            logging.warning("rl tasks not listed (%s)", exc)
+        if revision is None:
+            logging.info("no open Tinker market of %s yet; reading the list again in 60 s", base_model)
+            _time.sleep(60)
+
+    import bittensor as bt
+    from huggingface_hub import snapshot_download
+
+    from reliquary.miner.vllm_generation import VLLMRolloutGenerator
+    from reliquary.shared.log_levels import unmute_reliquary_loggers
+    from reliquary.tinker_market.miner import AdapterCache, TinkerMiner
+
+    unmute_reliquary_loggers()
+    wallet_kwargs = {"name": wallet_name, "hotkey": hotkey} | ({"path": wallet_path} if wallet_path else {})
+    wallet = bt.Wallet(**wallet_kwargs)
+    from reliquary.tinker_market.miner import vllm_max_lora_rank
+
+    model_dir = snapshot_download(base_model, revision=revision)
+    generator = VLLMRolloutGenerator(model_dir, max_model_len=max_model_len, max_num_seqs=max_num_seqs,
+                                     gpu_memory_utilization=gpu_memory_utilization, max_loras=max_loras,
+                                     max_lora_rank=vllm_max_lora_rank(model_dir, max_lora_rank))
+    miner = TinkerMiner(hotkey=wallet.hotkey.ss58_address, sign=lambda binding: wallet.hotkey.sign(binding).hex(),
+                        validator_hotkey=validator_hotkey, generator=generator,
+                        cache=AdapterCache(Path(work_dir) / "adapters", max_adapters=max_adapters_on_disk),
+                        eos_ids=_model_eos_ids(model_dir), max_jobs=max_jobs)
+    follower = TinkerFollower(miner, validator_url=validator_url, fetch=fetch, model_id=base_model,
+                              revision=revision, pinned=rl_task or None)
+    logging.info("tinker miner %s on %s@%s via %s", wallet.hotkey.ss58_address, base_model, revision, validator_url)
+    while True:
+        try:
+            follower.step()
+        except Exception:  # noqa: BLE001 - a failed round (network, a bad job) must not stop the miner
+            logging.exception("tinker round failed")
+            _time.sleep(5)
+
+
+def _model_eos_ids(model_dir) -> list[int]:
+    """The stop ids of a job that names none: the model's generation config's eos ids, and its tokenizer's."""
+    from transformers import AutoTokenizer, GenerationConfig
+
+    ids: list[int] = []
+    try:
+        eos = GenerationConfig.from_pretrained(model_dir).eos_token_id
+        ids += list(eos) if isinstance(eos, (list, tuple)) else [] if eos is None else [eos]
+    except OSError:
+        pass
+    eos = AutoTokenizer.from_pretrained(model_dir).eos_token_id
+    if eos is not None:
+        ids.append(eos)
+    return list(dict.fromkeys(int(i) for i in ids))
 
 
 def _rl_exit(validator_url: str, validator_hotkey: str, wallet, environment: str, rl_task: str | None) -> None:

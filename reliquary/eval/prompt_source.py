@@ -57,6 +57,16 @@ def is_gen_job_id(job_id, task_prefix: str | None = None) -> bool:
     return str(job_id or "").startswith(gen_job_prefix(task_prefix))
 
 
+def tinker_job_prefix(task_prefix: str | None = None) -> str:
+    """``${RELIQUARY_ADMIN_TASK_PREFIX}tinker-`` (``order-tinker-`` by default): a Tinker market's job, served by
+    its market (``reliquary.tinker_market``), never by the corpus or the order control."""
+    return f"{eval_job_prefix(task_prefix)[:-len('eval-')]}tinker-"
+
+
+def is_tinker_job_id(job_id, task_prefix: str | None = None) -> bool:
+    return str(job_id or "").startswith(tinker_job_prefix(task_prefix))
+
+
 def is_order_job_id(job_id, task_prefix: str | None = None) -> bool:
     """An order job (eval or generation): the order control's, never the corpus control's."""
     return is_eval_job_id(job_id, task_prefix) or is_gen_job_id(job_id, task_prefix)

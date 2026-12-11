@@ -280,6 +280,11 @@ def task_model(entry: Any) -> dict | None:
 
     if entry is None:
         return None
+    from reliquary.tinker_market.task import tinker_model
+
+    tinker = tinker_model(entry)
+    if tinker is not None:
+        return tinker
     try:
         contract = getattr(entry, "contract", None)
         if contract:
@@ -322,6 +327,18 @@ def subprocess_spawn(command: list[str], state_dir: Path, env: Mapping[str, str]
     def spawn(task_id: str, port: int, entry: Any = None) -> Any:
         task_dir = state_dir / task_id
         task_dir.mkdir(parents=True, exist_ok=True)
+        from reliquary.tinker_market.task import is_tinker_entry, market_command
+
+        if is_tinker_entry(entry):
+            # A Tinker order: its market in place of the RL controller, on the same loopback port behind the front.
+            log = open(state_dir / f"{task_id}.log", "ab")
+            try:
+                return subprocess.Popen(
+                    market_command(command, task_id=task_id, port=port, state_dir=task_dir),
+                    env={k: v for k, v in env.items() if k not in CHILD_DROPPED_ENV},
+                    stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            finally:
+                log.close()
         profile_env, options = child_profile(entry, task_dir)
         dropped = CHILD_DROPPED_ENV + (PROFILE_ENV if profile_env else ())
         child = {k: v for k, v in env.items() if k not in dropped}
