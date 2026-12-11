@@ -959,3 +959,6 @@ def test_only_the_watchs_read_step_holds_the_bucket_key_and_its_session_token():
         ("R2_SESSION_TOKEN", "PAYOUT_WATCH_R2_SESSION_TOKEN"),
         ("PAYOUT_ARCHIVE_BACKUP", "PAYOUT_WATCH_ARCHIVE_BACKUP")]
     assert all("secrets." not in s for s in steps if s is not read)
+    # The second archive node's rate is no secret, and comes with its address.
+    rate = f"          {archive_node.BACKUP_RATE_VARIABLE}: ${{{{ vars.PAYOUT_WATCH_ARCHIVE_BACKUP_RATE }}}}\n"
+    assert rate in read and archive_node.ARCHIVE_BACKUP_VARIABLE == "PAYOUT_ARCHIVE_BACKUP"

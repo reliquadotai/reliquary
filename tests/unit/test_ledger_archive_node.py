@@ -218,9 +218,34 @@ def test_the_sdks_own_node_is_paced_and_never_names_its_address(monkeypatch):
     assert KEY not in f"{node} {node!r}" and an.BACKUP_NAME in str(node)
 
 
-def test_the_pace_leaves_room_for_the_host_and_the_watch_at_once():
+def test_the_pace_leaves_room_for_the_host_and_the_watch_at_once(monkeypatch):
     # The provider's free plan, 2026-12-11: 40 requests a second for the key they share.
-    assert 2 * an.BACKUP_REQUESTS_PER_SECOND <= 40
+    for unset in (None, "", "  "):
+        monkeypatch.delenv(an.BACKUP_RATE_VARIABLE, raising=False)
+        if unset is not None:
+            monkeypatch.setenv(an.BACKUP_RATE_VARIABLE, unset)
+        assert 2 * an.backup_rate() == 2 * an.BACKUP_REQUESTS_PER_SECOND <= 40
+
+
+def test_the_second_node_is_asked_at_the_rate_given(monkeypatch):
+    # A provider's public address takes less than its free plan: the pace is the environment's.
+    node, paces = _Node(), []
+    monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, SECOND)
+    monkeypatch.setenv(an.BACKUP_RATE_VARIABLE, " 4.5\n")
+    monkeypatch.setattr(bt, "AsyncSubtensor", lambda network: node)
+    monkeypatch.setattr(an, "pace", lambda subtensor, per_second: paces.append((subtensor, per_second)))
+    assert an.backup_node() is node and paces == [(node, 4.5)]
+
+
+@pytest.mark.parametrize("rate", ["0", "-1", "nan", "inf", "fast", "4,5", SECOND])
+def test_a_rate_that_is_not_one_leaves_the_first_node_to_be_read(monkeypatch, rate):
+    # Never asked at a guess. What the variable holds is not said: ``_opened`` checks it for the address and the key.
+    monkeypatch.setenv(an.BACKUP_RATE_VARIABLE, rate)
+    first, second = _Node(age=12_300), _Node()
+    found, said = _opened(monkeypatch, first, second)
+    assert found is first and second.opened == 0
+    assert said == ["the archive node has a last final block 205 min old, and is read all the same: the second could "
+                    "not be read (ValueError: PAYOUT_ARCHIVE_BACKUP_RATE is not a number of requests a second above 0)"]
 
 
 # --- the key -----------------------------------------------------------------------------------------------------------

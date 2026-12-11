@@ -6,10 +6,10 @@ node, a provider's. A command then opens it when the first does not answer or is
 recomputes its plan there when the first does not give it (``watch._run``). Unset, nothing changes.
 
 The second node is read, and nothing is sent through it: a payer's transactions go to Finney
-(``SubtensorPayoutChain.submit``). Its address holds the provider's key. It is read from the environment, never an
+(``SubtensorPayoutChain.submit``). Its address may hold the provider's key. It is read from the environment, never an
 argument, and neither is ever said (``masked``, ``mask_errors``). Its requests are paced, whichever reader asks them
-(``pace``): the provider refuses what comes past its plan's rate, and the SDK reads a storage item it was refused as an
-empty one.
+(``pace``, ``backup_rate``): the provider refuses what comes past its plan's rate, and the SDK reads a storage item it
+was refused as an empty one.
 """
 from __future__ import annotations
 
@@ -25,10 +25,12 @@ from collections.abc import Callable, Mapping
 # The SDK's name for the public archive node, the only one a second node stands in for.
 ARCHIVE = "archive"
 ARCHIVE_BACKUP_VARIABLE = "PAYOUT_ARCHIVE_BACKUP"
+BACKUP_RATE_VARIABLE = "PAYOUT_ARCHIVE_BACKUP_RATE"
 # What an opened second node is called wherever the SDK would say its address.
 BACKUP_NAME = "the second archive node"
-# The most requests a second on the second node. The provider's free plan takes 40 (2026-12-11), from the payout host
-# and the watch together.
+# The most requests a second on the second node, unless ``BACKUP_RATE_VARIABLE`` says another number. The provider's
+# free plan takes 40 (2026-12-11), from the payout host and the watch together. Its public address, with no key, takes
+# about 5 from each host.
 BACKUP_REQUESTS_PER_SECOND = 18.0
 # How old the last final block of the first node may be. Blocks are final in under a minute.
 ARCHIVE_LATE_SECONDS = 300.0
@@ -45,6 +47,21 @@ class ArchiveUnavailable(RuntimeError):
 def backup_address() -> str | None:
     """The second archive node's address, its key in it; None when none is named."""
     return os.environ.get(ARCHIVE_BACKUP_VARIABLE, "").strip() or None
+
+
+def backup_rate() -> float:
+    """The most requests a second on the second node. Raises when ``BACKUP_RATE_VARIABLE`` is not one, without saying
+    what it holds: it may be the address, set in the wrong place."""
+    said = os.environ.get(BACKUP_RATE_VARIABLE, "").strip()
+    if not said:
+        return BACKUP_REQUESTS_PER_SECOND
+    try:
+        rate = float(said)
+    except ValueError:
+        rate = math.nan
+    if not 0 < rate < math.inf:
+        raise ValueError(f"{BACKUP_RATE_VARIABLE} is not a number of requests a second above 0") from None
+    return rate
 
 
 def backup_keys() -> list[str]:
@@ -112,12 +129,13 @@ def backup_node():
     up."""
     import bittensor as bt
 
+    rate = backup_rate()
     for library in ("bittensor", "async_substrate_interface", "websockets"):
         logger = logging.getLogger(library)
         logger.setLevel(max(logger.getEffectiveLevel(), logging.INFO))
     subtensor = bt.AsyncSubtensor(network=backup_address())
     subtensor.chain_endpoint = BACKUP_NAME
-    pace(subtensor, BACKUP_REQUESTS_PER_SECOND)
+    pace(subtensor, rate)
     mask_errors(subtensor)
     return subtensor
 

@@ -25,6 +25,7 @@ name: Payout announcement watch
 #   PAYOUT_WATCH_ARCHIVE_BACKUP secret, optional: the address (wss://) of a second archive node, its key in it.
 #                              The watch recomputes the plan there when the public archive node is late,
 #                              silent or answers an error. Unset, only the public one is read.
+#   PAYOUT_WATCH_ARCHIVE_BACKUP_RATE variable, optional: the most requests a second on that node (18 when unset).
 #   Until the bundle is set, the same key is read from the secrets PAYOUT_WATCH_R2_ACCOUNT_ID,
 #   PAYOUT_WATCH_R2_ACCESS_KEY_ID, PAYOUT_WATCH_R2_SECRET_ACCESS_KEY and, for a temporary key,
 #   PAYOUT_WATCH_R2_SESSION_TOKEN. Once it is set, they are not read, even beside it.
@@ -81,6 +82,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.PAYOUT_WATCH_R2_SECRET_ACCESS_KEY }}
           R2_SESSION_TOKEN: ${{ secrets.PAYOUT_WATCH_R2_SESSION_TOKEN }}
           PAYOUT_ARCHIVE_BACKUP: ${{ secrets.PAYOUT_WATCH_ARCHIVE_BACKUP }}
+          PAYOUT_ARCHIVE_BACKUP_RATE: ${{ vars.PAYOUT_WATCH_ARCHIVE_BACKUP_RATE }}
         run: |
           set +e
           COLDKEY=$(python -c "from reliquary.constants import PAYOUT_COLDKEY as c; print(c or '')")
