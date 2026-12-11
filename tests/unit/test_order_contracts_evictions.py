@@ -96,3 +96,32 @@ def test_a_hotkey_loading_a_new_model_is_not_a_no_show_after_15_minutes():
     _pace_for(c, clock, PACE_SECONDS)
     assert _contract(c, "A") is None
     assert c.view("A")["ended_by"] == "no-show"
+
+
+def test_without_standing_bids_only_a_miner_that_bid_on_the_order_is_contracted():
+    # 2026-12-11, 7 days of orders: 489 contracts from standing offers, 107 delivered (22%; 1 of 35 on the Affine
+    # order), against 82% for bids; no miner delivered only through standing offers.
+    from tests.unit.contract_helpers import close_window, make_contracts
+
+    c, clock, standing, _ = make_contracts(slots=8, standing_bids=False)
+    standing.post_standing("A", "hotkey:A", "m", 0.1, 4)
+    c.post_ask("C", 0.2, 4)
+    close_window(c, clock)
+    assert _contract(c, "A") is None and c.view("A")["waitlisted"] is False
+    assert _contract(c, "C")["slots"] == 4
+
+
+def test_a_restored_waitlist_row_from_a_standing_offer_is_never_taken_without_standing_bids(tmp_path):
+    from tests.unit.contract_helpers import FakeDemand, close_window, make_contracts
+
+    path = tmp_path / "job.json"
+    need = FakeDemand(2)
+    c, clock, standing, book = make_contracts(slots=2, demand=need, state_path=path)
+    standing.post_standing("A", "hotkey:A", "m", 0.1, 2)          # waitlisted from its standing offer
+    c.post_ask("B", 0.05, 2)
+    close_window(c, clock)
+    assert c.view("A")["waitlisted"] is True
+    c.save(force=True)
+    again, _, _, _ = make_contracts(slots=2, demand=need, state_path=path, clock=clock, standing=standing, book=book,
+                                    standing_bids=False)
+    assert again._eligible(again._waitlist) == []

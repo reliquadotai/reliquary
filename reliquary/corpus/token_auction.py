@@ -1039,7 +1039,7 @@ def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | N
                               audit_cost=audit_cost, window_seconds=window, remaining_tokens=remaining_tokens,
                               outage=outage, clock=clock, mean_tokens=mean_tokens, state_path=state_path,
                               bids_refused=bids_refused, disappear_seconds=disappear, job_lease_seconds=job_lease,
-                              no_show_seconds=NO_SHOW_SECONDS)
+                              no_show_seconds=NO_SHOW_SECONDS, standing_bids=False)
     return TokenAuction(declared, clock=clock, backlog=backlog, mean_tokens=mean_tokens, state_path=state_path,
                         market_name=market_key(job), job_id=job_id)
 

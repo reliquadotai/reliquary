@@ -283,7 +283,7 @@ class OrderContracts:
                  mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None,
                  bids_refused: Callable[[], bool] | None = None,
                  disappear_seconds: float = DISAPPEAR_SECONDS, job_lease_seconds: float | None = None,
-                 no_show_seconds: float = DISAPPEAR_SECONDS) -> None:
+                 no_show_seconds: float = DISAPPEAR_SECONDS, standing_bids: bool = True) -> None:
         if kind not in ("order", "rl"):
             raise ValueError(f"unknown contract kind {kind!r}")
         self.params = params
@@ -311,6 +311,9 @@ class OrderContracts:
         # than the window: an order of 32k-token samples is not judged on a 15 min clock.
         self._job_lease = float(job_lease_seconds) if job_lease_seconds else None
         self._no_show_seconds = max(float(DISAPPEAR_SECONDS), float(no_show_seconds))
+        # Whether a hotkey's standing offer on the market bids for this task. False (an order): only a miner that
+        # bid on the order is contracted; a standing offer outlives the model its miner serves (2026-12-11).
+        self._standing_bids = bool(standing_bids)
         self._clock = clock
         self._lock = threading.RLock()
         self._phase: str = BIDDING
@@ -485,6 +488,8 @@ class OrderContracts:
 
     def _candidates(self, bids: Mapping[str, tuple[float, int]]) -> list[Candidate]:
         found = [Candidate(h, self._op(h), price, cap) for h, (price, cap) in bids.items()]
+        if not self._standing_bids:
+            return found
         # Standing offers are alpha per Mtoken (they span tasks of different emissions). A hotkey holding a live
         # contract on the market is busy there: its standing offer bids nowhere else (a bid for this task does).
         for hotkey, (alpha, cap) in self._standing.standing_offers(self._market).items():
@@ -501,6 +506,8 @@ class OrderContracts:
         hotkey holds no contract on the market. Outside this object's lock (the standing is a file)."""
         if not any(row.standing for row in rows):
             return rows
+        if not self._standing_bids:                 # a row a standing offer left in a saved waitlist
+            return [row for row in rows if not row.standing]
         offers = self._standing.standing_offers(self._market)
         return [row for row in rows if not row.standing
                 or (row.hotkey in offers and self._standing.held(self._market, hotkey=row.hotkey) <= 0)]
