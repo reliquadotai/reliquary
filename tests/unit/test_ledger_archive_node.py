@@ -1,0 +1,229 @@
+"""The archive node the payout commands read, and the second one they turn to (``reliquary.ledger.archive_node``)."""
+import asyncio
+import contextlib
+import json
+import time
+from datetime import datetime, timezone
+
+import bittensor as bt
+import pytest
+from async_substrate_interface.errors import SubstrateRequestException
+
+from reliquary.ledger import archive_node as an
+from reliquary.ledger import cli, plan_check
+
+KEY = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+SECOND = f"wss://bittensor.provider.example/ws?apikey={KEY}"
+HEAD = "0x" + "ab" * 32
+
+
+class _Connection:
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, payload):
+        self.sent.append((asyncio.get_running_loop().time(), payload))
+        return len(self.sent)
+
+    async def send_batch(self, payloads):
+        return [await self.send(payload) for payload in payloads]
+
+
+class _Node:
+    """A node as the SDK opens it: its last final block is ``age`` seconds old. ``fails``: what its opening raises;
+    ``silent``: it never answers."""
+
+    def __init__(self, age=0.0, *, fails=None, silent=False):
+        self.age, self.fails, self.silent = age, fails, silent
+        self.substrate, self.ws, self.chain_endpoint = self, _Connection(), "as the SDK names it"
+        self.opened = self.closed = 0
+
+    async def initialize(self):
+        self.opened += 1
+        if self.silent:
+            await asyncio.Event().wait()
+        if self.fails is not None:
+            raise self.fails
+
+    async def close(self):
+        self.closed += 1
+
+    async def get_chain_finalised_head(self):
+        return HEAD
+
+    async def get_block_number(self, block_hash):
+        return 9_696_000
+
+    async def get_block_hash(self, number):
+        return HEAD
+
+    async def get_timestamp(self, block_hash=None):
+        return datetime.fromtimestamp(time.time() - self.age, tz=timezone.utc)
+
+
+def _opened(monkeypatch, first, second=None, *, network="archive"):
+    """(the node ``opened`` gives or what it raises, what it says), with ``second`` behind the address named; None: no
+    address is named."""
+    nodes, said = {"archive": first, "finney": first, "wss://a.node": first, SECOND: second}, []
+    if second is None:
+        monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, "  ")
+    else:
+        monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, SECOND + "\n")
+    monkeypatch.setattr(bt, "AsyncSubtensor", lambda network: nodes[network])
+    try:
+        found = asyncio.run(an.opened(network, said.append))
+    except Exception as exc:
+        found = exc
+    assert KEY not in json.dumps([said, str(found)]) and SECOND not in json.dumps([said, str(found)])
+    return found, said
+
+
+def test_with_no_second_node_named_the_first_is_opened_whatever_its_age(monkeypatch):
+    first = _Node(age=12_000)
+    assert _opened(monkeypatch, first) == (first, []) and (first.opened, first.closed) == (1, 0)
+    failing = _Node(fails=ConnectionError("refused"))
+    found, said = _opened(monkeypatch, failing)
+    assert found is failing.fails and said == []
+
+
+@pytest.mark.parametrize("network", ["finney", "wss://a.node"])
+def test_only_the_archive_node_has_a_second_one(monkeypatch, network):
+    first, second = _Node(age=12_000), _Node()
+    assert _opened(monkeypatch, first, second, network=network) == (first, []) and second.opened == 0
+
+
+@pytest.mark.parametrize("age", [0, 60, an.ARCHIVE_LATE_SECONDS - 5])
+def test_the_first_is_read_while_its_last_final_block_is_recent(monkeypatch, age):
+    first, second = _Node(age=age), _Node()
+    assert _opened(monkeypatch, first, second) == (first, [])
+    assert (first.closed, second.opened) == (0, 0)
+
+
+def test_a_late_first_node_leaves_the_second_to_be_read_at_its_pace(monkeypatch):
+    first, second = _Node(age=12_300), _Node(age=45)
+    plain = second.ws.send
+    found, said = _opened(monkeypatch, first, second)
+    assert found is second and (first.closed, second.closed) == (1, 0)
+    assert said == ["the archive node has a last final block 205 min old: the second one is read, which has a last "
+                    "final block 1 min old"]
+    # Its requests are paced, and the SDK says its name where it would say its address.
+    assert second.ws.send != plain and second.chain_endpoint == an.BACKUP_NAME
+    assert first.ws.send == _Connection.send.__get__(first.ws)
+
+
+@pytest.mark.parametrize("first, why", [
+    (_Node(fails=ConnectionError()), "ConnectionError: no message"),
+    (_Node(fails=SubstrateRequestException("Internal error")), "SubstrateRequestException: Internal error"),
+    (_Node(silent=True), "TimeoutError: no message"),
+])
+def test_a_first_node_that_does_not_answer_leaves_the_second_to_be_read(monkeypatch, first, why):
+    monkeypatch.setattr(an, "CHOICE_TIMEOUT_SECONDS", 0.2)
+    second = _Node(age=45)
+    found, said = _opened(monkeypatch, first, second)
+    assert found is second and (first.closed, second.closed) == (1, 0)
+    assert said == [f"the archive node could not be read ({why}): the second one is read, which has a last final block "
+                    "1 min old"]
+
+
+@pytest.mark.parametrize("second, why", [
+    (_Node(fails=ConnectionError(f"refused at {SECOND}, key {KEY}")),
+     "could not be read (ConnectionError: refused at <the second archive node>, key <key>)"),
+    # The chain itself stopped: the second node is no better.
+    (_Node(age=12_300), "has a last final block 205 min old"),
+])
+def test_a_late_first_node_is_still_read_when_the_second_is_no_better(monkeypatch, second, why):
+    first = _Node(age=12_300)
+    found, said = _opened(monkeypatch, first, second)
+    assert found is first and (first.closed, second.closed) == (0, 1)
+    assert said == [f"the archive node has a last final block 205 min old, and is read all the same: the second {why}"]
+
+
+def test_two_nodes_that_fail_are_both_said(monkeypatch):
+    first, second = _Node(fails=ConnectionError("down")), _Node(fails=PermissionError("HTTP 401"))
+    found, said = _opened(monkeypatch, first, second)
+    assert isinstance(found, an.ArchiveUnavailable) and said == [] and (first.closed, second.closed) == (1, 1)
+    assert str(found) == ("neither archive node can be read: the first could not be read (ConnectionError: down); the "
+                          "second could not be read (PermissionError: HTTP 401)")
+
+
+def test_the_payout_commands_open_their_node_there_and_say_the_choice(monkeypatch, capsys):
+    first, second = _Node(age=12_300), _Node(age=45)
+    nodes = {"archive": first, SECOND: second}
+    monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, SECOND)
+    monkeypatch.setattr(bt, "AsyncSubtensor", lambda network: nodes[network])
+    assert asyncio.run(cli._subtensor("archive")) is second
+    printed = capsys.readouterr()
+    assert printed.out == "" and "the second one is read" in printed.err and KEY not in printed.err
+
+
+# --- the pace -----------------------------------------------------------------------------------------------------------
+
+def test_requests_are_sent_no_faster_than_the_pace_in_their_order():
+    async def run():
+        node = _Node()
+        an.pace(node, 50.0)
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        await asyncio.gather(*(node.ws.send(number) for number in range(4)))
+        await node.ws.send_batch([4, 5])
+        await node.ws.send(6)
+        await asyncio.sleep(0.1)
+        # An idle connection sends at once.
+        idle = loop.time()
+        await node.ws.send(7)
+        return began, idle, node.ws.sent
+
+    began, idle, sent = asyncio.run(run())
+    assert [payload for _, payload in sent] == list(range(8))
+    at = [moment - began for moment, _ in sent]
+    for moment, least in zip(at, (0, 0.02, 0.04, 0.06, 0.08, 0.08, 0.12)):
+        assert moment >= least - 0.002, at
+    assert sent[-1][0] - idle < 0.02
+
+
+def test_a_request_given_up_while_it_waits_is_never_sent():
+    async def run():
+        node = _Node()
+        an.pace(node, 5.0)
+        await node.ws.send("sent")
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(node.ws.send("given up"), timeout=0.01)
+        await node.ws.send("next")
+        return [payload for _, payload in node.ws.sent]
+
+    assert asyncio.run(run()) == ["sent", "next"]
+
+
+def test_the_sdks_own_node_is_paced_and_never_names_its_address(monkeypatch):
+    # The SDK's object itself, not opened: the attributes ``backup_node`` replaces are the ones it sends through.
+    from async_substrate_interface.async_substrate import Websocket
+
+    monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, SECOND)
+    node = an.backup_node()
+    connection = node.substrate.ws
+    assert isinstance(connection, Websocket) and connection.ws_url == SECOND
+    assert {"send", "send_batch"} <= set(vars(connection))
+    assert KEY not in f"{node} {node!r}" and an.BACKUP_NAME in str(node)
+
+
+def test_the_pace_leaves_room_for_the_host_and_the_watch_at_once():
+    # The provider's free plan, 2026-12-11: 40 requests a second for the key they share.
+    assert 2 * an.BACKUP_REQUESTS_PER_SECOND <= 40
+
+
+# --- the key -----------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("address, keys", [
+    (SECOND, [KEY]), ("wss://n.provider.example/0f1e2d3c4b5a6978", ["0f1e2d3c4b5a6978"]),
+    ("wss://n.provider.example:443/ws", []), ("", []), (None, []),
+])
+def test_a_key_is_found_where_an_address_holds_it(monkeypatch, address, keys):
+    monkeypatch.delenv(an.ARCHIVE_BACKUP_VARIABLE, raising=False)
+    if address is not None:
+        monkeypatch.setenv(an.ARCHIVE_BACKUP_VARIABLE, address)
+    assert an.backup_keys() == keys
+    text = f"GET {address} failed (apikey {KEY})"
+    for key in keys:
+        assert key not in an.masked(text) and key not in plan_check.redact(text)
+    if not keys:
+        assert KEY in an.masked(text)

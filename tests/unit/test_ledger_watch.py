@@ -15,7 +15,7 @@ import bittensor as bt
 import pytest
 from async_substrate_interface.errors import SubstrateRequestException
 
-from reliquary.ledger import payout_chain, plan_check
+from reliquary.ledger import archive_node, payout_chain, plan_check
 from reliquary.ledger import watch as w
 from reliquary.ledger.payout_chain import ProxySigner
 from reliquary.ledger.receipts import INDEX_KEY, PUBLIC_PREFIX, index_entry, merge_index
@@ -531,6 +531,7 @@ class _ArchiveNode:
 
     def __init__(self, answers):
         self.answers, self.asked, self.times_at, self.substrate = list(answers), [], [], self
+        self.ws = SimpleNamespace(send=None, send_batch=None)
 
     async def initialize(self):
         pass
@@ -575,10 +576,10 @@ def _run_with_archive(monkeypatch, tmp_path, answers, *, second=None):
 
     nodes = {"finney": live, "archive": node}
     if second is None:
-        monkeypatch.delenv(plan_check.ARCHIVE_BACKUP_VARIABLE, raising=False)
+        monkeypatch.delenv(archive_node.ARCHIVE_BACKUP_VARIABLE, raising=False)
     else:
         nodes[SECOND] = second
-        monkeypatch.setenv(plan_check.ARCHIVE_BACKUP_VARIABLE, SECOND + "\n")
+        monkeypatch.setenv(archive_node.ARCHIVE_BACKUP_VARIABLE, SECOND + "\n")
     monkeypatch.setattr(bt, "AsyncSubtensor", lambda network: nodes[network])
     monkeypatch.setattr(payout_chain, "SubtensorPayoutChain", lambda *args, **kwargs: chain)
     monkeypatch.setattr(plan_check, "recompute", recompute)
@@ -672,37 +673,9 @@ def test_two_archive_nodes_that_fail_are_both_said_without_the_address_or_its_ke
     assert result.code == w.EXIT_UNREAD and recomputed == []
     assert result.unread == [
         "the plan could not be recomputed from the archives: LookupError: neither archive node gave it. archive: "
-        f"ChainReadError: the node has no hash for block {result.head}. The second: ConnectionError: refused at <url> "
-        "(path /ws?apikey=<key>)"]
+        f"ChainReadError: the node has no hash for block {result.head}. The second: ConnectionError: refused at <the "
+        "second archive node> (path /ws?apikey=<key>)"]
     assert SECOND_KEY not in json.dumps(result.to_dict()) and SECOND_KEY not in w.render(result)
-
-
-@pytest.mark.parametrize("address, keys", [
-    (SECOND, [SECOND_KEY]), ("wss://n.provider.example/0f1e2d3c4b5a6978", ["0f1e2d3c4b5a6978"]),
-    ("wss://n.provider.example:443/ws", []), ("", []), (None, []),
-])
-def test_a_key_is_found_where_an_address_holds_it(address, keys):
-    assert plan_check.address_keys(address) == keys
-
-
-def test_the_second_archive_node_is_read_no_faster_than_its_pace(monkeypatch):
-    node, waits, sleep = _ArchiveNode([GIVEN]), [], asyncio.sleep
-
-    async def wait(seconds, result=None):
-        waits.append(round(seconds, 3))
-        return await sleep(0, result)
-
-    async def read(**pace):
-        chain = plan_check.ArchiveChain(SimpleNamespace(substrate=node), netuid=81, collector_coldkey=COLLECTOR,
-                                        collector_hotkey="5Hot", payer=PAYER, **pace)
-        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: 100.0)
-        return await asyncio.gather(*(chain.block_hash(number) for number in range(4)))
-
-    monkeypatch.setattr(asyncio, "sleep", wait)
-    assert asyncio.run(read(reads_per_second=8.0)) == [GIVEN] * 4
-    assert waits == [0.0, 0.125, 0.25, 0.375]
-    waits.clear()
-    assert asyncio.run(read()) == [GIVEN] * 4 and waits == []
 
 
 def test_the_sdk_keeps_no_empty_hash_so_asking_again_asks_the_node(monkeypatch):
@@ -984,5 +957,5 @@ def test_only_the_watchs_read_step_holds_the_bucket_key_and_its_session_token():
         ("PAYOUT_WATCH_R2_BUNDLE", "PAYOUT_WATCH_R2_BUNDLE"), ("R2_ACCOUNT_ID", "PAYOUT_WATCH_R2_ACCOUNT_ID"), ("R2_ACCESS_KEY_ID", "PAYOUT_WATCH_R2_ACCESS_KEY_ID"),
         ("R2_SECRET_ACCESS_KEY", "PAYOUT_WATCH_R2_SECRET_ACCESS_KEY"),
         ("R2_SESSION_TOKEN", "PAYOUT_WATCH_R2_SESSION_TOKEN"),
-        ("PAYOUT_WATCH_ARCHIVE_BACKUP", "PAYOUT_WATCH_ARCHIVE_BACKUP")]
+        ("PAYOUT_ARCHIVE_BACKUP", "PAYOUT_WATCH_ARCHIVE_BACKUP")]
     assert all("secrets." not in s for s in steps if s is not read)
