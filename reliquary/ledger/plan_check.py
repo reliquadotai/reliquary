@@ -981,8 +981,13 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
 
 
 async def read_burn_surplus(plan: Plan, ledger, view, listed, refs, evidence, *, chain, registry) -> int:
-    """Reconcile the finalized position against all earned debts, even those with a standing announcement."""
+    """Reconcile the finalized position against all earned debts, even those with a standing announcement.
+
+    The registry is read again after the balance: it moves all day (a cap sized again, an order that starts or ends).
+    Each collector-rail task keeps the larger of its two reserves, one declared in between its own; a change of what
+    the past work is owed raises (``sources.terms_changed``)."""
     from reliquary.ledger.payout import BURN_BUFFER_RAO
+    from reliquary.ledger.sources import terms_changed
     from reliquary.ledger.surplus import DEFAULT_AHEAD_DAYS, DEFAULT_UNSETTLED_DAYS
     from reliquary.validator import corpus_periods as cp
 
@@ -1019,29 +1024,43 @@ async def read_burn_surplus(plan: Plan, ledger, view, listed, refs, evidence, *,
         if first <= period <= current:
             recent[task][period] += obligation.amount_rao
 
-    reserved = 0
-    for task, starts in plan.rails.items():
-        rates = view.ceilings.get(task)
-        cap = view.period_ceilings.get(task)
+    def reserve(found, task: str, starts: int) -> int:
+        """What ``task`` keeps, as the registry view ``found`` reads, for its work awaiting audit and to come."""
+        rates = found.ceilings.get(task)
+        cap = found.period_ceilings.get(task)
         if not rates or cap is None:
             raise LookupError("a collector-rail task has no bound for its work")
         period_cap = amount_rao(cap, max(rate.miner_alpha_per_period for rate in rates))
-        ended = task in view.ended_tasks or task in closings.found
-        done, _, settled_count = jobs.get(task, (True, None, None))
+        ended = task in found.ended_tasks or task in closings.found
+        # A job retired since the first read has no status here: it is not known to have drained.
+        undrained = task in found.retired_jobs and task not in view.retired_jobs
+        done, _, settled_count = jobs.get(task, (not undrained, None, None))
         proven = task not in late and (task in closings.found or (
             done and settled_count is not None and archived_verdicts[task] >= settled_count))
-        last = max((p for p in settled_periods[task] if p >= starts), default=starts - 1)
+        # What a task declared since the first read is owed is not in ``owed``: each of its periods is kept whole.
+        audited = settled_periods[task] if task in plan.rails else set()
+        last = max((p for p in audited if p >= starts), default=starts - 1)
         aged_out = done and now >= cp.period_end(last) + audit_seconds
+        kept = 0
         if not (ended and (proven or aged_out)):
-            missing = set(range(max(starts, first), current + 1)) - settled_periods[task]
-            reserved += len(missing) * period_cap
+            missing = set(range(max(starts, first), current + 1)) - audited
+            kept += len(missing) * period_cap
         if not ended:
             future = max(0, last_ahead - max(current + 1, starts) + 1)
-            reserved += future * min(period_cap + 1, max(recent[task].values(), default=period_cap + 1))
+            kept += future * min(period_cap + 1, max(recent[task].values(), default=period_cap + 1))
+        return kept
+
+    reserved = {task: reserve(view, task, starts) for task, starts in plan.rails.items()}
     stake = await chain.collector_stake_rao(plan.head)
-    if await registry() != view:
-        raise LookupError("the task registry changed while the balance was read")
-    return max(0, stake - owed - reserved - BURN_BUFFER_RAO)
+    latest = await registry()
+    why = terms_changed(view, latest, ledger.anomalies)
+    if why is not None:
+        raise LookupError(f"the task registry changed while the balance was read: {why}")
+    for task, starts in latest.collector_from.items():
+        if task not in plan.rails and starts < first:
+            raise LookupError(f"task {task} was declared with work periods before the audit window")
+        reserved[task] = max(reserved.get(task, 0), reserve(latest, task, int(starts)))
+    return max(0, stake - owed - sum(reserved.values()) - BURN_BUFFER_RAO)
 
 
 __all__ = ["ArchiveChain", "Plan", "batch_alerts", "check_batch", "check_burn_transfer", "decoded_call", "due_unpaid",

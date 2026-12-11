@@ -108,6 +108,7 @@ from reliquary.ledger.payout import (
     PayoutChain,
     PayoutConfig,
     PayoutError,
+    RailsChanged,
     Signer,
     _row_receipt,
     check_collector,
@@ -138,8 +139,6 @@ BASIS_RECENT = "recent"
 BASIS_CEILING = "ceiling"
 # Why nothing is burned on the word of a caller that read no registry (``run_burn``'s default).
 REGISTRY_NOT_READ = "the registry was not read: the collector rails, their ceilings and their rates are not known"
-RAILS_CHANGED = ("the collector rails, their first periods, their ceilings or their rates changed in the "
-                 "registry while the balance was read")
 # An execution burns as of the clock: an instant further from it is refused.
 CLOCK_SLACK_SECONDS = 300.0
 
@@ -359,6 +358,42 @@ def reserve_terms(rails: Mapping[str, int], view, obligations: Iterable[Obligati
     return unsettled, bounds, sorted(set(unbounded) | set(boundless)), closed
 
 
+def reserve_again(rails: Mapping[str, int], before, after, obligations: Iterable[Obligation],
+                  unsettled: Mapping[str, int], bounds: Mapping[str, RailBound], *,
+                  settled: Iterable[tuple[str, int]], closings: Iterable[str], jobs: Mapping, drained: Iterable[str],
+                  now: float, unsettled_days: float = DEFAULT_UNSETTLED_DAYS,
+                  ahead_days: float = DEFAULT_AHEAD_DAYS) -> tuple[dict, dict]:
+    """``unsettled`` and ``bounds`` (``reserve_terms`` with ``before``, the registry as first read) once the registry
+    is read again, after the balance (``after``). Task by task, the terms of the read that keeps more: an order
+    whose cap was sized again, or that ended in between, keeps the larger of its two reserves, and one declared in
+    between enters with its own. Raises ``RailsChanged`` for one that cannot be bounded. What the work already
+    archived is owed is not looked at here (``sources.terms_changed``)."""
+    declared = collector_rails(after.collector_from)
+    # The archives of a task declared since were not listed: every period of it is kept at its ceiling, over the
+    # audit window alone.
+    early = sorted(task for task in set(declared) - set(rails) if declared[task] < window_from(now, unsettled_days))
+    if early:
+        raise RailsChanged(f"task {early[0]} was declared with work periods before the audit window")
+    # No status was read for a job retired since: it is not known to have drained.
+    unread = set(after.retired_jobs) - set(before.retired_jobs) - set(closings)
+    latest, latest_bounds, unbounded, _ = reserve_terms(
+        {**rails, **declared}, after, obligations, settled=settled, closings=closings,
+        jobs={**jobs, **{task: (False, "retired since the registry was first read", None) for task in unread}},
+        drained=drained, now=now, unsettled_days=unsettled_days, ahead_days=ahead_days)
+    if unbounded:
+        raise RailsChanged(f"nothing bounds what task {unbounded[0]} may still be owed")
+    was, then = _reserved(unsettled, bounds), _reserved(latest, latest_bounds)
+    more = {task for task, rao in then.items() if task not in was or rao > was[task]}
+    return ({**{task: rao for task, rao in unsettled.items() if task not in more},
+             **{task: rao for task, rao in latest.items() if task in more}},
+            {**bounds, **{task: latest_bounds[task] for task in more}})
+
+
+def _reserved(unsettled: Mapping[str, int], bounds: Mapping[str, RailBound]) -> dict[str, int]:
+    """What each task keeps for work no archive shows: its periods awaiting audit, and those to come."""
+    return {task: int(unsettled.get(task, 0)) + left["ahead_rao"] for task, left in bound_left(bounds).items()}
+
+
 def rail_bounds(collector_tasks: Mapping[str, int] | Sequence[str], *, period_ceilings: Mapping[str, float],
                 rates: Mapping[str, float], now: float, ahead_days: float = DEFAULT_AHEAD_DAYS,
                 days: float = DEFAULT_UNSETTLED_DAYS, recent: Mapping[str, int] | None = None,
@@ -447,7 +482,7 @@ async def run_burn(obligations: Iterable[Obligation], *, journal: Journal, chain
                    collector_tasks: Mapping[str, int] | Sequence[str], now: float, cap_rao: int,
                    unsettled: int | Mapping[str, int] = 0, bounds: Mapping[str, RailBound] | None = None,
                    cannot_know: Sequence[str] = (REGISTRY_NOT_READ,), execute: bool = False,
-                   verify_rails: Callable[[], Awaitable[bool]] | None = None,
+                   reread: Callable[[], Awaitable[tuple[Mapping, Mapping]]] | None = None,
                    signer: Signer | None = None, confirm_rao: int | None = None, wait_seconds: float = 600.0,
                    poll_seconds: float = 12.0, clock=time.time, sleep=asyncio.sleep) -> dict:
     """One surplus burn: settle what is unknown, check the journal and the
@@ -458,11 +493,12 @@ async def run_burn(obligations: Iterable[Obligation], *, journal: Journal, chain
     of every task. ``bounds``: each collector-rail task's ``RailBound``
     (``rail_bounds``); a task on the rail without one stops the burn.
     ``cannot_know``: why what is owed is not known (each stops the burn).
-    ``verify_rails``: asked once the finalized balance is read: whether the
-    registry still declares what the bounds were computed from. A dry run
-    asks it too: with a payer, the amount it prints is the one the
-    collector's coldkey signs. Returns the receipt. A dry run works on a
-    snapshot of the journal: the file is never written and nothing is signed."""
+    ``reread``: asked once the finalized balance is read: ``unsettled`` and
+    ``bounds`` as the registry then reads (``reserve_again``); it raises
+    ``RailsChanged`` when they cannot be given. A dry run asks it too: with a
+    payer, the amount it prints is the one the collector's coldkey signs.
+    Returns the receipt. A dry run works on a snapshot of the journal: the
+    file is never written and nothing is signed."""
     if isinstance(cap_rao, bool) or not isinstance(cap_rao, int) or cap_rao < 0:
         raise PayoutError(f"the cap must be a whole number of rao >= 0, got {cap_rao!r}")
     if execute:
@@ -479,13 +515,13 @@ async def run_burn(obligations: Iterable[Obligation], *, journal: Journal, chain
             raise PayoutError("an execution burns as of the clock's time, not another")
         return await _burn(obligations, journal=journal, chain=chain, config=config, collector_tasks=collector_tasks,
                            now=now, cap_rao=cap_rao, unsettled=unsettled, bounds=bounds, cannot_know=cannot_know,
-                           execute=True, verify_rails=verify_rails, signer=signer, confirm_rao=confirm_rao,
+                           execute=True, reread=reread, signer=signer, confirm_rao=confirm_rao,
                            wait_seconds=wait_seconds, poll_seconds=poll_seconds, clock=clock, sleep=sleep)
     snapshot = journal if journal.read_only else journal.snapshot()
     try:
         return await _burn(obligations, journal=snapshot, chain=chain, config=config, collector_tasks=collector_tasks,
                            now=now, cap_rao=cap_rao, unsettled=unsettled, bounds=bounds, cannot_know=cannot_know,
-                           execute=False, verify_rails=verify_rails, signer=None, confirm_rao=confirm_rao,
+                           execute=False, reread=reread, signer=None, confirm_rao=confirm_rao,
                            wait_seconds=wait_seconds, poll_seconds=poll_seconds, clock=clock, sleep=sleep)
     finally:
         if snapshot is not journal:
@@ -493,7 +529,7 @@ async def run_burn(obligations: Iterable[Obligation], *, journal: Journal, chain
 
 
 async def _burn(obligations, *, journal: Journal, chain: PayoutChain, config: PayoutConfig, collector_tasks, now: float,
-                cap_rao: int, unsettled, bounds, cannot_know: Sequence[str], verify_rails, execute: bool,
+                cap_rao: int, unsettled, bounds, cannot_know: Sequence[str], reread, execute: bool,
                 signer: Signer | None, confirm_rao: int | None, wait_seconds: float, poll_seconds: float, clock,
                 sleep) -> dict:
     rails = collector_rails(collector_tasks)
@@ -508,10 +544,13 @@ async def _burn(obligations, *, journal: Journal, chain: PayoutChain, config: Pa
     head, expected = await check_journal(journal, chain, config, receipt, pending=pending, unreadable=unreadable)
     await check_collector(chain, config, receipt, head)
     stake = await chain.collector_stake_rao(head)
-    # The registry is read again after the finalized balance being considered: a rail declared, or a
-    # ceiling or a rate changed, between the two reads is not in the bounds computed from the first.
-    if verify_rails is not None and not cannot_know and not await verify_rails():
-        cannot_know = (RAILS_CHANGED,)
+    # The registry is read again after the finalized balance being considered: an order declared between the
+    # two reads is kept for, as the others are.
+    if reread is not None and not cannot_know:
+        try:
+            unsettled, bounds = await reread()
+        except RailsChanged as exc:
+            cannot_know = (str(exc),)
     bounds = dict(bounds or {})
     cannot_know = [*cannot_know, *(f"nothing bounds what collector-rail task {task} may still be owed"
                                    for task in sorted(set(rails) - set(bounds)))]
@@ -642,7 +681,7 @@ async def record_burn(*, journal: Journal, chain: PayoutChain, config: PayoutCon
     return close_receipt(receipt)
 
 
-__all__ = ["DEFAULT_AHEAD_DAYS", "DEFAULT_UNSETTLED_DAYS", "RAILS_CHANGED", "REGISTRY_NOT_READ",
+__all__ = ["DEFAULT_AHEAD_DAYS", "DEFAULT_UNSETTLED_DAYS", "REGISTRY_NOT_READ",
            "SURPLUS_RECEIPT_SCHEMA", "BASIS_CEILING", "BASIS_RECENT", "Closed", "RailBound", "bound_left",
            "closed_rails", "kept", "owed_by_period", "owed_by_task", "owed_rao", "rail_bounds", "recent_most",
-           "record_burn", "run_burn", "unsettled_by_task", "unsettled_rao", "window_from"]
+           "record_burn", "reserve_again", "run_burn", "unsettled_by_task", "unsettled_rao", "window_from"]

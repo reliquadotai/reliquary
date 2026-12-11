@@ -1129,10 +1129,14 @@ async def burn_rule(journal, *, now: float, archives: str, prices: str, assume_c
     except Exception as exc:  # noqa: BLE001 - the payments go on; the move to the burn account waits
         why = f"what the collector-rail tasks keep could not be read: {type(exc).__name__}: {exc}"
         return BurnRule(account=PAYOUT_BURN_COLDKEY, max_rao=max_rao, cannot_know=(why[:500],), weekday=weekday)
-    if pay_rails is not None and held["rails"] != pay_rails:
-        held["cannot_know"].append("the collector rails changed after the payments were read")
+    if pay_rails is not None:
+        # An order declared since the payments were read has no archive yet: its bounds say what it keeps.
+        new = {task for task in held["rails"] if task not in pay_rails}
+        if (any(held["rails"].get(task) != first for task, first in pay_rails.items())
+                or any(o.task_id in new for o in held["ledger"].obligations)):
+            held["cannot_know"].append("the collector rails changed after the payments were read")
     return BurnRule(account=PAYOUT_BURN_COLDKEY, max_rao=max_rao, bounds=held["bounds"], unsettled=held["unsettled"],
-                    cannot_know=tuple(held["cannot_know"]), verify_rails=held["verify_rails"], weekday=weekday,
+                    cannot_know=tuple(held["cannot_know"]), reread=held["reread"], weekday=weekday,
                     obligations=tuple(held["ledger"].obligations))
 
 
@@ -1360,14 +1364,17 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
                          api: str | None = None) -> dict:
     """What a surplus burn, or a burn transfer of a pass (``pay-auto --burn``), keeps for the collector-rail tasks,
     read before it (read-only): ``{"ledger", "rails", "used", "published", "cannot_know", "unsettled", "bounds",
-    "verify_rails", "paid_tasks"}``. ``cannot_know``: why what the collector owes is not known; any one of them
-    holds every burn. ``strict``: an index of receipts that cannot be read is a reason not to know, where a dry
-    run with no amount to sign goes on without it. ``index``: where, and with what identity, the published index
-    of receipts is read (``_burn_index``); none: the archives' bucket, with the environment's identity. ``api``:
-    the public order routes, where the status of a retired order's job is read (default ``sources.DEFAULT_API``)."""
+    "reread", "paid_tasks"}``. ``cannot_know``: why what the collector owes is not known; any one of them
+    holds every burn. ``reread``: asked once the balance is read, ``unsettled`` and ``bounds`` as the registry then
+    reads (``surplus.reserve_again``); it raises ``RailsChanged`` when they cannot be given. ``strict``: an index of
+    receipts that cannot be read is a reason not to know, where a dry run with no amount to sign goes on without it.
+    ``index``: where, and with what identity, the published index of receipts is read (``_burn_index``); none: the
+    archives' bucket, with the environment's identity. ``api``: the public order routes, where the status of a
+    retired order's job is read (default ``sources.DEFAULT_API``)."""
     from reliquary.ledger import sources
     from reliquary.ledger.obligations import PayTerms, utc_day
-    from reliquary.ledger.surplus import REGISTRY_NOT_READ, reserve_terms
+    from reliquary.ledger.payout import RailsChanged
+    from reliquary.ledger.surplus import REGISTRY_NOT_READ, reserve_again, reserve_terms
 
     paid_tasks = journal.paid_tasks()
     ledger, rails, view, used = await _collector_ledger(
@@ -1383,9 +1390,10 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
         cannot_know.append(f"{len(unknown)} archive(s) of collector-rail tasks could not be valued "
                            f"(first: {unknown[0]})")
     drains = used.pop("job_drains", {})
-    unsettled, bounds, unbounded, closed = reserve_terms(
-        rails, view, ledger.obligations, settled=used["settled"], closings=used["closings"], jobs=drains,
-        drained=used.pop("proven_drains", ()), now=now, unsettled_days=unsettled_days, ahead_days=ahead_days)
+    read = {"settled": used["settled"], "closings": used["closings"], "jobs": drains,
+            "drained": used.pop("proven_drains", ()), "now": now, "unsettled_days": unsettled_days,
+            "ahead_days": ahead_days}
+    unsettled, bounds, unbounded, closed = reserve_terms(rails, view, ledger.obligations, **read)
     used["ended_orders"] = {task: {"last_period": c.last, "released": c.released,
                                    **({"job_status": drains[task][1]} if task in drains else {})}
                             for task, c in closed.items()}
@@ -1405,13 +1413,16 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
     if published and not rails:
         cannot_know.append(f"the published receipts list {published} transfer(s) the collector paid and the "
                            "registry shows no task on the collector rail: a collector rail has run")
-    async def rails_unchanged():
-        from reliquary.ledger.sources import read_registry_ceilings
 
-        return view is not None and await read_registry_ceilings() == view
+    async def reread():
+        latest = await sources.read_registry_ceilings()
+        why = REGISTRY_NOT_READ if view is None else sources.terms_changed(view, latest, ledger.anomalies)
+        if why is not None:
+            raise RailsChanged(why)
+        return reserve_again(rails, view, latest, ledger.obligations, unsettled, bounds, **read)
 
     return {"ledger": ledger, "rails": rails, "used": used, "published": published, "cannot_know": cannot_know,
-            "unsettled": unsettled, "bounds": bounds, "verify_rails": rails_unchanged, "paid_tasks": paid_tasks}
+            "unsettled": unsettled, "bounds": bounds, "reread": reread, "paid_tasks": paid_tasks}
 
 
 async def collect_burn(*, now: float, archives: str, prices: str, network: str, netuid: int, collector_coldkey: str,
@@ -1436,7 +1447,7 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
                                     index=index, unsettled_days=unsettled_days, ahead_days=ahead_days)
         ledger, rails, used, published = held["ledger"], held["rails"], held["used"], held["published"]
         cannot_know, unsettled, bounds = held["cannot_know"], held["unsettled"], held["bounds"]
-        rails_unchanged, paid_tasks = held["verify_rails"], held["paid_tasks"]
+        reread, paid_tasks = held["reread"], held["paid_tasks"]
         if payer is not None:
             reserve_rao = max(reserve_rao, BURN_BUFFER_RAO)
         subtensor = await _subtensor(network)
@@ -1450,7 +1461,7 @@ async def collect_burn(*, now: float, archives: str, prices: str, network: str, 
         try:
             receipt = await run_burn(ledger.obligations, journal=journal, chain=chain, config=config,
                                      collector_tasks=rails, now=now, cap_rao=cap_rao, unsettled=unsettled,
-                                     bounds=bounds, cannot_know=cannot_know, verify_rails=rails_unchanged,
+                                     bounds=bounds, cannot_know=cannot_know, reread=reread,
                                      execute=execute, signer=signer, confirm_rao=confirm_rao,
                                      wait_seconds=wait_seconds)
         except (Exception, asyncio.CancelledError) as exc:

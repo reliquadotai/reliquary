@@ -154,7 +154,7 @@ import uuid
 import math
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -396,6 +396,14 @@ class JournalBusy(PayoutError):
     the system could not take for another reason (``ENOLCK``, say) is that error, a failure."""
 
 
+class RailsChanged(PayoutError):
+    """The registry, read again once the balance was, does not let the collector-rail tasks' reserve be given:
+    what ``why`` says may make them owed more than what was read shows. Nothing is burned on it."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__(f"the collector rails changed in the registry while the balance was read: {why}")
+
+
 class ChainReadError(PayoutError):
     """A chain read that cannot be right (a node's error decodes as the storage's
     empty default, a block that cannot be fetched): nothing is settled on it."""
@@ -481,7 +489,7 @@ class BurnRule:
 
     ``account``: the burn account, ``constants.PAYOUT_BURN_COLDKEY``. ``max_rao``: the most one pass moves,
     the owner's figure; the payer's signing service bounds it again with what its day and its open ceiling
-    have left. ``bounds``, ``unsettled``, ``cannot_know`` and ``verify_rails``: as for a surplus burn
+    have left. ``bounds``, ``unsettled``, ``cannot_know`` and ``reread``: as for a surplus burn
     (``reliquary.ledger.surplus.run_burn``), read before the pass; the surplus itself is computed by the pass,
     after its payments, from the journal and the chain as they then stand. ``weekday``: the day each weekly
     cycle opens (``burn_cycle``; None: one a day). ``residue_rao``: what may stay on the burn account once its
@@ -492,7 +500,7 @@ class BurnRule:
     bounds: Mapping = field(default_factory=dict)
     unsettled: Mapping | int = 0
     cannot_know: tuple[str, ...] = ()
-    verify_rails: Callable[[], Awaitable[bool]] | None = None
+    reread: Callable[[], Awaitable[tuple[Mapping, Mapping]]] | None = None
     weekday: int | None = BURN_WEEKDAY
     residue_rao: int = BURN_RESIDUE_RAO
     obligations: Sequence[Obligation] | None = None
@@ -3022,22 +3030,38 @@ async def fit_batch(group: Sequence[Transfer], signer: Signer, limit: tuple[int,
 
 async def burn_facts(journal: Journal, chain: PayoutChain, config: PayoutConfig, burn: BurnRule, *,
                      obligations: Sequence[Obligation], rails: Mapping[str, int], now: float, head: int,
-                     besides: Mapping | None = None) -> dict:
+                     besides: Mapping | None = None) -> tuple[dict, str | None]:
     """What the collector holds at ``head`` and keeps, read from the chain and the journal as they then stand:
     its stake, what is in flight, what its collector-rail tasks keep (``surplus.kept``: task by task, what is
     owed in detail, what its work awaiting audit may owe and its periods to come) and the surplus beyond all
     three and the operating reserve. ``besides``: a burn transfer whose own amount is left out of what is in flight (the
-    one a pass is about to execute)."""
+    one a pass is about to execute). And why what the tasks keep is not known after all (None: it is): the registry
+    is read again once the balance is, so that an order declared in between is kept for."""
     from reliquary.ledger.surplus import kept
 
     stake = await chain.collector_stake_rao(head)
+    burn, why = await burn_reread(burn)
     in_flight = journal.in_flight_rao() - (int(besides["burn_rao"]) if besides is not None else 0)
     valued = obligations if burn.obligations is None else burn.obligations
     held = kept(valued, journal, rails, now, unsettled=burn.unsettled, bounds=burn.bounds)
     reserve = max(config.reserve_rao, BURN_BUFFER_RAO)
     surplus = max(0, stake - held["kept_rao"] - in_flight - reserve)
     return {"finalized_block": head, "collector_stake_rao": stake, "in_flight_rao": in_flight, **held,
-            "reserve_rao": reserve, "surplus_rao": surplus}
+            "reserve_rao": reserve, "surplus_rao": surplus}, why
+
+
+async def burn_reread(burn: BurnRule) -> tuple[BurnRule, str | None]:
+    """The burn rule, with what the collector-rail tasks keep as the registry reads now (``surplus.reserve_again``),
+    and why that is not known (None: it is)."""
+    if burn.reread is None:
+        return burn, None
+    try:
+        unsettled, bounds = await burn.reread()
+    except RailsChanged as exc:
+        return burn, str(exc)
+    except Exception as exc:  # noqa: BLE001 - miner payments do not depend on this extra registry read
+        return burn, f"the collector rails could not be reread ({type(exc).__name__})"
+    return replace(burn, unsettled=unsettled, bounds=bounds), None
 
 
 def _unknowable(burn: BurnRule, rails: Mapping[str, int]) -> list[str]:
@@ -3151,15 +3175,12 @@ async def plan_burn_transfer(journal: Journal, chain: PayoutChain, config: Payou
         plan["burn_account"], why = await burn_account_state(journal, chain, burn, head)
         if why is not None:
             return hold(why)
-        facts = await burn_facts(journal, chain, config, burn, obligations=obligations, rails=rails, now=now,
-                                 head=head)
+        facts, why = await burn_facts(journal, chain, config, burn, obligations=obligations, rails=rails, now=now,
+                                      head=head)
     except ChainReadError as exc:
         # The payments of the pass are sent: the burn transfer waits for a pass that reads the chain.
         return hold(f"the chain could not be read at block {head}: {exc}")
     plan.update(facts)
-    # The registry is read again after the balance: a rail declared, or a ceiling or a rate changed, between
-    # the two reads is not in the bounds computed from the first.
-    why = await burn_rails_refusal(burn)
     if why is not None:
         return hold(why)
     try:
@@ -3214,11 +3235,10 @@ async def burn_transfer_check(journal: Journal, chain: PayoutChain, config: Payo
         _, why = await burn_account_state(journal, chain, burn, head)
         if why is not None:
             return "withdraw", why
-        facts = await burn_facts(journal, chain, config, burn, obligations=obligations, rails=rails, now=now,
-                                 head=head, besides=batch)
+        facts, why = await burn_facts(journal, chain, config, burn, obligations=obligations, rails=rails, now=now,
+                                      head=head, besides=batch)
     except ChainReadError as exc:
         return "defer", f"the chain could not be read at block {head}: {exc}"
-    why = await burn_rails_refusal(burn)
     if why is not None:
         return "defer", why
     if amount > facts["surplus_rao"]:
@@ -3227,15 +3247,6 @@ async def burn_transfer_check(journal: Journal, chain: PayoutChain, config: Payo
                             f"{facts['in_flight_rao']}, reserve {facts['reserve_rao']}), under the {amount} it moves: "
                             "it is never executed short of its surplus")
     return None, None
-
-
-async def burn_rails_refusal(burn: BurnRule) -> str | None:
-    try:
-        if burn.verify_rails is not None and not await burn.verify_rails():
-            return "the collector rails changed in the registry while the balance was read"
-    except Exception as exc:  # noqa: BLE001 - miner payments do not depend on this extra registry read
-        return f"the collector rails could not be reread ({type(exc).__name__})"
-    return None
 
 
 def check_published(receipt: dict, unpublished: Collection[str] | None) -> None:
@@ -3823,7 +3834,9 @@ async def _pass(obligations: Iterable[Obligation], *, journal: Journal, chain: P
                         break
                     tip, nonce = where
             if moving and not withdraw:
-                why = await burn_rails_refusal(burn)
+                # Asked again once the blocks are scanned: what the registry declares by now is kept for too.
+                _, why = await burn_transfer_check(journal, chain, config, burn, batch, obligations=obligations,
+                                                   rails=rails, now=now, head=tip)
                 if why is None:
                     verdict, reason = move_verdict(batch, tip)
                     why = reason if verdict != "approved" else None
@@ -4260,6 +4273,7 @@ __all__ = [
     "PayoutChain",
     "PayoutConfig",
     "PayoutError",
+    "RailsChanged",
     "SignedBatch",
     "Signer",
     "Transfer",
