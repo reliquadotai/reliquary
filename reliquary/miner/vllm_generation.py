@@ -406,10 +406,12 @@ class VLLMRolloutGenerator:
         max_num_seqs: int = 256, enforce_eager: bool = False,
         engine: Any | None = None, sampling_params_class: Any | None = None,
         lm_head_fp32: bool | None = None, quantization: str | None = None,
-        max_loras: int = 0, max_lora_rank: int = 32,
+        max_loras: int = 0, max_lora_rank: int = 32, dtype: str = "bfloat16",
     ) -> None:
         self.model_path = model_path
         self.revision = revision
+        # The compute dtype of the job it serves (``JobSpec.dtype``); another one reloads the engine.
+        self.dtype = dtype
         self._settings = {
             "max_model_len": max_model_len,
             "gpu_memory_utilization": gpu_memory_utilization,
@@ -446,19 +448,19 @@ class VLLMRolloutGenerator:
 
         before = set(child_pids())
         engine = LLM(
-            model=model_path, revision=revision, dtype="bfloat16",
+            model=model_path, revision=revision, dtype=self.dtype,
             logits_processors=[RunnerForcedSeedVLLMProcessor], **self._settings,
         )
         # The spawned engine core holds the GPU: it must not outlive a miner killed with SIGKILL.
         reap_engine_children_on_exit(before)
         logger.info(
-            "vLLM generation backend ready (%s%s)", model_path,
-            f"@{revision}" if revision else "",
+            "vLLM generation backend ready (%s%s, %s)", model_path,
+            f"@{revision}" if revision else "", self.dtype,
         )
         return engine
 
-    def reload(self, model_path: str, revision: str | None = None) -> None:
-        """Point the generator at new weights.
+    def reload(self, model_path: str, revision: str | None = None, dtype: str | None = None) -> None:
+        """Point the generator at new weights (and ``dtype``, when given).
 
         vLLM holds its weights for the engine's life, so this rebuilds it. That
         costs a model load per checkpoint, which is why the miner pulls a
@@ -466,7 +468,18 @@ class VLLMRolloutGenerator:
         """
         del self._llm
         self.model_path, self.revision = model_path, revision
+        if dtype is not None:
+            self.dtype = dtype
         self._llm = self._build(model_path, revision)
+
+    def ensure_dtype(self, dtype: str) -> bool:
+        """Serve the next job in ``dtype``: the engine is rebuilt (same weights) when it computes in another one.
+        True when it was rebuilt."""
+        if dtype == self.dtype:
+            return False
+        logger.info("vLLM engine computes in %s, the next job in %s: reloading", self.dtype, dtype)
+        self.reload(self.model_path, self.revision, dtype=dtype)
+        return True
 
     def generate(
         self, prompt_tokens: list[int], *, randomness: str, prompt_idx: int,

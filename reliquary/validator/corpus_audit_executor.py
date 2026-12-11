@@ -23,6 +23,7 @@ from reliquary.validator.corpus_audit_protocol import (
     ITEM_ERROR,
     AuditLease,
 )
+from reliquary.corpus.job import DEFAULT_DTYPE, DTYPES
 from reliquary.validator.lease_executor import TOKEN_ENV, LeaseExecutor, serve_executor
 
 logger = logging.getLogger(__name__)
@@ -203,9 +204,10 @@ def calibrate_capacity(score: Callable[[list, int], Any], *, vocab: int, batch_t
     return sum(len(tokens) - prompt for tokens, prompt, *_ in rows) / elapsed
 
 
-def load_public_model(model_id: str, revision: str):
+def load_public_model(model_id: str, revision: str, dtype: str = "bfloat16"):
     """The checkpoint from the public HF repo at the pinned revision, with no
-    credential at all (``token=False``), on the pod's volume when it has one."""
+    credential at all (``token=False``), on the pod's volume when it has one,
+    in ``dtype`` (its jobs' compute dtype, ``JobSpec.dtype``)."""
     import torch
     from huggingface_hub import snapshot_download
 
@@ -221,8 +223,38 @@ def load_public_model(model_id: str, revision: str):
         directory = snapshot_download(model_id, revision=revision, token=False, cache_dir=cache_dir)
     pin_kernel_configs()
     return load_text_only_model(
-        directory, torch_dtype=torch.bfloat16, attn_implementation=ATTN_IMPLEMENTATION,
+        directory, torch_dtype=getattr(torch, dtype), attn_implementation=ATTN_IMPLEMENTATION,
     ).to("cuda").eval()
+
+
+def weight_bytes(model) -> int | None:
+    """The bytes a loaded model's weights take on the card; None when unknown."""
+    try:
+        return sum(t.numel() * t.element_size()
+                   for t in [*model.parameters(), *model.buffers()])
+    except Exception:  # noqa: BLE001 - not a torch module: unknown
+        return None
+
+
+def _release_cuda() -> None:
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        logger.debug("empty_cache failed", exc_info=True)
+
+
+# A job is scored only in its own dtype (``JobSpec.dtype``). An executor serves one model but may see jobs of both
+# dtypes: it keeps one weight copy per dtype in demand while the card keeps SMALL_CARD_FREE_BYTES free beside them
+# (a 9B on an 80 GB card holds both), else holds one and swaps (a 27B on an 80 GB card): it drains the loaded dtype,
+# or swaps after SWAP_MIN_SECONDS when the other waits. It loads only between leases, never holding one, and claims
+# only the dtypes it holds; a lease in a dtype it does not hold is answered as an error (requeued, nobody judged).
+SWAP_MIN_SECONDS = 600.0
 
 
 class AuditExecutor(LeaseExecutor):
@@ -230,10 +262,11 @@ class AuditExecutor(LeaseExecutor):
 
     def __init__(self, *, http, executor_id: str, token: str, model_id: str | None = None,
                  model_revision: str | None = None,
-                 load_model: Callable[[str, str], Any] = load_public_model,
+                 load_model: Callable[..., Any] = load_public_model,
                  progress: Callable[[str, str], tuple[int, int]] | None = None,
                  batch_tokens: int | None = None,
                  free_bytes: Callable[[], int | None] = _free_cuda_bytes,
+                 model_bytes: Callable[[Any], int | None] = weight_bytes,
                  heartbeat_seconds: float = HEARTBEAT_SECONDS,
                  idle_seconds: float = IDLE_SECONDS,
                  clock: Callable[[], float] = time.monotonic,
@@ -245,7 +278,12 @@ class AuditExecutor(LeaseExecutor):
         self.model_id, self.model_revision = model_id, model_revision
         self._load_model = load_model
         self._progress = progress
-        self._model = None
+        self._model_bytes = model_bytes
+        # dtype -> its loaded weights (``SWAP_MIN_SECONDS``); when the last load happened.
+        self._models: dict[str, Any] = {}
+        self._loaded_at = float("-inf")
+        # The control's demand per dtype on this model (its heartbeat answer's ``dtypes``: waiting batches).
+        self._demand: dict[str, int] = {}
         # Sized to the card once the model is loaded, unless the caller or the operator set it.
         self._batch_sized = batch_tokens is not None or BATCH_TOKENS_ENV in os.environ
         if batch_tokens is None:
@@ -258,14 +296,120 @@ class AuditExecutor(LeaseExecutor):
         # An older control refuses a protocol it does not know: the executor steps down, and offers all again later.
         self._draws = 2
         self._draws_retry_at = 0.0
-        # Completion tokens per second at full load (``calibrate_capacity``), None until measured.
-        self._capacity: float | None = None
+        # Completion tokens per second at full load (``calibrate_capacity``), per dtype measured.
+        self._capacities: dict[str, float] = {}
+
+    @property
+    def _model(self):
+        """The bfloat16 weights, else the one dtype loaded (None: nothing loaded)."""
+        if DEFAULT_DTYPE in self._models:
+            return self._models[DEFAULT_DTYPE]
+        return next(iter(self._models.values()), None)
+
+    @_model.setter
+    def _model(self, model) -> None:
+        self._models = {} if model is None else {DEFAULT_DTYPE: model}
+
+    @property
+    def _capacity(self) -> float | None:
+        """The capacity of the bfloat16 weights, else of the dtype measured."""
+        if DEFAULT_DTYPE in self._capacities:
+            return self._capacities[DEFAULT_DTYPE]
+        return next(iter(self._capacities.values()), None)
 
     def heartbeat_detail(self) -> dict:
-        detail = {"leases": self.leases, "loaded": self._model is not None}
+        detail = {"leases": self.leases, "loaded": any(m is not None for m in self._models.values())}
+        if self._models and set(self._models) != {DEFAULT_DTYPE}:
+            detail["loaded_dtypes"] = ",".join(sorted(self._models))
         if self._capacity is not None:
             detail["capacity_tokens_per_second"] = round(self._capacity)
+        if set(self._capacities) - {DEFAULT_DTYPE}:
+            # Each dtype at the speed it was measured at.
+            detail.update({f"capacity_tokens_per_second_{d}": round(c) for d, c in self._capacities.items()})
         return detail
+
+    async def heartbeat(self) -> dict:
+        answer = await super().heartbeat()
+        demand = answer.get("dtypes") if isinstance(answer, dict) else None
+        if isinstance(demand, dict):
+            self._demand = {d: int(n) for d, n in demand.items()
+                            if d in DTYPES and isinstance(n, int) and not isinstance(n, bool)}
+        return answer
+
+    def _first_dtype(self) -> str:
+        """The dtype loaded first: bfloat16 unless the control serves this model only in another one."""
+        if not self._demand or DEFAULT_DTYPE in self._demand:
+            return DEFAULT_DTYPE
+        return max(sorted(self._demand), key=lambda d: self._demand[d])
+
+    def _load_dtype(self, dtype: str):
+        """``load_model(model_id, revision)`` for bfloat16 (as an older loader takes it), with the dtype otherwise."""
+        if dtype == DEFAULT_DTYPE:
+            return self._load_model(self.model_id, self.model_revision)
+        return self._load_model(self.model_id, self.model_revision, dtype)
+
+    def _room_for_another(self) -> bool:
+        """Whether one more weight copy leaves the card SMALL_CARD_FREE_BYTES free (unknown: no)."""
+        free = self._free_bytes()
+        sizes = [self._model_bytes(m) for m in self._models.values()]
+        if free is None or not sizes or any(size is None for size in sizes):
+            return False
+        return free - max(sizes) >= SMALL_CARD_FREE_BYTES
+
+    def _wanted_dtype(self) -> str | None:
+        """A dtype the control serves this model in that this executor does not hold, the most waited first."""
+        missing = [d for d in self._demand if d not in self._models]
+        if not missing:
+            return None
+        return max(sorted(missing), key=lambda d: self._demand[d])
+
+    async def _balance_dtypes(self) -> bool:
+        """Between leases: load a dtype in demand it does not hold, beside the others when the card has room, else
+        in place of the one it holds once that one is drained (or held SWAP_MIN_SECONDS while the other waits).
+        True when the weights changed."""
+        if not self._models:
+            if self._loaded_at == float("-inf"):
+                return False                    # not started
+            # A swap whose load failed: load again (the run loop backed off).
+            await self._load_into(self._wanted_dtype() or self._first_dtype())
+            return True
+        wanted = self._wanted_dtype()
+        if wanted is None:
+            return False
+        if not self._room_for_another():
+            waiting = self._demand.get(wanted, 0)
+            held = {d: self._demand.get(d, 0) for d in self._models}
+            drained = all(n == 0 for n in held.values())
+            unserved = all(d not in self._demand for d in self._models)
+            overdue = waiting > 0 and self._clock() - self._loaded_at >= SWAP_MIN_SECONDS
+            if not (unserved or (waiting > 0 and (drained or overdue))):
+                return False
+            logger.info("audit executor %s: swapping %s for %s weights (%s)", self._executor_id,
+                        ",".join(sorted(self._models)), wanted, held)
+            self._models = {}
+            _release_cuda()
+        else:
+            logger.info("audit executor %s: loading %s weights beside %s", self._executor_id, wanted,
+                        ",".join(sorted(self._models)))
+        await self._load_into(wanted)
+        return True
+
+    async def _load_into(self, dtype: str) -> None:
+        self._models[dtype] = await self._load_heartbeating(dtype)
+        self._loaded_at = self._clock()
+        if not self._batch_sized:
+            free = self._free_bytes()
+            self._batch_tokens = batch_tokens_for(free, self._batch_tokens)
+            logger.info("audit executor %s: %s GB free after the %s load, batches of %d tokens",
+                        self._executor_id, "?" if free is None else round(free / 1e9, 1), dtype,
+                        self._batch_tokens)
+        try:
+            self._capacities[dtype] = await asyncio.to_thread(self._calibrate, dtype)
+            logger.info("audit executor %s: capacity %.0f completion tok/s at full load in %s", self._executor_id,
+                        self._capacities[dtype], dtype)
+        except Exception:
+            # The control falls back to what it measures: never a reason not to serve.
+            logger.exception("audit executor %s: capacity not measured in %s", self._executor_id, dtype)
 
     async def start(self) -> None:
         """Learn the registered model from the control when not given, then load it."""
@@ -277,45 +421,36 @@ class AuditExecutor(LeaseExecutor):
                 f"this executor is registered for {answer['model_id']}@{answer['model_revision']}, "
                 f"not {self.model_id}@{self.model_revision}"
             )
-        logger.info("audit executor %s loading %s@%s", self._executor_id, self.model_id,
-                    self.model_revision)
+        dtype = self._first_dtype()
+        logger.info("audit executor %s loading %s@%s in %s", self._executor_id, self.model_id,
+                    self.model_revision, dtype)
         try:
-            self._model = await self._load_heartbeating()
+            await self._load_into(dtype)
         except (DiskTooSmall, SlowDownload) as exc:
             # Exiting would only restart the container into the same full disk, heartbeating each time:
             # go silent instead, so the fleet sees a dead pod and replaces it on another host.
             logger.critical("audit executor %s cannot run on this pod: %s", self._executor_id, exc)
             await asyncio.Event().wait()
-        if not self._batch_sized:
-            free = self._free_bytes()
-            self._batch_tokens = batch_tokens_for(free, self._batch_tokens)
-            logger.info("audit executor %s: %s GB free after the load, batches of %d tokens",
-                        self._executor_id, "?" if free is None else round(free / 1e9, 1), self._batch_tokens)
-        try:
-            self._capacity = await asyncio.to_thread(self._calibrate)
-            logger.info("audit executor %s: capacity %.0f completion tok/s at full load", self._executor_id,
-                        self._capacity)
-        except Exception:
-            # The control falls back to what it measures: never a reason not to serve.
-            logger.exception("audit executor %s: capacity not measured", self._executor_id)
 
-    def _calibrate(self) -> float:
+    def _calibrate(self, dtype: str = DEFAULT_DTYPE) -> float:
         import torch
 
         from reliquary.protocol.toploc import MIN_CHUNK_TOKENS
         from reliquary.validator.corpus_audit import score_sequences
 
+        model = self._models[dtype]
+
         def score(rows, batch_tokens):
-            score_sequences(self._model, rows, chunk_tokens=MIN_CHUNK_TOKENS, topk=8, batch_tokens=batch_tokens)
+            score_sequences(model, rows, chunk_tokens=MIN_CHUNK_TOKENS, topk=8, batch_tokens=batch_tokens)
             torch.cuda.synchronize()
 
-        return calibrate_capacity(score, vocab=self._model.get_input_embeddings().num_embeddings,
+        return calibrate_capacity(score, vocab=model.get_input_embeddings().num_embeddings,
                                   batch_tokens=self._batch_tokens)
 
-    async def _load_heartbeating(self):
+    async def _load_heartbeating(self, dtype: str = DEFAULT_DTYPE):
         """Load the model while heartbeating, so a slow 27B download is not taken for a dead pod;
         raise ``SlowDownload`` once the download cannot end within the load budget."""
-        loading = asyncio.ensure_future(asyncio.to_thread(self._load_model, self.model_id, self.model_revision))
+        loading = asyncio.ensure_future(asyncio.to_thread(self._load_dtype, dtype))
         started, first = self._clock(), None
         while True:
             done, _ = await asyncio.wait({loading}, timeout=self._heartbeat_every)
@@ -352,8 +487,13 @@ class AuditExecutor(LeaseExecutor):
             if lease.min_chunk_tokens not in (None, MIN_CHUNK_TOKENS):
                 # The floor is the scorer's own; a lease cannot move it.
                 raise ValueError(f"lease chunking floor {lease.min_chunk_tokens} is not this build's")
+            dtype = lease.dtype or DEFAULT_DTYPE
+            model = self._models.get(dtype)
+            if model is None:
+                # Never scored in another dtype: the batch goes back to the control.
+                raise ValueError(f"lease is in {dtype}, this executor holds {sorted(self._models) or 'nothing'}")
             scores, _, _ = score_sequences(
-                self._model,
+                model,
                 [(i.tokens, i.prompt_len, None, None if i.spans is None else [tuple(s) for s in i.spans], i.draw)
                  if i.draw is not None
                  else (i.tokens, i.prompt_len, i.proofs) if i.spans is None
@@ -374,8 +514,13 @@ class AuditExecutor(LeaseExecutor):
     async def step(self) -> bool:
         """One claim; True when a lease was scored and posted."""
         await self.heartbeat_if_due()
+        if await self._balance_dtypes():
+            await self.heartbeat()
         body = {"executor_id": self._executor_id, "model_id": self.model_id,
                 "model_revision": self.model_revision}
+        if self._models and set(self._models) != {DEFAULT_DTYPE}:
+            # The dtypes it holds; left out when only bfloat16, so an older control takes the claim as before.
+            body["dtypes"] = sorted(self._models)
         if self._draws < 2 and self._clock() >= self._draws_retry_at:
             self._draws = 2
         base = [AUDIT_PROTOCOL, AUDIT_PROTOCOL_V2] if self._prefix == AUDIT_PREFIX else [AUDIT_PROTOCOL]

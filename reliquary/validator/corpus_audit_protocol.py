@@ -56,6 +56,10 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+# A job's compute dtype (``corpus.job.DTYPES``): its rows are scored with the model in it, and nothing else.
+DtypeName = Literal["bfloat16", "float16"]
+
+
 class ClaimRequest(_Strict):
     executor_id: ExecutorId
     model_id: str = Field(min_length=1, max_length=256)
@@ -63,6 +67,8 @@ class ClaimRequest(_Strict):
     # What the executor can score; an executor that predates v2 sends none.
     protocols: list[ProtocolName] = Field(
         default_factory=lambda: [AUDIT_PROTOCOL], min_length=1, max_length=4)
+    # The dtypes whose weights it holds now; absent (an older executor, or bfloat16 alone): bfloat16.
+    dtypes: list[DtypeName] | None = Field(default=None, min_length=1, max_length=2)
 
 
 class HeartbeatRequest(_Strict):
@@ -116,6 +122,8 @@ class AuditLease(_Strict):
     expires_at: float
     items: list[AuditItem] = Field(min_length=1, max_length=MAX_LEASE_ITEMS)
     min_chunk_tokens: int | None = Field(default=None, gt=0)
+    # The dtype its items are scored in (their job's); absent: bfloat16. Only an executor that claimed it gets one.
+    dtype: DtypeName | None = None
 
     @model_validator(mode="after")
     def _v2_iff_spans(self) -> "AuditLease":
@@ -182,6 +190,7 @@ __all__ = [
     "AuditLease",
     "AuditResult",
     "ClaimRequest",
+    "DtypeName",
     "HeartbeatRequest",
     "ITEM_ERROR",
     "ITEM_OK",

@@ -131,6 +131,9 @@ class CorpusRejectReason(str, Enum):
     DRAW_SLOT_LEASED = "draw_slot_leased"
     # A job priced by auction (``corpus.token_auction``): only a slot this hotkey leased is paid, so only it is taken.
     LEASE_REQUIRED = "lease_required"
+    # A bid or lease request whose compute dtype (absent: bfloat16) is not its job's (``JobSpec.dtype``): refused
+    # before anything is held, so it is never charged, never a contract.
+    DTYPE_MISMATCH = "dtype_mismatch"
 
 
 class CorpusCompletion(BaseModel):
@@ -311,6 +314,8 @@ class CorpusLeaseRequest(BaseModel):
     nonce: str = Field(pattern=r"^[0-9a-f]{32}$")
     count: int | None = Field(default=None, ge=1, le=MAX_LEASES_PER_REQUEST)
     signature: str = Field(min_length=1, max_length=256)
+    # The dtype the miner computes in (signed); absent: bfloat16. Refused unless the job's (``JobSpec.dtype``).
+    dtype: Literal["bfloat16", "float16"] | None = None
 
 
 class CorpusLeaseReleaseRequest(BaseModel):
@@ -341,6 +346,8 @@ class CorpusAskRequest(BaseModel):
     # The hotkey takes its next leases in its accepted submissions' answers (``detail["next_leases"]``): each
     # submission refills its batch without a lease request (docs/design/2026-11-17-lease-allocation.md 3.5).
     swap: bool | None = None
+    # As a lease request's: the dtype the miner computes in, signed; absent: bfloat16.
+    dtype: Literal["bfloat16", "float16"] | None = None
 
 
 class CorpusStandingAskRequest(BaseModel):

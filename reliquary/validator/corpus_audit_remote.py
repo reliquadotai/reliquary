@@ -28,6 +28,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from reliquary.protocol.toploc import MIN_CHUNK_TOKENS, ChunkResult
+from reliquary.corpus.job import DEFAULT_DTYPE
 from reliquary.infrastructure.corpus_attempt_store import AttemptRefused
 from reliquary.validator.durable_attempts import DurableAttempts
 from reliquary.validator.corpus_audit_protocol import (
@@ -489,7 +490,8 @@ class RemoteAuditDispatcher(ExecutorLeases):
                  live_seconds: float = EXECUTOR_LIVE_SECONDS,
                  queue_wait_seconds: float = QUEUE_WAIT_SECONDS,
                  max_leases_per_executor: int = MAX_LEASES_PER_EXECUTOR,
-                 expiry_strikes: int = LEASE_EXPIRY_STRIKES, attempt_store=None) -> None:
+                 expiry_strikes: int = LEASE_EXPIRY_STRIKES, attempt_store=None,
+                 dtype: str = DEFAULT_DTYPE) -> None:
         super().__init__(directory=directory, quarantine=quarantine,
                          record_heartbeat=record_heartbeat, clock=clock,
                          live_seconds=live_seconds,
@@ -505,13 +507,22 @@ class RemoteAuditDispatcher(ExecutorLeases):
         self._queue: collections.deque[_Work] = collections.deque()
         self._local: collections.deque[_Work] = collections.deque()
         self._protocols: dict[str, tuple[str, ...]] = {}
+        # Every job this control serves is computed in this one dtype (``multi_job_refusal``): leased only to
+        # executors that last claimed holding the model in it (none named: bfloat16), else scored here.
+        self.dtype = dtype
+        self._dtypes: dict[str, tuple[str, ...]] = {}
 
     # -- the auditor's side ------------------------------------------------
 
     def connected_for(self, protocol: str) -> bool:
-        """A live, authorised executor that last claimed with ``protocol``."""
+        """A live, authorised executor that last claimed with ``protocol``, holding the model in this dtype."""
         return any(protocol in self._protocols.get(eid, (AUDIT_PROTOCOL,))
+                   and self.dtype in self._dtypes.get(eid, (DEFAULT_DTYPE,))
                    for eid in self._live_executors())
+
+    def dtype_demand(self) -> dict[str, int]:
+        """The heartbeat answer's ``dtypes``: this control's dtype and its batches waiting."""
+        return {self.dtype: sum(1 for work in self._queue if not work.future.done())}
 
     async def score(self, items: Sequence[dict]) -> list[tuple]:
         """``(status, chunks, scored_by[, diagnostics])`` for each item (``tokens``,
@@ -552,9 +563,12 @@ class RemoteAuditDispatcher(ExecutorLeases):
 
     # -- the executor's side -----------------------------------------------
 
-    def claim(self, executor_id: str, protocols=(AUDIT_PROTOCOL,)) -> dict | None:
+    def claim(self, executor_id: str, protocols=(AUDIT_PROTOCOL,), dtypes=None) -> dict | None:
         self._contact(executor_id)
         self._protocols[executor_id] = tuple(protocols)
+        self._dtypes[executor_id] = tuple(dtypes or (DEFAULT_DTYPE,))
+        if self.dtype not in self._dtypes[executor_id]:
+            return None                         # never scored in another dtype
         if self._is_benched(executor_id) or self._held(executor_id) >= self._max_leases:
             return None
         skipped: list[_Work] = []
@@ -585,6 +599,8 @@ class RemoteAuditDispatcher(ExecutorLeases):
             }
             if work.protocol == AUDIT_PROTOCOL_V2:
                 lease_doc["min_chunk_tokens"] = MIN_CHUNK_TOKENS
+            if self.dtype != DEFAULT_DTYPE:
+                lease_doc["dtype"] = self.dtype
             break
         self._queue.extendleft(reversed(skipped))
         return lease_doc
@@ -719,7 +735,9 @@ def build_audit_executor_router(dispatcher: RemoteAuditDispatcher,
                                                     document["model_revision"]):
             raise HTTPException(status_code=409, detail="wrong_model")
         try:
-            lease = await dispatcher.durable_claim(document["executor_id"], tuple(body.protocols))
+            # The dtypes only when named: a claim without them is taken as it always was.
+            lease = await dispatcher.durable_claim(document["executor_id"], tuple(body.protocols),
+                                                   *([body.dtypes] if body.dtypes else []))
         except AttemptRefused as exc:
             raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
         except Exception as exc:
@@ -734,7 +752,7 @@ def build_audit_executor_router(dispatcher: RemoteAuditDispatcher,
         document = _authenticated(request, body.executor_id)
         dispatcher.heartbeat(document["executor_id"], body.detail)
         return {"executor_id": document["executor_id"], "model_id": document["model_id"],
-                "model_revision": document["model_revision"]}
+                "model_revision": document["model_revision"], "dtypes": dispatcher.dtype_demand()}
 
     @router.post("/corpus/internal/audit/{lease_id}/result")
     async def result(lease_id: str, body: AuditResult, request: Request) -> dict:

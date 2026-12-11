@@ -49,7 +49,7 @@ from reliquary.corpus.admission import (
 )
 from reliquary.corpus.checks import CheckResult, completion_digest
 from reliquary.corpus.eval_draw import attempt_digests, has_draw, slot_count, slot_key
-from reliquary.corpus.job import PROMPT_ORDER_MINER_WALK, JobError, JobSpec
+from reliquary.corpus.job import PROMPT_ORDER_MINER_WALK, JobError, JobSpec, job_dtype
 from reliquary.corpus.slots import OPEN_ENCODING, SlotLedger
 from reliquary.corpus.walk import CursorLedger, job_walk_index
 from reliquary.environment.agentic.types import EpisodeTask
@@ -3131,6 +3131,17 @@ def build_corpus_router(
             return []
         return [lease.to_wire() for lease in granted]
 
+    async def _dtype_refusal(request) -> dict | None:
+        """The refusal detail of a bid or lease request in another dtype than the job's (absent: bfloat16), else
+        None. Checked before anything is held or posted: never charged, never a contract."""
+        from reliquary.corpus.job import DEFAULT_DTYPE
+
+        spec = job if job is not None else await _read_job_checked()
+        if spec is None:
+            return None                       # the route's own job check names it
+        wanted, given = job_dtype(spec), getattr(request, "dtype", None) or DEFAULT_DTYPE
+        return None if given == wanted else {"job_dtype": wanted, "dtype": given}
+
     def _fresh(request) -> str | None:
         """Why a signed single-use request is stale or replayed, else None (its nonce is not taken yet)."""
         now = time.time()
@@ -3151,6 +3162,9 @@ def build_corpus_router(
         refused = await _lease_gate(request)
         if refused is not None:
             return refused
+        mismatch = await _dtype_refusal(request)
+        if mismatch is not None:
+            return _lease_refused(CorpusRejectReason.DTYPE_MISMATCH, mismatch)
         if suspect_until is not None:
             # A hotkey whose audits just failed gets no new work until its suspicion ends: everything it sends
             # meanwhile is audited, most of it to be refused (2026-11-13: a caught hotkey's backlog held an
@@ -3210,6 +3224,9 @@ def build_corpus_router(
         gated = await _lease_gate(request)
         if gated is not None:
             return refused(gated.reason, gated.detail)
+        mismatch = await _dtype_refusal(request)
+        if mismatch is not None:
+            return refused(CorpusRejectReason.DTYPE_MISMATCH, mismatch)
         _take_nonce(request)
         if auction is None:
             return refused("not_priced_by_auction")
@@ -3525,7 +3542,9 @@ class CorpusJobRoutes:
                      "prompts": getattr(spec, "prompt_count", None),
                      "samples_per_prompt": getattr(spec, "slots_per_prompt", None),
                      "max_new_tokens": getattr(getattr(spec, "sampling", None), "max_new_tokens", None),
-                     "max_prompt_tokens": getattr(spec, "max_prompt_tokens", None)}
+                     "max_prompt_tokens": getattr(spec, "max_prompt_tokens", None),
+                     # What its miners must compute in (``JobSpec.dtype``).
+                     "dtype": None if spec is None else job_dtype(spec)}
             entry.update({k: v for k, v in facts.items() if v is not None})
             view = getattr(self.routers[job_id], "auction_view", None)
             try:

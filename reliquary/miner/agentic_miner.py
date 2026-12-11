@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from reliquary.corpus.eval_draw import REASON_DRAW_SLOT_TAKEN, has_draw
-from reliquary.corpus.job import PROMPT_ORDER_FREE, scores_model_closes
+from reliquary.corpus.job import PROMPT_ORDER_FREE, job_dtype, scores_model_closes
 from reliquary.corpus.slots import OpenMap, parse_open_map
 from reliquary.corpus.trajectory import BuiltTrajectory, TrajectoryUnbuildable, build_trajectory
 from reliquary.corpus.walk import job_walk_index
@@ -315,7 +315,7 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
             return                          # priced by contract: a bid once per window, never on a timer
         try:
             answer = client.ask(ask_body(job.job_id, identity.hotkey, identity.ask_alpha_per_mtoken,
-                                         identity.sign_lease, identity.ask_capacity))
+                                         identity.sign_lease, identity.ask_capacity, dtype=job_dtype(job)))
         except Exception as exc:  # noqa: BLE001 - the next lease asks again
             logger.warning("%s: posting the ask failed (%r)", tag, exc)
             return
@@ -344,7 +344,8 @@ async def _mine_identity(*, job, identity: Identity, client, engine, runner, dec
         post_ask()
         pause[0] = DRAW_SLOT_WAIT_SECONDS
         try:
-            answer = _retry(lambda: client.lease(lease_body(job.job_id, identity.hotkey, identity.sign_lease)),
+            answer = _retry(lambda: client.lease(lease_body(job.job_id, identity.hotkey, identity.sign_lease,
+                                                            job_dtype(job))),
                             sleep=time.sleep, counts=counts, max_consecutive_failures=5)
         except CorpusMinerHalted:
             raise
@@ -856,7 +857,7 @@ async def run_agentic_miner(*, job, checkpoint_dir: str, proof, tokenizer, ident
                         stop_token_ids=stop_ids,
                         max_total_tokens=job.episode.max_total_tokens, max_num_seqs=max_num_seqs,
                         gpu_memory_utilization=gpu_memory_utilization,
-                        **({"forced": True, "lm_head_fp32": True} if drawn else {}))
+                        dtype=job_dtype(job), **({"forced": True, "lm_head_fp32": True} if drawn else {}))
     engine = GenerateEngine(core, max_total_tokens=job.episode.max_total_tokens,
                             max_tokens_per_turn=job.episode.max_tokens_per_turn,
                             **({"draws": ForcedDraws()} if drawn else {}))
@@ -938,7 +939,7 @@ async def run_suite_miner(*, job, checkpoint_dir: str, proof, tokenizer, identit
                         stop_token_ids=stop_ids,
                         max_total_tokens=job.episode.max_total_tokens, max_num_seqs=max_num_seqs,
                         gpu_memory_utilization=gpu_memory_utilization,
-                        **({"forced": True, "lm_head_fp32": True} if drawn else {}))
+                        dtype=job_dtype(job), **({"forced": True, "lm_head_fp32": True} if drawn else {}))
     engine = GenerateEngine(core, max_total_tokens=job.episode.max_total_tokens,
                             max_tokens_per_turn=job.episode.max_tokens_per_turn,
                             **({"draws": ForcedDraws()} if drawn else {}))

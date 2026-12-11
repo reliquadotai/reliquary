@@ -96,7 +96,14 @@ def multi_job_refusal(pairs, *, proof_of=_contract_toploc,
         if job.job_id in seen:
             return f"tasks {seen[job.job_id]!r} and {entry.task_id!r} both declare job {job.job_id!r}"
         seen[job.job_id] = entry.task_id
+    from reliquary.corpus.job import job_dtype
+
     for entry, job in pairs[1:]:
+        if job_dtype(job) != job_dtype(first_job):
+            return (
+                f"job {job.job_id!r} computes in {job_dtype(job)} but job {first_job.job_id!r} in "
+                f"{job_dtype(first_job)}; one validator serves several jobs only in one dtype"
+            )
         for field in ("checkpoint_repo", "checkpoint_revision", "checkpoint_sha256"):
             if getattr(job, field) != getattr(first_job, field):
                 return (
@@ -1175,10 +1182,13 @@ async def run_corpus_validator(*, wallet, netuid, signer_client, http_host, http
         if generation_only and job.episode is not None:
             raise RuntimeError("the pinned generation control serves single-turn generation jobs")
         if generation_only:
+            from reliquary.corpus.job import job_dtype
+
             refusal = hot_job_refusal(
                 task_entry, job, process_profile=ACTIVE_PROTOCOL_PROFILE,
                 process_contract=ACTIVE_PROTOCOL_PROFILE.to_generation_contract(),
-                fingerprint=split.fingerprint, generation_only=True)
+                fingerprint=split.fingerprint, generation_only=True,
+                process_dtype=job_dtype(manifests[0][2]))
             if refusal is not None:
                 raise RuntimeError(refusal[1])
         # Before any download or ledger migration: a judge process cannot grade.
@@ -1306,9 +1316,13 @@ async def run_corpus_validator(*, wallet, netuid, signer_client, http_host, http
     tokenizer_box["tokenizer"] = tokenizer
     checkpoint_dir = str(directory)
     scorer = None
+    from reliquary.corpus.job import job_dtype
+
+    # Every job here computes in one dtype (``multi_job_refusal``): the model is scored in it.
+    process_dtype = job_dtype(first)
     if split is None and not intake_only:
         model = load_text_only_model(
-            str(directory), torch_dtype=torch.bfloat16, attn_implementation=ATTN_IMPLEMENTATION,
+            str(directory), torch_dtype=getattr(torch, process_dtype), attn_implementation=ATTN_IMPLEMENTATION,
         ).to("cuda").eval()
         proof = toploc_proof(ACTIVE_PROTOCOL_PROFILE)
         vocab_size = model.get_input_embeddings().num_embeddings
@@ -1369,7 +1383,7 @@ async def run_corpus_validator(*, wallet, netuid, signer_client, http_host, http
         checkpoint_sha256 = first.checkpoint_sha256 if first is not None else fingerprint
         directory = ExecutorDirectory(model_id=model_id, model_revision=model_revision)
         remote = RemoteAuditDispatcher(
-            directory=directory, proof=proof, local_scores=local_scores,
+            directory=directory, proof=proof, local_scores=local_scores, dtype=process_dtype,
             attempt_store=AttemptStore({"kind": "audit", "model": model_id,
                 "revision": model_revision, "checkpoint_sha256": checkpoint_sha256,
                 "chunk_tokens": proof.chunk_tokens, "topk": proof.topk}),
@@ -1667,7 +1681,7 @@ async def run_corpus_validator(*, wallet, netuid, signer_client, http_host, http
         admit=lambda task_entry, job: split_episode_refusal(split, job) or hot_job_refusal(
             task_entry, job, process_profile=ACTIVE_PROTOCOL_PROFILE,
             process_contract=process_contract, fingerprint=fingerprint,
-            generation_only=generation_only),
+            generation_only=generation_only, process_dtype=process_dtype),
         drained=drained,
         finals=records if generation_only else None,
         wire_retired=generation_only,

@@ -64,7 +64,12 @@ _JOB_FIELDS = (
 # manifest that predates it stores and hashes byte-identically. A binary that
 # predates it refuses a manifest carrying it (unknown field): miners and
 # validators of a job with ``prompt_start > 0`` need a build that knows it.
-_OPTIONAL_JOB_FIELDS = ("prompt_start", "seed", "submit", "episode", "judge", "max_prompt_tokens")
+_OPTIONAL_JOB_FIELDS = ("prompt_start", "seed", "submit", "episode", "judge", "max_prompt_tokens", "dtype")
+# The dtype miners generate in and the audit scores in. Absent: bfloat16, so every manifest before it hashes as
+# before; a binary that predates it refuses a float16 manifest (unknown field). float16 is for forced-draw jobs only:
+# a toploc proof's thresholds are bfloat16's.
+DEFAULT_DTYPE = "bfloat16"
+DTYPES = ("bfloat16", "float16")
 # Miners size their engine to this allowance plus the completion budget. A single-turn draw can
 # use the remainder of its audit item's sequence for the prompt.
 MAX_JOB_PROMPT_TOKENS = 131072
@@ -365,6 +370,21 @@ def _max_prompt_tokens(raw, sampling: Sampling) -> int | None:
     return value
 
 
+def _dtype(raw) -> str:
+    if "dtype" not in raw:
+        return DEFAULT_DTYPE
+    value = raw["dtype"]
+    if not isinstance(value, str) or value not in DTYPES:
+        raise JobError(f"dtype must be one of {list(DTYPES)}, got {value!r}")
+    return value
+
+
+def job_dtype(job) -> str:
+    """A job's compute dtype, on any job shape (a ``JobSpec``, a test's namespace, None): bfloat16 unless set."""
+    value = getattr(job, "dtype", None)
+    return value if value in DTYPES else DEFAULT_DTYPE
+
+
 def _submit(raw) -> str | None:
     if "submit" not in raw:
         return None
@@ -549,6 +569,8 @@ class JobSpec:
     # Its longest prompt, in tokens, when longer than a miner's default allowance (long context); None: the
     # default (``corpus_miner.PROMPT_ALLOWANCE_TOKENS``).
     max_prompt_tokens: int | None = None
+    # The compute dtype of its miners and its audit (``DTYPES``); written only when not the default.
+    dtype: str = DEFAULT_DTYPE
 
     @property
     def prompt_end(self) -> int:
@@ -606,6 +628,7 @@ class JobSpec:
             **({"submit": self.submit} if self.submit is not None else {}),
             **({"judge": self.judge.to_contract()} if self.judge != DEFAULT_DRAW_JUDGE else {}),
             **({"max_prompt_tokens": self.max_prompt_tokens} if self.max_prompt_tokens is not None else {}),
+            **({"dtype": self.dtype} if self.dtype != DEFAULT_DTYPE else {}),
             **({"episode": self.episode.to_contract()} if self.episode is not None else {}),
         }
 
@@ -1127,6 +1150,7 @@ def parse_job(raw: Mapping[str, Any]) -> JobSpec:
         seed=_non_negative_int(raw, "seed") if "seed" in raw else None,
         submit=_submit(raw),
         max_prompt_tokens=_max_prompt_tokens(raw, sampling),
+        dtype=_dtype(raw),
         judge=_judge(raw),
         episode=(_parse_episode(raw["episode"], is_eval_source(prompt_source))
                  if "episode" in raw else None),
@@ -1137,6 +1161,8 @@ def parse_job(raw: Mapping[str, Any]) -> JobSpec:
         _check_draw_job(job)
     elif "judge" in raw:
         raise JobError("judge sets a forced draw's thresholds: a job without sampling.draw has none to judge")
+    elif job.dtype != DEFAULT_DTYPE:
+        raise JobError(f"dtype {job.dtype} is for forced draw jobs: a proof's thresholds are bfloat16's")
     return job
 
 

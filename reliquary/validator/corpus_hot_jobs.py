@@ -80,7 +80,7 @@ def generation_entry_screen(entry) -> tuple[str, str] | None:
 
 def hot_job_refusal(entry, job, *, process_profile, process_contract: Mapping[str, Any],
                     fingerprint: str, profile_of=_entry_profile,
-                    generation_only: bool = False) -> tuple[str, str] | None:
+                    generation_only: bool = False, process_dtype: str = "bfloat16") -> tuple[str, str] | None:
     """Why a registry entry cannot join this running process, or None.
 
     ``(OTHER_MODEL, why)`` is an entry for another checkpoint: not ours, not an
@@ -120,6 +120,11 @@ def hot_job_refusal(entry, job, *, process_profile, process_contract: Mapping[st
         )
     if toploc_proof(own) != toploc_proof(process_profile):
         return REFUSED, "its toploc proof is not the one this process audits with"
+    from reliquary.corpus.job import job_dtype
+
+    if job_dtype(job) != process_dtype:
+        # Its rows are scored only in its own dtype: this process holds the model in another.
+        return REFUSED, f"it computes in {job_dtype(job)}, this process scores in {process_dtype}; restart"
     refusal = startup_refusal(entry, job, own, fingerprint)
     if refusal:
         return REFUSED, refusal
