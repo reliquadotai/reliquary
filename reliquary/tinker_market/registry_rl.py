@@ -93,6 +93,68 @@ def load_single_turn(names: Sequence[str]) -> dict[str, Any]:
     return out
 
 
+class SampleCoalescer:
+    """Same-prompt ``sample`` calls made together (the ``group_size`` envs of one group) become one call with
+    ``num_samples`` = their count: an RL step is then ``groups_per_batch`` sample jobs, not
+    ``groups_per_batch x group_size`` (each a miner job and a long-poll through the validator's front), and a miner
+    prefills each prompt once. Each caller gets a one-sequence response, as the cookbook expects."""
+
+    def __init__(self, window_s: float = 0.05) -> None:
+        self.window_s = window_s
+        self._pending: dict[tuple, list] = {}
+
+    async def sample(self, client, *, prompt, stop, max_tokens: int, temperature: float):
+        key = (id(client), tuple(prompt.to_ints()), repr(stop), int(max_tokens), float(temperature))
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        waiting = self._pending.setdefault(key, [])
+        waiting.append(future)
+        if len(waiting) == 1:
+            loop.call_later(self.window_s, lambda: asyncio.ensure_future(
+                self._flush(key, client, prompt, stop, max_tokens, temperature)))
+        return await future
+
+    async def _flush(self, key, client, prompt, stop, max_tokens, temperature) -> None:
+        import tinker
+
+        futures = self._pending.pop(key, [])
+        try:
+            result = await client.sample(prompt=prompt, num_samples=len(futures), sampling_params=tinker.SamplingParams(
+                stop=stop, max_tokens=max_tokens, temperature=temperature))
+            if len(result.sequences) != len(futures):
+                raise RuntimeError(f"asked {len(futures)} samples, got {len(result.sequences)}")
+        except Exception as error:  # noqa: BLE001 - every caller of the batch sees the failure
+            for future in futures:
+                if not future.done():
+                    future.set_exception(error)
+            return
+        for future, sequence in zip(futures, result.sequences, strict=True):
+            if not future.done():
+                future.set_result(tinker.SampleResponse(sequences=[sequence],
+                                                        prompt_cache_hit_tokens=result.prompt_cache_hit_tokens))
+
+
+def coalesce_cookbook_sampling(coalescer: SampleCoalescer | None = None) -> SampleCoalescer:
+    """Route the cookbook's ``TinkerTokenCompleter`` (one ``sample`` per env) through ``coalescer``."""
+    from tinker_cookbook import completers
+
+    coalescer = coalescer or SampleCoalescer()
+
+    async def call(self, model_input, stop, *, max_tokens=None):
+        max_tokens = self.max_tokens if max_tokens is None else min(self.max_tokens, max_tokens)
+        if self.context_window is not None:
+            max_tokens = min(max_tokens, self.context_window - model_input.length)
+            if max_tokens <= 0:
+                raise ValueError(f"Prompt length ({model_input.length}) exceeds context window "
+                                 f"({self.context_window}). No room for generation.")
+        result = await coalescer.sample(self.sampling_client, prompt=model_input, stop=stop, max_tokens=max_tokens,
+                                        temperature=self.temperature)
+        return completers.TokensWithLogprobs.from_sample_response(result)
+
+    completers.TinkerTokenCompleter.__call__ = call
+    return coalescer
+
+
 def _cookbook_types():
     """The cookbook classes, imported only when training (the rest of this module needs none)."""
     import chz
@@ -213,6 +275,7 @@ def main() -> None:
 
     cfg = chz.entrypoint(CLIConfig)
     parse_mix(cfg.envs)                         # refuse a bad mix before any call to the gateway
+    coalesce_cookbook_sampling()                # one sample job per group, not per sequence
     config = Config(
         learning_rate=cfg.learning_rate,
         dataset_builder=Builder(envs=cfg.envs, groups_per_batch=cfg.groups_per_batch, group_size=cfg.group_size,

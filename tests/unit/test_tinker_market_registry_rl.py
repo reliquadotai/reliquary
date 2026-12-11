@@ -51,3 +51,32 @@ def test_only_single_turn_environments_are_served(monkeypatch):
     assert list(registry_rl.load_single_turn(["st"])) == ["st"]
     with pytest.raises(ValueError, match="single-turn"):
         registry_rl.load_single_turn(["ep"])
+
+
+def test_a_groups_sample_calls_become_one_call_with_its_size():
+    import asyncio
+
+    import pytest
+
+    tinker = pytest.importorskip("tinker")
+    from reliquary.tinker_market.registry_rl import SampleCoalescer
+
+    calls = []
+
+    class Client:
+        async def sample(self, *, prompt, num_samples, sampling_params):
+            calls.append((tuple(prompt.to_ints()), num_samples))
+            seqs = [tinker.SampledSequence(stop_reason="stop", sequence_id=f"s{i}", _tokens_list=[i, 7],
+                                           _logprobs_list=[-0.1, -0.2]) for i in range(num_samples)]
+            return tinker.SampleResponse(sequences=seqs)
+
+    async def run():
+        coalescer, client = SampleCoalescer(window_s=0.01), Client()
+        a, b = tinker.ModelInput.from_ints([1, 2, 3]), tinker.ModelInput.from_ints([4, 5])
+        return await asyncio.gather(*[coalescer.sample(client, prompt=p, stop=[9], max_tokens=8, temperature=1.0)
+                                      for p in [a] * 16 + [b] * 4])
+
+    results = asyncio.run(run())
+    assert sorted(calls) == [((1, 2, 3), 16), ((4, 5), 4)]
+    assert all(len(r.sequences) == 1 for r in results)
+    assert sorted(r.sequences[0].tokens[0] for r in results[:16]) == list(range(16))
