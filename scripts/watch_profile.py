@@ -34,7 +34,10 @@ timed(sources, "read_registry_ceilings", "registry")
 timed(plan_check, "executions_on_chain", "executions", size=lambda found: f"({len(found[0])} executed)")
 timed(plan_check, "read_burn_surplus", "burn surplus")
 timed(plan_check, "recompute", "the whole plan", size=lambda plan: f"({len(plan.owners)} obligations' owners)")
-timed(watch, "archive_reaches", "archive has the head")
+timed(watch, "archive_reaches", "waited for the head")
+# The provider's public address: 5 requests a second.
+watch.ARCHIVE_BACKUP_READS_PER_SECOND = 1.6
+watch.PLAN_TIMEOUT_SECONDS = 1_100.0
 spent = {"owners": [0, 0.0, 0.0, 0.0], "blocks": [0, 0.0, 0.0, 0.0]}
 
 
@@ -52,7 +55,24 @@ def counted(name, kind):
 
 counted("hotkey_owners", "owners")
 counted("block_at", "blocks")
+requests = {}
+
+
+def counting():
+    from async_substrate_interface import async_substrate
+
+    real = async_substrate.Websocket.send
+
+    async def send(self, payload):
+        host = self.ws_url.split("://", 1)[-1].split("/", 1)[0]
+        requests[host] = requests.get(host, 0) + 1
+        return await real(self, payload)
+    async_substrate.Websocket.send = send
+
+
+counting()
 code = bundle.main(sys.argv[1:])
+say("requests", requests)
 for kind, (calls, total, first, last) in spent.items():
     say(kind, calls, "calls", round(total, 1), "s added up,", round(last - first, 1), "s from first to last")
 say("exit code", code)

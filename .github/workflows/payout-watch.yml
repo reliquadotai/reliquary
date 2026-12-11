@@ -14,7 +14,8 @@ jobs:
   watch:
     if: ${{ github.repository == 'reliquadotai/reliquary' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # The head's reads, then the plan: ten minutes at most on each archive node (watch.PLAN_TIMEOUT_SECONDS).
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -41,11 +42,12 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.PAYOUT_WATCH_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.PAYOUT_WATCH_R2_SECRET_ACCESS_KEY }}
           R2_SESSION_TOKEN: ${{ secrets.PAYOUT_WATCH_R2_SESSION_TOKEN }}
+          PAYOUT_WATCH_ARCHIVE_BACKUP: wss://bittensor-finney.api.onfinality.io/public-ws
         run: |
           set +e
           COLDKEY=$(python -c "from reliquary.constants import PAYOUT_COLDKEY as c; print(c or '')")
           HOTKEY=$(python -c "from reliquary.constants import PAYOUT_HOTKEY as h; print(h or '')")
-          args=(--collector-coldkey "$COLDKEY" --collector-hotkey "$HOTKEY" --network archive --json)
+          args=(--collector-coldkey "$COLDKEY" --collector-hotkey "$HOTKEY" --network finney --json)
           if [ -n "$PAYER" ]; then
             args+=(--payer "$PAYER" --archives r2 --payer-fee-announcements "$FEE_ANNOUNCEMENTS")
             if [ -n "$FEE_BUFFER_RAO" ]; then args+=(--payer-fee-buffer-rao "$FEE_BUFFER_RAO"); fi
@@ -55,5 +57,5 @@ jobs:
           # The watch, with its bucket key from the bundle or the four secrets; what it prints goes to watch.json.
           python -m scripts.watch_profile watch.json "${args[@]}"
           code=$?
-          python -c "import json; d=json.load(open('watch.json')); print('head', d['head'], 'alerts', len(d['alerts']), 'unread', d['unread'])"
+          cat watch.json
           echo "code=$code" >> "$GITHUB_OUTPUT"
