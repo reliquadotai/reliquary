@@ -16,9 +16,12 @@ single-turn environments are served here.
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def parse_mix(text: str) -> dict[str, float]:
@@ -99,8 +102,13 @@ class SampleCoalescer:
     ``groups_per_batch x group_size`` (each a miner job and a long-poll through the validator's front), and a miner
     prefills each prompt once. Each caller gets a one-sequence response, as the cookbook expects."""
 
-    def __init__(self, window_s: float = 0.05) -> None:
+    # The gateway gives a sample job up when no miner returned it in time (miners short of capacity): asked again
+    # rather than ending the run.
+    RETRIED = ("no miner answered in time",)
+
+    def __init__(self, window_s: float = 0.05, retries: int = 3) -> None:
         self.window_s = window_s
+        self.retries = retries
         self._pending: dict[tuple, list] = {}
 
     async def sample(self, client, *, prompt, stop, max_tokens: int, temperature: float):
@@ -119,8 +127,17 @@ class SampleCoalescer:
 
         futures = self._pending.pop(key, [])
         try:
-            result = await client.sample(prompt=prompt, num_samples=len(futures), sampling_params=tinker.SamplingParams(
-                stop=stop, max_tokens=max_tokens, temperature=temperature))
+            for attempt in range(self.retries + 1):
+                try:
+                    result = await client.sample(prompt=prompt, num_samples=len(futures),
+                                                 sampling_params=tinker.SamplingParams(
+                                                     stop=stop, max_tokens=max_tokens, temperature=temperature))
+                    break
+                except Exception as error:  # noqa: BLE001 - only the gateway's give-up is asked again
+                    if attempt == self.retries or not any(m in str(error) for m in self.RETRIED):
+                        raise
+                    logger.warning("sample job given up by the gateway (%s); asking again (%d/%d)",
+                                   error, attempt + 1, self.retries)
             if len(result.sequences) != len(futures):
                 raise RuntimeError(f"asked {len(futures)} samples, got {len(result.sequences)}")
         except Exception as error:  # noqa: BLE001 - every caller of the batch sees the failure

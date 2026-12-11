@@ -80,3 +80,34 @@ def test_a_groups_sample_calls_become_one_call_with_its_size():
     assert sorted(calls) == [((1, 2, 3), 16), ((4, 5), 4)]
     assert all(len(r.sequences) == 1 for r in results)
     assert sorted(r.sequences[0].tokens[0] for r in results[:16]) == list(range(16))
+
+
+def test_a_job_the_gateway_gave_up_is_asked_again_and_other_failures_are_not():
+    import asyncio
+
+    import pytest
+
+    tinker = pytest.importorskip("tinker")
+    from reliquary.tinker_market.registry_rl import SampleCoalescer
+
+    class Client:
+        def __init__(self, errors):
+            self.errors, self.calls = list(errors), 0
+
+        async def sample(self, *, prompt, num_samples, sampling_params):
+            self.calls += 1
+            if self.errors:
+                raise RuntimeError(self.errors.pop(0))
+            seq = tinker.SampledSequence(stop_reason="stop", sequence_id="s", _tokens_list=[1], _logprobs_list=[-0.1])
+            return tinker.SampleResponse(sequences=[seq] * num_samples)
+
+    async def one(client):
+        return await SampleCoalescer(window_s=0.01, retries=2).sample(
+            client, prompt=tinker.ModelInput.from_ints([1]), stop=[9], max_tokens=4, temperature=1.0)
+
+    given_up = Client(["Request failed: no miner answered in time"] * 2)
+    assert len(asyncio.run(one(given_up)).sequences) == 1 and given_up.calls == 3
+    refused = Client(["market refused the job: bad"])
+    with pytest.raises(RuntimeError, match="refused"):
+        asyncio.run(one(refused))
+    assert refused.calls == 1

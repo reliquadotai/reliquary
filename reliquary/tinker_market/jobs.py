@@ -12,7 +12,8 @@ them (the gateway's sample registry), and the miner is paid from that verdict.
 * **Leases:** a miner asks for up to ``max_jobs`` and names the adapters it holds: jobs on those come first (no
   download), then the oldest. A lease not submitted within ``lease_s`` plus the job's ``max_tokens`` at
   ``LEASE_TOKENS_PER_S`` (a long generation gets the time to finish) goes back to the queue, and the miner that let
-  it expire is not given that job again.
+  it expire is not given that job again. A lease holds at most ``LEASE_MAX_SAMPLES`` sequences (one vLLM batch at
+  its default ``max_num_seqs``), whatever ``max_jobs`` asks: past it a GPU needs a second pass and misses the lease.
 * **Results** wait in memory until the gateway reads them, at most ``result_ttl_s``.
 """
 from __future__ import annotations
@@ -26,6 +27,7 @@ from dataclasses import dataclass, field
 
 _HEX = re.compile(r"^[0-9a-f]{16,128}$")
 LEASE_TOKENS_PER_S = 20.0      # the slowest decode a lease allows for (one sequence, in a full batch)
+LEASE_MAX_SAMPLES = 256        # sequences in one lease: a miner's batch
 
 
 class JobError(ValueError):
@@ -143,8 +145,11 @@ class JobBoard:
         held = set(adapters_held)
         free = [j for j in self._jobs.values() if j.leased_by is None and miner not in j.refused_by]
         free.sort(key=lambda j: (j.adapter is not None and j.adapter.sha256 not in held, j.created))
-        out = []
+        out, samples = [], 0
         for job in free[:max(0, int(max_jobs))]:
+            if out and samples + job.num_samples > LEASE_MAX_SAMPLES:
+                break
+            samples += job.num_samples
             job.leased_by, job.lease_expires = miner, now + self.lease_s + job.max_tokens / LEASE_TOKENS_PER_S
             job.attempts += 1
             out.append(job.lease_view())
