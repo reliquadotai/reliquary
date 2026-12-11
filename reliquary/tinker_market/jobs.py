@@ -69,6 +69,8 @@ class SampleJob:
     refused_by: set[str] = field(default_factory=set)
     attempts: int = 0
     free_expiry: bool = False      # its lease lived through our downtime: an expiry is not its miner's
+    price: float | None = None     # its lease's price and its holder's offer (pool share per token; pricing.py)
+    offer: float | None = None
 
     def lease_view(self) -> dict:
         """What a miner needs to generate it."""
@@ -92,6 +94,7 @@ class JobResult:
     miner: str
     sequences: list[dict]
     finished: float
+    price: float | None = None
 
 
 class JobBoard:
@@ -111,6 +114,7 @@ class JobBoard:
         self._new_job = asyncio.Event()
         self._store = store
         self._gateway_seen: float | None = None
+        self.pricing = None                   # pricing.TinkerPricing, set by the market (None: no auction)
         if store is not None:
             jobs, results, failed = store.load()
             for job in jobs:
@@ -170,6 +174,18 @@ class JobBoard:
         self._alive_at = now
         return gap
 
+    # ---- for the auction (pricing.py) --------------------------------------------------------------------------
+    def demand(self) -> int:
+        """The jobs the gateway wants now: queued plus leased."""
+        return len(self._jobs)
+
+    def holdings(self) -> dict[str, int]:
+        held: dict[str, int] = {}
+        for job in self._jobs.values():
+            if job.leased_by is not None:
+                held[job.leased_by] = held.get(job.leased_by, 0) + 1
+        return held
+
     def note_gateway(self, now: float | None = None) -> None:
         self._gateway_seen = self._clock() if now is None else now
 
@@ -224,14 +240,26 @@ class JobBoard:
         free = [j for j in self._jobs.values() if j.leased_by is None and miner not in j.refused_by]
         free.sort(key=lambda j: (j.adapter is not None and j.adapter.sha256 not in held, j.created))
         out, samples, leased = [], 0, []
+        pricing = self.pricing
+        held_now = self.holdings().get(miner, 0) if pricing is not None else 0
         for job in free[:max(0, int(max_jobs))]:
             if out and samples + job.num_samples > LEASE_MAX_SAMPLES:
                 break
+            grant = None
+            if pricing is not None:
+                grant = pricing.admit(miner)
+                if isinstance(grant, str):          # the auction gives it nothing more now
+                    break
             samples += job.num_samples
+            default = self.lease_s + job.max_tokens / LEASE_TOKENS_PER_S
+            seconds = default if pricing is None else pricing.lease_seconds(miner, default, held_now + len(leased))
             job.leased_by, job.leased_at = miner, now
-            job.lease_expires = now + self.lease_s + job.max_tokens / LEASE_TOKENS_PER_S
+            job.lease_expires = now + seconds
             job.attempts += 1
             job.free_expiry = False
+            job.price, job.offer = (None, None) if grant is None else (grant.price, grant.offer)
+            if grant is not None:
+                pricing.granted(grant)
             leased.append(job)
             out.append(job.lease_view())
         self._save(*leased)
@@ -251,8 +279,12 @@ class JobBoard:
         if self._clock() > job.lease_expires:
             raise JobError("lease expired")
         clean = self._check_sequences(job, sequences)
-        result = JobResult(job_id, miner, clean, self._clock())
+        now = self._clock()
+        result = JobResult(job_id, miner, clean, now, price=job.price)
         self._leave(job_id, result=result)
+        if self.pricing is not None:
+            self.pricing.delivered(miner, seconds=now - job.leased_at, offer=job.offer,
+                                   tokens=sum(len(seq["tokens"]) for seq in clean))
         return result
 
     def _check_sequences(self, job: SampleJob, sequences: Sequence[dict]) -> list[dict]:
@@ -283,6 +315,8 @@ class JobBoard:
                     job.attempts = max(0, job.attempts - 1)
                 else:
                     job.refused_by.add(job.leased_by)
+                    if self.pricing is not None and not self.outage(now):
+                        self.pricing.lapsed(job.leased_by, job.price)
                 job.leased_by, job.free_expiry = None, False
                 if job.attempts >= self.max_attempts:
                     self._leave(job.job_id, failure="no miner completed the job")

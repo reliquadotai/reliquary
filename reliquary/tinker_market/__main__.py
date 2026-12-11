@@ -136,6 +136,13 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     state.mkdir(parents=True, exist_ok=True)
     store = JobStore(state / "tinker-jobs.sqlite3")
     board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s, store=store)
+    pricing = None
+    if pay is not None:
+        from reliquary.tinker_market.pricing import build_pricing
+
+        pricing = build_pricing(pay.task.params, model_id=pay.task.model_id, task_id=pay.task.task_id,
+                                state_dir=state, demand=board.demand, holdings=board.holdings)
+        board.pricing = pricing
     ledger = ledger or TinkerLedger(state / "tinker-market.sqlite3")
     log = Path(args.verdicts) if args.verdicts else None
     spend = None
@@ -162,7 +169,9 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
         if pay is None:
             lab = {"model": {"id": lab_model, "revision": args.lab_revision}} if lab_model else {}
             return {"kind": "tinker", "task_id": args.task_id, "open": True, "environments": {}} | lab
-        return pay.view(open_=pay.task.admitting and not stopped())
+        out = pay.view(open_=pay.task.admitting and not stopped())
+        return out if pricing is None else out | {"pricing": pricing.mode,
+                                                 "auction": pricing.auction.view()}
 
     def config() -> dict:
         if pay is not None:
@@ -192,7 +201,8 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             for miner in ledger.miners_of(rows):
                 if await pay.is_banned(miner):
                     banned.add(miner)
-        counts, struck = ledger.intake(rows, forfeited=banned.__contains__)
+        counts, struck = ledger.intake(rows, forfeited=banned.__contains__,
+                                       debit=pricing.take_debit if pricing is not None and pricing.applied else None)
         if pay is not None:
             for hotkey in struck:
                 await pay.strike(hotkey)

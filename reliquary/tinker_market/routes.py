@@ -99,7 +99,11 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
             result = board.submit_result(body["miner_hotkey"], str(body.get("job_id")), body.get("sequences") or [])
         except JobError as error:
             return _error(409, str(error))
-        on_delivery(result.job_id, result.miner, [len(seq["tokens"]) for seq in result.sequences])
+        counts = [len(seq["tokens"]) for seq in result.sequences]
+        if result.price is None:
+            on_delivery(result.job_id, result.miner, counts)
+        else:
+            on_delivery(result.job_id, result.miner, counts, price=result.price)
         return {"ok": True}
 
     @router.post(f"{GATEWAY_PREFIX}/jobs")

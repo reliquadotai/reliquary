@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, body TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS results (job_id TEXT PRIMARY KEY, miner TEXT NOT NULL, sequences TEXT NOT NULL,
-    finished REAL NOT NULL);
+    finished REAL NOT NULL, price REAL);
 CREATE TABLE IF NOT EXISTS failed (job_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS alive (id INTEGER PRIMARY KEY CHECK (id = 0), at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS downtime (start REAL NOT NULL, end REAL NOT NULL);
@@ -33,7 +33,7 @@ def _job_body(job: "SampleJob") -> str:
                                                      "rank": job.adapter.rank},
         "nonce": job.nonce, "leased_by": job.leased_by, "leased_at": job.leased_at,
         "lease_expires": job.lease_expires, "refused_by": sorted(job.refused_by), "attempts": job.attempts,
-        "free_expiry": job.free_expiry}, separators=(",", ":"))
+        "free_expiry": job.free_expiry, "price": job.price, "offer": job.offer}, separators=(",", ":"))
 
 
 def _job_of(job_id: str, body: str, created: float) -> "SampleJob":
@@ -48,7 +48,7 @@ def _job_of(job_id: str, body: str, created: float) -> "SampleJob":
                      nonce=d["nonce"], created=float(created), leased_by=d.get("leased_by"),
                      leased_at=float(d.get("leased_at") or 0.0), lease_expires=float(d.get("lease_expires") or 0.0),
                      refused_by=set(d.get("refused_by") or ()), attempts=int(d.get("attempts") or 0),
-                     free_expiry=bool(d.get("free_expiry")))
+                     free_expiry=bool(d.get("free_expiry")), price=d.get("price"), offer=d.get("offer"))
 
 
 class JobStore:
@@ -60,6 +60,8 @@ class JobStore:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(_SCHEMA)
+        if "price" not in {row[1] for row in self.db.execute("PRAGMA table_info(results)")}:
+            self.db.execute("ALTER TABLE results ADD COLUMN price REAL")
 
     def close(self) -> None:
         with self.lock:
@@ -71,9 +73,9 @@ class JobStore:
         with self.lock:
             jobs = [_job_of(*row) for row in self.db.execute(
                 "SELECT job_id, body, created FROM jobs ORDER BY created, job_id")]
-            results = [JobResult(job_id, miner, json.loads(sequences), float(finished))
-                       for job_id, miner, sequences, finished in self.db.execute(
-                           "SELECT job_id, miner, sequences, finished FROM results")]
+            results = [JobResult(job_id, miner, json.loads(sequences), float(finished), price)
+                       for job_id, miner, sequences, finished, price in self.db.execute(
+                           "SELECT job_id, miner, sequences, finished, price FROM results")]
             failed = dict(self.db.execute("SELECT job_id, reason FROM failed"))
         return jobs, results, failed
 
@@ -94,10 +96,10 @@ class JobStore:
             try:
                 self.db.execute("DELETE FROM jobs WHERE job_id=?", (job_id,))
                 if result is not None:
-                    self.db.execute("INSERT OR REPLACE INTO results(job_id, miner, sequences, finished) "
-                                    "VALUES(?,?,?,?)", (job_id, result.miner,
-                                                        json.dumps(result.sequences, separators=(",", ":")),
-                                                        result.finished))
+                    self.db.execute("INSERT OR REPLACE INTO results(job_id, miner, sequences, finished, price) "
+                                    "VALUES(?,?,?,?,?)", (job_id, result.miner,
+                                                          json.dumps(result.sequences, separators=(",", ":")),
+                                                          result.finished, result.price))
                 if failure is not None:
                     self.db.execute("INSERT OR REPLACE INTO failed(job_id, reason) VALUES(?,?)", (job_id, failure))
                 self.db.execute("COMMIT")
