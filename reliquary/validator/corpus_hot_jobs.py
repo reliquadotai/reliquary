@@ -158,12 +158,18 @@ class JudgedStats:
     """A job's ``JobStats`` when its judge runs in another process: the
     unsettled counts as the judge reported them, acceptances counted here."""
 
-    def __init__(self, local, unsettled) -> None:
+    def __init__(self, local, unsettled, unsettled_input=None) -> None:
         self._local = local
         self._unsettled = tuple(int(x) for x in unsettled)
+        # A judge that does not report its input: every unsettled passed verdict's is unknown.
+        self._input = (tuple(int(x) for x in unsettled_input) if unsettled_input is not None
+                       else (0, 0, self._unsettled[1]))
 
     def unsettled(self) -> tuple[int, int, int]:
         return self._unsettled
+
+    def unsettled_input(self) -> tuple[int, int, int]:
+        return self._input
 
     def accepted_last_hour(self) -> int:
         return self._local.accepted_last_hour()
@@ -622,7 +628,7 @@ class CorpusJobSet:
             judged = await link.stats(job_id)
             if judged is None:
                 raise RuntimeError(f"the judge of {job_id} does not serve it")
-            stats = JudgedStats(wiring.stats, judged["unsettled"])
+            stats = JudgedStats(wiring.stats, judged["unsettled"], judged.get("unsettled_input"))
             settled, totals = judged["settled_count"], judged["totals"]
             last_period = judged.get("last_period")
         status = job_status(job_id=job_id, job=job or wiring.job, slots=state.slots,

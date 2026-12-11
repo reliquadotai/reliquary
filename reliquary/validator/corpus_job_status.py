@@ -33,6 +33,8 @@ class JobStats:
         self._clock = clock
         # Unsettled verdicts: id -> (passed, token_count).
         self._unsettled: dict[str, tuple[bool, int]] = {}
+        # Their billed input (episodes): id -> (input_tokens, input_tokens_cached), None when not counted.
+        self._input: dict[str, tuple[int, int] | None] = {}
         self._accepted: collections.deque[float] = collections.deque()
 
     def observe(self, submission_id: str, verdict: dict | None) -> None:
@@ -40,10 +42,20 @@ class JobStats:
             return                            # a contract order's tail twin: paid, never counted as the job's work
         passed = bool(verdict.get("passed"))
         self._unsettled[submission_id] = (passed, int(verdict.get("token_count") or 0))
+        total, cached = verdict.get("input_tokens"), verdict.get("input_tokens_cached")
+        self._input[submission_id] = ((total, cached) if type(total) is int and type(cached) is int
+                                      else None)
 
     def settled(self, submission_ids: Iterable[str]) -> None:
         for sid in submission_ids:
             self._unsettled.pop(sid, None)
+            self._input.pop(sid, None)
+
+    def unsettled_input(self) -> tuple[int, int, int]:
+        """(input, cached input, passed verdicts without a count) over the passed verdicts not yet settled."""
+        counts = [self._input.get(sid) for sid, (ok, _) in self._unsettled.items() if ok]
+        known = [c for c in counts if c is not None]
+        return sum(c[0] for c in known), sum(c[1] for c in known), len(counts) - len(known)
 
     def unsettled(self) -> tuple[int, int, int]:
         """(verdicts, passed, verified tokens) not yet settled."""
@@ -92,7 +104,20 @@ def job_status(*, job_id: str, job: Any, slots: Any, stats: JobStats, settled: i
         "accepted_last_hour": stats.accepted_last_hour(),
         "counts_complete": bool(totals is not None and totals.get("complete", True)),
         **_eval_prompt_counts(job, slots, unaudited=int(slots.filled) - audited),
+        **_input_counts(base, stats.unsettled_input(), passed=int(base.get("passed", 0)) + passed),
     }
+
+
+def _input_counts(totals: Mapping, unsettled: tuple[int, int, int], *, passed: int) -> dict[str, int]:
+    """An episode job's billed input over its passed verdicts, as ``verified_tokens`` counts them (every turn's
+    prompt, and its cached share): only when each of them counted it, else nothing."""
+    total, cached, unknown = unsettled
+    if (passed <= 0 or unknown or totals.get("input_unknown", 0 if not totals.get("passed") else None) != 0
+            or type(totals.get("input_tokens", 0)) is not int
+            or type(totals.get("cached_input_tokens", 0)) is not int):
+        return {}
+    return {"input_tokens": int(totals.get("input_tokens", 0)) + total,
+            "cached_input_tokens": int(totals.get("cached_input_tokens", 0)) + cached}
 
 
 def pay_status(*, cap: float, price: Mapping | None, last_period: Mapping | None) -> dict:

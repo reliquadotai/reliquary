@@ -49,6 +49,25 @@ class TrajectoryUnbuildable(ValueError):
     """The session cannot be one trajectory: nothing is submitted for it."""
 
 
+def episode_input_tokens(prompt_length: int, spans: Sequence[tuple[int, int]]) -> tuple[int, int]:
+    """``(input, cached)``: every turn's prompt length summed (the context re-sent each turn), and the
+    part of it each turn after the first shares with the previous turn's prompt and completion.
+    ``spans`` are the turns' ``(start, end)`` in trajectory coordinates (0 = after the first prompt)."""
+    if type(prompt_length) is not int or prompt_length < 0:
+        raise ValueError("prompt length must be a non-negative int")
+    total = cached = 0
+    previous_end = None
+    for start, end in spans:
+        if (type(start) is not int or type(end) is not int or not 0 <= start < end
+                or (previous_end is not None and start <= previous_end)):
+            raise ValueError("turn spans must be increasing and non-empty")
+        total += prompt_length + start
+        if previous_end is not None:
+            cached += prompt_length + previous_end
+        previous_end = end
+    return total, cached
+
+
 def build_trajectory(turns: Sequence[GeneratedTurn], *, final_diff: str, stop: str,
                      chunk_tokens: int = TOPLOC_DEPLOYED_DEFAULTS.chunk_tokens,
                      closed: bool = False, drawn: bool = False) -> BuiltTrajectory:

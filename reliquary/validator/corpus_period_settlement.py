@@ -314,10 +314,19 @@ class CorpusPeriodSettler:
         # A contract order's tail twins are paid (period_tokens) but never part of the job's public counts.
         verdicts = [v for v in verdicts if not (v and v.get("tail_twin"))]
         passed = [v for v in verdicts if v and v.get("passed")]
+        # An episode's billed input (customer side, never pay): every turn's prompt, and its cached share.
+        # A passed verdict without them, or totals kept before them, count as unknown input.
+        counted = [v for v in passed if type(v.get("input_tokens")) is int
+                   and type(v.get("input_tokens_cached")) is int]
+        unknown = (int(totals["input_unknown"]) if "input_unknown" in totals else int(totals["passed"]))
         return {**totals, "verdicts": totals["verdicts"] + len(verdicts),
                 "passed": totals["passed"] + len(passed),
                 "verified_tokens": totals["verified_tokens"]
-                + sum(int(v["token_count"]) for v in passed)}
+                + sum(int(v["token_count"]) for v in passed),
+                "input_tokens": int(totals.get("input_tokens", 0)) + sum(v["input_tokens"] for v in counted),
+                "cached_input_tokens": int(totals.get("cached_input_tokens", 0))
+                + sum(v["input_tokens_cached"] for v in counted),
+                "input_unknown": unknown + len(passed) - len(counted)}
 
     @staticmethod
     def _tokens_by_hotkey(verdicts) -> dict[str, int]:
@@ -474,7 +483,8 @@ class CorpusPeriodSettler:
         state = {"schema": PERIOD_SETTLEMENT_SCHEMA, "settled": [], "pending": None,
                  "period_tokens": {}, "last_entry": None, **(state or {})}
         if state.get("totals") is None:
-            state["totals"] = {"verdicts": 0, "passed": 0, "verified_tokens": 0}
+            state["totals"] = {"verdicts": 0, "passed": 0, "verified_tokens": 0,
+                               "input_tokens": 0, "cached_input_tokens": 0, "input_unknown": 0}
         self._report(state, ())
         if state["pending"]:
             return await self._finish(state, etag)

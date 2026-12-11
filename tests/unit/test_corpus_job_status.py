@@ -38,6 +38,31 @@ def test_stats_hold_only_unsettled_verdicts():
     assert stats.unsettled() == (1, 1, 5)
 
 
+def test_stats_count_the_billed_input_of_unsettled_passed_episodes():
+    stats = JobStats()
+    stats.observe("a", {**_verdict(tokens=10), "input_tokens": 100, "input_tokens_cached": 60})
+    stats.observe("b", {**_verdict(passed=False), "input_tokens": 5, "input_tokens_cached": 0})
+    assert stats.unsettled_input() == (100, 60, 0)
+    stats.observe("c", _verdict(tokens=3))                  # passed, no count: unknown
+    assert stats.unsettled_input() == (100, 60, 1)
+    stats.settled(["a", "c"])
+    assert stats.unsettled_input() == (0, 0, 0)
+
+
+def test_the_status_bills_input_only_when_every_passed_episode_counted_it():
+    from reliquary.validator.corpus_job_status import _input_counts
+
+    totals = {"passed": 2, "input_tokens": 300, "cached_input_tokens": 200, "input_unknown": 0}
+    assert _input_counts(totals, (50, 10, 0), passed=3) == {"input_tokens": 350, "cached_input_tokens": 210}
+    assert _input_counts(totals, (50, 10, 1), passed=3) == {}                    # an unsettled one lacks it
+    assert _input_counts({**totals, "input_unknown": 1}, (0, 0, 0), passed=2) == {}
+    # Totals kept before input was counted: their passed verdicts are unknown.
+    assert _input_counts({"passed": 2, "verified_tokens": 9}, (0, 0, 0), passed=2) == {}
+    # Nothing settled yet: the unsettled episodes alone.
+    assert _input_counts({}, (40, 30, 0), passed=1) == {"input_tokens": 40, "cached_input_tokens": 30}
+    assert _input_counts({}, (0, 0, 0), passed=0) == {}
+
+
 def test_accepted_last_hour_forgets_older_acceptances():
     now = [1000.0]
     stats = JobStats(clock=lambda: now[0])
@@ -57,7 +82,9 @@ def test_the_settler_persists_totals_once_per_settled_verdict():
     settler = _settler(records, _Archives())
     settler.on_settled = settled_ids.extend
     asyncio.run(settler.settle_once())
-    assert records.state["totals"] == {"verdicts": 2, "passed": 1, "verified_tokens": 10}
+    # The passed verdict counted no episode input: unknown, never billed as zero.
+    assert records.state["totals"] == {"verdicts": 2, "passed": 1, "verified_tokens": 10,
+                                       "input_tokens": 0, "cached_input_tokens": 0, "input_unknown": 1}
     assert settler.totals == records.state["totals"] and sorted(settled_ids) == sorted(records.verdicts)
     records.verdicts["3" * 64] = _v("A", 5)
     records.fail_state_writes_after = 1  # the pending write lands, the finish crashes
@@ -374,3 +401,11 @@ def test_with_the_flags_off_boot_reads_no_verdict(
 
 
 from tests.unit.test_corpus_validator import fixed_drand_chain, wired_records  # noqa: E402,F401
+
+
+def test_a_judge_in_another_process_reports_its_unsettled_input():
+    from reliquary.validator.corpus_hot_jobs import JudgedStats
+
+    assert JudgedStats(JobStats(), [3, 2, 15], [40, 30, 0]).unsettled_input() == (40, 30, 0)
+    # An older judge that does not report it: its unsettled passed verdicts' input is unknown.
+    assert JudgedStats(JobStats(), [3, 2, 15]).unsettled_input() == (0, 0, 2)
