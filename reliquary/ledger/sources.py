@@ -305,6 +305,36 @@ class RegistryView:
     period_ceilings: dict[str, float] = field(default_factory=dict)
 
 
+def terms_changed(before: RegistryView, after: RegistryView, anomalies: Iterable[Mapping] = ()) -> str | None:
+    """Why what the collector owes, as valued with ``before``, may not hold under ``after``, the registry read again
+    (None: it holds).
+
+    The registry is written all day: an order's cap is sized again every few minutes (``admin.cap_sizing``), orders
+    start and end. That changes how much work may still come (``surplus.reserve_again`` bounds it again), not what
+    the archived work is owed. Two things may: a write the registry refuses for a collector-rail task
+    (``task_registry``: its rail, the rail's first period, what it pays under, a higher period ceiling); and a cap
+    raised over an archive that was held to the lower one (``anomalies``: the ledger's)."""
+    if not after.present:
+        return "the task registry is not in the bucket"
+    held = {str(a.get("task_id")) for a in anomalies if a.get("kind") == "over_period_budget"}
+    for task, first in sorted(before.collector_from.items()):
+        if after.collector_from.get(task) != first:
+            return f"task {task} is no longer on the collector rail from period {first}"
+        if (after.ceilings.get(task) != before.ceilings.get(task)
+                or (task in after.contract_tasks) != (task in before.contract_tasks)):
+            return f"what task {task} pays under changed"
+        if _rose(before.period_ceilings.get(task), after.period_ceilings.get(task)):
+            return f"the most a period of task {task} may pay rose"
+        if task in held and _rose(before.pay_ceilings.get(task), after.pay_ceilings.get(task)):
+            return f"the cap an archive of task {task} was held to rose"
+    return None
+
+
+def _rose(was: float | None, now: float | None) -> bool:
+    """Whether a ceiling lets through more than it did; none at all lets through anything."""
+    return was is not None and (now is None or now > was)
+
+
 def contract_tasks_of(refs: Iterable[ArchiveRef], registered: Iterable[str] = ()) -> set[str]:
     """Tasks priced by contract: ``registered`` (the registry's) and those whose archives say so or carry debts."""
     from reliquary.ledger.report import OUTSTANDING_DEBTS, SETTLEMENT_DEBTS
@@ -706,6 +736,7 @@ __all__ = [
     "read_epoch_pays",
     "read_registry_ceilings",
     "registry_ceilings",
+    "terms_changed",
     "tier_check",
     "selected",
 ]
