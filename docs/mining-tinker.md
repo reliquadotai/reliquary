@@ -50,6 +50,21 @@ tokens per second (a 4096-token job: about 9.5 min). A lease not submitted in ti
 offered to you again; there is no other penalty. The draw is keyed by the gateway's nonce, so whoever mines a job
 draws the same tokens.
 
+## Offers (markets priced by auction)
+
+A Tinker order is priced by the same token auction as corpus orders: post an offer, the alpha per million verified
+tokens you work for and the jobs you hold at once:
+
+```sh
+reliquary mine-tinker ... --ask-alpha-per-mtoken 0.4 --ask-capacity 16
+```
+
+The miner posts it to each market at start and every 10 minutes (an offer lives an hour). Jobs go to the cheapest
+offers first, up to each one's capacity; a job is paid the higher of your offer and the price of the moment. A
+lease you let expire charges you its price times the mean job size, taken back from your next paid samples; our
+own outages never charge. Until the markets apply the auction, and while you post no offer, you are served at the
+ceiling. `GET /rl/<task>/auction` shows the market's state.
+
 ## Pay
 
 A sequence is paid when the customer trains on it and the training forward admits it (the tokens are the forced

@@ -238,3 +238,29 @@ def test_the_engine_rank_covers_the_fused_gdn_projection(tmp_path):
     assert vllm_max_lora_rank(tmp_path, 32) == 128
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
     assert vllm_max_lora_rank(tmp_path, 32) == 32
+
+
+def test_a_miner_posts_its_offer_to_each_market_every_ten_minutes():
+    from reliquary.tinker_market.miner import ASK_EVERY_S, TinkerMiner
+
+    posted, clock = [], [1000.0]
+
+    def post(url, body):
+        posted.append((url, body))
+        return {"accepted": True}
+
+    miner = TinkerMiner(hotkey="5M", sign=lambda b: "sig", validator_hotkey="5V", generator=None,
+                        cache=None, eos_ids=[0], post=post, now=lambda: clock[0], ask_alpha_per_mtoken=0.25,
+                        ask_capacity=8)
+    miner.set_markets(["https://f/rl/a", "https://f/rl/b"])
+    miner.post_asks()
+    miner.post_asks()
+    assert [(u, b["micro_alpha_per_mtoken"], b["capacity"]) for u, b in posted] == [
+        ("https://f/rl/a/tinker/ask", 250_000, 8), ("https://f/rl/b/tinker/ask", 250_000, 8)]
+    clock[0] += ASK_EVERY_S
+    miner.post_asks()
+    assert len(posted) == 4
+    quiet = TinkerMiner(hotkey="5M", sign=lambda b: "sig", validator_hotkey="5V", generator=None, cache=None,
+                        eos_ids=[0], post=post, market_url="https://f/rl/a")
+    quiet.post_asks()
+    assert len(posted) == 4                                                # no offer configured: nothing posted

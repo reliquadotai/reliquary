@@ -115,6 +115,7 @@ class JobBoard:
         self._store = store
         self._gateway_seen: float | None = None
         self.pricing = None                   # pricing.TinkerPricing, set by the market (None: no auction)
+        self.refusal: str | None = None
         if store is not None:
             jobs, results, failed = store.load()
             for job in jobs:
@@ -240,6 +241,7 @@ class JobBoard:
         free = [j for j in self._jobs.values() if j.leased_by is None and miner not in j.refused_by]
         free.sort(key=lambda j: (j.adapter is not None and j.adapter.sha256 not in held, j.created))
         out, samples, leased = [], 0, []
+        self.refusal = None                       # why the auction gave this call nothing (routes: its answer)
         pricing = self.pricing
         held_now = self.holdings().get(miner, 0) if pricing is not None else 0
         for job in free[:max(0, int(max_jobs))]:
@@ -249,6 +251,8 @@ class JobBoard:
             if pricing is not None:
                 grant = pricing.admit(miner)
                 if isinstance(grant, str):          # the auction gives it nothing more now
+                    if not out:
+                        self.refusal = grant
                     break
             samples += job.num_samples
             default = self.lease_s + job.max_tokens / LEASE_TOKENS_PER_S
