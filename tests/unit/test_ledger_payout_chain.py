@@ -441,6 +441,61 @@ def test_bad_proof_retries_only_the_same_validated_extrinsic(monkeypatch, outcom
                      if outcome in ("accepted", "timeout_after_submit") else [("archive", ["0xc0de"])])
 
 
+@pytest.mark.parametrize("outcome", ["taken", "refused", "not_opened", "cut"])
+def test_a_node_that_is_only_read_sends_nothing_itself(monkeypatch, outcome):
+    """``send_on``: the transaction goes once, on that network's own node; the one read is never asked."""
+    import bittensor
+
+    calls = []
+
+    class Finney:
+        def __init__(self, *, network):
+            assert network == "finney"
+            self.substrate = self
+
+        async def initialize(self):
+            calls.append("opened")
+            if outcome == "not_opened":
+                raise ConnectionError("refused")
+
+        async def close(self):
+            calls.append("closed")
+
+        def make_payload(self, key, method, params):
+            return method, params
+
+        async def _make_rpc_request(self, requests):
+            calls.extend(requests)
+            if outcome == "cut":
+                raise ConnectionError("the connection was cut")
+            if outcome == "refused":
+                return {"submit": [{"error": {"message": "Priority is too low"}}]}
+            return {"submit": [{"result": "0x" + "d4" * 32}]}
+
+    monkeypatch.setattr(bittensor, "AsyncSubtensor", Finney)
+    # The node read answers nothing: any request to it would raise.
+    chain = pc.SubtensorPayoutChain(SimpleNamespace(substrate=SimpleNamespace()), netuid=81, collector_coldkey=COLLECTOR,
+                                    collector_hotkey=COLLECTOR_HOT, retry_bad_proof=True, send_on="finney")
+    signed = po.SignedBatch(extrinsic_hash="0x00", nonce=6, era_block=91, era_period=64,
+                            payload=SimpleNamespace(data="0xc0de"))
+    raised = None
+    try:
+        asyncio.run(chain.submit(signed))
+    except Exception as exc:  # noqa: BLE001 - what the pass judges
+        raised = exc
+    sent = [("author_submitExtrinsic", ["0xc0de"])]
+    assert calls == ["opened", *(sent if outcome != "not_opened" else []), "closed"]
+    if outcome == "taken":
+        assert raised is None
+    elif outcome == "cut":
+        # It may have been taken: not a refusal, the pass reads the chain for its fate.
+        assert isinstance(raised, ConnectionError)
+    else:
+        assert isinstance(raised, po.PoolRejected)
+        assert str(raised) == ("Priority is too low" if outcome == "refused" else
+                               "finney, which it is sent on, could not be opened (ConnectionError)")
+
+
 def test_a_submission_the_node_takes_is_sent_once_with_the_bytes_the_sdk_sends():
     from async_substrate_interface.async_substrate import AsyncSubstrateInterface
     from scalecodec.base import ScaleBytes

@@ -531,7 +531,7 @@ class _ArchiveNode:
 
     def __init__(self, answers):
         self.answers, self.asked, self.times_at, self.substrate = list(answers), [], [], self
-        self.ws = SimpleNamespace(send=None, send_batch=None)
+        self.ws = SimpleNamespace(send=None, send_batch=None, retrieve=None)
 
     async def initialize(self):
         pass

@@ -5,18 +5,21 @@ saw none of what was due, and the watch could not read its plan. ``ARCHIVE_BACKU
 node, a provider's. A command then opens it when the first does not answer or is late (``opened``), and the watch
 recomputes its plan there when the first does not give it (``watch._run``). Unset, nothing changes.
 
-Its address holds the provider's key. It is read from the environment, never an argument, and neither is ever said
-(``masked``). Its requests are paced, whichever reader sends them (``pace``): the provider refuses what comes past its
-plan's rate, and the SDK reads a storage item it was refused as an empty one.
+The second node is read, and nothing is sent through it: a payer's transactions go to Finney
+(``SubtensorPayoutChain.submit``). Its address holds the provider's key. It is read from the environment, never an
+argument, and neither is ever said (``masked``, ``mask_errors``). Its requests are paced, whichever reader asks them
+(``pace``): the provider refuses what comes past its plan's rate, and the SDK reads a storage item it was refused as an
+empty one.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 # The SDK's name for the public archive node, the only one a second node stands in for.
 ARCHIVE = "archive"
@@ -29,8 +32,9 @@ BACKUP_REQUESTS_PER_SECOND = 18.0
 # How old the last final block of the first node may be. Blocks are final in under a minute.
 ARCHIVE_LATE_SECONDS = 300.0
 OPEN_TIMEOUT_SECONDS = 120.0
-# To open a node and read the age of its last final block, when there are two to choose from.
-CHOICE_TIMEOUT_SECONDS = 60.0
+# To open a node and read the age of its last final block, when there are two to choose from: a few seconds on a sound
+# one. The scan has six minutes in all.
+CHOICE_TIMEOUT_SECONDS = 30.0
 
 
 class ArchiveUnavailable(RuntimeError):
@@ -61,7 +65,8 @@ def masked(text: str) -> str:
 
 def pace(subtensor, per_second: float) -> None:
     """Send at most ``per_second`` requests a second on this node's connection, in the order they are asked, whatever
-    in this process asks them: the first at once, each next one its share of a second later."""
+    in this process asks them: the first at once, each next one its share of a second later. Only what the SDK sends
+    again by itself after a cut is not counted: the few requests then without an answer."""
     connection = subtensor.substrate.ws
     send, send_batch = connection.send, connection.send_batch
     free_at = 0.0
@@ -84,15 +89,36 @@ def pace(subtensor, per_second: float) -> None:
     connection.send, connection.send_batch = paced, paced_batch
 
 
+def mask_errors(subtensor) -> None:
+    """Take the address and the key out of the errors this node answers, where they come in: what quotes one later (the
+    SDK's log, the journal, a receipt) never had them."""
+    connection = subtensor.substrate.ws
+    retrieve = connection.retrieve
+
+    async def retrieved(item_id):
+        answer = await retrieve(item_id)
+        if isinstance(answer, Mapping) and "error" in answer:
+            return {**answer, "error": json.loads(masked(json.dumps(answer["error"])))}
+        return answer
+
+    connection.retrieve = retrieved
+
+
 def backup_node():
-    """The second archive node, not opened yet, its requests paced. The SDK logs and prints a node by its
-    ``chain_endpoint``, which its connection no longer reads: that says ``BACKUP_NAME``."""
+    """The second archive node, not opened yet, its requests paced and its errors masked. The SDK logs and prints a node
+    by its ``chain_endpoint``, which its connection no longer reads: that says ``BACKUP_NAME``."""
     import bittensor as bt
 
     subtensor = bt.AsyncSubtensor(network=backup_address())
     subtensor.chain_endpoint = BACKUP_NAME
     pace(subtensor, BACKUP_REQUESTS_PER_SECOND)
+    mask_errors(subtensor)
     return subtensor
+
+
+def is_backup(subtensor) -> bool:
+    """Whether this node is the second one, as ``backup_node`` gives it."""
+    return getattr(subtensor, "chain_endpoint", None) == BACKUP_NAME
 
 
 async def opened(network: str, say: Callable[[str], None]):
