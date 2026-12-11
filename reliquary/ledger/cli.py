@@ -1416,7 +1416,7 @@ async def surplus_inputs(journal, *, now: float, archives: str, prices: str, ass
 
     async def reread():
         latest = await sources.read_registry_ceilings()
-        why = REGISTRY_NOT_READ if view is None else sources.terms_changed(view, latest, ledger.anomalies)
+        why = REGISTRY_NOT_READ if view is None else sources.terms_changed(view, latest, ledger.cut_tasks)
         if why is not None:
             raise RailsChanged(why)
         return reserve_again(rails, view, latest, ledger.obligations, unsettled, bounds, **read)

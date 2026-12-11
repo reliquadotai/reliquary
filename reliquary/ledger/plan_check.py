@@ -1053,7 +1053,7 @@ async def read_burn_surplus(plan: Plan, ledger, view, listed, refs, evidence, *,
     reserved = {task: reserve(view, task, starts) for task, starts in plan.rails.items()}
     stake = await chain.collector_stake_rao(plan.head)
     latest = await registry()
-    why = terms_changed(view, latest, ledger.anomalies)
+    why = terms_changed(view, latest, ledger.cut_tasks)
     if why is not None:
         raise LookupError(f"the task registry changed while the balance was read: {why}")
     for task, starts in latest.collector_from.items():
