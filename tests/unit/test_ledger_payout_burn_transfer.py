@@ -489,8 +489,6 @@ def test_a_missing_or_wrong_watch_proof_withdraws_only_a_mature_burn(payer_journ
 
 
 def test_watch_recomputes_surplus_and_refuses_a_move_that_omitted_a_new_order(payer_journal, monkeypatch):
-    from types import SimpleNamespace
-
     from reliquary import constants
     from reliquary.ledger import plan_check as pc, sources, watch as w
 
@@ -516,7 +514,7 @@ def test_watch_recomputes_surplus_and_refuses_a_move_that_omitted_a_new_order(pa
         return digest
 
     plan.burn_surplus_rao = asyncio.run(pc.read_burn_surplus(
-        plan, SimpleNamespace(obligations=obligations, anomalies=[]), view, [], [],
+        plan, ob.Ledger(obligations=tuple(obligations)), view, [], [],
         (sources.ClosingsRead({PAID: closing}), {}), chain=chain, registry=registry))
     assert plan.burn_surplus_rao == 100 * ALPHA - sum(o.amount_rao for o in obligations)
     observed = asyncio.run(w.check(
@@ -533,8 +531,6 @@ def test_watch_recomputes_surplus_and_refuses_a_move_that_omitted_a_new_order(pa
 
 
 def test_watch_rejects_a_move_based_on_a_faulty_release_rule(payer_journal, monkeypatch):
-    from types import SimpleNamespace
-
     from reliquary import constants
     from reliquary.ledger import plan_check as pc, sources, watch as w
     from reliquary.validator import corpus_periods as cp
@@ -565,7 +561,7 @@ def test_watch_rejects_a_move_based_on_a_faulty_release_rule(payer_journal, monk
         return digest
 
     plan.burn_surplus_rao = asyncio.run(pc.read_burn_surplus(
-        plan, SimpleNamespace(anomalies=[]), view, [], [],
+        plan, ob.Ledger(obligations=()), view, [], [],
         (sources.ClosingsRead({}), jobs), chain=chain, registry=registry))
     assert plan.burn_surplus_rao < first["burn"]["planned_rao"]
     check = dict(head=chain.head, announcements=chain.announcements, proxies=None, receipts={"receipt": first},
