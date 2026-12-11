@@ -13,8 +13,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 TINKER_CONTRACT_SCHEMA = "reliquary/tinker-market/v1"
-# The base models a Tinker gateway serves (its Miles model type, LoRA on every linear): Qwen3-8B first.
-TINKER_MODEL_TYPES = {"Qwen/Qwen3-8B": "qwen3-8B"}      # HF model -> the Miles model type its gateway runs
+# The base models a Tinker gateway serves (HF model -> the Miles model type its gateway runs, LoRA on every linear).
+TINKER_MODEL_TYPES = {"Qwen/Qwen3-8B": "qwen3-8B", "Qwen/Qwen3.5-9B": "qwen3.5-9B"}
 TINKER_BASE_MODELS = frozenset(TINKER_MODEL_TYPES)
 
 
