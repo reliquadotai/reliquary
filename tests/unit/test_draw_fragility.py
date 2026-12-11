@@ -160,3 +160,22 @@ def test_a_model_with_no_other_computation_has_no_variants():
     model = torch.nn.Module()
     model.config = types.SimpleNamespace(_attn_implementation="sdpa")
     assert modeling.numerics_variants(model) == []
+
+
+def test_a_sample_far_at_more_positions_than_the_cap_is_judged_as_is():
+    """Fragile positions are rare (one to seven per honest sample); a sample far at most of its positions is another
+    model's or another draw's, and rescoring it would only cost prefills: the capacity calibration's synthetic rows,
+    far everywhere, made a card announce a fifth of its throughput (2026-12-10)."""
+    honest_model, auditor = tiny(), _perturbed()
+    s = spec()
+    tokens = drawn(honest_model, s, n=draw_audit.RECHECK_MAX_POSITIONS + 40)
+    calls = []
+
+    @contextlib.contextmanager
+    def counting():
+        calls.append(1)
+        yield
+
+    ((_, _, diag),) = _score(auditor, [(tokens, len(PROMPT), None, None, s.to_wire())],
+                             variants=[("counting", counting)])
+    assert diag["far_misses"] > draw_audit.RECHECK_MAX_POSITIONS and calls == []
