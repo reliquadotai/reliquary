@@ -17,6 +17,7 @@ shared-session pattern timed out for hours while a fresh-session client
 """
 
 import asyncio
+import contextlib
 import gzip
 import json
 import logging
@@ -283,6 +284,7 @@ async def download_json(
     key: str,
     *,
     strict: bool = False,
+    client=None,
     **client_kwargs,
 ) -> dict | None:
     """Download and parse JSON from S3.
@@ -290,13 +292,17 @@ async def download_json(
     The compatibility default preserves the historic best-effort behavior.
     Durable protocol state uses ``strict=True`` so only an explicit 404 means
     "absent"; transport, authentication, and decode failures remain errors.
+
+    ``client``: an open client to read with, for a command that reads many
+    objects in one go; opening one takes about 0.15 s of CPU. ``client_kwargs``
+    then only name the bucket. None: a fresh one for this call.
     """
     from botocore.exceptions import ClientError
 
     try:
-        async with get_s3_client(**client_kwargs) as client:
+        async with contextlib.nullcontext(client) if client is not None else get_s3_client(**client_kwargs) as s3:
             bucket = client_kwargs.get("bucket_name") or os.getenv("R2_BUCKET_ID", "reliquary")
-            resp = await client.get_object(Bucket=bucket, Key=key)
+            resp = await s3.get_object(Bucket=bucket, Key=key)
             body = await _read_object_body(resp)
             def _decode() -> dict:
                 decoded = gzip.decompress(body) if key.endswith(".gz") else body

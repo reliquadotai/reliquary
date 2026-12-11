@@ -12,6 +12,7 @@ error is an error: a refusal (403) is never read as "no document".
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -91,13 +92,15 @@ class R2ClosingStore:
                 raise
         return True
 
-    async def get(self, task_id: str):
+    async def get(self, task_id: str, *, client=None):
         """The document of a listed closing, parsed. Any error raises, a missing key (it was listed) and a refusal
-        included; a body that is not JSON raises ``ValueError``."""
+        included; a body that is not JSON raises ``ValueError``. ``client``: an open one to read with (None: a fresh
+        one)."""
         from reliquary.infrastructure import storage
 
-        async with storage.get_s3_client(**self._client_kwargs) as client:
-            resp = await client.get_object(Bucket=self._bucket(), Key=closing_key(task_id))
+        async with (contextlib.nullcontext(client) if client is not None
+                    else storage.get_s3_client(**self._client_kwargs)) as s3:
+            resp = await s3.get_object(Bucket=self._bucket(), Key=closing_key(task_id))
             body = await storage._read_object_body(resp)
         return json.loads(body)
 
