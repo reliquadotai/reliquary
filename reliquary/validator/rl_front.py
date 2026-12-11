@@ -30,7 +30,9 @@ logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 64 * 1024 * 1024
 AUCTION_TIMEOUT_S = 2.0
 DRAW_FLOOR = 0.9
-POOL_TIMEOUT_S = 5.0
+# A Tinker market holds one long-poll per sample call: a customer's RL step is thousands at once.
+POOL_TIMEOUT_S = 30.0
+MAX_TASK_CONNECTIONS = 4096
 _HOP_BY_HOP = {"x-forwarded-prefix", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
                "transfer-encoding", "upgrade", "host"}
 
@@ -68,7 +70,7 @@ class _TaskMap:
 
 def _task_client(port: int) -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=5.0, pool=POOL_TIMEOUT_S),
-                             limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
+                             limits=httpx.Limits(max_connections=MAX_TASK_CONNECTIONS, max_keepalive_connections=256))
 
 
 def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.AsyncClient] = _task_client,

@@ -64,15 +64,19 @@ class TinkerLedger:
         self.db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(_SCHEMA)
+        if "price" not in {row[1] for row in self.db.execute("PRAGMA table_info(deliveries)")}:
+            self.db.execute("ALTER TABLE deliveries ADD COLUMN price REAL")     # its lease's price (pricing.py)
 
     def close(self) -> None:
         self.db.close()
 
-    def deliver(self, job_id: str, miner: str, token_counts: Iterable[int], now: float | None = None) -> None:
+    def deliver(self, job_id: str, miner: str, token_counts: Iterable[int], now: float | None = None, *,
+                price: float | None = None) -> None:
         now = float(self.clock()) if now is None else now
         with _Tx(self):
-            self.db.executemany("INSERT OR IGNORE INTO deliveries(job_id, idx, miner, tokens, at) VALUES(?,?,?,?,?)",
-                                [(job_id, i, miner, int(n), now) for i, n in enumerate(token_counts)])
+            self.db.executemany("INSERT OR IGNORE INTO deliveries(job_id, idx, miner, tokens, at, price) "
+                                "VALUES(?,?,?,?,?,?)",
+                                [(job_id, i, miner, int(n), now, price) for i, n in enumerate(token_counts)])
 
     def miners_of(self, rows: Iterable[dict]) -> set[str]:
         """The miners that delivered the samples these verdicts name."""
@@ -90,12 +94,16 @@ class TinkerLedger:
         return out
 
     def intake(self, rows: Iterable[dict], *, forfeited: Callable[[str], bool] = lambda miner: False,
-               now: float | None = None) -> tuple[dict, list[str]]:
+               now: float | None = None,
+               debit: Callable[[str, float], float] | None = None) -> tuple[dict, list[str]]:
         """The gateway's verdicts. Returns the counts and the hotkeys that just earned a strike. ``forfeited``:
-        a hotkey whose pay is withheld (banned): its samples are recorded, not paid."""
+        a hotkey whose pay is withheld (banned): its samples are recorded, not paid. ``debit(hotkey, value)``: the
+        auction applied (pricing.py): each paid document carries its leases' price (``lease_price``, the highest of
+        them: the settler pays a period's tokens at one price) and the debt taken back from its value
+        (``lease_debit``), as an auction-priced corpus verdict."""
         now = float(self.clock()) if now is None else now
         counts = {"paid": 0, "unpaid": 0, "refused": 0, "ignored": 0}
-        paid: dict[str, list[int]] = {}
+        paid: dict[str, list[tuple[int, float | None]]] = {}
         touched: set[str] = set()
         with _Tx(self):
             for row in rows:
@@ -105,13 +113,13 @@ class TinkerLedger:
                 except (TypeError, KeyError, ValueError):
                     counts["ignored"] += 1
                     continue
-                found = self.db.execute("SELECT miner, tokens FROM deliveries WHERE job_id=? AND idx=?",
+                found = self.db.execute("SELECT miner, tokens, price FROM deliveries WHERE job_id=? AND idx=?",
                                         (job_id, idx)).fetchone()
                 if found is None or self.db.execute("SELECT 1 FROM verdicts WHERE job_id=? AND idx=?",
                                                     (job_id, idx)).fetchone():
                     counts["ignored"] += 1
                     continue
-                miner, tokens = found
+                miner, tokens, price = found
                 admitted = bool(row.get("admitted"))
                 self.db.execute("INSERT INTO verdicts(job_id, idx, miner, admitted, at) VALUES(?,?,?,?,?)",
                                 (job_id, idx, miner, int(admitted), now))
@@ -122,11 +130,19 @@ class TinkerLedger:
                     counts["unpaid"] += 1
                 else:
                     counts["paid"] += 1
-                    paid.setdefault(miner, []).append(int(tokens))
-            for miner, tokens in sorted(paid.items()):
+                    paid.setdefault(miner, []).append((int(tokens), price))
+            for miner, samples in sorted(paid.items()):
                 sid = f"tinker-{int(now * 1000)}-{uuid.uuid4().hex[:12]}"
-                doc = {"hotkey": miner, "passed": True, "token_count": sum(tokens), "samples": len(tokens),
+                tokens = sum(n for n, _ in samples)
+                doc = {"hotkey": miner, "passed": True, "token_count": tokens, "samples": len(samples),
                        "received_at": now, "source": "tinker"}
+                prices = [p for _, p in samples if p is not None]
+                if debit is not None and prices:
+                    doc["lease_price"] = max(prices)
+                    value = sum(n * (p if p is not None else max(prices)) for n, p in samples)
+                    taken = float(debit(miner, value))
+                    if taken > 0:
+                        doc["lease_debit"] = taken
                 self.db.execute("INSERT INTO outbox(submission_id, doc, received_at) VALUES(?,?,?)",
                                 (sid, json.dumps(doc, sort_keys=True), now))
             struck = [m for m in sorted(touched) if self._strike_due(m, now)]

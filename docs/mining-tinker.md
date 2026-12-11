@@ -45,10 +45,25 @@ Useful options: `--max-loras` (adapters in one batch, default 16), `--max-adapte
 ## Leases
 
 A lease asks for up to `--max-jobs` jobs and names the adapters you already hold: jobs on those come first (no
-download), then the oldest. A lease lasts 60 s plus the job's `max_tokens` at 20 tokens per second (an
-8192-token job: about 7 min). A lease not submitted in time goes back to the queue and is not
+download), then the oldest, up to 256 sequences (one batch). A lease lasts 60 s plus the job's `max_tokens` at 8
+tokens per second (a 4096-token job: about 9.5 min). A lease not submitted in time goes back to the queue and is not
 offered to you again; there is no other penalty. The draw is keyed by the gateway's nonce, so whoever mines a job
 draws the same tokens.
+
+## Offers (markets priced by auction)
+
+A Tinker order is priced by the same token auction as corpus orders: post an offer, the alpha per million verified
+tokens you work for and the jobs you hold at once:
+
+```sh
+reliquary mine-tinker ... --ask-alpha-per-mtoken 0.4 --ask-capacity 16
+```
+
+The miner posts it to each market at start and every 10 minutes (an offer lives an hour). Jobs go to the cheapest
+offers first, up to each one's capacity; a job is paid the higher of your offer and the price of the moment. A
+lease you let expire charges you its price times the mean job size, taken back from your next paid samples; our
+own outages never charge. Until the markets apply the auction, and while you post no offer, you are served at the
+ceiling. `GET /rl/<task>/auction` shows the market's state.
 
 ## Pay
 

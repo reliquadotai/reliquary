@@ -9,6 +9,7 @@ from reliquary.protocol.signatures import _audience, _bound, verify_hotkey_signa
 
 TINKER_LEASE_DOMAIN = b"reliquary/tinker-lease/v1"
 TINKER_SUBMIT_DOMAIN = b"reliquary/tinker-submit/v1"
+TINKER_ASK_DOMAIN = b"reliquary/tinker-ask/v1"
 
 
 def sequences_digest(sequences) -> bytes:
@@ -29,6 +30,24 @@ def build_submit_binding(*, hotkey: str, at: int, job_id: str, sequences, valida
                          path: str) -> bytes:
     return _bound(TINKER_SUBMIT_DOMAIN, [str(hotkey).encode(), int(at).to_bytes(8, "big"), str(job_id).encode(),
                                          sequences_digest(sequences), *_audience(validator_hotkey, path)])
+
+
+def build_ask_binding(*, hotkey: str, at: int, micro_alpha_per_mtoken: int, capacity: int, validator_hotkey: str,
+                      path: str) -> bytes:
+    """A hotkey's offer on a market priced by auction: micro-alpha per million verified tokens, jobs held at once."""
+    return _bound(TINKER_ASK_DOMAIN, [str(hotkey).encode(), int(at).to_bytes(8, "big"),
+                                      int(micro_alpha_per_mtoken).to_bytes(8, "big"), int(capacity).to_bytes(4, "big"),
+                                      *_audience(validator_hotkey, path)])
+
+
+def verify_ask(body: dict, *, validator_hotkey: str, path: str) -> bool:
+    try:
+        binding = build_ask_binding(hotkey=body["miner_hotkey"], at=body["at"],
+                                    micro_alpha_per_mtoken=body["micro_alpha_per_mtoken"], capacity=body["capacity"],
+                                    validator_hotkey=validator_hotkey, path=path)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return verify_hotkey_signature(str(body["miner_hotkey"]), binding, str(body.get("signature") or ""))
 
 
 def verify_lease(body: dict, *, validator_hotkey: str, path: str) -> bool:

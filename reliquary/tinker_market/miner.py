@@ -26,6 +26,7 @@ from reliquary.tinker_market import signing
 logger = logging.getLogger(__name__)
 
 DRAW = "gumbel_max"
+ASK_EVERY_S = 600.0            # an offer lives an hour on the market (token_auction.ASK_TTL_SECONDS)
 
 
 def draw_extra_args(nonce: str, rollout_index: int, temperature: float) -> dict:
@@ -169,7 +170,8 @@ class TinkerMiner:
     def __init__(self, *, hotkey: str, sign: Callable[[bytes], str], validator_hotkey: str, generator: Any,
                  cache: AdapterCache, eos_ids: list[int], market_url: str | None = None,
                  post: Callable[[str, dict], dict] | None = None, max_jobs: int = 32, wait_s: float = 15.0,
-                 lora_request_class: Any = None, now: Callable[[], float] = time.time) -> None:
+                 lora_request_class: Any = None, now: Callable[[], float] = time.time,
+                 ask_alpha_per_mtoken: float | None = None, ask_capacity: int = 16) -> None:
         self.markets: list[str] = [] if market_url is None else [market_url.rstrip("/")]
         self.hotkey = hotkey
         self._sign = sign
@@ -183,6 +185,11 @@ class TinkerMiner:
         self._lora_request_class = lora_request_class
         self._now = now
         self._refused: dict[str, str] = {}      # market -> its last refusal, logged once
+        # Its offer on markets priced by auction (alpha per million verified tokens, jobs held at once), posted
+        # to each market at start and every ASK_EVERY_S; None: no offer (served at the ceiling for now).
+        self.ask_alpha_per_mtoken = ask_alpha_per_mtoken
+        self.ask_capacity = int(ask_capacity)
+        self._asked: dict[str, float] = {}
 
     def set_markets(self, urls: list[str]) -> None:
         """The markets to lease from (``<front>/rl/<task>``), best first."""
@@ -231,11 +238,38 @@ class TinkerMiner:
             path="/tinker/submit"))
         return self._post(f"{url}/tinker/submit", body)
 
+    def post_asks(self) -> None:
+        """Post its offer to each market not asked within ``ASK_EVERY_S``."""
+        if self.ask_alpha_per_mtoken is None:
+            return
+        micro = int(round(float(self.ask_alpha_per_mtoken) * 1e6))
+        for url in self.markets:
+            if self._now() - self._asked.get(url, -1e18) < ASK_EVERY_S:
+                continue
+            at = int(self._now())
+            body = {"miner_hotkey": self.hotkey, "at": at, "micro_alpha_per_mtoken": micro,
+                    "capacity": self.ask_capacity}
+            body["signature"] = self._sign(signing.build_ask_binding(
+                hotkey=self.hotkey, at=at, micro_alpha_per_mtoken=micro, capacity=self.ask_capacity,
+                validator_hotkey=self.validator_hotkey, path="/tinker/ask"))
+            try:
+                reply = self._post(f"{url}/tinker/ask", body)
+            except Exception as error:  # noqa: BLE001 - asked again next round
+                logger.warning("tinker ask to %s failed (%s)", url, error)
+                continue
+            self._asked[url] = self._now()
+            if reply.get("accepted"):
+                logger.info("tinker ask on %s: %.3f alpha/Mtok, %d jobs", url, self.ask_alpha_per_mtoken,
+                            self.ask_capacity)
+            elif reply.get("error") != "not_auctioned":
+                logger.warning("tinker ask on %s refused: %s", url, reply.get("error"))
+
     def run_once(self) -> int:
         """One lease, generated and submitted; the number of jobs submitted."""
         if not self.markets:
             time.sleep(min(self.wait_s, 5.0))
             return 0
+        self.post_asks()
         ready, loras, urls = [], [], []
         for url, job in self.lease():
             adapter = job.get("adapter")

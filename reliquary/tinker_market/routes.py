@@ -11,6 +11,7 @@ Tinker miners find the markets of their base model).
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import time
 from collections.abc import Awaitable, Callable
@@ -22,6 +23,7 @@ from reliquary.tinker_market import signing
 from reliquary.tinker_market.jobs import Adapter, JobBoard, JobError, JobResult, SampleJob
 
 MAX_WAIT_S = 20.0
+REFUSED_WAIT_S = 5.0          # a lease the auction refuses answers after this, not at once (no busy loop)
 MAX_JOBS_PER_LEASE = 64
 CLOCK_SKEW_S = 120
 
@@ -49,7 +51,10 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
 
     async def gateway(request: Request) -> bool:
         header = request.headers.get("authorization", "")
-        return header.startswith("Bearer ") and await gateway_auth(header[7:])
+        ok = header.startswith("Bearer ") and await gateway_auth(header[7:])
+        if ok:
+            board.note_gateway()                # the gateway's heartbeat (outage())
+        return ok
 
     async def miner_error(body: dict, path: str, check) -> JSONResponse | None:
         hotkey = body.get("miner_hotkey")
@@ -84,7 +89,29 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
             remaining = deadline - time.monotonic()
             if jobs or remaining <= 0:
                 return {"jobs": jobs}
+            if board.refusal is not None:       # jobs are free, but none for this offer now (the auction)
+                await asyncio.sleep(min(remaining, REFUSED_WAIT_S))
+                return {"jobs": [], "reason": board.refusal}
             await board.wait_for_jobs(remaining)
+
+    @router.post(f"{MINER_PREFIX}/ask")
+    async def ask(request: Request):
+        """A hotkey's offer on a market priced by auction (pricing.py): micro-alpha per million verified tokens and
+        the jobs it holds at once. Without one, a hotkey is served at the ceiling until the miners' release."""
+        body = await request.json()
+        refused = await miner_error(body, "/tinker/ask", signing.verify_ask)
+        if refused is not None:
+            return refused
+        pricing = board.pricing
+        if pricing is None:
+            return _error(409, "not_auctioned")
+        micro, capacity = body.get("micro_alpha_per_mtoken"), body.get("capacity")
+        if type(micro) is not int or type(capacity) is not int:
+            return _error(400, "micro_alpha_per_mtoken and capacity: integers")
+        why = pricing.auction.post_ask(body["miner_hotkey"], micro / 1e6, capacity)
+        if why is not None:
+            return _error(400, why)
+        return {"accepted": True, "pricing": pricing.mode, "auction": pricing.auction.view(body["miner_hotkey"])}
 
     @router.post(f"{MINER_PREFIX}/submit")
     async def submit(request: Request):
@@ -96,7 +123,11 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
             result = board.submit_result(body["miner_hotkey"], str(body.get("job_id")), body.get("sequences") or [])
         except JobError as error:
             return _error(409, str(error))
-        on_delivery(result.job_id, result.miner, [len(seq["tokens"]) for seq in result.sequences])
+        counts = [len(seq["tokens"]) for seq in result.sequences]
+        if result.price is None:
+            on_delivery(result.job_id, result.miner, counts)
+        else:
+            on_delivery(result.job_id, result.miner, counts, price=result.price)
         return {"ok": True}
 
     @router.post(f"{GATEWAY_PREFIX}/jobs")

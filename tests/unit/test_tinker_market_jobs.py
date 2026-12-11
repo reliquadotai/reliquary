@@ -140,3 +140,17 @@ def test_a_long_generation_gets_a_longer_lease():
     board.submit(replace(_job("long"), max_tokens=8192))
     leases = {j["job_id"]: j["lease_expires"] for j in board.lease("m", max_jobs=2)}
     assert leases["long"] - leases["short"] == pytest.approx((8192 - 4) / LEASE_TOKENS_PER_S)
+
+
+def test_a_lease_holds_one_batch_of_sequences_whatever_max_jobs_asks():
+    from dataclasses import replace
+
+    from reliquary.tinker_market.jobs import LEASE_MAX_SAMPLES
+
+    board, _ = _board()
+    for i in range(40):
+        board.submit(replace(_job(f"j{i}"), num_samples=16))
+    first = board.lease("m", max_jobs=32)
+    assert len(first) == LEASE_MAX_SAMPLES // 16
+    assert [j["job_id"] for j in first] == [f"j{i}" for i in range(LEASE_MAX_SAMPLES // 16)]   # oldest first
+    assert len(board.lease("m2", max_jobs=32)) == LEASE_MAX_SAMPLES // 16

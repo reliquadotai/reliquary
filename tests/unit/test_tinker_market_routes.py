@@ -102,3 +102,38 @@ def test_the_gateway_pod_reads_its_task():
     client = TestClient(app)
     assert client.get("/rl/trainer/tinker/config").status_code == 401
     assert client.get("/rl/trainer/tinker/config", headers=AUTH).json()["model_id"] == "Qwen/Qwen3-8B"
+
+
+def test_an_offer_is_posted_on_an_auctioned_market_and_its_allowance_is_kept(tmp_path, monkeypatch):
+    from reliquary.tinker_market import routes
+    from reliquary.tinker_market.pricing import build_pricing
+    from reliquary.validator import corpus_periods as cp
+
+    monkeypatch.setattr(routes, "REFUSED_WAIT_S", 0.0)
+    client, board, _ = _client()
+    assert client.post("/rl/tinker/ask", json=_miner(micro_alpha_per_mtoken=500_000, capacity=1)).json()[
+        "error"] == "not_auctioned"
+    board.pricing = build_pricing(cp.price_params(2.0, 100.0, 0) | {"pricing": "auction"}, model_id="m",
+                                  task_id="t", state_dir=tmp_path, demand=board.demand, holdings=board.holdings,
+                                  mode="on")
+    reply = client.post("/rl/tinker/ask", json=_miner(micro_alpha_per_mtoken=500_000, capacity=1)).json()
+    assert reply["accepted"] and reply["pricing"] == "on"
+    assert client.post("/rl/tinker/ask", json=_miner(micro_alpha_per_mtoken=0, capacity=1)).status_code == 400
+    for job_id in ("j1", "j2"):
+        client.post("/rl/trainer/tinker/jobs", headers=AUTH, json=_job(job_id))
+    first = client.post("/rl/tinker/lease", json=_miner(max_jobs=2)).json()
+    assert len(first["jobs"]) == 1                                         # its capacity: one job
+    again = client.post("/rl/tinker/lease", json=_miner(max_jobs=2, wait_s=5)).json()
+    assert again == {"jobs": [], "reason": "allowance_full"}
+
+
+def test_the_ask_binding_is_its_own():
+    bt = pytest.importorskip("bittensor")
+    key = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
+    body = {"miner_hotkey": key.ss58_address, "at": 123, "micro_alpha_per_mtoken": 400_000, "capacity": 8}
+    binding = signing.build_ask_binding(hotkey=key.ss58_address, at=123, micro_alpha_per_mtoken=400_000, capacity=8,
+                                        validator_hotkey="5V", path="/tinker/ask")
+    body["signature"] = key.sign(binding).hex()
+    assert signing.verify_ask(body, validator_hotkey="5V", path="/tinker/ask")
+    assert not signing.verify_ask(body | {"capacity": 9}, validator_hotkey="5V", path="/tinker/ask")
+    assert not signing.verify_lease(body | {"max_jobs": 8}, validator_hotkey="5V", path="/tinker/ask")

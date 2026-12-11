@@ -5008,6 +5008,10 @@ def mine_tinker(
     gpu_memory_utilization: float = typer.Option(0.85, "--gpu-memory-utilization", help="vLLM's GPU share"),
     max_num_seqs: int = typer.Option(256, "--max-num-seqs", help="vLLM's concurrent sequences"),
     max_model_len: int = typer.Option(16384, "--max-model-len", min=1, help="vLLM's context length"),
+    ask_alpha_per_mtoken: float = typer.Option(
+        0.0, "--ask-alpha-per-mtoken", min=0.0,
+        help="Your offer on markets priced by auction, alpha per million verified tokens (0: none yet)"),
+    ask_capacity: int = typer.Option(16, "--ask-capacity", min=1, help="Jobs you hold at once under your offer"),
     log_level: str = typer.Option("INFO", help="Log level"),
 ) -> None:
     """Mine the Tinker markets: sample for customers' LoRA adapters on one base model, every open market of it in
@@ -5067,7 +5071,8 @@ def mine_tinker(
     miner = TinkerMiner(hotkey=wallet.hotkey.ss58_address, sign=lambda binding: wallet.hotkey.sign(binding).hex(),
                         validator_hotkey=validator_hotkey, generator=generator,
                         cache=AdapterCache(Path(work_dir) / "adapters", max_adapters=max_adapters_on_disk),
-                        eos_ids=_model_eos_ids(model_dir), max_jobs=max_jobs)
+                        eos_ids=_model_eos_ids(model_dir), max_jobs=max_jobs,
+                        ask_alpha_per_mtoken=ask_alpha_per_mtoken or None, ask_capacity=ask_capacity)
     follower = TinkerFollower(miner, validator_url=validator_url, fetch=fetch, model_id=base_model,
                               revision=revision, pinned=rl_task or None)
     logging.info("tinker miner %s on %s@%s via %s", wallet.hotkey.ss58_address, base_model, revision, validator_url)

@@ -10,7 +10,7 @@ environment, no prompt source.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 TINKER_CONTRACT_SCHEMA = "reliquary/tinker-market/v1"
 # The base models a Tinker gateway serves (HF model -> the Miles model type its gateway runs, LoRA on every linear).
@@ -59,6 +59,7 @@ class TinkerTask:
     eos_token_id: int | None = None
     deadline_at: float | None = None
     max_tokens: int | None = None
+    params: Mapping = field(default_factory=dict)   # the entry's params (its pricing: pricing.build_pricing)
 
     @property
     def open(self) -> bool:
@@ -88,6 +89,7 @@ def tinker_task(entry) -> TinkerTask:
                       active=entry.status == "active", admitting=entry.admission == "open",
                       emission=None if emission is None else float(emission),
                       deadline_at=order.get("deadline_at"), max_tokens=order.get("max_tokens"),
+                      params=dict(entry.params),
                       max_lora_rank=int(contract.get("max_lora_rank", 32)), eos_token_id=contract.get("eos_token_id"))
 
 

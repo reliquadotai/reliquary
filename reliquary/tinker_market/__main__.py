@@ -130,9 +130,19 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     from reliquary.tinker_market.ledger import TinkerLedger
     from reliquary.tinker_market.routes import build_router
 
-    board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s)
+    from reliquary.tinker_market.store import JobStore
+
     state = Path(args.state_dir)
     state.mkdir(parents=True, exist_ok=True)
+    store = JobStore(state / "tinker-jobs.sqlite3")
+    board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s, store=store)
+    pricing = None
+    if pay is not None:
+        from reliquary.tinker_market.pricing import build_pricing
+
+        pricing = build_pricing(pay.task.params, model_id=pay.task.model_id, task_id=pay.task.task_id,
+                                state_dir=state, demand=board.demand, holdings=board.holdings)
+        board.pricing = pricing
     ledger = ledger or TinkerLedger(state / "tinker-market.sqlite3")
     log = Path(args.verdicts) if args.verdicts else None
     spend = None
@@ -159,7 +169,9 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
         if pay is None:
             lab = {"model": {"id": lab_model, "revision": args.lab_revision}} if lab_model else {}
             return {"kind": "tinker", "task_id": args.task_id, "open": True, "environments": {}} | lab
-        return pay.view(open_=pay.task.admitting and not stopped())
+        out = pay.view(open_=pay.task.admitting and not stopped())
+        return out if pricing is None else out | {"pricing": pricing.mode,
+                                                 "auction": pricing.auction.view()}
 
     def config() -> dict:
         if pay is not None:
@@ -189,7 +201,8 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             for miner in ledger.miners_of(rows):
                 if await pay.is_banned(miner):
                     banned.add(miner)
-        counts, struck = ledger.intake(rows, forfeited=banned.__contains__)
+        counts, struck = ledger.intake(rows, forfeited=banned.__contains__,
+                                       debit=pricing.take_debit if pricing is not None and pricing.applied else None)
         if pay is not None:
             for hotkey in struck:
                 await pay.strike(hotkey)
@@ -203,6 +216,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
                 if pay is not None and read_registry is not None and time.monotonic() - last_refresh >= 60:
                     last_refresh = time.monotonic()
                     await pay.refresh(read_registry)
+                board.note_alive()
                 board.sweep()
                 ledger.prune()
                 if pay is not None:
@@ -247,6 +261,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
+        board.note_alive()                      # the time since the last run, if any, is our downtime
         tasks = [asyncio.create_task(upkeep())]
         if pay is not None:
             tasks.append(asyncio.create_task(settle()))
@@ -259,6 +274,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             for task in tasks:
                 task.cancel()
             ledger.close()
+            store.close()
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(build_router(board, gateway_auth=gateway_auth, validator_hotkey=args.validator_hotkey,
@@ -288,6 +304,9 @@ def serve(args) -> None:
         async def read_registry():
             return await task_registry_store.read_registry(strict=False)
 
+        # The validator's hotkey: the signer's (the host's controllers sign remotely and hold no wallet), else the
+        # wallet's.
+        args.validator_hotkey = args.validator_hotkey or os.environ.get("RELIQUARY_SIGNER_EXPECTED_HOTKEY", "").strip()
         if not args.validator_hotkey:
             import bittensor as bt
 
@@ -353,7 +372,8 @@ def main(argv=None) -> None:
     s.add_argument("--port", type=int, default=8790)
     s.add_argument("--vocab-size", type=int, default=1 << 20, help="bound on token ids (the gateway checks the rest)")
     s.add_argument("--lease-s", type=float, default=60.0)
-    s.add_argument("--validator-hotkey", default="", help="default: the wallet's hotkey")
+    s.add_argument("--validator-hotkey", default="",
+                   help="default: RELIQUARY_SIGNER_EXPECTED_HOTKEY, else the wallet's hotkey")
     s.add_argument("--network", default="finney")
     s.add_argument("--wallet-name", default="default")
     s.add_argument("--hotkey", default="default")
