@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import replace
 from datetime import date
 from types import SimpleNamespace
@@ -859,12 +860,16 @@ def test_collect_burn_fails_closed_when_what_is_owed_cannot_be_known(tmp_path, m
 
 @pytest.mark.parametrize("execute", [True, False])
 @pytest.mark.parametrize("before, change", [
-    ("native", None), ("native", "a rail"), ("a rail", None), ("a rail", "a rail"), ("a rail", "its first period"),
-    ("a rail", "its ceiling"), ("a rail", "its rate"), ("a rail", "its order ending"), ("an ended rail", None),
+    ("native", None), ("native", "a rail"), ("native", "an old rail"), ("a rail", None), ("a rail", "a rail"),
+    ("a rail", "a rail that takes it all"), ("a rail", "its first period"), ("a rail", "its ceiling"),
+    ("a rail", "its cap"), ("a rail", "its rate"), ("a rail", "its order ending"), ("an ended rail", None),
     ("an ended rail", "its order reopening")])
 def test_the_registry_is_read_again_after_the_finalized_balance(tmp_path, monkeypatch, journal, before, change,
                                                                 execute):
     # A dry run reads it again too: with a payer, the amount it prints is the one the collector's coldkey signs.
+    # What orders do all day is kept for (``test_ledger_burn_registry_moves``); what may change what past work is
+    # owed stops the burn.
+    stops = change in ("an old rail", "its first period", "its ceiling", "its rate")
     from typer.testing import CliRunner
     from reliquary.ledger import sources
 
@@ -888,24 +893,32 @@ def test_the_registry_is_read_again_after_the_finalized_balance(tmp_path, monkey
     def view(changed):
         # A ceiling so small that every period since the rail's first keeps far less than an alpha.
         rails, ceiling, rate = ({PAID: WORK} if before in ("a rail", "an ended rail") else {}), 1e-9, 100.0
+        asked, recent = {}, cp.period_of(time.time())
         ended = (PAID,) if before == "an ended rail" else ()
         if changed == "its order ending":
             ended = (PAID,)
         elif changed == "its order reopening":
             ended = ()
         elif changed == "a rail":
-            rails = {**rails, "order-b": WORK}
+            rails = {**rails, "order-b": recent}
+        elif changed == "a rail that takes it all":
+            rails, asked = {**rails, "order-b": recent}, {"order-b": 0.5}
+        elif changed == "an old rail":
+            rails = {**rails, "order-b": recent - 141}
         elif changed == "its first period":
             rails = {PAID: WORK - 1}
         elif changed == "its ceiling":
             ceiling = 2e-9
         elif changed == "its rate":
             rate = 101.0
+        elif changed == "its cap":
+            asked = {PAID: ceiling}
+            ceiling /= 2
         caps = {task: ceiling for task in rails}
         priced = {task: [ob.Ceiling(miner_alpha_per_period=rate, max_price_pool_share_per_token=1e-8)]
                   for task in rails}
         return sources.RegistryView(ceilings=priced, pay_ceilings=caps, floored=[], collector_tasks=sorted(rails),
-                                    collector_from=rails, present=True, period_ceilings=dict(caps),
+                                    collector_from=rails, present=True, period_ceilings={**caps, **asked},
                                     ended_tasks=ended)
 
     async def registry():
@@ -923,9 +936,13 @@ def test_the_registry_is_read_again_after_the_finalized_balance(tmp_path, monkey
         "--cap", "5", "--journal", str(journal.path), "--receipts", str(tmp_path / "receipts")])
     assert observed[:3] == ["registry", "balance", "registry"]
     receipt = json.loads(next((tmp_path / "receipts").glob("*.json")).read_text())
-    if change is not None:
+    if stops:
         assert result.exit_code == 3 and "changed in the registry while the balance was read" in result.output
         assert receipt["planned_rao"] == 0 and not chain.submitted
+    elif change == "a rail that takes it all":
+        # 41 periods at 50 alpha: nothing is left to burn, and the receipt names the order that took it.
+        assert receipt["stopped"] is None and receipt["planned_rao"] == 0 and not chain.submitted
+        assert receipt["kept_by_task"]["order-b"]["kept_rao"] == 41 * 50 * ALPHA + 40
     elif execute:
         assert result.exit_code == 0 and len(chain.submitted) == 1
         assert receipt["burned"]["rao"] == 5 * ALPHA
