@@ -497,3 +497,8 @@ def test_a_contract_orders_clocks_follow_its_own_lease():
     built = job_auction(_contract_params(), job=job)
     assert built.lease_seconds("5A", lease_seconds(job)) == lease_seconds(job) > 900
     assert built._no_show_seconds == NO_SHOW_SECONDS
+
+
+def test_a_contract_order_contracts_bidders_only():
+    job = SimpleNamespace(job_id="gen-v1", checkpoint_repo="org/Frozen", episode=None)
+    assert job_auction(_contract_params(), job=job)._standing_bids is False
