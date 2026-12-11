@@ -1,7 +1,7 @@
 """Times the parts of one read of the payout watch. Reads only; prints durations and counts, never a value."""
 import asyncio, functools, os, sys, time
 
-from reliquary.ledger import plan_check, sources, surplus, watch
+from reliquary.ledger import archive_node, plan_check, sources, surplus, watch
 from scripts import payout_watch_r2_bundle as bundle
 
 T0 = time.time()
@@ -36,7 +36,7 @@ timed(plan_check, "read_burn_surplus", "burn surplus")
 timed(plan_check, "recompute", "the whole plan", size=lambda plan: f"({len(plan.owners)} obligations' owners)")
 timed(watch, "archive_reaches", "waited for the head")
 # The provider's public address: 5 requests a second.
-watch.ARCHIVE_BACKUP_READS_PER_SECOND = 1.6
+archive_node.BACKUP_REQUESTS_PER_SECOND = 4.5
 watch.PLAN_TIMEOUT_SECONDS = 1_100.0
 spent = {"owners": [0, 0.0, 0.0, 0.0], "blocks": [0, 0.0, 0.0, 0.0]}
 

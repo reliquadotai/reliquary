@@ -46,6 +46,8 @@ from reliquary.ledger.payout import (
 )
 
 READ_TIMEOUT_SECONDS = 120.0
+# To open the node a transaction is sent on, when it is not the one read.
+SEND_OPEN_SECONDS = 60.0
 # A storage value as a node answers it: hex with its prefix, whole bytes. ``null`` says the item is not set.
 _STORED_HEX = re.compile(r"0x(?:[0-9a-fA-F]{2})*")
 # A block hash as a node answers it: 32 bytes of hex with their prefix.
@@ -168,14 +170,15 @@ def _account(value) -> str | None:
 class SubtensorPayoutChain:
     """``payer``: the account that signs when it is not the collector's coldkey
     (its proxy). Its nonce is the one read, and its extrinsics the ones found
-    by nonce; the stake read stays the collector's."""
+    by nonce; the stake read stays the collector's. ``send_on``: the network a
+    transaction is sent on when it is not the node read (``submit``)."""
 
     def __init__(self, subtensor, *, netuid: int, collector_coldkey: str, collector_hotkey: str,
-                 payer: str | None = None, retry_bad_proof: bool = False) -> None:
+                 payer: str | None = None, retry_bad_proof: bool = False, send_on: str | None = None) -> None:
         self.subtensor, self.netuid = subtensor, int(netuid)
         self.collector_coldkey, self.collector_hotkey = collector_coldkey, collector_hotkey
         self.signing_account = payer or collector_coldkey
-        self.retry_bad_proof = retry_bad_proof
+        self.retry_bad_proof, self.send_on = retry_bad_proof, send_on
         self._times: dict[int, float] = {}
 
     async def _read(self, coro):
@@ -683,14 +686,35 @@ class SubtensorPayoutChain:
         return int(most["ref_time"]), None if most.get("proof_size") is None else int(most["proof_size"])
 
     async def submit(self, signed: SignedBatch) -> None:
-        """Submit once, with a fresh Finney check after a definitive bad-proof refusal from archive."""
+        """Submit once, on ``send_on`` when it is set; on the node read otherwise, with a fresh Finney check after a
+        definitive bad-proof refusal from archive."""
         extrinsic = str(signed.payload.data)
+        if self.send_on is not None:
+            await self._send_through(self.send_on, extrinsic)
+            return
         try:
             await self._submit_on(self.subtensor.substrate, extrinsic)
         except PoolRejected as rejected:
             if not self.retry_bad_proof or str(rejected) != "Invalid Transaction: Transaction has a bad signature":
                 raise
             await self._retry_on_finney(extrinsic, signed, rejected)
+
+    async def _send_through(self, network: str, extrinsic: str) -> None:
+        """Submit once, on a connection to ``network`` of its own."""
+        from bittensor import AsyncSubtensor
+        from reliquary.infrastructure.chain import close_subtensor
+
+        node = AsyncSubtensor(network=network)
+        try:
+            try:
+                await asyncio.wait_for(node.initialize(), timeout=SEND_OPEN_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - nothing was sent
+                raise PoolRejected(f"{network}, which it is sent on, could not be opened "
+                                   f"({type(exc).__name__})") from None
+            # From here the node may have taken it: an error that is not its refusal is the journal's to settle.
+            await self._submit_on(node.substrate, extrinsic)
+        finally:
+            await close_subtensor(node)
 
     async def _retry_on_finney(self, extrinsic: str, signed: SignedBatch, rejected: PoolRejected) -> None:
         from bittensor import AsyncSubtensor
@@ -727,12 +751,17 @@ class SubtensorPayoutChain:
 
     @staticmethod
     async def _submit_on(substrate, extrinsic: str) -> None:
-        """Preserve the node's refusal reason and let transport errors reach journal recovery."""
+        """Preserve the node's refusal reason and let transport errors reach journal recovery. A refusal says that the
+        transaction was never taken only on the connection that first carried it: once that one is cut, the SDK sends
+        again what had no answer, and a node that took the first one refuses the second."""
         from async_substrate_interface.errors import SubstrateRequestException
 
         request = substrate.make_payload("submit", "author_submitExtrinsic", [extrinsic])
-        # Not a read: whatever the node answers is the submission's own fate, and is judged here.
-        answers = await asyncio.wait_for(substrate._make_rpc_request([request]), timeout=READ_TIMEOUT_SECONDS)
+        async with substrate.ws as connection:
+            carrier = connection.ws
+            # Not a read: whatever the node answers is the submission's own fate, and is judged here.
+            answers = await asyncio.wait_for(substrate._make_rpc_request([request]), timeout=READ_TIMEOUT_SECONDS)
+            sent_again = connection.ws is not carrier
         answer = answers["submit"][0]
         error = answer.get("error")
         if error is None and "result" in answer:
@@ -741,6 +770,8 @@ class SubtensorPayoutChain:
             raise SubstrateRequestException(f"the node's answer to the submission reads {_node_text(answer)}")
         message, reason = error["message"], error.get("data")
         said = _node_text(message) + ("" if reason in (None, "") else f": {_node_text(reason)}")
+        if sent_again:
+            raise SubstrateRequestException(f"{said} (sent again after its connection was cut)")
         if any(message.startswith(refusal) for refusal in POOL_REFUSALS):
             raise PoolRejected(said)
         raise SubstrateRequestException(said)

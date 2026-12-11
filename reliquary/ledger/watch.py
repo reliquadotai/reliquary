@@ -61,19 +61,19 @@ import contextlib
 import hashlib
 import json
 import math
-import os
 import sys
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from reliquary.ledger import archive_node
 from reliquary.ledger.payout import (
     BATCH_ANNOUNCED, BATCH_ANNOUNCING, BATCH_BLOCKED, BATCH_EXPIRED, BATCH_FAILED, BATCH_FINALIZED, BATCH_FOREIGN,
     BATCH_MISMATCH, BATCH_PENDING, BATCH_PREPARED, BATCH_REFUSED, BATCH_SUBMITTED, BATCH_SUSPENDED, BATCH_UNKNOWN,
     BATCH_UNREADABLE, BATCH_UNSENT, BATCH_VOID, BATCH_WITHDRAWING, BATCH_WITHDRAWN, BURN_RESIDUE_RAO,
     KIND_BURN_TRANSFER, PAID, PAYER_DELAY_BLOCKS, PAYER_PROXY_TYPE, STAGE_ANNOUNCE)
 from reliquary.ledger.plan_check import (
-    ARCHIVE_BACKUP_VARIABLE, LATE_SECONDS, Plan, batch_alerts, late, named_obligations, redact)
+    LATE_SECONDS, Plan, batch_alerts, late, named_obligations, redact)
 from reliquary.ledger.receipts import (
     CALL_HASH, INDEX_SCHEMA, RECEIPT_KINDS, announcements_problem, receipt_batches)
 from reliquary.ledger.verify import fetch_json, read_public, verify
@@ -92,9 +92,6 @@ PLAN_TIMEOUT_SECONDS = 600.0
 # three blocks' time in all.
 ARCHIVE_ASKS = 9
 ARCHIVE_PAUSE_SECONDS = 4.0
-# The second archive node, asked when the first does not give the plan: a provider's, whose plan limits its requests (40
-# a second on 2026-12-11). A read is one request to four.
-ARCHIVE_BACKUP_READS_PER_SECOND = 8.0
 RAO_PER_ALPHA = 10**9
 RAO_PER_TAO = 10**9
 PAYER_FEE_BUFFER_RAO = 11_000_000
@@ -930,7 +927,7 @@ async def _run(args) -> Watch:
         await asyncio.wait_for(subtensor.initialize(), timeout=CHAIN_TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001
         return Watch(unread=[f"the node {args.network} could not be reached: {type(exc).__name__}: {exc}"])
-    nodes, plan, backup = [subtensor], None, None
+    nodes, plan, tries = [subtensor], None, 1 if archive_node.backup_address() is None else 2
     try:
         chain = SubtensorPayoutChain(subtensor, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
                                      collector_hotkey=args.collector_hotkey, payer=args.payer)
@@ -939,15 +936,11 @@ async def _run(args) -> Watch:
             from reliquary.ledger.plan_check import ArchiveChain, recompute
 
             archives = sources.BucketArchives() if args.archives == "r2" else sources.DirectoryArchives(args.archives)
-            # Its address holds a key: read from the environment, never an argument.
-            backup = os.environ.get(ARCHIVE_BACKUP_VARIABLE, "").strip() or None
 
-            async def plan_at(network: str, reads: Mapping, pace: float | None = None) -> Plan:
-                node = bt.AsyncSubtensor(network=network)
+            async def plan_at(node, reads: Mapping) -> Plan:
                 nodes.append(node)
                 archive_chain = ArchiveChain(node, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
-                                             collector_hotkey=args.collector_hotkey, payer=args.payer,
-                                             reads_per_second=pace)
+                                             collector_hotkey=args.collector_hotkey, payer=args.payer)
                 await node.initialize()
                 await archive_reaches(archive_chain, reads["head"])
                 return await recompute(archives=archives, registry=sources.read_registry_ceilings,
@@ -956,26 +949,27 @@ async def _run(args) -> Watch:
                                        collector_hotkey=args.collector_hotkey, netuid=args.netuid, **reads)
 
             async def plan(**reads):
-                if backup is None:
-                    return await plan_at(args.archive_network, reads)
+                first = bt.AsyncSubtensor(network=args.archive_network)
+                if tries == 1:
+                    return await plan_at(first, reads)
                 try:
-                    return await asyncio.wait_for(plan_at(args.archive_network, reads), timeout=PLAN_TIMEOUT_SECONDS)
-                except Exception as exc:  # noqa: BLE001 - late, silent or wrong: the whole plan is the other node's
-                    first = f"{type(exc).__name__}: {str(exc) or 'no message'}"
+                    return await asyncio.wait_for(plan_at(first, reads), timeout=PLAN_TIMEOUT_SECONDS)
+                except Exception as exc:  # noqa: BLE001 - late, silent or wrong: the whole plan is the second node's
+                    said = f"{type(exc).__name__}: {str(exc) or 'no message'}"
                 try:
-                    found = await plan_at(backup, reads, ARCHIVE_BACKUP_READS_PER_SECOND)
+                    found = await plan_at(archive_node.backup_node(), reads)
                 except Exception as exc:  # noqa: BLE001
-                    raise LookupError(f"neither archive node gave it. {args.archive_network}: {first}. The second: "
+                    raise LookupError(f"neither archive node gave it. {args.archive_network}: {said}. The second: "
                                       f"{type(exc).__name__}: {str(exc) or 'no message'}") from exc
                 found.notes.append(f"the plan was recomputed on the second archive node: {args.archive_network} did "
-                                   f"not give it ({redact(first)})")
+                                   f"not give it ({redact(said)})")
                 return found
         return await watch(
             base_url=args.base_url, chain=chain, payer=args.payer, collector_coldkey=args.collector_coldkey,
             compose=batch_composer(subtensor, netuid=args.netuid, collector_hotkey=args.collector_hotkey),
             min_delay=args.min_delay, grace_blocks=args.grace_blocks, late_blocks=args.late_blocks,
             max_open_rao=None if args.max_open is None else round(args.max_open * RAO_PER_ALPHA), plan=plan,
-            plan_timeout=PLAN_TIMEOUT_SECONDS * (1 if backup is None else 2),
+            plan_timeout=PLAN_TIMEOUT_SECONDS * tries,
             burn_account=PAYOUT_BURN_COLDKEY if args.payer else None,
             payer_fee_announcements=args.payer_fee_announcements, payer_fee_buffer_rao=args.payer_fee_buffer_rao)
     finally:

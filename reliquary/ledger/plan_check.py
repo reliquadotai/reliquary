@@ -73,6 +73,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 
+from reliquary.ledger import archive_node
 from reliquary.ledger.obligations import (
     CLOSING_UNREADABLE,
     DUE,
@@ -128,23 +129,13 @@ _ENDPOINT = re.compile(r"[A-Za-z0-9.-]*\.r2\.cloudflarestorage\.com(?::\d+)?", r
 # The variables that name a storage account: the one the archives are read in, and the one the payer's receipts
 # are published to when it is another (``cli.PUBLISH_ACCOUNT_VARIABLE``).
 ACCOUNT_VARIABLES = ("R2_ACCOUNT_ID", "RELIQUARY_PAYOUT_PUBLISH_ACCOUNT_ID")
-# The variable that holds the address of the watch's second archive node (``watch._run``), its key in it.
-ARCHIVE_BACKUP_VARIABLE = "PAYOUT_WATCH_ARCHIVE_BACKUP"
-
-
-def address_keys(address: str | None) -> list[str]:
-    """What may be a key in a node's address: each long enough part of its path and of its query, where the providers
-    put theirs (``/ws?apikey=<key>``, ``/<key>``)."""
-    return [part for part in re.split(r"[/?&=#]", (address or "").strip().split("://", 1)[-1])[1:] if len(part) >= 8]
 
 
 def redact(text: str) -> str:
     """An error's text as the watch may publish it: without a storage account (``ACCOUNT_VARIABLES``), in any
-    case, any URL, the key the second archive node's address holds, the bucket's endpoint or the host R2_ENDPOINT_URL
-    names. The watch's report is a public issue, and its run's log is public."""
-    text = _ENDPOINT.sub("<endpoint>", _URL.sub("<url>", text))
-    for key in address_keys(os.environ.get(ARCHIVE_BACKUP_VARIABLE)):
-        text = text.replace(key, "<key>")
+    case, any URL, the second archive node's key (``archive_node.masked``), the bucket's endpoint or the host
+    R2_ENDPOINT_URL names. The watch's report is a public issue, and its run's log is public."""
+    text = _ENDPOINT.sub("<endpoint>", _URL.sub("<url>", archive_node.masked(text)))
     host = _endpoint_host()
     if len(host) >= 4:
         text = re.sub(re.escape(host), "<endpoint>", text, flags=re.IGNORECASE)
@@ -366,24 +357,7 @@ def _owners_in(answer, keys: Mapping[str, str], *, block: int, block_hash: str) 
 
 
 class ArchiveChain(SubtensorPayoutChain):
-    """The payer's chain reads on an archive node, and the call an extrinsic carries. ``reads_per_second``: the most
-    reads begun in a second, for a node that limits its requests (None: no limit)."""
-
-    def __init__(self, *args, reads_per_second: float | None = None, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._pause, self._turn = 1 / reads_per_second if reads_per_second else 0.0, 0.0
-
-    async def _read(self, coro):
-        if self._pause:
-            now = asyncio.get_running_loop().time()
-            self._turn = turn = max(self._turn + self._pause, now)
-            try:
-                await asyncio.sleep(turn - now)
-            except BaseException:
-                if asyncio.iscoroutine(coro):
-                    coro.close()    # never begun: the plan's time is up
-                raise
-        return await super()._read(coro)
+    """The payer's chain reads on an archive node, and the call an extrinsic carries."""
 
     async def extrinsic_call(self, extrinsic_hash: str, block: int) -> dict | None:
         """The decoded call (``decoded_call``) of the extrinsic of this hash in block ``block``; None when the
