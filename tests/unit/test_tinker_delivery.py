@@ -311,3 +311,20 @@ def test_an_index_entry_the_manifest_cannot_hold_is_skipped(setup, caplog):
     assert [(c["model_id"], c["name"]) for c in manifest["checkpoints"]] == [("m1", "step-1")]
     assert manifest["latest"]["name"] == "step-1"
     assert sum("skipping checkpoint" in r.message for r in caplog.records) == 3
+
+
+@pytest.mark.parametrize("saves", ["running", None])
+def test_a_retired_order_whose_index_never_stopped_stops_at_retirement(setup, saves):
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "weights", "step-1", 10.0, {"adapter.safetensors": b"abc"})
+
+    def attempt(at, retired):
+        later = OrderCheckpoints(bucket, "private", TASK, clock=lambda: at)
+        return deliver_tinker(_entry(), store, later, is_final=lambda e: True, final_saves=saves,
+                              retired_time=lambda e: retired)
+
+    assert attempt(1000.0, 900.0) == "waiting"
+    assert oc.index()["stopped_at"] == 900.0
+    assert attempt(1100.0, 950.0) == "waiting"                          # an earlier stop is kept
+    assert oc.index()["stopped_at"] == 900.0
+    assert attempt(900.0 + 601, 900.0) == "delivered"

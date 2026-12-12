@@ -91,8 +91,12 @@ def deliver_tinker(entry: Any, store: PodCheckpointStore, checkpoints: OrderChec
     if not is_final(entry):
         return "waiting"
     # The summary can stay "pending" (controller stopped or crashed in the window): the index times out on its own.
-    if final_saves not in FINAL_SAVES_SETTLED and checkpoints.final_state(checkpoints.clock()) not in FINAL_SAVES_SETTLED:
-        return "waiting"
+    if final_saves not in FINAL_SAVES_SETTLED:
+        if entry.status == "retired" and checkpoints.index().get("stopped_at") is None:
+            # The market never stopped the index: its 600 s window runs from the retirement (stop keeps an earlier one).
+            checkpoints.stop(float(retired_time(entry)))
+        if checkpoints.final_state(checkpoints.clock()) not in FINAL_SAVES_SETTLED:
+            return "waiting"
     saved = _saved(task_id, checkpoints.index())
     if not saved:
         return "no_steps"
