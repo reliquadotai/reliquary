@@ -179,10 +179,10 @@ other priced order is priced by auction.
    `<repo>|turn`, `<repo>|episode`; RL: `rl|<env>`) counts as your bid in every window of that market you post
    nothing in. It lives until you replace it (capacity 0 withdraws it). A bot needs no action per task. While you
    hold a live contract on a market your standing offer bids in none of its other windows (a bid you post for a
-   task still counts). After 3 no-shows in a row on a market (contracted, no lease taken for 900 s) the validator
-   withdraws your standing offer there; post it again when your miner is back.
-4. **Selection.** At the close, offers are ranked by `offer x (1 + (1 - r)) + q x audit cost per token`, cheapest
-   first (`r` and `q` below), and each one taken gets its capacity (`min(capacity, cap)` on episodes and RL) until the task's rate is covered. The
+   task still counts). After 3 no-shows in a row on a market (contracted, no lease taken within the arrival delay)
+   the validator withdraws your standing offer there; post it again when your miner is back.
+4. **Selection.** At the close, offers are ranked by `(offer x (1 + (1 - r)) + q x audit cost per token) x (1 +
+   0.2 x arrival)`, cheapest first (`r`, `q` and `arrival` below), and each one taken gets its capacity (`min(capacity, cap)` on episodes and RL) until the task's rate is covered. The
    last one taken may be partial; everyone after it is on the **waitlist**, in ranking order.
 5. **The contract.** Your offer is frozen: every lease you hold on the task is paid your own price
    (pay-as-bid). No market price, no other miner's offer ever changes your pay. The view shows `"phase":
@@ -229,8 +229,17 @@ other priced order is priced by auction.
   what you have held: the volume left is your rate times the order's remaining time (RL: 2 h). Slots left unfilled
   because demand fell cost nothing; slots nobody could fill cost the ceiling. Only the notice you did not honour
   counts against `r`.
+- **Arrival.** A contract won by a card you rent then has time to start: you must take your first lease within the
+  order's `arrival_seconds` (in its auction view): `600 s + the model's weights at 100 MB/s` (~13 min for a 9B,
+  ~19 min for a 27B), raised to twice the median arrival miners take on that model, at most twice that base.
+  Nothing is owed before your first lease, nor during the lease after it (your first samples decode).
+- **Arrival speed ranks you.** Per coldkey, how much of the allowed delay your contracts take before their first
+  lease (0 at once, 1 at the end or a no-show), averaged with a 7-day half-life, a new coldkey at 0.5. It only
+  ranks (a factor 1 to 1.2 on your adjusted offer, orders only): you are always paid your own price.
 - **Disappearance.** Your leases lapse (two lapses within 900 s), your measured rate stays under 50 % of your
-  contract for 900 s, or you take no lease for 900 s after the contract starts. Everything an exit costs applies,
+  contract for 900 s (counted from one lease after your first lease), or you take no lease within the arrival
+  delay after the contract starts (a no-show). Your own view of the order says why a contract ended (`ended_by`:
+  `no-show`, `rate` or `lapses`). Everything an exit costs applies,
   plus a lapse penalty per lapsed lease, and all your committed volume left counts as not delivered in `r`.
 - Leases last `max(300 s, 2 x your median delivery)` (15 min until you have 8 deliveries), not an hour.
 - Your delivered work stays paid, minus the debt; debts are taken from your next accruals on the order. A debt

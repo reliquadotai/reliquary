@@ -562,6 +562,7 @@ class ContractBids:
                           and callable(getattr(client, "standing_ask", None)))
         self._standing_at: float | None = None
         self._bid_window: tuple | None = None
+        self._ended_by: str | None = None
 
     def post_standing(self) -> None:
         if not self._standing:
@@ -622,6 +623,11 @@ class ContractBids:
         if not isinstance(view, dict) or view.get("pricing") != "contract":
             return
         self.priced = True
+        ended = view.get("ended_by") if view.get("contract") is None else None
+        if ended and ended != self._ended_by:
+            # The validator ended this hotkey's contract: no-show (no lease within ``arrival_seconds``), rate or lapses.
+            logger.warning("this hotkey's contract on %s was ended by the validator: %s", self.market, ended)
+        self._ended_by = ended
         if view.get("phase") not in CONTRACT_WINDOW_PHASES:
             return
         if bid:

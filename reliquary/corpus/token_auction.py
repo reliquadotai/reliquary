@@ -1039,12 +1039,25 @@ def job_auction(params: Mapping | None, *, backlog: Callable[[], int | None] | N
             job_lease = lease_seconds(job) if job is not None else None
         except AttributeError:          # a spec without sampling (tests, older registries): the short clocks
             job_lease = None
+        from reliquary.corpus import arrival as arrival_rule
+
+        # A contract's arrival delay: its model's size (the Hub's, else read from its name), then what the miners
+        # really take on that model (``corpus.arrival``).
+        repo = getattr(job, "checkpoint_repo", None) or None
+        revision = getattr(job, "checkpoint_revision", None) or None
+        standing = shared_standing()
+        arrival_rule.weight_bytes(repo, revision)            # asks the Hub now, off this path
+
+        def arrival() -> float:
+            base = arrival_rule.base_seconds(arrival_rule.weight_bytes(repo, revision))
+            return arrival_rule.arrival_seconds(base, standing.arrival_delays(repo) if repo else ())
+
         return OrderContracts(declared, kind="order", job_id=job_id, market=market_key(job) or job_id,
-                              demand=demand, standing=shared_standing(), coldkey_of=coldkey_of, order_q=order_q,
+                              demand=demand, standing=standing, coldkey_of=coldkey_of, order_q=order_q,
                               audit_cost=audit_cost, window_seconds=window, remaining_tokens=remaining_tokens,
                               outage=outage, clock=clock, mean_tokens=mean_tokens, state_path=state_path,
                               bids_refused=bids_refused, disappear_seconds=disappear, job_lease_seconds=job_lease,
-                              no_show_seconds=NO_SHOW_SECONDS, standing_bids=False)
+                              no_show_seconds=NO_SHOW_SECONDS, standing_bids=False, arrival=arrival, model=repo)
     return TokenAuction(declared, clock=clock, backlog=backlog, mean_tokens=mean_tokens, state_path=state_path,
                         market_name=market_key(job), job_id=job_id)
 

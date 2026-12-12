@@ -74,6 +74,15 @@ def lease(contracts, book, hotkey):
     return terms
 
 
+def settle(contracts, clock, *hotkeys):
+    """``hotkeys`` took their first lease one no-history lease ago: their commitment counts from now."""
+    from reliquary.corpus.order_contracts import LEASE_NO_HISTORY_SECONDS
+
+    for hotkey in hotkeys:
+        contract = contracts._live(hotkey)
+        contracts._first_lease[contract.contract_id] = clock.now - LEASE_NO_HISTORY_SECONDS
+
+
 def make_base_order(*, clock=None, standing=None, book=None, backlog=None, coldkey_of=None, order_q=1.0,
                     initial_leases=64, backlog_low=8, backlog_high=32, **kw):
     """``(order, clock, standing, book)``: a ``BaseOrder`` on a fresh in-memory standing."""
