@@ -725,7 +725,7 @@ def add_public_corpus_routes(app, routes) -> None:
     `/corpus/tasks` and one hotkey's status per job. The corpus validator and
     the order control both serve them."""
     from reliquary.validator.lease_observations import register
-    register(app)
+    register(app, routes)
 
     @app.get("/corpus/pay")
     async def corpus_pay() -> dict:
