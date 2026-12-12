@@ -92,7 +92,8 @@ def gateway_env(pod: dict, env: Mapping[str, str] = os.environ) -> dict:
     the tunnel token."""
     out = {k: v for k, v in env.items() if k != TUNNEL_TOKEN_ENV}
     return {**out, "RELIQUARY_TINKER_MARKET_TOKEN": pod["token"],
-            "RELIQUARY_TINKER_NONCE_SECRET": secrets.token_hex(32)}
+            "RELIQUARY_TINKER_NONCE_SECRET": secrets.token_hex(32),
+            "RELIQUARY_TINKER_INTERNAL_TOKEN": pod.get("internal_token", "")}
 
 
 def tunnel_command() -> list[str]:
@@ -113,7 +114,8 @@ def final_save(pod: dict, gateway_url: str, post: Callable[..., object] | None =
     post = post or httpx.post
     saved = saved if saved is not None else []
     if not saved:
-        reply = post(f"{gateway_url}/internal/final_save", timeout=FINAL_SAVE_TIMEOUT_S)
+        reply = post(f"{gateway_url}/internal/final_save", timeout=FINAL_SAVE_TIMEOUT_S,
+                     headers={"Authorization": f"Bearer {pod.get('internal_token', '')}"})
         reply.raise_for_status()
         saved.append(list(reply.json().get("model_ids", [])))
     reply = post(f"{pod['trainer_url']}/trainer/tinker/checkpoints/final-done",
@@ -161,6 +163,7 @@ def run(env: Mapping[str, str] = os.environ) -> int:
     from reliquary.trainer import miles_gateway
 
     pod = pod_settings(env)
+    pod["internal_token"] = secrets.token_urlsafe(32)  # guards the gateway's /internal routes, once per start
     config = read_config(pod)
     logger.info("tinker gateway pod for %s on %s@%s", config["task_id"], config["model_id"], config["model_revision"])
     model_path = snapshot_download(config["model_id"], revision=config["model_revision"])

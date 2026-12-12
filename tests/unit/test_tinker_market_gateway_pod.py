@@ -76,7 +76,7 @@ def test_the_pod_beats_while_its_gateway_lives():
         calls.append(url)
         return Reply()
 
-    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV), lambda: next(beats), get=get, sleep=lambda s: None)
+    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV) | {"internal_token": "itok"}, lambda: next(beats), get=get, sleep=lambda s: None)
     assert len(calls) == 3, "a failed beat does not stop the next"
 
 
@@ -104,7 +104,7 @@ def _run_keep_alive(configs, post, passes):
     def get(url, headers, timeout):
         return Reply(next(reads))
 
-    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV), lambda: next(beats), get=get, post=post,
+    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV) | {"internal_token": "itok"}, lambda: next(beats), get=get, post=post,
                            gateway_url="http://127.0.0.1:8000", sleep=lambda s: None)
 
 
@@ -112,7 +112,7 @@ def test_a_stopped_config_triggers_one_final_save_and_reports_it():
     posts = []
 
     def post(url, **kw):
-        posts.append((url, kw.get("json"), kw["timeout"]))
+        posts.append((url, kw.get("json"), kw["timeout"], kw.get("headers")))
         return Reply({"model_ids": ["m1", "m2"]}) if url.endswith("/internal/final_save") else Reply({})
 
     live, stopped = {"model_id": "Qwen/Qwen3-8B"}, {"model_id": "Qwen/Qwen3-8B", "stopped": True}
@@ -120,6 +120,7 @@ def test_a_stopped_config_triggers_one_final_save_and_reports_it():
     assert [p[0] for p in posts] == ["http://127.0.0.1:8000/internal/final_save",
                                      "https://v.example/rl/order-tinker-t1/trainer/tinker/checkpoints/final-done"]
     assert posts[0][2] == 300
+    assert posts[0][3] == {"Authorization": "Bearer itok"}
     assert posts[1][1] == {"model_ids": ["m1", "m2"]}
 
 
@@ -149,3 +150,8 @@ def test_a_failed_final_done_is_retried_without_saving_again():
     stopped = {"model_id": "Qwen/Qwen3-8B", "stopped": True}
     _run_keep_alive([stopped] * 4, post, 4)
     assert [u.rsplit("/", 1)[-1] for u in posts] == ["final_save", "final-done", "final-done"]
+
+
+def test_the_gateway_env_carries_the_internal_token():
+    pod = gateway_pod.pod_settings(ENV) | {"internal_token": "itok"}
+    assert gateway_pod.gateway_env(pod, {})["RELIQUARY_TINKER_INTERNAL_TOKEN"] == "itok"
