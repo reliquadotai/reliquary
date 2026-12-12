@@ -313,14 +313,18 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
                           verify_exit: Callable[..., bool] = verify_rl_exit_signature,
                           pay=None, max_episode_body_bytes: int | None = None,
                           admit: Callable[[str, int], Awaitable[tuple[str, dict] | None]] | None = None,
-                          task_id: str | None = None) -> APIRouter:
+                          task_id: str | None = None,
+                          prompt_of: Callable[[str, int], dict | None] | None = None,
+                          prompt_rows: Callable[[], dict] | None = None) -> APIRouter:
     """``max_episode_body_bytes``: the inflated ``/rl/submit`` body an episode group may send (None: no episode
     env served; every body within ``MAX_SUBMIT_BODY_BYTES``). A single-turn group stays within
     ``MAX_SUBMIT_BODY_BYTES`` either way. Bodies may be gzipped (``Content-Encoding: gzip``). ``admit(env,
     prompt_idx)``: why a prompt is not leasable now beyond the book's rules (an episode task the sandbox fleet
     cannot host), or None; its refusals are answered beside the book's, the other prompts go to the book.
     ``task_id``: the task this controller serves behind the RL front; a signed request that came through a task path
-    is verified against that path (``signed_route``)."""
+    is verified against that path (``signed_route``). ``prompt_of(env, prompt_idx)``: the prompt a granted lease
+    carries (``{"text", "system"}``, never the answer), or None (the miner renders it); ``prompt_rows()``: the rows
+    each single-turn env leases, served at ``GET <prefix>/prompts/rows``. With both, a miner needs no env data."""
     audience = ss58_address(validator_hotkey)
     if audience is None:
         raise ValueError("validator_hotkey must be an ss58 account address")
@@ -427,6 +431,12 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
             answer.refused.update(unplaced)
             now = float(clock())
             content = answer.to_dict()
+            if prompt_of is not None and content["leases"]:
+                prompts_of = await asyncio.to_thread(
+                    lambda: [prompt_of(str(x["environment"]), int(x["prompt_idx"])) for x in content["leases"]])
+                for public, prompt in zip(content["leases"], prompts_of):
+                    if prompt is not None:
+                        public["prompt"] = prompt
             # SQLite reads under the book's lock: off the event loop, like every other book call
             latest, granted, in_use = await asyncio.to_thread(
                 lambda: (book.latest_checkpoint, book.quota_of(hotkey, now), book.in_use(hotkey)))
@@ -441,6 +451,15 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
         except Exception as exc:
             logger.error("rl lease failed (%s)", type(exc).__name__)
             return _refusal("internal_error")
+
+    if prompt_rows is not None:
+        rows_answer = {"environments": prompt_rows()}
+
+        @router.get(f"{prefix}/prompts/rows")
+        async def rows() -> JSONResponse:
+            """The rows each single-turn env leases (``{start, end, exclude?}``, as ``parse_prompt_rows`` reads them):
+            a miner plans its prompts from them instead of its own copy of the env."""
+            return JSONResponse(content=rows_answer, headers={"Cache-Control": "max-age=60"})
 
     @router.get(f"{prefix}/quota")
     async def quota(hotkey: str = "") -> JSONResponse:

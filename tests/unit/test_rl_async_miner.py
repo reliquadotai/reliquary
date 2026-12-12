@@ -966,3 +966,41 @@ def test_rl_miner_withdraws_its_standing_offer_when_it_leaves_an_env():
     clock.now += 6000
     asyncio.run(miner.post_standing())
     assert len(transport.standing_posts) == 3
+
+
+# --- the validator sends the prompt and the rows: no env data on the miner --------------------------------------
+def test_a_lease_carries_its_prompt_over_the_wire():
+    from reliquary.miner.rl_async import HeldLease
+
+    wire = {"lease_id": "l1", "environment": ENV, "prompt_idx": 3, "checkpoint": 0, "nonce": "ab",
+            "expires_at": NOW + 600, "prompt": {"text": "What is 2+2?", "system": None}}
+    held = HeldLease.from_wire(wire)
+    assert held.prompt == ("What is 2+2?", None)
+    assert HeldLease.from_wire(held.to_wire()) == held
+    assert HeldLease.from_wire({**wire, "prompt": None}).prompt is None
+    for bad in ({"text": ""}, {"text": 3}, {"text": "x", "system": 4}, "x"):
+        with pytest.raises(ValueError):
+            HeldLease.from_wire({**wire, "prompt": bad})
+
+
+def test_the_miner_encodes_the_leases_prompt_without_loading_the_env(monkeypatch):
+    import reliquary.environment as environment
+    import reliquary.protocol.tokens as tokens
+    from reliquary.miner.rl_async import HeldLease, VllmGroupGenerator
+
+    monkeypatch.setattr(tokens, "encode_prompt", lambda tok, text, *, thinking, system=None: [len(text), system])
+    monkeypatch.setattr(environment, "load_environment", lambda name: pytest.fail("the env was loaded"))
+    generator = object.__new__(VllmGroupGenerator)
+    generator.tokenizer, generator._envs = object(), {}
+    lease = HeldLease("l1", ENV, 3, 0, "ab", NOW + 600, prompt=("What is 2+2?", "be terse"))
+    assert generator._prompt(lease) == [12, "be terse"]
+
+
+def test_the_miner_plans_from_the_rows_the_validator_serves():
+    from reliquary.miner.rl_async import planner_ranges
+    from reliquary.protocol.rl_prompt_ranges import PromptRows
+
+    served = {ENV: {"start": 10, "end": 90}, "code": {"start": 0, "end": 50, "exclude": [[5, 7]]}}
+    ranges = planner_ranges((ENV, "code", "other"), sources={}, blocks={}, served_rows=served,
+                            load_environment=lambda name: [None] * 9)
+    assert ranges == {ENV: (10, 90), "code": PromptRows(0, 50, ((5, 7),)), "other": (0, 9)}

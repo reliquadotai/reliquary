@@ -520,3 +520,26 @@ async def test_task_path_and_bare_miners_lease_submit_and_forfeit_through_the_fr
         assert book_b.in_use(MINER.ss58_address) == 0
         bare = transport_for(client, "/rl")                         # an older miner: the default task
         assert len((await bare.lease(MATH, 0, [4]))["leases"]) == 1 and book_b.in_use(MINER.ss58_address) == 1
+
+
+def test_a_lease_carries_its_prompt_and_the_rows_are_served(served):
+    def prompt_of(environment, prompt_idx):
+        return {"text": f"{environment} problem {prompt_idx}", "system": None} if prompt_idx != 2 else None
+
+    app = FastAPI()
+    app.include_router(build_rl_lease_router(book=served, collector=LeaseCollector(served, interval_s=0.0),
+                                             validator_hotkey=VALIDATOR.ss58_address, clock=lambda: float(NOW),
+                                             prompt_of=prompt_of,
+                                             prompt_rows=lambda: {ENV: {"start": 0, "end": 1000}}))
+    client = TestClient(app)
+    leases = client.post("/rl/lease", json=body()).json()["leases"]
+    assert leases[0]["prompt"] == {"text": "math problem 1", "system": None}
+    assert "prompt" not in leases[1]                  # None: the miner renders it from its own copy
+    rows = client.get("/rl/prompts/rows")
+    assert rows.status_code == 200 and rows.json() == {"environments": {ENV: {"start": 0, "end": 1000}}}
+
+
+def test_without_prompts_a_lease_is_as_before_and_no_rows_route(served):
+    client = client_for(served)
+    assert "prompt" not in client.post("/rl/lease", json=body()).json()["leases"][0]
+    assert client.get("/rl/prompts/rows").status_code == 404
