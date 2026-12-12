@@ -344,3 +344,16 @@ def test_a_failing_checkpoint_stop_does_not_hold_back_the_pay_flush(tmp_path, mo
                 break
             time.sleep(0.02)
     assert flushed, "the flush ran although the checkpoint stop raised"
+
+
+def test_the_lab_counts_as_stopped_once_its_stop_file_exists(tmp_path):
+    stop = tmp_path / "STOP"
+    args = _args(tmp_path)
+    args.lab_model, args.lab_revision, args.lab_stop_file = "Q", "main", str(stop)
+    app = build_market(args, gateway_auth=_auth("t"))
+    with TestClient(app) as client:
+        gw = {"Authorization": "Bearer t"}
+        assert client.get("/rl/trainer/tinker/config", headers=gw).json()["stopped"] is False
+        stop.touch()
+        config = client.get("/rl/trainer/tinker/config", headers=gw).json()
+        assert (config["stopped"], config["stop_reason"]) == (True, "lab")

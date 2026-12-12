@@ -154,7 +154,12 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     def stopped() -> bool:
         """The order stopped for good (recorded once: its spend summary's ``stopped_at``)."""
         if pay is None:
-            return False
+            lab_stop = getattr(args, "lab_stop_file", "") or ""
+            if not lab_stop or not Path(lab_stop).exists():
+                return False
+            if ledger.stopped_at() is None:
+                ledger.record_stop("lab")
+            return True
         if ledger.stopped_at() is None:
             reason = pay.stop_reason(pay.clock())
             if reason is None:
@@ -181,7 +186,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
         if not lab_model:
             return {}
         return {"task_id": args.task_id, "model_id": lab_model, "model_revision": args.lab_revision,
-                "max_lora_rank": 32, "eos_token_id": None, "stopped": False, "stop_reason": None}
+                "max_lora_rank": 32, "eos_token_id": None, "stopped": stopped(), "stop_reason": ledger.stop_reason()}
 
     stop_sent = {"done": False}
 
@@ -309,7 +314,13 @@ def serve(args) -> None:
     import uvicorn
 
     if args.admit_all:
-        app = build_market(args, gateway_auth=lab_gateway_auth())
+        checkpoints = None
+        if args.lab_checkpoints_bucket:             # a scratch bucket (R2_* env, e.g. a local MinIO)
+            from reliquary.rl_orders.pod_delivery import private_client
+            from reliquary.tinker_market.checkpoints import OrderCheckpoints
+
+            checkpoints = OrderCheckpoints(private_client(), args.lab_checkpoints_bucket, args.task_id)
+        app = build_market(args, gateway_auth=lab_gateway_auth(), checkpoints=checkpoints)
     else:
         from reliquary.infrastructure import task_registry_store
         from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
@@ -409,6 +420,9 @@ def main(argv=None) -> None:
     s.add_argument("--no-verify", action="store_true", help="lab only: skip miner signatures")
     s.add_argument("--lab-model", default="", help="lab only (--admit-all): the base model the market announces")
     s.add_argument("--lab-revision", default="main", help="lab only: its revision")
+    s.add_argument("--lab-checkpoints-bucket", default="",
+                   help="lab only: mirror checkpoints to this bucket (R2_* env names the endpoint)")
+    s.add_argument("--lab-stop-file", default="", help="lab only: the order counts as stopped once this file exists")
     m = sub.add_parser("mine")
     m.add_argument("--market-url", required=True, help="<validator front>/rl/<task> (the lab: <market>/rl)")
     m.add_argument("--validator-hotkey", required=True)
