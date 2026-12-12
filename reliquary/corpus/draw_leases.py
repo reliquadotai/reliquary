@@ -635,6 +635,19 @@ class DrawLeases:
             return REASON_DRAW_SLOT_LEASED
         return None
 
+    def observed_lease(self, hotkey: str, prompt_index: int, slot: int) -> Lease | None:
+        """Read the original identity without expiring, settling or reallocating any work."""
+        key = (int(prompt_index), int(slot))
+        with self._lock:
+            live = [self._by_id[i] for i in self._by_slot.get(key, ())]
+            candidates = [lease for lease in live if lease.hotkey == hotkey]
+            if not live:
+                candidates.extend(lease for lease in self._lapsed.values() if
+                                  lease.hotkey == hotkey and (lease.prompt_index, lease.slot) == key)
+            candidates.extend(lease for lease in self._twins.values() if
+                              lease.hotkey == hotkey and (lease.prompt_index, lease.slot) == key)
+            return candidates[0] if len(candidates) == 1 else None
+
     def held(self, hotkey: str, prompt_index: int, slot: int) -> Lease | None:
         """``hotkey``'s own live lease on this slot, else its lapsed one while no other hotkey holds the slot,
         or None."""

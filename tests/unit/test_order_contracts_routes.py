@@ -43,7 +43,7 @@ def _contracts(clock, standing=None, *, slots=4, coldkey_of=None, order_q=1.0):
                           coldkey_of=coldkey_of, order_q=order_q, clock=clock, mean_tokens=100)
 
 
-def _app(fake_r2, auction, records, *, prompts=2, slots=1, coldkey_of=None):
+def _app(fake_r2, auction, records, *, prompts=2, slots=1, coldkey_of=None, seed=True):
     """The jobs router over one draw job's router, as the order control mounts it."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -56,7 +56,8 @@ def _app(fake_r2, auction, records, *, prompts=2, slots=1, coldkey_of=None):
 
     raw = {**_manifest(), "prompt_count": prompts, "slots_per_prompt": slots, "seed": 5,
            "sampling": {**_manifest()["sampling"], "draw": "gumbel_max"}}
-    asyncio.run(job_store.write_job(raw, None, **fake_r2))
+    if seed:
+        asyncio.run(job_store.write_job(raw, None, **fake_r2))
     seeded = _SeededJob(_CountingStore(fake_r2), _Renderer(), _Environment(), raw)
     router = build_corpus_router(
         job_id="swe-v1", store=seeded.store, tokenizer=_Tokenizer(), renderer=seeded.renderer,

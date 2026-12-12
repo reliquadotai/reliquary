@@ -6008,6 +6008,8 @@ class ValidatorServer:
                 )
             )
 
+        from reliquary.validator.lease_observations import register as register_lease_observations
+        register_lease_observations(app)
         register_service_observations(app, lambda: self.active_batcher)
 
         @app.get(
