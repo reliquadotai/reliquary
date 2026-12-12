@@ -41,12 +41,14 @@ def test_the_gateway_runs_in_lora_mode_against_its_market():
     pod = gateway_pod.pod_settings(ENV)
     settings = {"python": "py", "launcher": "run.py", "model_type": "qwen3-8B", "tp": 1, "gpus": 1, "port": 10613,
                 "output_dir": "/out", "extra_args": ""}
-    cmd = gateway_pod.gateway_command("/m", settings, pod, {"model_id": "Qwen/Qwen3-8B", "max_lora_rank": 16})
+    cmd = gateway_pod.gateway_command("/m", settings, pod, {"model_id": "Qwen/Qwen3-8B", "max_lora_rank": 16,
+                                                             "task_id": "order-tinker-t1"})
     assert cmd[:5] == ["py", "run.py", "serve", "--mode", "lora"]
     assert cmd[cmd.index("--lora-rank") + 1] == "16" and cmd[cmd.index("--n-adapters") + 1] == "4"
     extra = cmd[cmd.index("--extra-args") + 1]
     assert "--tinker-market-url https://v.example/rl/order-tinker-t1/trainer" in extra
     assert "--tinker-public-url https://pod.example" in extra
+    assert "--tinker-task-id order-tinker-t1" in extra                 # its checkpoint keys' task, not parsed from the URL
     env = gateway_pod.gateway_env(pod, {})
     assert env["RELIQUARY_TINKER_MARKET_TOKEN"] == "tok" and len(env["RELIQUARY_TINKER_NONCE_SECRET"]) == 64
     assert gateway_pod.gateway_env(pod, {})["RELIQUARY_TINKER_NONCE_SECRET"] != env["RELIQUARY_TINKER_NONCE_SECRET"]
@@ -76,7 +78,7 @@ def test_the_pod_beats_while_its_gateway_lives():
         calls.append(url)
         return Reply()
 
-    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV), lambda: next(beats), get=get, sleep=lambda s: None)
+    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV) | {"internal_token": "itok"}, lambda: next(beats), get=get, sleep=lambda s: None)
     assert len(calls) == 3, "a failed beat does not stop the next"
 
 
@@ -85,3 +87,73 @@ def test_a_rented_pod_reaches_its_task_through_the_front_root_and_its_task_id():
     assert gateway_pod.pod_settings(env)["trainer_url"] == "https://v.example/rl/order-tinker-t1"
     assert gateway_pod.pod_settings(ENV | {"RELIQUARY_TASK_ID": "order-tinker-t1"})["trainer_url"] == \
         "https://v.example/rl/order-tinker-t1", "a URL that already names the task is kept"
+
+
+class Reply:
+    def __init__(self, body=None):
+        self.body = body or {}
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.body
+
+
+def _run_keep_alive(configs, post, passes):
+    beats, reads = iter([True] * passes + [False]), iter(configs)
+
+    def get(url, headers, timeout):
+        return Reply(next(reads))
+
+    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV) | {"internal_token": "itok"}, lambda: next(beats), get=get, post=post,
+                           gateway_url="http://127.0.0.1:8000", sleep=lambda s: None)
+
+
+def test_a_stopped_config_triggers_one_final_save_and_reports_it():
+    posts = []
+
+    def post(url, **kw):
+        posts.append((url, kw.get("json"), kw["timeout"], kw.get("headers")))
+        return Reply({"model_ids": ["m1", "m2"]}) if url.endswith("/internal/final_save") else Reply({})
+
+    live, stopped = {"model_id": "Qwen/Qwen3-8B"}, {"model_id": "Qwen/Qwen3-8B", "stopped": True}
+    _run_keep_alive([live, stopped, stopped, stopped], post, 4)
+    assert [p[0] for p in posts] == ["http://127.0.0.1:8000/internal/final_save",
+                                     "https://v.example/rl/order-tinker-t1/trainer/tinker/checkpoints/final-done"]
+    assert posts[0][2] == 300
+    assert posts[0][3] == {"Authorization": "Bearer itok"}
+    assert posts[1][1] == {"model_ids": ["m1", "m2"]}
+
+
+def test_a_failed_final_save_is_retried_on_the_next_beat():
+    posts = []
+
+    def post(url, **kw):
+        posts.append(url)
+        if len(posts) == 1:
+            raise RuntimeError("gateway down")
+        return Reply({"model_ids": ["m1"]})
+
+    stopped = {"model_id": "Qwen/Qwen3-8B", "stopped": True}
+    _run_keep_alive([stopped] * 4, post, 4)
+    assert len(posts) == 3 and posts[0] == posts[1]
+
+
+def test_a_failed_final_done_is_retried_without_saving_again():
+    posts = []
+
+    def post(url, **kw):
+        posts.append(url)
+        if url.endswith("/final-done") and posts.count(url) == 1:
+            raise RuntimeError("market down")
+        return Reply({"model_ids": ["m1"]})
+
+    stopped = {"model_id": "Qwen/Qwen3-8B", "stopped": True}
+    _run_keep_alive([stopped] * 4, post, 4)
+    assert [u.rsplit("/", 1)[-1] for u in posts] == ["final_save", "final-done", "final-done"]
+
+
+def test_the_gateway_env_carries_the_internal_token():
+    pod = gateway_pod.pod_settings(ENV) | {"internal_token": "itok"}
+    assert gateway_pod.gateway_env(pod, {})["RELIQUARY_TINKER_INTERNAL_TOKEN"] == "itok"

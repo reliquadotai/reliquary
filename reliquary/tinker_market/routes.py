@@ -20,12 +20,41 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from reliquary.tinker_market import signing
+from reliquary.tinker_market.checkpoints import CheckpointRefused, OrderCheckpoints
 from reliquary.tinker_market.jobs import Adapter, JobBoard, JobError, JobResult, SampleJob
 
 MAX_WAIT_S = 20.0
 REFUSED_WAIT_S = 5.0          # a lease the auction refuses answers after this, not at once (no busy loop)
 MAX_JOBS_PER_LEASE = 64
 CLOCK_SKEW_S = 120
+
+
+def _strs(value) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise TypeError("a list of strings")
+    return value
+
+
+def _ints(value) -> list[int]:
+    if not isinstance(value, list) or not all(type(v) is int for v in value):
+        raise TypeError("a list of integers")
+    return value
+
+
+def _record(body: dict) -> dict:
+    """A checkpoint commit's shape (the store checks the values: scope, size, existence)."""
+    for field in ("model_id", "kind", "name", "commit_id"):
+        if not isinstance(body[field], str):
+            raise TypeError(f"{field}: a string")
+    created, ttl = body["created_at"], body.get("ttl_seconds")
+    if type(created) not in (int, float) or not (ttl is None or type(ttl) is int):
+        raise TypeError("created_at: a number, ttl_seconds: an integer or null")
+    files = body["files"]
+    if not isinstance(files, list) or not all(
+            isinstance(f, dict) and isinstance(f.get("name"), str) and type(f.get("size")) is int
+            and isinstance(f.get("sha256"), str) for f in files):
+        raise TypeError("files: a list of {name, size, sha256}")
+    return body
 
 
 def _error(status: int, message: str) -> JSONResponse:
@@ -43,7 +72,8 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                  on_delivery: Callable[[str, str, list[int]], None] = lambda job_id, miner, counts: None,
                  config: Callable[[], dict] = lambda: {},
                  view: Callable[[], dict] = lambda: {"kind": "tinker", "open": True, "environments": {}},
-                 verify: bool = True, now: Callable[[], float] = time.time) -> APIRouter:
+                 verify: bool = True, now: Callable[[], float] = time.time,
+                 checkpoints: OrderCheckpoints | None = None) -> APIRouter:
     """``gateway_auth(token)``: the gateway pod's bearer (``executor_trainer_auth`` of the task). ``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
     async. ``on_delivery(job_id, miner, tokens per sequence)``: a submission accepted (the ledger's record of who
     delivered what). ``on_verdicts``: the pay ledger's intake; its return value is sent back to the gateway."""
@@ -189,6 +219,56 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
         if inspect.isawaitable(counts):
             counts = await counts
         return {"ok": True, "received": len(rows)} | (counts if isinstance(counts, dict) else {})
+
+    async def checkpoint_call(request: Request, parse: Callable[[dict], tuple], call: Callable):
+        """A gateway-authenticated checkpoint route: ``parse(body)`` -> args (a bad shape is a 400), then
+        ``call(*args)`` on a thread (boto3), refusals mapped."""
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        if checkpoints is None:
+            return _error(503, "checkpoints not available")
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise TypeError("a JSON object")
+            args = parse(body)
+        except (KeyError, TypeError, ValueError) as error:
+            return _error(400, f"bad request: {error}")
+        try:
+            return await asyncio.to_thread(call, *args)
+        except CheckpointRefused as refused:
+            status = {"scope": 403, "size": 413}.get(refused.code, 409)
+            return JSONResponse({"error": refused.code}, status_code=status)
+
+    @router.post(f"{GATEWAY_PREFIX}/checkpoints/uploads")
+    async def checkpoint_uploads(request: Request):
+        return await checkpoint_call(
+            request, lambda b: (_strs(b["keys"]), _ints(b["sizes"])),
+            lambda keys, sizes: {"urls": checkpoints.grant_uploads(keys, sizes)})
+
+    @router.post(f"{GATEWAY_PREFIX}/checkpoints/reads")
+    async def checkpoint_reads(request: Request):
+        return await checkpoint_call(request, lambda b: (_strs(b["keys"]),),
+                                     lambda keys: {"urls": checkpoints.grant_reads(keys)})
+
+    @router.post(f"{GATEWAY_PREFIX}/checkpoints/commit")
+    async def checkpoint_commit(request: Request):
+        return await checkpoint_call(request, lambda b: (_record(b),),
+                                     lambda record: {"ok": True, "entry": checkpoints.commit(record)})
+
+    @router.post(f"{GATEWAY_PREFIX}/checkpoints/delete")
+    async def checkpoint_delete(request: Request):
+        def call(model_id, kind, name) -> dict:
+            checkpoints.delete(model_id, kind, name)
+            return {"ok": True}
+        return await checkpoint_call(request, lambda b: tuple(_strs([b["model_id"], b["kind"], b["name"]])), call)
+
+    @router.post(f"{GATEWAY_PREFIX}/checkpoints/final-done")
+    async def checkpoint_final_done(request: Request):
+        def call(model_ids) -> dict:
+            checkpoints.final_done(model_ids)
+            return {"ok": True}
+        return await checkpoint_call(request, lambda b: (_strs(b["model_ids"]),), call)
 
     @router.get(f"{MINER_PREFIX}/stats")
     async def stats():

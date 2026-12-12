@@ -23,6 +23,7 @@ import os
 import secrets
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -72,10 +73,10 @@ def read_config(pod: dict, get: Callable[..., object] | None = None) -> dict:
 
 def gateway_command(model_path, settings: dict, pod: dict, config: dict) -> list[str]:
     """The LoRA gateway (``run_reliquary_tinker.py serve --mode lora``) on this pod's GPUs: its market, its public
-    URL (adapter downloads), the order's LoRA rank and base model; the LoRA mode's memory defaults are the
-    launcher's."""
+    URL (adapter downloads), its task (its checkpoints' keys), the order's LoRA rank and base model; the LoRA
+    mode's memory defaults are the launcher's."""
     extra = (f"--tinker-base-model {config['model_id']} --tinker-market-url {pod['trainer_url']}/trainer "
-             f"--tinker-public-url {pod['public_url']}")
+             f"--tinker-public-url {pod['public_url']} --tinker-task-id {config['task_id']}")
     if settings["extra_args"]:
         extra += " " + settings["extra_args"]
     gpus = str(settings["gpus"])
@@ -91,7 +92,8 @@ def gateway_env(pod: dict, env: Mapping[str, str] = os.environ) -> dict:
     the tunnel token."""
     out = {k: v for k, v in env.items() if k != TUNNEL_TOKEN_ENV}
     return {**out, "RELIQUARY_TINKER_MARKET_TOKEN": pod["token"],
-            "RELIQUARY_TINKER_NONCE_SECRET": secrets.token_hex(32)}
+            "RELIQUARY_TINKER_NONCE_SECRET": secrets.token_hex(32),
+            "RELIQUARY_TINKER_INTERNAL_TOKEN": pod.get("internal_token", "")}
 
 
 def tunnel_command() -> list[str]:
@@ -100,16 +102,59 @@ def tunnel_command() -> list[str]:
     return ["cloudflared", "tunnel", "--no-autoupdate", "run"]
 
 
+FINAL_SAVE_TIMEOUT_S = 300
+
+
+def final_save(pod: dict, gateway_url: str, post: Callable[..., object] | None = None,
+               saved: list | None = None) -> None:
+    """Ask the gateway to save every adapter once more, then tell the market which models it saved. ``saved`` keeps
+    the gateway's model ids once it answered, so a retry only repeats the market's call."""
+    import httpx
+
+    post = post or httpx.post
+    saved = saved if saved is not None else []
+    if not saved:
+        reply = post(f"{gateway_url}/internal/final_save", timeout=FINAL_SAVE_TIMEOUT_S,
+                     headers={"Authorization": f"Bearer {pod.get('internal_token', '')}"})
+        reply.raise_for_status()
+        saved.append(list(reply.json().get("model_ids", [])))
+    reply = post(f"{pod['trainer_url']}/trainer/tinker/checkpoints/final-done",
+                 headers={"Authorization": f"Bearer {pod['token']}"}, json={"model_ids": saved[0]}, timeout=30)
+    reply.raise_for_status()
+
+
 def keep_alive(pod: dict, alive: Callable[[], bool], *, get: Callable[..., object] | None = None,
+               post: Callable[..., object] | None = None, gateway_url: str = "",
                sleep: Callable[[float], None] = time.sleep, every_s: float = KEEPALIVE_S) -> None:
     """While ``alive()``: read the config again every ``every_s`` (the executor's heartbeat). A failed read is
-    logged; the platform judges the pod by the heartbeats that arrive."""
+    logged; the platform judges the pod by the heartbeats that arrive. On the first config with ``stopped`` the
+    final save runs in a thread (it can take minutes, the beats go on); a failed one is retried on a later beat,
+    and none runs after the market has the final-done."""
+    worker = None
+    result: dict = {}
+    saved: list = []
+
+    def _save() -> None:
+        try:
+            final_save(pod, gateway_url, post, saved)
+            result["done"] = True
+        except Exception as exc:  # noqa: BLE001 - the next beat retries
+            logger.warning("tinker gateway pod: final save failed (%s)", exc)
+
     while alive():
         try:
-            read_config(pod, get=get)
+            config = read_config(pod, get=get)
+            if config.get("stopped") and (worker is None or not worker.is_alive()) and not result.get("done"):
+                worker = threading.Thread(target=_save, daemon=True)
+                worker.start()
         except Exception as exc:  # noqa: BLE001 - the next beat retries
             logger.warning("tinker gateway pod: heartbeat failed (%s)", exc)
-        sleep(every_s)
+        if worker is not None and worker.is_alive():
+            worker.join(every_s)
+        else:
+            sleep(every_s)
+    if worker is not None:
+        worker.join(FINAL_SAVE_TIMEOUT_S + 30)
 
 
 def run(env: Mapping[str, str] = os.environ) -> int:
@@ -118,6 +163,7 @@ def run(env: Mapping[str, str] = os.environ) -> int:
     from reliquary.trainer import miles_gateway
 
     pod = pod_settings(env)
+    pod["internal_token"] = secrets.token_urlsafe(32)  # guards the gateway's /internal routes, once per start
     config = read_config(pod)
     logger.info("tinker gateway pod for %s on %s@%s", config["task_id"], config["model_id"], config["model_revision"])
     model_path = snapshot_download(config["model_id"], revision=config["model_revision"])
@@ -145,7 +191,8 @@ def run(env: Mapping[str, str] = os.environ) -> int:
             tunnel = subprocess.Popen(tunnel_command(),
                                       env={**gateway_env(pod, env), "TUNNEL_TOKEN": pod["tunnel_token"]})
             logger.info("tinker gateway pod: serving %s through its tunnel", pod["public_url"])
-        keep_alive(pod, lambda: gateway.process.poll() is None and (tunnel is None or tunnel.poll() is None))
+        keep_alive(pod, lambda: gateway.process.poll() is None and (tunnel is None or tunnel.poll() is None),
+                   gateway_url=f"http://127.0.0.1:{settings['port']}")
         return gateway.process.poll() or (tunnel.poll() if tunnel is not None else 0) or 1
     finally:
         if tunnel is not None and tunnel.poll() is None:

@@ -55,3 +55,24 @@ def test_status_and_retire_as_a_hosted_order(on):
     on("POST", "/admin/v1/training/tinker", _order())
     assert on("GET", f"/admin/v1/training/{TASK}").json()["order"]["mode"] == "tinker"
     assert on("POST", f"/admin/v1/training/{TASK}/retire", {}).json()["status"] == "retired"
+
+
+def test_retire_keeps_a_tinker_pods_token_for_its_final_save(on):
+    import hashlib
+
+    from tests.unit.test_admin_training import _order as _hosted_order
+
+    assert on("POST", "/admin/v1/training/tinker", _order()).status_code == 201
+    assert on("POST", "/admin/v1/training", _hosted_order(training_id="t2")).status_code == 201
+
+    def pod(executor_id, task_id):
+        body = {"executor_id": executor_id, "token_sha256": hashlib.sha256(executor_id.encode()).hexdigest(),
+                "model_id": "m", "model_revision": "r", "expires_at": 4e12, "scope": "trainer", "task_id": task_id}
+        assert on("POST", "/admin/v1/executors", body).status_code == 201
+
+    pod("gateway-1", TASK)
+    pod("pod-2", "order-train-t2")
+    assert on("POST", f"/admin/v1/training/{TASK}/retire", {}).status_code == 200
+    assert on("GET", "/admin/v1/executors/gateway-1").json()["status"] == "active"     # the platform ends it
+    assert on("POST", "/admin/v1/training/order-train-t2/retire", {}).status_code == 200
+    assert on("GET", "/admin/v1/executors/pod-2").json()["status"] == "revoked"

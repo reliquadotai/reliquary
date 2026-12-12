@@ -49,7 +49,7 @@ class Pay:
         self.task = task
         self.params = AuditParams.from_params(task.audit_params)
         self.is_banned = ban_check(self.miner_states, self.params, clock=self.clock)
-        self.settler.set_cap(task.cap)
+        self.settler.set_cap(settle_cap(task))
         self.settler.set_max_price(task.max_price)
 
     async def refresh(self, read_registry) -> None:
@@ -107,6 +107,26 @@ class Pay:
 
 
 
+def settle_cap(task) -> float:
+    """The cap the settler pays a period under. A retired order's cap is 0, but the periods it worked and has not
+    settled yet (a late outbox) are owed at the cap it ran under: the registry keeps it (``cp.pay_ceiling``), and the
+    weight setter bounds each archive by it too."""
+    if task.active:
+        return float(task.cap)
+    from reliquary.validator import corpus_periods as cp
+
+    return max(float(task.cap), float(cp.pay_ceiling(task.params) or 0.0))
+
+
+def unmute_logs() -> None:
+    """bittensor's default logging sets every other logger to CRITICAL when it loads: our upkeep and settlement
+    errors went nowhere (2026-12-11). Called once bittensor is loaded."""
+    for name, logger in list(logging.root.manager.loggerDict.items()):
+        if isinstance(logger, logging.Logger) and (name == "reliquary" or name.startswith("reliquary.")):
+            logger.setLevel(logging.NOTSET)
+    logging.getLogger("reliquary").setLevel(logging.INFO)
+
+
 def lab_gateway_auth():
     """The lab's gateway bearer: ``RELIQUARY_TINKER_MARKET_TOKEN`` (an order's market takes its pod's executor
     token instead, ``executor_trainer_auth``)."""
@@ -121,7 +141,7 @@ def lab_gateway_auth():
 
 
 def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None, ledger=None,
-                 read_registry=None, spend_put=None):
+                 read_registry=None, spend_put=None, checkpoints=None):
     """The app and its upkeep (sweep, outbox flush, settlement), from parsed ``serve`` args. Without ``pay`` (the
     lab) nothing is written or paid."""
     from fastapi import FastAPI
@@ -154,7 +174,12 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     def stopped() -> bool:
         """The order stopped for good (recorded once: its spend summary's ``stopped_at``)."""
         if pay is None:
-            return False
+            lab_stop = getattr(args, "lab_stop_file", "") or ""
+            if not lab_stop or not Path(lab_stop).exists():
+                return False
+            if ledger.stopped_at() is None:
+                ledger.record_stop("lab")
+            return True
         if ledger.stopped_at() is None:
             reason = pay.stop_reason(pay.clock())
             if reason is None:
@@ -174,12 +199,24 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
                                                  "auction": pricing.auction.view()}
 
     def config() -> dict:
+        """The gateway pod's start: the task, and whether the order stopped for good (``stopped``; ``open``, in
+        the market view, also goes false on a pause)."""
         if pay is not None:
-            return pay.config()
+            return pay.config() | {"stopped": stopped(), "stop_reason": ledger.stop_reason()}
         if not lab_model:
             return {}
         return {"task_id": args.task_id, "model_id": lab_model, "model_revision": args.lab_revision,
-                "max_lora_rank": 32, "eos_token_id": None}
+                "max_lora_rank": 32, "eos_token_id": None, "stopped": stopped(), "stop_reason": ledger.stop_reason()}
+
+    stop_sent = {"done": False}
+
+    async def stop_checkpoints() -> None:
+        """Open the final-save window once, when the order first counts as stopped (``stop`` keeps the first
+        ``stopped_at``, so a restart repeats it harmlessly)."""
+        if checkpoints is None or stop_sent["done"] or not stopped():
+            return
+        await asyncio.to_thread(checkpoints.stop, ledger.stopped_at())
+        stop_sent["done"] = True
 
     async def admit(hotkey: str):
         if pay is not None and (stopped() or not pay.task.admitting):
@@ -213,6 +250,10 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
         while True:
             await asyncio.sleep(UPKEEP_EVERY_S)
             try:
+                await stop_checkpoints()
+            except Exception:  # noqa: BLE001 - must not hold back the sweep and the pay flush below
+                logger.exception("tinker market checkpoint stop failed")
+            try:
                 if pay is not None and read_registry is not None and time.monotonic() - last_refresh >= 60:
                     last_refresh = time.monotonic()
                     await pay.refresh(read_registry)
@@ -230,11 +271,13 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
 
         state, _ = await pay.records.read_settlement(pay.job_id)
         stats = board.stats()
+        final_saves = "none" if checkpoints is None else await asyncio.to_thread(checkpoints.final_state, now)
         return tinker_spend_summary(
             task_id=pay.task.task_id, max_price=float(pay.task.max_price or 0.0), emission=float(pay.task.emission or 0.0),
             state=state or {}, open_periods=pay.settler.open_periods, stopped_at=ledger.stopped_at(),
             settled_through=settled["through"], settle_margin_s=ADMISSION_SLACK_SECONDS,
-            pending={"open_jobs": stats["queued"] + stats["leased"], "unwritten": ledger.unwritten()}, now=now)
+            pending={"open_jobs": stats["queued"] + stats["leased"], "unwritten": ledger.unwritten()}, now=now,
+            final_saves=final_saves)
 
     settled: dict = {"through": None}
 
@@ -267,6 +310,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             tasks.append(asyncio.create_task(settle()))
         if registered is not None:
             await registered.refresh()
+            unmute_logs()                       # the metagraph read loads bittensor's logging again
             tasks.append(asyncio.create_task(registered.refresh_forever()))
         try:
             yield
@@ -280,10 +324,10 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     app.include_router(build_router(board, gateway_auth=gateway_auth, validator_hotkey=args.validator_hotkey,
                                     admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
                                     config=config,
-                                    view=view,
+                                    view=view, checkpoints=checkpoints,
                                     verify=not args.no_verify))
     app.state.board, app.state.ledger, app.state.pay = board, ledger, pay
-    app.state.spend_summary = spend_summary
+    app.state.spend_summary, app.state.stop_checkpoints = spend_summary, stop_checkpoints
     return app
 
 
@@ -291,7 +335,13 @@ def serve(args) -> None:
     import uvicorn
 
     if args.admit_all:
-        app = build_market(args, gateway_auth=lab_gateway_auth())
+        checkpoints = None
+        if args.lab_checkpoints_bucket:             # a scratch bucket (R2_* env, e.g. a local MinIO)
+            from reliquary.rl_orders.pod_delivery import private_client
+            from reliquary.tinker_market.checkpoints import OrderCheckpoints
+
+            checkpoints = OrderCheckpoints(private_client(), args.lab_checkpoints_bucket, args.task_id)
+        app = build_market(args, gateway_auth=lab_gateway_auth(), checkpoints=checkpoints)
     else:
         from reliquary.infrastructure import task_registry_store
         from reliquary.infrastructure.corpus_period_store import R2PeriodArchives
@@ -327,9 +377,17 @@ def serve(args) -> None:
         from reliquary.validator.rl_observations import bucket_io
 
         put, _ = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
+        from reliquary.rl_orders import pod_delivery
+        from reliquary.tinker_market.checkpoints import OrderCheckpoints
+
+        checkpoints = OrderCheckpoints(pod_delivery.private_client(), os.getenv("R2_BUCKET_ID", "reliquary"),
+                                       task.task_id)
         app = build_market(args, gateway_auth=executor_trainer_auth(task.task_id), pay=pay, ledger=ledger,
-                           read_registry=read_registry, spend_put=put,
+                           read_registry=read_registry, spend_put=put, checkpoints=checkpoints,
                            registered=RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid)))
+    import bittensor  # noqa: F401 - loaded before unmuting: its import mutes every other logger
+
+    unmute_logs()
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
@@ -386,6 +444,9 @@ def main(argv=None) -> None:
     s.add_argument("--no-verify", action="store_true", help="lab only: skip miner signatures")
     s.add_argument("--lab-model", default="", help="lab only (--admit-all): the base model the market announces")
     s.add_argument("--lab-revision", default="main", help="lab only: its revision")
+    s.add_argument("--lab-checkpoints-bucket", default="",
+                   help="lab only: mirror checkpoints to this bucket (R2_* env names the endpoint)")
+    s.add_argument("--lab-stop-file", default="", help="lab only: the order counts as stopped once this file exists")
     m = sub.add_parser("mine")
     m.add_argument("--market-url", required=True, help="<validator front>/rl/<task> (the lab: <market>/rl)")
     m.add_argument("--validator-hotkey", required=True)

@@ -6,9 +6,10 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from reliquary.infrastructure import corpus_record_store
 from reliquary.infrastructure.corpus_job_store import CorpusStoreConflict
-from reliquary.tinker_market.__main__ import Pay, build_market
-from reliquary.tinker_market.ledger import LedgerConfig, TinkerLedger
+from reliquary.tinker_market.__main__ import Pay, build_market, settle_cap, unmute_logs
+from reliquary.tinker_market.ledger import LedgerConfig, TinkerLedger, store_id
 from reliquary.tinker_market.task import build_tinker_task_entry, tinker_task
 from reliquary.validator import corpus_periods as cp
 
@@ -38,6 +39,7 @@ class Records:
         self.verdicts, self.docs, self.etags = {}, {}, {}
 
     async def write_verdict(self, job_id, sid, verdict):
+        corpus_record_store._key(job_id, "verdicts", sid)        # the real store's id rules (2026-12-11)
         return self.verdicts.setdefault(sid, json.loads(json.dumps(verdict))) == verdict
 
     async def read_verdict(self, job_id, sid):
@@ -231,6 +233,27 @@ def test_the_spend_summary_is_final_by_the_hosted_rule():
     assert training_spend(entry, busy, retired_time=stopped)["final"] is False
 
 
+@pytest.mark.parametrize("saves, final", [("running", False), ("pending", False), ("done", True), ("none", True)])
+def test_the_bill_waits_for_the_final_save_window(saves, final):
+    """A stop near a period boundary can settle the bill inside the final-save window: the supervisor must not
+    end the market (and the pod's saves) before the window settles."""
+    from types import SimpleNamespace
+
+    from reliquary.admin.training import training_spend
+    from reliquary.tinker_market.spend import tinker_spend_summary
+
+    work = cp.period_of(T0)
+    stopped = T0 + 100
+    summary = tinker_spend_summary(task_id="order-tinker-t", max_price=PRICE, emission=2.0,
+                                   state={"period_paid": {str(work): 3 * PRICE}, "period_tokens": {str(work): 3}},
+                                   open_periods={}, stopped_at=stopped, settled_through=work, settle_margin_s=420.0,
+                                   pending={"open_jobs": 0, "unwritten": 0}, now=cp.period_end(work) + 600,
+                                   final_saves=saves)
+    assert ("final_saves" in summary["pending"]) is not final
+    entry = SimpleNamespace(status="retired", params={"training_order": {"usd_per_alpha": 5.0}})
+    assert training_spend(entry, summary, retired_time=stopped)["final"] is final
+
+
 def test_a_lab_market_announces_its_base_model(tmp_path):
     args = _args(tmp_path)
     args.lab_model, args.lab_revision = "Qwen/Qwen3-8B", "r1"
@@ -239,3 +262,138 @@ def test_a_lab_market_announces_its_base_model(tmp_path):
         assert client.get("/rl/auction").json()["model"] == {"id": "Qwen/Qwen3-8B", "revision": "r1"}
         config = client.get("/rl/trainer/tinker/config", headers={"Authorization": "Bearer t"}).json()
         assert (config["model_id"], config["model_revision"]) == ("Qwen/Qwen3-8B", "r1")
+
+
+def _stoppable_market(tmp_path, clock, checkpoints=None):
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=clock)
+    overrides = cp.price_params(1.0, 1.0, 0) | {"pricing": "auction"}
+    task = tinker_task(build_tinker_task_entry(task_id="order-tinker-t", job_id="order-tinker-t", model_id="Q",
+                                               model_revision="m", cap=0.05, overrides=overrides))
+    pay = Pay(task, records=Records(), archives=Archives(), oldest_pending=ledger.oldest_unwritten, clock=clock)
+    return build_market(_args(tmp_path), gateway_auth=_auth("t"), pay=pay, registered=Registered(), ledger=ledger,
+                        checkpoints=checkpoints), pay, ledger
+
+
+def test_config_says_stopped_after_the_deadline(tmp_path):
+    from dataclasses import replace
+
+    clock = Clock()
+    app, pay, _ = _stoppable_market(tmp_path, clock)
+    gw = {"Authorization": "Bearer t"}
+    with TestClient(app) as client:
+        before = client.get("/rl/trainer/tinker/config", headers=gw).json()
+        assert before["stopped"] is False and before["stop_reason"] is None
+        pay.update(replace(pay.task, admitting=False))          # a pause is not a stop
+        paused = client.get("/rl/trainer/tinker/config", headers=gw).json()
+        assert paused["stopped"] is False and client.get("/rl/auction").json()["open"] is False
+        pay.update(replace(pay.task, admitting=True, deadline_at=clock.t + 10))
+        clock.t += 11
+        after = client.get("/rl/trainer/tinker/config", headers=gw).json()
+        assert after["stopped"] is True and after["stop_reason"] == "deadline"
+        assert client.get("/rl/auction").json()["open"] is False
+
+
+def test_spend_summary_reports_final_saves(tmp_path):
+    from reliquary.tinker_market.checkpoints import OrderCheckpoints
+    from tests.unit.test_tinker_market_checkpoints import FakeS3
+
+    clock = Clock()
+    oc = OrderCheckpoints(FakeS3(), "bkt", "order-1", clock=clock)
+    app, pay, _ = _stoppable_market(tmp_path, clock, oc)
+    (tmp_path / "b").mkdir()
+    bare, _, _ = _stoppable_market(tmp_path / "b", clock)
+    assert asyncio.run(app.state.spend_summary(clock.t))["final_saves"] == "running"
+    assert asyncio.run(bare.state.spend_summary(clock.t))["final_saves"] == "none"
+    from dataclasses import replace
+
+    pay.update(replace(pay.task, active=False))
+    asyncio.run(app.state.stop_checkpoints())
+    assert oc.index()["stopped_at"] == T0
+    summary = asyncio.run(app.state.spend_summary(clock.t))
+    assert summary["final_saves"] == "pending"          # nothing saved yet: the gateway's final save may come
+    assert summary["pending"]["final_saves"] == 1
+    oc.final_done([])
+    summary = asyncio.run(app.state.spend_summary(clock.t))
+    assert summary["final_saves"] == "none" and "final_saves" not in summary["pending"]
+    clock.t += 5
+    asyncio.run(app.state.stop_checkpoints())
+    assert oc.index()["stopped_at"] == T0, "stopping again keeps the first moment"
+
+
+def test_a_failing_checkpoint_stop_does_not_hold_back_the_pay_flush(tmp_path, monkeypatch):
+    import reliquary.tinker_market.__main__ as market
+    from dataclasses import replace
+
+    class Broken:
+        calls = 0
+
+        def stop(self, now):
+            Broken.calls += 1
+            raise RuntimeError("R2 down")
+
+    monkeypatch.setattr(market, "UPKEEP_EVERY_S", 0.01)
+    clock = Clock()
+    app, pay, ledger = _stoppable_market(tmp_path, clock, Broken())
+    pay.update(replace(pay.task, active=False))
+    ledger.deliver("j1", "5Real", [10])
+    ledger.intake([_verdict("j1", 0)])
+    assert ledger.unwritten() > 0
+    flushed = False
+    with TestClient(app):
+        for _ in range(300):
+            if ledger.unwritten() == 0 and Broken.calls:
+                flushed = True
+                break
+            time.sleep(0.02)
+    assert flushed, "the flush ran although the checkpoint stop raised"
+
+
+def test_the_lab_counts_as_stopped_once_its_stop_file_exists(tmp_path):
+    stop = tmp_path / "STOP"
+    args = _args(tmp_path)
+    args.lab_model, args.lab_revision, args.lab_stop_file = "Q", "main", str(stop)
+    app = build_market(args, gateway_auth=_auth("t"))
+    with TestClient(app) as client:
+        gw = {"Authorization": "Bearer t"}
+        assert client.get("/rl/trainer/tinker/config", headers=gw).json()["stopped"] is False
+        stop.touch()
+        config = client.get("/rl/trainer/tinker/config", headers=gw).json()
+        assert (config["stopped"], config["stop_reason"]) == (True, "lab")
+
+def test_an_outbox_of_the_first_release_reaches_the_store_under_hex_ids(tmp_path):
+    """2026-12-11: ``tinker-<ms>-<hex>`` ids were refused by the store, every flush failed and nothing was paid."""
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=Clock())
+    ledger.deliver("j1", "5Real", [100])
+    ledger.intake([_verdict("j1", 0)])
+    with ledger.lock:
+        ledger.db.execute("UPDATE outbox SET submission_id='tinker-1796992641070-0123456789ab'")
+    records, seen = Records(), []
+    assert asyncio.run(ledger.flush(records, "order-tinker-x", lambda sid, doc: seen.append(sid))) == 1
+    legacy = store_id("tinker-1796992641070-0123456789ab")
+    assert list(records.verdicts) == seen == [legacy] and len(legacy) == 64 and store_id(legacy) == legacy
+    ledger.deliver("j2", "5Real", [7])
+    ledger.intake([_verdict("j2", 0)])
+    asyncio.run(ledger.flush(records, "order-tinker-x"))
+    assert len(records.verdicts) == 2 and all(store_id(sid) == sid for sid in records.verdicts)
+
+
+def test_a_retired_order_settles_its_late_periods_at_the_cap_it_ran_under():
+    from dataclasses import replace
+
+    task = tinker_task(build_tinker_task_entry(task_id="order-tinker-t", job_id="order-tinker-t", model_id="Q",
+                                               model_revision="m", cap=0.0,
+                                               overrides=cp.price_params(1.0, 1.0, 0) | {cp.TAIL_CAP_PARAM: 0.14}))
+    assert settle_cap(task) == 0.0, "running: the cap of now"
+    assert settle_cap(replace(task, active=False)) == pytest.approx(0.14), "retired (cap 0): its tail cap"
+    assert settle_cap(replace(task, active=False, params={})) == 0.0
+
+
+def test_market_errors_survive_bittensor_muting_every_logger(caplog):
+    import logging
+
+    logger = logging.getLogger("reliquary.tinker_market.probe")
+    logger.setLevel(logging.CRITICAL)                       # what bittensor's enable_default does on load
+    unmute_logs()
+    with caplog.at_level(logging.INFO):
+        logger.error("upkeep failed")
+    assert "upkeep failed" in caplog.text

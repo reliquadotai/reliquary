@@ -137,3 +137,108 @@ def test_the_ask_binding_is_its_own():
     assert signing.verify_ask(body, validator_hotkey="5V", path="/tinker/ask")
     assert not signing.verify_ask(body | {"capacity": 9}, validator_hotkey="5V", path="/tinker/ask")
     assert not signing.verify_lease(body | {"max_jobs": 8}, validator_hotkey="5V", path="/tinker/ask")
+
+
+def _checkpoint_client():
+    from reliquary.tinker_market.checkpoints import OrderCheckpoints
+    from tests.unit.test_tinker_market_checkpoints import Clock, FakeS3
+
+    s3 = FakeS3()
+    oc = OrderCheckpoints(s3, "bkt", "order-1", clock=Clock())
+    client, _, _ = _client(checkpoints=oc)
+    return client, s3, oc
+
+
+def test_checkpoint_routes_need_the_gateway_token():
+    client, _, _ = _checkpoint_client()
+    for path in ("uploads", "reads", "commit", "delete", "final-done"):
+        assert client.post(f"/rl/trainer/tinker/checkpoints/{path}", json={}).status_code == 401
+        assert client.post(f"/rl/trainer/tinker/checkpoints/{path}", json={},
+                           headers={"Authorization": "Bearer x"}).status_code == 401
+
+
+def test_a_refused_key_answers_403():
+    client, _, oc = _checkpoint_client()
+    reply = client.post("/rl/trainer/tinker/checkpoints/uploads", headers=AUTH,
+                        json={"keys": ["reliquary/tinker-checkpoints/other/m/weights/n/c/f"], "sizes": [1]})
+    assert reply.status_code == 403 and reply.json() == {"error": "scope"}
+    key = oc.object_key("model-1", "weights", "s", "c1", "adapter.bin")
+    big = client.post("/rl/trainer/tinker/checkpoints/uploads", headers=AUTH,
+                      json={"keys": [key], "sizes": [6 * 1024**3]})
+    assert big.status_code == 413 and big.json() == {"error": "size"}
+    ok = client.post("/rl/trainer/tinker/checkpoints/uploads", headers=AUTH, json={"keys": [key], "sizes": [3]})
+    assert ok.status_code == 200 and key in ok.json()["urls"]
+
+
+def test_checkpoint_commit_reads_delete_and_final_done():
+    client, s3, oc = _checkpoint_client()
+    key = oc.object_key("model-1", "weights", "s", "c1", "adapter.bin")
+    s3.objects[key] = (b"abc", '"x"')
+    record = {"model_id": "model-1", "kind": "weights", "name": "s", "commit_id": "c1", "created_at": 5.0,
+              "ttl_seconds": None, "files": [{"name": "adapter.bin", "size": 3, "sha256": "ab" * 32}]}
+    post = lambda path, body: client.post(f"/rl/trainer/tinker/checkpoints/{path}", headers=AUTH, json=body)
+    missing = post("commit", record | {"commit_id": "c2"})
+    assert missing.status_code == 409 and missing.json() == {"error": "missing"}
+    done = post("commit", record).json()
+    assert done["ok"] is True and done["entry"]["commit_id"] == "c1"
+    assert key in post("reads", {"keys": [key]}).json()["urls"]
+    early = post("final-done", {"model_ids": ["model-1"]})
+    assert early.status_code == 409 and early.json() == {"error": "closed"}        # not before the stop
+    assert post("delete", {"model_id": "model-1", "kind": "weights", "name": "s"}).json() == {"ok": True}
+    assert oc.index()["models"]["model-1"] == {}
+    oc.stop(1000.0)
+    assert post("final-done", {"model_ids": ["model-1"]}).json() == {"ok": True}
+
+
+def test_checkpoint_routes_answer_503_without_checkpoints():
+    client, _, _ = _client()
+    reply = client.post("/rl/trainer/tinker/checkpoints/uploads", headers=AUTH, json={"keys": [], "sizes": []})
+    assert reply.status_code == 503
+    assert client.post("/rl/trainer/tinker/checkpoints/uploads", json={}).status_code == 401
+
+
+def test_a_bad_request_shape_is_400_but_a_store_error_is_not():
+    client, s3, oc = _checkpoint_client()
+    assert client.post("/rl/trainer/tinker/checkpoints/uploads", headers=AUTH, json={"keys": []}).status_code == 400
+    assert client.post("/rl/trainer/tinker/checkpoints/delete", headers=AUTH, json=[1]).status_code == 400
+    oc.grant_reads = lambda keys: (_ for _ in ()).throw(ValueError("inside"))
+    with pytest.raises(ValueError):
+        client.post("/rl/trainer/tinker/checkpoints/reads", headers=AUTH, json={"keys": []})
+
+
+_RECORD = {"model_id": "m", "kind": "weights", "name": "s", "commit_id": "c", "created_at": 5.0,
+           "ttl_seconds": None, "files": [{"name": "a", "size": 1, "sha256": "ab" * 32}]}
+
+
+@pytest.mark.parametrize("path, body", [
+    ("uploads", {"keys": [1], "sizes": [1]}), ("uploads", {"keys": ["k"], "sizes": ["1"]}),
+    ("uploads", {"keys": "k", "sizes": [1]}), ("reads", {"keys": [None]}), ("reads", {"keys": "k"}),
+    ("final-done", {"model_ids": [3]}), ("final-done", {"model_ids": "m"}),
+    ("delete", {"model_id": 1, "kind": "weights", "name": "s"}),
+    ("commit", _RECORD | {"files": ["x"]}), ("commit", _RECORD | {"files": [{"name": "a"}]}),
+    ("commit", _RECORD | {"files": [{"name": "a", "size": "1", "sha256": "x"}]}),
+    ("commit", _RECORD | {"files": "x"}), ("commit", _RECORD | {"model_id": 1}),
+    ("commit", _RECORD | {"created_at": "now"}), ("commit", _RECORD | {"ttl_seconds": "1"}),
+    ("commit", {k: v for k, v in _RECORD.items() if k != "files"}),
+])
+def test_malformed_checkpoint_bodies_are_400(path, body):
+    client, _, _ = _checkpoint_client()
+    assert client.post(f"/rl/trainer/tinker/checkpoints/{path}", headers=AUTH, json=body).status_code == 400
+
+
+def test_an_undeliverable_or_over_limit_commit_answers_409():
+    from reliquary.tinker_market.checkpoints import CheckpointRefused
+
+    client, s3, oc = _checkpoint_client()
+    key = oc.object_key("model-1", "weights", "s", "c1", "adapter.bin")
+    s3.objects[key] = (b"abc", '"x"')
+    record = {"model_id": "model-1", "kind": "weights", "name": "s", "commit_id": "c1", "created_at": -5.0,
+              "ttl_seconds": None, "files": [{"name": "adapter.bin", "size": 3, "sha256": "ab" * 32}]}
+    def post(body):
+        return client.post("/rl/trainer/tinker/checkpoints/commit", headers=AUTH, json=body)
+
+    invalid = post(record)
+    assert invalid.status_code == 409 and invalid.json() == {"error": "invalid"}
+    oc.commit = lambda rec: (_ for _ in ()).throw(CheckpointRefused("limit"))
+    limit = post(record | {"created_at": 5.0})
+    assert limit.status_code == 409 and limit.json() == {"error": "limit"}
