@@ -2322,8 +2322,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                                             detail=str(exc)) from exc
                 except RuntimeError as exc:
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
+            from reliquary.rl_orders.tinker_delivery import is_tinker_order
+
             try:
-                await revoke_trainer_pods(task_id)
+                # A Tinker gateway keeps its token for its final save (only auto/final lands after the stop);
+                # the platform revokes it when it ends the pod.
+                if not is_tinker_order(entry):
+                    await revoke_trainer_pods(task_id)
             except Exception as exc:
                 logger.warning("admin: the trainer pods of %s were not all revoked: %r", task_id, exc)
                 raise HTTPException(status_code=503, detail="trainer_pods_not_revoked") from exc
