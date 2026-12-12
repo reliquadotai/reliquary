@@ -37,8 +37,8 @@ def test_routes_capture_assigned_hotkey_and_private_read(fake_r2, tmp_path, monk
     clock = Clock(time.time())
     auction = _contracts(clock, slots=4)
     auction._state_path = tmp_path / "auction.json"
-    client, _ = _app(fake_r2, auction, _Records(), prompts=1)
-    register(client.app)
+    client, routes = _app(fake_r2, auction, _Records(), prompts=1)
+    register(client.app, routes)
     url = "/corpus/owner/lease-observations"
     assert client.get(url).status_code == 403
     headers={"Authorization":"Bearer "+"a"*48}
@@ -48,11 +48,13 @@ def test_routes_capture_assigned_hotkey_and_private_read(fake_r2, tmp_path, monk
     assert lease["leased"]
     feed = client.get(url,headers=headers).json()
     assert feed["miners"][0]["hotkey"]==HK and feed["firstReturns"]==[]
+    assert feed["holdings"][0]["miners"] == [{"hotkey": HK, "openLeases": 1}]
     # Rebuild the serving router before the miner returns, without asking for a new lease.
-    client, _ = _app(fake_r2, auction, _Records(), prompts=1, seed=False)
-    register(client.app)
+    client, routes = _app(fake_r2, auction, _Records(), prompts=1, seed=False)
+    register(client.app, routes)
     assert _submit_as(client, HK, lease["prompt_index"], lease["slot"])["accepted"]
     res=client.get(url,headers=headers)
+    assert res.json()["holdings"][0]["minerCount"] == 0
     result, = res.json()["firstReturns"]
     assert result["taskId"]=="swe-v1" and result["hotkey"]==HK
     assert result["receivedAt"]>=result["grantedAt"] and res.headers["cache-control"]=="private, no-store"

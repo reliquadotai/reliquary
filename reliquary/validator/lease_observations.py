@@ -129,7 +129,21 @@ async def observe(path, operation, *args):
         log.warning("Lease observation skipped (%s)", type(exc).__name__)
 
 
-def register(app):
+def current_holdings(books):
+    rows, remaining = [], 256
+    for task, book in books[:512]:
+        if not JOB.fullmatch(task):
+            continue
+        counts = book.observed_holdings()
+        pairs = sorted(((h, n) for h, n in counts.items() if KEY.fullmatch(h) and n > 0),
+                       key=lambda pair: (-pair[1], pair[0]))
+        rows.append({"taskId": task, "minerCount": len(pairs),
+                     "miners": [{"hotkey": h, "openLeases": n} for h, n in pairs[:remaining]]})
+        remaining = max(0, remaining - len(pairs))
+    return rows
+
+
+def register(app, routes=None):
     @app.get("/corpus/owner/lease-observations", include_in_schema=False)
     async def export(request: Request):
         path = os.environ.get("RELIQUARY_OWNER_LEASE_DB")
@@ -141,7 +155,16 @@ def register(app):
         if not hmac.compare_digest(provided.encode(), ("Bearer " + secret).encode()):
             return JSONResponse({}, status_code=403, headers=headers)
         try:
+            books = []
+            if routes is not None:
+                for job, router in routes.routers.items():
+                    book = getattr(router, "draw_leases", {}).get(job)
+                    if book is not None:
+                        books.append((job, book))
+            if rl := getattr(app.state, "owner_rl_lease_book", None):
+                books.append(rl)
             data = await asyncio.to_thread(lambda: journal(path).snapshot(int(time.time() * 1000)))
+            data["holdings"] = await asyncio.to_thread(current_holdings, books)
         except (OSError, sqlite3.Error):
             return JSONResponse({}, status_code=503, headers=headers)
         return JSONResponse(data, headers=headers)

@@ -328,6 +328,7 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
     if audience is None:
         raise ValueError("validator_hotkey must be an ss58 account address")
     router = APIRouter()
+    router.owner_lease_book = (task_id, book) if task_id and observation_path else None
     path = rl_lease_path(prefix)
     retry_s = retry_after_s
     skew = request_skew_s

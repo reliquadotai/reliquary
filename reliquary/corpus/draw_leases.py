@@ -432,6 +432,13 @@ class DrawLeases:
             self.expire()
             return len(self._by_id)
 
+    def observed_holdings(self):
+        """Current live assignments including racing twins, without running a lease sweep."""
+        with self._lock:
+            now = self._clock() if self._stopped_at is None else self._stopped_at
+            return dict(collections.Counter(lease.hotkey for book in (self._by_id, self._twins)
+                                            for lease in book.values() if lease.expires_at > now))
+
     def counts(self) -> dict[str, int]:
         """Live leases per hotkey, twins aside (they come on top of a contract's allowance)."""
         with self._lock:

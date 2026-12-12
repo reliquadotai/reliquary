@@ -6551,6 +6551,7 @@ class ValidatorServer:
         self.app.router.routes[:] = [
             r for r in self.app.router.routes
             if not any((getattr(r, "path", None), m) in served for m in (getattr(r, "methods", None) or ()))]
+        self.app.state.owner_rl_lease_book = getattr(router, "owner_lease_book", None)
         self.app.include_router(router)
 
     def mount_corpus_router(
