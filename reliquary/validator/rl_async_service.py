@@ -772,7 +772,9 @@ def mount_rl_async(server, rl: RlAsync, *, validator_hotkey: str, registration=N
                                    registration=registration, clock=clock, submissions=rl.submissions,
                                    pay=rl.ledger, max_episode_body_bytes=episode_body_cap(rl.settings),
                                    admit=lambda env, idx: _lease_admission(rl, env, idx),
-                                   task_id=rl.settings.task_id)
+                                   task_id=rl.settings.task_id,
+                                   prompt_of=lambda env, idx: lease_prompt(rl, env, idx),
+                                   prompt_rows=lambda: served_prompt_rows(rl))
 
     @router.get("/rl/checkpoint")
     async def rl_checkpoint():
@@ -821,6 +823,40 @@ def mount_rl_async(server, rl: RlAsync, *, validator_hotkey: str, registration=N
     from reliquary.validator.rl_miner_submissions import mount_miner_submissions
 
     mount_miner_submissions(server, rl)
+
+
+def _single_turn_envs(rl) -> Mapping[str, Any]:
+    grader = getattr(getattr(rl, "submissions", None), "grader", None)
+    return getattr(grader, "environments", None) or {}
+
+
+def lease_prompt(rl, environment: str, prompt_idx: int) -> dict | None:
+    """The prompt a single-turn lease carries: the text and system turn the grader renders, nothing else (no
+    answer, no reward material). None for an episode env or an env this controller does not grade."""
+    env = _single_turn_envs(rl).get(environment)
+    if env is None:
+        return None
+    problem = env.get_problem(int(prompt_idx))
+    text = problem.get("prompt") if isinstance(problem, Mapping) else None
+    if not isinstance(text, str) or not text:
+        return None
+    system = problem.get("system") or None
+    return {"text": text, "system": system if isinstance(system, str) else None}
+
+
+def served_prompt_rows(rl) -> dict:
+    """``{env: {start, end, exclude?}}`` of the single-turn envs this controller leases (the book's ranges)."""
+    from reliquary.protocol.rl_prompt_ranges import PromptRows
+
+    ranges = rl.book.config.prompt_range or {}
+    out = {}
+    for name in _single_turn_envs(rl):
+        rows = ranges.get(name)
+        if isinstance(rows, PromptRows):
+            out[name] = {"start": rows.start, "end": rows.end, "exclude": [list(x) for x in rows.exclude]}
+        elif isinstance(rows, tuple) and len(rows) == 2:
+            out[name] = {"start": int(rows[0]), "end": int(rows[1])}
+    return out
 
 
 async def _lease_admission(rl, environment: str, prompt_idx: int) -> tuple[str, dict] | None:

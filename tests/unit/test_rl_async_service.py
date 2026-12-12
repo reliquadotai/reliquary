@@ -1191,3 +1191,23 @@ def test_the_trainer_config_carries_the_task_contract_when_the_controller_runs_o
     assert trainer_task_profile()["contract"] == {"profile_id": "custom", "x": 1}
     monkeypatch.delenv("RELIQUARY_TASK_CONTRACT")
     assert trainer_task_profile()["contract"] is None
+
+
+def test_a_lease_prompt_is_the_graders_text_and_system_never_the_answer():
+    from types import SimpleNamespace
+
+    from reliquary.protocol.rl_prompt_ranges import PromptRows
+    from reliquary.validator.rl_async_service import lease_prompt, served_prompt_rows
+
+    class Env:
+        def get_problem(self, idx):
+            return {"prompt": f"problem {idx}", "system": "be terse", "ground_truth": "42"}
+
+    rl = SimpleNamespace(submissions=SimpleNamespace(grader=SimpleNamespace(environments={"math": Env(), "code": Env()})),
+                         book=SimpleNamespace(config=SimpleNamespace(prompt_range={
+                             "math": (0, 100), "code": PromptRows(0, 50, ((5, 7),)), "swe": (0, 9)})))
+    assert lease_prompt(rl, "math", 7) == {"text": "problem 7", "system": "be terse"}
+    assert lease_prompt(rl, "swe", 7) is None                         # an episode env: not graded here
+    assert served_prompt_rows(rl) == {"math": {"start": 0, "end": 100},
+                                      "code": {"start": 0, "end": 50, "exclude": [[5, 7]]}}
+    assert lease_prompt(SimpleNamespace(submissions=None), "math", 1) is None
