@@ -425,3 +425,14 @@ def test_an_empty_final_done_is_done_with_checkpoints_and_none_without():
     empty.stop(clock())
     empty.final_done([])
     assert empty.final_state(clock()) == "none" and empty.closed(clock())
+
+
+def test_a_final_done_before_the_stop_is_refused():
+    s3, clock, oc = _make()
+    oc.commit(_save(s3, oc)[1])
+    with pytest.raises(CheckpointRefused) as e:
+        oc.final_done([MODEL])
+    assert e.value.code == "closed"
+    assert oc.index()["final_done"] == [] and not oc.index()["final_reported"]
+    oc.stop(clock())
+    assert oc.final_state(clock()) == "pending"

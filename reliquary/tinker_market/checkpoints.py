@@ -287,6 +287,8 @@ class OrderCheckpoints:
 
     def final_done(self, model_ids: list[str]) -> None:
         def apply(doc: dict) -> None:
+            if doc["stopped_at"] is None:          # an early report must not latch and close the window at the stop
+                raise CheckpointRefused("closed", "final-done before the stop")
             doc["final_done"] = sorted(set(doc["final_done"]) | set(model_ids))
             doc["final_reported"] = True               # even with no model: "none" needs the gateway's word
         self._mutate(apply)

@@ -182,9 +182,12 @@ def test_checkpoint_commit_reads_delete_and_final_done():
     done = post("commit", record).json()
     assert done["ok"] is True and done["entry"]["commit_id"] == "c1"
     assert key in post("reads", {"keys": [key]}).json()["urls"]
-    assert post("final-done", {"model_ids": ["model-1"]}).json() == {"ok": True}
+    early = post("final-done", {"model_ids": ["model-1"]})
+    assert early.status_code == 409 and early.json() == {"error": "closed"}        # not before the stop
     assert post("delete", {"model_id": "model-1", "kind": "weights", "name": "s"}).json() == {"ok": True}
     assert oc.index()["models"]["model-1"] == {}
+    oc.stop(1000.0)
+    assert post("final-done", {"model_ids": ["model-1"]}).json() == {"ok": True}
 
 
 def test_checkpoint_routes_answer_503_without_checkpoints():
