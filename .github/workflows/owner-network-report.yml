@@ -5,6 +5,7 @@ on:
     - cron: "49 * * * *"
 permissions:
   contents: read
+  id-token: write
 concurrency:
   group: owner-network-settlement-report
   cancel-in-progress: false
@@ -35,10 +36,12 @@ jobs:
           PAYOUT_ARCHIVE_BACKUP_RATE: ${{ vars.PAYOUT_WATCH_ARCHIVE_BACKUP_RATE }}
         run: python -m scripts.owner_network_settlements "$RUNNER_TEMP/network-report.json"
       - name: Deliver private totals
-        env:
-          REPORT_TOKEN: ${{ secrets.OWNER_NETWORK_REPORT_TOKEN }}
         run: |
+          report_token=$(curl --fail --silent --show-error --max-time 15 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=urn%3Areliquary%3Aowner-network%3Areport" | jq -er .value)
+          echo "::add-mask::$report_token"
           curl --fail --silent --show-error --max-time 20 --retry 2 --output /dev/null \
-            -H "Authorization: Bearer $REPORT_TOKEN" -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer $report_token" -H 'Content-Type: application/json' \
             --data-binary "@$RUNNER_TEMP/network-report.json" \
             https://reliquary-owner-network.reliquary-cloud.workers.dev/api/owner-observatory/report
