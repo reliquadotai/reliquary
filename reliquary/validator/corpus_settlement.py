@@ -10,8 +10,11 @@ reads them for a corpus task.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Iterable, Mapping
+
+logger = logging.getLogger(__name__)
 
 # A fed settler learns new verdicts from the auditor; the store is listed at
 # boot and this often, as the net for any verdict the feed did not report.
@@ -61,7 +64,8 @@ def period_price(verdicts: Iterable[Mapping], earlier: float | None = None) -> f
 
 
 def rewards_for(verdicts: Iterable[Mapping], cap: float, *, price: float | None = None,
-                input_price: float | None = None, uniform_price: float | None = None) -> dict[str, float]:
+                input_price: float | None = None, uniform_price: float | None = None,
+                label: str | None = None) -> dict[str, float]:
     """What each hotkey earns of ``cap`` (the period's pool): its share of the passed tokens, or, on a job priced
     by auction (verdicts carrying ``lease_price``), its tokens at their leases' prices -- the price of the moment
     each lease was granted -- (a lease from before MOMENT_PRICE_FROM: at the period's price, ``uniform_price``
@@ -70,7 +74,7 @@ def rewards_for(verdicts: Iterable[Mapping], cap: float, *, price: float | None 
     output tokens x price + prompt tokens x input_price."""
     verdicts = list(verdicts)
     if any(v.get("lease_price") is not None for v in verdicts if v.get("passed")):
-        return _priced_rewards(verdicts, cap, period_price(verdicts, uniform_price))
+        return _priced_rewards(verdicts, cap, period_price(verdicts, uniform_price), label=label)
     if input_price is not None and price is not None:
         from reliquary.validator.corpus_periods import work_value
 
@@ -93,7 +97,8 @@ def rewards_for(verdicts: Iterable[Mapping], cap: float, *, price: float | None 
     return {hotkey: cap * count / total for hotkey, count in tokens.items()}
 
 
-def _priced_rewards(verdicts: list[Mapping], cap: float, price: float | None) -> dict[str, float]:
+def _priced_rewards(verdicts: list[Mapping], cap: float, price: float | None,
+                    label: str | None = None) -> dict[str, float]:
     earned: dict[str, float] = {}
     for verdict in verdicts:
         if not verdict.get("passed") or verdict.get("lease_price") is None:
@@ -109,6 +114,10 @@ def _priced_rewards(verdicts: list[Mapping], cap: float, price: float | None) ->
     if total <= 0:
         return {}
     scale = min(1.0, float(cap) / total) if cap > 0 else 0.0
+    if scale < 1.0:
+        # Leases paid under their prices: the pool is short of them. Rare by design on a contract job.
+        logger.warning("priced pay scaled down %s: x%.4f (pool %.6g, leases' prices %.6g)",
+                       label or "", scale, float(cap), total)
     return {hotkey: value * scale for hotkey, value in earned.items() if value * scale > 0}
 
 

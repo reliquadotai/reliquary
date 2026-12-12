@@ -618,3 +618,25 @@ def test_due_dates_line_up_with_pass_days():
     assert ob.next_pass(at - 1, terms) == at and ob.next_pass(at + 1, terms) == at + 86_400
     assert ob.pay_instant(date(2026, 11, 28), terms) - ob.day_start(date(2026, 11, 28)) == 12 * 3600
     assert timedelta(seconds=terms.pay_at_seconds) == timedelta(hours=12)
+
+
+def test_a_contract_archive_on_the_collector_rail_is_bound_by_its_budget_not_its_cap():
+    # Paid each lease its price: 0.6 of the emission against a cap of 0.25, within price x tokens.
+    doc = _doc({"5A": 0.33, "5B": 0.27}, budget=0.68, cap=0.25, pricing="contract", payout_rail="collector")
+    ledger = _ledger([_ref(doc)], pay_ceilings={TASK: 0.25})
+    assert [o.capped for o in ledger.obligations] == [None, None]
+    assert [o.amount_rao for o in ledger.obligations] == [ob.amount_rao(0.33, E), ob.amount_rao(0.27, E)]
+    assert ledger.cut_tasks == frozenset()
+
+
+def test_a_contract_archive_on_the_collector_rail_still_never_owes_past_its_budget():
+    doc = _doc({"5A": 0.5, "5B": 0.5}, budget=0.6, cap=0.25, pricing="contract", payout_rail="collector")
+    ledger = _ledger([_ref(doc)])
+    assert sum(o.amount_rao for o in ledger.obligations) <= math.floor(Fraction(0.6) * Fraction(E) * 10**9)
+    assert all(o.capped == ob.CAPPED_PERIOD_BUDGET for o in ledger.obligations)
+
+
+def test_a_contract_archive_off_the_collector_rail_keeps_its_cap():
+    doc = _doc({"5A": 0.5}, budget=0.6, cap=0.25, pricing="contract", payout_rail="native")
+    (obligation,) = _ledger([_ref(doc)]).obligations
+    assert obligation.amount_rao == math.floor(Fraction(0.25) * Fraction(E) * 10**9)

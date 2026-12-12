@@ -830,10 +830,14 @@ def _rewards(document: Mapping) -> dict[str, Fraction]:
 def _archive_bound(document: Mapping, pay_ceiling: float | None) -> Fraction | None:
     """The most an archive's work period may pay, in pool share: its budget (the
     settler's min(cap, price x units)) and the weight setter's bound
-    (``cp.archive_bound``: its cap, never past the task's pay ceiling)."""
+    (``cp.archive_bound``: its cap, never past the task's pay ceiling). A contract archive on the collector rail:
+    its budget alone (price x units)."""
     bounds = []
     if document.get("budget") is not None:
         bounds.append(_fraction(document["budget"], "the archive's budget"))
+    if document.get("pricing") == "contract" and document.get("payout_rail") == "collector":
+        # Paid by the collector at its leases' prices: its budget (ceiling x tokens) alone bounds it, not the cap.
+        return min(bounds) if bounds else None
     recorded = document.get("cap")
     if recorded is not None:
         _fraction(recorded, "the archive's cap")

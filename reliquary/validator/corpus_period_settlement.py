@@ -201,6 +201,13 @@ class CorpusPeriodSettler:
                     + prompts.get(period, 0) * (self._max_input_price or 0.0)
                     for period, row in (self.open_periods or {}).items()), default=0.0)
 
+    def pays_as_bid(self, period: int) -> bool:
+        """A contract job's period on the collector rail: each lease is paid its own price, bounded only by the
+        ceiling x the period's tokens. The collector pays it at J+2 and the weights give it nothing, so no share of
+        the emission is at stake and the cap does not bound it."""
+        return (self._outstanding is not None and self._max_price is not None
+                and self._collector_from is not None and period >= self._collector_from)
+
     def set_cap(self, cap: float) -> None:
         self._cap = float(cap)
 
@@ -576,8 +583,9 @@ class CorpusPeriodSettler:
                     pool = min(pool, max(0.0, self._cap - already))
             elif input_price is None:
                 # The whole period never pays past min(cap, price x its tokens),
-                # whatever was paid for it earlier.
-                budget = cp.period_budget(self._cap, self._max_price, earlier + new_tokens)
+                # whatever was paid for it earlier; a contract on the collector rail, past price x its tokens only.
+                budget = (self._max_price * (earlier + new_tokens) if self.pays_as_bid(period)
+                          else cp.period_budget(self._cap, self._max_price, earlier + new_tokens))
                 pool = max(0.0, budget - already)
             else:
                 # The same, on the period's value: output tokens x price + prompt
@@ -589,7 +597,8 @@ class CorpusPeriodSettler:
                 earlier_value = (state.get("period_value") or {}).get(str(period))
                 earlier_value = (float(earlier_value) if earlier_value is not None
                                  else self._max_price * earlier)
-                budget = min(self._cap, earlier_value + new_value)
+                budget = (earlier_value + new_value if self.pays_as_bid(period)
+                          else min(self._cap, earlier_value + new_value))
                 pool = max(0.0, budget - already)
             if pool <= 0 and not self._base:
                 logger.log(logging.WARNING if within_cap else logging.ERROR,
@@ -603,7 +612,8 @@ class CorpusPeriodSettler:
                 continue
             # A job priced by auction pays every token of the period at one price: the highest lease delivered in it.
             uniform = period_price(batch, (state.get("period_price") or {}).get(str(period)))
-            share = rewards_for(batch, pool, price=self._max_price, input_price=input_price, uniform_price=uniform)
+            share = rewards_for(batch, pool, price=self._max_price, input_price=input_price, uniform_price=uniform,
+                                label=f"{self._task_id} period {period}")
             # A job priced by auction pays what its leases' prices add up to, under the pool; the rest burns.
             paid = (sum(share.values()) if any(v.get("lease_price") is not None for v in batch if v.get("passed"))
                     else pool)
