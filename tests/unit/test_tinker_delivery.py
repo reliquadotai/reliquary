@@ -351,3 +351,48 @@ def test_a_retired_order_whose_index_never_stopped_stops_at_retirement(setup, sa
     assert attempt(1100.0, 950.0) == "waiting"                          # an earlier stop is kept
     assert oc.index()["stopped_at"] == 900.0
     assert attempt(900.0 + 601, 900.0) == "delivered"
+
+
+def test_a_save_past_its_customer_ttl_is_not_delivered(setup, caplog):
+    import json
+
+    bucket, store, oc = setup
+    caplog.set_level("INFO", logger="reliquary.rl_orders.tinker_delivery")
+    _save(bucket, oc, "m1", "weights", "kept", 10.0, {"adapter.safetensors": b"abc"})
+    _save(bucket, oc, "m1", "weights", "expired", 20.0, {"adapter.safetensors": b"def"})
+    _save(bucket, oc, "m1", "weights", "alive", 30.0, {"adapter.safetensors": b"ghi"})
+    key = f"{TINKER_PREFIX}{TASK}/index.json"
+    doc = json.loads(bucket.objects[key])
+    doc["models"]["m1"]["weights/expired"]["ttl_seconds"] = 980          # 20 + 980 = 1000: past at delivery
+    doc["models"]["m1"]["weights/alive"]["ttl_seconds"] = 971            # 30 + 971 = 1001: still alive
+    bucket.put_object("private", key, json.dumps(doc).encode())
+    assert _deliver(store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    assert sorted(c["name"] for c in manifest["checkpoints"]) == ["alive", "kept"]
+    assert any("expired" in r.getMessage() and "ttl" in r.getMessage().lower() for r in caplog.records)
+
+
+def test_an_order_whose_saves_all_expired_delivers_no_steps(setup):
+    import json
+
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "weights", "gone", 10.0, {"adapter.safetensors": b"abc"})
+    key = f"{TINKER_PREFIX}{TASK}/index.json"
+    doc = json.loads(bucket.objects[key])
+    doc["models"]["m1"]["weights/gone"]["ttl_seconds"] = 60
+    bucket.put_object("private", key, json.dumps(doc).encode())
+    assert _deliver(store, oc) == "no_steps"
+
+
+def test_the_delivery_skip_pass_counts_chunks():
+    from reliquary.rl_orders.checkpoint_delivery import MAX_CHUNKS
+    from reliquary.rl_orders.tinker_delivery import _saved
+
+    size = 40 * CHUNK_BYTES + 1                                          # 41 chunks, 40 chunks' worth of bytes
+    def entry(name, created, n):
+        return {"model_id": "m1", "kind": "weights", "name": name, "commit_id": "c1", "created_at": created,
+                "ttl_seconds": None, "files": [{"name": f"f{i}.bin", "size": size, "sha256": "ab" * 32}
+                                               for i in range(n)]}
+    index = {"models": {"m1": {"weights/old": entry("old", 1.0, 200), "weights/new": entry("new", 2.0, 200)}}}
+    assert 400 * 41 > MAX_CHUNKS
+    assert [e["name"] for e in _saved(TASK, index, now=3.0)] == ["new"]

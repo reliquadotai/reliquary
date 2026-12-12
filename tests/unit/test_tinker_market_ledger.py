@@ -231,6 +231,27 @@ def test_the_spend_summary_is_final_by_the_hosted_rule():
     assert training_spend(entry, busy, retired_time=stopped)["final"] is False
 
 
+@pytest.mark.parametrize("saves, final", [("running", False), ("pending", False), ("done", True), ("none", True)])
+def test_the_bill_waits_for_the_final_save_window(saves, final):
+    """A stop near a period boundary can settle the bill inside the final-save window: the supervisor must not
+    end the market (and the pod's saves) before the window settles."""
+    from types import SimpleNamespace
+
+    from reliquary.admin.training import training_spend
+    from reliquary.tinker_market.spend import tinker_spend_summary
+
+    work = cp.period_of(T0)
+    stopped = T0 + 100
+    summary = tinker_spend_summary(task_id="order-tinker-t", max_price=PRICE, emission=2.0,
+                                   state={"period_paid": {str(work): 3 * PRICE}, "period_tokens": {str(work): 3}},
+                                   open_periods={}, stopped_at=stopped, settled_through=work, settle_margin_s=420.0,
+                                   pending={"open_jobs": 0, "unwritten": 0}, now=cp.period_end(work) + 600,
+                                   final_saves=saves)
+    assert ("final_saves" in summary["pending"]) is not final
+    entry = SimpleNamespace(status="retired", params={"training_order": {"usd_per_alpha": 5.0}})
+    assert training_spend(entry, summary, retired_time=stopped)["final"] is final
+
+
 def test_a_lab_market_announces_its_base_model(tmp_path):
     args = _args(tmp_path)
     args.lab_model, args.lab_revision = "Qwen/Qwen3-8B", "r1"
@@ -286,7 +307,12 @@ def test_spend_summary_reports_final_saves(tmp_path):
     pay.update(replace(pay.task, active=False))
     asyncio.run(app.state.stop_checkpoints())
     assert oc.index()["stopped_at"] == T0
-    assert asyncio.run(app.state.spend_summary(clock.t))["final_saves"] == "none"      # no model saved
+    summary = asyncio.run(app.state.spend_summary(clock.t))
+    assert summary["final_saves"] == "pending"          # nothing saved yet: the gateway's final save may come
+    assert summary["pending"]["final_saves"] == 1
+    oc.final_done([])
+    summary = asyncio.run(app.state.spend_summary(clock.t))
+    assert summary["final_saves"] == "none" and "final_saves" not in summary["pending"]
     clock.t += 5
     asyncio.run(app.state.stop_checkpoints())
     assert oc.index()["stopped_at"] == T0, "stopping again keeps the first moment"

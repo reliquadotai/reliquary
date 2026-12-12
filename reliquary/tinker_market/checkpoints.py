@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable
 
 from reliquary.rl_orders.checkpoint_delivery import _COMPONENT as _FILE_NAME
+from reliquary.rl_orders.checkpoint_delivery import CHUNK_BYTES, MAX_CHUNKS
 from reliquary.rl_orders.pod_delivery import _ABSENT, _CONFLICT, MAX_TOTAL_BYTES, MAX_V2_FILES, _code
 from reliquary.shared.task_id import TASK_ID_RE
 from reliquary.validator.rl_checkpoint import presigner
@@ -30,6 +31,17 @@ CAS_RETRIES = 5
 MAX_CHECKPOINTS = 256                       # live checkpoints per order: what one delivery manifest lists
 _SEGMENT = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def chunk_count(files: list[dict]) -> int:
+    """The delivery manifest's chunks for these files (``CHUNK_BYTES`` each, the last one short)."""
+    return sum(-(-int(f["size"]) // CHUNK_BYTES) for f in files)
+
+
+def ttl_expired(record: dict, now: float) -> bool:
+    """The customer's TTL (``ttl_seconds`` from ``created_at``) has run out."""
+    ttl = record.get("ttl_seconds")
+    return ttl is not None and float(record["created_at"]) + float(ttl) <= now
 
 
 class CheckpointRefused(ValueError):
@@ -62,6 +74,10 @@ def record_problem(record: Any) -> tuple[str, str] | None:
     if isinstance(created, bool) or not isinstance(created, (int, float)) or not math.isfinite(created) \
             or created < 0:
         return "invalid", "created_at must be a finite time >= 0"
+    ttl = record.get("ttl_seconds")
+    if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl)
+                            or ttl < 0):
+        return "invalid", "ttl_seconds must be null or a finite number >= 0"
     for f in files:
         if not isinstance(f, dict):
             return "scope", "malformed file"
@@ -116,14 +132,19 @@ class OrderCheckpoints:
         for size in sizes:
             if not isinstance(size, int) or size < 0 or size > MAX_FILE_BYTES:
                 raise CheckpointRefused("size")
+        if set(keys) & self._indexed(doc):
+            # an indexed object is immutable: a re-save is a new commit id
+            raise CheckpointRefused("conflict", "key already indexed")
         presign = presigner(self.client, self.bucket, PUT_TTL_S, "put_object")
         return {k: presign(k) for k in keys}
 
+    def _indexed(self, doc: dict) -> set[str]:
+        return {self.object_key(e["model_id"], e["kind"], e["name"], e["commit_id"], f["name"])
+                for entries in doc["models"].values() for e in entries.values() for f in e["files"]}
+
     def grant_reads(self, keys: list[str]) -> dict[str, str]:
         doc, _ = self._load()
-        known = {self.object_key(e["model_id"], e["kind"], e["name"], e["commit_id"], f["name"])
-                 for entries in doc["models"].values() for e in entries.values()
-                 for f in e["files"]}
+        known = self._indexed(doc)
         for k in keys:
             if k not in known:
                 raise CheckpointRefused("scope", "key is not indexed")
@@ -134,7 +155,7 @@ class OrderCheckpoints:
 
     def _fresh(self) -> dict:
         return {"task_id": self.task_id, "models": {}, "closed_at": None,
-                "stopped_at": None, "final_done": []}
+                "stopped_at": None, "final_done": [], "final_reported": False}
 
     def _load(self) -> tuple[dict, str | None]:
         try:
@@ -148,10 +169,12 @@ class OrderCheckpoints:
             doc.setdefault(k, v)
         return doc, got["ETag"]
 
-    def _mutate(self, fn: Callable[[dict], None]) -> dict:
+    def _mutate(self, fn: Callable[[dict], bool | None]) -> dict:
+        """``fn`` changes the document in place; returning False leaves the index as it is (no write)."""
         for _ in range(CAS_RETRIES):
             doc, etag = self._load()
-            fn(doc)
+            if fn(doc) is False:
+                return doc
             now = self.clock()
             if doc["closed_at"] is None and self._closed(doc, now):
                 doc["closed_at"] = now
@@ -221,7 +244,8 @@ class OrderCheckpoints:
             live = [e for es in doc["models"].values() for k, e in es.items() if es is not entries or k != slot]
             live.append(entry)
             if (len(live) > MAX_CHECKPOINTS or sum(len(e["files"]) for e in live) > MAX_V2_FILES
-                    or sum(f["size"] for e in live for f in e["files"]) > MAX_TOTAL_BYTES):
+                    or sum(f["size"] for e in live for f in e["files"]) > MAX_TOTAL_BYTES
+                    or sum(chunk_count(e["files"]) for e in live) > MAX_CHUNKS):
                 raise CheckpointRefused("limit", "the order holds too many checkpoints; delete some first")
             if old is not None and old["commit_id"] != commit_id:
                 replaced.append(old)
@@ -238,11 +262,16 @@ class OrderCheckpoints:
             raise CheckpointRefused("scope", "bad kind")
         removed: list[dict] = []
 
-        def apply(doc: dict) -> None:
+        def apply(doc: dict) -> bool:
             removed.clear()
+            if doc["stopped_at"] is not None and kind != FINAL_KIND:
+                # after the stop the customer's saves are the delivery's: only the gateway's retention deletes
+                raise CheckpointRefused("closed")
             old = doc["models"].get(model_id, {}).pop(f"{kind}/{name}", None)
-            if old is not None:
-                removed.append(old)
+            if old is None:
+                return False
+            removed.append(old)
+            return True
 
         self._mutate(apply)
         for old in removed:
@@ -259,6 +288,7 @@ class OrderCheckpoints:
     def final_done(self, model_ids: list[str]) -> None:
         def apply(doc: dict) -> None:
             doc["final_done"] = sorted(set(doc["final_done"]) | set(model_ids))
+            doc["final_reported"] = True               # even with no model: "none" needs the gateway's word
         self._mutate(apply)
 
     @staticmethod
@@ -270,6 +300,11 @@ class OrderCheckpoints:
     def _live(doc: dict) -> set[str]:
         return {m for m, entries in doc["models"].items() if entries}
 
+    @staticmethod
+    def _reported(doc: dict) -> bool:
+        # an index written before ``final_reported`` existed recorded a report as a non-empty list
+        return bool(doc["final_reported"] or doc["final_done"])
+
     def _closed(self, doc: dict, now: float) -> bool:
         if doc["closed_at"] is not None:
             return True
@@ -278,8 +313,7 @@ class OrderCheckpoints:
             return False
         if now - stopped >= FINAL_WINDOW_S:
             return True
-        live = self._live(doc)
-        return bool(live) and live <= set(doc["final_done"])
+        return self._reported(doc) and self._live(doc) <= set(doc["final_done"])
 
     def closed(self, now: float) -> bool:
         return self._closed(self._load()[0], now)
@@ -290,6 +324,9 @@ class OrderCheckpoints:
             return "running"
         if now - doc["stopped_at"] >= FINAL_WINDOW_S:
             return "done"
+        # until the gateway reports, an empty index may only mean its final save has not landed yet
+        if not self._reported(doc):
+            return "pending"
         live = self._live(doc)
         if not live:
             return "none"

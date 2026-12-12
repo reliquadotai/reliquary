@@ -19,6 +19,15 @@ from reliquary.validator.rl_spend import SPEND_CACHE, SPEND_EVERY_S, SPEND_SCHEM
 BUCKET = "tinker"
 
 
+def _pending(pending: Mapping[str, int], final_saves: str) -> dict:
+    """While the final saves are not settled the bill is not final: a stop near a period's end could otherwise
+    settle it inside the window, and the supervisor would end the market (and the pod) mid-save."""
+    out = dict(pending)
+    if final_saves in ("running", "pending"):
+        out["final_saves"] = 1
+    return out
+
+
 def tinker_spend_summary(*, task_id: str, max_price: float, emission: float, state: Mapping,
                          open_periods: Mapping | None, stopped_at: float | None, settled_through: int | None,
                          settle_margin_s: float, pending: Mapping[str, int], now: float,
@@ -35,7 +44,7 @@ def tinker_spend_summary(*, task_id: str, max_price: float, emission: float, sta
                         "buckets": {BUCKET: [[max_price * emission, float(n)]]} if n else {}})
     return {"schema": SPEND_SCHEMA, "task_id": task_id, "run": task_id, "periods": periods, "starved": [],
             "dead": [], "stopped": stopped_at is not None, "stopped_at": stopped_at, "latest_checkpoint": None,
-            "pending": dict(pending), "final_saves": final_saves, "settled_through": settled_through, "settle_margin_s": float(settle_margin_s),
+            "pending": _pending(pending, final_saves), "final_saves": final_saves, "settled_through": settled_through, "settle_margin_s": float(settle_margin_s),
             "miner_alpha_per_period": emission, "written_at": float(now)}
 
 

@@ -41,12 +41,14 @@ def test_the_gateway_runs_in_lora_mode_against_its_market():
     pod = gateway_pod.pod_settings(ENV)
     settings = {"python": "py", "launcher": "run.py", "model_type": "qwen3-8B", "tp": 1, "gpus": 1, "port": 10613,
                 "output_dir": "/out", "extra_args": ""}
-    cmd = gateway_pod.gateway_command("/m", settings, pod, {"model_id": "Qwen/Qwen3-8B", "max_lora_rank": 16})
+    cmd = gateway_pod.gateway_command("/m", settings, pod, {"model_id": "Qwen/Qwen3-8B", "max_lora_rank": 16,
+                                                             "task_id": "order-tinker-t1"})
     assert cmd[:5] == ["py", "run.py", "serve", "--mode", "lora"]
     assert cmd[cmd.index("--lora-rank") + 1] == "16" and cmd[cmd.index("--n-adapters") + 1] == "4"
     extra = cmd[cmd.index("--extra-args") + 1]
     assert "--tinker-market-url https://v.example/rl/order-tinker-t1/trainer" in extra
     assert "--tinker-public-url https://pod.example" in extra
+    assert "--tinker-task-id order-tinker-t1" in extra                 # its checkpoint keys' task, not parsed from the URL
     env = gateway_pod.gateway_env(pod, {})
     assert env["RELIQUARY_TINKER_MARKET_TOKEN"] == "tok" and len(env["RELIQUARY_TINKER_NONCE_SECRET"]) == 64
     assert gateway_pod.gateway_env(pod, {})["RELIQUARY_TINKER_NONCE_SECRET"] != env["RELIQUARY_TINKER_NONCE_SECRET"]

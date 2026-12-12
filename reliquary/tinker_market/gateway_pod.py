@@ -73,10 +73,10 @@ def read_config(pod: dict, get: Callable[..., object] | None = None) -> dict:
 
 def gateway_command(model_path, settings: dict, pod: dict, config: dict) -> list[str]:
     """The LoRA gateway (``run_reliquary_tinker.py serve --mode lora``) on this pod's GPUs: its market, its public
-    URL (adapter downloads), the order's LoRA rank and base model; the LoRA mode's memory defaults are the
-    launcher's."""
+    URL (adapter downloads), its task (its checkpoints' keys), the order's LoRA rank and base model; the LoRA
+    mode's memory defaults are the launcher's."""
     extra = (f"--tinker-base-model {config['model_id']} --tinker-market-url {pod['trainer_url']}/trainer "
-             f"--tinker-public-url {pod['public_url']}")
+             f"--tinker-public-url {pod['public_url']} --tinker-task-id {config['task_id']}")
     if settings["extra_args"]:
         extra += " " + settings["extra_args"]
     gpus = str(settings["gpus"])

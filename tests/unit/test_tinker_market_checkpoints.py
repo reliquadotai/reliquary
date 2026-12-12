@@ -61,6 +61,18 @@ class FakeS3:
         return f"https://r2/{op}/{Params['Key']}?ttl={ExpiresIn}"
 
 
+class _Sized(bytes):
+    """An object whose HEAD answers a large size without holding it."""
+
+    def __new__(cls, size):
+        obj = super().__new__(cls, b"")
+        obj.size = size
+        return obj
+
+    def __len__(self):
+        return self.size
+
+
 class Clock:
     t = 1000.0
 
@@ -217,11 +229,94 @@ def test_timeout_closes_and_is_done_and_survives_restart():
     assert json.loads(s3.objects[f"{PREFIX}{TASK}/index.json"][0])["stopped_at"] == 1000.0
 
 
-def test_final_state_none_without_models():
+def test_final_state_waits_for_the_final_done_even_without_models():
+    """A model the customer never saved has nothing in the index until the gateway's final save lands: an empty
+    index at the stop is "pending" (the pod is kept), "none" only once the gateway reported no live model."""
     _, clock, oc = _make()
     assert oc.final_state(clock()) == "running"
     oc.stop(clock())
-    assert oc.final_state(clock()) == "none"
+    assert oc.final_state(clock()) == "pending" and not oc.closed(clock())
+    oc.final_done([])
+    assert oc.final_state(clock()) == "none" and oc.closed(clock())
+
+
+def test_an_empty_index_times_out_done_after_600_s():
+    _, clock, oc = _make()
+    oc.stop(clock())
+    clock.t += FINAL_WINDOW_S
+    assert oc.final_state(clock()) == "done"
+
+
+def test_a_final_save_of_a_never_saved_model_lands_before_none():
+    s3, clock, oc = _make()
+    oc.stop(clock())
+    k, rf = _save(s3, oc, name="final", commit="c5", kind="auto")
+    oc.grant_uploads([k], [3])
+    oc.commit(rf)
+    assert oc.final_state(clock()) == "pending"
+    oc.final_done([MODEL])
+    assert oc.final_state(clock()) == "done"
+
+
+def test_the_gateways_encoded_model_ids_close_the_window():
+    """Session model ids ``<session>:train:<n>`` are indexed as their bucket segment (':' -> '..'); the
+    gateway's final-done names them the same way."""
+    s3, clock, oc = _make()
+    model = "session-ab..train..0"
+    oc.commit(_save(s3, oc, model=model)[1])
+    oc.stop(clock())
+    oc.final_done([model])
+    assert oc.final_state(clock()) == "done" and oc.closed(clock())
+
+
+def test_a_delete_that_removes_nothing_does_not_rewrite_the_index():
+    s3, _, oc = _make()
+    oc.commit(_save(s3, oc)[1])
+    before = s3.objects[f"{PREFIX}{TASK}/index.json"]
+    oc.delete(MODEL, "weights", "never-saved")
+    assert s3.objects[f"{PREFIX}{TASK}/index.json"] == before
+
+
+def test_no_upload_grant_for_a_key_already_indexed():
+    s3, _, oc = _make()
+    key, rec = _save(s3, oc)
+    oc.commit(rec)
+    with pytest.raises(CheckpointRefused) as e:
+        oc.grant_uploads([key], [3])
+    assert e.value.code == "conflict"
+    assert s3.objects[key][0] == b"abc"
+
+
+def test_after_stop_only_automatic_saves_are_deleted():
+    s3, clock, oc = _make()
+    oc.commit(_save(s3, oc)[1])
+    oc.commit(_save(s3, oc, name="3", commit="c3", kind="auto")[1])
+    oc.stop(clock())
+    with pytest.raises(CheckpointRefused) as e:
+        oc.delete(MODEL, "weights", "step-1")
+    assert e.value.code == "closed"
+    oc.delete(MODEL, "auto", "3")
+    assert set(oc.index()["models"][MODEL]) == {"weights/step-1"}
+
+
+def test_chunks_count_against_the_manifest_limit():
+    from reliquary.rl_orders.checkpoint_delivery import CHUNK_BYTES, MAX_CHUNKS
+
+    s3, _, oc = _make()
+    # one byte past a chunk boundary costs a whole chunk: 400 files of 40 chunks + 1 byte fit the byte limit
+    # (16000 chunks' worth) but need 16400 chunks
+    n, size = 400, 40 * CHUNK_BYTES + 1
+    files = []
+    for i in range(n):
+        s3.objects[oc.object_key(MODEL, "weights", "big", "c1", f"f{i}.bin")] = (_Sized(size), '"x"')
+        files.append({"name": f"f{i}.bin", "size": size, "sha256": "ab" * 32})
+    assert n * size <= MAX_CHUNKS * CHUNK_BYTES and n * 41 > MAX_CHUNKS
+    rec = {"model_id": MODEL, "kind": "weights", "name": "big", "commit_id": "c1", "created_at": 5.0,
+           "ttl_seconds": None, "files": files}
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(rec)
+    assert e.value.code == "limit"
+    oc.commit(rec | {"files": files[:n - 1]})
 
 
 def test_a_failed_object_delete_after_the_swap_does_not_fail_the_commit():

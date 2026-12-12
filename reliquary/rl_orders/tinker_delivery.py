@@ -20,7 +20,10 @@ from reliquary.rl_orders.pod_delivery import (
     _code, validate_manifest,
 )
 from reliquary.tinker_market.checkpoints import PREFIX as TINKER_PREFIX
-from reliquary.tinker_market.checkpoints import MAX_CHECKPOINTS, OrderCheckpoints, record_problem
+from reliquary.rl_orders.checkpoint_delivery import MAX_CHUNKS
+from reliquary.tinker_market.checkpoints import (
+    MAX_CHECKPOINTS, OrderCheckpoints, chunk_count, record_problem, ttl_expired,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,31 +56,35 @@ def _private_source(checkpoints: OrderCheckpoints, key: str) -> Iterable[bytes]:
         body.close()
 
 
-def _saved(task_id: str, index: Mapping) -> list[dict]:
+def _saved(task_id: str, index: Mapping, *, now: float) -> list[dict]:
     """The index's deliverable checkpoints, in a fixed order (model, kind, name). An entry the manifest could not
-    hold is skipped and logged, newest first within the manifest's limits: the rest is still delivered."""
+    hold is skipped and logged, newest first within the manifest's limits: the rest is still delivered. An entry
+    whose customer TTL ran out by ``now`` is skipped (the customer asked for it to go)."""
     found = [e for es in (index.get("models") or {}).values() if isinstance(es, Mapping) for e in es.values()]
     valid = []
     for e in found:
         problem = record_problem(e)
-        if problem is None:
+        if problem is None and ttl_expired(e, now):
+            logger.warning("tinker delivery of %s: skipping checkpoint %s/%s/%s (its customer TTL of %ss expired)",
+                           task_id, e["model_id"], e["kind"], e["name"], e["ttl_seconds"])
+        elif problem is None:
             valid.append(e)
         else:
             logger.error("tinker delivery of %s: skipping checkpoint %r (%s)", task_id,
                          {k: e.get(k) for k in ("model_id", "kind", "name", "commit_id")} if isinstance(e, Mapping)
                          else e, problem[1])
-    kept, slots, files, size = [], set(), 0, 0
+    kept, slots, files, size, chunks = [], set(), 0, 0, 0
     for e in sorted(valid, key=lambda e: (-float(e["created_at"]), e["model_id"], e["kind"], e["name"])):
         slot = (e["model_id"], e["kind"], e["name"])
-        weight = sum(f["size"] for f in e["files"])
+        weight, blocks = sum(f["size"] for f in e["files"]), chunk_count(e["files"])
         if (slot in slots or len(kept) >= MAX_CHECKPOINTS or files + len(e["files"]) > MAX_V2_FILES
-                or size + weight > MAX_TOTAL_BYTES):
+                or size + weight > MAX_TOTAL_BYTES or chunks + blocks > MAX_CHUNKS):
             logger.error("tinker delivery of %s: skipping checkpoint %s/%s/%s (duplicate or over the manifest's "
                          "limits)", task_id, *slot)
             continue
         kept.append(e)
         slots.add(slot)
-        files, size = files + len(e["files"]), size + weight
+        files, size, chunks = files + len(e["files"]), size + weight, chunks + blocks
     return sorted(kept, key=lambda e: (e["model_id"], e["kind"], e["name"]))
 
 
@@ -100,7 +107,7 @@ def deliver_tinker(entry: Any, store: PodCheckpointStore, checkpoints: OrderChec
             checkpoints.stop(float(retired_time(entry)))
         if checkpoints.final_state(checkpoints.clock()) not in FINAL_SAVES_SETTLED:
             return "waiting"
-    saved = _saved(task_id, checkpoints.index())
+    saved = _saved(task_id, checkpoints.index(), now=checkpoints.clock())
     if not saved:
         _mark_none(store, task_id, now=checkpoints.clock(), expires_at=float(retired_time(entry)) + RETENTION_S)
         return "no_steps"
