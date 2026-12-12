@@ -1,0 +1,250 @@
+"""An order's Tinker checkpoints in the private bucket: presigned grants scoped
+to one order's prefix, and the order's ``index.json`` (compare-and-swap)."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any, Callable
+
+from reliquary.rl_orders.pod_delivery import _ABSENT, _CONFLICT, _code
+from reliquary.shared.task_id import TASK_ID_RE
+from reliquary.validator.rl_checkpoint import presigner
+
+PREFIX = "reliquary/tinker-checkpoints/"
+PUT_TTL_S = 900
+GET_TTL_S = 3600
+MAX_FILE_BYTES = 5 * 1024**3
+FINAL_WINDOW_S = 600.0
+KINDS = ("weights", "sampler_weights", "external_weights", "auto")
+FINAL_NAME = "final"
+CAS_RETRIES = 5
+_SEGMENT = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+class CheckpointRefused(ValueError):
+    def __init__(self, code: str, message: str = ""):
+        super().__init__(message or code)
+        self.code = code
+
+
+def _segment(value: Any) -> str:
+    if not isinstance(value, str) or value in (".", "..") or not _SEGMENT.match(value):
+        raise CheckpointRefused("scope", f"bad path segment {value!r}")
+    return value
+
+
+class OrderCheckpoints:
+    def __init__(self, client: Any, bucket: str, task_id: str, *,
+                 clock: Callable[[], float] = time.time):
+        if not TASK_ID_RE.match(task_id):
+            raise CheckpointRefused("scope", "bad task id")
+        self.client, self.bucket, self.task_id, self.clock = client, bucket, task_id, clock
+        self._root = f"{PREFIX}{task_id}/"
+        self._index_key = f"{self._root}index.json"
+
+    # -- keys and grants -------------------------------------------------
+
+    def object_key(self, model_id: str, kind: str, name: str, commit_id: str, file: str) -> str:
+        if kind not in KINDS:
+            raise CheckpointRefused("scope", f"bad kind {kind!r}")
+        parts = [_segment(p) for p in (model_id, kind, name, commit_id, file)]
+        return self._root + "/".join(parts)
+
+    def _parse(self, key: str) -> list[str]:
+        if not isinstance(key, str) or not key.startswith(self._root):
+            raise CheckpointRefused("scope", "key outside the order")
+        parts = key[len(self._root):].split("/")
+        if len(parts) != 5 or parts[1] not in KINDS:
+            raise CheckpointRefused("scope", "key outside the layout")
+        for p in parts:
+            _segment(p)
+        return parts
+
+    def grant_uploads(self, keys: list[str], sizes: list[int]) -> dict[str, str]:
+        if len(keys) != len(sizes):
+            raise CheckpointRefused("scope", "keys and sizes differ")
+        parsed = [self._parse(k) for k in keys]
+        now = self.clock()
+        doc, _ = self._load()
+        if self._closed(doc, now):
+            raise CheckpointRefused("closed")
+        for parts in parsed:
+            if doc.get("stopped_at") is not None and parts[2] != FINAL_NAME:
+                raise CheckpointRefused("closed")
+        for size in sizes:
+            if not isinstance(size, int) or size < 0 or size > MAX_FILE_BYTES:
+                raise CheckpointRefused("size")
+        presign = presigner(self.client, self.bucket, PUT_TTL_S, "put_object")
+        return {k: presign(k) for k in keys}
+
+    def grant_reads(self, keys: list[str]) -> dict[str, str]:
+        doc, _ = self._load()
+        known = {self.object_key(e["model_id"], e["kind"], e["name"], e["commit_id"], f["name"])
+                 for entries in doc["models"].values() for e in entries.values()
+                 for f in e["files"]}
+        for k in keys:
+            if k not in known:
+                raise CheckpointRefused("scope", "key is not indexed")
+        presign = presigner(self.client, self.bucket, GET_TTL_S, "get_object")
+        return {k: presign(k) for k in keys}
+
+    # -- the index -------------------------------------------------------
+
+    def _fresh(self) -> dict:
+        return {"task_id": self.task_id, "models": {}, "closed_at": None,
+                "stopped_at": None, "final_done": []}
+
+    def _load(self) -> tuple[dict, str | None]:
+        try:
+            got = self.client.get_object(Bucket=self.bucket, Key=self._index_key)
+        except Exception as exc:
+            if _code(exc) in _ABSENT:
+                return self._fresh(), None
+            raise
+        doc = json.loads(got["Body"].read())
+        for k, v in self._fresh().items():
+            doc.setdefault(k, v)
+        return doc, got["ETag"]
+
+    def _mutate(self, fn: Callable[[dict], None]) -> dict:
+        for _ in range(CAS_RETRIES):
+            doc, etag = self._load()
+            fn(doc)
+            now = self.clock()
+            if doc["closed_at"] is None and self._closed(doc, now):
+                doc["closed_at"] = now
+            kwargs = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
+            try:
+                self.client.put_object(
+                    Bucket=self.bucket, Key=self._index_key,
+                    Body=json.dumps(doc, sort_keys=True).encode(),
+                    ContentType="application/json", **kwargs)
+            except Exception as exc:
+                if _code(exc) in _CONFLICT:
+                    continue
+                raise
+            return doc
+        raise CheckpointRefused("conflict", "index changed under us")
+
+    def index(self) -> dict:
+        return self._load()[0]
+
+    # -- commit and delete -----------------------------------------------
+
+    def _delete_objects(self, entry: dict) -> None:
+        for f in entry["files"]:
+            key = self.object_key(entry["model_id"], entry["kind"], entry["name"],
+                                  entry["commit_id"], f["name"])
+            try:
+                self.client.delete_object(Bucket=self.bucket, Key=key)
+            except Exception as exc:
+                if _code(exc) not in _ABSENT:
+                    raise
+
+    def commit(self, record: dict) -> dict:
+        try:
+            model_id, kind, name = record["model_id"], record["kind"], record["name"]
+            commit_id, files = record["commit_id"], record["files"]
+            ttl, created = record.get("ttl_seconds"), record["created_at"]
+        except (KeyError, TypeError) as exc:
+            raise CheckpointRefused("scope", "malformed record") from exc
+        if not isinstance(files, list) or not files:
+            raise CheckpointRefused("scope", "no files")
+        keys = [self.object_key(model_id, kind, name, commit_id, f["name"]) for f in files]
+        for key, f in zip(keys, files):
+            size = f.get("size")
+            if not isinstance(size, int) or not 0 <= size <= MAX_FILE_BYTES:
+                raise CheckpointRefused("size")
+            try:
+                head = self.client.head_object(Bucket=self.bucket, Key=key)
+            except Exception as exc:
+                if _code(exc) in _ABSENT:
+                    raise CheckpointRefused("missing", key) from exc
+                raise
+            if int(head["ContentLength"]) != size:
+                raise CheckpointRefused("size", key)
+        entry = {"model_id": model_id, "kind": kind, "name": name, "commit_id": commit_id,
+                 "created_at": created, "ttl_seconds": ttl,
+                 "files": [{"name": f["name"], "size": f["size"], "sha256": f["sha256"]}
+                           for f in files]}
+        replaced: list[dict] = []
+
+        def apply(doc: dict) -> None:
+            replaced.clear()
+            now = self.clock()
+            if self._closed(doc, now):
+                raise CheckpointRefused("closed")
+            entries = doc["models"].setdefault(model_id, {})
+            if doc["stopped_at"] is not None:
+                if name != FINAL_NAME or any(e["name"] == FINAL_NAME for e in entries.values()):
+                    raise CheckpointRefused("closed")
+            slot = f"{kind}/{name}"
+            old = entries.get(slot)
+            if old is not None and old["commit_id"] != commit_id:
+                replaced.append(old)
+            entries[slot] = entry
+
+        self._mutate(apply)
+        for old in replaced:
+            self._delete_objects(old)
+        return entry
+
+    def delete(self, model_id: str, kind: str, name: str) -> None:
+        _segment(model_id), _segment(name)
+        if kind not in KINDS:
+            raise CheckpointRefused("scope", "bad kind")
+        removed: list[dict] = []
+
+        def apply(doc: dict) -> None:
+            removed.clear()
+            old = doc["models"].get(model_id, {}).pop(f"{kind}/{name}", None)
+            if old is not None:
+                removed.append(old)
+
+        self._mutate(apply)
+        for old in removed:
+            self._delete_objects(old)
+
+    # -- the final window ------------------------------------------------
+
+    def stop(self, now: float) -> None:
+        def apply(doc: dict) -> None:
+            if doc["stopped_at"] is None:
+                doc["stopped_at"] = now
+        self._mutate(apply)
+
+    def final_done(self, model_ids: list[str]) -> None:
+        def apply(doc: dict) -> None:
+            doc["final_done"] = sorted(set(doc["final_done"]) | set(model_ids))
+        self._mutate(apply)
+
+    @staticmethod
+    def _live(doc: dict) -> set[str]:
+        return {m for m, entries in doc["models"].items() if entries}
+
+    def _closed(self, doc: dict, now: float) -> bool:
+        if doc["closed_at"] is not None:
+            return True
+        stopped = doc["stopped_at"]
+        if stopped is None:
+            return False
+        if now - stopped >= FINAL_WINDOW_S:
+            return True
+        live = self._live(doc)
+        return bool(live) and live <= set(doc["final_done"])
+
+    def closed(self, now: float) -> bool:
+        return self._closed(self._load()[0], now)
+
+    def final_state(self, now: float) -> str:
+        doc, _ = self._load()
+        if doc["stopped_at"] is None:
+            return "running"
+        if now - doc["stopped_at"] >= FINAL_WINDOW_S:
+            return "done"
+        live = self._live(doc)
+        if not live:
+            return "none"
+        return "done" if live <= set(doc["final_done"]) else "pending"

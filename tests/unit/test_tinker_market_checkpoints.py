@@ -1,0 +1,224 @@
+import json
+
+import pytest
+
+from reliquary.tinker_market.checkpoints import (
+    CheckpointRefused, OrderCheckpoints, PREFIX, FINAL_WINDOW_S)
+
+TASK = "order-1"
+MODEL = "model-b5eaea603d53"
+
+
+class _Err(Exception):
+    def __init__(self, code):
+        self.response = {"Error": {"Code": code}}
+
+
+class _Body:
+    def __init__(self, data):
+        self._d = data
+
+    def read(self, *a):
+        return self._d
+
+
+class FakeS3:
+    def __init__(self):
+        self.objects = {}
+        self.deleted = []
+        self.fail_next_put = 0
+        self._n = 0
+
+    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **kw):
+        if self.fail_next_put:
+            self.fail_next_put -= 1
+            raise _Err("PreconditionFailed")
+        cur = self.objects.get(Key)
+        if IfNoneMatch == "*" and cur is not None:
+            raise _Err("PreconditionFailed")
+        if IfMatch is not None and (cur is None or cur[1] != IfMatch):
+            raise _Err("PreconditionFailed")
+        self._n += 1
+        self.objects[Key] = (Body, f'"e{self._n}"')
+
+    def get_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise _Err("NoSuchKey")
+        body, etag = self.objects[Key]
+        return {"Body": _Body(body), "ETag": etag}
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise _Err("404")
+        body, etag = self.objects[Key]
+        return {"ContentLength": len(body), "ETag": etag}
+
+    def delete_object(self, Bucket, Key):
+        self.deleted.append(Key)
+        self.objects.pop(Key, None)
+
+    def generate_presigned_url(self, op, Params, ExpiresIn):
+        return f"https://r2/{op}/{Params['Key']}?ttl={ExpiresIn}"
+
+
+class Clock:
+    t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def _make():
+    s3, clock = FakeS3(), Clock()
+    return s3, clock, OrderCheckpoints(s3, "bkt", TASK, clock=clock)
+
+
+def _save(s3, oc, name="step-1", commit="c1", kind="weights", data=b"abc", model=MODEL):
+    key = oc.object_key(model, kind, name, commit, "adapter.bin")
+    s3.objects[key] = (data, '"x"')
+    rec = {"model_id": model, "kind": kind, "name": name, "commit_id": commit,
+           "created_at": 5.0, "ttl_seconds": None,
+           "files": [{"name": "adapter.bin", "size": len(data), "sha256": "ab" * 32}]}
+    return key, rec
+
+
+def test_keys_outside_the_order_are_refused():
+    s3, _, oc = _make()
+    for bad in (f"{PREFIX}other/{MODEL}/weights/a/c/f", f"{PREFIX}{TASK}/{MODEL}/weights/../c/f",
+                f"{PREFIX}{TASK}//weights/a/c/f", f"{PREFIX}{TASK}/index.json"):
+        with pytest.raises(CheckpointRefused) as e:
+            oc.grant_uploads([bad], [1])
+        assert e.value.code == "scope"
+    with pytest.raises(CheckpointRefused) as e:
+        oc.object_key(MODEL, "weights", "a/b", "c", "f")
+    assert e.value.code == "scope"
+
+
+def test_upload_grants_are_put_urls_of_900_s():
+    _, _, oc = _make()
+    key = oc.object_key(MODEL, "weights", "a", "c", "f")
+    url = oc.grant_uploads([key], [10])[key]
+    assert "put_object" in url and "ttl=900" in url
+
+
+def test_a_file_over_5_gib_is_refused():
+    _, _, oc = _make()
+    key = oc.object_key(MODEL, "weights", "a", "c", "f")
+    with pytest.raises(CheckpointRefused) as e:
+        oc.grant_uploads([key], [5 * 1024**3 + 1])
+    assert e.value.code == "size"
+
+
+def test_commit_checks_each_object_and_records_it():
+    s3, _, oc = _make()
+    _, rec = _save(s3, oc)
+    entry = oc.commit(rec)
+    assert oc.index()["models"][MODEL]["weights/step-1"] == entry
+    assert entry["commit_id"] == "c1"
+    _, rec2 = _save(s3, oc, name="b", commit="c2")
+    rec2["files"][0]["size"] += 1
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(rec2)
+    assert e.value.code == "size"
+    rec3 = dict(rec2, name="c", commit_id="c3")
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(rec3)
+    assert e.value.code == "missing"
+
+
+def test_an_overwrite_points_at_the_new_commit_then_deletes_the_old():
+    s3, _, oc = _make()
+    k1, r1 = _save(s3, oc, commit="c1")
+    oc.commit(r1)
+    k2, r2 = _save(s3, oc, commit="c2")
+    oc.commit(r2)
+    assert oc.index()["models"][MODEL]["weights/step-1"]["commit_id"] == "c2"
+    assert s3.deleted == [k1] and k2 in s3.objects
+
+
+def test_racing_commits_both_land():
+    s3, _, oc = _make()
+    _, r1 = _save(s3, oc, name="a", commit="c1")
+    _, r2 = _save(s3, oc, name="b", commit="c2")
+    oc.commit(r1)
+    s3.fail_next_put = 1
+    oc.commit(r2)
+    assert set(oc.index()["models"][MODEL]) == {"weights/a", "weights/b"}
+
+
+def test_commit_conflict_after_five_retries():
+    s3, _, oc = _make()
+    _, r1 = _save(s3, oc)
+    s3.fail_next_put = 5
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(r1)
+    assert e.value.code == "conflict"
+
+
+def test_reads_only_for_indexed_keys():
+    s3, _, oc = _make()
+    key, rec = _save(s3, oc)
+    oc.commit(rec)
+    url = oc.grant_reads([key])[key]
+    assert "get_object" in url and "ttl=3600" in url
+    with pytest.raises(CheckpointRefused) as e:
+        oc.grant_reads([oc.object_key(MODEL, "weights", "zz", "c", "f")])
+    assert e.value.code == "scope"
+
+
+def test_delete_removes_the_entry_then_the_objects():
+    s3, _, oc = _make()
+    key, rec = _save(s3, oc)
+    oc.commit(rec)
+    oc.delete(MODEL, "weights", "step-1")
+    assert oc.index()["models"].get(MODEL, {}) == {}
+    assert key not in s3.objects
+
+
+def test_after_stop_only_final_commits_until_done_or_600_s():
+    s3, clock, oc = _make()
+    _, r = _save(s3, oc)
+    oc.commit(r)
+    assert oc.final_state(clock()) == "running" and not oc.closed(clock())
+    oc.stop(clock())
+    assert oc.final_state(clock()) == "pending"
+    _, rx = _save(s3, oc, name="x", commit="c9")
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(rx)
+    assert e.value.code == "closed"
+    k, rf = _save(s3, oc, name="final", commit="c5")
+    oc.grant_uploads([k], [3])
+    oc.commit(rf)
+    _, rf2 = _save(s3, oc, name="final", commit="c6", kind="sampler_weights")
+    with pytest.raises(CheckpointRefused):
+        oc.commit(rf2)
+    assert oc.final_state(clock()) == "pending"
+    oc.final_done([MODEL])
+    assert oc.final_state(clock()) == "done" and oc.closed(clock())
+    with pytest.raises(CheckpointRefused) as e:
+        oc.grant_uploads([k], [3])
+    assert e.value.code == "closed"
+    assert oc.index()["closed_at"] is not None
+
+
+def test_timeout_closes_and_is_done_and_survives_restart():
+    s3, clock, oc = _make()
+    _, r = _save(s3, oc)
+    oc.commit(r)
+    oc.stop(clock())
+    clock.t += FINAL_WINDOW_S + 1
+    assert oc.closed(clock.t) and oc.final_state(clock.t) == "done"
+    _, rf = _save(s3, oc, name="final", commit="c5")
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(rf)
+    assert e.value.code == "closed"
+    again = OrderCheckpoints(s3, "bkt", TASK, clock=clock)
+    assert again.closed(clock.t)
+    assert json.loads(s3.objects[f"{PREFIX}{TASK}/index.json"][0])["stopped_at"] == 1000.0
+
+
+def test_final_state_none_without_models():
+    _, clock, oc = _make()
+    assert oc.final_state(clock()) == "running"
+    oc.stop(clock())
+    assert oc.final_state(clock()) == "none"
