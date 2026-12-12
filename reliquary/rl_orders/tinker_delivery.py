@@ -15,7 +15,8 @@ from typing import Any
 from reliquary.protocol.release_contract import canonical_json_bytes, canonical_sha256
 from reliquary.rl_orders.checkpoint_delivery import FREEZE_SECONDS, MANIFEST_BYTES, CheckpointConflict, CheckpointUnavailable
 from reliquary.rl_orders.pod_delivery import (
-    _ABSENT, _CONFLICT, MAX_TOTAL_BYTES, MAX_V2_FILES, MIN_COPY_BYTES_PER_S, PREFIX, SCHEMA_V2, PodCheckpointStore,
+    _ABSENT, _CONFLICT, MAX_TOTAL_BYTES, MAX_V2_FILES, MIN_COPY_BYTES_PER_S, NONE_SCHEMA, PREFIX, SCHEMA_V2,
+    PodCheckpointStore,
     _code, validate_manifest,
 )
 from reliquary.tinker_market.checkpoints import PREFIX as TINKER_PREFIX
@@ -88,6 +89,8 @@ def deliver_tinker(entry: Any, store: PodCheckpointStore, checkpoints: OrderChec
     task_id = entry.task_id
     if store.load_manifest(task_id) is not None:
         return "delivered"
+    if store.load_none(task_id) is not None:
+        return "no_steps"
     if not is_final(entry):
         return "waiting"
     # The summary can stay "pending" (controller stopped or crashed in the window): the index times out on its own.
@@ -99,6 +102,7 @@ def deliver_tinker(entry: Any, store: PodCheckpointStore, checkpoints: OrderChec
             return "waiting"
     saved = _saved(task_id, checkpoints.index())
     if not saved:
+        _mark_none(store, task_id, now=checkpoints.clock(), expires_at=float(retired_time(entry)) + RETENTION_S)
         return "no_steps"
     total = sum(f["size"] for e in saved for f in e["files"])
     deadline = store.clock() + max(FREEZE_SECONDS * 2, total // MIN_COPY_BYTES_PER_S)
@@ -139,6 +143,21 @@ def deliver_tinker(entry: Any, store: PodCheckpointStore, checkpoints: OrderChec
     logger.info("tinker delivery of %s: %d checkpoints, %d files; %s mirror objects dropped",
                 task_id, len(listed), len(files), removed)
     return "delivered"
+
+
+def _mark_none(store: PodCheckpointStore, task_id: str, *, now: float, expires_at: float) -> None:
+    """Record that the order delivered nothing (create-only: the first decision stands). Past its retention there is
+    nothing left to say: no marker."""
+    if now >= expires_at:
+        return
+    marker = {"schema": NONE_SCHEMA, "task_id": task_id, "decided_at": float(now), "expires_at": expires_at}
+    try:
+        store.client.put_object(Bucket=store.bucket, Key=f"{store._folder(task_id)}/none.json",
+                                Body=canonical_json_bytes(marker), ContentType="application/json", IfNoneMatch="*")
+    except Exception as exc:
+        if _code(exc) not in _CONFLICT:
+            raise
+    logger.info("tinker delivery of %s: nothing to deliver (marker until %.0f)", task_id, expires_at)
 
 
 def delete_prefix(client: Any, bucket: str, prefix: str) -> int | None:

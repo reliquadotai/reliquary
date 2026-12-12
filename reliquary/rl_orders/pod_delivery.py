@@ -38,6 +38,9 @@ SCHEMA = "reliquary/pod-training-checkpoint/v1"
 # A Tinker order's adapters: every checkpoint it saved, none of the hosted reconstruction (``rl_orders.tinker_delivery``).
 SCHEMA_V2 = "reliquary/pod-training-checkpoint/v2"
 MAX_V2_FILES = 4 * MAX_FILES
+# A Tinker order that saved nothing: ``none.json`` beside where its manifest would be, so "nothing" is definite.
+NONE_SCHEMA = "reliquary/pod-training-checkpoint-none/v1"
+NONE_BYTES = 4096
 PREFIX = "reliquary/rl-delivery/"
 # An anchor of a 27B model alone is about 50 GiB: what the manifest's chunk list can describe, not the local cache's 64.
 MAX_TOTAL_BYTES = MAX_CHUNKS * CHUNK_BYTES
@@ -131,6 +134,13 @@ class _PodManifestV2(_Strict):
         return self
 
 
+class _NoneMarker(_Strict):
+    schema_: str = Field(alias="schema", pattern=r"^reliquary/pod-training-checkpoint-none/v1$")
+    task_id: str = Field(min_length=1, max_length=160)
+    decided_at: float = Field(ge=0, allow_inf_nan=False)
+    expires_at: float = Field(gt=0, allow_inf_nan=False)
+
+
 def validate_manifest(document: Any) -> dict:
     """A hosted (v1) or Tinker (v2) delivery manifest, each held to its own schema."""
     model = _PodManifestV2 if isinstance(document, Mapping) and document.get("schema") == SCHEMA_V2 else _PodManifest
@@ -138,8 +148,8 @@ def validate_manifest(document: Any) -> dict:
 
 
 def manifest_expired(manifest: Mapping, now: float) -> bool:
-    """Whether a delivery is past its retention (only v2 carries one)."""
-    return manifest.get("schema") == SCHEMA_V2 and now >= float(manifest["expires_at"])
+    """Whether a delivery (or its none marker) is past its retention (v1 carries none)."""
+    return manifest.get("schema") in (SCHEMA_V2, NONE_SCHEMA) and now >= float(manifest["expires_at"])
 
 
 def _code(exc: Exception) -> str:
@@ -367,6 +377,26 @@ class PodCheckpointStore:
         if manifest["task_id"] != task_id:
             raise CheckpointUnavailable("checkpoint manifest belongs to another task")
         return manifest
+
+    def load_none(self, task_id: str) -> dict | None:
+        """The marker of an order that delivered nothing (``tinker_delivery``), or None."""
+        key = f"{self._folder(task_id)}/none.json"
+        try:
+            body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+            try:
+                raw = body.read(NONE_BYTES + 1)
+            finally:
+                body.close()
+        except Exception as exc:
+            if _code(exc) in _ABSENT:
+                return None
+            raise CheckpointUnavailable("checkpoint marker unreadable") from exc
+        if len(raw) > NONE_BYTES:
+            raise CheckpointUnavailable("checkpoint marker exceeds limit")
+        marker = _NoneMarker.model_validate(strict_json_loads(raw)).model_dump(by_alias=True)
+        if marker["task_id"] != task_id:
+            raise CheckpointUnavailable("checkpoint marker belongs to another task")
+        return marker
 
     def open_range(self, task_id: str, artifact_id: str, range_header: str | None = None) -> ArtifactRead:
         manifest = self.load_manifest(task_id)

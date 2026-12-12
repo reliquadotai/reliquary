@@ -10,7 +10,7 @@ import pytest
 from reliquary.protocol.release_contract import canonical_sha256
 from reliquary.rl_orders import pod_delivery
 from reliquary.rl_orders.checkpoint_delivery import CHUNK_BYTES, CheckpointUnavailable, _artifact_id
-from reliquary.rl_orders.pod_delivery import SCHEMA, SCHEMA_V2, PodCheckpointStore, PodDeliveries
+from reliquary.rl_orders.pod_delivery import NONE_SCHEMA, SCHEMA, SCHEMA_V2, PodCheckpointStore, PodDeliveries
 from reliquary.rl_orders.tinker_delivery import RETENTION_S, deliver_tinker, sweep_expired
 from reliquary.tinker_market.checkpoints import PREFIX as TINKER_PREFIX
 from reliquary.tinker_market.checkpoints import OrderCheckpoints
@@ -163,7 +163,21 @@ def test_a_corrupted_object_fails_the_delivery(setup):
 def test_no_commit_delivers_no_steps(setup):
     bucket, store, oc = setup
     assert _deliver(store, oc) == "no_steps"
-    assert store.load_manifest(TASK) is None and not bucket.objects
+    assert store.load_manifest(TASK) is None
+    marker = store.load_none(TASK)
+    assert marker == {"schema": NONE_SCHEMA, "task_id": TASK, "decided_at": 1000.0,
+                      "expires_at": RETIRED + RETENTION_S}
+    assert list(bucket.objects) == [f"reliquary/rl-delivery/{TASK}/none.json"]
+    _save(bucket, oc, "m1", "weights", "late", 10.0, {"adapter.safetensors": b"abc"})
+    assert _deliver(store, oc) == "no_steps"                             # decided once, across restarts
+    assert store.load_manifest(TASK) is None and store.load_none(TASK) == marker
+
+
+def test_a_no_steps_decision_past_its_retention_writes_no_marker(setup):
+    bucket, store, oc = setup
+    late = deliver_tinker(_entry(), store, oc, is_final=lambda e: True, final_saves="none",
+                          retired_time=lambda e: 1000.0 - RETENTION_S)
+    assert late == "no_steps" and store.load_none(TASK) is None
 
 
 def test_expires_at_is_retirement_plus_30_days(setup):
@@ -179,6 +193,13 @@ def test_sweep_deletes_after_expiry_only(setup):
     _save(bucket, oc, "m1", "weights", "step-1", 10.0, {"adapter.safetensors": b"abc"})
     _deliver(store, oc)
     bucket.put_object("private", f"{TINKER_PREFIX}{TASK}/m1/weights/late/c9/x.bin", b"left")   # a leftover
+    nothing = OrderCheckpoints(bucket, "private", "order-tinker-t3", clock=lambda: 1000.0)
+    assert deliver_tinker(_entry("order-tinker-t3"), store, nothing, is_final=lambda e: True, final_saves="none",
+                          retired_time=lambda e: RETIRED) == "no_steps"
+    tasks3 = {"order-tinker-t3": RETIRED}
+    assert sweep_expired(store, tasks3, RETIRED + RETENTION_S - 1) == [] and store.load_none("order-tinker-t3")
+    assert sweep_expired(store, tasks3, RETIRED + RETENTION_S) == ["order-tinker-t3"]
+    assert store.load_none("order-tinker-t3") is None
     empty = OrderCheckpoints(bucket, "private", "order-tinker-t2")
     _save(bucket, empty, "m1", "weights", "step-1", 10.0, {"adapter.safetensors": b"z"})       # never delivered
     bucket.put_object("private", "reliquary/rl-delivery/order-other/manifest.json", b"{}")
@@ -296,6 +317,8 @@ def test_an_index_entry_the_manifest_cannot_hold_is_skipped(setup, caplog):
     import json
 
     bucket, store, oc = setup
+    # bittensor's import leaves loggers that exist then at CRITICAL (shared/log_levels.py): ask for ERROR here.
+    caplog.set_level("ERROR", logger="reliquary.rl_orders.tinker_delivery")
     _save(bucket, oc, "m1", "weights", "step-1", 10.0, {"adapter.safetensors": b"abc"})
     key = f"{TINKER_PREFIX}{TASK}/index.json"
     doc = json.loads(bucket.objects[key])

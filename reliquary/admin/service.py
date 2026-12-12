@@ -2243,7 +2243,14 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 except (OSError, ValueError, RuntimeError) as exc:
                     raise HTTPException(status_code=503, detail="training_checkpoint_unavailable") from exc
                 if manifest is None:
-                    raise HTTPException(status_code=404, detail="training_checkpoint_unknown")
+                    try:
+                        none = await asyncio.to_thread(pod_store().load_none, task_id)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        raise HTTPException(status_code=503, detail="training_checkpoint_unavailable") from exc
+                    if none is None:
+                        raise HTTPException(status_code=404, detail="training_checkpoint_unknown")
+                    expire(none)
+                    raise HTTPException(status_code=404, detail="training_checkpoint_none")
                 expire(manifest)
                 return manifest
             final = await final_training(entry)
