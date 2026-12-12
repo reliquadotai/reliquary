@@ -204,6 +204,9 @@ async def stored_job_counts(records: Any, job_id: str, *, with_final: bool = Fal
         "submissions": len(submissions), "verdicts": len(verdicts), "unaudited": unaudited,
         "settled": len(settled), "unsettled": unsettled,
         "pending_records": pending_records,
+        # The ledger's ETag when it stood still for the whole count, else None: what a caller hands back to
+        # a retire that must happen only if nothing was admitted or reopened since (``if_ledger_etag``).
+        "ledger_etag": after_etag if before_etag == after_etag else None,
         "pending_window": (pending.get("window", pending.get("work_period"))
                            if pending else None),
         "last_window": state.get("last_window"),

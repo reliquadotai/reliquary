@@ -326,6 +326,9 @@ class SetCap(BaseModel):
 class Retire(BaseModel):
     model_config = ConfigDict(extra="forbid")
     retired_at: int | None = Field(default=None, ge=0)
+    # Retire only if the job's ledger still has this ETag (``ledger_etag`` of the job's status): nothing was
+    # admitted and no slot reopened since the caller's counts. Otherwise 409 ``ledger_moved``.
+    if_ledger_etag: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class SetAdmission(BaseModel):
@@ -680,12 +683,17 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         from reliquary.validator.corpus_job_status import stored_job_counts
 
         known = job_id in final_jobs
+        # When this count began: it holds everything stored before then. A caller that is served the last
+        # counts (job_counts, past COUNTS_WAIT_SECONDS) reads from it how old they are, against ``asked_at``
+        # (the status route): both are this process's clock, never the caller's.
+        counted_at = time.time()
         # Read before the listing: a job retired by then admits nothing the listing could miss.
         entries = await entries_naming(job_id)
         retired = bool(entries) and all(e.status == "retired" for e in entries)
         counts = await stored_job_counts(records, job_id, with_final=not known,
                                          verdict_passed=verdict_outcomes.setdefault(job_id, {}))
         counts["retired"] = retired
+        counts["counted_at"] = counted_at
         # Kept for good only once its tasks are retired: a job still admitting is only quiet for now (2026-11-12:
         # a 12 h network cut left an open order with every record settled; its 544-record counts were kept as
         # drained and final while it went on to 7,543, and its delivery waited on them).
@@ -2024,6 +2032,14 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         entry = await corpus_entry(task_id)
         if entry.status == "retired":
             return {"task_id": task_id, "status": "retired", "retired_at": entry.retired_at}
+        if body.if_ledger_etag is not None:
+            # Read last, right before the registry write. A ledger that cannot be read retires nothing.
+            try:
+                _, etag = await records.read_ledgers(entry.job_id)
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail="ledger_unreadable") from exc
+            if etag != body.if_ledger_etag:
+                raise HTTPException(status_code=409, detail="ledger_moved")
         try:
             stamp = body.retired_at if body.retired_at is not None else current_round()
             await registry_store.retire_task_entry(task_id, stamp)
@@ -2376,6 +2392,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     async def job_status(job_id: str) -> dict:
         from reliquary.protocol.release_contract import canonical_sha256
 
+        # Before anything is read: counts with ``counted_at >= asked_at`` began after this request arrived.
+        asked_at = time.time()
         in_scope(job_id)
         try:
             job, _ = await job_store.read_job(job_id)
@@ -2390,7 +2408,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                   **({"max_price": price_of(e)} if price_of(e) is not None else {})}
                  for e in entries]
         manifest = job.to_contract()
-        return {"job_id": job_id, **counts, "miner_pay": pay, "manifest": manifest, "tasks": tasks,
+        return {"job_id": job_id, **counts, "asked_at": asked_at, "miner_pay": pay, "manifest": manifest,
+                "tasks": tasks,
                 "manifest_sha256": canonical_sha256(manifest),
                 "profile_sha256": entries[0].profile_sha256 if len(entries) == 1 else None,
                 "task_contracts": [task_document(e) for e in entries]}
