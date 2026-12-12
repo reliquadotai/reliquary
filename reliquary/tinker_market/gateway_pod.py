@@ -23,6 +23,7 @@ import os
 import secrets
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -100,16 +101,54 @@ def tunnel_command() -> list[str]:
     return ["cloudflared", "tunnel", "--no-autoupdate", "run"]
 
 
+FINAL_SAVE_TIMEOUT_S = 300
+
+
+def final_save(pod: dict, gateway_url: str, post: Callable[..., object] | None = None) -> None:
+    """Ask the gateway to save every adapter once more, then tell the market which models it saved."""
+    import httpx
+
+    post = post or httpx.post
+    saved = post(f"{gateway_url}/internal/final_save", timeout=FINAL_SAVE_TIMEOUT_S)
+    saved.raise_for_status()
+    reply = post(f"{pod['trainer_url']}/trainer/tinker/checkpoints/final-done",
+                 headers={"Authorization": f"Bearer {pod['token']}"},
+                 json={"model_ids": list(saved.json().get("model_ids", []))}, timeout=30)
+    reply.raise_for_status()
+
+
 def keep_alive(pod: dict, alive: Callable[[], bool], *, get: Callable[..., object] | None = None,
+               post: Callable[..., object] | None = None, gateway_url: str = "",
                sleep: Callable[[float], None] = time.sleep, every_s: float = KEEPALIVE_S) -> None:
     """While ``alive()``: read the config again every ``every_s`` (the executor's heartbeat). A failed read is
-    logged; the platform judges the pod by the heartbeats that arrive."""
+    logged; the platform judges the pod by the heartbeats that arrive. On the first config with ``stopped`` the
+    final save runs in a thread (it can take minutes, the beats go on); a failed one is retried on a later beat,
+    and none runs after the market has the final-done."""
+    done, worker = False, None
+    result: dict = {}
+
+    def _save() -> None:
+        try:
+            final_save(pod, gateway_url, post)
+            result["done"] = True
+        except Exception as exc:  # noqa: BLE001 - the next beat retries
+            logger.warning("tinker gateway pod: final save failed (%s)", exc)
+
     while alive():
         try:
-            read_config(pod, get=get)
+            config = read_config(pod, get=get)
+            done = done or result.get("done", False)
+            if config.get("stopped") and not done and (worker is None or not worker.is_alive()):
+                worker = threading.Thread(target=_save, daemon=True)
+                worker.start()
         except Exception as exc:  # noqa: BLE001 - the next beat retries
             logger.warning("tinker gateway pod: heartbeat failed (%s)", exc)
-        sleep(every_s)
+        if worker is not None and worker.is_alive():
+            worker.join(every_s)
+        else:
+            sleep(every_s)
+    if worker is not None:
+        worker.join(FINAL_SAVE_TIMEOUT_S + 30)
 
 
 def run(env: Mapping[str, str] = os.environ) -> int:
@@ -145,7 +184,8 @@ def run(env: Mapping[str, str] = os.environ) -> int:
             tunnel = subprocess.Popen(tunnel_command(),
                                       env={**gateway_env(pod, env), "TUNNEL_TOKEN": pod["tunnel_token"]})
             logger.info("tinker gateway pod: serving %s through its tunnel", pod["public_url"])
-        keep_alive(pod, lambda: gateway.process.poll() is None and (tunnel is None or tunnel.poll() is None))
+        keep_alive(pod, lambda: gateway.process.poll() is None and (tunnel is None or tunnel.poll() is None),
+                   gateway_url=f"http://127.0.0.1:{settings['port']}")
         return gateway.process.poll() or (tunnel.poll() if tunnel is not None else 0) or 1
     finally:
         if tunnel is not None and tunnel.poll() is None:

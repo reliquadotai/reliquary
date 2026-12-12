@@ -85,3 +85,69 @@ def test_a_rented_pod_reaches_its_task_through_the_front_root_and_its_task_id():
     assert gateway_pod.pod_settings(env)["trainer_url"] == "https://v.example/rl/order-tinker-t1"
     assert gateway_pod.pod_settings(ENV | {"RELIQUARY_TASK_ID": "order-tinker-t1"})["trainer_url"] == \
         "https://v.example/rl/order-tinker-t1", "a URL that already names the task is kept"
+
+
+def _run_keep_alive(configs, post, passes):
+    beats, reads = iter([True] * passes + [False]), iter(configs)
+
+    class Reply:
+        def __init__(self, body):
+            self.body = body
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.body
+
+    def get(url, headers, timeout):
+        return Reply(next(reads))
+
+    gateway_pod.keep_alive(gateway_pod.pod_settings(ENV), lambda: next(beats), get=get, post=post,
+                           gateway_url="http://127.0.0.1:8000", sleep=lambda s: None)
+
+
+def test_a_stopped_config_triggers_one_final_save_and_reports_it():
+    posts = []
+
+    class Reply:
+        def __init__(self, body):
+            self.body = body
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.body
+
+    def post(url, **kw):
+        posts.append((url, kw.get("json"), kw["timeout"]))
+        return Reply({"model_ids": ["m1", "m2"]}) if url.endswith("/internal/final_save") else Reply({})
+
+    live, stopped = {"model_id": "Qwen/Qwen3-8B"}, {"model_id": "Qwen/Qwen3-8B", "stopped": True}
+    _run_keep_alive([live, stopped, stopped, stopped], post, 4)
+    assert [p[0] for p in posts] == ["http://127.0.0.1:8000/internal/final_save",
+                                     "https://v.example/rl/order-tinker-t1/trainer/tinker/checkpoints/final-done"]
+    assert posts[0][2] == 300
+    assert posts[1][1] == {"model_ids": ["m1", "m2"]}
+
+
+def test_a_failed_final_save_is_retried_on_the_next_beat():
+    posts = []
+
+    class Reply:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"model_ids": ["m1"]}
+
+    def post(url, **kw):
+        posts.append(url)
+        if len(posts) == 1:
+            raise RuntimeError("gateway down")
+        return Reply()
+
+    stopped = {"model_id": "Qwen/Qwen3-8B", "stopped": True}
+    _run_keep_alive([stopped] * 4, post, 4)
+    assert len(posts) == 3 and posts[0] == posts[1]
