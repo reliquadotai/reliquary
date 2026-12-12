@@ -23,6 +23,7 @@ What only this market knows, kept here in a local SQLite file:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -132,7 +133,7 @@ class TinkerLedger:
                     counts["paid"] += 1
                     paid.setdefault(miner, []).append((int(tokens), price))
             for miner, samples in sorted(paid.items()):
-                sid = f"tinker-{int(now * 1000)}-{uuid.uuid4().hex[:12]}"
+                sid = hashlib.sha256(f"tinker:{now!r}:{miner}:{uuid.uuid4().hex}".encode()).hexdigest()
                 tokens = sum(n for n, _ in samples)
                 doc = {"hotkey": miner, "passed": True, "token_count": tokens, "samples": len(samples),
                        "received_at": now, "source": "tinker"}
@@ -193,8 +194,8 @@ class TinkerLedger:
             pending = self.db.execute("SELECT submission_id, doc FROM outbox ORDER BY received_at").fetchall()
         for sid, raw in pending:
             doc = json.loads(raw)
-            await records.write_verdict(job_id, sid, doc)
-            observe(sid, doc)
+            await records.write_verdict(job_id, store_id(sid), doc)
+            observe(store_id(sid), doc)
             with _Tx(self):
                 self.db.execute("DELETE FROM outbox WHERE submission_id=?", (sid,))
         return len(pending)
@@ -204,6 +205,14 @@ class TinkerLedger:
         with _Tx(self):
             self.db.execute("DELETE FROM deliveries WHERE at<?", (now - self.config.delivery_ttl_s,))
             self.db.execute("DELETE FROM verdicts WHERE at<?", (now - 7 * 86_400.0,))
+
+
+def store_id(sid: str) -> str:
+    """The record store's id of an outbox document: 64 hex (``corpus_record_store``). An outbox written before
+    2026-12-12 holds ``tinker-<ms>-<hex>`` ids: hashed, so a retried write of one keeps one id."""
+    if len(sid) == 64 and all(c in "0123456789abcdef" for c in sid):
+        return sid
+    return hashlib.sha256(sid.encode()).hexdigest()
 
 
 class _Tx:

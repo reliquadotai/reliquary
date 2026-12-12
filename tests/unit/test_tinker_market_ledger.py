@@ -6,9 +6,10 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from reliquary.infrastructure import corpus_record_store
 from reliquary.infrastructure.corpus_job_store import CorpusStoreConflict
-from reliquary.tinker_market.__main__ import Pay, build_market
-from reliquary.tinker_market.ledger import LedgerConfig, TinkerLedger
+from reliquary.tinker_market.__main__ import Pay, build_market, settle_cap, unmute_logs
+from reliquary.tinker_market.ledger import LedgerConfig, TinkerLedger, store_id
 from reliquary.tinker_market.task import build_tinker_task_entry, tinker_task
 from reliquary.validator import corpus_periods as cp
 
@@ -38,6 +39,7 @@ class Records:
         self.verdicts, self.docs, self.etags = {}, {}, {}
 
     async def write_verdict(self, job_id, sid, verdict):
+        corpus_record_store._key(job_id, "verdicts", sid)        # the real store's id rules (2026-12-11)
         return self.verdicts.setdefault(sid, json.loads(json.dumps(verdict))) == verdict
 
     async def read_verdict(self, job_id, sid):
@@ -357,3 +359,41 @@ def test_the_lab_counts_as_stopped_once_its_stop_file_exists(tmp_path):
         stop.touch()
         config = client.get("/rl/trainer/tinker/config", headers=gw).json()
         assert (config["stopped"], config["stop_reason"]) == (True, "lab")
+
+def test_an_outbox_of_the_first_release_reaches_the_store_under_hex_ids(tmp_path):
+    """2026-12-11: ``tinker-<ms>-<hex>`` ids were refused by the store, every flush failed and nothing was paid."""
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=Clock())
+    ledger.deliver("j1", "5Real", [100])
+    ledger.intake([_verdict("j1", 0)])
+    with ledger.lock:
+        ledger.db.execute("UPDATE outbox SET submission_id='tinker-1796992641070-0123456789ab'")
+    records, seen = Records(), []
+    assert asyncio.run(ledger.flush(records, "order-tinker-x", lambda sid, doc: seen.append(sid))) == 1
+    legacy = store_id("tinker-1796992641070-0123456789ab")
+    assert list(records.verdicts) == seen == [legacy] and len(legacy) == 64 and store_id(legacy) == legacy
+    ledger.deliver("j2", "5Real", [7])
+    ledger.intake([_verdict("j2", 0)])
+    asyncio.run(ledger.flush(records, "order-tinker-x"))
+    assert len(records.verdicts) == 2 and all(store_id(sid) == sid for sid in records.verdicts)
+
+
+def test_a_retired_order_settles_its_late_periods_at_the_cap_it_ran_under():
+    from dataclasses import replace
+
+    task = tinker_task(build_tinker_task_entry(task_id="order-tinker-t", job_id="order-tinker-t", model_id="Q",
+                                               model_revision="m", cap=0.0,
+                                               overrides=cp.price_params(1.0, 1.0, 0) | {cp.TAIL_CAP_PARAM: 0.14}))
+    assert settle_cap(task) == 0.0, "running: the cap of now"
+    assert settle_cap(replace(task, active=False)) == pytest.approx(0.14), "retired (cap 0): its tail cap"
+    assert settle_cap(replace(task, active=False, params={})) == 0.0
+
+
+def test_market_errors_survive_bittensor_muting_every_logger(caplog):
+    import logging
+
+    logger = logging.getLogger("reliquary.tinker_market.probe")
+    logger.setLevel(logging.CRITICAL)                       # what bittensor's enable_default does on load
+    unmute_logs()
+    with caplog.at_level(logging.INFO):
+        logger.error("upkeep failed")
+    assert "upkeep failed" in caplog.text
