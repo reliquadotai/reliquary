@@ -254,14 +254,14 @@ def score_sequences(
 
     A single-turn draw row with positions past ``draw_audit.RECHECK_GAP`` is then prefilled again under each of the
     model's other honest computations (``variants``: ``(name, context factory)``, ``modeling.numerics_variants``
-    by default) and those positions count at their smallest miss (``draw_audit.excuse_fragile``). Only such rows
-    pay for it: an ill-conditioned checkpoint flips near-certain picks at rare positions differently on every route,
-    the miner's vLLM included.
+    by default, only when ``draw_audit.DRAW_RECHECK_ENV`` is set) and those positions count at their smallest miss
+    (``draw_audit.excuse_fragile``). Only such rows pay for it: an ill-conditioned checkpoint flips near-certain
+    picks at rare positions differently on every route, the miner's vLLM included.
     """
     import time
 
     from reliquary.corpus.draw_audit import (
-        RECHECK_MAX_POSITIONS, DrawSpec, excuse_fragile, position_misses, row_diagnostics,
+        RECHECK_MAX_POSITIONS, DrawSpec, draw_recheck_enabled, excuse_fragile, position_misses, row_diagnostics,
     )
 
     def spans_of(k):
@@ -348,11 +348,14 @@ def score_sequences(
             observe(k, rows)
         verify_seconds += time.perf_counter() - mark
         del rows
-    if flagged:
-        if variants is None:
-            from reliquary.shared.modeling import numerics_variants
+    if flagged and variants is None:
+        if draw_recheck_enabled():
+            from reliquary.shared import modeling
 
-            variants = numerics_variants(model)
+            variants = modeling.numerics_variants(model)
+        else:
+            variants = []
+    if flagged and variants:
         mark = time.perf_counter()
         for k, far in flagged.items():
             scores[k] = _recheck_fragile(model, sequences[k], draws[k], scores[k], far, variants,
