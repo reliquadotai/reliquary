@@ -174,12 +174,17 @@ def market(key: str) -> Market:
 
 
 def market_key(job) -> str | None:
-    """A job's market: its model, and whether its work is agentic (episodes) or single turns. None without a
-    model (the job then prices from its own deliveries alone)."""
+    """A job's market: its model, whether its work is agentic (episodes) or single turns, and its compute dtype when
+    not bfloat16 (a standing offer made for bfloat16 work never counts on a float16 order). None without a model
+    (the job then prices from its own deliveries alone)."""
+    from reliquary.corpus.job import DEFAULT_DTYPE, job_dtype
+
     repo = getattr(job, "checkpoint_repo", None)
     if not repo:
         return None
-    return f"{repo}|{'episode' if getattr(job, 'episode', None) is not None else 'turn'}"
+    dtype = job_dtype(job)
+    return (f"{repo}|{'episode' if getattr(job, 'episode', None) is not None else 'turn'}"
+            + ("" if dtype == DEFAULT_DTYPE else f"|{dtype}"))
 
 
 @dataclass(frozen=True, slots=True)

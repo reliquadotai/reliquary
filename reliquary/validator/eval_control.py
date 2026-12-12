@@ -41,7 +41,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from reliquary.corpus.eval_draw import has_draw
-from reliquary.corpus.job import is_signed_sandbox
+from reliquary.corpus.job import DEFAULT_DTYPE, is_signed_sandbox, job_dtype
 from reliquary.eval.qualify_protocol import EvalClaimRequest, QualifyResult
 from reliquary.protocol.toploc import ChunkResult
 from reliquary.validator.corpus_audit_protocol import (
@@ -473,11 +473,12 @@ _PROBE_LEASE_ID = "0" * 32
 
 
 def _lease_body(protocol: str, model: ModelKey, proof, lease_id: str, expires_at: float,
-                items: Sequence[dict]) -> dict:
-    """The lease an executor receives (``AuditLease`` on its side)."""
+                items: Sequence[dict], dtype: str = DEFAULT_DTYPE) -> dict:
+    """The lease an executor receives (``AuditLease`` on its side); its dtype only when not bfloat16, so a
+    bfloat16 lease is the one an older executor parses."""
     return {"protocol": protocol, "lease_id": lease_id, "model_id": model[0], "model_revision": model[1],
             "chunk_tokens": proof.chunk_tokens, "topk": proof.topk, "expires_at": expires_at,
-            "items": [_wire_item(i) for i in items]}
+            "items": [_wire_item(i) for i in items], **({"dtype": dtype} if dtype != DEFAULT_DTYPE else {})}
 
 
 def _unreadable_items(model: ModelKey, proof, items: Sequence[dict]) -> dict[int, str]:
@@ -530,6 +531,8 @@ class _Batch:
     benches: collections.Counter = field(default_factory=collections.Counter)
     # Parked on its losses: a measured answer to one of its leases, late or not, says a card can answer it.
     parked: bool = False
+    # Its job's compute dtype: leased only to an executor holding the model in it.
+    dtype: str = DEFAULT_DTYPE
 
 
 @dataclass
@@ -603,6 +606,9 @@ class PairedAuditDispatcher:
         self._detail: dict[str, dict] = {}
         # The audit protocols each executor last claimed with: a v3 (draw) batch waits for v3 executors only.
         self._protocols: dict[str, tuple[str, ...]] = {}
+        # The dtypes each executor last claimed holding (none named: bfloat16); per model, each served job's dtype.
+        self._dtypes: dict[str, tuple[str, ...]] = {}
+        self._job_dtypes: dict[ModelKey, dict[str, str]] = collections.defaultdict(dict)
         self._written: dict[str, tuple[float, dict]] = {}
         # job id -> why it needs attention (parked batches), for the status.
         self.attention: dict[str, list[str]] = collections.defaultdict(list)
@@ -622,8 +628,24 @@ class PairedAuditDispatcher:
 
     # -- the auditors' side ------------------------------------------------
 
-    def view(self, model_id: str, model_revision: str, proof, job_id: str = "", judge=None) -> "PoolView":
-        return PoolView(self, (model_id, model_revision), proof, job_id, judge)
+    def view(self, model_id: str, model_revision: str, proof, job_id: str = "", judge=None,
+             dtype: str = DEFAULT_DTYPE) -> "PoolView":
+        self.note_dtype((model_id, model_revision), job_id, dtype)
+        return PoolView(self, (model_id, model_revision), proof, job_id, judge, dtype)
+
+    def note_dtype(self, model: ModelKey, job_id: str, dtype: str) -> None:
+        """``job_id`` is served on ``model`` in ``dtype``: its executors are told to hold it (``dtype_demand``)."""
+        if job_id:
+            self._job_dtypes[model][str(job_id)] = dtype
+
+    def dtype_demand(self, model: ModelKey) -> dict[str, int]:
+        """Per dtype ``model``'s jobs are served in, its batches waiting: what an executor of the model loads
+        (its heartbeat answer's ``dtypes``)."""
+        demand = {dtype: 0 for dtype in self._job_dtypes.get(model, {}).values()}
+        for batch in self._queues.get(model, ()):
+            if not batch.future.done() and len(batch.scores) + len(batch.leased) < batch.needed:
+                demand[batch.dtype] = demand.get(batch.dtype, 0) + 1
+        return demand
 
     def subscribe(self, listener: Callable[[str], Awaitable[Any]]) -> None:
         self._listeners.append(listener)
@@ -640,6 +662,8 @@ class PairedAuditDispatcher:
 
     def forget_job(self, job_id: str) -> None:
         """A job unwired: its waiting batches and flags go with it."""
+        for served in self._job_dtypes.values():
+            served.pop(str(job_id), None)
         for queue in self._queues.values():
             for batch in list(queue):
                 if batch.job_id == job_id:
@@ -651,7 +675,7 @@ class PairedAuditDispatcher:
         self.reuse_only_jobs.discard(job_id)
 
     async def score(self, model: ModelKey, proof, items: Sequence[dict], job_id: str = "", judge=None,
-                    batches: list | None = None):
+                    batches: list | None = None, dtype: str = DEFAULT_DTYPE):
         """``(status, chunks, scored_by[, diagnostics])`` per item; ``scored_by`` is the
         tuple of executors whose agreement decided it. Drawn items (``draw``) go in v3
         batches, a trajectory alone, decided by ``judge`` (the job's ``DrawJudge``).
@@ -693,7 +717,7 @@ class PairedAuditDispatcher:
                                items=[items[k] for k in indexes], future=loop.create_future(),
                                job_id=job_id, protocol=protocol, judge=judge,
                                needed=self._scorers,
-                               reuse_auditors_only=job_id in self.reuse_only_jobs)
+                               reuse_auditors_only=job_id in self.reuse_only_jobs, dtype=dtype)
                 units.append((indexes, batch))
                 self._queues[model].append(batch)
                 if batches is not None:
@@ -782,12 +806,13 @@ class PairedAuditDispatcher:
         # A distinct provider AND a distinct host from everyone already on it.
         return all(place[0] != p and place[1] != h for p, h in involved)
 
-    def claim(self, document: dict, protocols=(AUDIT_PROTOCOL,)) -> dict | None:
-        """An audit lease for this executor's model in one of ``protocols``, or None.
-        Raises ``LeaseRefused(409)`` for an executor whose placement is unknown."""
+    def claim(self, document: dict, protocols=(AUDIT_PROTOCOL,), dtypes=None) -> dict | None:
+        """An audit lease for this executor's model in one of ``protocols`` and one of the ``dtypes`` it holds
+        (None: bfloat16), or None. Raises ``LeaseRefused(409)`` for an executor whose placement is unknown."""
         executor_id = document["executor_id"]
         self.heartbeat(executor_id, document)
         self._protocols[executor_id] = tuple(protocols)
+        self._dtypes[executor_id] = tuple(dtypes or (DEFAULT_DTYPE,))
         place = _placement(document)
         if place is None:
             raise LeaseRefused(409, "executor_provider_unknown")
@@ -801,7 +826,8 @@ class PairedAuditDispatcher:
             if batch.future.done():
                 queue.remove(batch)
                 continue
-            if batch.protocol not in protocols or not self._eligible(batch, executor_id, place):
+            if (batch.protocol not in protocols or batch.dtype not in self._dtypes[executor_id]
+                    or not self._eligible(batch, executor_id, place)):
                 continue
             if batch.reuse_auditors_only and (held or
                     self.reusable_auditor(batch.model, batch.protocol) != executor_id):
@@ -818,7 +844,7 @@ class PairedAuditDispatcher:
             batch.places[executor_id] = place
             self.stats["leased"] += 1
             return _lease_body(batch.protocol, batch.model, batch.proof, lease.lease_id, lease.expires_at,
-                               batch.items)
+                               batch.items, batch.dtype)
         return None
 
     def lease_time(self, model: ModelKey, tokens: int, executor_id: str | None = None) -> float:
@@ -1268,6 +1294,11 @@ class PairedAuditDispatcher:
                 "live_greedy_executors": sum(1 for d in live if AUDIT_PROTOCOL_V4 in self._protocols.get(
                     d["executor_id"], ())),
                 "waiting_greedy_batches": sum(1 for b in waiting if b.protocol == AUDIT_PROTOCOL_V4),
+                # Per dtype: its batches waiting, and the live executors holding it.
+                "dtypes": {dtype: {"waiting_batches": sum(1 for b in waiting if b.dtype == dtype),
+                                   "live_executors": sum(1 for d in live if dtype in self._dtypes.get(
+                                       d["executor_id"], (DEFAULT_DTYPE,)))}
+                           for dtype in sorted({b.dtype for b in waiting} | {DEFAULT_DTYPE})},
                 "awaiting_third_scorer": sum(1 for b in waiting if b.needed > max(2, self._scorers))}
         jobs = {job_id: {"needs_attention": True, "parked_batches": self.parked[job_id],
                          "reasons": list(reasons)}
@@ -1415,10 +1446,11 @@ class PoolView:
     in the shape ``CorpusAuditor`` uses a remote dispatcher."""
 
     def __init__(self, dispatcher: PairedAuditDispatcher, model: ModelKey, proof,
-                 job_id: str = "", judge=None) -> None:
+                 job_id: str = "", judge=None, dtype: str = DEFAULT_DTYPE) -> None:
         self._dispatcher, self._model, self._proof = dispatcher, model, proof
         self._job_id = job_id
         self._judge = judge
+        self._dtype = dtype
         self._listeners: list = []
         self._unpark_listeners: list = []
 
@@ -1452,7 +1484,8 @@ class PoolView:
         self._dispatcher.forget_job(self._job_id)
 
     async def score(self, items: Sequence[dict]):
-        return await self._dispatcher.score(self._model, self._proof, items, self._job_id, self._judge)
+        return await self._dispatcher.score(self._model, self._proof, items, self._job_id, self._judge,
+                                            **({"dtype": self._dtype} if self._dtype != DEFAULT_DTYPE else {}))
 
 
 class _VocabularyOnly:
@@ -2227,7 +2260,8 @@ def build_eval_executor_router(*, dispatcher: PairedAuditDispatcher,
                 return lease
         if body.kind in ("audit", "any"):
             try:
-                lease = dispatcher.claim(document, tuple(body.protocols))
+                lease = dispatcher.claim(document, tuple(body.protocols),
+                                         *([body.dtypes] if body.dtypes else []))
             except LeaseRefused as exc:
                 raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
             if lease is not None:
@@ -2238,8 +2272,10 @@ def build_eval_executor_router(*, dispatcher: PairedAuditDispatcher,
     async def heartbeat(body: HeartbeatRequest, request: Request) -> dict:
         document = authenticated(request, body.executor_id)
         dispatcher.heartbeat(document["executor_id"], document, body.detail or {})
+        # ``dtypes``: what the executor's model is served in, and its batches waiting per dtype.
         return {"executor_id": document["executor_id"], "model_id": document["model_id"],
-                "model_revision": document["model_revision"]}
+                "model_revision": document["model_revision"],
+                "dtypes": dispatcher.dtype_demand((document["model_id"], document["model_revision"]))}
 
     @router.post(f"{EVAL_AUDIT_PREFIX}/{{lease_id}}/result")
     async def result(lease_id: str, request: Request) -> dict:
@@ -2487,6 +2523,8 @@ def pinned_order_refusal(entry, job, declared: dict) -> str | None:
     keys = ("sampling", "max_new_tokens", "thinking", "episode", "samples", "seed", "n", "min_new_tokens",
             "max_prompt_tokens", "judge", "audit_q")
     wanted = {k: declared.get(k) for k in keys}
+    # A record without a dtype is a bfloat16 order.
+    wanted["dtype"] = declared.get("dtype") or DEFAULT_DTYPE
     try:
         wanted["judge"] = draw_judge_from(declared.get("judge") or {}).to_contract()
     except ValueError:
@@ -2498,7 +2536,7 @@ def pinned_order_refusal(entry, job, declared: dict) -> str | None:
              "samples": job.slots_per_prompt, "seed": job.seed, "n": job.sampling.n,
              "min_new_tokens": job.sampling.min_new_tokens,
              "max_prompt_tokens": getattr(job, "max_prompt_tokens", None), "judge": job.judge.to_contract(),
-             "audit_q": params.get("audit_q")}
+             "audit_q": params.get("audit_q"), "dtype": job_dtype(job)}
     source = declared.get("source") or {}
     if is_eval_source(job.prompt_source):
         parsed = parse_eval_source(job.prompt_source)
@@ -3066,6 +3104,8 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
             await wire_episode(w)
         w.audit_params, w.miner_states = params, miner_states
         judged_apart = order_judge is not None and job.episode is None
+        # Its executors hold the model in its dtype (judged apart, its batches come through the order judge).
+        dispatcher.note_dtype((job.checkpoint_repo, job.checkpoint_revision), job.job_id, job_dtype(job))
         grader = getattr(w, "grader", None)
         if judged_apart:
             # Its auditor, settler and book run in the judge process.
@@ -3079,7 +3119,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                 w, records=records, job_store=store, params=params, miner_states=miner_states, beacon=beacon,
                 round_at=round_at, settle_archives=settle_archives, operator_of=operator_of,
                 remote=dispatcher.view(job.checkpoint_repo, job.checkpoint_revision, proof,
-                                       job.job_id, job.judge if has_draw(job) else None))
+                                       job.job_id, job.judge if has_draw(job) else None, dtype=job_dtype(job)))
 
             def on_accepted(submission_id: str) -> None:
                 w.stats.accepted()

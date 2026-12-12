@@ -1348,6 +1348,7 @@ def build_job_manifest(
     min_p=0.0,
     max_prompt_tokens=None,
     judge=None,
+    dtype=None,
 ):
     """The manifest as the job store will hold it, refused unless every
     submission it will ever be paid for could be admitted.
@@ -1416,6 +1417,9 @@ def build_job_manifest(
         manifest["submit"] = submit
     if episode is not None:
         manifest["episode"] = episode
+    if dtype is not None and dtype != "bfloat16":
+        # The compute dtype; bfloat16 (the default) is never written, so the manifest hashes as before.
+        manifest["dtype"] = dtype
     if judge is not None:
         from reliquary.corpus.job import judge_field
 
@@ -1490,7 +1494,7 @@ def prepare_corpus_job(
     min_new_tokens=2, temperature=1.0, top_p=1.0, top_k=0, n=1, grader_id=None,
     threshold=None, prompt_order="free", deadline_round=None, overrides=None,
     verification=None, seed=None, contract_environment=None, toploc_thresholds=None,
-    submit=None, episode=None, draw=None, judge=None, min_p=0.0, max_prompt_tokens=None,
+    submit=None, episode=None, draw=None, judge=None, min_p=0.0, max_prompt_tokens=None, dtype=None,
 ):
     """The manifest and the registry entry `jobs create` writes, built and
     checked without writing either (the admin service declares jobs with it).
@@ -1555,6 +1559,7 @@ def prepare_corpus_job(
         episode=episode,
         draw=draw,
         judge=judge,
+        dtype=dtype,
     )
     entry = build_corpus_task_entry(
         task_id=task_id or job_id,
@@ -3821,7 +3826,7 @@ def corpus_mine(
             job=job, hotkey=wallet.hotkey.ss58_address, client=client,
             generator=VllmGenerator(directory, job.sampling, proof, job.eos_token_id,
                                     gpu_memory_utilization=gpu_memory_utilization,
-                                    max_prompt_tokens=job.max_prompt_tokens),
+                                    max_prompt_tokens=job.max_prompt_tokens, dtype=job.dtype),
             tokenizer=tokenizer, render=lambda i: renderer.initial_text(prompts.task_for(i)),
             sign=lambda body: sign_corpus_submission(wallet, body),
             # Full prompts are skipped, not generated for; an older validator

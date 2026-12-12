@@ -92,6 +92,21 @@ def default_order_audit_q(env=None) -> float:
     return value
 
 
+# The compute dtype stamped on a forced-draw order that names none (``corpus.job.DTYPES``): bfloat16 until ops flips
+# it at the float16 cutover.
+ORDER_DEFAULT_DTYPE_ENV = "RELIQUARY_ORDER_DEFAULT_DTYPE"
+
+
+def default_order_dtype(env=None) -> str:
+    """The dtype of a new forced-draw order that names none; ValueError on an unknown one."""
+    from reliquary.corpus.job import DEFAULT_DTYPE, DTYPES
+
+    raw = (os.environ if env is None else env).get(ORDER_DEFAULT_DTYPE_ENV) or DEFAULT_DTYPE
+    if raw not in DTYPES:
+        raise ValueError(f"{ORDER_DEFAULT_DTYPE_ENV}={raw!r} is not one of {list(DTYPES)}")
+    return raw
+
+
 # Renderer of a catalog source's rows: the model's own chat template.
 THINKING_RENDERERS = {False: "chat-template-v1", True: "chat-template-thinking-v1"}
 # An order's token ceiling is given in USD and converted at job creation with
@@ -204,6 +219,9 @@ class CreateJob(BaseModel):
     judge: dict[str, float | int] | None = Field(default=None, max_length=8)
     # A long-context order: its longest prompt in tokens (miners size their engine to it).
     max_prompt_tokens: int | None = Field(default=None, gt=0, le=MAX_DRAWN_SEQUENCE_TOKENS)
+    # The compute dtype of its miners and audit; absent, a forced-draw order takes the admin's default
+    # (``default_order_dtype``), any other job bfloat16.
+    dtype: Literal["bfloat16", "float16"] | None = None
     # A forced-draw order without a qualification pins its model here (``orders.models``): the full revision.
     revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     # A reviewed contract can be pinned before the first durable write.
@@ -563,6 +581,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         raise ValueError(f"the admin pool must be in [0, 1], got {pool_max!r}")
     if not task_prefix:
         raise ValueError("the admin task prefix is empty: it would reach every task")
+    default_order_dtype()                 # a misspelt default refuses to start, not each order
     catalog = {name: spec if isinstance(spec, QualifiedModel) else QualifiedModel(**spec)
                for name, spec in models.items()}
     verifier = HmacVerifier(secret, clock=clock)
@@ -1179,6 +1198,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if record_order:
             from reliquary.corpus.job import draw_judge_from
 
+            dtype = await order_dtype(body, order=True)
             try:
                 judge = draw_judge_from(body.judge or {}).to_contract()
             except ValueError as exc:
@@ -1195,6 +1215,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     "thinking": None if episode is not None else body.thinking, "episode": episode,
                     "draw": body.draw, "judge": judge, "seed": seed,
                     "audit_q": 1.0 if evaluation else order_audit(body)["audit_q"],
+                    # Written only when not bfloat16: a record without it reads bfloat16.
+                    **({"dtype": dtype} if dtype not in (None, "bfloat16") else {}),
                     **({"reuse_auditors_only": True} if body.reuse_auditors_only else {}),
                     **audit_executors_of(body)})
             except ValueError as exc:
@@ -1266,9 +1288,34 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=422, detail="operator_generation_ids_must_match_uuid4")
         return True
 
+    def refuse_dtype_without_draw(body: CreateJob) -> None:
+        if body.dtype not in (None, "bfloat16") and body.draw is None:
+            raise HTTPException(status_code=422, detail=(
+                f"dtype {body.dtype} is for forced-draw orders: a proof's thresholds are bfloat16's"))
+
+    async def order_dtype(body: CreateJob, *, order: bool) -> str | None:
+        """The dtype the job's manifest names (None: bfloat16, never written). Explicit wins; a forced-draw order
+        naming none keeps its stored job's on a replay, else takes the admin's default."""
+        from reliquary.corpus.job import job_dtype
+
+        if body.dtype is not None:
+            refuse_dtype_without_draw(body)
+            return body.dtype
+        if not order or body.draw is None:
+            return None
+        try:
+            existing, _ = await job_store.read_job(body.job_id)
+        except Exception:                         # unreadable: the manifest compare below names it
+            existing = None
+        if existing is not None:
+            # A replay across the cutover keeps the dtype the order was declared with.
+            return job_dtype(existing)
+        return default_order_dtype()
+
     async def prepare_job(body: CreateJob, rail: Literal["collector"] | None):
         from reliquary.eval.prompt_source import eval_job_prefix, gen_job_prefix, is_tinker_job_id
 
+        refuse_dtype_without_draw(body)
         eval_prefix = eval_job_prefix(task_prefix)
         gen_prefix = gen_job_prefix(task_prefix)
         if is_tinker_job_id(body.job_id, task_prefix) or is_tinker_job_id(body.task_id or "", task_prefix):
@@ -1363,6 +1410,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                              audit_params={})
             if operator_generation:
                 arguments["submit"] = "scoped"
+        dtype = await order_dtype(body, order=evaluation or generation)
         # An episode order's renderer is its episode's.
         renderer_id = arguments.pop("renderer_id", THINKING_RENDERERS[body.thinking])
         try:
@@ -1373,6 +1421,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 slots_per_prompt=body.samples_per_prompt,
                 max_new_tokens=body.max_new_tokens, cap=cap, min_incentive_share=0.0,
                 **({"max_prompt_tokens": body.max_prompt_tokens} if body.max_prompt_tokens is not None else {}),
+                **({"dtype": dtype} if dtype is not None else {}),
                 **arguments,
             )
         except (RegistryError, ValueError) as exc:

@@ -215,9 +215,14 @@ class DispatchServer:
             if w is None:
                 raise RuntimeError(f"order {job_id} is not served here")
             job = w.job
+            from reliquary.corpus.job import DEFAULT_DTYPE, job_dtype
+
+            # A bfloat16 job's call as before; another dtype goes with its batches.
+            dtype = job_dtype(job)
             scored = await self._dispatcher.score(
                 (job.checkpoint_repo, job.checkpoint_revision), w.proof, items, job_id,
-                job.judge if has_draw(job) else None, batches=batches)
+                job.judge if has_draw(job) else None, batches=batches,
+                **({"dtype": dtype} if dtype != DEFAULT_DTYPE else {}))
             reply["scores"] = scores_to_wire(scored)
         except ItemsUnreadable as exc:
             reply.update(error="unreadable", reasons=[[k, why] for k, why in sorted(exc.reasons.items())])

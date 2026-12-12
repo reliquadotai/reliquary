@@ -58,7 +58,7 @@ async def run_generation_control(*, task_ids: list[str], checkpoint_dir: str,
             raise ValueError("an initial task has no matching scoped job manifest")
         refusal = hot_job_refusal(entry, job, process_profile=ACTIVE_PROTOCOL_PROFILE,
                                   process_contract=contract, fingerprint=fingerprint,
-                                  generation_only=True)
+                                  generation_only=True, process_dtype=info.get("dtype", "bfloat16"))
         if refusal is not None:
             raise ValueError("an initial generation task cannot use the shared pinned scorer: " + refusal[1])
 

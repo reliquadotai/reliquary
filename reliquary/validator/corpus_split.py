@@ -131,6 +131,8 @@ class SplitSpec:
     settle_every_seconds: float = 60.0
     model_id: str = ""
     model_revision: str = ""
+    # The served jobs' one compute dtype (``multi_job_refusal``): the GPU process loads the model in it.
+    dtype: str = "bfloat16"
     # "module:function" called first in every child (tests install fakes).
     child_init: str | None = None
     # Test knobs for every auditor (hold slack, rescan period); empty in prod.
@@ -238,7 +240,7 @@ async def _gpu(spec: SplitSpec) -> None:
     from reliquary.validator.corpus_gpu import run_gpu_process
 
     await run_gpu_process(directory=spec.directory, run_dir=spec.run_dir,
-                          model_id=spec.model_id, model_revision=spec.model_revision)
+                          model_id=spec.model_id, model_revision=spec.model_revision, dtype=spec.dtype)
 
 
 def child_main(role: str, index: int, spec: SplitSpec) -> None:
@@ -398,6 +400,7 @@ async def preflight(served) -> SimpleNamespace:
     from reliquary.eval.prompt_source import is_order_job_id
     from reliquary.infrastructure.corpus_job_store import BucketJobStore
     from reliquary.protocol.profiles import ACTIVE_PROTOCOL_PROFILE, toploc_proof
+    from reliquary.corpus.job import job_dtype
     from reliquary.validator.corpus_validator import multi_job_refusal, startup_refusal
 
     for entry, _ in served:
@@ -432,6 +435,7 @@ async def preflight(served) -> SimpleNamespace:
                            proof=toploc_proof(ACTIVE_PROTOCOL_PROFILE),
                            model_id=first.checkpoint_repo,
                            model_revision=first.checkpoint_revision,
+                           dtype=job_dtype(first),
                            jobs=[(str(e.task_id), str(j.job_id)) for e, j in manifests],
                            episode_jobs=[str(j.job_id) for _, j in manifests
                                          if getattr(j, "episode", None) is not None])
@@ -462,7 +466,8 @@ async def run_corpus_split(*, served, netuid: int, http_host: str, http_port: in
                      groups=groups, http_host=http_host, http_port=http_port, netuid=netuid,
                      registration_gate=registration_gate, hot=hot,
                      settle_every_seconds=settle_every_seconds,
-                     model_id=checked.model_id, model_revision=checked.model_revision)
+                     model_id=checked.model_id, model_revision=checked.model_revision,
+                     dtype=getattr(checked, "dtype", "bfloat16"))
     in_front = [j for _, j in checked.jobs if spec.group_of(j) is None]
     logger.info("corpus split: judge processes %s; judged in the front %s; run dir %s",
                 groups, in_front, run_dir)

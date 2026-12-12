@@ -30,7 +30,8 @@ logger = logging.getLogger(__name__)
 # Reasons after which the cursor on the validator is the truth, not ours.
 _RESYNC = frozenset({"prompt_full", "bad_cursor", "prompt_mismatch"})
 # Refusals no retry can change: generating on would only burn the card.
-_HALT = frozenset({"hotkey_not_registered", "miner_banned"})
+# ``dtype_mismatch``: this build computes in another dtype than the job's (an older miner on a float16 order).
+_HALT = frozenset({"hotkey_not_registered", "miner_banned", "dtype_mismatch"})
 # Skip refusals that only say the read was stale: read `next` again.
 _SKIP_REREAD = frozenset({"bad_cursor", "prompt_not_full"})
 # How many stale skips in a row before generating anyway; submit then settles it.
@@ -413,6 +414,12 @@ def mine_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
     """``_mine_steps``, ended cleanly (one log line, no retry) when the
     validator says the job is retired."""
     counts: Counter[str] = Counter()
+    refusal = engine_dtype_refusal(job, getattr(generator, "dtype", None))
+    if refusal is not None:
+        # Before any ask, lease or submission: nothing is ever signed in a dtype the engine does not compute in.
+        logger.error("%s", refusal)
+        counts["engine_dtype_mismatch"] += 1
+        raise CorpusMinerHalted(refusal, counts=dict(counts))
     try:
         if getattr(job.sampling, "draw", None) is not None:
             return _mine_draw_steps(job=job, hotkey=hotkey, client=client, generator=generator,
@@ -461,19 +468,42 @@ def pick_draw_slot(job, open_body, taken: dict[int, set[int]], closed: set[int],
     return rng.choice(candidates) if candidates else None
 
 
-def lease_body(job_id: str, hotkey: str, sign_lease) -> dict:
-    """A fresh signed lease request (``CorpusLeaseRequest``)."""
-    body = {"job_id": job_id, "miner_hotkey": hotkey, "issued_at": int(time.time()),
-            "nonce": secrets.token_hex(16)}
+def engine_dtype_refusal(job, engine_dtype: str | None) -> str | None:
+    """Why this process's engine cannot serve ``job``, or None. An engine computes in one dtype for its life (vLLM
+    frees nothing in-process), and a job is bid on, leased and signed only in its own dtype: a miner whose engine is
+    in another one must restart on the job. ``engine_dtype`` None: an engine that names none, bfloat16."""
+    from reliquary.corpus.job import DEFAULT_DTYPE, job_dtype
+
+    engine = engine_dtype or DEFAULT_DTYPE
+    if engine == job_dtype(job):
+        return None
+    return (f"job {getattr(job, 'job_id', '?')} computes in {job_dtype(job)}, this engine in {engine}: "
+            f"restart the miner on the job to serve it")
+
+
+def _with_dtype(body: dict, dtype: str | None) -> dict:
+    """The dtype this miner computes the job in (signed with the body); left out for bfloat16, so a bfloat16 job's
+    request is the one an older miner sends."""
+    from reliquary.corpus.job import DEFAULT_DTYPE
+
+    if dtype is not None and dtype != DEFAULT_DTYPE:
+        body["dtype"] = dtype
+    return body
+
+
+def lease_body(job_id: str, hotkey: str, sign_lease, dtype: str | None = None) -> dict:
+    """A fresh signed lease request (``CorpusLeaseRequest``) for a job computed in ``dtype``."""
+    body = _with_dtype({"job_id": job_id, "miner_hotkey": hotkey, "issued_at": int(time.time()),
+                        "nonce": secrets.token_hex(16)}, dtype)
     body["signature"] = sign_lease(body)
     return body
 
 
 def ask_body(job_id: str, hotkey: str, alpha_per_mtoken: float, sign_lease, capacity: int | None = None,
-             swap: bool = False) -> dict:
+             swap: bool = False, dtype: str | None = None) -> dict:
     """A fresh signed offer (``CorpusAskRequest``): ``alpha_per_mtoken`` in micro-alpha and the samples this hotkey
     holds at once (``capacity``, left out for 1), signed as a lease is. ``swap``: its next leases come in its
-    accepted submissions' answers."""
+    accepted submissions' answers. ``dtype``: what this miner computes the job in."""
     body = {"job_id": job_id, "miner_hotkey": hotkey,
             "micro_alpha_per_mtoken": max(1, round(float(alpha_per_mtoken) * 1e6)),
             "issued_at": int(time.time()), "nonce": secrets.token_hex(16)}
@@ -481,6 +511,7 @@ def ask_body(job_id: str, hotkey: str, alpha_per_mtoken: float, sign_lease, capa
         body["capacity"] = int(capacity)
     if swap:
         body["swap"] = True
+    _with_dtype(body, dtype)
     body["signature"] = sign_lease(body)
     return body
 
@@ -663,6 +694,7 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
     import random
 
     from reliquary.corpus.eval_draw import REASON_DRAW_SLOT_TAKEN, draw_context
+    from reliquary.corpus.job import job_dtype
     from reliquary.miner.forced_draw import TakenSlots
 
     retry_kwargs = dict(sleep=sleep, counts=counts, max_consecutive_failures=max_consecutive_failures)
@@ -682,13 +714,14 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
     def ask_call():
         try:
             return client.ask(ask_body(job.job_id, hotkey, ask_alpha_per_mtoken, sign_lease, ask_capacity,
-                                       swap=swapping[0]))
+                                       swap=swapping[0], dtype=job_dtype(job)))
         except CorpusPermanentFailure as exc:
             if not (swapping[0] and exc.status == 422):
                 raise
             swapping[0] = False
             logger.info("the validator predates swapped leases: leasing by request")
-            return client.ask(ask_body(job.job_id, hotkey, ask_alpha_per_mtoken, sign_lease, ask_capacity))
+            return client.ask(ask_body(job.job_id, hotkey, ask_alpha_per_mtoken, sign_lease, ask_capacity,
+                                       dtype=job_dtype(job)))
 
     def post_ask(force: bool = False) -> None:
         from reliquary.corpus.token_auction import ASK_REPOST_SECONDS
@@ -749,7 +782,8 @@ def _mine_draw_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
             choice, lease_id = (int(given["prompt_index"]), int(given["slot"])), str(given["lease_id"])
             counts["lease_swapped"] += 1
         elif leasing:
-            answer = _retry(lambda: client.lease(lease_body(job.job_id, hotkey, sign_lease)), **retry_kwargs)
+            answer = _retry(lambda: client.lease(lease_body(job.job_id, hotkey, sign_lease, job_dtype(job))),
+                            **retry_kwargs)
             reason = None if answer is None else str(answer.get("reason"))
             if answer is not None and answer.get("leased"):
                 choice, lease_id = (int(answer["prompt_index"]), int(answer["slot"])), str(answer["lease_id"])
@@ -1088,7 +1122,8 @@ class VllmGenerator:
     """
 
     def __init__(self, checkpoint_dir: str, sampling, proof, eos_token_id: int,
-                 gpu_memory_utilization: float | None = None, max_prompt_tokens: int | None = None) -> None:
+                 gpu_memory_utilization: float | None = None, max_prompt_tokens: int | None = None,
+                 dtype: str = "bfloat16") -> None:
         import os
 
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -1127,7 +1162,9 @@ class VllmGenerator:
             require_runner_forced_draw()
             extra.update(logits_processors=[RunnerForcedSeedVLLMProcessor],
                          hf_overrides=dict(FP32_HEAD_OVERRIDES))
-        self._llm = LLM(model=checkpoint_dir, dtype="bfloat16", enable_prefix_caching=False,
+        # The job's compute dtype (``JobSpec.dtype``): its audit scores in the same one.
+        self.dtype = dtype
+        self._llm = LLM(model=checkpoint_dir, dtype=dtype, enable_prefix_caching=False,
                         seed=seed, **memory, **extra)
         self._params = SamplingParams(
             n=1, temperature=sampling.temperature, top_p=sampling.top_p,

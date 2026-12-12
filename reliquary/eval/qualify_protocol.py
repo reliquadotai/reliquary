@@ -33,6 +33,8 @@ class EvalClaimRequest(_Strict):
     protocols: list[Literal["reliquary.corpus-audit/v1", "reliquary.corpus-audit/v2",
                             "reliquary.corpus-audit/v3", "reliquary.corpus-audit/v4"]] = Field(
         default_factory=lambda: ["reliquary.corpus-audit/v1"], min_length=1, max_length=4)
+    # The dtypes whose weights the executor holds now; absent (an older executor, or bfloat16 alone): bfloat16.
+    dtypes: list[Literal["bfloat16", "float16"]] | None = Field(default=None, min_length=1, max_length=2)
 
 
 class QualifyPrompt(_Strict):

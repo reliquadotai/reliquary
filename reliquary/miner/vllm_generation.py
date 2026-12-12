@@ -406,10 +406,13 @@ class VLLMRolloutGenerator:
         max_num_seqs: int = 256, enforce_eager: bool = False,
         engine: Any | None = None, sampling_params_class: Any | None = None,
         lm_head_fp32: bool | None = None, quantization: str | None = None,
-        max_loras: int = 0, max_lora_rank: int = 32,
+        max_loras: int = 0, max_lora_rank: int = 32, dtype: str = "bfloat16",
     ) -> None:
         self.model_path = model_path
         self.revision = revision
+        # The compute dtype of the jobs it serves (``JobSpec.dtype``), for its life: an in-process vLLM engine is
+        # never freed (H100, 2026-12-12: the next one refused to start), so another dtype is another process.
+        self.dtype = dtype
         self._settings = {
             "max_model_len": max_model_len,
             "gpu_memory_utilization": gpu_memory_utilization,
@@ -446,19 +449,19 @@ class VLLMRolloutGenerator:
 
         before = set(child_pids())
         engine = LLM(
-            model=model_path, revision=revision, dtype="bfloat16",
+            model=model_path, revision=revision, dtype=self.dtype,
             logits_processors=[RunnerForcedSeedVLLMProcessor], **self._settings,
         )
         # The spawned engine core holds the GPU: it must not outlive a miner killed with SIGKILL.
         reap_engine_children_on_exit(before)
         logger.info(
-            "vLLM generation backend ready (%s%s)", model_path,
-            f"@{revision}" if revision else "",
+            "vLLM generation backend ready (%s%s, %s)", model_path,
+            f"@{revision}" if revision else "", self.dtype,
         )
         return engine
 
     def reload(self, model_path: str, revision: str | None = None) -> None:
-        """Point the generator at new weights.
+        """Point the generator at new weights, in the dtype it was built in.
 
         vLLM holds its weights for the engine's life, so this rebuilds it. That
         costs a model load per checkpoint, which is why the miner pulls a

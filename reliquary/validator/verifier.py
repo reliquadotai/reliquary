@@ -568,17 +568,27 @@ def _mm_has_out_dtype() -> bool:
     return _MM_OUT_DTYPE
 
 
+# Half dtypes whose values TF32 (11-bit significand) holds exactly: bf16 (8 bits) and fp16 (11 bits). Their fp32
+# head runs on TF32 tensor cores with the same products as an fp32 SGEMM (only the summation order differs).
+_TF32_EXACT = (torch.bfloat16, torch.float16)
+
+
+def _tf32_exact_cuda(rows, weight) -> bool:
+    """Both operands on CUDA in one half dtype TF32 holds exactly (``_TF32_EXACT``)."""
+    return bool(rows.is_cuda and rows.dtype == weight.dtype and weight.dtype in _TF32_EXACT)
+
+
 def fp32_head_weight(weight: torch.Tensor) -> torch.Tensor | None:
     """The fp32 operand ``fp32_head_matmul`` would cast ``weight`` to on every call, cast once, for a caller that
     projects many row chunks through the same weight (the forced draw of a micro-batch: 4 GB re-cast per 512-row
     chunk on the 9B costs as much as the TF32 product). None when the call needs no cast (``out_dtype``, or not a
-    bf16 CUDA weight) or ``RELIQUARY_FP32_HEAD_WEIGHT_CACHE=0``."""
+    bf16 or fp16 CUDA weight) or ``RELIQUARY_FP32_HEAD_WEIGHT_CACHE=0``."""
     import os
 
     if os.environ.get("RELIQUARY_FP32_HEAD_WEIGHT_CACHE", "1") == "0":
         return None
     weight = weight.detach()
-    if not (weight.is_cuda and weight.dtype == torch.bfloat16) or _mm_has_out_dtype():
+    if not _tf32_exact_cuda(weight, weight) or _mm_has_out_dtype():
         return None
     return weight.float()
 
@@ -592,20 +602,22 @@ def fp32_head_matmul(rows: torch.Tensor, weight: torch.Tensor, *,
     the operands upcast to fp32 with TF32 on. A bf16 value (8-bit significand) is exact in TF32 (11-bit), so TF32
     rounds nothing and the products and fp32 accumulation are those of ``out_dtype``; only the summation order may
     differ. With TF32 off this fallback ran the head 10x slower: ~65 % of every training step on
-    teutonic-rl-async-v1 (2026-10-23). Any other operands: an fp32 matmul with TF32 off. ``weight_fp32``:
+    teutonic-rl-async-v1 (2026-10-23). fp16 operands take the same path (an 11-bit significand, exact in TF32).
+    Any other operands: an fp32 matmul with TF32 off. ``weight_fp32``:
     ``fp32_head_weight(weight)``, the same upcast done once by the caller (the products are unchanged).
     bf16 x bf16 products are exact in fp32: only the summation order differs (~4e-4 at most on the 9B)."""
     weight = weight.detach()
-    bf16_cuda = rows.is_cuda and rows.dtype == weight.dtype == torch.bfloat16
-    if bf16_cuda and _mm_has_out_dtype():
+    # fp16 as bf16: its values are exact in TF32 too (an fp16 order's audit ran 2.1x slower on the fp32 SGEMM).
+    half_cuda = _tf32_exact_cuda(rows, weight)
+    if half_cuda and _mm_has_out_dtype():
         with torch.autocast(device_type="cuda", enabled=False):
             return torch.mm(rows, weight.T, out_dtype=torch.float32)
-    # no out_dtype in this torch (or not bf16 CUDA): the same products through TF32 below
+    # no out_dtype in this torch (or not half CUDA): the same products through TF32 below
     previous = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = bf16_cuda
+    torch.backends.cuda.matmul.allow_tf32 = half_cuda
     try:
         with torch.autocast(device_type=rows.device.type, enabled=False):
-            rhs = weight_fp32 if weight_fp32 is not None and bf16_cuda else weight.float()
+            rhs = weight_fp32 if weight_fp32 is not None and half_cuda else weight.float()
             return rows.float() @ rhs.T
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous

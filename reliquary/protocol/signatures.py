@@ -830,6 +830,10 @@ CORPUS_ASK_CAPACITY_DOMAIN = b"reliquary/corpus-ask/v2"
 CORPUS_LEASE_COUNT_DOMAIN = b"reliquary/corpus-lease/v2"
 # An offer that takes its next leases in its submissions' answers (``swap``).
 CORPUS_ASK_SWAP_DOMAIN = b"reliquary/corpus-ask/v3"
+# A lease request or an offer naming the dtype its miner computes in: every field of the older domains, the dtype
+# last. Absent, the request binds as it always did.
+CORPUS_LEASE_DTYPE_DOMAIN = b"reliquary/corpus-lease/v3"
+CORPUS_ASK_DTYPE_DOMAIN = b"reliquary/corpus-ask/v4"
 
 # A job priced by contract (``corpus.order_contracts``): a standing offer per market, and an exit from a contract.
 CORPUS_STANDING_ASK_DOMAIN = b"reliquary/corpus-standing-ask/v1"
@@ -862,10 +866,16 @@ def build_corpus_lease_binding(request) -> bytes:
     body = _corpus_fields(request)
     if "market" in body:
         return build_corpus_standing_ask_binding(request)
+    dtype = body.get("dtype")
     if "micro_alpha_per_mtoken" in body:
         parts = [str(body["job_id"]).encode(), str(body["miner_hotkey"]).encode(),
                  int(body["issued_at"]).to_bytes(8, "big", signed=False), str(body["nonce"]).encode(),
                  int(body["micro_alpha_per_mtoken"]).to_bytes(8, "big", signed=False)]
+        if dtype is not None:
+            # Capacity 0 = absent (a capacity is at least 1), then swap, then the dtype.
+            return _bound(CORPUS_ASK_DTYPE_DOMAIN, [
+                *parts, int(body.get("capacity") or 0).to_bytes(8, "big", signed=False),
+                b"\x01" if body.get("swap") else b"\x00", str(dtype).encode()])
         if body.get("swap"):
             return _bound(CORPUS_ASK_SWAP_DOMAIN, [*parts, int(body.get("capacity") or 1).to_bytes(8, "big",
                                                                                                signed=False)])
@@ -877,6 +887,10 @@ def build_corpus_lease_binding(request) -> bytes:
                                                    str(body["lease_id"]).encode()])
     parts = [str(body["job_id"]).encode(), str(body["miner_hotkey"]).encode(),
              int(body["issued_at"]).to_bytes(8, "big", signed=False), str(body["nonce"]).encode()]
+    if dtype is not None:
+        # Count 0 = absent (a count is at least 1), then the dtype.
+        return _bound(CORPUS_LEASE_DTYPE_DOMAIN, [
+            *parts, int(body.get("count") or 0).to_bytes(8, "big", signed=False), str(dtype).encode()])
     if body.get("count") is None:
         return _bound(CORPUS_LEASE_DOMAIN, parts)
     return _bound(CORPUS_LEASE_COUNT_DOMAIN, [*parts, int(body["count"]).to_bytes(8, "big", signed=False)])

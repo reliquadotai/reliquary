@@ -375,13 +375,14 @@ async def read_info(run_dir: str | Path, *, poll_seconds: float = 1.0,
         await asyncio.sleep(poll_seconds)
 
 
-def _load_model(directory: str):
+def _load_model(directory: str, dtype: str = "bfloat16"):
     import torch
 
     from reliquary.constants import ATTN_IMPLEMENTATION
     from reliquary.shared.modeling import load_text_only_model
 
-    return load_text_only_model(str(directory), torch_dtype=torch.bfloat16,
+    # The served jobs' compute dtype (``JobSpec.dtype``): their rows are scored in it.
+    return load_text_only_model(str(directory), torch_dtype=getattr(torch, dtype),
                                 attn_implementation=ATTN_IMPLEMENTATION).to("cuda").eval()
 
 
@@ -419,16 +420,18 @@ async def serve_unix(app, path: str | Path, *, services=()) -> None:
 
 
 async def run_gpu_process(*, directory: str, run_dir: str, model_id: str = "",
-                          model_revision: str = "", batch_tokens: int | None = None) -> None:
+                          model_revision: str = "", batch_tokens: int | None = None,
+                          dtype: str = "bfloat16") -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     from reliquary.validator import corpus_audit
 
     batch = batch_tokens if batch_tokens is not None else _batch_tokens()
-    logger.info("corpus gpu: loading %s", directory)
-    model = await asyncio.to_thread(_load_model, directory)
+    logger.info("corpus gpu: loading %s in %s", directory, dtype)
+    model = await asyncio.to_thread(_load_model, directory, *(() if dtype == "bfloat16" else (dtype,)))
     info = {"vocab_size": int(model.get_input_embeddings().num_embeddings),
-            "model_id": model_id, "model_revision": model_revision, "pid": os.getpid()}
+            "model_id": model_id, "model_revision": model_revision, "pid": os.getpid(),
+            **({"dtype": dtype} if dtype != "bfloat16" else {})}
 
     def score(rows, chunk_tokens, topk):
         # Looked up per call, so a test can stand in for the forward.
