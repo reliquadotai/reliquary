@@ -20,6 +20,8 @@ TASKS_HEADER = "X-Tasks-Sha256"
 RL_TASKS_PATH = "/rl/customer-envs/tasks"
 EVAL_TASKS_PATH = "/customer-tasks"
 """Under an eval job's routes (``/corpus/jobs/{job_id}``): its customer version's frozen tasks."""
+EPISODE_PROMPTS_PATH = "/episode-prompts"
+"""Under an eval job's routes: a bridged env job's task prompts by source row, rendered by the order control."""
 EVAL_CONTROL_URL_ENV = "RELIQUARY_CUSTOMER_EVAL_CONTROL_URL"
 """The order control a miner reads its eval jobs' version tasks from (``corpus mine-agentic`` sets it)."""
 TOOLS = {"harbor": ("bash", "edit"), "verifiers": ("bash", "edit"), "openenv": ("step",)}
@@ -153,11 +155,47 @@ def job_tasks_reader(job_id: str, *, base_url: str | None = None, get=None):
     return read
 
 
+def job_prompts_reader(job_id: str, *, base_url: str | None = None, get=None):
+    """``read() -> {(split, index): (prompt, instance_id)}``: a bridged eval job's task prompts from the order control
+    serving it (``base_url``; default ``RELIQUARY_CUSTOMER_EVAL_CONTROL_URL``), so a miner needs no copy of the env
+    package; None without a control. FrozenTasksUnavailable when the control serves none."""
+    import os
+    from urllib.parse import quote
+
+    base_url = base_url if base_url is not None else os.environ.get(EVAL_CONTROL_URL_ENV, "")
+    if not base_url:
+        return None
+    url = f"{base_url.rstrip('/')}/corpus/jobs/{quote(str(job_id), safe='')}{EPISODE_PROMPTS_PATH}"
+    if get is None:
+        import httpx
+
+        def get(url, params):
+            return httpx.get(url, params=params, timeout=300.0)
+
+    def read() -> dict[tuple[str, int], tuple[str, str]]:
+        response = get(url, {})
+        if response.status_code != 200:
+            raise FrozenTasksUnavailable(f"{job_id}: the order control serves no task prompts ({response.status_code})")
+        body = response.content
+        served = response.headers.get(TASKS_HEADER)
+        if served is not None and served != hashlib.sha256(body).hexdigest():
+            raise FrozenTasksUnavailable(f"{job_id}: the task prompts are not the ones the control hashed")
+        out = {}
+        for line in body.splitlines():
+            if line.strip():
+                row = json.loads(line)
+                out[(str(row["split"]), int(row["index"]))] = (str(row["prompt"]), str(row["instance_id"]))
+        return out
+
+    return read
+
+
 def tasks_body_and_sha(env_id: str, read) -> tuple[bytes, str]:
     body = read_tasks(env_id, read)
     return body, hashlib.sha256(body).hexdigest()
 
 
-__all__ = ["EVAL_CONTROL_URL_ENV", "EVAL_TASKS_PATH", "HARNESS", "RL_TASKS_PATH", "TASKS_HEADER", "TOOLS",
-           "FrozenTaskSource", "FrozenTasksUnavailable", "customer_manifest_sha256", "job_tasks_reader", "read_tasks",
+__all__ = ["EPISODE_PROMPTS_PATH", "EVAL_CONTROL_URL_ENV", "EVAL_TASKS_PATH", "HARNESS", "RL_TASKS_PATH", "TASKS_HEADER", "TOOLS",
+           "FrozenTaskSource", "FrozenTasksUnavailable", "customer_manifest_sha256", "job_prompts_reader",
+           "job_tasks_reader", "read_tasks",
            "tasks_body_and_sha", "tasks_from_controller"]
