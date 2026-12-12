@@ -9,7 +9,8 @@ import tempfile
 from pathlib import Path
 
 from reliquary.ledger.obligations import DUE, RATE_FROZEN, UNIT_OUTPUT_TOKENS
-from reliquary.ledger.plan_check import COLLECTOR_RAIL, Plan
+from reliquary.ledger.plan_check import ArchiveChain, COLLECTOR_RAIL, Plan
+from reliquary.ledger.payout_chain import ChainReadError
 
 
 def summary(plan: Plan) -> dict:
@@ -42,6 +43,18 @@ def summary(plan: Plan) -> dict:
     return {"schemaVersion": 1, "head": plan.head, "observedAt": round(plan.head_time * 1000), **groups}
 
 
+class ReportingArchive(ArchiveChain):
+    """Decode each historical payment block under its own runtime in this report's process."""
+
+    async def _block(self, number: int):
+        from reliquary.infrastructure.chain import read_block
+
+        block = await self._read(read_block(self.subtensor.substrate, await self._hash(number)))
+        if not block:
+            raise ChainReadError(f"block {number} could not be fetched")
+        return block
+
+
 def main(target: Path) -> int:
     from reliquary import constants
     from reliquary.ledger import watch
@@ -53,7 +66,8 @@ def main(target: Path) -> int:
     reports = []
     # The private file contains the watch diagnostics and disappears when this process completes.
     with tempfile.TemporaryDirectory() as scratch:
-        run = functools.partial(watch._run, observe_plan=lambda plan: reports.append(summary(plan)))
+        run = functools.partial(watch._run, archive_reader=ReportingArchive,
+                                observe_plan=lambda plan: reports.append(summary(plan)))
         bundle.main([str(Path(scratch) / "watch.json"), *args], run=run)
     if len(reports) != 1:
         print("No fully reconciled observation available.", file=sys.stderr)

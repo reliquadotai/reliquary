@@ -919,7 +919,7 @@ async def archive_reaches(chain, head: int) -> None:
         await asyncio.sleep(ARCHIVE_PAUSE_SECONDS)
 
 
-async def _run(args, *, observe_plan: Callable[[Plan], None] | None = None) -> Watch:
+async def _run(args, *, observe_plan: Callable[[Plan], None] | None = None, archive_reader=None) -> Watch:
     import bittensor as bt
 
     from reliquary.constants import PAYOUT_BURN_COLDKEY
@@ -942,7 +942,8 @@ async def _run(args, *, observe_plan: Callable[[Plan], None] | None = None) -> W
 
             async def plan_at(node, reads: Mapping) -> Plan:
                 nodes.append(node)
-                archive_chain = ArchiveChain(node, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
+                reader = archive_reader or ArchiveChain
+                archive_chain = reader(node, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
                                              collector_hotkey=args.collector_hotkey, payer=args.payer)
                 await node.initialize()
                 await archive_reaches(archive_chain, reads["head"])
