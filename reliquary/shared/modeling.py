@@ -8,6 +8,7 @@ changes do not drift across call sites.
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -117,6 +118,17 @@ def _fp32_state_kernel(kernel):
     return run
 
 
+# Opt-in switch for ``honour_recurrent_state_dtype`` in ``load_text_only_model``. Off by default: the fp32 state made
+# Qwen3.8-27B's audit 78.2 GB / 61.7 s against 72.4 GB / 35.9 s at the production batch, and a 64k or 96k row ran out
+# of an H100's 80 GB (2026-12-10). Off, the state stays in the compute dtype (bf16 job: bf16, fp16 job: fp16).
+FP32_RECURRENT_STATE_ENV = "RELIQUARY_FP32_RECURRENT_STATE"
+
+
+def fp32_recurrent_state_enabled() -> bool:
+    """Whether ``load_text_only_model`` keeps a declared fp32 recurrent state (``FP32_RECURRENT_STATE_ENV``)."""
+    return os.environ.get(FP32_RECURRENT_STATE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def honour_recurrent_state_dtype(model: Any) -> Any:
     """Run every gated delta rule kernel with an fp32 recurrent state when the checkpoint declares one
     (``mamba_ssm_dtype: float32``, Qwen3.5); the model, returned.
@@ -223,6 +235,9 @@ def load_text_only_model(source: str, **kwargs):
     the vision tower entirely: less memory, and a checkpoint whose vision config
     this transformers cannot read (Qwen3.8) still loads. Text checkpoints load
     as usual. Not for GRAIL, whose hidden states stay on the full model.
+
+    The recurrent state of a gated delta rule layer stays in the compute dtype
+    unless ``FP32_RECURRENT_STATE_ENV`` is set (``honour_recurrent_state_dtype``).
     """
     from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -230,8 +245,9 @@ def load_text_only_model(source: str, **kwargs):
         kwargs["dtype"] = kwargs.pop("torch_dtype")
     config = AutoConfig.from_pretrained(source, **_config_kwargs(kwargs))
     text_config = getattr(config, "text_config", None)
+    state = honour_recurrent_state_dtype if fp32_recurrent_state_enabled() else (lambda model: model)
     if text_config is None:
-        return honour_recurrent_state_dtype(load_text_generation_model(source, **kwargs))
+        return state(load_text_generation_model(source, **kwargs))
     if kwargs.get("attn_implementation") == "flash_attention_2" and max_head_dim(text_config) > FLASH_ATTN_MAX_HEAD_DIM:
         # FlashAttention 2 refuses heads over 256 (Gemma 4's global layers: 512): the kernel torch ships instead.
         kwargs["attn_implementation"] = "sdpa"
@@ -239,8 +255,7 @@ def load_text_only_model(source: str, **kwargs):
         # Gemma 4 keeps its text weights under model.language_model.*, which its causal LM does not map itself:
         # loaded as is, every layer would stay at its random init.
         kwargs["key_mapping"] = {r"^model\.language_model\.": "model."}
-    return honour_recurrent_state_dtype(
-        mark_logit_softcap(AutoModelForCausalLM.from_pretrained(source, config=text_config, **kwargs)))
+    return state(mark_logit_softcap(AutoModelForCausalLM.from_pretrained(source, config=text_config, **kwargs)))
 
 
 def load_text_generation_model(source: str, **kwargs):

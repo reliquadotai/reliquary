@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from reliquary.shared.hf_compat import resolve_max_context_length, resolve_vocab_size
 from reliquary.shared.modeling import (
     MODEL_SNAPSHOT_ALLOW_PATTERNS,
@@ -283,10 +285,10 @@ def _gated_delta_model(declared):
     return model, gdn, seen
 
 
-def _gated_delta_call(gdn):
+def _gated_delta_call(gdn, dtype=None):
     import torch
 
-    bf = torch.bfloat16
+    bf = dtype or torch.bfloat16
     q, k, v = (torch.ones(1, 4, 2, 8, dtype=bf) for _ in range(3))
     return gdn.chunk_gated_delta_rule(q, k, v, g=torch.zeros(1, 4, 2), beta=torch.ones(1, 4, 2, dtype=bf),
                                       initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=True)
@@ -329,13 +331,11 @@ def test_the_recurrent_state_dtype_is_honoured_once():
     assert gdn.chunk_gated_delta_rule is wrapped
 
 
-def test_a_text_only_load_honours_the_declared_recurrent_state_dtype(monkeypatch):
+def _declared_fp32_state_load(monkeypatch):
+    """A Qwen3.5-like checkpoint declaring ``mamba_ssm_dtype: float32``, loaded by ``load_text_only_model``."""
     import types
 
-    import torch
     import transformers
-
-    from reliquary.shared import modeling
 
     model, gdn, seen = _gated_delta_model(None)
     text_config = types.SimpleNamespace(head_dim=256, hidden_size=4096, num_attention_heads=16,
@@ -346,6 +346,42 @@ def test_a_text_only_load_honours_the_declared_recurrent_state_dtype(monkeypatch
                                                                                text_config=text_config)))
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained",
                         classmethod(lambda cls, source, **k: model))
+    return model, gdn, seen
+
+
+def test_a_text_only_load_honours_the_declared_recurrent_state_dtype_when_switched_on(monkeypatch):
+    import torch
+
+    from reliquary.shared import modeling
+
+    monkeypatch.setenv(modeling.FP32_RECURRENT_STATE_ENV, "1")
+    model, gdn, seen = _declared_fp32_state_load(monkeypatch)
     assert modeling.load_text_only_model("/ckpt", torch_dtype=torch.bfloat16) is model
     _gated_delta_call(gdn)
     assert seen["q"] == torch.float32
+
+
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float16"])
+def test_the_audit_load_keeps_the_recurrent_state_in_the_compute_dtype_by_default(monkeypatch, dtype_name):
+    """The fp32 state of #735 made Qwen3.8-27B's audit 78.2 GB / 61.7 s against 72.4 GB / 35.9 s at the production
+    batch, and a 64k or 96k row run out of an H100's 80 GB (2026-12-10): by default the state stays in the job's
+    compute dtype, bf16 for a bf16 job, fp16 for an fp16 one."""
+    import torch
+
+    from reliquary.shared import modeling
+
+    monkeypatch.delenv(modeling.FP32_RECURRENT_STATE_ENV, raising=False)
+    dtype = getattr(torch, dtype_name)
+    model, gdn, seen = _declared_fp32_state_load(monkeypatch)
+    assert modeling.load_text_only_model("/ckpt", torch_dtype=dtype) is model
+    _gated_delta_call(gdn, dtype)
+    assert (seen["q"], seen["k"], seen["v"], seen["beta"]) == (dtype,) * 4
+    assert modeling.numerics_variants(model) == []
+
+
+@pytest.mark.parametrize("value", ["", "0", "false", "no"])
+def test_the_fp32_recurrent_state_switch_is_off_unless_set(monkeypatch, value):
+    from reliquary.shared import modeling
+
+    monkeypatch.setenv(modeling.FP32_RECURRENT_STATE_ENV, value)
+    assert modeling.fp32_recurrent_state_enabled() is False

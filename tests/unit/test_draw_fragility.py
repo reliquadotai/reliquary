@@ -179,3 +179,59 @@ def test_a_sample_far_at_more_positions_than_the_cap_is_judged_as_is():
     ((_, _, diag),) = _score(auditor, [(tokens, len(PROMPT), None, None, s.to_wire())],
                              variants=[("counting", counting)])
     assert diag["far_misses"] > draw_audit.RECHECK_MAX_POSITIONS and calls == []
+
+
+def _flagged_row_with_production_variants(monkeypatch):
+    """A row far at a few positions, scored as production does (no ``variants``), with ``numerics_variants``
+    counting the prefills it would cost."""
+    from reliquary.shared import modeling
+
+    honest_model, auditor = tiny(), _perturbed()
+    s = spec()
+    tokens = drawn(honest_model, s, n=40)
+    calls, built = [], []
+
+    def variants(model):
+        built.append(model)
+        return [("the honest weights", lambda: (calls.append(1), _swap_weights(auditor, honest_model.state_dict()))[1])]
+
+    monkeypatch.setattr(modeling, "numerics_variants", variants)
+    scores, _, _ = score_sequences(auditor, [(tokens, len(PROMPT), None, None, s.to_wire())],
+                                   chunk_tokens=32, topk=8, batch_tokens=1 << 16)
+    return scores[0][2], calls, built
+
+
+def test_the_draw_recheck_is_off_by_default(monkeypatch):
+    """No other computation re-prefills a flagged row by default: the recheck of #735 ran under the fp32 recurrent
+    state it was measured with, which a 27B audit cannot afford on a long row (2026-12-10); its verdicts stay those
+    of the pre-#735 audit env."""
+    monkeypatch.delenv(draw_audit.DRAW_RECHECK_ENV, raising=False)
+    diag, calls, built = _flagged_row_with_production_variants(monkeypatch)
+    assert calls == [] and built == []
+    assert not eval_draw.judge([draw_audit.diagnostics_from_wire(diag)])[0]
+
+
+def test_the_draw_recheck_runs_when_switched_on(monkeypatch):
+    monkeypatch.setenv(draw_audit.DRAW_RECHECK_ENV, "1")
+    diag, calls, built = _flagged_row_with_production_variants(monkeypatch)
+    assert calls == [1] and len(built) == 1
+    assert eval_draw.judge([draw_audit.diagnostics_from_wire(diag)])[0]
+
+
+def test_a_default_audit_load_offers_no_recurrent_state_variant(monkeypatch):
+    """Off, the loader leaves the gated delta kernels alone, so no variant swaps the recurrent state's dtype: the
+    recheck, if switched on, can only change the attention kernel."""
+    import types
+
+    from reliquary.shared import modeling
+
+    monkeypatch.delenv(modeling.FP32_RECURRENT_STATE_ENV, raising=False)
+    gdn = torch.nn.Module()
+    gdn.chunk_gated_delta_rule = lambda q, k, v, **kw: (v, None)
+    model = torch.nn.Module()
+    model.linear_attn = gdn
+    model.config = types.SimpleNamespace(mamba_ssm_dtype="float32", _attn_implementation="flash_attention_2")
+    model.set_attn_implementation = lambda impl: setattr(model.config, "_attn_implementation", impl)
+    if modeling.fp32_recurrent_state_enabled():
+        modeling.honour_recurrent_state_dtype(model)
+    assert [name for name, _ in modeling.numerics_variants(model)] == ["sdpa attention"]

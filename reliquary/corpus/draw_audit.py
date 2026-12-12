@@ -90,6 +90,17 @@ RECHECK_MISS = -math.expm1(-RECHECK_GAP)
 # ill-conditioned fine-tune, Affine 2026-12-10); a sample far at more is another model's or another draw's, judged as
 # is (the capacity calibration's synthetic rows, far everywhere, otherwise paid three prefills each).
 RECHECK_MAX_POSITIONS = 64
+# Opt-in switch for that recheck. Off by default: it was measured with the fp32 recurrent state of #735, which a 27B
+# audit cannot afford (``shared.modeling.FP32_RECURRENT_STATE_ENV``); without it, its only variant would be sdpa
+# attention, whose memory on a 64k-96k row next to an 80 GB card's limit is unmeasured, as is what it excuses.
+DRAW_RECHECK_ENV = "RELIQUARY_DRAW_RECHECK"
+
+
+def draw_recheck_enabled() -> bool:
+    """Whether far draw positions are rescored under the model's other computations (``DRAW_RECHECK_ENV``)."""
+    import os
+
+    return os.environ.get(DRAW_RECHECK_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _row_inputs(lm_head, rows, tokens, prompt_len, spans):
