@@ -35,6 +35,9 @@ from reliquary.signer.protocol import RlCheckpointIndex
 logger = logging.getLogger(__name__)
 
 SCHEMA = "reliquary/pod-training-checkpoint/v1"
+# A Tinker order's adapters: every checkpoint it saved, none of the hosted reconstruction (``rl_orders.tinker_delivery``).
+SCHEMA_V2 = "reliquary/pod-training-checkpoint/v2"
+MAX_V2_FILES = 4 * MAX_FILES
 PREFIX = "reliquary/rl-delivery/"
 # An anchor of a 27B model alone is about 50 GiB: what the manifest's chunk list can describe, not the local cache's 64.
 MAX_TOTAL_BYTES = MAX_CHUNKS * CHUNK_BYTES
@@ -67,11 +70,76 @@ class _PodManifest(_Strict):
             raise ValueError("checkpoint exceeds delivery limits")
         if sum(f.kind == "index" for f in self.files) != 1 or not any(f.kind == "weights" for f in self.files):
             raise ValueError("checkpoint has no complete reconstruction")
-        document = self.model_dump(by_alias=True)
-        digest = document.pop("manifest_sha256")
-        if digest != canonical_sha256(document):
-            raise ValueError("checkpoint manifest checksum differs")
+        _check_sum(self)
         return self
+
+
+def _check_sum(manifest: _Strict) -> None:
+    document = manifest.model_dump(by_alias=True)
+    digest = document.pop("manifest_sha256")
+    if digest != canonical_sha256(document):
+        raise ValueError("checkpoint manifest checksum differs")
+
+
+_TINKER_SEGMENT = r"^[A-Za-z0-9._-]{1,128}$"
+
+
+class _AdapterArtifact(_Artifact):
+    kind: str = Field(pattern=r"^adapter$")
+
+
+class _Saved(_Strict):
+    model_id: str = Field(pattern=_TINKER_SEGMENT)
+    kind: str = Field(pattern=r"^(weights|sampler_weights|external_weights|auto)$")
+    name: str = Field(pattern=_TINKER_SEGMENT)
+
+
+class _SavedCheckpoint(_Saved):
+    created_at: float = Field(ge=0, allow_inf_nan=False)
+    artifact_ids: list[str] = Field(min_length=1, max_length=MAX_V2_FILES)
+
+
+class _PodManifestV2(_Strict):
+    schema_: str = Field(alias="schema", pattern=r"^reliquary/pod-training-checkpoint/v2$")
+    task_id: str = Field(min_length=1, max_length=160)
+    training_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,95}$")
+    order_sha256: str = Field(pattern=_SHA)
+    checkpoints: list[_SavedCheckpoint] = Field(min_length=1, max_length=MAX_V2_FILES)
+    latest: _Saved
+    expires_at: float = Field(gt=0, allow_inf_nan=False)
+    files: list[_AdapterArtifact] = Field(min_length=1, max_length=MAX_V2_FILES)
+    manifest_sha256: str = Field(pattern=_SHA)
+
+    @model_validator(mode="after")
+    def bounded(self):
+        if not TASK_ID_RE.fullmatch(self.task_id):
+            raise ValueError("invalid checkpoint task")
+        ids = [f.artifact_id for f in self.files]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate checkpoint artifact")
+        if sum(f.size for f in self.files) > MAX_TOTAL_BYTES or sum(len(f.chunks) for f in self.files) > MAX_CHUNKS:
+            raise ValueError("checkpoint exceeds delivery limits")
+        slots = [(c.model_id, c.kind, c.name) for c in self.checkpoints]
+        if len(set(slots)) != len(slots):
+            raise ValueError("duplicate checkpoint")
+        used = [a for c in self.checkpoints for a in c.artifact_ids]
+        if set(used) != set(ids) or any(len(set(c.artifact_ids)) != len(c.artifact_ids) for c in self.checkpoints):
+            raise ValueError("checkpoint files and artifacts differ")
+        if (self.latest.model_id, self.latest.kind, self.latest.name) not in slots:
+            raise ValueError("latest names no checkpoint")
+        _check_sum(self)
+        return self
+
+
+def validate_manifest(document: Any) -> dict:
+    """A hosted (v1) or Tinker (v2) delivery manifest, each held to its own schema."""
+    model = _PodManifestV2 if isinstance(document, Mapping) and document.get("schema") == SCHEMA_V2 else _PodManifest
+    return model.model_validate(document).model_dump(by_alias=True)
+
+
+def manifest_expired(manifest: Mapping, now: float) -> bool:
+    """Whether a delivery is past its retention (only v2 carries one)."""
+    return manifest.get("schema") == SCHEMA_V2 and now >= float(manifest["expires_at"])
 
 
 def _code(exc: Exception) -> str:
@@ -295,7 +363,7 @@ class PodCheckpointStore:
             raise CheckpointUnavailable("checkpoint manifest unreadable") from exc
         if len(raw) > MANIFEST_BYTES:
             raise CheckpointUnavailable("checkpoint manifest exceeds limit")
-        manifest = _PodManifest.model_validate(strict_json_loads(raw)).model_dump(by_alias=True)
+        manifest = validate_manifest(strict_json_loads(raw))
         if manifest["task_id"] != task_id:
             raise CheckpointUnavailable("checkpoint manifest belongs to another task")
         return manifest
@@ -380,15 +448,46 @@ class PodDeliveries:
         self._done: set[str] = set()
         self._retry_at: dict[str, float] = {}
         self._failures: dict[str, int] = {}
+        self._swept: set[str] = set()
 
     def _from_env(self, entry: Any) -> str:
-        from reliquary.validator.rl_supervisor import admin_final
-        from reliquary.validator.rl_spend import read_spend
+        from reliquary.rl_orders import tinker_delivery
+        from reliquary.validator import rl_spend, rl_supervisor
 
         if self._store is None:
             self._store = PodCheckpointStore.from_env(with_source=True)
-        return deliver_order(entry, self._store, is_final=admin_final, read_summary=read_spend,
+        if tinker_delivery.is_tinker_order(entry):
+            from reliquary.tinker_market.checkpoints import OrderCheckpoints
+
+            summary = rl_spend.read_spend(entry.task_id) or {}
+            final_saves = summary.get("final_saves") if summary.get("task_id") == entry.task_id else None
+            return tinker_delivery.deliver_tinker(
+                entry, self._store, OrderCheckpoints(self._store.client, self._store.bucket, entry.task_id),
+                is_final=rl_supervisor.admin_final, final_saves=final_saves,
+                retired_time=tinker_delivery.entry_retired_time)
+        return deliver_order(entry, self._store, is_final=rl_supervisor.admin_final, read_summary=rl_spend.read_spend,
                              read_executors=read_executors)
+
+    def sweep(self, entries: Iterable[Any], now: float) -> list[str]:
+        """Drop the deliveries of retired Tinker orders past their retention (``tinker_delivery.sweep_expired``);
+        an order swept is not looked at again by this process."""
+        from reliquary.rl_orders import tinker_delivery
+
+        due = {}
+        for entry in entries:
+            if entry.task_id in self._swept or not tinker_delivery.is_tinker_order(entry):
+                continue
+            try:
+                due[entry.task_id] = tinker_delivery.entry_retired_time(entry)
+            except Exception as exc:
+                logger.warning("tinker retention: retirement of %s unknown (%r)", entry.task_id, exc)
+        if not due:
+            return []
+        if self._store is None:
+            self._store = PodCheckpointStore.from_env(with_source=True)
+        swept = tinker_delivery.sweep_expired(self._store, due, now)
+        self._swept.update(swept)
+        return swept
 
     def offer(self, entry: Any) -> bool:
         """Start ``entry``'s delivery if it is due and nothing else is copying."""

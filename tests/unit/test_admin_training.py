@@ -506,3 +506,28 @@ def test_the_admin_declares_a_native_order_as_the_same_task(monkeypatch, request
     refused = client("POST", "/admin/v1/training", _order(training_id="t2", environments=[
         {"name": "customer:reliquary/math-eval@" + "b" * 64, "share_bps": 10000}]))
     assert refused.status_code == 422 and "native_version_not_for" in refused.text
+
+
+def test_a_tinker_delivery_answers_410_once_expired(on, monkeypatch):
+    from reliquary.rl_orders import checkpoint_delivery as delivery
+    from reliquary.rl_orders import pod_delivery
+
+    class Held:
+        manifest = {"schema": pod_delivery.SCHEMA_V2, "task_id": "order-train-t1", "expires_at": 1e12}
+
+        def load_manifest(self, task_id):
+            return self.manifest
+
+        def open_range(self, task_id, artifact_id, header):
+            return delivery.ArtifactRead(b"abc", {"content_type": "application/octet-stream"}, 0, 2, 3, False, "d" * 64)
+
+    held = Held()
+    monkeypatch.setattr(pod_delivery.PodCheckpointStore, "from_env", classmethod(lambda cls, **kw: held))
+    assert on("POST", "/admin/v1/training", _order()).status_code == 201
+    route = "/admin/v1/training/order-train-t1/checkpoint"
+    assert on("GET", route).status_code == 200
+    assert on("GET", f"{route}/files/{'a' * 64}").status_code == 200
+    held.manifest = {**held.manifest, "expires_at": 1.0}
+    for path in (route, f"{route}/files/{'a' * 64}"):
+        answer = on("GET", path)
+        assert answer.status_code == 410 and answer.json()["detail"] == "training_checkpoint_expired"

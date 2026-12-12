@@ -2228,6 +2228,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
             return not requires_owned_training_runtime(entry.params["training_order"])
 
+        def expire(manifest) -> None:
+            from reliquary.rl_orders.pod_delivery import manifest_expired
+
+            if manifest_expired(manifest, clock()):
+                raise HTTPException(status_code=410, detail="training_checkpoint_expired")
+
         @router.get("/training/{task_id}/checkpoint")
         async def training_checkpoint(task_id: str):
             entry = await training_task(task_id)
@@ -2238,6 +2244,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     raise HTTPException(status_code=503, detail="training_checkpoint_unavailable") from exc
                 if manifest is None:
                     raise HTTPException(status_code=404, detail="training_checkpoint_unknown")
+                expire(manifest)
                 return manifest
             final = await final_training(entry)
             return final["checkpoint"]
@@ -2252,6 +2259,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 await final_training(entry)
             if re.fullmatch(r"[0-9a-f]{64}", artifact_id) is None:
                 raise HTTPException(status_code=404, detail="training_checkpoint_file_unknown")
+            if pods:
+                try:
+                    manifest = await asyncio.to_thread(pod_store().load_manifest, task_id)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise HTTPException(status_code=503, detail="training_checkpoint_file_unavailable") from exc
+                if manifest is not None:
+                    expire(manifest)
             try:
                 store = pod_store() if pods else training_runtime_store.checkpoints
                 item = await asyncio.to_thread(store.open_range, task_id, artifact_id, request.headers.get("range"))
