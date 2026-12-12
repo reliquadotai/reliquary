@@ -166,6 +166,11 @@ class TinkerLedger:
             row = self.db.execute("SELECT at FROM stop WHERE id=0").fetchone()
         return None if row is None else float(row[0])
 
+    def stop_reason(self) -> str | None:
+        with self.lock:
+            row = self.db.execute("SELECT reason FROM stop WHERE id=0").fetchone()
+        return None if row is None else str(row[0])
+
     def record_stop(self, reason: str, now: float | None = None) -> float:
         now = float(self.clock()) if now is None else now
         with _Tx(self):

@@ -121,7 +121,7 @@ def lab_gateway_auth():
 
 
 def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None, ledger=None,
-                 read_registry=None, spend_put=None):
+                 read_registry=None, spend_put=None, checkpoints=None):
     """The app and its upkeep (sweep, outbox flush, settlement), from parsed ``serve`` args. Without ``pay`` (the
     lab) nothing is written or paid."""
     from fastapi import FastAPI
@@ -174,12 +174,24 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
                                                  "auction": pricing.auction.view()}
 
     def config() -> dict:
+        """The gateway pod's start: the task, and whether the order stopped for good (``stopped``; ``open``, in
+        the market view, also goes false on a pause)."""
         if pay is not None:
-            return pay.config()
+            return pay.config() | {"stopped": stopped(), "stop_reason": ledger.stop_reason()}
         if not lab_model:
             return {}
         return {"task_id": args.task_id, "model_id": lab_model, "model_revision": args.lab_revision,
-                "max_lora_rank": 32, "eos_token_id": None}
+                "max_lora_rank": 32, "eos_token_id": None, "stopped": False, "stop_reason": None}
+
+    stop_sent = {"done": False}
+
+    async def stop_checkpoints() -> None:
+        """Open the final-save window once, when the order first counts as stopped (``stop`` keeps the first
+        ``stopped_at``, so a restart repeats it harmlessly)."""
+        if checkpoints is None or stop_sent["done"] or not stopped():
+            return
+        await asyncio.to_thread(checkpoints.stop, ledger.stopped_at())
+        stop_sent["done"] = True
 
     async def admit(hotkey: str):
         if pay is not None and (stopped() or not pay.task.admitting):
@@ -217,6 +229,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
                     last_refresh = time.monotonic()
                     await pay.refresh(read_registry)
                 board.note_alive()
+                await stop_checkpoints()
                 board.sweep()
                 ledger.prune()
                 if pay is not None:
@@ -230,11 +243,13 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
 
         state, _ = await pay.records.read_settlement(pay.job_id)
         stats = board.stats()
+        final_saves = "none" if checkpoints is None else await asyncio.to_thread(checkpoints.final_state, now)
         return tinker_spend_summary(
             task_id=pay.task.task_id, max_price=float(pay.task.max_price or 0.0), emission=float(pay.task.emission or 0.0),
             state=state or {}, open_periods=pay.settler.open_periods, stopped_at=ledger.stopped_at(),
             settled_through=settled["through"], settle_margin_s=ADMISSION_SLACK_SECONDS,
-            pending={"open_jobs": stats["queued"] + stats["leased"], "unwritten": ledger.unwritten()}, now=now)
+            pending={"open_jobs": stats["queued"] + stats["leased"], "unwritten": ledger.unwritten()}, now=now,
+            final_saves=final_saves)
 
     settled: dict = {"through": None}
 
@@ -280,10 +295,10 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     app.include_router(build_router(board, gateway_auth=gateway_auth, validator_hotkey=args.validator_hotkey,
                                     admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
                                     config=config,
-                                    view=view,
+                                    view=view, checkpoints=checkpoints,
                                     verify=not args.no_verify))
     app.state.board, app.state.ledger, app.state.pay = board, ledger, pay
-    app.state.spend_summary = spend_summary
+    app.state.spend_summary, app.state.stop_checkpoints = spend_summary, stop_checkpoints
     return app
 
 
@@ -327,8 +342,13 @@ def serve(args) -> None:
         from reliquary.validator.rl_observations import bucket_io
 
         put, _ = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
+        from reliquary.rl_orders import pod_delivery
+        from reliquary.tinker_market.checkpoints import OrderCheckpoints
+
+        checkpoints = OrderCheckpoints(pod_delivery.private_client(), os.getenv("R2_BUCKET_ID", "reliquary"),
+                                       task.task_id)
         app = build_market(args, gateway_auth=executor_trainer_auth(task.task_id), pay=pay, ledger=ledger,
-                           read_registry=read_registry, spend_put=put,
+                           read_registry=read_registry, spend_put=put, checkpoints=checkpoints,
                            registered=RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid)))
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 

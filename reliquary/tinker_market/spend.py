@@ -21,7 +21,8 @@ BUCKET = "tinker"
 
 def tinker_spend_summary(*, task_id: str, max_price: float, emission: float, state: Mapping,
                          open_periods: Mapping | None, stopped_at: float | None, settled_through: int | None,
-                         settle_margin_s: float, pending: Mapping[str, int], now: float) -> dict:
+                         settle_margin_s: float, pending: Mapping[str, int], now: float,
+                         final_saves: str = "none") -> dict:
     paid = {int(p): float(v) for p, v in (state.get("period_paid") or {}).items()}
     tokens = {int(p): int(v) for p, v in (state.get("period_tokens") or {}).items()}
     open_tokens = {int(p): int(row.get("verified_tokens", 0)) for p, row in (open_periods or {}).items()}
@@ -34,7 +35,7 @@ def tinker_spend_summary(*, task_id: str, max_price: float, emission: float, sta
                         "buckets": {BUCKET: [[max_price * emission, float(n)]]} if n else {}})
     return {"schema": SPEND_SCHEMA, "task_id": task_id, "run": task_id, "periods": periods, "starved": [],
             "dead": [], "stopped": stopped_at is not None, "stopped_at": stopped_at, "latest_checkpoint": None,
-            "pending": dict(pending), "settled_through": settled_through, "settle_margin_s": float(settle_margin_s),
+            "pending": dict(pending), "final_saves": final_saves, "settled_through": settled_through, "settle_margin_s": float(settle_margin_s),
             "miner_alpha_per_period": emission, "written_at": float(now)}
 
 

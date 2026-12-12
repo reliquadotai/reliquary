@@ -239,3 +239,54 @@ def test_a_lab_market_announces_its_base_model(tmp_path):
         assert client.get("/rl/auction").json()["model"] == {"id": "Qwen/Qwen3-8B", "revision": "r1"}
         config = client.get("/rl/trainer/tinker/config", headers={"Authorization": "Bearer t"}).json()
         assert (config["model_id"], config["model_revision"]) == ("Qwen/Qwen3-8B", "r1")
+
+
+def _stoppable_market(tmp_path, clock, checkpoints=None):
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=clock)
+    overrides = cp.price_params(1.0, 1.0, 0) | {"pricing": "auction"}
+    task = tinker_task(build_tinker_task_entry(task_id="order-tinker-t", job_id="order-tinker-t", model_id="Q",
+                                               model_revision="m", cap=0.05, overrides=overrides))
+    pay = Pay(task, records=Records(), archives=Archives(), oldest_pending=ledger.oldest_unwritten, clock=clock)
+    return build_market(_args(tmp_path), gateway_auth=_auth("t"), pay=pay, registered=Registered(), ledger=ledger,
+                        checkpoints=checkpoints), pay, ledger
+
+
+def test_config_says_stopped_after_the_deadline(tmp_path):
+    from dataclasses import replace
+
+    clock = Clock()
+    app, pay, _ = _stoppable_market(tmp_path, clock)
+    gw = {"Authorization": "Bearer t"}
+    with TestClient(app) as client:
+        before = client.get("/rl/trainer/tinker/config", headers=gw).json()
+        assert before["stopped"] is False and before["stop_reason"] is None
+        pay.update(replace(pay.task, admitting=False))          # a pause is not a stop
+        paused = client.get("/rl/trainer/tinker/config", headers=gw).json()
+        assert paused["stopped"] is False and client.get("/rl/auction").json()["open"] is False
+        pay.update(replace(pay.task, admitting=True, deadline_at=clock.t + 10))
+        clock.t += 11
+        after = client.get("/rl/trainer/tinker/config", headers=gw).json()
+        assert after["stopped"] is True and after["stop_reason"] == "deadline"
+        assert client.get("/rl/auction").json()["open"] is False
+
+
+def test_spend_summary_reports_final_saves(tmp_path):
+    from reliquary.tinker_market.checkpoints import OrderCheckpoints
+    from tests.unit.test_tinker_market_checkpoints import FakeS3
+
+    clock = Clock()
+    oc = OrderCheckpoints(FakeS3(), "bkt", "order-1", clock=clock)
+    app, pay, _ = _stoppable_market(tmp_path, clock, oc)
+    (tmp_path / "b").mkdir()
+    bare, _, _ = _stoppable_market(tmp_path / "b", clock)
+    assert asyncio.run(app.state.spend_summary(clock.t))["final_saves"] == "running"
+    assert asyncio.run(bare.state.spend_summary(clock.t))["final_saves"] == "none"
+    from dataclasses import replace
+
+    pay.update(replace(pay.task, active=False))
+    asyncio.run(app.state.stop_checkpoints())
+    assert oc.index()["stopped_at"] == T0
+    assert asyncio.run(app.state.spend_summary(clock.t))["final_saves"] == "none"      # no model saved
+    clock.t += 5
+    asyncio.run(app.state.stop_checkpoints())
+    assert oc.index()["stopped_at"] == T0, "stopping again keeps the first moment"
