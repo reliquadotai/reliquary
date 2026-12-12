@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from tests.unit.contract_helpers import EMISSION, Clock, FakeDemand, close_window, lease, make_contracts, share
+from tests.unit.contract_helpers import EMISSION, Clock, FakeDemand, close_window, lease, make_contracts, settle, share
 from reliquary.corpus import miner_standing as ms
 from reliquary.corpus import order_contracts as oc
 from reliquary.corpus.miner_standing import R_PRIOR_COMMITTED, R_PRIOR_DELIVERED, Standing
@@ -158,6 +158,7 @@ def test_commitment_counts_only_held_plus_free_slots():
     c.post_ask("A", 0.1, 6)
     close_window(c, clock)
     lease(c, book, "A")
+    settle(c, clock, "A")                      # arrived: its commitment counts
     c.note_progress(8, 10)                     # 2 left: A holds 1, 1 free
     rate = c.slot_rate()
     clock.now += PACE_SECONDS
@@ -401,6 +402,7 @@ def test_free_slots_are_shared_not_owed_by_each_contract():
     c.post_ask("A", 0.1, 6)
     c.post_ask("B", 0.2, 6)
     close_window(c, clock)
+    settle(c, clock, "A", "B")
     c.note_progress(8, 10)                                     # two free slots, nobody holds any
     rate = c.slot_rate()
     clock.now += PACE_SECONDS

@@ -38,6 +38,13 @@ RESERVATION_TOUCH_SECONDS = 300
 TASK_STATE_ALIVE_SECONDS = 86400
 # Consecutive no-show disappearances of a hotkey on a market after which its standing offer is withdrawn.
 NO_SHOW_WITHDRAW = 3
+# Arrival: how fast a coldkey's hotkeys take their first lease under a new order contract, as a share of the delay
+# they were allowed (0 at once, 1 at its end or a no-show), averaged with weights halving every
+# STANDING_HALF_LIFE_SECONDS. A new coldkey starts at ARRIVAL_NEUTRAL, with ARRIVAL_PRIOR_WEIGHT contracts' weight.
+ARRIVAL_NEUTRAL = 0.5
+ARRIVAL_PRIOR_WEIGHT = 1.0
+ARRIVAL_SAMPLES = 20                   # a model's last observed delays (signature to first lease) kept
+ARRIVAL_SAMPLE_SECONDS = 7 * 86400     # ...and no older than this
 
 _DAY = 86400.0
 _PEAK_WINDOW = 7 * _DAY
@@ -62,7 +69,7 @@ def single_turn(market: str | None) -> bool:
 
 def _empty() -> dict:
     return {"ops": {}, "peaks": {}, "reserved": {}, "offers": {}, "posted": {}, "seen": {}, "busy": {},
-            "no_shows": {}, "short": {}, "free_abandons": {}}
+            "no_shows": {}, "short": {}, "free_abandons": {}, "arrival": {}, "arrival_delays": {}}
 
 
 class Standing:
@@ -376,6 +383,36 @@ class Standing:
             return
         with self._write() as data:
             data.setdefault("no_shows", {}).pop(key, None)
+
+    # -- arrival --
+    def note_arrival(self, op: str, share: float, *, model: str | None = None, delay: float | None = None) -> None:
+        """A contract of ``op`` arrived after ``share`` of its allowed delay (1: a no-show); ``delay`` seconds after
+        its signature on ``model``, one of that model's observed delays."""
+        now = self._clock()
+        share = min(1.0, max(0.0, float(share)))
+        with self._write() as data:
+            book = data.setdefault("arrival", {})
+            rec = book.get(op) or {"s": 0.0, "w": 0.0, "t": now}
+            f = 0.5 ** (max(0.0, now - rec["t"]) / STANDING_HALF_LIFE_SECONDS)
+            book[op] = {"s": rec["s"] * f + share, "w": rec["w"] * f + 1.0, "t": now}
+            if model and delay is not None and delay >= 0:
+                kept = [row for row in data.setdefault("arrival_delays", {}).get(model, [])
+                        if row[0] > now - ARRIVAL_SAMPLE_SECONDS]
+                data["arrival_delays"][model] = (kept + [[now, float(delay)]])[-ARRIVAL_SAMPLES:]
+
+    def arrival(self, op: str) -> float:
+        """``op``'s arrival share in [0, 1]: its decayed mean, pulled to ``ARRIVAL_NEUTRAL`` by the prior."""
+        rec = self._read().get("arrival", {}).get(op)
+        if not rec:
+            return ARRIVAL_NEUTRAL
+        f = 0.5 ** (max(0.0, self._clock() - rec["t"]) / STANDING_HALF_LIFE_SECONDS)
+        return ((rec["s"] * f + ARRIVAL_NEUTRAL * ARRIVAL_PRIOR_WEIGHT)
+                / (rec["w"] * f + ARRIVAL_PRIOR_WEIGHT))
+
+    def arrival_delays(self, model: str) -> list[float]:
+        """``model``'s observed delays (signature to first lease), the last ``ARRIVAL_SAMPLES`` of the week."""
+        cutoff = self._clock() - ARRIVAL_SAMPLE_SECONDS
+        return [float(d) for t, d in self._read().get("arrival_delays", {}).get(model, []) if t > cutoff]
 
     def standing_offers(self, market: str) -> dict[str, tuple[float, int]]:
         return {hk: (p, c) for hk, (p, c, _op) in self._read()["offers"].get(market, {}).items()}

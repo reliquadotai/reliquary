@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from tests.unit.contract_helpers import Clock, FakeDemand, close_window, lease, make_contracts, share
+from tests.unit.contract_helpers import Clock, FakeDemand, close_window, lease, make_contracts, settle, share
 from reliquary.corpus.contract_demand import Limiter
 from reliquary.corpus.miner_standing import Standing
 from reliquary.corpus.order_contracts import (
@@ -378,6 +378,7 @@ def test_outage_counts_no_commitment():
     c, clock, standing, _ = make_contracts(slots=4, outage=lambda: down[0])
     c.post_ask("A", 0.2, 4)
     close_window(c, clock)
+    settle(c, clock, "A")
     down[0] = True
     _pace(c, clock, 60)
     assert standing.reliability("hotkey:A") == pytest.approx(0.8)
@@ -391,6 +392,7 @@ def test_commitment_follows_measured_slot_rate():
     c, clock, standing, _ = make_contracts(slots=4)
     c.post_ask("A", 0.2, 4)
     close_window(c, clock)
+    settle(c, clock, "A")
     for _ in range(8):
         c.observe_delivery("A", 100.0, tokens=1000)              # 10 tokens per lease-second
     _pace(c, clock, 60)
