@@ -9,6 +9,7 @@ needs over twice the reference time to load it holds the order's slots for nothi
 from __future__ import annotations
 
 import logging
+import os
 import re
 import statistics
 import threading
@@ -22,6 +23,7 @@ ARRIVAL_CAP_FACTOR = 2.0
 ARRIVAL_MEDIAN_FACTOR = 2.0
 BYTES_PER_PARAM = 2                    # bfloat16 and float16 alike
 UNKNOWN_PARAMS_BILLIONS = 27.0         # a model of unknown size: a 27B's delay, the larger one on our markets
+HUB_LOOKUP_ENV = "RELIQUARY_ARRIVAL_HUB_LOOKUP"   # "0": never ask the Hub (tests), the name's guess only
 _MODEL_SIZE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)[bB](?![a-zA-Z])")
 
 _sizes: dict[tuple[str, str], int] = {}        # (repo, revision) -> its safetensors bytes, from the Hub
@@ -57,7 +59,7 @@ def weight_bytes(repo: str | None, revision: str | None = None, *, lookup: bool 
     with _lock:
         if key in _sizes:
             return _sizes[key]
-        ask = lookup and key not in _asked
+        ask = lookup and os.environ.get(HUB_LOOKUP_ENV, "1") != "0" and key not in _asked
         if ask:
             _asked.add(key)
     if ask:

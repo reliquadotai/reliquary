@@ -77,6 +77,7 @@ def test_a_model_of_unknown_size_gets_a_27b_delay():
 
 
 def test_the_hubs_weight_size_replaces_the_names_guess(monkeypatch):
+    monkeypatch.setenv(arrival_rule.HUB_LOOKUP_ENV, "1")
     monkeypatch.setattr(arrival_rule, "_hub_weight_bytes", lambda repo, revision: 20_000_000_000)
     key = ("org/hub-sized-9B", "rev-test")
     arrival_rule._sizes.pop(key, None)
