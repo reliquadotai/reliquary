@@ -830,12 +830,25 @@ def _single_turn_envs(rl) -> Mapping[str, Any]:
     return getattr(grader, "environments", None) or {}
 
 
+def _signed_episode_sources(rl) -> Mapping[str, Any]:
+    """The task source of each signed-episode env (its checker's); a replayed env has none (its miner plays the
+    world itself)."""
+    grader = getattr(getattr(rl, "submissions", None), "grader", None)
+    checkers = getattr(grader, "episodes", None) or {}
+    return {name: c.source for name, c in checkers.items() if callable(getattr(getattr(c, "source", None), "prompt", None))}
+
+
 def lease_prompt(rl, environment: str, prompt_idx: int) -> dict | None:
-    """The prompt a single-turn lease carries: the text and system turn the grader renders, nothing else (no
-    answer, no reward material). None for an episode env or an env this controller does not grade."""
+    """The prompt a lease carries: a single-turn env's text and system turn as the grader renders them, a
+    signed-episode env's task prompt; nothing else (no answer, no reward material, no test). None for an env this
+    controller does not grade or a replayed env."""
     env = _single_turn_envs(rl).get(environment)
     if env is None:
-        return None
+        source = _signed_episode_sources(rl).get(environment)
+        if source is None:
+            return None
+        text = source.prompt(int(prompt_idx))
+        return {"text": text, "system": None} if isinstance(text, str) and text else None
     problem = env.get_problem(int(prompt_idx))
     text = problem.get("prompt") if isinstance(problem, Mapping) else None
     if not isinstance(text, str) or not text:
@@ -845,12 +858,13 @@ def lease_prompt(rl, environment: str, prompt_idx: int) -> dict | None:
 
 
 def served_prompt_rows(rl) -> dict:
-    """``{env: {start, end, exclude?}}`` of the single-turn envs this controller leases (the book's ranges)."""
+    """``{env: {start, end, exclude?}}`` of the single-turn and signed-episode envs this controller leases (the
+    book's ranges)."""
     from reliquary.protocol.rl_prompt_ranges import PromptRows
 
     ranges = rl.book.config.prompt_range or {}
     out = {}
-    for name in _single_turn_envs(rl):
+    for name in (*_single_turn_envs(rl), *_signed_episode_sources(rl)):
         rows = ranges.get(name)
         if isinstance(rows, PromptRows):
             out[name] = {"start": rows.start, "end": rows.end, "exclude": [list(x) for x in rows.exclude]}

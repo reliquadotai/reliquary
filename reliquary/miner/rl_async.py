@@ -1734,6 +1734,8 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                                       work_dir=(task_dir or Path(work_dir)) / "ckpt-download", model_dir=model_files)
                 weights = PayWeights(validator_url, prefix=prefix).weights
                 blocks = await episode_blocks(transport)
+            rows_of = None if dry_run else getattr(transport, "prompt_rows", None)
+            served_rows = await rows_of() if rows_of is not None else {}
             if generator is not None and blocks != engine_blocks:
                 # vetted before the move, changed since: not this engine's envs
                 chooser.deny(task)
@@ -1745,6 +1747,10 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                 options = dict(episode_options or {})
                 if blocks:
                     options["prefix"] = prefix
+                    # The validator sends these envs' task prompts with their leases: no env package needed.
+                    served = frozenset(name for name in blocks if name in served_rows)
+                    if served:
+                        options["served_prompts"] = served
                 generator = await asyncio.to_thread(
                     miner_generator, config, blocks=blocks, fake_generator=fake_generator, dry_run=dry_run,
                     base_model_dir=base_model_dir or str(model_files), work_dir=work_dir, swap=swap,
@@ -1764,8 +1770,6 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                 os.environ[ROWS_URL_ENV] = f"{validator_url.rstrip('/')}{prefix}"
                 task_envs += tuple(e for e in await transport.customer_envs() if e not in task_envs)
             sources = getattr(getattr(generator, "episodes", None), "sources", None) or {}
-            rows_of = None if dry_run else getattr(transport, "prompt_rows", None)
-            served_rows = await rows_of() if rows_of is not None else {}
             ranges = planner_ranges(task_envs, sources=sources, blocks=blocks, prompt_ranges=prompt_ranges,
                                     served_rows=served_rows)
             planners = {name: PromptPlanner(name, ranges[name]) for name in task_envs}

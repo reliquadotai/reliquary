@@ -1211,3 +1211,22 @@ def test_a_lease_prompt_is_the_graders_text_and_system_never_the_answer():
     assert served_prompt_rows(rl) == {"math": {"start": 0, "end": 100},
                                       "code": {"start": 0, "end": 50, "exclude": [[5, 7]]}}
     assert lease_prompt(SimpleNamespace(submissions=None), "math", 1) is None
+
+
+def test_a_signed_episode_lease_carries_its_task_prompt_and_rows():
+    from types import SimpleNamespace
+
+    from reliquary.protocol.rl_prompt_ranges import PromptRows
+    from reliquary.validator.rl_async_service import lease_prompt, served_prompt_rows
+
+    class Source:
+        def prompt(self, idx):
+            return f"fix issue {idx}"
+
+    grader = SimpleNamespace(environments={}, episodes={"swe": SimpleNamespace(source=Source()),
+                                                        "telecom": SimpleNamespace(world=object())})
+    rl = SimpleNamespace(submissions=SimpleNamespace(grader=grader), book=SimpleNamespace(config=SimpleNamespace(
+        prompt_range={"swe": PromptRows(0, 60, ((10, 20),)), "telecom": (0, 9)})))
+    assert lease_prompt(rl, "swe", 4) == {"text": "fix issue 4", "system": None}
+    assert lease_prompt(rl, "telecom", 4) is None                    # a replayed world: its miner plays it
+    assert served_prompt_rows(rl) == {"swe": {"start": 0, "end": 60, "exclude": [[10, 20]]}}
