@@ -410,7 +410,8 @@ class VLLMRolloutGenerator:
     ) -> None:
         self.model_path = model_path
         self.revision = revision
-        # The compute dtype of the job it serves (``JobSpec.dtype``); another one reloads the engine.
+        # The compute dtype of the jobs it serves (``JobSpec.dtype``), for its life: an in-process vLLM engine is
+        # never freed (H100, 2026-12-12: the next one refused to start), so another dtype is another process.
         self.dtype = dtype
         self._settings = {
             "max_model_len": max_model_len,
@@ -459,8 +460,8 @@ class VLLMRolloutGenerator:
         )
         return engine
 
-    def reload(self, model_path: str, revision: str | None = None, dtype: str | None = None) -> None:
-        """Point the generator at new weights (and ``dtype``, when given).
+    def reload(self, model_path: str, revision: str | None = None) -> None:
+        """Point the generator at new weights, in the dtype it was built in.
 
         vLLM holds its weights for the engine's life, so this rebuilds it. That
         costs a model load per checkpoint, which is why the miner pulls a
@@ -468,18 +469,7 @@ class VLLMRolloutGenerator:
         """
         del self._llm
         self.model_path, self.revision = model_path, revision
-        if dtype is not None:
-            self.dtype = dtype
         self._llm = self._build(model_path, revision)
-
-    def ensure_dtype(self, dtype: str) -> bool:
-        """Serve the next job in ``dtype``: the engine is rebuilt (same weights) when it computes in another one.
-        True when it was rebuilt."""
-        if dtype == self.dtype:
-            return False
-        logger.info("vLLM engine computes in %s, the next job in %s: reloading", self.dtype, dtype)
-        self.reload(self.model_path, self.revision, dtype=dtype)
-        return True
 
     def generate(
         self, prompt_tokens: list[int], *, randomness: str, prompt_idx: int,

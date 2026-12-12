@@ -414,6 +414,12 @@ def mine_steps(*, job, hotkey, client, generator, tokenizer, render, sign,
     """``_mine_steps``, ended cleanly (one log line, no retry) when the
     validator says the job is retired."""
     counts: Counter[str] = Counter()
+    refusal = engine_dtype_refusal(job, getattr(generator, "dtype", None))
+    if refusal is not None:
+        # Before any ask, lease or submission: nothing is ever signed in a dtype the engine does not compute in.
+        logger.error("%s", refusal)
+        counts["engine_dtype_mismatch"] += 1
+        raise CorpusMinerHalted(refusal, counts=dict(counts))
     try:
         if getattr(job.sampling, "draw", None) is not None:
             return _mine_draw_steps(job=job, hotkey=hotkey, client=client, generator=generator,
@@ -460,6 +466,19 @@ def pick_draw_slot(job, open_body, taken: dict[int, set[int]], closed: set[int],
         if free:
             candidates.append((prompt, free[0]))
     return rng.choice(candidates) if candidates else None
+
+
+def engine_dtype_refusal(job, engine_dtype: str | None) -> str | None:
+    """Why this process's engine cannot serve ``job``, or None. An engine computes in one dtype for its life (vLLM
+    frees nothing in-process), and a job is bid on, leased and signed only in its own dtype: a miner whose engine is
+    in another one must restart on the job. ``engine_dtype`` None: an engine that names none, bfloat16."""
+    from reliquary.corpus.job import DEFAULT_DTYPE, job_dtype
+
+    engine = engine_dtype or DEFAULT_DTYPE
+    if engine == job_dtype(job):
+        return None
+    return (f"job {getattr(job, 'job_id', '?')} computes in {job_dtype(job)}, this engine in {engine}: "
+            f"restart the miner on the job to serve it")
 
 
 def _with_dtype(body: dict, dtype: str | None) -> dict:

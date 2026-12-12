@@ -808,6 +808,17 @@ def declared_want(max_live_per_job: int, concurrency: int, identities: int) -> i
     return max(1, min(int(max_live_per_job), -(-int(concurrency) // max(1, int(identities)))))
 
 
+def refuse_engine_dtype(job, core) -> None:
+    """Halt before any lease when the engine core does not compute in the job's dtype
+    (``corpus_miner.engine_dtype_refusal``)."""
+    from reliquary.miner.corpus_miner import engine_dtype_refusal
+
+    refusal = engine_dtype_refusal(job, getattr(core, "dtype", None))
+    if refusal is not None:
+        logger.error("%s", refusal)
+        raise CorpusMinerHalted(refusal, counts={"engine_dtype_mismatch": 1})
+
+
 async def run_agentic_miner(*, job, checkpoint_dir: str, proof, tokenizer, identities, client,
                             concurrency: int = 8, port: int = 8011,
                             gpu_memory_utilization: float | None = None,
@@ -858,6 +869,7 @@ async def run_agentic_miner(*, job, checkpoint_dir: str, proof, tokenizer, ident
                         max_total_tokens=job.episode.max_total_tokens, max_num_seqs=max_num_seqs,
                         gpu_memory_utilization=gpu_memory_utilization,
                         dtype=job_dtype(job), **({"forced": True, "lm_head_fp32": True} if drawn else {}))
+    refuse_engine_dtype(job, core)
     engine = GenerateEngine(core, max_total_tokens=job.episode.max_total_tokens,
                             max_tokens_per_turn=job.episode.max_tokens_per_turn,
                             **({"draws": ForcedDraws()} if drawn else {}))
@@ -940,6 +952,7 @@ async def run_suite_miner(*, job, checkpoint_dir: str, proof, tokenizer, identit
                         max_total_tokens=job.episode.max_total_tokens, max_num_seqs=max_num_seqs,
                         gpu_memory_utilization=gpu_memory_utilization,
                         dtype=job_dtype(job), **({"forced": True, "lm_head_fp32": True} if drawn else {}))
+    refuse_engine_dtype(job, core)
     engine = GenerateEngine(core, max_total_tokens=job.episode.max_total_tokens,
                             max_tokens_per_turn=job.episode.max_tokens_per_turn,
                             **({"draws": ForcedDraws()} if drawn else {}))

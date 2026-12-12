@@ -65,9 +65,13 @@ def batch_tokens_for(free_bytes: int | None, default: int) -> int:
 
 
 def _free_cuda_bytes() -> int | None:
+    """Free card memory, the allocator's cache included (reserved but unallocated: ours to reuse). Read after a
+    calibration, the cache alone hid ~13 GB on an H100 and kept a 9B from its second weight copy (2026-12-12)."""
     import torch
 
-    return torch.cuda.mem_get_info()[0] if torch.cuda.is_available() else None
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
 
 
 class DiskTooSmall(RuntimeError):

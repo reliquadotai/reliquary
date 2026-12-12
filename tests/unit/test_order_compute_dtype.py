@@ -366,25 +366,90 @@ def test_a_miners_bid_and_lease_name_a_float16_jobs_dtype_and_nothing_on_bfloat1
     assert ask_body("j", "h", 0.1, sign, 2, swap=True, dtype="float16")["dtype"] == "float16"
 
 
-def test_a_draw_miner_leases_in_its_jobs_dtype_and_halts_on_a_mismatch():
-    from reliquary.miner.corpus_miner import CorpusMinerHalted, mine_steps
-    from tests.unit.test_draw_leases import _Gen, _LeasingClient, _Tok
+class _HalfGen:
+    """A draw generator whose engine computes in ``dtype``."""
+
+    def __init__(self, dtype):
+        from tests.unit.test_draw_leases import _Gen
+
+        self._gen, self.dtype = _Gen(), dtype
+
+    def generate_drawn(self, prompt_ids, draws):
+        return self._gen.generate_drawn(prompt_ids, draws)
+
+
+def _mine_draw(job, client, generator, **kw):
+    from reliquary.miner.corpus_miner import mine_steps
+    from tests.unit.test_draw_leases import _Tok
+
+    return mine_steps(job=job, hotkey="5A", client=client, generator=generator, tokenizer=_Tok(),
+                      render=lambda i: f"prompt {i}", sign=lambda body: "sig", sleep=lambda s: None,
+                      sign_lease=lambda body: "lsig", **kw)
+
+
+def test_a_draw_miner_leases_in_its_engines_dtype_and_halts_on_a_refusal():
+    from reliquary.miner.corpus_miner import CorpusMinerHalted
+    from tests.unit.test_draw_leases import _LeasingClient
     from tests.unit.test_eval_draw import _job
 
     job = _job(dtype="float16")
-
-    def mine(client):
-        return mine_steps(job=job, hotkey="5A", client=client, generator=_Gen(), tokenizer=_Tok(),
-                          render=lambda i: f"prompt {i}", sign=lambda body: "sig", sleep=lambda s: None,
-                          sign_lease=lambda body: "lsig")
-
     client = _LeasingClient([])
-    mine(client)
+    _mine_draw(job, client, _HalfGen("float16"))
     assert client.lease_bodies[0]["dtype"] == "float16"
     refused = _LeasingClient([{"leased": False, "reason": "dtype_mismatch",
                                "detail": {"job_dtype": "float16", "dtype": "bfloat16"}}])
     with pytest.raises(CorpusMinerHalted, match="dtype_mismatch"):
-        mine(refused)
+        _mine_draw(job, refused, _HalfGen("float16"))
+
+
+@pytest.mark.parametrize("engine,job_dtype_", [("bfloat16", "float16"), ("float16", "bfloat16"), (None, "float16")])
+def test_a_miner_never_bids_on_or_leases_a_job_in_another_dtype_than_its_engine(engine, job_dtype_, monkeypatch):
+    from reliquary.miner import corpus_miner
+    from reliquary.miner.corpus_miner import CorpusMinerHalted
+    from tests.unit.test_draw_leases import _Gen, _LeasingClient
+    from tests.unit.test_eval_draw import _job
+
+    job = _job(**({"dtype": job_dtype_} if job_dtype_ != "bfloat16" else {}))
+    client = _LeasingClient([])
+    client.asks = []
+    client.ask = lambda body: client.asks.append(body) or {"accepted": True, "reason": "accepted"}
+    # A generator that names no dtype is a bfloat16 engine (every one before the field).
+    generator = _Gen() if engine is None else _HalfGen(engine)
+    logged = []
+    monkeypatch.setattr(corpus_miner, "logger", SimpleNamespace(error=lambda fmt, *a: logged.append(fmt % a)))
+    with pytest.raises(CorpusMinerHalted, match="restart"):
+        _mine_draw(job, client, generator, ask_alpha_per_mtoken=0.1)
+    assert client.lease_bodies == [] and client.asks == [] and client.submitted == []
+    assert any("restart" in line for line in logged)
+
+
+def test_the_engine_dtype_refusal_names_both_dtypes():
+    from reliquary.miner.corpus_miner import engine_dtype_refusal
+    from tests.unit.test_eval_draw import _job
+
+    assert engine_dtype_refusal(_job(dtype="float16"), "float16") is None
+    assert engine_dtype_refusal(_job(), "bfloat16") is None
+    refusal = engine_dtype_refusal(_job(dtype="float16"), "bfloat16")
+    assert "float16" in refusal and "bfloat16" in refusal and "restart" in refusal
+
+
+def test_the_agentic_miner_refuses_a_core_in_another_dtype(monkeypatch):
+    import asyncio
+
+    from reliquary.miner import agentic_miner, corpus_generate_server, suite_episode
+
+    monkeypatch.setattr(corpus_generate_server, "VllmTurnCore",
+                        lambda checkpoint_dir, **kw: SimpleNamespace(dtype="bfloat16"))
+    monkeypatch.setattr(suite_episode, "suite_stop_ids", lambda encode: [2])
+    monkeypatch.setattr(agentic_miner, "has_draw", lambda job: True)
+    started = []
+    monkeypatch.setattr(corpus_generate_server, "GenerateEngine", lambda core, **kw: started.append(core))
+    job = SimpleNamespace(dtype="float16", sampling=SimpleNamespace(), episode=SimpleNamespace(
+        max_total_tokens=64, max_tokens_per_turn=8))
+    with pytest.raises(agentic_miner.CorpusMinerHalted, match="restart"):
+        asyncio.run(agentic_miner.run_suite_miner(job=job, checkpoint_dir="ckpt", proof=None,
+                                                  tokenizer=SimpleNamespace(), identities=[], client=None))
+    assert started == []
 
 
 def test_the_contract_bids_of_a_float16_job_stand_on_its_own_market():
@@ -480,18 +545,17 @@ def _rollout_generator(monkeypatch, **kw):
     return vllm_generation.VLLMRolloutGenerator("/m", lm_head_fp32=True, **kw)
 
 
-def test_the_rollout_generator_reloads_only_when_the_next_jobs_dtype_differs(monkeypatch):
+def test_a_rollout_generator_keeps_one_dtype_for_its_life(monkeypatch):
+    # An in-process vLLM engine is never freed (H100, 2026-12-12: the next one refused to start): another dtype
+    # is another process, never a reload.
     generator = _rollout_generator(monkeypatch)
-    assert [b["dtype"] for b in _RolloutLLM.built] == ["bfloat16"]
-    assert generator.ensure_dtype("bfloat16") is False and len(_RolloutLLM.built) == 1
-    assert generator.ensure_dtype("float16") is True
-    assert [b["dtype"] for b in _RolloutLLM.built] == ["bfloat16", "float16"]
-    assert _RolloutLLM.built[-1]["model"] == "/m" and _RolloutLLM.built[-1]["hf_overrides"] == {
-        "head_dtype": "float32"}
-    assert generator.ensure_dtype("float16") is False and len(_RolloutLLM.built) == 2
-    # A checkpoint reload keeps the dtype it computes in.
+    assert not hasattr(generator, "ensure_dtype")
+    import inspect
+
+    assert "dtype" not in inspect.signature(generator.reload).parameters
     generator.reload("/m2")
-    assert _RolloutLLM.built[-1]["dtype"] == "float16"
+    assert [b["dtype"] for b in _RolloutLLM.built] == ["bfloat16", "bfloat16"]
+    assert _RolloutLLM.built[-1]["hf_overrides"] == {"head_dtype": "float32"}
 
 
 def test_a_rollout_generator_starts_in_the_dtype_it_is_given(monkeypatch):
@@ -904,3 +968,49 @@ def test_the_order_judge_scores_a_float16_order_in_float16():
 
     asyncio.run(server._score(Connection(), 1, "math-v1", [{"tokens": [1, 2], "prompt_len": 1}]))
     assert seen["dtype"] == "float16" and seen["sent"]
+
+
+# -- an executor counts the allocator's cache as free room --------------------------------------------------
+
+
+def _allocator(monkeypatch, *, free, reserved, allocated):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (int(free), int(80 * GB)))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *a: int(reserved))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a: int(allocated))
+
+
+def test_free_cuda_bytes_counts_reserved_but_unallocated_memory_as_free(monkeypatch):
+    from reliquary.validator import corpus_audit_executor as ex
+
+    # Measured on an H100 after the 9B's bf16 load and calibration: 53.2 GB free, ~13 GB cached by the allocator.
+    _allocator(monkeypatch, free=53.2 * GB, reserved=32 * GB, allocated=19 * GB)
+    assert ex._free_cuda_bytes() == int(53.2 * GB) + 13 * GB
+
+
+@pytest.mark.parametrize("weights,room", [(19 * GB, True), (55.6 * GB, False)])
+def test_a_9b_gets_its_second_copy_on_an_h100_and_a_27b_does_not(monkeypatch, weights, room):
+    import asyncio
+
+    from reliquary.validator import corpus_audit_executor as ex
+
+    if weights > 40 * GB:
+        # The 27B: 55.6 GB of weights, ~20 GB free beside them, ~3 GB cached.
+        _allocator(monkeypatch, free=20 * GB, reserved=58.6 * GB, allocated=55.6 * GB)
+    else:
+        _allocator(monkeypatch, free=53.2 * GB, reserved=32 * GB, allocated=19 * GB)
+    http = _ExecHttp({"bfloat16": 0, "float16": 1})
+    loads = []
+    executor = ex.AuditExecutor(http=http, executor_id="pod-1", token="x", model_id="m", model_revision="r",
+                                load_model=lambda m, r, d="bfloat16": loads.append(d) or f"model-{d}",
+                                model_bytes=lambda m: int(weights), batch_tokens=65536, heartbeat_seconds=1e9)
+    executor._models = {"bfloat16": "model-bfloat16"}
+    executor._loaded_at = executor._clock()          # just loaded: not overdue for a swap
+    executor._demand = {"bfloat16": 3, "float16": 1}
+    executor._calibrate = lambda dtype: 1.0
+    assert executor._room_for_another() is room
+    asyncio.run(executor._balance_dtypes())
+    # With room both are held; without, bfloat16 work still waits, so it is kept.
+    assert sorted(executor._models) == (["bfloat16", "float16"] if room else ["bfloat16"])
