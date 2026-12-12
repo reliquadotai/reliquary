@@ -15,10 +15,11 @@ from typing import Any
 from reliquary.protocol.release_contract import canonical_json_bytes, canonical_sha256
 from reliquary.rl_orders.checkpoint_delivery import FREEZE_SECONDS, MANIFEST_BYTES, CheckpointConflict, CheckpointUnavailable
 from reliquary.rl_orders.pod_delivery import (
-    _ABSENT, _CONFLICT, MIN_COPY_BYTES_PER_S, PREFIX, SCHEMA_V2, PodCheckpointStore, _code, validate_manifest,
+    _ABSENT, _CONFLICT, MAX_TOTAL_BYTES, MAX_V2_FILES, MIN_COPY_BYTES_PER_S, PREFIX, SCHEMA_V2, PodCheckpointStore,
+    _code, validate_manifest,
 )
 from reliquary.tinker_market.checkpoints import PREFIX as TINKER_PREFIX
-from reliquary.tinker_market.checkpoints import OrderCheckpoints
+from reliquary.tinker_market.checkpoints import MAX_CHECKPOINTS, OrderCheckpoints, record_problem
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +52,32 @@ def _private_source(checkpoints: OrderCheckpoints, key: str) -> Iterable[bytes]:
         body.close()
 
 
-def _saved(index: Mapping) -> list[dict]:
-    """The index's checkpoints, in a fixed order (model, kind, name)."""
-    found = [entry for entries in index.get("models", {}).values() for entry in entries.values()]
-    return sorted(found, key=lambda e: (e["model_id"], e["kind"], e["name"]))
+def _saved(task_id: str, index: Mapping) -> list[dict]:
+    """The index's deliverable checkpoints, in a fixed order (model, kind, name). An entry the manifest could not
+    hold is skipped and logged, newest first within the manifest's limits: the rest is still delivered."""
+    found = [e for es in (index.get("models") or {}).values() if isinstance(es, Mapping) for e in es.values()]
+    valid = []
+    for e in found:
+        problem = record_problem(e)
+        if problem is None:
+            valid.append(e)
+        else:
+            logger.error("tinker delivery of %s: skipping checkpoint %r (%s)", task_id,
+                         {k: e.get(k) for k in ("model_id", "kind", "name", "commit_id")} if isinstance(e, Mapping)
+                         else e, problem[1])
+    kept, slots, files, size = [], set(), 0, 0
+    for e in sorted(valid, key=lambda e: (-float(e["created_at"]), e["model_id"], e["kind"], e["name"])):
+        slot = (e["model_id"], e["kind"], e["name"])
+        weight = sum(f["size"] for f in e["files"])
+        if (slot in slots or len(kept) >= MAX_CHECKPOINTS or files + len(e["files"]) > MAX_V2_FILES
+                or size + weight > MAX_TOTAL_BYTES):
+            logger.error("tinker delivery of %s: skipping checkpoint %s/%s/%s (duplicate or over the manifest's "
+                         "limits)", task_id, *slot)
+            continue
+        kept.append(e)
+        slots.add(slot)
+        files, size = files + len(e["files"]), size + weight
+    return sorted(kept, key=lambda e: (e["model_id"], e["kind"], e["name"]))
 
 
 def deliver_tinker(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckpoints, *,
@@ -65,9 +88,12 @@ def deliver_tinker(entry: Any, store: PodCheckpointStore, checkpoints: OrderChec
     task_id = entry.task_id
     if store.load_manifest(task_id) is not None:
         return "delivered"
-    if not is_final(entry) or final_saves not in FINAL_SAVES_SETTLED:
+    if not is_final(entry):
         return "waiting"
-    saved = _saved(checkpoints.index())
+    # The summary can stay "pending" (controller stopped or crashed in the window): the index times out on its own.
+    if final_saves not in FINAL_SAVES_SETTLED and checkpoints.final_state(checkpoints.clock()) not in FINAL_SAVES_SETTLED:
+        return "waiting"
+    saved = _saved(task_id, checkpoints.index())
     if not saved:
         return "no_steps"
     total = sum(f["size"] for e in saved for f in e["files"])

@@ -74,7 +74,7 @@ class _Chunk(_Strict):
 
 class _Artifact(_Strict):
     artifact_id: str = Field(pattern=_SHA)
-    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+    name: str = Field(pattern=_COMPONENT.pattern)
     kind: str = Field(pattern=r"^(weights|delta|model|index)$")
     size: int = Field(ge=0, le=MAX_OBJECT_BYTES)
     sha256: str = Field(pattern=_SHA)

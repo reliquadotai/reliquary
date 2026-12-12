@@ -280,3 +280,34 @@ def test_the_supervisor_sweeps_retired_tinker_orders_hourly(tmp_path):
     now[0] += 3600
     sup.tick()
     assert deliveries.calls == [(["order-tinker-t1"], 1000.0), (["order-tinker-t1"], 4660.0)]
+
+
+@pytest.mark.parametrize("saves", ["pending", "running", None])
+def test_final_saves_stuck_in_the_summary_deliver_once_the_index_times_out(setup, saves):
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "weights", "step-1", 10.0, {"adapter.safetensors": b"abc"})
+    oc.stop(1000.0 - 599)
+    assert _deliver(store, oc, saves=saves) == "waiting"                # the window is still open
+    stopped = OrderCheckpoints(bucket, "private", TASK, clock=lambda: 1001.0 + 1)
+    assert _deliver(store, stopped, saves=saves) == "delivered"         # 601 s after the stop
+
+
+def test_an_index_entry_the_manifest_cannot_hold_is_skipped(setup, caplog):
+    import json
+
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "weights", "step-1", 10.0, {"adapter.safetensors": b"abc"})
+    key = f"{TINKER_PREFIX}{TASK}/index.json"
+    doc = json.loads(bucket.objects[key])
+    good = doc["models"]["m1"]["weights/step-1"]
+    bad = {**good, "files": [{"name": "_x.bin", "size": 3, "sha256": "ab" * 32}]}
+    doc["models"]["m1"]["auto/7"] = {**bad, "kind": "auto", "name": "7", "created_at": 99.0}
+    doc["models"]["m2"] = {"weights/a": {**good, "model_id": "m2", "name": "a", "created_at": -1},
+                           "weights/b": {**good, "model_id": "m2", "name": "b", "created_at": 50.0,
+                                         "files": [{**good["files"][0], "sha256": "zz"}]}}
+    bucket.put_object("private", key, json.dumps(doc).encode())
+    assert _deliver(store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    assert [(c["model_id"], c["name"]) for c in manifest["checkpoints"]] == [("m1", "step-1")]
+    assert manifest["latest"]["name"] == "step-1"
+    assert sum("skipping checkpoint" in r.message for r in caplog.records) == 3

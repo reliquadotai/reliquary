@@ -238,3 +238,51 @@ def test_a_failed_object_delete_after_the_swap_does_not_fail_the_commit():
     assert oc.index()["models"][MODEL]["weights/step-1"]["commit_id"] == "c2"
     oc.delete(MODEL, "weights", "step-1")
     assert oc.index()["models"][MODEL] == {}
+
+
+@pytest.mark.parametrize("change", [
+    {"files": [{"name": "adapter.bin", "size": 3, "sha256": "AB" * 32}]},
+    {"files": [{"name": "adapter.bin", "size": 3, "sha256": "ab" * 31}]},
+    {"files": [{"name": "_adapter.bin", "size": 3, "sha256": "ab" * 32}]},
+    {"files": [{"name": ".adapter.bin", "size": 3, "sha256": "ab" * 32}]},
+    {"created_at": -1.0}, {"created_at": float("inf")}, {"created_at": float("nan")}, {"created_at": True},
+])
+def test_a_record_the_delivery_could_not_hold_is_refused(change):
+    s3, _, oc = _make()
+    _, rec = _save(s3, oc)
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(rec | change)
+    assert e.value.code == "invalid"
+    assert oc.index()["models"] == {}
+
+
+def test_the_257th_live_checkpoint_is_refused():
+    from reliquary.tinker_market.checkpoints import MAX_CHECKPOINTS
+
+    s3, _, oc = _make()
+    for i in range(MAX_CHECKPOINTS):
+        oc.commit(_save(s3, oc, name=f"s{i}", model=f"m{i % 4}")[1])
+    _, rec = _save(s3, oc, name="one-more")
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(rec)
+    assert e.value.code == "limit"
+    oc.commit(_save(s3, oc, name="s1", commit="c2", model="m1")[1])        # a re-save of a live slot still lands
+    oc.delete("m0", "weights", "s0")
+    oc.commit(rec)
+
+
+def test_files_over_the_manifest_limit_are_refused():
+    from reliquary.rl_orders.pod_delivery import MAX_V2_FILES
+
+    s3, _, oc = _make()
+    files = []
+    for i in range(MAX_V2_FILES // 2 + 1):
+        for name in ("big", "big2"):
+            s3.objects[oc.object_key(MODEL, "weights", name, "c1", f"f{i}.bin")] = (b"x", '"x"')
+        files.append({"name": f"f{i}.bin", "size": 1, "sha256": "ab" * 32})
+    rec = {"model_id": MODEL, "kind": "weights", "name": "big", "commit_id": "c1", "created_at": 5.0,
+           "ttl_seconds": None, "files": files[:MAX_V2_FILES // 2]}
+    oc.commit(rec)
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(rec | {"name": "big2", "files": files})
+    assert e.value.code == "limit"

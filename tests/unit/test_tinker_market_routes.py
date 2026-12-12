@@ -221,3 +221,21 @@ _RECORD = {"model_id": "m", "kind": "weights", "name": "s", "commit_id": "c", "c
 def test_malformed_checkpoint_bodies_are_400(path, body):
     client, _, _ = _checkpoint_client()
     assert client.post(f"/rl/trainer/tinker/checkpoints/{path}", headers=AUTH, json=body).status_code == 400
+
+
+def test_an_undeliverable_or_over_limit_commit_answers_409():
+    from reliquary.tinker_market.checkpoints import CheckpointRefused
+
+    client, s3, oc = _checkpoint_client()
+    key = oc.object_key("model-1", "weights", "s", "c1", "adapter.bin")
+    s3.objects[key] = (b"abc", '"x"')
+    record = {"model_id": "model-1", "kind": "weights", "name": "s", "commit_id": "c1", "created_at": -5.0,
+              "ttl_seconds": None, "files": [{"name": "adapter.bin", "size": 3, "sha256": "ab" * 32}]}
+    def post(body):
+        return client.post("/rl/trainer/tinker/checkpoints/commit", headers=AUTH, json=body)
+
+    invalid = post(record)
+    assert invalid.status_code == 409 and invalid.json() == {"error": "invalid"}
+    oc.commit = lambda rec: (_ for _ in ()).throw(CheckpointRefused("limit"))
+    limit = post(record | {"created_at": 5.0})
+    assert limit.status_code == 409 and limit.json() == {"error": "limit"}

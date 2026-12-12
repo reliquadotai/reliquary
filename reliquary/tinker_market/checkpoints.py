@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from typing import Any, Callable
 
-from reliquary.rl_orders.pod_delivery import _ABSENT, _CONFLICT, _code
+from reliquary.rl_orders.checkpoint_delivery import _COMPONENT as _FILE_NAME
+from reliquary.rl_orders.pod_delivery import _ABSENT, _CONFLICT, MAX_TOTAL_BYTES, MAX_V2_FILES, _code
 from reliquary.shared.task_id import TASK_ID_RE
 from reliquary.validator.rl_checkpoint import presigner
 
@@ -23,7 +25,9 @@ FINAL_WINDOW_S = 600.0
 KINDS = ("weights", "sampler_weights", "external_weights", "auto")
 FINAL_NAME = "final"
 CAS_RETRIES = 5
+MAX_CHECKPOINTS = 256                       # live checkpoints per order: what one delivery manifest lists
 _SEGMENT = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class CheckpointRefused(ValueError):
@@ -36,6 +40,37 @@ def _segment(value: Any) -> str:
     if not isinstance(value, str) or value in (".", "..") or not _SEGMENT.match(value):
         raise CheckpointRefused("scope", f"bad path segment {value!r}")
     return value
+
+
+def record_problem(record: Any) -> tuple[str, str] | None:
+    """Why a checkpoint record cannot be delivered, as ``(refusal code, reason)``, or None. The commit refuses it;
+    the delivery skips an entry an older index already holds."""
+    try:
+        model_id, kind, name = record["model_id"], record["kind"], record["name"]
+        commit_id, files, created = record["commit_id"], record["files"], record["created_at"]
+    except (KeyError, TypeError):
+        return "scope", "malformed record"
+    for value in (model_id, name, commit_id):
+        if not isinstance(value, str) or value in (".", "..") or not _SEGMENT.match(value):
+            return "scope", f"bad path segment {value!r}"
+    if kind not in KINDS:
+        return "scope", f"bad kind {kind!r}"
+    if not isinstance(files, list) or not files:
+        return "scope", "no files"
+    if isinstance(created, bool) or not isinstance(created, (int, float)) or not math.isfinite(created) \
+            or created < 0:
+        return "invalid", "created_at must be a finite time >= 0"
+    for f in files:
+        if not isinstance(f, dict):
+            return "scope", "malformed file"
+        size = f.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= MAX_FILE_BYTES:
+            return "size", f"bad size for {f.get('name')!r}"
+        if not isinstance(f.get("name"), str) or not _FILE_NAME.match(f["name"]):
+            return "invalid", f"bad file name {f.get('name')!r}"
+        if not isinstance(f.get("sha256"), str) or not _SHA256.match(f["sha256"]):
+            return "invalid", f"bad sha256 for {f['name']!r}"
+    return None
 
 
 class OrderCheckpoints:
@@ -148,19 +183,15 @@ class OrderCheckpoints:
                     logger.warning("checkpoint object delete failed: %s (%s)", key, exc)
 
     def commit(self, record: dict) -> dict:
-        try:
-            model_id, kind, name = record["model_id"], record["kind"], record["name"]
-            commit_id, files = record["commit_id"], record["files"]
-            ttl, created = record.get("ttl_seconds"), record["created_at"]
-        except (KeyError, TypeError) as exc:
-            raise CheckpointRefused("scope", "malformed record") from exc
-        if not isinstance(files, list) or not files:
-            raise CheckpointRefused("scope", "no files")
+        problem = record_problem(record)
+        if problem is not None:
+            raise CheckpointRefused(*problem)
+        model_id, kind, name = record["model_id"], record["kind"], record["name"]
+        commit_id, files = record["commit_id"], record["files"]
+        ttl, created = record.get("ttl_seconds"), record["created_at"]
         keys = [self.object_key(model_id, kind, name, commit_id, f["name"]) for f in files]
         for key, f in zip(keys, files):
-            size = f.get("size")
-            if not isinstance(size, int) or not 0 <= size <= MAX_FILE_BYTES:
-                raise CheckpointRefused("size")
+            size = f["size"]
             try:
                 head = self.client.head_object(Bucket=self.bucket, Key=key)
             except Exception as exc:
@@ -186,6 +217,11 @@ class OrderCheckpoints:
                     raise CheckpointRefused("closed")
             slot = f"{kind}/{name}"
             old = entries.get(slot)
+            live = [e for es in doc["models"].values() for k, e in es.items() if es is not entries or k != slot]
+            live.append(entry)
+            if (len(live) > MAX_CHECKPOINTS or sum(len(e["files"]) for e in live) > MAX_V2_FILES
+                    or sum(f["size"] for e in live for f in e["files"]) > MAX_TOTAL_BYTES):
+                raise CheckpointRefused("limit", "the order holds too many checkpoints; delete some first")
             if old is not None and old["commit_id"] != commit_id:
                 replaced.append(old)
             entries[slot] = entry
