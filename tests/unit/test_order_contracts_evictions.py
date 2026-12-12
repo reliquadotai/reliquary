@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from tests.unit.test_order_contracts_exits import _contract, _pace_for, _show_up, _two_miners, _vanish
 from tests.unit.contract_helpers import lease, share
-from reliquary.corpus.order_contracts import DISAPPEAR_SECONDS, LEASE_FLOOR_SECONDS, PACE_SECONDS
+from reliquary.corpus.order_contracts import DISAPPEAR_SECONDS, LEASE_FLOOR_SECONDS, LEASE_NO_HISTORY_SECONDS, PACE_SECONDS
 
 
 def test_two_lapses_among_many_deliveries_are_not_a_disappearance():
@@ -41,7 +41,8 @@ def test_a_signed_episode_order_measures_its_rate_over_its_own_window():
     lease(c, book, "A")
     _pace_for(c, clock, 2 * DISAPPEAR_SECONDS)
     assert _contract(c, "A")["state"] == "active"               # 30 min without a delivery: an episode still runs
-    _pace_for(c, clock, window - 2 * DISAPPEAR_SECONDS + PACE_SECONDS)
+    # Committed from a lease after its first lease, over the whole window.
+    _pace_for(c, clock, LEASE_NO_HISTORY_SECONDS + window - 2 * DISAPPEAR_SECONDS + PACE_SECONDS)
     assert _contract(c, "A") is None
     assert c.view("A")["ended_by"] == "rate"
 
@@ -80,9 +81,9 @@ def test_a_new_hotkey_on_a_fast_order_leases_for_what_the_order_really_takes():
 def test_a_long_order_measures_rate_over_two_of_a_hotkeys_leases():
     c, clock, _, book = _two_miners(job_lease_seconds=ORDER_LEASE)
     lease(c, book, "A")
-    _pace_for(c, clock, ORDER_LEASE)
-    assert _contract(c, "A")["state"] == "active"                 # one lease length: a sample may still decode
-    _pace_for(c, clock, ORDER_LEASE + 2 * PACE_SECONDS)
+    _pace_for(c, clock, ORDER_LEASE + 2 * ORDER_LEASE - 2 * PACE_SECONDS)
+    assert _contract(c, "A")["state"] == "active"                 # a lease of decoding, then two of commitment
+    _pace_for(c, clock, 2 * PACE_SECONDS)
     assert _contract(c, "A") is None
     assert c.view("A")["ended_by"] == "rate"
 

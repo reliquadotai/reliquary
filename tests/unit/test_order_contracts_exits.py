@@ -303,8 +303,9 @@ def _pace_for(c, clock, seconds):
 def test_disappearance_by_slow_rate():
     c, clock, standing, book = _two_miners(own=0.1, other=0.3)
     lease(c, book, "A")
-    _pace_for(c, clock, DISAPPEAR_SECONDS - PACE_SECONDS)
-    assert _contract(c, "A")["state"] == "active"                # its first lease has not run its length
+    # Its commitment starts a lease after its first lease; one full window of it under half is a disappearance.
+    _pace_for(c, clock, LEASE_NO_HISTORY_SECONDS + DISAPPEAR_SECONDS - 2 * PACE_SECONDS)
+    assert _contract(c, "A")["state"] == "active"
     _pace_for(c, clock, PACE_SECONDS)                            # one window under half its commitment
     assert _contract(c, "A") is None
     [claim] = _claims(c)
@@ -318,9 +319,9 @@ def test_disappearance_by_slow_rate():
 
 def test_rate_check_waits_a_lease_after_the_first_lease():
     c, clock, _, book = _two_miners()
-    _pace_for(c, clock, 600)
+    _pace_for(c, clock, 600)                                     # its start owes nothing
     lease(c, book, "A")
-    _pace_for(c, clock, LEASE_NO_HISTORY_SECONDS - PACE_SECONDS)
+    _pace_for(c, clock, LEASE_NO_HISTORY_SECONDS + DISAPPEAR_SECONDS - 2 * PACE_SECONDS)
     assert _contract(c, "A")["state"] == "active"
     _pace_for(c, clock, PACE_SECONDS)
     assert _contract(c, "A") is None

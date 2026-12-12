@@ -64,8 +64,11 @@ EXIT_HORIZON_SECONDS = 7200            # RL: the volume left of a leaver is its 
 DISAPPEAR_SECONDS = 900
 DISAPPEAR_RATE = 0.5
 # A hotkey under a new contract may first have to download and load the order's model: it is a no-show only past
-# this (an order built by ``token_auction``; 15 min otherwise).
+# this (RL; an order built by ``token_auction`` follows its model's arrival delay, ``corpus.arrival``).
 NO_SHOW_SECONDS = 1800.0
+# An order's ranking: a coldkey that arrives late on its contracts ranks as up to this much dearer (its arrival
+# share x ARRIVAL_WEIGHT); never what it is paid.
+ARRIVAL_WEIGHT = 0.2
 LAPSE_SHARE = 0.5                       # lapses past this share of a contract's ended leases in the window: gone
 LEASE_TAIL_QUANTILE = 0.9               # a lease also covers 1.5 x this quantile of the hotkey's deliveries
 LEASE_TAIL_FACTOR = 1.5
@@ -167,9 +170,14 @@ def lease_q(standing: Standing, op: str, hotkey: str, order_q: float, held_of) -
 
 def adjusted_price(offer: Candidate | Contract, standing: Standing, *, order_q: float, audit_cost: float, kind: str,
                    held_of=None) -> float:
-    """``price * (2 - r) + q * audit_cost`` (q = 0 for RL)."""
-    q = lease_q(standing, offer.operator, offer.hotkey, order_q, held_of) if kind == "order" else 0.0
-    return offer.price * (2.0 - standing.reliability(offer.operator)) + q * audit_cost
+    """``(price * (2 - r) + q * audit_cost) * (1 + ARRIVAL_WEIGHT * arrival)`` on an order; ``price * (2 - r)`` on
+    RL. Ranks only: a contract pays its own price."""
+    if kind != "order":
+        return offer.price * (2.0 - standing.reliability(offer.operator))
+    q = lease_q(standing, offer.operator, offer.hotkey, order_q, held_of)
+    arrival = _guarded(getattr(standing, "arrival", None), offer.operator, what="arrival")
+    late = 1.0 + ARRIVAL_WEIGHT * min(1.0, max(0.0, 0.5 if arrival is None else float(arrival)))
+    return (offer.price * (2.0 - standing.reliability(offer.operator)) + q * audit_cost) * late
 
 
 def working_share(samples: list[tuple[float, float]]) -> float | None:
@@ -194,7 +202,7 @@ def working_share(samples: list[tuple[float, float]]) -> float | None:
 def select(candidates: list[Candidate], needed: int, standing: Standing, *, market: str, order_q: float,
            audit_cost: float, kind: str, held_of=None,
            incumbents: Mapping[str, Contract] | None = None) -> tuple[list[Contract], list[Candidate]]:
-    """Rank by ``price * (2 - r) + q * audit_cost`` (q = 0 for RL) and contract the cheapest until ``needed`` slots
+    """Rank by ``adjusted_price`` and contract the cheapest until ``needed`` slots
     are covered, the last one maybe in part. A hotkey's capacity is its own GPUs: it takes at most that, net of
     what it holds in other contracts on the market; a coldkey's cap is shared by its hotkeys, net of what the
     coldkey holds in other contracts and of what its other hotkeys take here. Pure: the contracts come back without id or start
@@ -283,7 +291,8 @@ class OrderContracts:
                  mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None,
                  bids_refused: Callable[[], bool] | None = None,
                  disappear_seconds: float = DISAPPEAR_SECONDS, job_lease_seconds: float | None = None,
-                 no_show_seconds: float = DISAPPEAR_SECONDS, standing_bids: bool = True) -> None:
+                 no_show_seconds: float = DISAPPEAR_SECONDS, standing_bids: bool = True,
+                 arrival: Callable[[], float] | None = None, model: str | None = None) -> None:
         if kind not in ("order", "rl"):
             raise ValueError(f"unknown contract kind {kind!r}")
         self.params = params
@@ -311,6 +320,11 @@ class OrderContracts:
         # than the window: an order of 32k-token samples is not judged on a 15 min clock.
         self._job_lease = float(job_lease_seconds) if job_lease_seconds else None
         self._no_show_seconds = max(float(DISAPPEAR_SECONDS), float(no_show_seconds))
+        # An order's arrival delay (``corpus.arrival``: its model's size and observed arrivals), read at each pace;
+        # without it, ``no_show_seconds``. ``model``: whose observed delays an arrival adds to.
+        self._arrival = arrival
+        self._model = model
+        self._arrival_now: float | None = None              # the delay of the last pace (not saved)
         # Whether a hotkey's standing offer on the market bids for this task. False (an order): only a miner that
         # bid on the order is contracted; a standing offer outlives the model its miner serves (2026-12-11).
         self._standing_bids = bool(standing_bids)
@@ -341,6 +355,7 @@ class OrderContracts:
         self._refilling: set[str] = set()                   # not saved
         self._remaining_seen: float | None = None           # the order's remaining tokens, last read
         self._first_lease: dict[str, float] = {}            # contract id -> when it first showed up
+        self._arrived: set[str] = set()                     # contract ids whose arrival the standing was told
         self._woke_at: dict[str, float] = {}                # contract id -> its allowance last rose from 0 (not saved)
         self._lapses: dict[str, collections.deque] = {}      # contract id -> recent lapse times (not saved)
         self._committed_log: dict[str, collections.deque] = {}   # contract id -> (t, seconds, tokens) committed
@@ -575,9 +590,18 @@ class OrderContracts:
         filled, total = self._progress
         return max(0, total - filled - sum(held.values()))
 
+    def _commit_from(self, contract: Contract) -> float | None:
+        """When ``contract``'s commitment starts: one lease after its first lease (its first leases still decode),
+        None before it showed up. A card loading the order's model owes nothing; it has its arrival delay."""
+        first = self._first_lease.get(contract.contract_id)
+        if first is None:
+            return None
+        return first + self._lease_rule(contract.hotkey, self._lease_default or LEASE_NO_HISTORY_SECONDS)
+
     def _commit(self, now: float, outage: bool, held: Mapping[str, int] | None = None) -> None:
         """Committed volume since the last call: each active contract's allowance x slot rate x dt, its allowance
-        bounded by what it can lease (its held leases plus the order's free slots). Our outages count nothing."""
+        bounded by what it can lease (its held leases plus the order's free slots), from one lease after its first
+        lease (``_commit_from``). Our outages count nothing."""
         since, self._committed_at = self._committed_at, now
         if outage or since is None or now <= since:
             return
@@ -589,6 +613,10 @@ class OrderContracts:
         for contract in self._contracts:
             if contract.state != "active" or contract.contract_id in self._idle:
                 continue                                # an idle contract gave its GPUs back: owes nothing
+            begin = self._commit_from(contract)
+            if begin is None or now <= begin:
+                continue                                # not arrived, or its first leases still decode
+            seconds = now - max(since, begin)
             slots = contract.allowance
             if free is not None:
                 # Its held leases, plus a share of the free slots: one free slot is never owed twice.
@@ -597,10 +625,10 @@ class OrderContracts:
                 free -= extra
                 slots = own + extra
             if slots > 0:
-                tokens = slots * self._slot_rate(contract) * (now - since)
+                tokens = slots * self._slot_rate(contract) * seconds
                 owed[contract.operator] += tokens
                 self._committed_log.setdefault(contract.contract_id, collections.deque()).append(
-                    (now, now - since, tokens))
+                    (now, seconds, tokens))
         for op, tokens in owed.items():
             self._standing.committed(op, tokens)
 
@@ -708,9 +736,11 @@ class OrderContracts:
         held = self._held()
         outage = bool(_guarded(self._outage, what="outage"))
         self._read_remaining()
+        arrival = self.arrival_seconds()
         with self._lock:
             if self._phase not in (RUNNING, TOPUP) or now - self._paced_at < PACE_SECONDS:
                 return                                          # another caller paced it first
+            self._arrival_now = arrival
             self._paced_at = now
             self._commit(now, outage, held)
             self._check_rates(now, outage, held)
@@ -888,10 +918,12 @@ class OrderContracts:
 
     def _check_rates(self, now: float, outage: bool, held: Mapping[str, int]) -> None:
         """An active contract that delivered under ``DISAPPEAR_RATE`` of its commitment over the last window
-        (``DISAPPEAR_SECONDS``, longer on a signed episode order) has disappeared. Checked from one lease length after its first lease; the window must
-        be all commitment, so our outages (and a restart) measure nothing. A contract with an allowance that took no
-        lease for ``DISAPPEAR_SECONDS`` since its start, its allowance last rising from 0, our last outage or a
-        restart, whichever is latest, has disappeared too. A held lease or a delivery is showing up."""
+        (``DISAPPEAR_SECONDS``, longer on a signed episode order) has disappeared. Its commitment starts one lease
+        after its first lease (``_commit_from``) and the window must be all commitment, so the card's start, its
+        first leases, our outages (and a restart) measure nothing. A contract with an allowance that took no lease
+        within its arrival delay (``arrival_seconds``) since its start, its allowance last rising from 0, our last
+        outage or a restart, whichever is latest, is a no-show. A held lease or a delivery is showing up; an
+        order's first one tells the standing how fast its coldkey arrived."""
         if outage:
             self._outage_seen_at = now
             return
@@ -904,9 +936,14 @@ class OrderContracts:
                 self._first_lease.setdefault(cid, now)
             start = max(contract.started_at, self._woke_at.get(cid, -math.inf), self._restored_at,
                         self._outage_seen_at, self._no_slot_seen_at)
-            if cid not in self._first_lease and contract.allowance > 0 and now >= start + self._no_show_seconds:
+            allowed = self._arrival_now if self._arrival_now is not None else self._no_show_seconds
+            if cid not in self._first_lease and contract.allowance > 0 and now >= start + allowed:
+                # Its reliability pays for the delay it was given: what its allowance owed over it.
+                self._standing.committed(contract.operator, contract.allowance * self._slot_rate(contract) * allowed)
                 self._vanish(contract, now, "no-show", served)
                 continue
+            if cid in self._first_lease and cid not in self._arrived:
+                self._note_arrival(contract, max(0.0, self._first_lease[cid] - start), allowed)
             log = self._committed_log.get(cid)
             if not log:
                 continue
@@ -916,9 +953,8 @@ class OrderContracts:
             delivered = self._delivered_log.get(cid, collections.deque())
             while delivered and delivered[0][0] <= now - window:
                 delivered.popleft()
-            first = self._first_lease.get(cid)
-            if first is None or now < first + self._lease_rule(contract.hotkey, self._lease_default
-                                                                 or LEASE_NO_HISTORY_SECONDS):
+            begin = self._commit_from(contract)
+            if begin is None or now < begin:
                 continue
             covered = sum(seconds for _, seconds, _ in log)
             committed = sum(tokens for _, _, tokens in log)
@@ -926,6 +962,25 @@ class OrderContracts:
                     and sum(tokens for _, tokens in delivered) < DISAPPEAR_RATE * committed):
                 self._vanish(contract, now, "rate", served)
         self._mark_shorts(now, held)
+
+    def _note_arrival(self, contract: Contract, delay: float, allowed: float) -> None:
+        """An order's contract arrived ``delay`` seconds after its start, of ``allowed``: its coldkey's arrival
+        share, and one of its model's observed delays. RL keeps no arrival."""
+        self._arrived.add(contract.contract_id)
+        self._dirty = True
+        if self._kind != "order":
+            return
+        note = getattr(self._standing, "note_arrival", None)
+        if note is not None:
+            share = delay / allowed if allowed > 0 else 1.0
+            _guarded(lambda: note(contract.operator, share, model=self._model, delay=delay), what="arrival")
+
+    def arrival_seconds(self) -> float:
+        """How long a contract has to take its first lease: the order's arrival delay, else ``no_show_seconds``."""
+        if self._arrival is None:
+            return self._no_show_seconds
+        allowed = _guarded(self._arrival, what="arrival delay")
+        return self._no_show_seconds if allowed is None or allowed <= 0 else float(allowed)
 
     def _short(self, held: Mapping[str, int]) -> set[str]:
         """The live, not idle contracts leasing fewer slots than they could (their allowance, bounded by the
@@ -979,6 +1034,8 @@ class OrderContracts:
         self._end_contract(contract)
         self._open_claim(contract, False, now, served)
         logger.info("contracts disappearance job=%s hotkey=%s by=%s", self._job, contract.hotkey[:12], why)
+        if why == "no-show" and self._kind == "order":
+            _guarded(getattr(self._standing, "note_arrival", None), contract.operator, 1.0, what="arrival")
         if why == "no-show" and _guarded(self._standing.note_no_show, contract.hotkey, self._market,
                                          what="no-show count"):
             logger.info("contracts standing offer withdrawn market=%s hotkey=%s: no-shows in a row", self._market,
@@ -989,6 +1046,7 @@ class OrderContracts:
         self._standing.release(contract.contract_id)
         for log in (self._lapses, self._committed_log, self._delivered_log, self._first_lease, self._woke_at):
             log.pop(contract.contract_id, None)
+        self._arrived.discard(contract.contract_id)
 
     def _open_claim(self, leaver: Contract, announced: bool, at: float, served: Mapping[str, float]) -> ExitClaim:
         """The leaver's claim, priced before anything refills it. ``volume_left`` = its contracted rate x the
@@ -1446,6 +1504,7 @@ class OrderContracts:
         held = self._held()
         self.tick()
         q = None if hotkey is None or not own else self._lease_q(hotkey, self._op(hotkey))
+        arrival = self.arrival_seconds()
         alpha = self.params.alpha_of
         with self._lock:
             view = {
@@ -1457,6 +1516,7 @@ class OrderContracts:
                 "waitlist": len(self._waitlist),
                 "budget": self._needed,
                 "leased": sum(held.values()),
+                "arrival_seconds": arrival,     # a new contract's time to take its first lease, else a no-show
             }
             if self._phase == ENDED:
                 prices = [alpha(c.price) for c in self._contracts]
@@ -1468,6 +1528,8 @@ class OrderContracts:
                 # Unsigned: anyone may ask, so nothing sealed (price, slots, debt, standing) is told.
                 contract = self._live(hotkey)
                 view["contract"] = None if contract is None else {"state": contract.state}
+                # Why its last contract ended (no-show, rate, lapses): no sealed term, and its miner needs it.
+                view["ended_by"] = None if contract is not None else getattr(self._latest(hotkey), "ended_by", None)
             elif hotkey is not None:
                 contract = self._live(hotkey)
                 op = self._op(hotkey)
@@ -1559,6 +1621,7 @@ class OrderContracts:
                 "leaving": list(self._leaving),
                 "lease_default": self._lease_default,
                 "first_lease": dict(self._first_lease),
+                "arrived": sorted(self._arrived),
                 "idle": sorted(self._idle),
             }
 
@@ -1594,6 +1657,8 @@ class OrderContracts:
                             for row in state.get("claims") or []]
             self._leaving = [str(cid) for cid in state.get("leaving") or []]
             self._first_lease = {str(k): float(v) for k, v in (state.get("first_lease") or {}).items()}
+            # An older state did not record arrivals: its contracts that showed up are told no second time.
+            self._arrived = {str(cid) for cid in state.get("arrived") or self._first_lease}
             if state.get("lease_default") is not None:
                 self._lease_default = float(state["lease_default"])
             # A restart is our outage: no lapse of a lease granted before it is charged.
