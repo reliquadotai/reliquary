@@ -30,6 +30,20 @@ def test_cohort_uses_original_first_grant_and_first_authenticated_return(tmp_pat
     assert reopened.snapshot(now)["firstReturns"] == feed["firstReturns"]
 
 
+def test_a_resent_lease_does_not_pull_new_leases_into_its_group(tmp_path):
+    db = LeaseObservations(tmp_path / "observations")
+    now = int(time.time() * 1000)
+    def lease(i, at, slot):
+        return SimpleNamespace(lease_id=i, prompt_index=0, slot=slot, granted_at=at/1000)
+    a, b, c = lease("a", now-60000, 1), lease("b", now-60000, 2), lease("c", now-20000, 3)
+    db.grants("job", HK, [a, b])
+    db.receipt("job", HK, "b", now-50000, "signed-b")
+    db.grants("job", HK, [a, c])                     # "a" still open, resent beside the new "c"
+    db.receipt("job", HK, "c", now-15000, "signed-c")
+    returns = sorted((r["grantedAt"], r["receivedAt"]) for r in db.snapshot(now)["firstReturns"])
+    assert returns == [(now-60000, now-50000), (now-20000, now-15000)]
+
+
 def test_routes_capture_assigned_hotkey_and_private_read(fake_r2, tmp_path, monkeypatch):  # noqa: F811
     path = str(tmp_path/"events")
     monkeypatch.setenv("RELIQUARY_OWNER_LEASE_DB",path)

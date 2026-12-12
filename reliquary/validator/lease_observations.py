@@ -6,10 +6,12 @@ import hashlib
 import hmac
 import logging
 import os
+import queue
 import re
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import closing
 from functools import lru_cache
 
@@ -20,6 +22,9 @@ log = logging.getLogger(__name__)
 DAY = 86_400_000
 KEY = re.compile(r"[1-9A-HJ-NP-Za-km-z]{47,49}\Z")
 JOB = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
+QUEUE_LIMIT = 50_000          # pending writes; beyond it observations are dropped, never a request slowed
+BATCH = 1_000                 # writes per transaction
+_journals: weakref.WeakSet = weakref.WeakSet()
 
 
 class LeaseObservations:
@@ -27,6 +32,10 @@ class LeaseObservations:
         self.path = path
         self._next_prune = 0.0
         self._prune_lock = threading.Lock()
+        # Writes leave the request at once: one thread applies them in order, in batches, on its own connection.
+        self._pending: queue.Queue = queue.Queue(QUEUE_LIMIT)
+        self._dropped = 0
+        _journals.add(self)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(fd)
         with closing(self.connect()) as db:
@@ -40,9 +49,48 @@ class LeaseObservations:
                 CREATE INDEX IF NOT EXISTS allocation_time ON allocations(granted);
                 CREATE INDEX IF NOT EXISTS allocation_slot ON allocations(job,hotkey,prompt,slot);
             """)
+        threading.Thread(target=self._write_loop, name="lease-observations", daemon=True).start()
+
+    def submit(self, operation, *args):
+        """Queue a write (``grants``, ``rl_grants``, ``rl_receipt``, ``signed_receipt``); never blocks."""
+        try:
+            self._pending.put_nowait((operation, args))
+        except queue.Full:
+            self._dropped += 1
+            if self._dropped in (1, 10, 100) or self._dropped % 10_000 == 0:
+                log.warning("Lease observations dropped: %d (writer behind)", self._dropped)
+
+    def flush(self):
+        """Wait until every queued write is applied."""
+        self._pending.join()
+
+    def _write_loop(self):
+        db = None
+        while True:
+            batch = [self._pending.get()]
+            while len(batch) < BATCH:
+                try:
+                    batch.append(self._pending.get_nowait())
+                except queue.Empty:
+                    break
+            try:
+                if db is None:
+                    db = sqlite3.connect(self.path, timeout=5.0)
+                self.prune(int(time.time() * 1000))
+                with db:
+                    for operation, args in batch:
+                        getattr(self, "_" + operation)(db, *args)
+            except Exception as exc:
+                log.warning("Lease observations skipped: %d (%s)", len(batch), type(exc).__name__)
+                if db is not None:
+                    db.close()
+                db = None
+            finally:
+                for _ in batch:
+                    self._pending.task_done()
 
     def connect(self):
-        return sqlite3.connect(self.path, timeout=0.2)
+        return sqlite3.connect(self.path, timeout=5.0)
 
     def prune(self, now):
         if time.monotonic() < self._next_prune or not self._prune_lock.acquire(blocking=False):
@@ -57,45 +105,60 @@ class LeaseObservations:
             self._prune_lock.release()
 
     def grants(self, job, hotkey, leases):
-        self._grants(job, hotkey, [(l.lease_id, int(l.granted_at * 1000), l.prompt_index, l.slot)
-                                   for l in leases])
+        self.submit("grants", job, hotkey, [(x.lease_id, int(x.granted_at * 1000), x.prompt_index, x.slot)
+                                            for x in leases])
 
     def rl_grants(self, job, hotkey, leases):
-        self._grants(job, hotkey, [(l.lease_id, int(l.issued_at * 1000), l.prompt_idx, l.checkpoint)
-                                   for l in leases])
-
-    def _grants(self, job, hotkey, rows):
-        if not rows or not JOB.fullmatch(job) or not KEY.fullmatch(hotkey):
-            return
-        self.prune(int(time.time() * 1000))
-        cohort = hashlib.sha256(f"{job}:{hotkey}:{rows[0][0]}".encode()).hexdigest()
-        with closing(self.connect()) as db, db:
-            db.executemany("INSERT OR IGNORE INTO allocations VALUES(?,?,?,?,?,?,?,NULL,NULL)",
-                           [(job, hotkey, lease, cohort, granted, prompt, slot)
-                            for lease, granted, prompt, slot in rows])
+        self.submit("grants", job, hotkey, [(x.lease_id, int(x.issued_at * 1000), x.prompt_idx, x.checkpoint)
+                                            for x in leases])
 
     def rl_receipt(self, job, hotkey, lease, at):
-        # RL signatures bind the immutable lease ID, even after a prompt was reassigned.
-        with closing(self.connect()) as db, db:
-            db.execute("""UPDATE allocations SET received=? WHERE job=? AND hotkey=? AND lease=?
-                       AND granted<=? AND (received IS NULL OR received>?)""", (at,job,hotkey,lease,at,at))
+        self.submit("rl_receipt", job, hotkey, lease, at)
 
     def signed_receipt(self, job, hotkey, lease, at, signed_id):
-        self.receipt(job, hotkey, lease, at, signed_id())
+        self.submit("receipt", job, hotkey, lease, at, signed_id)
 
-    def receipt(self, job, hotkey, lease, at, submission):
+    def _grants(self, db, job, hotkey, rows):
+        if not rows or not JOB.fullmatch(job) or not KEY.fullmatch(hotkey):
+            return
+        # A grant answer may resend leases the hotkey already holds: those keep their group, only the new leases
+        # form one (timed from their own grant).
+        ids = [row[0] for row in rows]
+        known = {lease for (lease,) in db.execute(
+            f"SELECT lease FROM allocations WHERE job=? AND hotkey=? AND lease IN ({','.join('?' * len(ids))})",
+            (job, hotkey, *ids))}
+        rows = [row for row in rows if row[0] not in known]
+        if not rows:
+            return
+        cohort = hashlib.sha256(f"{job}:{hotkey}:{rows[0][0]}".encode()).hexdigest()
+        db.executemany("INSERT OR IGNORE INTO allocations VALUES(?,?,?,?,?,?,?,NULL,NULL)",
+                       [(job, hotkey, lease, cohort, granted, prompt, slot)
+                        for lease, granted, prompt, slot in rows])
+
+    def _rl_receipt(self, db, job, hotkey, lease, at):
+        # RL signatures bind the immutable lease ID, even after a prompt was reassigned.
+        db.execute("""UPDATE allocations SET received=? WHERE job=? AND hotkey=? AND lease=?
+                   AND granted<=? AND (received IS NULL OR received>?)""", (at, job, hotkey, lease, at, at))
+
+    def _receipt(self, db, job, hotkey, lease, at, submission):
         # This protocol signs the job and slot, not a lease ID. Do not time an
         # ambiguous re-allocation of the same slot to the same hotkey.
-        with closing(self.connect()) as db, db:
-            db.execute("""UPDATE OR IGNORE allocations SET received=?, submission=?
-                WHERE job=? AND hotkey=? AND lease=? AND granted<=?
-                AND (received IS NULL OR received>?) AND NOT EXISTS (
-                    SELECT 1 FROM allocations a WHERE a.job=allocations.job
-                    AND a.hotkey=allocations.hotkey AND a.prompt=allocations.prompt
-                    AND a.slot=allocations.slot AND a.lease!=allocations.lease AND a.granted<=?)""",
-                       (at, submission, job, hotkey, lease, at, at, at))
+        if callable(submission):
+            submission = submission()
+        db.execute("""UPDATE OR IGNORE allocations SET received=?, submission=?
+            WHERE job=? AND hotkey=? AND lease=? AND granted<=?
+            AND (received IS NULL OR received>?) AND NOT EXISTS (
+                SELECT 1 FROM allocations a WHERE a.job=allocations.job
+                AND a.hotkey=allocations.hotkey AND a.prompt=allocations.prompt
+                AND a.slot=allocations.slot AND a.lease!=allocations.lease AND a.granted<=?)""",
+                   (at, submission, job, hotkey, lease, at, at, at))
+
+    def receipt(self, job, hotkey, lease, at, submission):
+        self.submit("receipt", job, hotkey, lease, at, submission)
 
     def snapshot(self, now):
+        for pending in list(_journals):      # every writer on this process, not only this one's
+            pending.flush()
         self.prune(now)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN")
@@ -122,9 +185,9 @@ def journal(path):
 
 
 async def observe(path, operation, *args):
-    # Telemetry storage failures never refuse a grant, submission or payout.
+    # Queued, never awaited on disk: telemetry never slows or refuses a grant, submission or payout.
     try:
-        await asyncio.to_thread(lambda: getattr(journal(path), operation)(*args))
+        getattr(journal(path), operation)(*args)
     except Exception as exc:
         log.warning("Lease observation skipped (%s)", type(exc).__name__)
 
