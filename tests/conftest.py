@@ -11,6 +11,8 @@ import pytest
 # A miner command a test runs must never install or uninstall packages in the test environment (`reliquary
 # miner-envs --sync` at the miner's start): the start check counts as done.
 os.environ.setdefault("RELIQUARY_MINER_ENVS_CHECKED", "1")
+# Nor ask the Hub for a model's weight size on a background thread (`corpus.arrival`): the name's guess.
+os.environ.setdefault("RELIQUARY_ARRIVAL_HUB_LOOKUP", "0")
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
