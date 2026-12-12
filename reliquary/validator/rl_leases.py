@@ -507,6 +507,12 @@ class LeaseBook:
                                    "ORDER BY expires_at", (hotkey, OPEN, now)).fetchall()
         return [self._lease(row) for row in rows]
 
+    def observed_holdings(self):
+        """Open, unexpired leases grouped by hotkey; a single read-only statement."""
+        with self.lock:
+            return dict(self.db.execute("SELECT hotkey,COUNT(*) FROM rl_leases WHERE state=? AND expires_at>? GROUP BY hotkey",
+                                        (OPEN, self.clock())).fetchall())
+
     def in_use(self, hotkey: str) -> int:
         with self.lock:
             return int(self.db.execute("SELECT COUNT(*) FROM rl_leases WHERE hotkey=? AND state=?",

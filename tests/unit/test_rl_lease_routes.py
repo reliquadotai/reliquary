@@ -217,7 +217,7 @@ def submit_body(keypair, lease_id, rollouts, *, at=NOW, hotkey=None, path="/rl/s
             "signature": keypair.sign(binding).hex()}
 
 
-def submit_app(tmp_path, registration=None, headers=None):
+def submit_app(tmp_path, registration=None, headers=None, *, task_id=None):
     from reliquary.protocol.rl_submit import HOTKEY_HEADER
     from tests.unit.test_rl_submit import ENV as MATH, MathEnv, Tokenizer
     from reliquary.validator.rl_submit import GroupGrader, RlSubmissions
@@ -228,7 +228,7 @@ def submit_app(tmp_path, registration=None, headers=None):
     subs = RlSubmissions(book, GroupGrader({MATH: MathEnv()}, Tokenizer(), eos_token_ids=(1,)),
                          clock=lambda: float(NOW), rng=random.Random(0))
     app = FastAPI()
-    app.include_router(build_rl_lease_router(book=book, collector=LeaseCollector(book, interval_s=0.0),
+    app.include_router(build_rl_lease_router(task_id=task_id, book=book, collector=LeaseCollector(book, interval_s=0.0),
                                              validator_hotkey=VALIDATOR.ss58_address, clock=lambda: float(NOW),
                                              submissions=subs, registration=registration))
     return book, subs, TestClient(app, headers={HOTKEY_HEADER: MINER.ss58_address} if headers is None else headers)
@@ -520,3 +520,21 @@ async def test_task_path_and_bare_miners_lease_submit_and_forfeit_through_the_fr
         assert book_b.in_use(MINER.ss58_address) == 0
         bare = transport_for(client, "/rl")                         # an older miner: the default task
         assert len((await bare.lease(MATH, 0, [4]))["leases"]) == 1 and book_b.in_use(MINER.ss58_address) == 1
+
+def test_private_export_pairs_a_real_signed_rl_return_with_its_grant(tmp_path, monkeypatch):
+    from reliquary.validator.lease_observations import journal
+    from tests.unit.test_rl_submit import ENV as MATH, group
+
+    path = str(tmp_path / "owner.sqlite")
+    monkeypatch.setenv("RELIQUARY_OWNER_LEASE_DB", path)
+    _, _, client = submit_app(tmp_path, task_id="rl-evaluation")
+    answer = client.post("/rl/lease", json=body(env=MATH, prompts=(1,2))).json()
+    lease = answer["leases"][1]["lease_id"]
+    read = lambda: journal(path).snapshot(NOW*1000)
+    assert read()["firstReturns"] == []
+    unsigned = submit_body(RIVAL, lease, group(8), hotkey=MINER.ss58_address, at=NOW + 1)
+    assert client.post("/rl/submit",json=unsigned).status_code == 403
+    assert read()["firstReturns"] == []
+    assert client.post("/rl/submit",json=submit_body(MINER,lease,group(8),at=NOW + 2)).status_code == 200
+    first, = read()["firstReturns"]
+    assert (first["taskId"],first["hotkey"]) == ("rl-evaluation",MINER.ss58_address)

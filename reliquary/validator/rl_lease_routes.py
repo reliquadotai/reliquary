@@ -43,6 +43,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import math
@@ -321,10 +322,13 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
     cannot host), or None; its refusals are answered beside the book's, the other prompts go to the book.
     ``task_id``: the task this controller serves behind the RL front; a signed request that came through a task path
     is verified against that path (``signed_route``)."""
+    from reliquary.validator.lease_observations import observe
+    observation_path = os.environ.get("RELIQUARY_OWNER_LEASE_DB") if task_id else None
     audience = ss58_address(validator_hotkey)
     if audience is None:
         raise ValueError("validator_hotkey must be an ss58 account address")
     router = APIRouter()
+    router.owner_lease_book = (task_id, book) if task_id and observation_path else None
     path = rl_lease_path(prefix)
     retry_s = retry_after_s
     skew = request_skew_s
@@ -433,6 +437,8 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
             content.update(latest=latest, quota=granted, in_use=in_use,
                            lease_expiry_s=float(book.config.expiry_s[request.environment]))
             if answer.leases:
+                if observation_path:
+                    await observe(observation_path, "rl_grants", task_id, hotkey, answer.leases)
                 logger.info("rl leases: %d to %s on %s k=%d (%d refused)", len(answer.leases), hotkey[:12],
                             request.environment, request.checkpoint, len(answer.refused))
             return _answer(content)
@@ -726,6 +732,8 @@ def build_rl_lease_router(*, book: LeaseBook, collector: LeaseCollector, validat
                                                      SUBMIT_MAX_PER_MINUTE, signed=signed)
             if hotkey != claimed:
                 return _refusal("malformed_request", {"why": f"{HOTKEY_HEADER} is not the body's miner_hotkey"})
+            if observation_path:
+                await observe(observation_path, "rl_receipt", task_id, hotkey, request.lease_id, int(arrived_at * 1000))
             if len(raw) > MAX_SUBMIT_BODY_BYTES and all(r.episode is None for r in request.rollouts):
                 return _refusal("body_too_large", {"max_bytes": MAX_SUBMIT_BODY_BYTES})   # a single-turn group
             try:
