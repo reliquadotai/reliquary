@@ -49,7 +49,7 @@ class Pay:
         self.task = task
         self.params = AuditParams.from_params(task.audit_params)
         self.is_banned = ban_check(self.miner_states, self.params, clock=self.clock)
-        self.settler.set_cap(task.cap)
+        self.settler.set_cap(settle_cap(task))
         self.settler.set_max_price(task.max_price)
 
     async def refresh(self, read_registry) -> None:
@@ -105,6 +105,26 @@ class Pay:
             m, self.params, now, failure, received_at=now))
         logger.warning("tinker market: strike on %s", hotkey)
 
+
+
+def settle_cap(task) -> float:
+    """The cap the settler pays a period under. A retired order's cap is 0, but the periods it worked and has not
+    settled yet (a late outbox) are owed at the cap it ran under: the registry keeps it (``cp.pay_ceiling``), and the
+    weight setter bounds each archive by it too."""
+    if task.active:
+        return float(task.cap)
+    from reliquary.validator import corpus_periods as cp
+
+    return max(float(task.cap), float(cp.pay_ceiling(task.params) or 0.0))
+
+
+def unmute_logs() -> None:
+    """bittensor's default logging sets every other logger to CRITICAL when it loads: our upkeep and settlement
+    errors went nowhere (2026-12-11). Called once bittensor is loaded."""
+    for name, logger in list(logging.root.manager.loggerDict.items()):
+        if isinstance(logger, logging.Logger) and (name == "reliquary" or name.startswith("reliquary.")):
+            logger.setLevel(logging.NOTSET)
+    logging.getLogger("reliquary").setLevel(logging.INFO)
 
 
 def lab_gateway_auth():
@@ -267,6 +287,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             tasks.append(asyncio.create_task(settle()))
         if registered is not None:
             await registered.refresh()
+            unmute_logs()                       # the metagraph read loads bittensor's logging again
             tasks.append(asyncio.create_task(registered.refresh_forever()))
         try:
             yield
@@ -330,6 +351,9 @@ def serve(args) -> None:
         app = build_market(args, gateway_auth=executor_trainer_auth(task.task_id), pay=pay, ledger=ledger,
                            read_registry=read_registry, spend_put=put,
                            registered=RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid)))
+    import bittensor  # noqa: F401 - loaded before unmuting: its import mutes every other logger
+
+    unmute_logs()
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
