@@ -465,7 +465,10 @@ class DrawLeases:
         start = self._job.prompt_start + self._rng.randrange(span) if span else self._job.prompt_start
         # A signed episode holds one sandbox session per (hotkey, prompt): never a second slot of a prompt it leases.
         own = ({lease.prompt_index for lease in self.held_by(hotkey)} if self.floor > 0 else frozenset())
-        tail = None
+        # A lapsed slot goes after every fresh one: its holder may still deliver it uncharged meanwhile (a long
+        # sample past its lease).
+        lapsed = {(lease.prompt_index, lease.slot) for lease in self._lapsed.values()}
+        tail = late = None
         for prompt_index, slot in free_slots(start):
             if prompt_index in own:
                 continue
@@ -473,11 +476,16 @@ class DrawLeases:
             if not held and f"{prompt_index}:{slot}" in self._queued:
                 continue                      # kept for its twins
             if not held:
+                if (prompt_index, slot) in lapsed:
+                    late = late or (prompt_index, slot)
+                    continue
                 return self._add(hotkey, prompt_index, slot, now, price, round, seconds, "granted", offer, q)
             leases = [self._by_id[i] for i in held]
             if (tail is None and len(leases) == 1 and leases[0].hotkey != hotkey
                     and now - leases[0].granted_at >= SECOND_LESSEE_AFTER * (leases[0].expires_at - leases[0].granted_at)):
                 tail = (prompt_index, slot)
+        if late is not None:
+            return self._add(hotkey, *late, now, price, round, seconds, "granted", offer, q)
         if tail is not None:
             return self._add(hotkey, *tail, now, price, round, seconds, "granted_second", offer, q)
         return None
