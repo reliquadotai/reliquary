@@ -13,7 +13,13 @@ split and who may draw it.
 An environment's flags are the uses of its rows. Ranges of different uses never overlap, except where an entry
 records a ruling (``shared``) that its RL and batch rows are knowingly the same rows.
 
-The rest of the repository reads its lists from here: the RL prompt ranges (``protocol.rl_prompt_ranges``), the
+This is not the environment registry. The registry is the signed envhub snapshot (``customer_env.snapshot``):
+126 versions, most of them catalog (harbor) envs this file never lists. A process serving it reads the catalog
+from ``RELIQUARY_ENV_CATALOG_FILE`` (``_load``), which overrides the entries below by name; ``CODE_CATALOG`` is
+only the fallback when that is unset, plus the prose (descriptions, ``what``, rulings) the served file lacks.
+To know what the subnet serves, list the snapshot, not this file.
+
+Through ``CATALOG``, the rest of the repository reads its lists from here: the RL prompt ranges (``protocol.rl_prompt_ranges``), the
 rows a batch job may take (``eval.sets.refuse_held_out_overlap``), the held-out eval regions
 (``eval.sets.HELD_OUT``), the generation-order sources (``eval.qualification.ORDER_ENVIRONMENTS``), the bridged
 eval packages (``corpus.job.BRIDGED_EVAL_PACKAGES``) and the splits an RL episode env may draw
