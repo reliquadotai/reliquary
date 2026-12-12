@@ -51,6 +51,11 @@ TAIL_TWIN = "tail_twin"
 # A single-turn record's prompt length in the job's tokens (absent on older
 # records and on episodes): what an input-priced ceiling pays for.
 PROMPT_TOKEN_COUNT = "prompt_token_count"
+# An episode record's input in the job's tokens: every turn's prompt summed, and the part of it each turn
+# shares with the one before (billed at the cached rate). Both or neither; absent on older records.
+INPUT_TOKENS = "input_tokens"
+INPUT_TOKENS_CACHED = "input_tokens_cached"
+_OPTIONAL_FIELDS = frozenset({PROMPT_TOKEN_COUNT, LEASE_Q, TAIL_TWIN, INPUT_TOKENS, INPUT_TOKENS_CACHED})
 
 
 def _validated_id(submission_id: Any) -> str:
@@ -125,10 +130,10 @@ def _record_identity(job_id, submission_id, record) -> None:
         CorpusTrajectory,
     )
 
-    lease_keys = (set(record) - _RECORD_FIELDS - {PROMPT_TOKEN_COUNT, LEASE_Q, TAIL_TWIN}
+    lease_keys = (set(record) - _RECORD_FIELDS - _OPTIONAL_FIELDS
                   if isinstance(record, Mapping) else set())
     if (not isinstance(record, Mapping)
-            or set(record) - lease_keys - {PROMPT_TOKEN_COUNT, LEASE_Q, TAIL_TWIN} != _RECORD_FIELDS
+            or set(record) - lease_keys - _OPTIONAL_FIELDS != _RECORD_FIELDS
             or (TAIL_TWIN in record and (record[TAIL_TWIN] is not True or lease_keys != _LEASE_FIELDS))
             or (LEASE_Q in record and (
                 type(record[LEASE_Q]) not in (int, float) or not math.isfinite(record[LEASE_Q])
@@ -136,6 +141,10 @@ def _record_identity(job_id, submission_id, record) -> None:
             or (PROMPT_TOKEN_COUNT in record and (
                 record.get("schema") != RECORD_SCHEMA_V1
                 or type(record[PROMPT_TOKEN_COUNT]) is not int or record[PROMPT_TOKEN_COUNT] < 0))
+            or ((INPUT_TOKENS in record or INPUT_TOKENS_CACHED in record) and (
+                record.get("schema") != RECORD_SCHEMA_V2
+                or type(record.get(INPUT_TOKENS)) is not int or type(record.get(INPUT_TOKENS_CACHED)) is not int
+                or not 0 <= record[INPUT_TOKENS_CACHED] <= record[INPUT_TOKENS]))
             # A job priced by auction adds both lease terms, finite and non-negative, or neither.
             or lease_keys not in (set(), _LEASE_FIELDS)
             or any(type(record[k]) not in (int, float) or not math.isfinite(record[k]) or record[k] < 0
@@ -278,6 +287,8 @@ _META_KEYS = {
     # A job priced by contract (``corpus.order_contracts``): its lease's audit share.
     LEASE_Q: re.compile(rb'"lease_q":(-?[0-9][0-9.eE+-]*)'),
     TAIL_TWIN: re.compile(rb'"tail_twin":(true)'),
+    INPUT_TOKENS: re.compile(rb'"input_tokens":([0-9]+)'),
+    INPUT_TOKENS_CACHED: re.compile(rb'"input_tokens_cached":([0-9]+)'),
 }
 
 
@@ -293,6 +304,9 @@ def _lease_terms(found: Mapping) -> dict:
         terms[PROMPT_TOKEN_COUNT] = int(found[PROMPT_TOKEN_COUNT])
     if found.get(TAIL_TWIN) in (True, b"true"):
         terms[TAIL_TWIN] = True
+    if found.get(INPUT_TOKENS) is not None and found.get(INPUT_TOKENS_CACHED) is not None:
+        terms[INPUT_TOKENS] = int(found[INPUT_TOKENS])
+        terms[INPUT_TOKENS_CACHED] = int(found[INPUT_TOKENS_CACHED])
     return terms
 
 

@@ -200,6 +200,7 @@ def test_the_record_keeps_its_trajectory_before_the_cursor_for_the_tail_read(epi
     from reliquary.infrastructure.corpus_record_store import (
         RECORD_SCHEMA_V2, SUBMISSION_TAIL_BYTES, submission_meta,
     )
+    from reliquary.corpus.trajectory import episode_input_tokens
 
     records = _Records()
     request = _request()
@@ -211,6 +212,13 @@ def test_the_record_keeps_its_trajectory_before_the_cursor_for_the_tail_read(epi
     assert len(TOKENIZER.decode(PROMPT)) > 3000          # a realistic prompt, notice included
     meta = submission_meta(stored[-SUBMISSION_TAIL_BYTES:])
     assert meta["hotkey"] == "5Hot" and meta["token_count"] == 30
+    # The billed input (every turn's prompt, the cached share apart) rides in the tail too.
+    trajectory = record["completions"][0]
+    expected = episode_input_tokens(len(trajectory["prompt_tokens"]),
+                                    [(t["start"], t["end"]) for t in trajectory["turns"]])
+    assert (record["input_tokens"], record["input_tokens_cached"]) == expected
+    assert (meta["input_tokens"], meta["input_tokens_cached"]) == expected
+    assert expected[0] >= len(trajectory["prompt_tokens"])
 
 
 def test_the_intake_decodes_under_a_lock():

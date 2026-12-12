@@ -42,6 +42,8 @@ def build_judge_app(served: Mapping[str, Any], feed, *, backfill_after_seed: boo
     async def stats(job_id: str) -> dict:
         w = wiring(job_id)
         return {"unsettled": list(w.stats.unsettled()),
+                # Episodes' billed input over the unsettled passed verdicts (input, cached, uncounted).
+                "unsettled_input": list(w.stats.unsettled_input()),
                 "settled_count": w.settler.settled_count, "totals": w.settler.totals,
                 "last_period": getattr(w.settler, "last_period", None),
                 # For the front's pay estimate (`/corpus/pay`).

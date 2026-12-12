@@ -981,6 +981,10 @@ class CorpusAuditor:
         if meta.get("prompt_token_count") is not None:
             # What an input-priced ceiling pays its prompt for (absent: unknown, unpaid).
             terms["prompt_token_count"] = int(meta["prompt_token_count"])
+        if meta.get("input_tokens") is not None and meta.get("input_tokens_cached") is not None:
+            # An episode's billed input (customer side only: miners are paid on generated tokens).
+            terms["input_tokens"] = int(meta["input_tokens"])
+            terms["input_tokens_cached"] = int(meta["input_tokens_cached"])
         if meta.get("tail_twin") is True:
             # A contract order's tail twin: paid, never delivered nor billed (its verdict says so).
             terms["tail_twin"] = True
