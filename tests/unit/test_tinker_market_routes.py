@@ -201,3 +201,23 @@ def test_a_bad_request_shape_is_400_but_a_store_error_is_not():
     oc.grant_reads = lambda keys: (_ for _ in ()).throw(ValueError("inside"))
     with pytest.raises(ValueError):
         client.post("/rl/trainer/tinker/checkpoints/reads", headers=AUTH, json={"keys": []})
+
+
+_RECORD = {"model_id": "m", "kind": "weights", "name": "s", "commit_id": "c", "created_at": 5.0,
+           "ttl_seconds": None, "files": [{"name": "a", "size": 1, "sha256": "ab" * 32}]}
+
+
+@pytest.mark.parametrize("path, body", [
+    ("uploads", {"keys": [1], "sizes": [1]}), ("uploads", {"keys": ["k"], "sizes": ["1"]}),
+    ("uploads", {"keys": "k", "sizes": [1]}), ("reads", {"keys": [None]}), ("reads", {"keys": "k"}),
+    ("final-done", {"model_ids": [3]}), ("final-done", {"model_ids": "m"}),
+    ("delete", {"model_id": 1, "kind": "weights", "name": "s"}),
+    ("commit", _RECORD | {"files": ["x"]}), ("commit", _RECORD | {"files": [{"name": "a"}]}),
+    ("commit", _RECORD | {"files": [{"name": "a", "size": "1", "sha256": "x"}]}),
+    ("commit", _RECORD | {"files": "x"}), ("commit", _RECORD | {"model_id": 1}),
+    ("commit", _RECORD | {"created_at": "now"}), ("commit", _RECORD | {"ttl_seconds": "1"}),
+    ("commit", {k: v for k, v in _RECORD.items() if k != "files"}),
+])
+def test_malformed_checkpoint_bodies_are_400(path, body):
+    client, _, _ = _checkpoint_client()
+    assert client.post(f"/rl/trainer/tinker/checkpoints/{path}", headers=AUTH, json=body).status_code == 400
