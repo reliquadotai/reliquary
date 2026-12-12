@@ -459,6 +459,19 @@ def test_a_lapsed_lease_is_charged_once_another_hotkey_takes_its_slot():
     assert unused == [("a", 1.0)]
 
 
+def test_a_lapsed_slot_is_leased_again_only_after_every_fresh_one():
+    # A long sample past its lease: its holder may still deliver it uncharged while nobody else takes the slot.
+    _, _, _, clock, leases, free = _setup(prompts=1, slots=3)
+    lease = leases.grant("a", free, price=1.0)
+    clock.now += 101
+    late = (lease.prompt_index, lease.slot)
+    fresh = [leases.grant(h, free, price=1.0) for h in ("b", "c")]
+    assert all((g.prompt_index, g.slot) != late for g in fresh)
+    assert leases.held("a", *late) == lease
+    last = leases.grant("d", free, price=1.0)           # nothing fresh left: the lapsed slot goes
+    assert (last.prompt_index, last.slot) == late
+
+
 def test_lapsed_leases_survive_a_restart(tmp_path):
     from reliquary.corpus.draw_leases import DrawLeases
 

@@ -69,6 +69,10 @@ NO_SHOW_SECONDS = 1800.0
 LAPSE_SHARE = 0.5                       # lapses past this share of a contract's ended leases in the window: gone
 LEASE_TAIL_QUANTILE = 0.9               # a lease also covers 1.5 x this quantile of the hotkey's deliveries
 LEASE_TAIL_FACTOR = 1.5
+# On an order that gives its longest sample, a lease also covers that sample at the hotkey's own pace:
+# LEASE_TAIL_FACTOR x (wait + longest / v), fitted on its last LEASE_FIT_DELIVERIES deliveries. Delivery times
+# alone follow the order's median sample: on a long tail they force a miner to run few requests at once.
+LEASE_FIT_DELIVERIES = 32
 REPLACEMENT_WINDOW_SECONDS = 1800
 PACE_SECONDS = 30                      # allowances move at most this often
 SHORT_TOUCH_SECONDS = 300              # a short mark is written again at most this often while it lasts
@@ -172,15 +176,14 @@ def adjusted_price(offer: Candidate | Contract, standing: Standing, *, order_q: 
     return offer.price * (2.0 - standing.reliability(offer.operator)) + q * audit_cost
 
 
-def working_share(samples: list[tuple[float, float]]) -> float | None:
-    """The share of a hotkey's lease time spent generating, from ``(tokens, seconds)`` deliveries: the slope of
-    seconds on tokens is ``1 / v``, its pure generation time per token, so the share is ``sum(tokens / v) /
-    sum(seconds)``. None with fewer than ``WORK_DELIVERIES``, lengths too alike to give a slope, or no slope."""
-    if len(samples) < WORK_DELIVERIES:
-        return None
+def pace(samples) -> tuple[float, float] | None:
+    """``(wait, 1 / v)`` from ``(tokens, seconds)`` deliveries: the line of seconds on tokens. None with lengths
+    too alike to give a slope, or no slope."""
     tokens = [float(t) for t, _ in samples]
     seconds = [float(s) for _, s in samples]
     n = len(tokens)
+    if n < 2:
+        return None
     mean_t, mean_s = sum(tokens) / n, sum(seconds) / n
     var = sum((t - mean_t) ** 2 for t in tokens) / n
     if mean_t <= 0 or mean_s <= 0 or math.sqrt(var) < WORK_MIN_SPREAD * mean_t:
@@ -188,7 +191,19 @@ def working_share(samples: list[tuple[float, float]]) -> float | None:
     slope = sum((t - mean_t) * (s - mean_s) for t, s in zip(tokens, seconds)) / n / var
     if slope <= 0:
         return None
-    return min(1.0, slope * sum(tokens) / sum(seconds))
+    return max(0.0, mean_s - slope * mean_t), slope
+
+
+def working_share(samples: list[tuple[float, float]]) -> float | None:
+    """The share of a hotkey's lease time spent generating, from ``(tokens, seconds)`` deliveries: the slope of
+    seconds on tokens is ``1 / v``, its pure generation time per token, so the share is ``sum(tokens / v) /
+    sum(seconds)``. None with fewer than ``WORK_DELIVERIES`` or no ``pace``."""
+    if len(samples) < WORK_DELIVERIES:
+        return None
+    fit = pace(samples)
+    if fit is None:
+        return None
+    return min(1.0, fit[1] * sum(float(t) for t, _ in samples) / sum(float(s) for _, s in samples))
 
 
 def select(candidates: list[Candidate], needed: int, standing: Standing, *, market: str, order_q: float,
@@ -283,7 +298,8 @@ class OrderContracts:
                  mean_tokens: float = 1000.0, state_path: str | os.PathLike | None = None,
                  bids_refused: Callable[[], bool] | None = None,
                  disappear_seconds: float = DISAPPEAR_SECONDS, job_lease_seconds: float | None = None,
-                 no_show_seconds: float = DISAPPEAR_SECONDS, standing_bids: bool = True) -> None:
+                 no_show_seconds: float = DISAPPEAR_SECONDS, standing_bids: bool = True,
+                 max_sample_tokens: float | None = None) -> None:
         if kind not in ("order", "rl"):
             raise ValueError(f"unknown contract kind {kind!r}")
         self.params = params
@@ -310,6 +326,8 @@ class OrderContracts:
         # hotkey leases for it and a contract's rate and lapses are measured over two of its leases, never less
         # than the window: an order of 32k-token samples is not judged on a 15 min clock.
         self._job_lease = float(job_lease_seconds) if job_lease_seconds else None
+        # The order's longest sample (tokens): given, a lease covers it at the hotkey's pace.
+        self._longest = float(max_sample_tokens) if max_sample_tokens else None
         self._no_show_seconds = max(float(DISAPPEAR_SECONDS), float(no_show_seconds))
         # Whether a hotkey's standing offer on the market bids for this task. False (an order): only a miner that
         # bid on the order is contracted; a standing offer outlives the model its miner serves (2026-12-11).
@@ -329,6 +347,7 @@ class OrderContracts:
         self._debt: dict[str, float] = {}
         self._deliveries: dict[str, collections.deque] = {}
         self._work: dict[str, collections.deque] = {}          # hotkey -> its last (tokens, seconds), not saved
+        self._paces: dict[str, collections.deque] = {}         # hotkey -> its last (tokens, seconds), the lease's
         self._progress: tuple[int, int] | None = None
         self._paced_at = 0.0
         self._committed_at: float | None = None             # not saved: a restart counts nothing before it
@@ -1276,7 +1295,7 @@ class OrderContracts:
     def lease_seconds(self, hotkey: str, default: float, held: int = 0) -> float:
         """Short leases: twice the hotkey's median delivery or ``LEASE_TAIL_FACTOR`` x its ``LEASE_TAIL_QUANTILE``
         (a slow tail), within [floor, ``default``]; until it has delivered ``LEASE_HISTORY_NEEDED`` times,
-        ``LEASE_NO_HISTORY_SECONDS``."""
+        ``LEASE_NO_HISTORY_SECONDS``. On an order that gives its longest sample, at least ``_token_lease``."""
         with self._lock:
             if float(default) > (self._lease_default or 0.0):
                 self._lease_default = float(default)
@@ -1293,8 +1312,24 @@ class OrderContracts:
             pooled = [s for d in self._deliveries.values() for s in d]
             if len(pooled) < LEASE_HISTORY_NEEDED:
                 return float(default)
-            return min(float(default), _covering(pooled))
-        return min(float(default), _covering(times))
+            return min(float(default), max(_covering(pooled), self._token_lease(hotkey)))
+        return min(float(default), max(_covering(times), self._token_lease(hotkey)))
+
+    def _token_lease(self, hotkey: str) -> float:
+        """``LEASE_TAIL_FACTOR x (wait + longest / v)`` at the hotkey's pace (every hotkey's before it has
+        ``LEASE_HISTORY_NEEDED`` deliveries); 0 without the order's longest sample or a pace."""
+        if self._longest is None:
+            return 0.0
+        samples = self._paces.get(hotkey) or ()
+        if len(samples) < LEASE_HISTORY_NEEDED:
+            samples = [x for d in self._paces.values() for x in d]
+            if len(samples) < LEASE_HISTORY_NEEDED:
+                return 0.0
+        fit = pace(samples)
+        if fit is None:
+            return 0.0
+        wait, per_token = fit
+        return max(LEASE_FLOOR_SECONDS, LEASE_TAIL_FACTOR * (wait + self._longest * per_token))
 
     def _window_of(self, contract: Contract) -> float:
         """How far back ``contract``'s rate and lapses are measured: the window, or two of its hotkey's leases on an
@@ -1311,6 +1346,9 @@ class OrderContracts:
         held = self._held().get(hotkey, 0)
         with self._lock:
             self._deliveries.setdefault(hotkey, collections.deque(maxlen=DELIVERIES_KEPT)).append(float(seconds))
+            if tokens is not None and tokens > 0:
+                self._paces.setdefault(hotkey, collections.deque(maxlen=LEASE_FIT_DELIVERIES)).append(
+                    (float(tokens), float(seconds)))
             contract = self._latest(hotkey)
             if contract is not None:
                 if tokens is not None and tokens > 0:
@@ -1553,6 +1591,7 @@ class OrderContracts:
                 "waitlist": [[w.hotkey, w.operator, w.price, w.capacity, w.standing] for w in self._waitlist],
                 "debt": dict(self._debt),
                 "deliveries": {h: list(d) for h, d in self._deliveries.items()},
+                "paces": {h: [list(x) for x in d] for h, d in self._paces.items()},
                 "mean_tokens": self._mean_tokens,
                 "topup_needed": self._topup_needed,
                 "claims": [asdict(c) for c in self._claims],
@@ -1586,6 +1625,9 @@ class OrderContracts:
             self._debt = {str(h): float(v) for h, v in (state.get("debt") or {}).items() if float(v) > 0}
             self._deliveries = {str(h): collections.deque((float(s) for s in d), maxlen=DELIVERIES_KEPT)
                                 for h, d in (state.get("deliveries") or {}).items()}
+            self._paces = {str(h): collections.deque(((float(t), float(s)) for t, s in d),
+                                                     maxlen=LEASE_FIT_DELIVERIES)
+                           for h, d in (state.get("paces") or {}).items()}
             if state.get("mean_tokens") is not None:
                 self._mean_tokens = float(state["mean_tokens"])
             claim_fields = {f.name for f in fields(ExitClaim)}
