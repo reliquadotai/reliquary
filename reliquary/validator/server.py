@@ -6008,8 +6008,6 @@ class ValidatorServer:
                 )
             )
 
-        from reliquary.validator.lease_observations import register as register_lease_observations
-        register_lease_observations(app)
         register_service_observations(app, lambda: self.active_batcher)
 
         @app.get(
@@ -6552,6 +6550,9 @@ class ValidatorServer:
             r for r in self.app.router.routes
             if not any((getattr(r, "path", None), m) in served for m in (getattr(r, "methods", None) or ()))]
         self.app.state.owner_rl_lease_book = getattr(router, "owner_lease_book", None)
+        if self.app.state.owner_rl_lease_book is not None:
+            from reliquary.validator.lease_observations import register
+            register(self.app)
         self.app.include_router(router)
 
     def mount_corpus_router(

@@ -144,7 +144,13 @@ def current_holdings(books):
 
 
 def register(app, routes=None):
-    @app.get("/corpus/owner/lease-observations", include_in_schema=False)
+    url = "/corpus/owner/lease-observations"
+    if not os.environ.get("RELIQUARY_OWNER_LEASE_DB") or len(os.environ.get("RELIQUARY_OWNER_LEASE_READ_TOKEN", "")) < 32:
+        return
+    if any(getattr(route, "path", None) == url for route in app.routes):
+        return
+
+    @app.get(url, include_in_schema=False)
     async def export(request: Request):
         path = os.environ.get("RELIQUARY_OWNER_LEASE_DB")
         secret = os.environ.get("RELIQUARY_OWNER_LEASE_READ_TOKEN", "")
