@@ -398,3 +398,30 @@ def test_after_stop_only_the_gateways_auto_final_lands_once_per_model():
             assert e.value.code == "closed"
     models = oc.index()["models"][MODEL]
     assert models["external_weights/final"]["commit_id"] == "c1" and models["auto/final"]["commit_id"] == "c2"
+
+
+def test_the_gateways_final_done_closes_the_window_whatever_it_names():
+    """A model whose session ended before the stop stays in the index, but the gateway no longer holds it and never
+    reports it: its report alone closes the window."""
+    s3, clock, oc = _make()
+    for model in ("x-ended", "a", "b"):
+        oc.commit(_save(s3, oc, model=model)[1])
+    oc.stop(clock())
+    oc.final_done(["a", "b"])
+    assert oc.final_state(clock()) == "done" and oc.closed(clock())
+    k, rf = _save(s3, oc, name="final", commit="c9", kind="auto", model="x-ended")
+    with pytest.raises(CheckpointRefused) as e:
+        oc.commit(rf)
+    assert e.value.code == "closed"
+
+
+def test_an_empty_final_done_is_done_with_checkpoints_and_none_without():
+    s3, clock, full = _make()
+    full.commit(_save(s3, full)[1])
+    full.stop(clock())
+    full.final_done([])
+    assert full.final_state(clock()) == "done" and full.closed(clock())
+    _, clock, empty = _make()
+    empty.stop(clock())
+    empty.final_done([])
+    assert empty.final_state(clock()) == "none" and empty.closed(clock())

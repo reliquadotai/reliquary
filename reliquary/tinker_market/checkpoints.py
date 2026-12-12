@@ -313,7 +313,7 @@ class OrderCheckpoints:
             return False
         if now - stopped >= FINAL_WINDOW_S:
             return True
-        return self._reported(doc) and self._live(doc) <= set(doc["final_done"])
+        return self._reported(doc)          # the gateway's report is authoritative (a model it no longer holds too)
 
     def closed(self, now: float) -> bool:
         return self._closed(self._load()[0], now)
@@ -327,7 +327,5 @@ class OrderCheckpoints:
         # until the gateway reports, an empty index may only mean its final save has not landed yet
         if not self._reported(doc):
             return "pending"
-        live = self._live(doc)
-        if not live:
-            return "none"
-        return "done" if live <= set(doc["final_done"]) else "pending"
+        # reported: closed, whatever it named (a session that ended before the stop is never reported)
+        return "done" if self._live(doc) else "none"
