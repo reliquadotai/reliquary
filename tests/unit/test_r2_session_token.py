@@ -684,6 +684,21 @@ def test_archives_given_an_identity_are_listed_and_read_with_it_and_with_nothing
     assert r2.built == [{"aws_access_key_id": "wide-id", "aws_secret_access_key": "wide-secret"}] * 2
 
 
+def test_one_client_reads_all_the_archives_of_a_call(r2, monkeypatch):
+    """Opening a client takes far longer than reading an archive, and there are more archives each day."""
+    _reader_scope(r2)
+    archives = {period_archive_key("order-gen-a", work, work + 1): {"task_id": "order-gen-a", "work_period": work}
+                for work in range(23980, 24030)}
+    for key, document in archives.items():
+        r2.store(key, gzip.compress(json.dumps(document).encode()))
+    refs = asyncio.run(sources.BucketArchives(**_handed_in(READER)).refs(work_from=0))
+    assert [ref.document for ref in refs] == list(archives.values())
+    assert len(r2.built) == 2 and len(r2.requests) == 1 + len(archives)
+    # None to read: the listing's client alone.
+    r2.built.clear()
+    assert asyncio.run(sources.BucketArchives(**_handed_in(READER)).refs(work_from=99_999)) == [] and len(r2.built) == 1
+
+
 def test_closings_are_listed_and_read_with_the_reading_identity_and_refused_without_its_scope(r2, monkeypatch):
     """A contract order's pay waits for its closing: the reading identity lists and reads the closings, and an
     identity without them is refused, with no fallback to the environment's key."""
