@@ -104,16 +104,20 @@ def tunnel_command() -> list[str]:
 FINAL_SAVE_TIMEOUT_S = 300
 
 
-def final_save(pod: dict, gateway_url: str, post: Callable[..., object] | None = None) -> None:
-    """Ask the gateway to save every adapter once more, then tell the market which models it saved."""
+def final_save(pod: dict, gateway_url: str, post: Callable[..., object] | None = None,
+               saved: list | None = None) -> None:
+    """Ask the gateway to save every adapter once more, then tell the market which models it saved. ``saved`` keeps
+    the gateway's model ids once it answered, so a retry only repeats the market's call."""
     import httpx
 
     post = post or httpx.post
-    saved = post(f"{gateway_url}/internal/final_save", timeout=FINAL_SAVE_TIMEOUT_S)
-    saved.raise_for_status()
+    saved = saved if saved is not None else []
+    if not saved:
+        reply = post(f"{gateway_url}/internal/final_save", timeout=FINAL_SAVE_TIMEOUT_S)
+        reply.raise_for_status()
+        saved.append(list(reply.json().get("model_ids", [])))
     reply = post(f"{pod['trainer_url']}/trainer/tinker/checkpoints/final-done",
-                 headers={"Authorization": f"Bearer {pod['token']}"},
-                 json={"model_ids": list(saved.json().get("model_ids", []))}, timeout=30)
+                 headers={"Authorization": f"Bearer {pod['token']}"}, json={"model_ids": saved[0]}, timeout=30)
     reply.raise_for_status()
 
 
@@ -124,12 +128,13 @@ def keep_alive(pod: dict, alive: Callable[[], bool], *, get: Callable[..., objec
     logged; the platform judges the pod by the heartbeats that arrive. On the first config with ``stopped`` the
     final save runs in a thread (it can take minutes, the beats go on); a failed one is retried on a later beat,
     and none runs after the market has the final-done."""
-    done, worker = False, None
+    worker = None
     result: dict = {}
+    saved: list = []
 
     def _save() -> None:
         try:
-            final_save(pod, gateway_url, post)
+            final_save(pod, gateway_url, post, saved)
             result["done"] = True
         except Exception as exc:  # noqa: BLE001 - the next beat retries
             logger.warning("tinker gateway pod: final save failed (%s)", exc)
@@ -137,8 +142,7 @@ def keep_alive(pod: dict, alive: Callable[[], bool], *, get: Callable[..., objec
     while alive():
         try:
             config = read_config(pod, get=get)
-            done = done or result.get("done", False)
-            if config.get("stopped") and not done and (worker is None or not worker.is_alive()):
+            if config.get("stopped") and (worker is None or not worker.is_alive()) and not result.get("done"):
                 worker = threading.Thread(target=_save, daemon=True)
                 worker.start()
         except Exception as exc:  # noqa: BLE001 - the next beat retries
