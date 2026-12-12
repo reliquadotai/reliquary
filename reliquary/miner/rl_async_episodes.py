@@ -25,7 +25,7 @@ import contextlib
 import logging
 import os
 import shutil
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -177,7 +177,8 @@ class EpisodeLeaseGenerator:
         spec, variant = lease_surface(policy, lease)
         mixed = len(policy_harness_choices(policy)) > 1
         renderer = self._renderer(policy, variant, spec if mixed else None)
-        prompt = self._task_prompt(lease.environment, int(lease.prompt_idx))
+        sent = getattr(lease, "prompt", None)
+        prompt = sent[0] if sent is not None else self._task_prompt(lease.environment, int(lease.prompt_idx))
         prompt_len = len(renderer.initial_ids(prompt))
         kwargs = {**({"variant": variant} if variant else {}), **({"harness": spec} if mixed else {})}
         runner = self._factory(policy, lease, prompt, **kwargs)
@@ -529,7 +530,7 @@ def build_episode_generator(blocks: Mapping[str, Mapping[str, Any]], *, validato
                             max_num_seqs: int = 64, gpu_memory_utilization: float | None = None,
                             deps=None, load_environment=None, suites: Sequence[str] = (),
                             load_tokenizer=None, suite_environments=None,
-                            prefix: str | None = None) -> EpisodeLeaseGenerator:
+                            prefix: str | None = None, served_prompts: Collection[str] = ()) -> EpisodeLeaseGenerator:
     """The episode side of ``mine-async`` (the window ``build_episode_stack`` minus precommits and the TOPLOC
     prover): ``blocks``: the validator's ``GET /rl/episodes`` envs (``rl_async_episodes`` blocks, validated here
     again); one forced engine for every env (their caps must be equal: ``check_engine_caps``), started at the
@@ -538,7 +539,9 @@ def build_episode_generator(blocks: Mapping[str, Mapping[str, Any]], *, validato
     checked against the block's pin). ``suites``: the miner's replayed envs (``rl_suite_episodes``), played on the
     same engine (their caps must be the engine's too), their worlds built here (``suite_environments``: tests).
     ``deps``: ``episode_mining.EpisodeStackDeps`` (tests: fakes); ``load_tokenizer``: the replayed envs' tokenizer
-    (tests). ``prefix``: the session routes' (``/rl/<task>`` on a task path; default the bare ``/rl``)."""
+    (tests). ``prefix``: the session routes' (``/rl/<task>`` on a task path; default the bare ``/rl``).
+    ``served_prompts``: the envs whose task prompts the validator sends with each lease (``GET /rl/prompts/rows``
+    lists them): neither their package nor their taskset is loaded here."""
     from reliquary.miner.episode_mining import EpisodeStackDeps
     from reliquary.miner.forced_draw import ForcedDraws
     from reliquary.miner.rl_episode_client import RL_PREFIX, HttpRlEpisodes, LeaseEpisodeRunner, check_engine_caps
@@ -567,11 +570,19 @@ def build_episode_generator(blocks: Mapping[str, Mapping[str, Any]], *, validato
         HARNESS, policy_default_harness, policy_harness_refusal,
     )
 
+    served = frozenset(served_prompts)
     for name, policy in policies.items():
-        refusal = deps.package_refusal(policy) or policy_harness_refusal(policy)
+        refusal = (None if name in served else deps.package_refusal(policy)) or policy_harness_refusal(policy)
         if refusal:
             raise ValueError(f"{name}: {refusal}")
-    sources = {name: load_environment(name, block).source for name, block in blocks.items()}
+    sources = {name: load_environment(name, block).source for name, block in blocks.items() if name not in served}
+
+    def task_prompt(env: str, idx: int) -> str:
+        source = sources.get(env)
+        if source is None:
+            raise EpisodeLeaseFailed(f"{env}: the validator sent no task prompt with the lease")
+        return source.prompt(int(idx))
+
     codec = None
     if suites:
         from reliquary.corpus.suite_episode import TokenizerCodec
@@ -633,7 +644,7 @@ def build_episode_generator(blocks: Mapping[str, Mapping[str, Any]], *, validato
                                              codec=codec, engine=host, draws=draws)
     generator = EpisodeLeaseGenerator(
         policies=policies, runner_factory=runner_factory, engine=host, draws=draws, renderer_for=renderer_for,
-        task_prompt=lambda env, idx: sources[env].prompt(int(idx)),
+        task_prompt=task_prompt,
         load_weights=EpisodeWeights(host, base_model_dir=base_model_dir, work_dir=work_dir), suites=players)
     generator.host, generator.sources, generator.blocks, generator.sessions = host, sources, blocks, sessions
     return generator

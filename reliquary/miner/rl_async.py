@@ -202,6 +202,10 @@ class PromptPlanner:
 
 
 # ------------------------------------------------------------------------------------------------ wire types
+MAX_LEASE_PROMPT_CHARS = 1 << 20
+"""The longest prompt text (or system turn) a lease may carry."""
+
+
 @dataclass(frozen=True)
 class HeldLease:
     lease_id: str
@@ -214,9 +218,18 @@ class HeldLease:
     # A customer env's generation settings, from its task's contract (``max_new_tokens``, ``thinking``): no
     # compiled profile names that env. None: the env's own profile entry.
     env_settings: tuple[int, bool] | None = None
+    # The prompt the validator sent with the lease (text, system): the miner then needs no copy of the env.
+    prompt: tuple[str, str | None] | None = None
 
     @classmethod
     def from_wire(cls, body: Mapping[str, Any]) -> HeldLease:
+        prompt = body.get("prompt")
+        if prompt is not None:
+            text, system = (prompt.get("text"), prompt.get("system")) if isinstance(prompt, Mapping) else (None, None)
+            if (not isinstance(text, str) or not text or len(text) > MAX_LEASE_PROMPT_CHARS
+                    or not (system is None or isinstance(system, str) and len(system) <= MAX_LEASE_PROMPT_CHARS)):
+                raise ValueError("a lease's prompt is {text, system?}, bounded strings")
+            prompt = (text, system or None)
         settings = body.get("env_settings")
         if settings is not None:
             tokens, thinking = settings.get("max_new_tokens"), settings.get("thinking")
@@ -226,7 +239,7 @@ class HeldLease:
             settings = (tokens, thinking)
         return cls(str(body["lease_id"]), str(body["environment"]), int(body["prompt_idx"]),
                    int(body["checkpoint"]), str(body["nonce"]), float(body["expires_at"]),
-                   float(body.get("issued_at", 0.0)), settings)
+                   float(body.get("issued_at", 0.0)), settings, prompt)
 
     def to_wire(self) -> dict:
         wire = {"lease_id": self.lease_id, "environment": self.environment, "prompt_idx": self.prompt_idx,
@@ -234,6 +247,8 @@ class HeldLease:
                 "issued_at": self.issued_at}
         if self.env_settings is not None:
             wire["env_settings"] = {"max_new_tokens": self.env_settings[0], "thinking": self.env_settings[1]}
+        if self.prompt is not None:
+            wire["prompt"] = {"text": self.prompt[0], "system": self.prompt[1]}
         return wire
 
     def max_new_tokens(self) -> int:
@@ -455,6 +470,17 @@ class HttpRlTransport:
 
         # Known to this miner's registry from here: every later read of the env (rows, leases) is by its id.
         return register_customer_envs(answer.get("environments") or ())
+
+    async def prompt_rows(self) -> dict:
+        """``GET /rl/prompts/rows``: the rows each single-turn env leases, ``{}`` from a validator that does not
+        serve them (the miner then reads them from its own copy of the env)."""
+        try:
+            answer = await self._call("GET", f"{self._prefix}/prompts/rows")
+        except RequestRefused as exc:
+            if exc.reason == "404":
+                return {}
+            raise
+        return dict(answer.get("environments") or {})
 
     async def episodes(self) -> dict:
         """``GET /rl/episodes``: the validator's episode envs (their blocks), ``{}`` when it serves none."""
@@ -1470,6 +1496,9 @@ class VllmGroupGenerator:
         from reliquary.environment import load_environment
         from reliquary.protocol.tokens import encode_prompt
 
+        if lease.prompt is not None:
+            text, system = lease.prompt
+            return encode_prompt(self.tokenizer, text, thinking=lease.thinking(), system=system)
         env = self._envs.get(lease.environment)
         if env is None:
             env = self._envs[lease.environment] = load_environment(lease.environment)
@@ -1705,6 +1734,8 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                                       work_dir=(task_dir or Path(work_dir)) / "ckpt-download", model_dir=model_files)
                 weights = PayWeights(validator_url, prefix=prefix).weights
                 blocks = await episode_blocks(transport)
+            rows_of = None if dry_run else getattr(transport, "prompt_rows", None)
+            served_rows = await rows_of() if rows_of is not None else {}
             if generator is not None and blocks != engine_blocks:
                 # vetted before the move, changed since: not this engine's envs
                 chooser.deny(task)
@@ -1716,6 +1747,10 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                 options = dict(episode_options or {})
                 if blocks:
                     options["prefix"] = prefix
+                    # The validator sends these envs' task prompts with their leases: no env package needed.
+                    served = frozenset(name for name in blocks if name in served_rows)
+                    if served:
+                        options["served_prompts"] = served
                 generator = await asyncio.to_thread(
                     miner_generator, config, blocks=blocks, fake_generator=fake_generator, dry_run=dry_run,
                     base_model_dir=base_model_dir or str(model_files), work_dir=work_dir, swap=swap,
@@ -1735,7 +1770,8 @@ async def run_async_miner(config: AsyncMinerConfig, *, validator_url: str, valid
                 os.environ[ROWS_URL_ENV] = f"{validator_url.rstrip('/')}{prefix}"
                 task_envs += tuple(e for e in await transport.customer_envs() if e not in task_envs)
             sources = getattr(getattr(generator, "episodes", None), "sources", None) or {}
-            ranges = planner_ranges(task_envs, sources=sources, blocks=blocks, prompt_ranges=prompt_ranges)
+            ranges = planner_ranges(task_envs, sources=sources, blocks=blocks, prompt_ranges=prompt_ranges,
+                                    served_rows=served_rows)
             planners = {name: PromptPlanner(name, ranges[name]) for name in task_envs}
             state, loaded = None, None
             if first and initial_dir is not None:
@@ -1772,11 +1808,13 @@ def repoint_episode_sessions(generator, prefix: str) -> None:
 
 
 def planner_ranges(environments, *, sources: Mapping[str, Any], blocks: Mapping[str, Any],
-                   prompt_ranges: Mapping[str, Any] | None = None, load_environment=None) -> dict:
+                   prompt_ranges: Mapping[str, Any] | None = None, load_environment=None,
+                   served_rows: Mapping[str, Any] | None = None) -> dict:
     """Each env's rows to draw from, as the validator's lease check reads them: ``prompt_ranges`` first (tests), an
-    episode env's block ``rows`` over its taskset (``sources``), any other env's ``rl_prompt_rows`` (its RL range,
-    minus the rows of excluded worlds)."""
-    from reliquary.protocol.rl_prompt_ranges import rl_prompt_rows
+    episode env's block ``rows`` over its taskset (``sources``), the validator's ``GET /rl/prompts/rows``
+    (``served_rows``) for a single-turn env, else its ``rl_prompt_rows`` from the installed env (its RL range, minus
+    the rows of excluded worlds)."""
+    from reliquary.protocol.rl_prompt_ranges import parse_prompt_rows, rl_prompt_rows
     from reliquary.validator.rl_async_episodes import episode_prompt_rows
 
     ranges = dict(prompt_ranges or {})
@@ -1785,6 +1823,10 @@ def planner_ranges(environments, *, sources: Mapping[str, Any], blocks: Mapping[
             continue
         if name in sources:
             ranges[name] = episode_prompt_rows(name, blocks.get(name, {}), len(sources[name]))
+            continue
+        if served_rows and name in served_rows:
+            rows = parse_prompt_rows(served_rows[name], f"prompts/rows.{name}")
+            ranges[name] = (rows.start, rows.end) if not rows.exclude else rows
             continue
         if load_environment is None:
             from reliquary.environment import load_environment

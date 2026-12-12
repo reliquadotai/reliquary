@@ -727,3 +727,18 @@ async def test_a_lease_whose_box_died_is_released_on_the_machines_signed_record_
     finally:
         await world.rl.sandbox.stop()
         world.rl.close()
+
+
+def test_an_env_whose_prompts_the_validator_sends_loads_no_package_and_no_taskset(tmp_path):
+    from reliquary.miner.rl_async_episodes import EpisodeLeaseFailed, build_episode_generator
+
+    deps = fake_deps([], [], [])
+    deps.package_refusal = lambda policy: pytest.fail("the env package was checked")
+    generator = build_episode_generator(
+        {EPISODE: {"episode": episode_block()}}, validator_url="http://v", validator_hotkey=VALIDATOR.ss58_address,
+        hotkey=MINER.ss58_address, sign_binding=sign, base_model_dir=str(base_model(tmp_path)),
+        work_dir=str(tmp_path / "work"), deps=deps, served_prompts={EPISODE},
+        load_environment=lambda name, block: pytest.fail("the taskset was loaded"))
+    assert generator.sources == {}
+    with pytest.raises(EpisodeLeaseFailed, match="no task prompt"):
+        generator._task_prompt(EPISODE, 3)

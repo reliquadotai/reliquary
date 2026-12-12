@@ -772,7 +772,9 @@ def mount_rl_async(server, rl: RlAsync, *, validator_hotkey: str, registration=N
                                    registration=registration, clock=clock, submissions=rl.submissions,
                                    pay=rl.ledger, max_episode_body_bytes=episode_body_cap(rl.settings),
                                    admit=lambda env, idx: _lease_admission(rl, env, idx),
-                                   task_id=rl.settings.task_id)
+                                   task_id=rl.settings.task_id,
+                                   prompt_of=lambda env, idx: lease_prompt(rl, env, idx),
+                                   prompt_rows=lambda: served_prompt_rows(rl))
 
     @router.get("/rl/checkpoint")
     async def rl_checkpoint():
@@ -821,6 +823,54 @@ def mount_rl_async(server, rl: RlAsync, *, validator_hotkey: str, registration=N
     from reliquary.validator.rl_miner_submissions import mount_miner_submissions
 
     mount_miner_submissions(server, rl)
+
+
+def _single_turn_envs(rl) -> Mapping[str, Any]:
+    grader = getattr(getattr(rl, "submissions", None), "grader", None)
+    return getattr(grader, "environments", None) or {}
+
+
+def _signed_episode_sources(rl) -> Mapping[str, Any]:
+    """The task source of each signed-episode env (its checker's); a replayed env has none (its miner plays the
+    world itself)."""
+    grader = getattr(getattr(rl, "submissions", None), "grader", None)
+    checkers = getattr(grader, "episodes", None) or {}
+    return {name: c.source for name, c in checkers.items() if callable(getattr(getattr(c, "source", None), "prompt", None))}
+
+
+def lease_prompt(rl, environment: str, prompt_idx: int) -> dict | None:
+    """The prompt a lease carries: a single-turn env's text and system turn as the grader renders them, a
+    signed-episode env's task prompt; nothing else (no answer, no reward material, no test). None for an env this
+    controller does not grade or a replayed env."""
+    env = _single_turn_envs(rl).get(environment)
+    if env is None:
+        source = _signed_episode_sources(rl).get(environment)
+        if source is None:
+            return None
+        text = source.prompt(int(prompt_idx))
+        return {"text": text, "system": None} if isinstance(text, str) and text else None
+    problem = env.get_problem(int(prompt_idx))
+    text = problem.get("prompt") if isinstance(problem, Mapping) else None
+    if not isinstance(text, str) or not text:
+        return None
+    system = problem.get("system") or None
+    return {"text": text, "system": system if isinstance(system, str) else None}
+
+
+def served_prompt_rows(rl) -> dict:
+    """``{env: {start, end, exclude?}}`` of the single-turn and signed-episode envs this controller leases (the
+    book's ranges)."""
+    from reliquary.protocol.rl_prompt_ranges import PromptRows
+
+    ranges = rl.book.config.prompt_range or {}
+    out = {}
+    for name in (*_single_turn_envs(rl), *_signed_episode_sources(rl)):
+        rows = ranges.get(name)
+        if isinstance(rows, PromptRows):
+            out[name] = {"start": rows.start, "end": rows.end, "exclude": [list(x) for x in rows.exclude]}
+        elif isinstance(rows, tuple) and len(rows) == 2:
+            out[name] = {"start": int(rows[0]), "end": int(rows[1])}
+    return out
 
 
 async def _lease_admission(rl, environment: str, prompt_idx: int) -> tuple[str, dict] | None:
