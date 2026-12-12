@@ -288,7 +288,7 @@ def _mine_agentic(monkeypatch, job, served_body):
     monkeypatch.setattr(bittensor, "Wallet", lambda **kw: SimpleNamespace())
     monkeypatch.setattr(corpus_miner, "HttpCorpusClient", Client)
     monkeypatch.setattr(agentic_swe, "episode_support_refusal",
-                        lambda episode, need_verifiers: "stop here")
+                        lambda episode, need_verifiers, **kw: "stop here")
     return CliRunner().invoke(app, ["corpus", "mine-agentic", "--validator-url", "http://v",
                                     "--job-id", job.job_id])
 

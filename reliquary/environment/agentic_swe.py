@@ -13,6 +13,7 @@ import functools
 import importlib
 import importlib.metadata
 import json
+import logging
 import subprocess
 import threading
 from collections.abc import Sequence
@@ -30,6 +31,8 @@ from reliquary_harness.variant import variant_count, variant_index
 
 from reliquary.environment.agentic.types import EpisodeTask
 from reliquary.shared.dist_commit import dist_commit as _dist_commit
+
+logger = logging.getLogger(__name__)
 
 HARNESS_DIGEST = "bd525fc46c4e60fbd84f81bd838d30a0b0c7aaebf06ced6009e1ff98e01b44db"
 """The bash harness this build renders, checks and mines with (`HARNESS.digest`): an
@@ -242,7 +245,7 @@ def _renderers_version() -> str | None:
         return None
 
 
-def episode_support_refusal(episode, *, need_verifiers: bool) -> str | None:
+def episode_support_refusal(episode, *, need_verifiers: bool, served_prompts: bool = False) -> str | None:
     """Why this binary cannot serve `episode`, or None. ``need_verifiers`` for
     the processes that run episodes (miner, grade executor)."""
     pin = getattr(episode, "harness_spec", None)
@@ -258,8 +261,9 @@ def episode_support_refusal(episode, *, need_verifiers: bool) -> str | None:
         return f"episode.verifiers {episode.verifiers} is not the supported {SUPPORTED_VERIFIERS}"
     if _renderers_version() != RENDERERS_VERSION:
         return f"renderers {RENDERERS_VERSION} is not installed (found {_renderers_version()})"
-    if getattr(episode, "is_customer", False):
-        installed = episode.env.version  # no package of the customer's here: its frozen tasks are read instead
+    if getattr(episode, "is_customer", False) or (served_prompts and getattr(episode, "is_bridged", False)):
+        # no package of the env here: its frozen tasks, or the prompts its order control renders, are read instead
+        installed = episode.env.version
     else:
         installed = (installed_env_commit() if episode.env.package == "reliquary-swe"
                      else _dist_commit(episode.env.package))
@@ -473,7 +477,62 @@ def job_customer_tasks(job):
     return job_tasks_reader(job.job_id)
 
 
-def job_signed_source(job, *, prompt_of=None, row_of=None) -> SignedSweSource:
+def job_served_prompts(job):
+    """A miner's reader of a bridged (not customer) eval job's task prompts from its order control
+    (``customer_env.frozen.job_prompts_reader``), or None: not such a job, or no control named (the order control
+    itself, which renders them from the installed env)."""
+    episode = getattr(job, "episode", None)
+    if not getattr(episode, "is_bridged", False) or getattr(episode, "is_customer", False):
+        return None
+    from reliquary.customer_env.frozen import job_prompts_reader
+
+    return job_prompts_reader(job.job_id)
+
+
+def served_prompt_source(read):
+    """``(prompt_of, row_of)`` over a control's served prompts (read once)."""
+    served = read()
+    if not served:
+        from reliquary.customer_env.frozen import FrozenTasksUnavailable
+
+        raise FrozenTasksUnavailable("the order control serves no task prompt")
+
+    def prompt_of(split, index):
+        found = served.get((str(split), int(index)))
+        if found is None:
+            raise ValueError(f"the order control serves no prompt for {split}:{index}")
+        return found[0]
+
+    def row_of(split, index):
+        found = served.get((str(split), int(index)))
+        if found is None:
+            raise ValueError(f"the order control serves no task for {split}:{index}")
+        return None, SimpleNamespace(instance_id=found[1])
+
+    return prompt_of, row_of
+
+
+_SERVED: dict[str, tuple] = {}
+
+
+def job_prompt_service(job):
+    """``(prompt_of, row_of)`` over the prompts `job`'s order control renders for it, or None: not a bridged eval
+    job, no control named, or a control that does not serve them (an older one: the miner then needs the env
+    package, as before). Read once per job and process."""
+    read = job_served_prompts(job)
+    if read is None:
+        return None
+    if job.job_id not in _SERVED:
+        try:
+            _SERVED[job.job_id] = served_prompt_source(read)
+        except Exception as exc:  # noqa: BLE001 - unreachable, older or broken control: the install renders them
+            logger.info("%s: the order control serves no task prompts (%s): the env package renders them",
+                        job.job_id, exc)
+            _SERVED[job.job_id] = None
+    return _SERVED[job.job_id]
+
+
+def job_signed_source(job, *, prompt_of=None, row_of=None, use_served: bool = True) -> SignedSweSource:
     """The one source of a signed-sandbox job, for its intake, grader, export and miner.
 
     An eval job (its prompt source names a frozen set of row references) maps row `i`
@@ -482,6 +541,10 @@ def job_signed_source(job, *, prompt_of=None, row_of=None) -> SignedSweSource:
     index, as before. Build it once per job and process: the check reads every row."""
     from reliquary.eval.rows import job_row_map
 
+    served = job_prompt_service(job) if use_served and prompt_of is None and row_of is None else None
+    if served is not None:
+        # A miner: the control renders the prompts; the set's instance ids still check them (``source.check``).
+        prompt_of, row_of = served
     if getattr(job.episode, "is_bridged", False) and prompt_of is None and row_of is None:
         bridged = episode_bridged_source(job.episode, read_tasks=job_customer_tasks(job))
 
@@ -505,7 +568,8 @@ def installed_env_package(package: str) -> str:
     return bridged(package)
 
 
-def sandbox_support_refusal(episode, *, need_bridge: bool = False, read_tasks=None) -> str | None:
+def sandbox_support_refusal(episode, *, need_bridge: bool = False, read_tasks=None,
+                            served_prompts: bool = False) -> str | None:
     """Why this process cannot serve a signed-sandbox `episode`, or None:
     SWE-smith at the 20 images the bridge serves (a `train` job; an eval job's split is
     served at its own count), reliquary-sandbox at the job's commit,
@@ -537,6 +601,10 @@ def sandbox_support_refusal(episode, *, need_bridge: bool = False, read_tasks=No
         return refusal
     if getattr(episode, "is_customer", False):
         return _customer_support_refusal(episode, read_tasks)
+    if served_prompts and getattr(episode, "is_bridged", False):
+        # The order control renders the task prompts (``job_served_prompts``) and the gateway runs the task: this
+        # process needs no copy of the env package. Record 0 carries the gateway's identity, checked at intake.
+        return None
     package = episode.env.package
     pinned = episode.sandbox.env_package
     try:

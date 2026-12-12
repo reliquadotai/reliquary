@@ -19,6 +19,7 @@ it never wires an ``order-eval-`` job, and this process serves nothing else.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import collections
 import contextvars
 import functools
@@ -2850,6 +2851,44 @@ async def customer_tasks_response(episode, env: str = "", *, read=None) -> Respo
                     headers={TASKS_HEADER: sha, "Cache-Control": "max-age=300"})
 
 
+_EPISODE_PROMPTS: dict[str, tuple[bytes, str]] = {}
+
+
+async def episode_prompts_response(job) -> Response:
+    """``GET /corpus/jobs/{job_id}/episode-prompts``: a bridged (not customer) eval job's task prompts, one line per
+    job row (``split``, source ``index``, ``prompt``, ``instance_id``), rendered here from the installed env as its
+    intake renders them, so its miners need no copy of the env package (``agentic_swe.job_served_prompts``)."""
+    from fastapi.responses import JSONResponse
+
+    from reliquary.customer_env.frozen import TASKS_HEADER
+
+    episode = getattr(job, "episode", None)
+    if not getattr(episode, "is_bridged", False) or getattr(episode, "is_customer", False):
+        raise HTTPException(status_code=404, detail="not_a_bridged_episode_job")
+    cached = _EPISODE_PROMPTS.get(job.job_id)
+    if cached is None:
+        def render() -> bytes:
+            from reliquary.environment.agentic_swe import job_signed_source
+
+            source = job_signed_source(job, use_served=False)   # rendered here, never asked back
+            lines = []
+            for row in range(len(source)):
+                ref = source.task_ref(row)
+                lines.append(json.dumps({"split": ref.split, "index": int(ref.index), "prompt": source.prompt(row),
+                                         "instance_id": source.instance_id(row)}, sort_keys=True,
+                                        separators=(",", ":"), ensure_ascii=False).encode() + b"\n")
+            return b"".join(lines)
+
+        try:
+            body = await asyncio.to_thread(render)
+        except (ValueError, OSError, ImportError) as exc:
+            return JSONResponse(status_code=503, content={"reason": str(exc)[:300]})
+        cached = _EPISODE_PROMPTS[job.job_id] = (body, hashlib.sha256(body).hexdigest())
+    body, sha = cached
+    return Response(content=body, media_type="application/x-ndjson",
+                    headers={TASKS_HEADER: sha, "Cache-Control": "max-age=300"})
+
+
 def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                        directory: EvalExecutorDirectory, verify_signature,
                        verify_skip_signature=None, tokenizer_for=load_cpu_tokenizer,
@@ -3309,6 +3348,13 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
         if w is None or job_id not in routes.routers:
             raise routes.unserved(job_id)
         return await customer_tasks_response(w.job.episode, env)
+
+    @app.get("/corpus/jobs/{job_id}/episode-prompts")
+    async def episode_prompts(job_id: str) -> Response:
+        w = served.get(job_id)
+        if w is None or job_id not in routes.routers:
+            raise routes.unserved(job_id)
+        return await episode_prompts_response(w.job)
 
     @app.get("/corpus/jobs/{job_id}/contract")
     async def eval_job_contract(job_id: str) -> dict:

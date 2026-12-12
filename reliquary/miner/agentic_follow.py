@@ -129,11 +129,15 @@ def _serve_refusal(job) -> str | None:
     from reliquary.environment.agentic_swe import (
         episode_support_refusal,
         job_customer_tasks,
+        job_prompt_service,
         sandbox_support_refusal,
     )
 
-    return episode_support_refusal(job.episode, need_verifiers=True) or (
-        sandbox_support_refusal(job.episode, need_bridge=True, read_tasks=job_customer_tasks(job))
+    # The order control renders a bridged job's prompts for its miners: no env package needed here.
+    prompts_served = job_prompt_service(job) is not None   # a bridged eval job only
+    return episode_support_refusal(job.episode, need_verifiers=True, served_prompts=prompts_served) or (
+        sandbox_support_refusal(job.episode, need_bridge=True, read_tasks=job_customer_tasks(job),
+                                served_prompts=prompts_served)
         if is_signed_sandbox(job) else None)
 
 

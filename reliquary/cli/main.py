@@ -4003,12 +4003,16 @@ def corpus_mine_agentic(
         from reliquary.environment.agentic_swe import (
             episode_support_refusal,
             job_customer_tasks,
+            job_prompt_service,
             sandbox_support_refusal,
         )
 
         signed = is_signed_sandbox(job)
-        refusal = episode_support_refusal(job.episode, need_verifiers=True) or (
-            sandbox_support_refusal(job.episode, need_bridge=True, read_tasks=job_customer_tasks(job))
+        # The order control renders a bridged job's prompts for its miners: no env package needed here.
+        prompts_served = signed and job_prompt_service(job) is not None
+        refusal = episode_support_refusal(job.episode, need_verifiers=True, served_prompts=prompts_served) or (
+            sandbox_support_refusal(job.episode, need_bridge=True, read_tasks=job_customer_tasks(job),
+                                    served_prompts=prompts_served)
             if signed else None)
         if refusal:
             typer.echo(f"error: {refusal}", err=True)
@@ -4104,9 +4108,13 @@ def _wallet_address(wallet_name: str, hotkey: str, wallet_path: str) -> str | No
 
 def _follow_agentic_orders(*, validator_url, validator_hotkey, max_jobs, gpus, models, max_context, port,
                            concurrency, gpu_memory_utilization, argv, miner_hotkey=None) -> None:
+    from reliquary.customer_env.frozen import EVAL_CONTROL_URL_ENV
     from reliquary.miner import agentic_follow as follow
     from reliquary.miner.order_follow import fetch_model
 
+    # The control renders bridged eval jobs' prompts (and serves customer versions' tasks): the follower's checks
+    # ask it, as the `corpus mine-agentic` children it launches do.
+    os.environ[EVAL_CONTROL_URL_ENV] = validator_url.rstrip("/")
     devices = [d.strip() for d in gpus.split(",") if d.strip()]
     if devices and max_jobs == 1:
         max_jobs = len(devices)
