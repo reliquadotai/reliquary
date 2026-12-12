@@ -497,6 +497,14 @@ def test_a_contract_orders_clocks_follow_its_own_lease():
     built = job_auction(_contract_params(), job=job)
     assert built.lease_seconds("5A", lease_seconds(job)) == lease_seconds(job) > 900
     assert built._no_show_seconds == NO_SHOW_SECONDS
+    assert built._longest == 32768                  # its leases also cover a 32k sample at each hotkey's pace
+
+
+def test_a_signed_episode_order_leases_never_on_decode_pace():
+    sandbox = SimpleNamespace(budgets=SimpleNamespace(wall_s=7200))
+    job = SimpleNamespace(job_id="agentic-v1", checkpoint_repo="org/Frozen",
+                          episode=SimpleNamespace(max_total_tokens=60000, sandbox=sandbox))
+    assert job_auction(_contract_params(), job=job)._longest is None
 
 
 def test_a_contract_order_contracts_bidders_only():

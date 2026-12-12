@@ -81,12 +81,17 @@ def episode_lease_floor(job: Any) -> float:
     return signed_episode_deadline(sandbox.budgets.wall_s) + EPISODE_LEASE_MARGIN_SECONDS
 
 
+def longest_sample_tokens(job: Any) -> int:
+    """The most tokens one lease of this job may decode: an episode's budget, else ``n x max_new_tokens``."""
+    episode = getattr(job, "episode", None)
+    return int((getattr(episode, "max_total_tokens", None) if episode is not None else None) or
+               job.sampling.max_new_tokens * max(1, int(getattr(job.sampling, "n", 1))))
+
+
 def lease_seconds(job: Any) -> float:
     """How long a lease on this job lasts: long enough for a slow honest miner to decode its longest sample, and
     for a signed episode to reach its deadline."""
-    episode = getattr(job, "episode", None)
-    tokens = (getattr(episode, "max_total_tokens", None) if episode is not None else None) or \
-        job.sampling.max_new_tokens * max(1, int(getattr(job.sampling, "n", 1)))
+    tokens = longest_sample_tokens(job)
     decode = min(MAX_LEASE_SECONDS, LEASE_FLOOR_SECONDS + float(tokens) / SLOW_TOKENS_PER_SECOND)
     return max(decode, episode_lease_floor(job))
 
