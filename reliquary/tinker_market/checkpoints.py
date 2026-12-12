@@ -4,6 +4,7 @@ to one order's prefix, and the order's ``index.json`` (compare-and-swap)."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from typing import Any, Callable
@@ -11,6 +12,8 @@ from typing import Any, Callable
 from reliquary.rl_orders.pod_delivery import _ABSENT, _CONFLICT, _code
 from reliquary.shared.task_id import TASK_ID_RE
 from reliquary.validator.rl_checkpoint import presigner
+
+logger = logging.getLogger(__name__)
 
 PREFIX = "reliquary/tinker-checkpoints/"
 PUT_TTL_S = 900
@@ -140,8 +143,9 @@ class OrderCheckpoints:
             try:
                 self.client.delete_object(Bucket=self.bucket, Key=key)
             except Exception as exc:
+                # The index already moved on; the orphan sweep reclaims leftovers.
                 if _code(exc) not in _ABSENT:
-                    raise
+                    logger.warning("checkpoint object delete failed: %s (%s)", key, exc)
 
     def commit(self, record: dict) -> dict:
         try:

@@ -222,3 +222,19 @@ def test_final_state_none_without_models():
     assert oc.final_state(clock()) == "running"
     oc.stop(clock())
     assert oc.final_state(clock()) == "none"
+
+
+def test_a_failed_object_delete_after_the_swap_does_not_fail_the_commit():
+    s3, _, oc = _make()
+    _, r1 = _save(s3, oc, commit="c1")
+    oc.commit(r1)
+
+    def boom(Bucket, Key):
+        raise _Err("InternalError")
+    s3.delete_object = boom
+    _, r2 = _save(s3, oc, commit="c2")
+    entry = oc.commit(r2)
+    assert entry["commit_id"] == "c2"
+    assert oc.index()["models"][MODEL]["weights/step-1"]["commit_id"] == "c2"
+    oc.delete(MODEL, "weights", "step-1")
+    assert oc.index()["models"][MODEL] == {}
