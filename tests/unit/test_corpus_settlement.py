@@ -143,3 +143,15 @@ def test_the_guard_refuses_a_task_this_process_does_not_serve(monkeypatch):
     with pytest.raises(RuntimeError):
         R2Archives().refuse_unserved("corpus-a")
     assert "RELIQUARY_TASK_ID" not in os.environ
+
+
+def test_priced_pay_scaled_under_its_prices_says_so(caplog):
+    from reliquary.validator.corpus_settlement import rewards_for
+    verdicts = [{"hotkey": "h1", "passed": True, "token_count": 100, "lease_price": 1e-3, "received_at": 1e12}]
+    with caplog.at_level("WARNING", logger="reliquary.validator.corpus_settlement"):
+        assert rewards_for(verdicts, 0.05, label="order-x period 7") == {"h1": pytest.approx(0.05)}
+    assert "priced pay scaled down order-x period 7: x0.5000" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="reliquary.validator.corpus_settlement"):
+        rewards_for(verdicts, 0.2)
+    assert "scaled down" not in caplog.text

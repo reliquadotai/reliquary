@@ -446,3 +446,64 @@ def test_a_validator_built_archive_adds_only_tokens_by_hotkey():
                         "rewards_by_hotkey", "tokens", "verdicts", "cap", "tokens_by_hotkey"}
     digest = hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert digest == WIRED_ARCHIVE_GOLDEN
+
+
+# A contract job on the collector rail is paid its leases' prices; the cap does not bound it.
+CEILING = 8.588007325234109e-09     # order-gen-05175326's ceiling, pool share per token (1.02 alpha/M at 118.8)
+
+
+def _contract_settler(records, archives, *, collector_from=0, outstanding=True, cap=0.25):
+    return CorpusPeriodSettler(task_id="order-x", job_id="order-x", cap=cap, records=records, archives=archives,
+                               oldest_pending=lambda: None, genesis=lambda: GENESIS, clock=lambda: at(9),
+                               max_price=CEILING, collector_from=collector_from,
+                               outstanding=(lambda: ({}, at(9))) if outstanding else None)
+
+
+def _bid(sid, hotkey, tokens, price, debit=0.0):
+    return {**verdict(sid, hotkey, tokens, at(3)), "lease_price": price, "lease_debit": debit}
+
+
+def _replay_05175326():
+    """Period 24130 of order-gen-05175326: 78.9 M verified tokens, bids near the ceiling and a cheap one."""
+    return {"a": _bid("a", "h1", 40_000_000, 8.37e-9), "b": _bid("b", "h2", 30_000_000, 8.5e-9),
+            "c": _bid("c", "h3", 8_913_538, 4.2e-10)}
+
+
+def test_a_contract_on_the_collector_rail_pays_every_lease_its_own_price_past_the_cap():
+    records, archives = Records(), Archives()
+    records.verdicts = _replay_05175326()
+    asyncio.run(_contract_settler(records, archives).settle_once())
+    (doc,) = archives.docs.values()
+    rewards = doc["rewards_by_hotkey"]
+    assert rewards == {"h1": pytest.approx(40_000_000 * 8.37e-9), "h2": pytest.approx(30_000_000 * 8.5e-9),
+                       "h3": pytest.approx(8_913_538 * 4.2e-10)}
+    assert sum(rewards.values()) > 0.25                  # past the cap
+    assert doc["budget"] == pytest.approx(78_913_538 * CEILING)
+    assert doc["payout_rail"] == "collector" and doc["pricing"] == "contract"
+
+
+def test_a_contract_lease_carries_its_debt_off_its_own_price():
+    records, archives = Records(), Archives()
+    records.verdicts = {"a": _bid("a", "h1", 1_000_000, 5e-9, debit=1e-3)}
+    asyncio.run(_contract_settler(records, archives).settle_once())
+    (doc,) = archives.docs.values()
+    assert doc["rewards_by_hotkey"] == {"h1": pytest.approx(1_000_000 * 5e-9 - 1e-3)}
+
+
+@pytest.mark.parametrize("kw", [{"collector_from": None}, {"collector_from": 4}, {"outstanding": False}])
+def test_off_the_collector_rail_or_off_contract_the_cap_still_binds(kw):
+    records, archives = Records(), Archives()
+    records.verdicts = _replay_05175326()
+    asyncio.run(_contract_settler(records, archives, **kw).settle_once())
+    (doc,) = archives.docs.values()
+    assert sum(doc["rewards_by_hotkey"].values()) == pytest.approx(0.25)
+
+
+def test_a_late_part_of_a_pay_as_bid_period_is_paid_its_prices_too():
+    records, archives = Records(), Archives()
+    records.verdicts = _replay_05175326()
+    asyncio.run(_contract_settler(records, archives).settle_once())
+    records.verdicts["d"] = _bid("d", "h4", 10_000_000, 8e-9)
+    asyncio.run(_contract_settler(records, archives).settle_once())
+    late = [doc for (work, entry), doc in sorted(archives.docs.items())][-1]
+    assert late["rewards_by_hotkey"] == {"h4": pytest.approx(10_000_000 * 8e-9)}

@@ -65,15 +65,21 @@ def tokens_to_saturate(cap: float, price: float | None) -> float | None:
 
 
 def projection(*, cap: float, price: float | None, tokens: int | None,
-               emission: float | None) -> dict[str, Any]:
+               emission: float | None, capped: bool = True) -> dict[str, Any]:
     """What a period of ``tokens`` verified tokens pays, in all and per million
-    tokens; alpha amounts only with the miners' ``emission`` per period."""
+    tokens; alpha amounts only with the miners' ``emission`` per period. ``capped=False`` (a contract job on the
+    collector rail, paid its leases' prices): at most ``price`` x its tokens, the cap aside."""
     if tokens is None:
         return {"verified_tokens": None, "budget_pool_share": None, "budget_alpha": None,
                 "projected_pool_share_per_mtoken": None, "projected_alpha_per_mtoken": None,
                 "saturated": None}
     tokens = int(tokens)
-    budget = cp.period_budget(cap, price, tokens) if tokens > 0 else 0.0
+    if tokens <= 0:
+        budget = 0.0
+    elif not capped and price is not None:
+        budget = float(price) * tokens
+    else:
+        budget = cp.period_budget(cap, price, tokens)
     per = budget / tokens * 1e6 if tokens > 0 else None
     return {
         "verified_tokens": tokens,
@@ -81,7 +87,7 @@ def projection(*, cap: float, price: float | None, tokens: int | None,
         "budget_alpha": None if emission is None else budget * emission,
         "projected_pool_share_per_mtoken": per,
         "projected_alpha_per_mtoken": None if per is None or emission is None else per * emission,
-        "saturated": tokens > 0 and (price is None or float(price) * tokens >= float(cap)),
+        "saturated": tokens > 0 and capped and (price is None or float(price) * tokens >= float(cap)),
     }
 
 
@@ -415,6 +421,8 @@ class PayBoard:
         else:
             lag = max(0.0, now - float(undecided["at"]))
         docs = self._history.docs(str(wiring.entry.task_id))
+        pays = getattr(getattr(wiring, "settler", None), "pays_as_bid", None)
+        capped = not (callable(pays) and pays(current))
         prompts_total = prompts_open = None
         if status is not None and "prompts_total" in status:
             prompts_total = int(status["prompts_total"])
@@ -428,13 +436,14 @@ class PayBoard:
             "max_price_alpha_per_mtoken": None if view is None else view.get(
                 "max_price_alpha_per_mtoken"),
             "max_price_pool_share_per_token": price,
-            "tokens_to_saturate": tokens_to_saturate(cap, price),
+            "tokens_to_saturate": tokens_to_saturate(cap, price) if capped else None,
+            "pay_as_bid": not capped,
             "current_period": {
                 "work_period": current,
                 "started_at": cp.period_end(current - 1, self._genesis),
                 "ends_at": cp.period_end(current, self._genesis),
                 "counted_at": counted_at,
-                **projection(cap=cap, price=price, tokens=tokens, emission=emission),
+                **projection(cap=cap, price=price, tokens=tokens, emission=emission, capped=capped),
             },
             "unsettled_periods": unsettled,
             "history": (None if docs is None

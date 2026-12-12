@@ -533,3 +533,10 @@ def test_the_route_serves_the_board_and_503s_before_the_job_set():
 
     app.state.corpus_pay = Broken()
     assert client.get("/corpus/pay").status_code == 503
+
+
+def test_a_pay_as_bid_projection_is_price_times_tokens_never_saturated():
+    from reliquary.validator.corpus_pay import projection
+    row = projection(cap=0.25, price=1e-8, tokens=100_000_000, emission=100.0, capped=False)
+    assert row["budget_pool_share"] == pytest.approx(1.0) and row["saturated"] is False
+    assert projection(cap=0.25, price=1e-8, tokens=100_000_000, emission=100.0)["budget_pool_share"] == 0.25
