@@ -24,6 +24,8 @@ MAX_FILE_BYTES = 5 * 1024**3
 FINAL_WINDOW_S = 600.0
 KINDS = ("weights", "sampler_weights", "external_weights", "auto")
 FINAL_NAME = "final"
+FINAL_KIND = "auto"                         # the gateway's final save after the stop: auto/final, one per model
+FINAL_SLOT = f"{FINAL_KIND}/{FINAL_NAME}"
 CAS_RETRIES = 5
 MAX_CHECKPOINTS = 256                       # live checkpoints per order: what one delivery manifest lists
 _SEGMENT = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -108,8 +110,8 @@ class OrderCheckpoints:
         doc, _ = self._load()
         if self._closed(doc, now):
             raise CheckpointRefused("closed")
-        for parts in parsed:
-            if doc.get("stopped_at") is not None and parts[2] != FINAL_NAME:
+        for model_id, kind, name, *_ in parsed:
+            if doc.get("stopped_at") is not None and not self._final_open(doc, model_id, kind, name):
                 raise CheckpointRefused("closed")
         for size in sizes:
             if not isinstance(size, int) or size < 0 or size > MAX_FILE_BYTES:
@@ -212,9 +214,8 @@ class OrderCheckpoints:
             if self._closed(doc, now):
                 raise CheckpointRefused("closed")
             entries = doc["models"].setdefault(model_id, {})
-            if doc["stopped_at"] is not None:
-                if name != FINAL_NAME or any(e["name"] == FINAL_NAME for e in entries.values()):
-                    raise CheckpointRefused("closed")
+            if doc["stopped_at"] is not None and not self._final_open(doc, model_id, kind, name):
+                raise CheckpointRefused("closed")
             slot = f"{kind}/{name}"
             old = entries.get(slot)
             live = [e for es in doc["models"].values() for k, e in es.items() if es is not entries or k != slot]
@@ -259,6 +260,11 @@ class OrderCheckpoints:
         def apply(doc: dict) -> None:
             doc["final_done"] = sorted(set(doc["final_done"]) | set(model_ids))
         self._mutate(apply)
+
+    @staticmethod
+    def _final_open(doc: dict, model_id: str, kind: str, name: str) -> bool:
+        """After the stop: only the gateway's auto/final, once per model (a customer's own ``final`` is untouched)."""
+        return f"{kind}/{name}" == FINAL_SLOT and FINAL_SLOT not in doc["models"].get(model_id, {})
 
     @staticmethod
     def _live(doc: dict) -> set[str]:

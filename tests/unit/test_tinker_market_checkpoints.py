@@ -186,7 +186,7 @@ def test_after_stop_only_final_commits_until_done_or_600_s():
     with pytest.raises(CheckpointRefused) as e:
         oc.commit(rx)
     assert e.value.code == "closed"
-    k, rf = _save(s3, oc, name="final", commit="c5")
+    k, rf = _save(s3, oc, name="final", commit="c5", kind="auto")
     oc.grant_uploads([k], [3])
     oc.commit(rf)
     _, rf2 = _save(s3, oc, name="final", commit="c6", kind="sampler_weights")
@@ -286,3 +286,20 @@ def test_files_over_the_manifest_limit_are_refused():
     with pytest.raises(CheckpointRefused) as e:
         oc.commit(rec | {"name": "big2", "files": files})
     assert e.value.code == "limit"
+
+
+def test_after_stop_only_the_gateways_auto_final_lands_once_per_model():
+    s3, clock, oc = _make()
+    oc.commit(_save(s3, oc, name="final", commit="c1", kind="external_weights")[1])    # the customer's own
+    oc.stop(clock())
+    key, auto = _save(s3, oc, name="final", commit="c2", kind="auto")
+    assert key in oc.grant_uploads([key], [3])
+    oc.commit(auto)
+    for kind, commit in (("external_weights", "c3"), ("auto", "c4")):
+        k, rec = _save(s3, oc, name="final", commit=commit, kind=kind)
+        for call in (lambda: oc.grant_uploads([k], [3]), lambda: oc.commit(rec)):
+            with pytest.raises(CheckpointRefused) as e:
+                call()
+            assert e.value.code == "closed"
+    models = oc.index()["models"][MODEL]
+    assert models["external_weights/final"]["commit_id"] == "c1" and models["auto/final"]["commit_id"] == "c2"
