@@ -192,49 +192,55 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
             counts = await counts
         return {"ok": True, "received": len(rows)} | (counts if isinstance(counts, dict) else {})
 
-    async def checkpoint_call(request: Request, call: Callable[[dict], object]):
-        """A gateway-authenticated checkpoint route: ``call(body)`` on a thread (boto3), refusals mapped."""
+    async def checkpoint_call(request: Request, parse: Callable[[dict], tuple], call: Callable):
+        """A gateway-authenticated checkpoint route: ``parse(body)`` -> args (a bad shape is a 400), then
+        ``call(*args)`` on a thread (boto3), refusals mapped."""
         if not await gateway(request):
             return _error(401, "gateway token required")
         if checkpoints is None:
             return _error(503, "checkpoints not available")
-        body = await request.json()
-        if not isinstance(body, dict):
-            return _error(400, "a JSON object")
         try:
-            return await asyncio.to_thread(call, body)
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise TypeError("a JSON object")
+            args = parse(body)
+        except (KeyError, TypeError, ValueError) as error:
+            return _error(400, f"bad request: {error}")
+        try:
+            return await asyncio.to_thread(call, *args)
         except CheckpointRefused as refused:
             status = {"scope": 403, "size": 413}.get(refused.code, 409)
             return JSONResponse({"error": refused.code}, status_code=status)
-        except (KeyError, TypeError, ValueError) as error:
-            return _error(400, str(error))
 
     @router.post(f"{GATEWAY_PREFIX}/checkpoints/uploads")
     async def checkpoint_uploads(request: Request):
         return await checkpoint_call(
-            request, lambda b: {"urls": checkpoints.grant_uploads(list(b["keys"]), list(b["sizes"]))})
+            request, lambda b: (list(b["keys"]), list(b["sizes"])),
+            lambda keys, sizes: {"urls": checkpoints.grant_uploads(keys, sizes)})
 
     @router.post(f"{GATEWAY_PREFIX}/checkpoints/reads")
     async def checkpoint_reads(request: Request):
-        return await checkpoint_call(request, lambda b: {"urls": checkpoints.grant_reads(list(b["keys"]))})
+        return await checkpoint_call(request, lambda b: (list(b["keys"]),),
+                                     lambda keys: {"urls": checkpoints.grant_reads(keys)})
 
     @router.post(f"{GATEWAY_PREFIX}/checkpoints/commit")
     async def checkpoint_commit(request: Request):
-        return await checkpoint_call(request, lambda b: {"ok": True, "entry": checkpoints.commit(b)})
+        return await checkpoint_call(request, lambda b: (b,),
+                                     lambda record: {"ok": True, "entry": checkpoints.commit(record)})
 
     @router.post(f"{GATEWAY_PREFIX}/checkpoints/delete")
     async def checkpoint_delete(request: Request):
-        def call(b: dict) -> dict:
-            checkpoints.delete(b["model_id"], b["kind"], b["name"])
+        def call(model_id, kind, name) -> dict:
+            checkpoints.delete(model_id, kind, name)
             return {"ok": True}
-        return await checkpoint_call(request, call)
+        return await checkpoint_call(request, lambda b: (b["model_id"], b["kind"], b["name"]), call)
 
     @router.post(f"{GATEWAY_PREFIX}/checkpoints/final-done")
     async def checkpoint_final_done(request: Request):
-        def call(b: dict) -> dict:
-            checkpoints.final_done(list(b["model_ids"]))
+        def call(model_ids) -> dict:
+            checkpoints.final_done(model_ids)
             return {"ok": True}
-        return await checkpoint_call(request, call)
+        return await checkpoint_call(request, lambda b: (list(b["model_ids"]),), call)
 
     @router.get(f"{MINER_PREFIX}/stats")
     async def stats():

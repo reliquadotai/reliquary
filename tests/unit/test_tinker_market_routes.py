@@ -192,3 +192,12 @@ def test_checkpoint_routes_answer_503_without_checkpoints():
     reply = client.post("/rl/trainer/tinker/checkpoints/uploads", headers=AUTH, json={"keys": [], "sizes": []})
     assert reply.status_code == 503
     assert client.post("/rl/trainer/tinker/checkpoints/uploads", json={}).status_code == 401
+
+
+def test_a_bad_request_shape_is_400_but_a_store_error_is_not():
+    client, s3, oc = _checkpoint_client()
+    assert client.post("/rl/trainer/tinker/checkpoints/uploads", headers=AUTH, json={"keys": []}).status_code == 400
+    assert client.post("/rl/trainer/tinker/checkpoints/delete", headers=AUTH, json=[1]).status_code == 400
+    oc.grant_reads = lambda keys: (_ for _ in ()).throw(ValueError("inside"))
+    with pytest.raises(ValueError):
+        client.post("/rl/trainer/tinker/checkpoints/reads", headers=AUTH, json={"keys": []})

@@ -225,11 +225,14 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
         while True:
             await asyncio.sleep(UPKEEP_EVERY_S)
             try:
+                await stop_checkpoints()
+            except Exception:  # noqa: BLE001 - must not hold back the sweep and the pay flush below
+                logger.exception("tinker market checkpoint stop failed")
+            try:
                 if pay is not None and read_registry is not None and time.monotonic() - last_refresh >= 60:
                     last_refresh = time.monotonic()
                     await pay.refresh(read_registry)
                 board.note_alive()
-                await stop_checkpoints()
                 board.sweep()
                 ledger.prune()
                 if pay is not None:

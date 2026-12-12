@@ -290,3 +290,31 @@ def test_spend_summary_reports_final_saves(tmp_path):
     clock.t += 5
     asyncio.run(app.state.stop_checkpoints())
     assert oc.index()["stopped_at"] == T0, "stopping again keeps the first moment"
+
+
+def test_a_failing_checkpoint_stop_does_not_hold_back_the_pay_flush(tmp_path, monkeypatch):
+    import reliquary.tinker_market.__main__ as market
+    from dataclasses import replace
+
+    class Broken:
+        calls = 0
+
+        def stop(self, now):
+            Broken.calls += 1
+            raise RuntimeError("R2 down")
+
+    monkeypatch.setattr(market, "UPKEEP_EVERY_S", 0.01)
+    clock = Clock()
+    app, pay, ledger = _stoppable_market(tmp_path, clock, Broken())
+    pay.update(replace(pay.task, active=False))
+    ledger.deliver("j1", "5Real", [10])
+    ledger.intake([_verdict("j1", 0)])
+    assert ledger.unwritten() > 0
+    flushed = False
+    with TestClient(app):
+        for _ in range(300):
+            if ledger.unwritten() == 0 and Broken.calls:
+                flushed = True
+                break
+            time.sleep(0.02)
+    assert flushed, "the flush ran although the checkpoint stop raised"
