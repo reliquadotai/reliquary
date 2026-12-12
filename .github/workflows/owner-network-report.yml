@@ -1,0 +1,47 @@
+name: Owner network settlement report
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "49 * * * *"
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: owner-network-settlement-report
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'reliquadotai/reliquary' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      # The SDK and what it needs, each file by its hash; the watch itself runs from the checkout.
+      - name: Install the watch's dependencies
+        run: >-
+          python -m pip install --disable-pip-version-check --no-cache-dir --require-hashes --no-deps
+          --only-binary :all: -r scripts/payout_watch_requirements.txt
+      - name: Read finalized obligations
+        env:
+          PAYER: ${{ vars.PAYOUT_WATCH_PAYER }}
+          RECEIPTS: ${{ vars.PAYOUT_WATCH_RECEIPTS_URL }}
+          MAX_OPEN: ${{ vars.PAYOUT_WATCH_MAX_OPEN }}
+          PAYOUT_WATCH_R2_BUNDLE: ${{ secrets.PAYOUT_WATCH_R2_BUNDLE }}
+          PAYOUT_ARCHIVE_BACKUP: ${{ secrets.PAYOUT_WATCH_ARCHIVE_BACKUP }}
+          PAYOUT_ARCHIVE_BACKUP_RATE: ${{ vars.PAYOUT_WATCH_ARCHIVE_BACKUP_RATE }}
+        run: python -m scripts.owner_network_settlements "$RUNNER_TEMP/network-report.json"
+      - name: Deliver private totals
+        run: |
+          report_token=$(curl --fail --silent --show-error --max-time 15 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=urn%3Areliquary%3Aowner-network%3Areport" | jq -er .value)
+          echo "::add-mask::$report_token"
+          curl --fail --silent --show-error --max-time 20 --retry 2 --output /dev/null \
+            -H "Authorization: Bearer $report_token" -H 'Content-Type: application/json' \
+            --data-binary "@$RUNNER_TEMP/network-report.json" \
+            https://reliquary-owner-network.reliquary-cloud.workers.dev/api/owner-observatory/report

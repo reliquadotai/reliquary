@@ -728,7 +728,8 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
                 timeout: float = CHAIN_TIMEOUT_SECONDS, plan: PlanReader | None = None,
                 plan_timeout: float = PLAN_TIMEOUT_SECONDS, late_seconds: float = LATE_SECONDS,
                 burn_account: str | None = None, payer_fee_announcements: int = 0,
-                payer_fee_buffer_rao: int = PAYER_FEE_BUFFER_RAO) -> Watch:
+                payer_fee_buffer_rao: int = PAYER_FEE_BUFFER_RAO,
+                observe_plan: Callable[[Plan], None] | None = None) -> Watch:
     """One look: the receipts at ``base_url`` (none given: not read), the chain through ``chain``
     (``finalized_block``, ``collector_proxies``, ``payer_announcements``, as ``SubtensorPayoutChain``
     reads them; the payer's announcements only with a ``payer``). Each read stands alone, within
@@ -828,6 +829,8 @@ async def watch(*, base_url: str | None, chain, compose: Composer, payer: str | 
             result.alert(f"payer fee headroom: {available / RAO_PER_TAO:.9f} TAO available, "
                          f"{required / RAO_PER_TAO:.9f} TAO needed for {payer_fee_announcements} new "
                          "announcements and fees", None)
+    if observe_plan and recomputed and not result.unread and result.verdict() == "allowed" and not recomputed.alerts:
+        observe_plan(recomputed)
     return result
 
 
@@ -916,7 +919,7 @@ async def archive_reaches(chain, head: int) -> None:
         await asyncio.sleep(ARCHIVE_PAUSE_SECONDS)
 
 
-async def _run(args) -> Watch:
+async def _run(args, *, observe_plan: Callable[[Plan], None] | None = None, archive_reader=None) -> Watch:
     import bittensor as bt
 
     from reliquary.constants import PAYOUT_BURN_COLDKEY
@@ -939,7 +942,8 @@ async def _run(args) -> Watch:
 
             async def plan_at(node, reads: Mapping) -> Plan:
                 nodes.append(node)
-                archive_chain = ArchiveChain(node, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
+                reader = archive_reader or ArchiveChain
+                archive_chain = reader(node, netuid=args.netuid, collector_coldkey=args.collector_coldkey,
                                              collector_hotkey=args.collector_hotkey, payer=args.payer)
                 await node.initialize()
                 await archive_reaches(archive_chain, reads["head"])
@@ -971,7 +975,8 @@ async def _run(args) -> Watch:
             max_open_rao=None if args.max_open is None else round(args.max_open * RAO_PER_ALPHA), plan=plan,
             plan_timeout=PLAN_TIMEOUT_SECONDS * tries,
             burn_account=PAYOUT_BURN_COLDKEY if args.payer else None,
-            payer_fee_announcements=args.payer_fee_announcements, payer_fee_buffer_rao=args.payer_fee_buffer_rao)
+            payer_fee_announcements=args.payer_fee_announcements, payer_fee_buffer_rao=args.payer_fee_buffer_rao,
+            observe_plan=observe_plan)
     finally:
         for node in nodes:
             with contextlib.suppress(Exception):
