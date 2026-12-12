@@ -26,8 +26,10 @@ side may be changed where sharing needs it.
   served from R2, so a download never depends on the pod staying up.
 - After the order, the customer downloads any of their saved checkpoints from the order page and the API, for
   **30 days after the order finished** (owner's decision, 2026-12-12). The latest one is shown as "the model".
-- If the customer never saved their last steps, the gateway saves one final checkpoint when the order stops, so an
-  order that trained always delivers something.
+- If the customer never saved their last steps, the gateway saves one final checkpoint when the order stops, and the
+  platform keeps the GPU until that save is in R2 (owner, 2026-12-12).
+- The gateway also saves on its own during training (owner, 2026-12-12), so a pod lost mid-run or a customer who
+  never saves still leaves a recent model.
 - The order's bill is final only once its delivery is recorded, as for hosted orders.
 
 ## Non-goals (v1)
@@ -39,6 +41,7 @@ side may be changed where sharing needs it.
 - Merging the adapter into a full model, pushing to Hugging Face, converting formats. The customer gets the files the
   gateway wrote (PEFT-style adapter for `external_weights`, Miles format for `weights`).
 - Ephemeral sampler saves the SDK makes to get a sampling client each step: not mirrored (see Constraints).
+  Automatic saves (below) are ours, made at a bounded rate.
 
 ## Anti-goals
 
@@ -118,6 +121,19 @@ index points at the live one.
   (deliverable from the order page, not downloadable through the SDK in LoRA mode). It mirrors them, reports them
   done, and the gateway stops accepting training calls.
 
+### 2b. Automatic saves during training (Miles fork + wrapper)
+
+- Every 30 minutes of training (counted from the model's last named or automatic save, only if an optimizer step
+  happened since), the gateway saves each live model as `auto/<optimizer step>`, in the same format as the final
+  save, mirrored like any save. Our call: 30 minutes bounds both the loss on a pod death and the upload volume
+  (a few hundred MB per model per half hour).
+- Only the two latest automatic saves per model are kept (the older one deleted from R2 and the pod); the
+  customer's named saves are never touched. The final save supersedes them.
+- They are taken between optimizer steps, queued like any training call, so they never interleave with a step;
+  the time they take shows in the step that waits for them.
+- They are listed to the customer like their own saves (kind `auto`), and count as "latest" if they are the most
+  recent.
+
 ### 3. Delivery at the order's end (supervisor, `reliquary/rl_orders`)
 
 Order of events, as hosted (`deliver_order` waits on `admin_final`, `PodDeliveries` holds the platform bill until
@@ -159,7 +175,11 @@ page gets the model that much after the stop; during that time the SDK downloads
 - **Teardown timing.** Today the platform ends the pod on the first tick the order is not `running`
   (`worker/rl-trainer-fleet.ts` `advanceTrainerPods` -> `endPods`) and revokes its executor token
   (`endTrainerPodsOfEndedOrders`); an order stops on its deadline, its token limit or a cancel. The final save needs
-  the pod and its token a few minutes longer: OPEN, see below.
+  the pod and its token a few minutes longer.
+- **Teardown hold (owner, 2026-12-12).** On stop, the platform keeps the trainer pod and its executor token until the
+  market reports the final saves committed (a field of the order's spend summary or `/config`, builder's choice),
+  for at most 10 minutes; then it ends the pod as today. The quote includes those 10 minutes of GPU. A hold that
+  times out delivers the latest committed save.
 - **Ephemeral sampler saves.** The cookbook saves sampler weights every step to get a sampling client. Those must not
   be mirrored (a few hundred MB per step for nothing). The gateway must tell a named, addressable save from an
   ephemeral one; how it does today is for the builder to find (`service.py`, the SDK's
