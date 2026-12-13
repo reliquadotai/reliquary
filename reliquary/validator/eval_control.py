@@ -3411,6 +3411,10 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
 
     capacity = CapacityBook(clock=clock)
     sandbox_models: dict[str, tuple[str, str]] = {}   # signed episode job -> its model, while it may forecast
+    from reliquary.validator.audit_stall import AUDIT_STALLED, AuditStallWatch
+
+    stalls = AuditStallWatch()
+    stalled_logged: set[str] = set()
 
     async def control_status() -> dict:
         """The dispatcher's status, with each served job's completeness, and per model the executors
@@ -3431,6 +3435,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
             backlog.setdefault(model, 0.0)
             # A model's tasks add up: each may keep the cards it chose (`audit_executors`), within the control's cap.
             allowed[model] = allowed.get(model, 0) + getattr(w, "audit_executors", 1)
+        stalls.keep(served)
         for job_id in list(served):
             try:
                 status = await job_set.status(job_id)
@@ -3473,6 +3478,16 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                 # Outcomes scored ahead and thrown away: card work no verdict used (`CorpusAuditor.ahead_wasted`).
                 entry["ahead_wasted"] = int(getattr(auditor, "ahead_wasted", 0))
                 entry["audits_idle_since"] = auditor.audits_idle_since
+                audited = None if pending is None else sum(int(n) for n in entry["audit_reasons"].values())
+                if stalls.stalled(job_id, pending=pending, audited=audited, now=time.time()):
+                    entry["needs_attention"] = True
+                    if AUDIT_STALLED not in entry["reasons"]:
+                        entry["reasons"].append(AUDIT_STALLED)
+                    if job_id not in stalled_logged:
+                        stalled_logged.add(job_id)
+                        logger.error("order %s: audits stalled (pending %s, no new verdict)", job_id, pending)
+                else:
+                    stalled_logged.discard(job_id)
                 if job_id in dispatcher.reuse_only_jobs:
                     continue
                 job = served[job_id].job
