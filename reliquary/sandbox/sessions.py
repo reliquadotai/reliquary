@@ -528,6 +528,11 @@ class CorpusEngagements:
         for name, value in task.limits.items():
             if name in budgets:
                 budgets[name] = max(budgets[name], int(value))
+        cpu_millis = getattr(task, "cpu_millis", None)
+        if getattr(job.episode, "customer", None) and "wall_s" in task.limits and cpu_millis:
+            # A customer task's CPU time is its wall time on every CPU it declares (a Harbor task's 2 h on 4 CPUs
+            # is 8 CPU hours): a lower budget would close the run on CPU (infra, redone) before its own limit.
+            budgets["cpu_s"] = max(budgets["cpu_s"], -(-budgets["wall_s"] * cpu_millis // 1000))
         # The engagement and the reservation name the row; the token names its task.
         ref = view.rows.ref(index)
         return EngagementTerms(engagement=corpus_engagement(job.job_id, index), env=spec.env,

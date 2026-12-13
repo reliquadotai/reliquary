@@ -83,7 +83,7 @@ class Clock:
 
 
 def build(tmp_path, *, remaining=2, policy=SandboxPolicy(), store=None, limits=None, clock=None,
-          jobs=None, options_sha256=None, prepare_timeout_s=None):
+          jobs=None, options_sha256=None, prepare_timeout_s=None, cpu_millis=None, job=None):
     tmp_path.mkdir(parents=True, exist_ok=True)
     validator, machine = signer(tmp_path, "v", "v1"), signer(tmp_path, "m", "k1")
     clock = clock or Clock()
@@ -93,13 +93,14 @@ def build(tmp_path, *, remaining=2, policy=SandboxPolicy(), store=None, limits=N
     left = {"n": remaining}
 
     async def resolve(index):
-        return ResolvedTask(IMAGE, dict(limits or {}), options_sha256, prepare_timeout_s)
+        return ResolvedTask(IMAGE, dict(limits or {}), options_sha256, prepare_timeout_s, cpu_millis)
 
     async def slots(index):
         return left["n"]
 
-    view = SignedJobView(job=JOB, resolve_task=resolve, slots_remaining=slots)
-    jobs = jobs if jobs is not None else {JOB.job_id: view}
+    job = job or JOB
+    view = SignedJobView(job=job, resolve_task=resolve, slots_remaining=slots)
+    jobs = jobs if jobs is not None else {job.job_id: view}
     ids = iter(f"s-{n}" for n in range(1000))
     issuer = SessionIssuer(
         book=book, store=store, fleet=fleet, signer=validator,
@@ -137,6 +138,28 @@ def test_a_grant_binds_the_engagement_and_raises_budgets_to_the_tasks_limits(tmp
     assert claims.budgets.memory_bytes == 6 * 1024**3
     assert claims.expires_at == NOW + 900 + JOB.episode.sandbox.budgets.wall_s
     assert grant.gateway_url == ADDRESS and env.fleet.issued == [(MACHINE, NOW)]
+
+
+def _budgets(env):
+    return attest.verify_session_token(open_(env).token, {"v1": attest.public_key_from_b64(
+        env.validator.public_key_b64)}).budgets
+
+
+def test_a_customer_tasks_cpu_budget_is_its_wall_time_on_every_cpu_it_declares(tmp_path):
+    """A Harbor task's 2.5 h on 2 CPUs is 5 CPU hours: under the job's CPU budget its run would close on CPU (infra,
+    redone) long before its own time limit."""
+    customer = dataclasses.replace(JOB, episode=dataclasses.replace(JOB.episode, customer={
+        "env_id": "customer:acct/fix@" + "a" * 64, "tasks_sha256": "a" * 64, "image": None}))
+    budgets = _budgets(build(tmp_path, limits={"wall_s": 9000}, cpu_millis=2000, job=customer))
+    assert (budgets.wall_s, budgets.cpu_s) == (9000, 18000)
+    half = _budgets(build(tmp_path / "half", limits={"wall_s": 1001}, cpu_millis=1500, job=customer))
+    assert half.cpu_s == max(JOB.episode.sandbox.budgets.cpu_s, -(-half.wall_s * 1500 // 1000))  # rounded up
+
+
+def test_a_bridged_envs_cpu_budget_stays_the_jobs(tmp_path):
+    """Only customer versions: a bridged env's gateways cap CPU time at their own figure."""
+    budgets = _budgets(build(tmp_path, limits={"wall_s": 9000}, cpu_millis=2000))
+    assert budgets.cpu_s == JOB.episode.sandbox.budgets.cpu_s
 
 
 def test_the_options_the_task_was_resolved_with_go_to_placement(tmp_path):
