@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("reliquary_sandbox")
 
 from reliquary.sandbox.corpus_quota import (
-    LOW_YIELD, MAIN, NEUTRAL, NEWCOMER, WASTED, CorpusQuota, outcome, stats_of, standing,
+    LOW_YIELD, MAIN, NEUTRAL, NEWCOMER, WASTED, CorpusQuota, outcome, stats_of, standing, useful_jobs,
 )
 from reliquary.sandbox.sessions import (
     CLOSED, LIVE, SUBMITTED, SandboxPolicy, SessionBook, SessionRecord,
@@ -138,8 +138,32 @@ def test_a_failed_open_of_ours_is_neutral_the_miners_word_is_waste():
     assert (stats.useful, stats.decided) == (30, 32)
 
 
+def test_waste_on_a_job_nobody_got_a_useful_session_from_is_neutral():
+    # 2026-12-13: one miner withdrew all 167 sessions of an eval whose env never produced a submittable episode
+    # (each ~50 s, 0 accepted, no other miner): it was put low-yield for the job's failure.
+    book = SessionBook(SandboxPolicy())
+    for i in range(30):
+        book.add(rec(f"w{i}", "5Lone", 10_000 + i, state=CLOSED, issued=NOW - 7_200, closed=NOW - 7_150,
+                     status="withdrawn", job="broken-eval"))
+    quota, _ = quota_of(book)
+    assert quota.lane("5Lone") == NEWCOMER
+    stats, _ = stats_of(book.of_hotkey("5Lone"), NOW, live_jobs=useful_jobs(book.records(), NOW))
+    assert stats.decided == 0
+
+
+def test_waste_on_a_job_another_miner_got_useful_sessions_from_still_counts():
+    book = SessionBook(SandboxPolicy())
+    history(book, "5Main", 30)
+    for i in range(30):
+        book.add(rec(f"w{i}", "5Waste", 20_000 + i, state=CLOSED, issued=NOW - 7_200, closed=NOW - 7_150,
+                     status="withdrawn"))
+    quota, _ = quota_of(book)
+    assert quota.lane("5Waste") == LOW_YIELD
+
+
 def test_a_low_yield_hotkey_is_hard_capped():
     book = SessionBook(SandboxPolicy())
+    history(book, "5Main", 30)                     # the job works: 5Waste's waste is its own
     history(book, "5Waste", 30, useful=False)
     quota, _ = quota_of(book, capacity=37)
     held = run(quota, book, [Miner("5Waste", batch=64)])
@@ -477,6 +501,7 @@ def test_no_capacity_known_is_fleet_full():
 
 def test_a_refusal_with_free_capacity_is_the_hotkeys_own():
     book = SessionBook(SandboxPolicy())
+    history(book, "5Main", 30)                                # the job works: 5Waste's waste is its own
     history(book, "5Waste", 30, useful=False)                 # low-yield: hard-capped at L = 1
     quota, _ = quota_of(book, capacity=37)
     assert quota.admit("5Waste", NOW, engagement=f"corpus:{JOB}:1", job_id=JOB) is None
