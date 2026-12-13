@@ -1873,6 +1873,13 @@ def build_corpus_router(
     # The taken keys of the ledger version last leased from: rebuilt once per version, not per request.
     lease_seen: dict[str, Any] = {}
 
+    from reliquary.validator.lease_observations import observe
+    observation_path = os.environ.get("RELIQUARY_OWNER_LEASE_DB")
+
+    async def observe_grants(hotkey, granted):
+        if observation_path and granted:
+            await observe(observation_path, "grants", job_id, hotkey, granted)
+
     def _leases(job: JobSpec):
         from reliquary.corpus.draw_leases import DrawLeases
 
@@ -2115,6 +2122,7 @@ def build_corpus_router(
     ) -> CorpusSubmissionResponse:
         # The intake's clock, read on arrival (a signed job's deadline is when the
         # submission was received, not when its check ran).
+        arrival_ms = int(time.time() * 1000) if observation_path else None
         intake_clock = getattr(episode_intake, "clock", None)
         received = intake_clock() if intake_clock is not None else None
         # First, and before the store is touched at all: another job's work is
@@ -2148,6 +2156,14 @@ def build_corpus_router(
             return _refuse(
                 CorpusRejectReason.JOB_UNKNOWN, {"job_id": job_id}
             )
+        if observation_path and has_draw(job):
+            book = _leases(job)
+            lease = book.observed_lease(request.miner_hotkey, request.prompt_index, request.cursor)
+            if lease is not None:
+                from reliquary.protocol.signatures import corpus_submission_id
+                await observe(observation_path, "signed_receipt", job_id, request.miner_hotkey,
+                              lease.lease_id, arrival_ms, lambda: corpus_submission_id(request))
+
         timing = {"job_read": time.perf_counter() - started}
 
         # The fidelity check indexes the prompt source, so a miner-controlled
@@ -2463,9 +2479,10 @@ def build_corpus_router(
                 swapped = await _swap_leases(job, request.miner_hotkey)
                 if twins:
                     taken = await asyncio.to_thread(_leases(job).take_twins, request.miner_hotkey)
-                    swapped = [*(lease.to_wire() for lease in taken), *swapped]
+                    swapped = [*taken, *swapped]
                 if swapped:
-                    response.detail["next_leases"] = swapped
+                    await observe_grants(request.miner_hotkey, swapped)
+                    response.detail["next_leases"] = [lease.to_wire() for lease in swapped]
             return response
 
         logger.warning(
@@ -3113,7 +3130,7 @@ def build_corpus_router(
                 granted.append(lease)
             return granted, None
 
-    async def _swap_leases(job, hotkey: str) -> list[dict]:
+    async def _swap_leases(job, hotkey: str):
         """An accepted submission of a hotkey whose offer swaps: its next leases, up to its slots, in the same
         answer (docs/design/2026-11-17-lease-allocation.md 3.5). Never fails the submission."""
         if auction is None or not auction.swaps(hotkey):
@@ -3129,7 +3146,7 @@ def build_corpus_router(
         except Exception:
             logger.warning("corpus swap leases for %s failed", hotkey[:12], exc_info=True)
             return []
-        return [lease.to_wire() for lease in granted]
+        return granted
 
     async def _dtype_refusal(request) -> dict | None:
         """The refusal detail of a bid or lease request in another dtype than the job's (absent: bfloat16), else
@@ -3208,6 +3225,7 @@ def build_corpus_router(
             detail = {"price_alpha_per_mtoken": auction.params.alpha_of(granted[0].price)}
         if why is not None:
             detail["stopped"] = why
+        await observe_grants(request.miner_hotkey, granted)
         return CorpusLeaseResponse(leased=True, reason="accepted", **granted[0].to_wire(),
                                    leases=[lease.to_wire() for lease in granted] if request.count is not None else [],
                                    detail=detail)

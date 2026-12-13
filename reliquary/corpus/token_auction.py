@@ -399,6 +399,14 @@ class TokenAuction:
             offer = self._live(hotkey, self._clock())
             return None if offer is None else offer.price
 
+    def observed_market(self) -> dict:
+        """Read the latest slot counts and live offer count without running the allocator."""
+        with self._lock:
+            result = {"liveOffers": len(self.live_offers())}
+            if self._progress is not None:
+                result["filledSlots"], result["totalSlots"] = self._progress
+            return result
+
     def live_offers(self) -> dict[str, tuple[float, int]]:
         """Every live offer as ``hotkey -> (price, capacity)``, price in pool share per token. Read-only."""
         with self._lock:

@@ -3546,12 +3546,13 @@ def corpus_order_control_check() -> None:
 @corpus_app.command("order-nginx")
 def corpus_order_nginx(
     port: int = typer.Option(8791, "--port", help="The order control's local port"),
+    owner_leases: bool = typer.Option(False, "--owner-leases", help="Route the private owner lease export to this order control"),
 ) -> None:
     """Print the nginx locations for the order control, built from
     RELIQUARY_ADMIN_TASK_PREFIX: the one source of the routing regex."""
     from reliquary.eval.prompt_source import order_routes_nginx
 
-    typer.echo(order_routes_nginx(port=port), nl=False)
+    typer.echo(order_routes_nginx(port=port, owner_leases=owner_leases), nl=False)
 
 
 @corpus_app.command("qualify")
