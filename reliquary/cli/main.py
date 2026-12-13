@@ -3495,6 +3495,8 @@ def corpus_order_control(
     from reliquary.validator import eval_control
 
     setup_logging(log_level)
+    # Before its judge is spawned: the child inherits the limit (1024 left it out of sockets on 2026-12-12).
+    _raise_open_file_limit()
     asyncio.run(eval_control.run_order_control(netuid=netuid, http_host=host, http_port=port))
 
 

@@ -19,6 +19,7 @@ notice. SIGTERM/SIGINT stop every child. Design:
 from __future__ import annotations
 
 import asyncio
+import collections
 import ctypes
 import importlib
 import logging
@@ -166,9 +167,35 @@ def _set_parent_death_signal() -> None:
         logger.debug("PR_SET_PDEATHSIG unavailable", exc_info=True)
 
 
+# A child whose loop keeps failing outside any task (on 2026-12-12 an EMFILE left the judge logging
+# "Exception in callback None()" for hours, judging nothing) exits so its supervisor restarts it.
+LOOP_ERRORS_MAX = 100
+LOOP_ERRORS_SECONDS = 60.0
+
+
+def _loop_error_guard(loop, *, limit: int = LOOP_ERRORS_MAX, window: float = LOOP_ERRORS_SECONDS,
+                      exit_=os._exit, clock=time.monotonic):
+    """A loop exception handler: the default one, then an exit past ``limit`` errors within ``window``."""
+    recent: collections.deque[float] = collections.deque()
+
+    def handler(loop, context) -> None:
+        loop.default_exception_handler(context)
+        now = clock()
+        recent.append(now)
+        while recent and recent[0] <= now - window:
+            recent.popleft()
+        if len(recent) >= limit:
+            logger.critical("corpus split child: %d loop errors in %.0f s; exiting to be restarted", len(recent),
+                            window)
+            exit_(3)
+
+    return handler
+
+
 async def _run_child(coroutine) -> None:
     """A signal cancels this child's owner once and awaits its finalizers."""
     loop = asyncio.get_running_loop()
+    loop.set_exception_handler(_loop_error_guard(loop))
     owner = asyncio.current_task()
     stopping = False
 
