@@ -379,6 +379,16 @@ def test_the_nginx_snippet_is_printed_from_the_prefix_and_documented(monkeypatch
     monkeypatch.setenv("RELIQUARY_ADMIN_TASK_PREFIX", "sn81-")
     result = CliRunner().invoke(app, ["corpus", "order-nginx", "--port", "8791"])
     assert result.exit_code == 0 and "sn81-" in result.output
+    assert "/corpus/owner/" not in result.output
+    private = CliRunner().invoke(app, ["corpus", "order-nginx", "--port", "8792", "--owner-leases"])
+    assert private.exit_code == 0
+    assert private.output.count("/corpus/owner/") == 1
+    route = private.output.split("location = /corpus/owner/lease-observations {")[1]
+    assert "proxy_pass http://127.0.0.1:8792;" in route
+    assert "proxy_cache off;" in route
+    assert "limit_except GET { deny all; }" in route
+    assert "proxy_set_header Authorization $http_authorization;" in route
+    assert "proxy_set_header X-Owner-Lease-Metrics $http_x_owner_lease_metrics;" in route
     text = Path("docs/design/2026-10-01-evaluation-on-subnet-design.md").read_text()
     assert "reliquary corpus order-nginx" in text
 

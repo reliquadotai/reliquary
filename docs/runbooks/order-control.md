@@ -639,6 +639,13 @@ sandbox has no numpy.
 
 ### Owner lease observations
 
+If this order control hosts the owner journal, generate the TLS virtual host locations with
+`reliquary corpus order-nginx --port 8791 --owner-leases` using the actual local port.
+The opt-in exact location forwards the read credential and metrics version header and disables proxy caching.
+Keep an existing route to another journal intact. Validate the configuration with `nginx -t` before reloading.
+Verify that an anonymous GET receives 403 and an authenticated GET returns the expected schema.
+A 404 can indicate a missing route, an older image or unset journal settings.
+
 Readers requesting `X-Owner-Lease-Metrics: 1` also receive `marketActivity` for up to 64 mounted orders.
 The draw book counts distinct reserved slots (including queued twins and excluding expired leases).
 The ledger and the book are separate observations. For continuous auctions only, the owner feed

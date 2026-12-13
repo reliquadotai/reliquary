@@ -80,10 +80,11 @@ def order_jobs_route_regex(task_prefix: str | None = None) -> str:
     return f"^/corpus/jobs/{escaped}(eval|gen)-"
 
 
-def order_routes_nginx(task_prefix: str | None = None, *, port: int = 8791) -> str:
+def order_routes_nginx(task_prefix: str | None = None, *, port: int = 8791,
+                       owner_leases: bool = False) -> str:
     """The nginx locations sending order jobs and their executors to the order
     control (``reliquary corpus order-nginx`` prints them)."""
-    return (
+    locations = (
         "# Order jobs (eval and generation): miners' scoped reads, submits and sandbox\n"
         "# sessions (a close carries up to 9 MiB: keep client_max_body_size >= 9m).\n"
         f"location ~ {order_jobs_route_regex(task_prefix)} {{\n"
@@ -91,6 +92,16 @@ def order_routes_nginx(task_prefix: str | None = None, *, port: int = 8791) -> s
         "# Their executors (audit pairs and qualification): never the corpus control's.\n"
         "location ~ ^/corpus/internal/eval-audit/ {\n"
         f"    proxy_pass http://127.0.0.1:{port};\n}}\n")
+    if owner_leases:
+        # Only on the TLS vhost whose owner journal lives on this order control.
+        locations += (
+            "location = /corpus/owner/lease-observations {\n"
+            "    limit_except GET { deny all; }\n"
+            "    proxy_cache off;\n"
+            "    proxy_set_header Authorization $http_authorization;\n"
+            "    proxy_set_header X-Owner-Lease-Metrics $http_x_owner_lease_metrics;\n"
+            f"    proxy_pass http://127.0.0.1:{port};\n}}\n")
+    return locations
 SETS_DIR_ENV = "RELIQUARY_EVAL_SETS_DIR"
 _SOURCE_RE = re.compile(
     r"\Aeval-set:([a-z0-9][a-z0-9_-]{0,127}):([1-9][0-9]{0,8}):([0-9a-f]{64})\Z")
