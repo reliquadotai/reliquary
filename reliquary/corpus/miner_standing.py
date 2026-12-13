@@ -38,6 +38,11 @@ RESERVATION_TOUCH_SECONDS = 300
 TASK_STATE_ALIVE_SECONDS = 86400
 # Consecutive no-show disappearances of a hotkey on a market after which its standing offer is withdrawn.
 NO_SHOW_WITHDRAW = 3
+# After a no-show a hotkey takes at most half the slots it had signed on that market. The cap doubles each time the
+# hotkey holds NO_SHOW_CAP_FILL of it, and is lifted NO_SHOW_CAP_SECONDS after the no-show.
+NO_SHOW_CAP_FACTOR = 0.5
+NO_SHOW_CAP_FILL = 0.9
+NO_SHOW_CAP_SECONDS = 7 * 86400
 # Arrival: how fast a coldkey's hotkeys take their first lease under a new order contract, as a share of the delay
 # they were allowed (0 at once, 1 at its end or a no-show), averaged with weights halving every
 # STANDING_HALF_LIFE_SECONDS. A new coldkey starts at ARRIVAL_NEUTRAL, with ARRIVAL_PRIOR_WEIGHT contracts' weight.
@@ -69,7 +74,8 @@ def single_turn(market: str | None) -> bool:
 
 def _empty() -> dict:
     return {"ops": {}, "peaks": {}, "reserved": {}, "offers": {}, "posted": {}, "seen": {}, "busy": {},
-            "no_shows": {}, "short": {}, "free_abandons": {}, "arrival": {}, "arrival_delays": {}}
+            "no_shows": {}, "short": {}, "free_abandons": {}, "arrival": {}, "arrival_delays": {},
+            "lease_caps": {}}
 
 
 class Standing:
@@ -364,11 +370,19 @@ class Standing:
                 book[hotkey] = [float(price), int(capacity), op]
         return None
 
-    def note_no_show(self, hotkey: str, market: str) -> bool:
-        """A contract of ``hotkey`` on ``market`` ended as a no-show. At ``NO_SHOW_WITHDRAW`` in a row its standing
-        offer there is withdrawn (True): it keeps bidding a market it never shows up on."""
+    def note_no_show(self, hotkey: str, market: str, slots: int | None = None) -> bool:
+        """A contract of ``hotkey`` on ``market`` ended as a no-show. With ``slots`` (what it had signed), the
+        hotkey's lease cap there becomes half of it, or of its current cap if lower. At ``NO_SHOW_WITHDRAW`` in a
+        row its standing offer there is withdrawn (True): it keeps bidding a market it never shows up on."""
         key = f"{market}|{hotkey}"
+        now = self._clock()
         with self._write() as data:
+            if slots is not None and slots > 0:
+                caps = {k: row for k, row in data.setdefault("lease_caps", {}).items()
+                        if now - float(row[1]) < NO_SHOW_CAP_SECONDS}
+                base = min(int(slots), int(caps[key][0])) if key in caps else int(slots)
+                caps[key] = [max(1, int(base * NO_SHOW_CAP_FACTOR)), now]
+                data["lease_caps"] = caps
             shows = data.setdefault("no_shows", {})
             shows[key] = int(shows.get(key, 0)) + 1
             if shows[key] < NO_SHOW_WITHDRAW:
@@ -383,6 +397,24 @@ class Standing:
             return
         with self._write() as data:
             data.setdefault("no_shows", {}).pop(key, None)
+
+    def lease_cap(self, hotkey: str, market: str) -> int | None:
+        """The most slots ``hotkey`` may take on ``market`` after a recent no-show there; None without one."""
+        row = (self._read().get("lease_caps") or {}).get(f"{market}|{hotkey}")
+        if not row or self._clock() - float(row[1]) >= NO_SHOW_CAP_SECONDS:
+            return None
+        return int(row[0])
+
+    def grow_lease_cap(self, hotkey: str, market: str, held: int) -> None:
+        """``hotkey`` holds ``held`` leases on ``market``: at ``NO_SHOW_CAP_FILL`` of its lease cap, the cap doubles."""
+        cap = self.lease_cap(hotkey, market)
+        if cap is None or held < math.ceil(NO_SHOW_CAP_FILL * cap):
+            return
+        key = f"{market}|{hotkey}"
+        with self._write() as data:
+            row = (data.get("lease_caps") or {}).get(key)
+            if row and int(row[0]) == cap:
+                row[0] = 2 * cap
 
     # -- arrival --
     def note_arrival(self, op: str, share: float, *, model: str | None = None, delay: float | None = None) -> None:

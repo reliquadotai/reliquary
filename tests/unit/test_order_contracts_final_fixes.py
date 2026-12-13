@@ -275,6 +275,46 @@ def test_a_delivery_resets_the_no_show_count():
     assert "A" in standing.standing_offers("m")
 
 
+def test_a_no_show_halves_what_the_hotkey_may_take_next():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    standing.post_standing("A", "hotkey:A", "m", 0.1, 8)
+    c, _, _, _ = make_contracts(slots=8, clock=clock, standing=standing, job_id="j0")
+    close_window(c, clock)
+    assert _contract(c, "A")["slots"] == 8
+    _keep_ticking(c, clock, DISAPPEAR_SECONDS + 2 * PACE_SECONDS)
+    assert _contract(c, "A") is None
+    assert standing.lease_cap("A", "m") == 4
+    nxt, _, _, _ = make_contracts(slots=8, clock=clock, standing=standing, job_id="j1")
+    close_window(nxt, clock)
+    assert _contract(nxt, "A")["slots"] == 4
+
+
+def test_the_lease_cap_doubles_once_held_and_lifts_after_a_week():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    standing.post_standing("A", "hotkey:A", "m", 0.1, 8)
+    standing.note_no_show("A", "m", 8)
+    c, _, _, book = make_contracts(slots=8, clock=clock, standing=standing, job_id="j1")
+    close_window(c, clock)
+    for _ in range(4):
+        lease(c, book, "A")
+    c.observe_delivery("A", 100.0, tokens=1000)
+    assert standing.lease_cap("A", "m") == 8
+    clock.now += ms.NO_SHOW_CAP_SECONDS
+    assert standing.lease_cap("A", "m") is None
+
+
+def test_a_second_no_show_halves_the_cap_not_the_signed_slots():
+    clock = Clock()
+    standing = Standing(None, clock=clock)
+    standing.note_no_show("A", "m", 40)
+    standing.note_no_show("A", "m", 40)
+    assert standing.lease_cap("A", "m") == 10
+    standing.note_no_show("B", "m", 1)
+    assert standing.lease_cap("B", "m") == 1
+
+
 # ------------------------------------------------------------------ I2: the unsigned own view
 
 

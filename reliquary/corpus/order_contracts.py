@@ -237,6 +237,9 @@ def select(candidates: list[Candidate], needed: int, standing: Standing, *, mark
             op = cand.operator
             current = (incumbents or {}).get(cand.hotkey)
             extra = max(0, min(cand.capacity - standing.held(market, hotkey=cand.hotkey), cap_left[op]))
+            lease_cap = standing.lease_cap(cand.hotkey, market)
+            if lease_cap is not None:                     # a recent no-show: at most its lease cap in all
+                extra = min(extra, max(0, lease_cap - standing.held(market, hotkey=cand.hotkey)))
             reserved = 0
             if current is not None:
                 reserved = max(0, current.slots - current.allowance)
@@ -1055,7 +1058,7 @@ class OrderContracts:
         logger.info("contracts disappearance job=%s hotkey=%s by=%s", self._job, contract.hotkey[:12], why)
         if why == "no-show" and self._kind == "order":
             _guarded(getattr(self._standing, "note_arrival", None), contract.operator, 1.0, what="arrival")
-        if why == "no-show" and _guarded(self._standing.note_no_show, contract.hotkey, self._market,
+        if why == "no-show" and _guarded(self._standing.note_no_show, contract.hotkey, self._market, contract.slots,
                                          what="no-show count"):
             logger.info("contracts standing offer withdrawn market=%s hotkey=%s: no-shows in a row", self._market,
                         contract.hotkey[:12])
@@ -1420,6 +1423,7 @@ class OrderContracts:
                             (self._clock(), float(tokens)))
                     self._standing.delivered(contract.operator, float(tokens))
                     self._standing.showed_up(hotkey, self._market)
+                    self._standing.grow_lease_cap(hotkey, self._market, held)
                     if contract.state == "active" and single_turn(self._market):
                         self._judge_work(contract, float(tokens), float(seconds), held)
                 # The coldkey's cap counts its leases on the market over all its hotkeys and tasks.
