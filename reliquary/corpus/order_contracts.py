@@ -1525,6 +1525,17 @@ class OrderContracts:
         return outstanding_debts(self.snapshot(), job_id=self._job, emission=self.params.miner_alpha_per_period,
                                  coldkey_of=self._coldkey_of)
 
+    def observed_market(self) -> dict:
+        """Read the last ledger and count explicit bids without advancing a window or disclosing terms."""
+        with self._lock:
+            result = {}
+            if self._kind == "order" and self._progress is not None:
+                result["filledSlots"], result["totalSlots"] = self._progress
+            if self._phase in (BIDDING, TOPUP):
+                result["directBids"] = len(self._bids)
+                result["windowEndsAt"] = round(self._window_ends_at() * 1000)
+            return result
+
     def contract_refusal(self, hotkey: str) -> str | None:
         """Why ``hotkey`` gets no lease whatever the demand: the window open, no contract, or leaving it."""
         with self._lock:

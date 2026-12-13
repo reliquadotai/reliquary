@@ -639,6 +639,16 @@ sandbox has no numpy.
 
 ### Owner lease observations
 
+Readers requesting `X-Owner-Lease-Metrics: 1` also receive `marketActivity` for up to 64 mounted orders.
+The draw book counts distinct reserved slots (including queued twins and excluding expired leases).
+The ledger and the book are separate observations. For continuous auctions only, the owner feed
+includes aggregate prices of currently held ordinary grants in α per million verified tokens.
+These are assignment terms. Settlement can differ after verification.
+It includes recorded distinct grants in the preceding 24 hours when observed, the last slot ledger seen by
+the allocator, and explicit bid counts for the current contract window or live auction offer counts. Direct
+bids exclude standing offers. The journal is best-effort and counts only grants it recorded. Individual
+bid terms stay sealed. Older readers receive the original response.
+
 On the process serving corpus draw jobs, set `RELIQUARY_OWNER_LEASE_DB` to a private file on an existing persistent local volume and `RELIQUARY_OWNER_LEASE_READ_TOKEN` to a dedicated read-only secret (at least 32 characters). Follow this runbook's normal image qualification, switch and rollback. Expose `GET /corpus/owner/lease-observations` over the existing TLS origin to the owner Network collector. Preserve its Authorization header and disable caching. Supply the same secret to the collector through its secret store.
 
 The journal records grant groups, the miner hotkey, slot identifiers and the first authenticated submission observed for each leased slot. Task-scoped RL lease handlers writing to the same local journal also report grants and signed submissions by exact lease ID. Separate hosts have independent journals and must not be counted as part of this source. Standard corpus allocations, replacement leases and twins returned together count as one allocation group. The delay starts at the earliest original grant and ends at the earliest matched submission, before grading. An ambiguous re-grant to the same hotkey for the same slot is omitted. Pending groups do not contribute a zero. Measurements start when the journal is enabled. Its seven-day working window supports a one-day feed. Leave the feature disabled on processes that do not serve the measured jobs.

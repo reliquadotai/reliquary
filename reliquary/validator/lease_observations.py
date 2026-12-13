@@ -156,7 +156,7 @@ class LeaseObservations:
     def receipt(self, job, hotkey, lease, at, submission):
         self.submit("receipt", job, hotkey, lease, at, submission)
 
-    def snapshot(self, now):
+    def snapshot(self, now, *, markets=None, books=()):
         for pending in list(_journals):      # every writer on this process, not only this one's
             pending.flush()
         self.prune(now)
@@ -172,11 +172,38 @@ class LeaseObservations:
             first = db.execute("""SELECT job,hotkey,cohort,MIN(granted),MIN(received) FROM allocations
                 GROUP BY job,hotkey,cohort HAVING MIN(received) BETWEEN ? AND ?
                 ORDER BY MIN(received) DESC,cohort LIMIT 512""", (now - DAY, now)).fetchall()
-        return {"schema": "reliquary/validator-leases/v1", "observedAt": now,
+            if markets is not None:
+                # Count distinct recorded leases, including resubmitted batches only once.
+                grants = dict(db.execute("""SELECT job,COUNT(*) FROM allocations
+                    WHERE granted BETWEEN ? AND ? GROUP BY job ORDER BY COUNT(*) DESC,job LIMIT 512""",
+                                         (now - DAY, now)))
+        data = {"schema": "reliquary/validator-leases/v1", "observedAt": now,
                 "miners": [dict(zip(("taskId", "hotkey", "firstLeaseAt", "lastLeaseAt",
                                      "firstReturnAt", "lastReturnAt"), row)) for row in roster],
                 "firstReturns": [dict(zip(("taskId", "hotkey", "cohort", "grantedAt",
                                            "receivedAt"), row)) for row in first]}
+        if markets is not None:
+            from reliquary.corpus.token_auction import TokenAuction
+
+            activity = []
+            by_job = dict(books)
+            for job, auction in markets:
+                read = getattr(auction, "observed_market", None)
+                try:
+                    metrics = read() if read is not None else {}
+                    book = by_job.get(job)
+                    if book is not None and hasattr(book, "observed_slots"):
+                        convert = auction.params.alpha_of if type(auction) is TokenAuction else None
+                        metrics.update(book.observed_slots(alpha_of=convert))
+                except Exception as exc:
+                    log.warning("Market observation skipped (%s)", type(exc).__name__)
+                    metrics = {}
+                if job in grants:
+                    metrics["grants24h"] = grants[job]
+                if metrics:
+                    activity.append({"taskId": job, **metrics})
+            data["marketActivity"] = activity
+        return data
 
 
 @lru_cache(maxsize=1)
@@ -232,7 +259,13 @@ def register(app, routes=None):
                         books.append((job, book))
             if rl := getattr(app.state, "owner_rl_lease_book", None):
                 books.append(rl)
-            data = await asyncio.to_thread(lambda: journal(path).snapshot(int(time.time() * 1000)))
+            # Older consumers validate a strict v1 payload. Negotiate the additive projection.
+            markets = None
+            if request.headers.get("X-Owner-Lease-Metrics") == "1" and routes is not None:
+                markets = [(job, getattr(router, "auction", None)) for job, router in routes.routers.items()
+                           if JOB.fullmatch(job)][:64]
+            data = await asyncio.to_thread(lambda: journal(path).snapshot(
+                int(time.time() * 1000), markets=markets, books=books))
             data["holdings"] = await asyncio.to_thread(current_holdings, books)
         except (OSError, sqlite3.Error):
             return JSONResponse({}, status_code=503, headers=headers)

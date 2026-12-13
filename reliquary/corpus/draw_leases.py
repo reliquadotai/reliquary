@@ -34,6 +34,7 @@ import logging
 import os
 import random
 import secrets
+import statistics
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -443,6 +444,23 @@ class DrawLeases:
             now = self._clock() if self._stopped_at is None else self._stopped_at
             return dict(collections.Counter(lease.hotkey for book in (self._by_id, self._twins)
                                             for lease in book.values() if lease.expires_at > now))
+
+    def observed_slots(self, *, alpha_of=None) -> dict:
+        """Distinct occupied or reserved slots. Do not sweep leases or count a race twice."""
+        with self._lock:
+            now = self._clock() if self._stopped_at is None else self._stopped_at
+            active = [lease for lease in self._by_id.values() if lease.expires_at > now]
+            reserved = {(row["prompt_index"], row["slot"]) for row in self._queued.values()
+                        if row["until"] > now}
+        reserved.update((lease.prompt_index, lease.slot) for lease in active)
+        result = {"reservedSlots": len(reserved)}
+        # Only the continuous auction supplies its conversion. No contract terms leave this book.
+        if alpha_of is not None:
+            prices = [alpha_of(lease.price) for lease in active if not lease.twin and lease.price is not None]
+            if prices:
+                result["grantRates"] = {"count": len(prices), "min": min(prices),
+                                        "median": statistics.median(prices), "max": max(prices)}
+        return result
 
     def counts(self) -> dict[str, int]:
         """Live leases per hotkey, twins aside (they come on top of a contract's allowance)."""

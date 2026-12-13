@@ -42,6 +42,33 @@ def test_a_resent_lease_does_not_pull_new_leases_into_its_group(tmp_path):
     db.receipt("job", HK, "c", now-15000, "signed-c")
     returns = sorted((r["grantedAt"], r["receivedAt"]) for r in db.snapshot(now)["firstReturns"])
     assert returns == [(now-60000, now-50000), (now-20000, now-15000)]
+    db.grants("job", HK, [lease("old", now-86400001, 5)])
+    db.grants("other", HK, [lease("separate", now-30000, 6)])
+    def unavailable():
+        raise RuntimeError("allocator is restarting")
+    data = db.snapshot(now, markets=[("job", SimpleNamespace(observed_market=unavailable))])
+    assert data["marketActivity"] == [{"taskId": "job", "grants24h": 3}]
+    assert len(data["firstReturns"]) == 2
+
+
+def test_market_readings_track_live_offers_and_reopened_slots():
+    from tests.unit.test_token_auction import _auction, ASK_TTL_SECONDS
+    from tests.unit.contract_helpers import make_base_order
+
+    auction, clock, _ = _auction()
+    auction.post_ask("first", 0.3, 4)
+    auction.post_ask("first", 0.2, 6)
+    assert auction.observed_market() == {"liveOffers": 1}
+    clock.now += ASK_TTL_SECONDS + 1
+    assert auction.observed_market() == {"liveOffers": 0}
+    base, _, _, _ = make_base_order()
+    assert base.observed_market() == {}
+    for market in (base, auction):
+        market.note_progress(8, 8)
+        assert market.observed_market()["filledSlots"] == 8
+        market.note_progress(6, 8)
+        assert market.observed_market()["filledSlots"] == 6
+        assert market.observed_market()["totalSlots"] == 8
 
 
 def test_routes_capture_assigned_hotkey_and_private_read(fake_r2, tmp_path, monkeypatch):  # noqa: F811
@@ -57,12 +84,24 @@ def test_routes_capture_assigned_hotkey_and_private_read(fake_r2, tmp_path, monk
     assert client.get(url).status_code == 403
     headers={"Authorization":"Bearer "+"a"*48}
     assert _ask(client, HK, 0.3)["accepted"]
+    extended = {**headers, "X-Owner-Lease-Metrics": "1"}
+    assert client.get(url, headers={"X-Owner-Lease-Metrics": "1"}).status_code == 403
+    assert "marketActivity" not in client.get(url, headers=headers).json()
+    assert _ask(client, HK, 0.2)["accepted"]
+    market, = client.get(url, headers=extended).json()["marketActivity"]
+    assert market["directBids"] == 1
+    assert market["windowEndsAt"] == round((clock.now + 120) * 1000)
+    assert not (set(market) - {"taskId", "directBids", "windowEndsAt", "totalSlots", "filledSlots", "reservedSlots"})
     clock.now += 121
     lease = _lease(client, HK)
     assert lease["leased"]
     feed = client.get(url,headers=headers).json()
     assert feed["miners"][0]["hotkey"]==HK and feed["firstReturns"]==[]
     assert feed["holdings"][0]["miners"] == [{"hotkey": HK, "openLeases": 1}]
+    market, = client.get(url, headers=extended).json()["marketActivity"]
+    assert market["grants24h"] == 1 and market["filledSlots"] == 0 and market["totalSlots"] > 0
+    assert market["reservedSlots"] == 1 and "grantRates" not in market
+    assert "directBids" not in market and "windowEndsAt" not in market
     # Rebuild the serving router before the miner returns, without asking for a new lease.
     client, routes = _app(fake_r2, auction, _Records(), prompts=1, seed=False)
     register(client.app, routes)

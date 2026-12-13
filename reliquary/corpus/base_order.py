@@ -137,6 +137,14 @@ class BaseOrder:
         with self._lock:
             self._progress = (int(filled), int(total))
 
+    def observed_market(self) -> dict:
+        """The last ledger totals seen by the lease route, including reopened slots."""
+        with self._lock:
+            if self._progress is None:
+                return {}
+            filled, total = self._progress
+            return {"filledSlots": filled, "totalSlots": total}
+
     def note_request(self, hotkey: str) -> None:
         with self._lock:
             now = self._clock()

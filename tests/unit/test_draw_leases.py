@@ -82,6 +82,18 @@ def test_the_tail_goes_to_a_second_lessee_after_half_the_lease():
     assert leases.refusal("a", first.prompt_index, first.slot) is None
     assert leases.refusal("b", first.prompt_index, first.slot) is None
     assert leases.grant("c", free) is None and leases.grant("a", free) in (None, "too_many_leases")
+    assert leases.observed_slots() == {"reservedSlots": 1}
+    clock.now += 101
+    assert leases.observed_slots() == {"reservedSlots": 0}
+
+
+def test_owner_slot_observation_aggregates_only_when_given_continuous_pricing():
+    _, _, _, _, leases, free = _setup()
+    leases.grant("a", free, price=1)
+    leases.grant("b", free, price=3)
+    assert leases.observed_slots() == {"reservedSlots": 2}
+    assert leases.observed_slots(alpha_of=lambda price: price * 2) == {
+        "reservedSlots": 2, "grantRates": {"min": 2, "median": 4, "max": 6, "count": 2}}
 
 
 def test_a_hotkey_holds_a_bounded_number_of_leases():
