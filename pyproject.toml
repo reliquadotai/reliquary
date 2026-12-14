@@ -47,7 +47,7 @@ dependencies = [
     # The agentic harness miners and validators share (render, parse, loop): one commit
     # of reliquary-sandbox-client's harness/ distribution. `agentic_swe.HARNESS_DIGEST` pins
     # the spec it must install; another digest refuses SWE and signed jobs.
-    "reliquary-harness[qwen] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@1fa9e9ab79e88e655d837566bd74a5a8a5dc9ec4#subdirectory=harness",
+    "reliquary-harness[qwen] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@9bf28f2ea6343ff9689d9cc15bbde6907967c1ad#subdirectory=harness",
 ]
 
 [project.optional-dependencies]
@@ -83,10 +83,10 @@ stock = [
 # pinned by one commit. The gateway service (reliquary-sandbox-gateway) is private and never a dependency of a
 # miner or validator.
 sandbox = [
-    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@1fa9e9ab79e88e655d837566bd74a5a8a5dc9ec4",
+    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@9bf28f2ea6343ff9689d9cc15bbde6907967c1ad",
 ]
 sandbox-miner = [
-    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@1fa9e9ab79e88e655d837566bd74a5a8a5dc9ec4",
+    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@9bf28f2ea6343ff9689d9cc15bbde6907967c1ad",
     "reliquary[miner-envs]",
 ]
 # The env packages agentic orders pin (reliquary/miner/env_packages.py: the same list), from git so
