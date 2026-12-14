@@ -134,7 +134,11 @@ _MODEL_SIZE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)[bB](?![a-zA-Z])")
 
 
 def prior_audit_tokens_per_second(repo: str) -> float | None:
-    """The prior audit speed of a model named ``repo`` (its size read from the name), None without a size."""
+    """The prior audit speed of a model ``repo`` (its registry size, else read from the name), None without a size."""
+    from reliquary.models.registry import family_for_repo
+
+    if (family := family_for_repo(repo)) is not None:
+        return min(20_000.0, max(100.0, AUDIT_PRIOR_TOKENS_PER_SECOND_BILLIONS / family.params_b_total))
     sizes = [float(m) for m in _MODEL_SIZE.findall(repo.rsplit("/", 1)[-1])]
     if not sizes or sizes[-1] <= 0:
         return None

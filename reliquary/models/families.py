@@ -1,7 +1,7 @@
 """The family data. Shapes and revisions read from HF config.json on 2026-12-14."""
 from __future__ import annotations
 
-from reliquary.models.registry import Base, Family, RlFit, Shape, TinkerSpec
+from reliquary.models.spec import Base, Family, RlFit, Shape, TinkerSpec
 
 _R = "renderers:qwen38@"
 _CTX = 65536
@@ -9,7 +9,7 @@ _T1 = TinkerSpec(("H100", "H200", "B200"), 1, 32)
 
 
 def _tasks(open_=(), early=()):
-    from reliquary.models.registry import TASKS
+    from reliquary.models.spec import TASKS
 
     return {t: "open" if t in open_ else "early_access" if t in early else "closed" for t in TASKS}
 

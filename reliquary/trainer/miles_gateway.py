@@ -50,15 +50,27 @@ DEFAULT_TP = 2                           # a model type outside DEFAULT_TP_BY_MO
 DEFAULT_CHUNK = 256
 DEFAULT_EXTRA_ARGS = ("--max-tokens-per-gpu 65536 --recompute-granularity full --recompute-method uniform "
                       "--recompute-num-layers 1")
-# HF model name (basename, any case) -> the Megatron model type Miles ships (``scripts/models/<type>.py``)
-MILES_MODEL_TYPES = {"qwen3.5-0.8b": "qwen3.5-0.8B", "qwen3.5-4b": "qwen3.5-4B", "qwen3.5-9b": "qwen3.5-9B",
-                     "qwen3.5-27b": "qwen3.5-27B", "qwen3.5-35b-a3b": "qwen3.5-35B-A3B",
-                     # the fork's recipe loads Qwen3.5-27B's shapes: the two ship the same config.json
-                     "qwen3.8-27b": "qwen3.8-27B"}
-# the default TP per model type at 64k tokens per GPU with full recompute: 4B measured (TP1 runs out of memory on a
-# 141 GB H200), the rest sized from it and NOT measured
-DEFAULT_TP_BY_MODEL_TYPE = {"qwen3.5-0.8B": 2, "qwen3.5-4B": 2, "qwen3.5-9B": 4, "qwen3.5-27B": 8,
-                            "qwen3.5-35B-A3B": 8, "qwen3.8-27B": 8}
+def _from_registry() -> tuple[dict[str, str], dict[str, int]]:
+    from reliquary.models.registry import FAMILIES
+
+    types: dict[str, str] = {}
+    tps: dict[str, int] = {}
+    for f in FAMILIES:
+        for b in f.bases:
+            if b.miles_model_type is None:
+                continue
+            types[b.repo.rsplit("/", 1)[-1].lower()] = b.miles_model_type
+            # the first fit row's TP (4B measured: TP1 runs out of memory on a 141 GB H200); a family with no fit
+            # row (Qwen3-8B, Tinker only) takes its Tinker TP
+            tp = f.rl_fit[0].tp if f.rl_fit else (f.tinker.tp if f.tinker else None)
+            if tp is not None:
+                tps[b.miles_model_type] = tp
+    return types, tps
+
+
+# HF model name (basename, any case) -> the Megatron model type Miles ships (``scripts/models/<type>.py``), and the
+# default TP per model type at 64k tokens per GPU with full recompute; both read from the model registry
+MILES_MODEL_TYPES, DEFAULT_TP_BY_MODEL_TYPE = _from_registry()
 _HIDDEN = {"-1", "none", "nodevfiles"}   # CUDA_VISIBLE_DEVICES values that hide every card
 
 

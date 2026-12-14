@@ -1561,7 +1561,12 @@ _PROFILE_VALUES = _PROFILE_VALUES + (
 _TEUTONIC_V10 = next(p for p in _PROFILE_VALUES if p.profile_id == "teutonic-9b-reliquary-suite-v10-gumbel-dev1")
 
 
-def _v10_on(profile_id: str, model_id: str, model_revision: str, *, long: tuple[str, ...] = ()) -> ProtocolProfile:
+def _v10_on(profile_id: str, family_id: str, *, long: tuple[str, ...] = ()) -> ProtocolProfile:
+    # the raw family data: the registry module imports constants, which imports this module
+    from reliquary.models.families import FAMILIES
+
+    base = next(f for f in FAMILIES if f.id == family_id).bases[0]
+    model_id, model_revision = base.repo, base.revision
     return replace(
         _TEUTONIC_V10,
         profile_id=profile_id,
@@ -1575,14 +1580,11 @@ def _v10_on(profile_id: str, model_id: str, model_revision: str, *, long: tuple[
 
 
 _PROFILE_VALUES = _PROFILE_VALUES + (
-    _v10_on("qwen35-4b-reliquary-suite-v10-gumbel-dev1", "Qwen/Qwen3.5-4B",
-            "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"),
-    _v10_on("qwen35-9b-reliquary-suite-v10-gumbel-dev1", "Qwen/Qwen3.5-9B",
-            "c202236235762e1c871ad0ccb60c8ee5ba337b9a", long=_V10_LONG_ENVS),
+    _v10_on("qwen35-4b-reliquary-suite-v10-gumbel-dev1", "qwen3.5-4b"),
+    _v10_on("qwen35-9b-reliquary-suite-v10-gumbel-dev1", "qwen3.5-9b", long=_V10_LONG_ENVS),
     # Weights, config and tokenizer.json as the corpus jobs' pin (1d4bf0f2); this revision only adds generation
     # tags to the chat template, which render the same bytes.
-    _v10_on("qwen38-27b-reliquary-suite-v10-gumbel-dev1", "Qwen/Qwen3.8-27B",
-            "37561816e66b5b9153b1b64c10968c18c1e6f4a0", long=_V10_LONG_ENVS),
+    _v10_on("qwen38-27b-reliquary-suite-v10-gumbel-dev1", "qwen3.8-27b", long=_V10_LONG_ENVS),
 )
 
 PROFILES: Mapping[str, ProtocolProfile] = MappingProxyType(

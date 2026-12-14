@@ -13,8 +13,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 TINKER_CONTRACT_SCHEMA = "reliquary/tinker-market/v1"
-# The base models a Tinker gateway serves (HF model -> the Miles model type its gateway runs, LoRA on every linear).
-TINKER_MODEL_TYPES = {"Qwen/Qwen3-8B": "qwen3-8B", "Qwen/Qwen3.5-9B": "qwen3.5-9B"}
+from reliquary.models.registry import FAMILIES
+
+# The base models a Tinker gateway serves (HF model -> the Miles model type its gateway runs, LoRA on every linear),
+# read from the model registry: every family whose Tinker RL is not closed.
+TINKER_MODEL_TYPES = {b.repo: b.miles_model_type for f in FAMILIES if f.tasks["rl_tinker"] != "closed"
+                      for b in f.bases}
 TINKER_BASE_MODELS = frozenset(TINKER_MODEL_TYPES)
 
 
