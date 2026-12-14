@@ -1,0 +1,98 @@
+from dataclasses import replace
+
+import pytest
+
+from reliquary.models import registry as r
+
+
+def test_launch_families_task_states():
+    nine, big = r.family_by_id("qwen3.5-9b"), r.family_by_id("qwen3.8-27b")
+    assert dict(nine.tasks) == {"batch": "open", "eval": "open", "agentic": "open",
+                                "rl_tinker": "open", "rl_full": "early_access"}
+    assert dict(big.tasks) == {"batch": "open", "eval": "open", "agentic": "open",
+                               "rl_tinker": "early_access", "rl_full": "early_access"}
+
+
+def test_every_other_family_is_early_access_only():
+    for f in r.FAMILIES:
+        if f.id not in ("qwen3.5-9b", "qwen3.8-27b"):
+            assert set(f.tasks.values()) <= {"early_access", "closed"}
+
+
+def test_shape_lookup_finds_a_fine_tune():
+    cfg = {"architectures": ["Qwen3_5ForConditionalGeneration"],
+           "text_config": {"hidden_size": 4096, "num_hidden_layers": 32}}
+    assert r.family_for_shape(*r.shape_of(cfg)).id == "qwen3.5-9b"
+
+
+def test_27b_family_lists_its_base():
+    assert r.family_for_repo("Qwen/Qwen3.8-27B").id == "qwen3.8-27b"
+    assert r.family_for_repo("qwen/qwen3.8-27b") is None
+
+
+def _closed(f, **kw):
+    return replace(f, tasks={t: "closed" for t in r.TASKS}, **kw)
+
+
+def _with(f, **tasks):
+    return replace(f, tasks={**{t: "closed" for t in r.TASKS}, **tasks})
+
+
+def test_validation_accepts_shipped_families():
+    r.validate(r.FAMILIES)
+
+
+def test_validation_rejects_duplicate_shape():
+    f = r.family_by_id("qwen3.5-9b")
+    with pytest.raises(ValueError):
+        r.validate([f, replace(f, id="other")])
+
+
+def test_validation_rejects_agentic_open_without_renderer():
+    f = _with(r.family_by_id("qwen3.5-9b"), agentic="open")
+    with pytest.raises(ValueError):
+        r.validate([replace(f, renderer=None)])
+
+
+def test_validation_rejects_rl_tinker_open_without_tinker():
+    f = _with(r.family_by_id("qwen3.5-9b"), rl_tinker="open")
+    with pytest.raises(ValueError):
+        r.validate([replace(f, tinker=None)])
+
+
+def test_validation_rejects_rl_full_without_rl_fit():
+    f = _with(r.family_by_id("qwen3.5-9b"), rl_full="early_access")
+    with pytest.raises(ValueError):
+        r.validate([replace(f, rl_fit=())])
+
+
+def test_validation_rejects_rl_without_miles_type():
+    f = r.family_by_id("qwen3.5-9b")
+    bad = replace(f.bases[0], miles_model_type=None)
+    with pytest.raises(ValueError):
+        r.validate([replace(f, bases=(bad,))])
+
+
+def test_validation_rejects_unsupported_architecture():
+    f = _with(r.family_by_id("qwen3.5-9b"), batch="open")
+    with pytest.raises(ValueError):
+        r.validate([replace(f, architecture="NopeForCausalLM")])
+
+
+def test_validation_rejects_experts_on_non_moe_architecture():
+    f = r.family_by_id("qwen3-8b")
+    with pytest.raises(ValueError):
+        r.validate([replace(f, shape=replace(f.shape, experts=8))])
+
+
+def test_to_document_shape():
+    doc = r.to_document()
+    assert doc["schema"] == "reliquary/models/v1"
+    assert len(doc["families"]) == len(r.FAMILIES)
+    d = next(x for x in doc["families"] if x["id"] == "qwen3.8-27b")
+    assert d["shape"] == {"hidden_size": 5120, "num_layers": 64, "experts": None}
+    assert d["params_b"] == {"total": 27, "active": 27}
+    assert d["bases"][0]["miles_model_type"] == "qwen3.8-27B"
+    assert d["rl_fit"][0]["measured"] is True
+    assert d["tinker"] == {"gpu_families": ["H200", "B200"], "tp": 2, "max_lora_rank": 32}
+    assert next(x for x in doc["families"] if x["id"] == "qwen3-30b-a3b")["tinker"] is None
