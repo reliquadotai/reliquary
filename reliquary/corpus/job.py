@@ -173,7 +173,15 @@ EXECUTION_REPLAY = "replay"
 EXECUTION_SIGNED_SANDBOX = "signed_sandbox"
 EXECUTIONS = frozenset({EXECUTION_REPLAY, EXECUTION_SIGNED_SANDBOX})
 _EPISODE_OPTIONAL_FIELDS = ("execution", "sandbox", "harness_spec", "bridge", "customer", "profile",
-                            "limit_cut_fails")
+                            "limit_cut_fails", "action_schema", "mcp_tools")
+# `action_schema` (an OpenEnv version's episode under openenv-step@2 only, so every other manifest hashes as before):
+# the version's action JSON schema, which the step tool shows as its parameters on every side
+# (`agentic_swe.job_turn_renderer`).
+ACTION_SCHEMA_HARNESS_VERSION = "2"
+MAX_ACTION_SCHEMA_BYTES = 64 * 1024
+# `mcp_tools` (an MCP env server's episode under openenv-mcp@1 only): the env's tools/list, which the model is shown.
+MAX_MCP_TOOLS = 256
+MAX_MCP_TOOLS_BYTES = 256 * 1024
 # `bridge` (a bridged eval env's only, so every other manifest hashes as before): the
 # options the gateway serves the env with and the digest of its image lock.
 _BRIDGE_FIELDS = ("options", "image_lock_sha256")
@@ -273,6 +281,8 @@ _SANDBOX_TOOL_SETS = (["bash"], ["bash", "edit"], ["step"])
 STEP_TOOLS = ("step",)
 STEP_HARNESS = "openenv-step"
 STEP_HARNESSES = (STEP_HARNESS, "openenv-step-vl")  # the second shows image observations to a vision model
+# An MCP env server's episode may instead show the env's own tools (`episode.mcp_tools`), each call sent as one step.
+MCP_HARNESSES = ("openenv-mcp", "openenv-mcp-vl")
 # record 0's env_package for an env served through the verifiers bridge:
 # `<distribution>==<version>+g<first 16 hex of the code digest>.vfb<bridge version>`.
 _ENV_PACKAGE_SUFFIX_RE = re.compile(r"\A[^=+\s]+\+g[0-9a-f]{16}\.vfb[1-9][0-9]*\Z")
@@ -497,6 +507,10 @@ class EpisodeSpec:
     # An eval episode that states its limits directly (no profile): a run cut by a model limit
     # scores 0, an infra end is redone, and the ceilings are the wire's (written only when True).
     limit_cut_fails: bool = False
+    # openenv-step@2's action schema (the step tool's parameters); None otherwise.
+    action_schema: Mapping[str, Any] | None = None
+    # openenv-mcp@1's env tools ({name, description, inputSchema}, its tools/list); None otherwise.
+    mcp_tools: tuple[Mapping[str, Any], ...] | None = None
 
     @property
     def is_suite(self) -> bool:
@@ -536,6 +550,10 @@ class EpisodeSpec:
             contract["profile"] = self.profile
         if self.limit_cut_fails:
             contract["limit_cut_fails"] = True
+        if self.action_schema is not None:
+            contract["action_schema"] = json.loads(json.dumps(self.action_schema))
+        if self.mcp_tools is not None:
+            contract["mcp_tools"] = json.loads(json.dumps(list(self.mcp_tools)))
         return contract
 
 
@@ -890,9 +908,11 @@ def _parse_episode(raw: Any, eval_job: bool = False) -> EpisodeSpec:
     elif "bridge" in raw:
         raise JobError(f"episode.bridge is only for {sorted(BRIDGED_EVAL_PACKAGES)}")
     if sandbox is not None and (tuple(sandbox.tools) == STEP_TOOLS) != (
-            harness_spec is not None and harness_spec.get("id") in STEP_HARNESSES):
-        raise JobError(f"an episode offering step is played by harness {STEP_HARNESS} (or its vision variant), "
-                       "and only such an episode")
+            harness_spec is not None and harness_spec.get("id") in STEP_HARNESSES + MCP_HARNESSES):
+        raise JobError(f"an episode offering step is played by harness {STEP_HARNESS} or openenv-mcp (or their vision "
+                       "variants), and only such an episode")
+    action_schema = _parse_action_schema(raw, harness_spec)
+    mcp_tools = _parse_mcp_tools(raw, harness_spec)
     customer = None
     if customer_episode:
         if not eval_job or execution != EXECUTION_SIGNED_SANDBOX:
@@ -911,7 +931,8 @@ def _parse_episode(raw: Any, eval_job: bool = False) -> EpisodeSpec:
         max_total_tokens=max_total,
         replay_fraction_failed=float(fraction),
         execution=execution, sandbox=sandbox, harness_spec=harness_spec, bridge=bridge, customer=customer,
-        profile=raw.get("profile"), limit_cut_fails=direct,
+        profile=raw.get("profile"), limit_cut_fails=direct, action_schema=action_schema,
+        mcp_tools=mcp_tools,
     )
     if profile is not None:
         _check_profile(episode, profile)
@@ -1002,6 +1023,52 @@ def _parse_bridge(raw: Any) -> dict[str, Any]:
     if not isinstance(lock, str) or not _SHA256_RE.match(lock):
         raise JobError("episode.bridge.image_lock_sha256 must be a 64-hex sha256")
     return {"options": dict(options), "image_lock_sha256": lock}
+
+
+def _parse_action_schema(raw: Mapping[str, Any], harness_spec: Mapping[str, str] | None) -> dict[str, Any] | None:
+    """`episode.action_schema`: required by openenv-step@2 (and its vision variant), refused anywhere else."""
+    wants = (harness_spec is not None and harness_spec.get("id") in STEP_HARNESSES
+             and harness_spec.get("version") == ACTION_SCHEMA_HARNESS_VERSION)
+    if not wants:
+        if "action_schema" in raw:
+            raise JobError("episode.action_schema is only for a step episode of openenv-step@2")
+        return None
+    schema = raw.get("action_schema")
+    if not isinstance(schema, Mapping) or schema.get("type") != "object":
+        raise JobError("an openenv-step@2 episode needs episode.action_schema, a JSON schema of type object")
+    try:
+        size = len(json.dumps(schema, sort_keys=True).encode())
+    except (TypeError, ValueError):
+        raise JobError("episode.action_schema must be JSON") from None
+    if size > MAX_ACTION_SCHEMA_BYTES:
+        raise JobError(f"episode.action_schema is {size} bytes, at most {MAX_ACTION_SCHEMA_BYTES}")
+    return json.loads(json.dumps(schema))
+
+
+def _parse_mcp_tools(raw: Mapping[str, Any], harness_spec: Mapping[str, str] | None) -> tuple[dict, ...] | None:
+    """`episode.mcp_tools`: required by openenv-mcp@1 (and its vision variant), refused anywhere else."""
+    if harness_spec is None or harness_spec.get("id") not in MCP_HARNESSES:
+        if "mcp_tools" in raw:
+            raise JobError("episode.mcp_tools is only for an episode of openenv-mcp@1")
+        return None
+    tools = raw.get("mcp_tools")
+    names = set()
+    if not isinstance(tools, list) or not 0 < len(tools) <= MAX_MCP_TOOLS:
+        raise JobError(f"an openenv-mcp episode needs episode.mcp_tools, 1 to {MAX_MCP_TOOLS} tools")
+    for tool in tools:
+        if (not isinstance(tool, Mapping) or not isinstance(tool.get("name"), str) or tool["name"] in names
+                or not isinstance(tool.get("inputSchema"), Mapping) or tool["inputSchema"].get("type") != "object"
+                or set(tool) - {"name", "description", "inputSchema"}):
+            raise JobError("episode.mcp_tools are {name, description, inputSchema} with distinct names and object "
+                           "schemas")
+        names.add(tool["name"])
+    try:
+        size = len(json.dumps(tools, sort_keys=True).encode())
+    except (TypeError, ValueError):
+        raise JobError("episode.mcp_tools must be JSON") from None
+    if size > MAX_MCP_TOOLS_BYTES:
+        raise JobError(f"episode.mcp_tools is {size} bytes, at most {MAX_MCP_TOOLS_BYTES}")
+    return tuple(json.loads(json.dumps(tools)))
 
 
 def _parse_customer(raw: Any, split: Any, version: Any) -> dict[str, str]:
