@@ -156,6 +156,28 @@ def test_a_customer_tasks_cpu_budget_is_its_wall_time_on_every_cpu_it_declares(t
     assert half.cpu_s == max(JOB.episode.sandbox.budgets.cpu_s, -(-half.wall_s * 1500 // 1000))  # rounded up
 
 
+def test_a_customer_tasks_memory_budget_has_a_margin(tmp_path):
+    """2026-12-14: a customer box sized to exactly its memory budget failed room_oom with an idle agent (the room's own
+    system and the env's services take their share): its budget gets a quarter more, at least 512 MiB, at most the
+    gateways' 16 GiB."""
+    from reliquary.sandbox.sessions import CUSTOMER_MEMORY_CEILING
+
+    customer = dataclasses.replace(JOB, episode=dataclasses.replace(JOB.episode, customer={
+        "env_id": "customer:acct/fix@" + "a" * 64, "tasks_sha256": "a" * 64, "image": None}))
+    declared = _budgets(build(tmp_path, limits={"memory_bytes": 8 * 1024**3}, job=customer))
+    assert declared.memory_bytes == 10 * 1024**3
+    base = JOB.episode.sandbox.budgets.memory_bytes
+    default = _budgets(build(tmp_path / "default", job=customer))
+    assert default.memory_bytes == min(CUSTOMER_MEMORY_CEILING, base + max(512 * 1024**2, base // 4))
+    big = _budgets(build(tmp_path / "big", limits={"memory_bytes": 15 * 1024**3}, job=customer))
+    assert big.memory_bytes == CUSTOMER_MEMORY_CEILING == 16 * 1024**3
+
+
+def test_a_bridged_envs_memory_budget_has_no_margin(tmp_path):
+    budgets = _budgets(build(tmp_path, limits={"memory_bytes": 8 * 1024**3}))
+    assert budgets.memory_bytes == max(JOB.episode.sandbox.budgets.memory_bytes, 8 * 1024**3)
+
+
 def test_a_bridged_envs_cpu_budget_stays_the_jobs(tmp_path):
     """Only customer versions: a bridged env's gateways cap CPU time at their own figure."""
     budgets = _budgets(build(tmp_path, limits={"wall_s": 9000}, cpu_millis=2000))
