@@ -62,6 +62,7 @@ class Family:
 def validate(families: Sequence[Family]) -> None:
     seen_ids: set[str] = set()
     seen_shapes: dict[tuple[str, int, int], str] = {}
+    seen_repos: dict[str, str] = {}
     for f in families:
         if f.id in seen_ids:
             raise ValueError(f"{f.id}: duplicate id")
@@ -72,6 +73,15 @@ def validate(families: Sequence[Family]) -> None:
         seen_shapes[key] = f.id
         if f.architecture not in SUPPORTED_ARCHITECTURES:
             raise ValueError(f"{f.id}: architecture {f.architecture} not in SUPPORTED_ARCHITECTURES")
+        for b in f.bases:
+            if b.repo in seen_repos and seen_repos[b.repo] != f.id:
+                raise ValueError(f"{f.id}: repo {b.repo} already listed by {seen_repos[b.repo]}")
+            seen_repos[b.repo] = f.id
+        for task, state in f.tasks.items():
+            if task not in TASKS:
+                raise ValueError(f"{f.id}: unknown task {task}")
+            if state not in ("open", "early_access", "closed"):
+                raise ValueError(f"{f.id}: invalid state {state!r} for {task}")
         for task in TASKS:
             if task not in f.tasks:
                 raise ValueError(f"{f.id}: no state for task {task}")

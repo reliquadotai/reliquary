@@ -69,7 +69,7 @@ def test_validation_rejects_rl_full_without_rl_fit():
 def test_validation_rejects_rl_without_miles_type():
     f = r.family_by_id("qwen3.5-9b")
     bad = replace(f.bases[0], miles_model_type=None)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="miles_model_type"):
         r.validate([replace(f, bases=(bad,))])
 
 
@@ -96,3 +96,22 @@ def test_to_document_shape():
     assert d["rl_fit"][0]["measured"] is True
     assert d["tinker"] == {"gpu_families": ["H200", "B200"], "tp": 2, "max_lora_rank": 32}
     assert next(x for x in doc["families"] if x["id"] == "qwen3-30b-a3b")["tinker"] is None
+
+
+def test_validation_rejects_unknown_state():
+    f = r.family_by_id("qwen3.5-9b")
+    with pytest.raises(ValueError, match="state"):
+        r.validate([replace(f, tasks={**f.tasks, "batch": "beta"})])
+
+
+def test_validation_rejects_unknown_task_key():
+    f = r.family_by_id("qwen3.5-9b")
+    with pytest.raises(ValueError, match="unknown task"):
+        r.validate([replace(f, tasks={**f.tasks, "dance": "open"})])
+
+
+def test_validation_rejects_repo_in_two_families():
+    f = r.family_by_id("qwen3.5-9b")
+    g = r.family_by_id("qwen3-8b")
+    with pytest.raises(ValueError, match="repo"):
+        r.validate([f, replace(g, bases=f.bases)])
