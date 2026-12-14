@@ -457,6 +457,12 @@ class SessionRecord:
 _NOT_DECLARED = frozenset({"miner_banned", "job_not_served", "job_not_signed", "prompt_mismatch", "job_complete"})
 
 
+# A customer session's memory budget: its task's (or the job's) plus a quarter, at least 512 MiB, at most the gateways'
+# per-box memory cap (cath-2's episode max memory, 16 GiB).
+CUSTOMER_MEMORY_MARGIN_MIN = 512 * 1024**2
+CUSTOMER_MEMORY_CEILING = 16 * 1024**3
+
+
 class CorpusEngagements:
     kind = "corpus"
 
@@ -533,6 +539,12 @@ class CorpusEngagements:
             # A customer task's CPU time is its wall time on every CPU it declares (a Harbor task's 2 h on 4 CPUs
             # is 8 CPU hours): a lower budget would close the run on CPU (infra, redone) before its own limit.
             budgets["cpu_s"] = max(budgets["cpu_s"], -(-budgets["wall_s"] * cpu_millis // 1000))
+        if getattr(job.episode, "customer", None) and "memory_bytes" in budgets:
+            # The gateway sizes the box's room to this budget: a room of exactly the task's memory failed room_oom
+            # with an idle agent (2026-12-14, the room's system and the env's services take their share).
+            memory = budgets["memory_bytes"]
+            budgets["memory_bytes"] = min(CUSTOMER_MEMORY_CEILING,
+                                          max(memory, memory + max(CUSTOMER_MEMORY_MARGIN_MIN, memory // 4)))
         # The engagement and the reservation name the row; the token names its task.
         ref = view.rows.ref(index)
         return EngagementTerms(engagement=corpus_engagement(job.job_id, index), env=spec.env,
