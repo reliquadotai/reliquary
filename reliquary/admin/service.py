@@ -2708,6 +2708,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         customer_env_admin.add_routes(router, customer_envs_served, deliveries=deliveries, eval_store=eval_store,
                                       load_tokenizer=upload_tokenizer)
 
+    @router.get("/models")
+    async def models() -> dict:
+        """The model registry: families, bases, task support, RL fit."""
+        from reliquary.models import registry
+
+        return registry.to_document()
+
     @router.get("/architectures")
     async def architectures() -> dict:
         """The model architectures orders on any model may use, with the
