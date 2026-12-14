@@ -20,7 +20,14 @@ from collections.abc import Iterable
 from typing import Any
 
 from reliquary.corpus.eval_draw import slot_count
-from reliquary.sandbox.sessions import ABORTED, CLOSED, CLOSED_GRADED, LAPSED, SUBMITTED
+# The session states (``sandbox_store``, which ``sandbox.sessions`` re-exports): read without the sandbox client.
+from reliquary.infrastructure.sandbox_store import (
+    SESSION_ABORTED as ABORTED,
+    SESSION_CLOSED as CLOSED,
+    SESSION_CLOSED_GRADED as CLOSED_GRADED,
+    SESSION_LAPSED as LAPSED,
+    SESSION_SUBMITTED as SUBMITTED,
+)
 from reliquary.validator.corpus_service import exhaust_draw_slots
 
 logger = logging.getLogger(__name__)

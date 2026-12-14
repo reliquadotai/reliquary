@@ -6,7 +6,14 @@ import asyncio
 from types import SimpleNamespace
 
 from reliquary.sandbox import dead_prompts as dp
-from reliquary.sandbox.sessions import ABORTED, CLOSED, LAPSED, LIVE, SUBMITTED, VOIDED
+from reliquary.infrastructure.sandbox_store import (
+    SESSION_ABORTED as ABORTED,
+    SESSION_CLOSED as CLOSED,
+    SESSION_LAPSED as LAPSED,
+    SESSION_LIVE as LIVE,
+    SESSION_SUBMITTED as SUBMITTED,
+    SESSION_VOIDED as VOIDED,
+)
 
 JOB = "order-eval-1"
 
