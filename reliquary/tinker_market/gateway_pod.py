@@ -157,6 +157,19 @@ def keep_alive(pod: dict, alive: Callable[[], bool], *, get: Callable[..., objec
         worker.join(FINAL_SAVE_TIMEOUT_S + 30)
 
 
+def gateway_defaults(model_id: str) -> dict[str, str]:
+    """The Miles variables a pod defaults: the registry's Tinker TP (1 for a model outside it) and model type."""
+    from reliquary.models.registry import family_for_repo
+    from reliquary.tinker_market.task import TINKER_MODEL_TYPES
+
+    family = family_for_repo(model_id)
+    tp = family.tinker.tp if family is not None and family.tinker is not None else 1
+    defaults = {"RELIQUARY_MILES_TP": str(tp), "RELIQUARY_MILES_EXTRA_ARGS": ""}
+    if model_id in TINKER_MODEL_TYPES:
+        defaults["RELIQUARY_MILES_MODEL_TYPE"] = TINKER_MODEL_TYPES[model_id]
+    return defaults
+
+
 def run(env: Mapping[str, str] = os.environ) -> int:
     from huggingface_hub import snapshot_download
 
@@ -169,12 +182,7 @@ def run(env: Mapping[str, str] = os.environ) -> int:
     model_path = snapshot_download(config["model_id"], revision=config["model_revision"])
     # LoRA mode keeps the launcher's 8192 tokens per GPU and full recompute (an 8B base on 80 GB, T18): not the
     # full-training pod's 64k defaults, nor its TP.
-    from reliquary.tinker_market.task import TINKER_MODEL_TYPES
-
-    defaults = {"RELIQUARY_MILES_TP": "1", "RELIQUARY_MILES_EXTRA_ARGS": ""}
-    if config["model_id"] in TINKER_MODEL_TYPES:
-        defaults["RELIQUARY_MILES_MODEL_TYPE"] = TINKER_MODEL_TYPES[config["model_id"]]
-    settings = miles_gateway.miles_settings({**defaults, **env}, base_model=config["model_id"])
+    settings = miles_gateway.miles_settings({**gateway_defaults(config["model_id"]), **env}, base_model=config["model_id"])
     miles_gateway._ray_stop()
 
     def _terminate(signum, frame):

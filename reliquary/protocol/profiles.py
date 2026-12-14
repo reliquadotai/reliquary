@@ -1565,7 +1565,10 @@ def _v10_on(profile_id: str, family_id: str, *, long: tuple[str, ...] = ()) -> P
     # the raw family data: the registry module imports constants, which imports this module
     from reliquary.models.families import FAMILIES
 
-    base = next(f for f in FAMILIES if f.id == family_id).bases[0]
+    family = next((f for f in FAMILIES if f.id == family_id), None)
+    if family is None:
+        raise ValueError(f"unknown family {family_id}")
+    base = family.bases[0]
     model_id, model_revision = base.repo, base.revision
     return replace(
         _TEUTONIC_V10,

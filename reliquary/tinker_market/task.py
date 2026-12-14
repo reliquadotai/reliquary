@@ -12,9 +12,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-TINKER_CONTRACT_SCHEMA = "reliquary/tinker-market/v1"
 from reliquary.models.registry import FAMILIES
 
+TINKER_CONTRACT_SCHEMA = "reliquary/tinker-market/v1"
 # The base models a Tinker gateway serves (HF model -> the Miles model type its gateway runs, LoRA on every linear),
 # read from the model registry: every family whose Tinker RL is not closed.
 TINKER_MODEL_TYPES = {b.repo: b.miles_model_type for f in FAMILIES if f.tasks["rl_tinker"] != "closed"

@@ -10,9 +10,8 @@ Settings work out of the box on an RL-orders pod, which gets no ``RELIQUARY_MILE
 
 * ``RELIQUARY_MILES_GPUS``: default every visible card (``CUDA_VISIBLE_DEVICES``, else ``nvidia-smi -L``, else the
   ``/dev/nvidia<N>`` device files); the trainer refuses to start when none of them answers, or none is visible.
-* ``RELIQUARY_MILES_TP``: default per model size (``DEFAULT_TP_BY_MODEL_TYPE``): 2 for Qwen3.5-0.8B/4B (4B
-  measured), 4 for 9B, 8 for Qwen3.5/Qwen3.8-27B and 35B-A3B (9B and up NOT measured: sized from the 4B result at
-  64k tokens per GPU).
+* ``RELIQUARY_MILES_TP``: default per model type (``DEFAULT_TP_BY_MODEL_TYPE``), read from the model registry:
+  the tp of the family's first ``rl_fit`` row, else its Tinker tp; a type with neither takes ``DEFAULT_TP``.
   A pod with fewer cards than that is refused (the layout would run out of memory at 64k), naming the minimum; the
   card count must be a multiple of the TP. An explicit value is the operator's.
 * ``RELIQUARY_MILES_MODEL_TYPE`` (Megatron model type): default from the model's name (``RELIQUARY_RL_BASE_MODEL``,

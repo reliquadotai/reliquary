@@ -32,7 +32,7 @@ _lock = threading.Lock()
 
 
 def guessed_weight_bytes(repo: str | None) -> int:
-    """A model's weights read from its name (``Qwen3.5-9B``: 9e9 params x 2 bytes); a 27B's without a size."""
+    """A model's weights from its registry size, else read from its name (``Qwen3.5-9B``: 9e9 params x 2 bytes)."""
     from reliquary.models.registry import family_for_repo
 
     if (family := family_for_repo(str(repo or ""))) is not None:
