@@ -88,3 +88,46 @@ def test_every_side_renders_a_v2_job_with_its_action_schema(monkeypatch):
     seen.clear()
     agentic_swe.job_turn_renderer(SimpleNamespace(episode=_parse_episode(copy.deepcopy(V1), eval_job=True)), "/c")
     assert seen["tool_parameters"] is None
+
+
+MCP_TOOLS = [{"name": "view_reference", "description": "Show the target.",
+              "inputSchema": {"type": "object", "properties": {}}},
+             {"name": "add_text", "description": "Add text.",
+              "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]
+
+
+def mcp(**changes):
+    episode = {k: v for k, v in copy.deepcopy(V1).items()}
+    episode["harness_spec"] = {"id": "openenv-mcp", "version": "1", "digest": "b" * 64}
+    episode["mcp_tools"] = MCP_TOOLS
+    episode.update(changes)
+    return episode
+
+
+def test_an_mcp_episode_carries_the_envs_tools_and_renders_with_them(monkeypatch):
+    episode = _parse_episode(mcp(), eval_job=True)
+    assert list(episode.mcp_tools) == MCP_TOOLS and episode.action_schema is None
+    assert _parse_episode(episode.to_contract(), eval_job=True) == episode
+    seen = {}
+
+    def fake_load(checkpoint_dir, tools=("bash", "edit"), *, spec=None, variant=0, tool_parameters=None):
+        seen["tool_parameters"] = tool_parameters
+        return "renderer"
+
+    monkeypatch.setattr(agentic_swe, "load_turn_renderer", fake_load)
+    monkeypatch.setattr(agentic_swe, "job_harness", lambda job: "spec")
+    agentic_swe.job_turn_renderer(SimpleNamespace(episode=episode), "/ckpt")
+    assert seen["tool_parameters"] == MCP_TOOLS
+
+
+@pytest.mark.parametrize("episode", [
+    mcp(mcp_tools=None),
+    {k: v for k, v in mcp().items() if k != "mcp_tools"},
+    mcp(mcp_tools=[]),
+    mcp(mcp_tools=[{"name": "x"}]),
+    {**copy.deepcopy(V1), "mcp_tools": MCP_TOOLS},
+    {**v2(), "mcp_tools": MCP_TOOLS},
+])
+def test_mcp_tools_are_required_by_openenv_mcp_and_only_there(episode):
+    with pytest.raises(JobError, match="mcp_tools"):
+        _parse_episode(episode, eval_job=True)

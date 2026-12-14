@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from reliquary_harness import qwen as _harness_qwen
 from reliquary_harness.spec import (
     BASH_SURFACE_V1, CLAUDE_CODE_V1, CODEX_V1, MINI_SWE_V2, OPENENV_STEP_V1, OPENENV_STEP_V2, OPENENV_STEP_VL_V1,
-    OPENENV_STEP_VL_V2, OPENHANDS_XML_V1,
+    OPENENV_STEP_VL_V2, OPENENV_MCP_V1, OPENENV_MCP_VL_V1, OPENHANDS_XML_V1,
     TERMINUS_2_V1,
     VERIFIERS_COMMIT,
     get_spec,
@@ -35,21 +35,23 @@ from reliquary.shared.dist_commit import dist_commit as _dist_commit
 
 logger = logging.getLogger(__name__)
 
-HARNESS_DIGEST = "1faa53dc45e1bb5f00750480bb7a74543e7be98bd1308929320a5030aa4bf6e3"
+HARNESS_DIGEST = "8d06c5b67d66f485ffd9b5f91f0ae9ba50bac44e356ecf496c35699f08077047"
 """The bash harness this build renders, checks and mines with (`HARNESS.digest`): an
 installed reliquary-harness with another digest is not this build's harness."""
 HARNESS_DIGESTS = {
     HARNESS.key: HARNESS_DIGEST,
-    BASH_SURFACE_V1.key: "0b6e029c7f367f0b3411ed80cb9af50716a45974dc58a2aa70c08fd1904fe767",
-    MINI_SWE_V2.key: "16d901743f2db6364c2d69bd0bc6b3d8e8faab455f244321fcbb08c2023a880f",
-    OPENHANDS_XML_V1.key: "bcae7e930cbb224e26314e9197f38eb0c30a7dcb9a7241f21ba0f6e9f35c1485",
-    CLAUDE_CODE_V1.key: "86c2bec31b2867c2d410a0335ef062ba23669f216a9dbe38dea86e400c78e91a",
-    CODEX_V1.key: "e6f9d50db7ecc85ed133b23ac33a66cdf1b57ada6a4f06d0066bcd5728f7b18f",
-    TERMINUS_2_V1.key: "20ad73006543d46daa1a9fa0fdb4e80c83712362857024528df32c8e368bc296",
-    OPENENV_STEP_V1.key: "06c7eb324a1e41af37c74dbe67bfe4415c7e894f2130c7f07ac8ac5037c820ea",
-    OPENENV_STEP_VL_V1.key: "0ae908952432ab812a70c093abbbd5fdd10a5cd9c8980bd438ccdf8bda3b8e58",
-    OPENENV_STEP_V2.key: "53a40f031a7d55ba30a11c6acb18cf62de2efccf82f4905feab8d0e8f1744213",
-    OPENENV_STEP_VL_V2.key: "567ecd825c23eb65b8356da0a852e269a6d1deb950f67c018917aebd3828ea4a",
+    BASH_SURFACE_V1.key: "462072d9f9c687143fa34efc7360bafc06f973eeac9bfd5b4635bd97d1e6411a",
+    MINI_SWE_V2.key: "fe4532f2ee3dd84b51ed95bb584dddda81d9642bbf9746b0291963ac8ca06840",
+    OPENHANDS_XML_V1.key: "082b9eda680c93c9968e1e4bf937ce971d4bb51552a348bb8de9bfbc3d06b573",
+    CLAUDE_CODE_V1.key: "03c9cb858f9e237a9e6517c9a3595689ce7a18e689a2ded68d711f6ee984a3ab",
+    CODEX_V1.key: "c42e66d3d6f5868190f966f89abc52f462e4eb0fa9f6f85b2bd7a96abed85062",
+    TERMINUS_2_V1.key: "b23b532d5af904d941b73a2ef315c44cd0dc9a8d12305d8b13df6f5a392656b3",
+    OPENENV_STEP_V1.key: "40868aec511a491ab25a3cc059d75a7a232955cd17372fdf2271623f3c037b7d",
+    OPENENV_STEP_VL_V1.key: "841dcb2a4b34d57bd3e821f5b22c8b2ec3ba38da620ce07876ac0c72996484e5",
+    OPENENV_STEP_V2.key: "37650d98dfca5391680b01da59bf08f0c262654bb252d754cf9dc399bc509d73",
+    OPENENV_STEP_VL_V2.key: "82dac251071c79cf25ca1a9268ac2200a17e85d1510e8c435e1a99eeaf1352f1",
+    OPENENV_MCP_V1.key: "3da5c97ebbf85794fa215855c3b439197dc9ecf39b35f23f7e316e4d080b61e6",
+    OPENENV_MCP_VL_V1.key: "8f5673bc6e471c49f4b6779bb045c2a31f817a131ae6bee70e307cdb6ac7e71d",
 }
 """Every harness spec this build serves, by `id@version`, at the digest it was built against.
 A job or an RL episode env names one with `{id, version, digest}`; one naming none is
@@ -66,7 +68,7 @@ PREVIOUS_HARNESS_DIGESTS = {
     OPENENV_STEP_V1.key: ("76236db5a4c12a9425ef244c5405efd17686a8bddf3f323cd24e54da03f9a9ea", "51198ec20b9e5243dfad1a1bae174b2accb2a530318991eef152e7e1af2cac27"),
 }
 """The same specs at the earlier releases this build still serves: reliquary-sandbox-client 1fa9e9a (before
-openenv-step@2), 4ed09e9 (before openenv-step-vl@1) and 370802b (before openenv-step@1). Adding a spec changes
+openenv-step@2 and openenv-mcp@1), 4ed09e9 (before openenv-step-vl@1) and 370802b (before openenv-step@1). Adding a spec changes
 `spec.py`, which every digest covers, without changing what these specs render or parse: a contract pinning an earlier digest (jobs created before the
 release) is still served, with the same tokens."""
 
@@ -150,7 +152,13 @@ def job_turn_renderer(job, checkpoint_dir: str) -> QwenTurnRenderer:
     """The turn renderer of a signed job: its tools, in its harness. The miner, the intake
     and the export all build this one."""
     return load_turn_renderer(checkpoint_dir, tools=job.episode.sandbox.tools, spec=job_harness(job),
-                              tool_parameters=getattr(job.episode, "action_schema", None))
+                              tool_parameters=_tool_parameters(job.episode))
+
+
+def _tool_parameters(episode):
+    """What a job's harness shows beside its tools: openenv-step@2's action schema, openenv-mcp@1's env tools."""
+    tools = getattr(episode, "mcp_tools", None)
+    return list(tools) if tools is not None else getattr(episode, "action_schema", None)
 
 
 def policy_harness_pin(policy):
