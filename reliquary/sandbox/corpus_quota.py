@@ -19,8 +19,8 @@ the book) and the corpus thresholds below.
   box failed, budget exhausted, a failed open, a withdrawal) or lapsed, and NEUTRAL when it was aborted (machine-
   signed), voided (a drain: ours) or its failed open was ours (``OURS_OPEN_FAULTS``: the gateway's verified signed
   refusal, or an open answer our restart lost, recorded by the issuer, never on the miner's word). Waste on a job
-  no hotkey got a useful session from in the window (``useful_jobs``) is neutral too: a broken env's failure, not
-  its miners'. Fewer than ``MIN_DECIDED`` decided sessions: a NEWCOMER (unless already
+  no hotkey got a useful session from in the window (``useful_jobs``), or on a prompt at least two hotkeys failed and
+  none completed (``failed_prompts``), is neutral too: a broken env's or task's failure, not its miners'. Fewer than ``MIN_DECIDED`` decided sessions: a NEWCOMER (unless already
   ``NEWCOMER_EXIT_DECIDED`` decided at or below the yield floor: LOW_YIELD). Otherwise LOW_YIELD at or below
   ``YIELD_FLOOR``, else MAIN. A MAIN hotkey with no useful session in the window is back among the newcomers.
 * WEIGHT of a MAIN hotkey: its useful held session-seconds over the window (24 h, or the hotkey's age in the book
@@ -151,9 +151,30 @@ def useful_jobs(records, now: int) -> frozenset[str]:
                      and int(record.closed_at or record.issued_at) >= now - WINDOW_S)
 
 
-def stats_of(records, now: int, live_jobs: frozenset[str] | None = None) -> tuple[YieldStats, float]:
+def failed_prompts(records, now: int) -> frozenset[tuple[str, int]]:
+    """The (job, prompt) at least two hotkeys wasted a session on in the window and none got a useful one from."""
+    useful: set[tuple[str, int]] = set()
+    wasted: dict[tuple[str, int], set[str]] = {}
+    for record in records:
+        prompt = getattr(record, "prompt_index", None)
+        if getattr(record, "job_id", None) is None or prompt is None:
+            continue
+        if int(record.closed_at or record.issued_at) < now - WINDOW_S:
+            continue
+        verdict = outcome(record)
+        key = (str(record.job_id), int(prompt))
+        if verdict == USEFUL:
+            useful.add(key)
+        elif verdict == WASTED:
+            wasted.setdefault(key, set()).add(str(record.hotkey))
+    return frozenset(key for key, hotkeys in wasted.items() if len(hotkeys) >= 2 and key not in useful)
+
+
+def stats_of(records, now: int, live_jobs: frozenset[str] | None = None,
+             dead_prompts: frozenset[tuple[str, int]] = frozenset()) -> tuple[YieldStats, float]:
     """(the hotkey's YieldStats over the window, its weight's horizon in seconds) from its session records.
-    ``live_jobs`` (``useful_jobs``): waste on a job outside it is neutral, the job's failure, not the miner's."""
+    ``live_jobs`` (``useful_jobs``): waste on a job outside it is neutral, the job's failure, not the miner's; so is
+    waste on a prompt of ``dead_prompts`` (``failed_prompts``)."""
     decided: list[tuple[int, str, float]] = []
     first = None
     for record in records:
@@ -165,7 +186,8 @@ def stats_of(records, now: int, live_jobs: frozenset[str] | None = None) -> tupl
         at = int(record.closed_at or issued)
         if verdict is None or verdict == NEUTRAL or at < now - WINDOW_S:
             continue
-        if verdict == WASTED and live_jobs is not None and str(record.job_id) not in live_jobs:
+        if verdict == WASTED and ((live_jobs is not None and str(record.job_id) not in live_jobs)
+                                  or (str(record.job_id), record.prompt_index) in dead_prompts):
             continue
         held_s = 0.0
         if verdict == USEFUL:
@@ -211,6 +233,7 @@ class CorpusQuota:
         self._claims: dict[str, tuple[float, float]] = {}   # MAIN hotkey -> (w, demand)
         self._members: dict[str, dict[str, float]] = {NEWCOMER: {}, LOW_YIELD: {}}
         self._live: frozenset[str] | None = None            # ``useful_jobs`` at the last allocation
+        self._dead: frozenset[tuple[str, int]] = frozenset()  # ``failed_prompts`` at the last allocation
         self._shares: dict[str, float] = {}                 # pooled hotkey -> its member share
         self._weights: dict[str, float] = {}
         self._potentials: dict[str, int] = {}
@@ -282,13 +305,15 @@ class CorpusQuota:
         claims: dict[str, tuple[float, float]] = {}
         members: dict[str, dict[str, float]] = {NEWCOMER: {}, LOW_YIELD: {}}
         weights: dict[str, float] = {}
-        self._live = live = useful_jobs(self._book.records(), now)
+        records = self._book.records()
+        self._live = live = useful_jobs(records, now)
+        self._dead = dead = failed_prompts(records, now)
         for hotkey in set(held) | set(self._wants) | set(self._memory):
             demand = self._remembered(hotkey, held.get(hotkey, 0), held.get(hotkey, 0) + self._asks(hotkey, now),
                                       now)
             if demand <= 0:
                 continue
-            stats, horizon = stats_of(self._book.of_hotkey(hotkey), now, live)
+            stats, horizon = stats_of(self._book.of_hotkey(hotkey), now, live, dead)
             lane = standing(stats)
             w = weight(stats, horizon)
             if lane == MAIN and w <= 0:
@@ -314,7 +339,7 @@ class CorpusQuota:
         found = self._lanes.get(str(hotkey))
         if found is not None:
             return found
-        stats, horizon = stats_of(self._book.of_hotkey(str(hotkey)), int(self._clock()), self._live)
+        stats, horizon = stats_of(self._book.of_hotkey(str(hotkey)), int(self._clock()), self._live, self._dead)
         lane = standing(stats)
         return NEWCOMER if lane == MAIN and weight(stats, horizon) <= 0 else lane
 
@@ -332,7 +357,7 @@ class CorpusQuota:
         if lane == MAIN:
             w = self._weights.get(hotkey)
             if w is None:
-                stats, horizon = stats_of(self._book.of_hotkey(hotkey), int(self._clock()), self._live)
+                stats, horizon = stats_of(self._book.of_hotkey(hotkey), int(self._clock()), self._live, self._dead)
                 w = weight(stats, horizon)
             found = sessions_of(potential(capacity, pool_seeds=GROUP, main=self._claims, hotkey=hotkey, weight_h=w,
                                           newcomer_demand=sum(newcomers.values()),
@@ -488,4 +513,4 @@ class CorpusQuota:
 
 
 __all__ = ["FORECAST_WINDOW_S", "CorpusQuota", "multiplier", "ours_open_fault", "outcome", "standing", "stats_of",
-           "useful_jobs", "weight"]
+           "failed_prompts", "useful_jobs", "weight"]

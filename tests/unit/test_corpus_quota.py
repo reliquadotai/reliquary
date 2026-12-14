@@ -151,6 +151,34 @@ def test_waste_on_a_job_nobody_got_a_useful_session_from_is_neutral():
     assert stats.decided == 0
 
 
+def test_waste_on_a_prompt_two_miners_failed_and_nobody_completed_is_neutral():
+    # 2026-12-13: on an eval whose other prompts were fine, 3 miners withdrew every session of 20 prompts too long for
+    # the model's context (517 withdrawals): the prompts' failure, not the miners'.
+    book = SessionBook(SandboxPolicy())
+    history(book, "5Main", 30)
+    for i in range(30):
+        for hotkey in ("5WasteA", "5WasteB"):
+            book.add(rec(f"{hotkey}{i}", hotkey, 30_000 + i, state=CLOSED, issued=NOW - 7_200, closed=NOW - 7_150,
+                         status="withdrawn"))
+    quota, _ = quota_of(book)
+    assert quota.lane("5WasteA") == NEWCOMER
+    assert quota.lane("5WasteB") == NEWCOMER
+
+
+def test_waste_on_a_prompt_another_miner_completed_still_counts():
+    book = SessionBook(SandboxPolicy())
+    history(book, "5Main", 30)
+    for i in range(30):
+        book.add(rec(f"a{i}", "5WasteA", 40_000 + i, state=CLOSED, issued=NOW - 7_200, closed=NOW - 7_150,
+                     status="withdrawn"))
+        book.add(rec(f"b{i}", "5WasteB", 40_000 + i, state=CLOSED, issued=NOW - 7_200, closed=NOW - 7_150,
+                     status="withdrawn"))
+        book.add(rec(f"c{i}", "5Done", 40_000 + i, state=SUBMITTED, issued=NOW - 7_200, closed=NOW - 7_000,
+                     status="graded"))
+    quota, _ = quota_of(book)
+    assert quota.lane("5WasteA") == LOW_YIELD
+
+
 def test_waste_on_a_job_another_miner_got_useful_sessions_from_still_counts():
     book = SessionBook(SandboxPolicy())
     history(book, "5Main", 30)
