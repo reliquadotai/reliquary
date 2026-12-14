@@ -41,10 +41,10 @@ def validate(families: Sequence[Family]) -> None:
             s != "closed" for s in st.values()
         ):
             raise ValueError(f"{f.id}: experts on a non-MoE architecture with a task not closed")
-        if st["agentic"] == "open" and not f.renderer:
-            raise ValueError(f"{f.id}: agentic open without renderer")
-        if st["rl_tinker"] == "open" and f.tinker is None:
-            raise ValueError(f"{f.id}: rl_tinker open without tinker block")
+        if st["agentic"] != "closed" and not f.renderer:
+            raise ValueError(f"{f.id}: agentic not closed without renderer")
+        if st["rl_tinker"] != "closed" and f.tinker is None:
+            raise ValueError(f"{f.id}: rl_tinker not closed without tinker block")
         if st["rl_full"] != "closed" and not f.rl_fit:
             raise ValueError(f"{f.id}: rl_full not closed without rl_fit")
         if any(st[t] != "closed" for t in ("rl_tinker", "rl_full")) and any(

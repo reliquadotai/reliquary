@@ -180,8 +180,8 @@ def run(env: Mapping[str, str] = os.environ) -> int:
     config = read_config(pod)
     logger.info("tinker gateway pod for %s on %s@%s", config["task_id"], config["model_id"], config["model_revision"])
     model_path = snapshot_download(config["model_id"], revision=config["model_revision"])
-    # LoRA mode keeps the launcher's 8192 tokens per GPU and full recompute (an 8B base on 80 GB, T18): not the
-    # full-training pod's 64k defaults, nor its TP.
+    # LoRA mode keeps the launcher's 8192 tokens per GPU and full recompute (an 8B base on 80 GB, T18), not the
+    # full-training pod's 64k defaults; TP defaults to the registry's Tinker spec, the order's env overrides it.
     settings = miles_gateway.miles_settings({**gateway_defaults(config["model_id"]), **env}, base_model=config["model_id"])
     miles_gateway._ray_stop()
 
