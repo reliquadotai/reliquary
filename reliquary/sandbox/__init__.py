@@ -14,7 +14,7 @@ from collections.abc import Mapping
 SANDBOX_DISTRIBUTION = "reliquary-sandbox"
 # The reliquary-sandbox commit this build verifies and drives. A job's contract pins
 # its own (`episode.sandbox.sandbox_commit`); both must agree.
-SANDBOX_COMMIT = "1c3f32c4ead7dd86a7e9263cf6049a9a347240f9"  # 1fa9e9a + openenv-step@2 and openenv-mcp@1
+SANDBOX_COMMIT = "6b0c7d2f72ac86d675f27397b154c61b56ea58fe"  # 1fa9e9a + openenv-step@2 and openenv-mcp@1
 
 # The gateway (reliquary-sandbox-gateway, private) the tests run as a local gateway: it depends on the client at
 # SANDBOX_COMMIT. Never a dependency of a miner or a validator.
