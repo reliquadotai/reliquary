@@ -93,10 +93,11 @@ def record_problem(record: Any) -> tuple[str, str] | None:
 
 class OrderCheckpoints:
     def __init__(self, client: Any, bucket: str, task_id: str, *,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, managed: bool = False):
         if not TASK_ID_RE.match(task_id):
             raise CheckpointRefused("scope", "bad task id")
         self.client, self.bucket, self.task_id, self.clock = client, bucket, task_id, clock
+        self.managed = managed          # a managed loop's own final save: weights/final, sampler_weights/final
         self._root = f"{PREFIX}{task_id}/"
         self._index_key = f"{self._root}index.json"
 
@@ -150,6 +151,18 @@ class OrderCheckpoints:
                 raise CheckpointRefused("scope", "key is not indexed")
         presign = presigner(self.client, self.bucket, GET_TTL_S, "get_object")
         return {k: presign(k) for k in keys}
+
+    def read_checkpoint(self, model_id: str, kind: str, name: str) -> tuple[dict, dict[str, str]]:
+        """An indexed checkpoint's entry and a GET url per file; an unindexed one is refused as ``missing``."""
+        if kind not in KINDS:
+            raise CheckpointRefused("scope", f"bad kind {kind!r}")
+        _segment(model_id), _segment(name)
+        entry = self._load()[0]["models"].get(model_id, {}).get(f"{kind}/{name}")
+        if entry is None:
+            raise CheckpointRefused("missing", "no such checkpoint")
+        presign = presigner(self.client, self.bucket, GET_TTL_S, "get_object")
+        return entry, {f["name"]: presign(self.object_key(model_id, kind, name, entry["commit_id"], f["name"]))
+                       for f in entry["files"]}
 
     # -- the index -------------------------------------------------------
 
@@ -293,10 +306,13 @@ class OrderCheckpoints:
             doc["final_reported"] = True               # even with no model: "none" needs the gateway's word
         self._mutate(apply)
 
-    @staticmethod
-    def _final_open(doc: dict, model_id: str, kind: str, name: str) -> bool:
-        """After the stop: only the gateway's auto/final, once per model (a customer's own ``final`` is untouched)."""
-        return f"{kind}/{name}" == FINAL_SLOT and FINAL_SLOT not in doc["models"].get(model_id, {})
+    def _final_open(self, doc: dict, model_id: str, kind: str, name: str) -> bool:
+        """After the stop: only the gateway's auto/final, once per model (a customer's own ``final`` is untouched).
+        A managed loop's own final save (weights/final, sampler_weights/final) is open too, once per slot."""
+        slot = f"{kind}/{name}"
+        slots = (FINAL_SLOT, f"weights/{FINAL_NAME}", f"sampler_weights/{FINAL_NAME}") if self.managed \
+            else (FINAL_SLOT,)
+        return slot in slots and slot not in doc["models"].get(model_id, {})
 
     @staticmethod
     def _live(doc: dict) -> set[str]:

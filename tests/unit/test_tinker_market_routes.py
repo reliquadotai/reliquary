@@ -190,6 +190,22 @@ def test_checkpoint_commit_reads_delete_and_final_done():
     assert post("final-done", {"model_ids": ["model-1"]}).json() == {"ok": True}
 
 
+def test_read_a_checkpoint_by_name():
+    client, s3, oc = _checkpoint_client()
+    url = "/rl/trainer/tinker/checkpoints/reads"
+    body = {"model_id": "model-1", "kind": "weights", "name": "s"}
+    assert client.post(url, json=body).status_code == 401
+    unknown = client.post(url, headers=AUTH, json=body)
+    assert unknown.status_code == 409 and unknown.json() == {"error": "missing"}
+    key = oc.object_key("model-1", "weights", "s", "c1", "adapter.bin")
+    s3.objects[key] = (b"abc", '"x"')
+    oc.commit({"model_id": "model-1", "kind": "weights", "name": "s", "commit_id": "c1", "created_at": 5.0,
+               "ttl_seconds": None, "files": [{"name": "adapter.bin", "size": 3, "sha256": "ab" * 32}]})
+    got = client.post(url, headers=AUTH, json=body)
+    assert got.status_code == 200
+    assert got.json()["entry"]["commit_id"] == "c1" and set(got.json()["urls"]) == {"adapter.bin"}
+
+
 def test_checkpoint_routes_answer_503_without_checkpoints():
     client, _, _ = _client()
     reply = client.post("/rl/trainer/tinker/checkpoints/uploads", headers=AUTH, json={"keys": [], "sizes": []})

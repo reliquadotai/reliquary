@@ -436,3 +436,44 @@ def test_a_final_done_before_the_stop_is_refused():
     assert oc.index()["final_done"] == [] and not oc.index()["final_reported"]
     oc.stop(clock())
     assert oc.final_state(clock()) == "pending"
+
+
+def test_read_checkpoint_returns_entry_and_urls():
+    s3, _, oc = _make()
+    files = ["adapter_model.safetensors", "adapter_state--.metadata"]
+    rec = {"model_id": MODEL, "kind": "weights", "name": "000010", "commit_id": "c10", "created_at": 5.0,
+           "ttl_seconds": None, "files": []}
+    for f in files:
+        s3.objects[oc.object_key(MODEL, "weights", "000010", "c10", f)] = (b"abc", '"x"')
+        rec["files"].append({"name": f, "size": 3, "sha256": "ab" * 32})
+    oc.commit(rec)
+    entry, urls = oc.read_checkpoint(MODEL, "weights", "000010")
+    assert entry["commit_id"] == "c10"
+    assert {f["name"] for f in entry["files"]} == set(files)
+    assert set(urls) == set(files) and all("get_object" in u for u in urls.values())
+
+
+def test_read_unindexed_refused():
+    _, _, oc = _make()
+    with pytest.raises(CheckpointRefused) as e:
+        oc.read_checkpoint(MODEL, "weights", "000010")
+    assert e.value.code == "missing"
+
+
+@pytest.mark.parametrize("kind", ["weights", "sampler_weights"])
+def test_managed_final_named_after_stop(kind):
+    s3 = FakeS3()
+    clock = Clock()
+    managed = OrderCheckpoints(s3, "bkt", TASK, clock=clock, managed=True)
+    key = managed.object_key(MODEL, kind, "final", "c1", "f")
+    managed.stop(clock())
+    assert key in managed.grant_uploads([key], [3])
+    plain = OrderCheckpoints(s3, "bkt", TASK, clock=clock)
+    with pytest.raises(CheckpointRefused) as e:
+        plain.grant_uploads([key], [3])
+    assert e.value.code == "closed"
+    clock.t += FINAL_WINDOW_S + 1
+    for oc in (managed, plain):
+        with pytest.raises(CheckpointRefused) as e:
+            oc.grant_uploads([key], [3])
+        assert e.value.code == "closed"

@@ -403,7 +403,8 @@ def serve(args) -> None:
         from reliquary.tinker_market.checkpoints import OrderCheckpoints
 
         checkpoints = OrderCheckpoints(pod_delivery.private_client(), os.getenv("R2_BUCKET_ID", "reliquary"),
-                                       task.task_id)
+                                       task.task_id,
+                                       managed=bool((task.params.get("training_order") or {}).get("lora")))
         app = build_market(args, gateway_auth=executor_trainer_auth(task.task_id), pay=pay, ledger=ledger,
                            read_registry=read_registry, spend_put=put, checkpoints=checkpoints,
                            registered=RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid)))
