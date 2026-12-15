@@ -87,3 +87,14 @@ def test_a_contract_at_the_previous_harness_release_is_still_served():
                 {"id": harness_id, "version": version, "digest": digest}, variants=True) is None
     assert agentic_swe.harness_pin_refusal(
         {"id": "terminus-2", "version": "1", "digest": "0" * 64}, variants=False) is not None
+
+
+def test_openenv_mcp_vl_v2_is_served_and_jobs_pinned_before_it_still_are():
+    from reliquary_harness.spec import OPENENV_MCP_VL_V1, OPENENV_MCP_VL_V2
+
+    pin = {"id": OPENENV_MCP_VL_V2.id, "version": OPENENV_MCP_VL_V2.version, "digest": OPENENV_MCP_VL_V2.digest}
+    assert agentic_swe.harness_pin_refusal(pin, variants=False) is None
+    # An openenv-mcp-vl@1 job created under client 6b0c7d2 keeps being served, with the same tokens.
+    before = {"id": OPENENV_MCP_VL_V1.id, "version": "1",
+              "digest": "8f5673bc6e471c49f4b6779bb045c2a31f817a131ae6bee70e307cdb6ac7e71d"}
+    assert agentic_swe.harness_pin_refusal(before, variants=False) is None

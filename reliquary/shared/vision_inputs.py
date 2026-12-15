@@ -43,7 +43,8 @@ def signed_images(calls, renderer, prompt: str | None = None) -> list[str]:
     from reliquary_harness.images import prompt_images, split_images
 
     first = prompt_images(renderer.spec.user_prompt(prompt))[1] if prompt else []
-    return first + [uri for call in calls for uri in split_images(call.output)[1]]
+    mcp = bool(getattr(renderer, "_mcp_images", False))  # openenv-mcp-vl@2: an MCP tool's ImageContent too
+    return first + [uri for call in calls for uri in split_images(call.output, mcp)[1]]
 
 
 def _vision_of(model: Any):

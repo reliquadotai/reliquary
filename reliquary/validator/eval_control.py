@@ -3272,6 +3272,25 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
                 logger.exception("eval settlement of %s failed; retrying", w.job.job_id)
             await asyncio.sleep(every)
 
+    async def exhaust_dead_forever(w, every: float = 120.0) -> None:
+        """A signed episode order's prompts no miner can complete, exhausted (``sandbox.dead_prompts``). Here,
+        not in the order judge: the session book lives in this process."""
+        from reliquary.sandbox.dead_prompts import exhaust_dead_prompts
+
+        done: set[int] = set()
+        while True:
+            await asyncio.sleep(every)
+            try:
+                await exhaust_dead_prompts(store, w.job, sandbox.issuer.book.records(), done)
+            except Exception:
+                logger.exception("dead prompts of %s not checked; retrying", w.job.job_id)
+
+    def dead_prompt_jobs(w) -> list:
+        job = getattr(w, "job", None)
+        if sandbox is None or job is None or job.episode is None or not is_signed_sandbox(job):
+            return []
+        return [guarded(w, exhaust_dead_forever(w))]
+
     async def read_job(job_id):
         job, _ = await store.read_job(job_id)
         return job
@@ -3396,7 +3415,8 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
         routes=routes, router_for=router_for, wire=wire,
         jobs_of=lambda w: ([] if getattr(w, "judge_link", None) is not None else [
             guarded(w, w.auditor.run()), guarded(w, settle_forever(w)),
-            *([guarded(w, w.grader.run())] if getattr(w, "grader", None) is not None else [])]),
+            *([guarded(w, w.grader.run())] if getattr(w, "grader", None) is not None else [])])
+        + dead_prompt_jobs(w),
         read_entries=(order_judge.watching(read_entries) if order_judge is not None and read_entries
                       else read_entries),
         read_job=read_job, admit=admit, screen=screen,
