@@ -95,7 +95,13 @@ def test_to_document_shape():
     assert d["params_b"] == {"total": 27, "active": 27}
     assert d["bases"][0]["miles_model_type"] == "qwen3.8-27B"
     assert d["rl_fit"][0]["measured"] is True
-    assert d["lora"] == {"gpu_families": ["H200", "B200"], "tp": 2, "max_lora_rank": 32}
+    assert d["lora"] == {"gpu_families": ["H200", "B200"], "tp": 2, "max_lora_rank": 32,
+                         "renderer_thinking": "qwen3_8_xhigh_reasoning",
+                         "renderer_no_thinking": "qwen3_8_disable_thinking"}
+    nine = next(x for x in doc["families"] if x["id"] == "qwen3.5-9b")["lora"]
+    assert (nine["renderer_thinking"], nine["renderer_no_thinking"]) == ("qwen3_5", "qwen3_5_disable_thinking")
+    eight = next(x for x in doc["families"] if x["id"] == "qwen3-8b")["lora"]
+    assert (eight["renderer_thinking"], eight["renderer_no_thinking"]) == ("qwen3", "qwen3_disable_thinking")
     assert next(x for x in doc["families"] if x["id"] == "qwen3-30b-a3b")["lora"] is None
 
 

@@ -23,9 +23,10 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from reliquary.admin.training import CreateLora, CreateTraining  # route body models: FastAPI resolves them from globals
+from reliquary.admin.training import CreateLora, CreateTraining, LoraCheck  # route body models: FastAPI resolves them from globals
 from reliquary.admin.auth import (
     NONCE_HEADER,
     SIGNATURE_HEADER,
@@ -555,7 +556,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                      sandbox_machine_prefix: str | None = None, sandbox_machines=None,
                      order_sessions=None, training_runtime_store=None, rl_spend_reader=None,
                      pod_checkpoint_store=None, customer_envs=None,
-                     training_outputs_store=None) -> FastAPI:
+                     training_outputs_store=None, lora_runner_status=None) -> FastAPI:
     """The admin app. ``deliveries`` is the platform bucket's sink (None turns
     the export and grade routes off); ``records`` the subnet's record store;
     ``eval_store`` the subnet bucket holding the eval sets' grading files; ``order_sessions``
@@ -570,7 +571,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     ``rl_spend_reader(run)`` returns a training task's spend summary or None (default: ``rl_spend.read_spend``).
     ``pod_checkpoint_store`` holds the final models of orders run on rented pods (default: the private bucket).
     ``customer_envs`` (the env hub's index; default: its ``from_environment``, ``customer_env.hub``) serves the
-    customer env routes; unconfigured, they answer 503. Without the hub installed there is no such route."""
+    customer env routes; unconfigured, they answer 503. Without the hub installed there is no such route.
+    ``lora_runner_status()`` (async) returns the managed loop runner's status or None (default: its document in
+    the public bucket, ``lora_rl.status.read_runner_status``)."""
     from reliquary.infrastructure import corpus_executor_store as executors
     from reliquary.infrastructure import corpus_job_store as job_store
     from reliquary.infrastructure import task_registry_store as registry_store
@@ -2153,12 +2156,85 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             response.status_code = 201
             return {**(await training_answer(entry)), "created": True}
 
-        @router.post("/training/lora")
-        async def create_lora(body: CreateLora, response: Response) -> dict:
-            """A Tinker-mode order (``admin.training.CreateLora``): declared as a training order is (replay, price
-            ceiling from USD, rail, cap guard), on a model of the admin's catalog; its task is its market's."""
-            from reliquary.admin.training import lora_entry, lora_order_digest, lora_task_id
+        def lora_refused(refusal) -> JSONResponse:
+            """A refused managed mix (``LoraMixRefused``): its code as ``detail`` and as ``code``."""
+            status = 503 if refusal.code == "loop_runner_unavailable" else 422
+            return JSONResponse(status_code=status, content={"detail": refusal.code, "code": refusal.code,
+                                                             "message": refusal.message})
 
+        async def runner_status() -> dict | None:
+            try:
+                if lora_runner_status is not None:
+                    return await lora_runner_status()
+                from reliquary.lora_rl import status
+
+                return await status.read_runner_status(status.public_bucket_get())
+            except Exception:
+                logger.warning("admin: the LoRA loop runner's status is unreadable", exc_info=True)
+                return None
+
+        async def managed_lora_entries() -> list:
+            from reliquary.admin.training import is_managed_lora
+
+            entries, _ = await registry_store.read_registry(strict=False)
+            return [e for _, e in sorted(entries.items()) if e.task_id.startswith(task_prefix) and is_managed_lora(e)]
+
+        def native_lora_names(environments):
+            """Native versions named by their catalog env, as a training order's (``native_names``)."""
+            from reliquary.customer_env import is_customer_env
+
+            native = getattr(customer_env_admin, "native_resolver", None)
+            resolve = native(customer_envs_served) if native is not None else None
+            if resolve is None:
+                return environments
+            return [e.model_copy(update={"name": (resolve(e.name) if is_customer_env(e.name) else None) or e.name})
+                    for e in environments]
+
+        async def check_lora_mix(model, environments, training, account):
+            from reliquary.admin.training import lora_loop_limit, lora_mix_check
+
+            customer_env = (customer_env_admin.order_resolver(customer_envs_served)
+                            if customer_env_admin is not None else None)
+            return lora_mix_check(model, environments, training, account=account, customer_env=customer_env,
+                                  runner=await runner_status(), running=len(await managed_lora_entries()),
+                                  limit=lora_loop_limit(), now=clock())
+
+        @router.post("/training/lora/check")
+        async def check_lora(body: LoraCheck):
+            """Would a managed order on this mix run now: its resolved mix (200), a refused mix (422 with its
+            ``code``) or no loop runner (503 ``loop_runner_unavailable``)."""
+            from reliquary.admin.training import LoraMixRefused
+
+            try:
+                environments = native_lora_names(body.environments)
+            except ValueError as exc:
+                return lora_refused(LoraMixRefused("environment_not_trainable", str(exc)[:500]))
+            try:
+                return await check_lora_mix(body.model, environments, body.training, body.account)
+            except LoraMixRefused as refusal:
+                return lora_refused(refusal)
+
+        @router.get("/training/lora")
+        async def list_lora() -> dict:
+            """The active managed orders: what the loop runner trains."""
+            from reliquary.admin.training import lora_loop_row
+
+            return {"orders": [lora_loop_row(e) for e in await managed_lora_entries()]}
+
+        @router.post("/training/lora")
+        async def create_lora(body: CreateLora, response: Response):
+            """A LoRA RL order (``admin.training.CreateLora``): declared as a training order is (replay, price
+            ceiling from USD, rail, cap guard), on a model of the admin's catalog; its task is its market's. A
+            managed one waits for a loop: 409 ``lora_loop_capacity`` while the runner's limit is reached."""
+            from reliquary.admin.training import (
+                LoraMixRefused, lora_entry, lora_loop_limit, lora_order_digest, lora_task_id,
+            )
+
+            if body.managed:
+                try:
+                    body = body.model_copy(update={"environments": native_lora_names(body.environments)})
+                except ValueError as exc:
+                    return lora_refused(LoraMixRefused("environment_not_trainable", str(exc)[:500]))
             task_id = lora_task_id(body, task_prefix)
             in_scope(task_id)
 
@@ -2179,6 +2255,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 body = body.model_copy(update={"payout_rail": "collector"})
             if (answer := await replayed()) is not None:
                 return answer
+            # After the replay: an order already created answers as such, whatever the load now.
+            if body.managed and len(await managed_lora_entries()) >= lora_loop_limit():
+                return JSONResponse(status_code=409, content={"detail": "lora_loop_capacity",
+                                                              "code": "lora_loop_capacity"})
             if body.payout_rail is not None and not rl_collector_rail_acknowledged():
                 raise HTTPException(status_code=409, detail=(
                     f"refusing to declare {task_id!r} on the collector rail before the fleet knows RL orders "
@@ -2187,6 +2267,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
             if body.model not in tinker.TINKER_BASE_MODELS:
                 raise HTTPException(status_code=422, detail="model_not_served_by_lora")
+            mix = None
+            if body.managed:
+                try:
+                    mix = await check_lora_mix(body.model, body.environments, body.training, body.account)
+                except LoraMixRefused as refusal:
+                    return lora_refused(refusal)
             try:
                 facts = await model_facts(body.model, body.model_revision)    # as an order's model: its own files
             except ValueError as exc:
@@ -2196,9 +2282,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 raise HTTPException(status_code=503, detail="model_files_unavailable") from exc
             try:
                 entry = lora_entry(body, task_prefix=task_prefix, created_at=clock(),
-                                     price_params=await token_price(
-                                         TokenCeiling(input=0.0, output=body.max_price_usd_per_mtoken)),
-                                     eos_token_id=int(facts["eos_token_id"]))
+                                   price_params=await token_price(
+                                       TokenCeiling(input=0.0, output=body.max_price_usd_per_mtoken)),
+                                   eos_token_id=int(facts["eos_token_id"]), mix=mix)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             try:
@@ -2209,7 +2295,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     return answer
                 status = 409 if isinstance(exc, RegistryError) else 503
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
-            logger.info("admin: declared Tinker order %s as task %s", body.training_id, task_id)
+            logger.info("admin: declared LoRA RL order %s as task %s (managed: %s)", body.training_id, task_id,
+                        body.managed)
             response.status_code = 201
             return {**(await training_answer(entry)), "created": True}
 

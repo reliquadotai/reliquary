@@ -327,10 +327,42 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
                                   TRAINING_PARAM: order, **rail})
 
 
+LORA_LOOP_LIMIT_ENV = "RELIQUARY_LORA_LOOP_LIMIT"
+DEFAULT_LORA_LOOP_LIMIT = 4
+# A runner status older than this: the loop runner is taken as down.
+LORA_RUNNER_STALE_S = 120.0
+
+
+def lora_loop_limit(env: Mapping[str, str] | None = None) -> int:
+    """``RELIQUARY_LORA_LOOP_LIMIT``: how many managed orders may run at once (default 4)."""
+    raw = (os.environ if env is None else env).get(LORA_LOOP_LIMIT_ENV, "").strip()
+    return DEFAULT_LORA_LOOP_LIMIT if not raw else int(raw)
+
+
+class LoraTraining(BaseModel):
+    """A managed order's training config: every field required, the platform resolves the defaults."""
+    model_config = ConfigDict(extra="forbid")
+    group_size: int = Field(ge=2, le=64)
+    groups_per_batch: int = Field(ge=1, le=256)
+    learning_rate: float = Field(ge=1e-7, le=1e-3)
+    lora_rank: int = Field(ge=1, le=256)          # and at most the family's max_lora_rank (``lora_mix_check``)
+    max_completion_tokens: int = Field(ge=16, le=131072)
+    temperature: float = Field(ge=0.1, le=2.0)
+
+
+def _check_mix(environments: list[TrainingEnvironment]) -> None:
+    names = [e.name for e in environments]
+    if len(set(names)) != len(names):
+        raise ValueError("an environment is named twice")
+    if sum(e.share_bps for e in environments) != 10000:
+        raise ValueError("environment shares must sum to 10000 bps")
+
+
 class CreateLora(BaseModel):
-    """A Tinker-mode order: Tinker API access to a LoRA gateway on ``model``@``model_revision`` (a base the gateway
-    serves, ``tinker_market.task.TINKER_BASE_MODELS``), its
-    samples drawn by the miners of the order's market, paid as a training order's (price ceiling, rail)."""
+    """A LoRA RL order: Tinker API access to a LoRA gateway on ``model``@``model_revision`` (a base the gateway
+    serves, ``tinker_market.task.TINKER_BASE_MODELS``), its samples drawn by the miners of the order's market, paid
+    as a training order's (price ceiling, rail). With ``environments``, ``training`` and ``gateway_url`` it is a
+    managed order: our loop trains on that mix through the gateway; without them the customer brings the loop."""
     model_config = ConfigDict(extra="forbid")
     training_id: str = Field(min_length=1, max_length=96, pattern=r"^[a-z0-9][a-z0-9-]*$")
     model: str = Field(min_length=1, max_length=256)
@@ -343,6 +375,145 @@ class CreateLora(BaseModel):
     account: str | None = Field(default=None, min_length=1, max_length=128)
     order_id: str | None = Field(default=None, min_length=1, max_length=128)
     payout_rail: Literal["collector"] | None = None
+    environments: list[TrainingEnvironment] | None = Field(default=None, min_length=1, max_length=MAX_ENVIRONMENTS)
+    training: LoraTraining | None = None
+    gateway_url: str | None = Field(default=None, max_length=512, pattern=r"^https://[^\s]+$")
+
+    @model_validator(mode="after")
+    def _managed(self) -> CreateLora:
+        managed = (self.environments, self.training, self.gateway_url)
+        if all(value is None for value in managed):
+            return self
+        if any(value is None for value in managed):
+            raise ValueError("environments, training and gateway_url must be supplied together")
+        _check_mix(self.environments)
+        if self.training.lora_rank != self.max_lora_rank:
+            raise ValueError("training.lora_rank must equal max_lora_rank")
+        return self
+
+    @property
+    def managed(self) -> bool:
+        return self.environments is not None
+
+
+class LoraCheck(BaseModel):
+    """``POST /training/lora/check``: would a managed order on this mix run now."""
+    model_config = ConfigDict(extra="forbid")
+    model: str = Field(min_length=1, max_length=256)
+    environments: list[TrainingEnvironment] = Field(min_length=1, max_length=MAX_ENVIRONMENTS)
+    training: LoraTraining | None = None
+    account: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def _mix(self) -> LoraCheck:
+        _check_mix(self.environments)
+        return self
+
+
+class LoraMixRefused(ValueError):
+    """Why a managed mix cannot run: ``code`` is what the platform passes on (``loop_runner_unavailable`` is a
+    503, every other code a 422)."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code, self.message = code, message
+
+
+def _native_settings(name: str) -> tuple[int, bool] | None:
+    """A native env's ``max_new_tokens`` and thinking: the last Gumbel-max profile (by id) listing it."""
+    from reliquary.protocol.profiles import DRAW_GUMBEL_MAX, PROFILES
+
+    listing = [pid for pid in sorted(PROFILES)
+               if PROFILES[pid].sampling.draw == DRAW_GUMBEL_MAX and name in PROFILES[pid].environments]
+    if not listing:
+        return None
+    env = PROFILES[listing[-1]].environments[name]
+    return int(env.max_new_tokens), env.thinking is not False
+
+
+def lora_mix_check(model: str, environments, training: LoraTraining | None, *, account: str | None,
+                   customer_env, runner: Mapping[str, Any] | None, running: int, limit: int,
+                   now: float | None = None) -> dict:
+    """The mix a managed order on ``model`` trains: each env's share, completion length (a native env's profile
+    length, a customer env's own; both at most ``training.max_completion_tokens``) and thinking (absent: on), the
+    one renderer they agree on, and the loop queue. ``runner``: the loop runner's status
+    (``lora_rl.status.read_runner_status``). LoraMixRefused when the mix cannot run."""
+    import time
+
+    from reliquary.customer_env import is_customer_env
+    from reliquary.customer_env.rl_episodes import is_agentic
+    from reliquary.env_catalog import entry as catalog_entry
+    from reliquary.environment.registry import find_environment_spec
+    from reliquary.models.registry import family_for_repo
+
+    family = family_for_repo(model)
+    if family is None or family.lora is None or family.tasks["rl_lora"] == "closed":
+        raise LoraMixRefused("model_not_served_by_lora", f"{model!r} is not open for LoRA RL")
+    if training is not None and training.lora_rank > family.lora.max_lora_rank:
+        raise LoraMixRefused("lora_rank_out_of_bounds",
+                             f"lora_rank {training.lora_rank} > {family.lora.max_lora_rank} for {model!r}")
+    now = time.time() if now is None else float(now)
+    if runner is None or now - float(runner.get("written_at", 0.0)) > LORA_RUNNER_STALE_S:
+        raise LoraMixRefused("loop_runner_unavailable", "the loop runner has not reported recently")
+    cap = None if training is None else training.max_completion_tokens
+    trainable = set(trainable_environments())
+    resolved = []
+    for env in environments:
+        if env.max_turns is not None:
+            raise LoraMixRefused("environment_not_single_turn", f"{env.name!r}: a managed order takes no max_turns")
+        if is_customer_env(env.name):
+            if account is None or customer_env is None or env.max_new_tokens is None:
+                raise LoraMixRefused("environment_not_trainable",
+                                     f"customer env {env.name!r} needs the order's account and its max_new_tokens")
+            try:
+                record = customer_env(env.name, account)
+            except ValueError as exc:
+                raise LoraMixRefused("environment_not_trainable", f"customer env {env.name!r}: {exc}") from exc
+            if is_agentic(record):
+                raise LoraMixRefused("environment_not_single_turn", f"customer env {env.name!r} is agentic")
+            length, thinking = int(env.max_new_tokens), env.thinking is not False
+        else:
+            if env.max_new_tokens is not None or env.thinking is not None:
+                raise LoraMixRefused("environment_not_trainable",
+                                     f"environment {env.name!r} keeps its profile's settings")
+            catalog = catalog_entry(env.name)
+            if catalog is not None and catalog.kind != "single_turn":
+                raise LoraMixRefused("environment_not_single_turn", f"environment {env.name!r} is {catalog.kind}")
+            settings = _native_settings(env.name)
+            if catalog is None or env.name not in trainable or settings is None:
+                raise LoraMixRefused("environment_not_trainable", f"environment {env.name!r} cannot train")
+            spec = find_environment_spec(env.name)
+            if (spec is not None and spec.admission_resource_class == "sandbox"
+                    and runner.get("grader_socket") is not True):
+                raise LoraMixRefused("environment_grader_unavailable",
+                                     f"environment {env.name!r} needs the grader socket on the loop host")
+            length, thinking = settings
+        resolved.append({"name": env.name, "share_bps": env.share_bps,
+                         "max_new_tokens": length if cap is None else min(length, cap), "thinking": thinking})
+    modes = {e["thinking"] for e in resolved}
+    if len(modes) > 1:
+        raise LoraMixRefused("environment_mix_conflict", "the environments disagree on thinking")
+    thinking = modes.pop()
+    return {"environments": resolved, "thinking": thinking,
+            "renderer": family.lora.renderer_thinking if thinking else family.lora.renderer_no_thinking,
+            "queue": {"running": int(running), "limit": int(limit)}}
+
+
+def is_managed_lora(entry) -> bool:
+    """An active registry entry of a managed LoRA RL order (one loop runs it)."""
+    return entry.status == "active" and isinstance((entry.params.get(TRAINING_PARAM) or {}).get("lora"), Mapping)
+
+
+def lora_loop_row(entry) -> dict:
+    """``GET /training/lora``: what the loop runner reads of a managed order."""
+    from reliquary.tinker_market.task import tinker_task
+
+    order = entry.params[TRAINING_PARAM]
+    task = tinker_task(entry)
+    return {"task_id": entry.task_id, "model": task.model_id, "model_revision": task.model_revision,
+            "account": order.get("account"), "deadline_at": order.get("deadline_at"),
+            "max_tokens": order.get("max_tokens"), "lora": order["lora"],
+            "loop_stop_requested_at": order.get("loop_stop_requested_at")}
 
 
 def lora_task_id(body: CreateLora, task_prefix: str) -> str:
@@ -355,14 +526,20 @@ def lora_task_id(body: CreateLora, task_prefix: str) -> str:
 def lora_order_digest(body: CreateLora) -> str:
     from reliquary.protocol.release_contract import canonical_sha256
 
-    return canonical_sha256({k: v for k, v in body.model_dump(mode="json").items() if v is not None})
+    document = {k: v for k, v in body.model_dump(mode="json").items() if v is not None}
+    for env in document.get("environments", ()):
+        for key in [k for k, v in env.items() if v is None]:
+            env.pop(key)
+    return canonical_sha256(document)
 
 
 def lora_entry(body: CreateLora, *, task_prefix: str, price_params: Mapping[str, Any], created_at: float,
-                 eos_token_id: int):
-    """The registry entry of a Tinker order: its market's task (``tinker_market.task``) carrying the order as a
+               eos_token_id: int, mix: Mapping[str, Any] | None = None):
+    """The registry entry of a LoRA RL order: its market's task (``tinker_market.task``) carrying the order as a
     training order's (``training_order``, ``mode: lora``), priced and railed as one, so the training routes,
-    the trainer-pod executors and the RL supervisor serve it as they serve a hosted order."""
+    the trainer-pod executors and the RL supervisor serve it as they serve a hosted order. A managed order also
+    carries its account and its ``lora`` block: ``mix`` (``lora_mix_check``'s answer), its training config, its
+    renderer and its gateway."""
     from dataclasses import replace
 
     from reliquary.corpus.token_auction import PRICING_AUCTION, PRICING_PARAM
@@ -383,6 +560,13 @@ def lora_entry(body: CreateLora, *, task_prefix: str, price_params: Mapping[str,
         order["max_tokens"] = body.max_tokens
     if body.order_id is not None:
         order["order_id"] = body.order_id
+    if body.managed:
+        if mix is None:
+            raise ValueError("a managed order needs its checked mix")
+        order["account"] = body.account
+        order["lora"] = {"environments": [dict(e) for e in mix["environments"]],
+                         "training": body.training.model_dump(mode="json"), "renderer": mix["renderer"],
+                         "gateway_url": body.gateway_url}
     rail = {}
     if body.payout_rail is not None:
         from reliquary.shared.task_registry import PAYOUT_RAIL_FROM_PARAM, PAYOUT_RAIL_PARAM
@@ -427,7 +611,9 @@ def training_view(entry) -> dict:
             "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
 
 
-__all__ = ["CreateLora", "CreateTraining", "lora_entry", "lora_order_digest", "lora_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
+__all__ = ["CreateLora", "CreateTraining", "LORA_LOOP_LIMIT_ENV", "LoraCheck", "LoraMixRefused", "LoraTraining",
+           "is_managed_lora", "lora_entry", "lora_loop_limit", "lora_loop_row", "lora_mix_check", "lora_order_digest",
+           "lora_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
            "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
            "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
            "training_view"]

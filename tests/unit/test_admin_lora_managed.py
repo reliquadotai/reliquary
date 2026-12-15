@@ -1,0 +1,257 @@
+"""Managed LoRA RL orders on the admin: an environment mix and a training config, checked, capped and listed."""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from reliquary.admin import training
+from reliquary.admin.training import (
+    CreateLora, LoraMixRefused, LoraTraining, TrainingEnvironment, lora_mix_check, lora_order_digest,
+)
+from reliquary.protocol.profiles import DRAW_GUMBEL_MAX, PROFILES
+from tests.unit.test_admin_eval_jobs import MODEL, admin  # noqa: F401
+from tests.unit.test_admin_token_ceilings import rates  # noqa: F401
+from tests.unit.test_jobs_cli import registry  # noqa: F401
+
+Q9 = "Qwen/Qwen3.5-9B"
+DAPO, CODE, IF = "reliquary_dapo_math_v1", "reliquary_code_v1", "reliquary_instruction_following_v1"
+TRAINING = {"group_size": 8, "groups_per_batch": 32, "learning_rate": 4e-5, "lora_rank": 32,
+            "max_completion_tokens": 2048, "temperature": 1.0}
+MIX = [{"name": DAPO, "share_bps": 7000}, {"name": CODE, "share_bps": 3000}]
+GATEWAY = "https://lora-abc.example.com"
+
+
+def _training(**over):
+    return LoraTraining(**{**TRAINING, **over})
+
+
+def _envs(mix):
+    return [TrainingEnvironment(**e) for e in mix]
+
+
+def _check(mix=MIX, *, runner=None, model=Q9, **over):
+    runner = {"grader_socket": True, "written_at": time.time()} if runner is None else runner
+    return lora_mix_check(model, _envs(mix), _training(**over), account=None, customer_env=None, runner=runner,
+                          running=0, limit=4)
+
+
+def _native_length(name):
+    """The rule's pick: the last Gumbel-max profile (by id) listing the env."""
+    profile = [p for p in sorted(PROFILES) if PROFILES[p].sampling.draw == DRAW_GUMBEL_MAX
+               and name in PROFILES[p].environments][-1]
+    return PROFILES[profile].environments[name].max_new_tokens
+
+
+def test_check_resolves_native_lengths_capped():
+    short = {e["name"]: e["max_new_tokens"] for e in _check()["environments"]}
+    assert short == {DAPO: 2048, CODE: 2048}
+    long = {e["name"]: e["max_new_tokens"] for e in _check(max_completion_tokens=131072)["environments"]}
+    assert long == {DAPO: _native_length(DAPO), CODE: _native_length(CODE)}
+    assert long == {DAPO: 65536, CODE: 8192}
+
+
+def test_check_agreeing_mix():
+    result = _check()
+    assert result["thinking"] is True and result["renderer"] == "qwen3_5"
+    assert result["queue"] == {"running": 0, "limit": 4}
+    assert [(e["name"], e["share_bps"], e["thinking"]) for e in result["environments"]] == [
+        (DAPO, 7000, True), (CODE, 3000, True)]
+
+
+def test_check_renderer_without_thinking():
+    result = _check([{"name": IF, "share_bps": 10000}])
+    assert result["thinking"] is False and result["renderer"] == "qwen3_5_disable_thinking"
+
+
+def test_check_refuses_thinking_conflict():
+    with pytest.raises(LoraMixRefused) as refused:
+        _check([{"name": DAPO, "share_bps": 7000}, {"name": IF, "share_bps": 3000}])
+    assert refused.value.code == "environment_mix_conflict"
+
+
+def test_check_refuses_episode_env():
+    with pytest.raises(LoraMixRefused) as refused:
+        _check([{"name": "envscaler_tools_v2", "share_bps": 10000}])
+    assert refused.value.code == "environment_not_single_turn"
+
+
+def test_check_refuses_agentic_customer_env():
+    def customer_env(name, account):
+        return {"kind": "agentic"}
+
+    env = TrainingEnvironment(name="customer:acme/tools@1", share_bps=10000, max_new_tokens=1024)
+    with pytest.raises(LoraMixRefused) as refused:
+        lora_mix_check(Q9, [env], _training(), account="acme", customer_env=customer_env,
+                       runner={"grader_socket": True, "written_at": time.time()}, running=0, limit=4)
+    assert refused.value.code == "environment_not_single_turn"
+
+
+def test_check_customer_env_keeps_its_length_capped():
+    def customer_env(name, account):
+        return {"kind": "single_turn"}
+
+    envs = [TrainingEnvironment(name="customer:acme/math@1", share_bps=10000, max_new_tokens=1024)]
+    result = lora_mix_check(Q9, envs, _training(max_completion_tokens=512), account="acme",
+                            customer_env=customer_env, runner={"grader_socket": False, "written_at": time.time()},
+                            running=0, limit=4)
+    assert result["environments"][0]["max_new_tokens"] == 512
+
+
+def test_check_refuses_code_without_grader():
+    with pytest.raises(LoraMixRefused) as refused:
+        _check(runner={"grader_socket": False, "written_at": time.time()})
+    assert refused.value.code == "environment_grader_unavailable"
+
+
+def test_check_refuses_untrainable_native():
+    with pytest.raises(LoraMixRefused) as refused:
+        _check([{"name": "no_such_env_v1", "share_bps": 10000}])
+    assert refused.value.code == "environment_not_trainable"
+
+
+def test_check_runner_stale():
+    with pytest.raises(LoraMixRefused) as refused:
+        _check(runner={"grader_socket": True, "written_at": time.time() - 121})
+    assert refused.value.code == "loop_runner_unavailable"
+    with pytest.raises(LoraMixRefused) as refused:
+        lora_mix_check(Q9, _envs(MIX), _training(), account=None, customer_env=None, runner=None,
+                       running=0, limit=4)
+    assert refused.value.code == "loop_runner_unavailable"
+
+
+# The admin routes.
+
+def _order(training_id="m1", **over):
+    return {"training_id": training_id, "model": Q9, "model_revision": "a" * 40, "deadline_seconds": 86400,
+            "max_price_usd_per_mtoken": 2.0, "environments": MIX, "training": TRAINING, "gateway_url": GATEWAY,
+            **over}
+
+
+@pytest.fixture
+def on(monkeypatch, request, rates):  # noqa: F811
+    from reliquary.lora_rl import status
+    from reliquary.tinker_market import task
+
+    monkeypatch.setenv(training.TRAINING_ORDERS_ENV, "on")
+    monkeypatch.delenv("RELIQUARY_LORA_LOOP_LIMIT", raising=False)
+    monkeypatch.setattr(task, "TINKER_BASE_MODELS", frozenset({MODEL, Q9}))
+    runner = {"grader_socket": True, "running": 0, "limit": 4, "written_at": time.time()}
+
+    def bucket_get():
+        async def get(key):
+            if key == status.RUNNER_STATUS_KEY:
+                return json.dumps(runner).encode()
+            return None
+        return get
+
+    monkeypatch.setattr(status, "public_bucket_get", bucket_get)
+    call = request.getfixturevalue("admin")
+    call.runner = runner
+    return call
+
+
+def _managed(on, n):
+    for i in range(n):
+        created = on("POST", "/admin/v1/training/lora", _order(f"m{i}"))
+        assert created.status_code == 201, created.text
+
+
+def test_check_route(on):
+    answer = on("POST", "/admin/v1/training/lora/check", {"model": Q9, "environments": MIX, "training": TRAINING})
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["renderer"] == "qwen3_5" and answer.json()["queue"] == {"running": 0, "limit": 4}
+    refused = on("POST", "/admin/v1/training/lora/check",
+                 {"model": Q9, "environments": [{"name": DAPO, "share_bps": 5000}, {"name": IF, "share_bps": 5000}]})
+    assert refused.status_code == 422 and refused.json()["code"] == "environment_mix_conflict"
+    on.runner["written_at"] = time.time() - 121
+    stale = on("POST", "/admin/v1/training/lora/check", {"model": Q9, "environments": MIX, "training": TRAINING})
+    assert stale.status_code == 503 and stale.json()["code"] == "loop_runner_unavailable"
+
+
+def test_create_managed_capacity(on):
+    _managed(on, 3)
+    entry = on.registry["entries"]["order-tinker-m2"]
+    assert entry.params["training_order"]["lora"]["training"]["group_size"] == 8
+    lora = entry.params["training_order"]["lora"]
+    assert lora["renderer"] == "qwen3_5" and lora["gateway_url"] == GATEWAY
+    assert {e["name"]: e["max_new_tokens"] for e in lora["environments"]} == {DAPO: 2048, CODE: 2048}
+    created = on("POST", "/admin/v1/training/lora", _order("m3"))
+    assert created.status_code == 201, created.text
+    refused = on("POST", "/admin/v1/training/lora", _order("m4"))
+    assert refused.status_code == 409 and refused.json()["code"] == "lora_loop_capacity"
+    assert "order-tinker-m4" not in on.registry["entries"]
+    # A bring-your-own-loop order is not a loop: the limit does not apply to it.
+    assert on("POST", "/admin/v1/training/lora",
+              {k: v for k, v in _order("b1").items()
+               if k not in ("environments", "training", "gateway_url")}).status_code == 201
+
+
+def test_capacity_counts_active_entries_only(on):
+    _managed(on, 4)
+    assert on("POST", "/admin/v1/training/order-tinker-m0/retire", {}).status_code == 200
+    assert on("POST", "/admin/v1/training/lora", _order("m4")).status_code == 201
+
+
+def test_replay_wins_over_capacity(on):
+    _managed(on, 3)
+    assert on("POST", "/admin/v1/training/lora", _order("m3")).status_code == 201
+    again = on("POST", "/admin/v1/training/lora", _order("m0"))
+    assert again.status_code == 200 and again.json()["task_id"] == "order-tinker-m0"
+
+
+def test_create_partial_managed_refused(on):
+    partial = {k: v for k, v in _order().items() if k != "gateway_url"}
+    assert on("POST", "/admin/v1/training/lora", partial).status_code == 422
+    assert on("POST", "/admin/v1/training/lora", _order(gateway_url="http://lora.example.com")).status_code == 422
+    assert on("POST", "/admin/v1/training/lora", _order(max_lora_rank=16)).status_code == 422
+
+
+def test_create_refuses_a_mix_the_check_refuses(on):
+    refused = on("POST", "/admin/v1/training/lora",
+                 _order(environments=[{"name": "envscaler_tools_v2", "share_bps": 10000}]))
+    assert refused.status_code == 422 and refused.json()["code"] == "environment_not_single_turn"
+
+
+def test_account_kept_and_listed(on):
+    assert on("POST", "/admin/v1/training/lora", _order(account="acme")).status_code == 201
+    entry = on.registry["entries"]["order-tinker-m1"]
+    assert entry.params["training_order"]["account"] == "acme"
+    rows = on("GET", "/admin/v1/training/lora").json()["orders"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["account"] == "acme" and row["task_id"] == "order-tinker-m1" and row["model"] == Q9
+    assert set(row) == {"task_id", "model", "model_revision", "account", "deadline_at", "max_tokens", "lora",
+                        "loop_stop_requested_at"}
+    assert row["lora"]["renderer"] == "qwen3_5" and row["loop_stop_requested_at"] is None
+
+
+def test_list_leaves_out_byol_and_retired(on):
+    _managed(on, 2)
+    assert on("POST", "/admin/v1/training/lora",
+              {k: v for k, v in _order("b1").items()
+               if k not in ("environments", "training", "gateway_url")}).status_code == 201
+    assert on("POST", "/admin/v1/training/order-tinker-m0/retire", {}).status_code == 200
+    rows = on("GET", "/admin/v1/training/lora").json()["orders"]
+    assert [r["task_id"] for r in rows] == ["order-tinker-m1"]
+
+
+_C2_FIXTURE = {"training_id": "t1", "model": "Qwen/Qwen3-8B", "model_revision": "a" * 40, "deadline_seconds": 86400,
+               "max_price_usd_per_mtoken": 2.0, "max_tokens": 5000}
+
+
+def test_byol_digest_unchanged():
+    assert lora_order_digest(CreateLora(**_C2_FIXTURE)) == (
+        "3647515076c86fef43f18ac696183f380af8797015614620eec7b93f29f8b6c9")
+
+
+def test_managed_digest_covers_the_mix():
+    a = CreateLora(**_order())
+    b = CreateLora(**_order(training={**TRAINING, "group_size": 16}))
+    assert lora_order_digest(a) != lora_order_digest(b)
+
+
+def test_lora_routes_not_shadowed(on):
+    listed = on("GET", "/admin/v1/training/lora")
+    assert listed.status_code == 200 and listed.json() == {"orders": []}

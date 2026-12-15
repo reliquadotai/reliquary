@@ -40,6 +40,9 @@ class LoraSpec:
     gpu_families: tuple[str, ...]
     tp: int
     max_lora_rank: int
+    # The cookbook renderers a managed loop runs with: one for a mix that thinks, one for a mix that does not.
+    renderer_thinking: str
+    renderer_no_thinking: str
 
 
 @dataclass(frozen=True)

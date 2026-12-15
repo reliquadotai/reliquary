@@ -130,6 +130,8 @@ def to_document() -> dict:
                     "gpu_families": list(f.lora.gpu_families),
                     "tp": f.lora.tp,
                     "max_lora_rank": f.lora.max_lora_rank,
+                    "renderer_thinking": f.lora.renderer_thinking,
+                    "renderer_no_thinking": f.lora.renderer_no_thinking,
                 },
             }
             for f in FAMILIES
