@@ -502,6 +502,7 @@ def test_a_managed_order_keeps_only_its_newest_periodic_saves():
     oc.commit(_save(s3, oc, name="7", commit="a1", kind="auto")[1])       # the gateway's own: not the loop's
     for step in range(10, 400, 10):
         model = "old-model" if step < 200 else MODEL                       # a pod loss at step 200
+        clock.t += 1
         _managed_save(s3, oc, model, f"{step:06d}", created=float(step))
     models = oc.index()["models"]
     held = sorted((e["model_id"], e["name"]) for es in models.values() for e in es.values()
@@ -513,8 +514,28 @@ def test_a_managed_order_keeps_only_its_newest_periodic_saves():
     # final never goes
     _managed_save(s3, oc, MODEL, "final", created=1000.0)
     for step in range(400, 460, 10):
+        clock.t += 1
         _managed_save(s3, oc, MODEL, f"{step:06d}", created=float(step + 1000))
     assert "weights/final" in oc.index()["models"][MODEL]
+
+
+def test_eviction_ranks_by_the_markets_clock_not_the_pods():
+    from reliquary.tinker_market.checkpoints import MANAGED_PERIODIC_HELD
+
+    s3, clock = FakeS3(), Clock()
+    oc = OrderCheckpoints(s3, "bkt", TASK, clock=clock, managed=True)
+    clock.t = 100000.0
+    for step in range(10, 60, 10):                                         # the lost pod
+        clock.t += 600
+        _managed_save(s3, oc, "old-model", f"{step:06d}", created=clock.t)
+    for step in range(60, 60 + 10 * MANAGED_PERIODIC_HELD, 10):            # the replacement: clock 2 h behind
+        clock.t += 600
+        _managed_save(s3, oc, MODEL, f"{step:06d}", created=clock.t - 7200)
+    models = oc.index()["models"]
+    held = sorted((e["model_id"], e["name"]) for es in models.values() for e in es.values()
+                  if e["kind"] == "weights")
+    assert held == [(MODEL, f"{s:06d}") for s in range(60, 60 + 10 * MANAGED_PERIODIC_HELD, 10)]
+    assert "old-model" not in models or not models["old-model"]
 
 
 def test_a_plain_order_keeps_every_save():

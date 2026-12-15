@@ -274,8 +274,9 @@ class OrderCheckpoints:
                 raise CheckpointRefused("closed")
             slot = f"{kind}/{name}"
             old = entries.get(slot)
+            entry["committed_at"] = now         # the market's clock: the pod's created_at may run behind
             if self.managed and kind in PERIODIC_KINDS and name != FINAL_NAME:
-                replaced.extend(self._evict_periodic(doc, model_id, name, float(created)))
+                replaced.extend(self._evict_periodic(doc, model_id, name, now, float(created)))
             live = [e for es in doc["models"].values() for k, e in es.items() if es is not entries or k != slot]
             live.append(entry)
             if (len(live) > MAX_CHECKPOINTS or sum(len(e["files"]) for e in live) > MAX_V2_FILES
@@ -292,16 +293,18 @@ class OrderCheckpoints:
         return entry
 
     @staticmethod
-    def _evict_periodic(doc: dict, model_id: str, name: str, created: float) -> list[dict]:
+    def _evict_periodic(doc: dict, model_id: str, name: str, now: float, created: float) -> list[dict]:
         """A managed order's periodic saves past the newest MANAGED_PERIODIC_HELD, the one being committed counted
-        in: taken out of ``doc`` (both kinds) and returned for their objects to be deleted."""
-        saves: dict[tuple[str, str], float] = {(model_id, name): created}
+        in: taken out of ``doc`` (both kinds) and returned for their objects to be deleted. Ranked by the market's
+        commit time (an older entry without one by its ``created_at``), never by a pod's clock alone."""
+        saves: dict[tuple[str, str], tuple[float, float]] = {(model_id, name): (now, created)}
         for m, es in doc["models"].items():
             for e in es.values():
                 if e["kind"] in PERIODIC_KINDS and e["name"] != FINAL_NAME:
                     key = (m, e["name"])
-                    saves[key] = max(saves.get(key, float("-inf")), float(e["created_at"]))
-        newest = sorted(saves, key=lambda k: (-saves[k], k))
+                    rank = (float(e.get("committed_at", e["created_at"])), float(e["created_at"]))
+                    saves[key] = max(saves.get(key, (float("-inf"), 0.0)), rank)
+        newest = sorted(saves, key=lambda k: (-saves[k][0], -saves[k][1], k))
         evicted = []
         for m, n in newest[MANAGED_PERIODIC_HELD:]:
             if (m, n) == (model_id, name):
