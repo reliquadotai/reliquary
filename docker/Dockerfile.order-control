@@ -111,6 +111,10 @@ RUN pip install --target /opt/evalsets-site --no-deps \
       /tmp/reliquary-tasksets/scicode_steps \
  && pip install "tiktoken>=0.7" && rm -rf /tmp/reliquary-tasksets
 
+# The managed LoRA RL loops (`reliquary rl lora-loops`, docs/runbooks/lora-loops.md): the Tinker client and the
+# cookbook the loop runs, at the versions the loop is written against. Before `pip check` below.
+RUN pip install "tinker==0.42.0" "tinker-cookbook==0.8.0" "chz==0.4.0"
+
 # IFBench requires setuptools<78, and the venv takes precedence over /opt/evalsets-site.
 # Fails the build unless bittensor_drand (the partial audit's draw), the hub
 # and tokenizer libraries import, every package verifies against the
@@ -120,8 +124,9 @@ RUN python -m pip install --no-deps "setuptools==77.0.3" \
  && python -m pip check \
  && reliquary corpus order-control-check
 
-# Fails the build unless what the three services of this image import when they start loads
-# with /opt/evalsets-site on the path: the order control, the admin, `reliquary rl supervise`.
+# Fails the build unless what the services of this image import when they start loads
+# with /opt/evalsets-site on the path: the order control, the admin, `reliquary rl supervise`,
+# `reliquary rl lora-loops` and the loop it starts (with the cookbook's RL loop).
 # The check above imports `transformers` alone, which stays lazy; a package of that directory
 # that the venv lacks can break what a service loads next, and it then exits at start.
 RUN python - <<'PY'
@@ -129,7 +134,8 @@ import importlib
 for name in ("reliquary.shared.hf_compat", "reliquary.protocol.signatures",
              "reliquary.validator.eval_control", "reliquary.validator.corpus_validator",
              "reliquary.validator.order_judge", "reliquary.admin.service",
-             "reliquary.validator.rl_supervisor"):
+             "reliquary.validator.rl_supervisor", "reliquary.lora_rl.supervisor", "reliquary.lora_rl.loop",
+             "tinker_cookbook.rl.train"):
     importlib.import_module(name)
 from transformers import AutoTokenizer, PretrainedConfig, PreTrainedModel  # noqa: F401
 print("ORDER_CONTROL_START_IMPORTS_OK")

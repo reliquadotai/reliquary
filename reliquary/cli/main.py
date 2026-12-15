@@ -2496,6 +2496,56 @@ def rl_supervise(
         lock.close()
 
 
+@rl_app.command("lora-loops")
+def rl_lora_loops(
+    state_dir: Path = typer.Option(Path("/var/lib/reliquary/lora-loops"), "--state-dir",
+                                   help="Each managed loop's spec, cookbook log and output"),
+    limit: int = typer.Option(4, "--limit", help="How many loops run at once"),
+    log_level: str = typer.Option("INFO", help="Log level"),
+):
+    """Run one loop per managed LoRA RL order (``GET /admin/v1/training/lora``) and publish their status.
+
+    Reads ``RELIQUARY_ADMIN_URL`` (default http://127.0.0.1:8790), ``RELIQUARY_ADMIN_SECRET`` and
+    ``RELIQUARY_LORA_LOOP_KEY_SECRET`` (the markets' own; unset or short: no loop starts, managed orders are
+    refused). See docs/runbooks/lora-loops.md."""
+    import time
+
+    from reliquary.constants import GRADER_SOCKET_PATH
+    from reliquary.eval.operator import AdminClient
+    from reliquary.lora_rl import keys
+    from reliquary.lora_rl import supervisor as lsup
+    from reliquary.lora_rl.status import public_bucket_io
+    from reliquary.validator.rl_supervisor import StateLocked, lock_state_dir
+
+    setup_logging(log_level)
+    admin_url = os.getenv("RELIQUARY_ADMIN_URL", "http://127.0.0.1:8790")
+    admin_secret = os.getenv("RELIQUARY_ADMIN_SECRET", "")
+    if not admin_secret:
+        typer.echo("error: RELIQUARY_ADMIN_SECRET must be set: the admin service's secret", err=True)
+        raise typer.Exit(code=1)
+    try:
+        secret = keys.loop_secret(os.environ)
+    except ValueError as exc:
+        logging.getLogger(__name__).error("%s", exc)
+        secret = os.environ[keys.SECRET_ENV].encode()       # too short: the supervisor reports it unavailable
+    try:
+        lock = lock_state_dir(state_dir)
+    except StateLocked as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    put, get = public_bucket_io()
+    supervisor = lsup.LoraLoopSupervisor(
+        AdminClient(admin_url, admin_secret.encode()), lsup.subprocess_spawn(state_dir, os.environ),
+        state_dir=state_dir, secret=secret, admin_url=admin_url, admin_secret=admin_secret, put=put, get=get,
+        gateway_ok=lsup.http_gateway_ok, grader_socket=Path(GRADER_SOCKET_PATH), limit=limit)
+    try:
+        while True:
+            supervisor.tick()
+            time.sleep(lsup.TICK_S)
+    finally:
+        lock.close()
+
+
 @rl_app.command("front")
 def rl_front(
     port: int = typer.Option(VALIDATOR_HTTP_PORT, "--port", help="Public port the front serves"),

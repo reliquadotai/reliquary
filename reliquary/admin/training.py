@@ -455,6 +455,8 @@ def lora_mix_check(model: str, environments, training: LoraTraining | None, *, a
     now = time.time() if now is None else float(now)
     if runner is None or now - float(runner.get("written_at", 0.0)) > LORA_RUNNER_STALE_S:
         raise LoraMixRefused("loop_runner_unavailable", "the loop runner has not reported recently")
+    if runner.get("available") is False:
+        raise LoraMixRefused("loop_runner_unavailable", f"the loop runner cannot run loops: {runner.get('reason')}")
     cap = None if training is None else training.max_completion_tokens
     trainable = set(trainable_environments())
     resolved = []

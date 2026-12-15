@@ -121,6 +121,14 @@ def test_check_runner_stale():
     assert refused.value.code == "loop_runner_unavailable"
 
 
+def test_check_runner_without_loop_key_secret():
+    with pytest.raises(LoraMixRefused) as refused:
+        _check(runner={"grader_socket": True, "available": False, "reason": "loop_key_secret_unset",
+                       "written_at": time.time()})
+    assert refused.value.code == "loop_runner_unavailable"
+    assert "loop_key_secret_unset" in refused.value.message
+
+
 # The admin routes.
 
 def _order(training_id="m1", **over):

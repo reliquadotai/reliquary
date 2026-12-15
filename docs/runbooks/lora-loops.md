@@ -1,0 +1,114 @@
+# Managed LoRA RL loops: run and operate
+
+`reliquary rl lora-loops` runs one loop process (`python -m reliquary.lora_rl.loop`) per managed LoRA RL order,
+beside the order control on ctrl-01, from the order-control image (`docker/Dockerfile.order-control`, which
+carries `tinker==0.42.0`, `tinker-cookbook==0.8.0` and `chz==0.4.0`). Code: `reliquary/lora_rl/supervisor.py`.
+
+Every 15 s it:
+
+1. lists the active managed orders (`GET /admin/v1/training/lora`) and starts the loops missing, each from
+   `<state>/<task>/spec.json`;
+2. publishes each loop's metrics (training outputs, `train/...`);
+3. reads the loops that exited;
+4. writes each order's status (`rl/<task>/loop.json`) and the runner's own (`rl/lora-loops/status.json`) to the
+   public bucket.
+
+A loop that exits 0 is done (its `final` is saved); exit 3 is done with `reason: final_save_failed`. Any other
+exit is restarted after 30 s, doubling to 600 s, once the order's gateway answers `/api/v1/healthz`; until then
+the order is `waiting_gateway` and nothing counts against it. The restarted loop resumes from the last record of
+its `checkpoints.jsonl`. Only a failed restart counts toward the give-up: an attempt that exits in error, with
+the gateway up, before writing a metrics row of its own. Three within an hour set `gave_up` (`reason: restarts`)
+and the order is not restarted again. A pod loss followed by a resume is not a failure. Each exit opens an outage,
+closed by the next attempt's first metrics row, and credits the sampled tokens past the resumed checkpoint as
+`replayed_tokens`.
+
+## Before the first start
+
+- `RELIQUARY_LORA_LOOP_KEY_SECRET`: at least 32 bytes, **the same value the markets have** (`reliquary rl
+  supervise` and the markets it starts read it to list the loop key's digest in each pod's gateway config). A
+  different value means every loop is refused by its gateway. Unset or shorter, the supervisor starts no loop and
+  publishes `available: false` with its `reason` in the runner status; the admin then answers 503
+  `loop_runner_unavailable` to `/training/lora/check` and to managed creates, so the platform rents no pod.
+- From the order-control container's env file: `RELIQUARY_ADMIN_SECRET` (the admin's) and the public bucket's
+  `R2_PUBLIC_ENDPOINT`, `R2_PUBLIC_ACCESS_KEY_ID`, `R2_PUBLIC_SECRET_ACCESS_KEY` (and `R2_PUBLIC_BUCKET` if not
+  `reliquary-public`). Check they are there; add a missing one with `-e`. Without the admin secret the supervisor
+  exits at start. `RELIQUARY_ADMIN_URL` defaults to `http://127.0.0.1:8790` (host network).
+- `--limit` (default 4) must equal the admin's `RELIQUARY_LORA_LOOP_LIMIT`: the admin admits that many managed
+  orders, the supervisor runs that many loops.
+- `sudo install -d -m 0700 /var/lib/reliquary/lora-loops`: the state survives a container swap, and a restarted
+  loop resumes from it.
+
+## Grader sidecar (code environments)
+
+A code environment's reward goes to the grading service on `GRADER_SOCKET_PATH`
+(`/tmp/reliquary-grader.sock` in the loop's container). The runner status reports `grader_socket: true` when that
+file exists, and the admin refuses a mix with a sandbox-graded environment otherwise
+(`environment_grader_unavailable`). When the code environments are offered, run the sidecar from the same image,
+its socket in a host directory that the loops container mounts as its `/tmp` (a directory, not the socket file, so
+a restarted sidecar's new socket is seen):
+
+```bash
+sudo install -d -m 0770 /run/reliquary-grader-lora
+docker run -d --name lora-grader --restart unless-stopped --init --privileged --cgroupns host \
+  --network none -v /run/reliquary-grader-lora:/run/reliquary-grader-lora --entrypoint python \
+  <order-control image> -m reliquary.environment.grader.server --use-runsc \
+  --socket /run/reliquary-grader-lora/reliquary-grader.sock --pool-size 16 --metrics-port 0
+```
+
+and add `-v /run/reliquary-grader-lora:/tmp` to the `docker run` below. The loops' other temporary files then
+live in that host directory too.
+
+## Run
+
+Build the env file from the running order-control container, as the swap scripts do, then start the supervisor:
+
+```bash
+CONTROL=<the running batch-order-control-* container>
+IMAGE=<order-control image, by the digest checked before the switch>
+sudo python3 - "$CONTROL" <<'PY'
+import json, os, subprocess, sys
+c = json.loads(subprocess.check_output(["docker", "inspect", sys.argv[1]]))[0]
+fd = os.open("/root/lora-loops.env", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write("".join(e + "\n" for e in c["Config"]["Env"] if not e.startswith("RELIQUARY_LORA_LOOP_KEY_SECRET=")))
+PY
+read -rs RELIQUARY_LORA_LOOP_KEY_SECRET   # the markets' value
+export RELIQUARY_LORA_LOOP_KEY_SECRET
+sudo -E docker run -d --name lora-loops --network host --restart unless-stopped \
+  --ulimit nofile=65536:65536 --env-file /root/lora-loops.env -e RELIQUARY_LORA_LOOP_KEY_SECRET \
+  -v /var/lib/reliquary/lora-loops:/var/lib/reliquary/lora-loops \
+  --entrypoint reliquary "$IMAGE" rl lora-loops --state-dir /var/lib/reliquary/lora-loops
+sudo shred -u /root/lora-loops.env
+```
+
+Add `-v /run/reliquary-grader-lora:/tmp` when the grader sidecar runs. One supervisor per state directory: a
+second one exits on `supervisor.lock`.
+
+Check it: `rl/lora-loops/status.json` in the public bucket is rewritten every 15 s
+(`{"available": true, "grader_socket": ..., "running": n, "limit": 4, "written_at": ...}`); the admin treats a
+status older than 120 s as no runner.
+
+Swapping the image: stop the container (`docker stop -t 90 lora-loops`; the loops are its children and end with
+it) and start it again on the new image. The loops restart from their last checkpoint; the published restarts,
+failures, outages and replay credit are read back from the bucket.
+
+## Operate
+
+- **Logs.** The supervisor: `docker logs lora-loops`. Each loop's output: `/var/lib/reliquary/lora-loops/<task>.log`
+  (appended across restarts). The cookbook's own log, `metrics.jsonl`, `checkpoints.jsonl` and `spec.json`
+  (mode 0600: it carries the admin secret; the loop key is never on disk, only in the loop's `TINKER_API_KEY`):
+  `/var/lib/reliquary/lora-loops/<task>/`.
+- **Status of one order.** `rl/<task>/loop.json`: `state` (`starting`, `running`, `waiting_gateway`, `stopping`,
+  `done`, `gave_up`), `step`, `restarts`, `failures`, `outages` (an open one is published up to now),
+  `replayed_tokens`, `reason`.
+- **Stop one loop cleanly.** Request the order's stop; the loop reads it between steps, saves `final` and exits 0:
+
+  ```bash
+  docker exec lora-loops python -c 'import os; from reliquary.eval.operator import AdminClient; \
+  print(AdminClient(os.environ.get("RELIQUARY_ADMIN_URL", "http://127.0.0.1:8790"), \
+  os.environ["RELIQUARY_ADMIN_SECRET"].encode()).json("POST", "/admin/v1/training/<task>/loop-stop"))'
+  ```
+
+  A retired order leaves `GET /training/lora`: its loop gets SIGTERM, then SIGKILL after 60 s.
+- **A loop that gave up** stays `gave_up` while its order is listed, also across supervisor restarts. Read its
+  `<task>.log`; the platform ends the order.

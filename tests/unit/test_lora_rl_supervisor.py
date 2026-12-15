@@ -1,0 +1,389 @@
+"""The managed loop supervisor (``reliquary rl lora-loops``): one loop per order, restarts, give-up, status."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from reliquary.lora_rl import supervisor as sup
+from reliquary.lora_rl.keys import loop_key
+from reliquary.lora_rl.status import RUNNER_STATUS_KEY, LoopStatus, loop_key_path
+
+SECRET = b"s" * 32
+GATEWAY = "https://gw.example"
+
+
+def _row(task_id: str) -> dict:
+    return {"task_id": task_id, "model": "Qwen/Qwen3-8B", "model_revision": "a" * 40, "account": "acct",
+            "deadline_at": 1e9, "max_tokens": 10_000_000, "loop_stop_requested_at": None,
+            "lora": {"gateway_url": GATEWAY, "renderer": "qwen3",
+                     "environments": [{"name": "reliquary_dapo_math_v1", "share_bps": 10000,
+                                       "max_new_tokens": 4096}],
+                     "training": {"group_size": 8, "groups_per_batch": 16, "learning_rate": 1e-5,
+                                  "lora_rank": 32, "max_completion_tokens": 4096, "temperature": 1.0}}}
+
+
+class FakeAdmin:
+    def __init__(self, *task_ids: str) -> None:
+        self.task_ids = list(task_ids)
+
+    def json(self, method: str, path: str, body=None) -> dict:
+        assert (method, path) == ("GET", "/admin/v1/training/lora")
+        return {"orders": [_row(t) for t in self.task_ids]}
+
+
+class FakeProc:
+    def __init__(self) -> None:
+        self.code: int | None = None
+        self.terminated = self.killed = False
+
+    def poll(self):
+        return self.code
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+class FakeSpawn:
+    def __init__(self, clock) -> None:
+        self.clock, self.calls = clock, []
+
+    def __call__(self, spec_path: Path, key: str) -> FakeProc:
+        proc = FakeProc()
+        self.calls.append((self.clock(), Path(spec_path), key, proc))
+        return proc
+
+    @property
+    def last(self) -> FakeProc:
+        return self.calls[-1][3]
+
+
+class Clock:
+    def __init__(self, now: float = 0.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Bucket:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    async def put(self, key, body, content_type, cache_control) -> None:
+        self.objects[key] = body
+
+    async def get(self, key):
+        return self.objects.get(key)
+
+    def json(self, key):
+        return json.loads(self.objects[key])
+
+
+class Rig:
+    def __init__(self, tmp_path: Path, *task_ids: str, gateway: bool = True, secret: bytes | None = SECRET) -> None:
+        self.tmp = tmp_path
+        self.clock = Clock()
+        self.admin = FakeAdmin(*task_ids)
+        self.spawn = FakeSpawn(self.clock)
+        self.bucket = Bucket()
+        self.gateway = gateway
+        self.socket = tmp_path / "grader.sock"
+        self.state = tmp_path / "state"
+        self.batch = 0
+        self.sup = sup.LoraLoopSupervisor(
+            self.admin, self.spawn, state_dir=self.state, secret=secret, admin_url="http://127.0.0.1:8790",
+            admin_secret="a" * 32, put=self.bucket.put, get=self.bucket.get,
+            gateway_ok=lambda url: self.gateway, grader_socket=self.socket, clock=self.clock)
+
+    def tick(self, at: float) -> None:
+        self.clock.now = at
+        self.sup.tick()
+
+    def row(self, task_id: str, sampled: int | None = None) -> None:
+        log = self.state / task_id
+        log.mkdir(parents=True, exist_ok=True)
+        row = {"progress/batch": self.batch, "env/all/reward/total": 0.5}
+        if sampled is not None:
+            row["tokens/cumulative/sampled"] = sampled
+        self.batch += 1
+        with open(log / "metrics.jsonl", "a") as f:
+            f.write(json.dumps(row) + "\n")
+
+    def checkpoint(self, task_id: str, sampled: int) -> None:
+        log = self.state / task_id
+        log.mkdir(parents=True, exist_ok=True)
+        record = {"name": f"{self.batch:06d}", "batch": self.batch, "state_path": "tinker://x/state",
+                  "cumulative_tokens": {"sampled": sampled}}
+        with open(log / "checkpoints.jsonl", "a") as f:
+            f.write(json.dumps(record) + "\n")
+
+    def status(self, task_id: str) -> LoopStatus:
+        return LoopStatus.from_document(self.bucket.json(loop_key_path(task_id)))
+
+
+def test_starts_one_loop_per_listed_order(tmp_path):
+    rig = Rig(tmp_path, "order-tinker-a", "order-tinker-b")
+    rig.tick(0)
+    assert sorted(p.parent.name for _, p, _, _ in rig.spawn.calls) == ["order-tinker-a", "order-tinker-b"]
+    assert {k for _, _, k, _ in rig.spawn.calls} == {loop_key(SECRET, "order-tinker-a"),
+                                                     loop_key(SECRET, "order-tinker-b")}
+    rig.tick(15)
+    assert len(rig.spawn.calls) == 2
+    assert rig.status("order-tinker-a").state == "starting"
+
+
+def test_pod_loss_then_resume_not_counted(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.row(task)
+    rig.tick(30)
+    assert rig.status(task).state == "running"
+    rig.row(task)
+    rig.gateway = False
+    rig.spawn.last.code = 1
+    for t in range(100, 400, 30):
+        rig.tick(t)
+        assert len(rig.spawn.calls) == 1
+    assert rig.status(task).state == "waiting_gateway"
+    rig.gateway = True
+    rig.tick(400)
+    assert len(rig.spawn.calls) == 2 and rig.spawn.calls[1][0] >= 400
+    rig.tick(430)
+    rig.row(task)
+    rig.tick(470)
+    status = rig.status(task)
+    assert status.failures == []
+    assert status.restarts == [100.0]
+    assert status.outages == [(100.0, 470.0)]
+    assert status.state == "running"
+    assert len(rig.spawn.calls) == 2
+
+
+def test_waiting_gateway_never_gives_up(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task, gateway=False)
+    for t in range(0, 3001, 30):
+        rig.tick(t)
+    status = rig.status(task)
+    assert status.state == "waiting_gateway"
+    assert rig.spawn.calls == []
+    assert status.failures == []
+
+
+def _fail_attempts(rig: Rig, task: str, starts: list[float]) -> None:
+    for start in starts:
+        rig.tick(start)
+        if rig.spawn.calls and rig.spawn.last.code is None:
+            rig.spawn.last.code = 1
+            rig.tick(start + 30)
+
+
+def test_gives_up_after_three_failed_restarts(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    _fail_attempts(rig, task, [0, 600, 1200])
+    status = rig.status(task)
+    assert len(rig.spawn.calls) == 3
+    assert status.state == "gave_up" and status.reason == "restarts"
+    rig.tick(5000)
+    assert len(rig.spawn.calls) == 3
+
+    other = Rig(tmp_path / "other", task)
+    _fail_attempts(other, task, [0, 600, 3700])
+    assert len(other.spawn.calls) == 3
+    assert other.status(task).state != "gave_up"
+    assert len(other.status(task).failures) == 3
+
+
+def test_crash_after_progress_not_counted(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.row(task)
+    rig.spawn.last.code = 1
+    rig.tick(30)
+    status = rig.status(task)
+    assert status.failures == [] and status.restarts == [30.0]
+    assert len(rig.spawn.calls) == 1
+    rig.tick(45)
+    assert len(rig.spawn.calls) == 1
+    rig.tick(60)
+    assert len(rig.spawn.calls) == 2
+
+
+def test_replayed_tokens_from_records(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.checkpoint(task, 100_000)
+    rig.row(task, sampled=120_000)
+    rig.spawn.last.code = 1
+    rig.tick(30)
+    assert rig.status(task).replayed_tokens == 20_000
+
+
+def test_replay_not_counted_twice_for_the_same_rows(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.checkpoint(task, 100_000)
+    rig.row(task, sampled=120_000)
+    rig.spawn.last.code = 1
+    rig.tick(30)
+    rig.tick(60)
+    rig.spawn.last.code = 1                  # the resumed attempt dies before a row of its own
+    rig.tick(90)
+    assert rig.status(task).replayed_tokens == 20_000
+
+
+def test_done_on_exit_zero(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.spawn.last.code = 0
+    rig.tick(30)
+    assert rig.status(task).state == "done"
+    rig.tick(1000)
+    assert len(rig.spawn.calls) == 1
+
+
+def test_final_save_failed_is_done_with_reason(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.spawn.last.code = 3
+    rig.tick(30)
+    status = rig.status(task)
+    assert (status.state, status.reason) == ("done", "final_save_failed")
+    rig.tick(1000)
+    assert len(rig.spawn.calls) == 1
+
+
+def test_runner_status_reflects_socket(tmp_path):
+    rig = Rig(tmp_path, "order-tinker-a")
+    rig.socket.write_text("")
+    rig.tick(0)
+    runner = rig.bucket.json(RUNNER_STATUS_KEY)
+    assert runner["grader_socket"] is True
+    assert runner["running"] == 1 and runner["limit"] == 4
+    assert runner["available"] is True and runner["written_at"] == 0
+    rig.socket.unlink()
+    rig.tick(15)
+    assert rig.bucket.json(RUNNER_STATUS_KEY)["grader_socket"] is False
+
+
+def test_no_secret_runs_nothing_and_says_so(tmp_path):
+    rig = Rig(tmp_path, "order-tinker-a", secret=None)
+    rig.tick(0)
+    runner = rig.bucket.json(RUNNER_STATUS_KEY)
+    assert runner["available"] is False and runner["reason"] == "loop_key_secret_unset"
+    assert rig.spawn.calls == []
+
+
+def test_key_not_written_to_disk(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.row(task)
+    rig.tick(15)
+    key = loop_key(SECRET, task).encode()
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert files and not any(key in p.read_bytes() for p in files)
+    spec = rig.state / task / "spec.json"
+    assert stat.S_IMODE(os.stat(spec).st_mode) == 0o600
+
+
+def test_unlisted_order_is_terminated_then_killed(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    proc = rig.spawn.last
+    rig.admin.task_ids = []
+    rig.tick(15)
+    assert proc.terminated and not proc.killed
+    assert rig.status(task).state == "stopping"
+    rig.tick(74)
+    assert not proc.killed
+    rig.tick(75)
+    assert proc.killed
+    proc.code = -9
+    rig.tick(90)
+    rig.tick(105)
+    assert len(rig.spawn.calls) == 1
+
+
+def test_admin_unreachable_keeps_loops(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+
+    def down(method, path, body=None):
+        raise OSError("admin down")
+
+    rig.admin.json = down
+    rig.tick(15)
+    assert not rig.spawn.last.terminated
+
+
+def test_restart_of_the_supervisor_keeps_the_record(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.checkpoint(task, 100)
+    rig.row(task, sampled=150)
+    rig.spawn.last.code = 1
+    rig.tick(30)
+    again = sup.LoraLoopSupervisor(
+        rig.admin, rig.spawn, state_dir=rig.state, secret=SECRET, admin_url="http://127.0.0.1:8790",
+        admin_secret="a" * 32, put=rig.bucket.put, get=rig.bucket.get, gateway_ok=lambda url: True,
+        grader_socket=rig.socket, clock=rig.clock)
+    rig.clock.now = 100
+    again.tick()
+    status = rig.status(task)
+    assert status.restarts == [30.0] and status.replayed_tokens == 50
+    assert status.outages == [(30.0, 100.0)]                  # still open: published up to now
+    rig.row(task)
+    rig.clock.now = 130
+    again.tick()
+    assert rig.status(task).outages == [(30.0, 130.0)] and rig.status(task).state == "running"
+
+
+def test_subprocess_spawn_passes_the_key_in_env_only(tmp_path, monkeypatch):
+    seen = {}
+
+    class Popen:
+        def __init__(self, argv, env, **kwargs):
+            seen["argv"], seen["env"] = argv, env
+
+    monkeypatch.setattr(sup.subprocess, "Popen", Popen)
+    spawn = sup.subprocess_spawn(tmp_path, {"PATH": "/bin", "RELIQUARY_LORA_LOOP_KEY_SECRET": "x" * 32,
+                                            "RELIQUARY_ADMIN_SECRET": "y" * 32})
+    spec = tmp_path / "order-tinker-a" / "spec.json"
+    spec.parent.mkdir()
+    spawn(spec, "tml-key")
+    assert seen["argv"][1:] == ["-m", "reliquary.lora_rl.loop", "--spec", str(spec)]
+    assert seen["env"]["TINKER_API_KEY"] == "tml-key"
+    assert "RELIQUARY_LORA_LOOP_KEY_SECRET" not in seen["env"] and "RELIQUARY_ADMIN_SECRET" not in seen["env"]
+    assert (tmp_path / "order-tinker-a.log").exists()
+
+
+@pytest.mark.parametrize("code, ok", [(200, True), (503, False), (None, False)])
+def test_http_gateway_ok(monkeypatch, code, ok):
+    import httpx
+
+    def get(url, timeout):
+        assert url == "https://gw.example/api/v1/healthz"
+        if code is None:
+            raise httpx.ConnectError("down")
+        return httpx.Response(code)
+
+    monkeypatch.setattr(sup.httpx, "get", get)
+    assert sup.http_gateway_ok("https://gw.example/") is ok

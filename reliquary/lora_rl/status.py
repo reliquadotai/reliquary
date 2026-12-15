@@ -1,6 +1,5 @@
 """The managed loop's status documents in the public bucket: one per order (``rl/<task>/loop.json``) and the loop
-runner's own (``rl/lora-loops/status.json``). Only the types and their readers live here; the loop supervisor
-writes them."""
+runner's own (``rl/lora-loops/status.json``). The loop supervisor (``lora_rl.supervisor``) writes them."""
 from __future__ import annotations
 
 import json
@@ -9,11 +8,14 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 LOOP_SCHEMA = "reliquary/lora-loop/v1"
-# ``{"grader_socket": bool, "running": int, "limit": int, "written_at": float}``.
+# ``{"grader_socket": bool, "running": int, "limit": int, "available": bool, "reason": str | None,
+# "written_at": float}``. ``available`` false: the runner cannot start loops (``reason``), managed orders are refused.
 RUNNER_STATUS_KEY = "rl/lora-loops/status.json"
 
 LoopState = Literal["starting", "running", "waiting_gateway", "stopping", "done", "gave_up"]
 Get = Callable[[str], Awaitable[bytes | None]]
+Put = Callable[[str, bytes, str, str], Awaitable[None]]
+_HEAD_CACHE = "no-cache"
 
 
 def loop_key_path(task_id: str) -> str:
@@ -68,14 +70,31 @@ async def read_loop_status(get: Get, task_id: str) -> LoopStatus | None:
     return None if document is None else LoopStatus.from_document(document)
 
 
-def public_bucket_get() -> Get:
-    """The public bucket's reader (``rl_observations.bucket_io``)."""
+async def write_loop_status(put: Put, status: LoopStatus) -> None:
+    await put(loop_key_path(status.task_id), json.dumps(status.to_document(), sort_keys=True).encode(),
+              "application/json", _HEAD_CACHE)
+
+
+async def write_runner_status(put: Put, *, grader_socket: bool, running: int, limit: int, written_at: float,
+                              reason: str | None = None) -> None:
+    """``reason`` set: the runner cannot run managed orders (``available`` false)."""
+    document = {"grader_socket": bool(grader_socket), "running": int(running), "limit": int(limit),
+                "available": reason is None, "reason": reason, "written_at": float(written_at)}
+    await put(RUNNER_STATUS_KEY, json.dumps(document, sort_keys=True).encode(), "application/json", _HEAD_CACHE)
+
+
+def public_bucket_io() -> tuple[Put, Get]:
+    """The public bucket's writer and reader (``rl_observations.bucket_io``)."""
     from reliquary.infrastructure.storage import public_checkpoint_bucket, public_checkpoint_client
     from reliquary.validator.rl_observations import bucket_io
 
-    _put, get = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
-    return get
+    return bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
 
 
-__all__ = ["LOOP_SCHEMA", "RUNNER_STATUS_KEY", "LoopStatus", "loop_key_path", "public_bucket_get",
-           "read_loop_status", "read_runner_status"]
+def public_bucket_get() -> Get:
+    """The public bucket's reader."""
+    return public_bucket_io()[1]
+
+
+__all__ = ["LOOP_SCHEMA", "RUNNER_STATUS_KEY", "LoopStatus", "loop_key_path", "public_bucket_get", "public_bucket_io",
+           "read_loop_status", "read_runner_status", "write_loop_status", "write_runner_status"]
