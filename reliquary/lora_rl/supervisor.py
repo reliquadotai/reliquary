@@ -7,8 +7,11 @@ exits, and writes each order's ``LoopStatus`` and the runner's status to the pub
 Exit 0 is done, exit 3 done with ``final_save_failed``; any other exit is restarted after a doubling delay (30 s to
 600 s), once the order's gateway answers. While it does not, the loop waits (``waiting_gateway``) and nothing is
 counted against it. Only a failed restart counts toward the give-up (3 within an hour): an attempt that ends in error
-with the gateway up and without a new metrics row. A pod loss followed by a resume never does. An exit opens an
-outage, closed by the next attempt's first metrics row; the sampled tokens past the last checkpoint are replayed.
+with the gateway up without having moved the run on (a row past the highest batch logged before it, or a new
+checkpoint record; a resume re-logs the batches after its checkpoint). A pod loss followed by a resume never does. An
+exit opens an outage, closed by the next attempt's first metrics row; the sampled tokens past the last checkpoint are
+replayed. A restart of the supervisor kills its loops: a loop it finds published ``running`` is credited the same way,
+its outage open from that status's last write.
 An order no longer listed gets SIGTERM, then SIGKILL after 60 s."""
 from __future__ import annotations
 
@@ -50,7 +53,10 @@ class _Loop:
     status: LoopStatus
     proc: Any = None
     attempt_rows: int = 0               # metrics rows when the attempt started
-    progressed: bool = False            # the attempt wrote a row of its own
+    attempt_batch: int = -1             # the highest batch logged when the attempt started
+    attempt_checkpoints: int = 0        # resumable checkpoint records when the attempt started
+    resumed: bool = False               # the attempt wrote a row of its own (it may re-do logged batches)
+    progressed: bool = False            # ... past the highest batch logged before it, or a new checkpoint
     restart_at: float = 0.0
     backoff: float = BACKOFF_START_S
     outage_start: float | None = None
@@ -160,6 +166,11 @@ class LoraLoopSupervisor:
         status.outages, status.replayed_tokens = list(previous.outages), previous.replayed_tokens
         if previous.state in TERMINAL:
             status.state, status.reason = previous.state, previous.reason
+        elif previous.state == "running":
+            # its loop died with the previous supervisor: an exit at its last write
+            status.restarts.append(previous.written_at)
+            status.replayed_tokens += _replayed(spec.log_path)
+            loop.outage_start = previous.written_at
         elif (previous.state in ("starting", "waiting_gateway") and status.outages
               and status.outages[-1][1] == previous.written_at):
             loop.outage_start = status.outages.pop()[0]       # published open, up to its last write
@@ -193,7 +204,10 @@ class LoraLoopSupervisor:
                 loop.restart_at = now + loop.backoff
                 continue
             logger.info("lora loops: started the loop of %s", task_id)
-            loop.attempt_rows, loop.progressed = len(_metric_rows(loop.spec.log_path)), False
+            rows = _metric_rows(loop.spec.log_path)
+            loop.attempt_rows, loop.attempt_batch = len(rows), _max_batch(rows)
+            loop.attempt_checkpoints = len(_checkpoint_records(loop.spec.log_path))
+            loop.resumed = loop.progressed = False
             loop.status.state = "starting"
 
     async def _observe(self, now: float) -> None:
@@ -205,13 +219,17 @@ class LoraLoopSupervisor:
             checkpoints = len(_checkpoint_records(loop.spec.log_path))
             if checkpoints > loop.checkpoints:
                 loop.checkpoints, loop.status.last_checkpoint_at = checkpoints, now
-            if loop.proc is not None and not loop.progressed and len(rows) > loop.attempt_rows:
-                loop.progressed, loop.backoff = True, BACKOFF_START_S
+            if loop.proc is not None and not loop.resumed and len(rows) > loop.attempt_rows:
+                loop.resumed = True
                 if loop.kill_at is None:
                     loop.status.state = "running"
                 if loop.outage_start is not None:
                     loop.status.outages.append((loop.outage_start, now))
                     loop.outage_start = None
+            if (loop.proc is not None and not loop.progressed
+                    and (_max_batch(rows[loop.attempt_rows:]) > loop.attempt_batch
+                         or checkpoints > loop.attempt_checkpoints)):
+                loop.progressed, loop.backoff = True, BACKOFF_START_S
             try:
                 await MetricsPublisher(task_id, self._put, self._get, clock=self._clock).publish(
                     Path(loop.spec.log_path) / "metrics.jsonl", loop.tags)
@@ -238,7 +256,7 @@ class LoraLoopSupervisor:
             status.restarts.append(now)
             if loop.outage_start is None:
                 loop.outage_start = now
-            if loop.progressed:                      # rows already credited are not replayed twice
+            if loop.resumed:                         # rows already credited are not replayed twice
                 status.replayed_tokens += _replayed(loop.spec.log_path)
             failed = not loop.progressed and gateway_ok(loop.spec.base_url)
             if failed:
@@ -299,6 +317,10 @@ def _jsonl(path: Path) -> list[dict]:
 
 def _metric_rows(log_path: str) -> list[dict]:
     return [r for r in _jsonl(Path(log_path) / "metrics.jsonl") if "progress/batch" in r]
+
+
+def _max_batch(rows: list[dict]) -> int:
+    return max((int(r["progress/batch"]) for r in rows), default=-1)
 
 
 def _checkpoint_records(log_path: str) -> list[dict]:

@@ -106,13 +106,14 @@ class Rig:
         self.clock.now = at
         self.sup.tick()
 
-    def row(self, task_id: str, sampled: int | None = None) -> None:
+    def row(self, task_id: str, sampled: int | None = None, batch: int | None = None) -> None:
         log = self.state / task_id
         log.mkdir(parents=True, exist_ok=True)
-        row = {"progress/batch": self.batch, "env/all/reward/total": 0.5}
+        row = {"progress/batch": self.batch if batch is None else batch, "env/all/reward/total": 0.5}
         if sampled is not None:
             row["tokens/cumulative/sampled"] = sampled
-        self.batch += 1
+        if batch is None:
+            self.batch += 1
         with open(log / "metrics.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
 
@@ -387,3 +388,67 @@ def test_http_gateway_ok(monkeypatch, code, ok):
 
     monkeypatch.setattr(sup.httpx, "get", get)
     assert sup.http_gateway_ok("https://gw.example/") is ok
+
+
+def test_resume_that_only_redoes_logged_batches_is_a_failed_restart(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    for _ in range(3):
+        rig.row(task, sampled=1000)
+    rig.checkpoint(task, 800)               # at batch 3
+    rig.row(task, sampled=1300)             # batch 3
+    rig.spawn.last.code = 1
+    rig.tick(30)
+    assert rig.status(task).failures == []  # the first attempt moved the run on
+    for start in (60, 150, 300):
+        rig.tick(start)
+        rig.row(task, sampled=1300, batch=3)          # the resume re-does batch 3, then dies again
+        rig.spawn.last.code = 1
+        rig.tick(start + 30)
+    status = rig.status(task)
+    assert status.failures == [90.0, 180.0, 330.0]
+    assert (status.state, status.reason) == ("gave_up", "restarts")
+    rig.tick(2000)
+    assert len(rig.spawn.calls) == 4
+
+
+def test_resume_with_a_new_checkpoint_is_progress(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.row(task)
+    rig.row(task)
+    rig.spawn.last.code = 1
+    rig.tick(30)
+    rig.tick(60)
+    rig.row(task, batch=1)                  # re-done ...
+    rig.checkpoint(task, 10)                # ... and saved
+    rig.spawn.last.code = 1
+    rig.tick(90)
+    assert rig.status(task).failures == []
+
+
+def test_supervisor_restart_credits_the_running_loop_it_killed(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.checkpoint(task, 100)
+    rig.row(task, sampled=150)
+    rig.tick(30)
+    assert rig.status(task).state == "running"
+    again = sup.LoraLoopSupervisor(
+        rig.admin, rig.spawn, state_dir=rig.state, secret=SECRET, admin_url="http://127.0.0.1:8790",
+        admin_secret="a" * 32, put=rig.bucket.put, get=rig.bucket.get, gateway_ok=lambda url: True,
+        grader_socket=rig.socket, clock=rig.clock)
+    rig.clock.now = 100
+    again.tick()
+    status = rig.status(task)
+    assert len(rig.spawn.calls) == 2
+    assert status.restarts == [30.0] and status.replayed_tokens == 50 and status.failures == []
+    assert status.outages == [(30.0, 100.0)]
+    rig.row(task, sampled=160)
+    rig.clock.now = 130
+    again.tick()
+    status = rig.status(task)
+    assert status.outages == [(30.0, 130.0)] and status.state == "running" and status.replayed_tokens == 50

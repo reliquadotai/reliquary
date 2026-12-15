@@ -17,7 +17,8 @@ A loop that exits 0 is done (its `final` is saved); exit 3 is done with `reason:
 exit is restarted after 30 s, doubling to 600 s, once the order's gateway answers `/api/v1/healthz`; until then
 the order is `waiting_gateway` and nothing counts against it. The restarted loop resumes from the last record of
 its `checkpoints.jsonl`. Only a failed restart counts toward the give-up: an attempt that exits in error, with
-the gateway up, before writing a metrics row of its own. Three within an hour set `gave_up` (`reason: restarts`)
+the gateway up, without moving the run on (a metrics row past the highest batch logged before it, or a new
+checkpoint record; re-doing the batches after the checkpoint is not progress). Three within an hour set `gave_up` (`reason: restarts`)
 and the order is not restarted again. A pod loss followed by a resume is not a failure. Each exit opens an outage,
 closed by the next attempt's first metrics row, and credits the sampled tokens past the resumed checkpoint as
 `replayed_tokens`.
@@ -90,7 +91,8 @@ status older than 120 s as no runner.
 
 Swapping the image: stop the container (`docker stop -t 90 lora-loops`; the loops are its children and end with
 it) and start it again on the new image. The loops restart from their last checkpoint; the published restarts,
-failures, outages and replay credit are read back from the bucket.
+failures, outages and replay credit are read back from the bucket, and each loop that was `running` is credited
+a restart, its replayed tokens and an outage from its status's last write.
 
 ## Operate
 
