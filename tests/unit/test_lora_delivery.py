@@ -446,3 +446,13 @@ def test_byol_delivery_unchanged(setup):
     manifest = store.load_manifest(TASK)
     assert "auto/final" in _slots(manifest)
     assert manifest["latest"] == {"model_id": "m1", "kind": "auto", "name": "final"}
+
+
+def test_managed_with_only_auto_saves_delivers_the_newest(setup):
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "auto", "5", 100.0, {"adapter.safetensors": b"old"})
+    _save(bucket, oc, "m1", "auto", "9", 300.0, {"adapter.safetensors": b"new"})
+    assert _deliver_entry(_managed_entry(), store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    assert _slots(manifest) == {"auto/9"}
+    assert manifest["latest"] == {"model_id": "m1", "kind": "auto", "name": "9"}

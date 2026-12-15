@@ -112,7 +112,9 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
     saved = _saved(task_id, checkpoints.index(), now=checkpoints.clock())
     managed = is_managed_order(entry)
     if managed:
-        saved = [e for e in saved if e["kind"] != "auto"]    # the gateway's own saves are not the loop's
+        # The gateway's own saves are not the loop's; with no named save, the newest of them is all there is.
+        named = [e for e in saved if e["kind"] != "auto"]
+        saved = named or sorted(saved, key=lambda e: (-float(e["created_at"]), e["model_id"], e["name"]))[:1]
     if not saved:
         _mark_none(store, task_id, now=checkpoints.clock(), expires_at=float(retired_time(entry)) + RETENTION_S)
         return "no_steps"
