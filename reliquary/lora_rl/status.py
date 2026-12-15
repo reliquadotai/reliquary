@@ -9,7 +9,9 @@ from typing import Any, Literal
 
 LOOP_SCHEMA = "reliquary/lora-loop/v1"
 # ``{"grader_socket": bool, "running": int, "limit": int, "available": bool, "reason": str | None,
-# "written_at": float}``. ``available`` false: the runner cannot start loops (``reason``), managed orders are refused.
+# "key_fingerprint": str | None, "written_at": float}``. ``available`` false: the runner cannot start loops
+# (``reason``), managed orders are refused. ``key_fingerprint``: its loop key secret's (``keys.secret_fingerprint``),
+# which each managed order's market checks against its own.
 RUNNER_STATUS_KEY = "rl/lora-loops/status.json"
 
 LoopState = Literal["starting", "running", "waiting_gateway", "stopping", "done", "gave_up"]
@@ -76,10 +78,11 @@ async def write_loop_status(put: Put, status: LoopStatus) -> None:
 
 
 async def write_runner_status(put: Put, *, grader_socket: bool, running: int, limit: int, written_at: float,
-                              reason: str | None = None) -> None:
+                              reason: str | None = None, key_fingerprint: str | None = None) -> None:
     """``reason`` set: the runner cannot run managed orders (``available`` false)."""
     document = {"grader_socket": bool(grader_socket), "running": int(running), "limit": int(limit),
-                "available": reason is None, "reason": reason, "written_at": float(written_at)}
+                "available": reason is None, "reason": reason, "key_fingerprint": key_fingerprint,
+                "written_at": float(written_at)}
     await put(RUNNER_STATUS_KEY, json.dumps(document, sort_keys=True).encode(), "application/json", _HEAD_CACHE)
 
 

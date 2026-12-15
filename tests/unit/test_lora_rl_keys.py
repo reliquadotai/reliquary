@@ -42,3 +42,62 @@ def test_config_lists_loop_digest_for_managed_only():
 def test_managed_config_without_a_secret_lists_no_key():
     # fails closed: the pod refuses to start on an empty key list
     assert _pay({"mode": "lora", "lora": {}}, secret=None).config()["api_key_sha256s"] == []
+
+
+def test_fingerprint_tells_secrets_apart_without_revealing_them():
+    from reliquary.lora_rl.keys import runner_mismatch, secret_fingerprint
+
+    fp = secret_fingerprint(SECRET)
+    assert len(fp) == 16 and fp == secret_fingerprint(SECRET) and fp != secret_fingerprint(b"t" * 32)
+    assert SECRET.decode() not in fp
+    assert runner_mismatch({"key_fingerprint": fp}, SECRET) is None
+    assert "fingerprint" in runner_mismatch({"key_fingerprint": secret_fingerprint(b"t" * 32)}, SECRET)
+    assert runner_mismatch({"key_fingerprint": None}, SECRET) is None      # an older runner: nothing to compare
+    assert runner_mismatch(None, SECRET) is None
+    assert runner_mismatch({"key_fingerprint": fp}, None) is not None
+
+
+def test_keys_main_prints_the_fingerprint(capsys):
+    from reliquary.lora_rl.keys import main, secret_fingerprint
+
+    assert main({"RELIQUARY_LORA_LOOP_KEY_SECRET": SECRET.decode()}) == 0
+    assert capsys.readouterr().out.strip() == secret_fingerprint(SECRET)
+    assert main({}) == 1
+
+
+def test_a_managed_market_without_a_secret_stops_at_start():
+    from reliquary.tinker_market.__main__ import managed_loop_secret
+
+    managed = _pay({"mode": "lora", "lora": {"environments": []}}).task
+    with pytest.raises(SystemExit, match="RELIQUARY_LORA_LOOP_KEY_SECRET"):
+        managed_loop_secret(managed, {})
+    assert managed_loop_secret(managed, {"RELIQUARY_LORA_LOOP_KEY_SECRET": SECRET.decode()}) == SECRET
+    byol = _pay({"mode": "lora"}).task
+    assert managed_loop_secret(byol, {}) is None
+    assert managed_loop_secret(_pay(None).task, {}) is None
+
+
+def test_a_managed_market_logs_a_secret_mismatch_with_the_loop_runner(monkeypatch):
+    import asyncio
+    import json
+
+    from reliquary.lora_rl.keys import secret_fingerprint
+    from reliquary.lora_rl.status import RUNNER_STATUS_KEY
+    from reliquary.tinker_market import __main__ as market
+    from reliquary.tinker_market.__main__ import check_loop_runner
+
+    errors = []
+    monkeypatch.setattr(market.logger, "error", lambda msg, *a: errors.append(msg % a))
+
+    def getter(fp):
+        async def get(key):
+            assert key == RUNNER_STATUS_KEY
+            return json.dumps({"available": True, "key_fingerprint": fp}).encode()
+        return get
+
+    managed = _pay({"mode": "lora", "lora": {"environments": []}}).task
+    assert asyncio.run(check_loop_runner(managed, SECRET, getter(secret_fingerprint(SECRET)))) is None
+    assert asyncio.run(check_loop_runner(managed, SECRET, getter(secret_fingerprint(b"t" * 32))))
+    assert len(errors) == 1 and "RELIQUARY_LORA_LOOP_KEY_SECRET differs" in errors[0]
+    assert asyncio.run(check_loop_runner(_pay({"mode": "lora"}).task, SECRET,
+                                         getter(secret_fingerprint(b"t" * 32)))) is None

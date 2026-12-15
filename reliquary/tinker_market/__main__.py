@@ -26,6 +26,45 @@ SETTLE_EVERY_S = 60.0
 logger = logging.getLogger("reliquary.tinker_market")
 
 
+def is_managed_task(task) -> bool:
+    """A managed LoRA RL order's task: its loop runs on ``lora-loops`` with the loop key."""
+    from collections.abc import Mapping
+
+    order = task.params.get("training_order") or {}
+    return isinstance(order, Mapping) and isinstance(order.get("lora"), Mapping)
+
+
+def managed_loop_secret(task, env) -> bytes | None:
+    """The loop key secret for this task's market. A managed task without it stops here: its pod would get an
+    empty key list and refuse to start, so every replacement would be rented for nothing."""
+    from reliquary.lora_rl.keys import SECRET_ENV, loop_secret
+
+    secret = loop_secret(env)                   # ValueError when too short
+    if secret is None and is_managed_task(task):
+        raise SystemExit(f"task {task.task_id} is a managed LoRA RL order but {SECRET_ENV} is unset")
+    return secret
+
+
+async def check_loop_runner(task, secret: bytes | None, get) -> str | None:
+    """A managed task's secret against the one ``lora-loops`` publishes (its fingerprint): the mismatch, logged,
+    or None. A mismatch makes the gateway refuse the loop key, and the loop gives up within minutes."""
+    from reliquary.lora_rl.keys import runner_mismatch
+    from reliquary.lora_rl.status import read_runner_status
+
+    if not is_managed_task(task):
+        return None
+    try:
+        status = await read_runner_status(get)
+    except Exception as exc:  # noqa: BLE001 - a check, not a start condition
+        logger.warning("tinker market: the loop runner's status is unreadable (%r)", exc)
+        return None
+    problem = runner_mismatch(status, secret)
+    if problem is not None:
+        logger.error("tinker market: %s: RELIQUARY_LORA_LOOP_KEY_SECRET differs between this market and "
+                     "lora-loops; the loop of %s will be refused", problem, task.task_id)
+    return problem
+
+
 class Pay:
     """The corpus pay path of one task (``task.TinkerTask``): its job's record store, miners document and
     settler, kept in line with the registry entry by ``update``."""
@@ -388,17 +427,17 @@ def serve(args) -> None:
         task = tinker_task(entries[args.task_id])
         Path(args.state_dir).mkdir(parents=True, exist_ok=True)
         ledger = TinkerLedger(Path(args.state_dir) / "tinker-market.sqlite3")
-        from reliquary.lora_rl.keys import loop_secret
-
+        secret = managed_loop_secret(task, os.environ)
         pay = Pay(task, records=BucketRecordStore(), oldest_pending=ledger.oldest_unwritten,
-                  loop_secret=loop_secret(os.environ),
+                  loop_secret=secret,
                   archives=R2PeriodArchives(guard=R2Archives(served=lambda: (task.task_id,), served_only=True)))
         from reliquary.validator.rl_async_service import executor_trainer_auth
 
         from reliquary.infrastructure.storage import public_checkpoint_bucket, public_checkpoint_client
         from reliquary.validator.rl_observations import bucket_io
 
-        put, _ = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
+        put, get = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
+        asyncio.run(check_loop_runner(task, secret, get))
         from reliquary.rl_orders import pod_delivery
         from reliquary.tinker_market.checkpoints import OrderCheckpoints
 

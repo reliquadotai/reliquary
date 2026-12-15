@@ -23,19 +23,47 @@ and the order is not restarted again. A pod loss followed by a resume is not a f
 closed by the next attempt's first metrics row, and credits the sampled tokens past the resumed checkpoint as
 `replayed_tokens`.
 
+A live loop's gateway is probed too. The SDK retries a lost pod's requests for up to 2 h, so a loop whose gateway
+has not answered for 30 s gets SIGTERM (SIGKILL 60 s later), its outage open from the first failed probe; that
+exit is never counted as a failed restart.
+
+Each loop keeps its last 3 periodic saves and `final`, and deletes the older ones through its gateway (which
+removes the market's copy first). The market evicts any periodic save past the newest 4 of a managed order (what a
+lost pod saved cannot be deleted through its replacement), and the delivery lists only `final` and the newest 3.
+The derivation against the market's per-order caps is in `reliquary/tinker_market/checkpoints.py`.
+
 ## Before the first start
 
-- `RELIQUARY_LORA_LOOP_KEY_SECRET`: at least 32 bytes, **the same value the markets have** (`reliquary rl
-  supervise` and the markets it starts read it to list the loop key's digest in each pod's gateway config). A
-  different value means every loop is refused by its gateway. Unset or shorter, the supervisor starts no loop and
-  publishes `available: false` with its `reason` in the runner status; the admin then answers 503
-  `loop_runner_unavailable` to `/training/lora/check` and to managed creates, so the platform rents no pod.
+- `RELIQUARY_LORA_LOOP_KEY_SECRET`: at least 32 bytes (`python -c 'import secrets; print(secrets.token_hex(32))'`),
+  **the same value the markets have** (`reliquary rl supervise` and the markets it starts read it to list the loop
+  key's digest in each pod's gateway config). A different value means every loop is refused by its gateway and
+  gives up within minutes. Unset or shorter, the supervisor starts no loop and publishes `available: false` with
+  its `reason` in the runner status; the admin then answers 503 `loop_runner_unavailable` to `/training/lora/check`
+  and to managed creates, so the platform rents no pod. A market started for a managed order without the secret
+  exits at start (`... is a managed LoRA RL order but RELIQUARY_LORA_LOOP_KEY_SECRET is unset`).
+- **Check the secret is the same on both sides** before the first managed order, and after any change of either
+  container. Each prints a 16-hex fingerprint of its secret (not the secret):
+
+  ```bash
+  docker exec <the RL supervisor container> python -m reliquary.lora_rl.keys
+  docker exec lora-loops python -m reliquary.lora_rl.keys
+  ```
+
+  The two lines must be identical. At runtime, `lora-loops` publishes its fingerprint as `key_fingerprint` in
+  `rl/lora-loops/status.json`, and each managed order's market compares it with its own at start and logs
+  `RELIQUARY_LORA_LOOP_KEY_SECRET differs between this market and lora-loops` (ERROR) on a mismatch.
 - From the order-control container's env file: `RELIQUARY_ADMIN_SECRET` (the admin's) and the public bucket's
   `R2_PUBLIC_ENDPOINT`, `R2_PUBLIC_ACCESS_KEY_ID`, `R2_PUBLIC_SECRET_ACCESS_KEY` (and `R2_PUBLIC_BUCKET` if not
   `reliquary-public`). Check they are there; add a missing one with `-e`. Without the admin secret the supervisor
   exits at start. `RELIQUARY_ADMIN_URL` defaults to `http://127.0.0.1:8790` (host network).
 - `--limit` (default 4) must equal the admin's `RELIQUARY_LORA_LOOP_LIMIT`: the admin admits that many managed
-  orders, the supervisor runs that many loops.
+  orders, the supervisor runs that many loops. Check both: `docker inspect <admin container> | grep
+  RELIQUARY_LORA_LOOP_LIMIT` and the `limit` in `rl/lora-loops/status.json`.
+- The admin needs the public bucket's credentials too (`R2_PUBLIC_ENDPOINT`, `R2_PUBLIC_ACCESS_KEY_ID`,
+  `R2_PUBLIC_SECRET_ACCESS_KEY`): it reads the runner status and each order's `loop.json` there. Without them every
+  managed quote answers 503 `loop_runner_unavailable` and a managed order's `/spend` answers 503
+  `loop_status_unreadable`, so its bill never finalises. Check: `docker inspect <admin container> | grep
+  R2_PUBLIC_`.
 - `sudo install -d -m 0700 /var/lib/reliquary/lora-loops`: the state survives a container swap, and a restarted
   loop resumes from it.
 
@@ -86,13 +114,14 @@ Add `-v /run/reliquary-grader-lora:/tmp` when the grader sidecar runs. One super
 second one exits on `supervisor.lock`.
 
 Check it: `rl/lora-loops/status.json` in the public bucket is rewritten every 15 s
-(`{"available": true, "grader_socket": ..., "running": n, "limit": 4, "written_at": ...}`); the admin treats a
-status older than 120 s as no runner.
+(`{"available": true, "grader_socket": ..., "running": n, "limit": 4, "key_fingerprint": "...", "written_at": ...}`);
+the admin treats a status older than 120 s as no runner.
 
 Swapping the image: stop the container (`docker stop -t 90 lora-loops`; the loops are its children and end with
 it) and start it again on the new image. The loops restart from their last checkpoint; the published restarts,
 failures, outages and replay credit are read back from the bucket, and each loop that was `running` is credited
-a restart, its replayed tokens and an outage from its status's last write.
+a restart, its replayed tokens and an outage from its status's last write. So the pod time of a `lora-loops` stop
+(a swap, or the service down) is an outage: it is not billed.
 
 ## Operate
 

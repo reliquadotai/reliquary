@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from reliquary.lora_rl import supervisor as sup
-from reliquary.lora_rl.keys import loop_key
+from reliquary.lora_rl.keys import loop_key, secret_fingerprint
 from reliquary.lora_rl.status import RUNNER_STATUS_KEY, LoopStatus, loop_key_path
 
 SECRET = b"s" * 32
@@ -276,6 +276,7 @@ def test_runner_status_reflects_socket(tmp_path):
     assert runner["grader_socket"] is True
     assert runner["running"] == 1 and runner["limit"] == 4
     assert runner["available"] is True and runner["written_at"] == 0
+    assert runner["key_fingerprint"] == secret_fingerprint(SECRET)       # the markets compare theirs to it
     rig.socket.unlink()
     rig.tick(15)
     assert rig.bucket.json(RUNNER_STATUS_KEY)["grader_socket"] is False
@@ -286,6 +287,7 @@ def test_no_secret_runs_nothing_and_says_so(tmp_path):
     rig.tick(0)
     runner = rig.bucket.json(RUNNER_STATUS_KEY)
     assert runner["available"] is False and runner["reason"] == "loop_key_secret_unset"
+    assert runner["key_fingerprint"] is None
     assert rig.spawn.calls == []
 
 
@@ -452,3 +454,88 @@ def test_supervisor_restart_credits_the_running_loop_it_killed(tmp_path):
     again.tick()
     status = rig.status(task)
     assert status.outages == [(30.0, 130.0)] and status.state == "running" and status.replayed_tokens == 50
+
+
+def test_live_loop_killed_when_its_gateway_is_lost(tmp_path):
+    # the SDK retries a lost pod's requests for up to 2 h: the supervisor ends the stuck loop itself
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.row(task)
+    rig.tick(15)
+    proc = rig.spawn.last
+    assert rig.status(task).state == "running"
+    rig.gateway = False
+    rig.tick(100)                                # first failed probe: the loss
+    rig.tick(115)
+    assert not proc.terminated
+    rig.tick(130)                                # 30 s down: killed, the outage open since the loss
+    assert proc.terminated and not proc.killed
+    status = rig.status(task)
+    assert status.state == "waiting_gateway"
+    assert status.outages == [(100.0, 130.0)]
+    proc.code = -15
+    rig.tick(145)
+    status = rig.status(task)
+    assert status.failures == [] and status.restarts == [145.0]
+    for t in range(160, 600, 15):
+        rig.tick(t)
+    assert len(rig.spawn.calls) == 1
+    rig.gateway = True
+    rig.tick(600)
+    assert len(rig.spawn.calls) == 2
+    rig.row(task)
+    rig.tick(615)
+    status = rig.status(task)
+    assert status.outages == [(100.0, 615.0)] and status.failures == [] and status.state == "running"
+
+
+def test_a_short_gateway_blip_leaves_the_loop(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.row(task)
+    rig.tick(15)
+    rig.gateway = False
+    rig.tick(30)
+    rig.tick(45)
+    rig.gateway = True
+    rig.tick(60)
+    rig.gateway = False
+    rig.tick(75)
+    rig.tick(90)                                 # down 15 s since the last loss: not yet
+    assert not rig.spawn.last.terminated
+    assert rig.status(task).outages == [] and rig.status(task).state == "running"
+
+
+def test_a_loop_killed_for_a_lost_gateway_is_not_a_failed_restart(tmp_path):
+    # the gateway is back when the exit is read, and the attempt never progressed: still not counted
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.gateway = False
+    rig.tick(15)
+    rig.tick(45)
+    assert rig.spawn.last.terminated
+    rig.gateway = True
+    rig.spawn.last.code = -15
+    rig.tick(60)
+    status = rig.status(task)
+    assert status.failures == [] and status.restarts == [60.0]
+    assert status.outages == [(15.0, 60.0)]
+
+
+def test_a_lost_loop_that_ignores_sigterm_is_killed(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.gateway = False
+    rig.tick(15)
+    rig.tick(45)
+    proc = rig.spawn.last
+    assert proc.terminated and not proc.killed
+    rig.gateway = True                           # back, but the kill is already under way
+    rig.tick(90)
+    assert not proc.killed
+    rig.tick(45 + sup.KILL_AFTER_S)
+    assert proc.killed

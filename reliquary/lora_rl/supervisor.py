@@ -12,6 +12,9 @@ checkpoint record; a resume re-logs the batches after its checkpoint). A pod los
 exit opens an outage, closed by the next attempt's first metrics row; the sampled tokens past the last checkpoint are
 replayed. A restart of the supervisor kills its loops: a loop it finds published ``running`` is credited the same way,
 its outage open from that status's last write.
+A live loop's gateway is probed too: the SDK retries a lost pod's requests for up to 2 h, so a loop whose gateway does
+not answer for ``GATEWAY_LOST_S`` gets SIGTERM (SIGKILL 60 s later); its outage opens at the first failed probe, and its
+exit is never counted, whatever the gateway answers by then.
 An order no longer listed gets SIGTERM, then SIGKILL after 60 s."""
 from __future__ import annotations
 
@@ -28,7 +31,7 @@ from typing import Any
 
 import httpx
 
-from reliquary.lora_rl.keys import MIN_SECRET_BYTES, SECRET_ENV, loop_key
+from reliquary.lora_rl.keys import MIN_SECRET_BYTES, SECRET_ENV, loop_key, secret_fingerprint
 from reliquary.lora_rl.loop import EXIT_SAVE_FAILED, LoopSpec, write_spec_file
 from reliquary.lora_rl.metrics import MetricsPublisher, metric_env
 from reliquary.lora_rl.status import (
@@ -44,6 +47,8 @@ BACKOFF_MAX_S = 600.0
 LIST_PATH = "/admin/v1/training/lora"
 SAMPLED_KEY = "tokens/cumulative/sampled"
 GATEWAY_TIMEOUT_S = 5.0
+# A live loop's gateway down this long (about two ticks after the first failed probe): the pod is lost.
+GATEWAY_LOST_S = 30.0
 TERMINAL = ("done", "gave_up")
 
 
@@ -62,6 +67,8 @@ class _Loop:
     outage_start: float | None = None
     checkpoints: int = 0
     kill_at: float | None = None        # set: stopping (the order is no longer listed)
+    lost_since: float | None = None     # the live loop's first failed gateway probe
+    lost_kill_at: float | None = None   # set: terminated for a lost gateway, killed at this time
     tags: list[str] = field(default_factory=list)
 
 
@@ -242,8 +249,11 @@ class LoraLoopSupervisor:
                 continue
             code = loop.proc.poll()
             if code is None:
+                self._probe_live(task_id, loop, now, gateway_ok)
                 continue
             loop.proc = None
+            lost = loop.lost_kill_at is not None
+            loop.lost_since = loop.lost_kill_at = None
             status = loop.status
             if code == 0:
                 logger.info("lora loops: the loop of %s is done", task_id)
@@ -258,7 +268,7 @@ class LoraLoopSupervisor:
                 loop.outage_start = now
             if loop.resumed:                         # rows already credited are not replayed twice
                 status.replayed_tokens += _replayed(loop.spec.log_path)
-            failed = not loop.progressed and gateway_ok(loop.spec.base_url)
+            failed = not loop.progressed and not lost and gateway_ok(loop.spec.base_url)
             if failed:
                 status.failures.append(now)
             recent = [t for t in status.failures if now - t < self._give_up_window_s]
@@ -272,6 +282,29 @@ class LoraLoopSupervisor:
             loop.restart_at = now + loop.backoff
             loop.backoff = min(loop.backoff * 2, BACKOFF_MAX_S)
             status.state = "starting"
+
+    def _probe_live(self, task_id: str, loop: _Loop, now: float, gateway_ok: Callable[[str], bool]) -> None:
+        """A live loop whose gateway stays down ``GATEWAY_LOST_S``: terminated, its outage open since the loss."""
+        if loop.lost_kill_at is not None:
+            if now >= loop.lost_kill_at:
+                logger.warning("lora loops: the loop of %s did not stop after its gateway was lost: killing it",
+                               task_id)
+                loop.proc.kill()
+            return
+        if gateway_ok(loop.spec.base_url):
+            loop.lost_since = None
+            return
+        if loop.lost_since is None:
+            loop.lost_since = now
+        if now - loop.lost_since < GATEWAY_LOST_S:
+            return
+        logger.warning("lora loops: the gateway of %s has not answered since %.0f: stopping its loop", task_id,
+                       loop.lost_since)
+        loop.proc.terminate()
+        loop.lost_kill_at = now + KILL_AFTER_S
+        if loop.outage_start is None:
+            loop.outage_start = loop.lost_since
+        loop.status.state = "waiting_gateway"
 
     async def _reap_stopping(self, now: float) -> None:
         for task_id, loop in list(self._loops.items()):
@@ -296,7 +329,8 @@ class LoraLoopSupervisor:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("lora loops: the status of %s was not written (%r)", task_id, exc)
         await write_runner_status(self._put, grader_socket=self._grader_socket.exists(), running=self._alive(),
-                                  limit=self._limit, written_at=now, reason=self._unavailable)
+                                  limit=self._limit, written_at=now, reason=self._unavailable,
+                                  key_fingerprint=None if self._unavailable else secret_fingerprint(self._secret))
 
 
 def _jsonl(path: Path) -> list[dict]:
@@ -367,5 +401,5 @@ def http_gateway_ok(base_url: str) -> bool:
         return False
 
 
-__all__ = ["BACKOFF_MAX_S", "BACKOFF_START_S", "KILL_AFTER_S", "LoraLoopSupervisor", "TICK_S", "http_gateway_ok",
+__all__ = ["BACKOFF_MAX_S", "BACKOFF_START_S", "GATEWAY_LOST_S", "KILL_AFTER_S", "LoraLoopSupervisor", "TICK_S", "http_gateway_ok",
            "subprocess_spawn"]
