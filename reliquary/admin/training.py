@@ -506,6 +506,11 @@ def is_managed_lora(entry) -> bool:
     return entry.status == "active" and isinstance((entry.params.get(TRAINING_PARAM) or {}).get("lora"), Mapping)
 
 
+def is_managed_order(entry) -> bool:
+    """A managed LoRA RL order of any status: the retired one's final bill still counts its loop's outages."""
+    return isinstance((entry.params.get(TRAINING_PARAM) or {}).get("lora"), Mapping)
+
+
 def lora_loop_row(entry) -> dict:
     """``GET /training/lora``: what the loop runner reads of a managed order."""
     from reliquary.tinker_market.task import tinker_task
@@ -518,14 +523,19 @@ def lora_loop_row(entry) -> dict:
             "loop_stop_requested_at": order.get("loop_stop_requested_at")}
 
 
+def tokens_accrued(spend: Mapping[str, Any] | None) -> int:
+    """What the market has accrued at the tinker lease prices, in tokens."""
+    periods = (spend or {}).get("periods") or []
+    return int(sum(float(row[1]) for period in periods for row in (period.get("buckets") or {}).get("tinker", ())))
+
+
 def loop_poll(entry, spend: Mapping[str, Any] | None, *, now: float) -> dict:
     """``GET /training/lora/{task_id}/loop-poll``: what a managed loop reads between steps. ``tokens_used`` is
     what the market has accrued at the tinker lease prices; the loop stops itself on either stop."""
     order = entry.params[TRAINING_PARAM]
-    periods = (spend or {}).get("periods") or []
-    tokens = sum(float(row[1]) for period in periods for row in (period.get("buckets") or {}).get("tinker", ()))
+    tokens = tokens_accrued(spend)
     deadline = order.get("deadline_at")
-    return {"tokens_used": int(tokens),
+    return {"tokens_used": tokens,
             "stop_requested": order.get("loop_stop_requested_at") is not None,
             "market_stopped": bool(entry.status != "active" or (spend or {}).get("stopped")
                                    or (deadline is not None and now >= float(deadline)))}
@@ -593,12 +603,15 @@ def lora_entry(body: CreateLora, *, task_prefix: str, price_params: Mapping[str,
                                   TRAINING_PARAM: order, **rail})
 
 
-def training_spend(entry, summary: Mapping[str, Any], *, retired_time: float | None) -> dict:
+def training_spend(entry, summary: Mapping[str, Any], *, retired_time: float | None, loop=None) -> dict:
     """The spend route's answer: the controller's summary, the order's frozen rate, and ``final``: the task is
     retired and its controller has stopped the order, nothing pending can still pay, every period is settled, and
     the summary was written after the period holding the later of the retire (``retired_time``) and the order's
     stop had closed and settled (``settle_margin_s`` past its end, and the ledger's settle had closed it:
-    ``settled_through``), so no later accrual or fill can appear."""
+    ``settled_through``), so no later accrual or fill can appear.
+
+    A managed order's ``loop`` (its ``LoopStatus``) adds the outages its supervisor recorded to ``dead`` and
+    its replay credit to ``unbilled_tokens``; any other order's summary is untouched and ``unbilled_tokens`` 0."""
     from reliquary.validator import corpus_periods as cp
 
     order = entry.params.get(TRAINING_PARAM) or {}
@@ -613,24 +626,38 @@ def training_spend(entry, summary: Mapping[str, Any], *, retired_time: float | N
                  and all(p.get("settled") is True for p in summary.get("periods", []))
                  and int(settled_through) >= cp.period_of(ended)
                  and float(summary.get("written_at", 0.0)) > closed)
-    return {**summary, "usd_per_alpha": order.get("usd_per_alpha"), "final": final}
+    answer = {**summary, "usd_per_alpha": order.get("usd_per_alpha"), "final": final, "unbilled_tokens": 0}
+    if loop is not None and is_managed_order(entry):
+        answer["dead"] = sorted([*(list(span) for span in summary.get("dead") or ()),
+                                 *([float(start), float(end)] for start, end in loop.outages)])
+        answer["unbilled_tokens"] = int(loop.replayed_tokens)
+    return answer
 
 
-def training_view(entry) -> dict:
-    """What the platform reads of a training task."""
+def training_view(entry, loop=None, tokens_used: int | None = None) -> dict:
+    """What the platform reads of a training task. A managed order adds its ``loop`` block (``loop``: its
+    ``LoopStatus``, None before the supervisor wrote one; ``tokens_used``: ``tokens_accrued``)."""
     params = entry.params
-    return {"task_id": entry.task_id, "status": entry.status, "profile_id": entry.profile_id,
+    view = {"task_id": entry.task_id, "status": entry.status, "profile_id": entry.profile_id,
             "cap": float(params.get("cap", 0.0)), "retired_at": entry.retired_at,
             "environments": {k: v for k, v in (entry.env_split or {}).items() if v > 0},
             "batch_groups": params.get("rl_batch_groups"), "lag_target": params.get("rl_auction_lag_target"),
             "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
+    if is_managed_order(entry):
+        view["loop"] = {"state": "starting" if loop is None else loop.state, "step": 0 if loop is None else loop.step,
+                        "tokens_used": int(tokens_used or 0),
+                        "last_checkpoint_at": None if loop is None else loop.last_checkpoint_at,
+                        "restarts": 0 if loop is None else len(loop.restarts),
+                        "failures": 0 if loop is None else len(loop.failures),
+                        "reason": None if loop is None else loop.reason}
+    return view
 
 
 __all__ = ["CreateLora", "CreateTraining", "LORA_LOOP_LIMIT_ENV", "LoraCheck", "LoraMixRefused", "LoraTraining",
-           "is_managed_lora", "loop_poll", "lora_entry", "lora_loop_limit", "lora_loop_row", "lora_mix_check", "lora_order_digest",
+           "is_managed_lora", "is_managed_order", "loop_poll", "lora_entry", "lora_loop_limit", "lora_loop_row", "lora_mix_check", "lora_order_digest",
            "lora_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
            "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
-           "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
+           "tokens_accrued", "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
            "training_view"]
 
 

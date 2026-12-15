@@ -2045,7 +2045,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     if training_enabled():
         from reliquary.admin.training import (
-            RL_COLLECTOR_RAIL_ENV, TRAINING_PARAM, native_names, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
+            RL_COLLECTOR_RAIL_ENV, TRAINING_PARAM, is_managed_order, native_names, tokens_accrued, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
             training_refusal, training_spend, training_task_id, training_view,
         )
         from reliquary.rl_orders.finalize import TrainingRuntimeStore
@@ -2054,8 +2054,32 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if training_runtime_store is None and runtime_root:
             training_runtime_store = TrainingRuntimeStore(runtime_root)
 
+        async def managed_progress(entry, *, strict: bool):
+            """A managed order's ``LoopStatus`` (None: never written) and tokens accrued. ``strict``: an
+            unreadable status raises 503 (the bill must not skip an outage); else it reads as absent."""
+            from reliquary.lora_rl import status
+            from reliquary.validator import rl_spend
+
+            try:
+                loop = await status.read_loop_status(status.public_bucket_get(), entry.task_id)
+            except Exception as exc:
+                logger.warning("admin: the loop status of %s is unreadable: %r", entry.task_id, exc)
+                if strict:
+                    raise HTTPException(status_code=503, detail="loop_status_unreadable") from exc
+                loop = None
+            tokens = None
+            if not strict:
+                try:
+                    tokens = tokens_accrued(await asyncio.to_thread(rl_spend_reader or rl_spend.read_spend, entry.task_id))
+                except Exception as exc:
+                    logger.warning("admin: the spend of %s is unreadable: %r", entry.task_id, exc)
+            return loop, tokens
+
         async def training_answer(entry):
-            answer = {**training_view(entry), **rail_of(entry), "final_usage": None}
+            loop = tokens = None
+            if is_managed_order(entry):
+                loop, tokens = await managed_progress(entry, strict=False)
+            answer = {**training_view(entry, loop, tokens), **rail_of(entry), "final_usage": None}
             if training_runtime_store is not None:
                 try:
                     answer.update(await asyncio.to_thread(training_runtime_store.view, entry))
@@ -2470,7 +2494,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     retired_time = await asyncio.to_thread(_round_time, int(entry.retired_at))
                 except Exception as exc:
                     raise HTTPException(status_code=503, detail="drand_unavailable") from exc
-            return training_spend(entry, summary, retired_time=retired_time)
+            loop = None
+            if is_managed_order(entry):
+                loop, _ = await managed_progress(entry, strict=True)
+            return training_spend(entry, summary, retired_time=retired_time, loop=loop)
 
         @router.post("/training/{task_id}/loop-stop")
         async def lora_loop_stop(task_id: str) -> dict:

@@ -321,3 +321,119 @@ def test_loop_stop_idempotent(on, monkeypatch):
     assert on("POST", "/admin/v1/training/order-tinker-b1/loop-stop", {}).status_code == 404
     assert on("GET", "/admin/v1/training/lora/order-tinker-b1/loop-poll").status_code == 404
     assert on("POST", "/admin/v1/training/order-tinker-zz/loop-stop", {}).status_code == 404
+
+
+# The admin view and spend of a managed order.
+
+def _loop_status(**over):
+    from reliquary.lora_rl.status import LoopStatus
+
+    fields = dict(task_id="order-tinker-m0", state="running", step=14, last_checkpoint_at=1700.0, restarts=[1.0],
+                  failures=[], outages=[], replayed_tokens=0, reason=None, written_at=1800.0)
+    return LoopStatus(**{**fields, **over})
+
+
+def _byol_entry(on):
+    assert on("POST", "/admin/v1/training/lora",
+              {k: v for k, v in _order("b1").items()
+               if k not in ("environments", "training", "gateway_url")}).status_code == 201
+    return on.registry["entries"]["order-tinker-b1"]
+
+
+def test_view_loop_block(on):
+    _managed(on, 1)
+    entry = on.registry["entries"]["order-tinker-m0"]
+    view = training.training_view(entry, _loop_status(), 3_000_000)
+    assert view["loop"] == {"state": "running", "step": 14, "tokens_used": 3000000, "last_checkpoint_at": 1700.0,
+                            "restarts": 1, "failures": 0, "reason": None}
+
+
+def test_view_loop_block_before_any_status(on):
+    _managed(on, 1)
+    entry = on.registry["entries"]["order-tinker-m0"]
+    assert training.training_view(entry, None, None)["loop"] == {
+        "state": "starting", "step": 0, "tokens_used": 0, "last_checkpoint_at": None, "restarts": 0,
+        "failures": 0, "reason": None}
+
+
+def test_spend_merges_outages(on):
+    _managed(on, 1)
+    entry = on.registry["entries"]["order-tinker-m0"]
+    summary = {"dead": [[10, 20]], "stopped": False}
+    answer = training.training_spend(entry, summary, retired_time=None,
+                                     loop=_loop_status(outages=[(30.0, 90.0)], replayed_tokens=20000))
+    assert answer["dead"] == [[10, 20], [30, 90]] and answer["unbilled_tokens"] == 20000
+    assert summary["dead"] == [[10, 20]]
+
+
+def test_spend_without_loop_status_bills_everything(on):
+    _managed(on, 1)
+    entry = on.registry["entries"]["order-tinker-m0"]
+    answer = training.training_spend(entry, {"dead": [[10, 20]]}, retired_time=None, loop=None)
+    assert answer["dead"] == [[10, 20]] and answer["unbilled_tokens"] == 0
+
+
+def test_byol_spend_unchanged(on):
+    entry = _byol_entry(on)
+    summary = {"dead": [[10, 20]], "stopped": False, "periods": []}
+    before = {**summary, "usd_per_alpha": entry.params["training_order"]["usd_per_alpha"], "final": False}
+    after = training.training_spend(entry, summary, retired_time=None)
+    assert after["dead"] == before["dead"] == [[10, 20]]
+    assert after["unbilled_tokens"] == 0
+    assert set(after) - set(before) == {"unbilled_tokens"}
+    assert {k: v for k, v in after.items() if k != "unbilled_tokens"} == before
+    # a loop status is never read for a bring-your-own-loop order, but if one were passed it changes nothing
+    stray = training.training_spend(entry, summary, retired_time=None,
+                                    loop=_loop_status(outages=[(30.0, 90.0)], replayed_tokens=5))
+    assert stray == after
+
+
+def test_byol_view_has_no_loop(on):
+    entry = _byol_entry(on)
+    assert "loop" not in training.training_view(entry, None, None)
+    assert "loop" not in training.training_view(entry)
+
+
+def test_spend_route_reads_the_loop_status(on, monkeypatch):
+    from reliquary.lora_rl import status
+
+    _managed(on, 1)
+    _spend_is(monkeypatch, {**_spend(1), "task_id": "order-tinker-m0", "dead": [[10, 20]]})
+    loop = _loop_status(outages=[(30.0, 90.0)], replayed_tokens=20000)
+
+    def bucket_get():
+        async def get(key):
+            return json.dumps(loop.to_document()).encode() if key == status.loop_key_path("order-tinker-m0") else None
+        return get
+
+    monkeypatch.setattr(status, "public_bucket_get", bucket_get)
+    answer = on("GET", "/admin/v1/training/order-tinker-m0/spend")
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["dead"] == [[10, 20], [30, 90]] and answer.json()["unbilled_tokens"] == 20000
+    view = on("GET", "/admin/v1/training/order-tinker-m0")
+    assert view.json()["loop"]["restarts"] == 1 and view.json()["loop"]["tokens_used"] == 1
+
+
+def test_spend_route_loop_status_unreadable_is_503(on, monkeypatch):
+    from reliquary.lora_rl import status
+
+    _managed(on, 1)
+    _spend_is(monkeypatch, {**_spend(1), "task_id": "order-tinker-m0", "dead": []})
+
+    def bucket_get():
+        async def get(key):
+            raise OSError("bucket down")
+        return get
+
+    monkeypatch.setattr(status, "public_bucket_get", bucket_get)
+    assert on("GET", "/admin/v1/training/order-tinker-m0/spend").status_code == 503
+
+
+def test_retired_managed_order_still_counts_its_outages(on):
+    from dataclasses import replace
+
+    _managed(on, 1)
+    entry = replace(on.registry["entries"]["order-tinker-m0"], status="retired", retired_at=1)
+    answer = training.training_spend(entry, {"dead": []}, retired_time=None,
+                                     loop=_loop_status(outages=[(30.0, 90.0)], replayed_tokens=7))
+    assert answer["dead"] == [[30, 90]] and answer["unbilled_tokens"] == 7
