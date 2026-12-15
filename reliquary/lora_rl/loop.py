@@ -7,7 +7,8 @@ The supervisor (``reliquary rl lora-loops``) writes ``<state>/<task>/spec.json``
 
 The loop stops at a customer cancel, a market stop, the deadline less the final-save margin, or the token budget
 less one batch; it then saves ``final`` (state and sampler weights). A restarted process resumes from the last
-record of ``<log_path>/checkpoints.jsonl`` (the cookbook's own resume). Exit codes: 0 after the final save, 3 if
+record of ``<log_path>/checkpoints.jsonl`` (the cookbook's own resume). Only the newest periodic saves are kept (the
+older ones are deleted through the gateway: the market caps what one order holds). Exit codes: 0 after the final save, 3 if
 the final save failed, 1 on any other error.
 """
 from __future__ import annotations
@@ -35,11 +36,19 @@ RECIPE_NAME = "reliquary_lora_rl"
 # The dataset's length: the run ends on a stop, not on running out of batches.
 MAX_BATCHES = 1_000_000
 EXIT_SAVE_FAILED = 3
-# Once a stop is due, how long the loop waits for the step in flight to end before cancelling it, and how long the
-# final save may take: together within FINAL_SAVE_MARGIN_S.
-STEP_GRACE_S = 600.0
+# Once a stop is due, how long the loop waits for the step in flight to end before cancelling it, how long the
+# cancelled step may take to unwind, and how long the final save may take. The worst case from the stop being due to
+# the save's end: the poll that sees it (every_s 15 + its 60 s timeout) + STEP_GRACE_S + one more 15 s wait (no poll
+# once due) + CANCEL_WAIT_S + SAVE_TIMEOUT_S = 75 + 480 + 15 + 60 + 240 = 870 s, within FINAL_SAVE_MARGIN_S and the
+# platform's 900 s wait after a cancel (LORA_LOOP_STOP_WAIT_S).
+STEP_GRACE_S = 480.0
+CANCEL_WAIT_S = 60.0
 SAVE_TIMEOUT_S = 240.0
+POLL_TIMEOUT_S = 60.0
 CLOSE_TIMEOUT_S = 30.0
+# One delete of an old periodic save (the gateway waits for the step in flight); past it, retried at the next poll.
+PRUNE_TIMEOUT_S = 600.0
+PRUNED_FILE = "pruned.json"
 
 
 class FinalSaveFailed(RuntimeError):
@@ -261,6 +270,100 @@ class _StopState:
             raise LoopStopped(reason, batch)
 
 
+def prunable(records: list[Mapping[str, Any]], keep: int) -> list[str]:
+    """The tinker paths of the periodic saves older than the newest ``keep`` (``checkpoints.jsonl`` records, by name
+    in order of last appearance); ``final`` is never one of them."""
+    order: list[str] = []
+    paths: dict[str, list[str]] = {}
+    for record in records:
+        name = record.get("name")
+        if not isinstance(name, str) or name == "final" or record.get("final"):
+            continue
+        if name in order:
+            order.remove(name)
+            paths[name] = []                    # a re-save of the name: the newest record holds it
+        order.append(name)
+        paths.setdefault(name, []).extend(
+            p for p in (record.get("state_path"), record.get("sampler_path")) if isinstance(p, str) and p)
+    kept = set(order[-keep:]) if keep > 0 else set()
+    out: list[str] = []
+    for name in order:
+        if name not in kept:
+            out.extend(p for p in paths[name] if p not in out)
+    return out
+
+
+def _gone(error: BaseException) -> bool:
+    """A delete answered 404 (deleted already) or 400 (a save the gateway cannot delete, e.g. a lost pod's): done
+    here; the market's commit evicts what is left (``tinker_market.checkpoints``)."""
+    return getattr(error, "status_code", None) in (400, 404)
+
+
+class _Pruner:
+    """Deletes the loop's periodic saves past the newest ``keep`` through the gateway, one pass at a time on a daemon
+    thread (a delete waits for the step in flight); the paths done are kept in ``<log_path>/pruned.json``."""
+
+    def __init__(self, log_path: str, delete: Callable[[str], None], keep: int) -> None:
+        self.log_path, self.delete, self.keep = Path(log_path), delete, keep
+        self._file = self.log_path / PRUNED_FILE
+        try:
+            self.done: set[str] = set(json.loads(self._file.read_text()))
+        except (OSError, ValueError, TypeError):
+            self.done = set()
+        self._thread: threading.Thread | None = None
+
+    def due(self) -> list[str]:
+        records = []
+        try:
+            lines = (self.log_path / "checkpoints.jsonl").read_text().splitlines()
+        except OSError:
+            return []
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                records.append(row)
+        return [p for p in prunable(records, self.keep) if p not in self.done]
+
+    def kick(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        paths = self.due()
+        if paths:
+            self._thread = threading.Thread(target=self._run, args=(paths,), daemon=True)
+            self._thread.start()
+
+    def _run(self, paths: list[str]) -> None:
+        for path in paths:
+            try:
+                self.delete(path)
+            except Exception as error:  # noqa: BLE001 - retried at the next pass
+                if not _gone(error):
+                    logger.warning("could not delete the old save %s (%r); retrying later", path, error)
+                    return
+            self.done.add(path)
+            tmp = self._file.with_name(self._file.name + ".tmp")
+            tmp.write_text(json.dumps(sorted(self.done)))
+            os.replace(tmp, self._file)
+            logger.info("deleted the old save %s", path)
+
+
+def gateway_delete(base_url: str, api_key: str) -> Callable[[str], None]:
+    """Delete a save through the order's gateway (``DELETE /api/v1/training_runs/{model}/checkpoints/{id}``)."""
+    clients: list[Any] = []
+
+    def delete(path: str) -> None:
+        import tinker
+
+        if not clients:
+            clients.append(tinker.RestClient(base_url=base_url, api_key=api_key))
+        clients[0].delete_checkpoint_from_tinker_path(path).result(timeout=PRUNE_TIMEOUT_S)
+
+    return delete
+
+
 def _resumed_sampled_tokens(log_path: str) -> int:
     from tinker_cookbook import checkpoint_utils
 
@@ -287,23 +390,31 @@ def _resume_batch(log_path: str) -> int:
 
 async def run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable[Mapping[str, Any]]],
                    every_s: float = 15.0, step_grace_s: float = STEP_GRACE_S,
-                   save_timeout_s: float = SAVE_TIMEOUT_S) -> str:
+                   save_timeout_s: float = SAVE_TIMEOUT_S, cancel_wait_s: float = CANCEL_WAIT_S,
+                   delete_checkpoint: Callable[[str], None] | None = None) -> str:
     """Train until a stop (then save ``final`` and return its reason) or until the cookbook ends (``"completed"``:
     the cookbook made its own final save). ``FinalSaveFailed`` when the stop's save fails or times out.
 
     A stop ends the run between two steps: the dataset's gate raises ``LoopStopped`` before the next batch is drawn,
     so no training request is cut in half (a request cancelled while it is submitted leaves the client's request
     order with a gap that every later request, the save included, waits on). Only when the step in flight has not
-    ended ``step_grace_s`` after the stop is due is it cancelled; the save is bounded by ``save_timeout_s``."""
+    ended ``step_grace_s`` after the stop is due is it cancelled (and given ``cancel_wait_s`` to unwind; still running
+    after that, the save is tried all the same); the save is bounded by ``save_timeout_s``.
+
+    While it trains, the periodic saves past the newest ``MANAGED_PERIODIC_KEPT`` are deleted (``delete_checkpoint``,
+    by default through the gateway): the market caps what one order holds."""
     import tinker
     from tinker_cookbook import checkpoint_utils
     from tinker_cookbook.rl import train
+
+    from reliquary.tinker_market.checkpoints import MANAGED_PERIODIC_KEPT
 
     os.environ["TINKER_API_KEY"] = api_key
     Path(spec.log_path).mkdir(parents=True, exist_ok=True)
     coalescer = coalesce_cookbook_sampling()    # one sample job per group, not per sequence; counts what it sampled
     stop = _StopState(spec, lambda: coalescer.sampled_tokens, base=_resumed_sampled_tokens(spec.log_path))
     config = cookbook_config(spec, gate=stop.gate)
+    pruner = _Pruner(spec.log_path, delete_checkpoint or gateway_delete(spec.base_url, api_key), MANAGED_PERIODIC_KEPT)
     with _ClientCapture(tinker.ServiceClient) as capture:
         stop.on_stop = lambda: setattr(capture, "stopping", True)
         task = asyncio.create_task(train.main(config))
@@ -313,10 +424,12 @@ async def run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable
                 done, _ = await asyncio.wait({task}, timeout=every_s)
                 if done:
                     break
-                try:
-                    stop.polled = await asyncio.wait_for(poll(), timeout=max(every_s * 4, 60.0))
-                except Exception as error:  # noqa: BLE001 - an admin blip does not end the run; the rest still does
-                    logger.warning("loop poll failed (%s)", error)
+                if due_at is None:              # once due, the reason stands: no poll delays the cancel
+                    pruner.kick()
+                    try:
+                        stop.polled = await asyncio.wait_for(poll(), timeout=max(every_s * 4, POLL_TIMEOUT_S))
+                    except Exception as error:  # noqa: BLE001 - an admin blip does not end the run; the rest still does
+                        logger.warning("loop poll failed (%s)", error)
                 if due_at is None and stop.reason() is not None:
                     due_at = time.monotonic()
                     logger.info("stop due for %s (%s): ending after the step in flight", spec.task_id, stop.reason())
@@ -324,15 +437,18 @@ async def run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable
                     logger.warning("the step in flight did not end within %.0f s: cancelling it", step_grace_s)
                     capture.stopping = True
                     task.cancel()
-                    await asyncio.wait({task}, timeout=save_timeout_s)
+                    await asyncio.wait({task}, timeout=cancel_wait_s)
                     break
         finally:
             if not task.done():
                 task.cancel()
-        error = None if task.cancelled() else task.exception()
+        unwinding = not task.done()             # a cancelled step still unwinding: the save is tried all the same
+        if unwinding:
+            logger.warning("the cancelled step did not unwind within %.0f s", cancel_wait_s)
+        error = None if unwinding or task.cancelled() else task.exception()
         if isinstance(error, LoopStopped):
             reason, batch = error.reason, error.batch
-        elif error is None and not task.cancelled():
+        elif error is None and task.done() and not task.cancelled():
             return "completed"
         elif due_at is None:
             raise error or asyncio.CancelledError()  # failed on its own: the supervisor restarts it

@@ -438,3 +438,118 @@ def test_the_local_token_count_stops_before_a_stale_poll(tmp_path, monkeypatch, 
     assert reason == "max_tokens"
     assert _last_record(spec)["batch"] == stop_batch
     assert resumed + sum(sampled) <= spec.max_tokens, "the order stays within its budget"
+
+
+def test_the_worst_stop_path_fits_the_final_save_margin():
+    # the stop seen one poll late, the grace, one more wait, the cancel's unwinding, the save
+    every_s = 15.0
+    worst = (every_s + loop.POLL_TIMEOUT_S) + loop.STEP_GRACE_S + every_s + loop.CANCEL_WAIT_S + loop.SAVE_TIMEOUT_S
+    assert worst <= loop.FINAL_SAVE_MARGIN_S
+    assert worst <= 900.0                       # the platform's LORA_LOOP_STOP_WAIT_S after a cancel
+
+
+@pytest.mark.parametrize("save_hangs", [False, True])
+def test_a_cancelled_step_that_does_not_unwind_still_gets_the_save(tmp_path, monkeypatch, save_hangs):
+    # was InvalidStateError (exit 1): the save is tried, and its failure is exit 3's FinalSaveFailed
+    pytest.importorskip("tinker_cookbook")
+    import tinker
+    from tinker_cookbook.rl import train
+
+    _keep_completer(monkeypatch)
+    _fake_envs(monkeypatch)
+    events = []
+
+    async def fake_main(config):
+        with tinker.ServiceClient() as service:
+            await service.create_lora_training_client(config.model_name)
+            dataset, _ = await config.dataset_builder()
+            dataset.get_batch(0)
+            try:
+                await asyncio.Event().wait()    # a training request that never returns
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.5)        # and a slow unwind, past the cancel wait
+
+    async def poll():
+        return {"tokens_used": 0, "stop_requested": True, "market_stopped": False}
+
+    monkeypatch.setattr(train, "main", fake_main)
+    monkeypatch.setattr(tinker, "ServiceClient", _fake_service(events, save_hangs=save_hangs))
+    spec = _spec(tmp_path, deadline_at=1e12)
+    run = loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02, step_grace_s=0.05, save_timeout_s=0.2,
+                        cancel_wait_s=0.05)
+    if save_hangs:
+        with pytest.raises(loop.FinalSaveFailed):
+            asyncio.run(asyncio.wait_for(run, timeout=10))
+    else:
+        assert asyncio.run(asyncio.wait_for(run, timeout=10)) == "cancel"
+        assert _last_record(spec)["name"] == "final"
+    assert ("save_state", "final") in events
+
+
+def test_prunable_keeps_the_newest_periodic_saves_and_final():
+    records = [{"name": f"{s:06d}", "batch": s, "state_path": f"tinker://m/weights/{s:06d}",
+                "sampler_path": f"tinker://m/sampler_weights/{s:06d}"} for s in (10, 20, 30, 40, 50)]
+    records.append({"name": "final", "final": True, "state_path": "tinker://m/weights/final"})
+    assert loop.prunable(records, 3) == ["tinker://m/weights/000010", "tinker://m/sampler_weights/000010",
+                                         "tinker://m/weights/000020", "tinker://m/sampler_weights/000020"]
+    # a resume under another model re-saves a name: the newest record of that name is the one kept
+    records.append({"name": "000050", "batch": 50, "state_path": "tinker://n/weights/000050"})
+    assert "tinker://n/weights/000050" not in loop.prunable(records, 1)
+    assert loop.prunable(records[:2], 3) == []
+
+
+def test_the_loop_deletes_its_old_periodic_saves(tmp_path, monkeypatch):
+    # I1: the market's per-order caps; deletes go through the gateway, which removes the market's copy first
+    pytest.importorskip("tinker_cookbook")
+    import tinker
+    from tinker_cookbook.rl import train
+
+    from reliquary.tinker_market.checkpoints import MANAGED_PERIODIC_KEPT
+
+    _keep_completer(monkeypatch)
+    _fake_envs(monkeypatch)
+    events, deleted, attempts = [], [], []
+
+    class Gone(Exception):
+        status_code = 404
+
+    def delete(path):
+        attempts.append(path)
+        if path.endswith("sampler_weights/000010"):
+            raise Gone(path)                    # already gone: done all the same
+        deleted.append(path)
+
+    async def fake_main(config):
+        with tinker.ServiceClient() as service:
+            await service.create_lora_training_client(config.model_name)
+            dataset, _ = await config.dataset_builder()
+            for i in range(1000):
+                dataset.get_batch(i)
+                await asyncio.sleep(0.03)
+                if i % 2 == 1 and i < 12:       # a periodic save
+                    name = f"{(i + 1) * 10:06d}"
+                    with open(Path(config.log_path) / "checkpoints.jsonl", "a") as f:
+                        f.write(json.dumps({"name": name, "batch": i + 1,
+                                            "state_path": f"tinker://m/weights/{name}",
+                                            "sampler_path": f"tinker://m/sampler_weights/{name}"}) + "\n")
+
+    polls = []
+
+    async def poll():
+        polls.append(1)
+        return {"tokens_used": 0, "stop_requested": len(polls) >= 40, "market_stopped": False}
+
+    monkeypatch.setattr(train, "main", fake_main)
+    monkeypatch.setattr(tinker, "ServiceClient", _fake_service(events))
+    spec = _spec(tmp_path, deadline_at=1e12)
+    reason = asyncio.run(asyncio.wait_for(loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02,
+                                                        step_grace_s=60.0, delete_checkpoint=delete), timeout=20))
+    assert reason == "cancel"
+    names = [f"{s:06d}" for s in range(20, 140, 20)]
+    old = names[:-MANAGED_PERIODIC_KEPT]
+    expected = {f"tinker://m/{k}/{n}" for n in old for k in ("weights", "sampler_weights")}
+    assert set(attempts) == expected and len(attempts) == len(expected), "each old save once, none kept or final"
+    assert not any("final" in p for p in attempts)
+    # a restarted loop does not delete them again
+    pruner = loop._Pruner(spec.log_path, delete, MANAGED_PERIODIC_KEPT)
+    assert pruner.due() == []

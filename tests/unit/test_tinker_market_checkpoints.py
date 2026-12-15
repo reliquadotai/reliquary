@@ -477,3 +477,66 @@ def test_managed_final_named_after_stop(kind):
         with pytest.raises(CheckpointRefused) as e:
             oc.grant_uploads([key], [3])
         assert e.value.code == "closed"
+
+
+def _managed_save(s3, oc, model, name, created, files=1):
+    recs = []
+    for kind in ("weights", "sampler_weights"):
+        fs = []
+        for i in range(files):
+            key = oc.object_key(model, kind, name, "c1", f"f{i}.bin")
+            s3.objects[key] = (b"abc", '"x"')
+            fs.append({"name": f"f{i}.bin", "size": 3, "sha256": "ab" * 32})
+        recs.append({"model_id": model, "kind": kind, "name": name, "commit_id": "c1", "created_at": created,
+                     "ttl_seconds": 604800, "files": fs})
+    for rec in recs:
+        oc.commit(rec)
+
+
+def test_a_managed_order_keeps_only_its_newest_periodic_saves():
+    # the backstop of the loop's own pruning: a lost pod's saves cannot be deleted through its replacement
+    from reliquary.tinker_market.checkpoints import MANAGED_PERIODIC_HELD
+
+    s3, clock = FakeS3(), Clock()
+    oc = OrderCheckpoints(s3, "bkt", TASK, clock=clock, managed=True)
+    oc.commit(_save(s3, oc, name="7", commit="a1", kind="auto")[1])       # the gateway's own: not the loop's
+    for step in range(10, 400, 10):
+        model = "old-model" if step < 200 else MODEL                       # a pod loss at step 200
+        _managed_save(s3, oc, model, f"{step:06d}", created=float(step))
+    models = oc.index()["models"]
+    held = sorted((e["model_id"], e["name"]) for es in models.values() for e in es.values()
+                  if e["kind"] == "weights")
+    assert held == [(MODEL, f"{s:06d}") for s in range(400 - 10 * MANAGED_PERIODIC_HELD, 400, 10)]
+    assert all(f"sampler_weights/{n}" in models[MODEL] for _, n in held)
+    assert "auto/7" in models[MODEL]
+    assert not any(k.startswith(f"{PREFIX}{TASK}/old-model/") for k in s3.objects), "evicted objects are deleted"
+    # final never goes
+    _managed_save(s3, oc, MODEL, "final", created=1000.0)
+    for step in range(400, 460, 10):
+        _managed_save(s3, oc, MODEL, f"{step:06d}", created=float(step + 1000))
+    assert "weights/final" in oc.index()["models"][MODEL]
+
+
+def test_a_plain_order_keeps_every_save():
+    s3, clock = FakeS3(), Clock()
+    oc = OrderCheckpoints(s3, "bkt", TASK, clock=clock)
+    for step in range(10, 100, 10):
+        _managed_save(s3, oc, MODEL, f"{step:06d}", created=float(step))
+    assert len(oc.index()["models"][MODEL]) == 18
+
+
+def test_the_retained_saves_stay_under_every_cap():
+    # the retention the comment in checkpoints.py derives: none of it grows with the run's length
+    from reliquary.rl_orders.checkpoint_delivery import CHUNK_BYTES, MAX_CHUNKS
+    from reliquary.rl_orders.pod_delivery import MAX_TOTAL_BYTES, MAX_V2_FILES
+    from reliquary.tinker_market.checkpoints import (
+        AUTO_SAVES_HELD, MANAGED_FILES_PER_AUTO_SAVE, MANAGED_FILES_PER_SAVE, MANAGED_PERIODIC_HELD,
+        MANAGED_PERIODIC_KEPT, MANAGED_SAVE_BYTES, MAX_CHECKPOINTS,
+    )
+
+    assert MANAGED_PERIODIC_HELD == MANAGED_PERIODIC_KEPT + 1
+    saves = MANAGED_PERIODIC_HELD + 1                       # + final
+    assert 2 * saves + AUTO_SAVES_HELD <= MAX_CHECKPOINTS
+    assert saves * MANAGED_FILES_PER_SAVE + AUTO_SAVES_HELD * MANAGED_FILES_PER_AUTO_SAVE <= MAX_V2_FILES
+    assert (saves + AUTO_SAVES_HELD) * MANAGED_SAVE_BYTES <= MAX_TOTAL_BYTES
+    assert (saves + AUTO_SAVES_HELD) * (MANAGED_SAVE_BYTES // CHUNK_BYTES + MANAGED_FILES_PER_SAVE) <= MAX_CHUNKS

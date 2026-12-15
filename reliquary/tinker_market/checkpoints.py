@@ -29,6 +29,26 @@ FINAL_KIND = "auto"                         # the gateway's final save after the
 FINAL_SLOT = f"{FINAL_KIND}/{FINAL_NAME}"
 CAS_RETRIES = 5
 MAX_CHECKPOINTS = 256                       # live checkpoints per order: what one delivery manifest lists
+# A managed order's retention. Its loop saves "both" (weights/<name> and sampler_weights/<name>) every 10 steps;
+# kept, they reach the file cap (MAX_V2_FILES 512) after 35-70 saves, a few hours of training. So the loop keeps its
+# last MANAGED_PERIODIC_KEPT periodic saves plus final and deletes the older ones through its gateway (whose delete
+# removes this index's copy first: ``delete``), and the commit of a managed order evicts any periodic save past the
+# newest MANAGED_PERIODIC_HELD (the loop's K, plus the new save committed before the loop deletes the oldest): the
+# saves a lost pod made cannot be deleted through its replacement. At the peak the index holds HELD + 1 named saves
+# (with final) and the gateway's own AUTO_SAVES_HELD (2 kept + auto/final). Per save, at most:
+# - files: a "both" save is ~7-15 (DCP .metadata, one .distcp per rank, the adapter, its parametrization, then the
+#   sampler export); 32 bounds it up to 16 ranks, 16 an auto save. 5 * 32 + 3 * 16 = 208 <= 512.
+# - entries: 2 * 5 + 3 = 13 <= MAX_CHECKPOINTS.
+# - bytes: a rank-32 adapter with its Adam state is a few GiB; 15 GiB bounds it. 8 * 15 GiB = 120 GiB <= 128 GiB, and
+#   8 * (15 GiB / 8 MiB + 32) = 15,616 chunks <= MAX_CHUNKS 16,384.
+# None of it grows with the run's length, so a run up to the order's longest deadline stays under every cap.
+MANAGED_PERIODIC_KEPT = 3
+MANAGED_PERIODIC_HELD = MANAGED_PERIODIC_KEPT + 1
+AUTO_SAVES_HELD = 3
+MANAGED_FILES_PER_SAVE = 32
+MANAGED_FILES_PER_AUTO_SAVE = 16
+MANAGED_SAVE_BYTES = 15 * 1024**3
+PERIODIC_KINDS = ("weights", "sampler_weights")
 _SEGMENT = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -254,6 +274,8 @@ class OrderCheckpoints:
                 raise CheckpointRefused("closed")
             slot = f"{kind}/{name}"
             old = entries.get(slot)
+            if self.managed and kind in PERIODIC_KINDS and name != FINAL_NAME:
+                replaced.extend(self._evict_periodic(doc, model_id, name, float(created)))
             live = [e for es in doc["models"].values() for k, e in es.items() if es is not entries or k != slot]
             live.append(entry)
             if (len(live) > MAX_CHECKPOINTS or sum(len(e["files"]) for e in live) > MAX_V2_FILES
@@ -268,6 +290,27 @@ class OrderCheckpoints:
         for old in replaced:
             self._delete_objects(old)
         return entry
+
+    @staticmethod
+    def _evict_periodic(doc: dict, model_id: str, name: str, created: float) -> list[dict]:
+        """A managed order's periodic saves past the newest MANAGED_PERIODIC_HELD, the one being committed counted
+        in: taken out of ``doc`` (both kinds) and returned for their objects to be deleted."""
+        saves: dict[tuple[str, str], float] = {(model_id, name): created}
+        for m, es in doc["models"].items():
+            for e in es.values():
+                if e["kind"] in PERIODIC_KINDS and e["name"] != FINAL_NAME:
+                    key = (m, e["name"])
+                    saves[key] = max(saves.get(key, float("-inf")), float(e["created_at"]))
+        newest = sorted(saves, key=lambda k: (-saves[k], k))
+        evicted = []
+        for m, n in newest[MANAGED_PERIODIC_HELD:]:
+            if (m, n) == (model_id, name):
+                continue
+            for kind in PERIODIC_KINDS:
+                gone = doc["models"].get(m, {}).pop(f"{kind}/{n}", None)
+                if gone is not None:
+                    evicted.append(gone)
+        return evicted
 
     def delete(self, model_id: str, kind: str, name: str) -> None:
         _segment(model_id), _segment(name)

@@ -456,3 +456,21 @@ def test_managed_with_only_auto_saves_delivers_the_newest(setup):
     manifest = store.load_manifest(TASK)
     assert _slots(manifest) == {"auto/9"}
     assert manifest["latest"] == {"model_id": "m1", "kind": "auto", "name": "9"}
+
+
+def test_managed_delivery_holds_only_the_retained_saves(setup):
+    # final and the newest MANAGED_PERIODIC_KEPT periodic saves (both kinds): what the loop keeps
+    from reliquary.tinker_market.checkpoints import MANAGED_PERIODIC_KEPT
+
+    bucket, store, oc = setup
+    for i, step in enumerate(range(10, 70, 10)):
+        model = "m0" if step < 30 else "m1"                   # a pod loss: the earlier saves under another model
+        for kind in ("weights", "sampler_weights"):
+            _save(bucket, oc, model, kind, f"{step:06d}", float(step), {"adapter.safetensors": bytes([i, 1])})
+    _save(bucket, oc, "m1", "weights", "final", 500.0, {"adapter.safetensors": b"fin"})
+    _save(bucket, oc, "m1", "auto", "final", 600.0, {"adapter.safetensors": b"auto"})
+    assert _deliver_entry(_managed_entry(), store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    kept = [f"{s:06d}" for s in range(70 - 10 * MANAGED_PERIODIC_KEPT, 70, 10)]
+    assert _slots(manifest) == {"weights/final", *(f"{k}/{n}" for k in ("weights", "sampler_weights") for n in kept)}
+    assert manifest["latest"] == {"model_id": "m1", "kind": "weights", "name": "final"}

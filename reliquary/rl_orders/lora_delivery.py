@@ -23,7 +23,8 @@ from reliquary.rl_orders.pod_delivery import (
 from reliquary.tinker_market.checkpoints import PREFIX as TINKER_PREFIX
 from reliquary.rl_orders.checkpoint_delivery import MAX_CHUNKS
 from reliquary.tinker_market.checkpoints import (
-    MAX_CHECKPOINTS, OrderCheckpoints, chunk_count, record_problem, ttl_expired,
+    FINAL_NAME, MANAGED_PERIODIC_KEPT, MAX_CHECKPOINTS, PERIODIC_KINDS, OrderCheckpoints, chunk_count, record_problem,
+    ttl_expired,
 )
 
 logger = logging.getLogger(__name__)
@@ -90,6 +91,19 @@ def _saved(task_id: str, index: Mapping, *, now: float) -> list[dict]:
     return sorted(kept, key=lambda e: (e["model_id"], e["kind"], e["name"]))
 
 
+def _retained(named: list[dict]) -> list[dict]:
+    """A managed order's named saves the loop keeps: ``final`` and the newest ``MANAGED_PERIODIC_KEPT`` periodic
+    ones (each with both kinds), whatever a failed prune or a lost pod left in the index."""
+    periodic: dict[tuple[str, str], float] = {}
+    for e in named:
+        if e["kind"] in PERIODIC_KINDS and e["name"] != FINAL_NAME:
+            key = (e["model_id"], e["name"])
+            periodic[key] = max(periodic.get(key, float("-inf")), float(e["created_at"]))
+    kept = set(sorted(periodic, key=lambda k: (-periodic[k], k))[:MANAGED_PERIODIC_KEPT])
+    return [e for e in named if e["name"] == FINAL_NAME or e["kind"] not in PERIODIC_KINDS
+            or (e["model_id"], e["name"]) in kept]
+
+
 def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckpoints, *,
                    is_final: Callable[[Any], bool], final_saves: str | None,
                    retired_time: Callable[[Any], float] = entry_retired_time) -> str:
@@ -113,7 +127,7 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
     managed = is_managed_order(entry)
     if managed:
         # The gateway's own saves are not the loop's; with no named save, the newest of them is all there is.
-        named = [e for e in saved if e["kind"] != "auto"]
+        named = _retained([e for e in saved if e["kind"] != "auto"])
         saved = named or sorted(saved, key=lambda e: (-float(e["created_at"]), e["model_id"], e["name"]))[:1]
     if not saved:
         _mark_none(store, task_id, now=checkpoints.clock(), expires_at=float(retired_time(entry)) + RETENTION_S)
