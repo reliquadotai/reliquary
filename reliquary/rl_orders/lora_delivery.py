@@ -12,6 +12,7 @@ import logging
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from reliquary.admin.training import is_managed_order
 from reliquary.protocol.release_contract import canonical_json_bytes, canonical_sha256
 from reliquary.rl_orders.checkpoint_delivery import FREEZE_SECONDS, MANIFEST_BYTES, CheckpointConflict, CheckpointUnavailable
 from reliquary.rl_orders.pod_delivery import (
@@ -109,6 +110,9 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
         if checkpoints.final_state(checkpoints.clock()) not in FINAL_SAVES_SETTLED:
             return "waiting"
     saved = _saved(task_id, checkpoints.index(), now=checkpoints.clock())
+    managed = is_managed_order(entry)
+    if managed:
+        saved = [e for e in saved if e["kind"] != "auto"]    # the gateway's own saves are not the loop's
     if not saved:
         _mark_none(store, task_id, now=checkpoints.clock(), expires_at=float(retired_time(entry)) + RETENTION_S)
         return "no_steps"
@@ -127,7 +131,9 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
                 ids.append(artifact["artifact_id"])
         listed.append({"model_id": item["model_id"], "kind": item["kind"], "name": item["name"],
                        "created_at": float(item["created_at"]), "artifact_ids": ids})
-    latest = min(listed, key=lambda c: (-c["created_at"], c["model_id"], c["kind"], c["name"]))
+    newest = min(listed, key=lambda c: (-c["created_at"], c["model_id"], c["kind"], c["name"]))
+    final = [c for c in listed if (c["kind"], c["name"]) == ("weights", "final")] if managed else []
+    latest = min(final, key=lambda c: c["model_id"]) if final else newest
     order = entry.params["training_order"]
     manifest = {"schema": SCHEMA_V2, "task_id": task_id, "training_id": order["training_id"],
                 "order_sha256": order["order_sha256"], "checkpoints": listed,

@@ -396,3 +396,53 @@ def test_the_delivery_skip_pass_counts_chunks():
     index = {"models": {"m1": {"weights/old": entry("old", 1.0, 200), "weights/new": entry("new", 2.0, 200)}}}
     assert 400 * 41 > MAX_CHUNKS
     assert [e["name"] for e in _saved(TASK, index, now=3.0)] == ["new"]
+
+
+def _managed_entry():
+    entry = _entry()
+    entry.params["training_order"]["lora"] = {"loop": "managed"}
+    return entry
+
+
+def _named_and_auto_saves(bucket, oc, *, final_at=None):
+    _save(bucket, oc, "m1", "weights", "000010", 100.0, {"adapter.safetensors": b"ten"})
+    if final_at is not None:
+        _save(bucket, oc, "m1", "weights", "final", final_at, {"adapter.safetensors": b"fin"})
+    _save(bucket, oc, "m1", "auto", "final", 300.0, {"adapter.safetensors": b"auto"})
+
+
+def _deliver_entry(entry, store, oc):
+    return deliver_lora(entry, store, oc, is_final=lambda e: True, final_saves="done", retired_time=lambda e: RETIRED)
+
+
+def _slots(manifest):
+    return {f'{c["kind"]}/{c["name"]}' for c in manifest["checkpoints"]}
+
+
+def test_managed_delivery_skips_auto(setup):
+    bucket, store, oc = setup
+    _named_and_auto_saves(bucket, oc, final_at=200.0)
+    assert _deliver_entry(_managed_entry(), store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    assert _slots(manifest) == {"weights/000010", "weights/final"}
+    assert manifest["latest"] == {"model_id": "m1", "kind": "weights", "name": "final"}
+
+
+def test_managed_gave_up_latest_is_newest_named(setup):
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "weights", "000010", 100.0, {"adapter.safetensors": b"ten"})
+    _save(bucket, oc, "m1", "weights", "000020", 200.0, {"adapter.safetensors": b"twenty"})
+    _save(bucket, oc, "m1", "auto", "final", 300.0, {"adapter.safetensors": b"auto"})
+    assert _deliver_entry(_managed_entry(), store, oc) == "delivered"
+    assert store.load_manifest(TASK)["latest"] == {"model_id": "m1", "kind": "weights", "name": "000020"}
+
+
+def test_byol_delivery_unchanged(setup):
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "weights", "000010", 100.0, {"adapter.safetensors": b"ten"})
+    _save(bucket, oc, "m1", "weights", "000020", 200.0, {"adapter.safetensors": b"twenty"})
+    _save(bucket, oc, "m1", "auto", "final", 300.0, {"adapter.safetensors": b"auto"})
+    assert _deliver_entry(_entry(), store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    assert "auto/final" in _slots(manifest)
+    assert manifest["latest"] == {"model_id": "m1", "kind": "auto", "name": "final"}
