@@ -48,8 +48,9 @@ class _Call:
 
 
 class _Renderer:
-    def __init__(self, images):
+    def __init__(self, images, mcp=False):
         self._images = images
+        self._mcp_images = mcp
 
 
 def test_signed_images_come_from_the_call_records_in_order_and_only_for_an_image_harness():
@@ -62,6 +63,17 @@ def test_signed_images_come_from_the_call_records_in_order_and_only_for_an_image
     images = signed_images(calls, _Renderer(True))
     assert len(images) == 3 and images[0] == _uri("red") and images[2] == _uri("green")
     assert signed_images(calls, _Renderer(False)) == []
+
+
+def test_an_mcp_vl_harness_signs_the_images_an_mcp_tool_returns():
+    # openenv-mcp-vl@2 shows an MCP ImageContent as an image: the verifier must read the same images back
+    pytest.importorskip("reliquary_harness.images", reason="a sandbox client with image observations")
+    from reliquary.shared.vision_inputs import signed_images
+
+    image = {"type": "image", "data": _uri("red").split(",", 1)[1], "mimeType": "image/png", "annotations": None}
+    calls = [_Call(json.dumps({"content": [{"type": "text", "text": "the canvas"}, image]}))]
+    assert signed_images(calls, _Renderer(True, mcp=True)) == [_uri("red")]
+    assert signed_images(calls, _Renderer(True)) == []  # openenv-mcp-vl@1 reads it as text, as before
 
 
 def test_a_text_audit_request_binds_as_before_images_existed():
