@@ -157,6 +157,10 @@ AHEAD_ROWS = int(os.environ.get("RELIQUARY_CORPUS_AHEAD_ROWS", "32"))
 AHEAD_BATCHES = int(os.environ.get("RELIQUARY_CORPUS_AHEAD_BATCHES", "2"))
 AHEAD_KEEP = int(os.environ.get("RELIQUARY_CORPUS_AHEAD_KEEP", "1024"))
 AHEAD_IDLE_SECONDS = 1.0
+# Eager intake: each arriving record's metadata (a tail read) is read at once, not when a pass reaches it. The audit
+# ahead only sees read records: read 512 per pass, a 7.8k burst was half unread when its generation ended and the card
+# idled 23 % while 4-6k records queued (2026-12-15, order c112ae90). Off: "0".
+EAGER_INTAKE = os.environ.get("RELIQUARY_CORPUS_EAGER_INTAKE", "1") != "0"
 # How long a round that just failed to fetch is left unfetched before the next
 # attempt: every sampled submission whose draw lands on a bad round would
 # otherwise refetch it once per judging pass.
@@ -380,6 +384,9 @@ class CorpusAuditor:
         # flight by id. Dropped once judged, or when the executor that scored them is quarantined.
         self._ahead: dict[str, dict] = {}
         self._ahead_flight: dict[str, asyncio.Future] = {}
+        # Enqueued ids whose metadata is not read yet, oldest first (`_intake_forever`).
+        self._intake: dict[str, None] = {}
+        self._intake_wake: asyncio.Event | None = None
         # Ids a pass is auditing (its outcome taken from ahead, or scored now) until it returns: never sent ahead
         # meanwhile. 2026-11-19: they were in no other set from the pass taking their outcome to their verdict's
         # write, the oldest drawn records, so the loop sent each again: half the card's scores were thrown away,
@@ -472,6 +479,10 @@ class CorpusAuditor:
             return
         if live:
             self._seen_at.setdefault(submission_id, self._clock())
+        if submission_id not in self._meta:
+            self._intake[submission_id] = None
+            if self._intake_wake is not None:
+                self._intake_wake.set()
         self._schedule(submission_id, self._clock())
 
     def _schedule(self, submission_id: str, at: float) -> None:
@@ -992,10 +1003,10 @@ class CorpusAuditor:
         if submission_id not in self._judged:
             self._unjudged.setdefault(meta["hotkey"], set()).add(submission_id)
 
-    async def _read_meta_all(self, submission_ids, reader) -> None:
+    async def _read_meta_all(self, submission_ids, reader, *, timed: bool = True) -> None:
         """Each id's metadata (``reader``: the store's tail read),
         SEED_META_CONCURRENCY at a time; a failed one is unreadable, as a
-        failed record read is."""
+        failed record read is. ``timed``: counted in the pass's read time."""
         gate = asyncio.Semaphore(SEED_META_CONCURRENCY)
 
         async def one(submission_id):
@@ -1014,8 +1025,33 @@ class CorpusAuditor:
             self._unreadable.discard(submission_id)
             self._remember(submission_id, meta)
 
-        with self._timed("read"):
+        with self._timed("read") if timed else contextlib.nullcontext():
             await gather_owned(one(sid) for sid in dict.fromkeys(submission_ids))
+
+    async def _intake_forever(self) -> None:
+        """Read the metadata of each enqueued record as it arrives (`EAGER_INTAKE`), SEED_SLICE_IDS at a time, so the
+        audit ahead and the draw prefetch see it before a pass reaches it. A read that fails leaves it to its pass."""
+        reader = getattr(self._records, "read_submission_meta", None)
+        if reader is None:
+            return
+        if self._intake_wake is None:
+            self._intake_wake = asyncio.Event()
+        while True:
+            batch = []
+            for sid in list(self._intake)[:SEED_SLICE_IDS]:
+                del self._intake[sid]
+                if sid not in self._meta and sid not in self._judged:
+                    batch.append(sid)
+            if not batch:
+                self._intake_wake.clear()
+                if not self._intake:
+                    await self._intake_wake.wait()
+                continue
+            try:
+                await self._read_meta_all(batch, reader, timed=False)
+            except Exception:
+                logger.warning("corpus job %s: intake of %d record(s) failed; their pass reads them",
+                               self._job_id, len(batch), exc_info=True)
 
     async def _read_all(self, submission_ids) -> dict[str, dict]:
         """_read for many ids, READ_CONCURRENCY at a time; the readable ones."""
@@ -2860,6 +2896,7 @@ class CorpusAuditor:
         reconcile = (asyncio.create_task(self._reconcile_quietly()) if self._slot_store is not None else None)
         rescan = asyncio.create_task(self._rescan_forever())
         ahead = asyncio.create_task(self._audit_ahead_forever()) if self._remote is not None else None
+        intake = asyncio.create_task(self._intake_forever()) if EAGER_INTAKE else None
         prefetch = (asyncio.create_task(self._prefetch_forever())
                     if self._prefetch and self._sampled() and self._beacon is not None
                     and self._round_at is not None else None)
@@ -2886,7 +2923,8 @@ class CorpusAuditor:
                         f"{self._validator_errors} consecutive validator-side audit errors"
                     )
         finally:
-            others = [t for t in (prefetch, reconcile, ahead, *set(self._ahead_flight.values())) if t is not None]
+            others = [t for t in (prefetch, reconcile, ahead, intake, *set(self._ahead_flight.values()))
+                      if t is not None]
             for task in (rescan, *others):
                 task.cancel()
             await asyncio.gather(rescan, *others, return_exceptions=True)
