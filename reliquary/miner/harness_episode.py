@@ -23,7 +23,7 @@ import asyncio
 import os
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -33,6 +33,16 @@ CANCELLED_FINISH_TIMEOUT_S = 120.0
 """When the run is cancelled, `finish` (which frees the box) gets at most this long before
 the cancellation propagates; the gateway's own deadline closes the episode otherwise."""
 API_KEY_VAR = "RELIQUARY_GENERATE_KEY"
+
+
+def validator_calls(renderer, turn):
+    """`turn` with an MCP harness's calls as the validator reads them (`tool_calls`: each wrapped as the env's
+    `step` action). reliquary-harness's engine keeps the env tool's own name (`turn_calls`), which the gateway
+    does not offer: every call would be refused. Any other harness's turn is returned as is."""
+    if (getattr(getattr(renderer, "spec", None), "actions", None) or {}).get("mode") != "mcp":
+        return turn
+    calls = renderer.tool_calls(turn.completion_ids, turn.prompt_ids)
+    return replace(turn, calls=tuple((f"call_{i}", name, arguments) for i, (name, arguments) in enumerate(calls)))
 
 
 class _FormatError(Exception):
@@ -145,7 +155,8 @@ class HarnessEpisodeRunner:
                     on_trace(trace)
 
                 async def generate(prompt_ids, bridged_from):
-                    turn = await engine.turn(prompt_ids, session_id=trace.id, bridged_from=bridged_from)
+                    turn = validator_calls(renderer, await engine.turn(prompt_ids, session_id=trace.id,
+                                                                        bridged_from=bridged_from))
                     if self._format_stop and turn_format_violation(renderer, turn.completion_ids,
                                                                        turn.prompt_ids):
                         raise _FormatError                     # logged by the engine: the episode's last turn
@@ -190,4 +201,5 @@ class HarnessEpisodeRunner:
                                     refusals, error)
 
 
-__all__ = ["CANCELLED_FINISH_TIMEOUT_S", "FINISH_MARGIN_S", "HarnessEpisodeResult", "HarnessEpisodeRunner"]
+__all__ = ["CANCELLED_FINISH_TIMEOUT_S", "FINISH_MARGIN_S", "HarnessEpisodeResult", "HarnessEpisodeRunner",
+           "validator_calls"]

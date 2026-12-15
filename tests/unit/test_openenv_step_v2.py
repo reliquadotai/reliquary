@@ -159,3 +159,25 @@ def test_the_miners_episode_loop_renders_with_the_jobs_tools(monkeypatch, episod
     episode_runner = signed._default_runner("http://gateway")
     assert asyncio.run(episode_runner._renderer(("step",))) == "renderer"
     assert seen == {"tools": ("step",), "tool_parameters": expected}
+
+
+def test_the_miners_loop_sends_an_mcp_call_as_the_validator_reads_it():
+    # reliquary-harness's engine keeps the env tool's name (`turn_calls`: "view_reference"), which the gateway does
+    # not offer; the validator reads the turn with `tool_calls`, each call wrapped as the env's step action.
+    from reliquary_harness.engine import Turn
+
+    from reliquary.miner.harness_episode import validator_calls
+
+    wrapped = json.dumps({"type": "call_tool", "tool_name": "view_reference", "arguments": {}})
+
+    class Renderer:
+        def __init__(self, mode):
+            self.spec = SimpleNamespace(actions={"mode": mode})
+
+        def tool_calls(self, completion_ids, prompt_ids=None):
+            assert (tuple(completion_ids), tuple(prompt_ids)) == ((7, 8), (1, 2))
+            return [("step", wrapped)]
+
+    turn = Turn((1, 2), (7, 8), (("call_x", "view_reference", "{}"),), "stop")
+    assert validator_calls(Renderer("mcp"), turn).calls == (("call_0", "step", wrapped),)
+    assert validator_calls(Renderer("tool-calls"), turn) is turn
