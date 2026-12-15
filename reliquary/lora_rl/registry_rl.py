@@ -16,6 +16,7 @@ single-turn environments are served here.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 from collections.abc import Mapping, Sequence
@@ -26,12 +27,14 @@ logger = logging.getLogger(__name__)
 
 def parse_mix(text: str) -> dict[str, float]:
     """``name:weight,...`` (a bare name weighs 1) as normalized weights; ValueError on an empty, duplicate or
-    non-positive entry."""
+    non-positive entry. The weight is after the last colon (a customer id has one of its own)."""
     mix: dict[str, float] = {}
     for part in (p.strip() for p in text.split(",")):
         if not part:
             continue
-        name, _, weight = part.partition(":")
+        name, sep, weight = part.rpartition(":")
+        if not sep or (weight.strip() and not _is_number(weight)):
+            name, weight = part, ""
         name = name.strip()
         value = float(weight) if weight.strip() else 1.0
         if not name or name in mix or not value > 0:
@@ -41,6 +44,14 @@ def parse_mix(text: str) -> dict[str, float]:
         raise ValueError("no environment named")
     total = sum(mix.values())
     return {name: weight / total for name, weight in mix.items()}
+
+
+def _is_number(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
 
 
 class MixSchedule:
@@ -83,13 +94,23 @@ def _gcd(a: int, b: int) -> int:
     return a
 
 
-def load_single_turn(names: Sequence[str]) -> dict[str, Any]:
-    """The named registry environments, single-turn only (``get_problem`` / ``compute_reward``)."""
+def load_single_turn(names: Sequence[str], *, account: str | None = None) -> dict[str, Any]:
+    """The named environments, single-turn only (``get_problem`` / ``compute_reward``): a ``customer:`` version
+    through ``CustomerEnvironment`` (rows and reward host, as on the RL contract path), the rest from the registry.
+    A customer version needs the order's ``account`` (the order was checked against it at create)."""
+    from reliquary.customer_env import is_customer_env
+    from reliquary.customer_env import rl as customer_rl
     from reliquary.environment import load_environment
 
+    customer_rl.register_customer_envs(names)
     out = {}
     for name in names:
-        env = load_environment(name)
+        if is_customer_env(name):
+            if account is None:
+                raise ValueError(f"{name} is a customer environment: the order's account is needed")
+            env = customer_rl.CustomerEnvironment(name)
+        else:
+            env = load_environment(name)
         if not (hasattr(env, "get_problem") and hasattr(env, "compute_reward") and hasattr(env, "__len__")):
             raise ValueError(f"{name} is not a single-turn environment (episodes are not served here)")
         out[name] = env
@@ -185,13 +206,17 @@ def _cookbook_types():
 def build_classes():
     """The cookbook-facing env, group, dataset and builder classes (built lazily: they subclass cookbook types)."""
     chz, tinker, renderers, Env, EnvGroupBuilder, RLDataset, RLDatasetBuilder, StepResult = _cookbook_types()
+    from tinker_cookbook.rl.rollout_limits import RolloutLimits
+
+    from reliquary.lora_rl.metrics import metric_env
 
     class RegistryEnv(Env):
         """One problem of one registry environment: the prompt rendered as a user turn, the env's grade as the
-        reward."""
+        reward. ``max_new_tokens``: the env's own completion length (the turn's cap), when given."""
 
-        def __init__(self, env_name: str, env: Any, problem: dict, renderer) -> None:
+        def __init__(self, env_name: str, env: Any, problem: dict, renderer, max_new_tokens: int | None = None) -> None:
             self.env_name, self.env, self.problem, self.renderer = env_name, env, problem, renderer
+            self.rollout_limits = None if max_new_tokens is None else RolloutLimits(max_turn_tokens=int(max_new_tokens))
 
         @property
         def stop_condition(self):
@@ -199,6 +224,8 @@ def build_classes():
 
         async def initial_observation(self):
             convo = [{"role": "user", "content": self.problem["prompt"]}]
+            if self.problem.get("system"):
+                convo.insert(0, {"role": "system", "content": self.problem["system"]})
             return self.renderer.build_generation_prompt(convo), self.stop_condition
 
         async def step(self, action, *, extra=None):
@@ -211,29 +238,31 @@ def build_classes():
                               metrics={"correct": float(reward >= 1.0)})
 
     class RegistryGroup(EnvGroupBuilder):
-        def __init__(self, env_name: str, env: Any, problem: dict, renderer, group_size: int) -> None:
+        def __init__(self, env_name: str, env: Any, problem: dict, renderer, group_size: int,
+                     max_new_tokens: int | None = None) -> None:
             self.env_name, self.env, self.problem, self.renderer, self.group_size = (
                 env_name, env, problem, renderer, group_size)
+            self.max_new_tokens = max_new_tokens
 
         async def make_envs(self):
-            return [RegistryEnv(self.env_name, self.env, self.problem, self.renderer)
+            return [RegistryEnv(self.env_name, self.env, self.problem, self.renderer, self.max_new_tokens)
                     for _ in range(self.group_size)]
 
         async def compute_group_rewards(self, trajectory_group, env_group):
             return [(0.0, {}) for _ in trajectory_group]
 
         def logging_tags(self):
-            return [self.env_name]
+            return [metric_env(self.env_name)]
 
     class RegistryMixDataset(RLDataset):
         def __init__(self, envs: Mapping[str, Any], schedule: MixSchedule, *, renderer, groups_per_batch: int,
-                     group_size: int, n_batches: int) -> None:
-            self.envs, self.schedule, self.renderer = envs, schedule, renderer
+                     group_size: int, n_batches: int, lengths: Mapping[str, int] | None = None) -> None:
+            self.envs, self.schedule, self.renderer, self.lengths = envs, schedule, renderer, dict(lengths or {})
             self.groups_per_batch, self.group_size, self.n_batches = groups_per_batch, group_size, n_batches
 
         def get_batch(self, index: int):
             return [RegistryGroup(name, self.envs[name], self.envs[name].get_problem(i), self.renderer,
-                                  self.group_size)
+                                  self.group_size, self.lengths.get(name))
                     for name, i in self.schedule.batch(index, self.groups_per_batch)]
 
         def __len__(self) -> int:
@@ -248,16 +277,20 @@ def build_classes():
         renderer_name: str
         n_batches: int = 1000
         seed: int = 0
+        lengths: str = "{}"                 # JSON {name: max_new_tokens}: each env's completion length
+        account: str | None = None          # the order's account, for its customer environments
 
         async def __call__(self):
             from tinker_cookbook.tokenizer_utils import get_tokenizer
 
             weights = parse_mix(self.envs)
-            envs = load_single_turn(list(weights))
+            lengths = {str(n): int(v) for n, v in json.loads(self.lengths).items()}
+            envs = load_single_turn(list(weights), account=self.account)
             schedule = MixSchedule({n: len(e) for n, e in envs.items()}, weights, seed=self.seed)
             renderer = renderers.get_renderer(self.renderer_name, tokenizer=get_tokenizer(self.model_name_for_tokenizer))
             return RegistryMixDataset(envs, schedule, renderer=renderer, groups_per_batch=self.groups_per_batch,
-                                      group_size=self.group_size, n_batches=self.n_batches), None
+                                      group_size=self.group_size, n_batches=self.n_batches,
+                                      lengths=lengths), None
 
     return RegistryEnv, RegistryGroup, RegistryMixDataset, RegistryMixDatasetBuilder
 

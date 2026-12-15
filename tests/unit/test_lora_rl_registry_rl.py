@@ -111,3 +111,80 @@ def test_a_job_the_gateway_gave_up_is_asked_again_and_other_failures_are_not():
     with pytest.raises(RuntimeError, match="refused"):
         asyncio.run(one(refused))
     assert refused.calls == 1
+
+
+def test_env_rollout_limits_per_env(monkeypatch):
+    import asyncio
+    import json
+
+    pytest.importorskip("tinker_cookbook")
+    from tinker_cookbook import renderers, tokenizer_utils
+
+    class SingleTurn:
+        def __len__(self):
+            return 4
+
+        def get_problem(self, i):
+            return {"prompt": f"p{i}", "ground_truth": 1}
+
+        def compute_reward(self, problem, completion):
+            return 1.0
+
+    loaded = {}
+
+    def load(names, *, account=None):
+        loaded["account"] = account
+        return {n: SingleTurn() for n in names}
+
+    monkeypatch.setattr(registry_rl, "load_single_turn", load)
+    monkeypatch.setattr(tokenizer_utils, "get_tokenizer", lambda name: object())
+    monkeypatch.setattr(renderers, "get_renderer", lambda name, tokenizer: object())
+    *_, Builder = registry_rl.build_classes()
+    builder = Builder(envs="a:5000,b:5000", lengths=json.dumps({"a": 512, "b": 4096}), account="acme",
+                      groups_per_batch=16, group_size=2, model_name_for_tokenizer="m", renderer_name="r")
+    dataset, _ = asyncio.run(builder())
+    limits = {}
+    for group in dataset.get_batch(0) + dataset.get_batch(1):
+        for env in asyncio.run(group.make_envs()):
+            limits.setdefault(env.env_name, set()).add(env.rollout_limits.max_turn_tokens)
+    assert limits == {"a": {512}, "b": {4096}}
+    assert loaded["account"] == "acme"
+
+
+def test_group_logging_tags_are_metric_safe():
+    pytest.importorskip("tinker_cookbook")
+    from reliquary.lora_rl.metrics import metric_env
+
+    _, Group, *_ = registry_rl.build_classes()
+    name = "customer:acme/x@" + "0" * 64
+    assert Group(name, None, {}, None, 2).logging_tags() == [metric_env(name)]
+
+
+def test_customer_env_loaded_through_customer_environment(monkeypatch):
+    import reliquary.customer_env.rl as customer_rl
+
+    built = []
+
+    class Fake:
+        def __init__(self, name):
+            built.append(name)
+
+        def __len__(self):
+            return 1
+
+        def get_problem(self, i):
+            return {"prompt": "p"}
+
+        def compute_reward(self, problem, completion):
+            return 0.0
+
+    name = "customer:acme/x@" + "0" * 64
+    monkeypatch.setattr(customer_rl, "CustomerEnvironment", Fake)
+    envs = registry_rl.load_single_turn([name], account="acme")
+    assert built == [name] and isinstance(envs[name], Fake)
+
+
+def test_a_mix_names_customer_versions():
+    name = "customer:acme/x@" + "0" * 64
+    assert parse_mix(f"{name}:3000,a:7000") == {name: 0.3, "a": 0.7}
+    assert parse_mix(name) == {name: 1.0}

@@ -1,0 +1,265 @@
+import asyncio
+import json
+import stat
+from types import SimpleNamespace
+
+import pytest
+
+from reliquary.lora_rl import loop
+from reliquary.lora_rl.loop import LoopSpec, read_spec_file, stop_reason, write_spec_file
+
+
+def _spec(tmp_path, **over):
+    fields = dict(task_id="order-tinker-t1", base_url="https://tinker-t1.example", model="Qwen/Qwen3-8B",
+                  renderer="qwen3_disable_thinking", environments=(("reliquary_dapo_math_v1", 10000, 2048),),
+                  group_size=8, groups_per_batch=32, learning_rate=4e-5, lora_rank=32, max_completion_tokens=2048,
+                  temperature=1.0, max_tokens=None, deadline_at=10_000.0, account=None,
+                  log_path=str(tmp_path / "order-tinker-t1"))
+    fields.update(over)
+    return LoopSpec(**fields)
+
+
+def test_stop_reason_margins(tmp_path):
+    spec = _spec(tmp_path, deadline_at=10_000.0)
+    quiet = dict(tokens_used=0, stop_requested=False, market_stopped=False)
+    assert stop_reason(spec, now=9_100, **quiet) == "deadline"
+    assert stop_reason(spec, now=9_099, **quiet) is None
+
+    budget = _spec(tmp_path, max_tokens=1_000_000, groups_per_batch=32, group_size=8, max_completion_tokens=2048,
+                   deadline_at=1e12)
+    assert stop_reason(budget, now=0, tokens_used=475_712, stop_requested=False, market_stopped=False) == "max_tokens"
+    assert stop_reason(budget, now=0, tokens_used=475_711, stop_requested=False, market_stopped=False) is None
+    assert stop_reason(budget, now=0, tokens_used=0, stop_requested=False, market_stopped=True) == "market_stopped"
+
+    assert stop_reason(budget, now=1e13, tokens_used=10**9, stop_requested=True, market_stopped=True) == "cancel"
+    assert stop_reason(budget, now=1e13, tokens_used=10**9, stop_requested=False, market_stopped=True) == \
+        "market_stopped"
+    assert stop_reason(budget, now=1e13, tokens_used=10**9, stop_requested=False, market_stopped=False) == "deadline"
+
+
+def test_from_admin_reads_the_row(tmp_path):
+    row = {"task_id": "order-tinker-t1", "model": "Qwen/Qwen3-8B", "model_revision": "r", "account": "acme",
+           "deadline_at": 12345.0, "max_tokens": 9_000_000, "loop_stop_requested_at": None,
+           "lora": {"environments": [{"name": "a", "share_bps": 7000, "max_new_tokens": 512, "thinking": False},
+                                     {"name": "b", "share_bps": 3000, "max_new_tokens": 4096, "thinking": False}],
+                    "training": {"group_size": 8, "groups_per_batch": 16, "learning_rate": 1e-5, "lora_rank": 16,
+                                 "max_completion_tokens": 4096, "temperature": 0.9},
+                    "renderer": "qwen3_disable_thinking", "gateway_url": "https://tinker-t1.example"}}
+    spec = LoopSpec.from_admin(row, log_root=tmp_path)
+    assert spec == LoopSpec(task_id="order-tinker-t1", base_url="https://tinker-t1.example", model="Qwen/Qwen3-8B",
+                            renderer="qwen3_disable_thinking", environments=(("a", 7000, 512), ("b", 3000, 4096)),
+                            group_size=8, groups_per_batch=16, learning_rate=1e-5, lora_rank=16,
+                            max_completion_tokens=4096, temperature=0.9, max_tokens=9_000_000, deadline_at=12345.0,
+                            account="acme", log_path=str(tmp_path / "order-tinker-t1"))
+
+
+def test_spec_file_roundtrip_and_mode(tmp_path):
+    spec = _spec(tmp_path, account="acme", max_tokens=5_000_000,
+                 environments=(("a", 6000, 512), ("customer:acme/x@" + "0" * 64, 4000, 1024)))
+    path = tmp_path / "state" / "order-tinker-t1" / "spec.json"
+    write_spec_file(path, spec, admin_url="http://admin:8080", admin_secret=b"s" * 40)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert set(json.loads(path.read_text())) == {"loop", "admin_url", "admin_secret"}
+    assert read_spec_file(path) == (spec, "http://admin:8080", b"s" * 40)
+
+
+def test_admin_poll_calls_the_loop_poll_route():
+    calls = []
+
+    class Admin:
+        def json(self, method, path):
+            calls.append((method, path))
+            return {"tokens_used": 3, "stop_requested": False, "market_stopped": False}
+
+    poll = loop.admin_poll(Admin(), "order-tinker-t1")
+    assert asyncio.run(poll())["tokens_used"] == 3
+    assert calls == [("GET", "/admin/v1/training/lora/order-tinker-t1/loop-poll")]
+
+
+def _keep_completer(monkeypatch):
+    """``coalesce_cookbook_sampling`` patches the cookbook's completer: put it back after the test."""
+    from tinker_cookbook import completers
+
+    monkeypatch.setattr(completers.TinkerTokenCompleter, "__call__", completers.TinkerTokenCompleter.__call__)
+
+
+def test_run_loop_saves_final_on_stop(tmp_path, monkeypatch):
+    pytest.importorskip("tinker_cookbook")
+    import tinker
+    from tinker_cookbook.rl import train
+
+    _keep_completer(monkeypatch)
+    events = []
+
+    def done(path):
+        async def result():
+            return SimpleNamespace(path=path)
+        return result()
+
+    class FakeTraining:
+        def save_state(self, name, ttl_seconds=None):
+            events.append(("save_state", name))
+            return done(f"tinker://m/weights/{name}")
+
+        def save_weights_for_sampler(self, name, ttl_seconds=None):
+            events.append(("save_weights_for_sampler", name))
+            return done(f"tinker://m/sampler_weights/{name}")
+
+    class FakeService:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            events.append(("close",))
+
+        async def create_lora_training_client(self, base_model, rank=32, user_metadata=None):
+            return FakeTraining()
+
+    seen = {}
+
+    async def fake_main(config):
+        seen["config"] = config
+        with tinker.ServiceClient(base_url=config.base_url) as service:
+            await service.create_lora_training_client(config.model_name, rank=config.lora_rank)
+            while True:
+                await asyncio.sleep(0.01)
+
+    polls = []
+
+    async def poll():
+        polls.append(1)
+        return {"tokens_used": 0, "stop_requested": len(polls) >= 2, "market_stopped": False}
+
+    monkeypatch.setattr(train, "main", fake_main)
+    monkeypatch.setattr(tinker, "ServiceClient", FakeService)
+    spec = _spec(tmp_path, deadline_at=1e12)
+    originals = dict(FakeService.__dict__)
+    assert asyncio.run(loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02)) == "cancel"
+    saves = [e for e in events if e[0] != "close"]
+    assert sorted(saves) == [("save_state", "final"), ("save_weights_for_sampler", "final")]
+    assert events[-1] == ("close",), "the session stays open until the final save is made"
+    record = json.loads((tmp_path / "order-tinker-t1" / "checkpoints.jsonl").read_text().splitlines()[-1])
+    assert record["name"] == "final" and record["final"] is True
+    config = seen["config"]
+    assert (config.max_tokens, config.save_every, config.eval_every, config.recipe_name, config.log_path) == \
+        (2048, 10, 0, "reliquary_lora_rl", spec.log_path)
+    assert dict(FakeService.__dict__) == originals, "the client class is put back as it was"
+
+
+def test_run_loop_resumes_from_checkpoint_record(tmp_path, monkeypatch):
+    pytest.importorskip("tinker_cookbook")
+    import tinker
+    from tinker_cookbook import checkpoint_utils
+    from tinker_cookbook.rl import train
+
+    _keep_completer(monkeypatch)
+    spec = _spec(tmp_path, deadline_at=1e12)
+    log = tmp_path / "order-tinker-t1"
+    log.mkdir()
+    (log / "checkpoints.jsonl").write_text(json.dumps(
+        {"name": "000010", "batch": 10, "epoch": 0, "final": False, "state_path": "tinker://m/weights/000010",
+         "sampler_path": "tinker://m/sampler_weights/000010"}) + "\n")
+
+    class Sentinel(Exception):
+        pass
+
+    calls = []
+
+    class FakeService:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def create_lora_training_client(self, *args, **kwargs):
+            calls.append(("create_lora_training_client", args))
+            raise Sentinel
+
+        def create_training_client_from_state_with_optimizer(self, path, **kwargs):
+            calls.append(("create_training_client_from_state_with_optimizer", path))
+            raise Sentinel
+
+    async def no_check(*args, **kwargs):
+        return None
+
+    async def poll():
+        return {"tokens_used": 0, "stop_requested": False, "market_stopped": False}
+
+    monkeypatch.setattr(tinker, "ServiceClient", FakeService)
+    monkeypatch.setattr(checkpoint_utils, "check_renderer_name_for_checkpoint_async", no_check)
+    monkeypatch.setattr(train, "fetch_model_pricing", lambda *args, **kwargs: None)
+    with pytest.raises(Sentinel):
+        asyncio.run(loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.05))
+    assert calls == [("create_training_client_from_state_with_optimizer", "tinker://m/weights/000010")]
+
+
+def test_cli_exit_codes(tmp_path, monkeypatch):
+    path = tmp_path / "spec.json"
+    write_spec_file(path, _spec(tmp_path), admin_url="http://admin", admin_secret=b"s" * 40)
+    monkeypatch.setenv("TINKER_API_KEY", "tml-loop")
+    outcomes = {"ok": "cancel", "save": loop.FinalSaveFailed("no"), "other": RuntimeError("boom")}
+    codes = {}
+    for case, outcome in outcomes.items():
+        async def fake_run(spec, *, api_key, poll, every_s=15.0, outcome=outcome):
+            assert api_key == "tml-loop"
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        monkeypatch.setattr(loop, "run_loop", fake_run)
+        codes[case] = loop.main(["--spec", str(path)])
+    assert codes == {"ok": 0, "save": 3, "other": 1}
+
+
+def test_run_loop_stops_at_the_deadline_while_the_admin_is_down(tmp_path, monkeypatch):
+    pytest.importorskip("tinker_cookbook")
+    import tinker
+    from tinker_cookbook.rl import train
+
+    _keep_completer(monkeypatch)
+    saved = []
+
+    class FakeTraining:
+        def save_state(self, name, ttl_seconds=None):
+            saved.append(name)
+
+            async def result():
+                return SimpleNamespace(path=f"tinker://m/weights/{name}")
+            return result()
+
+        save_weights_for_sampler = save_state
+
+    class FakeService:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        async def create_lora_training_client(self, *args, **kwargs):
+            return FakeTraining()
+
+    async def fake_main(config):
+        with tinker.ServiceClient() as service:
+            await service.create_lora_training_client(config.model_name)
+            while True:
+                await asyncio.sleep(0.01)
+
+    async def poll():
+        raise ConnectionError("admin down")
+
+    monkeypatch.setattr(train, "main", fake_main)
+    monkeypatch.setattr(tinker, "ServiceClient", FakeService)
+    spec = _spec(tmp_path, deadline_at=0.0)
+    assert asyncio.run(loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02)) == "deadline"
+    assert saved == ["final", "final"]
