@@ -7,6 +7,8 @@ from reliquary.tinker_market import gateway_pod
 ENV = {"RELIQUARY_RL_TRAINER_URL": "https://v.example/rl/order-tinker-t1/", "RELIQUARY_RL_TRAINER_TOKEN": "tok",
        "RELIQUARY_TINKER_PUBLIC_URL": "https://pod.example/",
        "RELIQUARY_TINKER_API_KEY_SHA256S": hashlib.sha256(b"k").hexdigest()}
+CONFIG = {"task_id": "order-tinker-t1", "model_id": "Qwen/Qwen3-8B", "api_key_sha256s": []}
+KEYS = "RELIQUARY_TINKER_API_KEY_SHA256S"
 
 
 def test_the_pod_takes_the_hosted_trainer_pods_variables():
@@ -56,15 +58,16 @@ def test_the_gateway_runs_in_lora_mode_against_its_market():
     assert "--tinker-market-url https://v.example/rl/order-tinker-t1/trainer" in extra
     assert "--tinker-public-url https://pod.example" in extra
     assert "--tinker-task-id order-tinker-t1" in extra                 # its checkpoint keys' task, not parsed from the URL
-    env = gateway_pod.gateway_env(pod, {})
+    env = gateway_pod.gateway_env(pod, ENV, CONFIG)
     assert env["RELIQUARY_TINKER_MARKET_TOKEN"] == "tok" and len(env["RELIQUARY_TINKER_NONCE_SECRET"]) == 64
-    assert gateway_pod.gateway_env(pod, {})["RELIQUARY_TINKER_NONCE_SECRET"] != env["RELIQUARY_TINKER_NONCE_SECRET"]
+    assert gateway_pod.gateway_env(pod, ENV, CONFIG)["RELIQUARY_TINKER_NONCE_SECRET"] != \
+        env["RELIQUARY_TINKER_NONCE_SECRET"]
 
 
 def test_the_tunnel_token_stays_out_of_the_gateway_and_off_the_command_line():
     pod = gateway_pod.pod_settings(ENV | {"RELIQUARY_TINKER_TUNNEL_TOKEN": "secret-tunnel"})
     assert pod["tunnel_token"] == "secret-tunnel"
-    env = gateway_pod.gateway_env(pod, ENV | {"RELIQUARY_TINKER_TUNNEL_TOKEN": "secret-tunnel"})
+    env = gateway_pod.gateway_env(pod, ENV | {"RELIQUARY_TINKER_TUNNEL_TOKEN": "secret-tunnel"}, CONFIG)
     assert "RELIQUARY_TINKER_TUNNEL_TOKEN" not in env and env["RELIQUARY_TINKER_MARKET_TOKEN"] == "tok"
     assert "secret-tunnel" not in " ".join(gateway_pod.tunnel_command())
     assert gateway_pod.pod_settings(ENV)["tunnel_token"] is None
@@ -163,4 +166,33 @@ def test_a_failed_final_done_is_retried_without_saving_again():
 
 def test_the_gateway_env_carries_the_internal_token():
     pod = gateway_pod.pod_settings(ENV) | {"internal_token": "itok"}
-    assert gateway_pod.gateway_env(pod, {})["RELIQUARY_TINKER_INTERNAL_TOKEN"] == "itok"
+    assert gateway_pod.gateway_env(pod, ENV, CONFIG)["RELIQUARY_TINKER_INTERNAL_TOKEN"] == "itok"
+
+
+def test_managed_pod_gateway_gets_only_loop_key():
+    env = ENV | {KEYS: ""}
+    pod = gateway_pod.pod_settings(env)                  # present but empty: a managed order's pod
+    assert gateway_pod.pod_keys(env, {"api_key_sha256s": ["ab" * 32]}) == "ab" * 32
+    assert gateway_pod.gateway_env(pod, env, {"api_key_sha256s": ["ab" * 32]})[KEYS] == "ab" * 32
+
+
+def test_pod_refuses_empty_key_list():
+    with pytest.raises(RuntimeError, match="no API key for the gateway"):
+        gateway_pod.pod_keys({KEYS: ""}, {"api_key_sha256s": []})
+    with pytest.raises(RuntimeError, match="no API key for the gateway"):
+        gateway_pod.pod_keys({KEYS: " , "}, {})
+    with pytest.raises(RuntimeError):
+        gateway_pod.pod_keys({KEYS: ""}, {"api_key_sha256s": "ab" * 32})     # a string is not a list
+    with pytest.raises(RuntimeError, match="no API key for the gateway"):
+        gateway_pod.gateway_env(gateway_pod.pod_settings(ENV | {KEYS: ""}), ENV | {KEYS: ""}, {"api_key_sha256s": []})
+
+
+def test_byol_pod_keeps_customer_key():
+    assert gateway_pod.pod_keys({KEYS: "cd" * 32}, {"api_key_sha256s": []}) == "cd" * 32
+    assert gateway_pod.pod_keys({KEYS: "cd" * 32}, {"api_key_sha256s": ["ab" * 32, "cd" * 32]}) == \
+        "cd" * 32 + "," + "ab" * 32
+
+
+def test_the_pod_still_needs_the_key_variable():
+    with pytest.raises(ValueError):
+        gateway_pod.pod_settings({k: v for k, v in ENV.items() if k != KEYS})

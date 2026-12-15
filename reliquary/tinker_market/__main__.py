@@ -30,11 +30,13 @@ class Pay:
     """The corpus pay path of one task (``task.TinkerTask``): its job's record store, miners document and
     settler, kept in line with the registry entry by ``update``."""
 
-    def __init__(self, task, *, records, archives, oldest_pending, clock=time.time) -> None:
+    def __init__(self, task, *, records, archives, oldest_pending, clock=time.time,
+                 loop_secret: bytes | None = None) -> None:
         from reliquary.validator.corpus_miner_states import MinerStates
         from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler
 
         self.task, self.job_id, self.records, self.clock = task, task.job_id, records, clock
+        self.loop_secret = loop_secret
         self.miner_states = MinerStates(records, task.job_id, clock=clock)
         self.settler = CorpusPeriodSettler(task_id=task.task_id, job_id=task.job_id, cap=task.cap, records=records,
                                            archives=archives, oldest_pending=oldest_pending, clock=clock,
@@ -67,7 +69,23 @@ class Pay:
         """The gateway pod's start (``GET /rl/trainer/tinker/config``)."""
         task = self.task
         return {"task_id": task.task_id, "model_id": task.model_id, "model_revision": task.model_revision,
-                "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id}
+                "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id,
+                "api_key_sha256s": self.api_key_sha256s()}
+
+    def api_key_sha256s(self) -> list[str]:
+        """The keys the market adds to its pod's gateway: a managed order's loop key digest, else none."""
+        from collections.abc import Mapping
+
+        from reliquary.lora_rl.keys import loop_key, loop_key_sha256
+
+        order = self.task.params.get("training_order") or {}
+        if not isinstance(order.get("lora"), Mapping):
+            return []
+        if self.loop_secret is None:
+            # fails closed: a pod with no key refuses to start
+            logger.error("tinker market: managed order %s but no loop key secret", self.task.task_id)
+            return []
+        return [loop_key_sha256(loop_key(self.loop_secret, self.task.task_id))]
 
     def view(self, *, open_: bool) -> dict:
         """The market's public view (``GET /rl/auction``, listed by the RL front): ``kind`` ``tinker``, its base
@@ -206,7 +224,8 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
         if not lab_model:
             return {}
         return {"task_id": args.task_id, "model_id": lab_model, "model_revision": args.lab_revision,
-                "max_lora_rank": 32, "eos_token_id": None, "stopped": stopped(), "stop_reason": ledger.stop_reason()}
+                "max_lora_rank": 32, "eos_token_id": None, "api_key_sha256s": [], "stopped": stopped(),
+                "stop_reason": ledger.stop_reason()}
 
     stop_sent = {"done": False}
 
@@ -369,7 +388,10 @@ def serve(args) -> None:
         task = tinker_task(entries[args.task_id])
         Path(args.state_dir).mkdir(parents=True, exist_ok=True)
         ledger = TinkerLedger(Path(args.state_dir) / "tinker-market.sqlite3")
+        from reliquary.lora_rl.keys import loop_secret
+
         pay = Pay(task, records=BucketRecordStore(), oldest_pending=ledger.oldest_unwritten,
+                  loop_secret=loop_secret(os.environ),
                   archives=R2PeriodArchives(guard=R2Archives(served=lambda: (task.task_id,), served_only=True)))
         from reliquary.validator.rl_async_service import executor_trainer_auth
 
