@@ -1,6 +1,7 @@
 import asyncio
 import json
 import stat
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -137,7 +138,7 @@ def test_run_loop_saves_final_on_stop(tmp_path, monkeypatch):
     monkeypatch.setattr(tinker, "ServiceClient", FakeService)
     spec = _spec(tmp_path, deadline_at=1e12)
     originals = dict(FakeService.__dict__)
-    assert asyncio.run(loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02)) == "cancel"
+    assert asyncio.run(loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02, step_grace_s=0.05)) == "cancel"
     saves = [e for e in events if e[0] != "close"]
     assert sorted(saves) == [("save_state", "final"), ("save_weights_for_sampler", "final")]
     assert events[-1] == ("close",), "the session stays open until the final save is made"
@@ -261,5 +262,179 @@ def test_run_loop_stops_at_the_deadline_while_the_admin_is_down(tmp_path, monkey
     monkeypatch.setattr(train, "main", fake_main)
     monkeypatch.setattr(tinker, "ServiceClient", FakeService)
     spec = _spec(tmp_path, deadline_at=0.0)
-    assert asyncio.run(loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02)) == "deadline"
+    assert asyncio.run(loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02, step_grace_s=0.05)) == \
+        "deadline"
     assert saved == ["final", "final"]
+
+
+def _fake_envs(monkeypatch):
+    from tinker_cookbook import renderers, tokenizer_utils
+
+    from reliquary.lora_rl import registry_rl
+
+    class SingleTurn:
+        def __len__(self):
+            return 4
+
+        def get_problem(self, i):
+            return {"prompt": f"p{i}"}
+
+        def compute_reward(self, problem, completion):
+            return 0.0
+
+    monkeypatch.setattr(registry_rl, "load_single_turn",
+                        lambda names, *, account=None: {n: SingleTurn() for n in names})
+    monkeypatch.setattr(tokenizer_utils, "get_tokenizer", lambda name: object())
+    monkeypatch.setattr(renderers, "get_renderer", lambda name, tokenizer: object())
+
+
+def _fake_service(events, *, save_hangs=False):
+    async def saved(path):
+        if save_hangs:
+            await asyncio.Event().wait()        # a save stuck behind a lost request turn
+        return SimpleNamespace(path=path)
+
+    class FakeTraining:
+        def save_state(self, name, ttl_seconds=None):
+            events.append(("save_state", name))
+            return asyncio.ensure_future(saved(f"tinker://m/weights/{name}"))   # a request future
+
+        def save_weights_for_sampler(self, name, ttl_seconds=None):
+            events.append(("save_weights_for_sampler", name))
+            return asyncio.ensure_future(saved(f"tinker://m/sampler_weights/{name}"))   # a request future
+
+    class FakeService:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            events.append(("close",))
+
+        async def create_lora_training_client(self, *args, **kwargs):
+            return FakeTraining()
+
+    return FakeService
+
+
+def _last_record(spec):
+    return json.loads((Path(spec.log_path) / "checkpoints.jsonl").read_text().splitlines()[-1])
+
+
+def test_a_stop_ends_the_run_between_two_steps(tmp_path, monkeypatch):
+    pytest.importorskip("tinker_cookbook")
+    import tinker
+    from tinker_cookbook.rl import train
+
+    _keep_completer(monkeypatch)
+    _fake_envs(monkeypatch)
+    events, steps = [], []
+
+    async def fake_main(config):
+        with tinker.ServiceClient() as service:
+            await service.create_lora_training_client(config.model_name)
+            dataset, _ = await config.dataset_builder()
+            for i in range(1000):
+                dataset.get_batch(i)
+                steps.append(("start", i))
+                await asyncio.sleep(0.05)       # a step: sampling, forward_backward, optim_step
+                steps.append(("end", i))
+
+    polls = []
+
+    async def poll():
+        polls.append(1)
+        return {"tokens_used": 0, "stop_requested": len(polls) >= 2, "market_stopped": False}
+
+    monkeypatch.setattr(train, "main", fake_main)
+    monkeypatch.setattr(tinker, "ServiceClient", _fake_service(events))
+    spec = _spec(tmp_path, deadline_at=1e12)
+    reason = asyncio.run(asyncio.wait_for(
+        loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02, step_grace_s=60.0), timeout=10))
+    assert reason == "cancel"
+    started = [i for kind, i in steps if kind == "start"]
+    assert started == [i for kind, i in steps if kind == "end"], "no step is cut in half"
+    assert _last_record(spec)["batch"] == started[-1] + 1
+    assert [e for e in events if e[0] != "close"] == [("save_state", "final"), ("save_weights_for_sampler", "final")]
+
+
+@pytest.mark.parametrize("save_hangs", [False, True])
+def test_a_step_that_never_ends_is_cancelled_and_the_save_is_bounded(tmp_path, monkeypatch, save_hangs):
+    pytest.importorskip("tinker_cookbook")
+    import tinker
+    from tinker_cookbook.rl import train
+
+    _keep_completer(monkeypatch)
+    _fake_envs(monkeypatch)
+    events = []
+
+    async def fake_main(config):
+        with tinker.ServiceClient() as service:
+            await service.create_lora_training_client(config.model_name)
+            dataset, _ = await config.dataset_builder()
+            dataset.get_batch(0)
+            await asyncio.Event().wait()        # a training request that never returns
+
+    async def poll():
+        return {"tokens_used": 0, "stop_requested": True, "market_stopped": False}
+
+    monkeypatch.setattr(train, "main", fake_main)
+    monkeypatch.setattr(tinker, "ServiceClient", _fake_service(events, save_hangs=save_hangs))
+    spec = _spec(tmp_path, deadline_at=1e12)
+    run = loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02, step_grace_s=0.05, save_timeout_s=0.2)
+    if save_hangs:
+        with pytest.raises(loop.FinalSaveFailed):
+            asyncio.run(asyncio.wait_for(run, timeout=10))
+    else:
+        assert asyncio.run(asyncio.wait_for(run, timeout=10)) == "cancel"
+        assert _last_record(spec)["name"] == "final"
+    assert ("save_state", "final") in events
+
+
+@pytest.mark.parametrize(("resumed", "stop_batch"), [(0, 3), (50, 1)])
+def test_the_local_token_count_stops_before_a_stale_poll(tmp_path, monkeypatch, resumed, stop_batch):
+    pytest.importorskip("tinker_cookbook")
+    import tinker
+    from tinker_cookbook import completers
+    from tinker_cookbook.rl import train
+
+    _keep_completer(monkeypatch)
+    _fake_envs(monkeypatch)
+    events, sampled = [], []
+
+    class Sampler:
+        async def sample(self, *, prompt, num_samples, sampling_params):
+            seqs = [tinker.SampledSequence(stop_reason="length", sequence_id=f"s{i}", _tokens_list=[7] * 16,
+                                           _logprobs_list=[-0.1] * 16) for i in range(num_samples)]
+            sampled.append(16 * num_samples)
+            return tinker.SampleResponse(sequences=seqs)
+
+    async def fake_main(config):
+        with tinker.ServiceClient() as service:
+            await service.create_lora_training_client(config.model_name)
+            dataset, _ = await config.dataset_builder()
+            completer = completers.TinkerTokenCompleter(sampling_client=Sampler(), max_tokens=16)
+            for i in range(1000):
+                dataset.get_batch(i)
+                await asyncio.gather(*[completer(tinker.ModelInput.from_ints([1, 2]), stop=[9]) for _ in range(2)])
+                await asyncio.sleep(0.03)
+
+    async def poll():
+        return {"tokens_used": 0, "stop_requested": False, "market_stopped": False}   # stale: nothing verified yet
+
+    spec = _spec(tmp_path, deadline_at=1e12, max_tokens=100, groups_per_batch=1, group_size=2,
+                 max_completion_tokens=16, environments=(("a", 10000, 16),))
+    if resumed:
+        Path(spec.log_path).mkdir(parents=True)
+        (Path(spec.log_path) / "checkpoints.jsonl").write_text(json.dumps(
+            {"name": "000010", "batch": 10, "state_path": "tinker://m/weights/000010",
+             "cumulative_tokens": {"sampled": resumed}}) + "\n")
+    monkeypatch.setattr(train, "main", fake_main)
+    monkeypatch.setattr(tinker, "ServiceClient", _fake_service(events))
+    reason = asyncio.run(asyncio.wait_for(
+        loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02, step_grace_s=60.0), timeout=10))
+    assert reason == "max_tokens"
+    assert _last_record(spec)["batch"] == stop_batch
+    assert resumed + sum(sampled) <= spec.max_tokens, "the order stays within its budget"

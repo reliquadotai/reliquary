@@ -188,3 +188,6 @@ def test_a_mix_names_customer_versions():
     name = "customer:acme/x@" + "0" * 64
     assert parse_mix(f"{name}:3000,a:7000") == {name: 0.3, "a": 0.7}
     assert parse_mix(name) == {name: 1.0}
+    for bad in ("a:b", "env:O.3"):
+        with pytest.raises(ValueError):
+            parse_mix(bad)

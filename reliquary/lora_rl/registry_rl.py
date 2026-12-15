@@ -19,7 +19,7 @@ import asyncio
 import json
 import logging
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -27,14 +27,18 @@ logger = logging.getLogger(__name__)
 
 def parse_mix(text: str) -> dict[str, float]:
     """``name:weight,...`` (a bare name weighs 1) as normalized weights; ValueError on an empty, duplicate or
-    non-positive entry. The weight is after the last colon (a customer id has one of its own)."""
+    non-positive entry. A customer id has a colon of its own: its weight is after the last one."""
+    from reliquary.customer_env import is_customer_env
+
     mix: dict[str, float] = {}
     for part in (p.strip() for p in text.split(",")):
         if not part:
             continue
-        name, sep, weight = part.rpartition(":")
-        if not sep or (weight.strip() and not _is_number(weight)):
-            name, weight = part, ""
+        name, _, weight = part.partition(":")
+        if is_customer_env(part):
+            name, sep, weight = part.rpartition(":")
+            if not sep or (weight.strip() and not _is_number(weight)):
+                name, weight = part, ""
         name = name.strip()
         value = float(weight) if weight.strip() else 1.0
         if not name or name in mix or not value > 0:
@@ -97,7 +101,8 @@ def _gcd(a: int, b: int) -> int:
 def load_single_turn(names: Sequence[str], *, account: str | None = None) -> dict[str, Any]:
     """The named environments, single-turn only (``get_problem`` / ``compute_reward``): a ``customer:`` version
     through ``CustomerEnvironment`` (rows and reward host, as on the RL contract path), the rest from the registry.
-    A customer version needs the order's ``account`` (the order was checked against it at create)."""
+    A customer version needs the order's ``account`` to be set; its ownership (own or public version) was checked
+    when the order was created, so it is not checked again here."""
     from reliquary.customer_env import is_customer_env
     from reliquary.customer_env import rl as customer_rl
     from reliquary.environment import load_environment
@@ -131,6 +136,7 @@ class SampleCoalescer:
         self.window_s = window_s
         self.retries = retries
         self._pending: dict[tuple, list] = {}
+        self.sampled_tokens = 0          # completion tokens returned so far (the loop's own spend count)
 
     async def sample(self, client, *, prompt, stop, max_tokens: int, temperature: float):
         key = (id(client), tuple(prompt.to_ints()), repr(stop), int(max_tokens), float(temperature))
@@ -161,6 +167,7 @@ class SampleCoalescer:
                                    error, attempt + 1, self.retries)
             if len(result.sequences) != len(futures):
                 raise RuntimeError(f"asked {len(futures)} samples, got {len(result.sequences)}")
+            self.sampled_tokens += sum(len(sequence.tokens) for sequence in result.sequences)
         except Exception as error:  # noqa: BLE001 - every caller of the batch sees the failure
             for future in futures:
                 if not future.done():
@@ -255,12 +262,18 @@ def build_classes():
             return [metric_env(self.env_name)]
 
     class RegistryMixDataset(RLDataset):
+        # Called with the batch index before a batch is drawn, i.e. between two steps; it may raise to end the run
+        # there (the managed loop's stop).
+        gate: Callable[[int], None] | None = None
+
         def __init__(self, envs: Mapping[str, Any], schedule: MixSchedule, *, renderer, groups_per_batch: int,
                      group_size: int, n_batches: int, lengths: Mapping[str, int] | None = None) -> None:
             self.envs, self.schedule, self.renderer, self.lengths = envs, schedule, renderer, dict(lengths or {})
             self.groups_per_batch, self.group_size, self.n_batches = groups_per_batch, group_size, n_batches
 
         def get_batch(self, index: int):
+            if self.gate is not None:
+                self.gate(index)
             return [RegistryGroup(name, self.envs[name], self.envs[name].get_problem(i), self.renderer,
                                   self.group_size, self.lengths.get(name))
                     for name, i in self.schedule.batch(index, self.groups_per_batch)]

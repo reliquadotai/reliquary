@@ -18,6 +18,7 @@ import dataclasses
 import json
 import logging
 import os
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -34,10 +35,23 @@ RECIPE_NAME = "reliquary_lora_rl"
 # The dataset's length: the run ends on a stop, not on running out of batches.
 MAX_BATCHES = 1_000_000
 EXIT_SAVE_FAILED = 3
+# Once a stop is due, how long the loop waits for the step in flight to end before cancelling it, and how long the
+# final save may take: together within FINAL_SAVE_MARGIN_S.
+STEP_GRACE_S = 600.0
+SAVE_TIMEOUT_S = 240.0
+CLOSE_TIMEOUT_S = 30.0
 
 
 class FinalSaveFailed(RuntimeError):
     """The loop stopped but its ``final`` save could not be made."""
+
+
+class LoopStopped(Exception):
+    """Raised by the dataset's gate before batch ``batch`` is drawn: the run ends between two steps."""
+
+    def __init__(self, reason: str, batch: int) -> None:
+        super().__init__(f"{reason} before batch {batch}")
+        self.reason, self.batch = reason, batch
 
 
 @dataclass(frozen=True)
@@ -133,11 +147,14 @@ def admin_poll(admin, task_id: str) -> Callable[[], Awaitable[dict]]:
     return poll
 
 
-def cookbook_config(spec: LoopSpec):
-    """The cookbook's ``rl.train.Config`` for ``spec``: the mix as ``name:share_bps``, each env's length."""
+def cookbook_config(spec: LoopSpec, *, gate: Callable[[int], None] | None = None):
+    """The cookbook's ``rl.train.Config`` for ``spec``: the mix as ``name:share_bps``, each env's length. ``gate``
+    runs before each batch is drawn (on this config's own dataset class)."""
     from tinker_cookbook.rl.train import Config
 
-    *_, Builder = build_classes()
+    _, _, Dataset, Builder = build_classes()
+    if gate is not None:
+        Dataset.gate = staticmethod(gate)
     mix = ",".join(f"{name}:{bps}" for name, bps, _ in spec.environments)
     lengths = json.dumps({name: length for name, _, length in spec.environments}, sort_keys=True)
     builder = Builder(envs=mix, lengths=lengths, account=spec.account, groups_per_batch=spec.groups_per_batch,
@@ -183,12 +200,11 @@ class _ClientCapture:
                     delattr(cls, name)
             else:
                 setattr(cls, name, original)
-        for close in self._deferred:
-            try:
-                close()
-            except Exception:  # noqa: BLE001 - the save is made; a failed close only loses the session's status
-                logger.exception("closing the training session failed")
-        self._deferred.clear()
+        deferred, self._deferred = self._deferred, []
+        if deferred:
+            closer = threading.Thread(target=_close_all, args=(deferred,), daemon=True)
+            closer.start()
+            closer.join(CLOSE_TIMEOUT_S)        # a session stuck on a lost request must not hold the exit
 
     def _capturing(self, create):
         def call(client, *args, **kwargs):
@@ -212,8 +228,50 @@ class _ClientCapture:
         return exit_
 
 
+def _close_all(closes: list[Callable[[], Any]]) -> None:
+    for close in closes:
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - the save is made or failed already; a close only reports the status
+            logger.exception("closing the training session failed")
+
+
+class _StopState:
+    """The latest poll and the loop's own sampled-token count. ``tokens_used`` is the larger of the two: the polled
+    count only holds verified tokens and is published every few minutes, the local one is current. ``base`` is
+    the sampled total of the checkpoint the run resumed from."""
+
+    def __init__(self, spec: LoopSpec, local: Callable[[], int], *, base: int = 0) -> None:
+        self.spec, self.local, self.base = spec, local, base
+        self.polled: Mapping[str, Any] = {}
+        self.on_stop: Callable[[], None] = lambda: None
+
+    def tokens_used(self) -> int:
+        return max(self.base + self.local(), int(self.polled.get("tokens_used") or 0))
+
+    def reason(self) -> str | None:
+        return stop_reason(self.spec, now=time.time(), tokens_used=self.tokens_used(),
+                           stop_requested=bool(self.polled.get("stop_requested")),
+                           market_stopped=bool(self.polled.get("market_stopped")))
+
+    def gate(self, batch: int) -> None:
+        reason = self.reason()
+        if reason is not None:
+            self.on_stop()
+            raise LoopStopped(reason, batch)
+
+
+def _resumed_sampled_tokens(log_path: str) -> int:
+    from tinker_cookbook import checkpoint_utils
+
+    record = checkpoint_utils.get_last_checkpoint(log_path)
+    return int((record.get("cumulative_tokens", {}) or {}).get("sampled", 0)) if record else 0
+
+
 def _resume_batch(log_path: str) -> int:
-    """The batch after the last logged step (the final record's ``batch``)."""
+    """The batch after the last logged step: the final record's ``batch`` after a cancel mid step (the stop between
+    steps knows it exactly). The step in flight may have been applied already: a resume from ``final`` would then
+    train it again."""
     last = None
     metrics = Path(log_path) / "metrics.jsonl"
     if metrics.exists():
@@ -228,57 +286,69 @@ def _resume_batch(log_path: str) -> int:
 
 
 async def run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable[Mapping[str, Any]]],
-                   every_s: float = 15.0) -> str:
-    """Train until a stop (then save ``final`` and return its reason) or until the cookbook ends
-    (``"completed"``: the cookbook made its own final save). ``FinalSaveFailed`` when the stop's save fails."""
+                   every_s: float = 15.0, step_grace_s: float = STEP_GRACE_S,
+                   save_timeout_s: float = SAVE_TIMEOUT_S) -> str:
+    """Train until a stop (then save ``final`` and return its reason) or until the cookbook ends (``"completed"``:
+    the cookbook made its own final save). ``FinalSaveFailed`` when the stop's save fails or times out.
+
+    A stop ends the run between two steps: the dataset's gate raises ``LoopStopped`` before the next batch is drawn,
+    so no training request is cut in half (a request cancelled while it is submitted leaves the client's request
+    order with a gap that every later request, the save included, waits on). Only when the step in flight has not
+    ended ``step_grace_s`` after the stop is due is it cancelled; the save is bounded by ``save_timeout_s``."""
     import tinker
     from tinker_cookbook import checkpoint_utils
     from tinker_cookbook.rl import train
 
     os.environ["TINKER_API_KEY"] = api_key
     Path(spec.log_path).mkdir(parents=True, exist_ok=True)
-    config = cookbook_config(spec)
-    coalesce_cookbook_sampling()                # one sample job per group, not per sequence
+    coalescer = coalesce_cookbook_sampling()    # one sample job per group, not per sequence; counts what it sampled
+    stop = _StopState(spec, lambda: coalescer.sampled_tokens, base=_resumed_sampled_tokens(spec.log_path))
+    config = cookbook_config(spec, gate=stop.gate)
     with _ClientCapture(tinker.ServiceClient) as capture:
+        stop.on_stop = lambda: setattr(capture, "stopping", True)
         task = asyncio.create_task(train.main(config))
+        due_at = None
         try:
             while True:
                 done, _ = await asyncio.wait({task}, timeout=every_s)
                 if done:
-                    task.result()
-                    return "completed"
-                try:
-                    state = await poll()
-                except Exception as error:  # noqa: BLE001 - an admin blip does not end the run; the deadline still does
-                    logger.warning("loop poll failed (%s)", error)
-                    state = {}
-                reason = stop_reason(spec, now=time.time(), tokens_used=int(state.get("tokens_used") or 0),
-                                     stop_requested=bool(state.get("stop_requested")),
-                                     market_stopped=bool(state.get("market_stopped")))
-                if reason is not None:
                     break
-            logger.info("stopping %s: %s", spec.task_id, reason)
-            capture.stopping = True
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception:  # noqa: BLE001 - the step in flight failed while stopping; the save still runs
-                logger.exception("the training loop failed while stopping")
-            else:
-                return reason                   # it ended on its own first, final save included
+                try:
+                    stop.polled = await asyncio.wait_for(poll(), timeout=max(every_s * 4, 60.0))
+                except Exception as error:  # noqa: BLE001 - an admin blip does not end the run; the rest still does
+                    logger.warning("loop poll failed (%s)", error)
+                if due_at is None and stop.reason() is not None:
+                    due_at = time.monotonic()
+                    logger.info("stop due for %s (%s): ending after the step in flight", spec.task_id, stop.reason())
+                if due_at is not None and time.monotonic() - due_at >= step_grace_s:
+                    logger.warning("the step in flight did not end within %.0f s: cancelling it", step_grace_s)
+                    capture.stopping = True
+                    task.cancel()
+                    await asyncio.wait({task}, timeout=save_timeout_s)
+                    break
         finally:
             if not task.done():
                 task.cancel()
+        error = None if task.cancelled() else task.exception()
+        if isinstance(error, LoopStopped):
+            reason, batch = error.reason, error.batch
+        elif error is None and not task.cancelled():
+            return "completed"
+        elif due_at is None:
+            raise error or asyncio.CancelledError()  # failed on its own: the supervisor restarts it
+        else:
+            if error is not None:
+                logger.error("the training loop failed while stopping: %r", error)
+            reason, batch = stop.reason() or "cancel", _resume_batch(spec.log_path)
+        logger.info("stopping %s: %s", spec.task_id, reason)
         if capture.training_client is None:
             raise FinalSaveFailed("no training client to save from")
         try:
-            await checkpoint_utils.save_checkpoint_async(
+            await asyncio.wait_for(checkpoint_utils.save_checkpoint_async(
                 capture.training_client, name="final", log_path=spec.log_path, kind="both", ttl_seconds=None,
-                loop_state={"batch": _resume_batch(spec.log_path), "final": True, "stop_reason": reason})
+                loop_state={"batch": batch, "final": True, "stop_reason": reason}), timeout=save_timeout_s)
         except Exception as error:
-            raise FinalSaveFailed(f"the final save failed: {error}") from error
+            raise FinalSaveFailed(f"the final save failed: {error!r}") from error
         return reason
 
 
