@@ -516,6 +516,19 @@ def lora_loop_row(entry) -> dict:
             "loop_stop_requested_at": order.get("loop_stop_requested_at")}
 
 
+def loop_poll(entry, spend: Mapping[str, Any] | None, *, now: float) -> dict:
+    """``GET /training/lora/{task_id}/loop-poll``: what a managed loop reads between steps. ``tokens_used`` is
+    what the market has accrued at the tinker lease prices; the loop stops itself on either stop."""
+    order = entry.params[TRAINING_PARAM]
+    periods = (spend or {}).get("periods") or []
+    tokens = sum(float(row[1]) for period in periods for row in (period.get("buckets") or {}).get("tinker", ()))
+    deadline = order.get("deadline_at")
+    return {"tokens_used": int(tokens),
+            "stop_requested": order.get("loop_stop_requested_at") is not None,
+            "market_stopped": bool(entry.status != "active" or (spend or {}).get("stopped")
+                                   or (deadline is not None and now >= float(deadline)))}
+
+
 def lora_task_id(body: CreateLora, task_prefix: str) -> str:
     """``<prefix>tinker-<id>``: the job id the corpus and order controls leave to the order's market."""
     from reliquary.eval.prompt_source import tinker_job_prefix
@@ -612,7 +625,7 @@ def training_view(entry) -> dict:
 
 
 __all__ = ["CreateLora", "CreateTraining", "LORA_LOOP_LIMIT_ENV", "LoraCheck", "LoraMixRefused", "LoraTraining",
-           "is_managed_lora", "lora_entry", "lora_loop_limit", "lora_loop_row", "lora_mix_check", "lora_order_digest",
+           "is_managed_lora", "loop_poll", "lora_entry", "lora_loop_limit", "lora_loop_row", "lora_mix_check", "lora_order_digest",
            "lora_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
            "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
            "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",

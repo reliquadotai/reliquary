@@ -255,3 +255,61 @@ def test_managed_digest_covers_the_mix():
 def test_lora_routes_not_shadowed(on):
     listed = on("GET", "/admin/v1/training/lora")
     assert listed.status_code == 200 and listed.json() == {"orders": []}
+
+
+# The loop's routes.
+
+def _spend(*tokens, stopped=False):
+    return {"stopped": stopped, "periods": [{"buckets": {"tinker": [[1e-6, t]]}} for t in tokens]}
+
+
+def _spend_is(monkeypatch, spend):
+    from reliquary.validator import rl_spend
+
+    monkeypatch.setattr(rl_spend, "read_spend", lambda run: spend)
+
+
+def test_loop_poll_sums_tokens(on, monkeypatch):
+    _managed(on, 1)
+    entry = on.registry["entries"]["order-tinker-m0"]
+    assert training.loop_poll(entry, _spend(1000, 2500), now=0.0)["tokens_used"] == 3500
+    assert training.loop_poll(entry, None, now=0.0)["tokens_used"] == 0
+    _spend_is(monkeypatch, _spend(1000, 2500))
+    answer = on("GET", "/admin/v1/training/lora/order-tinker-m0/loop-poll")
+    assert answer.status_code == 200
+    assert answer.json() == {"tokens_used": 3500, "stop_requested": False, "market_stopped": False}
+
+
+def test_loop_poll_market_stopped(on):
+    from dataclasses import replace
+
+    _managed(on, 1)
+    entry = on.registry["entries"]["order-tinker-m0"]
+    deadline = entry.params["training_order"]["deadline_at"]
+    assert not training.loop_poll(entry, _spend(1), now=deadline - 1)["market_stopped"]
+    assert training.loop_poll(entry, _spend(1), now=deadline)["market_stopped"]
+    assert training.loop_poll(entry, _spend(1, stopped=True), now=0.0)["market_stopped"]
+    retired = replace(entry, status="retired", retired_at=1)
+    assert training.loop_poll(retired, None, now=0.0)["market_stopped"]
+
+
+def test_loop_stop_idempotent(on, monkeypatch):
+    _managed(on, 1)
+    _spend_is(monkeypatch, None)
+    assert on("POST", "/admin/v1/training/lora",
+              {k: v for k, v in _order("b1").items()
+               if k not in ("environments", "training", "gateway_url")}).status_code == 201
+    first = on("POST", "/admin/v1/training/order-tinker-m0/loop-stop", {})
+    assert first.status_code == 200, first.text
+    stamp = first.json()["loop_stop_requested_at"]
+    assert stamp is not None
+    time.sleep(0.01)
+    again = on("POST", "/admin/v1/training/order-tinker-m0/loop-stop", {})
+    assert again.status_code == 200 and again.json()["loop_stop_requested_at"] == stamp
+    entry = on.registry["entries"]["order-tinker-m0"]
+    assert entry.params["training_order"]["loop_stop_requested_at"] == stamp
+    assert training.loop_poll(entry, None, now=0.0)["stop_requested"] is True
+    assert on("GET", "/admin/v1/training/lora/order-tinker-m0/loop-poll").json()["stop_requested"] is True
+    assert on("POST", "/admin/v1/training/order-tinker-b1/loop-stop", {}).status_code == 404
+    assert on("GET", "/admin/v1/training/lora/order-tinker-b1/loop-poll").status_code == 404
+    assert on("POST", "/admin/v1/training/order-tinker-zz/loop-stop", {}).status_code == 404

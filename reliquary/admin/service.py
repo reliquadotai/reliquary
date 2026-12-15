@@ -2221,6 +2221,27 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
             return {"orders": [lora_loop_row(e) for e in await managed_lora_entries()]}
 
+        async def managed_lora_task(task_id: str):
+            """The entry of a managed loop order (retired or not): 404 for any other task."""
+            entry = await training_task(task_id)
+            if not isinstance((entry.params["training_order"] or {}).get("lora"), Mapping):
+                raise HTTPException(status_code=404, detail="lora_unknown")
+            return entry
+
+        @router.get("/training/lora/{task_id}/loop-poll")
+        async def lora_loop_poll(task_id: str):
+            """What the loop reads between steps: tokens the market accrued, a stop requested, a market stop."""
+            from reliquary.admin.training import loop_poll
+            from reliquary.validator import rl_spend
+
+            entry = await managed_lora_task(task_id)
+            try:
+                spend = await asyncio.to_thread(rl_spend_reader or rl_spend.read_spend, task_id)
+            except Exception as exc:
+                logger.warning("admin: the spend of %s is unreadable: %r", task_id, exc)
+                return JSONResponse(status_code=503, content={"detail": "spend_unreadable", "code": "spend_unreadable"})
+            return loop_poll(entry, spend, now=clock())
+
         @router.post("/training/lora")
         async def create_lora(body: CreateLora, response: Response):
             """A LoRA RL order (``admin.training.CreateLora``): declared as a training order is (replay, price
@@ -2450,6 +2471,18 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 except Exception as exc:
                     raise HTTPException(status_code=503, detail="drand_unavailable") from exc
             return training_spend(entry, summary, retired_time=retired_time)
+
+        @router.post("/training/{task_id}/loop-stop")
+        async def lora_loop_stop(task_id: str) -> dict:
+            """The order's stop request for its loop (kept at its first time; the loop reads it by polling)."""
+            await managed_lora_task(task_id)
+            try:
+                await registry_store.request_loop_stop(task_id, clock())
+            except (RegistryError, registry_store.RegistryConflict) as exc:
+                raise HTTPException(status_code=409 if isinstance(exc, RegistryError) else 503,
+                                    detail=str(exc)) from exc
+            entry = await managed_lora_task(task_id)
+            return {"task_id": task_id, "loop_stop_requested_at": entry.params["training_order"]["loop_stop_requested_at"]}
 
         @router.post("/training/{task_id}/retire")
         async def retire_training(task_id: str, body: Retire) -> dict:

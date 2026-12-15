@@ -244,6 +244,22 @@ async def retire_task_entry(
     )
 
 
+def _loop_stop(entries: Mapping[str, TaskEntry], task_id: str, at: float) -> dict[str, TaskEntry]:
+    entry = entries.get(task_id)
+    if entry is None:
+        raise RegistryError(f"task {task_id!r} is not in the registry")
+    order = entry.params.get("training_order")
+    if not isinstance(order, Mapping) or order.get("loop_stop_requested_at") is not None:
+        return dict(entries)
+    stopped = {**order, "loop_stop_requested_at": at}
+    return {**entries, task_id: replace(entry, params={**entry.params, "training_order": stopped})}
+
+
+async def request_loop_stop(task_id: str, at: float, *, attempts: int = 5, **client_kwargs) -> None:
+    """A managed loop's stop request, kept at its first time (a repeat writes nothing new)."""
+    await _mutate(lambda e: _loop_stop(e, task_id, at), attempts=attempts, **client_kwargs)
+
+
 async def set_task_admission(task_id: str, admission: str, *, attempts: int = 5,
                              **client_kwargs) -> None:
     """Admission has its own CAS object; legacy economic writers cannot drop it."""
