@@ -436,6 +436,7 @@ class SignedSweEpisodeRunner:
         return signed_episode_deadline(self._job.episode.sandbox.budgets.wall_s)
 
     def _default_runner(self, url: str):
+        from reliquary.environment.agentic_swe import episode_tool_parameters
         from reliquary.miner.harness_episode import HarnessEpisodeRunner
 
         return HarnessEpisodeRunner(gateway_url=url, model=self._model_name,
@@ -444,7 +445,8 @@ class SignedSweEpisodeRunner:
                                     max_tokens=self._job.episode.max_tokens_per_turn,
                                     max_turns=self._job.episode.max_turns,
                                     spec=getattr(self, "_harness", None), variant=getattr(self, "_variant", 0),
-                                    format_stop=self.format_stop)
+                                    format_stop=self.format_stop,
+                                    tool_parameters=episode_tool_parameters(getattr(self._job, "episode", None)))
 
     async def _runner(self, url: str):
         async with self._runners_lock:

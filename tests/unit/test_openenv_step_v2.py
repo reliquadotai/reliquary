@@ -131,3 +131,31 @@ def test_an_mcp_episode_carries_the_envs_tools_and_renders_with_them(monkeypatch
 def test_mcp_tools_are_required_by_openenv_mcp_and_only_there(episode):
     with pytest.raises(JobError, match="mcp_tools"):
         _parse_episode(episode, eval_job=True)
+
+
+@pytest.mark.parametrize("episode, expected", [(mcp(), MCP_TOOLS), (v2(), ACTION), (copy.deepcopy(V1), None)])
+def test_the_miners_episode_loop_renders_with_the_jobs_tools(monkeypatch, episode, expected):
+    # The miner plays a signed episode through its own runner (HarnessEpisodeRunner), not job_turn_renderer: it
+    # must show the same tools, or an openenv-step@2 / openenv-mcp renderer refuses to build.
+    import asyncio
+
+    pytest.importorskip("reliquary_sandbox.attest")
+    from reliquary.miner.signed_episode import SignedSweEpisodeRunner
+
+    seen = {}
+
+    def fake_load(checkpoint_dir, tools=("bash", "edit"), *, spec=None, variant=0, tool_parameters=None):
+        seen.update(tools=tools, tool_parameters=tool_parameters)
+        return "renderer"
+
+    monkeypatch.setattr(agentic_swe, "load_turn_renderer", fake_load)
+    sessions = SimpleNamespace(validator_hotkey="5CqTdCcXCC7kv1Nwq2sCeJUNVqxbBPXjMAUXrbhRJtrUiyPP", prefix="/corpus")
+    signed = SignedSweEpisodeRunner(
+        job=SimpleNamespace(episode=_parse_episode(episode, eval_job=True)),
+        hotkey="5CT5jwBEAhveEjgiSCQbkaKcKcUyF3VJ8qNXM9rXsuQyn3Kd", sign_binding=lambda b: "s", sessions=sessions,
+        model_name="m", renderer_model_dir="/ck", generate_url="http://127.0.0.1:1",
+        sampling=SimpleNamespace(temperature=1.0, top_p=1.0, top_k=0, max_new_tokens=8, min_new_tokens=0),
+        source=object(), harness="spec")
+    episode_runner = signed._default_runner("http://gateway")
+    assert asyncio.run(episode_runner._renderer(("step",))) == "renderer"
+    assert seen == {"tools": ("step",), "tool_parameters": expected}

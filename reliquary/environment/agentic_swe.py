@@ -158,10 +158,10 @@ def job_turn_renderer(job, checkpoint_dir: str) -> QwenTurnRenderer:
     """The turn renderer of a signed job: its tools, in its harness. The miner, the intake
     and the export all build this one."""
     return load_turn_renderer(checkpoint_dir, tools=job.episode.sandbox.tools, spec=job_harness(job),
-                              tool_parameters=_tool_parameters(job.episode))
+                              tool_parameters=episode_tool_parameters(job.episode))
 
 
-def _tool_parameters(episode):
+def episode_tool_parameters(episode):
     """What a job's harness shows beside its tools: openenv-step@2's action schema, openenv-mcp@1's env tools."""
     tools = getattr(episode, "mcp_tools", None)
     return list(tools) if tools is not None else getattr(episode, "action_schema", None)

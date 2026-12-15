@@ -61,7 +61,7 @@ class HarnessEpisodeRunner:
 
     def __init__(self, *, gateway_url: str, model: str, renderer_dir: str, generate_url: str,
                  sampling, max_tokens: int, max_turns: int, load_renderer=None, client=None,
-                 spec=None, variant: int = 0, format_stop: bool = False) -> None:
+                 spec=None, variant: int = 0, format_stop: bool = False, tool_parameters=None) -> None:
         self._url = gateway_url
         self._model = model
         self._renderer_dir = renderer_dir
@@ -72,6 +72,9 @@ class HarnessEpisodeRunner:
         self._load_renderer = load_renderer
         # The harness spec (None: the compatibility one) and the surface variant played.
         self._spec, self._variant = spec, int(variant)
+        # What the spec shows beside its tools (openenv-step@2's action schema, openenv-mcp's env tools): the
+        # job's, as every other side renders it (`agentic_swe.job_turn_renderer`).
+        self._tool_parameters = tool_parameters
         # An async RL lease's episode ends at the model's first malformed turn (`format_error`, scored 0) instead
         # of going on to a trajectory the validator refuses (a corpus or window episode keeps going).
         self._format_stop = bool(format_stop)
@@ -102,11 +105,12 @@ class HarnessEpisodeRunner:
                 load = self._load_renderer
                 if load is None:
                     from reliquary.environment.agentic_swe import load_turn_renderer as load
-                if self._spec is None and self._variant == 0:
+                if self._spec is None and self._variant == 0 and self._tool_parameters is None:
                     self._renderers[key] = await asyncio.to_thread(load, self._renderer_dir, tools=key)
                 else:
                     self._renderers[key] = await asyncio.to_thread(load, self._renderer_dir, tools=key,
-                                                                   spec=self._spec, variant=self._variant)
+                                                                   spec=self._spec, variant=self._variant,
+                                                                   tool_parameters=self._tool_parameters)
             return self._renderers[key]
 
     async def run(self, *, token: dict[str, Any], prompt: str, on_trace=None) -> HarnessEpisodeResult:
