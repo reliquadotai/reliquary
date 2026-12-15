@@ -5,7 +5,7 @@ The platform rents it as it rents a hosted order's trainer pod and gives it the 
 ``RELIQUARY_RL_TRAINER_URL`` (the validator front's root, with ``RELIQUARY_TASK_ID``; or its ``/rl/<task>``) and ``RELIQUARY_RL_TRAINER_TOKEN`` (its trainer
 executor token, ``POST /admin/v1/executors``); plus ``RELIQUARY_TINKER_PUBLIC_URL`` (the pod's own HTTPS URL: the
 customer's Tinker SDK and the miners' adapter downloads reach it there) and ``RELIQUARY_TINKER_API_KEY_SHA256S``
-(the customer's keys; empty for a managed order). The gateway serves only those keys and the config's
+(the customer's keys; empty or absent for a managed order). The gateway serves only those keys and the config's
 ``api_key_sha256s`` (a managed order's loop key), and the pod refuses to start when both are empty. Optionally
 ``RELIQUARY_TINKER_TUNNEL_TOKEN``, the order's Cloudflare tunnel (its public URL's): once the gateway is ready the pod
 runs ``cloudflared`` with it, so the pod needs no inbound port.
@@ -38,8 +38,6 @@ API_KEYS_ENV = "RELIQUARY_TINKER_API_KEY_SHA256S"
 
 
 def pod_settings(env: Mapping[str, str] = os.environ) -> dict:
-    if API_KEYS_ENV not in env:
-        raise ValueError(f"a Tinker gateway pod needs {API_KEYS_ENV}")   # empty is allowed: pod_keys checks the union
     required = {}
     for name in ("RELIQUARY_RL_TRAINER_URL", "RELIQUARY_RL_TRAINER_TOKEN", "RELIQUARY_TINKER_PUBLIC_URL"):
         value = str(env.get(name, "")).strip()

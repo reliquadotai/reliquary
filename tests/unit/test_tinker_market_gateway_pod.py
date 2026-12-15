@@ -14,7 +14,7 @@ KEYS = "RELIQUARY_TINKER_API_KEY_SHA256S"
 def test_the_pod_takes_the_hosted_trainer_pods_variables():
     pod = gateway_pod.pod_settings(ENV)
     assert pod["trainer_url"] == "https://v.example/rl/order-tinker-t1" and pod["public_url"] == "https://pod.example"
-    for name in ENV:
+    for name in (n for n in ENV if n != KEYS):      # the key list may be absent (pod_keys checks the union)
         with pytest.raises(ValueError, match=name):
             gateway_pod.pod_settings({k: v for k, v in ENV.items() if k != name})
 
@@ -193,6 +193,13 @@ def test_byol_pod_keeps_customer_key():
         "cd" * 32 + "," + "ab" * 32
 
 
-def test_the_pod_still_needs_the_key_variable():
-    with pytest.raises(ValueError):
-        gateway_pod.pod_settings({k: v for k, v in ENV.items() if k != KEYS})
+def test_an_absent_key_variable_is_an_empty_one():
+    # Lium may drop an empty variable: absent reads as empty, and the union still fails closed
+    absent = {k: v for k, v in ENV.items() if k != KEYS}
+    pod = gateway_pod.pod_settings(absent)
+    assert gateway_pod.pod_keys(absent, {"api_key_sha256s": ["ab" * 32]}) == "ab" * 32
+    assert gateway_pod.gateway_env(pod, absent, {"api_key_sha256s": ["ab" * 32]})[KEYS] == "ab" * 32
+    with pytest.raises(RuntimeError, match="no API key for the gateway"):
+        gateway_pod.pod_keys(absent, {"api_key_sha256s": []})
+    with pytest.raises(RuntimeError, match="no API key for the gateway"):
+        gateway_pod.gateway_env(pod, absent, {})
