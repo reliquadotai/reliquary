@@ -348,6 +348,14 @@ def test_view_loop_block(on):
                             "restarts": 1, "failures": 0, "reason": None}
 
 
+def test_view_loop_block_carries_a_failed_final_save(on):
+    # the platform flags the order on this reason (needs_attention): the customer gets an older periodic save
+    _managed(on, 1)
+    entry = on.registry["entries"]["order-tinker-m0"]
+    loop = training.training_view(entry, _loop_status(state="done", reason="final_save_failed"), 1)["loop"]
+    assert (loop["state"], loop["reason"]) == ("done", "final_save_failed")
+
+
 def test_view_loop_block_before_any_status(on):
     _managed(on, 1)
     entry = on.registry["entries"]["order-tinker-m0"]
