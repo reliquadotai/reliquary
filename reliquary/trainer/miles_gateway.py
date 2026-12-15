@@ -61,7 +61,7 @@ def _from_registry() -> tuple[dict[str, str], dict[str, int]]:
             types[b.repo.rsplit("/", 1)[-1].lower()] = b.miles_model_type
             # the first fit row's TP (4B measured: TP1 runs out of memory on a 141 GB H200); a family with no fit
             # row (Qwen3-8B, Tinker only) takes its Tinker TP
-            tp = f.rl_fit[0].tp if f.rl_fit else (f.tinker.tp if f.tinker else None)
+            tp = f.rl_fit[0].tp if f.rl_fit else (f.lora.tp if f.lora else None)
             if tp is not None:
                 tps[b.miles_model_type] = tp
     return types, tps

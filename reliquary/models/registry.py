@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from reliquary.constants import MOE_ARCHITECTURES, SUPPORTED_ARCHITECTURES, architecture_of
 
 from reliquary.models.spec import (  # noqa: F401
-    SCHEMA, TASKS, Base, Family, RlFit, Shape, State, Task, TinkerSpec,
+    SCHEMA, TASKS, Base, Family, LoraSpec, RlFit, Shape, State, Task,
 )
 
 
@@ -43,11 +43,11 @@ def validate(families: Sequence[Family]) -> None:
             raise ValueError(f"{f.id}: experts on a non-MoE architecture with a task not closed")
         if st["agentic"] != "closed" and not f.renderer:
             raise ValueError(f"{f.id}: agentic not closed without renderer")
-        if st["rl_tinker"] != "closed" and f.tinker is None:
-            raise ValueError(f"{f.id}: rl_tinker not closed without tinker block")
+        if st["rl_lora"] != "closed" and f.lora is None:
+            raise ValueError(f"{f.id}: rl_lora not closed without lora block")
         if st["rl_full"] != "closed" and not f.rl_fit:
             raise ValueError(f"{f.id}: rl_full not closed without rl_fit")
-        if any(st[t] != "closed" for t in ("rl_tinker", "rl_full")) and any(
+        if any(st[t] != "closed" for t in ("rl_lora", "rl_full")) and any(
             b.miles_model_type is None for b in f.bases
         ):
             raise ValueError(f"{f.id}: rl task not closed with a base lacking miles_model_type")
@@ -124,12 +124,12 @@ def to_document() -> dict:
                     }
                     for r in f.rl_fit
                 ],
-                "tinker": None
-                if f.tinker is None
+                "lora": None
+                if f.lora is None
                 else {
-                    "gpu_families": list(f.tinker.gpu_families),
-                    "tp": f.tinker.tp,
-                    "max_lora_rank": f.tinker.max_lora_rank,
+                    "gpu_families": list(f.lora.gpu_families),
+                    "tp": f.lora.tp,
+                    "max_lora_rank": f.lora.max_lora_rank,
                 },
             }
             for f in FAMILIES

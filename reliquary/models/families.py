@@ -1,11 +1,11 @@
 """The family data. Shapes and revisions read from HF config.json on 2026-12-14."""
 from __future__ import annotations
 
-from reliquary.models.spec import Base, Family, RlFit, Shape, TinkerSpec
+from reliquary.models.spec import Base, Family, LoraSpec, RlFit, Shape
 
 _R = "renderers:qwen38@"
 _CTX = 65536
-_T1 = TinkerSpec(("H100", "H200", "B200"), 1, 32)
+_T1 = LoraSpec(("H100", "H200", "B200"), 1, 32)
 
 
 def _tasks(open_=(), early=()):
@@ -22,16 +22,16 @@ FAMILIES: tuple[Family, ...] = (
     Family(
         "qwen3.5-9b", "Qwen3.5 9B", "Qwen3_5ForConditionalGeneration", Shape(4096, 32, None), 9, 9,
         (Base("Qwen/Qwen3.5-9B", "c202236235762e1c871ad0ccb60c8ee5ba337b9a", "qwen3.5-9B"),),
-        _tasks(("batch", "eval", "agentic", "rl_tinker"), ("rl_full",)), _R,
+        _tasks(("batch", "eval", "agentic", "rl_lora"), ("rl_full",)), _R,
         (_fit("H200", 8, 4, 75_000_000, True), _fit("H200", 4, 4, 50_000_000), _fit("H100", 8, 4, 70_000_000)),
         _T1,
     ),
     Family(
         "qwen3.8-27b", "Qwen3.8 27B", "Qwen3_5ForConditionalGeneration", Shape(5120, 64, None), 27, 27,
         (Base("Qwen/Qwen3.8-27B", "37561816e66b5b9153b1b64c10968c18c1e6f4a0", "qwen3.8-27B"),),
-        _tasks(("batch", "eval", "agentic"), ("rl_tinker", "rl_full")), _R,
+        _tasks(("batch", "eval", "agentic"), ("rl_lora", "rl_full")), _R,
         (_fit("H200", 8, 8, 30_800_000, True),),
-        TinkerSpec(("H200", "B200"), 2, 32),
+        LoraSpec(("H200", "B200"), 2, 32),
     ),
     Family(
         "qwen3.5-4b", "Qwen3.5 4B", "Qwen3_5ForConditionalGeneration", Shape(2560, 32, None), 4, 4,
@@ -46,7 +46,7 @@ FAMILIES: tuple[Family, ...] = (
     Family(
         "qwen3-8b", "Qwen3 8B", "Qwen3ForCausalLM", Shape(4096, 36, None), 8, 8,
         (Base("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218", "qwen3-8B"),),
-        _tasks((), ("batch", "eval", "rl_tinker")), None, (), _T1,
+        _tasks((), ("batch", "eval", "rl_lora")), None, (), _T1,
     ),
     Family(
         "qwen3-4b-base", "Qwen3 4B Base", "Qwen3ForCausalLM", Shape(2560, 36, None), 4, 4,

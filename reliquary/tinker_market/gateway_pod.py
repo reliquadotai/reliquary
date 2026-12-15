@@ -163,7 +163,7 @@ def gateway_defaults(model_id: str) -> dict[str, str]:
     from reliquary.tinker_market.task import TINKER_MODEL_TYPES
 
     family = family_for_repo(model_id)
-    tp = family.tinker.tp if family is not None and family.tinker is not None else 1
+    tp = family.lora.tp if family is not None and family.lora is not None else 1
     defaults = {"RELIQUARY_MILES_TP": str(tp), "RELIQUARY_MILES_EXTRA_ARGS": ""}
     if model_id in TINKER_MODEL_TYPES:
         defaults["RELIQUARY_MILES_MODEL_TYPE"] = TINKER_MODEL_TYPES[model_id]

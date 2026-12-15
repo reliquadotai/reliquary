@@ -37,7 +37,7 @@ def test_the_config_comes_from_its_market_with_the_executor_token():
                     "headers": {"Authorization": "Bearer tok"}}
 
 
-def test_the_pod_defaults_the_registry_tinker_tp():
+def test_the_pod_defaults_the_registry_lora_tp():
     assert gateway_pod.gateway_defaults("Qwen/Qwen3.8-27B")["RELIQUARY_MILES_TP"] == "2"
     assert gateway_pod.gateway_defaults("Qwen/Qwen3.5-9B")["RELIQUARY_MILES_TP"] == "1"
     assert gateway_pod.gateway_defaults("someone/unlisted")["RELIQUARY_MILES_TP"] == "1"

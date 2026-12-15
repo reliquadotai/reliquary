@@ -5,9 +5,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-Task = Literal["batch", "eval", "agentic", "rl_tinker", "rl_full"]
+Task = Literal["batch", "eval", "agentic", "rl_lora", "rl_full"]
 State = Literal["open", "early_access", "closed"]
-TASKS: tuple[Task, ...] = ("batch", "eval", "agentic", "rl_tinker", "rl_full")
+TASKS: tuple[Task, ...] = ("batch", "eval", "agentic", "rl_lora", "rl_full")
 SCHEMA = "reliquary/models/v1"
 
 
@@ -36,7 +36,7 @@ class RlFit:
 
 
 @dataclass(frozen=True)
-class TinkerSpec:
+class LoraSpec:
     gpu_families: tuple[str, ...]
     tp: int
     max_lora_rank: int
@@ -54,4 +54,4 @@ class Family:
     tasks: Mapping[Task, State]
     renderer: str | None
     rl_fit: tuple[RlFit, ...]
-    tinker: TinkerSpec | None
+    lora: LoraSpec | None
