@@ -14,11 +14,11 @@ from collections.abc import Mapping
 SANDBOX_DISTRIBUTION = "reliquary-sandbox"
 # The reliquary-sandbox commit this build verifies and drives. A job's contract pins
 # its own (`episode.sandbox.sandbox_commit`); both must agree.
-SANDBOX_COMMIT = "6b0c7d2f72ac86d675f27397b154c61b56ea58fe"  # 1fa9e9a + openenv-step@2 and openenv-mcp@1
+SANDBOX_COMMIT = "ff8d1aff6b46eeef98d6ec8b9c30be927abf8407"  # 1fa9e9a + openenv-step@2, openenv-mcp@1 and openenv-mcp-vl@2
 
 # The gateway (reliquary-sandbox-gateway, private) the tests run as a local gateway: it depends on the client at
 # SANDBOX_COMMIT. Never a dependency of a miner or a validator.
-SANDBOX_GATEWAY_COMMIT = "1087ec30a255ee6d17889d96322ded2f238fc30e"  # c5523ce at the client above
+SANDBOX_GATEWAY_COMMIT = "f038d3a860bd6ac488f2afad123272ed5cb562ee"  # fa9dc5a at the client above
 # Earlier releases this one serves identically: the same option digests, bridged env
 # identities and task fingerprints for every task without a network or sidecars (d680d5e
 # changes only the harness/ distribution of 7743b57; 68e819a adds only the customer entry and
@@ -31,6 +31,7 @@ SANDBOX_GATEWAY_COMMIT = "1087ec30a255ee6d17889d96322ded2f238fc30e"  # c5523ce a
 # runtime's Cathedral fix and the owner lookup of a package two distributions share.
 COMPATIBLE_SANDBOX_COMMITS = frozenset({
     SANDBOX_COMMIT,
+    "6b0c7d2f72ac86d675f27397b154c61b56ea58fe",
     "1fa9e9ab79e88e655d837566bd74a5a8a5dc9ec4",
     "4ed09e976f960966c8526faaa0017fed46bfcc1f",
     "370802b873298dea38a2a192a57b36f3b3eab7d8",
