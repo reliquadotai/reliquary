@@ -2,8 +2,8 @@ from collections import Counter
 
 import pytest
 
-from reliquary.tinker_market import registry_rl
-from reliquary.tinker_market.registry_rl import MixSchedule, parse_mix
+from reliquary.lora_rl import registry_rl
+from reliquary.lora_rl.registry_rl import MixSchedule, parse_mix
 
 
 def test_a_mix_is_normalized_and_refuses_bad_entries():
@@ -59,7 +59,7 @@ def test_a_groups_sample_calls_become_one_call_with_its_size():
     import pytest
 
     tinker = pytest.importorskip("tinker")
-    from reliquary.tinker_market.registry_rl import SampleCoalescer
+    from reliquary.lora_rl.registry_rl import SampleCoalescer
 
     calls = []
 
@@ -88,7 +88,7 @@ def test_a_job_the_gateway_gave_up_is_asked_again_and_other_failures_are_not():
     import pytest
 
     tinker = pytest.importorskip("tinker")
-    from reliquary.tinker_market.registry_rl import SampleCoalescer
+    from reliquary.lora_rl.registry_rl import SampleCoalescer
 
     class Client:
         def __init__(self, errors):

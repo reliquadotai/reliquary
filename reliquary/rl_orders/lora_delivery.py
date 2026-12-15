@@ -31,9 +31,10 @@ RETENTION_S = 30 * 86_400
 FINAL_SAVES_SETTLED = frozenset({"done", "none"})
 
 
-def is_tinker_order(entry: Any) -> bool:
+def is_lora_order(entry: Any) -> bool:
+    """A LoRA RL order; ``tinker`` is the mode orders declared before the rename carry."""
     order = (getattr(entry, "params", None) or {}).get("training_order")
-    return isinstance(order, Mapping) and order.get("mode") == "tinker"
+    return isinstance(order, Mapping) and order.get("mode") in ("lora", "tinker")
 
 
 def entry_retired_time(entry: Any) -> float:
@@ -65,12 +66,12 @@ def _saved(task_id: str, index: Mapping, *, now: float) -> list[dict]:
     for e in found:
         problem = record_problem(e)
         if problem is None and ttl_expired(e, now):
-            logger.warning("tinker delivery of %s: skipping checkpoint %s/%s/%s (its customer TTL of %ss expired)",
+            logger.warning("lora delivery of %s: skipping checkpoint %s/%s/%s (its customer TTL of %ss expired)",
                            task_id, e["model_id"], e["kind"], e["name"], e["ttl_seconds"])
         elif problem is None:
             valid.append(e)
         else:
-            logger.error("tinker delivery of %s: skipping checkpoint %r (%s)", task_id,
+            logger.error("lora delivery of %s: skipping checkpoint %r (%s)", task_id,
                          {k: e.get(k) for k in ("model_id", "kind", "name", "commit_id")} if isinstance(e, Mapping)
                          else e, problem[1])
     kept, slots, files, size, chunks = [], set(), 0, 0, 0
@@ -79,7 +80,7 @@ def _saved(task_id: str, index: Mapping, *, now: float) -> list[dict]:
         weight, blocks = sum(f["size"] for f in e["files"]), chunk_count(e["files"])
         if (slot in slots or len(kept) >= MAX_CHECKPOINTS or files + len(e["files"]) > MAX_V2_FILES
                 or size + weight > MAX_TOTAL_BYTES or chunks + blocks > MAX_CHUNKS):
-            logger.error("tinker delivery of %s: skipping checkpoint %s/%s/%s (duplicate or over the manifest's "
+            logger.error("lora delivery of %s: skipping checkpoint %s/%s/%s (duplicate or over the manifest's "
                          "limits)", task_id, *slot)
             continue
         kept.append(e)
@@ -88,7 +89,7 @@ def _saved(task_id: str, index: Mapping, *, now: float) -> list[dict]:
     return sorted(kept, key=lambda e: (e["model_id"], e["kind"], e["name"]))
 
 
-def deliver_tinker(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckpoints, *,
+def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckpoints, *,
                    is_final: Callable[[Any], bool], final_saves: str | None,
                    retired_time: Callable[[Any], float] = entry_retired_time) -> str:
     """One attempt: ``delivered`` (the manifest exists), ``no_steps`` (no checkpoint was ever committed) or
@@ -147,7 +148,7 @@ def deliver_tinker(entry: Any, store: PodCheckpointStore, checkpoints: OrderChec
         if kept is None or kept["manifest_sha256"] != manifest["manifest_sha256"]:
             raise CheckpointConflict("another manifest was published for this order") from exc
     removed = delete_prefix(store.client, store.bucket, f"{TINKER_PREFIX}{task_id}/")
-    logger.info("tinker delivery of %s: %d checkpoints, %d files; %s mirror objects dropped",
+    logger.info("lora delivery of %s: %d checkpoints, %d files; %s mirror objects dropped",
                 task_id, len(listed), len(files), removed)
     return "delivered"
 
@@ -164,7 +165,7 @@ def _mark_none(store: PodCheckpointStore, task_id: str, *, now: float, expires_a
     except Exception as exc:
         if _code(exc) not in _CONFLICT:
             raise
-    logger.info("tinker delivery of %s: nothing to deliver (marker until %.0f)", task_id, expires_at)
+    logger.info("lora delivery of %s: nothing to deliver (marker until %.0f)", task_id, expires_at)
 
 
 def delete_prefix(client: Any, bucket: str, prefix: str) -> int | None:
@@ -185,7 +186,7 @@ def delete_prefix(client: Any, bucket: str, prefix: str) -> int | None:
             if not page.get("IsTruncated") or not token:
                 return count
     except Exception:
-        logger.exception("tinker delivery: could not delete %s (%d objects deleted)", prefix, count)
+        logger.exception("lora delivery: could not delete %s (%d objects deleted)", prefix, count)
         return None
 
 
@@ -197,7 +198,7 @@ def sweep_expired(store: PodCheckpointStore, task_ids: Mapping[str, float], now:
         try:
             manifest = store.load_manifest(task_id)
         except Exception:
-            logger.exception("tinker retention: the manifest of %s is unreadable; kept", task_id)
+            logger.exception("lora retention: the manifest of %s is unreadable; kept", task_id)
             continue
         expires = float(manifest["expires_at"]) if manifest is not None and "expires_at" in manifest \
             else float(retired) + RETENTION_S
@@ -207,13 +208,13 @@ def sweep_expired(store: PodCheckpointStore, task_ids: Mapping[str, float], now:
             store.client.delete_object(Bucket=store.bucket, Key=f"{PREFIX}{task_id}/manifest.json")
         except Exception as exc:
             if _code(exc) not in _ABSENT:
-                logger.exception("tinker retention: could not delete the manifest of %s", task_id)
+                logger.exception("lora retention: could not delete the manifest of %s", task_id)
                 continue
         delivery = delete_prefix(store.client, store.bucket, f"{PREFIX}{task_id}/")
         mirror = delete_prefix(store.client, store.bucket, f"{TINKER_PREFIX}{task_id}/")
         if delivery is None or mirror is None:
             continue
-        logger.info("tinker retention: %s expired at %.0f; %d delivery and %d mirror objects deleted",
+        logger.info("lora retention: %s expired at %.0f; %d delivery and %d mirror objects deleted",
                     task_id, expires, delivery, mirror)
         swept.append(task_id)
     return swept

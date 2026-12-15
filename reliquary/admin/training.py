@@ -327,7 +327,7 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
                                   TRAINING_PARAM: order, **rail})
 
 
-class CreateTinker(BaseModel):
+class CreateLora(BaseModel):
     """A Tinker-mode order: Tinker API access to a LoRA gateway on ``model``@``model_revision`` (a base the gateway
     serves, ``tinker_market.task.TINKER_BASE_MODELS``), its
     samples drawn by the miners of the order's market, paid as a training order's (price ceiling, rail)."""
@@ -345,23 +345,23 @@ class CreateTinker(BaseModel):
     payout_rail: Literal["collector"] | None = None
 
 
-def tinker_task_id(body: CreateTinker, task_prefix: str) -> str:
+def lora_task_id(body: CreateLora, task_prefix: str) -> str:
     """``<prefix>tinker-<id>``: the job id the corpus and order controls leave to the order's market."""
     from reliquary.eval.prompt_source import tinker_job_prefix
 
     return f"{tinker_job_prefix(task_prefix)}{body.training_id}"
 
 
-def tinker_order_digest(body: CreateTinker) -> str:
+def lora_order_digest(body: CreateLora) -> str:
     from reliquary.protocol.release_contract import canonical_sha256
 
     return canonical_sha256({k: v for k, v in body.model_dump(mode="json").items() if v is not None})
 
 
-def tinker_entry(body: CreateTinker, *, task_prefix: str, price_params: Mapping[str, Any], created_at: float,
+def lora_entry(body: CreateLora, *, task_prefix: str, price_params: Mapping[str, Any], created_at: float,
                  eos_token_id: int):
     """The registry entry of a Tinker order: its market's task (``tinker_market.task``) carrying the order as a
-    training order's (``training_order``, ``mode: tinker``), priced and railed as one, so the training routes,
+    training order's (``training_order``, ``mode: lora``), priced and railed as one, so the training routes,
     the trainer-pod executors and the RL supervisor serve it as they serve a hosted order."""
     from dataclasses import replace
 
@@ -371,11 +371,11 @@ def tinker_entry(body: CreateTinker, *, task_prefix: str, price_params: Mapping[
 
     if price_params.get(MAX_PRICE_ALPHA_USD_PARAM) is None:
         raise ValueError("the order's price was not converted from USD")
-    task_id = tinker_task_id(body, task_prefix)
+    task_id = lora_task_id(body, task_prefix)
     entry = build_tinker_task_entry(task_id=task_id, job_id=task_id, model_id=body.model, model_revision=body.model_revision,
                                     eos_token_id=eos_token_id, max_lora_rank=body.max_lora_rank,
                                     cap=DEFAULT_TRAINING_CAP if body.cap is None else float(body.cap))
-    order = {"mode": "tinker", "training_id": body.training_id, "order_sha256": tinker_order_digest(body),
+    order = {"mode": "lora", "training_id": body.training_id, "order_sha256": lora_order_digest(body),
              "deadline_at": float(created_at) + body.deadline_seconds,
              "max_price_usd_per_mtoken": float(body.max_price_usd_per_mtoken),
              "usd_per_alpha": float(price_params[MAX_PRICE_ALPHA_USD_PARAM])}
@@ -427,7 +427,7 @@ def training_view(entry) -> dict:
             "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
 
 
-__all__ = ["CreateTinker", "CreateTraining", "tinker_entry", "tinker_order_digest", "tinker_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
+__all__ = ["CreateLora", "CreateTraining", "lora_entry", "lora_order_digest", "lora_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
            "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
            "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
            "training_view"]

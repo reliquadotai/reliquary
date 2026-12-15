@@ -5,7 +5,7 @@ rewards from Reliquary environments (``reliquary.environment.load_environment``:
 Run it where the cookbook and reliquary are installed, against the order's gateway and key (the order's creation
 answer)::
 
-    TINKER_API_KEY=tml-... python -m reliquary.tinker_market.registry_rl \\
+    TINKER_API_KEY=tml-... python -m reliquary.lora_rl.registry_rl \\
         base_url=https://tinker-<id>.<domain> envs=reliquary_dapo_math_v1:0.7,reliquary_code_v1:0.3 \\
         group_size=8 groups_per_batch=32 max_tokens=2048 max_steps=50 log_path=runs/first
 

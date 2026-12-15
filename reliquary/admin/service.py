@@ -25,7 +25,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from reliquary.admin.training import CreateTinker, CreateTraining  # route body models: FastAPI resolves them from globals
+from reliquary.admin.training import CreateLora, CreateTraining  # route body models: FastAPI resolves them from globals
 from reliquary.admin.auth import (
     NONCE_HEADER,
     SIGNATURE_HEADER,
@@ -2153,13 +2153,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             response.status_code = 201
             return {**(await training_answer(entry)), "created": True}
 
-        @router.post("/training/tinker")
-        async def create_tinker(body: CreateTinker, response: Response) -> dict:
-            """A Tinker-mode order (``admin.training.CreateTinker``): declared as a training order is (replay, price
+        @router.post("/training/lora")
+        async def create_lora(body: CreateLora, response: Response) -> dict:
+            """A Tinker-mode order (``admin.training.CreateLora``): declared as a training order is (replay, price
             ceiling from USD, rail, cap guard), on a model of the admin's catalog; its task is its market's."""
-            from reliquary.admin.training import tinker_entry, tinker_order_digest, tinker_task_id
+            from reliquary.admin.training import lora_entry, lora_order_digest, lora_task_id
 
-            task_id = tinker_task_id(body, task_prefix)
+            task_id = lora_task_id(body, task_prefix)
             in_scope(task_id)
 
             async def replayed() -> dict | None:
@@ -2168,7 +2168,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 if existing is None:
                     return None
                 stored = (existing.params.get(TRAINING_PARAM) or {}).get("order_sha256")
-                if stored != tinker_order_digest(body):
+                if stored != lora_order_digest(body):
                     raise HTTPException(status_code=409, detail="training_id_reused")
                 response.status_code = 200
                 return {**(await training_answer(existing)), "created": False}
@@ -2186,7 +2186,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             from reliquary.tinker_market import task as tinker
 
             if body.model not in tinker.TINKER_BASE_MODELS:
-                raise HTTPException(status_code=422, detail="model_not_served_by_tinker")
+                raise HTTPException(status_code=422, detail="model_not_served_by_lora")
             try:
                 facts = await model_facts(body.model, body.model_revision)    # as an order's model: its own files
             except ValueError as exc:
@@ -2195,7 +2195,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 logger.warning("model files of %s@%s unavailable", body.model, body.model_revision, exc_info=True)
                 raise HTTPException(status_code=503, detail="model_files_unavailable") from exc
             try:
-                entry = tinker_entry(body, task_prefix=task_prefix, created_at=clock(),
+                entry = lora_entry(body, task_prefix=task_prefix, created_at=clock(),
                                      price_params=await token_price(
                                          TokenCeiling(input=0.0, output=body.max_price_usd_per_mtoken)),
                                      eos_token_id=int(facts["eos_token_id"]))
@@ -2378,12 +2378,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                                             detail=str(exc)) from exc
                 except RuntimeError as exc:
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
-            from reliquary.rl_orders.tinker_delivery import is_tinker_order
+            from reliquary.rl_orders.lora_delivery import is_lora_order
 
             try:
                 # A Tinker gateway keeps its token for its final save (only auto/final lands after the stop);
                 # the platform revokes it when it ends the pod.
-                if not is_tinker_order(entry):
+                if not is_lora_order(entry):
                     await revoke_trainer_pods(task_id)
             except Exception as exc:
                 logger.warning("admin: the trainer pods of %s were not all revoked: %r", task_id, exc)
