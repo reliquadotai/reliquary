@@ -18,6 +18,7 @@ A job the engine cannot serve (adapter fetch failed) is left to expire: another 
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import logging
@@ -42,7 +43,8 @@ ASK_EVERY_S = 600.0            # an offer lives an hour on the market (token_auc
 STEP_S = 0.5                   # one engine slice: the engine thread takes new jobs and hands finished ones between
 LEASE_BASE_S = 60.0            # the board's default lease (JobBoard.lease_s): with max_tokens / LEASE_TOKENS_PER_S,
                                # how long the miner keeps resubmitting a job (the market refuses it after its lease)
-SUBMIT_BACKOFF_S = (1.0, 2.0, 4.0, 8.0)
+SUBMIT_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 15.0)   # then 15 s between tries, until the lease ends
+ENGINE_FAILURES_TO_EXIT = 3    # consecutive failed engine slices: the engine is dead, exit for a restart
 IDLE_LEASE_S = 0.5             # between two lease calls while the miner holds all it can
 
 
@@ -117,12 +119,14 @@ class AdapterCache:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
         final = self.root / sha256
+        evicted = []
         with self._lock:
             os.replace(tmp, final)
             self._lru[sha256] = final
             while len(self._lru) > self.max_adapters:
-                old, path = self._lru.popitem(last=False)
-                shutil.rmtree(path, ignore_errors=True)
+                evicted.append(self._lru.popitem(last=False)[1])
+        for path in evicted:
+            shutil.rmtree(path, ignore_errors=True)
         return final
 
 
@@ -201,7 +205,7 @@ class TinkerMiner:
                  post: Callable[[str, dict], dict] | None = None, max_jobs: int = 32, wait_s: float = 15.0,
                  lora_request_class: Any = None, now: Callable[[], float] = time.time,
                  ask_alpha_per_mtoken: float | None = None, ask_capacity: int = 16, adapter_workers: int = 4,
-                 submit_workers: int = 16, step_s: float = STEP_S) -> None:
+                 submit_workers: int = 16, step_s: float = STEP_S, max_samples: int | None = None) -> None:
         self.markets: list[str] = [] if market_url is None else [market_url.rstrip("/")]
         self.hotkey = hotkey
         self._sign = sign
@@ -221,6 +225,13 @@ class TinkerMiner:
         self.ask_capacity = int(ask_capacity)
         self._asked: dict[str, float] = {}
         self.step_s = step_s
+        # Sequences held at most before leasing again: the engine's batch (a lease runs from its grant, queued
+        # sequences included). One lease call adds at most the market's LEASE_MAX_SAMPLES on top.
+        self.max_samples = int(max_samples or getattr(generator, "max_num_seqs", None) or 256)
+        if cache is not None and cache.max_adapters <= max_jobs:
+            raise ValueError(f"the adapter cache ({cache.max_adapters}) must hold more than max_jobs ({max_jobs}): "
+                             "an adapter a held job names must stay on disk until the engine loads it")
+        self._engine_failures = 0
         # Jobs held: ready to start, waiting for their adapter (by sha256), in the engine. One lock for all three.
         self._lock = threading.Lock()
         self._ready: deque[tuple[str, dict, Any, float]] = deque()          # (market, job, lora, resubmit until)
@@ -304,10 +315,14 @@ class TinkerMiner:
             elif reply.get("error") != "not_auctioned":
                 logger.warning("tinker ask on %s refused: %s", url, reply.get("error"))
 
-    def held(self) -> int:
-        """Jobs held: ready, waiting for an adapter, or in the engine."""
+    def _held_jobs(self) -> list[dict]:
         with self._lock:
-            return len(self._ready) + sum(len(w) for w in self._waiting.values()) + len(self._running)
+            return ([job for _, job, _, _ in self._ready] + [job for w in self._waiting.values() for _, job, _ in w]
+                    + [job for _, job, _ in self._running.values()])
+
+    def held(self) -> int:
+        """Jobs held: ready, waiting for an adapter, or in the engine (from its start)."""
+        return len(self._held_jobs())
 
     def fill(self) -> int:
         """One lease round (the lease thread): post the offer when due, then lease up to ``max_jobs`` held; jobs
@@ -316,14 +331,16 @@ class TinkerMiner:
         if not self.markets:
             return 0
         self.post_asks()
-        held = self.held()
-        room = self.max_jobs - held
-        if room <= 0:
+        jobs = self._held_jobs()
+        room = self.max_jobs - len(jobs)
+        if room <= 0 or sum(int(j["num_samples"]) for j in jobs) >= self.max_samples:
             return 0
-        leased = self.lease(room, self.wait_s if held == 0 else 0.0)
+        leased = self.lease(room, self.wait_s if not jobs else 0.0)
         fetch: list[tuple[str, str]] = []
         for url, job in leased:
-            until = self._now() + LEASE_BASE_S + int(job["max_tokens"]) / LEASE_TOKENS_PER_S
+            until = job.get("lease_expires")
+            if not isinstance(until, (int, float)):
+                until = self._now() + LEASE_BASE_S + int(job["max_tokens"]) / LEASE_TOKENS_PER_S
             adapter = job.get("adapter")
             if adapter is None:
                 self._make_ready([(url, job, until)], None)
@@ -362,9 +379,19 @@ class TinkerMiner:
     def pump(self) -> int:
         """One engine slice (the engine thread): start every ready job, step the engine about ``step_s`` (or wait
         that long for a job when it runs none), hand each finished job to the submitters. The jobs finished."""
+        now = self._now()
         with self._lock:
             ready, self._ready = list(self._ready), deque()
+            # held from here: the lease thread must not count them out while they start
+            for url, job, _, until in ready:
+                self._running[job["job_id"]] = (url, job, until)
         for url, job, lora, until in ready:
+            if now >= until:
+                logger.warning("job %s: its lease ended before it could start (adapter fetch too slow)",
+                               job["job_id"])
+                with self._lock:
+                    self._running.pop(job["job_id"], None)
+                continue
             stop = [int(t) for t in job.get("stop") or []] or self.eos_ids
             try:
                 self.generator.add_group(
@@ -373,14 +400,14 @@ class TinkerMiner:
                     int(job["max_tokens"]), eos_ids=stop, lora_request=lora, logprobs=True)
             except Exception as error:  # noqa: BLE001 - one bad job must not stop the engine
                 logger.warning("job %s not started (%s); left to expire", job["job_id"], error)
-                continue
-            with self._lock:
-                self._running[job["job_id"]] = (url, job, until)
+                with self._lock:
+                    self._running.pop(job["job_id"], None)
         if not self.generator.has_running_groups():
             self._wake.wait(self.step_s)
             self._wake.clear()
             return 0
         finished = self.generator.step_groups(self.step_s)
+        self._engine_failures = 0               # the engine stepped: it is alive
         for job_id, completions in finished:
             logprobs = self.generator.take_logprobs(job_id)
             with self._lock:
@@ -396,7 +423,8 @@ class TinkerMiner:
         """Submit, again on a network error or a proxy 5xx until the lease ends; a market's refusal is final."""
         tokens = sum(len(s["tokens"]) for s in sequences)
         adapter = (job.get("adapter") or {}).get("sha256", "base")[:12]
-        for attempt in range(len(SUBMIT_BACKOFF_S) + 1):
+        attempt = 0
+        while True:
             try:
                 reply = self.submit(url, job["job_id"], sequences)
             except Exception as error:  # noqa: BLE001 - retried below
@@ -404,9 +432,11 @@ class TinkerMiner:
             retry = reply.get("retry") or str(reply.get("error", "")).startswith("HTTP 5")
             if reply.get("ok") or not retry:
                 break
-            if attempt == len(SUBMIT_BACKOFF_S) or self._now() + SUBMIT_BACKOFF_S[attempt] > until:
+            delay = SUBMIT_BACKOFF_S[min(attempt, len(SUBMIT_BACKOFF_S) - 1)]
+            if self._now() > until:
                 break
-            time.sleep(SUBMIT_BACKOFF_S[attempt])
+            time.sleep(delay)
+            attempt += 1
         logger.info("job %s adapter=%s T=%s samples=%d tokens=%d -> %s", job["job_id"][:12], adapter,
                     job["temperature"], len(sequences), tokens, "ok" if reply.get("ok") else "refused")
         if not reply.get("ok"):
@@ -439,10 +469,16 @@ class TinkerMiner:
                 try:
                     self.pump()
                 except Exception:  # noqa: BLE001 - a failed slice drops its jobs (left to expire), not the miner
-                    logger.exception("engine slice failed; dropping %d running job(s)", len(self._running))
-                    self.generator.abort_groups()
+                    self._engine_failures += 1
+                    logger.exception("engine slice failed (%d in a row); dropping %d running job(s)",
+                                     self._engine_failures, len(self._running))
+                    with contextlib.suppress(Exception):
+                        self.generator.abort_groups()
                     with self._lock:
                         self._running.clear()
+                    if self._engine_failures >= ENGINE_FAILURES_TO_EXIT:
+                        logger.error("the engine keeps failing: exiting so the miner is restarted")
+                        raise
         finally:
             stop.set()
             thread.join(timeout=self.wait_s + 70.0)

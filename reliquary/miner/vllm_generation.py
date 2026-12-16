@@ -419,6 +419,7 @@ class VLLMRolloutGenerator:
             "max_num_seqs": max_num_seqs,
             "enforce_eager": enforce_eager,
         }
+        self.max_num_seqs = int(max_num_seqs)       # the engine's batch: what a market miner holds at most
         if quantization:
             # vLLM's own weight format (e.g. "fp8" on Ada/Hopper): the miner's choice, the draw is unchanged.
             self._settings["quantization"] = quantization
@@ -586,14 +587,27 @@ class VLLMRolloutGenerator:
         if logprobs:
             self._group_logprobs[key] = [None] * len(extra_args)
         lora = {} if lora_request is None else {"lora_request": lora_request}
-        for index, extra in enumerate(extra_args):
-            params = sampling_params(temperature=0.0, max_tokens=int(max_new_tokens), detokenize=False,
-                                     stop_token_ids=stop_ids or None, extra_args=extra,
-                                     **({"logprobs": 0} if logprobs else {}))
-            params.output_kind = RequestOutputKind.FINAL_ONLY
-            request_id = f"rl-{key}-{index}"
-            self._llm.llm_engine.add_request(request_id, {"prompt_token_ids": list(prompt_tokens)}, params, **lora)
-            pending[request_id] = (key, index, set(stop_ids))
+        added: list[str] = []
+        try:
+            for index, extra in enumerate(extra_args):
+                params = sampling_params(temperature=0.0, max_tokens=int(max_new_tokens), detokenize=False,
+                                         stop_token_ids=stop_ids or None, extra_args=extra,
+                                         **({"logprobs": 0} if logprobs else {}))
+                params.output_kind = RequestOutputKind.FINAL_ONLY
+                request_id = f"rl-{key}-{index}"
+                self._llm.llm_engine.add_request(request_id, {"prompt_token_ids": list(prompt_tokens)}, params,
+                                                 **lora)
+                added.append(request_id)
+                pending[request_id] = (key, index, set(stop_ids))
+        except Exception:
+            # a group starts whole or not at all: no orphan request left generating, no group left half-open
+            if added:
+                self._llm.llm_engine.abort_request(added)
+            for request_id in added:
+                pending.pop(request_id, None)
+            groups.pop(key, None)
+            self._group_logprobs.pop(key, None)
+            raise
 
     def step_groups(self, budget_s: float) -> list[tuple[str, list[list[int]]]]:
         """Step the engine for about ``budget_s`` seconds, or until a group completes; the completed groups as
