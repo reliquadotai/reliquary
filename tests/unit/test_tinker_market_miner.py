@@ -440,3 +440,69 @@ def test_run_mines_until_stopped(tmp_path):
     stop.set()
     thread.join(10)
     assert not thread.is_alive() and sorted(sent) == ["j0", "j1", "j2"]
+
+
+def test_the_miner_stops_leasing_once_it_holds_an_engine_batch_of_sequences(tmp_path):
+    sent, leases = [], []
+    jobs = [dict(_job(f"j{i}"), num_samples=8) for i in range(6)]
+    market = _queue_market(jobs, sent)
+
+    def post(url, body):
+        if url.endswith("/lease"):
+            leases.append(1)
+        return market(url, body)
+
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=FakeGenerator(steps=3), cache=AdapterCache(tmp_path), eos_ids=[2], post=post,
+                        wait_s=0, max_jobs=32, max_samples=16, step_s=0.01)
+    assert miner.fill() == 6 and miner.fill() == 0, "48 sequences held >= 16: no second lease"
+    assert len(leases) == 1
+
+
+def test_a_job_whose_lease_ended_while_its_adapter_downloaded_is_not_started(tmp_path):
+    sent = []
+    late = dict(_job("late"), lease_expires=time.time() - 1)
+    generator = FakeGenerator()
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=generator, cache=AdapterCache(tmp_path), eos_ids=[2],
+                        post=_queue_market([late], sent), wait_s=0, step_s=0.01)
+    miner.fill()
+    miner.pump()
+    assert generator.added == [] and miner.held() == 0
+
+
+def test_a_started_job_stays_held_while_the_engine_takes_it(tmp_path):
+    seen = []
+
+    class Slow(FakeGenerator):
+        def add_group(self, *args, **kwargs):
+            seen.append(miner.held())               # the lease thread's count while the job starts
+            super().add_group(*args, **kwargs)
+
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=Slow(steps=5), cache=AdapterCache(tmp_path), eos_ids=[2],
+                        post=_queue_market([_job("a"), _job("b")], []), wait_s=0, step_s=0.01)
+    miner.fill()
+    miner.pump()
+    assert seen == [2, 2]
+
+
+def test_an_engine_that_keeps_failing_ends_the_miner(tmp_path):
+    class Dead(FakeGenerator):
+        def step_groups(self, budget_s):
+            raise RuntimeError("EngineDeadError")
+
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=Dead(), cache=AdapterCache(tmp_path), eos_ids=[2],
+                        post=_queue_market([_job(f"j{i}") for i in range(100)], []), wait_s=0, step_s=0.01)
+    stop = threading.Event()
+    with pytest.raises(RuntimeError, match="EngineDead"):
+        miner.run(stop)
+    assert stop.is_set()
+
+
+def test_the_adapter_cache_must_outlast_the_jobs_held(tmp_path):
+    with pytest.raises(ValueError, match="more than max_jobs"):
+        TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                    generator=FakeGenerator(), cache=AdapterCache(tmp_path, max_adapters=8), eos_ids=[2],
+                    max_jobs=8)
