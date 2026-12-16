@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from reliquary.customer_env import parse_env_id
@@ -36,12 +37,22 @@ NATIVE_FORMATS = frozenset({"openenv"})
 verifiers tasks keep bash and edit under the compatibility harness."""
 IMAGE_SAMPLE = 8
 """The first tasks whose prompts tell an image env (a screenshot in a prompt), as the env hub reads them."""
+NATIVE_SWITCH = "RELIQUARY_NATIVE_HARNESS"
+""""1": the fleet (validators, miners, gateways) runs native@1, so an order may pick it; off by default (the legacy
+harness choice). The env hub's admin reads the same switch."""
+
+
+def native_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Whether ``NATIVE_SWITCH`` is on ("1")."""
+    import os
+
+    return (os.environ if env is None else env).get(NATIVE_SWITCH, "").strip() == "1"
 
 
 def native_family(fmt: str, model: str | None):
     """The model's native family when a ``fmt`` version plays under ``native@1``, else None (``model``: the order's
-    base model, never a fine-tuned checkpoint's repo)."""
-    if fmt not in NATIVE_FORMATS or not model:
+    base model, never a fine-tuned checkpoint's repo; always None with ``NATIVE_SWITCH`` off)."""
+    if fmt not in NATIVE_FORMATS or not model or not native_enabled():
         return None
     from reliquary_harness.families import family_for_model
 

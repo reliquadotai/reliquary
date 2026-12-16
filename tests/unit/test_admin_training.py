@@ -590,6 +590,7 @@ def _openenv_route(monkeypatch, request, body=b"", *, put=True):
     monkeypatch.setattr(hub, "hub", lambda: fake)
     monkeypatch.setenv(training.TRAINING_ORDERS_ENV, "on")
     monkeypatch.delenv(training.RL_ORDER_TRAINER_BACKEND_ENV, raising=False)
+    monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", "1")
     client = request.getfixturevalue("admin")
     if put:
         from reliquary.customer_env import parse_env_id
@@ -679,9 +680,10 @@ def test_a_slow_bucket_is_a_refusal_not_a_hang(monkeypatch):
         asyncio.run(training.read_version_source(str(env_id("acct", "g", "a" * 64)), Slow()))
 
 
-def test_without_its_tasks_read_an_openenv_entry_is_refused():
+def test_without_its_tasks_read_an_openenv_entry_is_refused(monkeypatch):
     from reliquary.customer_env import env_id
 
+    monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", "1")
     version = str(env_id("acct", "g", "a" * 64))
     order = training.CreateTraining(**_order(account="acct", environments=[
         {"name": version, "share_bps": 10000, "max_new_tokens": 4096, "max_turns": 16}]))

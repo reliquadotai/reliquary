@@ -11,6 +11,11 @@ from reliquary.environment.abi import canonical_sha256
 from reliquary.protocol.profiles import PROFILES, entry_profile, profile_from_contract
 
 PROFILE = "qwen35-4b-reliquary-suite-v10-gumbel-dev1"
+
+
+@pytest.fixture(autouse=True)
+def _native_switch_on(monkeypatch):
+    monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", "1")
 ENV = str(env_id("acct", "my-env", "a" * 64))
 
 
@@ -304,6 +309,42 @@ def test_a_harbor_version_still_trains_with_bash_vf():
     from reliquary.environment.agentic_swe import harness_of
 
     assert (harness_of(None).id, harness_of(None).version) == ("bash-vf-b2e4e81", "1")
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true"])
+def test_with_the_native_switch_off_an_openenv_order_keeps_the_legacy_choice(monkeypatch, value):
+    """Until the fleet runs native@1 (``RELIQUARY_NATIVE_HARNESS=1``), an env server version trains as before this
+    release: the step tool under openenv-step@1, its tasks never read and no image refusal."""
+    import asyncio
+
+    from reliquary.admin.training import read_version_sources
+    from reliquary.customer_env.rl_episodes import version_alias
+
+    if value is None:
+        monkeypatch.delenv("RELIQUARY_NATIVE_HARNESS", raising=False)
+    else:
+        monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", value)
+
+    def unread(env_id):
+        raise AssertionError("no task is read with the switch off")
+
+    for profile in (PROFILE, QWEN38_PROFILE, TEUTONIC_PROFILE):
+        entry = training_entry(_openenv_order(profile), task_prefix="order-", created_at=1000, price_params=prices(),
+                               customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY,
+                               customer_source=unread, trainer_backend="miles")
+        episode = entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]
+        assert episode["tools"] == ["step"]
+        assert (episode["harness"]["id"], episode["harness"]["version"]) == ("openenv-step", "1")
+        entry = training_entry(_openenv_order(profile), task_prefix="order-", created_at=1000, price_params=prices(),
+                               customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY)
+        assert entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"] == episode
+
+    class NoStore:
+        async def get_bytes(self, key):
+            raise AssertionError("no bucket read with the switch off")
+
+    assert asyncio.run(read_version_sources(_openenv_order(QWEN38_PROFILE), customer_env=agentic("openenv"),
+                                            store=NoStore())) == {}
 
 
 def test_an_agentic_version_needs_its_max_turns():

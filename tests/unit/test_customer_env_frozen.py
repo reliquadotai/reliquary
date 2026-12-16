@@ -16,6 +16,11 @@ from reliquary.customer_env.frozen import (
 from reliquary.customer_env.registry import subnet_key
 
 
+@pytest.fixture(autouse=True)
+def _native_switch_on(monkeypatch):
+    monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", "1")
+
+
 def _body(fmt="harbor", n=3):
     lines = [{"format": fmt, "key": f"t{i}", "index": i, "image": f"img{i}",
               "messages": [{"role": "user", "content": f"do {i}"}]} for i in range(n)]
@@ -57,6 +62,25 @@ def test_screenshots_in_an_env_servers_prompts_make_it_an_image_env():
     source = FrozenTaskSource(_version(body), body)
     assert source.shows_images() and source.harness() == ("openenv-step-vl", "1")
     assert source.harness("Qwen/Qwen3.5-9B") == ("native", "1")
+
+
+@pytest.mark.parametrize("value", [None, "0"])
+def test_with_the_native_switch_off_an_openenv_version_keeps_its_legacy_harness(monkeypatch, value):
+    from reliquary.customer_env.frozen import episode_harness, episode_tools, native_family
+
+    if value is None:
+        monkeypatch.delenv("RELIQUARY_NATIVE_HARNESS", raising=False)
+    else:
+        monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", value)
+    body = _body("openenv")
+    source = FrozenTaskSource(_version(body), body)
+    for model in ("Qwen/Qwen3.8-27B", "Qwen/Qwen3.5-9B"):
+        assert native_family("openenv", model) is None
+        assert source.tools_for(model) == ("step",) and source.harness(model) == ("openenv-step", "1")
+        assert episode_tools("openenv", model) == ("step",)
+        assert episode_harness("openenv", model) == ("openenv-step", "1")
+    monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", "1")
+    assert source.harness("Qwen/Qwen3.8-27B") == ("native", "1")
 
 
 def test_tasks_that_are_not_the_versions_are_refused():

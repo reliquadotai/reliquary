@@ -299,12 +299,12 @@ async def read_version_sources(body: CreateTraining, *, customer_env, store) -> 
     """The frozen tasks of each env server version the order trains on, read before its entry is built (the route
     awaits this; ``training_entry`` is sync): ``{env name: source}``. ValueError, a refusal, when one cannot be read."""
     from reliquary.customer_env import is_customer_env
-    from reliquary.customer_env.frozen import NATIVE_FORMATS
+    from reliquary.customer_env.frozen import NATIVE_FORMATS, native_enabled
     from reliquary.customer_env.rl_episodes import is_agentic
 
     sources: dict[str, Any] = {}
-    if customer_env is None or body.account is None:
-        return sources
+    if customer_env is None or body.account is None or not native_enabled():
+        return sources                     # the legacy choice reads no task
     for env in body.environments:
         if not is_customer_env(env.name):
             continue
@@ -353,7 +353,7 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
     if pricing == PRICING_CONTRACT and body.payout_rail is None:
         raise ValueError("a training order priced by contract goes on the collector rail: its debts are taken from "
                          "its J+2 pay")
-    from reliquary.customer_env.frozen import NATIVE_FORMATS
+    from reliquary.customer_env.frozen import NATIVE_FORMATS, native_enabled
     from reliquary.customer_env.rl_episodes import episode_block, is_agentic, version_alias
     from reliquary.protocol.profiles import PROFILES
 
@@ -371,7 +371,7 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
         if is_agentic(record):
             if env.max_turns is None:
                 raise ValueError(f"customer env {env.name!r} is agentic: the order gives its max_turns")
-            if _format(record) in NATIVE_FORMATS:
+            if _format(record) in NATIVE_FORMATS and native_enabled():
                 if customer_source is None:
                     raise ValueError(f"customer_env_tasks_unavailable: {env.name}: its frozen tasks were not read "
                                      f"for this order")
