@@ -692,3 +692,42 @@ def test_without_its_tasks_read_an_openenv_entry_is_refused(monkeypatch):
     with pytest.raises(ValueError, match="customer_env_tasks_unavailable"):
         training.training_entry(order, task_prefix="order-", created_at=1000, price_params=prices(),
                                 customer_env=agentic("openenv"), customer_identity=lambda: "x==1+g0123456789abcdef")
+
+
+def test_the_env_spec_check_runs_off_the_event_loop_once(monkeypatch):
+    """The tasks' env spec build (every line) runs in the read's worker thread, never on the admin's event loop;
+    the entry reuses its answer."""
+    import asyncio
+    import hashlib
+    import threading
+
+    import reliquary_sandbox.env_spec_build as build
+
+    from reliquary.customer_env import env_id
+    from tests.unit.test_customer_env_training import agentic, prices
+
+    monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", "1")
+    body = b"".join(_openenv_tasks(f"Reach {n}.") for n in range(3))
+    version = str(env_id("acct", "gridworld", hashlib.sha256(body).hexdigest()))
+    calls, real = [], build.build_env_spec_explained
+
+    def spy(declared, **kw):
+        calls.append(threading.current_thread() is threading.main_thread())
+        return real(declared, **kw)
+
+    monkeypatch.setattr(build, "build_env_spec_explained", spy)
+
+    class Store:
+        async def get_bytes(self, key):
+            return body
+
+    source = asyncio.run(training.read_version_source(version, Store()))
+    assert calls == [False, False, False]
+    order = training.CreateTraining(**_order(account="acct", environments=[
+        {"name": version, "share_bps": 10000, "max_new_tokens": 4096, "max_turns": 16}]))
+    entry = training.training_entry(order, task_prefix="order-", created_at=1000, price_params=prices(),
+                                    customer_env=agentic("openenv"), customer_identity=lambda: "x==1+g0123456789abcdef",
+                                    customer_source=lambda name: source, trainer_backend="fsdp2")
+    assert calls == [False, False, False]
+    (block,) = entry.params["rl_episode_envs"].values()
+    assert block["episode"]["tools"] == ["functions"]

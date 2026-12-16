@@ -287,6 +287,7 @@ async def read_version_source(env_id: str, store):
     def parse():
         source = FrozenTaskSource(env_id, body)
         source.shows_images()  # every sampled prompt parses now, not in the entry
+        source.native_unbuildable()  # every task's env spec builds here, off the event loop; the entry reuses it
         return source
 
     try:

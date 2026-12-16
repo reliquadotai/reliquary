@@ -61,9 +61,18 @@ def native_family(fmt: str, model: str | None):
 
 def native_unbuildable(source) -> str | None:
     """Why the gateway would build no env spec for one of the version's tasks (``reliquary_sandbox.env_spec_build``,
-    the gateway's own build; the env hub's rule), or None when every task has one."""
-    from reliquary_sandbox.env_spec_build import build_env_spec_explained
+    the gateway's own build; the env hub's rule), or None when every task has one. A ``FrozenTaskSource`` answers
+    once (``FrozenTaskSource.native_unbuildable``)."""
+    own = getattr(source, "native_unbuildable", None)
+    if callable(own):
+        return own()
+    return _unbuildable(source)
 
+
+def _unbuildable(source) -> str | None:
+    from reliquary_sandbox import env_spec_build
+
+    build_env_spec_explained = env_spec_build.build_env_spec_explained
     lines = getattr(source, "task_lines", None)
     if lines is None:
         return "its tasks' frozen lines are not readable here"
@@ -161,6 +170,12 @@ class FrozenTaskSource:
         if not 0 <= index < len(self._tasks):
             raise IndexError(f"{self.env_id} has no task {index}")
         return self._tasks[index]
+
+    def native_unbuildable(self) -> str | None:
+        """``native_unbuildable`` of its tasks, built once (the admin builds it off its event loop, at the read)."""
+        if not hasattr(self, "_unbuildable"):
+            self._unbuildable = _unbuildable(self)
+        return self._unbuildable
 
     def task_lines(self) -> list[dict[str, Any]]:
         """Its frozen task lines, in order (copies: the gateway builds each one's env spec from its line)."""
