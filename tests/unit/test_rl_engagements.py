@@ -379,5 +379,48 @@ def test_a_functions_policy_asks_the_gateway_for_tools_v3(tmp_path):
     import dataclasses
 
     functions = dataclasses.replace(POLICY, tools=("functions",))
-    assert open_(build(tmp_path, episode_policy=functions), 5).token["claims"]["tools_version"] == "reliquary-tools/3"
-    assert "tools_version" not in open_(build(tmp_path / "legacy"), 5).token["claims"]
+    native = build(tmp_path, episode_policy=functions)
+    assert open_(native, 5).token["claims"]["tools_version"] == "reliquary-tools/3"
+    # placed only where the gateway advertises /3; a legacy open keeps its exact placement keywords
+    assert native.issuer._fleet.picked[-1]["tools_version"] == "reliquary-tools/3"
+    legacy = build(tmp_path / "legacy")
+    assert "tools_version" not in open_(legacy, 5).token["claims"]
+    assert "tools_version" not in legacy.issuer._fleet.picked[-1]
+
+
+class _AdmissionFleet:
+    def __init__(self, serving):
+        self.calls, self._serving = [], serving
+
+    def serving(self, env, package, **kw):
+        self.calls.append(("serving", kw))
+        return ["m"] if self._serving else []
+
+    def servable(self, **kw):
+        self.calls.append(("servable", kw))
+        return 9
+
+
+@pytest.mark.parametrize("tools,claim", [(("functions",), "reliquary-tools/3"), (None, None)])
+def test_admission_asks_the_fleet_for_the_sessions_tools_version(tools, claim):
+    import dataclasses
+
+    from reliquary.validator.rl_sandbox_wiring import placement_refusal
+
+    policy = POLICY if tools is None else dataclasses.replace(POLICY, tools=tools)
+
+    async def resolve(index):
+        return ResolvedTask(IMAGE, {})
+
+    view = EpisodeEnvironmentView(policy=policy, resolve_task=resolve)
+
+    def run(fleet):
+        return asyncio.run(placement_refusal(fleet=fleet, view=view, session_policy=SandboxPolicy(),
+                                             environment=EPISODE, task_index=TASK, group=2, clock=lambda: NOW))
+
+    fleet = _AdmissionFleet(serving=True)
+    assert run(fleet) is None
+    for _, kw in fleet.calls:
+        assert kw.get("tools_version") == claim and ("tools_version" in kw) is (claim is not None)
+    # no machine advertises /3 yet: retryable, never a final refusal of the task
+    assert run(_AdmissionFleet(serving=False))[0] == "fleet_unavailable"

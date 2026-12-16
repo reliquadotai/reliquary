@@ -226,6 +226,32 @@ def test_a_machine_that_cannot_serve_the_session_is_skipped(tmp_path, report, pi
     assert fleet.pick(now=NOW, **{**PICK, **pick}) is None
 
 
+FUNCTIONS_V = "reliquary-tools/3"
+
+
+@pytest.mark.parametrize("versions,placed", [
+    (None, False), ((), False), (("reliquary-tools/1",), False), ("reliquary-tools/3", False),
+    (("reliquary-tools/1", FUNCTIONS_V), True),
+])
+def test_a_functions_session_goes_only_to_a_machine_advertising_tools_3(tmp_path, versions, placed):
+    fleet, machine, served, _ = make(tmp_path)
+    report = capacity_report(machine, at=NOW)
+    if versions is not None:
+        report = capacity_report(machine, at=NOW, tools_versions=versions)
+    served[ADDRESS] = report
+    asyncio.run(fleet.poll_once())
+    kw = dict(now=NOW, tools_version=FUNCTIONS_V, **PICK)
+    assert (fleet.pick(**kw) is not None) is placed
+    assert fleet.could_place(**kw) is placed
+    assert (fleet.nearest(**kw) is not None) is placed
+    assert bool(fleet.servable_machines(**kw)) is placed
+    assert bool(fleet.servable(**kw)) is placed
+    assert bool(fleet.serving(ENV, ENV_PACKAGE, now=NOW, tools_version=FUNCTIONS_V)) is placed
+    # A legacy session (no claim) is placed as before, whatever the list says.
+    assert fleet.pick(now=NOW, **PICK) is not None
+    assert fleet.pick(now=NOW, tools_version=None, **PICK) is not None
+
+
 def test_issued_tokens_count_against_free_slots_until_a_newer_report(tmp_path):
     fleet, machine, served, clock = make(tmp_path)
     served[ADDRESS] = capacity_report(machine, at=NOW, free=1)

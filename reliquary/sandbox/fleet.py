@@ -89,6 +89,19 @@ DIRECTORY_BACKOFF_CAP_SECONDS = 30.0
 HEARTBEAT_RECORD_SECONDS = 60.0
 HEARTBEAT_RECORD_TIMEOUT_S = 5.0
 TOOLS_VERSION = "reliquary-tools/1"
+
+
+def _serves_tools(document: Mapping[str, Any], tools_version: str | None) -> bool:
+    """A legacy session (no claim): the report's ``tools_version`` is /1. A claimed one (reliquary-tools/3): also
+    listed in its ``tools_versions`` (a gateway that cannot serve it does not list it)."""
+    if document.get("tools_version") != TOOLS_VERSION:
+        return False
+    if tools_version is None:
+        return True
+    versions = document.get("tools_versions")
+    return isinstance(versions, list) and tools_version in versions
+
+
 # Per machine, per poll: the whole fetch (connect, headers, body) must fit in this.
 FETCH_TIMEOUT_S = 4.0
 # A capacity report is a few KiB (its image list dominates); anything past this is refused.
@@ -716,13 +729,15 @@ class Fleet:
     def pick(self, *, image: str, env: str, env_package: str, budgets: Mapping[str, int],
              validity_s: int, now: float,
              env_options_sha256: str | None = None, exclude: Collection[str] = (),
-             reserve: Mapping[str, Any] | None = None, env_lock_sha256: str | None = None) -> Placement | None:
+             reserve: Mapping[str, Any] | None = None, env_lock_sha256: str | None = None,
+             tools_version: str | None = None) -> Placement | None:
         """The machine a new session goes to (see the module docstring), or None. With
         `env_options_sha256`, a machine is eligible only if its report publishes that
         digest for `env` (the gateway is the authority on the env's options). `exclude`: machines
         held for another open (the RL open queue). With `reserve` (RL), a machine reporting `resources` (every
         machine, once `resources_required`) must have room for the session's CPU and memory on a box at least the
-        task's CPUs; the least loaded is then the one with the largest remaining fraction."""
+        task's CPUs; the least loaded is then the one with the largest remaining fraction. `tools_version`: the
+        token's claim (reliquary-tools/3 places only on a machine advertising it in `tools_versions`)."""
         if not self.directory_ready(now):
             self._alert_stale(now)
             return None
@@ -734,7 +749,7 @@ class Fleet:
             document = self._reports.get(entry.machine_id)
             if not self._fits(entry, document, image=image, env=env, env_package=env_package, budgets=budgets,
                               validity_s=validity_s, now=now, env_options_sha256=env_options_sha256,
-                              env_lock_sha256=env_lock_sha256):
+                              env_lock_sha256=env_lock_sha256, tools_version=tools_version):
                 continue
             free = self._free(entry.machine_id, document)
             if free <= 0:
@@ -755,7 +770,8 @@ class Fleet:
         return document["free"] - issued
 
     def _fits(self, entry, document, *, image: str, env: str, env_package: str, budgets: Mapping[str, int],
-              validity_s: int, now: float, env_options_sha256: str | None, env_lock_sha256: str | None = None) -> bool:
+              validity_s: int, now: float, env_options_sha256: str | None, env_lock_sha256: str | None = None,
+              tools_version: str | None = None) -> bool:
         """The checks of a machine that do not depend on its free room (shared by ``pick`` and ``could_place``)."""
         if entry.status != "active" or entry.machine_id in self.drained:
             return False
@@ -763,19 +779,21 @@ class Fleet:
             return False
         return self._serves(entry, document, image=image, env=env, env_package=env_package, budgets=budgets,
                             validity_s=validity_s, env_options_sha256=env_options_sha256,
-                            env_lock_sha256=env_lock_sha256)
+                            env_lock_sha256=env_lock_sha256, tools_version=tools_version)
 
     def _serves(self, entry, document, *, image: str, env: str, env_package: str, budgets: Mapping[str, int],
-                validity_s: int, env_options_sha256: str | None, env_lock_sha256: str | None = None) -> bool:
+                validity_s: int, env_options_sha256: str | None, env_lock_sha256: str | None = None,
+                tools_version: str | None = None) -> bool:
         """What the machine's (last) report says it serves: the image, then ``_serves_env``."""
         if image not in self._images_of(entry.machine_id, document):
             return False
         return self._serves_env(entry, document, env=env, env_package=env_package, budgets=budgets,
                                 validity_s=validity_s, env_options_sha256=env_options_sha256,
-                                env_lock_sha256=env_lock_sha256)
+                                env_lock_sha256=env_lock_sha256, tools_version=tools_version)
 
     def _serves_env(self, entry, document, *, env: str, env_package: str, budgets: Mapping[str, int],
-                    validity_s: int, env_options_sha256: str | None, env_lock_sha256: str | None = None) -> bool:
+                    validity_s: int, env_options_sha256: str | None, env_lock_sha256: str | None = None,
+                    tools_version: str | None = None) -> bool:
         """What the machine's (last) report says it serves for the env, its images aside: the env at its package,
         its options, its image lock (``env_lock_sha256``: a machine reporting another lock for the env is
         refused; one reporting none is not judged here), the tools and the caps against the session's budgets and
@@ -790,7 +808,7 @@ class Fleet:
             lock = (document.get("env_image_locks") or {}).get(env)
             if isinstance(lock, Mapping) and lock.get("sha256") != env_lock_sha256:
                 return False
-        if document.get("tools_version") != TOOLS_VERSION:
+        if not _serves_tools(document, tools_version):
             return False
         caps = document.get("caps") or {}
         if any(type(caps.get(cap)) is not int or budgets[name] > caps[cap] for name, cap in _CAPS.items()):
@@ -801,7 +819,8 @@ class Fleet:
 
     def could_place(self, *, image: str, env: str, env_package: str, budgets: Mapping[str, int], validity_s: int,
                     now: float, env_options_sha256: str | None = None,
-                    reserve: Mapping[str, Any] | None = None, env_lock_sha256: str | None = None) -> bool | None:
+                    reserve: Mapping[str, Any] | None = None, env_lock_sha256: str | None = None,
+                    tools_version: str | None = None) -> bool | None:
         """Whether some machine could ever take this session, its load aside: True (a fresh active machine
         serves it), False (no active machine serves it, by what every one of them reports) or None when it
         cannot be judged now: the directory is stale, no machine report was accepted yet (a start) or the last
@@ -816,7 +835,8 @@ class Fleet:
             return None
         fresh = unknown = False
         kw = dict(image=image, env=env, env_package=env_package, budgets=budgets, validity_s=validity_s,
-                  env_options_sha256=env_options_sha256, env_lock_sha256=env_lock_sha256)
+                  env_options_sha256=env_options_sha256, env_lock_sha256=env_lock_sha256,
+                  tools_version=tools_version)
         for entry in self._operated_entries():
             document = self._reports.get(entry.machine_id)
             if entry.status != "active" or document is None:
@@ -840,7 +860,8 @@ class Fleet:
     def servable_machines(self, *, image: str, env: str, env_package: str, budgets: Mapping[str, int],
                           validity_s: int, now: float | None = None, env_options_sha256: str | None = None,
                           reserve: Mapping[str, Any] | None = None,
-                          include_unknown: bool = False, env_lock_sha256: str | None = None) -> tuple[str, ...]:
+                          include_unknown: bool = False, env_lock_sha256: str | None = None,
+                          tools_version: str | None = None) -> tuple[str, ...]:
         """The fresh active machines that could ever take this session, their load aside: exactly the open
         path's own filters (``_fits``; with ``reserve``, ``_could_hold`` on a machine judged by its resources),
         so a machine counted here is one ``could_place`` answers True for. The precommit route counts with it,
@@ -856,7 +877,7 @@ class Fleet:
             if not include_unknown:
                 if not self._fits(entry, document, image=image, env=env, env_package=env_package, budgets=budgets,
                                   validity_s=validity_s, now=now, env_options_sha256=env_options_sha256,
-                                  env_lock_sha256=env_lock_sha256):
+                                  env_lock_sha256=env_lock_sha256, tools_version=tools_version):
                     continue
                 if self._could_hold(entry.machine_id, document, reserve) is not True:
                     continue
@@ -866,7 +887,7 @@ class Fleet:
                 continue
             if not self._serves(entry, document, image=image, env=env, env_package=env_package, budgets=budgets,
                                 validity_s=validity_s, env_options_sha256=env_options_sha256,
-                                env_lock_sha256=env_lock_sha256):
+                                env_lock_sha256=env_lock_sha256, tools_version=tools_version):
                 continue
             if self._could_hold(entry.machine_id, document, reserve) is not False:
                 found.append(entry.machine_id)       # True (fresh or not) or None (resources unreadable)
@@ -954,14 +975,15 @@ class Fleet:
     def servable(self, *, image: str, env: str, env_package: str, budgets: Mapping[str, int], validity_s: int,
                  now: float | None = None, env_options_sha256: str | None = None,
                  reserve: Mapping[str, Any] | None = None, group_size: int = 1,
-                 include_unknown: bool = False, env_lock_sha256: str | None = None) -> int:
+                 include_unknown: bool = False, env_lock_sha256: str | None = None,
+                 tools_version: str | None = None) -> int:
         """How many machines ``servable_machines`` finds; 0 when, together, they could not hold ``group_size``
         sessions at once (a precommit whose machines cannot host its group is never accepted, so a saturation of
         its own group is never the miner's doing). ``include_unknown``: see ``servable_machines``."""
         machines = self.servable_machines(image=image, env=env, env_package=env_package, budgets=budgets,
                                           validity_s=validity_s, now=now, env_options_sha256=env_options_sha256,
                                           reserve=reserve, include_unknown=include_unknown,
-                                          env_lock_sha256=env_lock_sha256)
+                                          env_lock_sha256=env_lock_sha256, tools_version=tools_version)
         if int(group_size) > 1 and self.sessions_hostable(machines, reserve) < int(group_size):
             return 0
         return len(machines)
@@ -1003,7 +1025,7 @@ class Fleet:
     def serving(self, env: str, env_package: str, *, env_options_sha256: str | None = None,
                 lock_sha256: str | None = None, min_present: int | None = None,
                 budgets: Mapping[str, int] | None = None, validity_s: int | None = None,
-                now: float | None = None) -> list[str]:
+                now: float | None = None, tools_version: str | None = None) -> list[str]:
         """The active, fresh, undrained machines whose report serves ``env`` at exactly ``env_package`` (with a
         valid ``resources`` block when resources are required); with ``env_options_sha256``, under that options
         digest; with ``lock_sha256``, under that image lock with at least ``min_present`` of its locked images
@@ -1025,6 +1047,8 @@ class Fleet:
             if (document.get("env_packages") or {}).get(env) != env_package:
                 continue
             if self.resources_required and self._resources(entry.machine_id, document) is None:
+                continue
+            if tools_version is not None and not _serves_tools(document, tools_version):
                 continue
             if (env_options_sha256 is not None
                     and (document.get("env_options_sha256") or {}).get(env) != env_options_sha256):
@@ -1086,7 +1110,8 @@ class Fleet:
 
     def nearest(self, *, image: str, env: str, env_package: str, budgets: Mapping[str, int], validity_s: int,
                 now: float, env_options_sha256: str | None = None,
-                reserve: Mapping[str, Any] | None = None, env_lock_sha256: str | None = None) -> str | None:
+                reserve: Mapping[str, Any] | None = None, env_lock_sha256: str | None = None,
+                tools_version: str | None = None) -> str | None:
         """The fresh machine serving this session that is closest to having room for it (the most free room,
         full or not): the one the open queue holds for a head waiter that keeps missing. With `reserve` (RL), room
         is CPU and memory (see `pick`), and a machine that could never hold the session is not one."""
@@ -1095,7 +1120,7 @@ class Fleet:
             document = self._reports.get(entry.machine_id)
             if not self._fits(entry, document, image=image, env=env, env_package=env_package, budgets=budgets,
                               validity_s=validity_s, now=now, env_options_sha256=env_options_sha256,
-                              env_lock_sha256=env_lock_sha256):
+                              env_lock_sha256=env_lock_sha256, tools_version=tools_version):
                 continue
             if self._by_resources(document, reserve):
                 margin = self._margin(entry.machine_id, document, reserve)
