@@ -129,6 +129,9 @@ class OrderJudgeHost:
             w = self.served.get(job_id)
             if w is not None:
                 self._update(w, spec)
+                note_closed = getattr(w.auditor, "note_closed", None)
+                if note_closed is not None:
+                    note_closed(spec.get("closed"))
             elif (self._operators_version is not None and job_id not in self._wiring
                   and job_id not in self._stopping and self._clock() >= self._retry_at.get(job_id, 0.0)):
                 self._wiring[job_id] = asyncio.ensure_future(self._wire(job_id, float(spec["cap"])))
