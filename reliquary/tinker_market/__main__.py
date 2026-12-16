@@ -469,12 +469,9 @@ def mine(args) -> None:
                         cache=AdapterCache(Path(args.adapter_dir), max_adapters=args.max_adapters_on_disk),
                         eos_ids=[int(x) for x in args.eos_ids.split(",")], max_jobs=args.max_jobs)
     logging.info("tinker miner %s on %s", wallet.hotkey.ss58_address, args.market_url)
-    while True:
-        try:
-            miner.run_once()
-        except Exception:  # noqa: BLE001 - a failed round (network, bad job) must not stop the miner
-            logging.exception("round failed")
-            time.sleep(5)
+    import threading
+
+    miner.run(threading.Event())                                # until killed: leasing, adapters, engine at once
 
 
 def gateway(args) -> None:

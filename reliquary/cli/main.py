@@ -5070,7 +5070,8 @@ def mine_tinker(
     max_adapters_on_disk: int = typer.Option(64, "--max-adapters-on-disk", min=1),
     max_loras: int = typer.Option(16, "--max-loras", min=1, help="vLLM: adapters in one batch"),
     max_lora_rank: int = typer.Option(32, "--max-lora-rank", min=1, help="vLLM: the largest adapter rank served"),
-    max_jobs: int = typer.Option(32, "--max-jobs", min=1, help="Most jobs per generation batch"),
+    max_jobs: int = typer.Option(32, "--max-jobs", min=1,
+                                 help="Most jobs held at once (in the engine, ready, or waiting for their adapter)"),
     gpu_memory_utilization: float = typer.Option(0.85, "--gpu-memory-utilization", help="vLLM's GPU share"),
     max_num_seqs: int = typer.Option(256, "--max-num-seqs", help="vLLM's concurrent sequences"),
     max_model_len: int = typer.Option(16384, "--max-model-len", min=1, help="vLLM's context length"),
@@ -5142,12 +5143,9 @@ def mine_tinker(
     follower = TinkerFollower(miner, validator_url=validator_url, fetch=fetch, model_id=base_model,
                               revision=revision, pinned=rl_task or None)
     logging.info("tinker miner %s on %s@%s via %s", wallet.hotkey.ss58_address, base_model, revision, validator_url)
-    while True:
-        try:
-            follower.step()
-        except Exception:  # noqa: BLE001 - a failed round (network, a bad job) must not stop the miner
-            logging.exception("tinker round failed")
-            _time.sleep(5)
+    import threading
+
+    miner.run(threading.Event(), before_lease=follower.step)   # until killed: leasing, adapters, engine at once
 
 
 def _model_eos_ids(model_dir) -> list[int]:
