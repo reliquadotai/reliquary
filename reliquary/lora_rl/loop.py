@@ -6,8 +6,8 @@ The supervisor (``reliquary rl lora-loops``) writes ``<state>/<task>/spec.json``
     python -m reliquary.lora_rl.loop --spec <state>/<task>/spec.json
 
 The loop stops at a customer cancel, a market stop, the deadline less the final-save margin, or the token budget
-less one batch; it then saves ``final`` (state and sampler weights). A restarted process resumes from the last
-record of ``<log_path>/checkpoints.jsonl`` (the cookbook's own resume). Only the newest periodic saves are kept (the
+less the batches still sampling; it then saves ``final`` (state and sampler weights). A restarted process resumes from
+the last record of ``<log_path>/checkpoints.jsonl`` (the cookbook's own resume). Only the newest periodic saves are kept (the
 older ones are deleted through the gateway: the market caps what one order holds). Exit codes: 0 after the final save, 3 if
 the final save failed, 1 on any other error.
 """
@@ -33,6 +33,11 @@ logger = logging.getLogger(__name__)
 # Seconds before the deadline at which the loop stops, so that the final save lands before the market stops.
 FINAL_SAVE_MARGIN_S = 900.0
 RECIPE_NAME = "reliquary_lora_rl"
+# Asynchronous RL: the miners sample the next step while the pod trains this one. A step trains groups sampled
+# about this many steps back; the gateway's draw gate (match floor) holds the miners to the recent adapters.
+SAMPLING_STEPS_AHEAD = 1
+# The async loss: clipped, so stale groups stay stable, and verified by the gateway (its substituted losses).
+ASYNC_LOSS_FN = "ppo"
 # The dataset's length: the run ends on a stop, not on running out of batches.
 MAX_BATCHES = 1_000_000
 EXIT_SAVE_FAILED = 3
@@ -56,7 +61,7 @@ class FinalSaveFailed(RuntimeError):
 
 
 class LoopStopped(Exception):
-    """Raised by the dataset's gate before batch ``batch`` is drawn: the run ends between two steps."""
+    """Raised by the step gate before step ``batch`` is trained: the run ends between two steps."""
 
     def __init__(self, reason: str, batch: int) -> None:
         super().__init__(f"{reason} before batch {batch}")
@@ -133,7 +138,8 @@ def read_spec_file(path: Path) -> tuple[LoopSpec, str, bytes]:
 
 def stop_reason(spec: LoopSpec, *, now: float, tokens_used: int, stop_requested: bool,
                 market_stopped: bool) -> str | None:
-    """Why the loop stops now, or None. The token stop keeps one batch's worth of completion tokens in hand."""
+    """Why the loop stops now, or None. The token stop keeps in hand the completion tokens of the batches sampling
+    can still be on when the next step is refused: the one being trained and the ones sampled ahead of it."""
     if stop_requested:
         return "cancel"
     if market_stopped:
@@ -141,7 +147,7 @@ def stop_reason(spec: LoopSpec, *, now: float, tokens_used: int, stop_requested:
     if now >= spec.deadline_at - FINAL_SAVE_MARGIN_S:
         return "deadline"
     batch = spec.groups_per_batch * spec.group_size * spec.max_completion_tokens
-    if spec.max_tokens is not None and tokens_used >= spec.max_tokens - batch:
+    if spec.max_tokens is not None and tokens_used >= spec.max_tokens - (SAMPLING_STEPS_AHEAD + 1) * batch:
         return "max_tokens"
     return None
 
@@ -156,14 +162,12 @@ def admin_poll(admin, task_id: str) -> Callable[[], Awaitable[dict]]:
     return poll
 
 
-def cookbook_config(spec: LoopSpec, *, gate: Callable[[int], None] | None = None):
-    """The cookbook's ``rl.train.Config`` for ``spec``: the mix as ``name:share_bps``, each env's length. ``gate``
-    runs before each batch is drawn (on this config's own dataset class)."""
-    from tinker_cookbook.rl.train import Config
+def cookbook_config(spec: LoopSpec):
+    """The cookbook's asynchronous ``rl.train.Config`` for ``spec``: the mix as ``name:share_bps``, each env's
+    length. Each rollout samples from the adapter it started with (the market serves one adapter per job)."""
+    from tinker_cookbook.rl.train import AsyncConfig, Config
 
-    _, _, Dataset, Builder = build_classes()
-    if gate is not None:
-        Dataset.gate = staticmethod(gate)
+    *_, Builder = build_classes()
     mix = ",".join(f"{name}:{bps}" for name, bps, _ in spec.environments)
     lengths = json.dumps({name: length for name, _, length in spec.environments}, sort_keys=True)
     builder = Builder(envs=mix, lengths=lengths, account=spec.account, groups_per_batch=spec.groups_per_batch,
@@ -172,7 +176,36 @@ def cookbook_config(spec: LoopSpec, *, gate: Callable[[int], None] | None = None
     return Config(learning_rate=spec.learning_rate, dataset_builder=builder, model_name=spec.model,
                   recipe_name=RECIPE_NAME, renderer_name=spec.renderer, lora_rank=spec.lora_rank,
                   max_tokens=spec.max_completion_tokens, temperature=spec.temperature, log_path=spec.log_path,
-                  base_url=spec.base_url, eval_every=0, save_every=spec.save_every)
+                  base_url=spec.base_url, eval_every=0, save_every=spec.save_every,
+                  async_config=AsyncConfig(groups_per_batch=spec.groups_per_batch,
+                                           sampling_steps_ahead=SAMPLING_STEPS_AHEAD, loss_fn=ASYNC_LOSS_FN,
+                                           inflight_weight_updates=False))
+
+
+class _StepGate:
+    """While active, runs ``gate(step)`` before each training step of the cookbook (its
+    ``do_train_step_and_get_sampling_client``): a stop raises ``LoopStopped`` there, between two steps. Not in the
+    dataset: the async dataloader draws batches ahead, while a step is in flight."""
+
+    NAME = "do_train_step_and_get_sampling_client"
+
+    def __init__(self, train_module, gate: Callable[[int], None]) -> None:
+        self.train, self.gate = train_module, gate
+        self._original = None
+
+    def __enter__(self) -> _StepGate:
+        original = self._original = getattr(self.train, self.NAME)
+        gate = self.gate
+
+        async def gated(config, i_batch, *args, **kwargs):
+            gate(i_batch)
+            return await original(config, i_batch, *args, **kwargs)
+
+        setattr(self.train, self.NAME, gated)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        setattr(self.train, self.NAME, self._original)
 
 
 _MISSING = object()
@@ -395,9 +428,10 @@ async def run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable
     """Train until a stop (then save ``final`` and return its reason) or until the cookbook ends (``"completed"``:
     the cookbook made its own final save). ``FinalSaveFailed`` when the stop's save fails or times out.
 
-    A stop ends the run between two steps: the dataset's gate raises ``LoopStopped`` before the next batch is drawn,
-    so no training request is cut in half (a request cancelled while it is submitted leaves the client's request
-    order with a gap that every later request, the save included, waits on). Only when the step in flight has not
+    A stop ends the run between two steps: the step gate raises ``LoopStopped`` before the next step is trained
+    (the rollouts still sampling are dropped), so no training request is cut in half (a request cancelled while it
+    is submitted leaves the client's request order with a gap that every later request, the save included, waits
+    on). Only when the step in flight has not
     ended ``step_grace_s`` after the stop is due is it cancelled (and given ``cancel_wait_s`` to unwind; still running
     after that, the save is tried all the same); the save is bounded by ``save_timeout_s``.
 
@@ -413,9 +447,9 @@ async def run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable
     Path(spec.log_path).mkdir(parents=True, exist_ok=True)
     coalescer = coalesce_cookbook_sampling()    # one sample job per group, not per sequence; counts what it sampled
     stop = _StopState(spec, lambda: coalescer.sampled_tokens, base=_resumed_sampled_tokens(spec.log_path))
-    config = cookbook_config(spec, gate=stop.gate)
+    config = cookbook_config(spec)
     pruner = _Pruner(spec.log_path, delete_checkpoint or gateway_delete(spec.base_url, api_key), MANAGED_PERIODIC_KEPT)
-    with _ClientCapture(tinker.ServiceClient) as capture:
+    with _ClientCapture(tinker.ServiceClient) as capture, _StepGate(train, stop.gate):
         stop.on_stop = lambda: setattr(capture, "stopping", True)
         task = asyncio.create_task(train.main(config))
         due_at = None
