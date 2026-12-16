@@ -1,11 +1,20 @@
 """A miner of the Tinker markets of one base model: one vLLM engine on the base model, the adapters of every
-market's customers mixed in its batches.
+market's customers mixed in its batches, generating without a pause.
 
-Loop: lease jobs from each market (``markets``, kept current by ``follow.py``) (signed, long poll, the adapters held named so warm jobs come first), fetch missing adapters (one
-uncompressed tar per export, checked against its sha256, kept in an LRU cache), generate every job's sequences in ONE
-engine call under the forced draw (``draw_extra_args``: the lease draw keyed by the job's nonce, at the job's
-temperature), submit each job signed. A job the engine cannot serve (adapter fetch failed) is left to expire: another
-miner takes it with the same nonce.
+Three things run at once (``TinkerMiner.run``):
+
+* **the engine** (the calling thread): jobs join the running vLLM engine as soon as they are ready (continuous
+  batching, ``add_group``), each under the forced draw (``draw_extra_args``: the lease draw keyed by the job's nonce,
+  at the job's temperature) and its adapter; the engine is stepped in short slices and never waits on the network;
+  a job leaves it when its own last sequence ends and goes to the submitters at once;
+* **leasing** (a thread): keeps the engine fed from every market (``markets``, kept current by ``follow.py``), signed,
+  the adapters held named so warm jobs come first; it holds at most ``max_jobs`` (running, ready or waiting for an
+  adapter), and long-polls only when it holds none; it also posts the miner's offer;
+* **adapters and submissions** (thread pools): a job's adapter (one uncompressed tar per export, checked against its
+  sha256, kept in an LRU cache) is fetched in the background, once for every job naming it, while the engine
+  generates the others; each finished job is submitted signed, retried on network errors until its lease ends.
+
+A job the engine cannot serve (adapter fetch failed) is left to expire: another miner takes it with the same nonce.
 """
 from __future__ import annotations
 
@@ -15,18 +24,26 @@ import logging
 import os
 import shutil
 import tarfile
+import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from reliquary.tinker_market import signing
+from reliquary.tinker_market.jobs import LEASE_TOKENS_PER_S
 
 logger = logging.getLogger(__name__)
 
 DRAW = "gumbel_max"
 ASK_EVERY_S = 600.0            # an offer lives an hour on the market (token_auction.ASK_TTL_SECONDS)
+STEP_S = 0.5                   # one engine slice: the engine thread takes new jobs and hands finished ones between
+LEASE_BASE_S = 60.0            # the board's default lease (JobBoard.lease_s): with max_tokens / LEASE_TOKENS_PER_S,
+                               # how long the miner keeps resubmitting a job (the market refuses it after its lease)
+SUBMIT_BACKOFF_S = (1.0, 2.0, 4.0, 8.0)
+IDLE_LEASE_S = 0.5             # between two lease calls while the miner holds all it can
 
 
 def draw_extra_args(nonce: str, rollout_index: int, temperature: float) -> dict:
@@ -58,20 +75,31 @@ class AdapterCache:
         self._fetch = fetch or _http_get
         self._lru: OrderedDict[str, Path] = OrderedDict()
         self._ids: dict[str, int] = {}
+        self._lock = threading.Lock()           # the fetch threads and the lease thread share the cache
         for path in sorted(self.root.iterdir()):
             if path.is_dir() and len(path.name) == 64:
                 self._lru[path.name] = path
 
     def held(self) -> list[str]:
-        return list(self._lru)
+        with self._lock:
+            return list(self._lru)
 
     def lora_id(self, sha256: str) -> int:
-        return self._ids.setdefault(sha256, len(self._ids) + 1)
+        with self._lock:
+            return self._ids.setdefault(sha256, len(self._ids) + 1)
 
-    def get(self, sha256: str, url: str) -> Path:
-        if sha256 in self._lru:
+    def cached(self, sha256: str) -> Path | None:
+        """The adapter's dir when it is held (marked recently used), else None: no fetch."""
+        with self._lock:
+            if sha256 not in self._lru:
+                return None
             self._lru.move_to_end(sha256)
             return self._lru[sha256]
+
+    def get(self, sha256: str, url: str) -> Path:
+        held = self.cached(sha256)
+        if held is not None:
+            return held
         blob = self._fetch(url)
         if hashlib.sha256(blob).hexdigest() != sha256:
             raise ValueError(f"adapter {sha256[:12]}: content does not match its hash")
@@ -89,11 +117,12 @@ class AdapterCache:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
         final = self.root / sha256
-        os.replace(tmp, final)
-        self._lru[sha256] = final
-        while len(self._lru) > self.max_adapters:
-            old, path = self._lru.popitem(last=False)
-            shutil.rmtree(path, ignore_errors=True)
+        with self._lock:
+            os.replace(tmp, final)
+            self._lru[sha256] = final
+            while len(self._lru) > self.max_adapters:
+                old, path = self._lru.popitem(last=False)
+                shutil.rmtree(path, ignore_errors=True)
         return final
 
 
@@ -171,7 +200,8 @@ class TinkerMiner:
                  cache: AdapterCache, eos_ids: list[int], market_url: str | None = None,
                  post: Callable[[str, dict], dict] | None = None, max_jobs: int = 32, wait_s: float = 15.0,
                  lora_request_class: Any = None, now: Callable[[], float] = time.time,
-                 ask_alpha_per_mtoken: float | None = None, ask_capacity: int = 16) -> None:
+                 ask_alpha_per_mtoken: float | None = None, ask_capacity: int = 16, adapter_workers: int = 4,
+                 submit_workers: int = 16, step_s: float = STEP_S) -> None:
         self.markets: list[str] = [] if market_url is None else [market_url.rstrip("/")]
         self.hotkey = hotkey
         self._sign = sign
@@ -190,6 +220,16 @@ class TinkerMiner:
         self.ask_alpha_per_mtoken = ask_alpha_per_mtoken
         self.ask_capacity = int(ask_capacity)
         self._asked: dict[str, float] = {}
+        self.step_s = step_s
+        # Jobs held: ready to start, waiting for their adapter (by sha256), in the engine. One lock for all three.
+        self._lock = threading.Lock()
+        self._ready: deque[tuple[str, dict, Any, float]] = deque()          # (market, job, lora, resubmit until)
+        self._waiting: dict[str, list[tuple[str, dict, float]]] = {}       # sha256 -> jobs naming it
+        self._running: dict[str, tuple[str, dict, float]] = {}             # job id -> (market, job, until)
+        self._wake = threading.Event()                                      # a job became ready
+        self._adapters = ThreadPoolExecutor(adapter_workers, thread_name_prefix="tinker-adapter")
+        self._submitters = ThreadPoolExecutor(submit_workers, thread_name_prefix="tinker-submit")
+        self.submitted = 0                                                  # jobs the markets accepted
 
     def set_markets(self, urls: list[str]) -> None:
         """The markets to lease from (``<front>/rl/<task>``), best first."""
@@ -218,15 +258,15 @@ class TinkerMiner:
         self._refused.pop(url, None)
         return reply.get("jobs") or []
 
-    def lease(self) -> list[tuple[str, dict]]:
+    def lease(self, max_jobs: int, wait_s: float) -> list[tuple[str, dict]]:
         """Up to ``max_jobs`` jobs across the markets, best market first; only the last one asked waits for work
-        (its long poll), and only when the others gave none."""
+        (its long poll, ``wait_s``), and only when the others gave none."""
         leased: list[tuple[str, dict]] = []
         for i, url in enumerate(self.markets):
-            room = self.max_jobs - len(leased)
+            room = max_jobs - len(leased)
             if room <= 0:
                 break
-            wait = self.wait_s if i == len(self.markets) - 1 and not leased else 0.0
+            wait = wait_s if i == len(self.markets) - 1 and not leased else 0.0
             leased += [(url, job) for job in self.lease_from(url, room, wait)]
         return leased
 
@@ -264,58 +304,150 @@ class TinkerMiner:
             elif reply.get("error") != "not_auctioned":
                 logger.warning("tinker ask on %s refused: %s", url, reply.get("error"))
 
-    def run_once(self) -> int:
-        """One lease, generated and submitted; the number of jobs submitted."""
+    def held(self) -> int:
+        """Jobs held: ready, waiting for an adapter, or in the engine."""
+        with self._lock:
+            return len(self._ready) + sum(len(w) for w in self._waiting.values()) + len(self._running)
+
+    def fill(self) -> int:
+        """One lease round (the lease thread): post the offer when due, then lease up to ``max_jobs`` held; jobs
+        whose adapter is held are ready at once, the others wait for its fetch (started once per adapter). The
+        number of jobs leased."""
         if not self.markets:
-            time.sleep(min(self.wait_s, 5.0))
             return 0
         self.post_asks()
-        ready, loras, urls = [], [], []
-        for url, job in self.lease():
-            adapter = job.get("adapter")
-            try:
-                lora = None if adapter is None else self._lora(
-                    adapter["sha256"], self.cache.get(adapter["sha256"], adapter["url"]))
-            except Exception as error:  # noqa: BLE001 - one bad adapter must not sink the batch
-                logger.warning("job %s: adapter unavailable (%s); left to expire", job["job_id"], error)
-                continue
-            ready.append(job)
-            loras.append(lora)
-            urls.append(url)
-        if not ready:
+        held = self.held()
+        room = self.max_jobs - held
+        if room <= 0:
             return 0
-        groups = [(job["prompt_tokens"], [draw_extra_args(job["nonce"], i, job["temperature"])
-                                          for i in range(job["num_samples"])], job["max_tokens"])
-                  for job in ready]
-        logprobs: list = []
-        stops = [list(job.get("stop") or []) or None for job in ready]
-        completions = self.generator.generate_batch(groups, eos_ids=self.eos_ids, lora_requests=loras,
-                                                    logprobs_out=logprobs, stop_ids_per_group=stops)
-        from concurrent.futures import ThreadPoolExecutor
+        leased = self.lease(room, self.wait_s if held == 0 else 0.0)
+        fetch: list[tuple[str, str]] = []
+        for url, job in leased:
+            until = self._now() + LEASE_BASE_S + int(job["max_tokens"]) / LEASE_TOKENS_PER_S
+            adapter = job.get("adapter")
+            if adapter is None:
+                self._make_ready([(url, job, until)], None)
+                continue
+            sha = adapter["sha256"]
+            path = self.cache.cached(sha)
+            if path is not None:
+                self._make_ready([(url, job, until)], self._lora(sha, path))
+                continue
+            with self._lock:
+                waiters = self._waiting.setdefault(sha, [])
+                waiters.append((url, job, until))
+                if len(waiters) == 1:
+                    fetch.append((sha, adapter["url"]))
+        for sha, adapter_url in fetch:
+            self._adapters.submit(self._fetch_adapter, sha, adapter_url)
+        return len(leased)
 
-        def sequences_of(seqs, lps, stop) -> list[dict]:
-            stop_set = set(stop or self.eos_ids)
-            return [{"tokens": list(tokens), "logprobs": list(lp),
-                     "stop_reason": "stop" if tokens and tokens[-1] in stop_set else "length"}
-                    for tokens, lp in zip(seqs, lps, strict=True)]
+    def _make_ready(self, jobs: list[tuple[str, dict, float]], lora) -> None:
+        with self._lock:
+            self._ready.extend((url, job, lora, until) for url, job, until in jobs)
+        self._wake.set()
 
-        batch = [(url, job, sequences_of(seqs, lps, stop))
-                 for url, job, seqs, lps, stop in zip(urls, ready, completions, logprobs, stops, strict=True)]
-        # Submitted together: one after the other, a batch's last jobs would reach the market past their lease.
-        with ThreadPoolExecutor(max_workers=min(16, len(batch))) as pool:
-            replies = list(pool.map(lambda item: self.submit(item[0], item[1]["job_id"], item[2]), batch))
-        done = 0
-        for (url, job, sequences), reply in zip(batch, replies, strict=True):
-            adapter = (job.get("adapter") or {}).get("sha256", "base")[:12]
-            logger.info("job %s adapter=%s T=%s samples=%d tokens=%d -> %s", job["job_id"][:12], adapter,
-                        job["temperature"], len(sequences), sum(len(s["tokens"]) for s in sequences),
-                        "ok" if reply.get("ok") else "refused")
-            if reply.get("ok"):
-                done += 1
-            else:
-                logger.warning("job %s refused: %s", job["job_id"], reply.get("error"))
-        return done
+    def _fetch_adapter(self, sha: str, url: str) -> None:
+        try:
+            lora = self._lora(sha, self.cache.get(sha, url))
+        except Exception as error:  # noqa: BLE001 - its jobs are left to expire; the engine goes on
+            with self._lock:
+                jobs = self._waiting.pop(sha, [])
+            logger.warning("adapter %s unavailable (%s); %d job(s) left to expire", sha[:12], error, len(jobs))
+            return
+        with self._lock:
+            jobs = self._waiting.pop(sha, [])
+        self._make_ready(jobs, lora)
 
+    def pump(self) -> int:
+        """One engine slice (the engine thread): start every ready job, step the engine about ``step_s`` (or wait
+        that long for a job when it runs none), hand each finished job to the submitters. The jobs finished."""
+        with self._lock:
+            ready, self._ready = list(self._ready), deque()
+        for url, job, lora, until in ready:
+            stop = [int(t) for t in job.get("stop") or []] or self.eos_ids
+            try:
+                self.generator.add_group(
+                    job["job_id"], list(job["prompt_tokens"]),
+                    [draw_extra_args(job["nonce"], i, job["temperature"]) for i in range(job["num_samples"])],
+                    int(job["max_tokens"]), eos_ids=stop, lora_request=lora, logprobs=True)
+            except Exception as error:  # noqa: BLE001 - one bad job must not stop the engine
+                logger.warning("job %s not started (%s); left to expire", job["job_id"], error)
+                continue
+            with self._lock:
+                self._running[job["job_id"]] = (url, job, until)
+        if not self.generator.has_running_groups():
+            self._wake.wait(self.step_s)
+            self._wake.clear()
+            return 0
+        finished = self.generator.step_groups(self.step_s)
+        for job_id, completions in finished:
+            logprobs = self.generator.take_logprobs(job_id)
+            with self._lock:
+                url, job, until = self._running.pop(job_id)
+            stop_set = set(int(t) for t in job.get("stop") or []) or set(self.eos_ids)
+            sequences = [{"tokens": list(tokens), "logprobs": list(lp),
+                          "stop_reason": "stop" if tokens and tokens[-1] in stop_set else "length"}
+                         for tokens, lp in zip(completions, logprobs, strict=True)]
+            self._submitters.submit(self._submit_until, url, job, sequences, until)
+        return len(finished)
+
+    def _submit_until(self, url: str, job: dict, sequences: list[dict], until: float) -> bool:
+        """Submit, again on a network error or a proxy 5xx until the lease ends; a market's refusal is final."""
+        tokens = sum(len(s["tokens"]) for s in sequences)
+        adapter = (job.get("adapter") or {}).get("sha256", "base")[:12]
+        for attempt in range(len(SUBMIT_BACKOFF_S) + 1):
+            try:
+                reply = self.submit(url, job["job_id"], sequences)
+            except Exception as error:  # noqa: BLE001 - retried below
+                reply = {"error": f"unreachable: {error}", "retry": True}
+            retry = reply.get("retry") or str(reply.get("error", "")).startswith("HTTP 5")
+            if reply.get("ok") or not retry:
+                break
+            if attempt == len(SUBMIT_BACKOFF_S) or self._now() + SUBMIT_BACKOFF_S[attempt] > until:
+                break
+            time.sleep(SUBMIT_BACKOFF_S[attempt])
+        logger.info("job %s adapter=%s T=%s samples=%d tokens=%d -> %s", job["job_id"][:12], adapter,
+                    job["temperature"], len(sequences), tokens, "ok" if reply.get("ok") else "refused")
+        if not reply.get("ok"):
+            logger.warning("job %s refused: %s", job["job_id"], reply.get("error"))
+            return False
+        with self._lock:
+            self.submitted += 1
+        return True
+
+    def run(self, stop: threading.Event, *, before_lease: Callable[[], Any] = lambda: None) -> None:
+        """Mine until ``stop``: leasing on a thread (``before_lease`` first in each round: the follower's market
+        list), the engine on this one. A failed round or slice is logged and the miner goes on."""
+
+        def leasing() -> None:
+            while not stop.is_set():
+                try:
+                    before_lease()
+                    leased = self.fill()
+                except Exception:  # noqa: BLE001 - network, a bad market: the next round goes on
+                    logger.exception("lease round failed")
+                    leased = 0
+                    stop.wait(5.0)
+                if not leased:
+                    stop.wait(IDLE_LEASE_S if self.markets else 5.0)
+
+        thread = threading.Thread(target=leasing, name="tinker-lease", daemon=True)
+        thread.start()
+        try:
+            while not stop.is_set():
+                try:
+                    self.pump()
+                except Exception:  # noqa: BLE001 - a failed slice drops its jobs (left to expire), not the miner
+                    logger.exception("engine slice failed; dropping %d running job(s)", len(self._running))
+                    self.generator.abort_groups()
+                    with self._lock:
+                        self._running.clear()
+        finally:
+            stop.set()
+            thread.join(timeout=self.wait_s + 70.0)
+            self._adapters.shutdown(wait=False, cancel_futures=True)
+            self._submitters.shutdown(wait=True)
 
 def _http_post(url: str, body: dict) -> dict:
     import requests

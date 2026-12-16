@@ -432,6 +432,7 @@ class VLLMRolloutGenerator:
         self._sampling_params_class = sampling_params_class
         self._pending: dict[str, tuple[str, int, set[int]]] = {}    # request id -> (group key, rollout, stop ids)
         self._groups: dict[str, list[list[int] | None]] = {}        # group key -> its completions so far
+        self._group_logprobs: dict[str, list[list[float] | None]] = {}  # group key -> its raw logprobs (if asked)
         self._llm = engine if engine is not None else self._build(model_path, revision)
 
     def _build(self, model_path: str, revision: str | None) -> Any:
@@ -566,9 +567,12 @@ class VLLMRolloutGenerator:
 
     # --- continuous batching: groups join the running engine, each returns when its last rollout ends -------
     def add_group(self, key: str, prompt_tokens: list[int], extra_args: list[dict[str, Any]],
-                  max_new_tokens: int, *, eos_ids: list[int]) -> None:
+                  max_new_tokens: int, *, eos_ids: list[int], lora_request: Any = None,
+                  logprobs: bool = False) -> None:
         """Queue one group's requests in the running engine (``step_groups`` drives it). ``key`` names the group
-        in what ``step_groups`` returns; the draw is per request, as in ``generate_batch``."""
+        in what ``step_groups`` returns; the draw is per request, as in ``generate_batch``. ``lora_request``: the
+        group's adapter (None: the base model); ``logprobs``: keep each rollout's raw logprobs (``take_logprobs``,
+        the engine needs ``logprobs_mode="raw_logprobs"``)."""
         sampling_params = self._sampling_params_class
         if sampling_params is None:
             from vllm import SamplingParams as sampling_params
@@ -579,12 +583,16 @@ class VLLMRolloutGenerator:
             raise ValueError(f"group {key} is already running")
         stop_ids = sorted(int(token) for token in eos_ids)
         groups[key] = [None] * len(extra_args)
+        if logprobs:
+            self._group_logprobs[key] = [None] * len(extra_args)
+        lora = {} if lora_request is None else {"lora_request": lora_request}
         for index, extra in enumerate(extra_args):
             params = sampling_params(temperature=0.0, max_tokens=int(max_new_tokens), detokenize=False,
-                                     stop_token_ids=stop_ids or None, extra_args=extra)
+                                     stop_token_ids=stop_ids or None, extra_args=extra,
+                                     **({"logprobs": 0} if logprobs else {}))
             params.output_kind = RequestOutputKind.FINAL_ONLY
             request_id = f"rl-{key}-{index}"
-            self._llm.llm_engine.add_request(request_id, {"prompt_token_ids": list(prompt_tokens)}, params)
+            self._llm.llm_engine.add_request(request_id, {"prompt_token_ids": list(prompt_tokens)}, params, **lora)
             pending[request_id] = (key, index, set(stop_ids))
 
     def step_groups(self, budget_s: float) -> list[tuple[str, list[list[int]]]]:
@@ -601,12 +609,21 @@ class VLLMRolloutGenerator:
                 key, index, stops = entry
                 completion = list(output.outputs[0].token_ids)
                 end = first_eos_index(completion, stops)
-                groups[key][index] = completion if end is None else completion[: end + 1]
+                completion = completion if end is None else completion[: end + 1]
+                groups[key][index] = completion
+                if key in self._group_logprobs:
+                    rows = output.outputs[0].logprobs or []
+                    self._group_logprobs[key][index] = [float(rows[i][tok].logprob)
+                                                        for i, tok in enumerate(completion)]
                 if all(c is not None for c in groups[key]):
                     done.append((key, groups.pop(key)))
             if done or time.monotonic() >= deadline:
                 break
         return done
+
+    def take_logprobs(self, key: str) -> list[list[float]]:
+        """A completed group's per-rollout raw logprobs (added with ``logprobs=True``), handed over once."""
+        return self._group_logprobs.pop(key)
 
     def has_running_groups(self) -> bool:
         return bool(self._pending)
@@ -617,3 +634,4 @@ class VLLMRolloutGenerator:
             self._llm.llm_engine.abort_request(list(self._pending))
         self._pending.clear()
         self._groups.clear()
+        self._group_logprobs.clear()
