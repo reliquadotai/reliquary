@@ -274,14 +274,17 @@ def policy_harness_pin(policy):
     return pin() if callable(pin) else None
 
 
-def lease_variant(spec, lease) -> int:
+def lease_variant(spec, lease, digest: str | None = None) -> int:
     """The surface variant every episode of an RL lease plays: drawn from the lease's draw
     nonce (the validator's secret-derived, the miner cannot choose it), the lease and its
     prompt, so the 16 rollouts of a group share it and both sides compute it alone. A spec
-    without axes has variant 0 only."""
+    without axes has variant 0 only. `digest`: the one the job pins (default: the installed
+    spec's), hashed in place of the installed one, so a miner still at an earlier client draws
+    as the validator does."""
     if variant_count(spec) == 1:
         return 0
-    return variant_index(spec, seed=str(lease.nonce), engagement=f"rl-lease:{lease.lease_id}",
+    drawn = spec if digest is None else SimpleNamespace(variants=spec.variants, digest=digest)
+    return variant_index(drawn, seed=str(lease.nonce), engagement=f"rl-lease:{lease.lease_id}",
                          task_index=int(lease.prompt_idx))
 
 
@@ -299,10 +302,9 @@ def policy_default_harness(policy):
 
 
 def _mix_digest(pin) -> str:
-    """A mix entry's digest in the draw: a legacy spec's installed one (as before native@1), native@1's pinned
-    one (it has one per family)."""
-    spec = harness_of(pin)
-    return pin["digest"] if spec.native else spec.digest
+    """A mix entry's digest in the draw: the one the job pins (an old miner's installed one on a job created
+    before its client moved, a new miner's on a new job; native@1 has one per family)."""
+    return pin["digest"]
 
 
 def harness_mix_index(choices, lease) -> int:
@@ -332,8 +334,9 @@ def lease_surface(policy, lease):
     """(spec, variant) every episode of an RL lease plays: the mix's harness drawn for the lease (its only
     one without a mix), then that harness's surface variant (`lease_variant`)."""
     choices = policy_harness_choices(policy)
-    spec = harness_of(choices[harness_mix_index(choices, lease)][0])
-    return spec, lease_variant(spec, lease)
+    pin = choices[harness_mix_index(choices, lease)][0]
+    spec = harness_of(pin)
+    return spec, lease_variant(spec, lease, None if pin is None else pin["digest"])
 
 
 def harness_value_refusal(value, tools=None) -> str | None:

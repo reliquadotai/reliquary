@@ -256,3 +256,61 @@ def test_a_mix_with_native_draws_per_lease():
     choices = ((native, 1), (_pin(BASH_SURFACE_V1), 1))
     drawn = {agentic_swe.harness_mix_index(choices, lease) for lease in _leases(64)}
     assert drawn == {0, 1}
+
+
+def _old_draws(old, lease, count):
+    """The draw an old miner made with `old` installed: ``H(nonce ‖ engagement ‖ prompt ‖ old) mod count``."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for part in (lease.nonce.encode(), f"rl-lease:{lease.lease_id}".encode(), str(lease.prompt_idx).encode(),
+                 old.encode()):
+        h.update(len(part).to_bytes(8, "big") + part)
+    return int.from_bytes(h.digest(), "big") % count
+
+
+def _old_mix(entries, lease):
+    import hashlib
+    import json
+
+    mix = json.dumps([[key, digest, weight] for key, digest, weight in entries], separators=(",", ":")).encode()
+    h = hashlib.sha256()
+    for part in (lease.nonce.encode(), f"rl-lease:{lease.lease_id}".encode(), str(lease.prompt_idx).encode(),
+                 b"harness-mix", mix):
+        h.update(len(part).to_bytes(8, "big") + part)
+    point = int.from_bytes(h.digest(), "big") % sum(w for _, _, w in entries)
+    for index, (_, _, weight) in enumerate(entries):
+        if point < weight:
+            return index
+        point -= weight
+
+
+def test_a_lease_pinned_at_a_previous_digest_draws_as_that_digest_installed_did():
+    """A running RL order pinned before this client release draws its variant and its mix harness from the
+    digests it pins, as an old miner (which has those digests installed) does: both sides agree while miners
+    lag behind validators."""
+    from reliquary_harness.variant import variant_count
+
+    old_surface = agentic_swe.PREVIOUS_HARNESS_DIGESTS[BASH_SURFACE_V1.key][0]
+    old_mini = agentic_swe.PREVIOUS_HARNESS_DIGESTS[MINI_SWE_V2.key][0]
+    assert old_surface != BASH_SURFACE_V1.digest and old_mini != MINI_SWE_V2.digest
+    leases = _leases(256)
+    policy = _policy({"id": BASH_SURFACE_V1.id, "version": BASH_SURFACE_V1.version, "digest": old_surface})
+    drawn = [agentic_swe.lease_surface(policy, lease) for lease in leases]
+    assert [v for _, v in drawn] == [_old_draws(old_surface, lease, variant_count(BASH_SURFACE_V1))
+                                     for lease in leases]
+    assert {v for _, v in drawn} == {0, 1, 2, 3}
+    mix = [{"id": MINI_SWE_V2.id, "version": MINI_SWE_V2.version, "digest": old_mini, "weight": 3},
+           {"id": BASH_SURFACE_V1.id, "version": BASH_SURFACE_V1.version, "digest": old_surface, "weight": 1}]
+    policy = _policy(mix)
+    entries = [(MINI_SWE_V2.key, old_mini, 3), (BASH_SURFACE_V1.key, old_surface, 1)]
+    specs = (MINI_SWE_V2, BASH_SURFACE_V1)
+    for lease in leases:
+        spec, variant = agentic_swe.lease_surface(policy, lease)
+        assert spec is specs[_old_mix(entries, lease)]
+        if spec is BASH_SURFACE_V1:
+            assert variant == _old_draws(old_surface, lease, 4)
+    # A job pinned at today's digests draws from today's (a new miner's installed ones).
+    for lease in leases[:32]:
+        assert agentic_swe.lease_surface(_policy(_pin(BASH_SURFACE_V1)), lease)[1] == \
+            _old_draws(BASH_SURFACE_V1.digest, lease, 4)
