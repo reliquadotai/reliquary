@@ -80,8 +80,11 @@ class Registry:
     def _put(self, record: Record) -> Record:
         if record.status not in STATUSES or (record.reason is not None and record.reason not in REASONS):
             raise ValueError(f"bad record state {record.status}/{record.reason}")
+        body = asdict(record)
+        if body["control_tools"] is None:  # a row naming none stays as before the field (older code reads it)
+            body.pop("control_tools")
         self._db.execute("INSERT OR REPLACE INTO customer_envs VALUES (?,?,?,?)",
-                         (record.env_id, record.account, record.status, json.dumps(asdict(record), sort_keys=True)))
+                         (record.env_id, record.account, record.status, json.dumps(body, sort_keys=True)))
         return record
 
     def submit(self, env: EnvId, object_key: str) -> tuple[Record, bool]:
