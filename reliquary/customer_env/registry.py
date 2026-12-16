@@ -53,11 +53,17 @@ class Record:
     published_at: float | None = None
     # "harbor" for an imported Harbor dataset (the env hub's Harbor adapter): each task names its own image.
     format: str | None = None
+    # An OpenEnv version's tools that switch its task (``reliquary_sandbox.control_tools``): never offered, refused
+    # by the gateway. None: the default list.
+    control_tools: list[str] | None = None
 
     def view(self) -> dict:
-        """What the platform reads: everything but the bucket key."""
+        """What the platform reads: everything but the bucket key (and ``control_tools`` when none are named, so a
+        record that names none reads, and is frozen, exactly as before the field)."""
         out = asdict(self)
         out.pop("object_key")
+        if out["control_tools"] is None:
+            out.pop("control_tools")
         return out
 
 
