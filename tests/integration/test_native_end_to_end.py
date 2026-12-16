@@ -190,7 +190,7 @@ def swe_task(split: str, index: int):
     """The gateway's fake SWE env (bash + edit, graded by its `check`), with the env spec the gateway builds."""
     from reliquary_sandbox_verifiers.customer import _with_env_spec
 
-    return _with_env_spec(testing.fake_sandbox_task(split, index), SWE_DECLARED)
+    return _with_env_spec(testing.fake_sandbox_task(split, index), SWE_DECLARED, f"swe {split}/{index}")
 
 
 @dataclass
