@@ -232,6 +232,17 @@ class EngagementTerms:
     # RL: what the session reserves on its machine, {"cpu_millis": int | None, "memory_bytes": int} (the gateway
     # reserves its agent box); placement then goes by CPU and memory. None: slots only (corpus).
     reserve: dict[str, Any] | None = None
+    # The token's tools version: reliquary-tools/3 for an episode offering its env's functions; None (legacy, no
+    # claim in the token) otherwise (``session_tools_version``).
+    tools_version: str | None = None
+
+
+def session_tools_version(tools) -> str | None:
+    """The tools version a session token asks the gateway for: reliquary-tools/3 for `functions` alone, else None
+    (the token carries no claim, its bytes as before)."""
+    from reliquary_sandbox.attest.records import FUNCTIONS, FUNCTIONS_TOOLS_VERSION
+
+    return FUNCTIONS_TOOLS_VERSION if tuple(tools) == (FUNCTIONS,) else None
 
 
 class EngagementBook(Protocol):
@@ -555,7 +566,8 @@ class CorpusEngagements:
                                env_options_sha256=getattr(task, "env_options_sha256", None),
                                env_lock_sha256=getattr(task, "env_lock_sha256", None),
                                prepare_timeout_s=getattr(task, "prepare_timeout_s", None),
-                               slots_remaining=int(remaining), refresh_slots=refresh_slots)
+                               slots_remaining=int(remaining), refresh_slots=refresh_slots,
+                               tools_version=session_tools_version(spec.tools))
 
 
 class RlPrecommitEngagements:
@@ -1462,7 +1474,7 @@ class SessionIssuer:
             session_id=session_id, hotkey=hotkey, engagement=terms.engagement, env=terms.env,
             split=terms.split, index=terms.index, image=terms.image,
             checkpoint=terms.checkpoint, machine_id=placement.machine_id, issued_at=now,
-            expires_at=now + validity, budgets=Budgets(**terms.budgets))
+            expires_at=now + validity, budgets=Budgets(**terms.budgets), tools_version=terms.tools_version)
         token = issue_session_token(claims, self._signer)
         record = SessionRecord(
             session_id=session_id, hotkey=hotkey, request_id=request_id,

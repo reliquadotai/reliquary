@@ -36,7 +36,8 @@ class Quota:
         return self.refusal
 
 
-def build(tmp_path, *, store=None, quota=None, limits=None, precommits=None, on_resolve=None, lock=None):
+def build(tmp_path, *, store=None, quota=None, limits=None, precommits=None, on_resolve=None, lock=None,
+          episode_policy=None):
     tmp_path.mkdir(parents=True, exist_ok=True)
     validator, machine = signer(tmp_path, "v", "v1"), signer(tmp_path, "m", "k1")
     policy = SandboxPolicy(max_live_per_hotkey=POLICY.pool_seeds + 1)
@@ -52,7 +53,7 @@ def build(tmp_path, *, store=None, quota=None, limits=None, precommits=None, on_
             on_resolve(current)
         return ResolvedTask(IMAGE, dict(limits or {}), **({} if lock is None else {"env_lock_sha256": lock}))
 
-    views = {EPISODE: EpisodeEnvironmentView(policy=POLICY, resolve_task=resolve)}
+    views = {EPISODE: EpisodeEnvironmentView(policy=episode_policy or POLICY, resolve_task=resolve)}
     ids = iter(f"s-{tmp_path.name}-{n}" for n in range(10_000))
     engagements = RlEpisodeEngagements(precommits=precommits or precommits_.get, environments=views.get,
                                        current_window=lambda: current["window"], book=book, quota=quota,
@@ -372,3 +373,11 @@ def test_a_lease_is_failed_by_the_sandbox_only_on_its_rollouts_last_verified_ses
         one = SessionBook(SandboxPolicy())
         one.add(record(20, 9, state, status, fault=fault))
         assert lease_sandbox_failure(one, lease)[0] == expected
+
+
+def test_a_functions_policy_asks_the_gateway_for_tools_v3(tmp_path):
+    import dataclasses
+
+    functions = dataclasses.replace(POLICY, tools=("functions",))
+    assert open_(build(tmp_path, episode_policy=functions), 5).token["claims"]["tools_version"] == "reliquary-tools/3"
+    assert "tools_version" not in open_(build(tmp_path / "legacy"), 5).token["claims"]

@@ -465,7 +465,7 @@ def test_the_lease_engagement_grants_one_session_per_open_lease_rollout(tmp_path
     assert isinstance(got, EngagementTerms) and got.exclusive
     assert (got.engagement, got.checkpoint, got.index, got.env) == (
         f"rl-lease:{lease.lease_id}:5", "k2", 11, policy.sandbox_env)
-    assert got.still_valid() is None
+    assert got.still_valid() is None and got.tools_version is None
     held.add(got.engagement)
     assert terms("5Hot", lease.lease_id, 5).reason == "engagement_taken"
     assert terms("5Other", lease.lease_id, 6).reason == "lease_not_yours"
@@ -476,6 +476,14 @@ def test_the_lease_engagement_grants_one_session_per_open_lease_rollout(tmp_path
     leases.submit(lease.lease_id, "5Hot", in_zone=False, now=now)
     assert terms("5Hot", lease.lease_id, 7).reason == "lease_closed"
     assert got.still_valid().reason == "lease_closed"                   # checked again under the issuer lock
+    # A functions env's lease asks the gateway for reliquary-tools/3.
+    import dataclasses
+
+    policy = dataclasses.replace(policy, tools=("functions",))
+    granted = leases.grant([LeaseRequest("5Third", EPISODE, (12,), 2)])[0]
+    assert granted.leases, granted
+    lease = granted.leases[0]
+    assert terms("5Third", lease.lease_id, 0).tools_version == "reliquary-tools/3"
     leases.close()
 
 
