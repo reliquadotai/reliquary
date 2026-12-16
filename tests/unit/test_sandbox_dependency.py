@@ -102,3 +102,18 @@ def test_the_egress_release_stays_compatible():
     """d680d5e is 7743b57 (release-2026-11-13) plus the harness distribution's terminus-2@1:
     the same sandbox code, so a job or an install at 7743b57 is served as at d680d5e."""
     assert "7743b57410bd10c8d30217388b28c2c589f39e31" in sandbox.COMPATIBLE_SANDBOX_COMMITS
+
+
+def test_jobs_pinned_before_native_keep_running(monkeypatch):
+    """ad84192 adds native@1 and reliquary-tools/3 beside what ff8d1af served: a job pinning ff8d1af keeps
+    running (its harness digest is in `PREVIOUS_HARNESS_DIGESTS`)."""
+    assert sandbox.SANDBOX_COMMIT == "ad8419263d3e86c35405000b3e45bb84d5b54c8e"
+    before = "ff8d1aff6b46eeef98d6ec8b9c30be927abf8407"
+    assert before in sandbox.COMPATIBLE_SANDBOX_COMMITS
+    monkeypatch.setattr(sandbox, "_installed_commit", lambda: sandbox.SANDBOX_COMMIT)
+    assert sandbox.sandbox_commit_refusal(before) is None
+
+
+def test_the_order_control_image_installs_the_client_this_build_pins():
+    dockerfile = (ROOT / "docker" / "Dockerfile.order-control").read_text()
+    assert f"ARG SBX={sandbox.SANDBOX_COMMIT}\n" in dockerfile

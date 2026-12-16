@@ -228,3 +228,31 @@ def test_the_validators_renderers_render_each_harness_of_the_mix():
         seen[spec.key, variant] = renderer.initial_ids("Fix it.")
     assert seen["mini-swe@2", 0] == default.initial_ids("Fix it.")
     assert len(set(map(tuple, seen.values()))) == len(seen)          # every surface renders its own prompt
+
+
+def test_a_code_scaffold_is_refused_on_an_env_without_bash():
+    from reliquary_harness.spec import CLAUDE_CODE_V1, CODEX_V1, OPENENV_STEP_V1, OPENHANDS_XML_V1, TERMINUS_2_V1
+
+    refusal = agentic_swe.harness_value_refusal
+    for spec in (CODEX_V1, CLAUDE_CODE_V1, OPENHANDS_XML_V1, TERMINUS_2_V1, MINI_SWE_V2):
+        for tools in (["bash"], ["bash", "edit"]):
+            assert refusal(_pin(spec), tools=tools) is None
+        for tools in (["step"], ["functions"], ["edit"]):
+            assert f"{spec.key} plays bash" in refusal(_pin(spec), tools=tools), (spec.key, tools)
+        # In a mix too: every harness of it may be drawn.
+        assert spec.key in refusal([_pin(BASH_SURFACE_V1, weight=1), _pin(spec, weight=1)], tools=["step"])
+    assert refusal(MIX, tools=["bash", "edit"]) is None
+    assert refusal(_pin(OPENENV_STEP_V1), tools=["step"]) is None          # not a translated scaffold
+    # The block's own tools are read when the env loads.
+    block = validate_episode_block(EPISODE, {"episode": episode_block(harness=MIX)})
+    with pytest.raises(ValueError, match="mini-swe@2 plays bash"):
+        load_episode_environment(EPISODE, {**block, "episode": {**block["episode"], "tools": ["step"]}})
+
+
+def test_a_mix_with_native_draws_per_lease():
+    from reliquary_harness.native import NATIVE_V1
+
+    native = {"id": NATIVE_V1.id, "version": NATIVE_V1.version, "digest": agentic_swe.NATIVE_DIGESTS["qwen38"]}
+    choices = ((native, 1), (_pin(BASH_SURFACE_V1), 1))
+    drawn = {agentic_swe.harness_mix_index(choices, lease) for lease in _leases(64)}
+    assert drawn == {0, 1}
