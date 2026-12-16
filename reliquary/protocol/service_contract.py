@@ -366,7 +366,8 @@ _BRIDGE_DEFAULT_TOOLS = ("bash", "edit")
 _BRIDGE_DEFAULT_SPLITS = ("rl",)
 
 
-CUSTOMER_CATALOGUE_TOOLS = (["bash"], ["bash", "edit"], ["step"])
+CUSTOMER_CATALOGUE_TOOLS = (["bash"], ["bash", "edit"], ["step"], FUNCTIONS_TOOLS)
+"""A version's episode tools: bash (and edit), an env server's step tool, or its functions under native@1."""
 _CUSTOMER_IDENTITY = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*==[^=+\s]+\+g[0-9a-f]{16}\Z")
 
 

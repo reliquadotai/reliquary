@@ -38,6 +38,10 @@ BILLING_BASIS = "matched_token_ceiling_and_trainer_time_v1"
 # auction on the collector rail (``task_registry._validate_payout_rail``). Without it no training order is
 # declared on the rail: an older reader refuses the whole registry, and its weight setter abstains.
 RL_COLLECTOR_RAIL_ENV = "RELIQUARY_ADMIN_FLEET_KNOWS_RL_COLLECTOR_RAIL"
+# The trainer backend this deployment's training orders run on (pods: Miles). Miles trains no image rollout yet
+# (``trainer.miles_datums``), so an image env is refused on it at the order.
+RL_ORDER_TRAINER_BACKEND_ENV = "RELIQUARY_RL_ORDER_TRAINER_BACKEND"
+DEFAULT_RL_ORDER_TRAINER_BACKEND = "miles"
 
 
 def rl_collector_rail_acknowledged(env: Mapping[str, str] | None = None) -> bool:
@@ -237,6 +241,26 @@ def customer_contract_entry(body: CreateTraining, *, task_id: str, cap: float, s
                    profile_sha256=canonical_sha256(contract), env_split=dict(split))
 
 
+def image_env_refusal(model: str, *, backend: str) -> str | None:
+    """Why an RL order on ``model`` (its base model) cannot train on an image env, or None."""
+    from reliquary_harness.families import family_for_model
+
+    family = family_for_model(model)
+    if family is None or not family.vision:
+        return f"image_env_needs_vision_model: this env shows images and {model} does not read them"
+    if backend == "miles":
+        return "image_rl_needs_miles_vision: the Miles trainer does not train on images yet"
+    return None
+
+
+def _version_source(env_id: str):
+    """The version's frozen tasks from the subnet bucket, checked against its id."""
+    from reliquary.customer_env.frozen import FrozenTaskSource, read_tasks
+    from reliquary.customer_env.rl import _bucket_get
+
+    return FrozenTaskSource(env_id, read_tasks(env_id, _bucket_get))
+
+
 def _gateway_identity() -> str:
     """The identity the gateways' customer entry writes into record 0 (the env hub pins it on the admin)."""
     from reliquary.customer_env.hub import require
@@ -246,10 +270,15 @@ def _gateway_identity() -> str:
 
 def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapping[str, Any],
                    created_at: float, customer_env=None, model_architecture: str | None = None,
-                   customer_identity=None, pricing: str | None = None):
+                   customer_identity=None, pricing: str | None = None, customer_source=None,
+                   trainer_backend: str | None = None):
     """The registry entry of a training order (``price_params``: the ceiling in the task's alpha, as an order's,
     with the USD rate it was converted at; ``pricing``: ``auction`` when None, or ``contract``, which only the
-    collector rail takes). ValueError on an order the registry would refuse."""
+    collector rail takes). An agentic version plays in the family of the order's base model, the profile's pinned
+    model (a training order starts from it, never from a fine-tune); an env server's version whose prompts hold
+    screenshots (``customer_source(env_id).shows_images()``) needs a vision family and a backend that trains on
+    images (``trainer_backend``, default ``RELIQUARY_RL_ORDER_TRAINER_BACKEND``, else Miles). ValueError on an
+    order the registry would refuse, before anything is declared."""
     from dataclasses import replace
 
     from reliquary.cli.main import build_task_entry, with_rl_async_params
@@ -266,6 +295,7 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
     if pricing == PRICING_CONTRACT and body.payout_rail is None:
         raise ValueError("a training order priced by contract goes on the collector rail: its debts are taken from "
                          "its J+2 pay")
+    from reliquary.customer_env.frozen import NATIVE_FORMATS
     from reliquary.customer_env.rl_episodes import episode_block, is_agentic, version_alias
     from reliquary.protocol.profiles import PROFILES
 
@@ -275,15 +305,29 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
     # An agentic version trains as an episode env of the task (its frozen tasks on the gateways), under an alias;
     # a single-turn one as a profile env its contract carries.
     agentic, episode_envs = {}, {}
+    model = profile.model_id
+    backend = trainer_backend or (os.environ.get(RL_ORDER_TRAINER_BACKEND_ENV, "").strip()
+                                  or DEFAULT_RL_ORDER_TRAINER_BACKEND)
     for env in customer:
         record = customer_env(env.name, body.account)
         if is_agentic(record):
             if env.max_turns is None:
                 raise ValueError(f"customer env {env.name!r} is agentic: the order gives its max_turns")
+            view = record if isinstance(record, Mapping) else record.view()
+            if (view.get("format") or "verifiers") in NATIVE_FORMATS:
+                from reliquary.customer_env.frozen import FrozenTasksUnavailable
+
+                try:
+                    images = (customer_source or _version_source)(env.name).shows_images()
+                except FrozenTasksUnavailable as exc:
+                    raise ValueError(f"customer env {env.name!r}: {exc}") from exc
+                if images and (refusal := image_env_refusal(model, backend=backend)) is not None:
+                    raise ValueError(refusal)
             alias = version_alias(env.name)
             agentic[env.name] = alias
             episode_envs[alias] = episode_block(record, identity=(customer_identity or _gateway_identity)(),
-                                                max_turns=env.max_turns, max_tokens_per_turn=env.max_new_tokens)
+                                                model=model, max_turns=env.max_turns,
+                                                max_tokens_per_turn=env.max_new_tokens)
     single = [e for e in customer if e.name not in agentic]
     split = {name: shares.get(name, 0.0) for name in (*profile.environments, *(e.name for e in single))}
     split.update({alias: shares[name] for name, alias in agentic.items()})
@@ -427,7 +471,7 @@ def training_view(entry) -> dict:
             "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
 
 
-__all__ = ["CreateTinker", "CreateTraining", "tinker_entry", "tinker_order_digest", "tinker_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
+__all__ = ["CreateTinker", "CreateTraining", "RL_ORDER_TRAINER_BACKEND_ENV", "image_env_refusal", "tinker_entry", "tinker_order_digest", "tinker_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
            "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
            "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
            "training_view"]

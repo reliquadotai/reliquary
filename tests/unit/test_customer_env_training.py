@@ -209,13 +209,101 @@ def test_an_agentic_version_trains_as_an_episode_env_of_the_task():
     assert validate_episode_block(alias, block)["catalogue"] == block["catalogue"]
 
 
-def test_an_openenv_version_trains_with_step_and_its_harness():
+class _Source:
+    """A version's frozen tasks as the admin reads them: whether their prompts hold screenshots."""
+
+    def __init__(self, images=False):
+        self.images = images
+
+    def shows_images(self):
+        return self.images
+
+
+def _sources(images=False):
+    return lambda env_id: _Source(images)
+
+
+def _openenv_order(profile, **over):
+    return body(profile_id=profile,
+                environments=[{"name": AGENTIC, "share_bps": 10000, "max_new_tokens": 4096, "max_turns": 24}],
+                **over)
+
+
+def _openenv_entry(profile, *, images=False, backend="fsdp2"):
+    return training_entry(_openenv_order(profile), task_prefix="order-", created_at=1000, price_params=prices(),
+                          customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY,
+                          customer_source=_sources(images), trainer_backend=backend)
+
+
+QWEN38_PROFILE = "qwen38-27b-reliquary-suite-v10-gumbel-dev1"
+TEUTONIC_PROFILE = "teutonic-9b-reliquary-suite-v10-gumbel-dev1"
+
+
+@pytest.mark.parametrize("profile, family", [(PROFILE, "qwen35"), (QWEN38_PROFILE, "qwen38")])
+def test_an_openenv_version_trains_with_native_in_its_models_family(profile, family):
+    from reliquary_harness.native import NATIVE_V1
+
+    from reliquary.customer_env.rl_episodes import version_alias
+    from reliquary.validator.rl_async_episodes import validate_episode_block
+
+    entry = _openenv_entry(profile)
+    alias = version_alias(AGENTIC)
+    block = entry.params["rl_episode_envs"][alias]
+    assert block["episode"]["tools"] == ["functions"]
+    assert block["episode"]["harness"] == {"id": "native", "version": "1", "digest": NATIVE_V1.digest_for(family)}
+    assert validate_episode_block(alias, block)["episode"]["harness"] == block["episode"]["harness"]
+
+
+def test_an_openenv_version_on_a_model_without_a_family_keeps_step():
+    entry = _openenv_entry(TEUTONIC_PROFILE)
     from reliquary.customer_env.rl_episodes import version_alias
 
-    entry = training_entry(agentic_body(), task_prefix="order-", created_at=1000, price_params=prices(),
-                           customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY)
     episode = entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]
-    assert episode["tools"] == ["step"] and episode["harness"]["id"] == "openenv-step"
+    assert episode["tools"] == ["step"]
+    assert (episode["harness"]["id"], episode["harness"]["version"]) == ("openenv-step", "1")
+
+
+@pytest.mark.parametrize("profile", [QWEN38_PROFILE, TEUTONIC_PROFILE])
+def test_an_image_env_rl_order_on_a_text_model_is_refused(profile):
+    with pytest.raises(ValueError, match="^image_env_needs_vision_model"):
+        _openenv_entry(profile, images=True)
+
+
+def test_an_image_env_rl_order_on_miles_is_refused_until_it_reads_images(monkeypatch):
+    from reliquary.admin.training import RL_ORDER_TRAINER_BACKEND_ENV
+
+    with pytest.raises(ValueError, match="^image_rl_needs_miles_vision"):
+        _openenv_entry(PROFILE, images=True, backend="miles")
+    # Orders train on Miles unless the deployment names another backend.
+    monkeypatch.delenv(RL_ORDER_TRAINER_BACKEND_ENV, raising=False)
+    with pytest.raises(ValueError, match="^image_rl_needs_miles_vision"):
+        _openenv_entry(PROFILE, images=True, backend=None)
+    monkeypatch.setenv(RL_ORDER_TRAINER_BACKEND_ENV, "fsdp2")
+    assert _openenv_entry(PROFILE, images=True, backend=None)
+    # A text env trains on Miles; a vision model on fsdp2 trains on images.
+    assert _openenv_entry(PROFILE, images=False, backend="miles")
+    from reliquary.customer_env.rl_episodes import version_alias
+
+    entry = _openenv_entry(PROFILE, images=True, backend="fsdp2")
+    assert entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]["tools"] == ["functions"]
+
+
+def test_a_harbor_version_still_trains_with_bash_vf():
+    from reliquary.customer_env.rl_episodes import version_alias
+
+    def no_source(env_id):
+        raise AssertionError("a Harbor version's tasks are not read at the order")
+
+    for profile in (PROFILE, QWEN38_PROFILE):
+        entry = training_entry(_openenv_order(profile), task_prefix="order-", created_at=1000,
+                               price_params=prices(), customer_env=agentic("harbor"),
+                               customer_identity=lambda: GATEWAY, customer_source=no_source, trainer_backend="miles")
+        episode = entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]
+        # No pin: the compatibility harness, bash-vf-b2e4e81@1.
+        assert episode["tools"] == ["bash", "edit"] and "harness" not in episode
+    from reliquary.environment.agentic_swe import harness_of
+
+    assert (harness_of(None).id, harness_of(None).version) == ("bash-vf-b2e4e81", "1")
 
 
 def test_an_agentic_version_needs_its_max_turns():

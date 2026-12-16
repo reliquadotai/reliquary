@@ -30,13 +30,33 @@ def test_a_harbor_version_is_played_with_bash_and_edit():
     body = _body()
     source = FrozenTaskSource(_version(body), body)
     assert len(source) == 3 and source.prompt(1) == "do 1" and source.instance_id(2) == "t2"
-    assert source.task_image(0) == "img0" and source.tools == ("bash", "edit") and source.harness is None
+    assert source.task_image(0) == "img0" and source.tools == ("bash", "edit") and source.harness() is None
+    # A model with a native family changes nothing for bash tasks.
+    assert source.tools_for("Qwen/Qwen3.8-27B") == ("bash", "edit") and source.harness("Qwen/Qwen3.8-27B") is None
 
 
-def test_an_openenv_version_is_played_with_step_and_its_harness():
+def test_an_openenv_version_is_played_with_step_and_its_harness_without_a_family():
     body = _body("openenv")
     source = FrozenTaskSource(_version(body), body)
-    assert source.tools == ("step",) and source.harness == ("openenv-step", "1")
+    assert source.tools == ("step",) and source.harness() == ("openenv-step", "1")
+    assert source.tools_for("ReliquaryForge/teutonic-i-graft-sft-cot-v2") == ("step",)
+    assert not source.shows_images()
+
+
+@pytest.mark.parametrize("model", ["Qwen/Qwen3.8-27B", "Qwen/Qwen3.5-9B"])
+def test_an_openenv_version_is_played_with_native_in_its_models_family(model):
+    body = _body("openenv")
+    source = FrozenTaskSource(_version(body), body)
+    assert source.tools_for(model) == ("functions",) and source.harness(model) == ("native", "1")
+
+
+def test_screenshots_in_an_env_servers_prompts_make_it_an_image_env():
+    lines = [{"format": "openenv", "key": "t0", "index": 0, "image": "img0",
+              "messages": [{"role": "user", "content": "look ![](data:image/png;base64,AAAA)"}]}]
+    body = b"".join(json.dumps(line, sort_keys=True).encode() + b"\n" for line in lines)
+    source = FrozenTaskSource(_version(body), body)
+    assert source.shows_images() and source.harness() == ("openenv-step-vl", "1")
+    assert source.harness("Qwen/Qwen3.5-9B") == ("native", "1")
 
 
 def test_tasks_that_are_not_the_versions_are_refused():

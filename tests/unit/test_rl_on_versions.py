@@ -149,3 +149,26 @@ def test_a_registry_with_a_functions_episode_parses():
     del bad["environments"][EPISODE]["episode"]["harness"]
     with pytest.raises(RegistryError, match="functions"):
         parse_registry(render_registry({entry.task_id: replace(entry, service_contract=bad)}))
+
+
+@pytest.mark.parametrize("model, family", [("Qwen/Qwen3.8-27B", "qwen38"), ("Qwen/Qwen3.5-4B", "qwen35")])
+def test_an_openenv_versions_rl_block_pins_native_in_its_models_family(model, family):
+    from reliquary_harness.native import NATIVE_V1
+
+    from reliquary.customer_env.rl_episodes import episode_block, version_alias
+    from reliquary.validator.rl_async_episodes import validate_episode_block
+
+    body, version, catalogue, _ = _version(_body("openenv"))
+    record = {"env_id": str(version), "kind": "agentic", "format": "openenv"}
+    block = episode_block(record, identity=IDENTITY, model=model, max_turns=8, max_tokens_per_turn=4096)
+    assert block["episode"]["tools"] == ["functions"]
+    assert block["episode"]["harness"] == {"id": "native", "version": "1", "digest": NATIVE_V1.digest_for(family)}
+    assert validate_episode_block(version_alias(str(version)), block)["catalogue"] == catalogue
+    # A model without a family keeps the step tool and openenv-step@1; a Harbor version keeps bash-vf.
+    legacy = episode_block(record, identity=IDENTITY, model="ReliquaryForge/teutonic-i-graft-sft-cot-v2",
+                           max_turns=8, max_tokens_per_turn=4096)["episode"]
+    assert legacy["tools"] == ["step"] and (legacy["harness"]["id"], legacy["harness"]["version"]) == (
+        "openenv-step", "1")
+    harbor = episode_block({**record, "format": "harbor"}, identity=IDENTITY, model=model, max_turns=8,
+                           max_tokens_per_turn=4096)["episode"]
+    assert harbor["tools"] == ["bash", "edit"] and "harness" not in harbor
