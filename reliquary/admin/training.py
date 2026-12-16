@@ -42,6 +42,10 @@ RL_COLLECTOR_RAIL_ENV = "RELIQUARY_ADMIN_FLEET_KNOWS_RL_COLLECTOR_RAIL"
 # (``trainer.miles_datums``), so an image env is refused on it at the order.
 RL_ORDER_TRAINER_BACKEND_ENV = "RELIQUARY_RL_ORDER_TRAINER_BACKEND"
 DEFAULT_RL_ORDER_TRAINER_BACKEND = "miles"
+# An env server version's frozen tasks, read at the order (its images decide its harness and backend): at most a
+# catalog version's episode files (envhub ``MAX_EPISODE_FILES_BYTES``), within a bounded wait.
+MAX_VERSION_TASKS_BYTES = 128 * 1024 * 1024
+VERSION_TASKS_TIMEOUT_S = 120.0
 
 
 def rl_collector_rail_acknowledged(env: Mapping[str, str] | None = None) -> bool:
@@ -253,12 +257,66 @@ def image_env_refusal(model: str, *, backend: str) -> str | None:
     return None
 
 
-def _version_source(env_id: str):
-    """The version's frozen tasks from the subnet bucket, checked against its id."""
-    from reliquary.customer_env.frozen import FrozenTaskSource, read_tasks
-    from reliquary.customer_env.rl import _bucket_get
+async def read_version_source(env_id: str, store):
+    """A version's frozen tasks from the subnet bucket (``store``: ``get_bytes_capped`` or ``get_bytes``), checked
+    against its id and parsed off the event loop. ValueError, a refusal, on any failure: missing, unreachable, slow,
+    over ``MAX_VERSION_TASKS_BYTES`` or malformed."""
+    import asyncio
 
-    return FrozenTaskSource(env_id, read_tasks(env_id, _bucket_get))
+    from reliquary.customer_env import parse_env_id
+    from reliquary.customer_env.frozen import FrozenTaskSource
+    from reliquary.customer_env.registry import subnet_key
+
+    key = subnet_key(parse_env_id(env_id), "tasks.jsonl")
+    capped = getattr(store, "get_bytes_capped", None)
+    read = capped(key, MAX_VERSION_TASKS_BYTES + 1) if capped is not None else store.get_bytes(key)
+    try:
+        body = await asyncio.wait_for(read, VERSION_TASKS_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        raise ValueError(f"customer_env_tasks_unavailable: {env_id}: the subnet bucket did not answer in "
+                         f"{VERSION_TASKS_TIMEOUT_S:g}s") from None
+    except Exception as exc:  # noqa: BLE001 - any read failure is a refusal, never a 500
+        raise ValueError(f"customer_env_tasks_unavailable: {env_id}: the subnet bucket read failed "
+                         f"({type(exc).__name__})") from exc
+    if body is None:
+        raise ValueError(f"customer_env_tasks_unavailable: {env_id}: its frozen tasks are not in the subnet bucket")
+    if len(body) > MAX_VERSION_TASKS_BYTES:
+        raise ValueError(f"customer_env_tasks_too_large: {env_id}: its frozen tasks exceed "
+                         f"{MAX_VERSION_TASKS_BYTES} bytes")
+
+    def parse():
+        source = FrozenTaskSource(env_id, body)
+        source.shows_images()  # every sampled prompt parses now, not in the entry
+        return source
+
+    try:
+        return await asyncio.to_thread(parse)
+    except Exception as exc:  # noqa: BLE001 - malformed tasks are a refusal
+        raise ValueError(f"customer_env_tasks_unreadable: {env_id}: {exc}") from exc
+
+
+async def read_version_sources(body: CreateTraining, *, customer_env, store) -> dict[str, Any]:
+    """The frozen tasks of each env server version the order trains on, read before its entry is built (the route
+    awaits this; ``training_entry`` is sync): ``{env name: source}``. ValueError, a refusal, when one cannot be read."""
+    from reliquary.customer_env import is_customer_env
+    from reliquary.customer_env.frozen import NATIVE_FORMATS
+    from reliquary.customer_env.rl_episodes import is_agentic
+
+    sources: dict[str, Any] = {}
+    if customer_env is None or body.account is None:
+        return sources
+    for env in body.environments:
+        if not is_customer_env(env.name):
+            continue
+        record = customer_env(env.name, body.account)
+        if is_agentic(record) and _format(record) in NATIVE_FORMATS:
+            sources[env.name] = await read_version_source(env.name, store)
+    return sources
+
+
+def _format(record: Any) -> str:
+    view = record if isinstance(record, Mapping) else record.view()
+    return view.get("format") or "verifiers"
 
 
 def _gateway_identity() -> str:
@@ -276,7 +334,7 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
     with the USD rate it was converted at; ``pricing``: ``auction`` when None, or ``contract``, which only the
     collector rail takes). An agentic version plays in the family of the order's base model, the profile's pinned
     model (a training order starts from it, never from a fine-tune); an env server's version whose prompts hold
-    screenshots (``customer_source(env_id).shows_images()``) needs a vision family and a backend that trains on
+    screenshots (``customer_source(env_id).shows_images()``, read by ``read_version_sources``) needs a vision family and a backend that trains on
     images (``trainer_backend``, default ``RELIQUARY_RL_ORDER_TRAINER_BACKEND``, else Miles). ValueError on an
     order the registry would refuse, before anything is declared."""
     from dataclasses import replace
@@ -313,14 +371,14 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
         if is_agentic(record):
             if env.max_turns is None:
                 raise ValueError(f"customer env {env.name!r} is agentic: the order gives its max_turns")
-            view = record if isinstance(record, Mapping) else record.view()
-            if (view.get("format") or "verifiers") in NATIVE_FORMATS:
-                from reliquary.customer_env.frozen import FrozenTasksUnavailable
-
+            if _format(record) in NATIVE_FORMATS:
+                if customer_source is None:
+                    raise ValueError(f"customer_env_tasks_unavailable: {env.name}: its frozen tasks were not read "
+                                     f"for this order")
                 try:
-                    images = (customer_source or _version_source)(env.name).shows_images()
-                except FrozenTasksUnavailable as exc:
-                    raise ValueError(f"customer env {env.name!r}: {exc}") from exc
+                    images = customer_source(env.name).shows_images()
+                except Exception as exc:  # noqa: BLE001 - unreadable tasks are a refusal
+                    raise ValueError(f"customer_env_tasks_unreadable: {env.name}: {exc}") from exc
                 if images and (refusal := image_env_refusal(model, backend=backend)) is not None:
                     raise ValueError(refusal)
             alias = version_alias(env.name)
@@ -471,7 +529,7 @@ def training_view(entry) -> dict:
             "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
 
 
-__all__ = ["CreateTinker", "CreateTraining", "RL_ORDER_TRAINER_BACKEND_ENV", "image_env_refusal", "tinker_entry", "tinker_order_digest", "tinker_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
+__all__ = ["CreateTinker", "CreateTraining", "RL_ORDER_TRAINER_BACKEND_ENV", "image_env_refusal", "read_version_source", "read_version_sources", "tinker_entry", "tinker_order_digest", "tinker_task_id", "RL_COLLECTOR_RAIL_ENV", "TRAINING_ORDERS_ENV", "native_names", "order_digest",
            "rl_collector_rail_acknowledged", "training_enabled", "training_entry", "training_refusal",
            "training_capabilities", "trainable_environments", "training_profiles", "training_spend", "training_task_id",
            "training_view"]

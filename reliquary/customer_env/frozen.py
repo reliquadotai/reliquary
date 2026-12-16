@@ -49,6 +49,7 @@ def native_family(fmt: str, model: str | None):
 
 
 def episode_tools(fmt: str, model: str | None = None) -> tuple[str, ...]:
+    """The tools a ``fmt`` version's episode offers ``model`` (the order's base model)."""
     return FUNCTIONS_TOOLS if native_family(fmt, model) is not None else TOOLS[fmt]
 
 

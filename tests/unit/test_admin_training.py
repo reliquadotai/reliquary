@@ -560,3 +560,133 @@ def test_a_pod_order_that_saved_nothing_says_so(on, monkeypatch):
     held.none = {**held.none, "expires_at": 2.0}
     gone = on("GET", route)
     assert gone.status_code == 410 and gone.json()["detail"] == "training_checkpoint_expired"
+
+
+# An env server version ordered through the route: its frozen tasks are read from the subnet bucket, awaited.
+def _openenv_tasks(prompt="Reach 10."):
+    import json as _json
+
+    line = {"format": "openenv", "key": "t0", "index": 0, "image": "r/img@sha256:" + "a" * 64,
+            "messages": [{"role": "user", "content": prompt}]}
+    return _json.dumps(line, sort_keys=True).encode() + b"\n"
+
+
+def _openenv_route(monkeypatch, request, body=b"", *, put=True):
+    import hashlib
+    from types import SimpleNamespace
+
+    from reliquary.customer_env import env_id, hub
+    from reliquary.customer_env.registry import subnet_key
+
+    version = str(env_id("acct", "gridworld", hashlib.sha256(body).hexdigest()))
+
+    def resolver(envs):
+        def resolve(name, account):
+            return {"env_id": name, "kind": "agentic", "format": "openenv", "status": "qualified", "uses": ["rl"]}
+        return resolve
+
+    fake = SimpleNamespace(from_environment=lambda: None, order_resolver=resolver, add_routes=lambda *a, **k: None,
+                           gateway_env_package=lambda: "reliquary-sandbox-gateway==0.1.0+g0123456789abcdef")
+    monkeypatch.setattr(hub, "hub", lambda: fake)
+    monkeypatch.setenv(training.TRAINING_ORDERS_ENV, "on")
+    monkeypatch.delenv(training.RL_ORDER_TRAINER_BACKEND_ENV, raising=False)
+    client = request.getfixturevalue("admin")
+    if put:
+        from reliquary.customer_env import parse_env_id
+
+        client.bucket.objects[subnet_key(parse_env_id(version), "tasks.jsonl")] = (body, '"t"')
+    order = _order(account="acct", environments=[
+        {"name": version, "share_bps": 10000, "max_new_tokens": 4096, "max_turns": 16}])
+    return client, order, version
+
+
+def test_an_openenv_rl_order_reads_its_tasks_from_the_bucket_through_the_route(monkeypatch, request, rates):  # noqa: F811
+    from reliquary_harness.native import NATIVE_V1
+
+    from reliquary.customer_env.rl_episodes import version_alias
+
+    client, order, version = _openenv_route(monkeypatch, request, _openenv_tasks())
+    created = client("POST", "/admin/v1/training", order)
+    assert created.status_code == 201, created.text
+    episode = client.registry["entries"]["order-train-t1"].params["rl_episode_envs"][version_alias(version)]["episode"]
+    assert episode["tools"] == ["functions"]
+    assert episode["harness"]["digest"] == NATIVE_V1.digest_for("qwen35")
+
+
+def test_an_image_env_rl_order_is_refused_by_the_route_before_it_is_declared(monkeypatch, request, rates):  # noqa: F811
+    client, order, _ = _openenv_route(monkeypatch, request, _openenv_tasks("see data:image/png;base64,AAAA"))
+    refused = client("POST", "/admin/v1/training", order)
+    assert refused.status_code == 422 and "image_rl_needs_miles_vision" in refused.text
+    assert "order-train-t1" not in client.registry["entries"]
+
+
+def test_an_rl_order_whose_tasks_are_missing_is_refused(monkeypatch, request, rates):  # noqa: F811
+    client, order, _ = _openenv_route(monkeypatch, request, _openenv_tasks(), put=False)
+    refused = client("POST", "/admin/v1/training", order)
+    assert refused.status_code == 422 and "customer_env_tasks_unavailable" in refused.text
+    assert "order-train-t1" not in client.registry["entries"]
+
+
+def test_an_rl_order_whose_tasks_cannot_be_read_is_refused(monkeypatch, request, rates):  # noqa: F811
+    client, order, _ = _openenv_route(monkeypatch, request, _openenv_tasks())
+
+    async def broken(**kw):
+        raise ConnectionError("bucket unreachable")
+
+    monkeypatch.setattr(client.bucket, "get_object", broken)
+    refused = client("POST", "/admin/v1/training", order)
+    assert refused.status_code == 422 and "customer_env_tasks_unavailable" in refused.text
+    assert "order-train-t1" not in client.registry["entries"]
+
+
+def test_an_rl_order_whose_tasks_are_malformed_is_refused(monkeypatch, request, rates):  # noqa: F811
+    client, order, _ = _openenv_route(monkeypatch, request, b'{"format": "openenv", "key": "t0"}\nnot json\n')
+    refused = client("POST", "/admin/v1/training", order)
+    assert refused.status_code == 422 and "customer_env_tasks_unreadable" in refused.text
+    assert "order-train-t1" not in client.registry["entries"]
+
+
+def test_an_rl_order_whose_tasks_are_oversized_is_refused_without_reading_them_whole(monkeypatch, request,
+                                                                                     rates):  # noqa: F811
+    body = _openenv_tasks()
+    client, order, _ = _openenv_route(monkeypatch, request, body)
+    monkeypatch.setattr(training, "MAX_VERSION_TASKS_BYTES", len(body) - 1)
+    ranges = []
+    get_object = client.bucket.get_object
+
+    async def ranged(**kw):
+        ranges.append(kw.get("Range"))
+        return await get_object(**kw)
+
+    monkeypatch.setattr(client.bucket, "get_object", ranged)
+    refused = client("POST", "/admin/v1/training", order)
+    assert refused.status_code == 422 and "customer_env_tasks_too_large" in refused.text
+    assert ranges == [f"bytes=0-{len(body) - 1}"]
+    assert "order-train-t1" not in client.registry["entries"]
+
+
+def test_a_slow_bucket_is_a_refusal_not_a_hang(monkeypatch):
+    import asyncio
+
+    from reliquary.customer_env import env_id
+
+    class Slow:
+        async def get_bytes_capped(self, key, max_bytes):
+            await asyncio.sleep(60)
+
+    monkeypatch.setattr(training, "VERSION_TASKS_TIMEOUT_S", 0.05)
+    with pytest.raises(ValueError, match="customer_env_tasks_unavailable"):
+        asyncio.run(training.read_version_source(str(env_id("acct", "g", "a" * 64)), Slow()))
+
+
+def test_without_its_tasks_read_an_openenv_entry_is_refused():
+    from reliquary.customer_env import env_id
+
+    version = str(env_id("acct", "g", "a" * 64))
+    order = training.CreateTraining(**_order(account="acct", environments=[
+        {"name": version, "share_bps": 10000, "max_new_tokens": 4096, "max_turns": 16}]))
+    from tests.unit.test_customer_env_training import agentic, prices
+
+    with pytest.raises(ValueError, match="customer_env_tasks_unavailable"):
+        training.training_entry(order, task_prefix="order-", created_at=1000, price_params=prices(),
+                                customer_env=agentic("openenv"), customer_identity=lambda: "x==1+g0123456789abcdef")
