@@ -314,3 +314,30 @@ def test_a_lease_pinned_at_a_previous_digest_draws_as_that_digest_installed_did(
     for lease in leases[:32]:
         assert agentic_swe.lease_surface(_policy(_pin(BASH_SURFACE_V1)), lease)[1] == \
             _old_draws(BASH_SURFACE_V1.digest, lease, 4)
+
+
+def test_a_lease_pinned_before_the_last_release_draws_as_the_last_releases_miners():
+    """A job pinned at a digest older than the last release (ff8d1af) draws on the digest the last release's miners
+    have installed (`PREVIOUS_HARNESS_DIGESTS[key][0]`), as one pinned at ff8d1af's does; a job at today's digest
+    draws on today's."""
+    previous = agentic_swe.PREVIOUS_HARNESS_DIGESTS
+    surface, mini = previous[BASH_SURFACE_V1.key], previous[MINI_SWE_V2.key]
+    assert len(surface) > 1 and len(mini) > 1
+    leases = _leases(128)
+
+    def surface_pin(digest):
+        return {"id": BASH_SURFACE_V1.id, "version": BASH_SURFACE_V1.version, "digest": digest}
+
+    for digest, drawn_on in ((surface[1], surface[0]), (surface[-1], surface[0]), (surface[0], surface[0]),
+                             (BASH_SURFACE_V1.digest, BASH_SURFACE_V1.digest)):
+        policy = _policy(surface_pin(digest))
+        assert [agentic_swe.lease_surface(policy, lease)[1] for lease in leases] == \
+            [_old_draws(drawn_on, lease, 4) for lease in leases]
+    mix = [{"id": MINI_SWE_V2.id, "version": MINI_SWE_V2.version, "digest": mini[1], "weight": 3},
+           {**surface_pin(surface[1]), "weight": 1}]
+    entries = [(MINI_SWE_V2.key, mini[0], 3), (BASH_SURFACE_V1.key, surface[0], 1)]
+    for lease in leases:
+        spec, variant = agentic_swe.lease_surface(_policy(mix), lease)
+        assert spec is (MINI_SWE_V2, BASH_SURFACE_V1)[_old_mix(entries, lease)]
+        if spec is BASH_SURFACE_V1:
+            assert variant == _old_draws(surface[0], lease, 4)

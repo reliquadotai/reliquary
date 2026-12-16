@@ -301,10 +301,17 @@ def policy_default_harness(policy):
     return harness_of(policy_harness_choices(policy)[0][0])
 
 
+def _draw_digest(pin) -> str:
+    """The digest a lease's draws hash for `pin`: today's when it pins today's (native@1 has one per family); for
+    an earlier digest, the last release's (`PREVIOUS_HARNESS_DIGESTS[key][0]`, newest first), which its miners
+    have installed while they lag behind the validators."""
+    earlier = PREVIOUS_HARNESS_DIGESTS.get(harness_of(pin).key, ())
+    return earlier[0] if pin["digest"] in earlier else pin["digest"]
+
+
 def _mix_digest(pin) -> str:
-    """A mix entry's digest in the draw: the one the job pins (an old miner's installed one on a job created
-    before its client moved, a new miner's on a new job; native@1 has one per family)."""
-    return pin["digest"]
+    """A mix entry's digest in the draw (`_draw_digest`)."""
+    return _draw_digest(pin)
 
 
 def harness_mix_index(choices, lease) -> int:
@@ -336,7 +343,7 @@ def lease_surface(policy, lease):
     choices = policy_harness_choices(policy)
     pin = choices[harness_mix_index(choices, lease)][0]
     spec = harness_of(pin)
-    return spec, lease_variant(spec, lease, None if pin is None else pin["digest"])
+    return spec, lease_variant(spec, lease, None if pin is None else _draw_digest(pin))
 
 
 def harness_value_refusal(value, tools=None) -> str | None:
