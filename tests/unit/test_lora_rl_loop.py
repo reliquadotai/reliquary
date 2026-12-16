@@ -26,10 +26,11 @@ def test_stop_reason_margins(tmp_path):
     assert stop_reason(spec, now=9_100, **quiet) == "deadline"
     assert stop_reason(spec, now=9_099, **quiet) is None
 
-    budget = _spec(tmp_path, max_tokens=1_000_000, groups_per_batch=32, group_size=8, max_completion_tokens=2048,
+    # two batches in hand (524_288 tokens each): the one trained and the one sampled ahead
+    budget = _spec(tmp_path, max_tokens=2_000_000, groups_per_batch=32, group_size=8, max_completion_tokens=2048,
                    deadline_at=1e12)
-    assert stop_reason(budget, now=0, tokens_used=475_712, stop_requested=False, market_stopped=False) == "max_tokens"
-    assert stop_reason(budget, now=0, tokens_used=475_711, stop_requested=False, market_stopped=False) is None
+    assert stop_reason(budget, now=0, tokens_used=951_424, stop_requested=False, market_stopped=False) == "max_tokens"
+    assert stop_reason(budget, now=0, tokens_used=951_423, stop_requested=False, market_stopped=False) is None
     assert stop_reason(budget, now=0, tokens_used=0, stop_requested=False, market_stopped=True) == "market_stopped"
 
     assert stop_reason(budget, now=1e13, tokens_used=10**9, stop_requested=True, market_stopped=True) == "cancel"
@@ -82,6 +83,12 @@ def _keep_completer(monkeypatch):
     from tinker_cookbook import completers
 
     monkeypatch.setattr(completers.TinkerTokenCompleter, "__call__", completers.TinkerTokenCompleter.__call__)
+    from tinker_cookbook.rl import train
+
+    async def fake_step(config, i_batch, *args, **kwargs):     # the fake runs call it as the cookbook does
+        return None, {}
+
+    monkeypatch.setattr(train, "do_train_step_and_get_sampling_client", fake_step)
 
 
 def test_run_loop_saves_final_on_stop(tmp_path, monkeypatch):
@@ -337,7 +344,7 @@ def test_a_stop_ends_the_run_between_two_steps(tmp_path, monkeypatch):
             await service.create_lora_training_client(config.model_name)
             dataset, _ = await config.dataset_builder()
             for i in range(1000):
-                dataset.get_batch(i)
+                await train.do_train_step_and_get_sampling_client(config, i)
                 steps.append(("start", i))
                 await asyncio.sleep(0.05)       # a step: sampling, forward_backward, optim_step
                 steps.append(("end", i))
@@ -374,7 +381,7 @@ def test_a_step_that_never_ends_is_cancelled_and_the_save_is_bounded(tmp_path, m
         with tinker.ServiceClient() as service:
             await service.create_lora_training_client(config.model_name)
             dataset, _ = await config.dataset_builder()
-            dataset.get_batch(0)
+            await train.do_train_step_and_get_sampling_client(config, 0)
             await asyncio.Event().wait()        # a training request that never returns
 
     async def poll():
@@ -393,7 +400,7 @@ def test_a_step_that_never_ends_is_cancelled_and_the_save_is_bounded(tmp_path, m
     assert ("save_state", "final") in events
 
 
-@pytest.mark.parametrize(("resumed", "stop_batch"), [(0, 3), (50, 1)])
+@pytest.mark.parametrize(("resumed", "stop_batch"), [(0, 2), (50, 0)])
 def test_the_local_token_count_stops_before_a_stale_poll(tmp_path, monkeypatch, resumed, stop_batch):
     pytest.importorskip("tinker_cookbook")
     import tinker
@@ -417,7 +424,7 @@ def test_the_local_token_count_stops_before_a_stale_poll(tmp_path, monkeypatch, 
             dataset, _ = await config.dataset_builder()
             completer = completers.TinkerTokenCompleter(sampling_client=Sampler(), max_tokens=16)
             for i in range(1000):
-                dataset.get_batch(i)
+                await train.do_train_step_and_get_sampling_client(config, i)
                 await asyncio.gather(*[completer(tinker.ModelInput.from_ints([1, 2]), stop=[9]) for _ in range(2)])
                 await asyncio.sleep(0.03)
 
@@ -463,7 +470,7 @@ def test_a_cancelled_step_that_does_not_unwind_still_gets_the_save(tmp_path, mon
         with tinker.ServiceClient() as service:
             await service.create_lora_training_client(config.model_name)
             dataset, _ = await config.dataset_builder()
-            dataset.get_batch(0)
+            await train.do_train_step_and_get_sampling_client(config, 0)
             try:
                 await asyncio.Event().wait()    # a training request that never returns
             except asyncio.CancelledError:
@@ -524,7 +531,7 @@ def test_the_loop_deletes_its_old_periodic_saves(tmp_path, monkeypatch):
             await service.create_lora_training_client(config.model_name)
             dataset, _ = await config.dataset_builder()
             for i in range(1000):
-                dataset.get_batch(i)
+                await train.do_train_step_and_get_sampling_client(config, i)
                 await asyncio.sleep(0.03)
                 if i % 2 == 1 and i < 12:       # a periodic save
                     name = f"{(i + 1) * 10:06d}"
@@ -553,3 +560,15 @@ def test_the_loop_deletes_its_old_periodic_saves(tmp_path, monkeypatch):
     # a restarted loop does not delete them again
     pruner = loop._Pruner(spec.log_path, delete, MANAGED_PERIODIC_KEPT)
     assert pruner.due() == []
+
+
+def test_the_loop_trains_asynchronously_with_a_verified_loss(tmp_path):
+    pytest.importorskip("tinker_cookbook")
+    config = loop.cookbook_config(_spec(tmp_path))
+    assert config.async_config is not None, "no synchronous mode"
+    assert config.async_config.sampling_steps_ahead == loop.SAMPLING_STEPS_AHEAD == 1
+    assert config.async_config.groups_per_batch == 32
+    assert config.async_config.inflight_weight_updates is False, "a market job samples one adapter"
+    # the gateway verifies (and pays) miner samples only under its substituted losses
+    assert config.training_loss_fn() in ("importance_sampling", "ppo", "cispo", "dro", "gspo")
+    assert config.training_loss_fn() == "ppo"
