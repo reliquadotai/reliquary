@@ -181,3 +181,26 @@ def test_the_miners_loop_sends_an_mcp_call_as_the_validator_reads_it():
     turn = Turn((1, 2), (7, 8), (("call_x", "view_reference", "{}"),), "stop")
     assert validator_calls(Renderer("mcp"), turn).calls == (("call_0", "step", wrapped),)
     assert validator_calls(Renderer("tool-calls"), turn) is turn
+
+
+def functions(**changes):
+    episode = {k: v for k, v in copy.deepcopy(V1).items()}
+    episode["sandbox"]["tools"] = ["functions"]
+    episode["harness_spec"] = {"id": "native", "version": "1", "digest": agentic_swe.NATIVE_DIGESTS["qwen38"]}
+    episode.update(changes)
+    return episode
+
+
+def test_a_functions_episode_carries_neither_action_schema_nor_mcp_tools():
+    episode = _parse_episode(functions(), eval_job=True)
+    assert episode.sandbox.tools == ("functions",)
+    assert episode.action_schema is None and episode.mcp_tools is None
+    contract = episode.to_contract()
+    assert "action_schema" not in contract and "mcp_tools" not in contract
+    assert _parse_episode(contract, eval_job=True) == episode
+    with pytest.raises(JobError, match="action_schema"):
+        _parse_episode(functions(action_schema=ACTION), eval_job=True)
+    with pytest.raises(JobError, match="mcp_tools"):
+        _parse_episode(functions(mcp_tools=MCP_TOOLS), eval_job=True)
+    with pytest.raises(JobError, match="functions"):
+        _parse_episode({k: v for k, v in functions().items() if k != "harness_spec"}, eval_job=True)

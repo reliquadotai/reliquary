@@ -168,7 +168,9 @@ SUPPORTED_V2_CAPABILITIES = frozenset({
 EPISODE_CAPABILITY = "signed-sandbox-episode/v1"
 EPISODE_BUDGET_FIELDS = ("max_calls", "per_call_timeout_s", "cpu_s", "wall_s", "memory_bytes", "pids",
                          "disk_bytes")
-EPISODE_TOOLS = frozenset({"bash", "edit", "step"})
+EPISODE_TOOLS = frozenset({"bash", "edit", "step", "functions"})
+# `functions`: the task's env functions (reliquary-tools/3), alone, on any sandbox env, played by native harnesses only.
+FUNCTIONS_TOOLS = ["functions"]
 # The gateways' entry serving a version's frozen tasks: its split is the version (`account/name@sha256`), and it
 # alone may offer `step` (an env server's actions).
 CUSTOMER_SANDBOX_ENV = "customer"
@@ -191,20 +193,29 @@ _SANDBOX_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]{0,63}\Z")
 _ENV_PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}==[A-Za-z0-9][A-Za-z0-9.+_!-]{0,127}\Z")
 
 
-def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPISODE_TOKENS) -> None:
+def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPISODE_TOKENS,
+                      model: str | None = None) -> None:
     """The ``episode`` block of one v2 env: what record 0 must name, the limits, the session budgets.
-    ``max_episode_tokens``: the token ceiling (an order's: the corpus trajectory cap)."""
+    ``max_episode_tokens``: the token ceiling (an order's: the corpus trajectory cap). ``model``: the order's
+    checkpoint repo, whose family a native harness pin must be (None: not known at this layer)."""
+    from reliquary.corpus.job import NATIVE_HARNESS, native_family_refusal
+
     raw = env["episode"]
     fields = set(_EPISODE_FIELDS) | ({"harness"} if isinstance(raw, dict) and "harness" in raw else set())
     episode = _object(raw, fields, f"{name}.episode")
+    pins = []
     if "harness" in episode:
         # The reliquary-harness spec the episodes render with (absent: bash-vf-b2e4e81@1), or a weighted mix
         # of them drawn per lease; whether a binary serves it is its own check
         # (`agentic_swe.harness_value_refusal`), refused, never judged.
         try:
-            parse_harness_value(episode["harness"], f"{name}.episode.harness")
+            value = parse_harness_value(episode["harness"], f"{name}.episode.harness")
         except ValueError as exc:
             raise ServiceContractError(str(exc)) from None
+        pins = [pin for pin, _ in value] if isinstance(value, list) else [value]
+        refusal = None if model is None else native_family_refusal(pins, model)
+        if refusal:
+            raise ServiceContractError(f"{name}.episode.harness: {refusal}")
     if episode["kind"] != EPISODE_CAPABILITY:
         raise ServiceContractError(f"{name}.episode.kind must be {EPISODE_CAPABILITY}")
     customer = episode["sandbox_env"] == CUSTOMER_SANDBOX_ENV
@@ -219,6 +230,9 @@ def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPI
             or tools != sorted(set(tools)) or not set(tools) <= EPISODE_TOOLS):
         raise ServiceContractError(
             f"{name}.episode.tools: a sorted, unique, non-empty subset of {sorted(EPISODE_TOOLS)}")
+    if "functions" in tools and (tools != FUNCTIONS_TOOLS or not pins
+                                 or any(pin["id"] != NATIVE_HARNESS for pin in pins)):
+        raise ServiceContractError(f"{name}.episode.tools: functions is alone, under {NATIVE_HARNESS} harnesses only")
     if "step" in tools and (not customer or tools != ["step"]):
         raise ServiceContractError(f"{name}.episode.tools: step is an env server's, alone, on the customer entry")
     from reliquary.protocol.submission import MAX_SIGNED_EPISODE_TURNS
@@ -430,8 +444,9 @@ def validate_catalogue(name: str, catalogue: Any, episode: Mapping[str, Any]) ->
         _sha(catalogue["conformance_sha256"], f"{name}.catalogue.conformance_sha256")
 
 
-def validate_environment(name: Any, env: Any) -> int:
-    """One v2 environment entry, the order's own or one added to the running run. Returns its ``share_bps``."""
+def validate_environment(name: Any, env: Any, *, model: str | None = None) -> int:
+    """One v2 environment entry, the order's own or one added to the running run. Returns its ``share_bps``.
+    ``model``: the order's checkpoint repo (``_validate_episode``)."""
     if not isinstance(name, str) or not _ENV_ID.fullmatch(name):
         raise ServiceContractError(f"invalid environment id {name!r}")
     env_fields = {"version", "dataset", "sampling", "exploration", "missing_box",
@@ -464,7 +479,7 @@ def validate_environment(name: Any, env: Any) -> int:
     _integer(env["cooldown_windows"], f"{name}.cooldown_windows", 0, 1_000_000)
     share = _integer(env["share_bps"], f"{name}.share_bps", 0, 10000)
     if "episode" in env:
-        _validate_episode(name, env)
+        _validate_episode(name, env, model=model)
         if "catalogue" in env:
             validate_catalogue(name, env["catalogue"], env["episode"])
     return share
@@ -507,7 +522,7 @@ def _validate_v2(value: dict) -> None:
         raise ServiceContractError("environments: 1..16 entries required")
     total = 0
     for name, env in environments.items():
-        total += validate_environment(name, env)
+        total += validate_environment(name, env, model=value["checkpoint"]["repo"])
     if total != 10000:
         raise ServiceContractError("environment share_bps must sum to 10000")
     limits = _object(value["limits"], {"max_groups", "max_tokens", "deadline_seconds"}, "limits")

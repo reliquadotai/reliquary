@@ -277,8 +277,11 @@ _SANDBOX_BUDGET_BOUNDS = {"max_calls": 512, "per_call_timeout_s": 600, "cpu_s": 
 # verifiers' bash harness always offers bash; edit is optional. Record 0 signs the
 # tools sorted and unique, so these are the only spellings it can carry. `step` alone is an env server's
 # episode (an OpenEnv customer version, tools version reliquary-tools/2), played by harness openenv-step@1.
-_SANDBOX_TOOL_SETS = (["bash"], ["bash", "edit"], ["step"])
+# `functions` alone is the task's env functions (reliquary-tools/3), on any env, played by a native harness only.
+_SANDBOX_TOOL_SETS = (["bash"], ["bash", "edit"], ["step"], ["functions"])
 STEP_TOOLS = ("step",)
+FUNCTIONS_TOOLS = ("functions",)
+NATIVE_HARNESS = "native"   # a harness rendering the env's functions in the order model's family template
 STEP_HARNESS = "openenv-step"
 STEP_HARNESSES = (STEP_HARNESS, "openenv-step-vl")  # the second shows image observations to a vision model
 # An MCP env server's episode may instead show the env's own tools (`episode.mcp_tools`), each call sent as one step.
@@ -797,7 +800,7 @@ def _parse_sandbox(raw: Any, package: str, cpu_ceiling: int | None = None) -> Sa
                        "the env_package record 0 carries")
     tools = raw["tools"]
     if tools not in _SANDBOX_TOOL_SETS:
-        raise JobError("episode.sandbox.tools must be ['bash'], ['bash', 'edit'] or ['step']")
+        raise JobError("episode.sandbox.tools must be ['bash'], ['bash', 'edit'], ['step'] or ['functions']")
     if tools == ["step"] and package != CUSTOMER_PACKAGE:
         raise JobError("episode.sandbox.tools ['step'] is an env server's: a customer version's only")
     commit = raw["sandbox_commit"]
@@ -911,6 +914,9 @@ def _parse_episode(raw: Any, eval_job: bool = False) -> EpisodeSpec:
             harness_spec is not None and harness_spec.get("id") in STEP_HARNESSES + MCP_HARNESSES):
         raise JobError(f"an episode offering step is played by harness {STEP_HARNESS} or openenv-mcp (or their vision "
                        "variants), and only such an episode")
+    if (sandbox is not None and tuple(sandbox.tools) == FUNCTIONS_TOOLS
+            and (harness_spec is None or harness_spec["id"] != NATIVE_HARNESS)):
+        raise JobError(f"an episode offering functions is played by a {NATIVE_HARNESS} harness (episode.harness_spec)")
     action_schema = _parse_action_schema(raw, harness_spec)
     mcp_tools = _parse_mcp_tools(raw, harness_spec)
     customer = None
@@ -1106,6 +1112,28 @@ def parse_harness_spec(raw: Any, where: str) -> dict[str, str]:
     return {name: raw[name] for name in _HARNESS_SPEC_FIELDS}
 
 
+def native_family_refusal(pins, model: str) -> str | None:
+    """Why a native pin of `pins` cannot render `model`'s turns: the model has no family, or the pin's digest is
+    another family's. A native digest this install does not know is left to `agentic_swe.harness_pin_refusal`."""
+    from reliquary_harness.families import family_for_model
+    from reliquary_harness.spec import pinned_family
+
+    for pin in pins:
+        if pin["id"] != NATIVE_HARNESS:
+            continue
+        key = f"{pin['id']}@{pin['version']}"
+        family = family_for_model(model)
+        if family is None:
+            return f"{key} renders in the model family's template; {model} has no family"
+        try:
+            pinned = pinned_family(pin["id"], pin["version"], pin["digest"])
+        except ValueError:
+            continue
+        if pinned != family.name:
+            return f"{key} is pinned at the {pinned} family's digest; {model} is family {family.name}"
+    return None
+
+
 def _parse_harness_spec(raw: Any, where: str) -> dict[str, str]:
     try:
         return parse_harness_spec(raw, where)
@@ -1129,6 +1157,10 @@ def _check_episode_job(job: JobSpec) -> None:
         raise JobError("sampling.max_new_tokens must equal episode.max_tokens_per_turn")
     if job.renderer_id != episode.renderer:
         raise JobError("renderer_id must equal episode.renderer")
+    if episode.harness_spec is not None:
+        refusal = native_family_refusal([episode.harness_spec], job.checkpoint_repo)
+        if refusal:
+            raise JobError(f"episode.harness_spec: {refusal}")
     if episode.execution == EXECUTION_SIGNED_SANDBOX:
         if episode.replay_fraction_failed != 0.0:
             raise JobError("a signed_sandbox episode is never replayed: "

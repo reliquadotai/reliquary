@@ -108,3 +108,35 @@ def test_step_and_a_version_split_are_the_customer_entrys_only():
     with pytest.raises(ValueError, match="step"):
         validate_episode_block("v_smol", {"episode": _episode(episode["split"], tools=("bash", "step")),
                                           "catalogue": catalogue})
+
+
+def test_a_registry_with_a_functions_episode_parses():
+    from dataclasses import replace
+
+    from reliquary.environment.agentic_swe import NATIVE_DIGESTS
+    from reliquary.protocol.release_contract import canonical_sha256
+    from reliquary.shared.task_registry import RegistryError, parse_registry, render_registry
+    from tests.unit.episode_v2_fixtures import EPISODE, episode_block, episode_contract_dict
+    from tests.unit.service_v2_fixtures import MATH, contract_v2_dict
+    from tests.unit.test_service_task_registry import _service_entry
+
+    native = {"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen38"]}
+    contract = episode_contract_dict(episode=episode_block(tools=["functions"], harness=native))
+    contract["checkpoint"]["repo"] = "Qwen/Qwen3.8-9B"
+    generation = {"model_id": "Qwen/Qwen3.8-9B", "model_revision": contract["checkpoint"]["revision"],
+                  "environments": {MATH: {}, EPISODE: {}}}
+    contract["generation_contract_sha256"] = canonical_sha256(generation)
+    entry = replace(_service_entry(contract), contract=generation, profile_sha256=contract["generation_contract_sha256"],
+                    service_contract=contract)
+    parsed = parse_registry(render_registry({entry.task_id: entry}))[entry.task_id]
+    assert parsed == entry
+    assert parsed.service_contract["environments"][EPISODE]["episode"]["tools"] == ["functions"]
+    # Beside a legacy entry, which parses as before.
+    legacy = replace(_service_entry(contract_v2_dict()), task_id="legacy-rl")
+    both = parse_registry(render_registry({entry.task_id: entry, legacy.task_id: legacy}))
+    assert both[legacy.task_id] == legacy
+    # A functions episode without a native harness invalidates the registry.
+    bad = json.loads(json.dumps(contract))
+    del bad["environments"][EPISODE]["episode"]["harness"]
+    with pytest.raises(RegistryError, match="functions"):
+        parse_registry(render_registry({entry.task_id: replace(entry, service_contract=bad)}))
