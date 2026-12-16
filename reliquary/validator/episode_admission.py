@@ -41,7 +41,7 @@ from reliquary.constants import CHALLENGE_K, T_PROTO
 from reliquary.corpus.checks import (
     check_short_turns, check_turn_budget, check_turn_spans, check_turn_termination,
 )
-from reliquary.corpus.signed_parse import parse_signed_trajectory
+from reliquary.corpus.signed_parse import offered_tools, parse_signed_trajectory
 from reliquary.corpus.trajectory_parse import TrajectoryRefused
 from reliquary.protocol.service_episode import rl_engagement
 from reliquary.protocol.submission import RejectReason, is_signed_episode
@@ -77,6 +77,8 @@ class _Verified:
     opened: object
     final: object
     calls: tuple
+    renderer: object = None           # the episode's own (a native episode's, built from its record 0)
+    prompt_ids: list | None = None
 
 
 _TRANSCRIPT_REASONS = {
@@ -101,6 +103,12 @@ class EpisodeGroupChecker:
 
     def _render_prompt(self, source_key, task_index: int) -> array:
         return array("i", self._renderer.initial_ids(self._source.prompt(task_index)))
+
+    @property
+    def _native(self) -> bool:
+        from reliquary.environment.agentic_swe import NativeRenderers
+
+        return isinstance(self._renderer, NativeRenderers)
 
     def _prompt_ids(self, task_index: int) -> list[int]:
         """The validator's own render of the task prompt, cached by (source identity and version, task)."""
@@ -141,7 +149,8 @@ class EpisodeGroupChecker:
             return EpisodeRefusal(RejectReason.PRECOMMIT_INVALID, "episode_precommit",
                                   {"why": "the selection is not of the precommitted pool"})
         try:
-            prompt_ids = self._prompt_ids(int(request.prompt_idx))
+            # A native episode's prompt is its record 0's first message: rendered once its transcript is verified.
+            prompt_ids = None if self._native else self._prompt_ids(int(request.prompt_idx))
         except Exception:
             return EpisodeRefusal(RejectReason.WORKER_DROPPED, "episode_prompt_source", {})
         # Pass 1, cheap: every transcript's signatures and chain before any renderer parse.
@@ -161,14 +170,14 @@ class EpisodeGroupChecker:
         spans_out: list[tuple[tuple[int, int], ...]] = []
         model_tokens = 0
         for index, episode in enumerate(verified):
-            refusal = self._shape(index, episode, prompt_ids)
+            refusal = self._shape(index, episode, episode.prompt_ids)
             if refusal is not None:
                 return refusal
             from reliquary.shared.vision_inputs import signed_images
 
-            images = signed_images(episode.calls, self._renderer,
+            images = signed_images(episode.calls, episode.renderer,
                                    self._source.prompt(int(request.prompt_idx))
-                                   if getattr(self._renderer, "_images", False) else None)
+                                   if getattr(episode.renderer, "_images", False) and not self._native else None)
             if images:  # the proof's forward pass reads the signed images, never ones a miner sent
                 episode.commit["images"] = images
             elif "images" in episode.commit:
@@ -194,6 +203,28 @@ class EpisodeGroupChecker:
         if len(tokens) > policy.max_episode_tokens:
             return EpisodeRefusal(RejectReason.BAD_TOKENS, "episode_length",
                                   {**where, "tokens": len(tokens), "max": policy.max_episode_tokens})
+        expected = Expected(hotkey=precommit.hotkey,
+                            engagement=rl_engagement(precommit.window, precommit.sha256, seed),
+                            env=policy.sandbox_env, split=policy.split, index=precommit.task_index,
+                            checkpoint=precommit.checkpoint, seen_session_ids=seen, require_graded=True)
+
+        def transcript():
+            return verified_transcript(policy, episode.get("transcript"), expected, directory=directory,
+                                       token_verifier=token_verifier, received=received, where=where)
+
+        renderer, result = self._renderer, None
+        if prompt_ids is None:
+            # Native: the prompt is the validator's render of the verified record 0.
+            result = transcript()
+            if isinstance(result, EpisodeRefusal):
+                return result
+            from reliquary.environment.agentic_swe import episode_prompt_ids, episode_renderer
+
+            try:
+                renderer = episode_renderer(self._renderer, result.open)
+                prompt_ids = episode_prompt_ids(renderer, None)
+            except ValueError:
+                return EpisodeRefusal(RejectReason.REWARD_MISMATCH, "episode_record0", where)
         # The proof's own strict reader (exact ints, ordered, after the declared prompt): one definition.
         from reliquary.validator.verifier import signed_episode_spans
 
@@ -207,21 +238,18 @@ class EpisodeGroupChecker:
         if meta.get("prompt_length") != offset or meta.get("completion_length") != len(tokens) - offset:
             return EpisodeRefusal(RejectReason.BAD_TOKENS, "episode_length",
                                   {**where, "why": "declared lengths are not the episode's"})
-        expected = Expected(hotkey=precommit.hotkey,
-                            engagement=rl_engagement(precommit.window, precommit.sha256, seed),
-                            env=policy.sandbox_env, split=policy.split, index=precommit.task_index,
-                            checkpoint=precommit.checkpoint, seen_session_ids=seen, require_graded=True)
-        result = verified_transcript(policy, episode.get("transcript"), expected, directory=directory,
-                                     token_verifier=token_verifier, received=received, where=where)
-        if isinstance(result, EpisodeRefusal):
-            return result
+        if result is None:
+            result = transcript()
+            if isinstance(result, EpisodeRefusal):
+                return result
         claims, opened, final = result.claims, result.open, result.final
         return _Verified(commit=commit, stop=episode.get("stop"), tokens=tokens, spans=spans, claims=claims,
-                         opened=opened, final=final, calls=tuple(result.calls))
+                         opened=opened, final=final, calls=tuple(result.calls), renderer=renderer,
+                         prompt_ids=list(prompt_ids))
 
     def _shape(self, index, verified, prompt_ids):
         refusal = episode_shape_refusal(
-            self.policy, self._renderer, prompt_ids=prompt_ids, tokens=verified.tokens, spans=verified.spans,
+            self.policy, verified.renderer, prompt_ids=prompt_ids, tokens=verified.tokens, spans=verified.spans,
             stop=verified.stop, calls=verified.calls, opened=verified.opened, final=verified.final,
             min_chunk_tokens=self._min_chunk)
         where = {"rollout": index}
@@ -289,7 +317,7 @@ def episode_shape_refusal(policy, renderer, *, prompt_ids, tokens, spans, stop, 
     try:
         parse_signed_trajectory(renderer, prompt_ids=prompt_ids, tokens=completion, spans=relative,
                                 stop=stop, max_turns=policy.max_turns, calls=list(calls),
-                                offered=opened.tools, final=final, canonical=not lease)
+                                offered=offered_tools(opened), final=final, canonical=not lease)
     except TrajectoryRefused as refused:
         return EpisodeRefusal(RejectReason.BAD_TOKENS, "episode_parse",
                               {"check": refused.reason, **({"detail": refused.detail} if refused.detail else {})})
@@ -354,7 +382,7 @@ def _limit_not_reached(policy, renderer, *, tokens, spans, stop, calls, opened, 
     pairs = list(renderer.tool_calls(last, prompt_ids=tokens[:start]))
     if not pairs:
         return "a turn without calls ends the episode: agent_completed, not context_length"
-    plans = [plan_call(name, arguments, opened.tools) for name, arguments in pairs]
+    plans = [plan_call(name, arguments, offered_tools(opened)) for name, arguments in pairs]
     sends = sum(1 for position in sent_positions(plans) if position is not None)
     records = iter(calls[len(calls) - sends:] if sends else ())
     from reliquary.corpus.signed_parse import _observation, _refusal

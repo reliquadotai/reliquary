@@ -254,7 +254,10 @@ def job_harness(job):
 
 def job_turn_renderer(job, checkpoint_dir: str) -> QwenTurnRenderer:
     """The turn renderer of a signed job: its tools, in its harness. The miner, the intake
-    and the export all build this one."""
+    and the export all build this one. A native job's is `NativeRenderers`: each episode renders its record 0."""
+    pin = getattr(job.episode, "harness_spec", None)
+    if is_native_pin(pin):
+        return NativeRenderers(pin, checkpoint_dir)
     return load_turn_renderer(checkpoint_dir, tools=job.episode.sandbox.tools, spec=job_harness(job),
                               tool_parameters=episode_tool_parameters(job.episode))
 
@@ -387,8 +390,10 @@ def episode_support_refusal(episode, *, need_verifiers: bool, served_prompts: bo
     if getattr(episode, "sandbox", None) is None and harness_of(pin) is not HARNESS:
         # The legacy Docker replay runs verifiers' own bash harness (step 7 retires it).
         return f"a replay (non signed_sandbox) job plays {HARNESS.key} only, not {harness_of(pin).key}"
-    if episode.renderer != SUPPORTED_RENDERER:
-        return f"episode.renderer {episode.renderer!r} is not {SUPPORTED_RENDERER!r}"
+    # A native pin renders with its digest's model family's renderer; any other with the bash harness's.
+    renderer = _native_family(pin).renderer if is_native_pin(pin) else SUPPORTED_RENDERER
+    if episode.renderer != renderer:
+        return f"episode.renderer {episode.renderer!r} is not {renderer!r}"
     if episode.verifiers != SUPPORTED_VERIFIERS:
         return f"episode.verifiers {episode.verifiers} is not the supported {SUPPORTED_VERIFIERS}"
     if _renderers_version() != RENDERERS_VERSION:
@@ -827,3 +832,119 @@ def load_turn_renderer(checkpoint_dir: str, tools=("bash", "edit"), *, spec=None
     spec = spec or HARNESS
     return QwenTurnRenderer(_harness_qwen.build_renderer(checkpoint_dir, spec), tools=tools, spec=spec,
                             variant=variant, tool_parameters=tool_parameters)
+
+
+def is_native_pin(pin) -> bool:
+    return pin is not None and harness_of(pin).native
+
+
+def _native_family(pin):
+    """The model family a native pin's digest names (never the checkpoint's); ValueError for a pin this build
+    does not serve."""
+    return _pinned_family(pin["id"], pin["version"], pin["digest"])
+
+
+@functools.lru_cache(maxsize=64)
+def _pinned_family(harness_id: str, version: str, digest: str):
+    # Cached: the check hashes the installed harness modules (~20 ms), and an install does not change.
+    from reliquary_harness.families import get_family
+    from reliquary_harness.spec import pinned_family
+
+    refusal = harness_pin_refusal({"id": harness_id, "version": version, "digest": digest}, variants=True)
+    if refusal:
+        raise ValueError(refusal)
+    return get_family(pinned_family(harness_id, version, digest))
+
+
+@functools.lru_cache(maxsize=8)
+def _native_base(checkpoint_dir: str, family: str):
+    """The family's `renderers` renderer for a checkpoint, and the lock every episode renderer over it shares
+    (HF tokenizers are not thread-safe): loaded once, not per episode."""
+    from reliquary_harness.families import get_family
+
+    return (_harness_qwen.build_renderer(checkpoint_dir, NATIVE_V1, family=get_family(family)),
+            threading.RLock())
+
+
+def _env_spec_of(record0):
+    env_spec = record0.get("env_spec") if isinstance(record0, dict) else getattr(record0, "env_spec", None)
+    if env_spec is None:
+        raise ValueError("a native episode's record 0 carries no env spec (not a reliquary-tools/3 session)")
+    return env_spec
+
+
+def turn_renderer_for(pin, tools, checkpoint_dir: str, record0_body, *, tool_parameters=None, variant: int = 0):
+    """The turn renderer of one episode played under harness `pin` (None: the compatibility harness). A native
+    pin renders record 0's signed env spec (`record0_body`: its body, a mapping or `OpenBody`, or anything with
+    its `env_spec`) in the pinned digest's model family: a `NativeTurnRenderer`. Any other pin is
+    `load_turn_renderer(...)` exactly as before (record 0 unused). ValueError: a native pin this build does not
+    serve, no record 0, or an invalid env spec."""
+    if not is_native_pin(pin):
+        return load_turn_renderer(checkpoint_dir, tools=tools, spec=harness_of(pin), variant=variant,
+                                  tool_parameters=tool_parameters)
+    from reliquary_harness.native import NativeTurnRenderer
+    from reliquary_sandbox.env_spec import check_env_spec
+
+    if record0_body is None:
+        raise ValueError("a native episode is rendered from its record 0")
+    if int(variant) != 0:
+        raise ValueError(f"{NATIVE_V1.key} has no surface variant {variant}")
+    family = _native_family(pin)
+    env_spec = check_env_spec(_env_spec_of(record0_body))
+    base, lock = _native_base(str(checkpoint_dir), family.name)
+    renderer = NativeTurnRenderer(base, env_spec, family=family, refuse=_refused_span)
+    renderer._lock = lock
+    return renderer
+
+
+class NativeRenderers:
+    """What a job or policy under a native pin hands out where a legacy pin hands out its one turn renderer:
+    each episode's renderer is built from its own signed record 0 (`for_record0`, `episode_renderer`). Before
+    any record 0, only what the model family fixes is known: the stop ids, the turn terminator, whether
+    images are read. Anything else (a prompt, a parse) needs the episode's renderer."""
+
+    native = True
+
+    def __init__(self, pin, checkpoint_dir: str) -> None:
+        self.pin, self.checkpoint_dir = dict(pin), str(checkpoint_dir)
+        self.spec = NATIVE_V1
+        self.family = _native_family(self.pin)
+        base, _ = _native_base(self.checkpoint_dir, self.family.name)
+        stops = [int(t) for t in base.get_stop_token_ids()]
+        self.terminator_id, self.stop_ids = stops[0], frozenset(stops)
+        self._images = self.family.vision
+        self.image_pad_id = int(base._token_id("<|image_pad|>")) if self.family.vision else None
+
+    def for_record0(self, record0):
+        return turn_renderer_for(self.pin, FUNCTIONS_TOOLS, self.checkpoint_dir, record0)
+
+
+FUNCTIONS_TOOLS = ("functions",)
+
+
+def episode_renderer(renderer, record0):
+    """The renderer of one episode: a native job's or policy's (`NativeRenderers`) built from the episode's
+    record 0, any other unchanged."""
+    return renderer.for_record0(record0) if isinstance(renderer, NativeRenderers) else renderer
+
+
+def is_native_renderer(renderer) -> bool:
+    from reliquary_harness.native import NativeTurnRenderer
+
+    return isinstance(renderer, (NativeTurnRenderer, NativeRenderers))
+
+
+def episode_prompt_ids(renderer, prompt) -> list[int]:
+    """The validator's own render of an episode's first prompt: the task prompt's, or a native episode's
+    record 0 first message (its renderer takes no prompt)."""
+    return list(renderer.initial_ids(None if is_native_renderer(renderer) else prompt))
+
+
+def policy_pin(policy, spec=None):
+    """The pin of `policy` that plays harness `spec` (None: its default, the first of its choices); for a mix
+    with one harness under two pins, the first (every side reads it the same way). None: the compatibility
+    harness, or a spec the policy does not name."""
+    choices = policy_harness_choices(policy)
+    if spec is None:
+        return choices[0][0]
+    return next((pin for pin, _ in choices if harness_of(pin).key == getattr(spec, "key", None)), None)

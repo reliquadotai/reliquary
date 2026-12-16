@@ -37,9 +37,15 @@ def vision_inputs(tokens: Sequence[int], images: Sequence[str], processor: Any, 
 def signed_images(calls, renderer, prompt: str | None = None) -> list[str]:
     """The images of an episode, in prompt order: its task prompt's (``prompt``, the frozen task's own text,
     ``reliquary_harness.images.prompt_images``), then its signed call records' (``split_images`` of each output).
-    Empty for a harness that shows no images."""
+    Empty for a harness that shows no images. A native@1 episode's (``NativeTurnRenderer``, built from its record 0):
+    its first message's images, then each call record's signed ``images`` (``native.episode_images``)."""
     if not getattr(renderer, "_images", False):
         return []
+    from reliquary_harness.native import NativeTurnRenderer, episode_images
+
+    if isinstance(renderer, NativeTurnRenderer):
+        bodies = [call.to_dict() if hasattr(call, "to_dict") else call for call in calls]
+        return episode_images(renderer.env_spec, bodies, renderer.family)
     from reliquary_harness.images import prompt_images, split_images
 
     first = prompt_images(renderer.spec.user_prompt(prompt))[1] if prompt else []

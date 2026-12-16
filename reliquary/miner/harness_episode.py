@@ -15,6 +15,11 @@ its offered tools, then `reliquary_harness.loop.play` with
 then finish the episode and fetch its transcript. What goes on the wire, turn by turn, is
 what verifiers b2e4e81's bash harness under its train client sent; the result has `SandboxEpisodeResult`'s shape, so `SignedSweEpisodeRunner`
 settles it unchanged.
+
+A native@1 episode (record 0 at reliquary-tools/3) plays record 0's signed env spec instead: its renderer is
+`agentic_swe.turn_renderer_for` of the job's pin and record 0 (the validator's own), its calls are routed over
+the env spec's function names and answered with the signed record's content blocks (`render_content`), and
+its first prompt is the env spec's first message.
 """
 
 from __future__ import annotations
@@ -33,6 +38,13 @@ CANCELLED_FINISH_TIMEOUT_S = 120.0
 """When the run is cancelled, `finish` (which frees the box) gets at most this long before
 the cancellation propagates; the gateway's own deadline closes the episode otherwise."""
 API_KEY_VAR = "RELIQUARY_GENERATE_KEY"
+
+
+def native_env_spec(body):
+    """Record 0's env spec, checked (`check_env_spec`): what a native episode's renderer and router read."""
+    from reliquary_sandbox.env_spec import check_env_spec
+
+    return check_env_spec(body["env_spec"])
 
 
 def validator_calls(renderer, turn):
@@ -71,7 +83,7 @@ class HarnessEpisodeRunner:
 
     def __init__(self, *, gateway_url: str, model: str, renderer_dir: str, generate_url: str,
                  sampling, max_tokens: int, max_turns: int, load_renderer=None, client=None,
-                 spec=None, variant: int = 0, format_stop: bool = False, tool_parameters=None) -> None:
+                 spec=None, variant: int = 0, format_stop: bool = False, tool_parameters=None, pin=None) -> None:
         self._url = gateway_url
         self._model = model
         self._renderer_dir = renderer_dir
@@ -80,8 +92,9 @@ class HarnessEpisodeRunner:
                           "max_tokens": int(max_tokens)}
         self._max_turns = int(max_turns)
         self._load_renderer = load_renderer
-        # The harness spec (None: the compatibility one) and the surface variant played.
-        self._spec, self._variant = spec, int(variant)
+        # The harness spec (None: the compatibility one) and the surface variant played; `pin` names a native
+        # harness's model family (its digest's).
+        self._spec, self._variant, self._pin = spec, int(variant), pin
         # What the spec shows beside its tools (openenv-step@2's action schema, openenv-mcp's env tools): the
         # job's, as every other side renders it (`agentic_swe.job_turn_renderer`).
         self._tool_parameters = tool_parameters
@@ -123,16 +136,32 @@ class HarnessEpisodeRunner:
                                                                    tool_parameters=self._tool_parameters)
             return self._renderers[key]
 
-    async def run(self, *, token: dict[str, Any], prompt: str, on_trace=None) -> HarnessEpisodeResult:
+    def _native(self, body):
+        """(renderer, router's offered set) of a reliquary-tools/3 episode: record 0's env spec in the pin's
+        family, as the validator renders it."""
+        from reliquary_sandbox.env_spec import function_names
+
+        from reliquary.environment.agentic_swe import is_native_pin, turn_renderer_for
+
+        if not is_native_pin(self._pin):
+            raise ValueError(f"record 0 opened {body['tools_version']}, played by a native harness only")
+        env_spec = native_env_spec(body)
+        renderer = turn_renderer_for(self._pin, tuple(body["tools"]), self._renderer_dir, {"env_spec": env_spec})
+        return renderer, function_names(env_spec)
+
+    async def run(self, *, token: dict[str, Any], prompt: str | None, on_trace=None) -> HarnessEpisodeResult:
         """Open the token's episode and play it. The offered tools are record 0's (signed),
         for both the renderer's tool list and the router's refusals."""
         from reliquary_harness.engine import GenerateEngine
         from reliquary_harness.loop import play
 
         from reliquary.corpus.trajectory_parse import STOP_FORMAT_ERROR, turn_format_violation
+        from reliquary_sandbox.attest.records import FUNCTIONS_TOOLS_VERSION
         from reliquary_sandbox.episode_client import EpisodeClient
         from reliquary_sandbox.observation import require_tools_version
         from reliquary_sandbox.tool_routing import ToolRouter
+
+        from reliquary.environment.agentic_swe import is_native_pin
 
         loop = asyncio.get_running_loop()
         # Taken before the open: the gateway's wall time starts no earlier (when the box is
@@ -147,8 +176,16 @@ class HarnessEpisodeRunner:
                 deadline = started + max(1.0, body["budgets"]["wall_s"] - FINISH_MARGIN_S)
                 require_tools_version(body["tools_version"])
                 tools = tuple(body["tools"])
-                router = ToolRouter(episode, offered=tools)
-                renderer = await self._renderer(tools)
+                if body["tools_version"] == FUNCTIONS_TOOLS_VERSION:
+                    renderer, offered = await asyncio.to_thread(self._native, body)
+                    router = ToolRouter(episode, offered=offered, content=True)
+                    prompt = None                          # the env spec's first message
+                elif is_native_pin(self._pin):
+                    raise ValueError(f"a native harness plays reliquary-tools/3, record 0 opened "
+                                     f"{body['tools_version']}")
+                else:
+                    router = ToolRouter(episode, offered=tools)
+                    renderer = await self._renderer(tools)
                 engine = GenerateEngine(renderer, client=self._engine_client(), model=self._model,
                                         sampling=self._sampling)
                 if on_trace is not None:

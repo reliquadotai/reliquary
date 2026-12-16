@@ -131,15 +131,30 @@ def episode_row(*, job, submission_id: str, record: Mapping, grade: Mapping, ren
     ``EpisodeKindMismatch`` or ``EpisodeSandboxUnavailable``."""
     from reliquary.corpus.job import is_signed_sandbox
     from reliquary.corpus.trajectory_parse import TrajectoryRefused, parse_trajectory
-    from reliquary.environment.agentic_swe import BASH_SYSTEM_PROMPT
+    from reliquary.environment.agentic_swe import BASH_SYSTEM_PROMPT, NativeRenderers, episode_renderer
 
     trajectory = record["completions"][0]
     prompt = [int(t) for t in trajectory["prompt_tokens"]]
     tokens = [int(t) for t in trajectory["tokens"]]
     spans = [(int(turn["start"]), int(turn["end"])) for turn in trajectory["turns"]]
-    if [int(t) for t in renderer.initial_ids(user_prompt)] != prompt:
-        raise EpisodePromptMismatch(submission_id)
     signed = trajectory.get("transcript")
+    native = isinstance(renderer, NativeRenderers)
+    if native:
+        # A native episode renders its record 0: its prompt is the env spec's first message, not the task's.
+        from reliquary.corpus.signed_reasons import REASON_SANDBOX_TRANSCRIPT
+
+        try:
+            from reliquary.corpus.signed_parse import signed_records
+        except ImportError as exc:
+            raise EpisodeSandboxUnavailable(submission_id) from exc
+        if signed is None:
+            raise EpisodeKindMismatch(submission_id)
+        try:
+            renderer = episode_renderer(renderer, signed_records(signed))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise TrajectoryRefused(REASON_SANDBOX_TRANSCRIPT, {"why": str(exc)}) from exc
+    if [int(t) for t in renderer.initial_ids(None if native else user_prompt)] != prompt:
+        raise EpisodePromptMismatch(submission_id)
     signed_job = is_signed_sandbox(job)
     if signed_job != (signed is not None):
         raise EpisodeKindMismatch(submission_id)
@@ -152,7 +167,7 @@ def episode_row(*, job, submission_id: str, record: Mapping, grade: Mapping, ren
         # A signed episode: its observations are the signed records' renderings, compared
         # forward against the tokens, never decoded from them (plan 3 ruling 6).
         try:
-            from reliquary.corpus.signed_parse import parse_signed_trajectory, signed_records
+            from reliquary.corpus.signed_parse import offered_tools, parse_signed_trajectory, signed_records
             from reliquary.corpus.signed_state import swe_patch
             import reliquary_sandbox_service.episodes.state_archive  # noqa: F401
         except ImportError as exc:
@@ -165,11 +180,18 @@ def episode_row(*, job, submission_id: str, record: Mapping, grade: Mapping, ren
             raise TrajectoryRefused(REASON_SANDBOX_TRANSCRIPT, {"why": str(exc)}) from exc
         parsed = parse_signed_trajectory(renderer, prompt_ids=prompt, tokens=tokens, spans=spans,
                                          stop=trajectory["stop"], max_turns=job.episode.max_turns,
-                                         calls=found.calls, offered=found.tools,
+                                         calls=found.calls, offered=offered_tools(found),
                                          final=found.final)
-        # The job's harness, as the renderer shows it (the compatibility harness: verifiers' prompt).
-        system_prompt = renderer.spec.system_prompt_for(found.tools)
-        user_prompt = renderer.spec.user_prompt(user_prompt)
+        if native:
+            # The env spec's instructions and first message, in the family's content shape.
+            from reliquary_harness.native import content_of
+
+            system_prompt = renderer.system_prompt
+            user_prompt = content_of(found.env_spec["first_message"], renderer.family)
+        else:
+            # The job's harness, as the renderer shows it (the compatibility harness: verifiers' prompt).
+            system_prompt = renderer.spec.system_prompt_for(found.tools)
+            user_prompt = renderer.spec.user_prompt(user_prompt)
         # The graded state is the bridge's (header + artifact archive): the row carries
         # the git patch inside it, the shape of a replay job's final_diff. An unreadable
         # state is a ValueError (counted unparseable).

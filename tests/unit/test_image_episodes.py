@@ -139,3 +139,25 @@ def test_an_episodes_images_start_with_its_task_prompts():
     renderer.spec = _Spec()
     prompt = 'Do it.\nInitial observation:\n{"screen":"' + _uri("red") + '"}'
     assert signed_images([_Call(json.dumps({"a": _uri("blue")}))], renderer, prompt) == [_uri("red"), _uri("blue")]
+
+
+QWEN35_TOKENIZER = os.environ.get("RELIQUARY_TEST_QWEN35_TOKENIZER")
+
+
+@pytest.mark.skipif(not QWEN35_TOKENIZER, reason="set RELIQUARY_TEST_QWEN35_TOKENIZER to a Qwen3.5 tokenizer+processor dir")
+def test_a_native_episodes_signed_images_are_its_first_messages_then_its_call_records():
+    from reliquary.environment.agentic_swe import NATIVE_DIGESTS, turn_renderer_for
+    from reliquary.shared.vision_inputs import signed_images
+
+    spec = {"format": "reliquary-env/1", "instructions": "", "functions": [
+        {"name": "look", "description": "Look.", "parameters": {"type": "object", "properties": {}}}],
+        "first_message": [{"type": "image", "data": _uri("red")}, {"type": "text", "text": "Draw it."}],
+        "modalities": ["image", "text"]}
+    # Each call's images are its signed `images`, never searched for in its output text.
+    calls = [{"output": json.dumps({"a": _uri("green")}), "images": [_uri("blue")]}, {"output": "x", "images": []}]
+    vision = turn_renderer_for({"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen35"]}, ("functions",),
+                               QWEN35_TOKENIZER, {"env_spec": spec})
+    assert signed_images(calls, vision) == [_uri("red"), _uri("blue")]
+    text = turn_renderer_for({"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen38"]}, ("functions",),
+                             QWEN35_TOKENIZER, {"env_spec": spec})
+    assert signed_images(calls, text) == []

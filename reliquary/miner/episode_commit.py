@@ -122,6 +122,7 @@ def episode_refusal(*, policy, renderer, prompt: str, tokens: Sequence[int], spa
     validator builds it); ``stop`` is ``episode_stop``'s (None is refused). The transcript's signatures
     and bindings are ``rl_transcript_refusal``'s, checked when the episode ended."""
     from reliquary.corpus.signed_parse import signed_records
+    from reliquary.environment.agentic_swe import episode_prompt_ids, episode_renderer
     from reliquary.protocol.toploc import MIN_CHUNK_TOKENS
     from reliquary.validator.episode_admission import episode_shape_refusal
 
@@ -131,13 +132,15 @@ def episode_refusal(*, policy, renderer, prompt: str, tokens: Sequence[int], spa
     spans = [(int(start), int(end)) for start, end in spans]
     if len(tokens) > policy.max_episode_tokens:
         return f"episode_length: {len(tokens)} tokens > {policy.max_episode_tokens}"
-    prompt_ids = list(renderer.initial_ids(prompt))
-    if not spans or spans[0][0] != len(prompt_ids) or tokens[:len(prompt_ids)] != prompt_ids:
-        return "episode_prompt: the prompt tokens are not the validator's render"
     try:
         found = signed_records(transcript)
+        # A native policy's renderer is the episode's own, built from its record 0 (its prompt: the first message).
+        renderer = episode_renderer(renderer, found)
     except (KeyError, TypeError, ValueError) as error:
         return f"episode_transcript: {type(error).__name__}"
+    prompt_ids = episode_prompt_ids(renderer, prompt)
+    if not spans or spans[0][0] != len(prompt_ids) or tokens[:len(prompt_ids)] != prompt_ids:
+        return "episode_prompt: the prompt tokens are not the validator's render"
     refused = episode_shape_refusal(
         policy, renderer, prompt_ids=prompt_ids, tokens=tokens, spans=spans, stop=str(stop), calls=found.calls,
         opened=found, final=found.final,

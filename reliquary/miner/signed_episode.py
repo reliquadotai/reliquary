@@ -393,6 +393,8 @@ class SignedSweEpisodeRunner:
         # The harness spec and surface variant every episode of this runner plays: an RL lease's,
         # else the job's own (`episode.harness_spec`; none: the compatibility harness).
         self._harness = harness if harness is not None else job_harness(job)
+        # The pin played (a native harness's names the model family): the job's; an RL runner sets its policy's.
+        self._pin = getattr(getattr(job, "episode", None), "harness_spec", None) if harness is None else None
         self._variant = int(variant)
         self._runners: dict[str, object] = {}
         self._runners_lock = asyncio.Lock()
@@ -446,7 +448,8 @@ class SignedSweEpisodeRunner:
                                     max_turns=self._job.episode.max_turns,
                                     spec=getattr(self, "_harness", None), variant=getattr(self, "_variant", 0),
                                     format_stop=self.format_stop,
-                                    tool_parameters=episode_tool_parameters(getattr(self._job, "episode", None)))
+                                    tool_parameters=episode_tool_parameters(getattr(self._job, "episode", None)),
+                                    pin=getattr(self, "_pin", None))
 
     async def _runner(self, url: str):
         async with self._runners_lock:
@@ -787,11 +790,12 @@ def signed_trajectory_precheck(renderer, *, max_turns: int, job=None, tokenizer=
     from types import SimpleNamespace
 
     from reliquary.corpus.checks import check_turn_spans
-    from reliquary.corpus.signed_parse import parse_signed_trajectory, signed_records
+    from reliquary.corpus.signed_parse import offered_tools, parse_signed_trajectory, signed_records
     from reliquary.corpus.signed_reasons import (
         REASON_SANDBOX_STATE_MISMATCH, REASON_SANDBOX_TRANSCRIPT, state_matches,
     )
     from reliquary.corpus.trajectory_parse import TrajectoryRefused
+    from reliquary.environment.agentic_swe import NativeRenderers, episode_prompt_ids, episode_renderer
     from reliquary.protocol.corpus_submission import MAX_TRANSCRIPT_BYTES
 
     from reliquary.corpus.eval_draw import has_draw
@@ -822,7 +826,21 @@ def signed_trajectory_precheck(renderer, *, max_turns: int, job=None, tokenizer=
             tokens=list(built.tokens), final_diff=built.final_diff,
             turns=[SimpleNamespace(proofs=list(proofs)) for proofs in built.proofs])
         prompt_ids = list(built.prompt_ids)
-        if (intake is not None and tokenizer is not None and source is not None
+        played, found = renderer, None          # the episode's renderer (a native one: its record 0's)
+        if isinstance(renderer, NativeRenderers):
+            # A native episode renders its record 0: its prompt is that record's first message, always checked.
+            if built.transcript is None:
+                return "malformed_submission", {"transcript": None}
+            try:
+                found = signed_records(built.transcript)
+                played = episode_renderer(renderer, found)
+            except (KeyError, TypeError, ValueError) as exc:
+                return REASON_SANDBOX_TRANSCRIPT, {"why": type(exc).__name__}
+            if episode_prompt_ids(played, None) != prompt_ids:
+                from reliquary.validator.corpus_text import REASON_PROMPT_MISMATCH
+
+                return REASON_PROMPT_MISMATCH, {"why": "the prompt is not record 0's first message"}
+        elif (intake is not None and tokenizer is not None and source is not None
                 and prompt_index is not None):
             # The validator parses against its own render of the prompt.
             own, refused = intake._prompt_refusal(SimpleNamespace(
@@ -837,13 +855,13 @@ def signed_trajectory_precheck(renderer, *, max_turns: int, job=None, tokenizer=
         if size > MAX_TRANSCRIPT_BYTES:
             return "trajectory_too_large", {"transcript_bytes": size}
         try:
-            found = signed_records(built.transcript)
+            found = found or signed_records(built.transcript)
         except (KeyError, TypeError, ValueError) as exc:
             return REASON_SANDBOX_TRANSCRIPT, {"why": type(exc).__name__}
         try:
-            parse_signed_trajectory(renderer, prompt_ids=prompt_ids,
+            parse_signed_trajectory(played, prompt_ids=prompt_ids,
                                     tokens=list(built.tokens), spans=spans, stop=built.stop,
-                                    max_turns=max_turns, calls=found.calls, offered=found.tools,
+                                    max_turns=max_turns, calls=found.calls, offered=offered_tools(found),
                                     final=found.final, canonical=not drawn)
         except TrajectoryRefused as refused:
             return refused.reason, dict(refused.detail)
