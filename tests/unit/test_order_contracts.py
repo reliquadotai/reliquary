@@ -58,6 +58,14 @@ def test_bid_above_ceiling_refused():
     assert c.post_ask("A", 0, 4) == "invalid_ask"
 
 
+def test_bid_at_the_rounded_ceiling_is_the_ceiling():
+    ceiling = 10.457725533505187
+    c, _, _, _ = make_contracts(ceiling_alpha=ceiling)
+    assert c.post_ask("A", round(ceiling * 1e6) / 1e6, 4) is None      # one micro-alpha step over, rounded up
+    assert c.ask_of("A") == c.params.ceiling
+    assert c.post_ask("A", (round(ceiling * 1e6) + 1) / 1e6, 4) == ASK_ABOVE_PRICE
+
+
 def test_selection_cheapest_adjusted_first_last_partial():
     c, clock, _, _ = make_contracts(slots=10)
     c.post_ask("A", 0.2, 6)
