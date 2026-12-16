@@ -193,12 +193,10 @@ _SANDBOX_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]{0,63}\Z")
 _ENV_PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}==[A-Za-z0-9][A-Za-z0-9.+_!-]{0,127}\Z")
 
 
-def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPISODE_TOKENS,
-                      model: str | None = None) -> None:
+def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPISODE_TOKENS) -> None:
     """The ``episode`` block of one v2 env: what record 0 must name, the limits, the session budgets.
-    ``max_episode_tokens``: the token ceiling (an order's: the corpus trajectory cap). ``model``: the order's
-    checkpoint repo, whose family a native harness pin must be (None: not known at this layer)."""
-    from reliquary.corpus.job import NATIVE_HARNESS, native_family_refusal
+    ``max_episode_tokens``: the token ceiling (an order's: the corpus trajectory cap)."""
+    from reliquary.corpus.job import NATIVE_HARNESS
 
     raw = env["episode"]
     fields = set(_EPISODE_FIELDS) | ({"harness"} if isinstance(raw, dict) and "harness" in raw else set())
@@ -213,9 +211,6 @@ def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPI
         except ValueError as exc:
             raise ServiceContractError(str(exc)) from None
         pins = [pin for pin, _ in value] if isinstance(value, list) else [value]
-        refusal = None if model is None else native_family_refusal(pins, model)
-        if refusal:
-            raise ServiceContractError(f"{name}.episode.harness: {refusal}")
     if episode["kind"] != EPISODE_CAPABILITY:
         raise ServiceContractError(f"{name}.episode.kind must be {EPISODE_CAPABILITY}")
     customer = episode["sandbox_env"] == CUSTOMER_SANDBOX_ENV
@@ -444,9 +439,8 @@ def validate_catalogue(name: str, catalogue: Any, episode: Mapping[str, Any]) ->
         _sha(catalogue["conformance_sha256"], f"{name}.catalogue.conformance_sha256")
 
 
-def validate_environment(name: Any, env: Any, *, model: str | None = None) -> int:
-    """One v2 environment entry, the order's own or one added to the running run. Returns its ``share_bps``.
-    ``model``: the order's checkpoint repo (``_validate_episode``)."""
+def validate_environment(name: Any, env: Any) -> int:
+    """One v2 environment entry, the order's own or one added to the running run. Returns its ``share_bps``."""
     if not isinstance(name, str) or not _ENV_ID.fullmatch(name):
         raise ServiceContractError(f"invalid environment id {name!r}")
     env_fields = {"version", "dataset", "sampling", "exploration", "missing_box",
@@ -479,7 +473,7 @@ def validate_environment(name: Any, env: Any, *, model: str | None = None) -> in
     _integer(env["cooldown_windows"], f"{name}.cooldown_windows", 0, 1_000_000)
     share = _integer(env["share_bps"], f"{name}.share_bps", 0, 10000)
     if "episode" in env:
-        _validate_episode(name, env, model=model)
+        _validate_episode(name, env)
         if "catalogue" in env:
             validate_catalogue(name, env["catalogue"], env["episode"])
     return share
@@ -522,7 +516,7 @@ def _validate_v2(value: dict) -> None:
         raise ServiceContractError("environments: 1..16 entries required")
     total = 0
     for name, env in environments.items():
-        total += validate_environment(name, env, model=value["checkpoint"]["repo"])
+        total += validate_environment(name, env)
     if total != 10000:
         raise ServiceContractError("environment share_bps must sum to 10000")
     limits = _object(value["limits"], {"max_groups", "max_tokens", "deadline_seconds"}, "limits")

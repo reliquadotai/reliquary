@@ -135,6 +135,15 @@ def test_a_registry_with_a_functions_episode_parses():
     legacy = replace(_service_entry(contract_v2_dict()), task_id="legacy-rl")
     both = parse_registry(render_registry({entry.task_id: entry, legacy.task_id: legacy}))
     assert both[legacy.task_id] == legacy
+    # A native digest this build does not serve (a newer client's) refuses its task only, never the registry.
+    newer = json.loads(json.dumps(contract))
+    newer["environments"][EPISODE]["episode"]["harness"] = {**native, "digest": "0" * 64}
+    newer_entry = replace(entry, task_id="newer-rl", service_contract=newer)
+    parsed = parse_registry(render_registry({newer_entry.task_id: newer_entry, legacy.task_id: legacy}))
+    assert parsed[legacy.task_id] == legacy and parsed[newer_entry.task_id] == newer_entry
+    from reliquary.environment.agentic_swe import harness_value_refusal
+
+    assert "this build serves" in harness_value_refusal(newer["environments"][EPISODE]["episode"]["harness"])
     # A functions episode without a native harness invalidates the registry.
     bad = json.loads(json.dumps(contract))
     del bad["environments"][EPISODE]["episode"]["harness"]

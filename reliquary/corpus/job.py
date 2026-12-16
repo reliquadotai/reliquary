@@ -1112,28 +1112,6 @@ def parse_harness_spec(raw: Any, where: str) -> dict[str, str]:
     return {name: raw[name] for name in _HARNESS_SPEC_FIELDS}
 
 
-def native_family_refusal(pins, model: str) -> str | None:
-    """Why a native pin of `pins` cannot render `model`'s turns: the model has no family, or the pin's digest is
-    another family's. A native digest this install does not know is left to `agentic_swe.harness_pin_refusal`."""
-    from reliquary_harness.families import family_for_model
-    from reliquary_harness.spec import pinned_family
-
-    for pin in pins:
-        if pin["id"] != NATIVE_HARNESS:
-            continue
-        key = f"{pin['id']}@{pin['version']}"
-        family = family_for_model(model)
-        if family is None:
-            return f"{key} renders in the model family's template; {model} has no family"
-        try:
-            pinned = pinned_family(pin["id"], pin["version"], pin["digest"])
-        except ValueError:
-            continue
-        if pinned != family.name:
-            return f"{key} is pinned at the {pinned} family's digest; {model} is family {family.name}"
-    return None
-
-
 def _parse_harness_spec(raw: Any, where: str) -> dict[str, str]:
     try:
         return parse_harness_spec(raw, where)
@@ -1157,10 +1135,6 @@ def _check_episode_job(job: JobSpec) -> None:
         raise JobError("sampling.max_new_tokens must equal episode.max_tokens_per_turn")
     if job.renderer_id != episode.renderer:
         raise JobError("renderer_id must equal episode.renderer")
-    if episode.harness_spec is not None:
-        refusal = native_family_refusal([episode.harness_spec], job.checkpoint_repo)
-        if refusal:
-            raise JobError(f"episode.harness_spec: {refusal}")
     if episode.execution == EXECUTION_SIGNED_SANDBOX:
         if episode.replay_fraction_failed != 0.0:
             raise JobError("a signed_sandbox episode is never replayed: "

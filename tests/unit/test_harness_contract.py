@@ -177,22 +177,19 @@ def test_functions_without_native_or_beside_another_tool_is_refused(tools, harne
             parse_job(_manifest(episode=signed_episode(sandbox=sandbox_spec(tools=tools), harness_spec=_native())))
 
 
-def test_a_native_pin_renders_only_its_models_family():
-    from reliquary.protocol.service_contract import ServiceContract, ServiceContractError
+def test_a_native_pin_is_judged_by_shape_and_refused_only_where_it_is_served():
+    """The family is the pinned digest's, chosen at order time from the base model: a contract's checkpoint repo
+    (a fine-tune, a backup, a LoRA) is never matched against it. A native digest this build does not serve (a newer
+    client's) is still a valid contract; only serving it is refused."""
+    from reliquary.protocol.service_contract import ServiceContract
 
-    for harness, repo in [(_native("qwen35"), "Qwen/Qwen3.8-9B"), (_native(), "Qwen/Qwen3.5-9B"),
-                          (_native(), "models/test"),
-                          ([{**_native("qwen35"), "weight": 1}, {**_native(), "version": "2", "weight": 1}],
-                           "Qwen/Qwen3.8-9B")]:
-        with pytest.raises(ServiceContractError, match="family"):
-            ServiceContract.from_dict(_functions_contract(harness, repo=repo))
-    with pytest.raises(JobError, match="family"):
-        parse_job(_manifest(episode=signed_episode(sandbox=sandbox_spec(tools=["functions"]),
-                                                   harness_spec=_native("qwen35"))))
-    with pytest.raises(JobError, match="family"):
-        parse_job(_manifest(checkpoint_repo="org/other-model",
-                            episode=signed_episode(harness_spec=_native())))
-    # A native digest this install does not know is the serving check's (refused, never judged).
-    ServiceContract.from_dict(_functions_contract(_native(digest="0" * 64)))
-    parse_job(_manifest(episode=signed_episode(sandbox=sandbox_spec(tools=["functions"]),
-                                               harness_spec=_native(digest="0" * 64))))
+    for harness, repo in [(_native("qwen35"), "Qwen/Qwen3.8-9B"), (_native(), "org/my-finetune"),
+                          (_native(digest="0" * 64), "Qwen/Qwen3.8-9B")]:
+        ServiceContract.from_dict(_functions_contract(harness, repo=repo))
+    parse_job(_manifest(checkpoint_repo="org/my-finetune",
+                        episode=signed_episode(sandbox=sandbox_spec(tools=["functions"]),
+                                               harness_spec=_native("qwen35"))))
+    unknown = validate_episode_block(EPISODE, {"episode": episode_block(tools=["functions"],
+                                                                        harness=_native(digest="0" * 64))})
+    with pytest.raises(ValueError, match="this build serves"):
+        load_episode_environment(EPISODE, unknown)

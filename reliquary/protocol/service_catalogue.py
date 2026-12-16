@@ -124,7 +124,7 @@ class CataloguedContract(ServiceContract):
         for name, env in value.items():
             if name in order:
                 raise ServiceContractError(f"{name} is already an environment of the order")
-            validate_environment(name, env, model=self._v2()["checkpoint"]["repo"])
+            validate_environment(name, env)
 
     @property
     def order_environments(self) -> dict:
