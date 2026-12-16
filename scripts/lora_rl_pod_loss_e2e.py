@@ -187,6 +187,14 @@ def last_record_before(records: Sequence[Mapping], step_at_kill: int) -> dict | 
     return usable[-1] if usable else None
 
 
+def rows_after_kill(rows: Sequence[Mapping], rows_at_kill: int, checkpoint_batch: int, rewound: bool) -> int:
+    """Index of the first post-kill row. A resume that rewinds ``metrics.jsonl`` (the old file kept as
+    ``metrics.jsonl.pre_resume_<batch>``) keeps only the rows before the checkpoint's batch."""
+    if not rewound:
+        return rows_at_kill
+    return sum(1 for r in metric_rows(rows) if int(r[BATCH_KEY]) < checkpoint_batch)
+
+
 def check_step_continuity(rows: Sequence[Mapping], rows_at_kill: int, checkpoint_batch: int) -> str | None:
     """The first metrics row after the kill is the checkpoint's batch (the resume re-does from there)."""
     after = metric_rows(rows)[rows_at_kill:]
@@ -234,7 +242,11 @@ def ssh_argv(spec: str) -> list[str]:
         raise ValueError("empty ssh target")
     if words[0] != "ssh":
         words = ["ssh", *words]
-    return [words[0], "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", *words[1:]]
+    argv = [words[0], "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+    if len(words) > 2:
+        # a Lium pod: a fresh host key on every rent
+        argv += ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
+    return [*argv, *words[1:]]
 
 
 def offer_candidates(page: Mapping, gpu_count: int = 1) -> list[str]:
@@ -467,6 +479,12 @@ def loop_files(args, task: str) -> tuple[list[dict], list[dict]]:
     return parse_jsonl(checkpoints), metric_rows(parse_jsonl(metrics))
 
 
+def metrics_rewound(args, task: str) -> bool:
+    base = f"{args.loops_dir.rstrip('/')}/{task}"
+    text = ssh_run(args.ctrl_ssh, ["sudo", "-n", "sh", "-c", f"ls {shlex.quote(base)} 2>/dev/null"])
+    return any(name.startswith("metrics.jsonl.pre_resume_") for name in text.split())
+
+
 def read_index(args, task: str) -> dict:
     out = ssh_run(args.ctrl_ssh, ["sudo", "-n", "docker", "exec", args.index_container,
                                   "python", "-c", INDEX_SCRIPT, task])
@@ -504,8 +522,9 @@ def cmd_place(args) -> None:
             raise Fail(f"no non-spot Lium {GPU_FAMILY} offer listed; pass --offer-id lium:<node>:1")
     quote = None
     for offer in offers[:args.max_offers]:
-        body = {"mode": "lora", "model": MODEL, "offer_id": offer, "deadline_hours": DEADLINE_HOURS,
-                "max_tokens": MAX_TOKENS, "environments": ENVIRONMENTS, "training": TRAINING}
+        training = {"groups_per_batch": args.groups_per_batch, "max_completion_tokens": args.max_completion_tokens}
+        body = {"mode": "lora", "model": MODEL, "offer_id": offer, "deadline_hours": args.deadline_hours,
+                "max_tokens": args.max_tokens, "environments": ENVIRONMENTS, "training": training}
         status, answer = platform.post("/api/v1/rl-orders/quotes", body, ok=(201, 409, 422))
         if status == 201:
             quote = answer
@@ -658,7 +677,8 @@ def cmd_verify(args) -> None:
 
     _, rows = loop_files(args, task)
     batch = int(record["batch"])
-    check("step continuity", check_step_continuity(rows, int(state["metrics_rows_at_kill"]), batch))
+    cut = rows_after_kill(rows, int(state["metrics_rows_at_kill"]), batch, metrics_rewound(args, task))
+    check("step continuity", check_step_continuity(rows, cut, batch))
 
     pod_ssh = args.pod_ssh or state.get("pod_ssh")
     lines = state.get("gateway_lines") or {}
@@ -676,7 +696,7 @@ def cmd_verify(args) -> None:
     check("optimizer continuity (load_state)",
           None if loaded and loaded["load_optimizer"] else
           f"no 'load_state {record['state_path']} load_optimizer=True' line")
-    after = rows[int(state["metrics_rows_at_kill"]):]
+    after = rows[cut:]
     first_kl = None if not after or after[0].get(KL_KEY) is None else float(after[0][KL_KEY])
     check("optimizer continuity (kl)", check_kl(first_kl, state.get("kl_before_kill") or []))
 
@@ -747,6 +767,10 @@ def build_parser() -> argparse.ArgumentParser:
     place = sub.add_parser("place", parents=[common], help=f"quote and place the order ({MODEL}, one Lium "
                                                             f"{GPU_FAMILY}, dapo_math, 3 h, 20M tokens)")
     place.add_argument("--offer-id", help="lium:<node id>:1 (default: the listed non-spot Lium H200 offers, in order)")
+    place.add_argument("--deadline-hours", type=float, default=DEADLINE_HOURS)
+    place.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
+    place.add_argument("--groups-per-batch", type=int, default=TRAINING["groups_per_batch"])
+    place.add_argument("--max-completion-tokens", type=int, default=TRAINING["max_completion_tokens"])
     place.add_argument("--max-offers", type=int, default=5, help="listed offers tried before giving up")
     place.set_defaults(func=cmd_place)
     wait = sub.add_parser("wait-step", parents=[common], help="wait until progress.step >= N")

@@ -19,6 +19,7 @@ from scripts.lora_rl_pod_loss_e2e import (
     parse_jsonl,
     parse_load_state,
     parse_restored,
+    rows_after_kill,
     ssh_argv,
     trainer_pods,
 )
@@ -106,6 +107,14 @@ def test_step_continuity():
     assert check_step_continuity(rows(range(14)), before, 10) == "no metrics row after the kill"
 
 
+def test_step_continuity_after_a_rewound_metrics_file():
+    # the resume moved the 13 pre-kill rows aside and kept batches 0-9, then re-did 10-12 and went on
+    rewound = rows(range(14))
+    cut = rows_after_kill(rewound, 13, 10, rewound=True)
+    assert cut == 10 and check_step_continuity(rewound, cut, 10) is None
+    assert rows_after_kill(rewound, 13, 10, rewound=False) == 13
+
+
 def test_kl_within_three_times_the_median():
     before = kl_values(rows(range(9, 14), kl=0.002))
     assert check_kl(0.002, before) is None
@@ -126,6 +135,8 @@ def test_dead_span_within_120_s_of_the_kill():
 def test_ssh_targets():
     assert ssh_argv("ctrl-01")[0] == "ssh" and ssh_argv("ctrl-01")[-1] == "ctrl-01"
     assert ssh_argv("ssh root@1.2.3.4 -p 40301")[-3:] == ["root@1.2.3.4", "-p", "40301"]
+    assert "UserKnownHostsFile=/dev/null" in ssh_argv("ssh root@1.2.3.4 -p 40301")
+    assert "UserKnownHostsFile=/dev/null" not in ssh_argv("reliquary-admin@62.238.81.36")
 
 
 def test_offers_and_pods():
