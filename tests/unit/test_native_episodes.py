@@ -533,3 +533,17 @@ def test_the_window_admission_checks_a_native_group_from_record_zero(tmp_path):
     # A prompt that is not record 0's render is refused.
     refused = check(request(forge=True))
     assert not isinstance(refused, EpisodeGroupFacts) and refused.stage == "episode_prompt", refused
+
+
+def test_a_policy_reads_images_when_one_of_its_harnesses_shows_them():
+    from reliquary.environment.agentic_swe import policy_reads_images
+
+    def policy(*pins):
+        return SimpleNamespace(harness_choices=lambda: tuple((pin, 1) for pin in pins))
+
+    vl = {"id": "openenv-mcp-vl", "version": "2", "digest": "d"}
+    text = {"id": "openenv-mcp", "version": "1", "digest": "d"}
+    assert policy_reads_images(policy(_pin("qwen35")))
+    assert not policy_reads_images(policy(_pin("qwen38")))
+    assert policy_reads_images(policy(vl)) and not policy_reads_images(policy(text))
+    assert policy_reads_images(policy(text, vl)) and not policy_reads_images(policy(None))

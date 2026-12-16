@@ -341,6 +341,7 @@ def test_one_window_end_to_end_precommit_sessions_choice_submit_verdict(tmp_path
     assert w.downloads == [("models/test", state.service_policy.checkpoint["revision"], "/cache")]
     (core,) = w.cores
     assert core.kwargs["max_total_tokens"] == 4096 and core.kwargs["stop_token_ids"] == sorted(FakeRenderer.stop_ids)
+    assert core.kwargs["images"] is False          # a text harness: the engine takes no image turn
     # Precommit: the only task out of cooldown, signed for the validator's /rl route.
     (precommit,) = w.precommits
     assert (precommit.environment, precommit.task_index, precommit.window) == (EPISODE, 999, 1)

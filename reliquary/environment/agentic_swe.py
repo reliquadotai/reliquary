@@ -295,6 +295,16 @@ def policy_harness_choices(policy) -> tuple:
     return tuple(choices()) if callable(choices) else ((policy_harness_pin(policy), 1),)
 
 
+def policy_reads_images(policy) -> bool:
+    """Whether any harness `policy` may draw shows the model images (a vision native family, or a VL harness):
+    its miner's engine must then take image turns."""
+    for pin, _ in policy_harness_choices(policy):
+        spec = harness_of(pin)
+        if _native_family(pin).vision if spec.native else spec.observation.get("images"):
+            return True
+    return False
+
+
 def policy_default_harness(policy):
     """The spec of a policy's first harness: its only one, or its mix's first (the renderer a check builds
     before any lease; every harness of one tokenizer stops on the same ids)."""

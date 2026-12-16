@@ -6,7 +6,9 @@ thread drives vLLM's in-process engine step by step, so concurrent episodes
 share batches; prefix caching is on (gate M1), and each finished turn's rows
 come from the hidden-state capture through ``turn_rows``. The job's sampling
 is authoritative: of the client's ``sampling_params`` only ``max_tokens`` is
-read, clamped to the turn and total budgets. Every turn is logged under its
+read, clamped to the turn and total budgets. A turn showing images carries the
+renderers client's ``features`` (vLLM's ``/inference/v1/generate`` schema),
+decoded as vLLM's own server does (``mm_engine_input``). Every turn is logged under its
 session (the client's ``X-Session-ID``, the verifiers trace id) until the
 miner takes the session to build its trajectory.
 """
@@ -49,7 +51,8 @@ class Finished:
 
 class TurnCore(Protocol):
     # A forced engine calls ``add(..., draw=extra_args)``: its core takes a ``draw``
-    # keyword; a core without one keeps serving every non-forced engine.
+    # keyword; a core without one keeps serving every non-forced engine. Likewise
+    # ``features=`` (a turn's images) only for a turn that shows images.
     def add(self, request_id: str, prompt_ids: list[int], max_tokens: int) -> None: ...
 
     def step(self) -> list[Finished]: ...
@@ -159,15 +162,12 @@ class GenerateEngine:
                     box.append((False, exc))
                 done.set()
             else:
-                _, request_id, prompt_ids, max_tokens, *forced = item
+                _, request_id, prompt_ids, max_tokens, *extra = item
                 with self._lock:
                     waited = request_id in self._pending
                 if waited:  # a waiter that already gave up is not worth a prefill
                     try:
-                        if forced:
-                            self._core.add(request_id, prompt_ids, max_tokens, draw=forced[0])
-                        else:
-                            self._core.add(request_id, prompt_ids, max_tokens)
+                        self._core.add(request_id, prompt_ids, max_tokens, **(extra[0] if extra else {}))
                     except Exception as exc:
                         self._resolve(Finished(request_id, error=f"request refused by the engine: {exc}"))
             try:
@@ -200,7 +200,8 @@ class GenerateEngine:
 
     # -- the event loop side ---------------------------------------------------
 
-    async def generate(self, session_id: str, prompt_ids: list[int], max_tokens: int | None) -> dict:
+    async def generate(self, session_id: str, prompt_ids: list[int], max_tokens: int | None,
+                       features: dict | None = None) -> dict:
         # A forced turn ignores the client's cap: the job's budget alone bounds an RL episode's turn.
         cap = min(self._per_turn, self.max_total_tokens - len(prompt_ids),
                   max_tokens if max_tokens and self._draws is None else self._per_turn)
@@ -228,11 +229,9 @@ class GenerateEngine:
                 self._busy.add(session_id)
             self._pending[request_id] = (loop, future)
             self._inflight[request_id] = session_id
+        extra = {key: value for key, value in (("draw", draw), ("features", features)) if value is not None}
         try:
-            if draw is None:
-                self._inbox.put(("add", request_id, list(prompt_ids), cap))
-            else:
-                self._inbox.put(("add", request_id, list(prompt_ids), cap, draw))
+            self._inbox.put(("add", request_id, list(prompt_ids), cap, extra))
             try:
                 done: Finished = await future
             except BaseException:  # cancelled (client gone): free the engine slot
@@ -346,6 +345,31 @@ def cap_running_to_kv_cache(llm: Any, max_num_seqs: int, max_total_tokens: int) 
     return int(max_num_seqs)
 
 
+def mm_engine_input(prompt_ids: list[int], features: dict) -> Any:
+    """vLLM's engine input for a prompt and its renderers ``features`` (vLLM's ``/inference/v1/generate``
+    schema), decoded as vLLM's scale-out server does. ValueError for features it could not serve here:
+    off schema, a placeholder outside the prompt, or an item without its data (no cache to resolve it)."""
+    from vllm.entrypoints.scale_out.token_in_token_out.mm_features import mm_kwargs_from_features
+    from vllm.entrypoints.scale_out.token_in_token_out.protocol import MultiModalFeatures
+    from vllm.inputs import mm_input
+    from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
+
+    parsed = MultiModalFeatures.model_validate(features)  # pydantic's ValidationError is a ValueError
+    data = parsed.kwargs_data or {}
+    for modality, ranges in parsed.mm_placeholders.items():
+        if any(p.offset < 0 or p.length < 1 or p.offset + p.length > len(prompt_ids) for p in ranges):
+            raise ValueError("mm_placeholders must remain within the token_ids sequence")
+        items = data.get(modality) or []
+        if len(items) != len(ranges) or any(not isinstance(item, str) for item in items):
+            raise ValueError(f"every {modality} item needs its kwargs_data: this engine keeps no cache of them")
+    return mm_input(
+        prompt_token_ids=list(prompt_ids),
+        mm_kwargs=MultiModalKwargsItems(mm_kwargs_from_features(parsed)),
+        mm_hashes={m: list(h) for m, h in parsed.mm_hashes.items()},
+        mm_placeholders={m: [PlaceholderRange(offset=p.offset, length=p.length) for p in ranges]
+                         for m, ranges in parsed.mm_placeholders.items()})
+
+
 def _logprob(entry: Any, token: int) -> float:
     value = getattr((entry or {}).get(token), "logprob", None)
     if value is None or not math.isfinite(value):
@@ -358,12 +382,14 @@ class VllmTurnCore:
     capture: each finished turn comes back with its span proofs. ``proof=None``
     (the async RL miner: the trainer's forward and the audits judge every model
     token, no span proof is sent) captures nothing and builds no proof, so a turn
-    vLLM preempted and recomputed is served like any other."""
+    vLLM preempted and recomputed is served like any other. ``images``: a vision checkpoint takes
+    image turns (vLLM's default image profiling); without it the vision encoder is not profiled and a
+    turn with images is refused."""
 
     def __init__(self, checkpoint_dir: str, *, sampling, proof, stop_token_ids,
                  max_total_tokens: int, max_num_seqs: int = 16,
                  gpu_memory_utilization: float | None = None, forced: bool = False,
-                 lm_head_fp32: bool | None = None, dtype: str = "bfloat16") -> None:
+                 lm_head_fp32: bool | None = None, dtype: str = "bfloat16", images: bool = False) -> None:
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "0")
         from vllm import LLM, SamplingParams
@@ -375,8 +401,9 @@ class VllmTurnCore:
         self._capture = None if self._capture_cm is None else self._capture_cm.__enter__()
         memory = ({} if gpu_memory_utilization is None
                   else {"gpu_memory_utilization": gpu_memory_utilization})
-        extra = ({"limit_mm_per_prompt": {"image": 0, "video": 0}}
-                 if _has_vision_encoder(checkpoint_dir) else {})
+        vision = _has_vision_encoder(checkpoint_dir)
+        self._images = bool(images) and vision
+        extra = {"limit_mm_per_prompt": {"image": 0, "video": 0}} if vision and not self._images else {}
         self._forced = bool(forced)
         if self._forced:
             # Every request carries its forced draw (``forced_draw.DrawBinding.extra_args``),
@@ -414,7 +441,8 @@ class VllmTurnCore:
         self._proof = proof
         self._prompt_len: dict[str, int] = {}
 
-    def add(self, request_id: str, prompt_ids: list[int], max_tokens: int, draw: dict | None = None) -> None:
+    def add(self, request_id: str, prompt_ids: list[int], max_tokens: int, draw: dict | None = None,
+            features: dict | None = None) -> None:
         from vllm.inputs import TokensPrompt
 
         sampling = self._sampling
@@ -426,8 +454,13 @@ class VllmTurnCore:
             from reliquary.miner.forced_draw import forced_sampling_params
 
             sampling = forced_sampling_params(self._sampling, draw)
-        self._engine.add_request(request_id, TokensPrompt(prompt_token_ids=prompt_ids),
-                                 self._params(max_tokens=max_tokens, **sampling))
+        if features is None:
+            prompt = TokensPrompt(prompt_token_ids=prompt_ids)
+        elif not getattr(self, "_images", False):
+            raise ValueError("this engine was started without images: a turn with images is refused")
+        else:
+            prompt = mm_engine_input(prompt_ids, features)
+        self._engine.add_request(request_id, prompt, self._params(max_tokens=max_tokens, **sampling))
         self._prompt_len[request_id] = len(prompt_ids)
 
     def abort(self, request_id: str) -> None:
@@ -527,9 +560,12 @@ def build_generate_app(engine: GenerateEngine, *, model_name: str) -> FastAPI:
         max_tokens = (body.get("sampling_params") or {}).get("max_tokens")
         if isinstance(max_tokens, bool):
             raise HTTPException(status_code=400, detail="max_tokens must be an integer")
+        features = body.get("features")
+        if features is not None and not isinstance(features, dict):
+            raise HTTPException(status_code=400, detail="features must be an object (vLLM's generate schema)")
         try:
-            return await engine.generate(session, ids,
-                                         max_tokens if isinstance(max_tokens, int) else None)
+            return await engine.generate(session, ids, max_tokens if isinstance(max_tokens, int) else None,
+                                         **({"features": features} if features is not None else {}))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -544,4 +580,4 @@ def build_generate_app(engine: GenerateEngine, *, model_name: str) -> FastAPI:
 
 
 __all__ = ["Finished", "GenerateEngine", "SESSION_HEADER", "SessionLog", "TurnCore",
-           "VllmTurnCore", "build_generate_app"]
+           "VllmTurnCore", "build_generate_app", "mm_engine_input"]

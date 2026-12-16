@@ -609,7 +609,9 @@ async def build_episode_stack(view: EpisodeWindow, *, config: EpisodeMinerConfig
         # order's pin refuses to start).
         await asyncio.to_thread(bind, view.announcement)
 
-    from reliquary.environment.agentic_swe import NativeRenderers, harness_of, policy_harness_pin
+    from reliquary.environment.agentic_swe import (
+        NativeRenderers, harness_of, policy_harness_pin, policy_reads_images,
+    )
 
     closers: list = []
     try:
@@ -630,7 +632,8 @@ async def build_episode_stack(view: EpisodeWindow, *, config: EpisodeMinerConfig
         draws = ForcedDraws()
         core = deps.make_core(checkpoint_dir, sampling=sampling, proof=proof,
                               stop_token_ids=sorted(renderer.stop_ids), max_total_tokens=total,
-                              max_num_seqs=config.max_num_seqs, gpu_memory_utilization=config.gpu_memory_utilization)
+                              max_num_seqs=config.max_num_seqs, gpu_memory_utilization=config.gpu_memory_utilization,
+                              images=any(policy_reads_images(policy) for policy in policies.values()))
         closers.append(lambda: deps.release_core(core))
         engine_caps = {"max_total_tokens": total, "max_tokens_per_turn": per_turn,
                        "max_model_len": deps.max_model_len(core, total)}

@@ -569,7 +569,7 @@ def build_episode_generator(blocks: Mapping[str, Mapping[str, Any]], *, validato
             raise ValueError(f"{name}: {exc}; one miner engine serves only envs with the same caps: mine {name} "
                              f"with a miner process of its own") from exc
     from reliquary.environment.agentic_swe import (
-        HARNESS, NativeRenderers, policy_default_harness, policy_harness_refusal, policy_pin,
+        HARNESS, NativeRenderers, policy_default_harness, policy_harness_refusal, policy_pin, policy_reads_images,
     )
 
     served = frozenset(served_prompts)
@@ -630,7 +630,8 @@ def build_episode_generator(blocks: Mapping[str, Mapping[str, Any]], *, validato
                              max_tokens_per_turn=per_turn, stop_ids=stop_ids,
                              sampling=sampling, proof=None,          # no span proof on the async path
                              core_kwargs={"max_num_seqs": max_num_seqs,
-                                          "gpu_memory_utilization": gpu_memory_utilization})
+                                          "gpu_memory_utilization": gpu_memory_utilization,
+                                          "images": any(policy_reads_images(p) for p in policies.values())})
     sessions = HttpRlEpisodes(deps.sync_http(validator_url), validator_hotkey=validator_hotkey,
                               prefix=prefix or RL_PREFIX)
 
