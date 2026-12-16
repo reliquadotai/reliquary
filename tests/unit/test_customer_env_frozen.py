@@ -83,6 +83,14 @@ def test_with_the_native_switch_off_an_openenv_version_keeps_its_legacy_harness(
     assert source.harness("Qwen/Qwen3.8-27B") == ("native", "1")
 
 
+def test_a_versions_task_lines_are_its_frozen_lines_in_order():
+    body = _body("openenv")
+    source = FrozenTaskSource(_version(body), body)
+    assert [line["key"] for line in source.task_lines()] == ["t0", "t1", "t2"]
+    source.task_lines()[0]["key"] = "changed"
+    assert source.task_lines()[0]["key"] == "t0"
+
+
 def test_tasks_that_are_not_the_versions_are_refused():
     body = _body()
     with pytest.raises(FrozenTasksUnavailable, match="not the version's"):

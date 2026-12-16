@@ -59,6 +59,21 @@ def native_family(fmt: str, model: str | None):
     return family_for_model(model)
 
 
+def native_unbuildable(source) -> str | None:
+    """Why the gateway would build no env spec for one of the version's tasks (``reliquary_sandbox.env_spec_build``,
+    the gateway's own build; the env hub's rule), or None when every task has one."""
+    from reliquary_sandbox.env_spec_build import build_env_spec_explained
+
+    lines = getattr(source, "task_lines", None)
+    if lines is None:
+        return "its tasks' frozen lines are not readable here"
+    for i, line in enumerate(lines()):
+        built, reason = build_env_spec_explained(line)
+        if built is None:
+            return f"task {i}: {reason}"
+    return None
+
+
 def episode_tools(fmt: str, model: str | None = None) -> tuple[str, ...]:
     """The tools a ``fmt`` version's episode offers ``model`` (the order's base model)."""
     return FUNCTIONS_TOOLS if native_family(fmt, model) is not None else TOOLS[fmt]
@@ -146,6 +161,10 @@ class FrozenTaskSource:
         if not 0 <= index < len(self._tasks):
             raise IndexError(f"{self.env_id} has no task {index}")
         return self._tasks[index]
+
+    def task_lines(self) -> list[dict[str, Any]]:
+        """Its frozen task lines, in order (copies: the gateway builds each one's env spec from its line)."""
+        return json.loads(json.dumps(self._tasks))
 
     def prompt(self, index: int) -> str:
         turns = self._declared(index).get("messages")

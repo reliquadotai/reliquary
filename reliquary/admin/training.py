@@ -353,7 +353,7 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
     if pricing == PRICING_CONTRACT and body.payout_rail is None:
         raise ValueError("a training order priced by contract goes on the collector rail: its debts are taken from "
                          "its J+2 pay")
-    from reliquary.customer_env.frozen import NATIVE_FORMATS, native_enabled
+    from reliquary.customer_env.frozen import NATIVE_FORMATS, native_enabled, native_unbuildable
     from reliquary.customer_env.rl_episodes import episode_block, is_agentic, version_alias
     from reliquary.protocol.profiles import PROFILES
 
@@ -371,12 +371,16 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
         if is_agentic(record):
             if env.max_turns is None:
                 raise ValueError(f"customer env {env.name!r} is agentic: the order gives its max_turns")
+            native = False
             if _format(record) in NATIVE_FORMATS and native_enabled():
                 if customer_source is None:
                     raise ValueError(f"customer_env_tasks_unavailable: {env.name}: its frozen tasks were not read "
                                      f"for this order")
                 try:
-                    images = customer_source(env.name).shows_images()
+                    source = customer_source(env.name)
+                    # Native only when the gateway builds an env spec for every task (the env hub's rule).
+                    native = native_unbuildable(source) is None
+                    images = native and source.shows_images()
                 except Exception as exc:  # noqa: BLE001 - unreadable tasks are a refusal
                     raise ValueError(f"customer_env_tasks_unreadable: {env.name}: {exc}") from exc
                 if images and (refusal := image_env_refusal(model, backend=backend)) is not None:
@@ -385,7 +389,7 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
             agentic[env.name] = alias
             episode_envs[alias] = episode_block(record, identity=(customer_identity or _gateway_identity)(),
                                                 model=model, max_turns=env.max_turns,
-                                                max_tokens_per_turn=env.max_new_tokens)
+                                                max_tokens_per_turn=env.max_new_tokens, native=native)
     single = [e for e in customer if e.name not in agentic]
     split = {name: shares.get(name, 0.0) for name in (*profile.environments, *(e.name for e in single))}
     split.update({alias: shares[name] for name, alias in agentic.items()})

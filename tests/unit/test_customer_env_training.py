@@ -214,18 +214,26 @@ def test_an_agentic_version_trains_as_an_episode_env_of_the_task():
     assert validate_episode_block(alias, block)["catalogue"] == block["catalogue"]
 
 
-class _Source:
-    """A version's frozen tasks as the admin reads them: whether their prompts hold screenshots."""
+BUILDABLE = {"format": "openenv", "key": "t0", "index": 0, "messages": [{"role": "user", "content": "Reach 10."}]}
+UNBUILDABLE = {"format": "openenv", "key": "t1", "index": 1, "messages": [{"role": "user", "content": ""}]}
 
-    def __init__(self, images=False):
-        self.images = images
+
+class _Source:
+    """A version's frozen tasks as the admin reads them: whether their prompts hold screenshots, and their lines
+    (each must build an env spec for native@1)."""
+
+    def __init__(self, images=False, lines=(BUILDABLE,)):
+        self.images, self.lines = images, list(lines)
 
     def shows_images(self):
         return self.images
 
+    def task_lines(self):
+        return list(self.lines)
 
-def _sources(images=False):
-    return lambda env_id: _Source(images)
+
+def _sources(images=False, lines=(BUILDABLE,)):
+    return lambda env_id: _Source(images, lines)
 
 
 def _openenv_order(profile, **over):
@@ -234,10 +242,31 @@ def _openenv_order(profile, **over):
                 **over)
 
 
-def _openenv_entry(profile, *, images=False, backend="fsdp2"):
+def _openenv_entry(profile, *, images=False, backend="fsdp2", lines=(BUILDABLE,)):
     return training_entry(_openenv_order(profile), task_prefix="order-", created_at=1000, price_params=prices(),
                           customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY,
-                          customer_source=_sources(images), trainer_backend=backend)
+                          customer_source=_sources(images, lines), trainer_backend=backend)
+
+
+@pytest.mark.parametrize("images", [False, True])
+def test_a_version_with_a_task_that_builds_no_env_spec_keeps_the_legacy_harness(images):
+    """Native only when the gateway builds an env spec for every task (the env hub's rule): otherwise the step
+    tool under openenv-step@1, and no image refusal (those are native's)."""
+    from reliquary.customer_env.rl_episodes import version_alias
+
+    for profile in (PROFILE, QWEN38_PROFILE):
+        entry = _openenv_entry(profile, images=images, backend="miles", lines=(BUILDABLE, UNBUILDABLE))
+        episode = entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]
+        assert episode["tools"] == ["step"]
+        assert (episode["harness"]["id"], episode["harness"]["version"]) == ("openenv-step", "1")
+
+
+def test_native_unbuildable_names_the_first_task_without_an_env_spec():
+    from reliquary.customer_env.frozen import native_unbuildable
+
+    assert native_unbuildable(_Source(lines=(BUILDABLE, BUILDABLE))) is None
+    assert native_unbuildable(_Source(lines=(BUILDABLE, UNBUILDABLE))).startswith("task 1: ")
+    assert native_unbuildable(object()) is not None
 
 
 QWEN38_PROFILE = "qwen38-27b-reliquary-suite-v10-gumbel-dev1"
