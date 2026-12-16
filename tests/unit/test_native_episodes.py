@@ -30,12 +30,26 @@ LEASE_ID, PROMPT_IDX, CHECKPOINT, HOTKEY = "lease-native-1", 2, 3, "5NativeHotke
 
 
 @pytest.fixture(autouse=True)
-def _no_vllm_features(monkeypatch):
-    """The engine payload's image features are vLLM's to encode (not installed here): the fake engine reads ids."""
+def sent(monkeypatch):
+    """What the miner hands the engine with each prompt: the renderer's images (data URIs, in prompt order) and the
+    image items of the multimodal payload. Encoding them is vLLM's (not installed here): the fake engine reads ids."""
     import renderers.client
+    from reliquary_harness import engine
 
-    monkeypatch.setattr(renderers.client, "_build_qwen_vl_features",
-                        lambda mm_data, **_: {"images": len(mm_data.mm_items.get("image") or [])})
+    seen = SimpleNamespace(images=[], items=[])
+    turn = engine.GenerateEngine.turn
+
+    async def spy(self, prompt_ids, **kwargs):
+        seen.images.append(list(self._renderer.images) if getattr(self._renderer, "images", None) else [])
+        return await turn(self, prompt_ids, **kwargs)
+
+    def features(mm_data, **_):
+        seen.items.append(len(mm_data.mm_items.get("image") or []))
+        return {"images": seen.items[-1]}
+
+    monkeypatch.setattr(engine.GenerateEngine, "turn", spy)
+    monkeypatch.setattr(renderers.client, "_build_qwen_vl_features", features)
+    return seen
 
 
 def _uri(color: str) -> str:
@@ -110,7 +124,7 @@ def _answer_look(boxes):
     boxes.bash = bash
 
 
-def _play(tmp_path, *, pin=None, renderers=None, turns=TURNS):
+def _play(tmp_path, *, pin=None, renderers=None, turns=TURNS, max_turns=4):
     """One native episode through the miner's runner; (result, engine, keys)."""
     from reliquary.environment.agentic_swe import NativeRenderers
     from reliquary.miner.harness_episode import HarnessEpisodeRunner
@@ -126,7 +140,7 @@ def _play(tmp_path, *, pin=None, renderers=None, turns=TURNS):
             async with HarnessEpisodeRunner(gateway_url=gateway.url, model=parity.MODEL, renderer_dir=QWEN35,
                                             generate_url=engine_url,
                                             sampling=SimpleNamespace(temperature=1.0, top_p=1.0), max_tokens=256,
-                                            max_turns=4, spec=renderers, pin=pin) as runner:
+                                            max_turns=max_turns, spec=renderers, pin=pin) as runner:
                 result = await runner.run(token=_token(gateway, 0), prompt="unused: the env spec's first message")
             return result, _keys(gateway)
 
@@ -146,13 +160,13 @@ def _rollout(result, engine):
     return prompt, SimpleNamespace(episode=episode, force_span=None, tokens=full[len(prompt):], spans=spans)
 
 
-def _checker(transcript, keys):
+def _checker(transcript, keys, max_turns=4):
     from reliquary.environment.agentic_swe import NativeRenderers
     from reliquary.validator.rl_episode import LeaseEpisodeChecker
 
     body = transcript["records"][0]["body"]
     policy = SimpleNamespace(environment="native-env", sandbox_env="native-env", split="train",
-                             env_package=body["env_package"], tools=("functions",), max_turns=4,
+                             env_package=body["env_package"], tools=("functions",), max_turns=max_turns,
                              max_tokens_per_turn=256, max_episode_tokens=1 << 16, harness_pin=_pin)
     source = SimpleNamespace(prompt=lambda index: pytest.fail("a native episode's prompt is its record 0's"))
     directory, verifier = keys
@@ -233,13 +247,39 @@ def _admitted(stop: str):
 
 
 @needs_qwen35
-def test_a_native_episodes_images_are_its_first_message_and_call_images(tmp_path):
+def test_a_native_episodes_images_are_its_first_message_and_call_images(tmp_path, sent):
     result, engine, keys = _play(tmp_path)
     _, rollout = _rollout(result, engine)
     graded = _checker(result.transcript, keys).grade(LEASE, [rollout], received=time.time())
     assert graded.reject is None and graded.images == ((RED, BLUE),)
+    # What the miner sent the engine with its last prompt is, in order, what the validator signs.
+    assert sent.images == [[RED], [RED, BLUE]] and sent.images[-1] == list(graded.images[0])
+    assert sent.items == [1, 2]
     calls = [record["body"] for record in result.transcript["records"] if record["body"]["kind"] == "call"]
     assert calls[0]["images"] == [BLUE] and calls[1]["images"] == []
+
+
+@needs_qwen35
+def test_an_unrendered_last_turns_images_are_not_the_episodes(tmp_path, sent):
+    from transformers import AutoProcessor
+
+    from reliquary.environment.agentic_swe import NativeRenderers
+    from reliquary.shared.vision_inputs import vision_inputs
+
+    # Two turns, each looking: the episode ends on max_turns, the second look's image is signed but never rendered.
+    turns = [parity._turn("Look.", parity._call("look")), parity._turn("Again.", parity._call("look"))]
+    result, engine, keys = _play(tmp_path, turns=turns, max_turns=2)
+    assert result.trace.stop_condition == "max_turns"
+    calls = [r["body"] for r in result.transcript["records"] if r["body"]["kind"] == "call"]
+    assert [c["images"] for c in calls] == [[BLUE], [BLUE]]
+    prompt, rollout = _rollout(result, engine)
+    graded = _checker(result.transcript, keys, max_turns=2).grade(LEASE, [rollout], received=time.time())
+    assert graded.reject is None and graded.images == ((RED, BLUE),)
+    assert sent.images[-1] == list(graded.images[0])
+    # The proof's forward pass: one image per placeholder run, none left over.
+    pad = NativeRenderers(_pin(), QWEN35).image_pad_id
+    inputs = vision_inputs([*prompt, *rollout.tokens], list(graded.images[0]), AutoProcessor.from_pretrained(QWEN35), pad)
+    assert int(inputs["mm_token_type_ids"].sum()) == [*prompt, *rollout.tokens].count(pad)
 
 
 @needs_qwen35

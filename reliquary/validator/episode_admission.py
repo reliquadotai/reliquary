@@ -177,7 +177,8 @@ class EpisodeGroupChecker:
 
             images = signed_images(episode.calls, episode.renderer,
                                    self._source.prompt(int(request.prompt_idx))
-                                   if getattr(episode.renderer, "_images", False) and not self._native else None)
+                                   if getattr(episode.renderer, "_images", False) and not self._native else None,
+                                   turns=len(episode.spans))
             if images:  # the proof's forward pass reads the signed images, never ones a miner sent
                 episode.commit["images"] = images
             elif "images" in episode.commit:

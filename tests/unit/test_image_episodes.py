@@ -154,10 +154,13 @@ def test_a_native_episodes_signed_images_are_its_first_messages_then_its_call_re
         "first_message": [{"type": "image", "data": _uri("red")}, {"type": "text", "text": "Draw it."}],
         "modalities": ["image", "text"]}
     # Each call's images are its signed `images`, never searched for in its output text.
-    calls = [{"output": json.dumps({"a": _uri("green")}), "images": [_uri("blue")]}, {"output": "x", "images": []}]
+    calls = [{"turn": 0, "output": json.dumps({"a": _uri("green")}), "images": [_uri("blue")]},
+             {"turn": 1, "output": "x", "images": [_uri("red")]}]
     vision = turn_renderer_for({"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen35"]}, ("functions",),
                                QWEN35_TOKENIZER, {"env_spec": spec})
-    assert signed_images(calls, vision) == [_uri("red"), _uri("blue")]
+    assert signed_images(calls, vision, turns=3) == [_uri("red"), _uri("blue"), _uri("red")]
+    # The last turn's calls are never rendered (a limit stop): their images are not the episode's.
+    assert signed_images(calls, vision, turns=2) == [_uri("red"), _uri("blue")]
     text = turn_renderer_for({"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen38"]}, ("functions",),
                              QWEN35_TOKENIZER, {"env_spec": spec})
-    assert signed_images(calls, text) == []
+    assert signed_images(calls, text, turns=3) == []

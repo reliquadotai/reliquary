@@ -193,7 +193,8 @@ class LeaseEpisodeChecker:
 
         task = (self.source.prompt(int(lease.prompt_idx)) if getattr(renderer, "_images", False) and not native
                 else None)
-        images = tuple(tuple(signed_images(result.calls, own, task)) for result, own in zip(verified, renderers))
+        images = tuple(tuple(signed_images(result.calls, own, task, turns=len(rollout.spans)))
+                       for result, own, rollout in zip(verified, renderers, rollouts))
         rewards = tuple(0.0 if cut or rollout.episode["stop"] == STOP_FORMAT_ERROR else float(result.final.reward)
                         for rollout, result, cut in zip(rollouts, verified, exhausted))
         return Graded(prompt, rewards, exhausted, spans=tuple(r.spans for r in rollouts),
