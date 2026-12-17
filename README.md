@@ -68,8 +68,10 @@ One loop, three products. Your specialist is a LoRA on Qwen4 or Inkling.
 | **Real-time API** | Call any specialist per token, like any hosted model | Coming soon |
 | **Builders earn** | When others call your specialist, you earn | Coming soon |
 
-**Every run is public**: recipe, environments, live dashboard and weights. Anyone
-can check a result, reuse a recipe or start from your specialist.
+**Why open.** Research compounds when it's shared. Every run on Reliquary is
+public: recipe, environments, live dashboard and weights. Anyone can check a
+result, cite it, or start from your specialist. No waitlist, no gatekeeper:
+anyone can train, anyone can bring a GPU, anyone can use what gets built.
 [Browse open runs →](https://www.reliqua.ai/runs)
 
 ### Quickstart
@@ -145,6 +147,9 @@ arXiv:2611.27375 [cs.LG], submitted November 20, 2026. Preprint.
   team, then on network GPUs with hardware isolation (TEE).
 
 The roadmap is public and updated as we ship: [reliqua.ai/roadmap](https://www.reliqua.ai/roadmap).
+
+We think AI should stay in humanity's hands: open models, and an open way to
+train them. [Read the vision →](https://www.reliqua.ai/vision)
 
 ## Bring a GPU
 
