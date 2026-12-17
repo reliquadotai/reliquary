@@ -140,6 +140,8 @@ a restart, its replayed tokens and an outage from its status's last write. So th
   os.environ["RELIQUARY_ADMIN_SECRET"].encode()).json("POST", "/admin/v1/training/<task>/loop-stop"))'
   ```
 
+  A loop not running when the stop is requested (not started yet, or waiting to restart) is never started: it
+  ends `done` with reason `stopped_before_start`.
   A retired order leaves `GET /training/lora`: its loop gets SIGTERM, then SIGKILL after 60 s.
 - **A loop that gave up** stays `gave_up` while its order is listed, also across supervisor restarts. Read its
   `<task>.log`; the platform ends the order.

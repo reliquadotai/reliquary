@@ -15,7 +15,9 @@ its outage open from that status's last write.
 A live loop's gateway is probed too: the SDK retries a lost pod's requests for up to 2 h, so a loop whose gateway does
 not answer for ``GATEWAY_LOST_S`` gets SIGTERM (SIGKILL 60 s later); its outage opens at the first failed probe, and its
 exit is never counted, whatever the gateway answers by then.
-An order no longer listed gets SIGTERM, then SIGKILL after 60 s."""
+An order no longer listed gets SIGTERM, then SIGKILL after 60 s. An order whose stop is requested
+(``loop_stop_requested_at``) is never started or restarted: it ends ``done`` (``stopped_before_start``); a live loop
+reads the stop itself between steps."""
 from __future__ import annotations
 
 import asyncio
@@ -69,6 +71,7 @@ class _Loop:
     kill_at: float | None = None        # set: stopping (the order is no longer listed)
     lost_since: float | None = None     # the live loop's first failed gateway probe
     lost_kill_at: float | None = None   # set: terminated for a lost gateway, killed at this time
+    stop_requested: bool = False        # the order's stop is requested: never (re)started
     tags: list[str] = field(default_factory=list)
 
 
@@ -136,11 +139,15 @@ class LoraLoopSupervisor:
 
     async def _sync_orders(self, rows: list[Mapping[str, Any]], now: float) -> None:
         listed: dict[str, LoopSpec] = {}
+        stops: set[str] = set()
         for row in rows:
             try:
                 listed[str(row["task_id"])] = LoopSpec.from_admin(row, log_root=self._state_dir)
             except (KeyError, TypeError, ValueError) as exc:
                 logger.error("lora loops: unusable order row %r (%r)", row.get("task_id"), exc)
+                continue
+            if row.get("loop_stop_requested_at") is not None:
+                stops.add(str(row["task_id"]))
         for task_id, loop in self._loops.items():
             if task_id not in listed and loop.kill_at is None:
                 if loop.proc is not None:
@@ -151,9 +158,10 @@ class LoraLoopSupervisor:
         for task_id, spec in listed.items():
             loop = self._loops.get(task_id)
             if loop is None or loop.kill_at is not None and loop.proc is None:
-                self._loops[task_id] = await self._load(spec)
+                loop = self._loops[task_id] = await self._load(spec)
             else:
                 loop.spec = spec
+            loop.stop_requested = task_id in stops
 
     async def _load(self, spec: LoopSpec) -> _Loop:
         """A loop for ``spec``, carrying on from its published status (a restarted supervisor)."""
@@ -192,8 +200,17 @@ class LoraLoopSupervisor:
         if self._unavailable is not None:
             return
         for task_id, loop in sorted(self._loops.items()):
-            if (loop.proc is not None or loop.kill_at is not None or loop.status.state in TERMINAL
-                    or now < loop.restart_at):
+            if loop.proc is not None or loop.kill_at is not None or loop.status.state in TERMINAL:
+                continue
+            if loop.stop_requested:
+                # Stopped before (re)starting: nothing runs, nothing to save; the platform may retire it.
+                logger.info("lora loops: %s is stopped before its loop starts", task_id)
+                loop.status.state, loop.status.reason = "done", "stopped_before_start"
+                if loop.outage_start is not None:            # a restart's outage ends with the stop
+                    loop.status.outages.append((loop.outage_start, now))
+                    loop.outage_start = None
+                continue
+            if now < loop.restart_at:
                 continue
             if not gateway_ok(loop.spec.base_url):
                 loop.status.state = "waiting_gateway"
