@@ -57,9 +57,10 @@ specialist, in public, on GPUs all over the world, and every token is verified.
 
 ## Build a specialist
 
-One loop, three products. Your specialist is a LoRA on an open base model, with
-Qwen4 and Inkling at launch. Batch and Eval run with pilot users today; RL ships
-in the first release, and everything opens to everyone at launch.
+One loop, three products. Your specialist is a LoRA on an open base model:
+Qwen4 at launch, with more and larger models to follow. Batch and Eval run with
+pilot users today; RL ships in the first release, and everything opens to
+everyone at launch.
 
 | | What it does | Status |
 | --- | --- | --- |
