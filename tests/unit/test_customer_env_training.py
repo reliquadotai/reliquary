@@ -1,6 +1,7 @@
 """A training on a customer env: its task carries a contract with the env's settings; controller, leases and
 miners follow it; the miner reads the rows from the task's controller."""
 import hashlib
+import importlib.util
 import json
 
 import pytest
@@ -9,6 +10,9 @@ from reliquary.admin.training import CreateTraining, order_digest, training_entr
 from reliquary.customer_env import env_id
 from reliquary.environment.abi import canonical_sha256
 from reliquary.protocol.profiles import PROFILES, entry_profile, profile_from_contract
+
+# The env-spec check imports reliquary_sandbox: the signed-sandbox CI job installs it, the CPU shards do not.
+needs_sandbox = pytest.mark.skipif(importlib.util.find_spec("reliquary_sandbox") is None, reason="needs reliquary_sandbox")
 
 PROFILE = "qwen35-4b-reliquary-suite-v10-gumbel-dev1"
 
@@ -249,6 +253,7 @@ def _openenv_entry(profile, *, images=False, backend="fsdp2", lines=(BUILDABLE,)
 
 
 @pytest.mark.parametrize("images", [False, True])
+@needs_sandbox
 def test_a_version_with_a_task_that_builds_no_env_spec_keeps_the_legacy_harness(images):
     """Native only when the gateway builds an env spec for every task (the env hub's rule): otherwise the step
     tool under openenv-step@1, and no image refusal (those are native's)."""
@@ -261,6 +266,7 @@ def test_a_version_with_a_task_that_builds_no_env_spec_keeps_the_legacy_harness(
         assert (episode["harness"]["id"], episode["harness"]["version"]) == ("openenv-step", "1")
 
 
+@needs_sandbox
 def test_native_unbuildable_names_the_first_task_without_an_env_spec():
     from reliquary.customer_env.frozen import native_unbuildable
 
@@ -274,6 +280,7 @@ TEUTONIC_PROFILE = "teutonic-9b-reliquary-suite-v10-gumbel-dev1"
 
 
 @pytest.mark.parametrize("profile, family", [(PROFILE, "qwen35"), (QWEN38_PROFILE, "qwen38")])
+@needs_sandbox
 def test_an_openenv_version_trains_with_native_in_its_models_family(profile, family):
     from reliquary_harness.native import NATIVE_V1
 
@@ -288,6 +295,7 @@ def test_an_openenv_version_trains_with_native_in_its_models_family(profile, fam
     assert validate_episode_block(alias, block)["episode"]["harness"] == block["episode"]["harness"]
 
 
+@needs_sandbox
 def test_an_openenv_version_on_a_model_without_a_family_keeps_step():
     entry = _openenv_entry(TEUTONIC_PROFILE)
     from reliquary.customer_env.rl_episodes import version_alias
@@ -298,11 +306,13 @@ def test_an_openenv_version_on_a_model_without_a_family_keeps_step():
 
 
 @pytest.mark.parametrize("profile", [QWEN38_PROFILE, TEUTONIC_PROFILE])
+@needs_sandbox
 def test_an_image_env_rl_order_on_a_text_model_is_refused(profile):
     with pytest.raises(ValueError, match="^image_env_needs_vision_model"):
         _openenv_entry(profile, images=True)
 
 
+@needs_sandbox
 def test_an_image_env_rl_order_on_miles_is_refused_until_it_reads_images(monkeypatch):
     from reliquary.admin.training import RL_ORDER_TRAINER_BACKEND_ENV
 

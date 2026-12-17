@@ -1,6 +1,8 @@
 """Training orders on the admin API (reliquary/admin/training.py): an async RL task priced by the RL auction."""
 from __future__ import annotations
 
+import importlib.util
+
 import pytest
 
 from reliquary.admin import training
@@ -8,6 +10,9 @@ from reliquary.validator import corpus_periods as cp
 from tests.unit.test_admin_eval_jobs import admin  # noqa: F401
 from tests.unit.test_admin_token_ceilings import rates  # noqa: F401
 from tests.unit.test_jobs_cli import registry  # noqa: F401
+
+# The env-spec check imports reliquary_sandbox: the signed-sandbox CI job installs it, the CPU shards do not.
+needs_sandbox = pytest.mark.skipif(importlib.util.find_spec("reliquary_sandbox") is None, reason="needs reliquary_sandbox")
 
 PROFILE = "qwen35-4b-reliquary-suite-v10-gumbel-dev1"
 
@@ -601,6 +606,7 @@ def _openenv_route(monkeypatch, request, body=b"", *, put=True):
     return client, order, version
 
 
+@needs_sandbox
 def test_an_openenv_rl_order_reads_its_tasks_from_the_bucket_through_the_route(monkeypatch, request, rates):  # noqa: F811
     from reliquary_harness.native import NATIVE_V1
 
@@ -614,6 +620,7 @@ def test_an_openenv_rl_order_reads_its_tasks_from_the_bucket_through_the_route(m
     assert episode["harness"]["digest"] == NATIVE_V1.digest_for("qwen35")
 
 
+@needs_sandbox
 def test_an_image_env_rl_order_is_refused_by_the_route_before_it_is_declared(monkeypatch, request, rates):  # noqa: F811
     client, order, _ = _openenv_route(monkeypatch, request, _openenv_tasks("see data:image/png;base64,AAAA"))
     refused = client("POST", "/admin/v1/training", order)
@@ -694,6 +701,7 @@ def test_without_its_tasks_read_an_openenv_entry_is_refused(monkeypatch):
                                 customer_env=agentic("openenv"), customer_identity=lambda: "x==1+g0123456789abcdef")
 
 
+@needs_sandbox
 def test_the_env_spec_check_runs_off_the_event_loop_once(monkeypatch):
     """The tasks' env spec build (every line) runs in the read's worker thread, never on the admin's event loop;
     the entry reuses its answer."""
