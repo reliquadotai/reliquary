@@ -2,21 +2,21 @@
 
 What we are building, in three lines: the product that trains open specialists,
 the research that pushes how far decentralized RL can go, and private training
-for teams that can't train in public. No dates until we are sure to hold them.
+for teams that can't train in public. The first release is close; after that,
+no dates until we are sure to hold them.
 Shipped items move to the bottom.
 
 Last updated: 2026-12-17.
 
 ## Product
 
-| Now | Next | Later |
-| --- | --- | --- |
-| Batch generation and evaluations on pinned open models, with pilot users | Batch, Eval and RL open to everyone | Builders earn when others call their specialist |
-| | Hosted LoRA RL: train a specialist on your tasks and graders | |
-| | Qwen4 and Inkling as base models | |
-| | Specialists usable per token in batch and evaluations | |
-| | Every run public, with a live dashboard | |
-| | A real-time API for every specialist, priced per token | |
+| Now | First release | Next | Later |
+| --- | --- | --- | --- |
+| Batch generation and evaluations on pinned open models, with pilot users | Batch, Eval and RL open to everyone | A real-time API for every specialist, priced per token | |
+| | Hosted LoRA RL: train a specialist on your tasks and graders | Builders earn when others call their specialist | |
+| | Qwen4 and Inkling as base models | | |
+| | Specialists usable per token in batch and evaluations | | |
+| | Every run public, with a live dashboard | | |
 
 ## Research
 
