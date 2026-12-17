@@ -445,3 +445,23 @@ def test_retired_managed_order_still_counts_its_outages(on):
     answer = training.training_spend(entry, {"dead": []}, retired_time=None,
                                      loop=_loop_status(outages=[(30.0, 90.0)], replayed_tokens=7))
     assert answer["dead"] == [[30, 90]] and answer["unbilled_tokens"] == 7
+
+
+def test_view_retired_time_is_the_round_in_epoch_seconds(on, monkeypatch):
+    from dataclasses import replace
+
+    from reliquary.admin import service
+
+    _managed(on, 1)
+    entry = on.registry["entries"]["order-tinker-m0"]
+    assert training.training_view(entry)["retired_time"] is None
+    monkeypatch.setattr(service, "_round_time", lambda r: 1_000.0 + 3.0 * (r - 1))
+    retired = replace(entry, status="retired", retired_at=11)
+    view = training.training_view(retired)
+    assert (view["retired_at"], view["retired_time"]) == (11, 1_030.0)
+
+    def unknown(r):
+        raise RuntimeError("drand chain parameters unknown")
+
+    monkeypatch.setattr(service, "_round_time", unknown)
+    assert training.training_view(retired)["retired_time"] is None
