@@ -29,10 +29,11 @@ def _row(task_id: str) -> dict:
 class FakeAdmin:
     def __init__(self, *task_ids: str) -> None:
         self.task_ids = list(task_ids)
+        self.stops: dict[str, float] = {}           # task -> loop_stop_requested_at
 
     def json(self, method: str, path: str, body=None) -> dict:
         assert (method, path) == ("GET", "/admin/v1/training/lora")
-        return {"orders": [_row(t) for t in self.task_ids]}
+        return {"orders": [{**_row(t), "loop_stop_requested_at": self.stops.get(t)} for t in self.task_ids]}
 
 
 class FakeProc:
@@ -539,3 +540,37 @@ def test_a_lost_loop_that_ignores_sigterm_is_killed(tmp_path):
     assert not proc.killed
     rig.tick(45 + sup.KILL_AFTER_S)
     assert proc.killed
+
+
+def test_a_stop_requested_before_the_start_never_starts_the_loop(tmp_path):
+    """2026-12-15: an order cancelled before its loop started still got one (it ran a step before stopping)."""
+    rig = Rig(tmp_path, "order-tinker-a", "order-tinker-b")
+    rig.admin.stops["order-tinker-a"] = 1.0
+    rig.tick(0)
+    rig.tick(15)
+    assert [p.parent.name for _, p, _, _ in rig.spawn.calls] == ["order-tinker-b"]
+    status = rig.status("order-tinker-a")
+    assert status.state == "done" and status.reason == "stopped_before_start"
+    # A restarted supervisor keeps it stopped.
+    again = Rig(tmp_path, "order-tinker-a")
+    again.bucket, again.state = rig.bucket, rig.state
+    again.sup._get, again.sup._put = rig.bucket.get, rig.bucket.put
+    again.admin.stops["order-tinker-a"] = 1.0
+    again.tick(30)
+    assert again.spawn.calls == [] and again.status("order-tinker-a").state == "done"
+
+
+def test_a_stop_requested_during_a_restart_backoff_is_not_restarted(tmp_path):
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.tick(0)
+    rig.spawn.last.code = 1
+    rig.tick(15)                                     # exited: a restart is due after the backoff
+    assert rig.status(task).state == "starting"
+    rig.admin.stops[task] = 20.0
+    rig.tick(30)
+    rig.tick(600)
+    assert len(rig.spawn.calls) == 1
+    status = rig.status(task)
+    assert status.state == "done" and status.reason == "stopped_before_start"
+    assert status.outages == [(15.0, 30.0)]          # its outage closed at the stop
