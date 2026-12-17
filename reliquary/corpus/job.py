@@ -277,8 +277,11 @@ _SANDBOX_BUDGET_BOUNDS = {"max_calls": 512, "per_call_timeout_s": 600, "cpu_s": 
 # verifiers' bash harness always offers bash; edit is optional. Record 0 signs the
 # tools sorted and unique, so these are the only spellings it can carry. `step` alone is an env server's
 # episode (an OpenEnv customer version, tools version reliquary-tools/2), played by harness openenv-step@1.
-_SANDBOX_TOOL_SETS = (["bash"], ["bash", "edit"], ["step"])
+# `functions` alone is the task's env functions (reliquary-tools/3), on any env, played by a native harness only.
+_SANDBOX_TOOL_SETS = (["bash"], ["bash", "edit"], ["step"], ["functions"])
 STEP_TOOLS = ("step",)
+FUNCTIONS_TOOLS = ("functions",)
+NATIVE_HARNESS = "native"   # a harness rendering the env's functions in the order model's family template
 STEP_HARNESS = "openenv-step"
 STEP_HARNESSES = (STEP_HARNESS, "openenv-step-vl")  # the second shows image observations to a vision model
 # An MCP env server's episode may instead show the env's own tools (`episode.mcp_tools`), each call sent as one step.
@@ -797,7 +800,7 @@ def _parse_sandbox(raw: Any, package: str, cpu_ceiling: int | None = None) -> Sa
                        "the env_package record 0 carries")
     tools = raw["tools"]
     if tools not in _SANDBOX_TOOL_SETS:
-        raise JobError("episode.sandbox.tools must be ['bash'], ['bash', 'edit'] or ['step']")
+        raise JobError("episode.sandbox.tools must be ['bash'], ['bash', 'edit'], ['step'] or ['functions']")
     if tools == ["step"] and package != CUSTOMER_PACKAGE:
         raise JobError("episode.sandbox.tools ['step'] is an env server's: a customer version's only")
     commit = raw["sandbox_commit"]
@@ -911,6 +914,9 @@ def _parse_episode(raw: Any, eval_job: bool = False) -> EpisodeSpec:
             harness_spec is not None and harness_spec.get("id") in STEP_HARNESSES + MCP_HARNESSES):
         raise JobError(f"an episode offering step is played by harness {STEP_HARNESS} or openenv-mcp (or their vision "
                        "variants), and only such an episode")
+    if (sandbox is not None and tuple(sandbox.tools) == FUNCTIONS_TOOLS
+            and (harness_spec is None or harness_spec["id"] != NATIVE_HARNESS)):
+        raise JobError(f"an episode offering functions is played by a {NATIVE_HARNESS} harness (episode.harness_spec)")
     action_schema = _parse_action_schema(raw, harness_spec)
     mcp_tools = _parse_mcp_tools(raw, harness_spec)
     customer = None

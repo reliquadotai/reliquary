@@ -90,7 +90,7 @@ def transcript(validator: Signer, machine: Signer, session: SessionClaims, *, ca
 def capacity_report(machine: Signer, *, at: int, machine_id=MACHINE, address=ADDRESS,
                     free=4, capacity=4, images=(IMAGE,), env_packages=None, caps=None,
                     tools_version="reliquary-tools/1", env_options_sha256=None, resources=None,
-                    env_image_locks=None, images_pending=None) -> dict:
+                    env_image_locks=None, images_pending=None, tools_versions=None) -> dict:
     document = {
         "machine_id": machine_id, "public_base_url": address, "key_id": machine.key_id,
         "at": at, "capacity": capacity, "active": capacity - free, "free": free,
@@ -109,6 +109,8 @@ def capacity_report(machine: Signer, *, at: int, machine_id=MACHINE, address=ADD
         document["env_options_sha256"] = dict(env_options_sha256)
     if resources is not None:
         document["resources"] = dict(resources)
+    if tools_versions is not None:
+        document["tools_versions"] = list(tools_versions)
     if images_pending is not None:
         document["images_pending"] = sorted(images_pending)
     if env_image_locks is not None:

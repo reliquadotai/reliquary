@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from reliquary.customer_env import parse_env_id
@@ -25,8 +26,77 @@ EPISODE_PROMPTS_PATH = "/episode-prompts"
 EVAL_CONTROL_URL_ENV = "RELIQUARY_CUSTOMER_EVAL_CONTROL_URL"
 """The order control a miner reads its eval jobs' version tasks from (``corpus mine-agentic`` sets it)."""
 TOOLS = {"harbor": ("bash", "edit"), "verifiers": ("bash", "edit"), "openenv": ("step",)}
+"""A format's tools for a model without a native family."""
 HARNESS = {"openenv": ("openenv-step", "1")}
-"""The harness a format's episodes are played with (absent: the bash compatibility harness)."""
+"""The harness a format's episodes are played with by a model without a native family (absent: the bash
+compatibility harness, bash-vf-b2e4e81@1)."""
+NATIVE = ("native", "1")
+FUNCTIONS_TOOLS = ("functions",)
+NATIVE_FORMATS = frozenset({"openenv"})
+"""Formats a model with a native family plays under ``native@1``, offered the env's own functions. Harbor and
+verifiers tasks keep bash and edit under the compatibility harness."""
+IMAGE_SAMPLE = 8
+"""The first tasks whose prompts tell an image env (a screenshot in a prompt), as the env hub reads them."""
+NATIVE_SWITCH = "RELIQUARY_NATIVE_HARNESS"
+""""1": the fleet (validators, miners, gateways) runs native@1, so an order may pick it; off by default (the legacy
+harness choice). The env hub's admin reads the same switch."""
+
+
+def native_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Whether ``NATIVE_SWITCH`` is on ("1")."""
+    import os
+
+    return (os.environ if env is None else env).get(NATIVE_SWITCH, "").strip() == "1"
+
+
+def native_family(fmt: str, model: str | None):
+    """The model's native family when a ``fmt`` version plays under ``native@1``, else None (``model``: the order's
+    base model, never a fine-tuned checkpoint's repo; always None with ``NATIVE_SWITCH`` off)."""
+    if fmt not in NATIVE_FORMATS or not model or not native_enabled():
+        return None
+    from reliquary_harness.families import family_for_model
+
+    return family_for_model(model)
+
+
+def native_unbuildable(source) -> str | None:
+    """Why the gateway would build no env spec for one of the version's tasks (``reliquary_sandbox.env_spec_build``,
+    the gateway's own build; the env hub's rule), or None when every task has one. A ``FrozenTaskSource`` answers
+    once (``FrozenTaskSource.native_unbuildable``)."""
+    own = getattr(source, "native_unbuildable", None)
+    if callable(own):
+        return own()
+    return _unbuildable(source)
+
+
+def _unbuildable(source) -> str | None:
+    from reliquary_sandbox import env_spec_build
+
+    build_env_spec_explained = env_spec_build.build_env_spec_explained
+    lines = getattr(source, "task_lines", None)
+    if lines is None:
+        return "its tasks' frozen lines are not readable here"
+    for i, line in enumerate(lines()):
+        built, reason = build_env_spec_explained(line)
+        if built is None:
+            return f"task {i}: {reason}"
+    return None
+
+
+def episode_tools(fmt: str, model: str | None = None) -> tuple[str, ...]:
+    """The tools a ``fmt`` version's episode offers ``model`` (the order's base model)."""
+    return FUNCTIONS_TOOLS if native_family(fmt, model) is not None else TOOLS[fmt]
+
+
+def episode_harness(fmt: str, model: str | None = None, *, images: bool = False) -> tuple[str, str] | None:
+    """``(id, version)`` of the harness a ``fmt`` version plays for ``model``; legacy env servers whose prompts
+    hold screenshots play the vision variant (``openenv-step-vl``)."""
+    if native_family(fmt, model) is not None:
+        return NATIVE
+    harness = HARNESS.get(fmt)
+    if harness is not None and images:
+        return (harness[0] + "-vl", harness[1])
+    return harness
 
 
 def _canonical(value: Any) -> bytes:
@@ -101,6 +171,16 @@ class FrozenTaskSource:
             raise IndexError(f"{self.env_id} has no task {index}")
         return self._tasks[index]
 
+    def native_unbuildable(self) -> str | None:
+        """``native_unbuildable`` of its tasks, built once (the admin builds it off its event loop, at the read)."""
+        if not hasattr(self, "_unbuildable"):
+            self._unbuildable = _unbuildable(self)
+        return self._unbuildable
+
+    def task_lines(self) -> list[dict[str, Any]]:
+        """Its frozen task lines, in order (copies: the gateway builds each one's env spec from its line)."""
+        return json.loads(json.dumps(self._tasks))
+
     def prompt(self, index: int) -> str:
         turns = self._declared(index).get("messages")
         if (not isinstance(turns, list) or len(turns) != 1 or turns[0].get("role") != "user"
@@ -124,18 +204,24 @@ class FrozenTaskSource:
         return customer_manifest_sha256(env_id=self.env_id, identity=self.identity, image=self.image,
                                         tasks_sha256=self.tasks_sha256, rows=len(self))
 
-    @property
-    def tools(self) -> tuple[str, ...]:
-        return TOOLS[self.format]
+    def shows_images(self) -> bool:
+        """Whether its first tasks' prompts hold a screenshot."""
+        return any("data:image/" in self.prompt(i) for i in range(min(len(self), IMAGE_SAMPLE)))
 
     @property
-    def harness(self) -> tuple[str, str] | None:
-        """The harness that plays the version: an env server's tasks whose prompts hold screenshots play under the
-        vision variant (``openenv-step-vl``), which shows them as images."""
-        harness = HARNESS.get(self.format)
-        if harness is not None and any("data:image/" in self.prompt(i) for i in range(min(len(self), 8))):
-            return (harness[0] + "-vl", harness[1])
-        return harness
+    def tools(self) -> tuple[str, ...]:
+        """Its format's tools for a model without a native family (``tools_for``)."""
+        return TOOLS[self.format]
+
+    def tools_for(self, model: str | None) -> tuple[str, ...]:
+        """The tools an episode offers when ``model`` (the order's base model) plays it."""
+        return episode_tools(self.format, model)
+
+    def harness(self, model: str | None = None) -> tuple[str, str] | None:
+        """The harness that plays the version for ``model``: ``native@1`` in its family, else the format's."""
+        if native_family(self.format, model) is not None:
+            return NATIVE
+        return episode_harness(self.format, images=self.format in HARNESS and self.shows_images())
 
 
 def job_tasks_reader(job_id: str, *, base_url: str | None = None, get=None):

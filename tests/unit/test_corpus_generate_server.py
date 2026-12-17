@@ -317,3 +317,140 @@ def test_a_broken_engine_goes_unhealthy_and_refuses_fast():
 def test_a_boolean_max_tokens_is_refused(served):
     _, _, client = served
     assert _post(client, [5, 6], max_tokens=True).status_code == 400
+
+
+# -- images: the renderers client's `features` (vLLM's /inference/v1/generate schema) ---------------------------
+
+# The shape `renderers.client._build_qwen_vl_features` posts for one image (kwargs_data: base64 msgpack items).
+FEATURES = {"mm_hashes": {"image": ["h1"]}, "mm_placeholders": {"image": [{"offset": 2, "length": 3}]},
+            "kwargs_data": {"image": ["a2l0ZW0="]}}
+
+
+class ImageCore(FakeCore):
+    def add(self, request_id, prompt_ids, max_tokens, features=None):
+        super().add(request_id, prompt_ids, max_tokens)
+        self.added[-1] += (features,)
+
+
+def test_a_turns_image_features_reach_the_core():
+    core = ImageCore()
+    engine = GenerateEngine(core, max_total_tokens=40, max_tokens_per_turn=8)
+    engine.start()
+    try:
+        client = TestClient(build_generate_app(engine, model_name="Qwen/Qwen3.8-27B"))
+        body = {"model": "Qwen/Qwen3.8-27B", "token_ids": [5, 6, 9, 9, 9, 7], "sampling_params": {},
+                "features": FEATURES}
+        assert client.post("/inference/v1/generate", headers={"X-Session-ID": "s1"}, json=body).status_code == 200
+        assert core.added[-1][1:] == ([5, 6, 9, 9, 9, 7], 8, FEATURES)
+        assert _post(client, [5, 6]).status_code == 200 and core.added[-1][3] is None
+    finally:
+        engine.stop()
+
+
+@pytest.mark.parametrize("features", [[], "x", 3])
+def test_features_that_are_not_an_object_are_refused(served, features):
+    _, core, client = served
+    body = {"model": "Qwen/Qwen3.8-27B", "token_ids": [5, 6], "sampling_params": {}, "features": features}
+    assert client.post("/inference/v1/generate", headers={"X-Session-ID": "s1"}, json=body).status_code == 400
+    assert core.added == []
+
+
+def _stub_vllm(monkeypatch):
+    """vLLM 0.30's names the scale-out server decodes `features` with, recorded (no vLLM here)."""
+    import sys
+    import types
+
+    from pydantic import BaseModel
+
+    class PlaceholderRangeInfo(BaseModel):
+        offset: int
+        length: int
+
+    class MultiModalFeatures(BaseModel):
+        mm_hashes: dict[str, list[str]]
+        mm_placeholders: dict[str, list[PlaceholderRangeInfo]]
+        kwargs_data: dict[str, list[str | None]] | None = None
+        mm_metadata: dict[str, list[str | None]] | None = None
+
+    def mm_kwargs_from_features(features):
+        return {m: [("item", d) for d in items] for m, items in (features.kwargs_data or {}).items()}
+
+    modules = {
+        "vllm.entrypoints.scale_out.token_in_token_out.protocol":
+            {"MultiModalFeatures": MultiModalFeatures},
+        "vllm.entrypoints.scale_out.token_in_token_out.mm_features":
+            {"mm_kwargs_from_features": mm_kwargs_from_features},
+        "vllm.inputs": {"mm_input": lambda **k: {"type": "multimodal", **k},
+                        "TokensPrompt": lambda **k: {"type": "tokens", **k}},
+        "vllm.multimodal.inputs": {"MultiModalKwargsItems": lambda d: ("items", d),
+                                   "PlaceholderRange": lambda offset, length: (offset, length)},
+    }
+    for name, attrs in modules.items():
+        module = types.ModuleType(name)
+        module.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+class _Recording(_Engine):
+    def add_request(self, request_id, prompt, params):
+        self.added = (request_id, prompt, params)
+
+
+def _image_core(images=True):
+    engine = _Recording([])
+    core = _core(engine, None, {})
+    core._params = lambda **k: k
+    core._sampling, core._images = {}, images
+    return core, engine
+
+
+def test_an_image_turn_goes_to_vllm_as_its_multimodal_engine_input(monkeypatch):
+    _stub_vllm(monkeypatch)
+    core, engine = _image_core()
+    core.add("r", [5, 6, 9, 9, 9, 7], 4, features=FEATURES)
+    assert engine.added == ("r", {"type": "multimodal", "prompt_token_ids": [5, 6, 9, 9, 9, 7],
+                                  "mm_kwargs": ("items", {"image": [("item", "a2l0ZW0=")]}),
+                                  "mm_hashes": {"image": ["h1"]}, "mm_placeholders": {"image": [(2, 3)]}},
+                            {"max_tokens": 4})
+    assert core._prompt_len == {"r": 6}
+    core.add("t", [5, 6], 4)
+    assert engine.added[1] == {"type": "tokens", "prompt_token_ids": [5, 6]}
+
+
+@pytest.mark.parametrize("features", [
+    {**FEATURES, "mm_placeholders": {"image": [{"offset": 4, "length": 3}]}},      # past the prompt
+    {**FEATURES, "kwargs_data": None},                                            # no pixels: a cache handle
+    {**FEATURES, "kwargs_data": {"image": [None]}},
+    {"mm_hashes": {"image": ["h1"]}},                                             # not the schema
+])
+def test_image_features_vllm_cannot_serve_here_are_refused(monkeypatch, features):
+    _stub_vllm(monkeypatch)
+    core, engine = _image_core()
+    with pytest.raises(ValueError):
+        core.add("r", [5, 6, 9, 9, 9, 7], 4, features=features)
+    assert not hasattr(engine, "added") and core._prompt_len == {}
+
+
+def test_a_core_started_without_images_refuses_image_features(monkeypatch):
+    _stub_vllm(monkeypatch)
+    core, engine = _image_core(images=False)
+    with pytest.raises(ValueError, match="images"):
+        core.add("r", [5, 6, 9, 9, 9, 7], 4, features=FEATURES)
+
+
+@pytest.mark.parametrize("images", [False, True])
+def test_a_vision_checkpoint_profiles_images_only_when_asked(monkeypatch, tmp_path, images):
+    import json
+    import sys
+    import types
+
+    seen = {}
+    vllm = types.ModuleType("vllm")
+    vllm.LLM = lambda **k: seen.update(k) or SimpleNamespace(llm_engine=None)
+    vllm.SamplingParams = dict
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    (tmp_path / "config.json").write_text(json.dumps({"vision_config": {}}))
+    sampling = SimpleNamespace(temperature=1.0, top_p=1.0, top_k=0)
+    VllmTurnCore(str(tmp_path), sampling=sampling, proof=None, stop_token_ids=[1], max_total_tokens=64,
+                 images=images)
+    assert ("limit_mm_per_prompt" in seen) is not images

@@ -23,6 +23,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import multiprocessing
 import os
 import stat
@@ -50,6 +51,8 @@ DISPATCH_SOCKET = "dispatch.sock"
 LOCK_FILE = "judge.lock"
 MAX_SOCKET_PATH = 108
 SYNC_SECONDS = 2.0
+# How often each order's close (`eval_control.intake_closed`, one ledger read) is looked at again.
+CLOSE_CHECK_SECONDS = 10.0
 SYNC_TIMEOUT_SECONDS = 5.0
 # Past this the front knows nothing of the judge: its orders are held. A dead
 # judge is seen at once; this is for one that hangs, and must outlast a busy front's loop.
@@ -635,6 +638,9 @@ class OrderJudgeFront:
         self._jobs: dict[str, Any] = {}
         self._latest: dict[str, Any] = {}
         self._wire_docs: dict[str, tuple[Any, str, dict]] = {}
+        # Each order's close as last read (`_refresh_closed`), sent with every sync, and when it was read.
+        self._closed: dict[str, dict | None] = {}
+        self._closed_checked: dict[str, float] = {}
         self._snapshot: Mapping | None = None
         self._snapshot_at = float("-inf")
         self._boot: str | None = None
@@ -681,6 +687,8 @@ class OrderJudgeFront:
     def forget(self, job_id: str) -> None:
         """The order drained and is unwired: the next sync stops it there."""
         self._jobs.pop(job_id, None)
+        self._closed.pop(job_id, None)
+        self._closed_checked.pop(job_id, None)
         self._wire_docs.pop(job_id, None)
         self._state_writes.pop(job_id, None)
         self._ledger_writes.pop(job_id, None)
@@ -731,7 +739,7 @@ class OrderJudgeFront:
         if cached is None or cached[0] is not entry:
             sha, document = _wire_entry(entry)
             cached = self._wire_docs[job_id] = (entry, sha, document)
-        spec: dict[str, Any] = {"sha": cached[1], "cap": float(w.cap)}
+        spec: dict[str, Any] = {"sha": cached[1], "cap": float(w.cap), "closed": self._closed.get(job_id)}
         if known.get(job_id) != cached[1]:
             spec["entry"] = cached[2]
         return spec
@@ -815,8 +823,26 @@ class OrderJudgeFront:
         return (self._unanswered_since is not None and self._unanswered >= self._hung_failures
                 and self._clock() - self._unanswered_since >= self._hung_seconds)
 
+    async def _refresh_closed(self) -> None:
+        """Each order's close, at most every CLOSE_CHECK_SECONDS; unknown (a failed read) is not closed."""
+        now = self._clock()
+        for job_id, w in list(self._jobs.items()):
+            closed = getattr(w, "intake_closed", None)
+            if closed is None or now - self._closed_checked.get(job_id, -math.inf) < CLOSE_CHECK_SECONDS:
+                continue
+            self._closed_checked[job_id] = now
+            try:
+                self._closed[job_id] = await closed()
+            except Exception:
+                logger.exception("order judge: the close of %s could not be read", job_id)
+                self._closed[job_id] = None
+
     async def _sync_forever(self) -> None:
         while True:
+            try:
+                await self._refresh_closed()
+            except Exception:
+                logger.exception("order judge: close refresh failed")
             try:
                 await self.sync_once()
             except Exception:

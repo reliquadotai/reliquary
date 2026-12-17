@@ -326,8 +326,13 @@ def test_an_env_sandbox_module_that_fails_to_import_is_reported(monkeypatch):
     monkeypatch.setattr("reliquary.sandbox.sandbox_commit_refusal", lambda pinned: None)
     monkeypatch.setattr(agentic_swe.importlib.metadata, "version", lambda name: version)
 
-    def import_module(name):
-        raise RuntimeError("verifiers is not the pinned commit")
+    real_import = agentic_swe.importlib.import_module
+
+    def import_module(name, *args, **kwargs):
+        # Only the env's sandbox module fails: the harness loads its own modules through import_module too.
+        if name.split(".", 1)[0] == "reliquary_swe":
+            raise RuntimeError("verifiers is not the pinned commit")
+        return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(agentic_swe.importlib, "import_module", import_module)
     refusal = agentic_swe.sandbox_support_refusal(job.episode)

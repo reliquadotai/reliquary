@@ -47,7 +47,7 @@ dependencies = [
     # The agentic harness miners and validators share (render, parse, loop): one commit
     # of reliquary-sandbox-client's harness/ distribution. `agentic_swe.HARNESS_DIGEST` pins
     # the spec it must install; another digest refuses SWE and signed jobs.
-    "reliquary-harness[qwen] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@ff8d1aff6b46eeef98d6ec8b9c30be927abf8407#subdirectory=harness",
+    "reliquary-harness[qwen] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@745eae37154cbec3d71fa5586e2f078f2c4fb398#subdirectory=harness",
 ]
 
 [project.optional-dependencies]
@@ -83,10 +83,10 @@ stock = [
 # pinned by one commit. The gateway service (reliquary-sandbox-gateway) is private and never a dependency of a
 # miner or validator.
 sandbox = [
-    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@ff8d1aff6b46eeef98d6ec8b9c30be927abf8407",
+    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@745eae37154cbec3d71fa5586e2f078f2c4fb398",
 ]
 sandbox-miner = [
-    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@ff8d1aff6b46eeef98d6ec8b9c30be927abf8407",
+    "reliquary-sandbox[verifiers] @ git+https://github.com/reliquadotai/reliquary-sandbox-client.git@745eae37154cbec3d71fa5586e2f078f2c4fb398",
     "reliquary[miner-envs]",
 ]
 # The env packages agentic orders pin (reliquary/miner/env_packages.py: the same list), from git so
@@ -104,7 +104,7 @@ miner-envs = [
 # The gateway service (distribution reliquary-sandbox-gateway), for the tests that run a local gateway (CI and our
 # hosts only: the repository is private, read with a token). `reliquary.sandbox.SANDBOX_GATEWAY_COMMIT` is the same commit.
 sandbox-test = [
-    "reliquary-sandbox-gateway[service] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@f038d3a860bd6ac488f2afad123272ed5cb562ee",
+    "reliquary-sandbox-gateway[service] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@9fb01fe3141edc27d20d8d6687ad3e076cc29b19",
 ]
 
 [project.scripts]

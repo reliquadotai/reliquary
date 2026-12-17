@@ -185,6 +185,16 @@ def test_an_offer_over_the_ceiling_never_works():
     assert auction.view()["price_alpha_per_mtoken"] is None
 
 
+def test_an_offer_at_the_rounded_ceiling_works_at_the_ceiling():
+    ceiling = 10.457725533505187
+    auction, _, book = _auction(ceiling_alpha=ceiling)
+    auction.post_ask("5A", round(ceiling * 1e6) / 1e6, 4)               # one micro-alpha step over, rounded up
+    terms = _lease(auction, book, "5A")
+    assert isinstance(terms, Terms) and terms.price <= auction.params.ceiling
+    auction.post_ask("5B", (round(ceiling * 1e6) + 1) / 1e6, 4)
+    assert _lease(auction, book, "5B") == ASK_ABOVE_PRICE
+
+
 def test_an_idle_offer_holds_no_budget():
     auction, clock, book = _auction(budget=4)
     auction.post_ask("idle", 0.1, 4)

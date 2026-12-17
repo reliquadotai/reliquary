@@ -27,6 +27,7 @@ from reliquary_harness.spec import (
     VERIFIERS_COMMIT,
     get_spec,
 )
+from reliquary_harness.native import NATIVE_V1
 from reliquary_harness.spec import BASH_VF_B2E4E81 as HARNESS
 from reliquary_harness.variant import variant_count, variant_index
 
@@ -35,48 +36,126 @@ from reliquary.shared.dist_commit import dist_commit as _dist_commit
 
 logger = logging.getLogger(__name__)
 
-HARNESS_DIGEST = "e7a3e4a2585633810e4dd34955043809c6ee0f16edfc723ebe66be0ac572e65d"
+HARNESS_DIGEST = "3e93822a055fc52b34a5dc588eadb10d3acbceb90f57c40317e93b68a9bc224e"
 """The bash harness this build renders, checks and mines with (`HARNESS.digest`): an
 installed reliquary-harness with another digest is not this build's harness."""
 HARNESS_DIGESTS = {
     HARNESS.key: HARNESS_DIGEST,
-    BASH_SURFACE_V1.key: "8f257364f158d6b7b639ba43441e5c46c2e5c26d0f3ad0201a9f78244e0e0c09",
-    MINI_SWE_V2.key: "b4702b2c2705cece3ae1b66e849a27bf1b293baf5d42801c33f706d6a28b51ef",
-    OPENHANDS_XML_V1.key: "05e7f0e2b3b86fbedb940f306f431e0f361b9fe4fd2b45de0565b024813b559a",
-    CLAUDE_CODE_V1.key: "41af08a6e01e941036fe08528250ba94191af1b2c469165ac56e27a2fc758c83",
-    CODEX_V1.key: "feb0775067269c404cfac5bdbcf3ed78de25e4999859cc4a0e37b72147e105cb",
-    TERMINUS_2_V1.key: "e4213a43a6b337e299db3b70f5be2e8e05e89ee31929e6e674b52b7d2674fdac",
-    OPENENV_STEP_V1.key: "cd6916859d8757361f1ee818ffd33765b511ab3659c2f09564ccb279e81d4855",
-    OPENENV_STEP_VL_V1.key: "0d574ed562a4677dc10a08182ffed1ebfa25561253d39a1f2b30070af6750f2b",
-    OPENENV_STEP_V2.key: "72c42d75047a496f6b1a8d24ca0262addc5c58e216729bfa5a551c064d9f1442",
-    OPENENV_STEP_VL_V2.key: "dfad83a7ba1c154eea0885607d330d982be8a1a6e13661e435d0afbbd97e93ce",
-    OPENENV_MCP_V1.key: "c941212535809253dc5b2aeaf408677e049d4de66e1d7a496d3b260c0308b389",
-    OPENENV_MCP_VL_V1.key: "b85ea2df27959fa493c4120c635f3777953330f9cde790e1b7635a5af0ac4a96",
-    OPENENV_MCP_VL_V2.key: "44bfd0b6a61e2abd84e39a7cb6a66b0976e274d78cfbbf00509d3ed3a60a6444",
+    BASH_SURFACE_V1.key: "1a9e3ba965d981b799f7d3347e188470acd62d1c12a394c6befceb7787e586ba",
+    MINI_SWE_V2.key: "9b93e01162701b1ad20d8a5dcf5b43c77b2c36e0ea989b9faff54d5cf8c26676",
+    OPENHANDS_XML_V1.key: "90e871610e75964957e90a71470ca7bc5c64631e3d1b3c2e000b34d2557a944d",
+    CLAUDE_CODE_V1.key: "6175eff4233c089f5085681853991b39a539f15813f896ee9f163b54a73bcdaa",
+    CODEX_V1.key: "1c3e7b6cb741440ded4ff3e9e13471bbeb2a35d4e59ebc95e6eb293726e52d95",
+    TERMINUS_2_V1.key: "aa30f3838ac81e0dbee886df76c42ea6d941935c53d3c3ae3259e71675303aba",
+    OPENENV_STEP_V1.key: "62cb4aff36b2719d82d8dc792ff3fd4133592d0dfb33895629a34019e3eedfef",
+    OPENENV_STEP_VL_V1.key: "386286aa1ebcfafa725a11d4d8e10325b84766cd001f07482bd829505859690e",
+    OPENENV_STEP_V2.key: "d2662b8c92076743ed1389f37344ce63c71ed2fa029561264062961fadfbae04",
+    OPENENV_STEP_VL_V2.key: "5dcc73d83b124e0a95f5c473a09a0b965e771ee4b1ec5b03d9fb4ed0d44c03cf",
+    OPENENV_MCP_V1.key: "df0a4dc26d55c5beb3af138c015a9b5ec3ce4a55dcfcf7ff0b3f8ae59d2158e4",
+    OPENENV_MCP_VL_V1.key: "5c4f142571ad7c2328b31516cf7c06258f02424615c135cc1cc4f8f29147570e",
+    OPENENV_MCP_VL_V2.key: "878f0bcb5d81157586dd98105176d3478637154b4e5953fbe66215a5b524bb85",
 }
-"""Every harness spec this build serves, by `id@version`, at the digest it was built against.
-A job or an RL episode env names one with `{id, version, digest}`; one naming none is
-`bash-vf-b2e4e81@1`."""
+"""Every legacy harness spec this build serves, by `id@version`, at the digest it was built against
+(reliquary-sandbox-client ad84192). A job or an RL episode env names one with `{id, version, digest}`; one naming
+none is `bash-vf-b2e4e81@1`."""
 PREVIOUS_HARNESS_DIGESTS = {
-    HARNESS.key: ("8d06c5b67d66f485ffd9b5f91f0ae9ba50bac44e356ecf496c35699f08077047", "bd525fc46c4e60fbd84f81bd838d30a0b0c7aaebf06ced6009e1ff98e01b44db", "7c1b83934f8aaaf40a0153a2a2d6491d70a47fcb0557e6ed3ec179ebcbc8a671", "d5ac836122c87977e54e3c526be1d147e12984a196acabc69b8ac2be7769347a"),
-    BASH_SURFACE_V1.key: ("462072d9f9c687143fa34efc7360bafc06f973eeac9bfd5b4635bd97d1e6411a", "314c6aa110e14693601428e1453f9a8c2000d81e55797d33019716f5533588fc", "2d85f6f558aee5562ecd8ab87a30ffeb25f3964e1f8efc3074b8b58d5f0d4d6a", "8ac9c9d3706d0c35f964db4ac9d2513f2f552adb4777c15fc5b28eaf1d886d54"),
-    MINI_SWE_V2.key: ("fe4532f2ee3dd84b51ed95bb584dddda81d9642bbf9746b0291963ac8ca06840", "a5781e46a65c0946268e807f60f00cb5f8ad0294bcfc594c1fd00b2f61be5131", "07a3307889c7bdf3515188a639c4d8b0595e404c9f0b33e1fb9d10515c033b6c", "5c42a7a5c8307d40517011673142b00eab05673f050a06b9d62e5b863123f084"),
-    OPENHANDS_XML_V1.key: ("082b9eda680c93c9968e1e4bf937ce971d4bb51552a348bb8de9bfbc3d06b573", "7a1f3e53de177a6052c5e3db3cb95ebcbae82a247a3e9ba52ca0891075e353da", "0cc510fdb4d7e5cb39e98f2eda76fdae17a231dff129df0ff498aa9e0927a955", "2ceb7a5c2ffa60bd0f056564b11305225a3bbabab470bee26f7938ff99165c8c"),
-    CLAUDE_CODE_V1.key: ("03c9cb858f9e237a9e6517c9a3595689ce7a18e689a2ded68d711f6ee984a3ab", "080e2ac61d11e874027f90909ed63026163ffba30373249e4a979a264c4750c1", "dc3d44fef42ef71d59796e4580fe0ad3c6be84b5afc90230e301f299503ca2d2", "133ad6d2ad5bb1a14d1aac00964d567fd81629b2c31272f30d708892a0146cff"),
-    CODEX_V1.key: ("c42e66d3d6f5868190f966f89abc52f462e4eb0fa9f6f85b2bd7a96abed85062", "7cb438670d58f8541e20836f6d1a5e6d6283fc775b4aeacf06519535db755d30", "f7db03395895adc9f0ce989acc351327741e0ccbfe1aea6efd485596c3f587d5", "d61eb71c02916ecbbdc6e182c9a35f9c86db1711081c42129b21522362e7d315"),
-    TERMINUS_2_V1.key: ("b23b532d5af904d941b73a2ef315c44cd0dc9a8d12305d8b13df6f5a392656b3", "8fd495c868dbd36d5cea92e57da963cfb006f2e390ce71fa90489b22af0f53e5", "c431b5888a579fc5dc1de45d1d85178be22d0b40ca7d8d6b1d95f58b913e8a18", "b2d034bfaaaf69ce2501cc2aa93c62b52677ed1eeae5a12755d2849394145632"),
-    OPENENV_STEP_VL_V1.key: ("841dcb2a4b34d57bd3e821f5b22c8b2ec3ba38da620ce07876ac0c72996484e5", "7ea1c3f454aa35b1b75f87dc187404d7347f0ebb97bf4fd7134b3c6e53fa6e76"),
-    OPENENV_STEP_V1.key: ("40868aec511a491ab25a3cc059d75a7a232955cd17372fdf2271623f3c037b7d", "76236db5a4c12a9425ef244c5405efd17686a8bddf3f323cd24e54da03f9a9ea", "51198ec20b9e5243dfad1a1bae174b2accb2a530318991eef152e7e1af2cac27"),
-    OPENENV_STEP_V2.key: ("37650d98dfca5391680b01da59bf08f0c262654bb252d754cf9dc399bc509d73",),
-    OPENENV_STEP_VL_V2.key: ("82dac251071c79cf25ca1a9268ac2200a17e85d1510e8c435e1a99eeaf1352f1",),
-    OPENENV_MCP_V1.key: ("3da5c97ebbf85794fa215855c3b439197dc9ecf39b35f23f7e316e4d080b61e6",),
-    OPENENV_MCP_VL_V1.key: ("8f5673bc6e471c49f4b6779bb045c2a31f817a131ae6bee70e307cdb6ac7e71d",),
+    HARNESS.key: (
+        "e7a3e4a2585633810e4dd34955043809c6ee0f16edfc723ebe66be0ac572e65d",
+        "8d06c5b67d66f485ffd9b5f91f0ae9ba50bac44e356ecf496c35699f08077047",
+        "bd525fc46c4e60fbd84f81bd838d30a0b0c7aaebf06ced6009e1ff98e01b44db",
+        "7c1b83934f8aaaf40a0153a2a2d6491d70a47fcb0557e6ed3ec179ebcbc8a671",
+        "d5ac836122c87977e54e3c526be1d147e12984a196acabc69b8ac2be7769347a",
+    ),
+    BASH_SURFACE_V1.key: (
+        "8f257364f158d6b7b639ba43441e5c46c2e5c26d0f3ad0201a9f78244e0e0c09",
+        "462072d9f9c687143fa34efc7360bafc06f973eeac9bfd5b4635bd97d1e6411a",
+        "314c6aa110e14693601428e1453f9a8c2000d81e55797d33019716f5533588fc",
+        "2d85f6f558aee5562ecd8ab87a30ffeb25f3964e1f8efc3074b8b58d5f0d4d6a",
+        "8ac9c9d3706d0c35f964db4ac9d2513f2f552adb4777c15fc5b28eaf1d886d54",
+    ),
+    MINI_SWE_V2.key: (
+        "b4702b2c2705cece3ae1b66e849a27bf1b293baf5d42801c33f706d6a28b51ef",
+        "fe4532f2ee3dd84b51ed95bb584dddda81d9642bbf9746b0291963ac8ca06840",
+        "a5781e46a65c0946268e807f60f00cb5f8ad0294bcfc594c1fd00b2f61be5131",
+        "07a3307889c7bdf3515188a639c4d8b0595e404c9f0b33e1fb9d10515c033b6c",
+        "5c42a7a5c8307d40517011673142b00eab05673f050a06b9d62e5b863123f084",
+    ),
+    OPENHANDS_XML_V1.key: (
+        "05e7f0e2b3b86fbedb940f306f431e0f361b9fe4fd2b45de0565b024813b559a",
+        "082b9eda680c93c9968e1e4bf937ce971d4bb51552a348bb8de9bfbc3d06b573",
+        "7a1f3e53de177a6052c5e3db3cb95ebcbae82a247a3e9ba52ca0891075e353da",
+        "0cc510fdb4d7e5cb39e98f2eda76fdae17a231dff129df0ff498aa9e0927a955",
+        "2ceb7a5c2ffa60bd0f056564b11305225a3bbabab470bee26f7938ff99165c8c",
+    ),
+    CLAUDE_CODE_V1.key: (
+        "41af08a6e01e941036fe08528250ba94191af1b2c469165ac56e27a2fc758c83",
+        "03c9cb858f9e237a9e6517c9a3595689ce7a18e689a2ded68d711f6ee984a3ab",
+        "080e2ac61d11e874027f90909ed63026163ffba30373249e4a979a264c4750c1",
+        "dc3d44fef42ef71d59796e4580fe0ad3c6be84b5afc90230e301f299503ca2d2",
+        "133ad6d2ad5bb1a14d1aac00964d567fd81629b2c31272f30d708892a0146cff",
+    ),
+    CODEX_V1.key: (
+        "feb0775067269c404cfac5bdbcf3ed78de25e4999859cc4a0e37b72147e105cb",
+        "c42e66d3d6f5868190f966f89abc52f462e4eb0fa9f6f85b2bd7a96abed85062",
+        "7cb438670d58f8541e20836f6d1a5e6d6283fc775b4aeacf06519535db755d30",
+        "f7db03395895adc9f0ce989acc351327741e0ccbfe1aea6efd485596c3f587d5",
+        "d61eb71c02916ecbbdc6e182c9a35f9c86db1711081c42129b21522362e7d315",
+    ),
+    TERMINUS_2_V1.key: (
+        "e4213a43a6b337e299db3b70f5be2e8e05e89ee31929e6e674b52b7d2674fdac",
+        "b23b532d5af904d941b73a2ef315c44cd0dc9a8d12305d8b13df6f5a392656b3",
+        "8fd495c868dbd36d5cea92e57da963cfb006f2e390ce71fa90489b22af0f53e5",
+        "c431b5888a579fc5dc1de45d1d85178be22d0b40ca7d8d6b1d95f58b913e8a18",
+        "b2d034bfaaaf69ce2501cc2aa93c62b52677ed1eeae5a12755d2849394145632",
+    ),
+    OPENENV_STEP_V1.key: (
+        "cd6916859d8757361f1ee818ffd33765b511ab3659c2f09564ccb279e81d4855",
+        "40868aec511a491ab25a3cc059d75a7a232955cd17372fdf2271623f3c037b7d",
+        "76236db5a4c12a9425ef244c5405efd17686a8bddf3f323cd24e54da03f9a9ea",
+        "51198ec20b9e5243dfad1a1bae174b2accb2a530318991eef152e7e1af2cac27",
+    ),
+    OPENENV_STEP_VL_V1.key: (
+        "0d574ed562a4677dc10a08182ffed1ebfa25561253d39a1f2b30070af6750f2b",
+        "841dcb2a4b34d57bd3e821f5b22c8b2ec3ba38da620ce07876ac0c72996484e5",
+        "7ea1c3f454aa35b1b75f87dc187404d7347f0ebb97bf4fd7134b3c6e53fa6e76",
+    ),
+    OPENENV_STEP_V2.key: (
+        "72c42d75047a496f6b1a8d24ca0262addc5c58e216729bfa5a551c064d9f1442",
+        "37650d98dfca5391680b01da59bf08f0c262654bb252d754cf9dc399bc509d73",
+    ),
+    OPENENV_STEP_VL_V2.key: (
+        "dfad83a7ba1c154eea0885607d330d982be8a1a6e13661e435d0afbbd97e93ce",
+        "82dac251071c79cf25ca1a9268ac2200a17e85d1510e8c435e1a99eeaf1352f1",
+    ),
+    OPENENV_MCP_V1.key: (
+        "c941212535809253dc5b2aeaf408677e049d4de66e1d7a496d3b260c0308b389",
+        "3da5c97ebbf85794fa215855c3b439197dc9ecf39b35f23f7e316e4d080b61e6",
+    ),
+    OPENENV_MCP_VL_V1.key: (
+        "b85ea2df27959fa493c4120c635f3777953330f9cde790e1b7635a5af0ac4a96",
+        "8f5673bc6e471c49f4b6779bb045c2a31f817a131ae6bee70e307cdb6ac7e71d",
+    ),
+    OPENENV_MCP_VL_V2.key: (
+        "44bfd0b6a61e2abd84e39a7cb6a66b0976e274d78cfbbf00509d3ed3a60a6444",
+    ),
 }
-"""The same specs at the earlier releases this build still serves: reliquary-sandbox-client 6b0c7d2 (before
-openenv-mcp-vl@2), 1fa9e9a (before
-openenv-step@2 and openenv-mcp@1), 4ed09e9 (before openenv-step-vl@1) and 370802b (before openenv-step@1). Adding a spec changes
-`spec.py`, which every digest covers, without changing what these specs render or parse: a contract pinning an earlier digest (jobs created before the
-release) is still served, with the same tokens."""
+"""The same specs at the earlier releases this build still serves, newest first: reliquary-sandbox-client ff8d1af
+(before ad84192 scoped each digest to the modules its spec loads, which moved every digest once), 6b0c7d2 (before
+openenv-mcp-vl@2), 1fa9e9a (before openenv-step@2 and openenv-mcp@1), 4ed09e9 (before openenv-step-vl@1) and
+370802b (before openenv-step@1). A release that moves a digest without changing what a spec renders or parses keeps
+the earlier digest served: a contract pinning it (jobs created before the release) is still served, with the same
+tokens."""
+NATIVE_DIGESTS = {
+    "qwen38": "f4931446753766c52d8f71f038e7f9027bb740143902fc531bea85f4fc233925",
+    "qwen35": "c4d910396b842e87b16d2972525777ad8321de7f4cccdfc347f4625c0fe2bdb1",
+}
+"""`native@1` by model family (`NATIVE_V1.digest_for(family)`): a contract pins its order model's family's.
+The digest covers the harness modules and the family entry, not `reliquary_sandbox.observation.render_content`,
+which shapes a reliquary-tools/3 tool message: that is pinned by `reliquary-tools/3` and the client commit
+(`reliquary.sandbox.SANDBOX_COMMIT`)."""
+TRANSLATED_TOOL_SETS = (("bash",), ("bash", "edit"))
+"""The tools an episode offers for a translated code scaffold (codex, claude-code, openhands, terminus, mini) to play
+on: it calls bash (and edit) through its own tools."""
 
 SUPPORTED_RENDERER = HARNESS.renderer
 RENDERERS_VERSION = SUPPORTED_RENDERER.rsplit("@", 1)[1]
@@ -119,6 +198,23 @@ def harness_refusal() -> str | None:
         if installed != pinned:
             return (f"reliquary-harness {key} is installed with digest {installed}, "
                     f"this build needs {pinned}")
+    for family, pinned in NATIVE_DIGESTS.items():
+        try:
+            installed = NATIVE_V1.digest_for(family)
+        except ValueError as exc:
+            return f"reliquary-harness {NATIVE_V1.key} has no {family} digest ({exc})"
+        if installed != pinned:
+            return (f"reliquary-harness {NATIVE_V1.key} is installed with {family} digest {installed}, "
+                    f"this build needs {pinned}")
+    return None
+
+
+def _served_digests(key: str) -> tuple[str, ...] | None:
+    """The digests this build serves harness `key` at (None: not a harness it serves)."""
+    if key == NATIVE_V1.key:
+        return tuple(NATIVE_DIGESTS.values())
+    if key in HARNESS_DIGESTS:
+        return (HARNESS_DIGESTS[key], *PREVIOUS_HARNESS_DIGESTS.get(key, ()))
     return None
 
 
@@ -133,10 +229,12 @@ def harness_pin_refusal(pin, *, variants: bool) -> str | None:
     if refusal or pin is None:
         return refusal
     key = f"{pin['id']}@{pin['version']}"
-    if key not in HARNESS_DIGESTS:
-        return f"harness {key} is not one this build serves ({sorted(HARNESS_DIGESTS)})"
-    if pin["digest"] != HARNESS_DIGESTS[key] and pin["digest"] not in PREVIOUS_HARNESS_DIGESTS.get(key, ()):
-        return f"the contract pins harness {key} at {pin['digest']}, this build serves {HARNESS_DIGESTS[key]}"
+    served = _served_digests(key)
+    if served is None:
+        return f"harness {key} is not one this build serves ({sorted([*HARNESS_DIGESTS, NATIVE_V1.key])})"
+    if pin["digest"] not in served:
+        shown = ", ".join(served if key == NATIVE_V1.key else served[:1])
+        return f"the contract pins harness {key} at {pin['digest']}, this build serves {shown}"
     if not variants and variant_count(get_spec(pin["id"], pin["version"])) != 1:
         return f"harness {key} draws surface variants per episode: an RL lease's, not a corpus job's"
     return None
@@ -156,12 +254,15 @@ def job_harness(job):
 
 def job_turn_renderer(job, checkpoint_dir: str) -> QwenTurnRenderer:
     """The turn renderer of a signed job: its tools, in its harness. The miner, the intake
-    and the export all build this one."""
+    and the export all build this one. A native job's is `NativeRenderers`: each episode renders its record 0."""
+    pin = getattr(job.episode, "harness_spec", None)
+    if is_native_pin(pin):
+        return NativeRenderers(pin, checkpoint_dir)
     return load_turn_renderer(checkpoint_dir, tools=job.episode.sandbox.tools, spec=job_harness(job),
-                              tool_parameters=_tool_parameters(job.episode))
+                              tool_parameters=episode_tool_parameters(job.episode))
 
 
-def _tool_parameters(episode):
+def episode_tool_parameters(episode):
     """What a job's harness shows beside its tools: openenv-step@2's action schema, openenv-mcp@1's env tools."""
     tools = getattr(episode, "mcp_tools", None)
     return list(tools) if tools is not None else getattr(episode, "action_schema", None)
@@ -173,14 +274,17 @@ def policy_harness_pin(policy):
     return pin() if callable(pin) else None
 
 
-def lease_variant(spec, lease) -> int:
+def lease_variant(spec, lease, digest: str | None = None) -> int:
     """The surface variant every episode of an RL lease plays: drawn from the lease's draw
     nonce (the validator's secret-derived, the miner cannot choose it), the lease and its
     prompt, so the 16 rollouts of a group share it and both sides compute it alone. A spec
-    without axes has variant 0 only."""
+    without axes has variant 0 only. `digest`: the one the job pins (default: the installed
+    spec's), hashed in place of the installed one, so a miner still at an earlier client draws
+    as the validator does."""
     if variant_count(spec) == 1:
         return 0
-    return variant_index(spec, seed=str(lease.nonce), engagement=f"rl-lease:{lease.lease_id}",
+    drawn = spec if digest is None else SimpleNamespace(variants=spec.variants, digest=digest)
+    return variant_index(drawn, seed=str(lease.nonce), engagement=f"rl-lease:{lease.lease_id}",
                          task_index=int(lease.prompt_idx))
 
 
@@ -191,10 +295,33 @@ def policy_harness_choices(policy) -> tuple:
     return tuple(choices()) if callable(choices) else ((policy_harness_pin(policy), 1),)
 
 
+def policy_reads_images(policy) -> bool:
+    """Whether any harness `policy` may draw shows the model images (a vision native family, or a VL harness):
+    its miner's engine must then take image turns."""
+    for pin, _ in policy_harness_choices(policy):
+        spec = harness_of(pin)
+        if _native_family(pin).vision if spec.native else spec.observation.get("images"):
+            return True
+    return False
+
+
 def policy_default_harness(policy):
     """The spec of a policy's first harness: its only one, or its mix's first (the renderer a check builds
     before any lease; every harness of one tokenizer stops on the same ids)."""
     return harness_of(policy_harness_choices(policy)[0][0])
+
+
+def _draw_digest(pin) -> str:
+    """The digest a lease's draws hash for `pin`: today's when it pins today's (native@1 has one per family); for
+    an earlier digest, the last release's (`PREVIOUS_HARNESS_DIGESTS[key][0]`, newest first), which its miners
+    have installed while they lag behind the validators."""
+    earlier = PREVIOUS_HARNESS_DIGESTS.get(harness_of(pin).key, ())
+    return earlier[0] if pin["digest"] in earlier else pin["digest"]
+
+
+def _mix_digest(pin) -> str:
+    """A mix entry's digest in the draw (`_draw_digest`)."""
+    return _draw_digest(pin)
 
 
 def harness_mix_index(choices, lease) -> int:
@@ -206,7 +333,7 @@ def harness_mix_index(choices, lease) -> int:
 
     if len(choices) == 1:
         return 0
-    mix = json.dumps([[harness_of(pin).key, harness_of(pin).digest, int(weight)] for pin, weight in choices],
+    mix = json.dumps([[harness_of(pin).key, _mix_digest(pin), int(weight)] for pin, weight in choices],
                      separators=(",", ":")).encode()
     digest = hashlib.sha256()
     for part in (str(lease.nonce).encode(), f"rl-lease:{lease.lease_id}".encode(),
@@ -224,19 +351,28 @@ def lease_surface(policy, lease):
     """(spec, variant) every episode of an RL lease plays: the mix's harness drawn for the lease (its only
     one without a mix), then that harness's surface variant (`lease_variant`)."""
     choices = policy_harness_choices(policy)
-    spec = harness_of(choices[harness_mix_index(choices, lease)][0])
-    return spec, lease_variant(spec, lease)
+    pin = choices[harness_mix_index(choices, lease)][0]
+    spec = harness_of(pin)
+    return spec, lease_variant(spec, lease, None if pin is None else _draw_digest(pin))
 
 
-def harness_value_refusal(value) -> str | None:
+def harness_value_refusal(value, tools=None) -> str | None:
     """Why this build cannot serve an RL episode block's `harness`: one pin (None: the compatibility
-    harness), or a weighted mix whose every harness it must serve; or None."""
-    if not isinstance(value, list):
-        return harness_pin_refusal(value, variants=True)
-    for entry in value:
-        refusal = harness_pin_refusal({k: v for k, v in entry.items() if k != "weight"}, variants=True)
+    harness), or a weighted mix whose every harness it must serve; or None. `tools`: the block's; a translated
+    code scaffold plays only on bash (+ edit)."""
+    pins = [{k: v for k, v in entry.items() if k != "weight"} for entry in value] \
+        if isinstance(value, list) else [value]
+    for pin in pins:
+        refusal = harness_pin_refusal(pin, variants=True) or (None if tools is None else _scaffold_refusal(pin, tools))
         if refusal:
             return refusal
+    return None
+
+
+def _scaffold_refusal(pin, tools) -> str | None:
+    spec = harness_of(pin)
+    if spec.translated and tuple(sorted(set(tools))) not in TRANSLATED_TOOL_SETS:
+        return f"{spec.key} plays bash (+ edit), not an episode offering {sorted(set(tools))}"
     return None
 
 
@@ -274,8 +410,10 @@ def episode_support_refusal(episode, *, need_verifiers: bool, served_prompts: bo
     if getattr(episode, "sandbox", None) is None and harness_of(pin) is not HARNESS:
         # The legacy Docker replay runs verifiers' own bash harness (step 7 retires it).
         return f"a replay (non signed_sandbox) job plays {HARNESS.key} only, not {harness_of(pin).key}"
-    if episode.renderer != SUPPORTED_RENDERER:
-        return f"episode.renderer {episode.renderer!r} is not {SUPPORTED_RENDERER!r}"
+    # A native pin renders with its digest's model family's renderer; any other with the bash harness's.
+    renderer = _native_family(pin).renderer if is_native_pin(pin) else SUPPORTED_RENDERER
+    if episode.renderer != renderer:
+        return f"episode.renderer {episode.renderer!r} is not {renderer!r}"
     if episode.verifiers != SUPPORTED_VERIFIERS:
         return f"episode.verifiers {episode.verifiers} is not the supported {SUPPORTED_VERIFIERS}"
     if _renderers_version() != RENDERERS_VERSION:
@@ -714,3 +852,119 @@ def load_turn_renderer(checkpoint_dir: str, tools=("bash", "edit"), *, spec=None
     spec = spec or HARNESS
     return QwenTurnRenderer(_harness_qwen.build_renderer(checkpoint_dir, spec), tools=tools, spec=spec,
                             variant=variant, tool_parameters=tool_parameters)
+
+
+def is_native_pin(pin) -> bool:
+    return pin is not None and harness_of(pin).native
+
+
+def _native_family(pin):
+    """The model family a native pin's digest names (never the checkpoint's); ValueError for a pin this build
+    does not serve."""
+    return _pinned_family(pin["id"], pin["version"], pin["digest"])
+
+
+@functools.lru_cache(maxsize=64)
+def _pinned_family(harness_id: str, version: str, digest: str):
+    # Cached: the check hashes the installed harness modules (~20 ms), and an install does not change.
+    from reliquary_harness.families import get_family
+    from reliquary_harness.spec import pinned_family
+
+    refusal = harness_pin_refusal({"id": harness_id, "version": version, "digest": digest}, variants=True)
+    if refusal:
+        raise ValueError(refusal)
+    return get_family(pinned_family(harness_id, version, digest))
+
+
+@functools.lru_cache(maxsize=8)
+def _native_base(checkpoint_dir: str, family: str):
+    """The family's `renderers` renderer for a checkpoint, and the lock every episode renderer over it shares
+    (HF tokenizers are not thread-safe): loaded once, not per episode."""
+    from reliquary_harness.families import get_family
+
+    return (_harness_qwen.build_renderer(checkpoint_dir, NATIVE_V1, family=get_family(family)),
+            threading.RLock())
+
+
+def _env_spec_of(record0):
+    env_spec = record0.get("env_spec") if isinstance(record0, dict) else getattr(record0, "env_spec", None)
+    if env_spec is None:
+        raise ValueError("a native episode's record 0 carries no env spec (not a reliquary-tools/3 session)")
+    return env_spec
+
+
+def turn_renderer_for(pin, tools, checkpoint_dir: str, record0_body, *, tool_parameters=None, variant: int = 0):
+    """The turn renderer of one episode played under harness `pin` (None: the compatibility harness). A native
+    pin renders record 0's signed env spec (`record0_body`: its body, a mapping or `OpenBody`, or anything with
+    its `env_spec`) in the pinned digest's model family: a `NativeTurnRenderer`. Any other pin is
+    `load_turn_renderer(...)` exactly as before (record 0 unused). ValueError: a native pin this build does not
+    serve, no record 0, or an invalid env spec."""
+    if not is_native_pin(pin):
+        return load_turn_renderer(checkpoint_dir, tools=tools, spec=harness_of(pin), variant=variant,
+                                  tool_parameters=tool_parameters)
+    from reliquary_harness.native import NativeTurnRenderer
+    from reliquary_sandbox.env_spec import check_env_spec
+
+    if record0_body is None:
+        raise ValueError("a native episode is rendered from its record 0")
+    if int(variant) != 0:
+        raise ValueError(f"{NATIVE_V1.key} has no surface variant {variant}")
+    family = _native_family(pin)
+    env_spec = check_env_spec(_env_spec_of(record0_body))
+    base, lock = _native_base(str(checkpoint_dir), family.name)
+    renderer = NativeTurnRenderer(base, env_spec, family=family, refuse=_refused_span)
+    renderer._lock = lock
+    return renderer
+
+
+class NativeRenderers:
+    """What a job or policy under a native pin hands out where a legacy pin hands out its one turn renderer:
+    each episode's renderer is built from its own signed record 0 (`for_record0`, `episode_renderer`). Before
+    any record 0, only what the model family fixes is known: the stop ids, the turn terminator, whether
+    images are read. Anything else (a prompt, a parse) needs the episode's renderer."""
+
+    native = True
+
+    def __init__(self, pin, checkpoint_dir: str) -> None:
+        self.pin, self.checkpoint_dir = dict(pin), str(checkpoint_dir)
+        self.spec = NATIVE_V1
+        self.family = _native_family(self.pin)
+        base, _ = _native_base(self.checkpoint_dir, self.family.name)
+        stops = [int(t) for t in base.get_stop_token_ids()]
+        self.terminator_id, self.stop_ids = stops[0], frozenset(stops)
+        self._images = self.family.vision
+        self.image_pad_id = int(base._token_id("<|image_pad|>")) if self.family.vision else None
+
+    def for_record0(self, record0):
+        return turn_renderer_for(self.pin, FUNCTIONS_TOOLS, self.checkpoint_dir, record0)
+
+
+FUNCTIONS_TOOLS = ("functions",)
+
+
+def episode_renderer(renderer, record0):
+    """The renderer of one episode: a native job's or policy's (`NativeRenderers`) built from the episode's
+    record 0, any other unchanged."""
+    return renderer.for_record0(record0) if isinstance(renderer, NativeRenderers) else renderer
+
+
+def is_native_renderer(renderer) -> bool:
+    from reliquary_harness.native import NativeTurnRenderer
+
+    return isinstance(renderer, (NativeTurnRenderer, NativeRenderers))
+
+
+def episode_prompt_ids(renderer, prompt) -> list[int]:
+    """The validator's own render of an episode's first prompt: the task prompt's, or a native episode's
+    record 0 first message (its renderer takes no prompt)."""
+    return list(renderer.initial_ids(None if is_native_renderer(renderer) else prompt))
+
+
+def policy_pin(policy, spec=None):
+    """The pin of `policy` that plays harness `spec` (None: its default, the first of its choices); for a mix
+    with one harness under two pins, the first (every side reads it the same way). None: the compatibility
+    harness, or a spec the policy does not name."""
+    choices = policy_harness_choices(policy)
+    if spec is None:
+        return choices[0][0]
+    return next((pin for pin, _ in choices if harness_of(pin).key == getattr(spec, "key", None)), None)
