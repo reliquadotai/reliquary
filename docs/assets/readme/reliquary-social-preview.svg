@@ -7,10 +7,10 @@
   aria-labelledby="reliquary-social-title reliquary-social-description"
   focusable="false"
 >
-  <title id="reliquary-social-title">Reliquary — the learning frontier, as a market</title>
+  <title id="reliquary-social-title">Reliquary: train specialists in the open. Beat the frontier.</title>
   <desc id="reliquary-social-description">
-    A social preview for Reliquary, decentralized GRPO training on Bittensor Subnet 81,
-    showing the path from mining and verification to training and publication.
+    A social preview for Reliquary, the open engine for specialist models:
+    Batch, Eval and RL on the world's GPUs, every run public, built on Bittensor subnet 81.
   </desc>
 
   <defs>
@@ -61,14 +61,14 @@
     font-size="18"
     font-weight="700"
     letter-spacing="4"
-  >BITTENSOR · SUBNET 81 · GRPO</text>
+  >BUILT ON BITTENSOR · SUBNET 81</text>
   <text
     x="62"
     y="280"
     fill="#f5f1ea"
     font-family="Georgia, 'Times New Roman', serif"
     font-size="70"
-  >The learning frontier,</text>
+  >Train specialists</text>
   <text
     x="62"
     y="354"
@@ -76,14 +76,14 @@
     font-family="Georgia, 'Times New Roman', serif"
     font-size="76"
     font-style="italic"
-  >as a market.</text>
+  >in the open.</text>
   <text
     x="62"
     y="420"
     fill="#bfbab1"
     font-family="Arial, Helvetica, sans-serif"
     font-size="25"
-  >Find the signal. Prove it. Train.</text>
+  >Beat the frontier.</text>
 
   <line x1="62" y1="490" x2="706" y2="490" stroke="#2b2b2f" />
   <text
@@ -94,7 +94,7 @@
     font-size="17"
     font-weight="700"
     letter-spacing="2.5"
-  >MINE · GRADE · RANK · PROVE</text>
+  >BATCH · EVAL · RL</text>
   <text
     x="62"
     y="565"
@@ -103,7 +103,7 @@
     font-size="17"
     font-weight="700"
     letter-spacing="2.5"
-  >ACCUMULATE · GRPO · PUBLISH</text>
+  >EVERY RUN PUBLIC</text>
 
   <g transform="translate(834 124) scale(2.15)">
     <line
@@ -147,5 +147,5 @@
     font-size="16"
     font-weight="700"
     letter-spacing="3"
-  >VERIFIABLE · REPLAYABLE</text>
+  >OPEN · PERMISSIONLESS</text>
 </svg>
