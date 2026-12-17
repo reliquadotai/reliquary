@@ -634,12 +634,25 @@ def training_spend(entry, summary: Mapping[str, Any], *, retired_time: float | N
     return answer
 
 
+def _retired_time(entry) -> float | None:
+    """When the task was retired, in epoch seconds (``retired_at`` is a drand round); None if unknown."""
+    if entry.retired_at is None:
+        return None
+    from reliquary.admin.service import _round_time
+
+    try:
+        return _round_time(int(entry.retired_at))
+    except Exception:  # noqa: BLE001 - drand parameters unreachable: the round alone is still shown
+        return None
+
+
 def training_view(entry, loop=None, tokens_used: int | None = None) -> dict:
     """What the platform reads of a training task. A managed order adds its ``loop`` block (``loop``: its
     ``LoopStatus``, None before the supervisor wrote one; ``tokens_used``: ``tokens_accrued``)."""
     params = entry.params
     view = {"task_id": entry.task_id, "status": entry.status, "profile_id": entry.profile_id,
             "cap": float(params.get("cap", 0.0)), "retired_at": entry.retired_at,
+            "retired_time": _retired_time(entry),
             "environments": {k: v for k, v in (entry.env_split or {}).items() if v > 0},
             "batch_groups": params.get("rl_batch_groups"), "lag_target": params.get("rl_auction_lag_target"),
             "order": params.get(TRAINING_PARAM), "runtime": {"state": "unknown", "managed": False}}
