@@ -470,6 +470,42 @@ def test_only_a_retired_period_task_cap_is_released():
         release_cap({}, "math-x")
 
 
+def _period_rl(task_id, *, status="retired", cap=0.3, training=True, **params):
+    from reliquary.shared.task_registry import SETTLEMENT_PERIOD_EMA
+
+    entry = _rl_entry(task_id, cap)
+    extra = {"settlement": SETTLEMENT_PERIOD_EMA, **({"training_order": {"training_id": "t"}} if training else {})}
+    return dataclasses.replace(entry, status=status, retired_at=1 if status == "retired" else None,
+                               params={**entry.params, **extra, **params})
+
+
+def test_a_retired_training_order_cap_is_released_with_its_tail_kept():
+    from reliquary.shared.task_registry import RL_START_POOL_PARAM, release_cap, validate_registry
+
+    entries = {"default": _rl_entry("default", 0.5),
+               "order-train-a": _period_rl("order-train-a", cap=0.3, floor=0.1, **{RL_START_POOL_PARAM: 0.2})}
+    released = release_cap(entries, "order-train-a")
+    params = released["order-train-a"].params
+    assert params["cap"] == 0.0 and params["floor"] == 0.0 and params["tail_cap"] == 0.3
+    assert RL_START_POOL_PARAM not in params
+    validate_registry(released)
+    assert released["default"] == entries["default"]
+    # Already released: left as it is, its tail kept.
+    assert release_cap(released, "order-train-a") == released
+
+
+def test_a_task_still_paying_or_not_paid_by_period_keeps_its_cap():
+    from reliquary.shared.task_registry import RegistryError, release_cap
+
+    for entry in (_period_rl("order-train-a", status="active"),       # still working
+                  _period_rl("order-train-a", training=False),         # not a training order
+                  dataclasses.replace(_period_rl("order-train-a"),
+                                      params={k: v for k, v in _period_rl("order-train-a").params.items()
+                                              if k != "settlement"})):
+        with pytest.raises(RegistryError):
+            release_cap({"order-train-a": entry}, "order-train-a")
+
+
 def test_reusing_a_job_id_cannot_silently_change_the_emission_cap(admin):
     assert admin("POST", "/admin/v1/jobs", _job(cap=0.0)).status_code == 201
     response = admin("POST", "/admin/v1/jobs", _job(cap=0.01))

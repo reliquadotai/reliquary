@@ -78,6 +78,8 @@ KEEP = object()
 # starting prices pay a period at the target mix; the cap stays the most a
 # period pays. Absent: the cap.
 RL_START_POOL_PARAM = "rl_start_pool"
+# A training order's block (``admin.training``).
+TRAINING_ORDER_PARAM = "training_order"
 # How a task's miners are paid, chosen when the task is added and never changed
 # after (``require_payout_rail_unchanged``, which the registry store applies to
 # every write): ``native`` (also when absent) by the weights; ``collector``:
@@ -775,22 +777,26 @@ def retire_task(
 
 
 def release_cap(entries: Mapping[str, TaskEntry], task_id: str) -> dict[str, TaskEntry]:
-    """A retired period task whose job has drained, its cap set to 0: nothing is left for it to work, and the
-    tail it earned is still paid up to the highest cap it had (``TAIL_CAP_PARAM``, as when an active task's cap
-    is lowered). Its budget no longer counts toward the pool, so new tasks can be declared. The caller checks
-    the job has drained (every period settled); a cap already 0 is left as it is."""
+    """A retired period task with nothing left to settle, its cap set to 0: nothing is left for it to work, and
+    the tail it earned is still paid up to the highest cap it had (``TAIL_CAP_PARAM``, as when an active task's
+    cap is lowered). Its budget no longer counts toward the pool, so new tasks can be declared. A corpus task or
+    an async RL training order (``training_order``: paid by period archives only, no window archives); the
+    caller checks every period is settled (a drained job, a training order's final bill). A cap already 0 is
+    left as it is."""
     if task_id not in entries:
         raise RegistryError(f"task {task_id!r} is not in the registry")
     entry = entries[task_id]
     if entry.status != "retired":
         raise RegistryError(f"task {task_id!r} is {entry.status}; only a retired task's cap is released")
-    if entry.mechanism != MECHANISM_CORPUS_GENERATION or entry.params.get("settlement") != SETTLEMENT_PERIOD_EMA:
+    if (entry.params.get("settlement") != SETTLEMENT_PERIOD_EMA
+            or not (entry.mechanism == MECHANISM_CORPUS_GENERATION or TRAINING_ORDER_PARAM in entry.params)):
         raise RegistryError(f"task {task_id!r} is not paid by period; its cap is reserved while its EMA decays")
     old_cap = _number(entry.params.get("cap"), "cap")
     if old_cap == 0.0:
         return dict(entries)
     params = {**entry.params, "cap": 0.0, "floor": 0.0,
               TAIL_CAP_PARAM: max(old_cap, _number(entry.params.get(TAIL_CAP_PARAM, 0.0), TAIL_CAP_PARAM))}
+    params.pop(RL_START_POOL_PARAM, None)              # at most the cap: at 0 nothing starts
     return {**entries, task_id: replace(entry, params=params)}
 
 

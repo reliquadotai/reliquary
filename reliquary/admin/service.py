@@ -744,14 +744,38 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         for entry in entries.values():
             # A retired task at cap 0 adds nothing to the totals, drained or not:
             # listing its job (minutes for a large one) cannot change the decision.
-            if (entry.status == "retired" and entry.mechanism == MECHANISM_CORPUS_GENERATION
-                    and entry.job_id and entry.task_id not in drained_tasks
-                    and float(entry.params.get("cap") or 0.0) > 0.0):
+            if (entry.status != "retired" or entry.task_id in drained_tasks
+                    or float(entry.params.get("cap") or 0.0) <= 0.0):
+                continue
+            if "training_order" in entry.params:
+                # Paid by its period archives only: free once its bill is final (every period settled).
+                if await training_bill_final(entry):
+                    drained_tasks.add(entry.task_id)
+                    await release_drained(entry)
+                continue
+            if entry.mechanism == MECHANISM_CORPUS_GENERATION and entry.job_id:
                 if (await stored_job_counts(records, entry.job_id))["drained"]:
                     # Drained is for good: never listed again.
                     drained_tasks.add(entry.task_id)
                     await release_drained(entry)
         return cap_limits(float(pool_max), drained_tasks=set(drained_tasks))
+
+    async def training_bill_final(entry) -> bool:
+        """The spend route's ``final`` for a retired training order; unreadable: False (kept)."""
+        from reliquary.admin.training import training_spend
+        from reliquary.validator import rl_spend
+
+        if entry.retired_at is None:
+            return False
+        try:
+            summary = await asyncio.to_thread(rl_spend_reader or rl_spend.read_spend, entry.task_id)
+            if summary is None or summary.get("task_id") != entry.task_id:
+                return False
+            retired_time = await asyncio.to_thread(_round_time, int(entry.retired_at))
+            return bool(training_spend(entry, summary, retired_time=retired_time)["final"])
+        except Exception:  # noqa: BLE001 - kept until it reads final
+            logger.warning("admin: the bill of %s is unreadable; its cap is kept", entry.task_id, exc_info=True)
+            return False
 
     async def release_drained(entry) -> None:
         """Every period of a drained job is settled: its cap goes to 0 (its earned tail still paid), or the
