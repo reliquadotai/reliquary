@@ -157,6 +157,18 @@ AHEAD_ROWS = int(os.environ.get("RELIQUARY_CORPUS_AHEAD_ROWS", "32"))
 AHEAD_BATCHES = int(os.environ.get("RELIQUARY_CORPUS_AHEAD_BATCHES", "2"))
 AHEAD_KEEP = int(os.environ.get("RELIQUARY_CORPUS_AHEAD_KEEP", "1024"))
 AHEAD_IDLE_SECONDS = 1.0
+# Eager intake: each arriving record's metadata (a tail read) is read at once, not when a pass reaches it. The audit
+# ahead only sees read records: read 512 per pass, a 7.8k burst was half unread when its generation ended and the card
+# idled 23 % while 4-6k records queued (2026-12-15, order c112ae90). Off: "0".
+EAGER_INTAKE = os.environ.get("RELIQUARY_CORPUS_EAGER_INTAKE", "1") != "0"
+# Close release: once the front says the job takes no more records (`note_closed`), a record waiting out its hold is
+# paid as soon as every record of its operator in the job is decided, its drawn ones audited in the same pass: no
+# sibling can arrive any more, so the rest of the hold protects nothing. Orders waited 17-25 min after their last
+# record for the hold (600 s) and accept slack (420 s) alone (2026-12-15/16). Off: "0".
+CLOSE_RELEASE = os.environ.get("RELIQUARY_CORPUS_CLOSE_RELEASE", "1") != "0"
+# A close said less than this after a failure, or after the ledger write reopening its slot, is not trusted: the
+# front may have read its ledger before it learned of that write (one sync, 2 s).
+CLOSE_AFTER_FAILURE_SECONDS = 30.0
 # How long a round that just failed to fetch is left unfetched before the next
 # attempt: every sampled submission whose draw lands on a bad round would
 # otherwise refetch it once per judging pass.
@@ -380,6 +392,15 @@ class CorpusAuditor:
         # flight by id. Dropped once judged, or when the executor that scored them is quarantined.
         self._ahead: dict[str, dict] = {}
         self._ahead_flight: dict[str, asyncio.Future] = {}
+        # Enqueued ids whose metadata is not read yet, oldest first (`_intake_forever`).
+        self._intake: dict[str, None] = {}
+        self._intake_wake: asyncio.Event | None = None
+        # The front's word that the job is closed: (its clock then, hotkeys still holding an open twin lease), or None
+        # (`note_closed`). A confirmed failure after it voids it (its slot reopens) until the front says it again.
+        self._closed: tuple[float, frozenset[str]] | None = None
+        self._failure_seen_at = -math.inf
+        # This pass's operators the close releases (`_close_released`), None when the close does not apply.
+        self._released_open: frozenset[str] | None = None
         # Ids a pass is auditing (its outcome taken from ahead, or scored now) until it returns: never sent ahead
         # meanwhile. 2026-11-19: they were in no other set from the pass taking their outcome to their verdict's
         # write, the oldest drawn records, so the loop sent each again: half the card's scores were thrown away,
@@ -472,6 +493,10 @@ class CorpusAuditor:
             return
         if live:
             self._seen_at.setdefault(submission_id, self._clock())
+        if submission_id not in self._meta:
+            self._intake[submission_id] = None
+            if self._intake_wake is not None:
+                self._intake_wake.set()
         self._schedule(submission_id, self._clock())
 
     def _schedule(self, submission_id: str, at: float) -> None:
@@ -508,6 +533,43 @@ class CorpusAuditor:
             if submission_id not in self._judged:
                 self._schedule(submission_id, self._next_due.get(submission_id, retry))
         self._next_due.clear()
+
+    def note_closed(self, closed: Mapping | None) -> None:
+        """The front's view of the job's intake (`OrderJudgeFront`): ``{"as_of": t, "open": [hotkeys]}`` when every
+        slot was full and no record write in flight at its clock ``t``, ``open`` naming the hotkeys whose twin lease
+        may still deliver; None while it may take more. Closing reschedules every record waiting out its hold."""
+        if not CLOSE_RELEASE or not closed:
+            self._closed = None
+            return
+        was = self._closed
+        self._closed = (float(closed["as_of"]), frozenset(str(h) for h in closed.get("open") or ()))
+        if was is None or was[1] != self._closed[1]:
+            now = self._clock()
+            for submission_id, at in list(self._due.items()):
+                if at > now:
+                    self._schedule(submission_id, now)
+
+    def _close_open_operators(self, covered: float | None) -> frozenset[str] | None:
+        """The operators the close does not release this pass, or None when it does not apply: no close, the
+        feed not yet past its instant (a record accepted before it may not be here), or a failure since."""
+        closed = self._closed
+        if (closed is None or covered is None or covered < closed[0]
+                or closed[0] <= self._failure_seen_at + CLOSE_AFTER_FAILURE_SECONDS
+                or getattr(self, "_reopen_backlog", None)):
+            return None
+        return frozenset(self._operator(hotkey) for hotkey in closed[1])
+
+    def _note_failure(self) -> None:
+        """A confirmed failure, or the ledger write reopening its slot: the job may take records again."""
+        self._failure_seen_at = self._clock()
+
+    def _close_released(self, operator: str) -> bool:
+        return self._released_open is not None and operator not in self._released_open
+
+    def _reach(self, operator: str) -> float:
+        """How far after a record its operator's siblings can catch it before it is paid: its hold, or every
+        record of a closed job (the whole operator decided in one pass)."""
+        return math.inf if self._close_released(operator) else self._params.hold_seconds
 
     def _covered(self) -> float | None:
         if self._arrivals_covered is None:
@@ -992,10 +1054,10 @@ class CorpusAuditor:
         if submission_id not in self._judged:
             self._unjudged.setdefault(meta["hotkey"], set()).add(submission_id)
 
-    async def _read_meta_all(self, submission_ids, reader) -> None:
+    async def _read_meta_all(self, submission_ids, reader, *, timed: bool = True) -> None:
         """Each id's metadata (``reader``: the store's tail read),
         SEED_META_CONCURRENCY at a time; a failed one is unreadable, as a
-        failed record read is."""
+        failed record read is. ``timed``: counted in the pass's read time."""
         gate = asyncio.Semaphore(SEED_META_CONCURRENCY)
 
         async def one(submission_id):
@@ -1014,8 +1076,33 @@ class CorpusAuditor:
             self._unreadable.discard(submission_id)
             self._remember(submission_id, meta)
 
-        with self._timed("read"):
+        with self._timed("read") if timed else contextlib.nullcontext():
             await gather_owned(one(sid) for sid in dict.fromkeys(submission_ids))
+
+    async def _intake_forever(self) -> None:
+        """Read the metadata of each enqueued record as it arrives (`EAGER_INTAKE`), SEED_SLICE_IDS at a time, so the
+        audit ahead and the draw prefetch see it before a pass reaches it. A read that fails leaves it to its pass."""
+        reader = getattr(self._records, "read_submission_meta", None)
+        if reader is None:
+            return
+        if self._intake_wake is None:
+            self._intake_wake = asyncio.Event()
+        while True:
+            batch = []
+            for sid in list(self._intake)[:SEED_SLICE_IDS]:
+                del self._intake[sid]
+                if sid not in self._meta and sid not in self._judged:
+                    batch.append(sid)
+            if not batch:
+                self._intake_wake.clear()
+                if not self._intake:
+                    await self._intake_wake.wait()
+                continue
+            try:
+                await self._read_meta_all(batch, reader, timed=False)
+            except Exception:
+                logger.warning("corpus job %s: intake of %d record(s) failed; their pass reads them",
+                               self._job_id, len(batch), exc_info=True)
 
     async def _read_all(self, submission_ids) -> dict[str, dict]:
         """_read for many ids, READ_CONCURRENCY at a time; the readable ones."""
@@ -1877,6 +1964,8 @@ class CorpusAuditor:
         then its unpaid passes received up to them are voided (`forfeits`). The other hotkeys of its operator
         (`_operator`) forfeit theirs too, and turn suspect (`after_operator_failure`): they made the stake.
         ``documents``: a re-audit's own voids, written for its passes that the forfeit voids (`_void_forfeited`)."""
+        if failures:
+            self._note_failure()
         if self._miner_states is None:
             return {}
         # At q = 1 every submission is audited, so no cheat is ever paid: nothing to forfeit.
@@ -2339,6 +2428,9 @@ class CorpusAuditor:
                           recent_submissions=recent, randomness_hex=randomness,
                           submission_id=submission_id, slack_seconds=self._accept_slack)
         reason = None
+        if choice == "wait" and self._close_released(self._operator(hotkey)):
+            choice = "pass_unaudited"
+            self._choices["close_released"] += 1
         if choice == "pass_unaudited" and self._short_draw(submission_id):
             # Never paid unaudited: its refusal is not charged, so only an audit stops a cheap short sample.
             choice, reason = "audit", "short"
@@ -2377,6 +2469,7 @@ class CorpusAuditor:
 
     async def _judge_once(self, submission_ids: list[str]) -> set[str]:
         now = self._clock()
+        self._released_open = self._close_open_operators(self._covered())
         # The backward audit and the rescan bring a caught hotkey's records back.
         submission_ids = [sid for sid in submission_ids if sid not in self._judged]
         for submission_id in submission_ids:
@@ -2466,7 +2559,7 @@ class CorpusAuditor:
             for submission_id, draw in sorted(unaudited, key=lambda u: self._meta[u[0]][1]):
                 hotkey, received_at, _ = self._meta[submission_id]
                 operator = self._operator(hotkey)
-                until = max(hold_end.get(operator, 0.0), received_at + self._params.hold_seconds)
+                until = max(hold_end.get(operator, 0.0), received_at + self._reach(operator))
                 count = bisect.bisect_right(candidates[operator], (until, "\uffff"))
                 grown = sum(taken.values()) - taken.get(operator, 0) + count
                 if grown > PASS_SIBLINGS:
@@ -2516,9 +2609,9 @@ class CorpusAuditor:
                     elif choice == "undecidable":
                         undecided.setdefault(operator, []).append(self._meta[sid][1])
                     elif (choice == "pass_unaudited"
-                          and (self._meta[sid][1] + self._params.hold_seconds
+                          and (self._meta[sid][1] + self._reach(operator)
                                < horizon[operator] if operator in horizon
-                               else self._meta[sid][1] + self._params.hold_seconds
+                               else self._meta[sid][1] + self._reach(operator)
                                <= hold_end[operator])):
                         # Payable, and every sibling that could catch it is
                         # decided in this pass too (its hold ends inside the
@@ -2574,20 +2667,21 @@ class CorpusAuditor:
             # pending record is unreadable (its hotkey could be this one).
             if unreadable or operator in errored:
                 continue  # judged again at the next rescan
-            if not self._covers(covered, received_at):
+            reach = self._reach(operator)
+            if not (reach == math.inf and covered is not None) and not self._covers(covered, received_at):
                 # A sibling the front accepted may not have been handed over
                 # yet: as with an unreadable record, it could catch this one.
                 uncovered += 1
                 if covered is not None:
                     self._next_due[submission_id] = self._retry_at(hotkey, now, self._q_of(submission_id))
                 continue
-            if deferred_from.get(operator, math.inf) <= received_at + self._params.hold_seconds or any(
-                    t <= received_at + self._params.hold_seconds
+            if (operator in deferred_from and deferred_from[operator] <= received_at + reach) or any(
+                    t <= received_at + reach
                     for t in undecided.get(operator, ())):
                 self._next_due[submission_id] = self._retry_at(hotkey, now, self._q_of(submission_id))
                 continue
             parked_until = [(at, sid) for t, at, sid in parked_siblings.get(operator, ())
-                            if t <= received_at + self._params.hold_seconds]
+                            if t <= received_at + reach]
             if parked_until:
                 # A parked sibling could still catch it: judged again when that sibling is tried or let go, or as soon
                 # as it is decided (`_note_held`).
@@ -2860,6 +2954,7 @@ class CorpusAuditor:
         reconcile = (asyncio.create_task(self._reconcile_quietly()) if self._slot_store is not None else None)
         rescan = asyncio.create_task(self._rescan_forever())
         ahead = asyncio.create_task(self._audit_ahead_forever()) if self._remote is not None else None
+        intake = asyncio.create_task(self._intake_forever()) if EAGER_INTAKE else None
         prefetch = (asyncio.create_task(self._prefetch_forever())
                     if self._prefetch and self._sampled() and self._beacon is not None
                     and self._round_at is not None else None)
@@ -2886,7 +2981,8 @@ class CorpusAuditor:
                         f"{self._validator_errors} consecutive validator-side audit errors"
                     )
         finally:
-            others = [t for t in (prefetch, reconcile, ahead, *set(self._ahead_flight.values())) if t is not None]
+            others = [t for t in (prefetch, reconcile, ahead, intake, *set(self._ahead_flight.values()))
+                      if t is not None]
             for task in (rescan, *others):
                 task.cancel()
             await asyncio.gather(rescan, *others, return_exceptions=True)

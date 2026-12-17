@@ -274,6 +274,9 @@ class RlSignedEpisodeRunner(SignedSweEpisodeRunner):
                          source=_TaskPrompt(prompt), runner_factory=runner_factory, clock=clock,
                          max_live=max_live or policy.pool_seeds, **kwargs)
         self._policy, self._precommit = policy, precommit
+        from reliquary.environment.agentic_swe import policy_pin
+
+        self._pin = policy_pin(policy, self._harness)     # a native harness's names the model family
         self._open_until = open_until
         self._default_until: float | None = None
         self._fanning = False                 # a seed was granted and no throttle since: opens go side by side

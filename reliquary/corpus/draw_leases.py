@@ -573,6 +573,12 @@ class DrawLeases:
             self.save()
             return granted
 
+    def open_twin_hotkeys(self) -> set[str]:
+        """The hotkeys whose twin lease runs after the other twin took its slot: each may still deliver it."""
+        with self._lock:
+            self.expire()
+            return {lease.hotkey for lease in self._twins.values()}
+
     def twin_open(self, hotkey: str, prompt_index: int, slot: int) -> Lease | None:
         """``hotkey``'s twin lease on this slot after the other twin took it, while it runs; else None."""
         with self._lock:

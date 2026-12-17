@@ -232,6 +232,17 @@ class EngagementTerms:
     # RL: what the session reserves on its machine, {"cpu_millis": int | None, "memory_bytes": int} (the gateway
     # reserves its agent box); placement then goes by CPU and memory. None: slots only (corpus).
     reserve: dict[str, Any] | None = None
+    # The token's tools version: reliquary-tools/3 for an episode offering its env's functions; None (legacy, no
+    # claim in the token) otherwise (``session_tools_version``).
+    tools_version: str | None = None
+
+
+def session_tools_version(tools) -> str | None:
+    """The tools version a session token asks the gateway for: reliquary-tools/3 for `functions` alone, else None
+    (the token carries no claim, its bytes as before)."""
+    from reliquary_sandbox.attest.records import FUNCTIONS, FUNCTIONS_TOOLS_VERSION
+
+    return FUNCTIONS_TOOLS_VERSION if tuple(tools) == (FUNCTIONS,) else None
 
 
 class EngagementBook(Protocol):
@@ -457,6 +468,12 @@ class SessionRecord:
 _NOT_DECLARED = frozenset({"miner_banned", "job_not_served", "job_not_signed", "prompt_mismatch", "job_complete"})
 
 
+# A customer session's memory budget: its task's (or the job's) plus a quarter, at least 512 MiB, at most the gateways'
+# per-box memory cap (cath-2's episode max memory, 16 GiB).
+CUSTOMER_MEMORY_MARGIN_MIN = 512 * 1024**2
+CUSTOMER_MEMORY_CEILING = 16 * 1024**3
+
+
 class CorpusEngagements:
     kind = "corpus"
 
@@ -533,6 +550,12 @@ class CorpusEngagements:
             # A customer task's CPU time is its wall time on every CPU it declares (a Harbor task's 2 h on 4 CPUs
             # is 8 CPU hours): a lower budget would close the run on CPU (infra, redone) before its own limit.
             budgets["cpu_s"] = max(budgets["cpu_s"], -(-budgets["wall_s"] * cpu_millis // 1000))
+        if getattr(job.episode, "customer", None) and "memory_bytes" in budgets:
+            # The gateway sizes the box's room to this budget: a room of exactly the task's memory failed room_oom
+            # with an idle agent (2026-12-14, the room's system and the env's services take their share).
+            memory = budgets["memory_bytes"]
+            budgets["memory_bytes"] = min(CUSTOMER_MEMORY_CEILING,
+                                          max(memory, memory + max(CUSTOMER_MEMORY_MARGIN_MIN, memory // 4)))
         # The engagement and the reservation name the row; the token names its task.
         ref = view.rows.ref(index)
         return EngagementTerms(engagement=corpus_engagement(job.job_id, index), env=spec.env,
@@ -543,7 +566,8 @@ class CorpusEngagements:
                                env_options_sha256=getattr(task, "env_options_sha256", None),
                                env_lock_sha256=getattr(task, "env_lock_sha256", None),
                                prepare_timeout_s=getattr(task, "prepare_timeout_s", None),
-                               slots_remaining=int(remaining), refresh_slots=refresh_slots)
+                               slots_remaining=int(remaining), refresh_slots=refresh_slots,
+                               tools_version=session_tools_version(spec.tools))
 
 
 class RlPrecommitEngagements:
@@ -907,12 +931,14 @@ def _reserve_of(terms) -> tuple:
 
 
 def _reserving(terms) -> dict:
-    """The ``reserve`` and ``env_lock_sha256`` keywords of a placement call: only when the terms carry them (a
-    corpus call keeps its exact keywords)."""
+    """The ``reserve``, ``env_lock_sha256`` and ``tools_version`` keywords of a placement call: only when the terms
+    carry them (a corpus or legacy call keeps its exact keywords)."""
     reserve = getattr(terms, "reserve", None)
     lock = getattr(terms, "env_lock_sha256", None)
+    tools = getattr(terms, "tools_version", None)
     return {**({} if reserve is None else {"reserve": reserve}),
-            **({} if lock is None else {"env_lock_sha256": lock})}
+            **({} if lock is None else {"env_lock_sha256": lock}),
+            **({} if tools is None else {"tools_version": tools})}
 
 
 def _placement_class(terms) -> tuple:
@@ -1450,7 +1476,7 @@ class SessionIssuer:
             session_id=session_id, hotkey=hotkey, engagement=terms.engagement, env=terms.env,
             split=terms.split, index=terms.index, image=terms.image,
             checkpoint=terms.checkpoint, machine_id=placement.machine_id, issued_at=now,
-            expires_at=now + validity, budgets=Budgets(**terms.budgets))
+            expires_at=now + validity, budgets=Budgets(**terms.budgets), tools_version=terms.tools_version)
         token = issue_session_token(claims, self._signer)
         record = SessionRecord(
             session_id=session_id, hotkey=hotkey, request_id=request_id,
@@ -1511,15 +1537,18 @@ class SessionIssuer:
         serving = getattr(self._fleet, "serving", None)
         if serving is None:
             return None
-        if serving(terms.env, terms.env_package, env_options_sha256=terms.env_options_sha256, now=now):
+        tools = getattr(terms, "tools_version", None)
+        if serving(terms.env, terms.env_package, env_options_sha256=terms.env_options_sha256, now=now,
+                   **({} if tools is None else {"tools_version": tools})):
             return None
-        key = (terms.env, terms.env_package, terms.env_options_sha256)
+        key = (terms.env, terms.env_package, terms.env_options_sha256, tools)
         if key not in self._unserved_alerted:
             self._unserved_alerted.add(key)
             reported = getattr(self._fleet, "reported_packages", lambda env: [])(terms.env)
-            logger.error("ALERT no sandbox machine serves %s at %s (options sha256 %s); machines report %s: its "
-                         "opens are refused (environment_unserved, retryable) until one does", terms.env,
-                         terms.env_package, terms.env_options_sha256, ", ".join(reported) or "nothing")
+            logger.error("ALERT no sandbox machine serves %s at %s (options sha256 %s, tools %s); machines report "
+                         "%s: its opens are refused (environment_unserved, retryable) until one does", terms.env,
+                         terms.env_package, terms.env_options_sha256, tools or "legacy",
+                         ", ".join(reported) or "nothing")
         return Refusal("environment_unserved", {"environment": terms.env}, retry_after=self._policy.retry_after_s)
 
     @staticmethod

@@ -168,7 +168,9 @@ SUPPORTED_V2_CAPABILITIES = frozenset({
 EPISODE_CAPABILITY = "signed-sandbox-episode/v1"
 EPISODE_BUDGET_FIELDS = ("max_calls", "per_call_timeout_s", "cpu_s", "wall_s", "memory_bytes", "pids",
                          "disk_bytes")
-EPISODE_TOOLS = frozenset({"bash", "edit", "step"})
+EPISODE_TOOLS = frozenset({"bash", "edit", "step", "functions"})
+# `functions`: the task's env functions (reliquary-tools/3), alone, on any sandbox env, played by native harnesses only.
+FUNCTIONS_TOOLS = ["functions"]
 # The gateways' entry serving a version's frozen tasks: its split is the version (`account/name@sha256`), and it
 # alone may offer `step` (an env server's actions).
 CUSTOMER_SANDBOX_ENV = "customer"
@@ -194,17 +196,21 @@ _ENV_PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}==[A-Za-z0-9][A-Za-z
 def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPISODE_TOKENS) -> None:
     """The ``episode`` block of one v2 env: what record 0 must name, the limits, the session budgets.
     ``max_episode_tokens``: the token ceiling (an order's: the corpus trajectory cap)."""
+    from reliquary.corpus.job import NATIVE_HARNESS
+
     raw = env["episode"]
     fields = set(_EPISODE_FIELDS) | ({"harness"} if isinstance(raw, dict) and "harness" in raw else set())
     episode = _object(raw, fields, f"{name}.episode")
+    pins = []
     if "harness" in episode:
         # The reliquary-harness spec the episodes render with (absent: bash-vf-b2e4e81@1), or a weighted mix
         # of them drawn per lease; whether a binary serves it is its own check
         # (`agentic_swe.harness_value_refusal`), refused, never judged.
         try:
-            parse_harness_value(episode["harness"], f"{name}.episode.harness")
+            value = parse_harness_value(episode["harness"], f"{name}.episode.harness")
         except ValueError as exc:
             raise ServiceContractError(str(exc)) from None
+        pins = [pin for pin, _ in value] if isinstance(value, list) else [value]
     if episode["kind"] != EPISODE_CAPABILITY:
         raise ServiceContractError(f"{name}.episode.kind must be {EPISODE_CAPABILITY}")
     customer = episode["sandbox_env"] == CUSTOMER_SANDBOX_ENV
@@ -219,6 +225,9 @@ def _validate_episode(name: str, env: dict, *, max_episode_tokens: int = MAX_EPI
             or tools != sorted(set(tools)) or not set(tools) <= EPISODE_TOOLS):
         raise ServiceContractError(
             f"{name}.episode.tools: a sorted, unique, non-empty subset of {sorted(EPISODE_TOOLS)}")
+    if "functions" in tools and (tools != FUNCTIONS_TOOLS or not pins
+                                 or any(pin["id"] != NATIVE_HARNESS for pin in pins)):
+        raise ServiceContractError(f"{name}.episode.tools: functions is alone, under {NATIVE_HARNESS} harnesses only")
     if "step" in tools and (not customer or tools != ["step"]):
         raise ServiceContractError(f"{name}.episode.tools: step is an env server's, alone, on the customer entry")
     from reliquary.protocol.submission import MAX_SIGNED_EPISODE_TURNS
@@ -357,7 +366,8 @@ _BRIDGE_DEFAULT_TOOLS = ("bash", "edit")
 _BRIDGE_DEFAULT_SPLITS = ("rl",)
 
 
-CUSTOMER_CATALOGUE_TOOLS = (["bash"], ["bash", "edit"], ["step"])
+CUSTOMER_CATALOGUE_TOOLS = (["bash"], ["bash", "edit"], ["step"], FUNCTIONS_TOOLS)
+"""A version's episode tools: bash (and edit), an env server's step tool, or its functions under native@1."""
 _CUSTOMER_IDENTITY = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*==[^=+\s]+\+g[0-9a-f]{16}\Z")
 
 

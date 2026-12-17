@@ -799,7 +799,7 @@ async def placement_refusal(*, fleet, view, session_policy, environment: str, ta
     them). Shared by the window path's precommit admission and the async path's lease grant."""
     from reliquary.sandbox.rl_capacity import MIN_SERVING_MACHINES
     from reliquary.sandbox.rl_engagements import session_budgets
-    from reliquary.sandbox.sessions import token_validity_s
+    from reliquary.sandbox.sessions import session_tools_version, token_validity_s
 
     try:
         task = await asyncio.wait_for(view.resolve_task(int(task_index)), session_policy.io_timeout_s)
@@ -810,7 +810,9 @@ async def placement_refusal(*, fleet, view, session_policy, environment: str, ta
         return None                                # a task the source has not: the runtime's own checks
     policy = view.policy
     options = getattr(task, "env_options_sha256", None)
-    if not fleet.serving(policy.sandbox_env, policy.env_package, env_options_sha256=options):
+    tools = session_tools_version(policy.tools)      # the token's claim: /3 only where advertised
+    claim = {} if tools is None else {"tools_version": tools}
+    if not fleet.serving(policy.sandbox_env, policy.env_package, env_options_sha256=options, **claim):
         # A stale directory or report, or no machine serving the env right now: never a final answer.
         return "fleet_unavailable", {"environment": environment}
     budgets = session_budgets(policy, task)
@@ -819,7 +821,7 @@ async def placement_refusal(*, fleet, view, session_policy, environment: str, ta
                      # the open path's own token validity (its machines' caps must allow it)
                      validity_s=token_validity_s(session_policy.open_window_s, int(budgets["wall_s"]),
                                                  getattr(task, "prepare_timeout_s", None)),
-                     env_options_sha256=options, reserve=reserve)
+                     env_options_sha256=options, reserve=reserve, **claim)
     lock = getattr(task, "env_lock_sha256", None)
     if lock is not None:                           # the open path's own lock filter (``_reserving``)
         placement["env_lock_sha256"] = lock

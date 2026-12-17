@@ -34,16 +34,28 @@ def vision_inputs(tokens: Sequence[int], images: Sequence[str], processor: Any, 
     return {k: v.to(device) for k, v in inputs.items()} if device is not None else inputs
 
 
-def signed_images(calls, renderer, prompt: str | None = None) -> list[str]:
+def signed_images(calls, renderer, prompt: str | None = None, *, turns: int | None = None) -> list[str]:
     """The images of an episode, in prompt order: its task prompt's (``prompt``, the frozen task's own text,
     ``reliquary_harness.images.prompt_images``), then its signed call records' (``split_images`` of each output).
-    Empty for a harness that shows no images."""
+    Empty for a harness that shows no images. A native@1 episode's (``NativeTurnRenderer``, built from its record 0):
+    its first message's images, then each rendered call record's signed ``images`` (``native.episode_images``). A call
+    of the last of its ``turns`` model turns (``max_turns``, ``context_length``, ``episode_closed`` stops) is signed but
+    never rendered: its images are not the episode's."""
     if not getattr(renderer, "_images", False):
         return []
+    from reliquary_harness.native import NativeTurnRenderer, episode_images
+
+    if isinstance(renderer, NativeTurnRenderer):
+        if turns is None:
+            raise ValueError("a native episode's images need its model turn count")
+        bodies = [call.to_dict() if hasattr(call, "to_dict") else call for call in calls]
+        bodies = [body for body in bodies if int(body["turn"]) < int(turns) - 1]
+        return episode_images(renderer.env_spec, bodies, renderer.family)
     from reliquary_harness.images import prompt_images, split_images
 
     first = prompt_images(renderer.spec.user_prompt(prompt))[1] if prompt else []
-    return first + [uri for call in calls for uri in split_images(call.output)[1]]
+    mcp = bool(getattr(renderer, "_mcp_images", False))  # openenv-mcp-vl@2: an MCP tool's ImageContent too
+    return first + [uri for call in calls for uri in split_images(call.output, mcp)[1]]
 
 
 def _vision_of(model: Any):

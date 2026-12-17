@@ -8858,17 +8858,20 @@ class ValidationService:
     def _default_episode_renderer(self, policy):
         """The turn renderer of the policy's tokenizer over the env's tools, in the order's harness (the
         signed parse). A harness this build does not serve, or one with variants (a window draws none), is
-        refused before anything is served."""
+        refused before anything is served. A native harness's renderer is built per episode from its record 0
+        (``agentic_swe.NativeRenderers``)."""
         from reliquary.environment.agentic_swe import (
-            harness_of, harness_pin_refusal, load_turn_renderer, policy_harness_pin,
+            NativeRenderers, harness_of, harness_pin_refusal, is_native_pin, load_turn_renderer, policy_harness_pin,
         )
 
         pin = policy_harness_pin(policy)
         refusal = harness_pin_refusal(pin, variants=False)
         if refusal:
             raise ValueError(f"{policy.environment}: {refusal}")
-        return load_turn_renderer(str(getattr(self.tokenizer, "name_or_path", "")), tools=tuple(policy.tools),
-                                  spec=harness_of(pin))
+        checkpoint_dir = str(getattr(self.tokenizer, "name_or_path", ""))
+        if is_native_pin(pin):
+            return NativeRenderers(pin, checkpoint_dir)
+        return load_turn_renderer(checkpoint_dir, tools=tuple(policy.tools), spec=harness_of(pin))
 
     async def _stop_episode_services(self) -> None:
         tasks = list(getattr(self, "_episode_tasks", None) or [])

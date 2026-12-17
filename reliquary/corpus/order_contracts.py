@@ -530,7 +530,7 @@ class OrderContracts:
         # Standing offers are alpha per Mtoken (they span tasks of different emissions). A hotkey holding a live
         # contract on the market is busy there: its standing offer bids nowhere else (a bid for this task does).
         for hotkey, (alpha, cap) in self._standing.standing_offers(self._market).items():
-            price = self.params.share_of(alpha)
+            price = self.params.ask_share(alpha)
             if hotkey in bids or not 0 < price or not self._within_ceiling(price) or int(cap) < 1:
                 continue
             if self._standing.held(self._market, hotkey=hotkey) > 0:
@@ -692,7 +692,7 @@ class OrderContracts:
             declared = c.offered_slots if c.offered_slots is not None else c.slots
             if c.standing_offer:
                 offer = offers.get(c.hotkey)
-                declared = (min(declared, offer[1]) if offer and self.params.share_of(offer[0]) <= c.price
+                declared = (min(declared, offer[1]) if offer and self.params.ask_share(offer[0]) <= c.price
                             else c.slots)
             if c.allowance < c.slots or declared > c.slots:
                 candidates.append(Candidate(c.hotkey, c.operator, c.price, declared, standing=c.standing_offer))
@@ -1269,7 +1269,7 @@ class OrderContracts:
         if not (math.isfinite(alpha) and 0 < alpha <= MAX_ASK_ALPHA_PER_MTOKEN and 1 <= cap <= MAX_CAPACITY):
             return "invalid_ask"
         self.tick()
-        price = self.params.share_of(alpha)
+        price = self.params.ask_share(alpha)
         with self._lock:
             if self._phase not in (BIDDING, TOPUP) or self._order_full():
                 return WINDOW_CLOSED

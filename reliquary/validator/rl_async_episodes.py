@@ -254,9 +254,9 @@ def load_episode_environment(name: str, block: Mapping[str, Any], *, build_sourc
     from reliquary.environment.registry import find_environment_spec
     from reliquary.environment.signed_episode import SignedEpisodeEnvironment
 
-    # The harness (or every harness of the mix) the block names must be one this build serves at that digest
-    # (refused, never judged).
-    refusal = harness_value_refusal(block["episode"].get("harness"))
+    # The harness (or every harness of the mix) the block names must be one this build serves at that digest,
+    # and a code scaffold needs the block's tools to be bash (+ edit) (refused, never judged).
+    refusal = harness_value_refusal(block["episode"].get("harness"), block["episode"].get("tools"))
     if refusal:
         raise ValueError(f"{name}: {refusal}")
     catalogue = block.get("catalogue")

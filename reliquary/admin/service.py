@@ -2070,7 +2070,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     if training_enabled():
         from reliquary.admin.training import (
             RL_COLLECTOR_RAIL_ENV, TRAINING_PARAM, is_managed_order, native_names, tokens_accrued, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
-            training_refusal, training_spend, training_task_id, training_view,
+            read_version_sources, training_refusal, training_spend, training_task_id, training_view,
         )
         from reliquary.rl_orders.finalize import TrainingRuntimeStore
 
@@ -2183,11 +2183,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=f"model_files_unreadable: {exc}") from exc
             try:
+                # An env server version's tasks, awaited here: the entry is built synchronously.
+                sources = await read_version_sources(body, customer_env=customer_env, store=eval_store)
                 entry = training_entry(body, task_prefix=task_prefix,
                                        price_params=await token_price(
                                            TokenCeiling(input=0.0, output=body.max_price_usd_per_mtoken)),
                                        created_at=clock(), customer_env=customer_env,
-                                       model_architecture=architecture,
+                                       model_architecture=architecture, customer_source=sources.__getitem__,
                                        pricing=training_pricing(body.payout_rail == "collector", task_id))
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc

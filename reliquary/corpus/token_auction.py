@@ -100,6 +100,8 @@ PRICE_MIN_WEIGHT = 20.0
 PRICE_DELIVERIES_KEPT = 16384
 # The largest ask accepted, in alpha per million tokens (a typo guard; the ceiling decides who works).
 MAX_ASK_ALPHA_PER_MTOKEN = 1e9
+# Asks travel in whole micro-alpha per million tokens: a rounded ceiling may land up to one step above it.
+ASK_STEP_ALPHA_PER_MTOKEN = 1e-6
 MAX_CAPACITY = 10_000
 # A missed lease halves its holder's capacity for this long.
 PENALTY_SECONDS = 3600.0
@@ -200,6 +202,12 @@ class AuctionParams:
 
     def alpha_of(self, share: float) -> float:
         return float(share) * 1e6 * self.miner_alpha_per_period
+
+    def ask_share(self, alpha_per_mtoken: float) -> float:
+        """An ask's pool share per token; within one wire step above the ceiling, the ceiling."""
+        share = self.share_of(alpha_per_mtoken)
+        step = self.share_of(ASK_STEP_ALPHA_PER_MTOKEN) * (1 + 1e-9)
+        return self.ceiling if self.ceiling < share <= self.ceiling + step else share
 
 
 def _whole(params: Mapping, name: str, default: int, low: int, high: int) -> int:
@@ -383,7 +391,7 @@ class TokenAuction:
         if not (math.isfinite(alpha) and 0 < alpha <= MAX_ASK_ALPHA_PER_MTOKEN and 1 <= held <= MAX_CAPACITY):
             return "invalid_ask"
         with self._lock:
-            self._offers[hotkey] = Offer(self.params.share_of(alpha), held, self._clock(), bool(swap))
+            self._offers[hotkey] = Offer(self.params.ask_share(alpha), held, self._clock(), bool(swap))
             self._changed()
         return None
 

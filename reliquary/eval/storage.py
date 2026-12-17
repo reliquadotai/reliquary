@@ -47,6 +47,13 @@ class SubnetEvalStore:
         body, _ = await _get(key, **dict(self._client_kwargs))
         return body
 
+    async def get_bytes_capped(self, key: str, max_bytes: int) -> bytes | None:
+        """At most ``max_bytes`` of ``key`` (a ranged read): a longer body comes back exactly ``max_bytes`` long."""
+        from reliquary.infrastructure.corpus_job_store import _get
+
+        body, _ = await _get(key, byte_range=f"bytes=0-{int(max_bytes) - 1}", **dict(self._client_kwargs))
+        return body
+
     async def create_bytes(self, key: str, body: bytes) -> bool:
         """Create-only: a key already written raises ``SetConflict`` unless
         it holds these very bytes."""

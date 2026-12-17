@@ -1,6 +1,7 @@
 """A training on a customer env: its task carries a contract with the env's settings; controller, leases and
 miners follow it; the miner reads the rows from the task's controller."""
 import hashlib
+import importlib.util
 import json
 
 import pytest
@@ -10,7 +11,15 @@ from reliquary.customer_env import env_id
 from reliquary.environment.abi import canonical_sha256
 from reliquary.protocol.profiles import PROFILES, entry_profile, profile_from_contract
 
+# The env-spec check imports reliquary_sandbox: the signed-sandbox CI job installs it, the CPU shards do not.
+needs_sandbox = pytest.mark.skipif(importlib.util.find_spec("reliquary_sandbox") is None, reason="needs reliquary_sandbox")
+
 PROFILE = "qwen35-4b-reliquary-suite-v10-gumbel-dev1"
+
+
+@pytest.fixture(autouse=True)
+def _native_switch_on(monkeypatch):
+    monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", "1")
 ENV = str(env_id("acct", "my-env", "a" * 64))
 
 
@@ -209,13 +218,172 @@ def test_an_agentic_version_trains_as_an_episode_env_of_the_task():
     assert validate_episode_block(alias, block)["catalogue"] == block["catalogue"]
 
 
-def test_an_openenv_version_trains_with_step_and_its_harness():
+BUILDABLE = {"format": "openenv", "key": "t0", "index": 0, "messages": [{"role": "user", "content": "Reach 10."}]}
+UNBUILDABLE = {"format": "openenv", "key": "t1", "index": 1, "messages": [{"role": "user", "content": ""}]}
+
+
+class _Source:
+    """A version's frozen tasks as the admin reads them: whether their prompts hold screenshots, and their lines
+    (each must build an env spec for native@1)."""
+
+    def __init__(self, images=False, lines=(BUILDABLE,)):
+        self.images, self.lines = images, list(lines)
+
+    def shows_images(self):
+        return self.images
+
+    def task_lines(self):
+        return list(self.lines)
+
+
+def _sources(images=False, lines=(BUILDABLE,)):
+    return lambda env_id: _Source(images, lines)
+
+
+def _openenv_order(profile, **over):
+    return body(profile_id=profile,
+                environments=[{"name": AGENTIC, "share_bps": 10000, "max_new_tokens": 4096, "max_turns": 24}],
+                **over)
+
+
+def _openenv_entry(profile, *, images=False, backend="fsdp2", lines=(BUILDABLE,)):
+    return training_entry(_openenv_order(profile), task_prefix="order-", created_at=1000, price_params=prices(),
+                          customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY,
+                          customer_source=_sources(images, lines), trainer_backend=backend)
+
+
+@pytest.mark.parametrize("images", [False, True])
+@needs_sandbox
+def test_a_version_with_a_task_that_builds_no_env_spec_keeps_the_legacy_harness(images):
+    """Native only when the gateway builds an env spec for every task (the env hub's rule): otherwise the step
+    tool under openenv-step@1, and no image refusal (those are native's)."""
     from reliquary.customer_env.rl_episodes import version_alias
 
-    entry = training_entry(agentic_body(), task_prefix="order-", created_at=1000, price_params=prices(),
-                           customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY)
+    for profile in (PROFILE, QWEN38_PROFILE):
+        entry = _openenv_entry(profile, images=images, backend="miles", lines=(BUILDABLE, UNBUILDABLE))
+        episode = entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]
+        assert episode["tools"] == ["step"]
+        assert (episode["harness"]["id"], episode["harness"]["version"]) == ("openenv-step", "1")
+
+
+@needs_sandbox
+def test_native_unbuildable_names_the_first_task_without_an_env_spec():
+    from reliquary.customer_env.frozen import native_unbuildable
+
+    assert native_unbuildable(_Source(lines=(BUILDABLE, BUILDABLE))) is None
+    assert native_unbuildable(_Source(lines=(BUILDABLE, UNBUILDABLE))).startswith("task 1: ")
+    assert native_unbuildable(object()) is not None
+
+
+QWEN38_PROFILE = "qwen38-27b-reliquary-suite-v10-gumbel-dev1"
+TEUTONIC_PROFILE = "teutonic-9b-reliquary-suite-v10-gumbel-dev1"
+
+
+@pytest.mark.parametrize("profile, family", [(PROFILE, "qwen35"), (QWEN38_PROFILE, "qwen38")])
+@needs_sandbox
+def test_an_openenv_version_trains_with_native_in_its_models_family(profile, family):
+    from reliquary_harness.native import NATIVE_V1
+
+    from reliquary.customer_env.rl_episodes import version_alias
+    from reliquary.validator.rl_async_episodes import validate_episode_block
+
+    entry = _openenv_entry(profile)
+    alias = version_alias(AGENTIC)
+    block = entry.params["rl_episode_envs"][alias]
+    assert block["episode"]["tools"] == ["functions"]
+    assert block["episode"]["harness"] == {"id": "native", "version": "1", "digest": NATIVE_V1.digest_for(family)}
+    assert validate_episode_block(alias, block)["episode"]["harness"] == block["episode"]["harness"]
+
+
+@needs_sandbox
+def test_an_openenv_version_on_a_model_without_a_family_keeps_step():
+    entry = _openenv_entry(TEUTONIC_PROFILE)
+    from reliquary.customer_env.rl_episodes import version_alias
+
     episode = entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]
-    assert episode["tools"] == ["step"] and episode["harness"]["id"] == "openenv-step"
+    assert episode["tools"] == ["step"]
+    assert (episode["harness"]["id"], episode["harness"]["version"]) == ("openenv-step", "1")
+
+
+@pytest.mark.parametrize("profile", [QWEN38_PROFILE, TEUTONIC_PROFILE])
+@needs_sandbox
+def test_an_image_env_rl_order_on_a_text_model_is_refused(profile):
+    with pytest.raises(ValueError, match="^image_env_needs_vision_model"):
+        _openenv_entry(profile, images=True)
+
+
+@needs_sandbox
+def test_an_image_env_rl_order_on_miles_is_refused_until_it_reads_images(monkeypatch):
+    from reliquary.admin.training import RL_ORDER_TRAINER_BACKEND_ENV
+
+    with pytest.raises(ValueError, match="^image_rl_needs_miles_vision"):
+        _openenv_entry(PROFILE, images=True, backend="miles")
+    # Orders train on Miles unless the deployment names another backend.
+    monkeypatch.delenv(RL_ORDER_TRAINER_BACKEND_ENV, raising=False)
+    with pytest.raises(ValueError, match="^image_rl_needs_miles_vision"):
+        _openenv_entry(PROFILE, images=True, backend=None)
+    monkeypatch.setenv(RL_ORDER_TRAINER_BACKEND_ENV, "fsdp2")
+    assert _openenv_entry(PROFILE, images=True, backend=None)
+    # A text env trains on Miles; a vision model on fsdp2 trains on images.
+    assert _openenv_entry(PROFILE, images=False, backend="miles")
+    from reliquary.customer_env.rl_episodes import version_alias
+
+    entry = _openenv_entry(PROFILE, images=True, backend="fsdp2")
+    assert entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]["tools"] == ["functions"]
+
+
+def test_a_harbor_version_still_trains_with_bash_vf():
+    from reliquary.customer_env.rl_episodes import version_alias
+
+    def no_source(env_id):
+        raise AssertionError("a Harbor version's tasks are not read at the order")
+
+    for profile in (PROFILE, QWEN38_PROFILE):
+        entry = training_entry(_openenv_order(profile), task_prefix="order-", created_at=1000,
+                               price_params=prices(), customer_env=agentic("harbor"),
+                               customer_identity=lambda: GATEWAY, customer_source=no_source, trainer_backend="miles")
+        episode = entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]
+        # No pin: the compatibility harness, bash-vf-b2e4e81@1.
+        assert episode["tools"] == ["bash", "edit"] and "harness" not in episode
+    from reliquary.environment.agentic_swe import harness_of
+
+    assert (harness_of(None).id, harness_of(None).version) == ("bash-vf-b2e4e81", "1")
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true"])
+def test_with_the_native_switch_off_an_openenv_order_keeps_the_legacy_choice(monkeypatch, value):
+    """Until the fleet runs native@1 (``RELIQUARY_NATIVE_HARNESS=1``), an env server version trains as before this
+    release: the step tool under openenv-step@1, its tasks never read and no image refusal."""
+    import asyncio
+
+    from reliquary.admin.training import read_version_sources
+    from reliquary.customer_env.rl_episodes import version_alias
+
+    if value is None:
+        monkeypatch.delenv("RELIQUARY_NATIVE_HARNESS", raising=False)
+    else:
+        monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", value)
+
+    def unread(env_id):
+        raise AssertionError("no task is read with the switch off")
+
+    for profile in (PROFILE, QWEN38_PROFILE, TEUTONIC_PROFILE):
+        entry = training_entry(_openenv_order(profile), task_prefix="order-", created_at=1000, price_params=prices(),
+                               customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY,
+                               customer_source=unread, trainer_backend="miles")
+        episode = entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"]
+        assert episode["tools"] == ["step"]
+        assert (episode["harness"]["id"], episode["harness"]["version"]) == ("openenv-step", "1")
+        entry = training_entry(_openenv_order(profile), task_prefix="order-", created_at=1000, price_params=prices(),
+                               customer_env=agentic("openenv"), customer_identity=lambda: GATEWAY)
+        assert entry.params["rl_episode_envs"][version_alias(AGENTIC)]["episode"] == episode
+
+    class NoStore:
+        async def get_bytes(self, key):
+            raise AssertionError("no bucket read with the switch off")
+
+    assert asyncio.run(read_version_sources(_openenv_order(QWEN38_PROFILE), customer_env=agentic("openenv"),
+                                            store=NoStore())) == {}
 
 
 def test_an_agentic_version_needs_its_max_turns():

@@ -226,6 +226,24 @@ def _suspect_reader(miner_states, params):
     return suspect_until
 
 
+async def intake_closed(routes, job_id: str, w) -> dict | None:
+    """A judged-apart order's close (`CorpusAuditor.note_closed`): every slot taken and no write in flight at
+    ``as_of``, so every record it will ever hold was accepted by then, save a twin of the hotkeys in ``open``.
+    The ledger first, the instant after: a slot only reopens on the judge's own failure, so a full ledger read
+    before ``as_of`` is still full then, and a write finished before it was handed to the judge's feed."""
+    router = routes.routers.get(job_id)
+    if router is None or routes.admission_pending(job_id):
+        return None
+    _, state = await router.ledger_state(w.job)
+    if state is None or state.slots.filled < state.slots.total:
+        return None
+    as_of = time.time()
+    if routes.admission_pending(job_id):
+        return None
+    twins = getattr(router, "open_twin_hotkeys", None)
+    return {"as_of": as_of, "open": sorted(twins() if twins is not None else ())}
+
+
 def order_audit_drain_seconds(env=None) -> float:
     import os
 
@@ -1956,6 +1974,7 @@ def eval_auditor(**kwargs):
                 return
             try:
                 await self._reopen_many(submission_ids)
+                self._note_failure()
             except Exception as exc:
                 logger.exception("eval job %s: %d failure(s) not recorded in the ledger",
                                  self._job_id, len(submission_ids))
@@ -1973,6 +1992,7 @@ def eval_auditor(**kwargs):
                     batch = sorted(self._reopen_backlog)
                     try:
                         await self._reopen_many(batch)
+                        self._note_failure()
                         self._reopen_backlog.difference_update(batch)
                         delay = REOPEN_RETRY_SECONDS
                         logger.info("eval job %s: %d failure(s) recorded after retrying", self._job_id, len(batch))
@@ -1992,6 +2012,7 @@ def eval_auditor(**kwargs):
             stored, written = await super()._write(submission_id, verdict)
             if not (stored or verdict).get("passed"):
                 await self._record_failure(submission_id)
+                self._note_failure()
             return stored, written
 
         async def _reopen_reaudited(self, submission_ids, *, drift):
@@ -3157,6 +3178,7 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
             order_judge.attach(w, records=records, store=store,
                                residual=_contract_residual(w, entry, str(job.job_id)),
                                closings=R2ClosingStore(guard=settle_archives))
+            w.intake_closed = functools.partial(intake_closed, routes, str(job.job_id), w)
         else:
             wire_order_judge(
                 w, records=records, job_store=store, params=params, miner_states=miner_states, beacon=beacon,
@@ -3271,6 +3293,25 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
             except Exception:
                 logger.exception("eval settlement of %s failed; retrying", w.job.job_id)
             await asyncio.sleep(every)
+
+    async def exhaust_dead_forever(w, every: float = 120.0) -> None:
+        """A signed episode order's prompts no miner can complete, exhausted (``sandbox.dead_prompts``). Here,
+        not in the order judge: the session book lives in this process."""
+        from reliquary.sandbox.dead_prompts import exhaust_dead_prompts
+
+        done: set[int] = set()
+        while True:
+            await asyncio.sleep(every)
+            try:
+                await exhaust_dead_prompts(store, w.job, sandbox.issuer.book.records(), done)
+            except Exception:
+                logger.exception("dead prompts of %s not checked; retrying", w.job.job_id)
+
+    def dead_prompt_jobs(w) -> list:
+        job = getattr(w, "job", None)
+        if sandbox is None or job is None or job.episode is None or not is_signed_sandbox(job):
+            return []
+        return [guarded(w, exhaust_dead_forever(w))]
 
     async def read_job(job_id):
         job, _ = await store.read_job(job_id)
@@ -3396,7 +3437,8 @@ def build_eval_control(*, store, records, dispatcher: PairedAuditDispatcher,
         routes=routes, router_for=router_for, wire=wire,
         jobs_of=lambda w: ([] if getattr(w, "judge_link", None) is not None else [
             guarded(w, w.auditor.run()), guarded(w, settle_forever(w)),
-            *([guarded(w, w.grader.run())] if getattr(w, "grader", None) is not None else [])]),
+            *([guarded(w, w.grader.run())] if getattr(w, "grader", None) is not None else [])])
+        + dead_prompt_jobs(w),
         read_entries=(order_judge.watching(read_entries) if order_judge is not None and read_entries
                       else read_entries),
         read_job=read_job, admit=admit, screen=screen,

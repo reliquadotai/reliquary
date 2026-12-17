@@ -24,7 +24,9 @@ record 0's offered tools. Then:
   final record is the next record in the chain is §5.A's (`verify_transcript`);
 * observations are never decoded or searched for: every other span's segment must be
   `renderer.next_prompt(prompt, completion, expected)`, token for token, where
-  `expected` is `render_observation(record)` or the refusal text, in call order.
+  `expected` is `render_observation(record)` or the refusal text, in call order (a native@1
+  episode, reliquary-tools/3: `render_content(record)` or the refusal text as one text block,
+  with record 0's env spec function names offered).
   Literal special-token text in an output is encoded by the renderer exactly as the
   miner's renderer encoded it (ruling 6), so it needs no rule of its own here.
 
@@ -45,7 +47,8 @@ from reliquary_sandbox.attest import (
     parse_body,
 )
 from reliquary_sandbox.attest.canonical import CanonicalError
-from reliquary_sandbox.observation import Refuse, Send, plan_call, render_observation, sent_positions
+from reliquary_sandbox.env_spec import function_names
+from reliquary_sandbox.observation import Refuse, Send, plan_call, render_content, render_observation, sent_positions
 
 from reliquary.corpus.checks import REASON_BAD_TURNS
 from reliquary.corpus.replay_compare import Action
@@ -69,17 +72,33 @@ class SignedRecords(NamedTuple):
     tools: tuple[str, ...]
     calls: list
     final: Any
+    env_spec: Any = None
+    """Record 0's env spec (a reliquary-tools/3 episode's; None otherwise)."""
 
 
 def signed_records(transcript: Mapping[str, Any]) -> SignedRecords:
-    """Record 0's offered tools, the call bodies and the final body of a transcript.
+    """Record 0's tools, the call bodies, the final body and record 0's env spec of a transcript.
     Parsed, not verified: callers verify first (`verify_transcript`) or read one an
-    intake already accepted."""
+    intake already accepted. The offered set is `offered_tools(...)`."""
     bodies = [parse_body(record["body"]) for record in transcript["records"]]
     if len(bodies) < 2 or bodies[0].kind != KIND_OPEN or bodies[-1].kind != KIND_FINAL:
         raise ValueError("a transcript runs from record 0 to a final record")
     return SignedRecords(tuple(bodies[0].tools),
-                         [body for body in bodies[1:-1] if body.kind == KIND_CALL], bodies[-1])
+                         [body for body in bodies[1:-1] if body.kind == KIND_CALL], bodies[-1],
+                         bodies[0].env_spec)
+
+
+def offered_tools(opened) -> tuple[str, ...]:
+    """The offered set calls are planned over (`plan_call(offered=...)`) for record 0 (`OpenBody`, or
+    `SignedRecords`): its env spec's function names for a reliquary-tools/3 episode, else its tools."""
+    env_spec = getattr(opened, "env_spec", None)
+    return function_names(env_spec) if env_spec is not None else tuple(opened.tools)
+
+
+def _native(renderer) -> bool:
+    from reliquary_harness.native import NativeTurnRenderer
+
+    return isinstance(renderer, NativeTurnRenderer)
 
 
 def _same_arguments(signed: Any, sent: Mapping[str, Any]) -> bool:
@@ -89,18 +108,23 @@ def _same_arguments(signed: Any, sent: Mapping[str, Any]) -> bool:
         return False
 
 
-def _observation(renderer, body) -> str:
+def _observation(renderer, body):
     """The model's text for a signed call record: its rendering, in the renderer's surface variant's
-    observation format (a harness variant may show the signed exit code first)."""
+    observation format (a harness variant may show the signed exit code first). A native@1 episode's:
+    the record's content blocks (`render_content`), as the miner's router answered it."""
+    if _native(renderer):
+        return render_content(body)
     text = render_observation(body)
     if getattr(renderer, "observation_format", "plain") == "plain":
         return text
     return renderer.observation(body, text)
 
 
-def _refusal(renderer, pair, plan) -> str:
+def _refusal(renderer, pair, plan):
     """The model's text for a call answered without a record: the harness's own (mini's format
-    errors), else the refusal's fixed text."""
+    errors), else the refusal's fixed text (one text block for a native@1 episode)."""
+    if _native(renderer):
+        return [{"type": "text", "text": plan.observation}]
     local = getattr(renderer, "refusal_observation", None)
     own = local(*pair) if local is not None else None
     return plan.observation if own is None else own
@@ -112,7 +136,7 @@ def parse_signed_trajectory(renderer: TurnRenderer, *, prompt_ids: Sequence[int]
                             offered: Collection[str], final: Any,
                             canonical: bool = True) -> ParsedTrajectory:
     """The trajectory's turns and actions, or `TrajectoryRefused`. `calls` are the
-    verified transcript's call bodies in order; `offered` is record 0's `tools`;
+    verified transcript's call bodies in order; `offered` is record 0's (`offered_tools`);
     `final` is its final body (`signed_records(...).final`).
 
     `canonical=False` (an async RL lease's episode, never exported) skips the rules that
@@ -135,7 +159,8 @@ def parse_signed_trajectory(renderer: TurnRenderer, *, prompt_ids: Sequence[int]
     full = list(prompt_ids) + list(tokens)
     offset = len(prompt_ids)
     records = list(calls)
-    offered = frozenset(offered)
+    # A native renderer was built from record 0: its env spec's functions are the offered set.
+    offered = frozenset(function_names(renderer.env_spec) if _native(renderer) else offered)
     used = 0
 
     def take(turn: int, position: int, plan: Send):
@@ -215,5 +240,5 @@ def parse_signed_trajectory(renderer: TurnRenderer, *, prompt_ids: Sequence[int]
     return ParsedTrajectory(tuple(turns), tuple(actions))
 
 
-__all__ = ["CLOSED_ON_A_CALL", "SIGNED_STOPS", "STOP_EPISODE_CLOSED", "SignedRecords", "parse_signed_trajectory",
-           "signed_records"]
+__all__ = ["CLOSED_ON_A_CALL", "SIGNED_STOPS", "STOP_EPISODE_CLOSED", "SignedRecords", "offered_tools",
+           "parse_signed_trajectory", "signed_records"]

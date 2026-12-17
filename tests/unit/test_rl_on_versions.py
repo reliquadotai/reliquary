@@ -108,3 +108,72 @@ def test_step_and_a_version_split_are_the_customer_entrys_only():
     with pytest.raises(ValueError, match="step"):
         validate_episode_block("v_smol", {"episode": _episode(episode["split"], tools=("bash", "step")),
                                           "catalogue": catalogue})
+
+
+def test_a_registry_with_a_functions_episode_parses():
+    from dataclasses import replace
+
+    from reliquary.environment.agentic_swe import NATIVE_DIGESTS
+    from reliquary.protocol.release_contract import canonical_sha256
+    from reliquary.shared.task_registry import RegistryError, parse_registry, render_registry
+    from tests.unit.episode_v2_fixtures import EPISODE, episode_block, episode_contract_dict
+    from tests.unit.service_v2_fixtures import MATH, contract_v2_dict
+    from tests.unit.test_service_task_registry import _service_entry
+
+    native = {"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen38"]}
+    contract = episode_contract_dict(episode=episode_block(tools=["functions"], harness=native))
+    contract["checkpoint"]["repo"] = "Qwen/Qwen3.8-9B"
+    generation = {"model_id": "Qwen/Qwen3.8-9B", "model_revision": contract["checkpoint"]["revision"],
+                  "environments": {MATH: {}, EPISODE: {}}}
+    contract["generation_contract_sha256"] = canonical_sha256(generation)
+    entry = replace(_service_entry(contract), contract=generation, profile_sha256=contract["generation_contract_sha256"],
+                    service_contract=contract)
+    parsed = parse_registry(render_registry({entry.task_id: entry}))[entry.task_id]
+    assert parsed == entry
+    assert parsed.service_contract["environments"][EPISODE]["episode"]["tools"] == ["functions"]
+    # Beside a legacy entry, which parses as before.
+    legacy = replace(_service_entry(contract_v2_dict()), task_id="legacy-rl")
+    both = parse_registry(render_registry({entry.task_id: entry, legacy.task_id: legacy}))
+    assert both[legacy.task_id] == legacy
+    # A native digest this build does not serve (a newer client's) refuses its task only, never the registry.
+    newer = json.loads(json.dumps(contract))
+    newer["environments"][EPISODE]["episode"]["harness"] = {**native, "digest": "0" * 64}
+    newer_entry = replace(entry, task_id="newer-rl", service_contract=newer)
+    parsed = parse_registry(render_registry({newer_entry.task_id: newer_entry, legacy.task_id: legacy}))
+    assert parsed[legacy.task_id] == legacy and parsed[newer_entry.task_id] == newer_entry
+    from reliquary.environment.agentic_swe import harness_value_refusal
+
+    assert "this build serves" in harness_value_refusal(newer["environments"][EPISODE]["episode"]["harness"])
+    # A functions episode without a native harness invalidates the registry.
+    bad = json.loads(json.dumps(contract))
+    del bad["environments"][EPISODE]["episode"]["harness"]
+    with pytest.raises(RegistryError, match="functions"):
+        parse_registry(render_registry({entry.task_id: replace(entry, service_contract=bad)}))
+
+
+@pytest.mark.parametrize("model, family", [("Qwen/Qwen3.8-27B", "qwen38"), ("Qwen/Qwen3.5-4B", "qwen35")])
+def test_an_openenv_versions_rl_block_pins_native_in_its_models_family(model, family, monkeypatch):
+    from reliquary_harness.native import NATIVE_V1
+
+    monkeypatch.setenv("RELIQUARY_NATIVE_HARNESS", "1")
+    from reliquary.customer_env.rl_episodes import episode_block, version_alias
+    from reliquary.validator.rl_async_episodes import validate_episode_block
+
+    body, version, catalogue, _ = _version(_body("openenv"))
+    record = {"env_id": str(version), "kind": "agentic", "format": "openenv"}
+    block = episode_block(record, identity=IDENTITY, model=model, max_turns=8, max_tokens_per_turn=4096)
+    assert block["episode"]["tools"] == ["functions"]
+    assert block["episode"]["harness"] == {"id": "native", "version": "1", "digest": NATIVE_V1.digest_for(family)}
+    assert validate_episode_block(version_alias(str(version)), block)["catalogue"] == catalogue
+    # A model without a family keeps the step tool and openenv-step@1; a Harbor version keeps bash-vf.
+    legacy = episode_block(record, identity=IDENTITY, model="ReliquaryForge/teutonic-i-graft-sft-cot-v2",
+                           max_turns=8, max_tokens_per_turn=4096)["episode"]
+    assert legacy["tools"] == ["step"] and (legacy["harness"]["id"], legacy["harness"]["version"]) == (
+        "openenv-step", "1")
+    harbor = episode_block({**record, "format": "harbor"}, identity=IDENTITY, model=model, max_turns=8,
+                           max_tokens_per_turn=4096)["episode"]
+    assert harbor["tools"] == ["bash", "edit"] and "harness" not in harbor
+    # Switch off: a family model keeps the legacy block, byte for byte.
+    monkeypatch.delenv("RELIQUARY_NATIVE_HARNESS")
+    off = episode_block(record, identity=IDENTITY, model=model, max_turns=8, max_tokens_per_turn=4096)["episode"]
+    assert off == legacy

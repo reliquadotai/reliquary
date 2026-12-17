@@ -121,9 +121,15 @@ class EpisodeIntake:
             return refusal
         return self._facts(request, spans, prompt_ids)
 
-    def _prompt_refusal(self, request) -> tuple[tuple[int, ...], IntakeRefusal | None]:
-        """The validator's own render of the prompt, and its fidelity and vocabulary checks."""
-        prompt_ids = self.initial_ids(request.prompt_index)
+    def _prompt_refusal(self, request, renderer=None) -> tuple[tuple[int, ...], IntakeRefusal | None]:
+        """The validator's own render of the prompt, and its fidelity and vocabulary checks. ``renderer``: a
+        native episode's own (built from its record 0), whose prompt is that record's first message."""
+        if renderer is not None:
+            from reliquary.environment.agentic_swe import episode_prompt_ids
+
+            prompt_ids = tuple(episode_prompt_ids(renderer, None))
+        else:
+            prompt_ids = self.initial_ids(request.prompt_index)
         with self._tokenizer_lock:
             expected = self._tokenizer.decode(list(prompt_ids), skip_special_tokens=False,
                                               clean_up_tokenization_spaces=False)

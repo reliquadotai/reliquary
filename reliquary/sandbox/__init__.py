@@ -14,11 +14,11 @@ from collections.abc import Mapping
 SANDBOX_DISTRIBUTION = "reliquary-sandbox"
 # The reliquary-sandbox commit this build verifies and drives. A job's contract pins
 # its own (`episode.sandbox.sandbox_commit`); both must agree.
-SANDBOX_COMMIT = "1fa9e9ab79e88e655d837566bd74a5a8a5dc9ec4"  # 4ed09e9 + image observations (openenv-step-vl@1)
+SANDBOX_COMMIT = "745eae37154cbec3d71fa5586e2f078f2c4fb398"  # 2f5dd21 + an env's control tools never offered
 
 # The gateway (reliquary-sandbox-gateway, private) the tests run as a local gateway: it depends on the client at
 # SANDBOX_COMMIT. Never a dependency of a miner or a validator.
-SANDBOX_GATEWAY_COMMIT = "c5523ce614c099e3b03d9fbd2ca39146c13a6b89"
+SANDBOX_GATEWAY_COMMIT = "9fb01fe3141edc27d20d8d6687ad3e076cc29b19"  # refuses control tools, at the client above
 # Earlier releases this one serves identically: the same option digests, bridged env
 # identities and task fingerprints for every task without a network or sidecars (d680d5e
 # changes only the harness/ distribution of 7743b57; 68e819a adds only the customer entry and
@@ -26,11 +26,17 @@ SANDBOX_GATEWAY_COMMIT = "c5523ce614c099e3b03d9fbd2ca39146c13a6b89"
 # Harbor's verifier modes and network plan, and the local gateway's budgets; d2cef97's successor a Harbor
 # task's optional health check, and its successor a health check of zero retries, the egress profile
 # packages-guarded and Hugging Face on packages). A job pinning one
-# keeps running across the release, and an install still at one is accepted. ea5654fe is the last
+# keeps running across the release, and an install still at one is accepted (ad84192: same digests; ff8d1af: its harness digests are
+# `agentic_swe.PREVIOUS_HARNESS_DIGESTS`; 2f5dd21: same digests, its env spec still offering control tools). ea5654fe is the last
 # commit before the client split: the client's modules at SANDBOX_COMMIT are its modules, plus the gateway
 # runtime's Cathedral fix and the owner lookup of a package two distributions share.
 COMPATIBLE_SANDBOX_COMMITS = frozenset({
     SANDBOX_COMMIT,
+    "2f5dd21c081d714affcdc90e5e907c4e0e632ddf",
+    "ad8419263d3e86c35405000b3e45bb84d5b54c8e",
+    "ff8d1aff6b46eeef98d6ec8b9c30be927abf8407",
+    "6b0c7d2f72ac86d675f27397b154c61b56ea58fe",
+    "1fa9e9ab79e88e655d837566bd74a5a8a5dc9ec4",
     "4ed09e976f960966c8526faaa0017fed46bfcc1f",
     "370802b873298dea38a2a192a57b36f3b3eab7d8",
     "ea5654fe57a8a02294454102d5ca60ac7d1ae986",

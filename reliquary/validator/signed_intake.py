@@ -18,7 +18,8 @@ In order, cheapest first:
    env_package (its image is the token's, checked by `verify_transcript`);
 5. prompt fidelity and vocabulary (the replay intake's own steps);
 6. the span structure, then §5.C (`parse_signed_trajectory`, record 0's tools offered,
-   the final record);
+   the final record); a native@1 episode (reliquary-tools/3) is rendered from its record 0's env spec
+   (`agentic_swe.episode_renderer`): its prompt is that spec's first message, its functions are offered;
 7. §5.D: the final diff is the state the sandbox graded;
 8. the replay intake's turn checks (short turns, budget, termination, proof shape).
 
@@ -47,7 +48,7 @@ from reliquary_sandbox.observation import TOOLS_VERSIONS
 from reliquary.corpus.checks import check_turn_spans
 from reliquary.corpus.eval_draw import has_draw
 from reliquary.corpus.job import model_closed, scores_model_closes
-from reliquary.corpus.signed_parse import STOP_EPISODE_CLOSED, parse_signed_trajectory
+from reliquary.corpus.signed_parse import STOP_EPISODE_CLOSED, offered_tools, parse_signed_trajectory
 from reliquary.corpus.signed_reasons import (
     REASON_SANDBOX_EXPIRED, REASON_SANDBOX_SESSION_REUSED, REASON_SANDBOX_STATE_MISMATCH,
     REASON_SANDBOX_TRANSCRIPT, corpus_engagement, session_seen_key, state_matches,
@@ -180,7 +181,17 @@ class SignedEpisodeIntake(EpisodeIntake):
         if opened.env_package != spec.env_package:
             return IntakeRefusal(REASON_SANDBOX_TRANSCRIPT,
                                  {"record0": "env_package", "got": opened.env_package})
-        prompt_ids, refusal = self._prompt_refusal(request)
+        from reliquary.environment.agentic_swe import NativeRenderers, episode_renderer
+
+        renderer = self._renderer
+        if isinstance(renderer, NativeRenderers):
+            # A native episode renders its own record 0 (its env spec: functions and first message).
+            try:
+                renderer = episode_renderer(renderer, opened)
+            except ValueError as exc:
+                return IntakeRefusal(REASON_SANDBOX_TRANSCRIPT, {"record0": "env_spec", "why": str(exc)})
+        prompt_ids, refusal = (self._prompt_refusal(request) if renderer is self._renderer
+                               else self._prompt_refusal(request, renderer))
         if refusal is not None:
             return refusal
         tokens = trajectory.tokens
@@ -189,9 +200,9 @@ class SignedEpisodeIntake(EpisodeIntake):
         if not spans_ok.ok:
             return IntakeRefusal(spans_ok.reason or "", dict(spans_ok.detail))
         try:
-            parse_signed_trajectory(self._renderer, prompt_ids=prompt_ids, tokens=tokens,
+            parse_signed_trajectory(renderer, prompt_ids=prompt_ids, tokens=tokens,
                                     spans=spans, stop=trajectory.stop, max_turns=episode.max_turns,
-                                    calls=result.calls, offered=opened.tools, final=final,
+                                    calls=result.calls, offered=offered_tools(opened), final=final,
                                     # A forced-draw eval episode is scored, never exported: a turn the cap
                                     # cut is taken as the model left it (``corpus.eval_draw``).
                                     canonical=not has_draw(self._job))

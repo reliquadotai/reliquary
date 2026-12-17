@@ -3385,6 +3385,9 @@ def build_corpus_router(
     router.recover_records = recover_records
     # How many decisions wait for the next ledger turn.
     router.ledger_waiting = lambda: len(turn_queue)
+    # Who may still deliver a twin once every slot is taken (the judge's close, `OrderJudgeFront`).
+    router.open_twin_hotkeys = lambda: (set() if leases_by_job.get(job_id) is None
+                                        else leases_by_job[job_id].open_twin_hotkeys())
     # A cancelled HTTP handler can leave a taken turn and its durable record
     # write running. Retirement must include those tasks, not only handlers.
     router.admission_pending = lambda: bool(

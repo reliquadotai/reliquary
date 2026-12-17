@@ -48,8 +48,9 @@ class _Call:
 
 
 class _Renderer:
-    def __init__(self, images):
+    def __init__(self, images, mcp=False):
         self._images = images
+        self._mcp_images = mcp
 
 
 def test_signed_images_come_from_the_call_records_in_order_and_only_for_an_image_harness():
@@ -62,6 +63,17 @@ def test_signed_images_come_from_the_call_records_in_order_and_only_for_an_image
     images = signed_images(calls, _Renderer(True))
     assert len(images) == 3 and images[0] == _uri("red") and images[2] == _uri("green")
     assert signed_images(calls, _Renderer(False)) == []
+
+
+def test_an_mcp_vl_harness_signs_the_images_an_mcp_tool_returns():
+    # openenv-mcp-vl@2 shows an MCP ImageContent as an image: the verifier must read the same images back
+    pytest.importorskip("reliquary_harness.images", reason="a sandbox client with image observations")
+    from reliquary.shared.vision_inputs import signed_images
+
+    image = {"type": "image", "data": _uri("red").split(",", 1)[1], "mimeType": "image/png", "annotations": None}
+    calls = [_Call(json.dumps({"content": [{"type": "text", "text": "the canvas"}, image]}))]
+    assert signed_images(calls, _Renderer(True, mcp=True)) == [_uri("red")]
+    assert signed_images(calls, _Renderer(True)) == []  # openenv-mcp-vl@1 reads it as text, as before
 
 
 def test_a_text_audit_request_binds_as_before_images_existed():
@@ -127,3 +139,28 @@ def test_an_episodes_images_start_with_its_task_prompts():
     renderer.spec = _Spec()
     prompt = 'Do it.\nInitial observation:\n{"screen":"' + _uri("red") + '"}'
     assert signed_images([_Call(json.dumps({"a": _uri("blue")}))], renderer, prompt) == [_uri("red"), _uri("blue")]
+
+
+QWEN35_TOKENIZER = os.environ.get("RELIQUARY_TEST_QWEN35_TOKENIZER")
+
+
+@pytest.mark.skipif(not QWEN35_TOKENIZER, reason="set RELIQUARY_TEST_QWEN35_TOKENIZER to a Qwen3.5 tokenizer+processor dir")
+def test_a_native_episodes_signed_images_are_its_first_messages_then_its_call_records():
+    from reliquary.environment.agentic_swe import NATIVE_DIGESTS, turn_renderer_for
+    from reliquary.shared.vision_inputs import signed_images
+
+    spec = {"format": "reliquary-env/1", "instructions": "", "functions": [
+        {"name": "look", "description": "Look.", "parameters": {"type": "object", "properties": {}}}],
+        "first_message": [{"type": "image", "data": _uri("red")}, {"type": "text", "text": "Draw it."}],
+        "modalities": ["image", "text"]}
+    # Each call's images are its signed `images`, never searched for in its output text.
+    calls = [{"turn": 0, "output": json.dumps({"a": _uri("green")}), "images": [_uri("blue")]},
+             {"turn": 1, "output": "x", "images": [_uri("red")]}]
+    vision = turn_renderer_for({"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen35"]}, ("functions",),
+                               QWEN35_TOKENIZER, {"env_spec": spec})
+    assert signed_images(calls, vision, turns=3) == [_uri("red"), _uri("blue"), _uri("red")]
+    # The last turn's calls are never rendered (a limit stop): their images are not the episode's.
+    assert signed_images(calls, vision, turns=2) == [_uri("red"), _uri("blue")]
+    text = turn_renderer_for({"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen38"]}, ("functions",),
+                             QWEN35_TOKENIZER, {"env_spec": spec})
+    assert signed_images(calls, text, turns=3) == []

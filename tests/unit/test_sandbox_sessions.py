@@ -156,6 +156,28 @@ def test_a_customer_tasks_cpu_budget_is_its_wall_time_on_every_cpu_it_declares(t
     assert half.cpu_s == max(JOB.episode.sandbox.budgets.cpu_s, -(-half.wall_s * 1500 // 1000))  # rounded up
 
 
+def test_a_customer_tasks_memory_budget_has_a_margin(tmp_path):
+    """2026-12-14: a customer box sized to exactly its memory budget failed room_oom with an idle agent (the room's own
+    system and the env's services take their share): its budget gets a quarter more, at least 512 MiB, at most the
+    gateways' 16 GiB."""
+    from reliquary.sandbox.sessions import CUSTOMER_MEMORY_CEILING
+
+    customer = dataclasses.replace(JOB, episode=dataclasses.replace(JOB.episode, customer={
+        "env_id": "customer:acct/fix@" + "a" * 64, "tasks_sha256": "a" * 64, "image": None}))
+    declared = _budgets(build(tmp_path, limits={"memory_bytes": 8 * 1024**3}, job=customer))
+    assert declared.memory_bytes == 10 * 1024**3
+    base = JOB.episode.sandbox.budgets.memory_bytes
+    default = _budgets(build(tmp_path / "default", job=customer))
+    assert default.memory_bytes == min(CUSTOMER_MEMORY_CEILING, base + max(512 * 1024**2, base // 4))
+    big = _budgets(build(tmp_path / "big", limits={"memory_bytes": 15 * 1024**3}, job=customer))
+    assert big.memory_bytes == CUSTOMER_MEMORY_CEILING == 16 * 1024**3
+
+
+def test_a_bridged_envs_memory_budget_has_no_margin(tmp_path):
+    budgets = _budgets(build(tmp_path, limits={"memory_bytes": 8 * 1024**3}))
+    assert budgets.memory_bytes == max(JOB.episode.sandbox.budgets.memory_bytes, 8 * 1024**3)
+
+
 def test_a_bridged_envs_cpu_budget_stays_the_jobs(tmp_path):
     """Only customer versions: a bridged env's gateways cap CPU time at their own figure."""
     budgets = _budgets(build(tmp_path, limits={"wall_s": 9000}, cpu_millis=2000))
@@ -1373,3 +1395,34 @@ def test_a_corpus_engagement_never_loads_the_rl_module():
     )
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+def _claims(env, grant):
+    return attest.verify_session_token(grant.token, {"v1": attest.public_key_from_b64(env.validator.public_key_b64)})
+
+
+def test_a_functions_job_asks_the_gateway_for_tools_v3(tmp_path):
+    from reliquary.environment.agentic_swe import NATIVE_DIGESTS
+    from tests.unit.test_corpus_job_signed_sandbox import sandbox_spec
+
+    native = {"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen38"]}
+    job = parse_job(_manifest(episode=signed_episode(sandbox=sandbox_spec(tools=["functions"]),
+                                                     harness_spec=native)))
+    env = build(tmp_path, job=job)
+    grant = asyncio.run(env.issuer.open(hotkey="5Hot", request_id="a" * 32,
+                                        engagement={**CORPUS, "job_id": job.job_id}))
+    from reliquary_sandbox.attest.records import FUNCTIONS_TOOLS_VERSION
+
+    assert grant.token["claims"]["tools_version"] == FUNCTIONS_TOOLS_VERSION == "reliquary-tools/3"
+    assert _claims(env, grant).tools_version == "reliquary-tools/3"
+
+
+def test_a_legacy_job_token_has_no_tools_version(tmp_path):
+    env = build(tmp_path)
+    grant = open_(env)
+    claims = _claims(env, grant)
+    assert "tools_version" not in grant.token["claims"] and claims.tools_version is None
+    # The token is the one a build without tools_version signed: the same claims, the same bytes.
+    legacy = dict(grant.token["claims"])
+    assert set(legacy) == {f for f in attest.SessionClaims.__dataclass_fields__ if f != "tools_version"}
+    assert attest.issue_session_token(attest.SessionClaims.from_dict(legacy), env.validator) == grant.token
