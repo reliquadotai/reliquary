@@ -36,9 +36,6 @@ class Miner:
     def set_markets(self, urls):
         self.markets = urls
 
-    def run_once(self):
-        self.rounds += 1
-        return 0
 
 
 def test_the_follower_reads_the_list_again_when_due_and_keeps_its_markets_on_error():
@@ -63,4 +60,4 @@ def test_the_follower_reads_the_list_again_when_due_and_keeps_its_markets_on_err
     assert miner.markets == ["http://front/rl/t-best", "http://front/rl/t-cheap"]
     now[0] = 120
     follower.step()
-    assert miner.markets == ["http://front/rl/t-new"] and miner.rounds == 4
+    assert miner.markets == ["http://front/rl/t-new"]

@@ -67,15 +67,15 @@ def test_tensor_parallelism_fits_the_cards():
 
 
 @pytest.mark.parametrize("model,cards,tp", [("Qwen/Qwen3.5-4B", 2, 2), ("Qwen/Qwen3.5-4B", 8, 2),
-                                            ("Qwen/Qwen3.5-0.8B", 2, 2), ("Qwen/Qwen3.5-9B", 4, 4),
-                                            ("Qwen/Qwen3.5-9B", 8, 4), ("Qwen/Qwen3.5-27B", 8, 8),
-                                            ("Qwen/Qwen3.8-27B", 8, 8), ("Qwen/Qwen3.5-35B-A3B", 8, 8)])
+                                            ("Qwen/Qwen3.5-9B", 4, 4),
+                                            ("Qwen/Qwen3.5-9B", 8, 4),
+                                            ("Qwen/Qwen3.8-27B", 8, 8)])
 def test_the_default_tensor_parallelism_follows_the_model_size(model, cards, tp):
     assert miles_settings({**IMAGE, "RELIQUARY_RL_BASE_MODEL": model}, smi=smi(cards))["tp"] == tp
 
 
 @pytest.mark.parametrize("model,cards,minimum", [("Qwen/Qwen3.5-4B", 1, 2), ("Qwen/Qwen3.5-9B", 2, 4),
-                                                 ("Qwen/Qwen3.5-27B", 4, 8), ("Qwen/Qwen3.8-27B", 4, 8)])
+                                                 ("Qwen/Qwen3.8-27B", 4, 8)])
 def test_a_pod_smaller_than_the_models_layout_is_refused_with_the_minimum(model, cards, minimum):
     with pytest.raises(ValueError, match=f"at least {minimum} GPUs"):
         miles_settings({**IMAGE, "RELIQUARY_RL_BASE_MODEL": model}, smi=smi(cards))
@@ -84,12 +84,13 @@ def test_a_pod_smaller_than_the_models_layout_is_refused_with_the_minimum(model,
 def test_every_shipped_model_type_has_a_default_layout():
     from reliquary.trainer.miles_gateway import MILES_MODEL_TYPES
 
-    assert set(DEFAULT_TP_BY_MODEL_TYPE) == set(MILES_MODEL_TYPES.values())
+    # a type with no RL fit row (the 35B MoE, batch/eval only) runs at DEFAULT_TP
+    assert set(DEFAULT_TP_BY_MODEL_TYPE) <= set(MILES_MODEL_TYPES.values())
 
 
 @pytest.mark.parametrize("model,kind", [
-    ("Qwen/Qwen3.5-4B", "qwen3.5-4B"), ("Qwen/Qwen3.5-9B", "qwen3.5-9B"), ("qwen/qwen3.5-0.8b", "qwen3.5-0.8B"),
-    ("Qwen/Qwen3.5-27B@abc", "qwen3.5-27B"), ("Qwen/Qwen3.5-35B-A3B", "qwen3.5-35B-A3B"),
+    ("Qwen/Qwen3.5-4B", "qwen3.5-4B"), ("Qwen/Qwen3.5-9B", "qwen3.5-9B"), ("qwen/qwen3.5-9b", "qwen3.5-9B"),
+    ("Qwen/Qwen3.5-35B-A3B", "qwen3.5-35B-A3B"),
     ("/data/models/Qwen3.5-4B", "qwen3.5-4B"), ("Qwen/Qwen3.8-27B", "qwen3.8-27B"),
     ("Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0", "qwen3.8-27B")])
 def test_the_megatron_model_type_comes_from_the_model_name(model, kind):

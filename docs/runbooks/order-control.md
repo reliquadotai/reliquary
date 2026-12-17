@@ -540,6 +540,9 @@ It needs network to drand and to the Hugging Face hub. Route it with the locatio
 `reliquary corpus order-nginx --port 8791` prints for the same `RELIQUARY_ADMIN_TASK_PREFIX`; miners need
 no setting. The admin service and the order control must run with the same prefix.
 
+The managed LoRA RL loops run beside it from the same image, as their own container (`lora-loops`):
+`docs/runbooks/lora-loops.md`.
+
 ## Code-execution grading (LiveCodeBench)
 
 A Verifiers set whose reward runs code (`needs_runtime: true` on its card) is graded on the admin. For

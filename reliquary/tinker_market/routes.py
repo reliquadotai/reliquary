@@ -248,8 +248,17 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
 
     @router.post(f"{GATEWAY_PREFIX}/checkpoints/reads")
     async def checkpoint_reads(request: Request):
-        return await checkpoint_call(request, lambda b: (_strs(b["keys"]),),
-                                     lambda keys: {"urls": checkpoints.grant_reads(keys)})
+        def parse(b: dict) -> tuple:
+            if "name" in b:                    # one checkpoint by name (a resuming pod), else raw keys
+                return ("name", *_strs([b["model_id"], b["kind"], b["name"]]))
+            return ("keys", _strs(b["keys"]))
+
+        def call(mode, *args) -> dict:
+            if mode == "keys":
+                return {"urls": checkpoints.grant_reads(*args)}
+            entry, urls = checkpoints.read_checkpoint(*args)
+            return {"entry": entry, "urls": urls}
+        return await checkpoint_call(request, parse, call)
 
     @router.post(f"{GATEWAY_PREFIX}/checkpoints/commit")
     async def checkpoint_commit(request: Request):

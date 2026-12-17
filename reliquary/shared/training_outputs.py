@@ -44,7 +44,7 @@ _METRICS = frozenset(
     }
 )
 _ENV = re.compile(
-    r"train/env/[a-zA-Z0-9_.-]{1,96}/(?:reward_mean|reward_nonzero_ratio|raw_completion_tokens|rollouts)$"
+    r"train/env/[a-zA-Z0-9_.-]{1,96}/(?:reward_mean|reward_nonzero_ratio|correct_ratio|raw_completion_tokens|rollouts)$"
 )
 _SHA = re.compile(r"[0-9a-f]{64}$")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")

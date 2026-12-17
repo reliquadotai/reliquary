@@ -11,7 +11,7 @@ from reliquary.protocol.release_contract import canonical_sha256
 from reliquary.rl_orders import pod_delivery
 from reliquary.rl_orders.checkpoint_delivery import CHUNK_BYTES, CheckpointUnavailable, _artifact_id
 from reliquary.rl_orders.pod_delivery import NONE_SCHEMA, SCHEMA, SCHEMA_V2, PodCheckpointStore, PodDeliveries
-from reliquary.rl_orders.tinker_delivery import RETENTION_S, deliver_tinker, sweep_expired
+from reliquary.rl_orders.lora_delivery import RETENTION_S, deliver_lora, sweep_expired
 from reliquary.tinker_market.checkpoints import PREFIX as TINKER_PREFIX
 from reliquary.tinker_market.checkpoints import OrderCheckpoints
 from reliquary.validator.rl_supervisor import Supervisor
@@ -80,7 +80,7 @@ class Bucket:
 
 def _entry(task_id=TASK, status="retired"):
     return SimpleNamespace(task_id=task_id, status=status, retired_at=123,
-                           params={"training_order": {"mode": "tinker", "training_id": "t1",
+                           params={"training_order": {"mode": "lora", "training_id": "t1",
                                                       "order_sha256": "a" * 64}})
 
 
@@ -101,7 +101,7 @@ def setup():
 
 
 def _deliver(store, oc, *, final=True, saves="done"):
-    return deliver_tinker(_entry(), store, oc, is_final=lambda e: final, final_saves=saves,
+    return deliver_lora(_entry(), store, oc, is_final=lambda e: final, final_saves=saves,
                           retired_time=lambda e: RETIRED)
 
 
@@ -175,7 +175,7 @@ def test_no_commit_delivers_no_steps(setup):
 
 def test_a_no_steps_decision_past_its_retention_writes_no_marker(setup):
     bucket, store, oc = setup
-    late = deliver_tinker(_entry(), store, oc, is_final=lambda e: True, final_saves="none",
+    late = deliver_lora(_entry(), store, oc, is_final=lambda e: True, final_saves="none",
                           retired_time=lambda e: 1000.0 - RETENTION_S)
     assert late == "no_steps" and store.load_none(TASK) is None
 
@@ -194,7 +194,7 @@ def test_sweep_deletes_after_expiry_only(setup):
     _deliver(store, oc)
     bucket.put_object("private", f"{TINKER_PREFIX}{TASK}/m1/weights/late/c9/x.bin", b"left")   # a leftover
     nothing = OrderCheckpoints(bucket, "private", "order-tinker-t3", clock=lambda: 1000.0)
-    assert deliver_tinker(_entry("order-tinker-t3"), store, nothing, is_final=lambda e: True, final_saves="none",
+    assert deliver_lora(_entry("order-tinker-t3"), store, nothing, is_final=lambda e: True, final_saves="none",
                           retired_time=lambda e: RETIRED) == "no_steps"
     tasks3 = {"order-tinker-t3": RETIRED}
     assert sweep_expired(store, tasks3, RETIRED + RETENTION_S - 1) == [] and store.load_none("order-tinker-t3")
@@ -260,13 +260,13 @@ def test_v1_hosted_manifests_still_validate(setup):
 def test_deliveries_route_tinker_orders(monkeypatch, setup):
     bucket, store, oc = setup
     _save(bucket, oc, "m1", "weights", "step-1", 10.0, {"adapter.safetensors": b"abc"})
-    from reliquary.rl_orders import tinker_delivery
+    from reliquary.rl_orders import lora_delivery
     from reliquary.validator import rl_spend, rl_supervisor
 
     monkeypatch.setattr(PodCheckpointStore, "from_env", classmethod(lambda cls, **kw: store))
     monkeypatch.setattr(rl_supervisor, "admin_final", lambda e: True)
     monkeypatch.setattr(rl_spend, "read_spend", lambda t: {"task_id": t, "final_saves": "done"})
-    monkeypatch.setattr(tinker_delivery, "entry_retired_time", lambda e: RETIRED)
+    monkeypatch.setattr(lora_delivery, "entry_retired_time", lambda e: RETIRED)
     monkeypatch.setattr(pod_delivery, "deliver_order", lambda *a, **k: pytest.fail("hosted path"))
     assert PodDeliveries()._from_env(_entry()) == "delivered"
     assert store.load_manifest(TASK)["expires_at"] == RETIRED + RETENTION_S
@@ -318,7 +318,7 @@ def test_an_index_entry_the_manifest_cannot_hold_is_skipped(setup, caplog):
 
     bucket, store, oc = setup
     # bittensor's import leaves loggers that exist then at CRITICAL (shared/log_levels.py): ask for ERROR here.
-    caplog.set_level("ERROR", logger="reliquary.rl_orders.tinker_delivery")
+    caplog.set_level("ERROR", logger="reliquary.rl_orders.lora_delivery")
     _save(bucket, oc, "m1", "weights", "step-1", 10.0, {"adapter.safetensors": b"abc"})
     key = f"{TINKER_PREFIX}{TASK}/index.json"
     doc = json.loads(bucket.objects[key])
@@ -343,7 +343,7 @@ def test_a_retired_order_whose_index_never_stopped_stops_at_retirement(setup, sa
 
     def attempt(at, retired):
         later = OrderCheckpoints(bucket, "private", TASK, clock=lambda: at)
-        return deliver_tinker(_entry(), store, later, is_final=lambda e: True, final_saves=saves,
+        return deliver_lora(_entry(), store, later, is_final=lambda e: True, final_saves=saves,
                               retired_time=lambda e: retired)
 
     assert attempt(1000.0, 900.0) == "waiting"
@@ -357,7 +357,7 @@ def test_a_save_past_its_customer_ttl_is_not_delivered(setup, caplog):
     import json
 
     bucket, store, oc = setup
-    caplog.set_level("INFO", logger="reliquary.rl_orders.tinker_delivery")
+    caplog.set_level("INFO", logger="reliquary.rl_orders.lora_delivery")
     _save(bucket, oc, "m1", "weights", "kept", 10.0, {"adapter.safetensors": b"abc"})
     _save(bucket, oc, "m1", "weights", "expired", 20.0, {"adapter.safetensors": b"def"})
     _save(bucket, oc, "m1", "weights", "alive", 30.0, {"adapter.safetensors": b"ghi"})
@@ -386,7 +386,7 @@ def test_an_order_whose_saves_all_expired_delivers_no_steps(setup):
 
 def test_the_delivery_skip_pass_counts_chunks():
     from reliquary.rl_orders.checkpoint_delivery import MAX_CHUNKS
-    from reliquary.rl_orders.tinker_delivery import _saved
+    from reliquary.rl_orders.lora_delivery import _saved
 
     size = 40 * CHUNK_BYTES + 1                                          # 41 chunks, 40 chunks' worth of bytes
     def entry(name, created, n):
@@ -396,3 +396,81 @@ def test_the_delivery_skip_pass_counts_chunks():
     index = {"models": {"m1": {"weights/old": entry("old", 1.0, 200), "weights/new": entry("new", 2.0, 200)}}}
     assert 400 * 41 > MAX_CHUNKS
     assert [e["name"] for e in _saved(TASK, index, now=3.0)] == ["new"]
+
+
+def _managed_entry():
+    entry = _entry()
+    entry.params["training_order"]["lora"] = {"loop": "managed"}
+    return entry
+
+
+def _named_and_auto_saves(bucket, oc, *, final_at=None):
+    _save(bucket, oc, "m1", "weights", "000010", 100.0, {"adapter.safetensors": b"ten"})
+    if final_at is not None:
+        _save(bucket, oc, "m1", "weights", "final", final_at, {"adapter.safetensors": b"fin"})
+    _save(bucket, oc, "m1", "auto", "final", 300.0, {"adapter.safetensors": b"auto"})
+
+
+def _deliver_entry(entry, store, oc):
+    return deliver_lora(entry, store, oc, is_final=lambda e: True, final_saves="done", retired_time=lambda e: RETIRED)
+
+
+def _slots(manifest):
+    return {f'{c["kind"]}/{c["name"]}' for c in manifest["checkpoints"]}
+
+
+def test_managed_delivery_skips_auto(setup):
+    bucket, store, oc = setup
+    _named_and_auto_saves(bucket, oc, final_at=200.0)
+    assert _deliver_entry(_managed_entry(), store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    assert _slots(manifest) == {"weights/000010", "weights/final"}
+    assert manifest["latest"] == {"model_id": "m1", "kind": "weights", "name": "final"}
+
+
+def test_managed_gave_up_latest_is_newest_named(setup):
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "weights", "000010", 100.0, {"adapter.safetensors": b"ten"})
+    _save(bucket, oc, "m1", "weights", "000020", 200.0, {"adapter.safetensors": b"twenty"})
+    _save(bucket, oc, "m1", "auto", "final", 300.0, {"adapter.safetensors": b"auto"})
+    assert _deliver_entry(_managed_entry(), store, oc) == "delivered"
+    assert store.load_manifest(TASK)["latest"] == {"model_id": "m1", "kind": "weights", "name": "000020"}
+
+
+def test_byol_delivery_unchanged(setup):
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "weights", "000010", 100.0, {"adapter.safetensors": b"ten"})
+    _save(bucket, oc, "m1", "weights", "000020", 200.0, {"adapter.safetensors": b"twenty"})
+    _save(bucket, oc, "m1", "auto", "final", 300.0, {"adapter.safetensors": b"auto"})
+    assert _deliver_entry(_entry(), store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    assert "auto/final" in _slots(manifest)
+    assert manifest["latest"] == {"model_id": "m1", "kind": "auto", "name": "final"}
+
+
+def test_managed_with_only_auto_saves_delivers_the_newest(setup):
+    bucket, store, oc = setup
+    _save(bucket, oc, "m1", "auto", "5", 100.0, {"adapter.safetensors": b"old"})
+    _save(bucket, oc, "m1", "auto", "9", 300.0, {"adapter.safetensors": b"new"})
+    assert _deliver_entry(_managed_entry(), store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    assert _slots(manifest) == {"auto/9"}
+    assert manifest["latest"] == {"model_id": "m1", "kind": "auto", "name": "9"}
+
+
+def test_managed_delivery_holds_only_the_retained_saves(setup):
+    # final and the newest MANAGED_PERIODIC_KEPT periodic saves (both kinds): what the loop keeps
+    from reliquary.tinker_market.checkpoints import MANAGED_PERIODIC_KEPT
+
+    bucket, store, oc = setup
+    for i, step in enumerate(range(10, 70, 10)):
+        model = "m0" if step < 30 else "m1"                   # a pod loss: the earlier saves under another model
+        for kind in ("weights", "sampler_weights"):
+            _save(bucket, oc, model, kind, f"{step:06d}", float(step), {"adapter.safetensors": bytes([i, 1])})
+    _save(bucket, oc, "m1", "weights", "final", 500.0, {"adapter.safetensors": b"fin"})
+    _save(bucket, oc, "m1", "auto", "final", 600.0, {"adapter.safetensors": b"auto"})
+    assert _deliver_entry(_managed_entry(), store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    kept = [f"{s:06d}" for s in range(70 - 10 * MANAGED_PERIODIC_KEPT, 70, 10)]
+    assert _slots(manifest) == {"weights/final", *(f"{k}/{n}" for k in ("weights", "sampler_weights") for n in kept)}
+    assert manifest["latest"] == {"model_id": "m1", "kind": "weights", "name": "final"}

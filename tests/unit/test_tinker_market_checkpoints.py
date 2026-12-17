@@ -436,3 +436,128 @@ def test_a_final_done_before_the_stop_is_refused():
     assert oc.index()["final_done"] == [] and not oc.index()["final_reported"]
     oc.stop(clock())
     assert oc.final_state(clock()) == "pending"
+
+
+def test_read_checkpoint_returns_entry_and_urls():
+    s3, _, oc = _make()
+    files = ["adapter_model.safetensors", "adapter_state--.metadata"]
+    rec = {"model_id": MODEL, "kind": "weights", "name": "000010", "commit_id": "c10", "created_at": 5.0,
+           "ttl_seconds": None, "files": []}
+    for f in files:
+        s3.objects[oc.object_key(MODEL, "weights", "000010", "c10", f)] = (b"abc", '"x"')
+        rec["files"].append({"name": f, "size": 3, "sha256": "ab" * 32})
+    oc.commit(rec)
+    entry, urls = oc.read_checkpoint(MODEL, "weights", "000010")
+    assert entry["commit_id"] == "c10"
+    assert {f["name"] for f in entry["files"]} == set(files)
+    assert set(urls) == set(files) and all("get_object" in u for u in urls.values())
+
+
+def test_read_unindexed_refused():
+    _, _, oc = _make()
+    with pytest.raises(CheckpointRefused) as e:
+        oc.read_checkpoint(MODEL, "weights", "000010")
+    assert e.value.code == "missing"
+
+
+@pytest.mark.parametrize("kind", ["weights", "sampler_weights"])
+def test_managed_final_named_after_stop(kind):
+    s3 = FakeS3()
+    clock = Clock()
+    managed = OrderCheckpoints(s3, "bkt", TASK, clock=clock, managed=True)
+    key = managed.object_key(MODEL, kind, "final", "c1", "f")
+    managed.stop(clock())
+    assert key in managed.grant_uploads([key], [3])
+    plain = OrderCheckpoints(s3, "bkt", TASK, clock=clock)
+    with pytest.raises(CheckpointRefused) as e:
+        plain.grant_uploads([key], [3])
+    assert e.value.code == "closed"
+    clock.t += FINAL_WINDOW_S + 1
+    for oc in (managed, plain):
+        with pytest.raises(CheckpointRefused) as e:
+            oc.grant_uploads([key], [3])
+        assert e.value.code == "closed"
+
+
+def _managed_save(s3, oc, model, name, created, files=1):
+    recs = []
+    for kind in ("weights", "sampler_weights"):
+        fs = []
+        for i in range(files):
+            key = oc.object_key(model, kind, name, "c1", f"f{i}.bin")
+            s3.objects[key] = (b"abc", '"x"')
+            fs.append({"name": f"f{i}.bin", "size": 3, "sha256": "ab" * 32})
+        recs.append({"model_id": model, "kind": kind, "name": name, "commit_id": "c1", "created_at": created,
+                     "ttl_seconds": 604800, "files": fs})
+    for rec in recs:
+        oc.commit(rec)
+
+
+def test_a_managed_order_keeps_only_its_newest_periodic_saves():
+    # the backstop of the loop's own pruning: a lost pod's saves cannot be deleted through its replacement
+    from reliquary.tinker_market.checkpoints import MANAGED_PERIODIC_HELD
+
+    s3, clock = FakeS3(), Clock()
+    oc = OrderCheckpoints(s3, "bkt", TASK, clock=clock, managed=True)
+    oc.commit(_save(s3, oc, name="7", commit="a1", kind="auto")[1])       # the gateway's own: not the loop's
+    for step in range(10, 400, 10):
+        model = "old-model" if step < 200 else MODEL                       # a pod loss at step 200
+        clock.t += 1
+        _managed_save(s3, oc, model, f"{step:06d}", created=float(step))
+    models = oc.index()["models"]
+    held = sorted((e["model_id"], e["name"]) for es in models.values() for e in es.values()
+                  if e["kind"] == "weights")
+    assert held == [(MODEL, f"{s:06d}") for s in range(400 - 10 * MANAGED_PERIODIC_HELD, 400, 10)]
+    assert all(f"sampler_weights/{n}" in models[MODEL] for _, n in held)
+    assert "auto/7" in models[MODEL]
+    assert not any(k.startswith(f"{PREFIX}{TASK}/old-model/") for k in s3.objects), "evicted objects are deleted"
+    # final never goes
+    _managed_save(s3, oc, MODEL, "final", created=1000.0)
+    for step in range(400, 460, 10):
+        clock.t += 1
+        _managed_save(s3, oc, MODEL, f"{step:06d}", created=float(step + 1000))
+    assert "weights/final" in oc.index()["models"][MODEL]
+
+
+def test_eviction_ranks_by_the_markets_clock_not_the_pods():
+    from reliquary.tinker_market.checkpoints import MANAGED_PERIODIC_HELD
+
+    s3, clock = FakeS3(), Clock()
+    oc = OrderCheckpoints(s3, "bkt", TASK, clock=clock, managed=True)
+    clock.t = 100000.0
+    for step in range(10, 60, 10):                                         # the lost pod
+        clock.t += 600
+        _managed_save(s3, oc, "old-model", f"{step:06d}", created=clock.t)
+    for step in range(60, 60 + 10 * MANAGED_PERIODIC_HELD, 10):            # the replacement: clock 2 h behind
+        clock.t += 600
+        _managed_save(s3, oc, MODEL, f"{step:06d}", created=clock.t - 7200)
+    models = oc.index()["models"]
+    held = sorted((e["model_id"], e["name"]) for es in models.values() for e in es.values()
+                  if e["kind"] == "weights")
+    assert held == [(MODEL, f"{s:06d}") for s in range(60, 60 + 10 * MANAGED_PERIODIC_HELD, 10)]
+    assert "old-model" not in models or not models["old-model"]
+
+
+def test_a_plain_order_keeps_every_save():
+    s3, clock = FakeS3(), Clock()
+    oc = OrderCheckpoints(s3, "bkt", TASK, clock=clock)
+    for step in range(10, 100, 10):
+        _managed_save(s3, oc, MODEL, f"{step:06d}", created=float(step))
+    assert len(oc.index()["models"][MODEL]) == 18
+
+
+def test_the_retained_saves_stay_under_every_cap():
+    # the retention the comment in checkpoints.py derives: none of it grows with the run's length
+    from reliquary.rl_orders.checkpoint_delivery import CHUNK_BYTES, MAX_CHUNKS
+    from reliquary.rl_orders.pod_delivery import MAX_TOTAL_BYTES, MAX_V2_FILES
+    from reliquary.tinker_market.checkpoints import (
+        AUTO_SAVES_HELD, MANAGED_FILES_PER_AUTO_SAVE, MANAGED_FILES_PER_SAVE, MANAGED_PERIODIC_HELD,
+        MANAGED_PERIODIC_KEPT, MANAGED_SAVE_BYTES, MAX_CHECKPOINTS,
+    )
+
+    assert MANAGED_PERIODIC_HELD == MANAGED_PERIODIC_KEPT + 1
+    saves = MANAGED_PERIODIC_HELD + 1                       # + final
+    assert 2 * saves + AUTO_SAVES_HELD <= MAX_CHECKPOINTS
+    assert saves * MANAGED_FILES_PER_SAVE + AUTO_SAVES_HELD * MANAGED_FILES_PER_AUTO_SAVE <= MAX_V2_FILES
+    assert (saves + AUTO_SAVES_HELD) * MANAGED_SAVE_BYTES <= MAX_TOTAL_BYTES
+    assert (saves + AUTO_SAVES_HELD) * (MANAGED_SAVE_BYTES // CHUNK_BYTES + MANAGED_FILES_PER_SAVE) <= MAX_CHUNKS

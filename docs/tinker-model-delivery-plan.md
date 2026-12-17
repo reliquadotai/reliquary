@@ -127,16 +127,16 @@ def test_final_state_none_without_models(): ...
 - [ ] **Step 4: Run** the same command — Expected: pass.
 - [ ] **Step 5: Commit** `feat(tinker): checkpoint grants and the stop signal on the market`
 
-### Task 3: Delivery and retention (`rl_orders/tinker_delivery.py`, `rl_supervisor.py`)
+### Task 3: Delivery and retention (`rl_orders/lora_delivery.py`, `rl_supervisor.py`)
 
 **Files:**
-- Create: `reliquary/rl_orders/tinker_delivery.py`
+- Create: `reliquary/rl_orders/lora_delivery.py`
 - Modify: `reliquary/rl_orders/pod_delivery.py` (`_PodManifest` accepts schema v2; `PodDeliveries._from_env` routes
   Tinker entries; `PodCheckpointStore.open_range` unchanged)
 - Modify: `reliquary/validator/rl_supervisor.py` (`_deliver_finished` includes Tinker entries; new `_sweep_expired`)
 - Modify: `reliquary/admin/service.py` (`/training/{task_id}/checkpoint` and `/files/{artifact_id}` serve Tinker
   manifests; answer 410 `training_checkpoint_expired` after `expires_at`)
-- Test: `tests/unit/test_tinker_delivery.py`
+- Test: `tests/unit/test_lora_delivery.py`
 
 **Interfaces:**
 - Consumes: Task 1 `OrderCheckpoints.index()`, `object_key`; `PodCheckpointStore._copy`, `_artifact_id`.
@@ -146,7 +146,7 @@ def test_final_state_none_without_models(): ...
     "kind", "name"}`, `"expires_at": float`; `files` kinds add `"adapter"`; v2 needs ≥ 1 file and no `index`/`weights`
     rule.
   - `RETENTION_S = 30 * 86_400`.
-  - `deliver_tinker(entry, store: PodCheckpointStore, checkpoints: OrderCheckpoints, *, is_final, final_saves) -> str`
+  - `deliver_lora(entry, store: PodCheckpointStore, checkpoints: OrderCheckpoints, *, is_final, final_saves) -> str`
     in `{"delivered", "no_steps", "waiting"}`: waits on `is_final(entry)` and `final_saves in {"done", "none"}`;
     copies every indexed file with `store._copy` (source: the private object), writes the v2 manifest, then deletes the
     `tinker-checkpoints` prefix.
@@ -158,7 +158,7 @@ def test_final_state_none_without_models(): ...
   `test_a_corrupted_object_fails_the_delivery` (sha mismatch -> `CheckpointUnavailable`, no manifest),
   `test_no_commit_delivers_no_steps`, `test_expires_at_is_retirement_plus_30_days`,
   `test_sweep_deletes_after_expiry_only`, `test_v1_hosted_manifests_still_validate`.
-- [ ] **Step 2: Run** `pytest -q -n 2 tests/unit/test_tinker_delivery.py tests/unit -k "pod_delivery or rl_supervisor"` — Expected: new tests fail, old ones pass.
+- [ ] **Step 2: Run** `pytest -q -n 2 tests/unit/test_lora_delivery.py tests/unit -k "pod_delivery or rl_supervisor"` — Expected: new tests fail, old ones pass.
 - [ ] **Step 3: Implement** to the interface. `_deliver_finished` offers an entry whose `training_order.mode ==
   "tinker"`; `final_saves` is read from the spend summary (`rl_spend.read_spend`). `_sweep_expired` runs once an hour
   over retired Tinker entries.
