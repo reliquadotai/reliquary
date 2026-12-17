@@ -26,15 +26,56 @@ SETTLE_EVERY_S = 60.0
 logger = logging.getLogger("reliquary.tinker_market")
 
 
+def is_managed_task(task) -> bool:
+    """A managed LoRA RL order's task: its loop runs on ``lora-loops`` with the loop key."""
+    from collections.abc import Mapping
+
+    order = task.params.get("training_order") or {}
+    return isinstance(order, Mapping) and isinstance(order.get("lora"), Mapping)
+
+
+def managed_loop_secret(task, env) -> bytes | None:
+    """The loop key secret for this task's market. A managed task without it stops here: its pod would get an
+    empty key list and refuse to start, so every replacement would be rented for nothing."""
+    from reliquary.lora_rl.keys import SECRET_ENV, loop_secret
+
+    secret = loop_secret(env)                   # ValueError when too short
+    if secret is None and is_managed_task(task):
+        raise SystemExit(f"task {task.task_id} is a managed LoRA RL order but {SECRET_ENV} is unset")
+    return secret
+
+
+async def check_loop_runner(task, secret: bytes | None, get) -> str | None:
+    """A managed task's secret against the one ``lora-loops`` publishes (its fingerprint): the mismatch, logged,
+    or None. A mismatch makes the gateway refuse the loop key, and the loop gives up within minutes."""
+    from reliquary.lora_rl.keys import runner_mismatch
+    from reliquary.lora_rl.status import read_runner_status
+
+    if not is_managed_task(task):
+        return None
+    try:
+        status = await read_runner_status(get)
+    except Exception as exc:  # noqa: BLE001 - a check, not a start condition
+        logger.warning("tinker market: the loop runner's status is unreadable (%r)", exc)
+        return None
+    problem = runner_mismatch(status, secret)
+    if problem is not None:
+        logger.error("tinker market: %s: RELIQUARY_LORA_LOOP_KEY_SECRET differs between this market and "
+                     "lora-loops; the loop of %s will be refused", problem, task.task_id)
+    return problem
+
+
 class Pay:
     """The corpus pay path of one task (``task.TinkerTask``): its job's record store, miners document and
     settler, kept in line with the registry entry by ``update``."""
 
-    def __init__(self, task, *, records, archives, oldest_pending, clock=time.time) -> None:
+    def __init__(self, task, *, records, archives, oldest_pending, clock=time.time,
+                 loop_secret: bytes | None = None) -> None:
         from reliquary.validator.corpus_miner_states import MinerStates
         from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler
 
         self.task, self.job_id, self.records, self.clock = task, task.job_id, records, clock
+        self.loop_secret = loop_secret
         self.miner_states = MinerStates(records, task.job_id, clock=clock)
         self.settler = CorpusPeriodSettler(task_id=task.task_id, job_id=task.job_id, cap=task.cap, records=records,
                                            archives=archives, oldest_pending=oldest_pending, clock=clock,
@@ -67,7 +108,23 @@ class Pay:
         """The gateway pod's start (``GET /rl/trainer/tinker/config``)."""
         task = self.task
         return {"task_id": task.task_id, "model_id": task.model_id, "model_revision": task.model_revision,
-                "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id}
+                "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id,
+                "api_key_sha256s": self.api_key_sha256s()}
+
+    def api_key_sha256s(self) -> list[str]:
+        """The keys the market adds to its pod's gateway: a managed order's loop key digest, else none."""
+        from collections.abc import Mapping
+
+        from reliquary.lora_rl.keys import loop_key, loop_key_sha256
+
+        order = self.task.params.get("training_order") or {}
+        if not isinstance(order.get("lora"), Mapping):
+            return []
+        if self.loop_secret is None:
+            # fails closed: a pod with no key refuses to start
+            logger.error("tinker market: managed order %s but no loop key secret", self.task.task_id)
+            return []
+        return [loop_key_sha256(loop_key(self.loop_secret, self.task.task_id))]
 
     def view(self, *, open_: bool) -> dict:
         """The market's public view (``GET /rl/auction``, listed by the RL front): ``kind`` ``tinker``, its base
@@ -206,7 +263,8 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
         if not lab_model:
             return {}
         return {"task_id": args.task_id, "model_id": lab_model, "model_revision": args.lab_revision,
-                "max_lora_rank": 32, "eos_token_id": None, "stopped": stopped(), "stop_reason": ledger.stop_reason()}
+                "max_lora_rank": 32, "eos_token_id": None, "api_key_sha256s": [], "stopped": stopped(),
+                "stop_reason": ledger.stop_reason()}
 
     stop_sent = {"done": False}
 
@@ -369,19 +427,23 @@ def serve(args) -> None:
         task = tinker_task(entries[args.task_id])
         Path(args.state_dir).mkdir(parents=True, exist_ok=True)
         ledger = TinkerLedger(Path(args.state_dir) / "tinker-market.sqlite3")
+        secret = managed_loop_secret(task, os.environ)
         pay = Pay(task, records=BucketRecordStore(), oldest_pending=ledger.oldest_unwritten,
+                  loop_secret=secret,
                   archives=R2PeriodArchives(guard=R2Archives(served=lambda: (task.task_id,), served_only=True)))
         from reliquary.validator.rl_async_service import executor_trainer_auth
 
         from reliquary.infrastructure.storage import public_checkpoint_bucket, public_checkpoint_client
         from reliquary.validator.rl_observations import bucket_io
 
-        put, _ = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
+        put, get = bucket_io(public_checkpoint_client(), public_checkpoint_bucket())
+        asyncio.run(check_loop_runner(task, secret, get))
         from reliquary.rl_orders import pod_delivery
         from reliquary.tinker_market.checkpoints import OrderCheckpoints
 
         checkpoints = OrderCheckpoints(pod_delivery.private_client(), os.getenv("R2_BUCKET_ID", "reliquary"),
-                                       task.task_id)
+                                       task.task_id,
+                                       managed=bool((task.params.get("training_order") or {}).get("lora")))
         app = build_market(args, gateway_auth=executor_trainer_auth(task.task_id), pay=pay, ledger=ledger,
                            read_registry=read_registry, spend_put=put, checkpoints=checkpoints,
                            registered=RegisteredHotkeys(load=lambda: load_registered_hotkeys(args.netuid)))
@@ -407,12 +469,9 @@ def mine(args) -> None:
                         cache=AdapterCache(Path(args.adapter_dir), max_adapters=args.max_adapters_on_disk),
                         eos_ids=[int(x) for x in args.eos_ids.split(",")], max_jobs=args.max_jobs)
     logging.info("tinker miner %s on %s", wallet.hotkey.ss58_address, args.market_url)
-    while True:
-        try:
-            miner.run_once()
-        except Exception:  # noqa: BLE001 - a failed round (network, bad job) must not stop the miner
-            logging.exception("round failed")
-            time.sleep(5)
+    import threading
+
+    miner.run(threading.Event())                                # until killed: leasing, adapters, engine at once
 
 
 def gateway(args) -> None:

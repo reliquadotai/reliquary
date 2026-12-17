@@ -23,9 +23,10 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from reliquary.admin.training import CreateTinker, CreateTraining  # route body models: FastAPI resolves them from globals
+from reliquary.admin.training import CreateLora, CreateTraining, LoraCheck  # route body models: FastAPI resolves them from globals
 from reliquary.admin.auth import (
     NONCE_HEADER,
     SIGNATURE_HEADER,
@@ -555,7 +556,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                      sandbox_machine_prefix: str | None = None, sandbox_machines=None,
                      order_sessions=None, training_runtime_store=None, rl_spend_reader=None,
                      pod_checkpoint_store=None, customer_envs=None,
-                     training_outputs_store=None) -> FastAPI:
+                     training_outputs_store=None, lora_runner_status=None) -> FastAPI:
     """The admin app. ``deliveries`` is the platform bucket's sink (None turns
     the export and grade routes off); ``records`` the subnet's record store;
     ``eval_store`` the subnet bucket holding the eval sets' grading files; ``order_sessions``
@@ -570,7 +571,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     ``rl_spend_reader(run)`` returns a training task's spend summary or None (default: ``rl_spend.read_spend``).
     ``pod_checkpoint_store`` holds the final models of orders run on rented pods (default: the private bucket).
     ``customer_envs`` (the env hub's index; default: its ``from_environment``, ``customer_env.hub``) serves the
-    customer env routes; unconfigured, they answer 503. Without the hub installed there is no such route."""
+    customer env routes; unconfigured, they answer 503. Without the hub installed there is no such route.
+    ``lora_runner_status()`` (async) returns the managed loop runner's status or None (default: its document in
+    the public bucket, ``lora_rl.status.read_runner_status``)."""
     from reliquary.infrastructure import corpus_executor_store as executors
     from reliquary.infrastructure import corpus_job_store as job_store
     from reliquary.infrastructure import task_registry_store as registry_store
@@ -741,14 +744,38 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         for entry in entries.values():
             # A retired task at cap 0 adds nothing to the totals, drained or not:
             # listing its job (minutes for a large one) cannot change the decision.
-            if (entry.status == "retired" and entry.mechanism == MECHANISM_CORPUS_GENERATION
-                    and entry.job_id and entry.task_id not in drained_tasks
-                    and float(entry.params.get("cap") or 0.0) > 0.0):
+            if (entry.status != "retired" or entry.task_id in drained_tasks
+                    or float(entry.params.get("cap") or 0.0) <= 0.0):
+                continue
+            if "training_order" in entry.params:
+                # Paid by its period archives only: free once its bill is final (every period settled).
+                if await training_bill_final(entry):
+                    drained_tasks.add(entry.task_id)
+                    await release_drained(entry)
+                continue
+            if entry.mechanism == MECHANISM_CORPUS_GENERATION and entry.job_id:
                 if (await stored_job_counts(records, entry.job_id))["drained"]:
                     # Drained is for good: never listed again.
                     drained_tasks.add(entry.task_id)
                     await release_drained(entry)
         return cap_limits(float(pool_max), drained_tasks=set(drained_tasks))
+
+    async def training_bill_final(entry) -> bool:
+        """The spend route's ``final`` for a retired training order; unreadable: False (kept)."""
+        from reliquary.admin.training import training_spend
+        from reliquary.validator import rl_spend
+
+        if entry.retired_at is None:
+            return False
+        try:
+            summary = await asyncio.to_thread(rl_spend_reader or rl_spend.read_spend, entry.task_id)
+            if summary is None or summary.get("task_id") != entry.task_id:
+                return False
+            retired_time = await asyncio.to_thread(_round_time, int(entry.retired_at))
+            return bool(training_spend(entry, summary, retired_time=retired_time)["final"])
+        except Exception:  # noqa: BLE001 - kept until it reads final
+            logger.warning("admin: the bill of %s is unreadable; its cap is kept", entry.task_id, exc_info=True)
+            return False
 
     async def release_drained(entry) -> None:
         """Every period of a drained job is settled: its cap goes to 0 (its earned tail still paid), or the
@@ -2042,7 +2069,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     if training_enabled():
         from reliquary.admin.training import (
-            RL_COLLECTOR_RAIL_ENV, TRAINING_PARAM, native_names, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
+            RL_COLLECTOR_RAIL_ENV, TRAINING_PARAM, is_managed_order, native_names, tokens_accrued, order_digest, rl_collector_rail_acknowledged, training_capabilities, training_entry,
             training_refusal, training_spend, training_task_id, training_view,
         )
         from reliquary.rl_orders.finalize import TrainingRuntimeStore
@@ -2051,8 +2078,32 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if training_runtime_store is None and runtime_root:
             training_runtime_store = TrainingRuntimeStore(runtime_root)
 
+        async def managed_progress(entry, *, strict: bool):
+            """A managed order's ``LoopStatus`` (None: never written) and tokens accrued. ``strict``: an
+            unreadable status raises 503 (the bill must not skip an outage); else it reads as absent."""
+            from reliquary.lora_rl import status
+            from reliquary.validator import rl_spend
+
+            try:
+                loop = await status.read_loop_status(status.public_bucket_get(), entry.task_id)
+            except Exception as exc:
+                logger.warning("admin: the loop status of %s is unreadable: %r", entry.task_id, exc)
+                if strict:
+                    raise HTTPException(status_code=503, detail="loop_status_unreadable") from exc
+                loop = None
+            tokens = None
+            if not strict:
+                try:
+                    tokens = tokens_accrued(await asyncio.to_thread(rl_spend_reader or rl_spend.read_spend, entry.task_id))
+                except Exception as exc:
+                    logger.warning("admin: the spend of %s is unreadable: %r", entry.task_id, exc)
+            return loop, tokens
+
         async def training_answer(entry):
-            answer = {**training_view(entry), **rail_of(entry), "final_usage": None}
+            loop = tokens = None
+            if is_managed_order(entry):
+                loop, tokens = await managed_progress(entry, strict=False)
+            answer = {**training_view(entry, loop, tokens), **rail_of(entry), "final_usage": None}
             if training_runtime_store is not None:
                 try:
                     answer.update(await asyncio.to_thread(training_runtime_store.view, entry))
@@ -2153,13 +2204,107 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             response.status_code = 201
             return {**(await training_answer(entry)), "created": True}
 
-        @router.post("/training/tinker")
-        async def create_tinker(body: CreateTinker, response: Response) -> dict:
-            """A Tinker-mode order (``admin.training.CreateTinker``): declared as a training order is (replay, price
-            ceiling from USD, rail, cap guard), on a model of the admin's catalog; its task is its market's."""
-            from reliquary.admin.training import tinker_entry, tinker_order_digest, tinker_task_id
+        def lora_refused(refusal) -> JSONResponse:
+            """A refused managed mix (``LoraMixRefused``): its code as ``detail`` and as ``code``."""
+            status = 503 if refusal.code == "loop_runner_unavailable" else 422
+            return JSONResponse(status_code=status, content={"detail": refusal.code, "code": refusal.code,
+                                                             "message": refusal.message})
 
-            task_id = tinker_task_id(body, task_prefix)
+        async def runner_status() -> dict | None:
+            try:
+                if lora_runner_status is not None:
+                    return await lora_runner_status()
+                from reliquary.lora_rl import status
+
+                return await status.read_runner_status(status.public_bucket_get())
+            except Exception:
+                logger.warning("admin: the LoRA loop runner's status is unreadable", exc_info=True)
+                return None
+
+        async def managed_lora_entries() -> list:
+            from reliquary.admin.training import is_managed_lora
+
+            entries, _ = await registry_store.read_registry(strict=False)
+            return [e for _, e in sorted(entries.items()) if e.task_id.startswith(task_prefix) and is_managed_lora(e)]
+
+        def native_lora_names(environments):
+            """Native versions named by their catalog env, as a training order's (``native_names``)."""
+            from reliquary.customer_env import is_customer_env
+
+            native = getattr(customer_env_admin, "native_resolver", None)
+            resolve = native(customer_envs_served) if native is not None else None
+            if resolve is None:
+                return environments
+            return [e.model_copy(update={"name": (resolve(e.name) if is_customer_env(e.name) else None) or e.name})
+                    for e in environments]
+
+        async def check_lora_mix(model, environments, training, account):
+            from reliquary.admin.training import lora_loop_limit, lora_mix_check
+
+            customer_env = (customer_env_admin.order_resolver(customer_envs_served)
+                            if customer_env_admin is not None else None)
+            return lora_mix_check(model, environments, training, account=account, customer_env=customer_env,
+                                  runner=await runner_status(), running=len(await managed_lora_entries()),
+                                  limit=lora_loop_limit(), now=clock())
+
+        @router.post("/training/lora/check")
+        async def check_lora(body: LoraCheck):
+            """Would a managed order on this mix run now: its resolved mix (200), a refused mix (422 with its
+            ``code``) or no loop runner (503 ``loop_runner_unavailable``)."""
+            from reliquary.admin.training import LoraMixRefused
+
+            try:
+                environments = native_lora_names(body.environments)
+            except ValueError as exc:
+                return lora_refused(LoraMixRefused("environment_not_trainable", str(exc)[:500]))
+            try:
+                return await check_lora_mix(body.model, environments, body.training, body.account)
+            except LoraMixRefused as refusal:
+                return lora_refused(refusal)
+
+        @router.get("/training/lora")
+        async def list_lora() -> dict:
+            """The active managed orders: what the loop runner trains."""
+            from reliquary.admin.training import lora_loop_row
+
+            return {"orders": [lora_loop_row(e) for e in await managed_lora_entries()]}
+
+        async def managed_lora_task(task_id: str):
+            """The entry of a managed loop order (retired or not): 404 for any other task."""
+            entry = await training_task(task_id)
+            if not isinstance((entry.params["training_order"] or {}).get("lora"), Mapping):
+                raise HTTPException(status_code=404, detail="lora_unknown")
+            return entry
+
+        @router.get("/training/lora/{task_id}/loop-poll")
+        async def lora_loop_poll(task_id: str):
+            """What the loop reads between steps: tokens the market accrued, a stop requested, a market stop."""
+            from reliquary.admin.training import loop_poll
+            from reliquary.validator import rl_spend
+
+            entry = await managed_lora_task(task_id)
+            try:
+                spend = await asyncio.to_thread(rl_spend_reader or rl_spend.read_spend, task_id)
+            except Exception as exc:
+                logger.warning("admin: the spend of %s is unreadable: %r", task_id, exc)
+                return JSONResponse(status_code=503, content={"detail": "spend_unreadable", "code": "spend_unreadable"})
+            return loop_poll(entry, spend, now=clock())
+
+        @router.post("/training/lora")
+        async def create_lora(body: CreateLora, response: Response):
+            """A LoRA RL order (``admin.training.CreateLora``): declared as a training order is (replay, price
+            ceiling from USD, rail, cap guard), on a model of the admin's catalog; its task is its market's. A
+            managed one waits for a loop: 409 ``lora_loop_capacity`` while the runner's limit is reached."""
+            from reliquary.admin.training import (
+                LoraMixRefused, lora_entry, lora_loop_limit, lora_order_digest, lora_task_id,
+            )
+
+            if body.managed:
+                try:
+                    body = body.model_copy(update={"environments": native_lora_names(body.environments)})
+                except ValueError as exc:
+                    return lora_refused(LoraMixRefused("environment_not_trainable", str(exc)[:500]))
+            task_id = lora_task_id(body, task_prefix)
             in_scope(task_id)
 
             async def replayed() -> dict | None:
@@ -2168,7 +2313,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 if existing is None:
                     return None
                 stored = (existing.params.get(TRAINING_PARAM) or {}).get("order_sha256")
-                if stored != tinker_order_digest(body):
+                if stored != lora_order_digest(body):
                     raise HTTPException(status_code=409, detail="training_id_reused")
                 response.status_code = 200
                 return {**(await training_answer(existing)), "created": False}
@@ -2179,6 +2324,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 body = body.model_copy(update={"payout_rail": "collector"})
             if (answer := await replayed()) is not None:
                 return answer
+            # After the replay: an order already created answers as such, whatever the load now.
+            if body.managed and len(await managed_lora_entries()) >= lora_loop_limit():
+                return JSONResponse(status_code=409, content={"detail": "lora_loop_capacity",
+                                                              "code": "lora_loop_capacity"})
             if body.payout_rail is not None and not rl_collector_rail_acknowledged():
                 raise HTTPException(status_code=409, detail=(
                     f"refusing to declare {task_id!r} on the collector rail before the fleet knows RL orders "
@@ -2186,7 +2335,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             from reliquary.tinker_market import task as tinker
 
             if body.model not in tinker.TINKER_BASE_MODELS:
-                raise HTTPException(status_code=422, detail="model_not_served_by_tinker")
+                raise HTTPException(status_code=422, detail="model_not_served_by_lora")
+            mix = None
+            if body.managed:
+                try:
+                    mix = await check_lora_mix(body.model, body.environments, body.training, body.account)
+                except LoraMixRefused as refusal:
+                    return lora_refused(refusal)
             try:
                 facts = await model_facts(body.model, body.model_revision)    # as an order's model: its own files
             except ValueError as exc:
@@ -2195,10 +2350,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 logger.warning("model files of %s@%s unavailable", body.model, body.model_revision, exc_info=True)
                 raise HTTPException(status_code=503, detail="model_files_unavailable") from exc
             try:
-                entry = tinker_entry(body, task_prefix=task_prefix, created_at=clock(),
-                                     price_params=await token_price(
-                                         TokenCeiling(input=0.0, output=body.max_price_usd_per_mtoken)),
-                                     eos_token_id=int(facts["eos_token_id"]))
+                entry = lora_entry(body, task_prefix=task_prefix, created_at=clock(),
+                                   price_params=await token_price(
+                                       TokenCeiling(input=0.0, output=body.max_price_usd_per_mtoken)),
+                                   eos_token_id=int(facts["eos_token_id"]), mix=mix)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             try:
@@ -2209,7 +2364,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     return answer
                 status = 409 if isinstance(exc, RegistryError) else 503
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
-            logger.info("admin: declared Tinker order %s as task %s", body.training_id, task_id)
+            logger.info("admin: declared LoRA RL order %s as task %s (managed: %s)", body.training_id, task_id,
+                        body.managed)
             response.status_code = 201
             return {**(await training_answer(entry)), "created": True}
 
@@ -2362,7 +2518,22 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     retired_time = await asyncio.to_thread(_round_time, int(entry.retired_at))
                 except Exception as exc:
                     raise HTTPException(status_code=503, detail="drand_unavailable") from exc
-            return training_spend(entry, summary, retired_time=retired_time)
+            loop = None
+            if is_managed_order(entry):
+                loop, _ = await managed_progress(entry, strict=True)
+            return training_spend(entry, summary, retired_time=retired_time, loop=loop)
+
+        @router.post("/training/{task_id}/loop-stop")
+        async def lora_loop_stop(task_id: str) -> dict:
+            """The order's stop request for its loop (kept at its first time; the loop reads it by polling)."""
+            await managed_lora_task(task_id)
+            try:
+                await registry_store.request_loop_stop(task_id, clock())
+            except (RegistryError, registry_store.RegistryConflict) as exc:
+                raise HTTPException(status_code=409 if isinstance(exc, RegistryError) else 503,
+                                    detail=str(exc)) from exc
+            entry = await managed_lora_task(task_id)
+            return {"task_id": task_id, "loop_stop_requested_at": entry.params["training_order"]["loop_stop_requested_at"]}
 
         @router.post("/training/{task_id}/retire")
         async def retire_training(task_id: str, body: Retire) -> dict:
@@ -2378,12 +2549,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                                             detail=str(exc)) from exc
                 except RuntimeError as exc:
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
-            from reliquary.rl_orders.tinker_delivery import is_tinker_order
+            from reliquary.rl_orders.lora_delivery import is_lora_order
 
             try:
                 # A Tinker gateway keeps its token for its final save (only auto/final lands after the stop);
                 # the platform revokes it when it ends the pod.
-                if not is_tinker_order(entry):
+                if not is_lora_order(entry):
                     await revoke_trainer_pods(task_id)
             except Exception as exc:
                 logger.warning("admin: the trainer pods of %s were not all revoked: %r", task_id, exc)

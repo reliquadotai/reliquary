@@ -148,14 +148,14 @@ class Supervisor:
                 return
 
     def _sweep_expired(self, entries: Mapping[str, Any], now: float) -> None:
-        """Once an hour, drop the deliveries of retired Tinker orders past their retention (``tinker_delivery``)."""
+        """Once an hour, drop the deliveries of retired Tinker orders past their retention (``lora_delivery``)."""
         sweep = getattr(self._deliveries, "sweep", None)
         if sweep is None or (self._swept_at is not None and now - self._swept_at < SWEEP_EVERY_S):
             return
-        from reliquary.rl_orders.tinker_delivery import is_tinker_order
+        from reliquary.rl_orders.lora_delivery import is_lora_order
 
         self._swept_at = now
-        sweep([e for _, e in sorted(entries.items()) if e.status == "retired" and is_tinker_order(e)], now)
+        sweep([e for _, e in sorted(entries.items()) if e.status == "retired" and is_lora_order(e)], now)
 
     def _is_final(self, task_id: str, entry: Any) -> bool:
         try:

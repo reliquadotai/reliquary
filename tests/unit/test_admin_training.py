@@ -268,6 +268,22 @@ def test_spend_is_final_only_when_retired_and_settled(on, spend):
     assert final(_summary(True, True, settled_through=stop_period + 1)) is True
 
 
+def test_a_retired_order_frees_its_cap_once_its_bill_is_final(on, spend):
+    """2026-12-15: a failed order kept its cap in the registry, which counts retired caps, and a new order was
+    refused. Freed once its bill is final (every period settled), its earned tail kept; never before."""
+    assert on("POST", "/admin/v1/training", _order(cap=0.3)).status_code == 201
+    assert on("POST", "/admin/v1/training/order-train-t1/retire", {}).status_code == 200
+    spend["order-train-t1"] = _summary(True, False)                                 # a period still open
+    refused = on("POST", "/admin/v1/training", _order(training_id="t2", cap=0.3))
+    assert refused.status_code == 409, refused.text
+    assert on.registry["entries"]["order-train-t1"].params["cap"] == 0.3
+    spend["order-train-t1"] = _summary(True, True)
+    created = on("POST", "/admin/v1/training", _order(training_id="t2", cap=0.3))
+    assert created.status_code == 201, created.text
+    params = on.registry["entries"]["order-train-t1"].params
+    assert params["cap"] == 0.0 and params["floor"] == 0.0 and params["tail_cap"] == 0.3
+
+
 def test_retire_revokes_the_tasks_trainer_pods(on):
     import hashlib
 

@@ -5,9 +5,10 @@ The platform rents it as it rents a hosted order's trainer pod and gives it the 
 ``RELIQUARY_RL_TRAINER_URL`` (the validator front's root, with ``RELIQUARY_TASK_ID``; or its ``/rl/<task>``) and ``RELIQUARY_RL_TRAINER_TOKEN`` (its trainer
 executor token, ``POST /admin/v1/executors``); plus ``RELIQUARY_TINKER_PUBLIC_URL`` (the pod's own HTTPS URL: the
 customer's Tinker SDK and the miners' adapter downloads reach it there) and ``RELIQUARY_TINKER_API_KEY_SHA256S``
-(the customer's keys, the only ones the gateway serves); optionally ``RELIQUARY_TINKER_TUNNEL_TOKEN``, the order's
-Cloudflare tunnel (its public URL's): once the gateway is ready the pod runs ``cloudflared`` with it, so the pod needs
-no inbound port.
+(the customer's keys; empty or absent for a managed order). The gateway serves only those keys and the config's
+``api_key_sha256s`` (a managed order's loop key), and the pod refuses to start when both are empty. Optionally
+``RELIQUARY_TINKER_TUNNEL_TOKEN``, the order's Cloudflare tunnel (its public URL's): once the gateway is ready the pod
+runs ``cloudflared`` with it, so the pod needs no inbound port.
 
 The pod reads its task (base model, LoRA rank) from the market (``GET .../trainer/tinker/config``), downloads the
 base model, and starts the gateway in LoRA mode (``run_reliquary_tinker.py serve --mode lora``) with its market at
@@ -33,12 +34,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_ADAPTERS = 4
 KEEPALIVE_S = 60.0
 TUNNEL_TOKEN_ENV = "RELIQUARY_TINKER_TUNNEL_TOKEN"
+API_KEYS_ENV = "RELIQUARY_TINKER_API_KEY_SHA256S"
 
 
 def pod_settings(env: Mapping[str, str] = os.environ) -> dict:
     required = {}
-    for name in ("RELIQUARY_RL_TRAINER_URL", "RELIQUARY_RL_TRAINER_TOKEN", "RELIQUARY_TINKER_PUBLIC_URL",
-                 "RELIQUARY_TINKER_API_KEY_SHA256S"):
+    for name in ("RELIQUARY_RL_TRAINER_URL", "RELIQUARY_RL_TRAINER_TOKEN", "RELIQUARY_TINKER_PUBLIC_URL"):
         value = str(env.get(name, "")).strip()
         if not value:
             raise ValueError(f"a Tinker gateway pod needs {name}")
@@ -87,11 +88,27 @@ def gateway_command(model_path, settings: dict, pod: dict, config: dict) -> list
             "--output-dir", str(settings["output_dir"]), "--extra-args", extra]
 
 
-def gateway_env(pod: dict, env: Mapping[str, str] = os.environ) -> dict:
-    """The gateway's environment: the market token (the executor token) and a nonce secret drawn for this pod; never
-    the tunnel token."""
+def pod_keys(env: Mapping[str, str], config: Mapping) -> str:
+    """The key digests the gateway serves: the pod's variable and the config's list, comma-joined. An empty list
+    would let the gateway take any key, so it raises instead."""
+    listed = config.get("api_key_sha256s") or []
+    if not isinstance(listed, (list, tuple)):
+        raise RuntimeError(f"the config's api_key_sha256s is not a list: {type(listed).__name__}")
+    keys: list[str] = []
+    for key in [*str(env.get(API_KEYS_ENV, "") or "").split(","), *listed]:
+        key = str(key).strip()
+        if key and key not in keys:
+            keys.append(key)
+    if not keys:
+        raise RuntimeError("no API key for the gateway")
+    return ",".join(keys)
+
+
+def gateway_env(pod: dict, env: Mapping[str, str], config: Mapping) -> dict:
+    """The gateway's environment: its key list (``pod_keys``), the market token (the executor token) and a nonce
+    secret drawn for this pod; never the tunnel token."""
     out = {k: v for k, v in env.items() if k != TUNNEL_TOKEN_ENV}
-    return {**out, "RELIQUARY_TINKER_MARKET_TOKEN": pod["token"],
+    return {**out, API_KEYS_ENV: pod_keys(env, config), "RELIQUARY_TINKER_MARKET_TOKEN": pod["token"],
             "RELIQUARY_TINKER_NONCE_SECRET": secrets.token_hex(32),
             "RELIQUARY_TINKER_INTERNAL_TOKEN": pod.get("internal_token", "")}
 
@@ -163,7 +180,7 @@ def gateway_defaults(model_id: str) -> dict[str, str]:
     from reliquary.tinker_market.task import TINKER_MODEL_TYPES
 
     family = family_for_repo(model_id)
-    tp = family.tinker.tp if family is not None and family.tinker is not None else 1
+    tp = family.lora.tp if family is not None and family.lora is not None else 1
     defaults = {"RELIQUARY_MILES_TP": str(tp), "RELIQUARY_MILES_EXTRA_ARGS": ""}
     if model_id in TINKER_MODEL_TYPES:
         defaults["RELIQUARY_MILES_MODEL_TYPE"] = TINKER_MODEL_TYPES[model_id]
@@ -178,6 +195,7 @@ def run(env: Mapping[str, str] = os.environ) -> int:
     pod = pod_settings(env)
     pod["internal_token"] = secrets.token_urlsafe(32)  # guards the gateway's /internal routes, once per start
     config = read_config(pod)
+    pod_keys(env, config)   # no key, no start
     logger.info("tinker gateway pod for %s on %s@%s", config["task_id"], config["model_id"], config["model_revision"])
     model_path = snapshot_download(config["model_id"], revision=config["model_revision"])
     # LoRA mode keeps the launcher's 8192 tokens per GPU and full recompute (an 8B base on 80 GB, T18), not the
@@ -191,13 +209,14 @@ def run(env: Mapping[str, str] = os.environ) -> int:
     signal.signal(signal.SIGTERM, _terminate)
     gateway = miles_gateway.GatewayProcess(gateway_command(model_path, settings, pod, config),
                                            log_path=Path(settings["output_dir"]) / "gateway.log",
-                                           env=gateway_env(pod, env), base_url=f"http://127.0.0.1:{settings['port']}")
+                                           env=gateway_env(pod, env, config),
+                                           base_url=f"http://127.0.0.1:{settings['port']}")
     tunnel = None
     try:
         gateway.wait_ready(timeout_s=settings["ready_s"])
         if pod["tunnel_token"]:
             tunnel = subprocess.Popen(tunnel_command(),
-                                      env={**gateway_env(pod, env), "TUNNEL_TOKEN": pod["tunnel_token"]})
+                                      env={**gateway_env(pod, env, config), "TUNNEL_TOKEN": pod["tunnel_token"]})
             logger.info("tinker gateway pod: serving %s through its tunnel", pod["public_url"])
         keep_alive(pod, lambda: gateway.process.poll() is None and (tunnel is None or tunnel.poll() is None),
                    gateway_url=f"http://127.0.0.1:{settings['port']}")

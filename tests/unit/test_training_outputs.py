@@ -8,6 +8,7 @@ import pytest
 
 from reliquary.shared.ckpt_index import index_key
 from reliquary.shared.training_outputs import (
+    metric_values,
     MAX_BYTES,
     MAX_POINTS,
     SCHEMA,
@@ -268,3 +269,7 @@ def test_remote_signer_accepts_checkpoint_publication_clocks_without_changing_ol
     document["anchors"][0]["published_at"] = float("nan")
     with pytest.raises(ValidationError):
         RlCheckpointIndex.model_validate(document)
+
+
+def test_correct_ratio_is_an_env_metric():
+    assert metric_values({"train/env/x/correct_ratio": 0.5}) == {"train/env/x/correct_ratio": 0.5}

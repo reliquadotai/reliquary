@@ -35,7 +35,7 @@ from reliquary.signer.protocol import RlCheckpointIndex
 logger = logging.getLogger(__name__)
 
 SCHEMA = "reliquary/pod-training-checkpoint/v1"
-# A Tinker order's adapters: every checkpoint it saved, none of the hosted reconstruction (``rl_orders.tinker_delivery``).
+# A Tinker order's adapters: every checkpoint it saved, none of the hosted reconstruction (``rl_orders.lora_delivery``).
 SCHEMA_V2 = "reliquary/pod-training-checkpoint/v2"
 MAX_V2_FILES = 4 * MAX_FILES
 # A Tinker order that saved nothing: ``none.json`` beside where its manifest would be, so "nothing" is definite.
@@ -379,7 +379,7 @@ class PodCheckpointStore:
         return manifest
 
     def load_none(self, task_id: str) -> dict | None:
-        """The marker of an order that delivered nothing (``tinker_delivery``), or None."""
+        """The marker of an order that delivered nothing (``lora_delivery``), or None."""
         key = f"{self._folder(task_id)}/none.json"
         try:
             body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
@@ -481,41 +481,41 @@ class PodDeliveries:
         self._swept: set[str] = set()
 
     def _from_env(self, entry: Any) -> str:
-        from reliquary.rl_orders import tinker_delivery
+        from reliquary.rl_orders import lora_delivery
         from reliquary.validator import rl_spend, rl_supervisor
 
         if self._store is None:
             self._store = PodCheckpointStore.from_env(with_source=True)
-        if tinker_delivery.is_tinker_order(entry):
+        if lora_delivery.is_lora_order(entry):
             from reliquary.tinker_market.checkpoints import OrderCheckpoints
 
             summary = rl_spend.read_spend(entry.task_id) or {}
             final_saves = summary.get("final_saves") if summary.get("task_id") == entry.task_id else None
-            return tinker_delivery.deliver_tinker(
+            return lora_delivery.deliver_lora(
                 entry, self._store, OrderCheckpoints(self._store.client, self._store.bucket, entry.task_id),
                 is_final=rl_supervisor.admin_final, final_saves=final_saves,
-                retired_time=tinker_delivery.entry_retired_time)
+                retired_time=lora_delivery.entry_retired_time)
         return deliver_order(entry, self._store, is_final=rl_supervisor.admin_final, read_summary=rl_spend.read_spend,
                              read_executors=read_executors)
 
     def sweep(self, entries: Iterable[Any], now: float) -> list[str]:
-        """Drop the deliveries of retired Tinker orders past their retention (``tinker_delivery.sweep_expired``);
+        """Drop the deliveries of retired Tinker orders past their retention (``lora_delivery.sweep_expired``);
         an order swept is not looked at again by this process."""
-        from reliquary.rl_orders import tinker_delivery
+        from reliquary.rl_orders import lora_delivery
 
         due = {}
         for entry in entries:
-            if entry.task_id in self._swept or not tinker_delivery.is_tinker_order(entry):
+            if entry.task_id in self._swept or not lora_delivery.is_lora_order(entry):
                 continue
             try:
-                due[entry.task_id] = tinker_delivery.entry_retired_time(entry)
+                due[entry.task_id] = lora_delivery.entry_retired_time(entry)
             except Exception as exc:
-                logger.warning("tinker retention: retirement of %s unknown (%r)", entry.task_id, exc)
+                logger.warning("lora retention: retirement of %s unknown (%r)", entry.task_id, exc)
         if not due:
             return []
         if self._store is None:
             self._store = PodCheckpointStore.from_env(with_source=True)
-        swept = tinker_delivery.sweep_expired(self._store, due, now)
+        swept = lora_delivery.sweep_expired(self._store, due, now)
         self._swept.update(swept)
         return swept
 

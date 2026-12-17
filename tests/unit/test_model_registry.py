@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import pytest
@@ -8,9 +9,9 @@ from reliquary.models import registry as r
 def test_launch_families_task_states():
     nine, big = r.family_by_id("qwen3.5-9b"), r.family_by_id("qwen3.8-27b")
     assert dict(nine.tasks) == {"batch": "open", "eval": "open", "agentic": "open",
-                                "rl_tinker": "open", "rl_full": "early_access"}
+                                "rl_lora": "open", "rl_full": "early_access"}
     assert dict(big.tasks) == {"batch": "open", "eval": "open", "agentic": "open",
-                               "rl_tinker": "early_access", "rl_full": "early_access"}
+                               "rl_lora": "early_access", "rl_full": "early_access"}
 
 
 def test_every_other_family_is_early_access_only():
@@ -54,10 +55,10 @@ def test_validation_rejects_agentic_open_without_renderer():
         r.validate([replace(f, renderer=None)])
 
 
-def test_validation_rejects_rl_tinker_open_without_tinker():
-    f = _with(r.family_by_id("qwen3.5-9b"), rl_tinker="open")
-    with pytest.raises(ValueError):
-        r.validate([replace(f, tinker=None)])
+def test_validation_rejects_rl_lora_open_without_lora():
+    f = _with(r.family_by_id("qwen3.5-9b"), rl_lora="open")
+    with pytest.raises(ValueError, match="rl_lora not closed without lora block"):
+        r.validate([replace(f, lora=None)])
 
 
 def test_validation_rejects_rl_full_without_rl_fit():
@@ -94,8 +95,14 @@ def test_to_document_shape():
     assert d["params_b"] == {"total": 27, "active": 27}
     assert d["bases"][0]["miles_model_type"] == "qwen3.8-27B"
     assert d["rl_fit"][0]["measured"] is True
-    assert d["tinker"] == {"gpu_families": ["H200", "B200"], "tp": 2, "max_lora_rank": 32}
-    assert next(x for x in doc["families"] if x["id"] == "qwen3-30b-a3b")["tinker"] is None
+    assert d["lora"] == {"gpu_families": ["H200", "B200"], "tp": 2, "max_lora_rank": 32,
+                         "renderer_thinking": "qwen3_8_xhigh_reasoning",
+                         "renderer_no_thinking": "qwen3_8_disable_thinking"}
+    nine = next(x for x in doc["families"] if x["id"] == "qwen3.5-9b")["lora"]
+    assert (nine["renderer_thinking"], nine["renderer_no_thinking"]) == ("qwen3_5", "qwen3_5_disable_thinking")
+    eight = next(x for x in doc["families"] if x["id"] == "qwen3-8b")["lora"]
+    assert (eight["renderer_thinking"], eight["renderer_no_thinking"]) == ("qwen3", "qwen3_disable_thinking")
+    assert next(x for x in doc["families"] if x["id"] == "qwen3-30b-a3b")["lora"] is None
 
 
 def test_validation_rejects_unknown_state():
@@ -123,10 +130,14 @@ def test_validation_rejects_agentic_early_access_without_renderer():
         r.validate([replace(f, renderer=None)])
 
 
-def test_validation_rejects_rl_tinker_early_access_without_tinker():
-    f = _with(r.family_by_id("qwen3.5-9b"), rl_tinker="early_access")
-    with pytest.raises(ValueError, match="tinker"):
-        r.validate([replace(f, tinker=None)])
+def test_validation_rejects_rl_lora_early_access_without_lora():
+    f = _with(r.family_by_id("qwen3.5-9b"), rl_lora="early_access")
+    with pytest.raises(ValueError, match="rl_lora not closed without lora block"):
+        r.validate([replace(f, lora=None)])
+
+
+def test_document_has_no_tinker_word():
+    assert "tinker" not in json.dumps(r.to_document()).lower()
 
 
 def _null_paths(value, path=""):
@@ -144,4 +155,4 @@ def test_document_nullable_fields_are_the_platform_contract():
     # `PYTHONPATH=. python -c "import json; from reliquary.models.registry import to_document;
     # print(json.dumps(to_document(), indent=1, sort_keys=True))"`). A new nullable field is a contract change.
     nulls = set().union(*(_null_paths(f) for f in r.to_document()["families"]))
-    assert nulls == {"shape.experts", "renderer", "bases[].miles_model_type", "tinker"}
+    assert nulls == {"shape.experts", "renderer", "bases[].miles_model_type", "lora"}

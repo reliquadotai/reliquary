@@ -63,13 +63,12 @@ class TinkerFollower:
         self.miner.set_markets(urls)
         return urls
 
-    def step(self) -> int:
-        """One round: the list read again when due, then one lease generated and submitted."""
+    def step(self) -> None:
+        """Before each lease round (``TinkerMiner.run``'s ``before_lease``): the list read again when due."""
         now = self.clock()
         if self._read_at is None or now - self._read_at >= self.refresh_s:
             self._read_at = now
             self.refresh()
-        return self.miner.run_once()
 
 
 def first_revision(listing: Iterable[Mapping[str, Any]], *, model_id: str, pinned: str | None = None) -> str | None:

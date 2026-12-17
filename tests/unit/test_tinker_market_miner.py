@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import tarfile
+import threading
 import time
 
 import pytest
@@ -41,17 +42,46 @@ def _adapter_tar(extra: bytes = b"") -> bytes:
 
 
 class FakeGenerator:
-    def __init__(self):
-        self.calls = []
+    """The continuous engine: a group ends ``steps`` slices after it joined (sequence i of a job: ``[10 + i, 2]``
+    when i is even, else ``max_new`` tokens of 11), with logprobs of -0.5."""
 
-    def generate_batch(self, groups, *, eos_ids, lora_requests=None, logprobs_out=None, stop_ids_per_group=None):
-        self.calls.append((groups, lora_requests))
-        self.stops = stop_ids_per_group
-        answer = []
-        for _prompt, extra, max_new in groups:
-            answer.append([[10 + i, 2] if i % 2 == 0 else [11] * max_new for i in range(len(extra))])
-            logprobs_out.append([[-0.5] * len(seq) for seq in answer[-1]])
-        return answer
+    def __init__(self, steps=1):
+        self.steps, self.added, self.running, self.logprobs = steps, [], {}, {}
+
+    def add_group(self, key, prompt, extra, max_new, *, eos_ids, lora_request=None, logprobs=False):
+        assert logprobs, "a market job returns its logprobs"
+        self.added.append((key, prompt, extra, max_new, eos_ids, lora_request))
+        seqs = [[10 + i, 2] if i % 2 == 0 else [11] * max_new for i in range(len(extra))]
+        self.running[key] = [self.steps, seqs]
+
+    def has_running_groups(self):
+        return bool(self.running)
+
+    def step_groups(self, budget_s):
+        done = []
+        for key, entry in list(self.running.items()):
+            entry[0] -= 1
+            if entry[0] <= 0:
+                del self.running[key]
+                self.logprobs[key] = [[-0.5] * len(seq) for seq in entry[1]]
+                done.append((key, entry[1]))
+        return done
+
+    def take_logprobs(self, key):
+        return self.logprobs.pop(key)
+
+    def abort_groups(self):
+        self.running.clear()
+
+
+def _drive(miner, until, timeout=10.0):
+    """Lease and step the engine (the work ``run`` splits over two threads) until ``until()``."""
+    end = time.monotonic() + timeout
+    while not until():
+        assert time.monotonic() < end, "timed out"
+        miner.fill()
+        miner.pump()
+    miner._submitters.shutdown(wait=True)
 
 
 class FakeLora:
@@ -100,15 +130,15 @@ def test_a_miner_serves_two_customers_in_one_batch(tmp_path, caplog):
                         generator=generator, cache=AdapterCache(tmp_path, fetch=blobs.__getitem__), eos_ids=[2],
                         post=lambda url, body: client.post(url.removeprefix("http://market"), json=body).json(),
                         wait_s=0, lora_request_class=FakeLora, now=time.time)
-    assert miner.run_once() == 2
-    [(groups, loras)] = generator.calls
-    assert [lora.name for lora in loras] == [sha["ua"][:16], sha["ub"][:16]], "both adapters in ONE engine call"
-    assert [len(extra) for _, extra, _ in groups] == [2, 1]
+    _drive(miner, lambda: miner.submitted == 2)
+    added = {key: (extra, lora) for key, _, extra, _, _, lora in generator.added}
+    assert added["ja"][1].name == sha["ua"][:16] and added["jb"][1].name == sha["ub"][:16]
+    assert [len(added[k][0]) for k in ("ja", "jb")] == [2, 1]
     a = client.get("/rl/trainer/tinker/jobs/ja/result", headers={"Authorization": "Bearer t"}).json()
     assert a["state"] == "done" and [s["stop_reason"] for s in a["sequences"]] == ["stop", "length"]
     assert a["sequences"][0] == {"tokens": [10, 2], "logprobs": [-0.5, -0.5], "stop_reason": "stop"}
     logged = [r.getMessage() for r in caplog.records if r.getMessage().startswith("job ")]
-    assert [f"adapter={sha[k][:12]}" in line for k, line in zip(("ua", "ub"), logged)] == [True, True]
+    assert sorted(line.split()[2] for line in logged) == sorted(f"adapter={sha[k][:12]}" for k in ("ua", "ub"))
 
 
 def test_a_job_with_a_broken_adapter_is_left_to_expire(tmp_path):
@@ -124,7 +154,9 @@ def test_a_job_with_a_broken_adapter_is_left_to_expire(tmp_path):
                         generator=generator, cache=AdapterCache(tmp_path, fetch=lambda url: b"junk"), eos_ids=[2],
                         post=lambda url, body: client.post(url.removeprefix("http://m"), json=body).json(),
                         wait_s=0, lora_request_class=FakeLora)
-    assert miner.run_once() == 0 and generator.calls == []
+    assert miner.fill() == 1
+    _drive(miner, lambda: miner.held() == 0)
+    assert generator.added == [] and miner.submitted == 0
     assert board.stats()["leased"] == 1
 
 
@@ -147,7 +179,8 @@ def test_one_engine_call_serves_every_market_and_each_job_goes_back_to_its_own(t
     miner = TinkerMiner(hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V", generator=generator,
                         cache=AdapterCache(tmp_path), eos_ids=[2], post=post, wait_s=0)
     miner.set_markets(["http://front/rl/a", "http://front/rl/b"])
-    assert miner.run_once() == 2 and len(generator.calls) == 1
+    _drive(miner, lambda: miner.submitted == 2)
+    assert len(generator.added) == 2
     for name in ("a", "b"):
         result = clients[name].get(f"/rl/trainer/tinker/jobs/j{name}/result",
                                    headers={"Authorization": "Bearer t"}).json()
@@ -158,18 +191,21 @@ def test_a_market_that_refuses_the_lease_leaves_the_others_served(tmp_path):
     generator = FakeGenerator()
     job = {"job_id": "j", "prompt_tokens": [1], "num_samples": 1, "max_tokens": 2, "temperature": 1.0,
            "adapter": None, "nonce": NONCE}
-    sent = []
+    sent, jobs = [], [job]
 
     def post(url, body):
         if url.endswith("/lease"):
-            return {"error": "hotkey not admitted: order closed"} if "/closed/" in url else {"jobs": [job]}
+            if "/closed/" in url:
+                return {"error": "hotkey not admitted: order closed"}
+            return {"jobs": [jobs.pop()] if jobs else []}
         sent.append(url)
         return {"ok": True}
 
     miner = TinkerMiner(hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V", generator=generator,
                         cache=AdapterCache(tmp_path), eos_ids=[2], post=post, wait_s=0)
     miner.set_markets(["http://front/rl/closed", "http://front/rl/open"])
-    assert miner.run_once() == 1 and sent == ["http://front/rl/open/tinker/submit"]
+    _drive(miner, lambda: miner.submitted == 1)
+    assert sent == ["http://front/rl/open/tinker/submit"]
 
 
 def test_the_market_view_is_public():
@@ -264,3 +300,209 @@ def test_a_miner_posts_its_offer_to_each_market_every_ten_minutes():
                         eos_ids=[0], post=post, market_url="https://f/rl/a")
     quiet.post_asks()
     assert len(posted) == 4                                                # no offer configured: nothing posted
+
+
+def _job(job_id, adapter=None, max_tokens=2):
+    return {"job_id": job_id, "prompt_tokens": [1], "num_samples": 1, "max_tokens": max_tokens,
+            "temperature": 1.0, "adapter": adapter, "nonce": NONCE}
+
+
+def _queue_market(jobs, sent):
+    """A market handing out ``jobs`` in order and recording each submission."""
+    def post(url, body):
+        if url.endswith("/lease"):
+            take = [jobs.pop(0) for _ in range(min(body["max_jobs"], len(jobs)))]
+            return {"jobs": take}
+        sent.append(body["job_id"])
+        return {"ok": True}
+
+    return post
+
+
+def test_a_slow_adapter_does_not_hold_the_engine(tmp_path):
+    blob = _adapter_tar(b"slow")
+    sha = hashlib.sha256(blob).hexdigest()
+    release = threading.Event()
+
+    def fetch(url):
+        assert release.wait(10)
+        return blob
+
+    sent = []
+    post = _queue_market([_job("new", {"sha256": sha, "url": "u"}), _job("base")], sent)
+    generator = FakeGenerator()
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=generator, cache=AdapterCache(tmp_path, fetch=fetch), eos_ids=[2], post=post,
+                        wait_s=0, lora_request_class=FakeLora, step_s=0.01)
+    assert miner.fill() == 2
+    end = time.monotonic() + 10
+    while "base" not in sent:
+        assert time.monotonic() < end
+        miner.pump()
+    assert [key for key, *_ in generator.added] == ["base"], "the base job ran while the adapter downloaded"
+    release.set()
+    _drive(miner, lambda: "new" in sent)
+    assert [key for key, *_ in generator.added] == ["base", "new"]
+
+
+def test_one_fetch_per_adapter_for_every_job_naming_it(tmp_path):
+    blob = _adapter_tar(b"one")
+    sha = hashlib.sha256(blob).hexdigest()
+    fetched, sent = [], []
+    jobs = [_job(f"j{i}", {"sha256": sha, "url": "u"}) for i in range(4)]
+    release = threading.Event()
+
+    def fetch(url):
+        fetched.append(url)
+        assert release.wait(10)
+        return blob
+
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=FakeGenerator(), cache=AdapterCache(tmp_path, fetch=fetch), eos_ids=[2],
+                        post=_queue_market(jobs, sent), wait_s=0, lora_request_class=FakeLora, step_s=0.01)
+    assert miner.fill() == 4
+    release.set()
+    _drive(miner, lambda: len(sent) == 4)
+    assert fetched == ["u"]
+
+
+def test_the_miner_holds_at_most_max_jobs_and_leases_again_as_jobs_finish(tmp_path):
+    sent, leases = [], []
+    jobs = [_job(f"j{i}") for i in range(5)]
+    market = _queue_market(jobs, sent)
+
+    def post(url, body):
+        if url.endswith("/lease"):
+            leases.append(body["max_jobs"])
+        return market(url, body)
+
+    generator = FakeGenerator(steps=3)
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=generator, cache=AdapterCache(tmp_path), eos_ids=[2], post=post, wait_s=0,
+                        max_jobs=2, step_s=0.01)
+    assert miner.fill() == 2 and miner.fill() == 0, "full: no lease call"
+    assert leases == [2]
+    _drive(miner, lambda: len(sent) == 5)
+    assert max(leases) == 2 and all(n >= 1 for n in leases)
+
+
+def test_a_finished_job_is_submitted_without_waiting_for_the_others(tmp_path):
+    sent = []
+    generator = FakeGenerator(steps=2)
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=generator, cache=AdapterCache(tmp_path), eos_ids=[2],
+                        post=_queue_market([_job("short"), _job("long")], sent), wait_s=0, step_s=0.01)
+    miner.fill()
+    miner.pump()                                  # both start, one slice in
+    generator.running["long"][0] = 100            # the long job keeps generating
+    end = time.monotonic() + 10
+    while "short" not in sent:
+        assert time.monotonic() < end
+        miner.pump()
+    assert "long" in generator.running
+
+
+@pytest.mark.parametrize(("replies", "submitted", "calls"), [
+    ([RuntimeError("reset"), {"error": "HTTP 502"}, {"ok": True}], True, 3),
+    ([{"error": "lease expired"}], False, 1),
+])
+def test_a_submission_is_retried_on_network_errors_only(tmp_path, monkeypatch, replies, submitted, calls):
+    from reliquary.tinker_market import miner as miner_module
+
+    monkeypatch.setattr(miner_module, "SUBMIT_BACKOFF_S", (0.0, 0.0, 0.0))
+    seen = []
+
+    def post(url, body):
+        seen.append(1)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=None, cache=None, eos_ids=[2], post=post)
+    seqs = [{"tokens": [1], "logprobs": [-0.1], "stop_reason": "length"}]
+    assert miner._submit_until("http://m/rl", _job("j"), seqs, until=time.time() + 60) is submitted
+    assert len(seen) == calls
+
+
+def test_run_mines_until_stopped(tmp_path):
+    sent = []
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=FakeGenerator(), cache=AdapterCache(tmp_path), eos_ids=[2],
+                        post=_queue_market([_job(f"j{i}") for i in range(3)], sent), wait_s=0, step_s=0.01)
+    stop = threading.Event()
+    thread = threading.Thread(target=miner.run, args=(stop,))
+    thread.start()
+    end = time.monotonic() + 10
+    while len(sent) < 3 and time.monotonic() < end:
+        time.sleep(0.01)
+    stop.set()
+    thread.join(10)
+    assert not thread.is_alive() and sorted(sent) == ["j0", "j1", "j2"]
+
+
+def test_the_miner_stops_leasing_once_it_holds_an_engine_batch_of_sequences(tmp_path):
+    sent, leases = [], []
+    jobs = [dict(_job(f"j{i}"), num_samples=8) for i in range(6)]
+    market = _queue_market(jobs, sent)
+
+    def post(url, body):
+        if url.endswith("/lease"):
+            leases.append(1)
+        return market(url, body)
+
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=FakeGenerator(steps=3), cache=AdapterCache(tmp_path), eos_ids=[2], post=post,
+                        wait_s=0, max_jobs=32, max_samples=16, step_s=0.01)
+    assert miner.fill() == 6 and miner.fill() == 0, "48 sequences held >= 16: no second lease"
+    assert len(leases) == 1
+
+
+def test_a_job_whose_lease_ended_while_its_adapter_downloaded_is_not_started(tmp_path):
+    sent = []
+    late = dict(_job("late"), lease_expires=time.time() - 1)
+    generator = FakeGenerator()
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=generator, cache=AdapterCache(tmp_path), eos_ids=[2],
+                        post=_queue_market([late], sent), wait_s=0, step_s=0.01)
+    miner.fill()
+    miner.pump()
+    assert generator.added == [] and miner.held() == 0
+
+
+def test_a_started_job_stays_held_while_the_engine_takes_it(tmp_path):
+    seen = []
+
+    class Slow(FakeGenerator):
+        def add_group(self, *args, **kwargs):
+            seen.append(miner.held())               # the lease thread's count while the job starts
+            super().add_group(*args, **kwargs)
+
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=Slow(steps=5), cache=AdapterCache(tmp_path), eos_ids=[2],
+                        post=_queue_market([_job("a"), _job("b")], []), wait_s=0, step_s=0.01)
+    miner.fill()
+    miner.pump()
+    assert seen == [2, 2]
+
+
+def test_an_engine_that_keeps_failing_ends_the_miner(tmp_path):
+    class Dead(FakeGenerator):
+        def step_groups(self, budget_s):
+            raise RuntimeError("EngineDeadError")
+
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=Dead(), cache=AdapterCache(tmp_path), eos_ids=[2],
+                        post=_queue_market([_job(f"j{i}") for i in range(100)], []), wait_s=0, step_s=0.01)
+    stop = threading.Event()
+    with pytest.raises(RuntimeError, match="EngineDead"):
+        miner.run(stop)
+    assert stop.is_set()
+
+
+def test_the_adapter_cache_must_outlast_the_jobs_held(tmp_path):
+    with pytest.raises(ValueError, match="more than max_jobs"):
+        TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                    generator=FakeGenerator(), cache=AdapterCache(tmp_path, max_adapters=8), eos_ids=[2],
+                    max_jobs=8)
