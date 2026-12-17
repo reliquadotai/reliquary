@@ -12,8 +12,10 @@ Last updated: 2026-12-17.
 | Now | Next | Later |
 | --- | --- | --- |
 | Batch generation and evaluations on pinned open models, with pilot users | Batch, Eval and RL open to everyone | Builders earn when others call their specialist |
-| RL that trains a LoRA specialist on your tasks and graders, with pilot users | Qwen4 and Inkling as base models | |
-| Specialists usable per token in batch and evaluations | Every run public, with a live dashboard | |
+| | Hosted LoRA RL: train a specialist on your tasks and graders | |
+| | Qwen4 and Inkling as base models | |
+| | Specialists usable per token in batch and evaluations | |
+| | Every run public, with a live dashboard | |
 | | A real-time API for every specialist, priced per token | |
 
 ## Research

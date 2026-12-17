@@ -58,15 +58,15 @@ specialist, in public, on GPUs all over the world, and every token is verified.
 ## Build a specialist
 
 One loop, three products. Your specialist is a LoRA on an open base model, with
-Qwen4 and Inkling at launch. Today they run with pilot users; at launch they open
-to everyone.
+Qwen4 and Inkling at launch. Batch and Eval run with pilot users today; RL ships
+in the first release, and everything opens to everyone at launch.
 
 | | What it does | Status |
 | --- | --- | --- |
 | **Batch** | Generate training data for your task from a pinned open model | Pilot |
 | **Eval** | Measure a model against its base and the frontier, every answer inspectable | Pilot |
-| **RL** | Train a LoRA specialist on your own tasks and graders | Pilot |
-| **Use per token** | Run your specialist in batch and evals, with no GPU to rent | Pilot |
+| **RL** | Hosted LoRA training: RL on your own tasks and graders, no cluster to run | First release |
+| **Use per token** | Run your specialist in batch and evals, with no GPU to rent | First release |
 | **Real-time API** | Call any specialist per token, like any hosted model | Coming soon |
 | **Builders earn** | When others call your specialist, you earn | Coming soon |
 
