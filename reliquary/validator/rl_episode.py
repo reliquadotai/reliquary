@@ -123,13 +123,16 @@ class LeaseEpisodeChecker:
         from reliquary.protocol.rl_draw import lease_checkpoint_tag
         from reliquary.protocol.service_episode import rl_lease_engagement
         from reliquary.validator.episode_admission import EpisodeRefusal, episode_shape_refusal, verified_transcript
+        from reliquary.environment.agentic_swe import NativeRenderers, episode_prompt_ids, episode_renderer
         from reliquary.validator.rl_submit import Graded
 
         policy = self.policy
         spec, variant = surface
         spec = None if spec is self._default else spec
         renderer = self.surface_renderer(spec, variant)
-        prompt = self.prompt_ids(lease.prompt_idx, variant, spec)
+        # A native episode's prompt is its verified record 0's first message (rendered below); none before.
+        native = isinstance(renderer, NativeRenderers)
+        prompt = () if native else self.prompt_ids(lease.prompt_idx, variant, spec)
         directory = self.directory(received)
         if directory is None:
             raise GraderInfrastructureError("the machine directory is stale")
@@ -139,7 +142,7 @@ class LeaseEpisodeChecker:
             episode = rollout.episode
             if episode is None or rollout.force_span is not None:
                 return Graded(prompt, reject="episode_schema"), {"rollout": index}
-            if len(prompt) + len(rollout.tokens) > policy.max_episode_tokens:
+            if not native and len(prompt) + len(rollout.tokens) > policy.max_episode_tokens:
                 return Graded(prompt, reject="episode_length"), {"rollout": index}
             expected = Expected(hotkey=lease.hotkey, engagement=rl_lease_engagement(lease.lease_id, index),
                                 env=policy.sandbox_env, split=policy.split, index=int(lease.prompt_idx),
@@ -158,11 +161,25 @@ class LeaseEpisodeChecker:
         sessions = [result.claims.session_id for result in verified]
         if len(set(sessions)) != len(sessions):
             return Graded(prompt, reject="episode_session_reused"), {}
+        renderers = [renderer] * len(verified)
+        if native:
+            # Each episode renders its own record 0; the group shares one prompt (one task), as any lease's.
+            try:
+                renderers = [episode_renderer(renderer, result.open) for result in verified]
+                prompts = [tuple(episode_prompt_ids(r, None)) for r in renderers]
+            except ValueError as error:
+                return Graded((), reject="episode_record0"), {"why": str(error)}
+            prompt = prompts[0]
+            if any(other != prompt for other in prompts):
+                return Graded(prompt, reject="episode_prompt"), {"why": "the group's record 0s render other prompts"}
+            for index, rollout in enumerate(rollouts):
+                if len(prompt) + len(rollout.tokens) > policy.max_episode_tokens:
+                    return Graded(prompt, reject="episode_length"), {"rollout": index}
         offset = len(prompt)
-        for rollout, result in zip(rollouts, verified):
+        for rollout, result, own in zip(rollouts, verified, renderers):
             spans = [(offset + start, offset + end) for start, end in rollout.spans]
             refusal = episode_shape_refusal(
-                policy, renderer, prompt_ids=list(prompt), tokens=[*prompt, *rollout.tokens], spans=spans,
+                policy, own, prompt_ids=list(prompt), tokens=[*prompt, *rollout.tokens], spans=spans,
                 stop=rollout.episode["stop"], calls=tuple(result.calls), opened=result.open, final=result.final,
                 min_chunk_tokens=self.min_chunk_tokens, lease=True)
             if refusal is not None:
@@ -174,8 +191,10 @@ class LeaseEpisodeChecker:
         exhausted = tuple(result.final.status == STATUS_BUDGET_EXHAUSTED for result in verified)
         from reliquary.shared.vision_inputs import signed_images
 
-        task = self.source.prompt(int(lease.prompt_idx)) if getattr(renderer, "_images", False) else None
-        images = tuple(tuple(signed_images(result.calls, renderer, task)) for result in verified)
+        task = (self.source.prompt(int(lease.prompt_idx)) if getattr(renderer, "_images", False) and not native
+                else None)
+        images = tuple(tuple(signed_images(result.calls, own, task, turns=len(rollout.spans)))
+                       for result, own, rollout in zip(verified, renderers, rollouts))
         rewards = tuple(0.0 if cut or rollout.episode["stop"] == STOP_FORMAT_ERROR else float(result.final.reward)
                         for rollout, result, cut in zip(rollouts, verified, exhausted))
         return Graded(prompt, rewards, exhausted, spans=tuple(r.spans for r in rollouts),

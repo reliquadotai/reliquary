@@ -1395,3 +1395,34 @@ def test_a_corpus_engagement_never_loads_the_rl_module():
     )
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+def _claims(env, grant):
+    return attest.verify_session_token(grant.token, {"v1": attest.public_key_from_b64(env.validator.public_key_b64)})
+
+
+def test_a_functions_job_asks_the_gateway_for_tools_v3(tmp_path):
+    from reliquary.environment.agentic_swe import NATIVE_DIGESTS
+    from tests.unit.test_corpus_job_signed_sandbox import sandbox_spec
+
+    native = {"id": "native", "version": "1", "digest": NATIVE_DIGESTS["qwen38"]}
+    job = parse_job(_manifest(episode=signed_episode(sandbox=sandbox_spec(tools=["functions"]),
+                                                     harness_spec=native)))
+    env = build(tmp_path, job=job)
+    grant = asyncio.run(env.issuer.open(hotkey="5Hot", request_id="a" * 32,
+                                        engagement={**CORPUS, "job_id": job.job_id}))
+    from reliquary_sandbox.attest.records import FUNCTIONS_TOOLS_VERSION
+
+    assert grant.token["claims"]["tools_version"] == FUNCTIONS_TOOLS_VERSION == "reliquary-tools/3"
+    assert _claims(env, grant).tools_version == "reliquary-tools/3"
+
+
+def test_a_legacy_job_token_has_no_tools_version(tmp_path):
+    env = build(tmp_path)
+    grant = open_(env)
+    claims = _claims(env, grant)
+    assert "tools_version" not in grant.token["claims"] and claims.tools_version is None
+    # The token is the one a build without tools_version signed: the same claims, the same bytes.
+    legacy = dict(grant.token["claims"])
+    assert set(legacy) == {f for f in attest.SessionClaims.__dataclass_fields__ if f != "tools_version"}
+    assert attest.issue_session_token(attest.SessionClaims.from_dict(legacy), env.validator) == grant.token

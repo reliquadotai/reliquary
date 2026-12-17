@@ -48,10 +48,13 @@ class _FakeMultiObjectR2:
     async def __aexit__(self, *exc):
         return False
 
-    async def get_object(self, Bucket, Key):
+    async def get_object(self, Bucket, Key, Range=None):
         if Key not in self.objects:
             raise _client_error("NoSuchKey")
         body, etag = self.objects[Key]
+        if Range is not None:  # "bytes=a-b", inclusive, as S3
+            start, end = (int(x) for x in Range.removeprefix("bytes=").split("-"))
+            body = body[start:end + 1]
 
         class _Body:
             def __init__(self, data):

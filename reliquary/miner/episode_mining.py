@@ -609,7 +609,9 @@ async def build_episode_stack(view: EpisodeWindow, *, config: EpisodeMinerConfig
         # order's pin refuses to start).
         await asyncio.to_thread(bind, view.announcement)
 
-    from reliquary.environment.agentic_swe import harness_of, policy_harness_pin
+    from reliquary.environment.agentic_swe import (
+        NativeRenderers, harness_of, policy_harness_pin, policy_reads_images,
+    )
 
     closers: list = []
     try:
@@ -617,9 +619,12 @@ async def build_episode_stack(view: EpisodeWindow, *, config: EpisodeMinerConfig
         renderers: dict[tuple, Any] = {}
 
         def renderer_for(policy):
-            tools, spec = tuple(policy.tools), harness_of(policy_harness_pin(policy))
+            pin = policy_harness_pin(policy)
+            tools, spec = tuple(policy.tools), harness_of(pin)
             if (tools, spec.key) not in renderers:
-                renderers[tools, spec.key] = deps.load_renderer(checkpoint_dir, tools=tools, spec=spec)
+                # A native harness's: each episode renders its record 0, in the pin's model family.
+                renderers[tools, spec.key] = (NativeRenderers(pin, checkpoint_dir) if spec.native
+                                              else deps.load_renderer(checkpoint_dir, tools=tools, spec=spec))
             return renderers[tools, spec.key]
 
         renderer = renderer_for(first)
@@ -627,7 +632,8 @@ async def build_episode_stack(view: EpisodeWindow, *, config: EpisodeMinerConfig
         draws = ForcedDraws()
         core = deps.make_core(checkpoint_dir, sampling=sampling, proof=proof,
                               stop_token_ids=sorted(renderer.stop_ids), max_total_tokens=total,
-                              max_num_seqs=config.max_num_seqs, gpu_memory_utilization=config.gpu_memory_utilization)
+                              max_num_seqs=config.max_num_seqs, gpu_memory_utilization=config.gpu_memory_utilization,
+                              images=any(policy_reads_images(policy) for policy in policies.values()))
         closers.append(lambda: deps.release_core(core))
         engine_caps = {"max_total_tokens": total, "max_tokens_per_turn": per_turn,
                        "max_model_len": deps.max_model_len(core, total)}

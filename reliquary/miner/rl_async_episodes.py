@@ -179,7 +179,6 @@ class EpisodeLeaseGenerator:
         renderer = self._renderer(policy, variant, spec if mixed else None)
         sent = getattr(lease, "prompt", None)
         prompt = sent[0] if sent is not None else self._task_prompt(lease.environment, int(lease.prompt_idx))
-        prompt_len = len(renderer.initial_ids(prompt))
         kwargs = {**({"variant": variant} if variant else {}), **({"harness": spec} if mixed else {})}
         runner = self._factory(policy, lease, prompt, **kwargs)
         label = f"lease {lease.lease_id[:12]}"
@@ -231,8 +230,11 @@ class EpisodeLeaseGenerator:
                 done = getattr(outcome.result, "submitted", None)
                 if done is not None:
                     done()                    # always submitted: the live slot is free, the session kept graded
-        return [EpisodeRollout(tuple(int(t) for t in value.tokens[prompt_len:]),
-                               tuple((int(s) - prompt_len, int(e) - prompt_len) for s, e in value.spans),
+        # Each episode's prompt ends where its first model span starts (checked: the validator's render, a native
+        # episode's from its record 0).
+        return [EpisodeRollout(tuple(int(t) for t in value.tokens[value.spans[0][0]:]),
+                               tuple((int(s) - value.spans[0][0], int(e) - value.spans[0][0])
+                                     for s, e in value.spans),
                                str(value.stop), dict(outcome.result.transcript))
                 for value, outcome in zip(kept, outcomes)]
 
@@ -567,7 +569,7 @@ def build_episode_generator(blocks: Mapping[str, Mapping[str, Any]], *, validato
             raise ValueError(f"{name}: {exc}; one miner engine serves only envs with the same caps: mine {name} "
                              f"with a miner process of its own") from exc
     from reliquary.environment.agentic_swe import (
-        HARNESS, policy_default_harness, policy_harness_refusal,
+        HARNESS, NativeRenderers, policy_default_harness, policy_harness_refusal, policy_pin, policy_reads_images,
     )
 
     served = frozenset(served_prompts)
@@ -598,6 +600,12 @@ def build_episode_generator(blocks: Mapping[str, Mapping[str, Any]], *, validato
         """The validator's turn renderer of ``policy``'s tools in harness ``spec`` (default: its first, the only
         one without a mix) and surface ``variant``."""
         tools, spec = tuple(policy.tools), spec or policy_default_harness(policy)
+        if spec.native:      # each episode renders its record 0, in the pin's model family
+            pin = policy_pin(policy, spec)
+            key = (tools, spec.key, pin["digest"])
+            if key not in renderers:
+                renderers[key] = NativeRenderers(pin, str(base_model_dir))
+            return renderers[key]
         key = (tools, spec.key, int(variant))
         if key not in renderers:
             renderers[key] = (deps.load_renderer(str(base_model_dir), tools=tools) if spec is HARNESS and variant == 0
@@ -622,7 +630,8 @@ def build_episode_generator(blocks: Mapping[str, Mapping[str, Any]], *, validato
                              max_tokens_per_turn=per_turn, stop_ids=stop_ids,
                              sampling=sampling, proof=None,          # no span proof on the async path
                              core_kwargs={"max_num_seqs": max_num_seqs,
-                                          "gpu_memory_utilization": gpu_memory_utilization})
+                                          "gpu_memory_utilization": gpu_memory_utilization,
+                                          "images": any(policy_reads_images(p) for p in policies.values())})
     sessions = HttpRlEpisodes(deps.sync_http(validator_url), validator_hotkey=validator_hotkey,
                               prefix=prefix or RL_PREFIX)
 

@@ -53,11 +53,17 @@ class Record:
     published_at: float | None = None
     # "harbor" for an imported Harbor dataset (the env hub's Harbor adapter): each task names its own image.
     format: str | None = None
+    # An OpenEnv version's tools that switch its task (``reliquary_sandbox.control_tools``): never offered, refused
+    # by the gateway. None: the default list.
+    control_tools: list[str] | None = None
 
     def view(self) -> dict:
-        """What the platform reads: everything but the bucket key."""
+        """What the platform reads: everything but the bucket key (and ``control_tools`` when none are named, so a
+        record that names none reads, and is frozen, exactly as before the field)."""
         out = asdict(self)
         out.pop("object_key")
+        if out["control_tools"] is None:
+            out.pop("control_tools")
         return out
 
 
@@ -74,8 +80,11 @@ class Registry:
     def _put(self, record: Record) -> Record:
         if record.status not in STATUSES or (record.reason is not None and record.reason not in REASONS):
             raise ValueError(f"bad record state {record.status}/{record.reason}")
+        body = asdict(record)
+        if body["control_tools"] is None:  # a row naming none stays as before the field (older code reads it)
+            body.pop("control_tools")
         self._db.execute("INSERT OR REPLACE INTO customer_envs VALUES (?,?,?,?)",
-                         (record.env_id, record.account, record.status, json.dumps(asdict(record), sort_keys=True)))
+                         (record.env_id, record.account, record.status, json.dumps(body, sort_keys=True)))
         return record
 
     def submit(self, env: EnvId, object_key: str) -> tuple[Record, bool]:
