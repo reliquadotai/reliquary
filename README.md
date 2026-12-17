@@ -2,17 +2,17 @@
   <a href="https://www.reliqua.ai">
     <img
       src="docs/assets/readme/reliquary-hero.svg"
-      alt="Reliquary — reinforcement learning on the world's GPUs"
+      alt="Reliquary, the open engine for specialist models"
       width="100%"
     />
   </a>
 </p>
 
-<h1 align="center">Reinforcement learning on the world's GPUs.</h1>
+<h1 align="center">Train specialists in the open. Beat the frontier.</h1>
 
 <p align="center">
-  <strong>Generate, evaluate and train open models on a network nobody owns.</strong><br />
-  An open-source lab on Bittensor subnet 81.
+  <strong>The open engine for specialist models.</strong><br />
+  Frontier-scale reinforcement learning on the world's GPUs, built on Bittensor subnet 81.
 </p>
 
 <p align="center">
@@ -31,38 +31,82 @@
 </p>
 
 <p align="center">
-  <a href="https://www.reliqua.ai">Get access</a>
+  <a href="https://www.reliqua.ai">Start training</a>
+  ·
+  <a href="VISION.md">Vision</a>
+  ·
+  <a href="ROADMAP.md">Roadmap</a>
   ·
   <a href="https://www.reliqua.ai/research">Research</a>
   ·
   <a href="https://huggingface.co/ReliquaryForge">Models</a>
   ·
-  <a href="docs/mining-orders.md">Mine</a>
+  <a href="docs/mining-orders.md">Bring a GPU</a>
 </p>
 
 ---
 
-## Use it
+The most capable AI is trained inside a handful of labs. We think the frontier
+should be open.
 
-Send a JSONL file in the OpenAI Batch format, pick an open model at an exact
-revision, and get back completions verified against that model.
+No open model will beat the closed labs at everything. But the best model for a
+task doesn't have to be the biggest one: a small open model, trained with enough
+reinforcement learning on that task, can beat the frontier on it. Until now, that
+much RL lived inside a few labs. Reliquary opens it up. Anyone can train a
+specialist, in public, on GPUs all over the world, and every token is verified.
 
-| | What you get | Status |
+## Build a specialist
+
+One loop, three products. Your specialist is a LoRA on an open base model:
+Qwen4 at launch, with more and larger models to follow. Batch and Eval run with
+pilot users today; RL ships in the first release, and everything opens to
+everyone at launch.
+
+| | What it does | Status |
 | --- | --- | --- |
-| **Batch generation** | Training data from a pinned model on your prompts | Early access |
-| **Evaluations** | Your model graded on your tasks or a held-out benchmark, every answer inspectable | Early access |
-| **RL training** | Your model trained on your own tasks and graders | Waitlist |
+| **Batch** | Generate training data for your task from a pinned open model | Pilot |
+| **Eval** | Measure a model against its base and the frontier, every answer inspectable | Pilot |
+| **RL** | Hosted LoRA training: RL on your own tasks and graders, no cluster to run | First release |
+| **Use per token** | Run your specialist in batch and evals, with no GPU to rent | First release |
+| **Real-time API** | Call any specialist per token, like any hosted model | Coming soon |
+| **Builders earn** | When others call your specialist, you earn | Coming soon |
 
-[Request access →](https://www.reliqua.ai)
+**Why open.** Research compounds when it's shared. From launch, every run on
+Reliquary is public by default: recipe, environments, curves and weights.
+Anyone can check a result, cite it, or start from your specialist. Bringing a GPU already needs no
+permission; at launch, training opens to everyone the same way.
+[Live network dashboard →](https://www.reliqua.ai/dashboard)
 
-## The most efficient way to run RL
+### Quickstart
 
-Our goal is to be the most efficient platform for reinforcement learning, and
-that starts with the rollouts. They take most of the compute: the model tries each
-task again and again, and every attempt is graded. That work splits into
-millions of independent pieces, so it doesn't need a datacenter. Reliquary sends
-it to GPUs all over the world, from gaming cards to idle cluster capacity. Miners
-compete on price, and only work that checks out gets paid.
+Batch and evaluations speak the OpenAI Batch API. Point your usual SDK at
+Reliquary with a workspace key from [the app](https://app.reliqua.ai/keys) (pilot
+access until launch); each JSONL line names a Hugging Face model in its body.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="https://api.reliqua.ai/api/openai/v1", api_key="YOUR_WORKSPACE_KEY")
+
+batch_file = client.files.create(file=open("requests.jsonl", "rb"), purpose="batch")
+batch = client.batches.create(
+    input_file_id=batch_file.id,
+    endpoint="/v1/chat/completions",
+    completion_window="24h",
+)
+print(batch.id, batch.status)
+```
+
+RL runs, evaluations on your graders and the full HTTP reference:
+[app.reliqua.ai/docs](https://app.reliqua.ai/docs/api-reference/overview).
+
+## Frontier-scale RL, verified
+
+Rollouts take most of the compute in RL: the model tries each task again and
+again, and every attempt is graded. That work splits into millions of independent
+pieces, so it doesn't need a datacenter. Reliquary sends it to GPUs all over the
+world, from gaming cards to idle cluster capacity. Miners compete on price, and
+only work that checks out gets paid.
 
 **It already trains real models.** The trainer generated zero rollouts. Miners did
 all of it.
@@ -93,6 +137,22 @@ arXiv:2611.27375 [cs.LG], submitted November 20, 2026. Preprint.
 - **The trainer only trains.** Groups where some attempts succeed and others fail
   carry the learning signal. They go to the trainer, and each new checkpoint goes
   straight back to the network.
+
+## Where it goes
+
+- **Next:** a real-time API for every specialist, priced per token. A LoRA shares
+  its base model with thousands of others, so one more specialist costs almost
+  nothing to serve, and the long tail of tasks becomes worth training for. The
+  people who build the specialists others use earn from every call.
+- **Research:** new open models trained by the network, and the largest
+  decentralized RL run ever.
+- **Private:** the same RL for teams that can't train in public, first run by our
+  team, then on network GPUs with hardware isolation (TEE).
+
+The roadmap is public and updated as we ship: [ROADMAP.md](ROADMAP.md).
+
+We think AI should stay in humanity's hands: open models, and an open way to
+train them. [Read the vision →](VISION.md)
 
 ## Bring a GPU
 
