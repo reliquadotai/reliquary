@@ -33,9 +33,9 @@
 <p align="center">
   <a href="https://www.reliqua.ai">Start training</a>
   ·
-  <a href="https://www.reliqua.ai/runs">Open runs</a>
+  <a href="VISION.md">Vision</a>
   ·
-  <a href="https://www.reliqua.ai/roadmap">Roadmap</a>
+  <a href="ROADMAP.md">Roadmap</a>
   ·
   <a href="https://www.reliqua.ai/research">Research</a>
   ·
@@ -57,28 +57,30 @@ specialist, in public, on GPUs all over the world, and every token is verified.
 
 ## Build a specialist
 
-One loop, three products. Your specialist is a LoRA on Qwen4 or Inkling.
+One loop, three products. Your specialist is a LoRA on an open base model, with
+Qwen4 and Inkling at launch. Today they run with pilot users; at launch they open
+to everyone.
 
 | | What it does | Status |
 | --- | --- | --- |
-| **Batch** | Generate training data for your task from a pinned open model | Available |
-| **Eval** | Measure a model against its base and the frontier, every answer inspectable | Available |
-| **RL** | Train a LoRA specialist on your own tasks and graders | Available |
-| **Use per token** | Run your specialist in batch and evals, with no GPU to rent | Available |
+| **Batch** | Generate training data for your task from a pinned open model | Pilot |
+| **Eval** | Measure a model against its base and the frontier, every answer inspectable | Pilot |
+| **RL** | Train a LoRA specialist on your own tasks and graders | Pilot |
+| **Use per token** | Run your specialist in batch and evals, with no GPU to rent | Pilot |
 | **Real-time API** | Call any specialist per token, like any hosted model | Coming soon |
 | **Builders earn** | When others call your specialist, you earn | Coming soon |
 
-**Why open.** Research compounds when it's shared. Every run on Reliquary is
-public: recipe, environments, live dashboard and weights. Anyone can check a
-result, cite it, or start from your specialist. No waitlist, no gatekeeper:
-anyone can train, anyone can bring a GPU, anyone can use what gets built.
-[Browse open runs →](https://www.reliqua.ai/runs)
+**Why open.** Research compounds when it's shared. From launch, every run on
+Reliquary is public by default: recipe, environments, curves and weights.
+Anyone can check a result, cite it, or start from your specialist. Bringing a GPU already needs no
+permission; at launch, training opens to everyone the same way.
+[Live network dashboard →](https://www.reliqua.ai/dashboard)
 
 ### Quickstart
 
 Batch and evaluations speak the OpenAI Batch API. Point your usual SDK at
-Reliquary with a workspace key from [the app](https://app.reliqua.ai/keys); each
-JSONL line names a Hugging Face model in its body.
+Reliquary with a workspace key from [the app](https://app.reliqua.ai/keys) (pilot
+access until launch); each JSONL line names a Hugging Face model in its body.
 
 ```python
 from openai import OpenAI
@@ -146,10 +148,10 @@ arXiv:2611.27375 [cs.LG], submitted November 20, 2026. Preprint.
 - **Private:** the same RL for teams that can't train in public, first run by our
   team, then on network GPUs with hardware isolation (TEE).
 
-The roadmap is public and updated as we ship: [reliqua.ai/roadmap](https://www.reliqua.ai/roadmap).
+The roadmap is public and updated as we ship: [ROADMAP.md](ROADMAP.md).
 
 We think AI should stay in humanity's hands: open models, and an open way to
-train them. [Read the vision →](https://www.reliqua.ai/vision)
+train them. [Read the vision →](VISION.md)
 
 ## Bring a GPU
 
