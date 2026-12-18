@@ -97,6 +97,23 @@ def test_the_qwen35_moe_plays_episodes_as_its_dense_family():
     assert "unavailable" in episode_renderer_refusal("Qwen3MoeForCausalLM", "renderers:qwen38@0.1.11")
 
 
+def test_a_native_episode_renders_with_its_pinned_familys_renderer():
+    # Qwen3.5 and Qwen3.8 share an architecture: under native@1 the pin's family, not the architecture, names it.
+    from reliquary.environment import agentic_swe
+    from reliquary.eval.episode_jobs import episode_renderer_refusal
+
+    pin = {"id": "native", "version": "1", "digest": agentic_swe.NATIVE_DIGESTS["qwen35"]}
+    assert episode_renderer_refusal(QWEN35, "renderers:qwen35@0.1.11", harness_pin=pin) is None
+    assert "mismatch" in episode_renderer_refusal(QWEN35, "renderers:qwen38@0.1.11", harness_pin=pin)
+    pin38 = dict(pin, digest=agentic_swe.NATIVE_DIGESTS["qwen38"])
+    assert episode_renderer_refusal(QWEN35, "renderers:qwen38@0.1.11", harness_pin=pin38) is None
+    assert "unavailable" in episode_renderer_refusal("Qwen3ForCausalLM", "renderers:qwen35@0.1.11", harness_pin=pin)
+    assert "mismatch" in episode_renderer_refusal(QWEN35, "renderers:qwen35@0.1.11",
+                                                  harness_pin=dict(pin, digest="0" * 64))
+    # A job with no native pin keeps the architecture's renderer.
+    assert "mismatch" in episode_renderer_refusal(QWEN35, "renderers:qwen35@0.1.11")
+
+
 # -- the admin --------------------------------------------------------------------------------
 
 

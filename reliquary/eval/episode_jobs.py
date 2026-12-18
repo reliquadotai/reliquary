@@ -39,13 +39,24 @@ def set_contract_environment(card: Mapping) -> str:
 
 
 def episode_renderer_refusal(architecture: str | None, renderer: str | None, *,
-                             suite: bool = False) -> str | None:
+                             suite: bool = False, harness_pin=None) -> str | None:
     """Why a model of ``architecture`` cannot play an episode rendered by ``renderer``, or None.
-    ``suite``: a suite episode, rendered by one of ``SUITE_EPISODE_RENDERERS``."""
+    ``suite``: a suite episode, rendered by one of ``SUITE_EPISODE_RENDERERS``. ``harness_pin``: the episode's
+    harness pin; a native one renders with its digest's family renderer (Qwen3.5 and Qwen3.8 share an architecture)."""
     family = EPISODE_RENDERER_FAMILIES.get(str(architecture))
     if family is None:
         return (f"episode_renderer_unavailable: no episode renderer serves {architecture!r} "
                 f"(only {sorted(EPISODE_RENDERER_FAMILIES)})")
+    from reliquary.environment.agentic_swe import _native_family, is_native_pin
+
+    if not suite and is_native_pin(harness_pin):
+        try:
+            native = _native_family(harness_pin).renderer
+        except ValueError as exc:
+            return f"episode_renderer_mismatch: {exc}"
+        if renderer != native:
+            return f"episode_renderer_mismatch: the native pin renders with {native!r}, not {renderer!r}"
+        return None
     if suite:
         if renderer not in SUITE_EPISODE_RENDERERS:
             return (f"episode_renderer_mismatch: a suite episode renders through "

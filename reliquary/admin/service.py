@@ -1298,7 +1298,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)[:500]) from exc
         refusal = episode_renderer_refusal(pin.architecture, episode["renderer"],
-                                           suite=episode.get("harness") == "suite")
+                                           suite=episode.get("harness") == "suite",
+                                           harness_pin=episode.get("harness_spec"))
         if refusal is not None:
             raise HTTPException(status_code=422, detail=refusal)
         return episode

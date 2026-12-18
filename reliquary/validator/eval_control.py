@@ -2430,7 +2430,8 @@ def order_job_refusal(entry, job) -> str | None:
         from reliquary.eval.episode_jobs import episode_renderer_refusal
 
         refusal = episode_renderer_refusal(architecture, job.episode.renderer,
-                                           suite=getattr(job.episode, "is_suite", False))
+                                           suite=getattr(job.episode, "is_suite", False),
+                                           harness_pin=getattr(job.episode, "harness_spec", None))
         if refusal is not None:
             return refusal
     if (profile.model_id, profile.model_revision) != (job.checkpoint_repo,
