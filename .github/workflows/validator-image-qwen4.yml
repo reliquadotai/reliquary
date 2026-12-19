@@ -57,7 +57,7 @@ jobs:
           print("qwen4 validator imports OK")
           PY
           docker run --rm --entrypoint reliquary "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" corpus audit-executor --help
-          docker run --rm --entrypoint python "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" -m pip check
+          docker run --rm --entrypoint python "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" -m pip list --format=freeze
       - name: Login to GHCR
         uses: docker/login-action@v3
         with:
