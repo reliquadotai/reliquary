@@ -84,11 +84,11 @@ Changing `environment/agentic_swe.py` changes `harness_sha256("signed-bash-v1")`
 
 ### The renderer and harness an order plays (for the platform)
 
-An order's `episode.renderer` and `episode.harness_spec` follow its base model; the platform reads them, never a
-fixed `renderers:qwen38@0.1.11`:
+An order's `episode.renderer` and `episode.harness_spec` follow its base model:
 
-- the order-set answer's `episode` carries `renderer` and, unless the version plays the bash compatibility harness,
-  `harness_spec` (`{id, version, digest}`) and `sandbox.tools` (env hub `agentic_order_set`);
+- the order-set answer's `episode` carries `harness_spec` (`{id, version, digest}`) and `sandbox.tools` unless the
+  version plays the bash compatibility harness, and `renderer` only when it plays native@1 (env hub
+  `agentic_order_set`); a bash or step answer keeps its shape before native@1, with no renderer;
 - `GET /admin/v1/models`: each family's `episode` is null (no turn renderer) or
   `{native: {renderer, harness_spec} | null, legacy: {renderer} | null, native_enabled}`
   (`agentic.renderers.family_episode`). `legacy: null` means the base plays native@1 only (Qwen4:
