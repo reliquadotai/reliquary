@@ -72,7 +72,8 @@ jobs:
           {
             docker run --rm --entrypoint miles-python "$IMAGE:${{ env.TAG }}" -m pip freeze --all
             echo "# trainer venv"
-            docker run --rm --entrypoint /opt/trainer-venv/bin/python "$IMAGE:${{ env.TAG }}" -m pip freeze --all
+            docker run --rm --entrypoint /opt/trainer-venv/bin/python "$IMAGE:${{ env.TAG }}" -c \
+              "import importlib.metadata as m; print(*sorted(f'{d.metadata[\"Name\"]}=={d.version}' for d in m.distributions()), sep='\n')"
           } > trainer-qwen4-pip-freeze.txt
       - uses: actions/upload-artifact@v4
         with:
