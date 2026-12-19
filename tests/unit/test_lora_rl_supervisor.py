@@ -318,6 +318,7 @@ def test_sandbox_ready_needs_the_key_and_the_hub(monkeypatch):
 
     monkeypatch.setattr(hub, "hub", lambda: object())
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib, "import_module", lambda name: object())
     assert sup.sandbox_ready({"RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE": "/k"}) is True
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "reliquary_sandbox" else object())
     assert sup.sandbox_ready({"RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE": "/k"}) is False
@@ -325,6 +326,47 @@ def test_sandbox_ready_needs_the_key_and_the_hub(monkeypatch):
     assert sup.sandbox_ready({}) is False
     monkeypatch.setattr(hub, "hub", lambda: None)
     assert sup.sandbox_ready({"RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE": "/k"}) is False
+
+
+def test_sandbox_ready_needs_the_hub_s_task_resolvers(monkeypatch):
+    import importlib
+    import importlib.util
+
+    from reliquary.customer_env import hub
+
+    monkeypatch.setattr(hub, "hub", lambda: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    assert set(sup.SANDBOX_RESOLVERS) == {
+        "reliquary_sandbox_verifiers.customer_harbor", "reliquary_sandbox_verifiers.customer",
+        "reliquary_sandbox_verifiers.customer_openenv", "reliquary_sandbox.customer_versions"}
+    keyed = {"RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE": "/k"}
+    for missing in sup.SANDBOX_RESOLVERS:
+        def import_module(name, missing=missing):
+            if name == missing:
+                raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+            return object()
+
+        monkeypatch.setattr(importlib, "import_module", import_module)
+        reason = sup.sandbox_refusal(keyed)
+        assert reason is not None and missing in reason
+        assert sup.sandbox_ready(keyed) is False
+    monkeypatch.setattr(importlib, "import_module", lambda name: object())
+    assert sup.sandbox_refusal(keyed) is None
+    assert "RELIQUARY_SANDBOX_VALIDATOR_KEY" in sup.sandbox_refusal({})
+    monkeypatch.setattr(hub, "hub", lambda: None)
+    assert "envhub" in sup.sandbox_refusal(keyed)
+
+
+def test_runner_status_says_why_the_sandbox_is_off(tmp_path):
+    rig = Rig(tmp_path, "order-tinker-a")
+    off = sup.LoraLoopSupervisor(
+        rig.admin, rig.spawn, state_dir=rig.state, secret=SECRET, admin_url="http://127.0.0.1:8790",
+        admin_secret="a" * 32, put=rig.bucket.put, get=rig.bucket.get, gateway_ok=lambda url: True,
+        grader_socket=rig.socket, clock=rig.clock, sandbox=False,
+        sandbox_reason="reliquary_sandbox_verifiers.customer_harbor is not importable")
+    off.tick()
+    runner = rig.bucket.json(RUNNER_STATUS_KEY)
+    assert runner["sandbox"] is False and "customer_harbor" in runner["sandbox_reason"]
 
 
 def test_split_sessions_fills_the_small_needs_first():

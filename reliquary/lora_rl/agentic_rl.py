@@ -6,8 +6,9 @@ sandbox sessions the loop opens under the orchestrator's key.
   ``initial_observation`` / ``step(action)``: each prompt the runner asks for is an observation, each sampled action
   goes back to the waiting ``generate``.
 * ``EpisodePlayer`` plays one episode of task ``index``: a session (capacity refusals wait and retry, up to
-  ``OPEN_WAIT_S``), the runner, the session closed. Its reward is the signed final's grade; any other end (no
-  session, a run error, an ungraded final) is a failed episode (None).
+  ``OPEN_WAIT_S``), the runner, the session closed. A gateway 502/503 before the first model turn is a capacity
+  refusal too (session closed, opened again, at most ``GATEWAY_REOPENS`` times). Its reward is the signed final's
+  grade; any other end (no session, a run error, an ungraded final) is a failed episode (None).
 * ``agentic_classes()``: the cookbook env and group. A failed episode raises in its env; the group keeps the others
   (``MinViableGroup``: at least 2 good episodes, else the group is dropped).
 * ``loop_episodes(...)``: the agentic envs of a spec, their task sources, renderers and the loop's sessions
@@ -33,6 +34,13 @@ logger = logging.getLogger(__name__)
 # How long an episode waits for a session (capacity refusals) before it counts as failed.
 OPEN_WAIT_S = 1800.0
 DEFAULT_RETRY_S = 10.0
+# Gateway answers that free the box before the first turn (503 no free episode slot, 502 gateway restart): the
+# session is closed and the episode opens again, at most this many times, within the same open wait.
+GATEWAY_REFUSAL_STATUSES = frozenset({502, 503})
+GATEWAY_REOPENS = 3
+GATEWAY_REOPEN_WAIT_S = 30.0
+# A task the env hub cannot resolve on this host (a resolver module missing): refused for good, not retried.
+RESOLVER_MISSING = "task_resolver_missing"
 # How long a group's cleanup waits for a cancelled episode to unwind (it carries on in the background).
 CLOSE_WAIT_S = 30.0
 # An episode needs a good partner for an advantage: fewer good ones and the group is dropped.
@@ -153,13 +161,12 @@ class EpisodePlayer:
 
         return OverlongPrompt(message)
 
-    async def _open(self, index: int):
-        """A session for task ``index``, or None. A refused attempt is followed by a new request (the issuer
-        answers a resent request id with its first answer); an open that raised is asked again once under the
+    async def _open(self, index: int, deadline: float):
+        """A session for task ``index`` by ``deadline``, or None. A refused attempt is followed by a new request (the
+        issuer answers a resent request id with its first answer); an open that raised is asked again once under the
         same request, so a session granted but not answered is found, not leaked."""
         from reliquary.base_market.episodes import CAPACITY_REFUSALS
 
-        deadline = self.clock() + self.open_wait_s
         request, resent = uuid.uuid4().hex, False
         while True:
             if self.budget is not None and not self.budget.take():
@@ -192,13 +199,30 @@ class EpisodePlayer:
             await self.sleep(wait)
 
     async def play(self, index: int, bridge: EpisodeBridge) -> float | None:
-        grant = await self._open(index)
-        if grant is None:
-            return None
+        deadline = self.clock() + self.open_wait_s
+        reopens = 0
+        while True:
+            grant = await self._open(index, deadline)
+            if grant is None:
+                return None
+            outcome = await self._play_on(grant, index, bridge, reopen=reopens < GATEWAY_REOPENS)
+            if outcome is not _REOPEN:
+                return outcome
+            reopens += 1
+            if self.clock() + GATEWAY_REOPEN_WAIT_S > deadline:
+                logger.warning("agentic episode: no gateway for %s/%d in %.0f s", self.job_id, index, self.open_wait_s)
+                return None
+            await self.sleep(GATEWAY_REOPEN_WAIT_S)
+
+    async def _play_on(self, grant, index: int, bridge: EpisodeBridge, *, reopen: bool):
+        """The episode on ``grant``'s session: its reward, or ``_REOPEN`` (``reopen`` and the gateway refused it
+        before the first turn)."""
         held: dict[str, Any] = {}
+        asked: list[int] = []                       # turns asked: once one is, the cookbook holds the episode
 
         async def generate(prompt_ids, bridged_from):
             del bridged_from                        # the cookbook samples the whole context
+            asked.append(1)
             renderer = held["renderer"]
             prompt_ids = list(prompt_ids)
             if self.max_episode_tokens - len(prompt_ids) < 2:
@@ -207,12 +231,17 @@ class EpisodePlayer:
             tokens, reason = await bridge.turn(prompt_ids, sorted(int(t) for t in renderer.stop_ids))
             return self.make_turn(renderer, prompt_ids, tokens, reason)
 
-        result = None
+        result, refused = None, False
         try:
             runner = self.runner_factory(grant, lambda renderer: held.__setitem__("renderer", renderer))
             result = await runner.run(token=grant.token, prompt=self.prompt_of(index), generate=generate)
-        except Exception:  # noqa: BLE001 - a failed episode
-            logger.exception("agentic episode %s/%d failed", self.job_id, index)
+        except Exception as exc:  # noqa: BLE001 - a failed episode
+            refused = reopen and not asked and getattr(exc, "status", None) in GATEWAY_REFUSAL_STATUSES
+            if refused:
+                logger.warning("agentic episode %s/%d: gateway %s before the first turn, opening again",
+                               self.job_id, index, exc.status)
+            else:
+                logger.exception("agentic episode %s/%d failed", self.job_id, index)
         finally:
             try:
                 await self.sessions.close(grant.session_id, getattr(result, "transcript", None), kept=False)
@@ -221,12 +250,17 @@ class EpisodePlayer:
             finally:
                 if self.budget is not None:
                     self.budget.give()
+        if refused:
+            return _REOPEN
         reward = episode_reward(result)
         if reward is None and result is not None:
             body = (result.final or {}).get("body") or {}
             logger.info("agentic episode %s/%d not graded: %s", self.job_id, index,
                         result.error or f"final {body.get('status')} ({body.get('reason')})")
         return reward
+
+
+_REOPEN = object()
 
 
 class SessionBudget:
@@ -301,6 +335,10 @@ class LoopEngagements:
             return Refusal("prompt_mismatch", {"prompt_index": index})
         try:
             task = await asyncio.wait_for(view.resolve_task(index), self._policy.io_timeout_s)
+        except ImportError as exc:
+            # The host lacks the hub's resolver: no retry can resolve it (``supervisor.sandbox_ready`` checks them).
+            logger.error("loop session open: task %d of %s has no resolver here (%s)", index, job_id, exc)
+            return Refusal(RESOLVER_MISSING, {"prompt_index": index, "module": exc.name})
         except Exception as exc:  # noqa: BLE001 - retried by the player
             logger.warning("loop session open: task %d of %s unresolved (%s)", index, job_id, type(exc).__name__)
             return Refusal("task_unavailable", {"prompt_index": index}, retry_after=self._policy.retry_after_s)

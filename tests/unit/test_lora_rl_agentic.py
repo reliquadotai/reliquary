@@ -746,3 +746,152 @@ def test_a_native_agentic_env_plays_under_its_catalog_name():
     from reliquary.customer_env.rl_episodes import version_alias
 
     assert agentic_rl.episode_job_id("t", customer) == f"t.{version_alias(customer)}"
+
+
+# -- gateway refusals after the grant ------------------------------------------------------------------------------
+
+class GatewayError(Exception):
+    """The sandbox client's ``EpisodeError`` shape: an HTTP status."""
+
+    def __init__(self, status):
+        super().__init__(f"{status}: gateway")
+        self.status = status
+
+
+def scripted_player(sessions, plays, **kw):
+    """A player whose n-th runner plays ``plays[n]``: an exception raised before any turn, ``("turn", exc)`` (one
+    turn, then the exception) or None (a graded episode)."""
+    built = []
+
+    class Scripted(Runner):
+        async def run(self, *, token, prompt, generate):
+            self.keep(Renderer())
+            play = plays[min(len(built) - 1, len(plays) - 1)]
+            if isinstance(play, tuple):
+                await generate((1, 2), None)
+                raise play[1]
+            if play is not None:
+                raise play
+            await generate((1, 2), None)
+            return graded(1.0)
+
+    def factory(grant, keep):
+        built.append(1)
+        return Scripted(keep, (), None)
+
+    kw.setdefault("make_turn", lambda renderer, prompt, tokens, reason: (tuple(prompt), tuple(tokens), reason))
+    p = EpisodePlayer(sessions=sessions, runner_factory=factory, job_id="j", prompt_of=lambda i: None,
+                      max_episode_tokens=100, **kw)
+    return p, built
+
+
+def test_a_gateway_refusal_before_the_first_turn_opens_again(tmp_path):
+    async def main():
+        slept = []
+
+        async def sleep(s):
+            slept.append(s)
+
+        path = tmp_path / "sessions.json"
+        path.write_text('{"cap": 1}')
+        budget = agentic_rl.SessionBudget(path, need=1, clock=lambda: 0.0)
+        sessions = Sessions([GRANT, GRANT, GRANT])
+        p, built = scripted_player(sessions, [GatewayError(503), GatewayError(502), None], sleep=sleep, budget=budget)
+        agent = Agent()
+        assert await agent.drive(EpisodeBridge(lambda bridge: p.play(0, bridge))) == ("done", 1.0)
+        assert len(built) == 3 and len(agent.prompts) == 1
+        # each refused session closed and its share given back before the next open, under a fresh request
+        assert sessions.closed == [("s1", None, False), ("s1", None, False), ("s1", {"t": 1}, False)]
+        assert len({episode for _, _, episode in sessions.opened}) == 3
+        assert slept == [agentic_rl.GATEWAY_REOPEN_WAIT_S] * 2 and budget.held == 0
+
+    run(main())
+
+
+def test_gateway_reopens_are_bounded():
+    async def main():
+        async def sleep(s):
+            pass
+
+        sessions = Sessions([GRANT] * 20)
+        p, built = scripted_player(sessions, [GatewayError(503)], sleep=sleep)
+        assert await Agent().drive(EpisodeBridge(lambda bridge: p.play(0, bridge))) == ("done", None)
+        assert len(built) == agentic_rl.GATEWAY_REOPENS + 1 == len(sessions.closed)
+
+    run(main())
+
+
+def test_gateway_reopens_share_the_open_wait():
+    async def main():
+        now = [0.0]
+
+        async def sleep(s):
+            now[0] += s
+
+        sessions = Sessions([GRANT] * 20)
+        p, built = scripted_player(sessions, [GatewayError(502)], sleep=sleep, clock=lambda: now[0],
+                                   open_wait_s=agentic_rl.GATEWAY_REOPEN_WAIT_S * 1.5)
+        assert await Agent().drive(EpisodeBridge(lambda bridge: p.play(0, bridge))) == ("done", None)
+        assert len(built) == 2 and now[0] <= agentic_rl.GATEWAY_REOPEN_WAIT_S * 1.5
+
+    run(main())
+
+
+def test_a_gateway_failure_after_the_first_turn_drops_the_episode():
+    async def main():
+        sessions = Sessions([GRANT] * 3)
+        p, built = scripted_player(sessions, [("turn", GatewayError(502))])
+        agent = Agent()
+        assert await agent.drive(EpisodeBridge(lambda bridge: p.play(0, bridge))) == ("done", None)
+        assert len(built) == 1 and len(sessions.opened) == 1 and len(sessions.closed) == 1
+
+    run(main())
+
+
+def test_other_errors_before_the_first_turn_are_not_retried():
+    async def main():
+        for error in (GatewayError(500), GatewayError(410), RuntimeError("boom")):
+            sessions = Sessions([GRANT] * 3)
+            p, built = scripted_player(sessions, [error])
+            assert await Agent().drive(EpisodeBridge(lambda bridge: p.play(0, bridge))) == ("done", None)
+            assert len(built) == 1 and len(sessions.opened) == 1
+
+    run(main())
+
+
+# -- a missing task resolver -----------------------------------------------------------------------------------------
+
+def test_a_missing_task_resolver_is_a_permanent_refusal(sandbox_modules, caplog):
+    from reliquary.base_market.episodes import CAPACITY_REFUSALS
+    from reliquary.lora_rl.agentic_rl import LoopEngagements, LoopEnvView
+
+    Refusal, SandboxPolicy = sandbox_modules
+    policy = SimpleNamespace(sandbox_env="customer", split="s", env_package="gw==1", tools=("bash",),
+                             budgets_dict=lambda: {"wall_s": 600, "memory_bytes": 1 << 30, "cpu_s": 600})
+
+    async def resolve(index):
+        raise ModuleNotFoundError("No module named 'reliquary_sandbox_verifiers.customer_harbor'",
+                                  name="reliquary_sandbox_verifiers.customer_harbor")
+
+    book = LoopEngagements({"j": LoopEnvView(policy=policy, resolve_task=resolve, size=1)}.get, SandboxPolicy(),
+                           checkpoint="c")
+    with caplog.at_level("ERROR", logger="reliquary.lora_rl.agentic_rl"):
+        out = run(book.terms("hk", {"kind": "orchestrator", "job_id": "j", "prompt_index": 0}))
+    assert isinstance(out, Refusal) and out.reason == agentic_rl.RESOLVER_MISSING
+    assert out.retry_after is None and out.reason not in CAPACITY_REFUSALS
+    assert out.detail["module"] == "reliquary_sandbox_verifiers.customer_harbor"
+    assert any(r.levelname == "ERROR" and "customer_harbor" in r.getMessage() for r in caplog.records)
+
+    # the player fails that episode at once: no wait
+    async def main():
+        slept = []
+
+        async def sleep(s):
+            slept.append(s)
+
+        sessions = Sessions([SimpleNamespace(token=None, reason=out.reason, retry_after=out.retry_after)])
+        p = player(sessions, {}, sleep=sleep)
+        assert await Agent().drive(EpisodeBridge(lambda bridge: p.play(0, bridge))) == ("done", None)
+        assert slept == [] and len(sessions.opened) == 1
+
+    run(main())

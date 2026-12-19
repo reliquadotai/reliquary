@@ -92,6 +92,7 @@ class LoraLoopSupervisor:
                  admin_url: str, admin_secret: str, put, get, gateway_ok: Callable[[str], bool],
                  grader_socket: Path, clock: Callable[[], float] = time.time, limit: int = 4,
                  give_up_after: int = 3, give_up_window_s: float = 3600.0, sandbox: bool = False,
+                 sandbox_reason: str | None = None,
                  sessions_max: int = LOOP_SESSIONS_MAX,
                  registry: Callable[[], Mapping[str, Any]] | None = None) -> None:
         self._admin, self._spawn = admin, spawn
@@ -102,6 +103,7 @@ class LoraLoopSupervisor:
         self._gateway_ok = gateway_ok
         self._grader_socket = Path(grader_socket)
         self._sandbox = bool(sandbox)           # the loops can play agentic episodes (``sandbox_ready``)
+        self._sandbox_reason = None if self._sandbox else sandbox_reason
         self._sessions_max = int(sessions_max)
         self._shares: dict[str, int] = {}
         self._clock = clock
@@ -401,6 +403,7 @@ class LoraLoopSupervisor:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("lora loops: the status of %s was not written (%r)", task_id, exc)
         await write_runner_status(self._put, grader_socket=self._grader_socket.exists(), sandbox=self._sandbox,
+                                  sandbox_reason=self._sandbox_reason,
                                   running=self._alive(),
                                   limit=self._limit, written_at=now,
                                   reason=self._unavailable or self._registry_down,
@@ -487,16 +490,38 @@ def split_sessions(total: int, needs: Mapping[str, int]) -> dict[str, int]:
     return shares
 
 
-def sandbox_ready(environ: Mapping[str, str]) -> bool:
-    """Whether a loop started here can play agentic episodes: the orchestrator's sandbox key is set (the child
-    inherits it), and the sandbox client, the harness and the env hub (it serves a version's tasks) are installed."""
+# The env hub's task resolvers (reliquary-envhub ``episode_source``, ``admin``): a version's tasks resolve only where
+# the sandbox client ships them.
+SANDBOX_RESOLVERS = ("reliquary_sandbox_verifiers.customer", "reliquary_sandbox_verifiers.customer_harbor",
+                     "reliquary_sandbox_verifiers.customer_openenv", "reliquary_sandbox.customer_versions")
+
+
+def sandbox_refusal(environ: Mapping[str, str]) -> str | None:
+    """Why a loop started here cannot play agentic episodes, or None: the orchestrator's sandbox key must be set (the
+    child inherits it), and the sandbox client, the harness, the env hub and the hub's task resolvers installed."""
+    import importlib
     import importlib.util
 
     from reliquary.customer_env import hub
 
-    keyed = bool(environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE") or environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_ID"))
-    installed = all(importlib.util.find_spec(name) is not None for name in ("reliquary_sandbox", "reliquary_harness"))
-    return keyed and installed and hub.hub() is not None
+    if not (environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE") or environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_ID")):
+        return "RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE is not set"
+    for name in ("reliquary_sandbox", "reliquary_harness"):
+        if importlib.util.find_spec(name) is None:
+            return f"{name} is not installed"
+    if hub.hub() is None:
+        return "reliquary-envhub is not installed"
+    for name in SANDBOX_RESOLVERS:
+        try:
+            importlib.import_module(name)
+        except Exception as exc:  # noqa: BLE001 - missing or broken: either way tasks do not resolve
+            return f"{name} is not importable ({type(exc).__name__}: {exc})"[:300]
+    return None
+
+
+def sandbox_ready(environ: Mapping[str, str]) -> bool:
+    """Whether a loop started here can play agentic episodes (``sandbox_refusal`` is None)."""
+    return sandbox_refusal(environ) is None
 
 
 def http_gateway_ok(base_url: str) -> bool:
@@ -508,4 +533,5 @@ def http_gateway_ok(base_url: str) -> bool:
 
 
 __all__ = ["BACKOFF_MAX_S", "BACKOFF_START_S", "GATEWAY_LOST_S", "KILL_AFTER_S", "LoraLoopSupervisor", "TICK_S", "http_gateway_ok",
-           "registry_missing", "sandbox_ready", "split_sessions", "subprocess_spawn"]
+           "registry_missing", "SANDBOX_RESOLVERS", "sandbox_ready", "sandbox_refusal", "split_sessions",
+           "subprocess_spawn"]

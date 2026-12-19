@@ -80,10 +80,11 @@ async def write_loop_status(put: Put, status: LoopStatus) -> None:
 
 async def write_runner_status(put: Put, *, grader_socket: bool, running: int, limit: int, written_at: float,
                               reason: str | None = None, key_fingerprint: str | None = None,
-                              sandbox: bool = False) -> None:
+                              sandbox: bool = False, sandbox_reason: str | None = None) -> None:
     """``reason`` set: the runner cannot run managed orders (``available`` false). ``sandbox``: its loops can play
-    agentic episodes."""
-    document = {"grader_socket": bool(grader_socket), "sandbox": bool(sandbox), "running": int(running),
+    agentic episodes (else ``sandbox_reason``: why not)."""
+    document = {"grader_socket": bool(grader_socket), "sandbox": bool(sandbox), "sandbox_reason": sandbox_reason,
+                "running": int(running),
                 "limit": int(limit),
                 "available": reason is None, "reason": reason, "key_fingerprint": key_fingerprint,
                 "written_at": float(written_at)}

@@ -670,6 +670,8 @@ def test_the_loop_trains_asynchronously_with_a_verified_loss(tmp_path):
     # the gateway verifies (and pays) miner samples only under its substituted losses
     assert config.training_loss_fn() in ("importance_sampling", "ppo", "cispo", "dro", "gspo")
     assert config.training_loss_fn() == "ppo"
+    # constant groups train: their turns are verified (and paid) like any other
+    assert config.remove_constant_reward_groups is False
 
 
 def _created_lora_kwargs(tmp_path, monkeypatch, model):

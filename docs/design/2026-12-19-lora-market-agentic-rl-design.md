@@ -68,7 +68,9 @@ a slow episode, and they never hold env code.
   - the reward is the signed final's grade; a limit end (a budget the model spent, the base's context full, the
     loop's wall cap) scores 0, as on the RL lease and base market paths; an episode that ends otherwise without a
     graded final (error, refused session) is a failed episode: the group trains on the others (`G-1`), and a group
-    with fewer than 2 good episodes is dropped. The cookbook's constant-reward filter still applies.
+    with fewer than 2 good episodes is dropped. The cookbook's constant-reward filter is off
+    (`remove_constant_reward_groups` False): a group whose episodes all score the same still trains, so its turns
+    are verified and paid.
 - The cookbook builds the datums: consecutive turns whose prompt extends the previous context become one datum with
   observation tokens masked; a turn whose renderer re-renders the context becomes its own datum. Either way each
   turn's sample prompt is its datum's prefix, which is what the gateway's registry matches.
@@ -77,7 +79,10 @@ a slow episode, and they never hold env code.
   one session budget (`RELIQUARY_LOOP_SESSIONS_MAX`, default 96): the supervisor gives each running agentic loop its
   share, at most its need (one per rollout of the batches sampling at once). An episode's wall clock is capped
   (2700 s) so its first turn is still in the gateway's sample registry when it trains. A capacity refusal waits and
-  retries; a permanent refusal fails that episode.
+  retries; so does a gateway 502/503 before the episode's first model turn (the session is closed and opened again,
+  at most 3 times, within the same open wait); after it, the episode is dropped. A permanent refusal fails that
+  episode, among them a task resolver the host lacks (`task_resolver_missing`, logged as an error; the supervisor
+  reports such a host not sandbox-ready).
 - Renderer: the order's base renderer (the loop's `renderer`), never one pinned by the env version.
 
 ### 3. Pay and verification
@@ -91,8 +96,8 @@ extends the longest recorded sequence of the same order and adapter is its next 
 miner, and that miner is paid as input only the tokens past the recorded length. Another adapter, an expired entry
 (`CONTINUATION_TTL_S`) or a market restart (entries are in memory) means no match: the whole context is paid.
 
-Turns of a failed episode that are never trained get no verdict and are not paid, as single-turn samples dropped by
-the constant-reward filter today.
+Turns of a failed episode that are never trained get no verdict and are not paid. Turns of a constant-reward group
+are trained (the filter is off), so they are verified and paid.
 
 ## Constraints
 

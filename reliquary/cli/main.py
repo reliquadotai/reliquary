@@ -2535,11 +2535,14 @@ def rl_lora_loops(
         typer.echo(f"error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     put, get = public_bucket_io()
+    sandbox_refusal = lsup.sandbox_refusal(os.environ)
+    if sandbox_refusal is not None:
+        logging.getLogger(__name__).warning("lora loops: no agentic episodes on this host (%s)", sandbox_refusal)
     supervisor = lsup.LoraLoopSupervisor(
         AdminClient(admin_url, admin_secret.encode()), lsup.subprocess_spawn(state_dir, os.environ),
         state_dir=state_dir, secret=secret, admin_url=admin_url, admin_secret=admin_secret, put=put, get=get,
         gateway_ok=lsup.http_gateway_ok, grader_socket=Path(GRADER_SOCKET_PATH), limit=limit,
-        sandbox=lsup.sandbox_ready(os.environ),
+        sandbox=sandbox_refusal is None, sandbox_reason=sandbox_refusal,
         sessions_max=int(os.environ.get(lsup.LOOP_SESSIONS_MAX_ENV) or lsup.LOOP_SESSIONS_MAX))
     try:
         while True:
