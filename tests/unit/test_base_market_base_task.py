@@ -280,3 +280,79 @@ def test_a_large_shard_snapshot_stays_small_and_restores(tmp_path):
     assert again._slots[(0, 0)].status == PASSED
     assert [j.job_id for j in again.pending_jobs(5)] == [f"{BASE_ORDER}:4999:0"]
     assert not again.complete
+
+
+# ---- the source journal: no full state save on the delivery path ---------------------------------------------------
+
+def _drive(src, rounds=3):
+    """Issue, deliver, judge and fail a few jobs: every kind of mutation."""
+    from reliquary.tinker_market.jobs import JobResult, SampleJob
+
+    for r in range(rounds):
+        jobs = src.pending_jobs(3)
+        for k, job in enumerate(jobs):
+            if k == 2:
+                src.on_job_failed(SampleJob(job.job_id, (), 1, 1, 1.0, (), None, "", refused_by={"5Lapsed"}),
+                                  "no miner completed the job")
+                continue
+            sids = src.on_delivered(job, JobResult(job.job_id, f"5M{r}", _seqs(job.num_samples), 10.0 + r))
+            for i, sid in enumerate(sids):
+                src.on_verdict(sid, i != 1, charged=i == 1)
+
+
+def _state(src):
+    return json.loads(json.dumps(src.snapshot(), sort_keys=True))
+
+
+def test_a_snapshot_and_its_journal_rebuild_the_source_exactly():
+    from reliquary.base_market.orders import replay_journal
+
+    view = _view(BASE_ORDER, prompts=6, samples=4, max_new=1000, job_class="background")
+    lines = []
+    src = OrderSource(view, records=Records(), adapter=None, factors=F, clock=time.time)
+    _drive(src, rounds=1)
+    base = src.snapshot()
+    src.journal = lambda op: lines.append(json.dumps(op))
+    _drive(src, rounds=3)
+    assert lines and {json.loads(x)["op"] for x in lines} == {"issue", "delivered", "verdict", "failed"}
+    again = OrderSource(view, records=Records(), adapter=None, factors=F, clock=time.time)
+    again.restore(json.loads(json.dumps(base)))
+    assert replay_journal(again, lines + ['{"op": "deliv']) == len(lines), "a torn last line is ignored"
+    assert _state(again) == _state(src)
+    assert replay_journal(again, lines) == 0, "lines the snapshot covers are skipped"
+
+
+def test_deliveries_append_to_the_journal_and_a_crash_loses_nothing(tmp_path, monkeypatch):
+    from reliquary.base_market import runtime as rt
+
+    records = Records()
+    m = _market(tmp_path, records, base_prompts=6, base_window=4)
+    asyncio.run(m.upkeep_once())
+    source = m.orders[BASE_ORDER].source
+    saved = []
+    real = source.snapshot
+    source.snapshot = lambda: saved.append(1) or real()
+    leases = m.board.lease("5Miner", max_jobs=2, free_tokens=100_000)
+    for lease in leases:
+        m.board.submit_result("5Miner", lease["job_id"], _seqs(4))
+    [sid, *_] = source.awaiting()
+    m.on_order_verdict(BASE_ORDER, sid, True)
+    asyncio.run(m.upkeep_once())
+    assert saved == [], "no full state save within the compaction interval"
+    queued = {j.job_id for j in m.board._jobs.values() if j.leased_by is None}
+    state = _state(source)
+    m.board._store.close()                                  # the crash: no save, no compaction
+    m.ledger.close()
+    again = _market(tmp_path, records, base_prompts=6, base_window=4)
+    restored = again.orders[BASE_ORDER].source
+    assert _state(restored) | {"outbox": {}} == state | {"outbox": {}}
+    asyncio.run(again.upkeep_once())
+    assert {j.job_id for j in again.board._jobs.values()} >= queued
+    delivered = {lease["job_id"] for lease in leases}
+    assert not delivered & {j.job_id for j in again.board._jobs.values()}, "a delivered job is never issued again"
+    assert len(records.subs[BASE_ORDER]) == 8
+    # Past the interval the state is compacted and the journal starts over.
+    monkeypatch.setattr(rt, "JOURNAL_COMPACT_S", 0.0)
+    asyncio.run(again.upkeep_once())
+    assert again._journal_path(BASE_ORDER).stat().st_size == 0
+    again.close()

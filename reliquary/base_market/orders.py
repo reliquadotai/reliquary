@@ -23,6 +23,10 @@
 * **Scale:** a base stock shard holds tens of thousands of prompts: the prompts with a slot to do are kept in a heap
   (``pending_jobs`` reads no finished prompt) and a slot passed at its first issue is saved as one bit of its
   prompt's mask.
+* **Journal:** with ``journal`` set (the market's), every change is appended as one line in the step that makes it
+  (an issue, a delivery with its tokens, a verdict, a board failure), numbered; ``replay_journal`` re-applies the
+  lines a snapshot does not cover, in order, so the snapshot plus its journal is the source as it last stood. The
+  full snapshot is then only a compaction, off the delivery path.
 """
 from __future__ import annotations
 
@@ -36,7 +40,7 @@ from typing import Any
 
 from reliquary.base_market.draw import order_nonce
 from reliquary.corpus.slots import ATTEMPTS_PER_SLOT, SlotLedger
-from reliquary.tinker_market.jobs import Adapter, SampleJob
+from reliquary.tinker_market.jobs import Adapter, JobResult, SampleJob
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +176,13 @@ class OrderSource:
         self._open: list[int] = []                               # heap: prompts that may hold a slot to do
         self._opened: set[int] = set()
         self._reopen_all()
+        self.journal: Callable[[dict], None] | None = None       # appends one change (the market's journal)
+        self._seq = 0                                            # changes made, journaled or not
+
+    def _log(self, op: dict) -> None:
+        self._seq += 1
+        if self.journal is not None:
+            self.journal({**op, "seq": self._seq})
 
     # ---- jobs ----------------------------------------------------------------------------------------------
     def _slot(self, p: int, s: int) -> _Slot:
@@ -225,16 +236,22 @@ class OrderSource:
         return out
 
     def _issue_run(self, p: int, run: list[int]) -> SampleJob:
+        job_id = self._mark_issued(p, run)
+        refused: set[str] = set()
+        for s in run:
+            refused |= self._slots[(p, s)].refused
+        return self._build(job_id, p, run, refused)
+
+    def _mark_issued(self, p: int, run: list[int]) -> str:
+        self._log({"op": "issue", "p": p, "run": list(run)})
         k = self._issue.get(p, 0)
         self._issue[p] = k + 1
-        refused: set[str] = set()
         for s in run:
             slot = self._slot(p, s)
             slot.status, slot.attempts = ISSUED, slot.attempts + 1
-            refused |= slot.refused
         job_id = f"{self.order_id}:{p}:{k}"
         self._jobs[job_id] = (p, list(run))
-        return self._build(job_id, p, run, refused)
+        return job_id
 
     def _build(self, job_id: str, p: int, run: list[int], refused: set[str]) -> SampleJob:
         return SampleJob(job_id=job_id, prompt_tokens=tuple(self.job.prompts[p]), num_samples=len(run),
@@ -257,6 +274,7 @@ class OrderSource:
         found = self._jobs.pop(job.job_id, None)
         if found is None:
             return
+        self._log({"op": "failed", "job": job.job_id, "refused": sorted(job.refused_by), "reason": reason})
         p, run = found
         for s in run:
             slot = self._slot(p, s)
@@ -276,6 +294,8 @@ class OrderSource:
         found = self._jobs.pop(result.job_id, None)
         if found is None:
             return []
+        self._log({"op": "delivered", "job": result.job_id, "miner": result.miner, "finished": float(result.finished),
+                   "tokens": [[int(t) for t in seq["tokens"]] for seq in result.sequences]})
         p, run = found
         sids = []
         adapter = self.adapter.sha256 if self.adapter is not None else None
@@ -316,6 +336,7 @@ class OrderSource:
         found = self._sids.pop(sid, None)
         if found is None:
             return
+        self._log({"op": "verdict", "sid": sid, "passed": bool(passed), "charged": bool(charged)})
         p, s, hotkey = found
         slot = self._slot(p, s)
         if passed:
@@ -413,7 +434,7 @@ class OrderSource:
             "sids": {sid: list(v) for sid, v in self._sids.items()},
             "consumed": {str(p): c for p, c in self._consumed.items()},
             "failed": {str(p): [list(f) for f in fails] for p, fails in self._failed.items()},
-            "outbox": self._outbox, "ledger_sha": self._ledger_sha}
+            "outbox": dict(self._outbox), "ledger_sha": self._ledger_sha, "journal_seq": self._seq}
 
     def restore(self, doc: Mapping) -> None:
         self._slots = {}
@@ -434,4 +455,40 @@ class OrderSource:
                         for p, fails in (doc.get("failed") or {}).items()}
         self._outbox = dict(doc.get("outbox") or {})
         self._ledger_sha = doc.get("ledger_sha")
+        self._seq = int(doc.get("journal_seq") or 0)
         self._reopen_all()
+
+    def replay(self, op: Mapping) -> None:
+        """Re-apply one journaled change (``journal`` unset: nothing is journaled again)."""
+        kind = op["op"]
+        if kind == "issue":
+            self._mark_issued(int(op["p"]), [int(s) for s in op["run"]])
+        elif kind == "delivered":
+            sequences = [{"tokens": tokens} for tokens in op["tokens"]]
+            self.on_delivered(self.job_of(op["job"]), JobResult(op["job"], op["miner"], sequences, op["finished"]))
+        elif kind == "verdict":
+            self.on_verdict(op["sid"], op["passed"], charged=op["charged"])
+        elif kind == "failed":
+            job = SampleJob(op["job"], (), 1, 1, 1.0, (), None, "", refused_by=set(op["refused"]))
+            self.on_job_failed(job, op["reason"])
+        else:
+            raise ValueError(f"journal: unknown change {kind!r}")
+        self._seq = int(op["seq"])
+
+
+def replay_journal(source, lines) -> int:
+    """Re-apply the journal ``lines`` (JSON, numbered) past the source's own count, in order; a torn last line (a
+    crash mid-write) is ignored. Returns how many were applied."""
+    applied = 0
+    for line in lines:
+        try:
+            op = json.loads(line)
+        except ValueError:
+            break
+        if int(op["seq"]) <= source._seq:
+            continue
+        if int(op["seq"]) != source._seq + 1:
+            raise ValueError(f"journal: change {op['seq']} after {source._seq}")
+        source.replay(op)
+        applied += 1
+    return applied

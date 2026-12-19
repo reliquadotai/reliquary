@@ -46,6 +46,9 @@ CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
+# An order source's changes go to its journal as they happen; its full state is written (and the journal emptied)
+# at most this often, or once the journal passes JOURNAL_COMPACT_BYTES.
+JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
 _AUTO = object()
 
 
@@ -290,6 +293,7 @@ class BaseMarket:
         self.max_context = max_context      # the base's context in tokens (None: not checked here)
         self.clock = clock
         self.orders: dict[str, OrderRuntime] = {}
+        self._journals: dict[str, list] = {}                # task -> [open journal, compacted at]
         self.detached: dict[str, OrderRuntime] = {}        # left the registry: settled on, not routable
         if family is _AUTO:
             from reliquary.models.registry import family_for_repo
@@ -367,6 +371,7 @@ class BaseMarket:
         tmp.replace(self._path())
 
     def close(self) -> None:
+        self._close_journals()
         if self.audit is not None:
             self.audit.save()
         self.ledger.close()
@@ -633,15 +638,44 @@ class BaseMarket:
         """Where an episodic order's running and unsettled episodes are kept (``EpisodeSource``)."""
         return self._source_path(task_id).with_suffix(".episodes")
 
-    def save_source(self, task_id: str) -> None:
+    def _journal_path(self, task_id: str) -> Path:
+        return self._source_path(task_id).with_suffix(".journal")
+
+    def save_source(self, task_id: str, *, force: bool = False) -> None:
+        """The source's full state. A journaled source (an eval, batch or base task order: its every change is
+        already in its journal) is compacted only past ``JOURNAL_COMPACT_S`` or ``JOURNAL_COMPACT_BYTES``, or when
+        ``force``d: its snapshot written, then its journal emptied (the snapshot's ``journal_seq`` makes a journal
+        left by a crash in between harmless)."""
         runtime = self.orders.get(task_id) or self.detached.get(task_id)
         if runtime is None or runtime.source is None:
             return
+        journal = self._journals.get(task_id)
+        if journal is not None and not force:
+            handle, compacted_at = journal
+            if self.clock() - compacted_at < JOURNAL_COMPACT_S and handle.tell() < JOURNAL_COMPACT_BYTES:
+                return
         path = self._source_path(task_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(runtime.source.snapshot()))
         tmp.replace(path)
+        if journal is not None:
+            journal[0].close()
+            self._open_journal(task_id, runtime.source, truncate=True)
+
+    def _open_journal(self, task_id: str, source, *, truncate: bool) -> None:
+        handle = open(self._journal_path(task_id), "w" if truncate else "a", buffering=1)  # noqa: SIM115
+
+        def append(op: dict) -> None:
+            handle.write(json.dumps(op, separators=(",", ":")) + "\n")
+
+        source.journal = append
+        self._journals[task_id] = [handle, self.clock()]
+
+    def _close_journals(self) -> None:
+        for task_id in list(self._journals):
+            self.save_source(task_id, force=True)
+            self._journals.pop(task_id)[0].close()
 
     async def _attach_source(self, task_id: str, runtime: OrderRuntime) -> None:
         """The order's source, its saved state restored: a result the board kept for one of its jobs is delivered
@@ -663,7 +697,25 @@ class BaseMarket:
                 logger.exception("base market: order %s state %s unreadable; left unattached, not restarted from "
                                  "zero", task_id, path)
                 return
+        journaled = hasattr(source, "replay")
+        if journaled:
+            from reliquary.base_market.orders import replay_journal
+
+            try:
+                with open(self._journal_path(task_id)) as lines:
+                    applied = replay_journal(source, lines)
+            except FileNotFoundError:
+                applied = 0
+            except Exception:  # noqa: BLE001 - only this order waits; retried at the next refresh
+                logger.exception("base market: order %s journal unreadable; left unattached", task_id)
+                return
+            if applied:
+                logger.info("base market: order %s: %d journaled changes replayed", task_id, applied)
         runtime.source = source
+        if journaled:
+            self.save_source(task_id, force=True)      # snapshot plus journal folded; the journal starts over
+            if task_id not in self._journals:
+                self._open_journal(task_id, source, truncate=True)
         if getattr(source, "episodic", False):
             self._drop_orphan_turns(task_id, keep=source.running())
             if self.audit is not None:
