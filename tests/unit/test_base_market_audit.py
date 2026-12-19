@@ -743,6 +743,21 @@ def test_a_struck_miner_forfeits_its_every_turn_of_the_episode_whatever_its_plac
     assert ep.calls == [(sid, False, True, ("5A",))]
 
 
+def test_a_struck_miners_episodes_received_by_its_failure_are_forfeited_the_later_ones_paid(tmp_path):
+    env = Env(tmp_path, kind="eval")
+    ep = Episodes(env)
+    first, _ = ep.deliver([("5A", 4), ("5A", 3)], sid="1" * 64, episode="e1")
+    same, _ = ep.deliver([("5A", 4), ("5A", 3)], sid="2" * 64, episode="e2")
+    env.clock.t += 1
+    later, _ = ep.deliver([("5A", 4), ("5A", 3)], sid="3" * 64, episode="e3")
+    env.sweep()
+    lease = ep.claim()
+    ep.score(lease, [[GOOD, CHEAT], [GOOD, GOOD], [GOOD, GOOD]])
+    assert [t["reason"] for t in env.records.verdicts[same]["turns"]] == ["forfeited", "forfeited"]
+    assert env.records.verdicts[later]["passed"] is True
+    assert ep.calls == [(first, False, True, ("5A",)), (same, False, False, ()), (later, True, False, ())]
+
+
 def test_episode_restart_finishes_from_the_ledger_and_never_pays_twice(tmp_path):
     env = Env(tmp_path, kind="eval")
     ep = Episodes(env)

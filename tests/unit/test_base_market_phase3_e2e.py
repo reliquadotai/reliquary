@@ -379,8 +379,10 @@ def test_agentic_episodes_on_a_base_market_end_to_end(world):
         for job in held:
             await miners.submit(A, job)
         await _until(lambda: len(_queued(market, 2)) == 3, "three turn-2 jobs")
-        assert len(await miners.work(A)) == 3
-        await _until(lambda: src.live() == 1, "three episodes played")
+        for left in (3, 2, 1):                           # one after the other: each episode received at its time
+            assert len(await miners.work(A, max_jobs=1)) == 1
+            await _until(lambda: src.live() == left, "an episode played")
+            clock.t += 1
 
         # A stays silent: past the silence rule its lease ends and B (admitted once A covers nothing) takes the
         # turn; the next turn of that episode then waits for B.
@@ -413,9 +415,10 @@ def test_agentic_episodes_on_a_base_market_end_to_end(world):
                 pass
             await market.upkeep_once()                   # verdicts, ledgers and pay documents written
 
-        # 3. The audit: one turn of an A-only episode is forged; that episode re-runs with A refused, B serves it.
+        # 3. The audit: one turn of the first A-only episode received is forged; that episode re-runs with A
+        # refused, B serves it. A's episodes received after it stay paid.
         await audit_round()
-        assert scores.forged == 2, "judged over the composed routing, then alone on its own miner's reveal"
+        assert scores.forged == 1, "judged once, on its own miner's reveal"
         await _until(lambda: len(_queued(market, 0)) == 1, "the re-run's turn 0")
         [redo] = _queued(market, 0)
         assert redo.refused_by == {A}
@@ -426,7 +429,7 @@ def test_agentic_episodes_on_a_base_market_end_to_end(world):
         await _until(lambda: src.live() == 0, "the re-run played")
         await market.upkeep_once()
         await audit_round()
-        assert scores.forged == 2 and not market.audit._items and src.complete
+        assert scores.forged == 1 and not market.audit._items and src.complete
 
         delivered = dict(market.ledger.db.execute("SELECT job_id, units FROM deliveries").fetchall())
 
@@ -443,6 +446,9 @@ def test_agentic_episodes_on_a_base_market_end_to_end(world):
         await http.aclose()
         return src, delivered
 
+    trust, reset = market.admission.trust, []
+    reset_ramp = trust.failed
+    trust.failed = lambda hk: (reset.append(hk), reset_ramp(hk))[1]
     src, delivered = asyncio.run(go())
     assert market.sessions.live() == 0 and len(world.box.opened) == 5
     assert {r.state for r in market.sessions.issuer.book.of_hotkey(KEY)} == {SUBMITTED}
@@ -536,5 +542,5 @@ def test_agentic_episodes_on_a_base_market_end_to_end(world):
     assert len(miner_docs[A]["confirmed_failures"]) == 1 and not miner_docs[B].get("confirmed_failures")
     p, s = subs[failed]["prompt_index"], subs[failed]["cursor"]
     assert src._slot(p, s).refused == {A} and src._slot(p, s).attempts == 2
-    assert market.admission.trust._level[A] == market.admission.trust.start_units
+    assert A in reset and B not in reset, "A's trust ramp was reset by its failure"
     market.close()
