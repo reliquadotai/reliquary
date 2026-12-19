@@ -197,23 +197,31 @@ def test_a_family_without_bands_records_no_allowance(tmp_path):
     assert _allowances(groups) == [None] * 16, "the rule stays cells_over / cells against the threshold"
 
 
-def test_a_reveal_missed_after_the_order_stopped_is_not_counted(tmp_path):
+def test_a_reveal_missed_is_forgiven_only_when_asked_after_the_order_stopped(tmp_path):
     from reliquary.models.registry import family_by_id
     from reliquary.moe.routing import routing_shape
     from reliquary.tinker_market.__main__ import routing_books
+    from reliquary.tinker_market.store import Commitment
 
     family = family_by_id("qwen4-35b-a3b")
-    stopped = [False]
-    reveals, _, misses, _ = routing_books(family, routing_shape(family), tmp_path, clock=lambda: 0.0,
-                                          stopped=lambda job_id: stopped[0] and job_id == "j")
-    on_outcome = reveals._on_outcome
-    on_outcome("5M", "missed", "j/0")
-    assert misses.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
-    stopped[0] = True
-    on_outcome("5M", "missed", "j/1")
-    assert misses.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
-    on_outcome("5M", "missed", "other/0")                 # another job's order is still running
+    clock = [0.0]
+    reveals, _, misses, _ = routing_books(family, routing_shape(family), tmp_path, clock=lambda: clock[0],
+                                          stopped_at=lambda job_id: 100.0 if job_id == "j" else None)
+
+    def missed(job, idx, asked_at):
+        clock[0] = asked_at
+        reveals.request(job, idx, Commitment("5M", "ab" * 32, 3, 4, asked_at))
+        clock[0] = asked_at + 10_000
+        reveals.sweep()
+
+    count = lambda: misses.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0]  # noqa: E731
+    missed("j", 0, 50.0)                                  # asked before the stop: counted
+    assert count() == 1
+    missed("j", 1, 150.0)                                 # asked after it: not counted
+    assert count() == 1
+    missed("other", 0, 30_000.0)                          # another job's order is still running
     assert len(list(misses.strikes())) == 1, "j/0 and other/0 reach the limit; j/1 was not counted"
+
 
 # -- a minimum of cells before the window decides ---------------------------------------------------------------
 

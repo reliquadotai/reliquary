@@ -444,15 +444,29 @@ def test_a_gateway_turn_with_another_adapter_or_taken_by_another_miner_pays_its_
     assert units == 1 * 1.0 + 5 * 0.1
 
 
-def test_a_reveal_missed_after_its_order_stopped_is_not_counted(tmp_path):
+def test_a_reveal_is_forgiven_only_when_asked_after_its_order_stopped(tmp_path):
+    from reliquary.tinker_market.store import Commitment
+
     m = _replay_market(tmp_path, _pay_recorder([]))
     m.board._owner["j"] = "o1"
-    m.reveals._on_outcome("5X", "missed", "j/0")
     count = lambda: m.misses.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0]  # noqa: E731
+    book, now = m.reveals, time.time()
+
+    def missed(idx, asked_at):
+        book._now = lambda: asked_at
+        book.request("j", idx, Commitment("5X", "ab" * 32, 3, 4, asked_at))
+        book._now = lambda: asked_at + 10_000
+        book.sweep()
+
+    missed(0, now)
     assert count() == 1
-    m.orders["o1"].stopped_at = 1.0
-    m.reveals._on_outcome("5X", "missed", "j/1")
-    assert count() == 1
+    m.orders["o1"].stopped_at = now + 100
+    missed(1, now + 50)                                     # asked before the stop: the miner knew it was audited
+    assert len(list(m.misses.strikes())) == 1, "two misses: a confirmed failure"
+    before = count()
+    missed(2, now + 150)                                    # asked after it: not the miner's
+    assert count() == before
     m.detached["o1"] = m.orders.pop("o1")
-    m.reveals._on_outcome("5X", "missed", "j/2")
-    assert count() == 1
+    missed(3, now + 160)
+    assert count() == before, "a detached order keeps its stop"
+

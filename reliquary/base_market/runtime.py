@@ -294,6 +294,7 @@ class BaseMarket:
         self.clock = clock
         self.orders: dict[str, OrderRuntime] = {}
         self._journals: dict[str, list] = {}                # task -> [open journal, compacted at]
+        self._detached_at: dict[str, float] = {}            # when an order left the registry
         self.detached: dict[str, OrderRuntime] = {}        # left the registry: settled on, not routable
         if family is _AUTO:
             from reliquary.models.registry import family_for_repo
@@ -320,7 +321,7 @@ class BaseMarket:
         from reliquary.tinker_market.__main__ import routing_books
 
         self.reveals, self.groups, self.misses, self.on_routing_stats = routing_books(
-            family, shape, self.state, clock=clock, stopped=self.job_order_gone)
+            family, shape, self.state, clock=clock, stopped_at=self.job_order_stopped_at)
         self.pay_on_from_period: int | None = None
         self.audit = None          # the order audit coordinator (``audit.for_market``)
         from reliquary.base_market.audit_pool import AuditPool
@@ -404,6 +405,7 @@ class BaseMarket:
                 await self._attach_source(task_id, runtime)
         for task_id in [t for t in self.orders if t not in tasks]:
             logger.warning("base market: order %s left the registry", task_id)
+            self._detached_at.setdefault(task_id, self.clock())
             self.board.fail_order(task_id)
             self.detached[task_id] = self.orders.pop(task_id)
         now = self.clock()
@@ -868,13 +870,18 @@ class BaseMarket:
         return counts
 
     # ---- loops -----------------------------------------------------------------------------------------------
-    def job_order_gone(self, job_id: str) -> bool:
-        """The job's order stopped or left the registry: a reveal of it closing missed is not the miner's fault."""
+    def job_order_stopped_at(self, job_id: str) -> float | None:
+        """When the job's order stopped or left the registry, None while it runs or when unknown: a reveal asked
+        after that and closing missed is not the miner's fault (``routing_books``)."""
         owner = self.board._owner.get(job_id) or self.ledger.order_of_job(job_id)
         if owner is None:
-            return False
-        runtime = self.orders.get(owner)
-        return runtime is None or runtime.stopped_at is not None
+            return None
+        runtime = self.orders.get(owner) or self.detached.get(owner)
+        if runtime is None:
+            return None
+        if runtime.stopped_at is not None:
+            return float(runtime.stopped_at)
+        return self._detached_at.get(owner)
 
     async def strike_pending(self) -> None:
         """The routing windows' queued strikes (persisted with a stable failure id): each is a strike in every

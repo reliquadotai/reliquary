@@ -63,6 +63,11 @@ class RevealBook:
                 "VALUES(?,?,?,?,?,?,?, 'pending')",
                 (self.base, job_id, int(index), commitment.miner, commitment.routing_sha256, rows, self._now()))
 
+    def requested_at(self, job_id: str, index: int) -> float | None:
+        """When the sequence's reveal was asked (moved by ``extend`` over our downtime), None if never."""
+        row = self._row(job_id, index, "requested")
+        return None if row is None else float(row[0])
+
     def open_for(self, miner: str) -> list[tuple[str, int]]:
         """The miner's pending requests still within their deadline, oldest first."""
         with self.lock:
