@@ -118,3 +118,47 @@ On Qwen4-35B-A3B, one uploaded adapter, 1x H200 miner and 1x H200 audit card:
 5. Results go to the lab, not this repo.
 
 The in-process end to end (`tests/unit/test_base_market_phase2_e2e.py`) runs the same flow with fakes at the edges.
+
+## 7. The base task on the market
+
+The base task (`docs/orders.md` section 7) moves from the order control to a base's market with one setting: the
+base plan's model. A shard order on a model listed in `RELIQUARY_BASE_MARKETS` (on the admin) is a market order,
+served by that market as background work (`reliquary/base_market/base_task.py`); on any other model it stays on the
+order control.
+
+Switch to Qwen4:
+
+1. The base is enabled (section 1), its audit cards run (section 2), miners are on the minimum release (section 3).
+2. Replace the plan with the market's base (same shards: those already started are skipped, never made again):
+
+   ```
+   PUT /admin/v1/base/plan
+   {"model": "Qwen/Qwen4-35B-A3B", "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "max_new_tokens": 16384, "thinking": true,
+    "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+    "shards": [<the same list>]}
+   ```
+
+   The sampling is Qwen4's own `generation_config.json` at that revision.
+3. The shard running on the order control finishes there (it retires itself once full and drained). To switch at
+   once, retire it (`POST /admin/v1/tasks/<task_id>/retire`): its unfinished prompts are dropped, not moved. The
+   next shard is created within 300 s on the market.
+4. Checks:
+   - `GET /admin/v1/base`: `plan.served_by` is `market`; `market` names the running shard and `active` is `null`, so
+     the platform rents no order-control audit card for it (the market's audit pool covers it).
+   - The shard's registry entry has `pricing: "base"`, `base_market: true`, cap 0, `audit_q` 0.02.
+   - `GET /rl/<task>/market`: `queued_units.background` > 0, and the shard is not in `committed`.
+   - After its first settled period, the shard's archives carry `tokens_by_hotkey` (the fixed share pays from them).
+
+On the market the base task:
+
+- runs only on the space client jobs leave: a quarter of a miner's free tokens while a client job waits, all of it
+  otherwise; it never raises the admission demand nor the intake quotes;
+- is taken by any hotkey on the market (a live offer, or compat), admitted or not, within its trust allowance;
+- is audited by the market's coordinator at q 0.02 after the market's probation (20 audited sequences at 100 %);
+  unaudited sequences pass after the 600 s hold;
+- is paid only by the fixed share, on output tokens (no lease price, no work units);
+- is retired by the market once drained; the admin then creates the plan's next shard.
+
+Back to the order control: put the plan's model back (e.g. Qwen3.8-27B) and retire the market's running shard if it
+should stop now. Keep the base listed on the market process until that shard's last period is settled.

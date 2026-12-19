@@ -187,12 +187,32 @@ shards from the existing stock (`base_task/stock.py`), rendered at our side, gen
 teacher becomes the base itself), audited at the base task's q (0.02), paid by the fixed 10 % share as today
 (archives counted by output tokens). Phase 1's scheduler already caps background work to the space left.
 
+**Status (2026-12-19): built** on `feat/lora-market` (`reliquary/base_market/base_task.py`; switch:
+[runbooks/base-market-eval-batch.md](../runbooks/base-market-eval-batch.md#7-the-base-task-on-the-market)). As built:
+
+- **Supply**: no new walker. The admin's base plan keeps creating one shard order at a time; a shard order on a model
+  listed in `RELIQUARY_BASE_MARKETS` goes through the market intake like any order there (prompts rendered to token
+  ids at our side with the base's chat template, `base_market: true`). The plan's model is the one setting that
+  moves the base task. One registry entry per shard, served by the order control or the market, never both: no
+  shard is generated twice.
+- **Generation**: the plan's sampling, which is Qwen4's own `generation_config.json` at the pinned revision
+  (temperature 1.0, top-k 20, top-p 0.95), thinking on, 16,384 new tokens: the same as the Qwen3.8 base task.
+- **Class**: `background`. It is not committed work (no pace, no quote, no admission demand). Any hotkey on the market
+  (a live offer, or compat) takes it, admitted or not, within its trust allowance, at price 0; the scheduler gives
+  it only the space client jobs leave (a quarter of a miner's free tokens while a client job waits).
+- **Audit**: the market's coordinator at the entry's `audit_q` 0.02 after the market's probation, held 600 s.
+- **Pay**: each sequence recorded in output tokens at no price; the base settler (cap 0) writes the archive with
+  `tokens_by_hotkey` and no reward of its own; the fixed share reads it as it reads the order control's.
+- **End**: once drained the market retires the entry (the order control's own write), and the plan's next shard
+  starts.
+
 ### 8. Migration
 
 - `RELIQUARY_BASE_MARKETS` lists the bases with a market. New eval/batch orders on them go to the market; orders
   already running finish on the corpus path.
 - The platform keeps renting audit cards per order for the corpus path, and per base for the market path.
-- The old base-task order (`order-gen-base-*` on the corpus path) stops once the base market serves it.
+- The old base-task order (`order-gen-base-*` on the corpus path) stops once the base market serves it: the shard
+  running on the order control finishes (or is retired), and the next one is created on the market.
 
 ## Builder-check answers (designer's calls, 2026-12-18)
 
