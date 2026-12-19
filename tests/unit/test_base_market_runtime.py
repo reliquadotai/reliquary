@@ -442,3 +442,17 @@ def test_a_gateway_turn_with_another_adapter_or_taken_by_another_miner_pays_its_
     _deliver(c, "5B", "t1", [3])
     [units] = m.ledger.db.execute("SELECT units FROM deliveries WHERE job_id='t1'").fetchone()
     assert units == 1 * 1.0 + 5 * 0.1
+
+
+def test_a_reveal_missed_after_its_order_stopped_is_not_counted(tmp_path):
+    m = _replay_market(tmp_path, _pay_recorder([]))
+    m.board._owner["j"] = "o1"
+    m.reveals._on_outcome("5X", "missed", "j/0")
+    count = lambda: m.misses.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0]  # noqa: E731
+    assert count() == 1
+    m.orders["o1"].stopped_at = 1.0
+    m.reveals._on_outcome("5X", "missed", "j/1")
+    assert count() == 1
+    m.detached["o1"] = m.orders.pop("o1")
+    m.reveals._on_outcome("5X", "missed", "j/2")
+    assert count() == 1

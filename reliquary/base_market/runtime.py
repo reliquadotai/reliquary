@@ -291,7 +291,7 @@ class BaseMarket:
         from reliquary.tinker_market.__main__ import routing_books
 
         self.reveals, self.groups, self.misses, self.on_routing_stats = routing_books(
-            family, shape, self.state, clock=clock)
+            family, shape, self.state, clock=clock, stopped=self.job_order_gone)
         self.pay_on_from_period: int | None = None
         self.audit = None          # the order audit coordinator (``audit.for_market``)
         from reliquary.base_market.audit_pool import AuditPool
@@ -774,6 +774,14 @@ class BaseMarket:
         return counts
 
     # ---- loops -----------------------------------------------------------------------------------------------
+    def job_order_gone(self, job_id: str) -> bool:
+        """The job's order stopped or left the registry: a reveal of it closing missed is not the miner's fault."""
+        owner = self.board._owner.get(job_id) or self.ledger.order_of_job(job_id)
+        if owner is None:
+            return False
+        runtime = self.orders.get(owner)
+        return runtime is None or runtime.stopped_at is not None
+
     async def strike_pending(self) -> None:
         """The routing windows' queued strikes (persisted with a stable failure id): each is a strike in every
         attached order with a pay path (the miners documents are per order's job), then dropped; one that fails
