@@ -219,7 +219,7 @@ def test_the_document_carries_stack_and_moe_audit():
         assert family["stack"] in r.STACKS
         audit = family["moe_audit"]
         assert audit is None or set(audit) == {"replay", "draw_floor", "inv_epsilon", "group_size",
-                                               "group_threshold", "group_bands", "group_thresholds", "group_min_rows", "top_k",
+                                               "group_threshold", "group_bands", "group_thresholds", "group_min_rows", "group_early_factor", "top_k",
                                                "reveal_deadline_s", "commitment_ttl_s"}
     json.dumps(doc)
 
@@ -341,3 +341,13 @@ def test_group_min_rows_defaults_to_zero_and_qwen4_takes_32k():
         r.validate([replace(_moe(), stack="qwen4", moe_audit=replace(_AUDIT, group_min_rows=-1))])
     q = next(d for d in r.to_document()["families"] if d["id"] == "qwen4-35b-a3b")["moe_audit"]
     assert q["group_min_rows"] == 32768
+
+
+def test_group_early_factor_defaults_off_and_qwen4_takes_two():
+    assert _AUDIT.group_early_factor == 0.0
+    assert r.family_by_id("qwen4-35b-a3b").moe_audit.group_early_factor == 2.0
+    for bad in (-1.0, 0.5):
+        with pytest.raises(ValueError, match="moe_audit"):
+            r.validate([replace(_moe(), stack="qwen4", moe_audit=replace(_AUDIT, group_early_factor=bad))])
+    q = next(d for d in r.to_document()["families"] if d["id"] == "qwen4-35b-a3b")["moe_audit"]
+    assert q["group_early_factor"] == 2.0

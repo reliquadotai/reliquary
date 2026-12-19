@@ -93,6 +93,7 @@ FAMILIES: tuple[Family, ...] = (
             calibrated_on="2026-12-16 H200: replay match 0.992; V2 forced-draw trace 2026-12-18; "
                           "rank-32 adapters worst 0.960 (2026-12-18); multi-turn episodes to 60k (2026-12-19)",
             group_bands=(32768,), group_thresholds=(0.0030, 0.0040), group_min_rows=32768,
+            group_early_factor=2.0,
         ),
         # 1x H200, full batches, no prefix cache (LoRA market phase 0, 2026-12-18)
         market_factors=MarketFactors((8192, 32768, 65536), (1.00, 2.05, 3.06, 5.45), 0.076),

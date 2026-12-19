@@ -269,3 +269,34 @@ def test_the_market_window_waits_for_the_family_minimum_rows(tmp_path):
     _, groups, _, _ = _books(tmp_path, family)
     assert family.moe_audit.group_min_rows == 32768
     assert groups.min_cells == 32768 * family.shape.num_layers
+
+
+# -- an early decision on a gross excess --------------------------------------------------------------------------
+
+def _early_groups(tmp_path, min_cells, early):
+    return GroupWindows(tmp_path / "groups.sqlite3", size=16, threshold=0.0030, min_cells=min_cells,
+                        early_factor=early)
+
+
+def test_a_gross_excess_decides_before_the_cells_minimum(tmp_path):
+    groups = _early_groups(tmp_path, 1_000_000, 2.0)
+    # 16 sequences at 0.7 %: more than 2 x the 0.30 % allowance, long before 1 000 000 cells
+    assert [groups.add("5M", BASE, 7, 1000, f"j/{i}") for i in range(16)] == [False] * 15 + [True]
+
+
+def test_a_moderate_excess_waits_for_the_cells_minimum(tmp_path):
+    groups = _early_groups(tmp_path, 1_000_000, 2.0)
+    # 0.5 %: over the threshold, under 2 x: no decision while the window is short of cells
+    assert not any(groups.add("5M", BASE, 5, 1000, f"j/{i}") for i in range(40))
+    assert groups.count("5M", BASE) == 40
+
+
+def test_the_early_decision_needs_the_sequences(tmp_path):
+    groups = _early_groups(tmp_path, 1_000_000, 2.0)
+    assert not any(groups.add("5M", BASE, 100, 1000, f"j/{i}") for i in range(15))
+
+
+def test_an_early_factor_under_one_is_refused(tmp_path):
+    import pytest
+    with pytest.raises(ValueError):
+        _early_groups(tmp_path, 0, 0.5)

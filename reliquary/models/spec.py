@@ -73,6 +73,8 @@ class MoeAudit:
     group_thresholds: tuple[float, ...] = ()
     # The group window decides only once it also holds this many completion rows (0: on its sequences alone).
     group_min_rows: int = 0
+    # Short of group_min_rows, the window still fails over this many times its allowance (0: it waits).
+    group_early_factor: float = 0.0
 
     def group_allowance(self, *, first_row: int, rows: int, layers: int) -> float:
         """The cells over a sequence may carry in its group window: ``layers`` times the threshold of each of rows
