@@ -498,3 +498,45 @@ def test_a_slow_upkeep_is_not_downtime(tmp_path, monkeypatch):
 
     asyncio.run(run())
     assert len(beats) >= 5, "liveness noted while the upkeep is still awaiting"
+
+
+def test_verdicts_finish_on_their_own_task_one_at_a_time(tmp_path):
+    """The upkeep decides and leaves the verdicts to one finishing task: a long batch never holds the upkeep (its
+    lease sweep, its records), and a second turn does not start another while one runs."""
+    m = _market(tmp_path, {"o1": _task("o1")})
+    calls = {"sweep": [], "finish": 0, "saved": 0}
+    gate = None
+
+    class Audit:
+        async def sweep(self, *, finish=True):
+            calls["sweep"].append(finish)
+
+        async def finish_pending(self):
+            calls["finish"] += 1
+            await gate.wait()
+
+        def save(self):
+            calls["saved"] += 1
+
+    m.audit = Audit()
+
+    async def run():
+        nonlocal gate
+        gate = asyncio.Event()
+        await asyncio.wait_for(m.upkeep_once(), 5)
+        await asyncio.sleep(0)
+        await asyncio.wait_for(m.upkeep_once(), 5)
+        await asyncio.sleep(0)
+        assert calls["finish"] == 1, "one finishing task in flight"
+        gate.set()
+        await m._finish_task
+        saved = calls["saved"]
+        await asyncio.wait_for(m.upkeep_once(), 5)
+        await asyncio.sleep(0)
+        assert calls["finish"] == 2
+        gate.set()
+        await m._finish_task
+        assert calls["saved"] > saved
+
+    asyncio.run(run())
+    assert calls["sweep"] == [False, False, False]

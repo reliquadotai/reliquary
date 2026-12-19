@@ -509,8 +509,9 @@ class AuditCoordinator:
                          gap_tolerance=eval_draw.EVAL_GAP_TOLERANCE, terminal_gap=eval_draw.EVAL_TERMINAL_GAP)
 
     # ---- upkeep ----------------------------------------------------------------------------------------------
-    async def sweep(self) -> None:
-        """Expired leases back to the queue, decisions, reveals, held sequences due, verdicts to retry; saved."""
+    async def sweep(self, *, finish: bool = True) -> None:
+        """Expired leases back to the queue, decisions, reveals, held sequences due, verdicts to retry; saved.
+        ``finish`` False leaves the decided verdicts to ``finish_pending`` (the market runs it on its own task)."""
         now = self.clock()
         for lease_id in [k for k, v in self._leases.items() if v["expires"] <= now]:
             for sid, part in self._leases.pop(lease_id).get("refs", ()):
@@ -526,8 +527,13 @@ class AuditCoordinator:
                 del self._seen[key]
         await self._decide(now)
         self._reveal_step()
-        await self._finish_all([i for i in self._items.values() if i["state"] == "verdict"])
+        if finish:
+            await self.finish_pending()
         self.save()
+
+    async def finish_pending(self) -> None:
+        """Every decided verdict not being finished: applied (miner state, documents, ledger, source)."""
+        await self._finish_all([i for i in self._items.values() if i["state"] == "verdict"])
 
     async def _decide(self, now: float) -> None:
         due: dict[str, list[dict]] = {}

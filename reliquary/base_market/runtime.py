@@ -366,6 +366,7 @@ class BaseMarket:
             family, shape, self.state, clock=clock, stopped_at=self.job_order_stopped_at)
         self.pay_on_from_period: int | None = None
         self.audit = None          # the order audit coordinator (``audit.for_market``)
+        self._finish_task: asyncio.Task | None = None   # the audit's verdicts being finished (one at a time)
         from reliquary.base_market.audit_pool import AuditPool
         self.audit_pool = AuditPool(clock=clock, default_card_units_s=float(
             os.environ.get("RELIQUARY_AUDIT_CARD_UNITS_S", "40000")))      # the cards the audit wants rented
@@ -1000,6 +1001,16 @@ class BaseMarket:
                     continue
                 book.struck(failure)
 
+    async def _finish_verdicts(self) -> None:
+        """The audit's decided verdicts, off the upkeep: R2 writes a verdict, so a batch takes its time while leases,
+        records and liveness keep their pace."""
+        try:
+            await self.audit.finish_pending()
+        except Exception:  # noqa: BLE001 - the verdicts stay decided, finished at the next turn
+            logger.exception("base market: audit verdicts not finished; retried")
+        finally:
+            self.audit.save()
+
     def note_alive(self) -> float:
         """Our liveness; a downtime gap also moves the pending reveal deadlines."""
         gap = self.board.note_alive()
@@ -1018,11 +1029,13 @@ class BaseMarket:
         self.board.sweep()
         if self.audit is not None:
             try:
-                await self.audit.sweep()
+                await self.audit.sweep(finish=False)
             except Exception:  # noqa: BLE001 - the next pass retries
                 logger.exception("base market: audit sweep failed")
             finally:
                 self.audit.save()                   # before the sources flush their records
+            if self._finish_task is None or self._finish_task.done():
+                self._finish_task = asyncio.create_task(self._finish_verdicts())
         await self._source_upkeep()
         self._audit_demand()                        # the audit pool's windows run on every upkeep
         if self.reveals is not None:
@@ -1202,6 +1215,8 @@ def build_base_app(market: BaseMarket, *, validator_hotkey: str, verify: bool = 
         finally:
             for task in tasks:
                 task.cancel()
+            if market._finish_task is not None:
+                market._finish_task.cancel()
             for order in [*market.orders.values(), *market.detached.values()]:
                 if getattr(order.source, "episodic", False):
                     await order.source.stop()

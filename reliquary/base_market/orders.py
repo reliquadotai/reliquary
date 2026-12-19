@@ -408,11 +408,17 @@ class OrderSource:
 
     async def flush(self) -> int:
         """Writes the queued records, then the job's ledger when it changed; the records written."""
-        written = 0
-        for sid, record in list(self._outbox.items()):
+        from reliquary.tinker_market.ledger import bounded_gather, raise_first
+
+        async def write(pair) -> bool:
+            sid, record = pair
             created = await self.records.write_submission(self.job.job_id, sid, record)
-            written += bool(created)
             self._outbox.pop(sid, None)
+            return bool(created)
+
+        results = await bounded_gather(list(self._outbox.items()), write)
+        raise_first(results)                        # a failed record stays queued, written at the next flush
+        written = sum(1 for r in results if r is True)
         if self.ledgers is not None:
             snap = self.ledger_snapshot()
             sha = hashlib.sha256(json.dumps(snap, sort_keys=True).encode()).hexdigest()

@@ -24,6 +24,7 @@ What only this market knows, kept here in a local SQLite file:
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -55,6 +56,26 @@ class LedgerConfig:
     strike_min: int = 20
     strike_rate: float = 0.5
     delivery_ttl_s: float = 4 * 3600.0     # past the gateway's sample TTL: a later verdict finds nothing
+
+
+WRITE_CONCURRENCY = 16      # bucket writes of one flush in flight at once (~90 ms each: serial, ~11 a second)
+
+
+async def bounded_gather(items, write, limit: int = WRITE_CONCURRENCY) -> list:
+    """``write(item)`` for each item, at most ``limit`` at once; each result or the exception it raised."""
+    gate = asyncio.Semaphore(limit)
+
+    async def one(item):
+        async with gate:
+            return await write(item)
+
+    return await asyncio.gather(*(one(item) for item in items), return_exceptions=True)
+
+
+def raise_first(results: list) -> None:
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 class TinkerLedger:
@@ -273,12 +294,15 @@ class TinkerLedger:
                                       ).fetchall()
         if only_order is not None:
             pending = [row for row in pending if row[2] == only_order]
-        for sid, raw, order_id in pending:
+        async def write(row) -> None:
+            sid, raw, order_id = row
             doc = json.loads(raw)
             await records.write_verdict(job_of(order_id) if order_id and job_of else job_id, store_id(sid), doc)
             observe(store_id(sid), doc)
             with _Tx(self):
                 self.db.execute("DELETE FROM outbox WHERE submission_id=?", (sid,))
+
+        raise_first(await bounded_gather(pending, write))     # a failed write stays in the outbox, retried next flush
         return len(pending)
 
     def prune(self, now: float | None = None) -> None:

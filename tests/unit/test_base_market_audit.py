@@ -1020,3 +1020,135 @@ def test_held_verdicts_do_not_read_the_miners_document_each(tmp_path):
     assert sorted(sid for sid, ok in env.verdicts if ok) == sorted(held)
     assert records.reads - before <= 4, "one read for the decisions, one for the verdicts (and their trust docs)"
     assert set(held) <= set(delivered)
+
+
+class LatentRecords(Records):
+    """The bucket at its measured latency (2026-12-19, ctrl-01 to R2: ~90 ms a call); writes in flight counted;
+    ``fail`` names submission ids whose write raises (once)."""
+
+    def __init__(self, latency=0.09, job=None):
+        super().__init__(job)
+        self.latency, self.in_flight, self.peak, self.fail = latency, 0, 0, set()
+
+    async def _trip(self):
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        try:
+            await asyncio.sleep(self.latency)
+        finally:
+            self.in_flight -= 1
+
+    async def write_submission(self, job_id, sid, record):
+        await self._trip()
+        if sid in self.fail:
+            self.fail.discard(sid)
+            raise OSError("bucket down")
+        return await super().write_submission(job_id, sid, record)
+
+    async def write_verdict(self, job_id, sid, verdict):
+        await self._trip()
+        if sid in self.fail:
+            self.fail.discard(sid)
+            raise OSError("bucket down")
+        return await super().write_verdict(job_id, sid, verdict)
+
+    async def read_miners(self, job_id):
+        await self._trip()
+        return await super().read_miners(job_id)
+
+    async def write_miners(self, job_id, doc, etag):
+        await self._trip()
+        return await super().write_miners(job_id, doc, etag)
+
+    async def read_ledgers(self, job_id):
+        await self._trip()
+        return await super().read_ledgers(job_id)
+
+    async def write_ledgers(self, job_id, snap, etag):
+        await self._trip()
+        return await super().write_ledgers(job_id, snap, etag)
+
+
+def test_record_writes_go_out_in_parallel_and_a_failed_one_stays_queued(tmp_path):
+    from reliquary.tinker_market.ledger import WRITE_CONCURRENCY
+
+    records = LatentRecords(latency=0.02)
+    env = Env(tmp_path, kind="gen", prompts=32, samples=2, records=records)
+    delivered = [sid for _, sids in env.deliver() for sid in sids]
+    records.fail = {delivered[5]}
+    with pytest.raises(OSError):
+        asyncio.run(env.source.flush())
+    assert 1 < records.peak <= WRITE_CONCURRENCY
+    assert set(records.subs) == set(delivered) - {delivered[5]}
+    assert list(env.source._outbox) == [delivered[5]], "never lost: written at the next flush"
+    asyncio.run(env.source.flush())
+    assert set(records.subs) == set(delivered) and not env.source._outbox
+
+
+def test_verdict_writes_go_out_in_parallel_and_a_failed_one_stays_in_the_outbox(tmp_path):
+    from reliquary.tinker_market.ledger import WRITE_CONCURRENCY
+
+    records = LatentRecords(latency=0.0)
+    env = Env(tmp_path, kind="gen", prompts=24, samples=2, records=records)
+    env.sampled()
+    env.deliver()
+    env.sweep()
+    env.clock.t += HOLD_S + 1
+    env.sweep()
+    pending = env.ledger.unwritten()
+    assert pending > 10
+    records.latency = 0.02
+    first = env.ledger.db.execute("SELECT submission_id FROM outbox ORDER BY received_at").fetchone()[0]
+    from reliquary.tinker_market.ledger import store_id
+    records.fail = {store_id(first)}
+    with pytest.raises(OSError):
+        asyncio.run(env.ledger.flush(records, JOB))
+    assert 1 < records.peak <= WRITE_CONCURRENCY
+    assert env.ledger.unwritten() == 1 and len(records.verdicts) == pending - 1
+    asyncio.run(env.ledger.flush(records, JOB))
+    assert env.ledger.unwritten() == 0 and len(records.verdicts) == pending
+
+
+def test_base_task_load_drains_at_bucket_latency(tmp_path):
+    """Two minutes of a base task at ~200 sequences a minute, every bucket call 90 ms: each upkeep turn (records,
+    decisions, verdict documents) stays short and the held backlog drains; the verdicts finish on their own task."""
+    import time as _time
+
+    records = LatentRecords(latency=0.09)
+    env = Env(tmp_path, kind="gen", prompts=200, samples=2, records=records)
+    env.sampled()
+    finished = {"task": None}
+
+    async def upkeep_turn():
+        t0 = _time.monotonic()
+        await env.coord.sweep(finish=False)
+        if finished["task"] is None or finished["task"].done():
+            finished["task"] = asyncio.create_task(env.coord.finish_pending())
+        await env.source.flush()
+        await env.ledger.flush(records, JOB)
+        return _time.monotonic() - t0
+
+    async def run():
+        turns, delivered = [], []
+        for minute in range(2):
+            for _ in range(2):                              # 200 sequences a minute: 100 every half minute
+                delivered += [sid for _, sids in env.deliver(limit=50) for sid in sids]
+                turns.append(await upkeep_turn())
+                env.clock.t += 30
+        env.clock.t += HOLD_S + 1
+        t0 = _time.monotonic()
+        while True:
+            turns.append(await upkeep_turn())
+            await finished["task"]
+            if not [i for i in env.coord._items.values() if i["state"] in ("held", "verdict")] \
+                    and env.ledger.unwritten() == 0 and not env.source._outbox:
+                break
+        return turns, delivered, _time.monotonic() - t0
+
+    turns, delivered, drain_s = asyncio.run(run())
+    held = len(delivered) - sum(1 for i in env.coord._items.values() if i["state"] == "queued")
+    assert len(delivered) == 400 and held > 250
+    assert max(turns) < 15.0
+    rate = held / drain_s
+    print(f"drained {held} held sequences in {drain_s:.2f} s ({rate:.0f} sequences/s); longest turn {max(turns):.2f} s")
+    assert rate > 200 / 60 * 3, "three times the load"

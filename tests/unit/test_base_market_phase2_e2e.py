@@ -344,7 +344,13 @@ def test_eval_and_batch_on_an_uploaded_adapter_end_to_end(world, admin, pins, mo
     before_hold = asyncio.run(stored_job_counts(records, BATCH))
     assert 0 < before_hold["unaudited"] < 8, "drawn sequences audited, the others held"
     world.clock.t += HOLD_S + 1
-    asyncio.run(market.upkeep_once())
+
+    async def turns():                               # verdicts finish on their own task; the next turn writes them
+        for _ in range(2):
+            await market.upkeep_once()
+            await market._finish_task
+
+    asyncio.run(turns())
     counts = asyncio.run(stored_job_counts(records, EVAL, with_final=True))
     assert counts["final"] is True and counts["submissions"] == counts["verdicts"] == 17, counts
     collected = asyncio.run(collect_job_records(eval_job, records))
