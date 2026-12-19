@@ -506,3 +506,231 @@ def test_the_adapter_cache_must_outlast_the_jobs_held(tmp_path):
         TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
                     generator=FakeGenerator(), cache=AdapterCache(tmp_path, max_adapters=8), eos_ids=[2],
                     max_jobs=8)
+
+
+# --- routing on a replay base ---------------------------------------------------------------------------------
+
+from reliquary.moe.routing import (RoutingShape, canonical_routing, decode_routing,  # noqa: E402
+                                   routing_rows, routing_sha256)
+from reliquary.moe.spool import RoutingSpool  # noqa: E402
+
+SHAPE = RoutingShape(layers=2, top_k=2, experts=8)
+
+
+def _routed(rows, seed):
+    """Unsorted expert pairs, distinct within each (row, layer)."""
+    return [[[(seed + r + k + 1) % 8, (seed + r + k) % 8] for k in range(SHAPE.layers)] for r in range(rows)]
+
+
+class RoutingGenerator(FakeGenerator):
+    """``FakeGenerator`` on a replay base: sequence i's routing is ``_routed(rows, i)``; ``none`` names the
+    sequences the engine returned no routing for."""
+
+    def __init__(self, none=()):
+        super().__init__()
+        self.none, self.prompts, self.routing = set(none), {}, {}
+
+    def add_group(self, key, prompt, extra, max_new, **kw):
+        super().add_group(key, prompt, extra, max_new, **kw)
+        self.prompts[key] = list(prompt)
+
+    def step_groups(self, budget_s):
+        done = super().step_groups(budget_s)
+        for key, seqs in done:
+            self.routing[key] = [None if (key, i) in self.none
+                                 else _routed(routing_rows(len(self.prompts[key]), len(s)), i)
+                                 for i, s in enumerate(seqs)]
+        return done
+
+    def take_routing(self, key):
+        return self.routing.pop(key)
+
+
+def _body_market(jobs, bodies, requests=()):
+    """A market handing out ``jobs``, recording each body it gets by route, asking ``requests`` reveals."""
+    def post(url, body):
+        route = url.rsplit("/tinker/", 1)[1]
+        bodies.setdefault(route, []).append(body)
+        if route == "lease":
+            return {"jobs": [jobs.pop(0) for _ in range(min(body["max_jobs"], len(jobs)))]}
+        if route == "routing-requests":
+            return {"requests": list(requests)}
+        return {"ok": True}
+
+    return post
+
+
+def _replay_miner(tmp_path, post, generator, now=time.time):
+    return TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: b.hex(), validator_hotkey="5V",
+                       generator=generator, cache=AdapterCache(tmp_path / "adapters"), eos_ids=[2], post=post,
+                       wait_s=0, lora_request_class=FakeLora, step_s=0.01, now=now, routing_shape=SHAPE,
+                       spool=RoutingSpool(tmp_path / "spool", max_bytes=1 << 20, now=now))
+
+
+def _routing_job(job_id, mode, num_samples=2):
+    job = dict(_job(job_id), prompt_tokens=[1, 5, 6], num_samples=num_samples)
+    if mode is not None:
+        job["routing"] = mode
+    return job
+
+
+def _expected(job, index, tokens):
+    return canonical_routing(_routed(routing_rows(len(job["prompt_tokens"]), len(tokens)), index), SHAPE,
+                             routing_rows(len(job["prompt_tokens"]), len(tokens)))
+
+
+def test_a_replay_job_submits_one_commitment_per_sequence(tmp_path):
+    bodies = {}
+    job = _routing_job("j", "commit")
+    miner = _replay_miner(tmp_path, _body_market([dict(job)], bodies), RoutingGenerator())
+    _drive(miner, lambda: miner.submitted == 1)
+    (submit,) = bodies["submit"]
+    assert [s["routing_sha256"] for s in submit["sequences"]] == \
+        [routing_sha256(_expected(job, i, s["tokens"])) for i, s in enumerate(submit["sequences"])]
+    assert len(submit["sequences"]) == 2
+    from reliquary.tinker_market import signing
+    assert submit["signature"] == signing.build_submit_binding(
+        hotkey="5Miner", at=submit["at"], job_id="j", sequences=submit["sequences"], validator_hotkey="5V",
+        path="/tinker/submit").hex()
+
+
+def test_a_job_without_a_routing_key_on_a_replay_base_commits(tmp_path):
+    bodies = {}
+    miner = _replay_miner(tmp_path, _body_market([_routing_job("j", None)], bodies), RoutingGenerator())
+    _drive(miner, lambda: miner.submitted == 1)
+    assert all("routing_sha256" in s and "routing" not in s for s in bodies["submit"][0]["sequences"])
+
+
+def test_an_upload_job_carries_the_routing(tmp_path):
+    bodies = {}
+    job = _routing_job("j", "upload")
+    miner = _replay_miner(tmp_path, _body_market([dict(job)], bodies), RoutingGenerator())
+    _drive(miner, lambda: miner.submitted == 1)
+    for i, s in enumerate(bodies["submit"][0]["sequences"]):
+        rows = routing_rows(len(job["prompt_tokens"]), len(s["tokens"]))
+        decoded = decode_routing(s["routing"], SHAPE, rows, max_bytes=1 << 20)
+        assert decoded == miner.spool.get("j", i) == _expected(job, i, s["tokens"])
+        assert s["routing_sha256"] == routing_sha256(decoded)
+
+
+def test_a_commit_job_keeps_the_routing_in_the_spool_only(tmp_path):
+    bodies = {}
+    job = _routing_job("j", "commit")
+    miner = _replay_miner(tmp_path, _body_market([dict(job)], bodies), RoutingGenerator())
+    _drive(miner, lambda: miner.submitted == 1)
+    for i, s in enumerate(bodies["submit"][0]["sequences"]):
+        assert "routing" not in s
+        assert miner.spool.get("j", i) == _expected(job, i, s["tokens"])
+
+
+def test_a_job_without_routing_from_the_engine_is_not_submitted(tmp_path):
+    bodies = {}
+    generator = RoutingGenerator(none={("bad", 1)})
+    miner = _replay_miner(tmp_path, _body_market([_routing_job("bad", "commit"), _routing_job("ok", "commit")],
+                                                 bodies), generator)
+    _drive(miner, lambda: miner.submitted == 1 and not miner._running)
+    assert [b["job_id"] for b in bodies["submit"]] == ["ok"]
+
+
+def test_a_plain_base_ignores_the_routing_key(tmp_path):
+    sent = []
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=FakeGenerator(), cache=AdapterCache(tmp_path), eos_ids=[2],
+                        post=_queue_market([_routing_job("j", "upload")], sent), wait_s=0,
+                        lora_request_class=FakeLora, step_s=0.01)
+    _drive(miner, lambda: miner.submitted == 1)
+    assert sent == ["j"]
+
+
+def test_the_miner_answers_each_reveal_request_from_its_spool(tmp_path):
+    from reliquary.moe.routing import encode_routing
+    from reliquary.tinker_market import signing
+
+    clock = [1000.0]
+    bodies = {}
+    post = _body_market([], bodies, requests=[{"job_id": "j", "index": 0}, {"job_id": "j", "index": 1}])
+    miner = _replay_miner(tmp_path, post, RoutingGenerator(), now=lambda: clock[0])
+    miner.spool.put("j", 0, b"\x01\x02")
+    miner.spool.put("j", 1, b"\x03\x04")
+    miner.poll_reveals()
+    (poll,) = bodies["routing-requests"]
+    assert poll["signature"] == signing.build_requests_binding(
+        hotkey="5Miner", at=1000, validator_hotkey="5V", path="/tinker/routing-requests").hex()
+    reveals = bodies["routing"]
+    assert [(r["job_id"], r["index"], r["routing"]) for r in reveals] == \
+        [("j", 0, encode_routing(b"\x01\x02")), ("j", 1, encode_routing(b"\x03\x04"))]
+    assert reveals[0]["signature"] == signing.build_reveal_binding(
+        hotkey="5Miner", at=1000, job_id="j", index=0, routing=reveals[0]["routing"], validator_hotkey="5V",
+        path="/tinker/routing").hex()
+    clock[0] += 5
+    miner.poll_reveals()
+    assert len(bodies["routing-requests"]) == 1, "at most one poll every 10 s"
+    clock[0] += 6
+    miner.poll_reveals()
+    assert len(bodies["routing-requests"]) == 2
+
+
+def test_a_request_for_an_unknown_sequence_is_skipped(tmp_path):
+    bodies = {}
+    post = _body_market([], bodies, requests=[{"job_id": "gone", "index": 0}, {"job_id": "j", "index": "x"}])
+    miner = _replay_miner(tmp_path, post, RoutingGenerator())
+    miner.poll_reveals()
+    assert len(bodies["routing-requests"]) == 1 and "routing" not in bodies
+
+
+def test_the_lease_thread_polls_reveals(tmp_path):
+    bodies = {}
+    miner = _replay_miner(tmp_path, _body_market([], bodies), RoutingGenerator())
+    miner.fill()
+    assert len(bodies["routing-requests"]) == 1
+
+
+def test_a_market_left_after_a_delivery_is_still_polled_for_reveals(tmp_path):
+    clock = [1000.0]
+    bodies = {}
+    job = _routing_job("j", "commit")
+    miner = _replay_miner(tmp_path, _body_market([dict(job)], bodies), RoutingGenerator(), now=lambda: clock[0])
+    _drive(miner, lambda: miner.submitted == 1)
+    miner.set_markets(["http://other/rl"])                     # the follower dropped the market
+    bodies.clear()
+    clock[0] += 20
+    miner.poll_reveals()
+    assert len(bodies["routing-requests"]) == 2, "the current market and the one delivered to"
+    clock[0] += miner.spool.ttl_s
+    bodies.clear()
+    miner.poll_reveals()
+    assert len(bodies["routing-requests"]) == 1, "past the spool ttl only the current market"
+    assert list(miner._delivered) == []
+
+
+def test_a_malformed_reveal_reply_does_not_stop_the_lease_round(tmp_path):
+    bodies = {}
+
+    def post(url, body):
+        route = url.rsplit("/tinker/", 1)[1]
+        bodies.setdefault(route, []).append(body)
+        if route == "routing-requests":
+            return ["not", "a", "dict"]
+        if route == "lease":
+            return {"jobs": []}
+        return {"ok": True}
+
+    miner = _replay_miner(tmp_path, post, RoutingGenerator())
+    miner.fill()
+    assert len(bodies["routing-requests"]) == 1 and len(bodies["lease"]) == 1
+
+
+def test_a_spool_write_error_is_logged_and_the_job_not_submitted(tmp_path, caplog):
+    import logging
+
+    bodies = {}
+    miner = _replay_miner(tmp_path, _body_market([_routing_job("j", "commit")], bodies), RoutingGenerator())
+
+    def full(*a):
+        raise OSError(28, "No space left on device")
+
+    miner.spool.put = full
+    with caplog.at_level(logging.WARNING, logger="reliquary.tinker_market.miner"):
+        _drive(miner, lambda: "lease" in bodies and not miner._running and not miner._ready)
+    assert "submit" not in bodies
+    assert any("No space left on device" in r.getMessage() for r in caplog.records)

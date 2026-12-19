@@ -81,7 +81,7 @@ def test_validation_rejects_unsupported_architecture():
 
 
 def test_validation_rejects_experts_on_non_moe_architecture():
-    f = r.family_by_id("qwen3-8b")
+    f = r.family_by_id("qwen3.5-9b")
     with pytest.raises(ValueError):
         r.validate([replace(f, shape=replace(f.shape, experts=8))])
 
@@ -155,4 +155,155 @@ def test_document_nullable_fields_are_the_platform_contract():
     # `PYTHONPATH=. python -c "import json; from reliquary.models.registry import to_document;
     # print(json.dumps(to_document(), indent=1, sort_keys=True))"`). A new nullable field is a contract change.
     nulls = set().union(*(_null_paths(f) for f in r.to_document()["families"]))
-    assert nulls == {"shape.experts", "renderer", "bases[].miles_model_type", "lora"}
+    assert nulls == {"shape.experts", "renderer", "bases[].miles_model_type", "lora", "moe_audit"}
+
+
+# -- software stack and MoE audit block --------------------------------------------------------------------------
+
+_AUDIT = r.MoeAudit(replay=True, draw_floor=0.97, inv_epsilon=0.1, group_size=16, group_threshold=0.003,
+                    calibrated_on="test", top_k=8)
+
+
+def _moe():
+    return r.family_by_id("qwen3.5-35b-a3b")
+
+
+def test_top_k_is_bounded_by_the_experts():
+    f = replace(r.family_by_id("qwen4-35b-a3b"))
+    for k in (0, f.shape.experts + 1):
+        with pytest.raises(ValueError, match="top_k"):
+            r.validate([replace(f, moe_audit=replace(f.moe_audit, top_k=k))])
+    doc = next(d for d in r.to_document()["families"] if d["id"] == f.id)["moe_audit"]
+    assert (doc["top_k"], doc["reveal_deadline_s"], doc["commitment_ttl_s"]) == (8, 600, 14400)
+
+
+def test_a_family_defaults_to_stack_v1():
+    assert r.family_by_id("qwen3.5-9b").stack == "v1"
+    assert r.family_by_id("qwen3.5-9b").moe_audit is None
+
+
+def test_an_unknown_stack_is_refused():
+    with pytest.raises(ValueError, match="unknown stack"):
+        r.validate([replace(r.family_by_id("qwen3.5-9b"), stack="v2")])
+
+
+def test_a_replayed_moe_needs_its_audit_block():
+    with pytest.raises(ValueError, match="moe_audit"):
+        r.validate([replace(_with(_moe(), batch="open"), stack="qwen4")])
+
+
+def test_a_v1_moe_keeps_its_own_audit():
+    r.validate([_with(_moe(), batch="open")])
+
+
+def test_moe_audit_on_a_dense_family_is_refused():
+    with pytest.raises(ValueError, match="moe_audit"):
+        r.validate([replace(r.family_by_id("qwen3.5-9b"), stack="qwen4", moe_audit=_AUDIT)])
+
+
+def test_replay_on_the_v1_stack_is_refused():
+    with pytest.raises(ValueError, match="replay"):
+        r.validate([replace(_moe(), moe_audit=_AUDIT)])
+
+
+@pytest.mark.parametrize("bad", [{"draw_floor": 1.2}, {"draw_floor": 0.0}, {"group_threshold": 1.0},
+                                 {"group_threshold": -0.1}, {"group_size": 0}])
+def test_moe_audit_bounds_are_checked(bad):
+    with pytest.raises(ValueError):
+        r.validate([replace(_moe(), stack="qwen4", moe_audit=replace(_AUDIT, **bad))])
+
+
+def test_the_document_carries_stack_and_moe_audit():
+    doc = r.to_document()
+    for family in doc["families"]:
+        assert family["stack"] in r.STACKS
+        audit = family["moe_audit"]
+        assert audit is None or set(audit) == {"replay", "draw_floor", "inv_epsilon", "group_size",
+                                               "group_threshold", "group_bands", "group_thresholds", "top_k",
+                                               "reveal_deadline_s", "commitment_ttl_s"}
+    json.dumps(doc)
+
+
+# -- launch catalogue ---------------------------------------------------------------------------------------------
+
+def test_qwen4_is_registered_closed_on_its_stack():
+    q = r.family_by_id("qwen4-35b-a3b")
+    assert q.stack == "qwen4" and q.architecture == "Qwen4MoeForConditionalGeneration"
+    assert (q.shape.hidden_size, q.shape.num_layers, q.shape.experts) == (2048, 40, 256)
+    assert q.bases[0].revision == "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+    assert (q.moe_audit.replay, q.moe_audit.draw_floor, q.moe_audit.inv_epsilon, q.moe_audit.group_size,
+            q.moe_audit.group_threshold) == (True, 0.95, 0.1, 16, 0.0030)
+    assert (q.moe_audit.group_bands, q.moe_audit.group_thresholds) == ((32768,), (0.0030, 0.0040))
+    assert set(q.tasks.values()) == {"closed"}
+    assert r.family_for_repo("Qwen/Qwen4-35B-A3B") is q
+    assert r.family_for_shape("Qwen4MoeForConditionalGeneration", 2048, 40) is q
+
+
+def test_the_launch_catalogue_is_9b_and_27b():
+    offered = {f.id for f in r.FAMILIES if any(s != "closed" for s in f.tasks.values())}
+    assert offered == {"qwen3.5-9b", "qwen3.8-27b"}
+
+
+def test_the_defaults_name_qwen35_9b():
+    import inspect
+
+    from reliquary.cli import main as cli
+
+    source = inspect.getsource(cli)
+    assert 'typer.Option("Qwen/Qwen3.5-9B", "--base-model"' in source
+    assert 'typer.Option("Qwen/Qwen3-8B", "--base-model"' not in source
+    from reliquary.lora_rl import registry_rl
+
+    rl_source = inspect.getsource(registry_rl)
+    assert 'model_name: str = "Qwen/Qwen3.5-9B"' in rl_source
+    assert 'renderer_name: str = "qwen3_5_disable_thinking"' in rl_source
+
+
+def test_qwen4_lora_block_closed_tasks_valid():
+    r.validate(r.FAMILIES)
+    f = r.family_by_id("qwen4-35b-a3b")
+    assert f.tasks["rl_lora"] == "closed" and f.bases[0].miles_model_type == "qwen4-35B-A3B"
+    d = next(x for x in r.to_document()["families"] if x["id"] == "qwen4-35b-a3b")
+    assert d["lora"] == {"gpu_families": ["H200"], "tp": 1, "max_lora_rank": 32,
+                         "renderer_thinking": "reliquary_qwen4",
+                         "renderer_no_thinking": "reliquary_qwen4_disable_thinking"}
+
+
+# -- group thresholds by position band -----------------------------------------------------------------------------
+
+def test_only_qwen4_has_bands():
+    assert [f.id for f in r.FAMILIES if f.moe_audit and f.moe_audit.group_bands] == ["qwen4-35b-a3b"]
+
+
+def test_no_bands_allow_cells_times_the_threshold():
+    assert _AUDIT.group_bands == () and _AUDIT.group_thresholds == ()
+    assert _AUDIT.group_allowance(first_row=0, rows=1000, layers=40) == 1000 * 40 * 0.003
+    assert _AUDIT.group_allowance(first_row=70000, rows=10, layers=40) == 10 * 40 * 0.003
+
+
+def test_bands_weight_each_row_by_its_band():
+    a = replace(_AUDIT, group_bands=(8192, 32768), group_thresholds=(0.002, 0.004, 0.006))
+    assert a.group_allowance(first_row=100, rows=1000, layers=40) == pytest.approx(1000 * 40 * 0.002)
+    # 192 rows under 8192, 808 above
+    assert a.group_allowance(first_row=8000, rows=1000, layers=40) == pytest.approx(40 * (192 * 0.002 + 808 * 0.004))
+    # across both bounds
+    assert a.group_allowance(first_row=8000, rows=30000, layers=1) == pytest.approx(
+        192 * 0.002 + 24576 * 0.004 + 5232 * 0.006)
+    # past the last bound: the last threshold
+    assert a.group_allowance(first_row=40000, rows=100, layers=40) == pytest.approx(100 * 40 * 0.006)
+
+
+@pytest.mark.parametrize("bad", [{"group_bands": (8192,), "group_thresholds": (0.002,)},
+                                 {"group_bands": (), "group_thresholds": (0.002,)},
+                                 {"group_bands": (8192, 4096), "group_thresholds": (0.002, 0.003, 0.004)},
+                                 {"group_bands": (0,), "group_thresholds": (0.002, 0.003)},
+                                 {"group_bands": (8192,), "group_thresholds": (0.002, 1.0)}])
+def test_band_bounds_are_checked(bad):
+    with pytest.raises(ValueError, match="band"):
+        r.validate([replace(_moe(), stack="qwen4", moe_audit=replace(_AUDIT, **bad))])
+
+
+def test_the_document_carries_the_bands():
+    q = next(d for d in r.to_document()["families"] if d["id"] == "qwen4-35b-a3b")["moe_audit"]
+    f = r.family_by_id("qwen4-35b-a3b").moe_audit
+    assert q["group_bands"] == list(f.group_bands) and q["group_thresholds"] == list(f.group_thresholds)

@@ -10,11 +10,21 @@ from reliquary.protocol.signatures import _audience, _bound, verify_hotkey_signa
 TINKER_LEASE_DOMAIN = b"reliquary/tinker-lease/v1"
 TINKER_SUBMIT_DOMAIN = b"reliquary/tinker-submit/v1"
 TINKER_ASK_DOMAIN = b"reliquary/tinker-ask/v1"
+TINKER_REVEAL_DOMAIN = b"reliquary/tinker-reveal/v1"
+TINKER_REVEAL_REQUESTS_DOMAIN = b"reliquary/tinker-reveal-requests/v1"
+
+
+def _canonical_sequence(s) -> dict:
+    out = {"tokens": [int(t) for t in s["tokens"]], "logprobs": [float(x) for x in s["logprobs"]],
+           "stop_reason": str(s["stop_reason"])}
+    for key in ("routing_sha256", "routing"):      # covered only when present: a plain digest is unchanged
+        if key in s:
+            out[key] = str(s[key])
+    return out
 
 
 def sequences_digest(sequences) -> bytes:
-    canonical = [{"tokens": [int(t) for t in s["tokens"]], "logprobs": [float(x) for x in s["logprobs"]],
-                  "stop_reason": str(s["stop_reason"])} for s in sequences]
+    canonical = [_canonical_sequence(s) for s in sequences]
     return hashlib.sha256(json.dumps(canonical, separators=(",", ":"), sort_keys=True).encode()).digest()
 
 
@@ -64,6 +74,40 @@ def verify_submit(body: dict, *, validator_hotkey: str, path: str) -> bool:
     try:
         binding = build_submit_binding(hotkey=body["miner_hotkey"], at=body["at"], job_id=body["job_id"],
                                        sequences=body["sequences"], validator_hotkey=validator_hotkey, path=path)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return verify_hotkey_signature(str(body["miner_hotkey"]), binding, str(body.get("signature") or ""))
+
+
+def build_requests_binding(*, hotkey: str, at: int, validator_hotkey: str, path: str) -> bytes:
+    """A miner asking which of its sequences' routings a market wants revealed."""
+    return _bound(TINKER_REVEAL_REQUESTS_DOMAIN, [str(hotkey).encode(), int(at).to_bytes(8, "big"),
+                                                  *_audience(validator_hotkey, path)])
+
+
+def verify_requests(body: dict, *, validator_hotkey: str, path: str) -> bool:
+    try:
+        binding = build_requests_binding(hotkey=body["miner_hotkey"], at=body["at"],
+                                         validator_hotkey=validator_hotkey, path=path)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return verify_hotkey_signature(str(body["miner_hotkey"]), binding, str(body.get("signature") or ""))
+
+
+def build_reveal_binding(*, hotkey: str, at: int, job_id: str, index: int, routing: str, validator_hotkey: str,
+                         path: str) -> bytes:
+    """One sequence's routing (its transport text), revealed on request."""
+    return _bound(TINKER_REVEAL_DOMAIN, [str(hotkey).encode(), int(at).to_bytes(8, "big"), str(job_id).encode(),
+                                         int(index).to_bytes(4, "big"),
+                                         hashlib.sha256(str(routing).encode()).digest(),
+                                         *_audience(validator_hotkey, path)])
+
+
+def verify_reveal(body: dict, *, validator_hotkey: str, path: str) -> bool:
+    try:
+        binding = build_reveal_binding(hotkey=body["miner_hotkey"], at=body["at"], job_id=body["job_id"],
+                                       index=body["index"], routing=body["routing"],
+                                       validator_hotkey=validator_hotkey, path=path)
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
     return verify_hotkey_signature(str(body["miner_hotkey"]), binding, str(body.get("signature") or ""))

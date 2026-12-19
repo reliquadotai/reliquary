@@ -572,3 +572,66 @@ def test_the_loop_trains_asynchronously_with_a_verified_loss(tmp_path):
     # the gateway verifies (and pays) miner samples only under its substituted losses
     assert config.training_loss_fn() in ("importance_sampling", "ppo", "cispo", "dro", "gspo")
     assert config.training_loss_fn() == "ppo"
+
+
+def _created_lora_kwargs(tmp_path, monkeypatch, model):
+    """The keyword arguments the loop's training client is created with, for a spec on ``model``."""
+    pytest.importorskip("tinker_cookbook")
+    import tinker
+    from tinker_cookbook.rl import train
+
+    _keep_completer(monkeypatch)
+    created = []
+
+    def done(path):
+        async def result():
+            return SimpleNamespace(path=path)
+        return result()
+
+    class FakeTraining:
+        def save_state(self, name, ttl_seconds=None):
+            return done(f"tinker://m/weights/{name}")
+
+        def save_weights_for_sampler(self, name, ttl_seconds=None):
+            return done(f"tinker://m/sampler_weights/{name}")
+
+    class FakeService:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        async def create_lora_training_client(self, base_model, rank=32, **kwargs):
+            created.append(kwargs)
+            return FakeTraining()
+
+    async def fake_main(config):
+        with tinker.ServiceClient(base_url=config.base_url) as service:
+            await service.create_lora_training_client(config.model_name, rank=config.lora_rank)
+            while True:
+                await asyncio.sleep(0.01)
+
+    polls = []
+
+    async def poll():
+        polls.append(1)
+        return {"tokens_used": 0, "stop_requested": len(polls) >= 2, "market_stopped": False}
+
+    monkeypatch.setattr(train, "main", fake_main)
+    monkeypatch.setattr(tinker, "ServiceClient", FakeService)
+    spec = _spec(tmp_path, model=model, deadline_at=1e12)
+    asyncio.run(loop.run_loop(spec, api_key="tml-x", poll=poll, every_s=0.02, step_grace_s=0.05))
+    return created
+
+
+def test_native_target_family_trains_no_unembed(tmp_path, monkeypatch):
+    # Qwen4's gateway serves native targets without the LM head and refuses train_unembed=True (the cookbook default).
+    assert _created_lora_kwargs(tmp_path, monkeypatch, "Qwen/Qwen4-35B-A3B") == [{"train_unembed": False}]
+
+
+def test_bridge_family_keeps_the_cookbook_default(tmp_path, monkeypatch):
+    assert _created_lora_kwargs(tmp_path, monkeypatch, "Qwen/Qwen3-8B") == [{}]

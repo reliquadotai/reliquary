@@ -7,7 +7,14 @@ as a hosted order's trainer pod): ``POST /rl/trainer/tinker/jobs``, ``GET /rl/tr
 (long poll), ``DELETE /rl/trainer/tinker/jobs/{id}``, ``POST /rl/trainer/tinker/verdicts`` (the training forward's
 verdict per sample, for pay), ``GET /rl/trainer/tinker/config`` (the task and its base model). ``GET /rl/tinker/stats``:
 the queue. ``GET /rl/auction``: the market's public view (``view``; the RL front lists it in ``GET /rl/tasks``, where
-Tinker miners find the markets of their base model).
+Tinker miners find the markets of their base model). On a replay base a gateway job takes ``routing``
+(``"commit"``, the default, or ``"upload"``) and each result sequence carries ``routing_sha256`` (and ``routing``).
+Reveals on a replay base (``reveals``, ``moe/reveals.py``; 404 elsewhere): the gateway or auditor requests a
+sequence's routing (``POST /rl/trainer/tinker/routing-requests``) and reads it
+(``GET /rl/trainer/tinker/routing/{job_id}/{index}``); the miner reads its open requests
+(``POST /rl/tinker/routing-requests``) and reveals one sequence per call (``POST /rl/tinker/routing``). The
+auditor posts a replayed sequence's statistic (``POST /rl/trainer/tinker/routing-stats``, ``routing_stats``; 404
+elsewhere), attributed to the miner of the sequence's commitment.
 """
 from __future__ import annotations
 
@@ -21,6 +28,8 @@ from fastapi.responses import JSONResponse
 
 from reliquary.tinker_market import signing
 from reliquary.tinker_market.checkpoints import CheckpointRefused, OrderCheckpoints
+from reliquary.moe.reveals import RevealBook
+from reliquary.moe.routing import encode_routing
 from reliquary.tinker_market.jobs import Adapter, JobBoard, JobError, JobResult, SampleJob
 
 MAX_WAIT_S = 20.0
@@ -73,10 +82,12 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                  config: Callable[[], dict] = lambda: {},
                  view: Callable[[], dict] = lambda: {"kind": "tinker", "open": True, "environments": {}},
                  verify: bool = True, now: Callable[[], float] = time.time,
-                 checkpoints: OrderCheckpoints | None = None) -> APIRouter:
+                 checkpoints: OrderCheckpoints | None = None, reveals: RevealBook | None = None,
+                 routing_stats: Callable[[str, str, int, int, int], object] | None = None) -> APIRouter:
     """``gateway_auth(token)``: the gateway pod's bearer (``executor_trainer_auth`` of the task). ``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
     async. ``on_delivery(job_id, miner, tokens per sequence)``: a submission accepted (the ledger's record of who
-    delivered what). ``on_verdicts``: the pay ledger's intake; its return value is sent back to the gateway."""
+    delivered what). ``on_verdicts``: the pay ledger's intake; its return value is sent back to the gateway.
+    ``routing_stats(miner, job_id, index, cells_over, cells)``: one replayed sequence's statistic."""
     router = APIRouter()
 
     async def gateway(request: Request) -> bool:
@@ -160,6 +171,83 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
             on_delivery(result.job_id, result.miner, counts, price=result.price)
         return {"ok": True}
 
+    @router.post(f"{MINER_PREFIX}/routing-requests")
+    async def reveal_requests(request: Request):
+        if reveals is None:
+            return _error(404, "no routing reveals on this base")
+        body = await request.json()
+        refused = await miner_error(body, "/tinker/routing-requests", signing.verify_requests)
+        if refused is not None:
+            return refused
+        return {"requests": [{"job_id": job_id, "index": index}
+                             for job_id, index in reveals.open_for(body["miner_hotkey"])]}
+
+    @router.post(f"{MINER_PREFIX}/routing")
+    async def reveal(request: Request):
+        if reveals is None:
+            return _error(404, "no routing reveals on this base")
+        body = await request.json()
+        refused = await miner_error(body, "/tinker/routing", signing.verify_reveal)
+        if refused is not None:
+            return refused
+        job_id, index, text = body.get("job_id"), body.get("index"), body.get("routing")
+        if not isinstance(job_id, str) or type(index) is not int or not isinstance(text, str):
+            return _error(400, "job_id: a string, index: an integer, routing: a string")
+        try:
+            outcome = reveals.reveal(body["miner_hotkey"], job_id, index, text)
+        except KeyError:
+            return _error(404, "no such routing request")
+        except PermissionError as error:
+            return _error(403, str(error))
+        if outcome != "revealed":
+            return JSONResponse({"ok": False, "error": outcome}, status_code=409)
+        return {"ok": True}
+
+    @router.post(f"{GATEWAY_PREFIX}/routing-requests")
+    async def request_routing(request: Request):
+        if reveals is None:
+            return _error(404, "no routing reveals on this base")
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        body = await request.json()
+        job_id, index = body.get("job_id"), body.get("index")
+        if not isinstance(job_id, str) or type(index) is not int:
+            return _error(400, "job_id: a string, index: an integer")
+        commitment = board.commitment(job_id, index)
+        if commitment is None:
+            return _error(404, "no such commitment")
+        reveals.request(job_id, index, commitment)
+        return {"ok": True}
+
+    @router.get(f"{GATEWAY_PREFIX}/routing/{{job_id}}/{{index}}")
+    async def read_routing(job_id: str, index: int, request: Request):
+        if reveals is None:
+            return _error(404, "no routing reveals on this base")
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        state = reveals.state(job_id, index)
+        if state is None:
+            return _error(404, "no such routing request")
+        routing = reveals.routing(job_id, index) if state == "revealed" else None
+        return {"state": state} | ({} if routing is None else {"routing": encode_routing(routing)})
+
+    @router.post(f"{GATEWAY_PREFIX}/routing-stats")
+    async def post_routing_stats(request: Request):
+        if routing_stats is None:
+            return _error(404, "no routing statistics on this base")
+        if not await gateway(request):
+            return _error(401, "gateway token required")
+        body = await request.json()
+        job_id, index, over, cells = (body.get(k) for k in ("job_id", "index", "cells_over", "cells"))
+        if not isinstance(job_id, str) or not all(type(v) is int for v in (index, over, cells)) \
+                or not 0 <= over <= cells or cells <= 0:
+            return _error(400, "job_id: a string, index, cells_over, cells: integers, 0 <= cells_over <= cells > 0")
+        commitment = board.commitment(job_id, index)
+        if commitment is None:
+            return _error(404, "no such commitment")
+        routing_stats(commitment.miner, job_id, index, over, cells)
+        return {"ok": True}
+
     @router.post(f"{GATEWAY_PREFIX}/jobs")
     async def submit_job(request: Request):
         if not await gateway(request):
@@ -173,7 +261,7 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                 temperature=float(body.get("temperature", 1.0)), stop=tuple(body.get("stop") or ()),
                 adapter=None if adapter is None else Adapter(str(adapter["sha256"]), str(adapter["url"]),
                                                              int(adapter.get("rank", 32))),
-                nonce=str(body["nonce"])))
+                nonce=str(body["nonce"]), routing_mode=body.get("routing")))
         except (KeyError, TypeError, ValueError) as error:
             return _error(400, str(error))
         return {"ok": True}

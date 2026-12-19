@@ -1,0 +1,142 @@
+"""Routing reveals of a replayed MoE base: requests, the committing miner's reveals, and their deadline.
+
+A request names one delivered sequence and its commitment; it stays ``pending`` until the committing miner reveals
+the routing (``revealed`` when it decodes, has the sequence's row count and matches the commitment, else
+``failed``) or ``deadline_s`` passes (``missed``; a later reveal changes nothing). The market's own downtime
+moves the pending deadlines (``extend``). Each closed request is reported
+once to ``on_outcome(hotkey, outcome, sequence_key)`` with outcome ``"revealed" | "missed" | "invalid"``.
+
+Rows are keyed by ``(base, job_id, idx)`` in one SQLite file (WAL, one connection, its own lock); closed rows are
+kept ``retention_s`` after they close.
+"""
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from reliquary.moe.routing import RoutingInvalid, RoutingShape, decode_routing, routing_rows, routing_sha256
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS reveals (base TEXT NOT NULL, job_id TEXT NOT NULL, idx INTEGER NOT NULL,
+    miner TEXT NOT NULL, routing_sha256 TEXT NOT NULL, rows INTEGER NOT NULL, requested REAL NOT NULL,
+    state TEXT NOT NULL, closed REAL, routing BLOB, PRIMARY KEY (base, job_id, idx));
+CREATE INDEX IF NOT EXISTS reveals_open ON reveals(base, state, requested);
+"""
+
+_OUTCOME = {"revealed": "revealed", "missed": "missed", "failed": "invalid"}
+
+
+def sequence_key(job_id: str, idx: int) -> str:
+    return f"{job_id}/{idx}"
+
+
+class RevealBook:
+    def __init__(self, path: str | Path, *, base: str, shape: RoutingShape, deadline_s: float,
+                 now: Callable[[], float] = time.time,
+                 on_outcome: Callable[[str, str, str], None] = lambda hotkey, outcome, key: None,
+                 retention_s: float = 14400.0) -> None:
+        self.base, self.shape, self.deadline_s = base, shape, float(deadline_s)
+        self.retention_s = float(retention_s)
+        self._now, self._on_outcome = now, on_outcome
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript(_SCHEMA)
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
+    def request(self, job_id: str, index: int, commitment) -> None:
+        """Ask the committing miner for this sequence's routing (``commitment``: ``store.Commitment``). A second
+        request of the same sequence changes nothing."""
+        rows = routing_rows(commitment.prompt_len, commitment.completion_len)
+        with self.lock:
+            self.db.execute(
+                "INSERT OR IGNORE INTO reveals(base, job_id, idx, miner, routing_sha256, rows, requested, state) "
+                "VALUES(?,?,?,?,?,?,?, 'pending')",
+                (self.base, job_id, int(index), commitment.miner, commitment.routing_sha256, rows, self._now()))
+
+    def open_for(self, miner: str) -> list[tuple[str, int]]:
+        """The miner's pending requests still within their deadline, oldest first."""
+        with self.lock:
+            return [(job_id, int(idx)) for job_id, idx in self.db.execute(
+                "SELECT job_id, idx FROM reveals WHERE base=? AND miner=? AND state='pending' AND requested>=? "
+                "ORDER BY requested, job_id, idx", (self.base, miner, self._now() - self.deadline_s))]
+
+    def state(self, job_id: str, index: int) -> str | None:
+        """``"pending" | "revealed" | "missed" | "failed"``, or None when never requested."""
+        row = self._row(job_id, index, "state")
+        return None if row is None else row[0]
+
+    def routing(self, job_id: str, index: int) -> bytes | None:
+        """The revealed canonical bytes, or None."""
+        row = self._row(job_id, index, "routing")
+        return None if row is None or row[0] is None else bytes(row[0])
+
+    def reveal(self, miner: str, job_id: str, index: int, text: str) -> str:
+        """The outcome of a reveal (transport text). KeyError: never requested; PermissionError: not the
+        committing miner. A closed request answers its outcome again and changes nothing."""
+        row = self._row(job_id, index, "miner, routing_sha256, rows, requested, state")
+        if row is None:
+            raise KeyError(sequence_key(job_id, index))
+        committer, digest, rows, requested, state = row
+        if committer != miner:
+            raise PermissionError("not the committing miner")
+        if state != "pending":
+            return _OUTCOME[state]
+        if self._now() > requested + self.deadline_s:
+            return self._close(job_id, index, committer, "missed")
+        shape = self.shape
+        try:
+            canonical = decode_routing(text, shape, int(rows), max_bytes=int(rows) * shape.layers * shape.top_k)
+        except RoutingInvalid:
+            canonical = None
+        if canonical is None or routing_sha256(canonical) != digest:
+            return self._close(job_id, index, committer, "failed")
+        return self._close(job_id, index, committer, "revealed", canonical)
+
+    def extend(self, gap_s: float) -> None:
+        """The market was down ``gap_s``: every pending request's deadline moves by it."""
+        if gap_s <= 0:
+            return
+        with self.lock:
+            self.db.execute("UPDATE reveals SET requested = requested + ? WHERE base=? AND state='pending'",
+                            (float(gap_s), self.base))
+
+    def sweep(self) -> None:
+        """Requests past their deadline become ``missed``; rows closed ``retention_s`` ago are dropped."""
+        now = self._now()
+        with self.lock:
+            late = self.db.execute("SELECT job_id, idx, miner FROM reveals WHERE base=? AND state='pending' "
+                                   "AND requested<?", (self.base, now - self.deadline_s)).fetchall()
+            self.db.execute("DELETE FROM reveals WHERE base=? AND state!='pending' AND closed<?",
+                            (self.base, now - self.retention_s))
+        for job_id, idx, miner in late:
+            self._close(job_id, int(idx), miner, "missed")
+
+    def _row(self, job_id: str, index: int, columns: str):
+        with self.lock:
+            return self.db.execute(f"SELECT {columns} FROM reveals WHERE base=? AND job_id=? AND idx=?",
+                                   (self.base, job_id, int(index))).fetchone()
+
+    def _close(self, job_id: str, index: int, miner: str, state: str, routing: bytes | None = None) -> str:
+        """Close a pending row; the outcome is reported only by the call that closed it."""
+        with self.lock:
+            changed = self.db.execute(
+                "UPDATE reveals SET state=?, closed=?, routing=? WHERE base=? AND job_id=? AND idx=? "
+                "AND state='pending'", (state, self._now(), routing, self.base, job_id, int(index))).rowcount
+            if not changed:
+                current = self.db.execute("SELECT state FROM reveals WHERE base=? AND job_id=? AND idx=?",
+                                          (self.base, job_id, int(index))).fetchone()
+        if not changed:
+            return _OUTCOME[current[0]]
+        outcome = _OUTCOME[state]
+        self._on_outcome(miner, outcome, sequence_key(job_id, index))
+        return outcome

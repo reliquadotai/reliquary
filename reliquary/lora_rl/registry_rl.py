@@ -215,7 +215,10 @@ def build_classes():
     chz, tinker, renderers, Env, EnvGroupBuilder, RLDataset, RLDatasetBuilder, StepResult = _cookbook_types()
     from tinker_cookbook.rl.rollout_limits import RolloutLimits
 
+    from reliquary.lora_rl import renderer_qwen4
     from reliquary.lora_rl.metrics import metric_env
+
+    renderer_qwen4.register()                   # before get_renderer / get_tokenizer name Qwen4
 
     class RegistryEnv(Env):
         """One problem of one registry environment: the prompt rendered as a user turn, the env's grade as the
@@ -319,8 +322,8 @@ def main() -> None:
     class CLIConfig:
         base_url: str
         envs: str
-        model_name: str = "Qwen/Qwen3-8B"
-        renderer_name: str = "qwen3_disable_thinking"
+        model_name: str = "Qwen/Qwen3.5-9B"
+        renderer_name: str = "qwen3_5_disable_thinking"
         lora_rank: int = 32
         group_size: int = 8
         groups_per_batch: int = 32

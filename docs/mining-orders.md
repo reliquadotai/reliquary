@@ -33,6 +33,19 @@ GraphWalks, MRCR, ...) need none of them: their prompts come from the order.
 The miner runs the same check when it starts (and the sync, unless `--no-sync-envs`) and logs it. The env packages
 are built for Python 3.12: under another Python they are skipped, and their orders refused.
 
+### Software stacks
+
+Each model family runs on one software stack, named in the model registry (`GET /admin/v1/models`, field `stack`).
+A miner serves the families of the stack it installed:
+
+| stack | families | engine | install |
+|---|---|---|---|
+| `v1` | Qwen3.5 9B, Qwen3.8 27B | vLLM 0.30.0 | the line above, or the image `reliquary-evaluation:miner-sha-<sha>` |
+| `qwen4` | Qwen4 35B A3B (once open) | the vLLM build `0.1.dev26393+gf247de72b` (Python 3.14) | the image `reliquary-evaluation:miner-qwen4-sha-<sha>` (`Dockerfile.miner-qwen4`); trainer and LoRA gateway: `reliquary-evaluation:trainer-miles-qwen4-sha-<sha8>` (`Dockerfile.trainer-miles-qwen4`) |
+
+The forced draw refuses any other vLLM before it loads weights. One machine can run both stacks, each in its own
+image.
+
 ## Run it
 
 ```sh

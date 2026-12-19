@@ -1,0 +1,156 @@
+from reliquary.moe.windows import GroupWindows, MissWindows
+
+BASE = "qwen4-35b-a3b"
+
+
+def _groups(tmp_path):
+    return GroupWindows(tmp_path / "groups.sqlite3", size=16, threshold=0.0030)
+
+
+def test_a_window_decides_only_when_full(tmp_path):
+    groups = _groups(tmp_path)
+    assert not any(groups.add("5M", BASE, 50, 1000, f"j/{i}") for i in range(15))   # 5 %, but not full
+    assert groups.count("5M", BASE) == 15
+
+
+def test_a_window_over_the_threshold_fails_then_clears(tmp_path):
+    groups = _groups(tmp_path)
+    verdicts = [groups.add("5M", BASE, 5, 1000, f"j/{i}") for i in range(16)]          # 0.5 %
+    assert verdicts == [False] * 15 + [True]
+    assert groups.count("5M", BASE) == 0
+
+
+def test_an_honest_window_passes(tmp_path):
+    groups = _groups(tmp_path)
+    assert not any(groups.add("5M", BASE, 1, 1000, f"j/{i}") for i in range(16))       # 0.1 %
+    assert groups.count("5M", BASE) == 16, "a passing window is kept"
+
+
+def test_a_passing_window_keeps_sliding(tmp_path):
+    groups = _groups(tmp_path)
+    assert not any(groups.add("5M", BASE, 1, 1000, f"j/{i}") for i in range(16))       # 0.1 %
+    # the last 16: 15 x 1 + 40 over 16 000 cells = 0.34 %; an empty window would not decide
+    assert groups.add("5M", BASE, 40, 1000, "j/16")
+    assert groups.count("5M", BASE) == 0
+
+
+def test_the_oldest_sequence_leaves_the_window(tmp_path):
+    groups = _groups(tmp_path)
+    assert not groups.add("5M", BASE, 45, 1000, "j/0")
+    assert not any(groups.add("5M", BASE, 0, 1000, f"j/{i}") for i in range(1, 16))     # 45/16 000 = 0.28 %
+    # with j/0 kept: 55/17 000 = 0.32 %; the last 16 alone: 10/16 000
+    assert not groups.add("5M", BASE, 10, 1000, "j/16")
+    assert groups.count("5M", BASE) == 16
+
+
+def test_a_sequence_counts_once(tmp_path):
+    groups = _groups(tmp_path)
+    assert not any(groups.add("5M", BASE, 5, 1000, "j/0") for _ in range(16))
+    assert groups.count("5M", BASE) == 1
+
+
+def test_windows_are_per_base(tmp_path):
+    groups = _groups(tmp_path)
+    for i in range(8):
+        assert not groups.add("5M", BASE, 5, 1000, f"j/{i}")
+        assert not groups.add("5M", "other-base", 5, 1000, f"j/{i}")
+        assert not groups.add("5N", BASE, 5, 1000, f"j/{i}")
+    assert groups.count("5M", BASE) == groups.count("5M", "other-base") == groups.count("5N", BASE) == 8
+
+
+def test_windows_survive_a_restart(tmp_path):
+    groups = _groups(tmp_path)
+    for i in range(15):
+        groups.add("5M", BASE, 5, 1000, f"j/{i}")
+    groups.close()
+    assert _groups(tmp_path).add("5M", BASE, 5, 1000, "j/15")
+
+
+def test_two_misses_in_sixteen_fail(tmp_path):
+    misses = MissWindows(tmp_path / "misses.sqlite3")
+    assert not misses.record("5M", BASE, True)
+    assert not any(misses.record("5M", BASE, False) for _ in range(14))
+    assert misses.record("5M", BASE, True)
+    assert misses.count("5M", BASE) == 0
+
+
+def test_one_miss_in_sixteen_passes(tmp_path):
+    misses = MissWindows(tmp_path / "misses.sqlite3")
+    assert not misses.record("5M", BASE, True)
+    assert not any(misses.record("5M", BASE, False) for _ in range(15))
+    assert not misses.record("5M", BASE, True), "the first miss left the last 16 requests"
+    assert misses.count("5M", BASE) == 16
+
+
+def test_misses_are_per_base(tmp_path):
+    misses = MissWindows(tmp_path / "misses.sqlite3", size=16, limit=2)
+    assert not misses.record("5M", BASE, True)
+    assert not misses.record("5M", "other-base", True)
+    assert not misses.record("5N", BASE, True)
+    assert misses.record("5M", BASE, True)
+
+
+def test_a_failing_window_queues_its_strike_in_the_same_file(tmp_path):
+    groups = _groups(tmp_path)
+    for i in range(16):
+        groups.add("5M", BASE, 5, 1000, f"j/{i}")
+    (strike,) = groups.strikes()
+    assert (strike.hotkey, strike.base) == ("5M", BASE) and len(strike.failure_id) == 64
+    again = GroupWindows(tmp_path / "groups.sqlite3", size=16, threshold=0.0030)       # a restart
+    assert again.strikes() == [strike]
+    again.struck(strike.failure_id)
+    assert again.strikes() == []
+
+
+def test_a_miss_window_failure_id_is_stable_per_decision(tmp_path):
+    misses = MissWindows(tmp_path / "misses.sqlite3")
+    misses.record("5M", BASE, True, ref="j/0")
+    assert misses.record("5M", BASE, True, ref="j/1")
+    (strike,) = misses.strikes()
+    other = MissWindows(tmp_path / "other.sqlite3")
+    other.record("5M", BASE, True, ref="j/0")
+    other.record("5M", BASE, True, ref="j/1")
+    assert other.strikes() == [strike], "the same decision, the same failure id"
+    misses.queue_strike("5M", BASE, strike.failure_id)                                  # queued twice: once
+    assert len(misses.strikes()) == 1
+
+
+# -- per-sequence allowance ---------------------------------------------------------------------------------------
+
+def test_an_allowance_replaces_cells_times_threshold(tmp_path):
+    groups = _groups(tmp_path)
+    # 0.5 % over (5 cells of 1000) fails at 0.30 %, but passes when each sequence is allowed 6 cells
+    assert not any(groups.add("5M", BASE, 5, 1000, f"j/{i}", allowance=6.0) for i in range(16))
+    assert groups.count("5M", BASE) == 16
+    other = [groups.add("6N", BASE, 5, 1000, f"j/{i}", allowance=4.9) for i in range(16)]
+    assert other == [False] * 15 + [True]
+
+
+def test_a_missing_allowance_is_cells_times_threshold(tmp_path):
+    groups = _groups(tmp_path)
+    # 8 x 3 over under a 6-cell allowance, then 8 x 6 over with none (3 cells each): 72 over <= 72 allowed passes
+    for i in range(8):
+        groups.add("5M", BASE, 3, 1000, f"a/{i}", allowance=6.0)
+    assert not any(groups.add("5M", BASE, 6, 1000, f"b/{i}") for i in range(8))
+    # one more cell over in the window fails it
+    assert groups.add("5M", BASE, 4, 1000, "b/8", allowance=0.0) is True       # drops a/0: 21 + 48 + 4 = 73 > 42 + 24 = 66
+
+
+def test_a_negative_allowance_is_refused(tmp_path):
+    import pytest
+    with pytest.raises(ValueError):
+        _groups(tmp_path).add("5M", BASE, 1, 1000, "j/0", allowance=-1.0)
+
+
+def test_a_database_without_the_allowance_column_still_opens(tmp_path):
+    import sqlite3
+    path = tmp_path / "groups.sqlite3"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE groups (seq INTEGER PRIMARY KEY AUTOINCREMENT, hotkey TEXT NOT NULL, base TEXT NOT NULL,"
+               " ref TEXT NOT NULL, cells_over INTEGER NOT NULL, cells INTEGER NOT NULL, UNIQUE (hotkey, base, ref))")
+    db.executemany("INSERT INTO groups(hotkey, base, ref, cells_over, cells) VALUES(?,?,?,?,?)",
+                   [("5M", BASE, f"j/{i}", 1, 1000) for i in range(15)])
+    db.commit(); db.close()
+    groups = GroupWindows(path, size=16, threshold=0.0030)
+    assert groups.count("5M", BASE) == 15
+    assert groups.add("5M", BASE, 40, 1000, "j/15"), "old rows count at cells x threshold: 55 > 48"

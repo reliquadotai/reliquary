@@ -1,0 +1,156 @@
+import pytest
+
+from reliquary.moe.reveals import RevealBook
+from reliquary.moe.routing import RoutingShape, encode_routing, routing_sha256
+from reliquary.tinker_market.store import Commitment
+
+SHAPE = RoutingShape(layers=2, top_k=2, experts=8)
+BASE = "qwen4-35b-a3b"
+
+
+def _canonical(rows: int) -> bytes:
+    return bytes([0, 1, 2, 3] * rows)          # rows x 2 layers x top-2, sorted, no duplicates
+
+
+def _commitment(canonical: bytes, *, miner="5Miner", prompt_len=2, completion_len=2) -> Commitment:
+    return Commitment(miner, routing_sha256(canonical), prompt_len, completion_len, 0.0)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _book(tmp_path, clock=None, outcomes=None):
+    outcomes = [] if outcomes is None else outcomes
+    book = RevealBook(tmp_path / "routing.sqlite3", base=BASE, shape=SHAPE, deadline_s=600.0,
+                      now=clock or Clock(), on_outcome=lambda *a: outcomes.append(a))
+    return book, outcomes
+
+
+def test_a_matching_reveal_is_stored_for_the_auditor(tmp_path):
+    book, outcomes = _book(tmp_path)
+    canon = _canonical(3)                      # 2 prompt + 2 completion - 1 rows
+    book.request("j1", 0, _commitment(canon))
+    assert book.open_for("5Miner") == [("j1", 0)]
+    assert book.state("j1", 0) == "pending" and book.routing("j1", 0) is None
+    assert book.reveal("5Miner", "j1", 0, encode_routing(canon)) == "revealed"
+    assert book.routing("j1", 0) == canon and book.state("j1", 0) == "revealed"
+    assert book.open_for("5Miner") == []
+    assert outcomes == [("5Miner", "revealed", "j1/0")]
+
+
+def test_a_hash_mismatch_is_invalid(tmp_path):
+    book, outcomes = _book(tmp_path)
+    book.request("j1", 0, _commitment(_canonical(3)))
+    other = bytes([0, 1, 2, 4] * 3)
+    assert book.reveal("5Miner", "j1", 0, encode_routing(other)) == "invalid"
+    assert outcomes == [("5Miner", "invalid", "j1/0")]
+    assert book.state("j1", 0) == "failed" and book.routing("j1", 0) is None
+
+
+def test_a_wrong_row_count_is_invalid(tmp_path):
+    book, outcomes = _book(tmp_path)
+    short = _canonical(2)
+    book.request("j1", 0, _commitment(short))  # the hash matches, the row count does not
+    assert book.reveal("5Miner", "j1", 0, encode_routing(short)) == "invalid"
+    assert outcomes == [("5Miner", "invalid", "j1/0")]
+
+
+def test_a_late_reveal_is_missed(tmp_path):
+    clock = Clock()
+    book, outcomes = _book(tmp_path, clock)
+    canon = _canonical(3)
+    book.request("j1", 0, _commitment(canon))
+    clock.t += 599
+    book.sweep()
+    assert book.state("j1", 0) == "pending"
+    clock.t += 2
+    book.sweep()
+    assert book.state("j1", 0) == "missed" and outcomes == [("5Miner", "missed", "j1/0")]
+    assert book.open_for("5Miner") == []
+    assert book.reveal("5Miner", "j1", 0, encode_routing(canon)) == "missed"
+    assert book.state("j1", 0) == "missed" and book.routing("j1", 0) is None
+    assert outcomes == [("5Miner", "missed", "j1/0")]
+
+
+def test_a_reveal_past_the_deadline_before_the_sweep_is_missed(tmp_path):
+    clock = Clock()
+    book, outcomes = _book(tmp_path, clock)
+    canon = _canonical(3)
+    book.request("j1", 0, _commitment(canon))
+    clock.t += 601
+    assert book.open_for("5Miner") == []
+    assert book.reveal("5Miner", "j1", 0, encode_routing(canon)) == "missed"
+    book.sweep()
+    assert outcomes == [("5Miner", "missed", "j1/0")]
+
+
+def test_only_the_committing_miner_may_reveal(tmp_path):
+    book, outcomes = _book(tmp_path)
+    canon = _canonical(3)
+    book.request("j1", 0, _commitment(canon))
+    with pytest.raises(PermissionError):
+        book.reveal("5Other", "j1", 0, encode_routing(canon))
+    assert book.open_for("5Other") == [] and book.state("j1", 0) == "pending" and outcomes == []
+    with pytest.raises(KeyError):
+        book.reveal("5Miner", "j9", 0, encode_routing(canon))
+
+
+def test_a_request_is_idempotent(tmp_path):
+    clock = Clock()
+    book, outcomes = _book(tmp_path, clock)
+    canon = _canonical(3)
+    book.request("j1", 0, _commitment(canon))
+    clock.t += 400
+    book.request("j1", 0, _commitment(canon))  # does not restart the deadline
+    assert book.open_for("5Miner") == [("j1", 0)]
+    clock.t += 201
+    book.sweep()
+    assert book.state("j1", 0) == "missed"
+    book.request("j1", 0, _commitment(canon))  # nor reopen a closed request
+    assert book.state("j1", 0) == "missed" and outcomes == [("5Miner", "missed", "j1/0")]
+
+
+def test_the_book_survives_a_restart(tmp_path):
+    clock = Clock()
+    book, _ = _book(tmp_path, clock)
+    canon = _canonical(3)
+    book.request("j1", 0, _commitment(canon))
+    book.request("j1", 1, _commitment(canon))
+    assert book.reveal("5Miner", "j1", 0, encode_routing(canon)) == "revealed"
+    book.close()
+    again, outcomes = _book(tmp_path, clock)
+    assert again.routing("j1", 0) == canon
+    assert again.open_for("5Miner") == [("j1", 1)]
+    assert again.reveal("5Miner", "j1", 1, encode_routing(canon)) == "revealed"
+    assert outcomes == [("5Miner", "revealed", "j1/1")]
+
+
+def test_rows_of_another_base_are_not_seen(tmp_path):
+    book, _ = _book(tmp_path)
+    canon = _canonical(3)
+    book.request("j1", 0, _commitment(canon))
+    book.close()
+    other = RevealBook(tmp_path / "routing.sqlite3", base="other-base", shape=SHAPE, deadline_s=600.0,
+                       now=Clock(), on_outcome=lambda *a: None)
+    assert other.open_for("5Miner") == [] and other.state("j1", 0) is None
+
+
+def test_extend_shifts_the_pending_requests_only(tmp_path):
+    clock = Clock()
+    book, outcomes = _book(tmp_path, clock)
+    canon = _canonical(3)
+    book.request("j1", 0, _commitment(canon))
+    book.request("j2", 0, _commitment(canon))
+    assert book.reveal("5Miner", "j2", 0, encode_routing(canon)) == "revealed"
+    clock.t += 1000                            # the market was down 1000 s
+    book.extend(1000.0)
+    book.sweep()
+    assert book.state("j1", 0) == "pending" and book.open_for("5Miner") == [("j1", 0)]
+    assert book.reveal("5Miner", "j1", 0, encode_routing(canon)) == "revealed"
+    assert book.state("j2", 0) == "revealed"
+    book.extend(0.0)                           # no gap: nothing to do

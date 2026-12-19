@@ -1,0 +1,123 @@
+name: Build qwen4 corpus miner image candidate
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "Dockerfile.miner-qwen4"
+      - ".dockerignore"
+      - ".github/workflows/miner-image-qwen4.yml"
+      - "pyproject.toml"
+      - "reliquary/miner/**"
+      - "reliquary/corpus/**"
+      - "reliquary/orders/**"
+      - "reliquary/cli/main.py"
+      - "reliquary/protocol/**"
+      - "reliquary/environment/**"
+      - "tests/fixtures/reliquarylogic_v1.jsonl"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: miner-image-qwen4-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/reliquary-evaluation
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Free disk space for the CUDA base
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: false
+          swap-storage: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Build the qwen4 corpus miner candidate
+        run: |
+          docker build --platform linux/amd64 -f Dockerfile.miner-qwen4 \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:miner-qwen4-sha-$SOURCE_SHA" .
+      - name: Check dependencies and imports without GPU or network access
+        run: |
+          docker run --rm -i --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 512 --memory 8g --cpus 2 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+            --tmpfs /home/miner/.cache:rw,nosuid,nodev,uid=10001,gid=10001,size=2g \
+            "$IMAGE:miner-qwen4-sha-$SOURCE_SHA" python3 - <<'PY'
+          import os
+          from importlib.metadata import version
+          import torch
+          from vllm.model_executor.models import ModelRegistry
+          from reliquary.miner.vllm_generation import SUPPORTED_VLLM_V2_BUILDS
+          import reliquary.miner.vllm_forced_draw_v2
+
+          assert os.geteuid() == 10001
+          assert version("vllm") in SUPPORTED_VLLM_V2_BUILDS
+          assert not torch.cuda.is_available()
+          assert "Qwen4MoeForConditionalGeneration" in ModelRegistry.get_supported_archs()
+          assert version("mcp").split(".")[0] == "2"
+          print("Offline qwen4 producer imports passed; GPU execution is unqualified.")
+          PY
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 512 --memory 4g --cpus 2 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+            --tmpfs /home/miner/.cache:rw,nosuid,nodev,uid=10001,gid=10001,size=1g \
+            "$IMAGE:miner-qwen4-sha-$SOURCE_SHA" reliquary corpus mine --help
+      - name: Run the forced-draw tests inside the image (CPU)
+        run: |
+          docker run --rm --user 0 -w /opt/miner-source \
+            -v "$PWD/tests:/opt/miner-source/tests:ro" -v "$PWD/scripts:/opt/miner-source/scripts:ro" \
+            "$IMAGE:miner-qwen4-sha-$SOURCE_SHA" sh -c \
+            "python3 -m pip install -q pytest && python3 -m pytest -q -p no:cacheprovider \
+              tests/unit/test_vllm_forced_draw_v2.py tests/unit/test_forced_draw_trace_check.py"
+      - name: Record the resolved dependencies
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges "$IMAGE:miner-qwen4-sha-$SOURCE_SHA" \
+            python3 -m pip freeze --all > miner-qwen4-pip-freeze.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: miner-qwen4-dependencies-${{ env.SOURCE_SHA }}
+          path: miner-qwen4-pip-freeze.txt
+          if-no-files-found: error
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the checked candidate
+        id: publish
+        run: |
+          docker push "$IMAGE:miner-qwen4-sha-$SOURCE_SHA"
+          reference="$(docker image inspect "$IMAGE:miner-qwen4-sha-$SOURCE_SHA" --format '{{index .RepoDigests 0}}')"
+          test "${reference%@*}" = "$IMAGE"
+          digest="${reference#*@}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          {
+            printf 'Candidate: `%s`\n\n' "$reference"
+            printf 'Source revision: `%s`\n\n' "$SOURCE_SHA"
+            printf 'Dependency checks, offline CPU imports and CLI help passed. '
+            printf 'Exact-model GPU execution and provider qualification are still required before activation.\n'
+          } >> "$GITHUB_STEP_SUMMARY"

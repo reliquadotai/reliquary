@@ -9,7 +9,9 @@ import torch
 
 from reliquary.miner.corpus_generate_server import Finished, GenerateEngine, VllmTurnCore
 from reliquary.miner.forced_draw import DrawBinding, ForcedDraws, forced_sampling_params
-from reliquary.miner.vllm_generation import FORCED_SEED_KEY, ForcedSeedVLLMProcessor, RunnerForcedSeedVLLMProcessor
+from reliquary.miner.vllm_generation import (
+    FORCED_SEED_KEY, SUPPORTED_VLLM_V2_BUILDS, ForcedSeedVLLMProcessor, RunnerForcedSeedVLLMProcessor,
+)
 from reliquary.protocol.seed_pool import SeedPool
 from reliquary.validator.verifier import policy_token_positions
 from tests.unit.episode_v2_fixtures import episode_contract, episode_pool
@@ -331,7 +333,7 @@ class _FakeRunner:
         return logits
 
 
-def _core(forced, monkeypatch, version="0.30.0"):
+def _core(forced, monkeypatch, version="0.30.0", proof=SimpleNamespace(chunk_tokens=8, topk=4)):
     """A VllmTurnCore built through ``__init__`` against a fake vLLM."""
     from contextlib import nullcontext
 
@@ -350,9 +352,12 @@ def _core(forced, monkeypatch, version="0.30.0"):
     monkeypatch.setattr(corpus_miner, "_has_vision_encoder", lambda _dir: False)
     monkeypatch.setattr(hidden, "capture_hidden_states", lambda: nullcontext(object()))
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    if version in SUPPORTED_VLLM_V2_BUILDS:
+        monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
     sampling = SimpleNamespace(temperature=0.7, top_p=0.9, top_k=0)
-    return VllmTurnCore("ckpt", sampling=sampling, proof=SimpleNamespace(chunk_tokens=8, topk=4),
+    return VllmTurnCore("ckpt", sampling=sampling, proof=proof,
                         stop_token_ids=[2], max_total_tokens=64, forced=forced)
 
 
@@ -373,6 +378,25 @@ def test_the_vllm_core_sends_the_draw_only_when_built_forced(monkeypatch):
     free.add("r4", [1, 2], 8)
     (_, params), = free._engine.requests
     assert "extra_args" not in params and params["temperature"] == 0.7
+
+
+def test_a_forced_vllm_core_on_the_v2_build_draws_with_the_v2_processor(monkeypatch):
+    import os
+
+    from reliquary.miner.vllm_forced_draw_v2 import ForcedDrawV2Processor
+
+    _core(True, monkeypatch, version=SUPPORTED_VLLM_V2_BUILDS[0], proof=None)
+
+    assert _FakeLLM.kwargs["logits_processors"] == [ForcedDrawV2Processor]
+    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "1"
+
+
+def test_a_forced_core_with_a_proof_is_refused_on_the_v2_build(monkeypatch):
+    # The hidden-state capture hooks the V1 runner; on the V2 build it would ask for the runner the draw refuses.
+    _FakeLLM.kwargs = None
+    with pytest.raises(RuntimeError, match="proof capture is not available on the V2 runner"):
+        _core(True, monkeypatch, version=SUPPORTED_VLLM_V2_BUILDS[0])
+    assert _FakeLLM.kwargs is None
 
 
 def test_a_forced_vllm_core_refuses_an_unpinned_vllm(monkeypatch):

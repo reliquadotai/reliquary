@@ -61,3 +61,13 @@ def test_publish_returns_the_pins(tmp_path):
     assert pins == {"repo": "ReliquaryForge/reliquary-audit-env", "commit": "c0ffee" * 6 + "abcd", "tag": "38864073",
                     "sha256": hashlib.sha256(tarball.read_bytes()).hexdigest(),
                     "boot_sha256": hashlib.sha256(boot.read_bytes()).hexdigest()}
+
+
+def test_a_qwen4_env_is_tagged_with_its_stack(tmp_path):
+    tarball, boot = _files(tmp_path)
+    api = FakeApi()
+    pins = publish_module.publish(tarball, boot, repo="r/e", revision_tag="abcd1234", stack="qwen4", api=api)
+    assert pins["tag"] == "abcd1234-qwen4"
+    assert ("create_tag", "r/e", "abcd1234-qwen4", "c0ffee" * 6 + "abcd") in api.calls
+    assert publish_module.publish(tarball, boot, repo="r/e", revision_tag="abcd1234", stack="v1",
+                                  api=FakeApi())["tag"] == "abcd1234"

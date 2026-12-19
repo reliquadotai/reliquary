@@ -1,0 +1,97 @@
+name: Build qwen4 trainer and gateway image candidate
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "Dockerfile.trainer-miles-qwen4"
+      - ".github/workflows/trainer-image-qwen4.yml"
+      - "reliquary/trainer/**"
+      - "reliquary/tinker_market/gateway_pod.py"
+      - "reliquary/models/**"
+      - "reliquary/moe/**"
+      - "pyproject.toml"
+      - ".dockerignore"
+      - "reliquary/protocol/rl_draw.py"
+      - "reliquary/protocol/profiles.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trainer-image-qwen4-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/reliquary-evaluation
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Free disk space for the CUDA base
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: false
+          swap-storage: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Compute the image tag
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          tag="trainer-miles-qwen4-sha-${SOURCE_SHA::8}"
+          [[ "$tag" =~ ^trainer-miles-qwen4-sha-[0-9a-f]{8}$ ]]
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: Build the qwen4 trainer candidate (the Dockerfile's RUN checks gate the build)
+        run: |
+          docker build --platform linux/amd64 -f Dockerfile.trainer-miles-qwen4 \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:${{ env.TAG }}" .
+      - name: Run the Miles tinker and replay tests inside the image (CPU)
+        run: |
+          docker run --rm --entrypoint /bin/sh -w /root/miles "$IMAGE:${{ env.TAG }}" -c \
+            "miles-python -m pip install -q pytest && CUDA_VISIBLE_DEVICES= miles-python -m pytest -q -p no:cacheprovider \
+              tests/fast/tinker tests/fast/utils/test_replay_base.py"
+      - name: Record the resolved dependencies
+        run: |
+          {
+            docker run --rm --entrypoint miles-python "$IMAGE:${{ env.TAG }}" -m pip freeze --all
+            echo "# trainer venv"
+            docker run --rm --entrypoint /opt/trainer-venv/bin/python "$IMAGE:${{ env.TAG }}" -m pip freeze --all
+          } > trainer-qwen4-pip-freeze.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trainer-qwen4-dependencies-${{ env.SOURCE_SHA }}
+          path: trainer-qwen4-pip-freeze.txt
+          if-no-files-found: error
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the checked candidate
+        run: |
+          docker push "$IMAGE:${{ env.TAG }}"
+          reference="$(docker image inspect "$IMAGE:${{ env.TAG }}" --format '{{index .RepoDigests 0}}')"
+          test "${reference%@*}" = "$IMAGE"
+          {
+            printf 'Candidate: `%s`\n\n' "$reference"
+            printf 'Source revision: `%s`\n\n' "$SOURCE_SHA"
+            printf 'Build-time Qwen4 checks and CPU tests passed. GPU execution is unqualified.\n'
+          } >> "$GITHUB_STEP_SUMMARY"

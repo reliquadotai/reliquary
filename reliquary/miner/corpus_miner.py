@@ -1133,6 +1133,13 @@ class VllmGenerator:
         import os
 
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        self._drawn = getattr(sampling, "draw", None) is not None
+        if self._drawn:
+            # A forced-draw eval job (``corpus.eval_draw``): the installed vLLM picks the processor that one-hots
+            # the draw's pick, and the runner it needs, before anything loads.
+            from reliquary.miner.vllm_generation import forced_draw_engine
+
+            _, drawn_processor = forced_draw_engine()
         os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "0")
         from vllm import LLM, SamplingParams
 
@@ -1157,17 +1164,11 @@ class VllmGenerator:
         if _has_vision_encoder(checkpoint_dir):
             # The job's prompts are text: skip the vision encoder's profiling.
             extra["limit_mm_per_prompt"] = {"image": 0, "video": 0}
-        self._drawn = getattr(sampling, "draw", None) is not None
         if self._drawn:
-            # A forced-draw eval job (``corpus.eval_draw``): the runner-keyed processor one-hots the draw's pick,
-            # over an fp32 LM head as the validator's check computes it.
-            from reliquary.miner.vllm_generation import (
-                FP32_HEAD_OVERRIDES, RunnerForcedSeedVLLMProcessor, require_runner_forced_draw,
-            )
+            # Over an fp32 LM head, as the validator's check computes it.
+            from reliquary.miner.vllm_generation import FP32_HEAD_OVERRIDES
 
-            require_runner_forced_draw()
-            extra.update(logits_processors=[RunnerForcedSeedVLLMProcessor],
-                         hf_overrides=dict(FP32_HEAD_OVERRIDES))
+            extra.update(logits_processors=[drawn_processor], hf_overrides=dict(FP32_HEAD_OVERRIDES))
         # The job's compute dtype (``JobSpec.dtype``): its audit scores in the same one.
         self.dtype = dtype
         self._llm = LLM(model=checkpoint_dir, dtype=dtype, enable_prefix_caching=False,

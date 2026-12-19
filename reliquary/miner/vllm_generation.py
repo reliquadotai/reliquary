@@ -53,6 +53,9 @@ FORCED_SEED_KEY = "forced_seed"
 # The runner internals the forced draw reads were checked on these vLLM series
 # only (see ``require_runner_forced_draw``); a new series must be re-measured.
 SUPPORTED_VLLM_SERIES = ("0.30",)
+# The V2-runner builds the forced draw was traced on (``vllm_forced_draw_v2``), by exact version: dev builds
+# share a series but not their runner.
+SUPPORTED_VLLM_V2_BUILDS = ("0.1.dev26393+gf247de72b",)
 
 
 class ForcedSeedVLLMProcessor(LogitsProcessor):  # type: ignore[misc,valid-type]
@@ -342,7 +345,8 @@ def require_runner_forced_draw() -> None:
     version = str(getattr(vllm, "__version__", ""))
     if ".".join(version.split(".")[:2]) not in SUPPORTED_VLLM_SERIES:
         raise RuntimeError(
-            f"forced draw: vLLM {version or '?'} is not one of {SUPPORTED_VLLM_SERIES}; "
+            f"forced draw: vLLM {version or '?'} is not one of {SUPPORTED_VLLM_SERIES} "
+            f"or the V2 builds {SUPPORTED_VLLM_V2_BUILDS}; "
             "its runner internals must be re-checked (tracecheck) before mining on it"
         )
     sample = getattr(_runner_class(), "_sample", None)
@@ -393,6 +397,27 @@ class RunnerForcedSeedVLLMProcessor(ForcedSeedVLLMProcessor):
                               kinds=[_draw_kind(states[req_id][1]) for _, req_id, _, _ in rows])
 
 
+def forced_draw_engine() -> tuple[str, type]:
+    """The forced-draw processor for the installed vLLM, checked before any weights load: the V2 processor on a
+    pinned V2 build, the runner-keyed V1 one on a pinned series. Sets the runner it needs and refuses an
+    environment that asks for the other one."""
+    import vllm  # local import: optional dependency
+
+    if str(getattr(vllm, "__version__", "")) in SUPPORTED_VLLM_V2_BUILDS:
+        from reliquary.miner.vllm_forced_draw_v2 import ForcedDrawV2Processor
+
+        engine, processor, runner = "v2", ForcedDrawV2Processor, "1"
+    else:
+        require_runner_forced_draw()
+        engine, processor, runner = "v1", RunnerForcedSeedVLLMProcessor, "0"
+    preset = os.environ.get("VLLM_USE_V2_MODEL_RUNNER")
+    accepted = ("1", "true") if runner == "1" else ("0", "false")
+    if preset is not None and preset.strip().lower() not in accepted:
+        raise RuntimeError(f"forced draw on this vLLM needs VLLM_USE_V2_MODEL_RUNNER={runner}, not {preset!r}")
+    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = runner
+    return engine, processor
+
+
 class VLLMRolloutGenerator:
     """A group of rollouts for one prompt, generated concurrently on vLLM.
 
@@ -407,6 +432,7 @@ class VLLMRolloutGenerator:
         engine: Any | None = None, sampling_params_class: Any | None = None,
         lm_head_fp32: bool | None = None, quantization: str | None = None,
         max_loras: int = 0, max_lora_rank: int = 32, dtype: str = "bfloat16",
+        routing: bool = False,
     ) -> None:
         self.model_path = model_path
         self.revision = revision
@@ -428,23 +454,25 @@ class VLLMRolloutGenerator:
             # Raw logprobs: the model's own, before the forced draw's processor rewrites the row.
             self._settings.update(enable_lora=True, max_loras=int(max_loras), max_lora_rank=int(max_lora_rank),
                                   logprobs_mode="raw_logprobs")
+        self.routing = bool(routing)
+        if self.routing:
+            # A replay base: each sequence's routed experts come back with it; the prefix cache must not drop rows.
+            self._settings.update(enable_return_routed_experts=True, enable_prefix_caching=True)
         if default_lm_head_fp32() if lm_head_fp32 is None else lm_head_fp32:
             self._settings["hf_overrides"] = dict(FP32_HEAD_OVERRIDES)
         self._sampling_params_class = sampling_params_class
         self._pending: dict[str, tuple[str, int, set[int]]] = {}    # request id -> (group key, rollout, stop ids)
         self._groups: dict[str, list[list[int] | None]] = {}        # group key -> its completions so far
         self._group_logprobs: dict[str, list[list[float] | None]] = {}  # group key -> its raw logprobs (if asked)
+        self._group_routing: dict[str, list[Any]] = {}   # group key -> its routed experts (replay base)
         self._llm = engine if engine is not None else self._build(model_path, revision)
 
     def _build(self, model_path: str, revision: str | None) -> Any:
-        # The forced draw hooks the V1 runner; the V2 runner would bypass it.
-        os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "0")
         # mine-async's forked engine core died with "Cannot re-initialize CUDA in forked subprocess" (A100,
         # 2026-10-16, 4 of 4 starts); spawned, it runs.
         os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-        if os.environ["VLLM_USE_V2_MODEL_RUNNER"].strip().lower() not in ("0", "false"):
-            raise RuntimeError("forced draw is hooked on the V1 runner: set VLLM_USE_V2_MODEL_RUNNER=0")
-        require_runner_forced_draw()
+        # The installed vLLM picks the processor and the runner it needs (V1 on 0.30, V2 on the qwen4 build).
+        _, processor = forced_draw_engine()
         from vllm import LLM  # local import: optional dependency
 
         from reliquary.miner.engine_reaper import child_pids, reap_engine_children_on_exit
@@ -452,7 +480,7 @@ class VLLMRolloutGenerator:
         before = set(child_pids())
         engine = LLM(
             model=model_path, revision=revision, dtype=self.dtype,
-            logits_processors=[RunnerForcedSeedVLLMProcessor], **self._settings,
+            logits_processors=[processor], **self._settings,
         )
         # The spawned engine core holds the GPU: it must not outlive a miner killed with SIGKILL.
         reap_engine_children_on_exit(before)
@@ -586,6 +614,8 @@ class VLLMRolloutGenerator:
         groups[key] = [None] * len(extra_args)
         if logprobs:
             self._group_logprobs[key] = [None] * len(extra_args)
+        if self.routing:
+            self._group_routing[key] = [None] * len(extra_args)
         lora = {} if lora_request is None else {"lora_request": lora_request}
         added: list[str] = []
         try:
@@ -607,6 +637,7 @@ class VLLMRolloutGenerator:
                 pending.pop(request_id, None)
             groups.pop(key, None)
             self._group_logprobs.pop(key, None)
+            self._group_routing.pop(key, None)
             raise
 
     def step_groups(self, budget_s: float) -> list[tuple[str, list[list[int]]]]:
@@ -629,6 +660,8 @@ class VLLMRolloutGenerator:
                     rows = output.outputs[0].logprobs or []
                     self._group_logprobs[key][index] = [float(rows[i][tok].logprob)
                                                         for i, tok in enumerate(completion)]
+                if key in self._group_routing:
+                    self._group_routing[key][index] = getattr(output.outputs[0], "routed_experts", None)
                 if all(c is not None for c in groups[key]):
                     done.append((key, groups.pop(key)))
             if done or time.monotonic() >= deadline:
@@ -638,6 +671,11 @@ class VLLMRolloutGenerator:
     def take_logprobs(self, key: str) -> list[list[float]]:
         """A completed group's per-rollout raw logprobs (added with ``logprobs=True``), handed over once."""
         return self._group_logprobs.pop(key)
+
+    def take_routing(self, key: str) -> list[Any]:
+        """A completed group's per-rollout routed experts (rows x layers x top-k; None: the engine returned none),
+        handed over once. Only a generator built with ``routing=True`` keeps them."""
+        return self._group_routing.pop(key)
 
     def has_running_groups(self) -> bool:
         return bool(self._pending)
@@ -649,3 +687,4 @@ class VLLMRolloutGenerator:
         self._pending.clear()
         self._groups.clear()
         self._group_logprobs.clear()
+        self._group_routing.clear()

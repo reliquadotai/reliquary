@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from reliquary.constants import MOE_ARCHITECTURES, SUPPORTED_ARCHITECTURES, architecture_of
 
 from reliquary.models.spec import (  # noqa: F401
-    SCHEMA, TASKS, Base, Family, LoraSpec, RlFit, Shape, State, Task,
+    SCHEMA, STACKS, TASKS, Base, Family, LoraSpec, MoeAudit, RlFit, Shape, State, Task,
 )
 
 
@@ -37,6 +37,25 @@ def validate(families: Sequence[Family]) -> None:
             if task not in f.tasks:
                 raise ValueError(f"{f.id}: no state for task {task}")
         st = f.tasks
+        if f.stack not in STACKS:
+            raise ValueError(f"{f.id}: unknown stack {f.stack!r}")
+        moe = f.architecture in MOE_ARCHITECTURES
+        audit = f.moe_audit
+        if audit is not None:
+            if not moe:
+                raise ValueError(f"{f.id}: moe_audit on a non-MoE architecture")
+            if audit.replay and f.stack == "v1":
+                raise ValueError(f"{f.id}: routing replay needs a stack whose miners return their routing")
+            if not 0 < audit.draw_floor <= 1 or not 0 <= audit.group_threshold < 1 or audit.group_size < 1:
+                raise ValueError(f"{f.id}: moe_audit out of bounds")
+            bands, thresholds = audit.group_bands, audit.group_thresholds
+            if (len(thresholds) != (len(bands) + 1 if bands else 0) or any(b < 1 for b in bands)
+                    or any(a >= b for a, b in zip(bands, bands[1:])) or any(not 0 <= t < 1 for t in thresholds)):
+                raise ValueError(f"{f.id}: moe_audit group bands out of bounds")
+            if not 1 <= audit.top_k <= f.shape.experts:
+                raise ValueError(f"{f.id}: moe_audit top_k out of bounds")
+        elif moe and f.stack != "v1" and any(s != "closed" for s in st.values()):
+            raise ValueError(f"{f.id}: a MoE family on stack {f.stack} with a task not closed needs moe_audit")
         if f.shape.experts and f.architecture not in MOE_ARCHITECTURES and any(
             s != "closed" for s in st.values()
         ):
@@ -124,6 +143,21 @@ def to_document() -> dict:
                     }
                     for r in f.rl_fit
                 ],
+                "stack": f.stack,
+                "moe_audit": None
+                if f.moe_audit is None
+                else {
+                    "replay": f.moe_audit.replay,
+                    "draw_floor": f.moe_audit.draw_floor,
+                    "inv_epsilon": f.moe_audit.inv_epsilon,
+                    "group_size": f.moe_audit.group_size,
+                    "group_threshold": f.moe_audit.group_threshold,
+                    "group_bands": list(f.moe_audit.group_bands),
+                    "group_thresholds": list(f.moe_audit.group_thresholds),
+                    "top_k": f.moe_audit.top_k,
+                    "reveal_deadline_s": f.moe_audit.reveal_deadline_s,
+                    "commitment_ttl_s": f.moe_audit.commitment_ttl_s,
+                },
                 "lora": None
                 if f.lora is None
                 else {

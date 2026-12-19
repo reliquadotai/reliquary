@@ -14,6 +14,10 @@ Three things run at once (``TinkerMiner.run``):
   sha256, kept in an LRU cache) is fetched in the background, once for every job naming it, while the engine
   generates the others; each finished job is submitted signed, retried on network errors until its lease ends.
 
+On a replay base (``routing_shape``) each sequence carries the sha256 of its canonical routing, and the routing
+itself when the job says ``"upload"``; the bytes stay in the spool, and the lease thread answers the market's reveal
+requests from it (every listed market, and for the spool ttl each market it delivered to).
+
 A job the engine cannot serve (adapter fetch failed) is left to expire: another miner takes it with the same nonce.
 """
 from __future__ import annotations
@@ -46,6 +50,7 @@ LEASE_BASE_S = 60.0            # the board's default lease (JobBoard.lease_s): w
 SUBMIT_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 15.0)   # then 15 s between tries, until the lease ends
 ENGINE_FAILURES_TO_EXIT = 3    # consecutive failed engine slices: the engine is dead, exit for a restart
 IDLE_LEASE_S = 0.5             # between two lease calls while the miner holds all it can
+REVEAL_POLL_S = 10.0           # between two reveal-request polls of a market
 
 
 def draw_extra_args(nonce: str, rollout_index: int, temperature: float) -> dict:
@@ -205,7 +210,8 @@ class TinkerMiner:
                  post: Callable[[str, dict], dict] | None = None, max_jobs: int = 32, wait_s: float = 15.0,
                  lora_request_class: Any = None, now: Callable[[], float] = time.time,
                  ask_alpha_per_mtoken: float | None = None, ask_capacity: int = 16, adapter_workers: int = 4,
-                 submit_workers: int = 16, step_s: float = STEP_S, max_samples: int | None = None) -> None:
+                 submit_workers: int = 16, step_s: float = STEP_S, max_samples: int | None = None,
+                 routing_shape: Any = None, spool: Any = None) -> None:
         self.markets: list[str] = [] if market_url is None else [market_url.rstrip("/")]
         self.hotkey = hotkey
         self._sign = sign
@@ -231,6 +237,14 @@ class TinkerMiner:
         if cache is not None and cache.max_adapters <= max_jobs:
             raise ValueError(f"the adapter cache ({cache.max_adapters}) must hold more than max_jobs ({max_jobs}): "
                              "an adapter a held job names must stay on disk until the engine loads it")
+        # Replay base: the routing shape and the spool of canonical routing bytes (both None on a plain base).
+        if routing_shape is not None and spool is None:
+            raise ValueError("a replay base needs a routing spool")
+        self.routing_shape = routing_shape
+        self.spool = spool
+        self._polled: dict[str, float] = {}     # market -> its last reveal-request poll
+        self._delivered: dict[str, float] = {}  # market -> its last replay delivery: polled for reveals within the
+                                                # spool ttl, listed or not
         self._engine_failures = 0
         # Jobs held: ready to start, waiting for their adapter (by sha256), in the engine. One lock for all three.
         self._lock = threading.Lock()
@@ -315,6 +329,67 @@ class TinkerMiner:
             elif reply.get("error") != "not_auctioned":
                 logger.warning("tinker ask on %s refused: %s", url, reply.get("error"))
 
+    def poll_reveals(self) -> None:
+        """Ask each market not polled within ``REVEAL_POLL_S`` which routings it wants, and reveal each one held
+        in the spool (an unknown sequence is skipped)."""
+        if self.routing_shape is None:
+            return
+        from reliquary.moe.routing import encode_routing
+
+        for url in self._reveal_markets():
+            if self._now() - self._polled.get(url, -1e18) < REVEAL_POLL_S:
+                continue
+            self._polled[url] = self._now()
+            at = int(self._now())
+            body = {"miner_hotkey": self.hotkey, "at": at}
+            body["signature"] = self._sign(signing.build_requests_binding(
+                hotkey=self.hotkey, at=at, validator_hotkey=self.validator_hotkey, path="/tinker/routing-requests"))
+            try:
+                reply = self._post(f"{url}/tinker/routing-requests", body)
+            except Exception as error:  # noqa: BLE001 - polled again next round
+                logger.warning("reveal requests from %s failed (%s)", url, error)
+                continue
+            requests = reply.get("requests") if isinstance(reply, dict) else None
+            if not isinstance(requests, list):
+                if requests is not None or not isinstance(reply, dict):
+                    logger.warning("reveal requests from %s: malformed reply", url)
+                requests = []
+            for request in requests:
+                try:
+                    job_id, index = str(request["job_id"]), int(request["index"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                canonical = self.spool.get(job_id, index)
+                if canonical is None:
+                    logger.warning("reveal of %s/%d requested: not in the spool", job_id[:12], index)
+                    continue
+                routing = encode_routing(canonical)
+                at = int(self._now())
+                reveal = {"miner_hotkey": self.hotkey, "at": at, "job_id": job_id, "index": index,
+                          "routing": routing}
+                reveal["signature"] = self._sign(signing.build_reveal_binding(
+                    hotkey=self.hotkey, at=at, job_id=job_id, index=index, routing=routing,
+                    validator_hotkey=self.validator_hotkey, path="/tinker/routing"))
+                try:
+                    answer = self._post(f"{url}/tinker/routing", reveal)
+                except Exception as error:  # noqa: BLE001 - the market asks again until its deadline
+                    logger.warning("reveal of %s/%d to %s failed (%s)", job_id[:12], index, url, error)
+                    continue
+                if not isinstance(answer, dict) or not answer.get("ok"):
+                    logger.warning("reveal of %s/%d refused: %s", job_id[:12], index,
+                                   answer.get("error") if isinstance(answer, dict) else answer)
+        self.spool.prune()
+
+    def _reveal_markets(self) -> list[str]:
+        """The listed markets, then those delivered to within the spool ttl (older ones are forgotten)."""
+        now = self._now()
+        with self._lock:
+            for url, at in list(self._delivered.items()):
+                if now - at > self.spool.ttl_s:
+                    del self._delivered[url]
+            delivered = list(self._delivered)
+        return self.markets + [url for url in delivered if url not in self.markets]
+
     def _held_jobs(self) -> list[dict]:
         with self._lock:
             return ([job for _, job, _, _ in self._ready] + [job for w in self._waiting.values() for _, job, _ in w]
@@ -331,6 +406,7 @@ class TinkerMiner:
         if not self.markets:
             return 0
         self.post_asks()
+        self.poll_reveals()
         jobs = self._held_jobs()
         room = self.max_jobs - len(jobs)
         if room <= 0 or sum(int(j["num_samples"]) for j in jobs) >= self.max_samples:
@@ -410,17 +486,54 @@ class TinkerMiner:
         self._engine_failures = 0               # the engine stepped: it is alive
         for job_id, completions in finished:
             logprobs = self.generator.take_logprobs(job_id)
+            routed = self.generator.take_routing(job_id) if self.routing_shape is not None else None
             with self._lock:
                 url, job, until = self._running.pop(job_id)
             stop_set = set(int(t) for t in job.get("stop") or []) or set(self.eos_ids)
             sequences = [{"tokens": list(tokens), "logprobs": list(lp),
                           "stop_reason": "stop" if tokens and tokens[-1] in stop_set else "length"}
                          for tokens, lp in zip(completions, logprobs, strict=True)]
-            self._submitters.submit(self._submit_until, url, job, sequences, until)
+            self._submitters.submit(self._submit_until, url, job, sequences, until, routed)
         return len(finished)
 
-    def _submit_until(self, url: str, job: dict, sequences: list[dict], until: float) -> bool:
+    def _commit_routing(self, job: dict, sequences: list[dict], routed: list) -> bool:
+        """Spool each sequence's canonical routing and add its sha256 (and the routing on an ``"upload"`` job).
+        False when one is missing or invalid: the job is not submitted."""
+        from reliquary.moe.routing import (RoutingInvalid, canonical_routing, encode_routing, routing_rows,
+                                           routing_sha256)
+
+        upload = job.get("routing") == "upload"
+        prompt_len = len(job["prompt_tokens"])
+        if len(routed) != len(sequences):
+            logger.warning("job %s: %d routings for %d sequences; not submitted", job["job_id"], len(routed),
+                           len(sequences))
+            return False
+        canonical = []
+        for i, (seq, r) in enumerate(zip(sequences, routed)):
+            if r is None:
+                logger.warning("job %s: no routing for sequence %d; not submitted", job["job_id"], i)
+                return False
+            try:
+                canonical.append(canonical_routing(r, self.routing_shape,
+                                                   routing_rows(prompt_len, len(seq["tokens"]))))
+            except RoutingInvalid as error:
+                logger.warning("job %s: sequence %d routing invalid (%s); not submitted", job["job_id"], i, error)
+                return False
+        for i, (seq, data) in enumerate(zip(sequences, canonical)):
+            try:
+                self.spool.put(job["job_id"], i, data)
+            except OSError as error:
+                logger.warning("job %s: routing not spooled (%s); not submitted", job["job_id"], error)
+                return False
+            seq["routing_sha256"] = routing_sha256(data)
+            if upload:
+                seq["routing"] = encode_routing(data)
+        return True
+
+    def _submit_until(self, url: str, job: dict, sequences: list[dict], until: float, routed=None) -> bool:
         """Submit, again on a network error or a proxy 5xx until the lease ends; a market's refusal is final."""
+        if self.routing_shape is not None and not self._commit_routing(job, sequences, routed or []):
+            return False
         tokens = sum(len(s["tokens"]) for s in sequences)
         adapter = (job.get("adapter") or {}).get("sha256", "base")[:12]
         attempt = 0
@@ -444,6 +557,8 @@ class TinkerMiner:
             return False
         with self._lock:
             self.submitted += 1
+            if self.routing_shape is not None:
+                self._delivered[url] = self._now()
         return True
 
     def run(self, stop: threading.Event, *, before_lease: Callable[[], Any] = lambda: None) -> None:

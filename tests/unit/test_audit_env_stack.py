@@ -38,3 +38,31 @@ def test_audit_env_packs_the_runtime_for_unpacking_at_root():
     env = _text("docker/Dockerfile.audit-env")
     assert "tar -C / -cf - opt/py opt/av" in env and "/out/audit-env.tar.zst" in env
     assert "--relocatable" in env
+
+
+# The qwen4 stack's env: the same numerical stack but the transformers that ships Qwen4 (and the hub it needs).
+QWEN4_PINS = tuple(p for p in PINS if not p.startswith("transformers==")) + (
+    "transformers==5.27.1", "huggingface-hub==2.8.0")
+
+
+def test_the_qwen4_audit_env_pins_its_stack():
+    env = _text("docker/Dockerfile.audit-env-qwen4")
+    for pin in QWEN4_PINS:
+        assert pin in env, f"the qwen4 audit env does not pin {pin}"
+    assert "transformers==5.10.4" not in env
+    assert "tar -C / -cf - opt/py opt/av" in env and "--relocatable" in env
+
+
+def test_the_qwen4_miner_image_pins_the_qwen4_vllm_build():
+    miner = _text("Dockerfile.miner-qwen4")
+    assert "FROM vllm/vllm-openai@sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae" in miner
+    from reliquary.miner.vllm_generation import SUPPORTED_VLLM_V2_BUILDS
+
+    assert f"vllm.__version__ == '{SUPPORTED_VLLM_V2_BUILDS[0]}'" in miner
+
+
+def test_the_qwen4_miner_image_keeps_the_images_numerical_stack():
+    miner = _text("Dockerfile.miner-qwen4")
+    assert "cmp /tmp/before.txt /tmp/after.txt" in miner, "torch, vLLM, transformers and hub must come out unchanged"
+    workflow = _text(".github/workflows/miner-image-qwen4.yml")
+    assert "tests/unit/test_vllm_forced_draw_v2.py" in workflow, "CI runs the forced-draw tests inside the image"

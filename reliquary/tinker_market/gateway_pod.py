@@ -175,16 +175,41 @@ def keep_alive(pod: dict, alive: Callable[[], bool], *, get: Callable[..., objec
 
 
 def gateway_defaults(model_id: str) -> dict[str, str]:
-    """The Miles variables a pod defaults: the registry's Tinker TP (1 for a model outside it) and model type."""
+    """The Miles variables a pod defaults: the registry's Tinker TP (1 for a model outside it), model type, and a
+    family's extra args (its native LoRA targets, its routing replay)."""
     from reliquary.models.registry import family_for_repo
-    from reliquary.tinker_market.task import TINKER_MODEL_TYPES
 
     family = family_for_repo(model_id)
     tp = family.lora.tp if family is not None and family.lora is not None else 1
     defaults = {"RELIQUARY_MILES_TP": str(tp), "RELIQUARY_MILES_EXTRA_ARGS": ""}
-    if model_id in TINKER_MODEL_TYPES:
-        defaults["RELIQUARY_MILES_MODEL_TYPE"] = TINKER_MODEL_TYPES[model_id]
+    # Whatever the family's state: a market opened before its family closed still boots its gateway.
+    base = next((b for b in family.bases if b.repo == model_id), None) if family is not None else None
+    if family is not None and family.lora is not None and base is not None and base.miles_model_type:
+        defaults["RELIQUARY_MILES_MODEL_TYPE"] = base.miles_model_type
+    from reliquary.moe.routing import routing_shape
+
+    pinned = []
+    if defaults.get("RELIQUARY_MILES_MODEL_TYPE") and family.lora.native_targets:
+        pinned.append(f"--megatron-to-hf-mode raw --target-modules {family.lora.native_targets}")
+    shape = routing_shape(family) if family is not None else None
+    if shape is not None and defaults.get("RELIQUARY_MILES_MODEL_TYPE"):
+        pinned.append(
+            f"--use-rollout-routing-replay --tinker-routing {shape.layers},{shape.top_k},{shape.experts} "
+            f"--tinker-routing-stats-epsilon {family.moe_audit.inv_epsilon}")
+    defaults["RELIQUARY_MILES_EXTRA_ARGS"] = " ".join(pinned)
     return defaults
+
+
+def pod_miles_env(model_id: str, env: Mapping[str, str]) -> dict[str, str]:
+    """The Miles variables of a pod: the registry defaults under the pod's env. A family's registry extra args (native
+    LoRA targets, routing replay) stay present, after the env's own, when the env sets its own."""
+    defaults = gateway_defaults(model_id)
+    merged = {**defaults, **env}
+    pinned = defaults["RELIQUARY_MILES_EXTRA_ARGS"]
+    given = merged.get("RELIQUARY_MILES_EXTRA_ARGS")
+    if pinned and given is not None and pinned not in given:
+        merged["RELIQUARY_MILES_EXTRA_ARGS"] = f"{given.strip()} {pinned}".strip()
+    return merged
 
 
 def run(env: Mapping[str, str] = os.environ) -> int:
@@ -200,7 +225,7 @@ def run(env: Mapping[str, str] = os.environ) -> int:
     model_path = snapshot_download(config["model_id"], revision=config["model_revision"])
     # LoRA mode keeps the launcher's 8192 tokens per GPU and full recompute (an 8B base on 80 GB, T18), not the
     # full-training pod's 64k defaults; TP defaults to the registry's Tinker spec, the order's env overrides it.
-    settings = miles_gateway.miles_settings({**gateway_defaults(config["model_id"]), **env}, base_model=config["model_id"])
+    settings = miles_gateway.miles_settings(pod_miles_env(config["model_id"], env), base_model=config["model_id"])
     miles_gateway._ray_stop()
 
     def _terminate(signum, frame):

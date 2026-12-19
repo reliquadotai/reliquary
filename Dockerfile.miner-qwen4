@@ -1,0 +1,41 @@
+# The qwen4 stack's corpus miner: the pinned vLLM build that serves Qwen4 (V2 model runner only, Python 3.14), the
+# repo on top. The image's torch, vLLM, transformers and hub are kept (constrained, then checked unchanged); the
+# repo is installed without its declared pins (they belong to the v1 stack), its other dependencies as is. No
+# `renderers`: its releases stop below Python 3.14 (the harness comes without its `qwen` extra, which pins one),
+# and Qwen4's agentic orders need their own renderer first.
+FROM vllm/vllm-openai@sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/miner-source
+COPY pyproject.toml README.md ./
+COPY reliquary ./reliquary
+COPY tests/fixtures/reliquarylogic_v1.jsonl ./tests/fixtures/reliquarylogic_v1.jsonl
+RUN python3 -c "import vllm; assert vllm.__version__ == '0.1.dev26393+gf247de72b', vllm.__version__" \
+    && python3 -c "import tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; skip = ('transformers', 'huggingface-hub', 'torch'); print('\n'.join(d.replace('reliquary-harness[qwen]', 'reliquary-harness') for d in deps if not d.replace(' ', '').lower().startswith(skip)))" > /tmp/deps.txt \
+    && python3 -c "from importlib.metadata import version; print('\n'.join(n + '==' + version(n) for n in ('torch', 'vllm', 'transformers', 'huggingface-hub')))" > /tmp/before.txt \
+    && cp /tmp/before.txt /tmp/keep.txt \
+    && python3 -m pip install --no-cache-dir --constraint /tmp/keep.txt -r /tmp/deps.txt 'mcp>=2,<3' \
+    && python3 -m pip install --no-cache-dir --no-deps . \
+    && python3 -c "from importlib.metadata import version; print('\n'.join(n + '==' + version(n) for n in ('torch', 'vllm', 'transformers', 'huggingface-hub')))" > /tmp/after.txt \
+    && cmp /tmp/before.txt /tmp/after.txt \
+    && python3 -c "import reliquary.miner.vllm_forced_draw_v2, reliquary.miner.corpus_miner; from reliquary.miner.vllm_generation import SUPPORTED_VLLM_V2_BUILDS; import vllm; assert vllm.__version__ in SUPPORTED_VLLM_V2_BUILDS; print('IMPORT_OK')" \
+    && rm /tmp/deps.txt /tmp/keep.txt /tmp/before.txt /tmp/after.txt
+
+RUN useradd --uid 10001 --user-group --create-home --home-dir /home/miner miner \
+    && mkdir -p /opt/reliquary-miner /home/miner/.cache \
+    && chown -R miner:miner /opt/reliquary-miner /home/miner
+ENV HOME=/home/miner \
+    HF_HOME=/home/miner/.cache/huggingface \
+    VLLM_CACHE_ROOT=/home/miner/.cache/vllm \
+    TRITON_CACHE_DIR=/home/miner/.cache/triton \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TOKENIZERS_PARALLELISM=false \
+    VLLM_USE_V2_MODEL_RUNNER=1
+WORKDIR /opt/reliquary-miner
+USER 10001:10001
+HEALTHCHECK NONE
+# The operator supplies the authenticated corpus mining command.
+ENTRYPOINT []
+CMD ["reliquary", "corpus", "mine", "--help"]
