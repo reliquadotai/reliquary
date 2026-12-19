@@ -960,3 +960,63 @@ def test_a_draining_card_gets_no_lease_and_a_result_measures_the_cards_speed(tmp
     env.score(lease, GOOD)
     tokens = sum(len(i.tokens) for i in lease.items)
     assert pool.live() == ["ex1"] and pool.card_units_s() == tokens / 4
+
+
+class SlowRecords(Records):
+    """The bucket's round trips: every miners document read and write yields to the loop; conflicts counted."""
+
+    def __init__(self, job=None):
+        super().__init__(job)
+        self.conflicts, self.reads = 0, 0
+
+    async def read_miners(self, job_id):
+        self.reads += 1
+        await asyncio.sleep(0.001)
+        return await super().read_miners(job_id)
+
+    async def write_miners(self, job_id, doc, etag):
+        await asyncio.sleep(0.001)
+        try:
+            return await super().write_miners(job_id, doc, etag)
+        except CorpusStoreConflict:
+            self.conflicts += 1
+            raise
+
+
+def test_a_result_and_a_sweep_do_not_race_on_the_miners_document(tmp_path):
+    """A result finishes its verdicts one by one while the upkeep's sweep picks up the rest of the same batch:
+    the two never write the order's miners document against each other (2026-12-19: six conflicts, a verdict
+    left for the next sweep)."""
+    records = SlowRecords()
+    env = Env(tmp_path, kind="eval", samples=8, audit_params={"audit_q": 1.0}, records=records)
+    [(_, sids)] = env.deliver()
+    env.sweep()
+    lease = env.claim()
+    assert len(lease.items) == 8
+    body = AuditResult(scores=[{"status": "ok", "draw": GOOD}] * 8)
+
+    async def both():
+        await asyncio.gather(env.coord.result(lease.lease_id, body), env.coord.sweep())
+
+    asyncio.run(both())
+    assert records.conflicts == 0
+    assert sorted(sid for sid, ok in env.verdicts if ok) == sorted(sids)
+    assert env.records.miner("5Miner")["audited_passed"] == 8
+
+
+def test_held_verdicts_do_not_read_the_miners_document_each(tmp_path):
+    """The ban check of a verdict reads the miners document at most every few seconds, not once per sequence:
+    serial reads were half a second a verdict, the base task's upkeep a minute long."""
+    records = SlowRecords()
+    env = Env(tmp_path, kind="gen", prompts=24, samples=2, records=records)
+    env.sampled()
+    delivered = [sid for _, sids in env.deliver() for sid in sids]
+    env.sweep()
+    held = [i["sid"] for i in env.coord._items.values() if i["state"] == "held"]
+    assert len(held) > 10
+    env.clock.t += HOLD_S + 1
+    before = records.reads
+    env.sweep()
+    assert sorted(sid for sid, ok in env.verdicts if ok) == sorted(held)
+    assert records.reads - before <= 4, "one read for the decisions, one for the verdicts (and their trust docs)"
+    assert set(held) <= set(delivered)

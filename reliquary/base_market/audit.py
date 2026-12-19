@@ -39,6 +39,7 @@ audit executors claim, and what a verdict does.
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import inspect
@@ -89,6 +90,7 @@ BATCH_Q = 0.2
 AUDIT_STATES = ("reveal", "queued", "leased")
 _CHUNK_TOKENS, _TOPK = 32, 128   # a drawn lease's unread proof fields
 EPISODE_WINDOW_TOKENS = 61_440   # an episode item's new tokens: past it, the next turns go in another item
+STATE_MAX_AGE_S = 5.0            # a verdict's ban check reads the miners document at most this often (own writes at once)
 
 
 class LeaseRefused(Exception):
@@ -151,6 +153,8 @@ class AuditCoordinator:
         self._leases: dict[str, dict] = {}
         self._states: dict[str, Any] = {}
         self._finishing: set[str] = set()
+        self._state_locks: dict[str, asyncio.Lock] = {}
+        self._locks_loop = None
         self._dirty = False
         self.restore()
 
@@ -722,6 +726,22 @@ class AuditCoordinator:
                 trust_cap=self.params_of(order).probation_submissions, clock=self.clock)
         return states
 
+    async def _update_state(self, order: str, hotkey: str, change) -> None:
+        """One miner state change, one at a time per order: a result and the sweep finish verdicts of the same
+        batch at once, and two writers of the order's miners document conflict on every write."""
+        loop = asyncio.get_running_loop()
+        if self._locks_loop is not loop:
+            self._state_locks, self._locks_loop = {}, loop
+        lock = self._state_locks.setdefault(order, asyncio.Lock())
+        async with lock:
+            await self._miner_states(order).update(hotkey, change)
+
+    async def _state(self, order: str, hotkey: str):
+        """``hotkey``'s state from a miners document at most ``STATE_MAX_AGE_S`` old (this process's own writes
+        at once), not one bucket read per verdict."""
+        state, _ = await self._miner_states(order).state_at_most(hotkey, STATE_MAX_AGE_S)
+        return state
+
     async def _finish_all(self, items: list[dict]) -> None:
         for item in items:
             if item["sid"] in self._finishing:            # a result and a sweep on the same verdict
@@ -743,18 +763,18 @@ class AuditCoordinator:
         now = self.clock()
         order, sid, hotkey = item["order"], item["sid"], item["hotkey"]
         params = self.params_of(order)
-        states = self._miner_states(order)
         outcome = dict(item["outcome"])
         if outcome["passed"]:
-            state = await states.get(hotkey)
+            state = await self._state(order, hotkey)
             if effective_state(state, now, params) == "banned":
                 outcome = {"passed": False, "audited": False, "reason": "banned", "charge": False}
             elif forfeits(state, item["received_at"]):
                 outcome = {"passed": False, "audited": outcome["audited"], "reason": "forfeited", "charge": False}
         if outcome["passed"] and outcome["audited"]:
-            await states.update(hotkey, lambda m: after_pass(m, params, 0.0, sid))
+            await self._update_state(order, hotkey, lambda m: after_pass(m, params, 0.0, sid))
         if outcome.get("charge"):
-            await states.update(hotkey, lambda m: after_confirmed_failure(m, params, now, sid, item["received_at"]))
+            await self._update_state(order, hotkey,
+                                     lambda m: after_confirmed_failure(m, params, now, sid, item["received_at"]))
         verdict = self._verdict(item, outcome, now)
         meta = {"job_id": item["board_job"], "index": item["seq"]}
         if outcome["passed"]:
@@ -800,18 +820,18 @@ class AuditCoordinator:
                 out["charge"] = not out["passed"] and span["sid"] in (await states.get(span["miner"])).failure_ids
         for span, out in zip(item["spans"], outs):          # the charges first: a struck miner's turns forfeit
             if out.get("charge"):                              # wherever they stand in the episode
-                await states.update(span["miner"], lambda m, s=span["sid"]: after_confirmed_failure(
+                await self._update_state(order, span["miner"], lambda m, s=span["sid"]: after_confirmed_failure(
                     m, params, now, s, item["received_at"]))
         for span, out in zip(item["spans"], outs):
             miner, span_sid = span["miner"], span["sid"]
             if out["passed"]:
-                state = await states.get(miner)
+                state = await self._state(order, miner)
                 if effective_state(state, now, params) == "banned":
                     out.update(passed=False, audited=False, reason="banned", charge=False)
                 elif forfeits(state, item["received_at"]):
                     out.update(passed=False, reason="forfeited", charge=False)
             if out["passed"] and out["audited"]:
-                await states.update(miner, lambda m, s=span_sid: after_pass(m, params, 0.0, s))
+                await self._update_state(order, miner, lambda m, s=span_sid: after_pass(m, params, 0.0, s))
             self._settle_turn(item, span, out, now)
         for gone in item["unplaced"]:            # not in the tokens judged: refused, uncharged
             self.ledger.intake([{"meta": {"job_id": gone["board_job"], "index": 0}, "admitted": False}],
