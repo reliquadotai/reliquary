@@ -209,7 +209,8 @@ def routing_books(family, shape, state: Path, *, clock, stopped=lambda job_id: F
     from reliquary.moe.windows import GroupWindows, MissWindows, failure_id
 
     audit = family.moe_audit
-    groups = GroupWindows(state / "moe-groups.sqlite3", size=audit.group_size, threshold=audit.group_threshold)
+    groups = GroupWindows(state / "moe-groups.sqlite3", size=audit.group_size, threshold=audit.group_threshold,
+                          min_cells=audit.group_min_rows * family.shape.num_layers)   # cells = rows x MoE layers
     misses = MissWindows(state / "moe-misses.sqlite3", size=16, limit=2)
 
     def on_outcome(hotkey: str, outcome: str, key: str) -> None:

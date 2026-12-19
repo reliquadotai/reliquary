@@ -522,11 +522,12 @@ def test_a_failing_group_window_is_a_confirmed_failure(tmp_path):
 
     app, pay, _ = _replay_market(tmp_path)
     assert (app.state.groups.size, app.state.groups.threshold) == (16, 0.0030)
+    assert app.state.groups.min_cells == 32768 * 40            # the window also waits for 32768 rows
     with TestClient(app) as client:
         for i in range(16):
             _commit_and_request(client, f"j{i}")
             assert client.post("/rl/trainer/tinker/routing-stats", json={
-                "job_id": f"j{i}", "index": 0, "cells_over": 5, "cells": 1000}, headers=AUTH).json() == {"ok": True}
+                "job_id": f"j{i}", "index": 0, "cells_over": 410, "cells": 82000}, headers=AUTH).json() == {"ok": True}
         asyncio.run(app.state.strike_pending())
         assert _failures(pay, "5Miner") == 1
 
