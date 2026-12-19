@@ -1,0 +1,68 @@
+name: Build qwen4 validator (audit executor) image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validator-image-qwen4-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/reliquary-evaluation
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - name: Free disk space for the CUDA base
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: false
+          swap-storage: false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          docker build --platform linux/amd64 -f Dockerfile.validator-qwen4 \
+            --build-arg RELIQUARY_BUILD_REVISION=$SOURCE_SHA \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" .
+      - name: Check versions, imports and CLI
+        run: |
+          docker run --rm --entrypoint python "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" - <<'PY'
+          import torch, transformers, huggingface_hub
+          assert torch.__version__.startswith("2.7.0"), torch.__version__
+          assert transformers.__version__ == "5.27.1"
+          assert huggingface_hub.__version__ == "2.8.0"
+          from transformers import Qwen4MoeForConditionalGeneration
+          import flash_attn, fla, causal_conv1d, reliquary.validator.corpus_audit_executor
+          print("qwen4 validator imports OK")
+          PY
+          docker run --rm --entrypoint reliquary "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" corpus audit-executor --help
+          docker run --rm --entrypoint python "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" -m pip check
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish
+        run: |
+          docker push "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}"
+          ref="$(docker image inspect "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" --format '{{index .RepoDigests 0}}')"
+          echo "Published: $ref" >> "$GITHUB_STEP_SUMMARY"; echo "$ref"
