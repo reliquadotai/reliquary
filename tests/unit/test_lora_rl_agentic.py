@@ -611,7 +611,7 @@ def test_loop_episodes_wires_sources_renderers_and_sessions(monkeypatch):
 
 def test_loop_episodes_refuses_a_base_without_a_turn_renderer():
     with pytest.raises(RuntimeError, match="turn renderer"):
-        run(agentic_rl.loop_episodes({}, task_id="t", model="Qwen/Qwen4-35B-A3B", revision=None, max_live=1,
+        run(agentic_rl.loop_episodes({}, task_id="t", model="Qwen/Qwen3-8B", revision=None, max_live=1,
                                      environ={}))
 
 

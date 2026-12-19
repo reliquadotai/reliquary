@@ -4,11 +4,81 @@ digest, so never moved); they are re-exported here, lazily (that module needs th
 
 A new family's turn renderer is one entry: its family's ``renderer`` in the models registry and, for a native
 harness, its family in ``reliquary_harness.families``; ``turn_renderer_refusal`` and the builders below follow.
+
+A family the harness renders with its own module (qwen4: ``reliquary-harness:qwen4@1``, not a ``renderers``
+template) plays native@1 only. ``agentic_swe``'s bytes are sealed (``eval.protocol.harness_sha256``), so its digest
+and renderer are served from here: ``extend_agentic_swe`` runs at every import of that module (the hook
+``reliquary/__init__.py`` installs).
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+import functools
+import importlib.abc
+import importlib.machinery
+import sys
+import threading
+from collections.abc import Callable, Mapping
 from typing import Any
+
+MODULE_FAMILY_DIGESTS = {"qwen4": "d0b85bac02d4c8efa2df06d9cd3f42515b0648e1dc46658f73f9ef9e4bd9f45b"}
+"""native@1 digests of the families the harness renders with its own module, served beside
+``agentic_swe.NATIVE_DIGESTS`` (reliquary-sandbox-client 60488cf)."""
+_AGENTIC_SWE = "reliquary.environment.agentic_swe"
+
+
+def extend_agentic_swe(module) -> None:
+    """Serve ``MODULE_FAMILY_DIGESTS`` and their renderers from ``agentic_swe`` (idempotent). A harness install
+    that predates a family leaves it out: its pins are refused, the other families are served as before."""
+    from reliquary_harness.families import FAMILIES
+
+    for family, digest in MODULE_FAMILY_DIGESTS.items():
+        if family in FAMILIES:
+            module.NATIVE_DIGESTS.setdefault(family, digest)
+    if getattr(module._native_base, "module_families", False):
+        return
+    legacy = module._native_base
+
+    @functools.lru_cache(maxsize=8)
+    def native_base(checkpoint_dir: str, family: str):
+        if family not in MODULE_FAMILY_DIGESTS:
+            return legacy(checkpoint_dir, family)
+        from reliquary_harness.families import get_family
+        from reliquary_harness.family_renderers import build_family_renderer
+
+        return build_family_renderer(checkpoint_dir, get_family(family)), threading.RLock()
+
+    native_base.module_families = True
+    module._native_base = native_base
+
+
+class _ExtendingLoader(importlib.abc.Loader):
+    def __init__(self, loader) -> None:
+        self._loader = loader
+
+    def create_module(self, spec):
+        return self._loader.create_module(spec)
+
+    def exec_module(self, module) -> None:
+        self._loader.exec_module(module)
+        extend_agentic_swe(module)
+
+
+class _AgenticSweFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name != _AGENTIC_SWE:
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path, target)
+        if spec is not None and spec.loader is not None:
+            spec.loader = _ExtendingLoader(spec.loader)
+        return spec
+
+
+def install_agentic_swe_hook() -> None:
+    """Run ``extend_agentic_swe`` at the import of ``agentic_swe`` (now, when it is already imported)."""
+    if not any(isinstance(f, _AgenticSweFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _AgenticSweFinder())
+    if _AGENTIC_SWE in sys.modules:
+        extend_agentic_swe(sys.modules[_AGENTIC_SWE])
 
 _FROM_AGENTIC_SWE = ("job_turn_renderer", "episode_renderer", "load_turn_renderer", "NativeRenderers")
 
@@ -97,5 +167,64 @@ def renderer_for_checkpoint(checkpoint: str) -> Callable[[Any], Any]:
     return renderer_for
 
 
-__all__ = ["base_job_turn_renderer", "base_turn_renderer_refusal", "native_env_spec", "renderer_for_checkpoint",
+def _is_module_family(family) -> bool:
+    return not family.renderer.startswith("renderers:")
+
+
+def episode_renderer_id(pin) -> str:
+    """``episode.renderer`` of an episode under harness ``pin`` (None: the compatibility harness): a native pin's
+    family's renderer, else the legacy harnesses' qwen38 template."""
+    from reliquary.environment.agentic_swe import SUPPORTED_RENDERER, _native_family, is_native_pin
+
+    return _native_family(pin).renderer if is_native_pin(pin) else SUPPORTED_RENDERER
+
+
+def episode_pin_refusal(renderer: str | None, pin) -> str | None:
+    """Why an order's ``episode.renderer`` cannot go with its harness ``pin``, or None: a renderer the harness
+    renders itself plays only native@1 at its family's digest (a ``renderers`` template keeps
+    ``agentic_swe.episode_support_refusal``'s rules, checked where episodes run)."""
+    if not str(renderer or "").startswith("reliquary-harness:"):
+        return None
+    from reliquary.environment.agentic_swe import harness_pin_refusal, is_native_pin
+
+    if pin is None or harness_pin_refusal(pin, variants=False) is not None or not is_native_pin(pin):
+        return f"episode_renderer_needs_native: {renderer} plays only under native@1 at its family's digest"
+    if episode_renderer_id(pin) != renderer:
+        return f"episode_renderer_mismatch: the native pin renders {episode_renderer_id(pin)}, not {renderer}"
+    return None
+
+
+def family_episode(family) -> dict | None:
+    """What an agentic order on a models-registry ``family`` plays (``GET /admin/v1/models``, ``episode``): None
+    without a turn renderer; else ``native`` (``renderer`` and ``harness_spec`` of native@1 in its harness family,
+    None when it has none), ``legacy`` (``renderer`` of the compatibility harnesses, None when only native@1
+    renders it) and ``native_enabled`` (the fleet's switch)."""
+    if family is None or not family.renderer:
+        return None
+    from reliquary_harness.families import family_for_model
+    from reliquary_harness.native import NATIVE_V1
+
+    from reliquary.customer_env.frozen import native_enabled
+    from reliquary.environment.agentic_swe import NATIVE_DIGESTS, SUPPORTED_RENDERER
+
+    own = next((f for f in map(family_for_model, (b.repo for b in family.bases)) if f is not None), None)
+    native = None
+    if own is not None and own.name in NATIVE_DIGESTS:
+        native = {"renderer": own.renderer,
+                  "harness_spec": {"id": NATIVE_V1.id, "version": NATIVE_V1.version,
+                                   "digest": NATIVE_DIGESTS[own.name]}}
+    legacy = None if own is not None and _is_module_family(own) else {"renderer": SUPPORTED_RENDERER}
+    return {"native": native, "legacy": legacy, "native_enabled": native_enabled()}
+
+
+def with_episode_entries(document: Mapping[str, Any]) -> dict:
+    """The models registry document with each family's ``episode`` (``family_episode``)."""
+    from reliquary.models.registry import family_by_id
+
+    return {**document, "families": [{**f, "episode": family_episode(family_by_id(f["id"]))}
+                                     for f in document["families"]]}
+
+
+__all__ = ["MODULE_FAMILY_DIGESTS", "episode_pin_refusal", "episode_renderer_id", "extend_agentic_swe",
+           "family_episode", "install_agentic_swe_hook", "with_episode_entries", "base_job_turn_renderer", "base_turn_renderer_refusal", "native_env_spec", "renderer_for_checkpoint",
            "turn_renderer_refusal", *_FROM_AGENTIC_SWE]

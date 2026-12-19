@@ -82,6 +82,24 @@ package. `RELIQUARY_CUSTOMER_ENV_PACKAGE` pins the gateways' `env_package` where
 Changing `environment/agentic_swe.py` changes `harness_sha256("signed-bash-v1")`: sealed `signed_episode` sets
 (the admin-corridor evaluations) are resealed, as after any reliquary-sandbox pin.
 
+### The renderer and harness an order plays (for the platform)
+
+An order's `episode.renderer` and `episode.harness_spec` follow its base model; the platform reads them, never a
+fixed `renderers:qwen38@0.1.11`:
+
+- the order-set answer's `episode` carries `renderer` and, unless the version plays the bash compatibility harness,
+  `harness_spec` (`{id, version, digest}`) and `sandbox.tools` (env hub `agentic_order_set`);
+- `GET /admin/v1/models`: each family's `episode` is null (no turn renderer) or
+  `{native: {renderer, harness_spec} | null, legacy: {renderer} | null, native_enabled}`
+  (`agentic.renderers.family_episode`). `legacy: null` means the base plays native@1 only (Qwen4:
+  `reliquary-harness:qwen4@1`, its own chat format); an order on it under any other harness is refused
+  (`episode_renderer_needs_native`, `model_plays_native_only`).
+
+On a native-only base every agentic format (Harbor, verifiers, OpenEnv) plays native@1 with the env spec the
+gateway builds; a version with a task that builds none is refused, never played under bash. Qwen3.5/3.8 keep the
+bash harness on Harbor and verifiers (`customer_env.frozen.NATIVE_FORMATS`). The qwen4 native digest is served
+from `agentic.renderers` (`MODULE_FAMILY_DIGESTS`), wired at every import of `agentic_swe`, whose bytes stay sealed.
+
 ## Harbor versions
 
 An imported Harbor dataset is a version of files, not code (`customer_env.harbor`): each task's `task.toml`,

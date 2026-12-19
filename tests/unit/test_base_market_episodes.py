@@ -655,8 +655,8 @@ def test_the_process_gives_an_agentic_market_order_an_episode_source(tmp_path, m
     with pytest.raises(ValueError, match="sandbox key"):
         asyncio.run(runtime.source_factory())
     m.sessions = Sessions(max_live=5)
-    # The renderer follows the base's family: a base without a turn renderer (Qwen4 here) is refused cleanly.
-    with pytest.raises(ValueError, match="has no turn renderer"):
+    # The renderer follows the base's family: Qwen4 plays native@1 only, a job under a bash harness is refused.
+    with pytest.raises(ValueError, match="not the harness's qwen38 template"):
         asyncio.run(runtime.source_factory())
     from reliquary.agentic import renderers
 

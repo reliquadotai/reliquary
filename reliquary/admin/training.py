@@ -299,21 +299,27 @@ async def read_version_source(env_id: str, store):
         raise ValueError(f"customer_env_tasks_unreadable: {env_id}: {exc}") from exc
 
 
-async def read_version_sources(body: CreateTraining, *, customer_env, store) -> dict[str, Any]:
-    """The frozen tasks of each env server version the order trains on, read before its entry is built (the route
-    awaits this; ``training_entry`` is sync): ``{env name: source}``. ValueError, a refusal, when one cannot be read."""
+async def read_version_sources(body: CreateTraining, *, customer_env, store, model: str | None = None) -> dict[str, Any]:
+    """The frozen tasks of each agentic version the order plays under native@1 on ``model`` (default: its
+    profile's), read before its entry is built (the route awaits this; ``training_entry`` is sync):
+    ``{env name: source}``. ValueError, a refusal, when one cannot be read."""
     from reliquary.customer_env import is_customer_env
-    from reliquary.customer_env.frozen import NATIVE_FORMATS, native_enabled
+    from reliquary.customer_env.frozen import NATIVE_FORMATS, native_enabled, native_family
     from reliquary.customer_env.rl_episodes import is_agentic
 
     sources: dict[str, Any] = {}
     if customer_env is None or body.account is None or not native_enabled():
         return sources                     # the legacy choice reads no task
+    if model is None and getattr(body, "profile_id", None) is not None:
+        from reliquary.protocol.profiles import PROFILES
+
+        model = PROFILES[body.profile_id].model_id
     for env in body.environments:
         if not is_customer_env(env.name):
             continue
         record = customer_env(env.name, body.account)
-        if is_agentic(record) and _format(record) in NATIVE_FORMATS:
+        fmt = _format(record)
+        if is_agentic(record) and (fmt in NATIVE_FORMATS or native_family(fmt, model) is not None):
             sources[env.name] = await read_version_source(env.name, store)
     return sources
 
@@ -336,20 +342,25 @@ def agentic_episode_block(name: str, record: Any, *, model: str, max_turns: int,
     """An agentic version's episode block (``rl_episodes.episode_block``) for an order on ``model``: native when
     the gateway builds an env spec for every task (``customer_source(name)``, read before); a version showing
     images refused by ``image_refusal()``. ValueError, a refusal, otherwise."""
-    from reliquary.customer_env.frozen import NATIVE_FORMATS, native_enabled, native_unbuildable
+    from reliquary.customer_env.frozen import (
+        NATIVE_FORMATS, legacy_refusal, native_enabled, native_family, native_unbuildable,
+    )
     from reliquary.customer_env.rl_episodes import episode_block
 
-    native = False
-    if _format(record) in NATIVE_FORMATS and native_enabled():
+    native, fmt = False, _format(record)
+    if (fmt in NATIVE_FORMATS and native_enabled()) or native_family(fmt, model) is not None:
         if customer_source is None:
             raise ValueError(f"customer_env_tasks_unavailable: {name}: its frozen tasks were not read for this order")
         try:
             source = customer_source(name)
             # Native only when the gateway builds an env spec for every task (the env hub's rule).
-            native = native_unbuildable(source) is None
+            why = native_unbuildable(source)
+            native = why is None
             images = native and source.shows_images()
         except Exception as exc:  # noqa: BLE001 - unreadable tasks are a refusal
             raise ValueError(f"customer_env_tasks_unreadable: {name}: {exc}") from exc
+        if not native and (refusal := legacy_refusal(model)) is not None:
+            raise ValueError(f"{refusal}: {name}: {why}")
         if images and image_refusal is not None and (refusal := image_refusal()) is not None:
             raise ValueError(refusal)
     return episode_block(record, identity=(customer_identity or _gateway_identity)(), model=model,
@@ -686,6 +697,11 @@ def lora_mix_check(model: str, environments, training: LoraTraining | None, *, a
                                                max_tokens_per_turn=length if cap is None else min(length, cap))
             except (ValueError, KeyError, TypeError) as exc:
                 raise LoraMixRefused("environment_not_trainable", f"{env.name!r}: {exc}"[:500]) from exc
+            from reliquary.agentic.renderers import turn_renderer_refusal
+
+            # The template's harness renders the base's turns (a bash one: Qwen3.8's template), or it is refused.
+            if (refusal := turn_renderer_refusal(model, episode["episode"].get("harness"))) is not None:
+                raise LoraMixRefused("model_no_turn_renderer", f"environment {env.name!r}: {refusal}"[:500])
         elif env.max_turns is not None:
             if served.get("kind") == "suite":
                 raise LoraMixRefused("environment_not_trainable",

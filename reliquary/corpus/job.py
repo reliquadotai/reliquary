@@ -163,7 +163,8 @@ _SUITE_EPISODE_FIELDS = ("env", "harness", "renderer", "max_turns", "max_tokens_
 _SUITE_ENV_FIELDS = ("package", "name", "version", "split")
 _ENV_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_]{0,127}\Z")
 _COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
-_RENDERER_RE = re.compile(r"\Arenderers:[a-z0-9.]+@\d+\.\d+\.\d+\Z")
+# A `renderers` template, or a family the harness renders itself (`reliquary-harness:qwen4@1`, native@1 only)
+_RENDERER_RE = re.compile(r"\A(?:renderers:[a-z0-9.]+@\d+\.\d+\.\d+|reliquary-harness:[a-z0-9.]+@\d+)\Z")
 
 # How an episode's environment steps are trusted. "replay" (the default, never
 # written, so every manifest that predates it hashes byte-identically): the miner
