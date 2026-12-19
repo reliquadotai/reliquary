@@ -154,3 +154,96 @@ def test_a_lease_holds_one_batch_of_sequences_whatever_max_jobs_asks():
     assert len(first) == LEASE_MAX_SAMPLES // 16
     assert [j["job_id"] for j in first] == [f"j{i}" for i in range(LEASE_MAX_SAMPLES // 16)]   # oldest first
     assert len(board.lease("m2", max_jobs=32)) == LEASE_MAX_SAMPLES // 16
+
+
+# ---- routing commitments on a replay base ------------------------------------------------------------------------
+import numpy as np  # noqa: E402
+
+from reliquary.moe.routing import (RoutingShape, canonical_routing, encode_routing, routing_rows,  # noqa: E402
+                                   routing_sha256)
+
+SHAPE = RoutingShape(layers=2, top_k=2, experts=8)
+
+
+def _routed(prompt_len=3, completion_len=2, seed=0):
+    rows = routing_rows(prompt_len, completion_len)
+    rng = np.random.default_rng(seed)
+    routed = np.stack([np.stack([rng.choice(SHAPE.experts, SHAPE.top_k, replace=False)
+                                 for _ in range(SHAPE.layers)]) for _ in range(rows)])
+    return canonical_routing(routed, SHAPE, rows)
+
+
+def _routed_seqs(n=2, *, upload=False, canonical=None):
+    out = []
+    for i, seq in enumerate(_seqs(n)):
+        canon = canonical if canonical is not None else _routed(seed=i)
+        seq["routing_sha256"] = routing_sha256(canon)
+        if upload:
+            seq["routing"] = encode_routing(canon)
+        out.append(seq)
+    return out
+
+
+def _replay_job(mode=None, **kw):
+    job = _job(**kw)
+    job.routing_mode = mode
+    return job
+
+
+def test_a_replay_base_refuses_a_sequence_without_commitment():
+    board, _ = _board(routing_shape=SHAPE)
+    board.submit(_replay_job())
+    [lease] = board.lease("m1", max_jobs=1)
+    assert lease["routing"] == "commit"
+    with pytest.raises(JobError, match="routing_sha256"):
+        board.submit_result("m1", "j1", _seqs())
+    with pytest.raises(JobError, match="routing_sha256"):
+        board.submit_result("m1", "j1", [s | {"routing_sha256": "AB" * 32} for s in _seqs()])
+    result = board.submit_result("m1", "j1", _routed_seqs())
+    assert [s["routing_sha256"] for s in result.sequences] == [routing_sha256(_routed(seed=i)) for i in range(2)]
+    assert all("routing" not in s for s in result.sequences)
+
+
+def test_an_upload_job_refuses_routing_that_does_not_match_its_commitment():
+    board, _ = _board(routing_shape=SHAPE)
+    board.submit(_replay_job("upload"))
+    [lease] = board.lease("m1", max_jobs=1)
+    assert lease["routing"] == "upload"
+    with pytest.raises(JobError, match="routing"):
+        board.submit_result("m1", "j1", _routed_seqs())                     # no routing on an upload job
+    bad = _routed_seqs(upload=True)
+    bad[1]["routing"] = bad[0]["routing"]
+    with pytest.raises(JobError, match="commitment"):
+        board.submit_result("m1", "j1", bad)
+    result = board.submit_result("m1", "j1", _routed_seqs(upload=True))
+    assert result.sequences[0]["routing"] == encode_routing(_routed(seed=0))
+
+
+def test_an_upload_job_refuses_routing_with_the_wrong_row_count():
+    board, _ = _board(routing_shape=SHAPE)
+    board.submit(_replay_job("upload"))
+    board.lease("m1", max_jobs=1)
+    short = _routed(completion_len=1)                                        # one row short of 3 + 2 - 1
+    with pytest.raises(JobError, match="rows"):
+        board.submit_result("m1", "j1", _routed_seqs(upload=True, canonical=short))
+
+
+def test_a_plain_base_ignores_routing_fields():
+    board, _ = _board()
+    job = _replay_job("upload")
+    board.submit(job)
+    assert job.routing_mode is None
+    [lease] = board.lease("m1", max_jobs=1)
+    assert "routing" not in lease
+    result = board.submit_result("m1", "j1", _seqs())
+    assert result.sequences == _seqs()
+    board.submit(_job("j2"))
+    board.lease("m1", max_jobs=1)
+    extra = [s | {"routing_sha256": "zz", "routing": "??"} for s in _seqs()]
+    assert board.submit_result("m1", "j2", extra).sequences == _seqs()
+
+
+def test_a_replay_job_takes_only_commit_or_upload():
+    board, _ = _board(routing_shape=SHAPE)
+    with pytest.raises(JobError, match="routing"):
+        board.submit(_replay_job("reveal"))

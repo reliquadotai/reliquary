@@ -5063,11 +5063,13 @@ def mine_tinker(
     wallet_name: str = typer.Option("default", help="Wallet name"),
     hotkey: str = typer.Option("default", help="Hotkey name"),
     wallet_path: str = typer.Option(os.getenv("BT_WALLET_PATH", ""), help="Optional wallet base path"),
-    base_model: str = typer.Option("Qwen/Qwen3-8B", "--base-model",
+    base_model: str = typer.Option("Qwen/Qwen3.5-9B", "--base-model",
                                    help="The base model this GPU serves: every open Tinker market of it"),
     rl_task: str = typer.Option("", "--rl-task", help="Serve this Tinker task only"),
     work_dir: str = typer.Option("tinker-work", "--work-dir", help="Customers' adapters (an LRU cache)"),
     max_adapters_on_disk: int = typer.Option(64, "--max-adapters-on-disk", min=1),
+    routing_spool_gb: float = typer.Option(32.0, "--routing-spool-gb", min=0.1,
+                                           help="Replay base: disk kept for routings until revealed or expired"),
     max_loras: int = typer.Option(16, "--max-loras", min=1, help="vLLM: adapters in one batch"),
     max_lora_rank: int = typer.Option(32, "--max-lora-rank", min=1, help="vLLM: the largest adapter rank served"),
     max_jobs: int = typer.Option(32, "--max-jobs", min=1,
@@ -5131,15 +5133,25 @@ def mine_tinker(
     wallet = bt.Wallet(**wallet_kwargs)
     from reliquary.tinker_market.miner import vllm_max_lora_rank
 
+    from reliquary.models.registry import family_for_repo
+    from reliquary.moe.routing import routing_shape
+    from reliquary.moe.spool import RoutingSpool, spool_ttl_s
+
     model_dir = snapshot_download(base_model, revision=revision)
+    family = family_for_repo(base_model)
+    shape = routing_shape(family) if family is not None else None
+    routing = shape is not None
+    spool = RoutingSpool(Path(work_dir) / "routing", max_bytes=int(routing_spool_gb * 2**30),
+                         ttl_s=spool_ttl_s(family.moe_audit)) if routing else None
     generator = VLLMRolloutGenerator(model_dir, max_model_len=max_model_len, max_num_seqs=max_num_seqs,
                                      gpu_memory_utilization=gpu_memory_utilization, max_loras=max_loras,
-                                     max_lora_rank=vllm_max_lora_rank(model_dir, max_lora_rank))
+                                     max_lora_rank=vllm_max_lora_rank(model_dir, max_lora_rank), routing=routing)
     miner = TinkerMiner(hotkey=wallet.hotkey.ss58_address, sign=lambda binding: wallet.hotkey.sign(binding).hex(),
                         validator_hotkey=validator_hotkey, generator=generator,
                         cache=AdapterCache(Path(work_dir) / "adapters", max_adapters=max_adapters_on_disk),
                         eos_ids=_model_eos_ids(model_dir), max_jobs=max_jobs,
-                        ask_alpha_per_mtoken=ask_alpha_per_mtoken or None, ask_capacity=ask_capacity)
+                        ask_alpha_per_mtoken=ask_alpha_per_mtoken or None, ask_capacity=ask_capacity,
+                        routing_shape=shape, spool=spool)
     follower = TinkerFollower(miner, validator_url=validator_url, fetch=fetch, model_id=base_model,
                               revision=revision, pinned=rl_task or None)
     logging.info("tinker miner %s on %s@%s via %s", wallet.hotkey.ss58_address, base_model, revision, validator_url)

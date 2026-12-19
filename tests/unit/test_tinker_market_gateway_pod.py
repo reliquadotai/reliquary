@@ -203,3 +203,116 @@ def test_an_absent_key_variable_is_an_empty_one():
         gateway_pod.pod_keys(absent, {"api_key_sha256s": []})
     with pytest.raises(RuntimeError, match="no API key for the gateway"):
         gateway_pod.gateway_env(pod, absent, {})
+
+
+def test_a_closed_familys_running_gateway_keeps_its_model_type():
+    # Closing a family stops new Tinker orders, not a running market: its gateway still boots with its Miles type.
+    from reliquary.models.registry import family_by_id
+    from reliquary.tinker_market.task import TINKER_BASE_MODELS
+
+    assert family_by_id("qwen3-8b").tasks["rl_lora"] == "closed"
+    assert "Qwen/Qwen3-8B" not in TINKER_BASE_MODELS
+    assert gateway_pod.gateway_defaults("Qwen/Qwen3-8B")["RELIQUARY_MILES_MODEL_TYPE"] == "qwen3-8B"
+
+
+def test_qwen4_gateway_defaults_replay_args():
+    d = gateway_pod.gateway_defaults("Qwen/Qwen4-35B-A3B")
+    assert d == {"RELIQUARY_MILES_TP": "1", "RELIQUARY_MILES_MODEL_TYPE": "qwen4-35B-A3B",
+                 "RELIQUARY_MILES_EXTRA_ARGS": "--megatron-to-hf-mode raw --target-modules attn,mlp "
+                                               "--use-rollout-routing-replay --tinker-routing 40,8,256 "
+                                               "--tinker-routing-stats-epsilon 0.1"}
+
+
+def test_native_lora_args_come_from_the_registry():
+    from reliquary.models.registry import FAMILIES
+
+    native = [f for f in FAMILIES if f.lora is not None and f.lora.native_targets]
+    assert [f.id for f in native] == ["qwen4-35b-a3b"]
+    assert native[0].lora.native_targets == "attn,mlp"
+
+
+def test_qwen4_gateway_command_runs_native_lora_on_attn_mlp_and_an_env_cannot_drop_it():
+    from reliquary.trainer import miles_gateway
+
+    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "1"}
+    pod = gateway_pod.pod_settings(ENV)
+    for given in (None, "--foo", "--target-modules attn,mlp,unembed"):
+        pod_env = env if given is None else {**env, "RELIQUARY_MILES_EXTRA_ARGS": given}
+        for model, native in (("Qwen/Qwen4-35B-A3B", True), ("Qwen/Qwen3.5-9B", False)):
+            settings = miles_gateway.miles_settings(gateway_pod.pod_miles_env(model, pod_env), base_model=model)
+            cmd = gateway_pod.gateway_command("/m", settings, pod, {"model_id": model, "max_lora_rank": 32,
+                                                                     "task_id": "order-tinker-t1"})
+            extra = cmd[cmd.index("--extra-args") + 1]
+            assert ("--megatron-to-hf-mode raw --target-modules attn,mlp" in extra) is native
+            if native:
+                # argparse keeps the last value: the registry's comes after the env's
+                assert extra.rindex("--target-modules attn,mlp") > extra.find("unembed")
+                assert extra.count("--megatron-to-hf-mode raw") == 1
+            else:
+                assert "--megatron-to-hf-mode" not in extra
+
+
+def test_v1_gateway_defaults_unchanged():
+    assert gateway_pod.gateway_defaults("Qwen/Qwen3.5-9B")["RELIQUARY_MILES_EXTRA_ARGS"] == ""
+
+
+def test_qwen4_replay_args_reach_the_launcher_command():
+    from reliquary.trainer import miles_gateway
+
+    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "1"}
+    pod = gateway_pod.pod_settings(ENV)
+    for model, present in (("Qwen/Qwen4-35B-A3B", True), ("Qwen/Qwen3.5-9B", False)):
+        settings = miles_gateway.miles_settings({**gateway_pod.gateway_defaults(model), **env}, base_model=model)
+        cmd = gateway_pod.gateway_command("/m", settings, pod, {"model_id": model, "max_lora_rank": 32,
+                                                                 "task_id": "order-tinker-t1"})
+        extra = cmd[cmd.index("--extra-args") + 1]
+        assert ("--use-rollout-routing-replay" in extra and "--tinker-routing 40,8,256" in extra) is present
+
+
+def test_qwen4_loop_model_string_is_the_tokenizer_redirect_key(tmp_path):
+    from reliquary.admin.training import lora_loop_row
+    from reliquary.lora_rl.loop import LoopSpec
+    from reliquary.models.registry import family_by_id
+    from reliquary.tinker_market.task import build_tinker_task_entry
+
+    fam = family_by_id("qwen4-35b-a3b")
+    repo = fam.bases[0].repo
+    lora = {"environments": [{"name": "a", "share_bps": 10000, "max_new_tokens": 512, "thinking": True}],
+            "training": {"group_size": 8, "groups_per_batch": 16, "learning_rate": 1e-5, "lora_rank": 16,
+                         "max_completion_tokens": 4096, "temperature": 0.9},
+            "renderer": fam.lora.renderer_thinking, "gateway_url": "https://tinker-t1.example"}
+    entry = build_tinker_task_entry(task_id="order-tinker-t1", job_id="order-tinker-t1", model_id=repo,
+                                    model_revision=fam.bases[0].revision, cap=0.05,
+                                    overrides={"training_order": {"mode": "lora", "lora": lora, "deadline_at": 9e9}})
+    spec = LoopSpec.from_admin(lora_loop_row(entry), log_root=tmp_path)
+    assert spec.model == "Qwen/Qwen4-35B-A3B"
+    pytest.importorskip("tinker_cookbook")
+    from reliquary.lora_rl import renderer_qwen4
+    from reliquary.lora_rl.loop import cookbook_config
+
+    assert renderer_qwen4.MODEL == spec.model
+    assert spec.renderer in (renderer_qwen4.THINKING, renderer_qwen4.NO_THINKING)
+    config = cookbook_config(spec)
+    assert config.model_name == spec.model
+    assert config.dataset_builder.model_name_for_tokenizer == spec.model
+
+
+def test_a_pod_env_with_extra_args_keeps_the_replay_args():
+    from reliquary.trainer import miles_gateway
+
+    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "1",
+           "RELIQUARY_MILES_EXTRA_ARGS": "--foo"}
+    pod = gateway_pod.pod_settings(ENV)
+    model = "Qwen/Qwen4-35B-A3B"
+    settings = miles_gateway.miles_settings(gateway_pod.pod_miles_env(model, env), base_model=model)
+    cmd = gateway_pod.gateway_command("/m", settings, pod, {"model_id": model, "max_lora_rank": 32,
+                                                             "task_id": "order-tinker-t1"})
+    extra = cmd[cmd.index("--extra-args") + 1]
+    assert "--foo" in extra and "--use-rollout-routing-replay --tinker-routing 40,8,256" in extra
+    assert extra.count("--use-rollout-routing-replay") == 1
+    other = gateway_pod.pod_miles_env("Qwen/Qwen3.5-9B", env)
+    assert other["RELIQUARY_MILES_EXTRA_ARGS"] == "--foo"
+    # already there: not repeated
+    both = gateway_pod.pod_miles_env(model, {**env, "RELIQUARY_MILES_EXTRA_ARGS":
+                                             gateway_pod.gateway_defaults(model)["RELIQUARY_MILES_EXTRA_ARGS"]})
+    assert both["RELIQUARY_MILES_EXTRA_ARGS"].count("--use-rollout-routing-replay") == 1

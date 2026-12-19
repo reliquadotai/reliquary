@@ -115,3 +115,51 @@ def test_a_restarted_market_serves_the_gateways_jobs_and_the_miners_leases(tmp_p
         result = client.get("/rl/trainer/tinker/jobs/j1/result", headers=gw).json()
         assert result["state"] == "done" and result["miner"] == "5M"
     assert leased["job_id"] == "j1"
+
+
+# ---- routing commitments -----------------------------------------------------------------------------------------
+from reliquary.moe.routing import RoutingShape  # noqa: E402
+from reliquary.tinker_market.store import Commitment  # noqa: E402
+
+SHAPE = RoutingShape(layers=2, top_k=2, experts=8)
+
+
+def _committed(n=2):
+    return [s | {"routing_sha256": f"{i:064x}"} for i, s in enumerate(_seqs(n))]
+
+
+def test_the_commitment_outlives_the_result_read(tmp_path):
+    clock = Clock()
+    board = _board(tmp_path / "jobs.sqlite3", clock, routing_shape=SHAPE)
+    board.submit(_job("j1"))
+    board.lease("m1", max_jobs=1)
+    board.submit_result("m1", "j1", _committed())
+    assert asyncio.run(board.result("j1", 0.1)).sequences[1]["routing_sha256"] == f"{1:064x}"
+    again = _board(tmp_path / "jobs.sqlite3", clock, routing_shape=SHAPE)
+    assert again.stats()["results_waiting"] == 0
+    store = again._store
+    assert store.commitment("j1", 1) == Commitment("m1", f"{1:064x}", 3, 2, clock.t)
+    assert store.commitment("j1", 2) is None and store.commitment("j9", 0) is None
+
+
+def test_a_plain_base_records_no_commitment(tmp_path):
+    clock = Clock()
+    board = _board(tmp_path / "jobs.sqlite3", clock)
+    board.submit(_job("j1"))
+    board.lease("m1", max_jobs=1)
+    board.submit_result("m1", "j1", _committed())
+    assert board._store.commitment("j1", 0) is None
+
+
+def test_commitments_follow_the_bases_retention(tmp_path):
+    clock = Clock()
+    board = _board(tmp_path / "jobs.sqlite3", clock, routing_shape=SHAPE, commitment_ttl_s=5000)
+    board.submit(_job("j1"))
+    board.lease("m1", max_jobs=1)
+    board.submit_result("m1", "j1", _committed())
+    clock.t += 4999
+    board.sweep()
+    assert board._store.commitment("j1", 0) is not None       # past the result's ttl, inside the base's retention
+    clock.t += 2
+    board.sweep()
+    assert board._store.commitment("j1", 0) is None

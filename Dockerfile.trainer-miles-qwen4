@@ -1,0 +1,96 @@
+# The qwen4 stack's async RL trainer and LoRA gateway, on the Miles ``feat/qwen4-lora`` head
+# (the same layout as Dockerfile.trainer-miles, plus build-time checks that Qwen4 can run in it).
+#
+# Two Pythons, one reliquary source (/opt/reliquary):
+# * the image's Python runs the gateway: Miles (the reliquadotai/miles fork, branch ``reliquary``), Megatron, Ray,
+#   and reliquary installed without dependencies (the reliquary_gate loss imports its constants and Gumbel noise);
+# * /opt/trainer-venv runs ``reliquary train-async``: reliquary's full runtime (bittensor for the signed checkpoint
+#   index, boto3 for R2, wandb) on CPU torch. The trainer holds no GPU; the gateway holds them all.
+# At start the trainer refuses a gateway whose reliquary would judge differently (``check_gateway_constants``).
+# No RELIQUARY_MILES_* is needed beyond the ones below: card count, TP, model type, flags and chunk have defaults
+# (``trainer/miles_gateway.py``), and the protocol profile comes from the controller (``/rl/trainer/config``).
+#
+#   docker build -f Dockerfile.trainer-miles-qwen4 -t reliquary-evaluation:trainer-miles-qwen4-sha-<sha8> .
+# A release tag: Docker Hub drops radixark/miles dev-* tags after ~3 weeks (dev-202611142055 is gone).
+ARG MILES_IMAGE=radixark/miles:v0.2.0
+FROM ${MILES_IMAGE}
+
+ARG MILES_REPO=https://github.com/reliquadotai/miles.git
+# Not pushed yet: this feat/qwen4-lora commit must be pushed to reliquadotai/miles before the image builds.
+ARG MILES_COMMIT=6aa07691982023c6bb99d630c1505a642100558e
+
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# The fork in place of the image's checkout (the image imports miles from /root/miles).
+RUN rm -rf /root/miles \
+ && git clone --filter=blob:none "${MILES_REPO}" /root/miles \
+ && git -C /root/miles checkout --detach "${MILES_COMMIT}"
+
+# A Tinker order's gateway pod reaches its customers through its order's Cloudflare tunnel (gateway_pod.py).
+ARG CLOUDFLARED_VERSION=2026.11.2
+ARG CLOUDFLARED_SHA256=56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf
+RUN curl -fsSL -o /usr/local/bin/cloudflared \
+      "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
+ && echo "${CLOUDFLARED_SHA256}  /usr/local/bin/cloudflared" | sha256sum -c - \
+ && chmod +x /usr/local/bin/cloudflared
+
+COPY . /opt/reliquary
+
+# Gateway side: Miles' stack stays as the image built it, but transformers 5.27.1: the base's 5.19 has no qwen4_moe
+# (the HF auditor runs the same version). miles-python execs it (a symlink would lose its venv).
+RUN pip install --no-deps -e /opt/reliquary \
+ && pip install "tinker==0.42.0" "transformers==5.27.1" \
+ && printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v python)" > /usr/local/bin/miles-python \
+ && chmod +x /usr/local/bin/miles-python \
+ && miles-python -c "import torch, miles, reliquary.trainer.miles_gateway"
+
+# Qwen4 must run in this image; each check fails the build. Miles registers no alias for qwen4_moe, so transformers
+# has to know it natively. Megatron needs the hc_head_contraction spec slot (radixark Megatron-LM PR #89): the
+# TransformerBlock module must access it as an attribute or declare it as a field (read from the AST, so a comment
+# or string does not count). The model script must parse. flash_qla is only checked as installed (find_spec plus its
+# distribution version): importing it loads CUDA libraries, which this build has no GPU for; the GPU pod imports it.
+RUN cd /root/miles && miles-python - <<'PY'
+import ast
+import importlib.metadata
+import importlib.util
+import os
+import transformers
+from miles.utils.external_utils.model_args_utils import load_model_args
+
+transformers.AutoConfig.for_model("qwen4_moe")
+
+# Located, not imported: importing megatron.core loads CUDA libraries (find_spec runs only the parent package).
+core = importlib.util.find_spec("megatron.core")
+assert core and core.submodule_search_locations, "megatron.core not found"
+block = os.path.join(list(core.submodule_search_locations)[0], "transformer", "transformer_block.py")
+assert os.path.isfile(block), "megatron.core.transformer.transformer_block not found"
+with open(block) as f:
+    tree = ast.parse(f.read())
+slot = any(
+    (isinstance(n, ast.Attribute) and n.attr == "hc_head_contraction")
+    or (isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == "hc_head_contraction")
+    for n in ast.walk(tree)
+)
+assert slot, "Megatron-LM lacks the hc_head_contraction slot"
+
+assert "--num-layers" in load_model_args("qwen4-35B-A3B")
+
+assert importlib.util.find_spec("flash_qla"), "flash_qla is not installed"
+dists = importlib.metadata.packages_distributions().get("flash_qla")
+assert dists, "flash_qla has no installed distribution"
+print("QWEN4_BUILD_CHECKS_OK", dists[0], importlib.metadata.version(dists[0]))
+PY
+
+# Trainer side: reliquary's pinned runtime in its own venv, CPU torch.
+RUN pip install uv \
+ && uv venv -p 3.12 /opt/trainer-venv \
+ && uv pip install --python /opt/trainer-venv/bin/python torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu \
+ && uv pip install --python /opt/trainer-venv/bin/python -e "/opt/reliquary[miles]" boto3 wandb
+
+ENV RELIQUARY_TRAINER_BACKEND=miles \
+    RELIQUARY_MILES_LAUNCHER=/root/miles/scripts/run_reliquary_tinker.py \
+    RELIQUARY_MILES_PYTHON=/usr/local/bin/miles-python \
+    RELIQUARY_MILES_OUTPUT_DIR=/root/trainer/miles
+
+ENTRYPOINT ["/opt/trainer-venv/bin/reliquary"]
+CMD ["train-async"]

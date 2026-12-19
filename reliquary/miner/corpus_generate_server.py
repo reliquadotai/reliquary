@@ -391,6 +391,18 @@ class VllmTurnCore:
                  gpu_memory_utilization: float | None = None, forced: bool = False,
                  lm_head_fp32: bool | None = None, dtype: str = "bfloat16", images: bool = False) -> None:
         os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        self._forced = bool(forced)
+        if self._forced:
+            # Every request carries its forced draw (``forced_draw.DrawBinding.extra_args``), placed by the
+            # runner's own lengths so a preempted turn keeps its position; the installed vLLM picks the
+            # processor and the runner it needs, before anything loads.
+            from reliquary.miner.vllm_generation import forced_draw_engine
+
+            engine, forced_processor = forced_draw_engine()
+            if engine == "v2" and proof is not None:
+                # The hidden-state capture hooks the V1 runner, which this vLLM no longer has.
+                raise RuntimeError("proof capture is not available on the V2 runner: a forced core on this vLLM "
+                                   "takes no proof")
         os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "0")
         from vllm import LLM, SamplingParams
 
@@ -404,17 +416,8 @@ class VllmTurnCore:
         vision = _has_vision_encoder(checkpoint_dir)
         self._images = bool(images) and vision
         extra = {"limit_mm_per_prompt": {"image": 0, "video": 0}} if vision and not self._images else {}
-        self._forced = bool(forced)
         if self._forced:
-            # Every request carries its forced draw (``forced_draw.DrawBinding.extra_args``),
-            # placed by the runner's own token count so a preempted turn keeps its position.
-            from reliquary.miner.vllm_generation import (
-                RunnerForcedSeedVLLMProcessor,
-                require_runner_forced_draw,
-            )
-
-            require_runner_forced_draw()
-            extra["logits_processors"] = [RunnerForcedSeedVLLMProcessor]
+            extra["logits_processors"] = [forced_processor]
             from reliquary.miner.vllm_generation import FP32_HEAD_OVERRIDES, default_lm_head_fp32
 
             # The draw reads the profile's logits: an fp32 head when it says so.

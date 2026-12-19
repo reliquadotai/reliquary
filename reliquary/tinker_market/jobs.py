@@ -15,6 +15,9 @@ them (the gateway's sample registry), and the miner is paid from that verdict.
   it expire is not given that job again. A lease holds at most ``LEASE_MAX_SAMPLES`` sequences (one vLLM batch at
   its default ``max_num_seqs``), whatever ``max_jobs`` asks: past it a GPU needs a second pass and misses the lease.
 * **Results** wait until the gateway reads them, at most ``result_ttl_s``.
+* **Routing** (a replay base, ``routing_shape`` set): each sequence carries ``routing_sha256``, the sha256 of its
+  canonical routing (``reliquary.moe.routing``); on an ``"upload"`` job also ``routing``, checked against it. The
+  commitments stay in the store for ``commitment_ttl_s`` after delivery, and no reveal is requested past it. A plain base ignores both fields.
 * **On disk** (``store``, ``store.py``): jobs, leases and unread results outlive a restart. A gap in the market's own
   liveness (``note_alive``, called by its upkeep) longer than ``DOWNTIME_GAP_S`` is ours: every lease it found open is
   extended by it, and if such a lease still expires its miner is not refused that job nor counted an attempt.
@@ -31,9 +34,13 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
+from reliquary.moe.routing import RoutingInvalid, RoutingShape, decode_routing, routing_rows, routing_sha256
+
 logger = logging.getLogger(__name__)
 
 _HEX = re.compile(r"^[0-9a-f]{16,128}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+ROUTING_MODES = ("commit", "upload")
 LEASE_TOKENS_PER_S = 8.0       # the slowest decode a lease allows for (one sequence of a full batch, with an adapter)
 LEASE_MAX_SAMPLES = 256        # sequences in one lease: a miner's batch
 DOWNTIME_GAP_S = 30.0          # a longer silence of the market's upkeep is our downtime
@@ -71,10 +78,11 @@ class SampleJob:
     free_expiry: bool = False      # its lease lived through our downtime: an expiry is not its miner's
     price: float | None = None     # its lease's price and its holder's offer (pool share per token; pricing.py)
     offer: float | None = None
+    routing_mode: str | None = None  # a replay base: "commit" or "upload" (JobBoard.submit sets it)
 
     def lease_view(self) -> dict:
         """What a miner needs to generate it."""
-        return {
+        view = {
             "job_id": self.job_id,
             "prompt_tokens": list(self.prompt_tokens),
             "num_samples": self.num_samples,
@@ -86,6 +94,9 @@ class SampleJob:
             "nonce": self.nonce,
             "lease_expires": self.lease_expires,
         }
+        if self.routing_mode is not None:
+            view["routing"] = self.routing_mode
+        return view
 
 
 @dataclass
@@ -100,8 +111,11 @@ class JobResult:
 class JobBoard:
     def __init__(self, *, vocab_size: int, lease_s: float = 60.0, result_ttl_s: float = 600.0,
                  max_queued: int = 100_000, max_attempts: int = 5,
-                 clock: Callable[[], float] = time.time, store=None) -> None:
+                 clock: Callable[[], float] = time.time, store=None,
+                 routing_shape: RoutingShape | None = None, commitment_ttl_s: float = 14400.0) -> None:
         self.vocab_size = vocab_size
+        self.routing_shape = routing_shape
+        self.commitment_ttl_s = commitment_ttl_s
         self.lease_s = lease_s
         self.result_ttl_s = result_ttl_s
         self.max_queued = max_queued
@@ -131,7 +145,8 @@ class JobBoard:
         if self._store is not None:
             self._store.save_jobs(jobs)
 
-    def _leave(self, job_id: str, *, result: "JobResult | None" = None, failure: str | None = None) -> None:
+    def _leave(self, job_id: str, *, result: "JobResult | None" = None, failure: str | None = None,
+               commitments: Sequence[tuple] = ()) -> None:
         """``job_id`` leaves the queue with its result or failure (on disk too)."""
         self._jobs.pop(job_id, None)
         if result is not None:
@@ -139,7 +154,7 @@ class JobBoard:
         if failure is not None:
             self._failed[job_id] = failure
         if self._store is not None:
-            self._store.finish(job_id, result=result, failure=failure)
+            self._store.finish(job_id, result=result, failure=failure, commitments=commitments)
         self._finish(job_id)
 
     def _read(self, job_id: str):
@@ -209,6 +224,12 @@ class JobBoard:
             raise JobError("num_samples in [1, 128] and max_tokens >= 1 required")
         if not job.temperature > 0:
             raise JobError("the forced draw needs a positive temperature")
+        if self.routing_shape is None:
+            job.routing_mode = None
+        else:
+            job.routing_mode = job.routing_mode or "commit"
+            if job.routing_mode not in ROUTING_MODES:
+                raise JobError(f"routing: one of {ROUTING_MODES}")
         job.created = self._clock()
         self._jobs[job.job_id] = job
         self._save(job)
@@ -285,7 +306,10 @@ class JobBoard:
         clean = self._check_sequences(job, sequences)
         now = self._clock()
         result = JobResult(job_id, miner, clean, now, price=job.price)
-        self._leave(job_id, result=result)
+        commitments = () if self.routing_shape is None else [
+            (idx, seq["routing_sha256"], len(job.prompt_tokens), len(seq["tokens"]))
+            for idx, seq in enumerate(clean)]
+        self._leave(job_id, result=result, commitments=commitments)
         if self.pricing is not None:
             self.pricing.delivered(miner, seconds=now - job.leased_at, offer=job.offer,
                                    tokens=sum(len(seq["tokens"]) for seq in clean))
@@ -307,8 +331,39 @@ class JobBoard:
             stop = seq.get("stop_reason")
             if stop not in ("stop", "length"):
                 raise JobError("stop_reason: 'stop' or 'length'")
-            clean.append({"tokens": tokens, "logprobs": [float(x) for x in logprobs], "stop_reason": stop})
+            row = {"tokens": tokens, "logprobs": [float(x) for x in logprobs], "stop_reason": stop}
+            if self.routing_shape is not None:
+                row |= self._check_routing(job, seq, len(tokens))
+            clean.append(row)
         return clean
+
+    def _check_routing(self, job: SampleJob, seq: dict, completion_len: int) -> dict:
+        """A replay base's routing fields of one sequence: its commitment, and on an upload job the routing."""
+        digest = seq.get("routing_sha256")
+        if not isinstance(digest, str) or not _SHA256.match(digest):
+            raise JobError("routing_sha256: 64 lowercase hex digits")
+        if job.routing_mode != "upload":
+            return {"routing_sha256": digest}
+        text = seq.get("routing")
+        if not isinstance(text, str):
+            raise JobError("routing required on an upload job")
+        shape = self.routing_shape
+        rows = routing_rows(len(job.prompt_tokens), completion_len)
+        try:
+            canonical = decode_routing(text, shape, rows, max_bytes=rows * shape.layers * shape.top_k)
+        except RoutingInvalid as error:
+            raise JobError(f"routing: {error}") from error
+        if routing_sha256(canonical) != digest:
+            raise JobError("routing does not match its commitment")
+        return {"routing_sha256": digest, "routing": text}
+
+    def commitment(self, job_id: str, idx: int):
+        """A delivered sequence's routing commitment (``store.Commitment``), or None (also once older than
+        ``commitment_ttl_s``: no reveal is asked past it)."""
+        found = None if self._store is None else self._store.commitment(job_id, idx)
+        if found is None or self._clock() - found.at > self.commitment_ttl_s:
+            return None
+        return found
 
     # ---- upkeep ---------------------------------------------------------------------------------------------
     def sweep(self, now: float | None = None) -> None:
@@ -331,6 +386,8 @@ class JobBoard:
             if now - res.finished > self.result_ttl_s:
                 self._read(job_id)
                 self._waiters.pop(job_id, None)
+        if self._store is not None and self.routing_shape is not None:
+            self._store.prune_commitments(now - self.commitment_ttl_s)
 
     def _finish(self, job_id: str) -> None:
         event = self._waiters.get(job_id)

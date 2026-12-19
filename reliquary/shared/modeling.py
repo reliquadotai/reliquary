@@ -57,6 +57,10 @@ LOGIT_SOFTCAP_ATTR = "reliquary_logit_softcap"
 
 # Multimodal checkpoints whose text weights the text-only causal LM must be told where to find.
 TEXT_WEIGHTS_UNDER_LANGUAGE_MODEL = frozenset({"gemma4"})
+# MoE families whose experts run one fixed implementation. transformers 5.27's "auto" picks batched or grouped per
+# call from GPU properties torch 2.7 lacks (H200 2026-12-18, AttributeError memory_clock_rate); a fixed one also
+# gives the same logits on every batch size. grouped_mm reads each expert once (batched_mm copies them per token).
+FIXED_EXPERTS_IMPLEMENTATION = {"qwen4_moe": "grouped_mm"}
 
 
 FLASH_ATTN_MAX_HEAD_DIM = 256
@@ -251,6 +255,9 @@ def load_text_only_model(source: str, **kwargs):
     if kwargs.get("attn_implementation") == "flash_attention_2" and max_head_dim(text_config) > FLASH_ATTN_MAX_HEAD_DIM:
         # FlashAttention 2 refuses heads over 256 (Gemma 4's global layers: 512): the kernel torch ships instead.
         kwargs["attn_implementation"] = "sdpa"
+    fixed = FIXED_EXPERTS_IMPLEMENTATION.get(getattr(config, "model_type", None))
+    if fixed is not None and "experts_implementation" not in kwargs:
+        kwargs["experts_implementation"] = fixed
     if getattr(config, "model_type", None) in TEXT_WEIGHTS_UNDER_LANGUAGE_MODEL and "key_mapping" not in kwargs:
         # Gemma 4 keeps its text weights under model.language_model.*, which its causal LM does not map itself:
         # loaded as is, every layer would stay at its random init.

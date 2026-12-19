@@ -1,7 +1,10 @@
-"""The family data. Shapes and revisions read from HF config.json on 2026-12-14."""
+"""The family data. Shapes and revisions read from HF config.json on 2026-12-14 (Qwen4: 2026-12-18).
+
+Launch catalogue (2026-12-17): Qwen3.5 9B and Qwen3.8 27B; Qwen4 joins once its routing audit is live. The other
+families are closed to new work; their code stays, and running jobs finish."""
 from __future__ import annotations
 
-from reliquary.models.spec import Base, Family, LoraSpec, RlFit, Shape
+from reliquary.models.spec import Base, Family, LoraSpec, MoeAudit, RlFit, Shape
 
 _R = "renderers:qwen38@"
 _CTX = 65536
@@ -36,7 +39,7 @@ FAMILIES: tuple[Family, ...] = (
     Family(
         "qwen3.5-4b", "Qwen3.5 4B", "Qwen3_5ForConditionalGeneration", Shape(2560, 32, None), 4, 4,
         (Base("Qwen/Qwen3.5-4B", "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a", "qwen3.5-4B"),),
-        _tasks((), ("batch", "eval", "agentic", "rl_full")), _R,
+        _tasks(), _R,
         (
             _fit("H200", 2, 2, 28_080_000, True), _fit("H200", 4, 2, 50_500_000),
             _fit("H200", 8, 2, 91_000_000), _fit("H100", 4, 4, 28_800_000), _fit("H100", 8, 4, 52_000_000),
@@ -46,18 +49,18 @@ FAMILIES: tuple[Family, ...] = (
     Family(
         "qwen3-8b", "Qwen3 8B", "Qwen3ForCausalLM", Shape(4096, 36, None), 8, 8,
         (Base("Qwen/Qwen3-8B", "b968826d9c46dd6066d109eabc6255188de91218", "qwen3-8B"),),
-        _tasks((), ("batch", "eval", "rl_lora")), None, (),
+        _tasks(), None, (),
         LoraSpec(_T1, 1, 32, "qwen3", "qwen3_disable_thinking"),
     ),
     Family(
         "qwen3-4b-base", "Qwen3 4B Base", "Qwen3ForCausalLM", Shape(2560, 36, None), 4, 4,
         (Base("Qwen/Qwen3-4B-Base", "906bfd4b4dc7f14ee4320094d8b41684abff8539", None),),
-        _tasks((), ("batch", "eval")), None, (), None,
+        _tasks(), None, (), None,
     ),
     Family(
         "gemma4-31b", "Gemma 4 31B", "Gemma4ForConditionalGeneration", Shape(5376, 60, None), 31, 31,
         (Base("google/gemma-4-31b-it", "842da3794eaa0b77d5f08bae87a17459d91ff475", None),),
-        _tasks((), ("batch", "eval")), None, (), None,
+        _tasks(), None, (), None,
     ),
     Family(
         "qwen3.5-35b-a3b", "Qwen3.5 35B A3B", "Qwen3_5MoeForConditionalGeneration", Shape(2048, 40, 256), 35, 3,
@@ -65,11 +68,24 @@ FAMILIES: tuple[Family, ...] = (
             Base("Qwen/Qwen3.5-35B-A3B", "2508b2437e382c605eb0fc52b83f5545960f6b4a", "qwen3.5-35B-A3B"),
             Base("Qwen/Qwen3.6-35B-A3B", "345d467b117d1fd5eda9b879a5988de9ae5f47a7", "qwen3.5-35B-A3B"),
         ),
-        _tasks((), ("batch", "eval", "agentic")), _R, (), None,
+        _tasks(), _R, (), None,
     ),
     Family(
         "qwen3-30b-a3b", "Qwen3 30B A3B", "Qwen3MoeForCausalLM", Shape(2048, 48, 128), 30, 3,
         (Base("Qwen/Qwen3-30B-A3B", "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39", None),),
-        _tasks((), ("batch", "eval")), None, (), None,
+        _tasks(), None, (), None,
+    ),
+    Family(
+        "qwen4-35b-a3b", "Qwen4 35B A3B", "Qwen4MoeForConditionalGeneration", Shape(2048, 40, 256), 35, 3,
+        (Base("Qwen/Qwen4-35B-A3B", "c93e56b88723044caa5fb44d752795e41f7a0cc8", "qwen4-35B-A3B"),),
+        _tasks(), None, (),
+        LoraSpec(("H200",), 1, 32, "reliquary_qwen4", "reliquary_qwen4_disable_thinking", native_targets="attn,mlp"),
+        stack="qwen4",
+        moe_audit=MoeAudit(
+            replay=True, draw_floor=0.95, inv_epsilon=0.1, group_size=16, group_threshold=0.0030, top_k=8,
+            calibrated_on="2026-12-16 H200: replay match 0.992; V2 forced-draw trace 2026-12-18; "
+                          "rank-32 adapters worst 0.960 (2026-12-18); multi-turn episodes to 60k (2026-12-19)",
+            group_bands=(32768,), group_thresholds=(0.0030, 0.0040),
+        ),
     ),
 )

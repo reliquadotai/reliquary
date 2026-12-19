@@ -161,9 +161,10 @@ SUPPORTED_ARCHITECTURES: dict[str, tuple[str, ...]] = {
         "tests/unit/test_modeling_helpers.py::test_turn_end_token_prefers_a_declared_turn_terminator",
     ),
     # Mixture-of-experts Qwen (Qwen/Qwen3.5-35B-A3B and Qwen/Qwen3.6-35B-A3B, one class served text-only like the
-    # dense conditional class; and Qwen/Qwen3-30B-A3B). The verifier routes every token itself and never takes a routing from the miner: a
-    # declared routing can be chosen among near-tie experts to move the draw. 2026-11-16 H200, vLLM 0.30 forced
-    # draw against the HF forward (torch 2.13), ~2k-token samples at T 1 under the default draw judge:
+    # dense conditional class; and Qwen/Qwen3-30B-A3B). Who routes is a family's choice (``models.MoeAudit``): a
+    # family that replays routing is verified on the miner's committed routing, the others are routed by the
+    # verifier itself, as these were. 2026-11-16 H200, vLLM 0.30 forced draw against the HF forward (torch 2.13),
+    # ~2k-token samples at T 1 under the default draw judge:
     # Qwen3.5-35B-A3B 576/576 accepted (0.58 % of positions missed, max gap 1.06); Qwen3-30B-A3B 286/288 (two
     # refused uncharged: a router near-tie flips an expert, gap up to 9.2); a top-4-expert miner 0/192, charged.
     "Qwen3_5MoeForConditionalGeneration": (
@@ -173,11 +174,19 @@ SUPPORTED_ARCHITECTURES: dict[str, tuple[str, ...]] = {
     "Qwen3MoeForCausalLM": (
         "tests/unit/test_moe_loading.py::Qwen3MoeForCausalLM",
     ),
+    # Qwen/Qwen4-35B-A3B, served text-only, on the qwen4 stack (vLLM V2 runner, transformers 5.27), verified on the
+    # miner's routing: 2026-12-16 H200 honest samples matched 0.992 (worst 0.977). Forced draw on the V2 runner:
+    # docs/design/measurements/2026-12-qwen4-forced-draw-v2.md.
+    "Qwen4MoeForConditionalGeneration": (
+        "tests/unit/test_moe_loading.py::Qwen4MoeForConditionalGeneration",
+        "docs/design/measurements/2026-12-qwen4-forced-draw-v2.md::TRACE_OK",
+    ),
 }
 SUPPORTED_MODEL_ARCHITECTURES = frozenset(SUPPORTED_ARCHITECTURES)
 # The entries above measured with routed experts. A class can ship dense and MoE checkpoints under one name
 # (Gemma 4: 31B dense, 26B-A4B with experts); only these were measured with experts.
-MOE_ARCHITECTURES = frozenset({"Qwen3_5MoeForConditionalGeneration", "Qwen3MoeForCausalLM"})
+MOE_ARCHITECTURES = frozenset({"Qwen3_5MoeForConditionalGeneration", "Qwen3MoeForCausalLM",
+                               "Qwen4MoeForConditionalGeneration"})
 # What ``architecture_of`` appends to a class name whose checkpoint routes experts unmeasured.
 UNMEASURED_EXPERTS_SUFFIX = "+experts"
 

@@ -84,7 +84,8 @@ def test_a_pod_smaller_than_the_models_layout_is_refused_with_the_minimum(model,
 def test_every_shipped_model_type_has_a_default_layout():
     from reliquary.trainer.miles_gateway import MILES_MODEL_TYPES
 
-    # a type with no RL fit row (the 35B MoE, batch/eval only) runs at DEFAULT_TP
+    # a type with no RL fit row runs at DEFAULT_TP
+    assert "qwen4-35B-A3B" in MILES_MODEL_TYPES.values()
     assert set(DEFAULT_TP_BY_MODEL_TYPE) <= set(MILES_MODEL_TYPES.values())
 
 

@@ -217,8 +217,9 @@ class _ClientCapture:
 
     WRAPPED = ("create_lora_training_client", "create_training_client_from_state_with_optimizer")
 
-    def __init__(self, service_class) -> None:
+    def __init__(self, service_class, *, train_unembed: bool | None = None) -> None:
         self.service_class = service_class
+        self.train_unembed = train_unembed      # None: the cookbook's own default
         self.training_client = None
         self.stopping = False
         self._deferred: list[Callable[[], Any]] = []
@@ -250,6 +251,8 @@ class _ClientCapture:
 
     def _capturing(self, create):
         def call(client, *args, **kwargs):
+            if self.train_unembed is not None and getattr(create, "__name__", "") == "create_lora_training_client":
+                kwargs.setdefault("train_unembed", self.train_unembed)
             pending = create(client, *args, **kwargs)
 
             async def captured():
@@ -301,6 +304,15 @@ class _StopState:
         if reason is not None:
             self.on_stop()
             raise LoopStopped(reason, batch)
+
+
+def lora_train_unembed(model: str) -> bool | None:
+    """False for a family whose gateway serves native LoRA targets (no LM head: it refuses ``train_unembed=True``,
+    the cookbook's default); None, the cookbook's default, otherwise."""
+    from reliquary.models.registry import family_for_repo
+
+    family = family_for_repo(model)
+    return False if family is not None and family.lora is not None and family.lora.native_targets else None
 
 
 def prunable(records: list[Mapping[str, Any]], keep: int) -> list[str]:
@@ -449,7 +461,7 @@ async def run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable
     stop = _StopState(spec, lambda: coalescer.sampled_tokens, base=_resumed_sampled_tokens(spec.log_path))
     config = cookbook_config(spec)
     pruner = _Pruner(spec.log_path, delete_checkpoint or gateway_delete(spec.base_url, api_key), MANAGED_PERIODIC_KEPT)
-    with _ClientCapture(tinker.ServiceClient) as capture, _StepGate(train, stop.gate):
+    with _ClientCapture(tinker.ServiceClient, train_unembed=lora_train_unembed(spec.model)) as capture, _StepGate(train, stop.gate):
         stop.on_stop = lambda: setattr(capture, "stopping", True)
         task = asyncio.create_task(train.main(config))
         due_at = None

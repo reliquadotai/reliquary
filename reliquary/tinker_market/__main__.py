@@ -151,13 +151,15 @@ class Pay:
             return "max_tokens"
         return None
 
-    async def strike(self, hotkey: str) -> None:
-        """One confirmed failure (``audit_policy``): suspect, banned after ``ban_after_failures``."""
+    async def strike(self, hotkey: str, failure_id: str | None = None) -> None:
+        """One confirmed failure (``audit_policy``): suspect, banned after ``ban_after_failures``. ``failure_id``
+        (64 hex): a retry of the same failure counts once; None: a new failure per call."""
         from reliquary.corpus.audit_policy import after_confirmed_failure
 
         now = self.clock()
-        # the miners document keys a failure by a 64-hex submission id: one per strike
-        failure = hashlib.sha256(f"tinker-strike:{self.job_id}:{hotkey}:{uuid.uuid4()}".encode()).hexdigest()
+        # the miners document keys a failure by a 64-hex submission id
+        failure = failure_id or hashlib.sha256(
+            f"tinker-strike:{self.job_id}:{hotkey}:{uuid.uuid4()}".encode()).hexdigest()
         await self.miner_states.update(hotkey, lambda m: after_confirmed_failure(
             m, self.params, now, failure, received_at=now))
         logger.warning("tinker market: strike on %s", hotkey)
@@ -203,6 +205,9 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     lab) nothing is written or paid."""
     from fastapi import FastAPI
 
+    from reliquary.models.registry import family_for_repo
+    from reliquary.moe.reveals import RevealBook
+    from reliquary.moe.routing import routing_shape
     from reliquary.tinker_market.jobs import JobBoard
     from reliquary.tinker_market.ledger import TinkerLedger
     from reliquary.tinker_market.routes import build_router
@@ -212,7 +217,67 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     state = Path(args.state_dir)
     state.mkdir(parents=True, exist_ok=True)
     store = JobStore(state / "tinker-jobs.sqlite3")
-    board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s, store=store)
+    lab_model = getattr(args, "lab_model", "") or ""
+    family = family_for_repo(pay.task.model_id if pay is not None else lab_model)
+    audit = family.moe_audit if family is not None else None
+    shape = routing_shape(family) if family is not None else None
+    board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s, store=store, routing_shape=shape,
+                     **({"commitment_ttl_s": audit.commitment_ttl_s} if audit is not None else {}))
+    reveals = groups = misses = on_routing_stats = None
+    if shape is not None:                       # a replay base: its reveal book and per-miner windows
+        from reliquary.moe.reveals import sequence_key
+        from reliquary.moe.windows import GroupWindows, MissWindows, failure_id
+
+        # a failing window queues its strike in its own file; upkeep strikes it (strike_pending)
+        groups = GroupWindows(state / "moe-groups.sqlite3", size=audit.group_size, threshold=audit.group_threshold)
+        misses = MissWindows(state / "moe-misses.sqlite3", size=16, limit=2)
+
+        def on_outcome(hotkey: str, outcome: str, key: str) -> None:
+            # called synchronously by the book; must not raise (a raising callback loses the outcome)
+            if outcome != "revealed":
+                logger.info("tinker market: routing reveal %s of %s: %s", key, hotkey, outcome)
+            if outcome == "invalid":
+                try:
+                    logger.warning("tinker market: confirmed failure of %s: invalid routing reveal %s", hotkey, key)
+                    misses.queue_strike(hotkey, family.id, failure_id("invalid", hotkey, family.id, key))
+                except Exception:  # noqa: BLE001
+                    logger.exception("tinker market: strike for reveal %s of %s not queued", key, hotkey)
+            try:
+                if misses.record(hotkey, family.id, outcome == "missed", ref=key):
+                    logger.warning("tinker market: confirmed failure of %s: missed routing reveals", hotkey)
+            except Exception:  # noqa: BLE001
+                logger.exception("tinker market: routing reveal outcome %s of %s not recorded", key, hotkey)
+
+        def on_routing_stats(miner: str, job_id: str, index: int, cells_over: int, cells: int) -> None:
+            if groups.add(miner, family.id, cells_over, cells, sequence_key(job_id, index)):
+                logger.warning("tinker market: confirmed failure of %s: routing statistic over the group "
+                               "threshold", miner)
+
+        reveals = RevealBook(state / "tinker-routing.sqlite3", base=family.id, shape=shape,
+                             deadline_s=audit.reveal_deadline_s, on_outcome=on_outcome,
+                             retention_s=audit.commitment_ttl_s, now=pay.clock if pay is not None else time.time)
+
+    def note_alive() -> None:
+        """Our liveness; a downtime gap also moves the pending reveal deadlines."""
+        gap = board.note_alive()
+        if reveals is not None:
+            reveals.extend(gap)
+
+    async def strike_pending() -> None:
+        """Strike each queued confirmed failure, then drop it; one that fails stays queued for the next pass and
+        the next one is tried. The lab strikes nobody."""
+        for book in (groups, misses):
+            if book is None:
+                continue
+            for hotkey, _base, failure in book.strikes():
+                if pay is not None:
+                    try:
+                        await pay.strike(hotkey, failure_id=failure)
+                    except Exception:  # noqa: BLE001 - retried next pass
+                        logger.exception("tinker market: strike on %s failed; retried", hotkey)
+                        continue
+                book.struck(failure)
+
     pricing = None
     if pay is not None:
         from reliquary.tinker_market.pricing import build_pricing
@@ -244,8 +309,6 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             ledger.record_stop(reason)
             logger.info("tinker market: order %s stopped (%s)", pay.task.task_id, reason)
         return True
-
-    lab_model = getattr(args, "lab_model", "") or ""
 
     def view() -> dict:
         if pay is None:
@@ -312,11 +375,17 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
             except Exception:  # noqa: BLE001 - must not hold back the sweep and the pay flush below
                 logger.exception("tinker market checkpoint stop failed")
             try:
+                await strike_pending()
+            except Exception:  # noqa: BLE001 - retried next pass
+                logger.exception("tinker market strike failed")
+            try:
                 if pay is not None and read_registry is not None and time.monotonic() - last_refresh >= 60:
                     last_refresh = time.monotonic()
                     await pay.refresh(read_registry)
-                board.note_alive()
+                note_alive()
                 board.sweep()
+                if reveals is not None:
+                    reveals.sweep()
                 ledger.prune()
                 if pay is not None:
                     await ledger.flush(pay.records, pay.job_id, pay.settler.observe)
@@ -362,7 +431,7 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
-        board.note_alive()                      # the time since the last run, if any, is our downtime
+        note_alive()                            # the time since the last run, if any, is our downtime
         tasks = [asyncio.create_task(upkeep())]
         if pay is not None:
             tasks.append(asyncio.create_task(settle()))
@@ -377,14 +446,19 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
                 task.cancel()
             ledger.close()
             store.close()
+            for book in (reveals, groups, misses):
+                if book is not None:
+                    book.close()
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(build_router(board, gateway_auth=gateway_auth, validator_hotkey=args.validator_hotkey,
                                     admit=admit, on_verdicts=on_verdicts, on_delivery=ledger.deliver,
                                     config=config,
-                                    view=view, checkpoints=checkpoints,
+                                    view=view, checkpoints=checkpoints, reveals=reveals,
+                                    routing_stats=on_routing_stats,
                                     verify=not args.no_verify))
-    app.state.board, app.state.ledger, app.state.pay = board, ledger, pay
+    app.state.board, app.state.ledger, app.state.pay, app.state.reveals = board, ledger, pay, reveals
+    app.state.groups, app.state.misses, app.state.strike_pending = groups, misses, strike_pending
     app.state.spend_summary, app.state.stop_checkpoints = spend_summary, stop_checkpoints
     return app
 

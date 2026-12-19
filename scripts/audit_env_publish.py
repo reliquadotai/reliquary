@@ -3,6 +3,9 @@ Hugging Face repo an audit card boots from: one commit per Catalyst revision, ta
 platform sets: AUDIT_ENV_REVISION (the commit) and AUDIT_BOOT_SHA256.
 
     HF_TOKEN=... python scripts/audit_env_publish.py --tarball audit-env.tar.zst --tag <catalyst sha8>
+
+A stack other than v1 (docker/Dockerfile.audit-env-<stack>) is tagged ``<sha8>-<stack>``: the platform's
+``AUDIT_ENV_REVISIONS_JSON`` maps each stack to its revision.
 """
 from __future__ import annotations
 
@@ -23,9 +26,11 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def publish(tarball: Path, boot: Path, *, repo: str, revision_tag: str, api) -> dict:
+def publish(tarball: Path, boot: Path, *, repo: str, revision_tag: str, api, stack: str = "v1") -> dict:
     from huggingface_hub import CommitOperationAdd
 
+    if stack != "v1":
+        revision_tag = f"{revision_tag}-{stack}"
     env_sha, boot_sha = sha256_of(tarball), sha256_of(boot)
     api.create_repo(repo, repo_type="model", private=False, exist_ok=True)
     commit = api.create_commit(
@@ -44,9 +49,11 @@ def main() -> None:
     parser.add_argument("--tarball", type=Path, required=True)
     parser.add_argument("--tag", required=True, help="the Catalyst revision the env was built from (sha8)")
     parser.add_argument("--repo", default=REPO)
+    parser.add_argument("--stack", default="v1", help="the software stack the env was built for")
     parser.add_argument("--boot", type=Path, default=BOOT)
     args = parser.parse_args()
-    print(json.dumps(publish(args.tarball, args.boot, repo=args.repo, revision_tag=args.tag, api=HfApi()), indent=1))
+    print(json.dumps(publish(args.tarball, args.boot, repo=args.repo, revision_tag=args.tag, api=HfApi(),
+                             stack=args.stack), indent=1))
 
 
 if __name__ == "__main__":

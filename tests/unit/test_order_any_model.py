@@ -96,7 +96,8 @@ def test_every_supported_architecture_names_evidence_that_exists():
                                             "Qwen3_5ForCausalLM",
                                             "Gemma4ForConditionalGeneration",
                                             "Qwen3_5MoeForConditionalGeneration",
-                                            "Qwen3MoeForCausalLM"}
+                                            "Qwen3MoeForCausalLM",
+                                            "Qwen4MoeForConditionalGeneration"}
     # One table: the startup check reads the same names.
     assert SUPPORTED_MODEL_ARCHITECTURES == frozenset(SUPPORTED_ARCHITECTURES)
     for architecture, evidence in SUPPORTED_ARCHITECTURES.items():

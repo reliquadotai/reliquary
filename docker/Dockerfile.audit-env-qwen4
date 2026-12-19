@@ -1,0 +1,26 @@
+# The qwen4 stack's relocatable audit env: docker/Dockerfile.audit-env with the transformers that ships Qwen4
+# (5.27, which needs huggingface-hub 2.x). Same CPython, torch and kernels as the v1 env; the repo is installed
+# without its declared pins (transformers 5.10.4, hub < 1.32 belong to the v1 stack), its other dependencies as is.
+#   docker build -f docker/Dockerfile.audit-env-qwen4 -t audit-env-qwen4 . -> /out/audit-env.tar.zst
+#   then: python scripts/audit_env_publish.py --stack qwen4 --tarball audit-env.tar.zst --tag <catalyst sha8>
+FROM python:3.12-slim-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends wget ca-certificates git zstd && rm -rf /var/lib/apt/lists/*
+RUN pip install uv==0.8.17
+ENV UV_PYTHON_INSTALL_DIR=/opt/py UV_LINK_MODE=copy
+# GitHub's release download fails now and then: retried.
+RUN for i in 1 2 3 4 5; do uv python install 3.12.11 && break; sleep 10; done && uv venv /opt/av --python 3.12.11 --relocatable
+ENV VIRTUAL_ENV=/opt/av
+RUN uv pip install --python /opt/av/bin/python torch==2.7.0 --index-url https://download.pytorch.org/whl/cu128
+RUN wget -q https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.7cxx11abiTRUE-cp312-cp312-linux_x86_64.whl -P /tmp/ \
+ && wget -q https://github.com/Dao-AILab/causal-conv1d/releases/download/v1.5.2/causal_conv1d-1.5.2+cu12torch2.7cxx11abiTRUE-cp312-cp312-linux_x86_64.whl -P /tmp/ \
+ && uv pip install --python /opt/av/bin/python /tmp/flash_attn-*.whl /tmp/causal_conv1d-*.whl flash-linear-attention==0.5.0 \
+      "transformers==5.27.1" "huggingface-hub==2.8.0" \
+ && rm /tmp/*.whl
+COPY . /opt/reliquary-src
+# The repo's dependencies minus the v1 pins above, then the repo itself without them.
+RUN /opt/av/bin/python -c "import tomllib; deps = tomllib.load(open('/opt/reliquary-src/pyproject.toml', 'rb'))['project']['dependencies']; skip = ('transformers', 'huggingface-hub', 'torch'); print('\n'.join(d for d in deps if not d.replace(' ', '').lower().startswith(skip)))" > /tmp/deps.txt \
+ && printf 'torch==2.7.0\ntransformers==5.27.1\nhuggingface-hub==2.8.0\n' > /tmp/keep.txt \
+ && uv pip install --python /opt/av/bin/python --constraint /tmp/keep.txt -r /tmp/deps.txt boto3 hf_transfer zstandard \
+ && uv pip install --python /opt/av/bin/python --no-deps /opt/reliquary-src \
+ && /opt/av/bin/python -c "import transformers, huggingface_hub; assert transformers.__version__ == '5.27.1' and huggingface_hub.__version__ == '2.8.0'; from transformers import Qwen4MoeForConditionalGeneration; import reliquary.validator.corpus_audit_executor, flash_attn, fla, causal_conv1d; print('IMPORT_OK')"
+RUN mkdir /out && tar -C / -cf - opt/py opt/av | zstd -T0 -6 -o /out/audit-env.tar.zst && ls -la /out

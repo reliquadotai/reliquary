@@ -536,3 +536,112 @@ def test_the_generator_refuses_the_v2_runner(monkeypatch):
 
     with pytest.raises(RuntimeError, match="V2"):
         VLLMRolloutGenerator("model")
+
+
+# --------------------------------------------------------------------------
+# Routing on a replay base: the engine returns each request's routed experts.
+
+class _RoutingEngine:
+    """vLLM's LLM reduced to add_request/step: each request ends on its first step with routed experts."""
+
+    def __init__(self, routing=True, layers=2, top_k=3):
+        self.llm_engine = self
+        self.routing, self.layers, self.top_k = routing, layers, top_k
+        self.requests = {}
+
+    def add_request(self, request_id, prompt, params, **kwargs):
+        self.requests[request_id] = list(prompt["prompt_token_ids"])
+
+    def abort_request(self, ids):
+        pass
+
+    def has_unfinished_requests(self):
+        return bool(self.requests)
+
+    def step(self):
+        finished = []
+        for request_id, prompt in list(self.requests.items()):
+            completion = [11, 12, 13]
+            rows = len(prompt) + len(completion) - 1
+            routed = (np.arange(rows * self.layers * self.top_k).reshape(rows, self.layers, self.top_k)
+                      + int(request_id.rsplit("-", 1)[1]) if self.routing else None)
+            finished.append(SimpleNamespace(request_id=request_id, finished=True, outputs=[SimpleNamespace(
+                token_ids=completion, logprobs=None, routed_experts=routed)]))
+            del self.requests[request_id]
+        return finished
+
+
+def _run_group(generator, key, prompt, rollouts):
+    from vllm.sampling_params import RequestOutputKind  # noqa: F401
+    generator.add_group(key, prompt, [{} for _ in range(rollouts)], 8, eos_ids=[99])
+    done = []
+    while not done:
+        done = generator.step_groups(1.0)
+    return done
+
+
+@pytest.fixture
+def _vllm_output_kind(monkeypatch):
+    import sys
+    import types
+    module = types.ModuleType("vllm.sampling_params")
+    module.RequestOutputKind = SimpleNamespace(FINAL_ONLY="final")
+    monkeypatch.setitem(sys.modules, "vllm", sys.modules.get("vllm") or types.ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", module)
+
+
+def test_a_routing_generator_asks_vllm_for_routed_experts(monkeypatch):
+    vllm = _fake_vllm(monkeypatch)
+    built = {}
+    vllm.LLM = lambda **kwargs: built.update(kwargs)
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+
+    VLLMRolloutGenerator("model", routing=True)
+
+    assert built["enable_return_routed_experts"] is True
+    assert built["enable_prefix_caching"] is True
+
+
+def test_a_plain_generator_keeps_its_engine_settings(monkeypatch):
+    vllm = _fake_vllm(monkeypatch)
+    built = {}
+    vllm.LLM = lambda **kwargs: built.update(kwargs)
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+
+    VLLMRolloutGenerator("model")
+
+    assert "enable_return_routed_experts" not in built
+    assert "enable_prefix_caching" not in built
+
+
+def test_take_routing_returns_each_rollouts_rows_in_order(_vllm_output_kind):
+    generator = VLLMRolloutGenerator("model", engine=_RoutingEngine(), sampling_params_class=_FakeParams,
+                                     routing=True)
+
+    _run_group(generator, "a", [1, 2, 3, 4], 3)
+    routing = generator.take_routing("a")
+
+    assert [r.shape for r in routing] == [(6, 2, 3)] * 3
+    assert [int(r[0, 0, 0]) for r in routing] == [0, 1, 2]
+    with pytest.raises(KeyError):
+        generator.take_routing("a")
+
+
+def test_generator_returns_one_row_per_position_with_a_cached_prefix(_vllm_output_kind):
+    generator = VLLMRolloutGenerator("model", engine=_RoutingEngine(), sampling_params_class=_FakeParams,
+                                     routing=True)
+
+    _run_group(generator, "a", [1, 2, 3, 4], 2)
+    generator.take_routing("a")
+    _run_group(generator, "b", [1, 2, 3, 4], 2)   # same prompt: its prefix is served from the cache
+
+    assert [r.shape[0] for r in generator.take_routing("b")] == [4 + 3 - 1] * 2
+
+
+def test_a_routing_generator_keeps_none_when_the_engine_returns_none(_vllm_output_kind):
+    generator = VLLMRolloutGenerator("model", engine=_RoutingEngine(routing=False),
+                                     sampling_params_class=_FakeParams, routing=True)
+
+    _run_group(generator, "a", [1, 2], 2)
+
+    assert generator.take_routing("a") == [None, None]
