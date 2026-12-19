@@ -53,8 +53,11 @@ RELIQUARY_EXECUTOR_TOKEN=<token> reliquary corpus audit-executor \
 
 - `--base-market-url`: the origin only (`https://api.reliqua.ai`, no path) whose
   `/rl/internal/audit/{claim,heartbeat,<lease>/result}` reach the base's market process (it replaces `--control`).
-  The executor sends `X-Reliquary-Base: <model-id>` on every call; the RL front relays by it (the only running
-  base when the header is absent; 409 when several run and none is named, 404 when none runs).
+  The executor sends `X-Reliquary-Base: <model-id>@<revision>` on every call (the model alone until it knows the
+  revision); the RL front relays by it: `model@revision` exactly, a model alone to its one running revision (409
+  `base_ambiguous` when two run, e.g. during a revision change: start cards with `--model-revision`), the only
+  running base when the header is absent (409 when several run, 404 when none). Until the market is mapped and up
+  behind the front (404, 409, 502, 503, 504) the card's first heartbeat retries with capped backoff (2 s to 60 s).
 - `--admin-url`: where the card reports adapter load tests (`POST /admin/v1/adapters/<sha256>/load-test`).
 - The token:
   - registered in the admin executors (`POST /admin/v1/executors`, its `token_sha256`) with scope `corpus` or

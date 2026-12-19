@@ -508,4 +508,5 @@ def test_the_map_lists_every_running_base_even_a_standing_one_with_no_task(tmp_p
     rig = Rig(tmp_path, base_market_of=_q4, standing_bases=("base:Qwen/Qwen4-35B-A3B@c93e",))
     rig.sup.tick()
     assert rig.map()["tasks"] == {}
-    assert rig.map()["bases"] == {"Qwen/Qwen4-35B-A3B": {"port": 9100, "revision": "c93e"}}
+    assert rig.map()["bases"] == {"Qwen/Qwen4-35B-A3B@c93e": {"port": 9100, "model": "Qwen/Qwen4-35B-A3B",
+                                                              "revision": "c93e"}}

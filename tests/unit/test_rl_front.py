@@ -296,3 +296,65 @@ async def test_two_bases_without_header_answer_409_and_none_answers_404(tmp_path
         _with_bases(s, {"M1": {"port": 8002, "revision": "r"}, "M2": {"port": 8001, "revision": "r"}})
         r = await c.post("/rl/internal/audit/claim", json={})
         assert r.status_code == 409 and r.json() == {"error": "base_unknown"}
+
+
+async def test_base_markets_are_keyed_by_model_at_revision(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    _with_bases(s, {"Q4@r1": {"port": 8001, "model": "Q4", "revision": "r1"},
+                    "Q4@r2": {"port": 8002, "model": "Q4", "revision": "r2"},
+                    "Q9@r1": {"port": 8002, "model": "Q9", "revision": "r1"}})
+    async with s.client() as c:
+        async def task(base):
+            return await c.post("/rl/internal/audit/claim", json={}, headers={"X-Reliquary-Base": base})
+
+        assert (await task("Q4@r1")).json()["task"] == "a" and (await task("Q4@r2")).json()["task"] == "b"
+        assert (await task("Q9")).json()["task"] == "b", "a model alone picks its single live revision"
+        both = await task("Q4")
+        assert both.status_code == 409 and both.json() == {"error": "base_ambiguous"}
+        assert (await task("Q4@r3")).status_code == 409
+
+
+async def test_the_audit_relay_refuses_traversal_segments(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    _with_bases(s, {"M1@r": {"port": 8002, "model": "M1", "revision": "r"}})
+    async with s.client() as c:
+        for path in ("/rl/internal/audit/%2e%2e/%2e%2e/rl/x", "/rl/internal/audit/%2E%2e/claim",
+                     "/rl/internal/audit/a%2f..%2fb", "/rl/internal/audit//claim"):
+            r = await c.post(path, json={})
+            assert r.status_code == 404 and r.json() == {"error": "not_found"}, path
+        assert (await c.post("/rl/internal/audit/claim", json={})).json()["task"] == "b"
+    from reliquary.validator.rl_front import _traversal
+
+    for path in ("/rl/internal/audit/../../rl/x", "/rl/internal/audit/./claim", "/rl/internal/market/.."):
+        assert _traversal(Request({"type": "http", "path": path, "raw_path": path.encode(), "headers": []}), path)
+    assert not _traversal(Request({"type": "http", "path": "/rl/internal/audit/claim", "headers": []}),
+                          "/rl/internal/audit/claim")
+
+
+async def test_a_card_started_before_its_market_waits_through_the_fronts_answers(tmp_path, monkeypatch):
+    """No base mapped yet (404), the market down behind the front (503): the first heartbeat retries."""
+    from reliquary.validator import corpus_audit_executor as mod
+
+    waits = []
+
+    async def fake_sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:                                # the market comes up behind the front
+            _with_bases(s, {"M1@r": {"port": 8002, "model": "M1", "revision": "r"}})
+            s.down.add(8002)
+        if len(waits) == 3:
+            s.down.discard(8002)
+            s.apps[8002] = beat
+
+    async def heartbeat(request):
+        return JSONResponse({"executor_id": "e", "model_id": "M1", "model_revision": "r"})
+
+    beat = Starlette(routes=[Route("/rl/internal/audit/heartbeat", heartbeat, methods=["POST"])])
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
+    async with s.client() as c:
+        ex = mod.AuditExecutor(http=c, executor_id="e", token="t", model_id="M1", model_revision="r",
+                               prefix="/rl/internal/audit", base_market=True, load_model=lambda m, r: None)
+        answer = await ex._first_heartbeat()
+    assert answer["model_id"] == "M1" and len(waits) == 3 and waits == sorted(waits)
+    assert max(waits) <= mod.START_RETRY_MAX_SECONDS

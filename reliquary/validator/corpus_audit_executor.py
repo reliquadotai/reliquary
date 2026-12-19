@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 20.0
 START_RETRY_FIRST_SECONDS = 2.0     # first wait when the market is not up yet
 START_RETRY_MAX_SECONDS = 60.0
+START_RETRY_STATUSES = frozenset({404, 409, 502, 503, 504})   # the front: no market mapped yet, or it is down
 IDLE_SECONDS = 2.0
 # After a control refused v3, how long before the executor offers it again.
 V3_RETRY_SECONDS = 600.0
@@ -491,19 +492,24 @@ class AuditExecutor(LeaseExecutor):
             logger.exception("audit executor %s: capacity not measured in %s", self._executor_id, dtype)
 
     def _name_base(self) -> None:
-        # The front relays the base market's routes by this header.
+        # The front relays the base market's routes by this header: model@revision when known.
         if self._base_market and self.model_id:
-            self._headers["X-Reliquary-Base"] = self.model_id
+            self._headers["X-Reliquary-Base"] = (f"{self.model_id}@{self.model_revision}" if self.model_revision
+                                                 else self.model_id)
 
     async def _first_heartbeat(self) -> dict:
-        """The first heartbeat, retried with capped exponential backoff while the market is not up."""
+        """The first heartbeat, retried with capped exponential backoff while the market is not up: unreachable, or
+        not up behind the front (404/409 no base mapped yet, 502/503/504 the market down or starting)."""
         import httpx
 
         wait = START_RETRY_FIRST_SECONDS
         while True:
             try:
                 return await self.heartbeat()
-            except httpx.TransportError as exc:
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                if (isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code not in START_RETRY_STATUSES):
+                    raise
                 logger.warning("audit executor %s: market not reachable (%r); retrying in %.0f s",
                                self._executor_id, exc, wait)
                 await asyncio.sleep(wait)

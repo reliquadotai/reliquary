@@ -3,8 +3,9 @@ controller of each task, which listens on a local port (the supervisor's map fil
 
 * ``/rl/<task>/<rest>``  ->  ``http://127.0.0.1:<port>/rl/<rest>`` of that task's controller;
 * ``/rl/<rest>`` and every non-``/rl`` path  ->  the default task's controller (503 while it restarts);
-* ``/rl/internal/audit/*`` and ``/rl/internal/market``  ->  the base market named by ``X-Reliquary-Base``
-  (the only one when there is one);
+* ``/rl/internal/audit/*`` and ``/rl/internal/market``  ->  the base market named by ``X-Reliquary-Base``:
+  ``model@revision``, or a model alone when one revision of it runs (409 ``base_ambiguous`` when several do); no
+  header: the only one when there is one. A dot, empty or encoded-slash segment there is refused;
 * ``GET /rl/tasks``  ->  the live tasks with their auction views and models (miners pick a task from it).
 
 Trainer paths (``/rl/<task>/trainer/*``) cross the front only over HTTPS (the request's scheme: the host's TLS
@@ -41,6 +42,26 @@ _HOP_BY_HOP = {"x-forwarded-prefix", "connection", "keep-alive", "proxy-authenti
 
 class _BodyTooLarge(Exception):
     pass
+
+
+def _base_of(bases: dict, want: str) -> tuple[dict | None, str]:
+    """The relay's target among the supervisor's ``bases`` (keyed ``model@revision``) for the header ``want``."""
+    if not want:
+        return (next(iter(bases.values())), "") if len(bases) == 1 else (None, "base_unknown")
+    if want in bases:
+        return bases[want], ""
+    same = [v for k, v in bases.items() if (v.get("model") or k.rpartition("@")[0] or k) == want]
+    if len(same) == 1:
+        return same[0], ""
+    return None, "base_ambiguous" if same else "base_unknown"
+
+
+def _traversal(request: Request, path: str) -> bool:
+    """A dot or empty segment, or an encoded slash, dot or backslash, in a relayed path."""
+    raw = request.scope.get("raw_path", b"").decode("latin-1").lower()
+    segments = path.split("/")[1:]
+    return (any(s in ("", ".", "..") for s in segments) or "%2f" in raw or "%2e" in raw or "%5c" in raw
+            or "\\" in path)
 
 
 def _refuse(status: int, error: str) -> JSONResponse:
@@ -170,11 +191,12 @@ def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.Asy
         current = tasks_map.get()
         if path.startswith("/rl/internal/audit/") or path == "/rl/internal/market":
             # A base market's audit and market routes: the base is named by X-Reliquary-Base.
+            if _traversal(request, path):
+                return _refuse(404, "not_found")
             bases = current["bases"]
-            want = request.headers.get("x-reliquary-base", "")
-            hit = bases.get(want) if want else (next(iter(bases.values())) if len(bases) == 1 else None)
+            hit, why = _base_of(bases, request.headers.get("x-reliquary-base", "").strip())
             if hit is None:
-                return _refuse(404 if not bases else 409, "base_unknown")
+                return _refuse(404 if not bases else 409, why)
             return await proxy(request, int(hit["port"]), path.replace("/rl/internal/market", "/rl/market"), None)
         segments = path.split("/")   # "", "rl", <task>, ...
         if segments[1:2] == ["rl"] and "" in segments[2:-1]:

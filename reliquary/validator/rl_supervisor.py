@@ -329,9 +329,10 @@ class Supervisor:
                            "tasks": {t: {"port": r.port, "run": t,
                                          **({"model": self._models[t]} if t in self._models else {})}
                                      for t, r in sorted(self._visible().items())},
-                           # Every running base market, standing or not: the audit relay's targets.
-                           "bases": {k[len("base:"):].rpartition("@")[0]:
-                                     {"port": r.port, "revision": k.rpartition("@")[2]}
+                           # Every running base market, standing or not, by model@revision: the audit relay's targets.
+                           "bases": {k[len("base:"):]:
+                                     {"port": r.port, "model": k[len("base:"):].rpartition("@")[0],
+                                      "revision": k.rpartition("@")[2]}
                                      for k, r in sorted(self._running.items()) if k.startswith("base:")}},
                           sort_keys=True)
         if body == self._written:
