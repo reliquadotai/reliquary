@@ -356,3 +356,171 @@ def test_deliveries_append_to_the_journal_and_a_crash_loses_nothing(tmp_path, mo
     asyncio.run(again.upkeep_once())
     assert again._journal_path(BASE_ORDER).stat().st_size == 0
     again.close()
+
+
+# ---- pre-deploy review: window, journal failures, idle journals, final shards ------------------------------------
+
+def test_the_base_task_window_grows_with_live_miners_and_each_hotkey_holds_a_capped_share(tmp_path):
+    from reliquary.base_market.runtime import BACKGROUND_HOTKEY_JOBS, BACKGROUND_WINDOW_MIN
+
+    miners = [f"5M{i:02d}" for i in range(10)]
+    m = _market(tmp_path, Records(), base_prompts=400)
+    asyncio.run(m.upkeep_once())
+    assert len(m.board._jobs) == BACKGROUND_WINDOW_MIN, "the floor before any miner is seen"
+    for hk in miners:
+        m.board.note_contact(hk, heartbeat=True)
+    asyncio.run(m.upkeep_once())
+    assert len(m.board._jobs) >= len(miners) * BACKGROUND_HOTKEY_JOBS
+    for hk in miners:
+        leased = m.board.lease(hk, max_jobs=1000, free_tokens=10**9)
+        assert len(leased) == BACKGROUND_HOTKEY_JOBS, hk
+    m.board.note_contact("5Late", heartbeat=True)          # one more miner: room for its share
+    asyncio.run(m.upkeep_once())
+    assert m.board.lease(miners[0], max_jobs=10, free_tokens=10**9) == []
+    assert m.board.refusal == "background_full", "polling harder gets no more"
+    assert len(m.board.lease("5Late", max_jobs=1000, free_tokens=10**9)) == BACKGROUND_HOTKEY_JOBS
+    m.close()
+
+
+def test_a_failed_journal_write_changes_nothing():
+    from reliquary.tinker_market.jobs import JobResult, SampleJob
+
+    view = _view(BASE_ORDER, prompts=3, samples=2, max_new=100, job_class="background")
+    src = OrderSource(view, records=Records(), adapter=None, factors=F, clock=time.time)
+    [job, other] = src.pending_jobs(2)
+    [sid, _] = src.on_delivered(other, JobResult(other.job_id, "5M", _seqs(2), 1.0))
+
+    def full(op):
+        raise OSError(28, "No space left on device")
+
+    src.journal = full
+    before = _state(src)
+    for call in (lambda: src.on_delivered(job, JobResult(job.job_id, "5M", _seqs(2), 1.0)),
+                 lambda: src.on_verdict(sid, True),
+                 lambda: src.on_job_failed(SampleJob(job.job_id, (), 1, 1, 1.0, (), None, ""), "x"),
+                 lambda: src.pending_jobs(5)):
+        try:
+            call()
+        except OSError:
+            pass
+        else:
+            raise AssertionError("the write error is raised")
+        assert _state(src) == before
+
+
+def test_a_broken_journal_line_is_accepted_only_last():
+    from reliquary.base_market.orders import replay_journal
+
+    view = _view(BASE_ORDER, prompts=3, samples=2, max_new=100, job_class="background")
+    lines = []
+    src = OrderSource(view, records=Records(), adapter=None, factors=F, clock=time.time)
+    src.journal = lambda op: lines.append(json.dumps(op))
+    src.pending_jobs(3)
+    fresh = OrderSource(view, records=Records(), adapter=None, factors=F, clock=time.time)
+    import pytest
+
+    with pytest.raises(ValueError, match="broken"):
+        replay_journal(fresh, [lines[0], '{"op": "iss', *lines[1:]])
+    fresh = OrderSource(view, records=Records(), adapter=None, factors=F, clock=time.time)
+    assert replay_journal(fresh, [*lines, '{"op": "iss', ""]) == len(lines)
+
+
+def test_a_journal_write_failure_on_the_market_recovers_without_a_torn_line(tmp_path):
+    records = Records()
+    m = _market(tmp_path, records, base_prompts=4, base_window=4)
+    asyncio.run(m.upkeep_once())
+    journal = m._journals[BASE_ORDER]
+    real, failing = journal.handle, [True]
+
+    class Torn:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def write(self, text):
+            if failing[0]:
+                real.write(text[: len(text) // 2])         # a partial write, then the disk is full
+                real.flush()
+                raise OSError(28, "No space left on device")
+            return real.write(text)
+
+    journal.handle = Torn()
+    [lease] = m.board.lease("5Miner", max_jobs=1, free_tokens=100_000)
+    try:
+        m.board.submit_result("5Miner", lease["job_id"], _seqs(4))
+    except OSError:
+        pass
+    source = m.orders[BASE_ORDER].source
+    assert lease["job_id"] in source.outstanding(), "nothing applied"
+    failing[0] = False
+    asyncio.run(m.upkeep_once())                           # space again: the result the board kept is delivered
+    assert lease["job_id"] not in source.outstanding() and len(source.awaiting()) == 4
+    text = m._journal_path(BASE_ORDER).read_text()
+    assert all(json.loads(line) for line in text.splitlines()), "no torn line left in the journal"
+    m.close()
+
+
+def test_a_corrupt_journal_leaves_the_order_unattached_and_the_journal_untouched(tmp_path):
+    records = Records()
+    m = _market(tmp_path, records, base_prompts=4, base_window=2)
+    asyncio.run(m.upkeep_once())
+    [lease] = m.board.lease("5Miner", max_jobs=1, free_tokens=100_000)
+    m.board.submit_result("5Miner", lease["job_id"], _seqs(4))
+    path = m._journal_path(BASE_ORDER)
+    lines = path.read_text().splitlines()
+    m.board._store.close()
+    m.ledger.close()
+    path.write_text("\n".join([lines[0], '{"op": "deliv', *lines[1:]]) + "\n")
+    body = path.read_text()
+    again = _market(tmp_path, records, base_prompts=4, base_window=2)
+    assert again.orders[BASE_ORDER].source is None and path.read_text() == body
+    again.board._store.close()
+    again.ledger.close()
+
+
+def test_an_idle_journal_is_not_compacted_and_a_drained_or_detached_one_is_closed(tmp_path, monkeypatch):
+    from reliquary.base_market import runtime as rt
+
+    clock, active = Clock(), {"base": True, "client": True}
+    m = _market(tmp_path, Records(), clock=clock, base_prompts=1, client_prompts=1, active=active)
+    asyncio.run(m.upkeep_once())
+    monkeypatch.setattr(rt, "JOURNAL_COMPACT_S", 0.0)
+    asyncio.run(m.upkeep_once())                           # compacts what changed
+    saved = []
+    for runtime in m.orders.values():
+        real = runtime.source.snapshot
+        runtime.source.snapshot = lambda real=real: saved.append(1) or real()
+    asyncio.run(m.upkeep_once())
+    assert saved == [], "nothing changed: no compaction"
+    [base_job] = [j for j in m.board._jobs.values() if j.order_id == BASE_ORDER]
+    m.board.lease("5Miner", max_jobs=10, free_tokens=100_000)
+    m.board.submit_result("5Miner", base_job.job_id, _seqs(4))
+    for sid in list(m.orders[BASE_ORDER].source.awaiting()):
+        m.on_order_verdict(BASE_ORDER, sid, True)
+    asyncio.run(m.upkeep_once())
+    assert BASE_ORDER not in m._journals, "drained: its journal closed"
+    active["client"] = False
+    asyncio.run(m.refresh())
+    assert CLIENT in m.detached and CLIENT not in m._journals, "detached: its journal closed"
+    m.close()
+
+
+def test_a_retired_base_shard_turns_final_once_settled_and_is_never_reloaded(tmp_path):
+    clock, retired, active = Clock(), [], {"base": True}
+    records = Records()
+    m = _market(tmp_path, records, clock=clock, base_prompts=1, retired=retired, active=active)
+    asyncio.run(m.upkeep_once())
+    [lease] = m.board.lease("5Miner", max_jobs=1, free_tokens=100_000)
+    m.board.submit_result("5Miner", lease["job_id"], _seqs(4))
+    for sid in list(m.orders[BASE_ORDER].source.awaiting()):
+        m.on_order_verdict(BASE_ORDER, sid, True)
+    asyncio.run(m.upkeep_once())
+    assert retired == [BASE_ORDER]
+    asyncio.run(m.refresh())                               # the registry now says retired
+    asyncio.run(m.settle_once())
+    assert BASE_ORDER not in m.orders and BASE_ORDER not in m.detached, "final: let go"
+    asyncio.run(m.refresh())
+    assert BASE_ORDER not in m.orders, "a retired entry that is final is not attached again"
+    m.close()
+    again = _market(tmp_path, records, clock=clock, base_prompts=1, retired=retired, active=active)
+    assert BASE_ORDER not in again.orders, "nor after a restart"
+    again.close()

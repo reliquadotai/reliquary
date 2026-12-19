@@ -157,11 +157,18 @@ On the market the base task:
 
 - runs only on the space client jobs leave: a quarter of a miner's free tokens while a client job waits, all of it
   otherwise; it never raises the admission demand nor the intake quotes;
-- is taken by any hotkey on the market (a live offer, or compat), admitted or not, within its trust allowance;
+- is taken by any hotkey on the market (a live offer, or compat), admitted or not, within its trust allowance and
+  at most 16 of its jobs in flight per hotkey (refusal `background_full`); the board holds 16 base jobs per live
+  miner (64 to 8192), so the whole fleet gets base work;
 - is audited by the market's coordinator at q 0.02 after the market's probation (20 audited sequences at 100 %);
   unaudited sequences pass after the 600 s hold;
 - is paid only by the fixed share, on output tokens (no lease price, no work units);
-- is retired by the market once drained; the admin then creates the plan's next shard.
+- is retired by the market once drained; the admin then creates the plan's next shard. Once its last period is
+  settled the market lets the shard go for good (`final` in its `base-market.json`): never loaded again.
+- keeps its state as a journal of changes beside its snapshot (`orders/<task>.journal`, compacted at most once a
+  minute when it changed, closed once the order is drained or detached). A broken journal line that is not the last
+  leaves the order unattached with an error in the log: restore the file or the snapshot by hand, never delete the
+  journal alone.
 
 Back to the order control: put the plan's model back (e.g. Qwen3.8-27B) and retire the market's running shard if it
 should stop now. Keep the base listed on the market process until that shard's last period is settled.

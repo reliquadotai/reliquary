@@ -180,9 +180,10 @@ class OrderSource:
         self._seq = 0                                            # changes made, journaled or not
 
     def _log(self, op: dict) -> None:
-        self._seq += 1
+        """Journal one change before it is made: a write that raises leaves the source as it was."""
         if self.journal is not None:
-            self.journal({**op, "seq": self._seq})
+            self.journal({**op, "seq": self._seq + 1})
+        self._seq += 1
 
     # ---- jobs ----------------------------------------------------------------------------------------------
     def _slot(self, p: int, s: int) -> _Slot:
@@ -271,10 +272,11 @@ class OrderSource:
 
     def on_job_failed(self, job: SampleJob, reason: str) -> None:
         """The board gave the job up (``reason``): its slots reopen; a closed order's uncounted."""
-        found = self._jobs.pop(job.job_id, None)
+        found = self._jobs.get(job.job_id)
         if found is None:
             return
         self._log({"op": "failed", "job": job.job_id, "refused": sorted(job.refused_by), "reason": reason})
+        del self._jobs[job.job_id]
         p, run = found
         for s in run:
             slot = self._slot(p, s)
@@ -291,11 +293,12 @@ class OrderSource:
     # ---- deliveries and verdicts -----------------------------------------------------------------------------
     def on_delivered(self, job: SampleJob | None, result) -> list[str]:
         """One submission record per sequence (queued for ``flush``); their submission ids."""
-        found = self._jobs.pop(result.job_id, None)
+        found = self._jobs.get(result.job_id)
         if found is None:
             return []
         self._log({"op": "delivered", "job": result.job_id, "miner": result.miner, "finished": float(result.finished),
                    "tokens": [[int(t) for t in seq["tokens"]] for seq in result.sequences]})
+        del self._jobs[result.job_id]
         p, run = found
         sids = []
         adapter = self.adapter.sha256 if self.adapter is not None else None
@@ -333,10 +336,11 @@ class OrderSource:
 
     def on_verdict(self, sid: str, passed: bool, *, charged: bool = True) -> None:
         """A verdict; a failed one reopens its slot, the miner refused only when ``charged``."""
-        found = self._sids.pop(sid, None)
+        found = self._sids.get(sid)
         if found is None:
             return
         self._log({"op": "verdict", "sid": sid, "passed": bool(passed), "charged": bool(charged)})
+        del self._sids[sid]
         p, s, hotkey = found
         slot = self._slot(p, s)
         if passed:
@@ -477,14 +481,20 @@ class OrderSource:
 
 
 def replay_journal(source, lines) -> int:
-    """Re-apply the journal ``lines`` (JSON, numbered) past the source's own count, in order; a torn last line (a
-    crash mid-write) is ignored. Returns how many were applied."""
-    applied = 0
-    for line in lines:
+    """Re-apply the journal ``lines`` (JSON, numbered) past the source's own count, in order. Only the last line may
+    be torn (a crash mid-write): it is ignored; a broken line with a valid one after it is an error (ValueError),
+    and nothing after it is applied. Returns how many were applied."""
+    applied, broken = 0, None
+    for n, line in enumerate(lines):
+        if not line.strip():
+            continue
+        if broken is not None:
+            raise ValueError(f"journal: broken line {broken} is not the last")
         try:
             op = json.loads(line)
         except ValueError:
-            break
+            broken = n
+            continue
         if int(op["seq"]) <= source._seq:
             continue
         if int(op["seq"]) != source._seq + 1:

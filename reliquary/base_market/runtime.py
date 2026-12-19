@@ -49,7 +49,39 @@ UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0
 # An order source's changes go to its journal as they happen; its full state is written (and the journal emptied)
 # at most this often, or once the journal passes JOURNAL_COMPACT_BYTES.
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
+# The base task's jobs on the board: BACKGROUND_HOTKEY_JOBS per live miner (each hotkey holds at most that many in
+# flight), within [BACKGROUND_WINDOW_MIN, BACKGROUND_WINDOW_MAX].
+BACKGROUND_HOTKEY_JOBS, BACKGROUND_WINDOW_MIN, BACKGROUND_WINDOW_MAX = 16, 64, 8192
 _AUTO = object()
+
+
+class _Journal:
+    """One order source's journal file: a line per change, written whole or not at all (a failed write is cut
+    back, and raises)."""
+
+    def __init__(self, path: Path, *, truncate: bool, now: float, seq: int) -> None:
+        self.handle = open(path, "w" if truncate else "a", buffering=1)  # noqa: SIM115
+        self.compacted_at, self.seq = now, seq          # when, and at which change, the state was last written
+
+    def append(self, op: dict) -> None:
+        line = json.dumps(op, separators=(",", ":")) + "\n"
+        pos = self.handle.tell()
+        try:
+            self.handle.write(line)
+            self.handle.flush()
+        except BaseException:
+            try:
+                self.handle.seek(pos)
+                self.handle.truncate(pos)
+            except OSError:
+                logger.exception("base market: journal %s not cut back after a failed write", self.handle.name)
+            raise
+
+    def size(self) -> int:
+        return self.handle.tell()
+
+    def close(self) -> None:
+        self.handle.close()
 
 
 @dataclass
@@ -230,11 +262,16 @@ class BasePricing:
         """A client job: ``admit``. A background (base task) job, paid by the fixed share and not at an offer: any
         hotkey on the market (a live offer, or served at the ceiling while ``compat_until``), admitted or not, while
         its units in flight are under its trust allowance; leased at price 0."""
-        if job.job_class != "background" or self.mode == "shadow":
+        if job.job_class != "background":
+            return self.admit(hotkey)
+        m = self.market
+        if sum(1 for j in m.board._jobs.values()
+               if j.leased_by == hotkey and j.job_class == "background") >= BACKGROUND_HOTKEY_JOBS:
+            return "background_full"                        # no hotkey corners the base task
+        if self.mode == "shadow":
             return self.admit(hotkey)
         from reliquary.tinker_market.pricing import Grant
 
-        m = self.market
         if m.admission.offer_of(hotkey) is None and not m.clock() < m.compat_until:
             return "no_offer"
         held = m.board.inflight().get(hotkey, 0.0)
@@ -293,7 +330,9 @@ class BaseMarket:
         self.max_context = max_context      # the base's context in tokens (None: not checked here)
         self.clock = clock
         self.orders: dict[str, OrderRuntime] = {}
-        self._journals: dict[str, list] = {}                # task -> [open journal, compacted at]
+        self._journals: dict[str, _Journal] = {}            # task -> its open journal
+        self._saved_seq: dict[str, int] = {}                # task -> the change its written state holds
+        self._final: set[str] = set()                       # base shards settled for good: never attached again
         self._detached_at: dict[str, float] = {}            # when an order left the registry
         self.detached: dict[str, OrderRuntime] = {}        # left the registry: settled on, not routable
         if family is _AUTO:
@@ -362,11 +401,13 @@ class BaseMarket:
         self._delivered_units = {str(k): float(v) for k, v in (d.get("delivered_units") or {}).items()}
         self._stops = d.get("stops") or {}
         self.pay_on_from_period = d.get("pay_on_from_period")
+        self._final = set(d.get("final") or ())
 
     def save(self) -> None:
         stops = {t: [o.stopped_at, o.stop_reason] for t, o in self.orders.items() if o.stopped_at is not None}
         body = json.dumps({"admission": self.admission.snapshot(), "delivered_units": self._delivered_units,
-                           "stops": stops, "pay_on_from_period": self.pay_on_from_period})
+                           "stops": stops, "pay_on_from_period": self.pay_on_from_period,
+                           "final": sorted(self._final)})
         tmp = self._path().with_suffix(".tmp")
         tmp.write_text(body)
         tmp.replace(self._path())
@@ -389,6 +430,8 @@ class BaseMarket:
             return
         stops = getattr(self, "_stops", {})
         for task_id, task in tasks.items():
+            if task_id in self._final:
+                continue                                    # settled for good (``_let_go``)
             runtime = self.orders.get(task_id)
             if runtime is None and task_id in self.detached:     # back in the registry: the same runtime
                 runtime = self.orders[task_id] = self.detached.pop(task_id)
@@ -403,10 +446,11 @@ class BaseMarket:
         for task_id, runtime in self.orders.items():
             if runtime.source is None and runtime.source_factory is not None:
                 await self._attach_source(task_id, runtime)
-        for task_id in [t for t in self.orders if t not in tasks]:
+        for task_id in [t for t in self.orders if t not in tasks and t not in self._final]:
             logger.warning("base market: order %s left the registry", task_id)
             self._detached_at.setdefault(task_id, self.clock())
             self.board.fail_order(task_id)
+            self._close_journal(task_id)
             self.detached[task_id] = self.orders.pop(task_id)
         now = self.clock()
         ceiling = usd_to_share(self.admission.ceiling_usd, usd_per_alpha=self.usd_per_alpha,
@@ -574,10 +618,13 @@ class BaseMarket:
             self.continuations.record(job.order_id, job.prompt_tokens, [seq["tokens"] for seq in result.sequences],
                                       miner=result.miner, adapter=_adapter_sha(job), turn=job.turn)
         if runtime is not None and runtime.kind == "order" and runtime.source is not None and not job.episode_id:
-            sids = runtime.source.on_delivered(job, result)
-            if self.audit is not None:          # before the source's save: a replay of the result is deduplicated
-                self.audit.on_delivered(runtime, job, result, sids)
-            self.save_source(job.order_id)
+            self._to_source(runtime, job, result)
+
+    def _to_source(self, runtime: OrderRuntime, job, result) -> None:
+        sids = runtime.source.on_delivered(job, result)
+        if self.audit is not None:          # before the source's save: a replay of the result is deduplicated
+            self.audit.on_delivered(runtime, job, result, sids)
+        self.save_source(job.order_id)
 
     async def submit_and_wait(self, order_id: str, job, timeout_s: float):
         """Queue a turn job (``episode_id`` set) for ``order_id`` under its own class and await it: the board's
@@ -651,33 +698,45 @@ class BaseMarket:
         runtime = self.orders.get(task_id) or self.detached.get(task_id)
         if runtime is None or runtime.source is None:
             return
+        source = runtime.source
+        seq = getattr(source, "_seq", None)
+        if seq is not None and not force and self._saved_seq.get(task_id) == seq:
+            return                                          # nothing changed since its state was written
         journal = self._journals.get(task_id)
         if journal is not None and not force:
-            handle, compacted_at = journal
-            if self.clock() - compacted_at < JOURNAL_COMPACT_S and handle.tell() < JOURNAL_COMPACT_BYTES:
+            if self.clock() - journal.compacted_at < JOURNAL_COMPACT_S and journal.size() < JOURNAL_COMPACT_BYTES:
                 return
         path = self._source_path(task_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(runtime.source.snapshot()))
+        tmp.write_text(json.dumps(source.snapshot()))
         tmp.replace(path)
+        if seq is not None:
+            self._saved_seq[task_id] = seq
         if journal is not None:
-            journal[0].close()
-            self._open_journal(task_id, runtime.source, truncate=True)
+            journal.close()
+            self._open_journal(task_id, source, truncate=True)
 
     def _open_journal(self, task_id: str, source, *, truncate: bool) -> None:
-        handle = open(self._journal_path(task_id), "w" if truncate else "a", buffering=1)  # noqa: SIM115
+        journal = _Journal(self._journal_path(task_id), truncate=truncate, now=self.clock(), seq=source._seq)
+        source.journal = journal.append
+        self._journals[task_id] = journal
 
-        def append(op: dict) -> None:
-            handle.write(json.dumps(op, separators=(",", ":")) + "\n")
-
-        source.journal = append
-        self._journals[task_id] = [handle, self.clock()]
+    def _close_journal(self, task_id: str) -> None:
+        """The order's state written in full, its journal closed: from now on each change is saved whole (an
+        order drained, finished or detached changes rarely, if ever)."""
+        journal = self._journals.get(task_id)
+        if journal is None:
+            return
+        self.save_source(task_id, force=True)
+        self._journals.pop(task_id).close()
+        runtime = self.orders.get(task_id) or self.detached.get(task_id)
+        if runtime is not None and runtime.source is not None:
+            runtime.source.journal = None
 
     def _close_journals(self) -> None:
         for task_id in list(self._journals):
-            self.save_source(task_id, force=True)
-            self._journals.pop(task_id)[0].close()
+            self._close_journal(task_id)
 
     async def _attach_source(self, task_id: str, runtime: OrderRuntime) -> None:
         """The order's source, its saved state restored: a result the board kept for one of its jobs is delivered
@@ -724,21 +783,36 @@ class BaseMarket:
                 source.reconcile_audit(self.audit)
             self.save_source(task_id)
             return
-        from reliquary.tinker_market.jobs import SampleJob
-
-        for job_id in source.outstanding():
-            result = self.board._results.get(job_id)
-            if result is not None:                  # delivered before the source's state was saved: as live
-                job = source.job_of(job_id)
-                job.price = result.price
-                self.on_delivered(job, result)
-                self.board._drop(job_id)
-            elif job_id not in self.board._jobs:
-                source.on_job_failed(SampleJob(job_id, (), 1, 1, 1.0, (), None, "", order_id=task_id),
-                                     "order_closed")
+        self._reconcile_outstanding(task_id, runtime, ledger=True)
         if self.audit is not None:
             self.audit.reconcile(task_id, runtime.task.job_id, source)
         self.save_source(task_id)
+
+    def _reconcile_outstanding(self, task_id: str, runtime: OrderRuntime, *, ledger: bool) -> int:
+        """The source's issued jobs the board no longer queues: a result it kept is delivered to the source (also to
+        the ledger when ``ledger``: at attach, before the source's state held it); any other comes back failed,
+        uncounted. At attach, and at each upkeep (a delivery or failure the source refused, e.g. its journal write
+        failed, is taken again)."""
+        from reliquary.tinker_market.jobs import SampleJob
+
+        source, done = runtime.source, 0
+        for job_id in source.outstanding():
+            if job_id in self.board._jobs:
+                continue
+            result = self.board._results.get(job_id)
+            if result is not None:
+                job = source.job_of(job_id)
+                job.price = result.price
+                if ledger:
+                    self.on_delivered(job, result)
+                else:
+                    self._to_source(runtime, job, result)
+                self.board._drop(job_id)
+            else:
+                source.on_job_failed(SampleJob(job_id, (), 1, 1, 1.0, (), None, "", order_id=task_id),
+                                     "order_closed")
+            done += 1
+        return done
 
     def _drop_orphan_turns(self, task_id: str, keep: set[str]) -> int:
         """Turn jobs of ``task_id`` whose episode the source does not know (``keep``: its running and unsettled
@@ -822,12 +896,17 @@ class BaseMarket:
                     self._drop_orphan_turns(task_id, keep=source.running())
                     self.save_source(task_id)
                     continue
+                try:
+                    self._reconcile_outstanding(task_id, runtime, ledger=False)
+                except Exception:  # noqa: BLE001 - retried next pass
+                    logger.exception("base market: order %s: kept results not taken; retried", task_id)
                 if runtime.finish is not None and not runtime.finished and source.drained():
                     await self._finish(task_id, runtime)
                     continue
                 self._spend_unserved(task_id)
                 held = sum(1 for j in self.board._jobs.values() if j.order_id == task_id and not j.episode_id)
-                jobs = source.pending_jobs(max(0, source.window_jobs - held))
+                window = self._background_window() if runtime.background else source.window_jobs
+                jobs = source.pending_jobs(max(0, window - held))
                 for i, job in enumerate(jobs):
                     try:
                         self.board.submit(job, order=task_id, job_class=job.job_class)
@@ -836,7 +915,14 @@ class BaseMarket:
                         for left in jobs[i:]:                 # back to the source, uncounted
                             source.on_job_failed(left, "order_closed")
                         break
+            if task_id in self._journals and not getattr(source, "episodic", False) and source.drained():
+                self._close_journal(task_id)
             self.save_source(task_id)
+
+    def _background_window(self) -> int:
+        """The base task's jobs on the board: room for every live miner to hold its share."""
+        live = len(self._live_miners(self.clock()))
+        return max(BACKGROUND_WINDOW_MIN, min(BACKGROUND_WINDOW_MAX, live * BACKGROUND_HOTKEY_JOBS))
 
     async def _finish(self, task_id: str, runtime: OrderRuntime) -> None:
         """A drained order's ``finish`` (the base task: retired, so the plan's next shard starts), once; a failure
@@ -937,13 +1023,35 @@ class BaseMarket:
 
     async def settle_once(self) -> None:
         for task_id, order in [*self.orders.items(), *self.detached.items()]:
-            if order.pay is None:
-                continue
-            window = await order.pay.settler.settle_once()
-            if window is not None:
-                logger.info("base market: order %s settled period %d", task_id, window)
-            if order.spend is not None:
-                await order.spend.write(settled=window is not None)
+            window = None
+            if order.pay is not None:
+                window = await order.pay.settler.settle_once()
+                if window is not None:
+                    logger.info("base market: order %s settled period %d", task_id, window)
+                if order.spend is not None:
+                    await order.spend.write(settled=window is not None)
+            if self._settled_for_good(task_id, order, window):
+                self._let_go(task_id)
+
+    def _settled_for_good(self, task_id: str, order: OrderRuntime, window) -> bool:
+        """A stopped base shard with nothing left: drained, its pay documents written, its settler holding no
+        unsettled verdict."""
+        if not order.background or order.stopped_at is None or order.source is None or not order.source.drained():
+            return False
+        if self.ledger.oldest_unwritten(order_id=task_id) is not None:
+            return False
+        return order.pay is None or (window is None and order.pay.settler.open_periods == {})
+
+    def _let_go(self, task_id: str) -> None:
+        """A base shard settled for good: its state written, then never attached again (here or after a restart);
+        its registry entry stays retired."""
+        self._close_journal(task_id)
+        self.save_source(task_id, force=True)
+        self.orders.pop(task_id, None)
+        self.detached.pop(task_id, None)
+        self._final.add(task_id)
+        self.save()
+        logger.info("base market: base shard %s settled for good; let go", task_id)
 
     async def run_forever(self) -> None:
         last = {"refresh": 0.0, "tick": 0.0, "settle": 0.0}
