@@ -114,6 +114,6 @@ class AuditPool:
                         self.target -= 1
                         self._below_since = None
         busy = set(leased_by)
-        return {"audit_cards_target": self.target, "audit_cards_live": len(self.live()),
+        return {"audit_cards_target": self.target, "audit_cards_live": len(self.live()), "audit_cards_live_ids": self.live(),
                 "audit_cards_release": sorted(e for e in self._draining if e not in busy),
                 "audit_card_units_s": round(speed, 1), "audit_demand_units_s": round(demand, 1)}

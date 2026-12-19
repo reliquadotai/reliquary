@@ -146,3 +146,13 @@ def test_a_silent_card_drops_out_of_the_live_count():
     assert pool.update(floor=1, backlog_units=0, oldest_s=0)["audit_cards_live"] == 1
     clock.t += 121
     assert pool.update(floor=1, backlog_units=0, oldest_s=0)["audit_cards_live"] == 0
+
+
+def test_the_live_card_ids_are_published():
+    pool, clock = _pool()
+    pool.seen("c2")
+    pool.seen("c1")
+    assert pool.update(floor=1, backlog_units=0, oldest_s=0)["audit_cards_live_ids"] == ["c1", "c2"]
+    clock.t += 121
+    pool.seen("c2")
+    assert pool.update(floor=1, backlog_units=0, oldest_s=0)["audit_cards_live_ids"] == ["c2"]

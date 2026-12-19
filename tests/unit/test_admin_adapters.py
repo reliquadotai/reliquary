@@ -115,3 +115,16 @@ def test_same_sha_other_base_answers_409(api):
     assert api("POST", "/admin/v1/adapters", body).status_code == 200
     got = api("POST", "/admin/v1/adapters", {**body, "revision": "d" * 40})
     assert got.status_code == 409 and got.json()["detail"] == "adapter registered for another base"
+
+
+def test_load_test_accepts_a_live_card_sharing_its_token_with_a_revoked_one(api):
+    sha = api("POST", "/admin/v1/adapters", _upload(api)).json()["sha256"]
+    now = time.time()
+    for executor_id in ("a-live", "z-revoked"):              # market cards share one token
+        asyncio.run(executors.register_executor(
+            executor_id=executor_id, token_sha256=token_sha256("tok"), model_id=MODEL, model_revision=REV,
+            expires_at=now + 3600, now=now, scope="corpus"))
+    asyncio.run(executors.set_executor_status("z-revoked", "revoked", reason="released"))
+    got = api("POST", f"/admin/v1/adapters/{sha}/load-test", {"ok": True},
+              headers={"authorization": "Bearer tok", "content-type": "application/json"})
+    assert got.status_code == 200 and got.json()["status"] == "ready"

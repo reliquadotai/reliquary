@@ -1251,7 +1251,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             if load is None:
                 from reliquary.validator.eval_control import load_cpu_tokenizer as load
             tokenizer, _ = await asyncio.to_thread(load, body.model, body.revision)
-            rows = intake.render_rows(rows, tokenizer=tokenizer, thinking=body.thinking)
+            # Off the loop: a base stock shard holds tens of thousands of prompts.
+            rows = await asyncio.to_thread(intake.render_rows, rows, tokenizer=tokenizer, thinking=body.thinking)
         artifact = b"".join(
             json.dumps({"prompt_index": i, "prompt_token_ids": r["prompt_token_ids"]}, sort_keys=True).encode()
             + b"\n" for i, r in enumerate(rows))
@@ -2082,13 +2083,16 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         price = price_of(entry)
         return created if price is None else {**created, "max_price": price}
 
-    async def active_base() -> dict | None:
-        """The active base order (one at a time) with its pinned model, for the platform's audit card."""
+    async def active_base(entries=None, *, on_market: bool = False) -> dict | None:
+        """The active base order (one at a time) with its pinned model. ``on_market`` False: only one the order
+        control serves (the platform rents its audit card); True: only one a base market serves (audited by the
+        market's own pool)."""
         from reliquary.validator.corpus_autoclose import open_base_order
 
-        entries, _ = await registry_store.read_registry(strict=False)
+        if entries is None:
+            entries, _ = await registry_store.read_registry(strict=False)
         entry = open_base_order(entries)
-        if entry is None:
+        if entry is None or ((entry.params or {}).get("base_market") is True) != on_market:
             return None
         job, _ = await job_store.read_job(entry.job_id)
         return {"job_id": entry.job_id, "task_id": entry.task_id,
@@ -2150,17 +2154,21 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     @router.get("/base")
     async def base_status() -> dict:
-        """The active base order and the plan's progress (the platform rents the base model's audit card)."""
+        """The active base order and the plan's progress. ``active``: the order control's (the platform rents the
+        base model's audit card for it); ``market``: one its base market serves (its audit pool audits it).
+        ``served_by``: who serves the plan's next shard (``market`` when its model is in RELIQUARY_BASE_MARKETS)."""
         from reliquary.admin import base_supply as supply
+        from reliquary.base_market import intake
         from reliquary.eval.prompt_source import gen_job_prefix
 
         plan, _ = await supply.read_plan()
         entries, _ = await registry_store.read_registry(strict=False)
         named = {e.job_id for e in entries.values()}
         prefix = gen_job_prefix(task_prefix)
-        return {"active": await active_base(),
+        return {"active": await active_base(entries), "market": await active_base(entries, on_market=True),
                 "plan": None if plan is None else {
                     "model": plan.model, "revision": plan.revision, "paused": plan.paused,
+                    "served_by": "market" if plan.model in intake.market_bases(os.environ) else "order_control",
                     "shards": len(plan.shards),
                     "started": sum(supply.job_id_for(s, prefix) in named for s in plan.shards),
                     "next": supply.next_shard(plan, named, prefix)}}
@@ -3139,12 +3147,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         document = None
         if token:
             digest = token_sha256(token)
-            for candidate in await executors.list_executors():
-                if hmac.compare_digest(str(candidate.get("token_sha256", "")), digest):
-                    document = candidate
-        if (document is None or document.get("status") != "active"
-                or executors.scope_of(document) not in ("corpus", "eval")
-                or float(document.get("expires_at") or 0) <= clock()):
+            # market cards share one token: any live card holding it may answer
+            document = next((c for c in await executors.list_executors()
+                             if hmac.compare_digest(str(c.get("token_sha256", "")), digest)
+                             and c.get("status") == "active" and executors.scope_of(c) in ("corpus", "eval")
+                             and float(c.get("expires_at") or 0) > clock()), None)
+        if document is None:
             raise HTTPException(status_code=401, detail="executor_unauthorized")
         registry = adapters_registry()
         entry = _SHA64.fullmatch(sha) and await asyncio.to_thread(registry.get, sha)
