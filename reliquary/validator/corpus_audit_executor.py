@@ -350,6 +350,7 @@ class AuditExecutor(LeaseExecutor):
         # A base market's executor: items may carry an adapter and, on a replay base, the miner's routing;
         # ``admin_url`` takes the adapters' load-test verdicts.
         self._base_market, self._admin_url = base_market, admin_url
+        self._name_base()
         self._adapters, self._attach, self._replay_for = adapters, attach, replay_for
         self._routing_shape = routing_shape
         self._progress = progress
@@ -487,11 +488,17 @@ class AuditExecutor(LeaseExecutor):
             # The control falls back to what it measures: never a reason not to serve.
             logger.exception("audit executor %s: capacity not measured in %s", self._executor_id, dtype)
 
+    def _name_base(self) -> None:
+        # The front relays the base market's routes by this header.
+        if self._base_market and self.model_id:
+            self._headers["X-Reliquary-Base"] = self.model_id
+
     async def start(self) -> None:
         """Learn the registered model from the control when not given, then load it."""
         answer = await self.heartbeat()
         if self.model_id is None or self.model_revision is None:
             self.model_id, self.model_revision = answer["model_id"], answer["model_revision"]
+            self._name_base()
         elif (self.model_id, self.model_revision) != (answer["model_id"], answer["model_revision"]):
             raise RuntimeError(
                 f"this executor is registered for {answer['model_id']}@{answer['model_revision']}, "

@@ -3,6 +3,8 @@ controller of each task, which listens on a local port (the supervisor's map fil
 
 * ``/rl/<task>/<rest>``  ->  ``http://127.0.0.1:<port>/rl/<rest>`` of that task's controller;
 * ``/rl/<rest>`` and every non-``/rl`` path  ->  the default task's controller (503 while it restarts);
+* ``/rl/internal/audit/*`` and ``/rl/internal/market``  ->  the base market named by ``X-Reliquary-Base``
+  (the only one when there is one);
 * ``GET /rl/tasks``  ->  the live tasks with their auction views and models (miners pick a task from it).
 
 Trainer paths (``/rl/<task>/trainer/*``) cross the front only over HTTPS (the request's scheme: the host's TLS
@@ -51,7 +53,7 @@ class _TaskMap:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._stamp: tuple[int, int] | None = None
-        self._value: dict[str, Any] = {"default": None, "tasks": {}}
+        self._value: dict[str, Any] = {"default": None, "tasks": {}, "bases": {}}
 
     def get(self) -> dict[str, Any]:
         try:
@@ -61,7 +63,9 @@ class _TaskMap:
                 raw = json.loads(self.path.read_text())
                 tasks = {str(t): v for t, v in (raw.get("tasks") or {}).items() if int(v["port"]) > 0}
                 default = raw.get("default")
-                self._value = {"default": str(default) if default is not None else None, "tasks": tasks}
+                bases = {str(b): v for b, v in (raw.get("bases") or {}).items() if int(v["port"]) > 0}
+                self._value = {"default": str(default) if default is not None else None, "tasks": tasks,
+                               "bases": bases}
                 self._stamp = stamp
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             logger.warning("rl front: task map %s unreadable; keeping the last one", self.path)
@@ -164,6 +168,14 @@ def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.Asy
     async def route(request: Request) -> Response:
         path = request.url.path
         current = tasks_map.get()
+        if path.startswith("/rl/internal/audit/") or path == "/rl/internal/market":
+            # A base market's audit and market routes: the base is named by X-Reliquary-Base.
+            bases = current["bases"]
+            want = request.headers.get("x-reliquary-base", "")
+            hit = bases.get(want) if want else (next(iter(bases.values())) if len(bases) == 1 else None)
+            if hit is None:
+                return _refuse(404 if not bases else 409, "base_unknown")
+            return await proxy(request, int(hit["port"]), path.replace("/rl/internal/market", "/rl/market"), None)
         segments = path.split("/")   # "", "rl", <task>, ...
         if segments[1:2] == ["rl"] and "" in segments[2:-1]:
             return _refuse(404, "not_found")

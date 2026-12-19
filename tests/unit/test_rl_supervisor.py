@@ -127,7 +127,7 @@ def test_a_dead_controller_restarts_with_backoff(tmp_path):
 def test_the_map_names_a_default_task(tmp_path):
     rig = Rig(tmp_path)
     rig.sup.tick()
-    assert rig.map() == {"default": None, "tasks": {}}
+    assert rig.map() == {"default": None, "tasks": {}, "bases": {}}
     rig.add("t-a")
     rig.sup.tick()
     rig.now += 15
@@ -502,3 +502,10 @@ def test_a_retired_market_order_turns_final_once_its_job_drained(tmp_path, monke
     records.drained = True
     rig.sup.tick()
     assert rig.procs["base:Q4@r"].signals == ["term"] and rig.map()["tasks"] == {}
+
+
+def test_the_map_lists_every_running_base_even_a_standing_one_with_no_task(tmp_path):
+    rig = Rig(tmp_path, base_market_of=_q4, standing_bases=("base:Qwen/Qwen4-35B-A3B@c93e",))
+    rig.sup.tick()
+    assert rig.map()["tasks"] == {}
+    assert rig.map()["bases"] == {"Qwen/Qwen4-35B-A3B": {"port": 9100, "revision": "c93e"}}

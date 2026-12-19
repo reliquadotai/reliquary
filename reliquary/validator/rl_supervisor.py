@@ -328,7 +328,11 @@ class Supervisor:
         body = json.dumps({"default": self._chosen,
                            "tasks": {t: {"port": r.port, "run": t,
                                          **({"model": self._models[t]} if t in self._models else {})}
-                                     for t, r in sorted(self._visible().items())}},
+                                     for t, r in sorted(self._visible().items())},
+                           # Every running base market, standing or not: the audit relay's targets.
+                           "bases": {k[len("base:"):].rpartition("@")[0]:
+                                     {"port": r.port, "revision": k.rpartition("@")[2]}
+                                     for k, r in sorted(self._running.items()) if k.startswith("base:")}},
                           sort_keys=True)
         if body == self._written:
             return

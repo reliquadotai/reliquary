@@ -305,3 +305,10 @@ def test_a_base_market_executor_tags_its_claim_and_drops_the_tag_for_an_older_co
     now[0] += V3_RETRY_SECONDS + 1
     asyncio.run(ex.step())
     assert claims[-1][-1] == AUDIT_SPAN_DRAWS
+
+
+def test_a_base_market_executor_names_its_base_on_every_call():
+    ex = AuditExecutor(http=None, executor_id="e", token="t", model_id="Org/M", model_revision="r", base_market=True)
+    assert ex._headers["X-Reliquary-Base"] == "Org/M" and ex._headers["Authorization"] == "Bearer t"
+    corpus = AuditExecutor(http=None, executor_id="e", token="t", model_id="m", model_revision="r")
+    assert "X-Reliquary-Base" not in corpus._headers

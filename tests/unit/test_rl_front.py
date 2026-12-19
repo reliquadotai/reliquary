@@ -261,3 +261,38 @@ async def test_tasks_name_each_tasks_model_from_the_map(tmp_path):
     async with s.client() as c:
         listed = {t["task_id"]: t for t in (await c.get("/rl/tasks")).json()}
     assert listed["a"]["model"] == {"id": "Qwen/Qwen3.5-4B", "revision": "r1"} and listed["b"]["model"] is None
+
+
+def _with_bases(s, bases):
+    spec = json.loads(s.map.read_text())
+    spec["bases"] = bases
+    s.map.write_text(json.dumps(spec))
+
+
+async def test_audit_paths_go_to_the_base_named_by_the_header(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    _with_bases(s, {"M1": {"port": 8002, "revision": "r"}, "M2": {"port": 8001, "revision": "r"}})
+    async with s.client() as c:
+        r = await c.post("/rl/internal/audit/claim", json={}, headers={"X-Reliquary-Base": "M1"})
+        assert r.json()["task"] == "b" and r.json()["path"] == "/rl/internal/audit/claim"
+        assert (await c.post("/rl/internal/audit/claim", json={}, headers={"X-Reliquary-Base": "M2"})).json()["task"] == "a"
+        assert (await c.post("/rl/internal/audit/claim", json={}, headers={"X-Reliquary-Base": "nope"})).status_code == 409
+
+
+async def test_a_single_base_needs_no_header_and_market_path_is_rewritten(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    _with_bases(s, {"M1": {"port": 8002, "revision": "r"}})
+    async with s.client() as c:
+        assert (await c.post("/rl/internal/audit/x/result", json={})).json()["task"] == "b"
+        r = await c.get("/rl/internal/market")
+        assert r.json()["task"] == "b" and r.json()["path"] == "/rl/market"
+
+
+async def test_two_bases_without_header_answer_409_and_none_answers_404(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    async with s.client() as c:
+        r = await c.post("/rl/internal/audit/claim", json={})
+        assert r.status_code == 404 and r.json() == {"error": "base_unknown"}
+        _with_bases(s, {"M1": {"port": 8002, "revision": "r"}, "M2": {"port": 8001, "revision": "r"}})
+        r = await c.post("/rl/internal/audit/claim", json={})
+        assert r.status_code == 409 and r.json() == {"error": "base_unknown"}
