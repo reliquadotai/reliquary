@@ -8,7 +8,12 @@ Gateway paths for an unknown order answer 404; miner paths are the same for ever
 An eval or batch order of the base (``kind`` ``"order"``) has no gateway: its ``source`` (``orders.OrderSource``)
 puts its jobs on the board in the upkeep, up to its window, and takes their deliveries and board failures. An agentic
 order's source (``episodes.EpisodeSource``) plays episodes instead, each turn a job it awaits (``submit_and_wait``):
-those turn jobs are never counted in an order's window nor given to its source."""
+those turn jobs are never counted in an order's window nor given to its source.
+
+The base task (``base_task.py``) is such an order with ``background`` set: its jobs are of class ``background``
+(the scheduler gives them only the space client jobs leave), it is not committed work (no pace, no quote, no
+admission demand), its deliveries are recorded in output tokens at no price (the fixed share pays them from its
+archives), and once its source is drained the market calls its ``finish`` (retire) once."""
 from __future__ import annotations
 
 import asyncio
@@ -59,6 +64,9 @@ class OrderRuntime:
     kind: str = "tinker"
     source: Any = None
     source_factory: Callable[[], Awaitable[Any]] | None = None
+    background: bool = False                  # the base task: class background, paid by the fixed share
+    finish: Callable[[], Awaitable[None]] | None = None    # called once its source is drained (the base task: retire)
+    finished: bool = False
 
     def check_stop(self, now: float) -> bool:
         if self.stopped_at is None:
@@ -213,6 +221,22 @@ class BasePricing:
         if held >= allowed:
             return "not_admitted"
         return Grant(terms[0], terms[1], compat=m.admission.offer_of(hotkey) is None)
+
+    def admit_job(self, hotkey: str, job):
+        """A client job: ``admit``. A background (base task) job, paid by the fixed share and not at an offer: any
+        hotkey on the market (a live offer, or served at the ceiling while ``compat_until``), admitted or not, while
+        its units in flight are under its trust allowance; leased at price 0."""
+        if job.job_class != "background" or self.mode == "shadow":
+            return self.admit(hotkey)
+        from reliquary.tinker_market.pricing import Grant
+
+        m = self.market
+        if m.admission.offer_of(hotkey) is None and not m.clock() < m.compat_until:
+            return "no_offer"
+        held = m.board.inflight().get(hotkey, 0.0)
+        if held >= m.admission.trust.allowance(hotkey, held):
+            return "not_admitted"
+        return Grant(0.0, 0.0)
 
     def post_usd(self, hotkey: str, usd_per_munits: float) -> str | None:
         why = self.market.admission.post(hotkey, usd_per_munits)
@@ -380,7 +404,7 @@ class BaseMarket:
         ceiling = usd_to_share(self.admission.ceiling_usd, usd_per_alpha=self.usd_per_alpha,
                                miner_alpha_per_period=self.miner_alpha_per_period)
         for task_id, runtime in self.orders.items():
-            if self.pricing.applied and runtime.pay is not None:
+            if self.pricing.applied and runtime.pay is not None and not runtime.background:
                 runtime.pay.settler.set_max_price(settler_bound(runtime, ceiling))
             if runtime.check_stop(now):
                 self.board.fail_order(task_id)
@@ -406,7 +430,7 @@ class BaseMarket:
         for task_id, o in self.orders.items():
             t = o.task
             if o.kind == "order":
-                if o.source is None:
+                if o.source is None or o.background:      # the base task: no floor, no deadline
                     continue
                 remaining, deadline = o.source.progress()["remaining_units"], float(o.source.deadline_at)
                 out[task_id] = OrderPace(task_id, remaining, deadline, self._rate(self._served, task_id, now))
@@ -428,7 +452,8 @@ class BaseMarket:
     def tick(self) -> None:
         now = self.clock()
         paces = self.paces()
-        queued = sum(j.units for j in self.board._jobs.values() if j.leased_by is None)
+        queued = sum(j.units for j in self.board._jobs.values()
+                     if j.leased_by is None and j.job_class != "background")     # background asks for no miner
         demand = sum(floors(paces, now).values()) + queued / DRAIN_S
         measured = {hk: r for hk in list(self._rates) if (r := self._rate(self._rates, hk, now)) > 0}
         self.admission.tick(demand, measured, self.board.inflight(), silent=self._miner_silent)
@@ -528,7 +553,8 @@ class BaseMarket:
             units = job_units(self.factors, n, counts,
                               input_to_compute(n, turn=job.turn, prev_miner=job.prev_miner, miner=result.miner,
                                                prev_context_len=job.prev_context_len))
-        on = self.pricing.applied
+        # A background (base task) sequence is paid by the fixed share on its output tokens: no price, no units.
+        on = self.pricing.applied and job.job_class != "background"
         self.ledger.deliver(job.job_id, result.miner, counts, price=job.price if on else None,
                             units=units if on else None, order_id=job.order_id)
         total = float(sum(units)) if units is not None else float(sum(counts))
@@ -741,6 +767,9 @@ class BaseMarket:
                     self._drop_orphan_turns(task_id, keep=source.running())
                     self.save_source(task_id)
                     continue
+                if runtime.finish is not None and not runtime.finished and source.drained():
+                    await self._finish(task_id, runtime)
+                    continue
                 self._spend_unserved(task_id)
                 held = sum(1 for j in self.board._jobs.values() if j.order_id == task_id and not j.episode_id)
                 jobs = source.pending_jobs(max(0, source.window_jobs - held))
@@ -753,6 +782,18 @@ class BaseMarket:
                             source.on_job_failed(left, "order_closed")
                         break
             self.save_source(task_id)
+
+    async def _finish(self, task_id: str, runtime: OrderRuntime) -> None:
+        """A drained order's ``finish`` (the base task: retired, so the plan's next shard starts), once; a failure
+        is retried at the next pass."""
+        try:
+            await runtime.finish()
+        except Exception:  # noqa: BLE001 - retried next pass
+            logger.exception("base market: order %s drained, its finish failed; retried", task_id)
+            return
+        runtime.finished = True
+        logger.info("base market: order %s drained and finished", task_id)
+        self.save_source(task_id)
 
     async def on_verdicts(self, rows: list[dict]) -> dict:
         order = self.current()

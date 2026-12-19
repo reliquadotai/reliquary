@@ -349,6 +349,10 @@ class JobBoard:
         self.refusal = None                       # why the auction gave this call nothing (routes: its answer)
         pricing = self.pricing
         held_now = self.holdings().get(miner, 0) if pricing is not None else 0
+        # A pricing with ``admit_job`` decides per job class (the per-base market's background): a refusal skips that
+        # class for the rest of the call, not the call.
+        per_job = getattr(pricing, "admit_job", None) if pricing is not None else None
+        refused: dict[str, str] = {}
         for job in free:
             if len(out) >= max(0, int(max_jobs)):
                 break
@@ -359,7 +363,14 @@ class JobBoard:
             elif out and samples + job.num_samples > LEASE_MAX_SAMPLES:
                 break
             grant = None
-            if pricing is not None:
+            if per_job is not None:
+                if job.job_class in refused:
+                    continue
+                grant = per_job(miner, job)
+                if isinstance(grant, str):
+                    refused[job.job_class] = grant
+                    continue
+            elif pricing is not None:
                 grant = pricing.admit(miner)
                 if isinstance(grant, str):          # the auction gives it nothing more now
                     if not out:
@@ -380,6 +391,8 @@ class JobBoard:
                 pricing.granted(grant)
             leased.append(job)
             out.append(job.lease_view())
+        if refused and not out:
+            self.refusal = next(iter(refused.values()))
         self._save(*leased)
         if not any(j.leased_by is None for j in self._jobs.values()):
             self._new_job.clear()

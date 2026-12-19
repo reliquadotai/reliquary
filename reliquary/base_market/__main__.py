@@ -233,11 +233,13 @@ def r2_archives(task):
 
 
 def make_market_order(task, *, market, jobs, decoder, registry=None, archives=r2_archives, records=None,
-                      eval_store=None, checkpoint_dir=job_checkpoint_dir):
+                      eval_store=None, checkpoint_dir=job_checkpoint_dir, retire=None):
     """An eval or batch order: no gateway, its prompts put on the board by its source. ``jobs``: the job store
     (manifest and slot ledger); ``decoder(eos)`` (async): the completion text function; ``registry``: the adapter
     registry (default: the private bucket's); ``archives(task)``: its settled-period archives; ``records`` and
-    ``eval_store`` default to the bucket's."""
+    ``eval_store`` default to the bucket's. The base task (``base_task.is_base_task``) is served as background work,
+    paid by the fixed share, and retired once drained (``retire(task_id, job_id)``, default ``base_task.retire``)."""
+    from reliquary.base_market import base_task
     from reliquary.base_market.orders import ADAPTER_URL_TTL_S, OrderSource, load_job_view
     from reliquary.base_market.runtime import OrderRuntime
     from reliquary.tinker_market.__main__ import Pay
@@ -248,10 +250,17 @@ def make_market_order(task, *, market, jobs, decoder, registry=None, archives=r2
 
         records = BucketRecordStore()
     on = market.pricing.applied
-    pay = Pay(task, records=records, clock=market.clock,
-              oldest_pending=lambda: market.ledger.oldest_unwritten(order_id=task.task_id),
-              archives=archives(task),
-              settler_kw={"pay_as_bid": True, "collector_from": market.pay_on_from_period} if on else None)
+    background = base_task.is_base_task(task)
+
+    def oldest_pending():
+        return market.ledger.oldest_unwritten(order_id=task.task_id)
+
+    if background:
+        pay = base_task.base_task_pay(task, records=records, clock=market.clock, oldest_pending=oldest_pending,
+                                      archives=archives(task))
+    else:
+        pay = Pay(task, records=records, clock=market.clock, oldest_pending=oldest_pending, archives=archives(task),
+                  settler_kw={"pay_as_bid": True, "collector_from": market.pay_on_from_period} if on else None)
 
     async def no_gateway(token: str) -> bool:
         return False
@@ -280,12 +289,17 @@ def make_market_order(task, *, market, jobs, decoder, registry=None, archives=r2
             from reliquary.eval.storage import SubnetEvalStore
 
             store = SubnetEvalStore()
-        view = await load_job_view(spec, store, audit_q=float(task.audit_params.get("audit_q", 1.0)))
+        view = await load_job_view(spec, store, audit_q=float(task.audit_params.get("audit_q", 1.0)),
+                                   job_class=base_task.BACKGROUND if background else "elastic")
         return OrderSource(view, records=records, adapter=adapter, factors=market.factors, clock=market.clock,
                            ledgers=jobs, mint_url=mint, decode=await decoder(spec.eos_token_id),
                            order_id=task.task_id)
 
-    return OrderRuntime(task=task, auth=no_gateway, pay=pay, kind="order", source_factory=source)
+    async def finish():
+        await (retire or base_task.retire)(task.task_id, task.job_id)
+
+    return OrderRuntime(task=task, auth=no_gateway, pay=pay, kind="order", source_factory=source,
+                        background=background, finish=finish if background else None)
 
 
 def serve(args) -> None:

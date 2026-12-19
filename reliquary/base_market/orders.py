@@ -18,10 +18,16 @@
   upkeep after ``UNSERVED_SPEND_S``). A closed order's queued jobs come back uncounted.
 * **Adapter URL:** minted per job when it is built (``mint_url``); a URL that lapses in the queue fails the job's
   leases, and the re-issue carries a fresh one.
+* **Class:** the view's ``job_class``: ``elastic`` for eval and batch orders, ``background`` for the base task
+  (``base_task.py``).
+* **Scale:** a base stock shard holds tens of thousands of prompts: the prompts with a slot to do are kept in a heap
+  (``pending_jobs`` reads no finished prompt) and a slot passed at its first issue is saved as one bit of its
+  prompt's mask.
 """
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -62,6 +68,7 @@ class CorpusJobView:
     deadline_at: float
     adapter: dict | None = None                 # {"sha256", "rank"}
     judge: Any = None                           # the job's ``corpus.job.DrawJudge`` (the audit's thresholds)
+    job_class: str = "elastic"                  # "background": the base task
 
 
 def prompt_lines(body: bytes, sha256: str) -> dict[int, tuple[int, ...]]:
@@ -80,7 +87,7 @@ def prompt_lines(body: bytes, sha256: str) -> dict[int, tuple[int, ...]]:
     return out
 
 
-def job_view(spec, artifact: bytes, *, audit_q: float) -> CorpusJobView:
+def job_view(spec, artifact: bytes, *, audit_q: float, job_class: str = "elastic") -> CorpusJobView:
     """A market order's view from its manifest (``corpus.job.JobSpec`` with ``market``) and prompt artifact."""
     from reliquary.eval.prompt_source import is_eval_job_id
 
@@ -101,14 +108,14 @@ def job_view(spec, artifact: bytes, *, audit_q: float) -> CorpusJobView:
               "min_p": float(s.min_p)},
         seed=spec.seed, eos_ids=(int(spec.eos_token_id),), kind="eval" if is_eval_job_id(spec.job_id) else "gen",
         audit_q=float(audit_q), prompt_start=int(spec.prompt_start), prompt_count=int(spec.prompt_count),
-        deadline_at=float(market["deadline_at"]), adapter=market["adapter"], judge=spec.judge)
+        deadline_at=float(market["deadline_at"]), adapter=market["adapter"], judge=spec.judge, job_class=job_class)
 
 
-async def load_job_view(spec, eval_store, *, audit_q: float) -> CorpusJobView:
+async def load_job_view(spec, eval_store, *, audit_q: float, job_class: str = "elastic") -> CorpusJobView:
     body = await eval_store.get_bytes(spec.market["prompt_ids"]["key"])
     if body is None:
         raise ValueError(f"job {spec.job_id}: prompt ids artifact missing")
-    return job_view(spec, body, audit_q=audit_q)
+    return job_view(spec, body, audit_q=audit_q, job_class=job_class)
 
 
 def is_market_order_entry(entry) -> bool:
@@ -162,10 +169,30 @@ class OrderSource:
         self._failed: dict[int, list[tuple[str, int, str]]] = {}  # failed verdicts per prompt
         self._outbox: dict[str, dict] = {}                       # records not written yet
         self._ledger_sha: str | None = None
+        self._open: list[int] = []                               # heap: prompts that may hold a slot to do
+        self._opened: set[int] = set()
+        self._reopen_all()
 
     # ---- jobs ----------------------------------------------------------------------------------------------
     def _slot(self, p: int, s: int) -> _Slot:
         return self._slots.setdefault((p, s), _Slot())
+
+    def _status(self, p: int, s: int) -> str:
+        slot = self._slots.get((p, s))
+        return TODO if slot is None else slot.status
+
+    def _reopen_all(self) -> None:
+        self._open = sorted(self.job.prompts)
+        self._opened = set(self._open)
+
+    def _reopen(self, p: int) -> None:
+        """``p`` holds a slot to do again."""
+        if p not in self._opened:
+            self._opened.add(p)
+            heapq.heappush(self._open, p)
+
+    def _has_todo(self, p: int) -> bool:
+        return any(self._status(p, s) == TODO for s in range(self.job.samples_per_prompt))
 
     def _nonce(self, p: int) -> str:
         return order_nonce(self.job.job_id, p, self.job.seed)
@@ -180,19 +207,21 @@ class OrderSource:
         """Up to ``limit`` jobs for the slots to do, prompt-major; their slots are issued."""
         out: list[SampleJob] = []
         n = self.job.samples_per_prompt
-        for p in sorted(self.job.prompts):
+        while self._open and len(out) < limit:
+            p = self._open[0]
             s = 0
             while s < n and len(out) < limit:
-                if self._slots.get((p, s), _Slot()).status != TODO:
+                if self._status(p, s) != TODO:
                     s += 1
                     continue
                 run = [s]
-                while run[-1] + 1 < n and self._slots.get((p, run[-1] + 1), _Slot()).status == TODO:
+                while run[-1] + 1 < n and self._status(p, run[-1] + 1) == TODO:
                     run.append(run[-1] + 1)
                 out.append(self._issue_run(p, run))
                 s = run[-1] + 1
-            if len(out) >= limit:
-                break
+            if not self._has_todo(p):
+                heapq.heappop(self._open)
+                self._opened.discard(p)
         return out
 
     def _issue_run(self, p: int, run: list[int]) -> SampleJob:
@@ -211,7 +240,8 @@ class OrderSource:
         return SampleJob(job_id=job_id, prompt_tokens=tuple(self.job.prompts[p]), num_samples=len(run),
                          max_tokens=self.job.max_new_tokens, temperature=float(self.job.draw["t"]),
                          stop=tuple(self.job.eos_ids), adapter=self._adapter(), nonce=self._nonce(p),
-                         refused_by=refused, order_id=self.order_id, job_class="elastic", draw=dict(self.job.draw),
+                         refused_by=refused, order_id=self.order_id, job_class=self.job.job_class,
+                         draw=dict(self.job.draw),
                          rollout_start=run[0])
 
     def outstanding(self) -> set[str]:
@@ -237,6 +267,8 @@ class OrderSource:
             else:
                 slot.refused |= set(job.refused_by)
             slot.status = SPENT if slot.attempts >= MAX_ATTEMPTS or reason == UNSERVED else TODO
+            if slot.status == TODO:
+                self._reopen(p)
 
     # ---- deliveries and verdicts -----------------------------------------------------------------------------
     def on_delivered(self, job: SampleJob | None, result) -> list[str]:
@@ -294,6 +326,8 @@ class OrderSource:
             slot.refused.add(hotkey)
         self._failed.setdefault(p, []).append((sid, s, hotkey))
         slot.status = SPENT if slot.failures >= ATTEMPTS_PER_SLOT or slot.attempts >= MAX_ATTEMPTS else TODO
+        if slot.status == TODO:
+            self._reopen(p)
 
     # ---- progress --------------------------------------------------------------------------------------------
     def _slot_units(self, p: int) -> float:
@@ -309,7 +343,7 @@ class OrderSource:
         done, remaining = 0, 0.0
         for p in self.job.prompts:
             for s in range(n):
-                status = self._slots.get((p, s), _Slot()).status
+                status = self._status(p, s)
                 if status == PASSED:
                     done += 1
                 elif status in (TODO, ISSUED):
@@ -319,9 +353,14 @@ class OrderSource:
     @property
     def complete(self) -> bool:
         """Every slot passed or spent."""
+        if self._jobs or self._sids or any(self._has_todo(p) for p in self._open):
+            return False
         n = self.job.samples_per_prompt
-        return all(self._slots.get((p, s), _Slot()).status in (PASSED, SPENT)
-                   for p in self.job.prompts for s in range(n))
+        return all(self._status(p, s) in (PASSED, SPENT) for p in self.job.prompts for s in range(n))
+
+    def drained(self) -> bool:
+        """Complete, every verdict taken and every record written: nothing of the order is left here."""
+        return not self._outbox and self.complete
 
     # ---- the job's ledger and records --------------------------------------------------------------------------
     def ledger_snapshot(self) -> dict:
@@ -360,9 +399,15 @@ class OrderSource:
 
     # ---- state -----------------------------------------------------------------------------------------------
     def snapshot(self) -> dict:
+        slots: dict[str, list] = {}
+        passed: dict[int, int] = {}                 # prompt -> mask of its slots passed at their first issue
+        for (p, s), v in self._slots.items():
+            if v.status == PASSED and v.attempts == 1 and not v.failures and not v.refused:
+                passed[p] = passed.get(p, 0) | (1 << s)
+            else:
+                slots[f"{p}:{s}"] = [v.status, v.attempts, v.failures, sorted(v.refused)]
         return {
-            "slots": {f"{p}:{s}": [v.status, v.attempts, v.failures, sorted(v.refused)]
-                      for (p, s), v in self._slots.items()},
+            "slots": slots, "passed": {str(p): m for p, m in passed.items()},
             "issue": {str(p): k for p, k in self._issue.items()},
             "jobs": {j: [p, run] for j, (p, run) in self._jobs.items()},
             "sids": {sid: list(v) for sid, v in self._sids.items()},
@@ -375,6 +420,12 @@ class OrderSource:
         for key, (status, attempts, failures, refused) in (doc.get("slots") or {}).items():
             p, s = key.split(":")
             self._slots[(int(p), int(s))] = _Slot(str(status), int(attempts), int(failures), set(refused))
+        for p, mask in (doc.get("passed") or {}).items():
+            mask, s = int(mask), 0
+            while mask:
+                if mask & 1:
+                    self._slots[(int(p), s)] = _Slot(PASSED, 1, 0)
+                mask, s = mask >> 1, s + 1
         self._issue = {int(p): int(k) for p, k in (doc.get("issue") or {}).items()}
         self._jobs = {j: (int(p), [int(s) for s in run]) for j, (p, run) in (doc.get("jobs") or {}).items()}
         self._sids = {sid: (int(p), int(s), str(hk)) for sid, (p, s, hk) in (doc.get("sids") or {}).items()}
@@ -383,3 +434,4 @@ class OrderSource:
                         for p, fails in (doc.get("failed") or {}).items()}
         self._outbox = dict(doc.get("outbox") or {})
         self._ledger_sha = doc.get("ledger_sha")
+        self._reopen_all()

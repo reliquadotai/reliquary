@@ -46,7 +46,7 @@ def _retire(admin, job_id):  # noqa: F811
 def test_no_plan_creates_nothing(admin, pins):  # noqa: F811
     assert _supply(admin) is None
     status = admin("GET", "/admin/v1/base")
-    assert status.status_code == 200 and status.json() == {"active": None, "plan": None}
+    assert status.status_code == 200 and status.json() == {"active": None, "market": None, "plan": None}
 
 
 def test_the_plan_runs_its_shards_in_order_one_at_a_time(admin, pins):  # noqa: F811
@@ -120,3 +120,54 @@ def test_a_corrupt_stored_plan_can_be_replaced(admin, pins):  # noqa: F811
     asyncio.run(_put(supply.PLAN_KEY, b'{"model": "x", "unknown": 1}', None))
     assert admin("PUT", "/admin/v1/base/plan", _plan()).status_code == 200
     assert admin("GET", "/admin/v1/base").json()["plan"]["shards"] == 2
+
+
+# ---- the base task on a base market (LoRA market phase 2b) ---------------------------------------------------------
+
+from tests.unit.test_admin_market_orders import QWEN4, market  # noqa: E402,F401
+
+
+def test_a_plan_on_a_market_base_creates_each_shard_as_a_market_order(market, admin, pins):  # noqa: F811
+    from reliquary.infrastructure import corpus_job_store as job_store
+    from reliquary.shared.task_registry import validate_entry
+    from reliquary.validator.eval_control import order_job_refusal
+
+    _publish(FIRST, n=4)
+    assert admin("PUT", "/admin/v1/base/plan", _plan(model=QWEN4)).status_code == 200
+    job_id = f"order-gen-{FIRST}"
+    assert _supply(admin) == job_id
+    entry = admin.registry["entries"][job_id]
+    assert entry.params["pricing"] == "base" and entry.params["cap"] == 0.0 and entry.params["audit_q"] == 0.02
+    assert entry.params["base_market"] is True
+    validate_entry(entry)
+    job, _ = asyncio.run(job_store.read_job(job_id))
+    assert job.market["prompt_ids"]["sha256"] and job.slots_per_prompt == 4
+    assert order_job_refusal(entry, job) == "a base market order is served by its market"
+    status = admin("GET", "/admin/v1/base").json()
+    # No order-control audit card for it: the market's audit pool audits it.
+    assert status["active"] is None
+    assert status["market"] == {"job_id": job_id, "task_id": entry.task_id, "model": QWEN4, "revision": REVISION}
+    assert status["plan"]["served_by"] == "market"
+
+
+def test_switching_the_plan_to_the_market_base_never_makes_a_shard_twice(market, admin, pins):  # noqa: F811
+    _publish(FIRST, n=4)
+    _publish(SECOND, n=1)
+    assert admin("PUT", "/admin/v1/base/plan", _plan()).status_code == 200
+    assert _supply(admin) == f"order-gen-{FIRST}"                      # the order control's
+    first = admin.registry["entries"][f"order-gen-{FIRST}"]
+    assert "base_market" not in first.params
+    assert admin("GET", "/admin/v1/base").json()["plan"]["served_by"] == "order_control"
+    assert admin("PUT", "/admin/v1/base/plan", _plan(model=QWEN4)).status_code == 200
+    assert _supply(admin) is None                                     # the running shard ends first
+    status = admin("GET", "/admin/v1/base").json()
+    assert status["active"]["job_id"] == f"order-gen-{FIRST}" and status["market"] is None
+    _retire(admin, f"order-gen-{FIRST}")
+    assert _supply(admin) == f"order-gen-{SECOND}"
+    second = admin.registry["entries"][f"order-gen-{SECOND}"]
+    assert second.params["base_market"] is True
+    assert admin.registry["entries"][f"order-gen-{FIRST}"].status == "retired"
+    _retire(admin, f"order-gen-{SECOND}")
+    assert _supply(admin) is None                                     # exhausted: the first is never made again
+    assert {k for k in admin.registry["entries"] if k.startswith("order-gen-base")} == {
+        f"order-gen-{FIRST}", f"order-gen-{SECOND}"}
