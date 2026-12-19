@@ -71,6 +71,8 @@ class MoeAudit:
     commitment_ttl_s: int = 14400
     group_bands: tuple[int, ...] = ()
     group_thresholds: tuple[float, ...] = ()
+    # The group window decides only once it also holds this many completion rows (0: on its sequences alone).
+    group_min_rows: int = 0
 
     def group_allowance(self, *, first_row: int, rows: int, layers: int) -> float:
         """The cells over a sequence may carry in its group window: ``layers`` times the threshold of each of rows

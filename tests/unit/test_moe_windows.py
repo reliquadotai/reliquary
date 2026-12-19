@@ -214,3 +214,41 @@ def test_a_reveal_missed_after_the_order_stopped_is_not_counted(tmp_path):
     assert misses.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
     on_outcome("5M", "missed", "other/0")                 # another job's order is still running
     assert len(list(misses.strikes())) == 1, "j/0 and other/0 reach the limit; j/1 was not counted"
+
+# -- a minimum of cells before the window decides ---------------------------------------------------------------
+
+def _rows_groups(tmp_path, min_cells):
+    return GroupWindows(tmp_path / "groups.sqlite3", size=16, threshold=0.0030, min_cells=min_cells)
+
+
+def test_min_cells_zero_is_the_sequence_window(tmp_path):
+    groups = _rows_groups(tmp_path, 0)
+    assert [groups.add("5M", BASE, 5, 1000, f"j/{i}") for i in range(16)] == [False] * 15 + [True]
+
+
+def test_a_window_waits_for_its_cells(tmp_path):
+    groups = _rows_groups(tmp_path, 40_000)
+    # 16 short sequences at 0.5 %: 16 000 cells, under the minimum, no decision yet
+    assert not any(groups.add("5M", BASE, 5, 1000, f"j/{i}") for i in range(16))
+    assert groups.count("5M", BASE) == 16
+    # sequences keep coming: the window grows past 16 until it holds 40 000 cells, then decides
+    verdicts = [groups.add("5M", BASE, 5, 1000, f"k/{i}") for i in range(24)]
+    assert verdicts == [False] * 23 + [True]
+
+
+def test_the_oldest_leaves_only_while_both_minimums_hold(tmp_path):
+    groups = _rows_groups(tmp_path, 20_000)
+    for i in range(16):
+        groups.add("5M", BASE, 0, 1000, f"short/{i}")                 # 16 000 cells
+    assert not groups.add("5M", BASE, 0, 10_000, "long/0")            # 26 000 cells, 17 sequences: decides, passes
+    # the oldest short one leaves only if 16 sequences and 20 000 cells remain: 25 000 left, so it went
+    assert groups.count("5M", BASE) == 16
+    # then each add trims back to 16 sequences and 25 000 cells (75 cells allowed at 0.30 %)
+    assert groups.add("5M", BASE, 0, 1000, "short/16") is False
+    assert groups.add("5M", BASE, 90, 1000, "short/17") is True       # 90 over in the window > 0.30 % x cells
+
+
+def test_a_negative_minimum_is_refused(tmp_path):
+    import pytest
+    with pytest.raises(ValueError):
+        _rows_groups(tmp_path, -1)

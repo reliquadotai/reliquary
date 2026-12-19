@@ -52,6 +52,8 @@ def validate(families: Sequence[Family]) -> None:
             if (len(thresholds) != (len(bands) + 1 if bands else 0) or any(b < 1 for b in bands)
                     or any(a >= b for a, b in zip(bands, bands[1:])) or any(not 0 <= t < 1 for t in thresholds)):
                 raise ValueError(f"{f.id}: moe_audit group bands out of bounds")
+            if audit.group_min_rows < 0:
+                raise ValueError(f"{f.id}: moe_audit group_min_rows out of bounds")
             if not 1 <= audit.top_k <= f.shape.experts:
                 raise ValueError(f"{f.id}: moe_audit top_k out of bounds")
         elif moe and f.stack != "v1" and any(s != "closed" for s in st.values()):
@@ -158,6 +160,7 @@ def to_document() -> dict:
                     "group_threshold": f.moe_audit.group_threshold,
                     "group_bands": list(f.moe_audit.group_bands),
                     "group_thresholds": list(f.moe_audit.group_thresholds),
+                    "group_min_rows": f.moe_audit.group_min_rows,
                     "top_k": f.moe_audit.top_k,
                     "reveal_deadline_s": f.moe_audit.reveal_deadline_s,
                     "commitment_ttl_s": f.moe_audit.commitment_ttl_s,

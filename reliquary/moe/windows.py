@@ -4,7 +4,9 @@
 holds the last ``size`` sequences and decides on every add once full: it fails when
 ``sum(cells_over) / sum(cells) > threshold`` and then starts again empty; a pass keeps it sliding. A sequence added
 with an ``allowance`` (``MoeAudit.group_allowance``) counts that many cells in place of ``cells * threshold``; a
-window holding one fails when ``sum(cells_over) > sum(allowance)``. A sequence
+window holding one fails when ``sum(cells_over) > sum(allowance)``. With ``min_cells`` the window also needs that
+many cells before it decides: it grows past ``size`` sequences until it holds them, and its oldest sequence leaves
+only while ``size`` sequences and ``min_cells`` cells remain. A sequence
 (``ref``) counts once while it is in the window.
 
 ``MissWindows``: a miner's reveal requests, missed or not. ``record`` fails when the misses among the last ``size``
@@ -76,10 +78,10 @@ class _Db:
 
 
 class GroupWindows(_Db):
-    def __init__(self, path: str | Path, *, size: int, threshold: float) -> None:
-        if size < 1 or not 0 <= threshold < 1:
-            raise ValueError("size >= 1 and 0 <= threshold < 1")
-        self.size, self.threshold = int(size), float(threshold)
+    def __init__(self, path: str | Path, *, size: int, threshold: float, min_cells: int = 0) -> None:
+        if size < 1 or not 0 <= threshold < 1 or min_cells < 0:
+            raise ValueError("size >= 1, 0 <= threshold < 1 and min_cells >= 0")
+        self.size, self.threshold, self.min_cells = int(size), float(threshold), int(min_cells)
         super().__init__(path, """
             CREATE TABLE IF NOT EXISTS groups (seq INTEGER PRIMARY KEY AUTOINCREMENT, hotkey TEXT NOT NULL,
                 base TEXT NOT NULL, ref TEXT NOT NULL, cells_over INTEGER NOT NULL, cells INTEGER NOT NULL,
@@ -104,16 +106,32 @@ class GroupWindows(_Db):
                                                             None if allowance is None else float(allowance))).rowcount
             if not added:
                 return False
-            self.db.execute("DELETE FROM groups WHERE hotkey=? AND base=? AND seq NOT IN (SELECT seq FROM groups "
-                            "WHERE hotkey=? AND base=? ORDER BY seq DESC LIMIT ?)", (*key, *key, self.size))
+            self._trim(key)
             count, over, total, allowed, held = self.db.execute(
                 "SELECT COUNT(*), SUM(cells_over), SUM(cells), SUM(COALESCE(allowance, cells * ?)), COUNT(allowance) "
                 "FROM groups WHERE hotkey=? AND base=?", (self.threshold, *key)).fetchone()
-            if count < self.size or (over <= allowed if held else over / total <= self.threshold):
+            if count < self.size or total < self.min_cells or (
+                    over <= allowed if held else over / total <= self.threshold):
                 return False
             self.db.execute("DELETE FROM groups WHERE hotkey=? AND base=?", key)
             self._queue(hotkey, base, failure_id("group", hotkey, base, ref))
             return True
+
+    def _trim(self, key: tuple[str, str]) -> None:
+        """Inside the caller's transaction: drop the oldest sequences while ``size`` and ``min_cells`` still hold."""
+        if not self.min_cells:
+            self.db.execute("DELETE FROM groups WHERE hotkey=? AND base=? AND seq NOT IN (SELECT seq FROM groups "
+                            "WHERE hotkey=? AND base=? ORDER BY seq DESC LIMIT ?)", (*key, *key, self.size))
+            return
+        kept, cells, cut = 0, 0, None
+        for seq, n in self.db.execute("SELECT seq, cells FROM groups WHERE hotkey=? AND base=? ORDER BY seq DESC",
+                                      key).fetchall():
+            if kept >= self.size and cells >= self.min_cells:
+                cut = seq
+                break
+            kept, cells = kept + 1, cells + n
+        if cut is not None:
+            self.db.execute("DELETE FROM groups WHERE hotkey=? AND base=? AND seq <= ?", (*key, cut))
 
     def count(self, hotkey: str, base: str) -> int:
         with self.lock:
