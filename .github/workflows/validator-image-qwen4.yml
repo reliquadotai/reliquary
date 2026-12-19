@@ -2,6 +2,9 @@ name: Build qwen4 validator (audit executor) image
 
 on:
   workflow_dispatch:
+  push:
+    branches: [feat/validator-image-qwen4]
+    paths: [".github/workflows/validator-image-qwen4.yml"]
 
 permissions:
   contents: read
