@@ -8,7 +8,8 @@ from reliquary.validator.eval_control import prior_audit_tokens_per_second
 
 
 def test_tinker_models_come_from_the_registry():
-    assert TINKER_BASE_MODELS == {"Qwen/Qwen3.5-9B", "Qwen/Qwen3.8-27B"}   # Qwen3-8B closed 2026-12-17
+    # Qwen3-8B closed 2026-12-17; Qwen4 open for LoRA RL 2026-12-19
+    assert TINKER_BASE_MODELS == {"Qwen/Qwen3.5-9B", "Qwen/Qwen3.8-27B", "Qwen/Qwen4-35B-A3B"}
     assert TINKER_MODEL_TYPES["Qwen/Qwen3.8-27B"] == "qwen3.8-27B"
 
 

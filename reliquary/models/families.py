@@ -1,6 +1,6 @@
 """The family data. Shapes and revisions read from HF config.json on 2026-12-14 (Qwen4: 2026-12-18).
 
-Launch catalogue (2026-12-17): Qwen3.5 9B and Qwen3.8 27B; Qwen4 joins once its routing audit is live. The other
+Launch catalogue (2026-12-17): Qwen3.5 9B and Qwen3.8 27B; Qwen4 (2026-12-19): batch, eval and LoRA RL. The other
 families are closed to new work; their code stays, and running jobs finish."""
 from __future__ import annotations
 
@@ -83,7 +83,8 @@ FAMILIES: tuple[Family, ...] = (
     Family(
         "qwen4-35b-a3b", "Qwen4 35B A3B", "Qwen4MoeForConditionalGeneration", Shape(2048, 40, 256), 35, 3,
         (Base("Qwen/Qwen4-35B-A3B", "c93e56b88723044caa5fb44d752795e41f7a0cc8", "qwen4-35B-A3B"),),
-        _tasks(), None, (),
+        # No turn renderer yet: agentic stays refused (model_no_turn_renderer)
+        _tasks(("batch", "eval", "rl_lora")), None, (),
         LoraSpec(("H200",), 1, 32, "reliquary_qwen4", "reliquary_qwen4_disable_thinking", native_targets="attn,mlp",
                 allowed_targets=QWEN4_LORA_TARGETS),
         stack="qwen4",

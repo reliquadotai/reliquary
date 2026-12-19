@@ -16,7 +16,7 @@ def test_launch_families_task_states():
 
 def test_every_other_family_is_early_access_only():
     for f in r.FAMILIES:
-        if f.id not in ("qwen3.5-9b", "qwen3.8-27b"):
+        if f.id not in ("qwen3.5-9b", "qwen3.8-27b", "qwen4-35b-a3b"):
             assert set(f.tasks.values()) <= {"early_access", "closed"}
 
 
@@ -226,7 +226,7 @@ def test_the_document_carries_stack_and_moe_audit():
 
 # -- launch catalogue ---------------------------------------------------------------------------------------------
 
-def test_qwen4_is_registered_closed_on_its_stack():
+def test_qwen4_is_registered_on_its_stack():
     q = r.family_by_id("qwen4-35b-a3b")
     assert q.stack == "qwen4" and q.architecture == "Qwen4MoeForConditionalGeneration"
     assert (q.shape.hidden_size, q.shape.num_layers, q.shape.experts) == (2048, 40, 256)
@@ -234,14 +234,17 @@ def test_qwen4_is_registered_closed_on_its_stack():
     assert (q.moe_audit.replay, q.moe_audit.draw_floor, q.moe_audit.inv_epsilon, q.moe_audit.group_size,
             q.moe_audit.group_threshold) == (True, 0.95, 0.1, 16, 0.0030)
     assert (q.moe_audit.group_bands, q.moe_audit.group_thresholds) == ((32768,), (0.0030, 0.0040))
-    assert set(q.tasks.values()) == {"closed"}
+    # Batch, eval and single-turn LoRA RL; agentic waits for its turn renderer.
+    assert dict(q.tasks) == {"batch": "open", "eval": "open", "agentic": "closed", "rl_lora": "open",
+                             "rl_full": "closed"}
+    assert q.renderer is None
     assert r.family_for_repo("Qwen/Qwen4-35B-A3B") is q
     assert r.family_for_shape("Qwen4MoeForConditionalGeneration", 2048, 40) is q
 
 
-def test_the_launch_catalogue_is_9b_and_27b():
+def test_the_launch_catalogue_is_9b_27b_and_qwen4():
     offered = {f.id for f in r.FAMILIES if any(s != "closed" for s in f.tasks.values())}
-    assert offered == {"qwen3.5-9b", "qwen3.8-27b"}
+    assert offered == {"qwen3.5-9b", "qwen3.8-27b", "qwen4-35b-a3b"}
 
 
 def test_the_defaults_name_qwen35_9b():
@@ -259,10 +262,10 @@ def test_the_defaults_name_qwen35_9b():
     assert 'renderer_name: str = "qwen3_5_disable_thinking"' in rl_source
 
 
-def test_qwen4_lora_block_closed_tasks_valid():
+def test_qwen4_lora_block_valid():
     r.validate(r.FAMILIES)
     f = r.family_by_id("qwen4-35b-a3b")
-    assert f.tasks["rl_lora"] == "closed" and f.bases[0].miles_model_type == "qwen4-35B-A3B"
+    assert f.tasks["rl_lora"] == "open" and f.bases[0].miles_model_type == "qwen4-35B-A3B"
     d = next(x for x in r.to_document()["families"] if x["id"] == "qwen4-35b-a3b")
     assert d["lora"] == {"gpu_families": ["H200"], "tp": 1, "max_lora_rank": 32,
                          "renderer_thinking": "reliquary_qwen4",
