@@ -334,6 +334,9 @@ def test_status_and_downgrade_refuse_a_pending_receipt_even_with_empty_lists(
         assert counts["submissions"] == counts["verdicts"] == 0
         assert counts["pending_records"] == 1 and counts["drained"] is False
         raw, _ = await state(seeded_job)
+        # The ledger stood still for the count: its ETag is what a conditional retire is given.
+        _, etag = await records.read_ledgers("swe-v1")
+        assert counts["ledger_etag"] == etag and etag is not None
         assert await service.ensure_ledgers_v2(seeded_job.store, seeded_job.job) == "v3"
         with pytest.raises(service.LedgerSnapshotError):
             await service.downgrade_ledgers_v1(seeded_job.store, seeded_job.job)
