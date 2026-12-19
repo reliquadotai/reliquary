@@ -269,6 +269,7 @@ def test_the_market_window_waits_for_the_family_minimum_rows(tmp_path):
     _, groups, _, _ = _books(tmp_path, family)
     assert family.moe_audit.group_min_rows == 32768
     assert groups.min_cells == 32768 * family.shape.num_layers
+    assert groups.early_factor == family.moe_audit.group_early_factor == 2.0
 
 
 # -- an early decision on a gross excess --------------------------------------------------------------------------
