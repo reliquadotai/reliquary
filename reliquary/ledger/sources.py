@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from reliquary.ledger.obligations import (
@@ -101,11 +102,17 @@ def selected(task: str, work: int, entry: int, *, work_from: int, work_to: int |
 
 class BucketArchives:
     """The period archives in the bucket, read-only. The storage client's arguments it is given (an
-    identity handed in, a bucket) are used for the listing and for each archive read alike."""
+    identity handed in, a bucket) are used for the listing and for each archive read alike. One client reads all
+    the archives of a call: there are more each day, and opening one per archive took most of the watch's time."""
 
     def __init__(self, *, concurrency: int = ARCHIVE_READ_CONCURRENCY, **client_kwargs) -> None:
         self._concurrency = concurrency
         self._client_kwargs = client_kwargs
+
+    def _client(self):
+        from reliquary.infrastructure import storage
+
+        return storage.get_s3_client(**self._client_kwargs, max_pool_connections=self._concurrency)
 
     async def refs(self, *, work_from: int, work_to: int | None = None, tasks: Iterable[str] | None = None,
                    entry_from: int | None = None, full_tasks: Iterable[str] = ()) -> list[ArchiveRef]:
@@ -120,15 +127,18 @@ class BucketArchives:
                                entry_from=entry_from, full_tasks=full)]
         gate = asyncio.Semaphore(self._concurrency)
 
-        async def one(task, work, entry, modified):
+        async def one(client, task, work, entry, modified):
             async with gate:
-                doc = await read_period_archive(task, work, entry, **self._client_kwargs)
+                doc = await read_period_archive(task, work, entry, client=client, **self._client_kwargs)
             if doc is None:
                 raise RuntimeError(f"period archive {task} {work}-{entry} listed but unreadable")
             return ArchiveRef(task_id=task, work_period=work, entry_period=entry, document=doc,
                               settled_at=modified)
 
-        return list(await asyncio.gather(*(one(*row) for row in listed)))
+        if not listed:
+            return []
+        async with self._client() as client:
+            return list(await asyncio.gather(*(one(client, *row) for row in listed)))
 
     async def closings(self, tasks: Iterable[str], *, as_of: float | None = None) -> ClosingsRead:
         """The closing documents of ``tasks`` closed by ``as_of`` (None: any), those well formed and those that are
@@ -138,7 +148,9 @@ class BucketArchives:
 
         listed = await corpus_closing_store.list_closings(**self._client_kwargs)
         store = corpus_closing_store.R2ClosingStore(**self._client_kwargs)
-        return await _read_closings(store.get, tasks, self._concurrency, as_of=as_of, listed_at=listed)
+        async with self._client() as client:
+            return await _read_closings(partial(store.get, client=client), tasks, self._concurrency, as_of=as_of,
+                                        listed_at=listed)
 
 
 class DirectoryArchives:
