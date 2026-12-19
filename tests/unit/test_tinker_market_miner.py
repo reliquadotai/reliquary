@@ -857,3 +857,16 @@ def test_miner_draws_from_the_job_rollout_start(tmp_path):
     _drive(miner, lambda: "re" in sent)
     [(_, _, extra, *_)] = generator.added
     assert extra == [draw_extra_args(NONCE, 3, 1.0), draw_extra_args(NONCE, 4, 1.0)]
+
+
+def test_reveals_of_a_stopped_order_are_still_served(tmp_path):
+    clock = [1000.0]
+    bodies = {}
+    miner = _replay_miner(tmp_path, _body_market([_routing_job("j", "commit")], bodies), RoutingGenerator(),
+                          now=lambda: clock[0])
+    _drive(miner, lambda: miner.submitted == 1)
+    miner.set_markets([])                 # the follower dropped the stopped order's market
+    bodies.clear()
+    clock[0] += 20
+    assert miner.fill() == 0
+    assert len(bodies["routing-requests"]) == 1, "the market delivered to is still polled"

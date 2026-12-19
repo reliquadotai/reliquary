@@ -38,6 +38,8 @@ from reliquary.validator.lease_executor import (
 logger = logging.getLogger(__name__)
 
 HEARTBEAT_SECONDS = 20.0
+START_RETRY_FIRST_SECONDS = 2.0     # first wait when the market is not up yet
+START_RETRY_MAX_SECONDS = 60.0
 IDLE_SECONDS = 2.0
 # After a control refused v3, how long before the executor offers it again.
 V3_RETRY_SECONDS = 600.0
@@ -493,9 +495,23 @@ class AuditExecutor(LeaseExecutor):
         if self._base_market and self.model_id:
             self._headers["X-Reliquary-Base"] = self.model_id
 
+    async def _first_heartbeat(self) -> dict:
+        """The first heartbeat, retried with capped exponential backoff while the market is not up."""
+        import httpx
+
+        wait = START_RETRY_FIRST_SECONDS
+        while True:
+            try:
+                return await self.heartbeat()
+            except httpx.TransportError as exc:
+                logger.warning("audit executor %s: market not reachable (%r); retrying in %.0f s",
+                               self._executor_id, exc, wait)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, START_RETRY_MAX_SECONDS)
+
     async def start(self) -> None:
         """Learn the registered model from the control when not given, then load it."""
-        answer = await self.heartbeat()
+        answer = await self._first_heartbeat()
         if self.model_id is None or self.model_revision is None:
             self.model_id, self.model_revision = answer["model_id"], answer["model_revision"]
             self._name_base()

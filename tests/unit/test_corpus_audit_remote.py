@@ -2144,3 +2144,37 @@ def test_an_outcome_scored_ahead_for_a_record_judged_meanwhile_counts_as_wasted(
 
     asyncio.run(go())
     assert auditor._ahead == {} and auditor.ahead_wasted == 1
+
+
+def test_the_executor_waits_for_a_market_that_is_not_up_yet(monkeypatch):
+    from reliquary.validator import corpus_audit_executor as mod
+
+    waits = []
+
+    async def fake_sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
+    model = _tiny(0)
+
+    async def go():
+        h = _Harness(model)
+        await h.directory.refresh()
+        async with _app(h) as client:
+            executor = mod.AuditExecutor(http=client, executor_id="pod-1", token=GOOD,
+                                         load_model=lambda m, r: model, batch_tokens=1 << 20)
+            real, calls = executor.heartbeat, [0]
+
+            async def flaky():
+                calls[0] += 1
+                if calls[0] <= 5:
+                    raise httpx.ConnectError("down")
+                return await real()
+
+            executor.heartbeat = flaky
+            await executor.start()
+            assert executor.model_id == MODEL
+
+    asyncio.run(go())
+    assert len(waits) == 5 and waits == sorted(waits) and waits[0] == mod.START_RETRY_FIRST_SECONDS
+    assert max(waits) <= mod.START_RETRY_MAX_SECONDS

@@ -477,10 +477,10 @@ class TinkerMiner:
         """One lease round (the lease thread): post the offer when due, then lease up to ``max_jobs`` held; jobs
         whose adapter is held are ready at once, the others wait for its fetch (started once per adapter). The
         number of jobs leased."""
+        self.poll_reveals()                     # also for markets already left (a stopped order's)
         if not self.markets:
             return 0
         self.post_asks()
-        self.poll_reveals()
         jobs = self._held_jobs()
         room = self.max_jobs - len(jobs)
         if room <= 0 or sum(int(j["num_samples"]) for j in jobs) >= self.max_samples:

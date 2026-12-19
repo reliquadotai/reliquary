@@ -195,3 +195,20 @@ def test_a_family_without_bands_records_no_allowance(tmp_path):
     for k in range(16):
         on_stats("5M", f"j{k}", 0, 12, 4000, 40000)
     assert _allowances(groups) == [None] * 16, "the rule stays cells_over / cells against the threshold"
+
+
+def test_a_reveal_missed_after_the_order_stopped_is_not_counted(tmp_path):
+    from reliquary.models.registry import family_by_id
+    from reliquary.moe.routing import routing_shape
+    from reliquary.tinker_market.__main__ import routing_books
+
+    family = family_by_id("qwen4-35b-a3b")
+    stopped = [False]
+    reveals, _, misses, _ = routing_books(family, routing_shape(family), tmp_path, clock=lambda: 0.0,
+                                          stopped=lambda: stopped[0])
+    on_outcome = reveals._on_outcome
+    on_outcome("5M", "missed", "j/0")
+    assert misses.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
+    stopped[0] = True
+    on_outcome("5M", "missed", "j/1")
+    assert misses.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1

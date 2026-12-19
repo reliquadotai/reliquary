@@ -199,9 +199,10 @@ def lab_gateway_auth():
     return auth
 
 
-def routing_books(family, shape, state: Path, *, clock):
+def routing_books(family, shape, state: Path, *, clock, stopped=lambda: False):
     """A replay base's reveal book and per-miner windows (None x 4 otherwise). A failing window, or an invalid
-    reveal, queues its strike in the windows' own file; the market drains it (``strikes``/``struck``)."""
+    reveal, queues its strike in the windows' own file; the market drains it (``strikes``/``struck``). A reveal
+    that closes missed once the order ``stopped`` is not held against the miner."""
     if shape is None:
         return None, None, None, None
     from reliquary.moe.reveals import RevealBook, sequence_key
@@ -221,6 +222,8 @@ def routing_books(family, shape, state: Path, *, clock):
                 misses.queue_strike(hotkey, family.id, failure_id("invalid", hotkey, family.id, key))
             except Exception:  # noqa: BLE001
                 logger.exception("tinker market: strike for reveal %s of %s not queued", key, hotkey)
+        if outcome == "missed" and stopped():
+            return
         try:
             if misses.record(hotkey, family.id, outcome == "missed", ref=key):
                 logger.warning("tinker market: confirmed failure of %s: missed routing reveals", hotkey)
@@ -270,7 +273,8 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s, store=store, routing_shape=shape,
                      **({"commitment_ttl_s": audit.commitment_ttl_s} if audit is not None else {}))
     reveals, groups, misses, on_routing_stats = routing_books(
-        family, shape, state, clock=pay.clock if pay is not None else time.time)
+        family, shape, state, clock=pay.clock if pay is not None else time.time,
+        stopped=lambda: stopped())
 
     def note_alive() -> None:
         """Our liveness; a downtime gap also moves the pending reveal deadlines."""
