@@ -367,6 +367,7 @@ class BaseMarket:
         from reliquary.base_market.audit_pool import AuditPool
         self.audit_pool = AuditPool(clock=clock, default_card_units_s=float(
             os.environ.get("RELIQUARY_AUDIT_CARD_UNITS_S", "40000")))      # the cards the audit wants rented
+        self.orchestrator = {"enabled": False, "reason": "not configured"}   # for the signals
         self.sessions = None       # the orchestrator's sandbox sessions (``sessions.OrchestratorSessions``)
         self._load()
         if self.pricing.applied:
@@ -565,6 +566,7 @@ class BaseMarket:
                "episodes_live": sum(o.source.live() for o in self.orders.values()
                                     if getattr(o.source, "episodic", False)),
                "episodes_cap": int(self.sessions.max_live) if self.sessions is not None else 0,
+               "orchestrator": dict(self.orchestrator),
                "routing_strikes_observed": sum(b.observed() for b in (self.groups, self.misses) if b is not None),
                "at": now}
         self._signals = (now, out)

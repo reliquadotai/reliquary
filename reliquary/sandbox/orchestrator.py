@@ -14,6 +14,72 @@ logger = logging.getLogger("reliquary.base_market")
 ORCHESTRATOR_SESSION_PREFIX = "reliquary/sandbox/orchestrator-sessions/"
 
 
+def _key_path(environ: Mapping[str, str]) -> str:
+    return environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE") or "(unset)"
+
+
+def _unavailable(environ: Mapping[str, str], exc: Exception) -> str:
+    """One line naming the failure and the key path, never the key."""
+    return f"{type(exc).__name__}: {str(exc)[:200]} (key file {_key_path(environ)})"
+
+
+def key_problem(environ: Mapping[str, str]) -> str | None:
+    """Why the sandbox key cannot be used (settings, ownership, mode, missing or bad file), None if it loads or is
+    not configured (the unset case is reported by the callers)."""
+    try:
+        from reliquary.validator.sandbox_wiring import SandboxValidatorConfig
+
+        config = SandboxValidatorConfig.from_env(environ)
+        if config is None:
+            return None
+        from reliquary_sandbox.attest import load_private_key
+
+        load_private_key(config.key_file)
+    except Exception as exc:  # noqa: BLE001 - whatever it is, the key is unusable
+        return _unavailable(environ, exc)
+    return None
+
+
+def orchestrator_status(environ: Mapping[str, str], *, hotkey: str, **kwargs):
+    """``(sessions, status)``: the orchestrator's sessions (None when disabled) and ``{"enabled", "reason"?}`` for
+    the market signals. Never raises: a key or wiring problem disables the orchestrator with one ERROR log."""
+    if not (environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE") or environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_ID")):
+        return None, {"enabled": False, "reason": "no sandbox key settings"}
+    reason = key_problem(environ)
+    if reason is None:
+        try:
+            sessions = orchestrator_sessions(environ, hotkey=hotkey, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - never take the market down
+            reason = _unavailable(environ, exc)
+        else:
+            if sessions is not None:
+                return sessions, {"enabled": True}
+            reason = "no sandbox key settings"
+    logger.error("orchestrator disabled, agentic orders are refused: %s", reason)
+    return None, {"enabled": False, "reason": reason}
+
+
+def check_key(environ: Mapping[str, str]) -> tuple[bool, str]:
+    """The deploy health check: ``(ok, message)`` loading the key as the orchestrator does."""
+    if not (environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE") or environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_ID")):
+        return False, "no sandbox key settings"
+    reason = key_problem(environ)
+    return (True, f"OK (key file {_key_path(environ)})") if reason is None else (False, reason)
+
+
+def main(argv=None, environ: Mapping[str, str] | None = None) -> int:
+    import argparse
+    import os
+    import sys
+
+    parser = argparse.ArgumentParser(prog="python -m reliquary.sandbox.orchestrator")
+    parser.add_argument("command", choices=["check-key"])
+    parser.parse_args(argv)
+    ok, message = check_key(os.environ if environ is None else environ)
+    print(message, file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
+
+
 def orchestrator_sessions(environ: Mapping[str, str], *, hotkey: str, clock=time.time,
                           prefix: str = ORCHESTRATOR_SESSION_PREFIX, max_live: int | None = None, engagements=None):
     """The orchestrator's sessions (``sessions.OrchestratorSessions``) on its own issuer, book and store prefix,
@@ -69,4 +135,9 @@ def orchestrator_sessions_on(policy, *, hotkey: str, signer, verifier, store, fl
     return OrchestratorSessions(issuer, hotkey, views, clock=clock, fleet=fleet)
 
 
-__all__ = ["ORCHESTRATOR_SESSION_PREFIX", "orchestrator_sessions", "orchestrator_sessions_on"]
+__all__ = ["ORCHESTRATOR_SESSION_PREFIX", "check_key", "key_problem", "orchestrator_sessions",
+           "orchestrator_sessions_on", "orchestrator_status"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

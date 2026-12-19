@@ -506,6 +506,11 @@ def sandbox_refusal(environ: Mapping[str, str]) -> str | None:
 
     if not (environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE") or environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_ID")):
         return "RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE is not set"
+    from reliquary.sandbox.orchestrator import key_problem
+
+    problem = key_problem(environ)
+    if problem is not None:
+        return f"sandbox key unusable: {problem}"[:400]
     for name in ("reliquary_sandbox", "reliquary_harness"):
         if importlib.util.find_spec(name) is None:
             return f"{name} is not installed"

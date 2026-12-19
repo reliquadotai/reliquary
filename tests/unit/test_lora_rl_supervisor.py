@@ -316,6 +316,7 @@ def test_sandbox_ready_needs_the_key_and_the_hub(monkeypatch):
 
     import importlib.util
 
+    monkeypatch.setattr("reliquary.sandbox.orchestrator.key_problem", lambda environ: None)
     monkeypatch.setattr(hub, "hub", lambda: object())
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
     monkeypatch.setattr(importlib, "import_module", lambda name: object())
@@ -334,6 +335,7 @@ def test_sandbox_ready_needs_the_hub_s_task_resolvers(monkeypatch):
 
     from reliquary.customer_env import hub
 
+    monkeypatch.setattr("reliquary.sandbox.orchestrator.key_problem", lambda environ: None)
     monkeypatch.setattr(hub, "hub", lambda: object())
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
     assert set(sup.SANDBOX_RESOLVERS) == {

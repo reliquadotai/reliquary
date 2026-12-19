@@ -24,7 +24,7 @@ from pathlib import Path
 
 from reliquary.agentic.runner import runner_factory_for  # noqa: F401 - re-exported (shared with the loop)
 from reliquary.sandbox.orchestrator import (  # noqa: F401 - re-exported (shared with the loop)
-    ORCHESTRATOR_SESSION_PREFIX, orchestrator_sessions, orchestrator_sessions_on,
+    ORCHESTRATOR_SESSION_PREFIX, orchestrator_sessions, orchestrator_sessions_on, orchestrator_status,
 )
 
 logger = logging.getLogger("reliquary.base_market")
@@ -132,7 +132,8 @@ async def episode_order_source(spec, task, *, market, records, ledgers, adapter,
 
     sessions = market.sessions
     if sessions is None:
-        raise ValueError(f"job {spec.job_id} is agentic: the orchestrator's sandbox key is not set on this host")
+        why = (getattr(market, "orchestrator", None) or {}).get("reason", "the sandbox key is not set")
+        raise ValueError(f"job {spec.job_id} is agentic: the orchestrator is disabled on this host ({why})")
     view, config = episode_job_view(spec, audit_q=float(task.audit_params.get("audit_q", 1.0)))
     directory = await checkpoint_dir(spec)
     # The base's family plays the job's harness, or the order is refused here (ValueError: not attached).
@@ -400,7 +401,7 @@ def serve(args) -> None:
                         registered=registered, coldkey_of=registered.coldkey,
                         max_context=base_context(family, os.environ))
     holder["market"] = market
-    market.sessions = orchestrator_sessions(os.environ, hotkey=args.validator_hotkey)
+    market.sessions, market.orchestrator = orchestrator_status(os.environ, hotkey=args.validator_hotkey)
     market_audit(market)
     asyncio.run(market.refresh())
     app = build_base_app(market, validator_hotkey=args.validator_hotkey, verify=not args.no_verify)
