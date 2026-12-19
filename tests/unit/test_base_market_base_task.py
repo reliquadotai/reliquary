@@ -40,7 +40,7 @@ def _market(tmp_path, records, *, clock=None, base_prompts=8, client_prompts=0, 
 
     async def read_tasks():
         tasks = {BASE_ORDER: _task(BASE_ORDER, BASE_PARAMS, active=active["base"])}
-        if client_prompts:
+        if client_prompts and active.get("client", True):
             tasks[CLIENT] = _task(CLIENT, {"base_market": True})
         return tasks
 
@@ -158,6 +158,24 @@ def test_a_miner_on_the_market_but_not_admitted_takes_background_within_its_trus
     assert m.board.refusal == "not_admitted"
     assert m.board.lease("5NoOffer", max_jobs=10, free_tokens=100_000) == []
     assert m.board.refusal == "no_offer"
+    m.close()
+
+
+def test_background_in_flight_never_holds_back_a_client_job(tmp_path):
+    clock, active = Clock(), {"base": True, "client": False}
+    m = _market(tmp_path, Records(), clock=clock, mode="on", client_prompts=2, active=active)
+    m.compat_until = 0.0
+    asyncio.run(m.upkeep_once())
+    m.admission.post("5Miner", 0.10)
+    leased = m.board.lease("5Miner", max_jobs=10, free_tokens=100_000)
+    background = sum(m.board._jobs[j["job_id"]].units for j in leased)
+    assert background > 0
+    m.admission.allowance = lambda hk: background / 2               # its client allowance, under its background
+    active["client"] = True
+    asyncio.run(m.refresh())
+    asyncio.run(m.upkeep_once())
+    [lease] = m.board.lease("5Miner", max_jobs=1, free_tokens=100_000)
+    assert m.board._jobs[lease["job_id"]].order_id == CLIENT, "the client job is leased beside the base task"
     m.close()
 
 

@@ -182,10 +182,11 @@ class BaseBoard(JobBoard):
             self._leave(job_id, failure="order_closed")
         return len(queued)
 
-    def inflight(self) -> dict[str, float]:
+    def inflight(self, *, background: bool = True) -> dict[str, float]:
+        """Units leased per miner; ``background`` False: client jobs only (what a client allowance bounds)."""
         out: dict[str, float] = {}
         for j in self._jobs.values():
-            if j.leased_by is not None:
+            if j.leased_by is not None and (background or j.job_class != "background"):
                 out[j.leased_by] = out.get(j.leased_by, 0.0) + j.units
         return out
 
@@ -215,7 +216,7 @@ class BasePricing:
         terms = lease_terms(m.admission, hotkey, compat=compat, **kw)
         if terms is None:
             return "no_offer"
-        held = m.board.inflight().get(hotkey, 0.0)
+        held = m.board.inflight(background=False).get(hotkey, 0.0)     # the base task never holds back a client job
         allowed = (m.admission.allowance(hotkey) if m.admission.offer_of(hotkey) is not None
                    else m.admission.trust.allowance(hotkey, held))
         if held >= allowed:
