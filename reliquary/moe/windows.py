@@ -30,7 +30,9 @@ from typing import NamedTuple
 
 _STRIKES = """
 CREATE TABLE IF NOT EXISTS strikes (seq INTEGER PRIMARY KEY AUTOINCREMENT, hotkey TEXT NOT NULL, base TEXT NOT NULL,
-    failure_id TEXT NOT NULL UNIQUE, at REAL NOT NULL);"""
+    failure_id TEXT NOT NULL UNIQUE, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS observed (seq INTEGER PRIMARY KEY AUTOINCREMENT, hotkey TEXT NOT NULL,
+    base TEXT NOT NULL, failure_id TEXT NOT NULL UNIQUE, at REAL NOT NULL);"""
 
 
 class Strike(NamedTuple):
@@ -72,6 +74,18 @@ class _Db:
     def struck(self, failure: str) -> None:
         with self.lock:
             self.db.execute("DELETE FROM strikes WHERE failure_id=?", (failure,))
+
+    def observe(self, failure: str) -> None:
+        """Observe-only mode: move a queued strike to ``observed`` (counted, never struck)."""
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("INSERT OR IGNORE INTO observed(hotkey, base, failure_id, at) "
+                            "SELECT hotkey, base, failure_id, at FROM strikes WHERE failure_id=?", (failure,))
+            self.db.execute("DELETE FROM strikes WHERE failure_id=?", (failure,))
+
+    def observed(self) -> int:
+        with self.lock:
+            return self.db.execute("SELECT COUNT(*) FROM observed").fetchone()[0]
 
     def close(self) -> None:
         with self.lock:
@@ -118,6 +132,7 @@ class GroupWindows(_Db):
                     over <= factor * allowed if held else over / total <= factor * self.threshold):
                 return False
             self.db.execute("DELETE FROM groups WHERE hotkey=? AND base=?", key)
+            self.last_failure = (int(over), float(allowed) if held else float(total) * self.threshold)
             self._queue(hotkey, base, failure_id("group", hotkey, base, ref))
             return True
 

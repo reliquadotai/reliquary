@@ -357,8 +357,9 @@ class BaseMarket:
         self._rates: dict[str, deque] = {}
         self._served: dict[str, deque] = {}
         self._delivered_units: dict[str, float] = {}
-        from reliquary.tinker_market.__main__ import routing_books
+        from reliquary.tinker_market.__main__ import routing_books, routing_strike_mode
 
+        self.routing_observe = shape is not None and routing_strike_mode() == "observe"
         self.reveals, self.groups, self.misses, self.on_routing_stats = routing_books(
             family, shape, self.state, clock=clock, stopped_at=self.job_order_stopped_at)
         self.pay_on_from_period: int | None = None
@@ -563,7 +564,9 @@ class BaseMarket:
                "ceiling_usd_per_munits": view["ceiling_usd_per_munits"], **audit,
                "episodes_live": sum(o.source.live() for o in self.orders.values()
                                     if getattr(o.source, "episodic", False)),
-               "episodes_cap": int(self.sessions.max_live) if self.sessions is not None else 0, "at": now}
+               "episodes_cap": int(self.sessions.max_live) if self.sessions is not None else 0,
+               "routing_strikes_observed": sum(b.observed() for b in (self.groups, self.misses) if b is not None),
+               "at": now}
         self._signals = (now, out)
         return out
 
@@ -972,7 +975,13 @@ class BaseMarket:
     async def strike_pending(self) -> None:
         """The routing windows' queued strikes (persisted with a stable failure id): each is a strike in every
         attached order with a pay path (the miners documents are per order's job), then dropped; one that fails
-        stays queued for the next pass (the id keeps a retry from striking twice)."""
+        stays queued for the next pass (the id keeps a retry from striking twice). Observe mode only logs and
+        counts them."""
+        if self.routing_observe:
+            from reliquary.tinker_market.__main__ import observe_strikes
+
+            observe_strikes((self.groups, self.misses))
+            return
         for book in (self.groups, self.misses):
             if book is None:
                 continue

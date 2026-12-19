@@ -699,3 +699,16 @@ def test_a_poller_with_only_reserved_jobs_free_does_not_spin():
     reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, wait_s=3)).json()
     assert reply["jobs"] == [] and 2.5 <= time.monotonic() - t0 < 4.5
     assert len(calls) <= 5
+
+
+def test_observe_mode_counts_an_invalid_reveal_without_striking(tmp_path, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("RELIQUARY_ROUTING_STRIKES", "observe")
+    app, pay, _ = _replay_market(tmp_path)
+    with TestClient(app) as client:
+        _commit_and_request(client, "j1")
+        client.post("/rl/tinker/routing", json=_miner(job_id="j1", index=0, routing="not-a-routing"))
+        asyncio.run(app.state.strike_pending())
+        assert _failures(pay, "5Miner") == 0
+        assert app.state.misses.observed() == 1 and app.state.misses.strikes() == []
