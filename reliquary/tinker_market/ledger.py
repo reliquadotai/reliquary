@@ -14,7 +14,8 @@ What only this market knows, kept here in a local SQLite file:
   (``meta.job_id``, ``meta.index``) and is credited to the miner that delivered it, never to the one it names.
 * **Verdicts** (``intake``): the gateway's training-forward verdict per sample. The first verdict of a sample counts
   (trained several times, paid once). Paid samples become one verdict document per miner and intake (an outbox,
-  written by ``flush``: a crash delays a write, never loses or repeats it).
+  written by ``flush``: a crash delays a write, never loses or repeats it); a row carrying its own ``doc`` and
+  ``submission_id`` (an order sequence's audit verdict) becomes that document, paid, under that id.
 * **Unused samples are not paid**: no verdict, no pay (the cookbook drops groups whose rewards are equal; honest
   miners lose those at the customers' drop rate, the price carries it).
 * **Strikes**: one refused sample is unpaid, not a strike (stale async samples are refused honestly, ~2 %). A
@@ -30,7 +31,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -65,19 +66,37 @@ class TinkerLedger:
         self.db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(_SCHEMA)
-        if "price" not in {row[1] for row in self.db.execute("PRAGMA table_info(deliveries)")}:
+        cols = {row[1] for row in self.db.execute("PRAGMA table_info(deliveries)")}
+        if "price" not in cols:
             self.db.execute("ALTER TABLE deliveries ADD COLUMN price REAL")     # its lease's price (pricing.py)
+        if "units" not in cols:                                                # per-base market: work units, order
+            self.db.execute("ALTER TABLE deliveries ADD COLUMN units REAL")
+            self.db.execute("ALTER TABLE deliveries ADD COLUMN order_id TEXT NOT NULL DEFAULT ''")
+        if "order_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(outbox)")}:
+            self.db.execute("ALTER TABLE outbox ADD COLUMN order_id TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.db.close()
 
     def deliver(self, job_id: str, miner: str, token_counts: Iterable[int], now: float | None = None, *,
-                price: float | None = None) -> None:
+                price: float | None = None, units: Iterable[float] | None = None, order_id: str = "") -> None:
         now = float(self.clock()) if now is None else now
+        counts = list(token_counts)
+        weights = [None] * len(counts) if units is None else [float(u) for u in units]
         with _Tx(self):
-            self.db.executemany("INSERT OR IGNORE INTO deliveries(job_id, idx, miner, tokens, at, price) "
-                                "VALUES(?,?,?,?,?,?)",
-                                [(job_id, i, miner, int(n), now, price) for i, n in enumerate(token_counts)])
+            self.db.executemany("INSERT OR IGNORE INTO deliveries(job_id, idx, miner, tokens, at, price, units, "
+                                "order_id) VALUES(?,?,?,?,?,?,?,?)",
+                                [(job_id, i, miner, int(n), now, price, w, order_id)
+                                 for i, (n, w) in enumerate(zip(counts, weights))])
+
+    def order_of_job(self, job_id: str) -> str | None:
+        """The order a delivered job was for (per-base market), while its deliveries are kept."""
+        with self.lock:
+            row = self.db.execute("SELECT order_id FROM deliveries WHERE job_id=? LIMIT 1", (job_id,)).fetchone()
+        return None if row is None or not row[0] else str(row[0])
+
+    def has_verdict(self, job_id: str, idx: int) -> bool:
+        return self.verdict_of(job_id, idx) is not None
 
     def miners_of(self, rows: Iterable[dict]) -> set[str]:
         """The miners that delivered the samples these verdicts name."""
@@ -96,7 +115,8 @@ class TinkerLedger:
 
     def intake(self, rows: Iterable[dict], *, forfeited: Callable[[str], bool] = lambda miner: False,
                now: float | None = None,
-               debit: Callable[[str, float], float] | None = None) -> tuple[dict, list[str]]:
+               debit: Callable[[str, float], float] | None = None,
+               pay_admitted: bool = False, order_id: str | None = None) -> tuple[dict, list[str]]:
         """The gateway's verdicts. Returns the counts and the hotkeys that just earned a strike. ``forfeited``:
         a hotkey whose pay is withheld (banned): its samples are recorded, not paid. ``debit(hotkey, value)``: the
         auction applied (pricing.py): each paid document carries its leases' price (``lease_price``, the highest of
@@ -104,7 +124,7 @@ class TinkerLedger:
         (``lease_debit``), as an auction-priced corpus verdict."""
         now = float(self.clock()) if now is None else now
         counts = {"paid": 0, "unpaid": 0, "refused": 0, "ignored": 0}
-        paid: dict[str, list[tuple[int, float | None]]] = {}
+        paid: dict[tuple[str, str, float | None], list[tuple[float, float | None]]] = {}
         touched: set[str] = set()
         with _Tx(self):
             for row in rows:
@@ -114,27 +134,39 @@ class TinkerLedger:
                 except (TypeError, KeyError, ValueError):
                     counts["ignored"] += 1
                     continue
-                found = self.db.execute("SELECT miner, tokens, price FROM deliveries WHERE job_id=? AND idx=?",
-                                        (job_id, idx)).fetchone()
+                found = self.db.execute("SELECT miner, tokens, price, units, order_id FROM deliveries "
+                                        "WHERE job_id=? AND idx=?", (job_id, idx)).fetchone()
                 if found is None or self.db.execute("SELECT 1 FROM verdicts WHERE job_id=? AND idx=?",
                                                     (job_id, idx)).fetchone():
                     counts["ignored"] += 1
                     continue
-                miner, tokens, price = found
+                miner, tokens, price, units, delivered_for = found
+                if order_id is not None and (delivered_for or "") != order_id:
+                    counts["ignored"] += 1             # another order's delivery: never this order's verdict
+                    continue
+                order_of_row = delivered_for
                 admitted = bool(row.get("admitted"))
                 self.db.execute("INSERT INTO verdicts(job_id, idx, miner, admitted, at) VALUES(?,?,?,?,?)",
                                 (job_id, idx, miner, int(admitted), now))
                 touched.add(miner)
                 if not admitted:
                     counts["refused"] += 1
-                elif not row.get("paid") or forfeited(miner):
+                elif not (pay_admitted or row.get("paid")) or forfeited(miner):
                     counts["unpaid"] += 1
+                elif isinstance(row.get("doc"), dict) and isinstance(row.get("submission_id"), str):
+                    # an order's sequence (base market audit): its own verdict document, under its submission id
+                    counts["paid"] += 1
+                    self._own_doc(row["submission_id"], row["doc"], miner, tokens, price, units, delivered_for,
+                                  now, debit)
                 else:
                     counts["paid"] += 1
-                    paid.setdefault(miner, []).append((int(tokens), price))
-            for miner, samples in sorted(paid.items()):
+                    # a unit-priced sample (per-base market) is grouped by order and price: paid at its own offer
+                    key = (miner, order_of_row or "", price if units is not None else None)
+                    paid.setdefault(key, []).append((float(units) if units is not None else int(tokens), price))
+            for (miner, doc_order, _), samples in sorted(paid.items(), key=lambda kv: (kv[0][0], kv[0][1],
+                                                                                       kv[0][2] or 0.0)):
                 sid = hashlib.sha256(f"tinker:{now!r}:{miner}:{uuid.uuid4().hex}".encode()).hexdigest()
-                tokens = sum(n for n, _ in samples)
+                tokens = round(sum(n for n, _ in samples))
                 doc = {"hotkey": miner, "passed": True, "token_count": tokens, "samples": len(samples),
                        "received_at": now, "source": "tinker"}
                 prices = [p for _, p in samples if p is not None]
@@ -144,10 +176,52 @@ class TinkerLedger:
                     taken = float(debit(miner, value))
                     if taken > 0:
                         doc["lease_debit"] = taken
-                self.db.execute("INSERT INTO outbox(submission_id, doc, received_at) VALUES(?,?,?)",
-                                (sid, json.dumps(doc, sort_keys=True), now))
+                self.db.execute("INSERT INTO outbox(submission_id, doc, received_at, order_id) VALUES(?,?,?,?)",
+                                (sid, json.dumps(doc, sort_keys=True), now, doc_order))
             struck = [m for m in sorted(touched) if self._strike_due(m, now)]
         return counts, struck
+
+    def _own_doc(self, sid: str, doc: dict, miner: str, tokens: int, price: float | None, units: float | None,
+                 order_id: str | None, now: float, debit: Callable[[str, float], float] | None) -> None:
+        """One sequence's paid verdict document: its units (or tokens) at its lease's price."""
+        amount = float(units) if units is not None else int(tokens)
+        doc = {**doc, "hotkey": miner, "passed": True, "samples": 1, "received_at": now,
+               "token_count": round(amount), "source": "tinker"}
+        if debit is not None and price is not None:
+            doc["lease_price"] = price
+            taken = float(debit(miner, amount * price))
+            if taken > 0:
+                doc["lease_debit"] = taken
+        self.db.execute("INSERT INTO outbox(submission_id, doc, received_at, order_id) VALUES(?,?,?,?)",
+                        (sid, json.dumps(doc, sort_keys=True), now, order_id or ""))
+
+    def delivery(self, job_id: str, idx: int) -> dict | None:
+        """A kept delivery: ``{miner, tokens, price, units, order_id}``."""
+        with self.lock:
+            row = self.db.execute("SELECT miner, tokens, price, units, order_id FROM deliveries WHERE job_id=? "
+                                  "AND idx=?", (job_id, int(idx))).fetchone()
+        return None if row is None else dict(zip(("miner", "tokens", "price", "units", "order_id"), row))
+
+    def pay_pruned(self, job_id: str, idx: int, delivered: Mapping, *, sid: str, doc: dict,
+                   debit: Callable[[str, float], float] | None = None, now: float | None = None) -> bool:
+        """A passed sequence whose delivery was pruned before its verdict: paid from the delivery as the caller
+        kept it (``delivery``), the document ``intake`` would write. False when a verdict is already recorded."""
+        now = float(self.clock()) if now is None else now
+        with _Tx(self):
+            if self.db.execute("SELECT 1 FROM verdicts WHERE job_id=? AND idx=?", (job_id, int(idx))).fetchone():
+                return False
+            self.db.execute("INSERT INTO verdicts(job_id, idx, miner, admitted, at) VALUES(?,?,?,?,?)",
+                            (job_id, int(idx), delivered["miner"], 1, now))
+            self._own_doc(sid, doc, delivered["miner"], int(delivered["tokens"]), delivered.get("price"),
+                          delivered.get("units"), delivered.get("order_id"), now, debit)
+        return True
+
+    def verdict_of(self, job_id: str, idx: int) -> bool | None:
+        """A recorded verdict's ``admitted``, or None."""
+        with self.lock:
+            row = self.db.execute("SELECT admitted FROM verdicts WHERE job_id=? AND idx=?", (job_id, int(idx))
+                                  ).fetchone()
+        return None if row is None else bool(row[0])
 
     def _strike_due(self, miner: str, now: float) -> bool:
         c = self.config
@@ -182,19 +256,26 @@ class TinkerLedger:
         with self.lock:
             return int(self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
 
-    def oldest_unwritten(self) -> float | None:
-        """When the oldest verdict document not yet in the store was received: what holds a period's close."""
+    def oldest_unwritten(self, order_id: str | None = None) -> float | None:
+        """When the oldest verdict document not yet in the store was received: what holds a period's close
+        (``order_id``: that order's documents only, on a per-base market)."""
         with self.lock:
-            row = self.db.execute("SELECT MIN(received_at) FROM outbox").fetchone()
+            row = (self.db.execute("SELECT MIN(received_at) FROM outbox").fetchone() if order_id is None else
+                   self.db.execute("SELECT MIN(received_at) FROM outbox WHERE order_id=?", (order_id,)).fetchone())
         return None if row is None or row[0] is None else float(row[0])
 
-    async def flush(self, records, job_id: str, observe: Callable[[str, dict], None] = lambda sid, doc: None) -> int:
-        """Write the outbox to the job's record store (create-only: a retried write is a no-op)."""
+    async def flush(self, records, job_id: str, observe: Callable[[str, dict], None] = lambda sid, doc: None, *,
+                    job_of: Callable[[str], str] | None = None, only_order: str | None = None) -> int:
+        """Write the outbox to the job's record store (create-only: a retried write is a no-op). ``job_of``: an
+        order's job id (per-base market), for documents that name an order."""
         with self.lock:
-            pending = self.db.execute("SELECT submission_id, doc FROM outbox ORDER BY received_at").fetchall()
-        for sid, raw in pending:
+            pending = self.db.execute("SELECT submission_id, doc, order_id FROM outbox ORDER BY received_at"
+                                      ).fetchall()
+        if only_order is not None:
+            pending = [row for row in pending if row[2] == only_order]
+        for sid, raw, order_id in pending:
             doc = json.loads(raw)
-            await records.write_verdict(job_id, store_id(sid), doc)
+            await records.write_verdict(job_of(order_id) if order_id and job_of else job_id, store_id(sid), doc)
             observe(store_id(sid), doc)
             with _Tx(self):
                 self.db.execute("DELETE FROM outbox WHERE submission_id=?", (sid,))

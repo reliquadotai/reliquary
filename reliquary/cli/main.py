@@ -2487,7 +2487,8 @@ def rl_supervise(
         sup.read_registry_entries, sup.subprocess_spawn(command, state_dir, child_env), ports=port_range,
         map_path=map_path, final_of=sup.admin_final, default_task=os.getenv(sup.DEFAULT_TASK_ENV),
         order_path=state_dir / "task-order.json", has_spend=sup.has_spend, deliveries=PodDeliveries(),
-        registry_watch=watch)
+        registry_watch=watch, base_market_of=sup.base_market_from_env(os.environ),
+        standing_bases=sup.standing_bases_from_env(os.environ))
     try:
         while True:
             supervisor.tick()
@@ -2537,7 +2538,9 @@ def rl_lora_loops(
     supervisor = lsup.LoraLoopSupervisor(
         AdminClient(admin_url, admin_secret.encode()), lsup.subprocess_spawn(state_dir, os.environ),
         state_dir=state_dir, secret=secret, admin_url=admin_url, admin_secret=admin_secret, put=put, get=get,
-        gateway_ok=lsup.http_gateway_ok, grader_socket=Path(GRADER_SOCKET_PATH), limit=limit)
+        gateway_ok=lsup.http_gateway_ok, grader_socket=Path(GRADER_SOCKET_PATH), limit=limit,
+        sandbox=lsup.sandbox_ready(os.environ),
+        sessions_max=int(os.environ.get(lsup.LOOP_SESSIONS_MAX_ENV) or lsup.LOOP_SESSIONS_MAX))
     try:
         while True:
             supervisor.tick()
@@ -3419,27 +3422,40 @@ def ledgers_downgrade(job_id: str = typer.Option(..., "--job")) -> None:
 
 @corpus_app.command("audit-executor")
 def corpus_audit_executor(
-    control: str = typer.Option(..., "--control", help="The corpus control's HTTPS origin"),
+    control: str = typer.Option(None, "--control", help="The corpus control's HTTPS origin"),
     executor_id: str = typer.Option(..., "--executor-id"),
     model_id: str = typer.Option(
         None, "--model-id", help="Defaults to the model this executor is registered for"),
     model_revision: str = typer.Option(None, "--model-revision"),
     eval_control: bool = typer.Option(
         False, "--eval", help="Score for the eval control (its /corpus/internal/eval-audit routes)"),
+    base_market_url: str = typer.Option(
+        None, "--base-market-url", help="Score for a base market (its /rl/internal/audit routes) instead"),
+    admin_url: str = typer.Option(
+        None, "--admin-url", help="With --base-market-url: the admin origin that takes adapter load tests"),
     log_level: str = typer.Option("INFO", help="Log level"),
 ) -> None:
     """Score corpus audit leases on this GPU. The only secret is the executor
     token, in RELIQUARY_EXECUTOR_TOKEN; the model comes from the public HF repo."""
     from reliquary.validator.corpus_audit_executor import (
-        EVAL_AUDIT_PREFIX, TOKEN_ENV, run_audit_executor,
+        BASE_MARKET_AUDIT_PREFIX, EVAL_AUDIT_PREFIX, TOKEN_ENV, run_audit_executor,
     )
 
     setup_logging(log_level)
+    if base_market_url is not None and eval_control:
+        typer.echo("error: --eval does not combine with --base-market-url", err=True)
+        raise typer.Exit(code=1)
+    if (control is None) == (base_market_url is None):
+        typer.echo("error: give exactly one of --control and --base-market-url", err=True)
+        raise typer.Exit(code=1)
     if not os.environ.get(TOKEN_ENV, "").strip():
         typer.echo(f"error: {TOKEN_ENV} is not set", err=True)
         raise typer.Exit(code=1)
     # The corpus control's call is left exactly as it was.
     route = {"prefix": EVAL_AUDIT_PREFIX} if eval_control else {}
+    if base_market_url is not None:
+        control, route = base_market_url, {"prefix": BASE_MARKET_AUDIT_PREFIX, "base_market": True,
+                                           "admin_url": admin_url}
     run_audit_executor(control_url=control, executor_id=executor_id, model_id=model_id,
                        model_revision=model_revision, **route)
 
@@ -5070,7 +5086,7 @@ def mine_tinker(
     max_adapters_on_disk: int = typer.Option(64, "--max-adapters-on-disk", min=1),
     routing_spool_gb: float = typer.Option(32.0, "--routing-spool-gb", min=0.1,
                                            help="Replay base: disk kept for routings until revealed or expired"),
-    max_loras: int = typer.Option(16, "--max-loras", min=1, help="vLLM: adapters in one batch"),
+    max_loras: int = typer.Option(8, "--max-loras", min=1, help="vLLM: adapters in one batch (8: Qwen4 rank 32 fits an H200)"),
     max_lora_rank: int = typer.Option(32, "--max-lora-rank", min=1, help="vLLM: the largest adapter rank served"),
     max_jobs: int = typer.Option(32, "--max-jobs", min=1,
                                  help="Most jobs held at once (in the engine, ready, or waiting for their adapter)"),
@@ -5081,6 +5097,10 @@ def mine_tinker(
         0.0, "--ask-alpha-per-mtoken", min=0.0,
         help="Your offer on markets priced by auction, alpha per million verified tokens (0: none yet)"),
     ask_capacity: int = typer.Option(16, "--ask-capacity", min=1, help="Jobs you hold at once under your offer"),
+    usd_per_munits: float = typer.Option(
+        0.0, "--usd-per-munits", min=0.0,
+        help="Your offer on a per-base market: USD per million work units (0: none)"),
+    max_context: int = typer.Option(0, "--max-context", min=0, help="Longest job context you take (0: max-model-len)"),
     log_level: str = typer.Option("INFO", help="Log level"),
 ) -> None:
     """Mine the Tinker markets: sample for customers' LoRA adapters on one base model, every open market of it in
@@ -5145,13 +5165,18 @@ def mine_tinker(
                          ttl_s=spool_ttl_s(family.moe_audit)) if routing else None
     generator = VLLMRolloutGenerator(model_dir, max_model_len=max_model_len, max_num_seqs=max_num_seqs,
                                      gpu_memory_utilization=gpu_memory_utilization, max_loras=max_loras,
-                                     max_lora_rank=vllm_max_lora_rank(model_dir, max_lora_rank), routing=routing)
+                                     max_lora_rank=vllm_max_lora_rank(
+                                         model_dir, max_lora_rank,
+                                         published_vllm_form=bool(family and family.lora_published_vllm_form)),
+                                     routing=routing)
     miner = TinkerMiner(hotkey=wallet.hotkey.ss58_address, sign=lambda binding: wallet.hotkey.sign(binding).hex(),
                         validator_hotkey=validator_hotkey, generator=generator,
-                        cache=AdapterCache(Path(work_dir) / "adapters", max_adapters=max_adapters_on_disk),
+                        cache=AdapterCache(Path(work_dir) / "adapters", max_adapters=max_adapters_on_disk,
+                                           published_vllm_form=bool(family and family.lora_published_vllm_form)),
                         eos_ids=_model_eos_ids(model_dir), max_jobs=max_jobs,
                         ask_alpha_per_mtoken=ask_alpha_per_mtoken or None, ask_capacity=ask_capacity,
-                        routing_shape=shape, spool=spool)
+                        routing_shape=shape, spool=spool, ask_usd_per_munits=usd_per_munits or None,
+                        max_context=max_context or max_model_len)
     follower = TinkerFollower(miner, validator_url=validator_url, fetch=fetch, model_id=base_model,
                               revision=revision, pinned=rl_task or None)
     logging.info("tinker miner %s on %s@%s via %s", wallet.hotkey.ss58_address, base_model, revision, validator_url)
@@ -5170,7 +5195,9 @@ def _model_eos_ids(model_dir) -> list[int]:
         ids += list(eos) if isinstance(eos, (list, tuple)) else [] if eos is None else [eos]
     except OSError:
         pass
-    eos = AutoTokenizer.from_pretrained(model_dir).eos_token_id
+    from reliquary.shared.modeling import remote_code_compat_dir
+
+    eos = AutoTokenizer.from_pretrained(remote_code_compat_dir(model_dir) or model_dir).eos_token_id
     if eos is not None:
         ids.append(eos)
     return list(dict.fromkeys(int(i) for i in ids))

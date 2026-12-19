@@ -269,6 +269,28 @@ def test_qwen4_lora_block_closed_tasks_valid():
                          "renderer_no_thinking": "reliquary_qwen4_disable_thinking"}
 
 
+def test_validation_rejects_bad_factor_table():
+    from reliquary.models.spec import MarketFactors
+
+    f = next(x for x in r.FAMILIES if x.id == "qwen4-35b-a3b")
+    for bad in (MarketFactors((8192, 32768), (1.0, 2.0, 3.0, 4.0), 0.076),
+                MarketFactors((32768, 8192), (1.0, 2.0, 3.0), 0.076),
+                MarketFactors((8192,), (1.0, 0.0), 0.076)):
+        with pytest.raises(ValueError, match="market_factors"):
+            r.validate([replace(f, market_factors=bad)])
+
+
+def test_qwen4_carries_the_measured_factor_table():
+    f = next(x for x in r.FAMILIES if x.id == "qwen4-35b-a3b")
+    assert f.market_factors.edges == (8192, 32768, 65536)
+    assert f.market_factors.f == (1.00, 2.05, 3.06, 5.45) and f.market_factors.g == 0.076
+
+
+def test_qwen4_adapters_are_published_in_vllm_form():
+    assert r.family_by_id("qwen4-35b-a3b").lora_published_vllm_form is True
+    assert r.family_by_id("qwen3.5-9b").lora_published_vllm_form is False
+
+
 # -- group thresholds by position band -----------------------------------------------------------------------------
 
 def test_only_qwen4_has_bands():

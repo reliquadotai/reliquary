@@ -83,11 +83,12 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                  view: Callable[[], dict] = lambda: {"kind": "tinker", "open": True, "environments": {}},
                  verify: bool = True, now: Callable[[], float] = time.time,
                  checkpoints: OrderCheckpoints | None = None, reveals: RevealBook | None = None,
-                 routing_stats: Callable[[str, str, int, int, int], object] | None = None) -> APIRouter:
+                 routing_stats: Callable[[str, str, int, int, int, int], object] | None = None) -> APIRouter:
     """``gateway_auth(token)``: the gateway pod's bearer (``executor_trainer_auth`` of the task). ``admit``: may this hotkey mine here (registered, not banned): True, or the refusal's reason (a str), sync or
     async. ``on_delivery(job_id, miner, tokens per sequence)``: a submission accepted (the ledger's record of who
     delivered what). ``on_verdicts``: the pay ledger's intake; its return value is sent back to the gateway.
-    ``routing_stats(miner, job_id, index, cells_over, cells)``: one replayed sequence's statistic."""
+    ``routing_stats(miner, job_id, index, cells_over, cells, first_row)``: one replayed sequence's statistic over
+    its completion rows (``first_row``: its prompt's last token)."""
     router = APIRouter()
 
     async def gateway(request: Request) -> bool:
@@ -111,6 +112,7 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
             verdict = await verdict
         if verdict is not True:
             return _error(403, f"hotkey not admitted: {verdict or 'refused'}")
+        board.note_contact(hotkey)
         return None
 
     @router.post(f"{MINER_PREFIX}/lease")
@@ -119,33 +121,56 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
         refused = await miner_error(body, "/tinker/lease", signing.verify_lease)
         if refused is not None:
             return refused
-        max_jobs = body.get("max_jobs")
-        if type(max_jobs) is not int or not 1 <= max_jobs <= MAX_JOBS_PER_LEASE:
-            return _error(400, f"max_jobs in [1, {MAX_JOBS_PER_LEASE}]")
+        max_jobs, free, ctx = body.get("max_jobs"), body.get("free_tokens"), body.get("max_context")
+        if any(v is not None and (type(v) is not int or v < 0) for v in (free, ctx)):
+            return _error(400, "free_tokens and max_context: non-negative integers")
+        low = 0 if free is not None else 1             # max_jobs 0 with free_tokens: a heartbeat
+        if type(max_jobs) is not int or not low <= max_jobs <= MAX_JOBS_PER_LEASE:
+            return _error(400, f"max_jobs in [{low}, {MAX_JOBS_PER_LEASE}]")
         held = [str(a) for a in body.get("adapters_held") or []]
-        wait_s = min(float(body.get("wait_s") or 0.0), MAX_WAIT_S)
+        wait_s = min(float(body.get("wait_s") or 0.0), MAX_WAIT_S) if max_jobs else 0.0
         deadline = time.monotonic() + wait_s
         while True:
-            jobs = board.lease(body["miner_hotkey"], max_jobs=max_jobs, adapters_held=held)
+            jobs = board.lease(body["miner_hotkey"], max_jobs=max_jobs, adapters_held=held, free_tokens=free,
+                               max_context=ctx)
             remaining = deadline - time.monotonic()
+            refusal = board.refusal
+            detail = getattr(board.pricing, "refusal_detail", None)
+            extra = ({k: v for k, v in detail(body["miner_hotkey"]).items() if k != "error"}
+                     if refusal is not None and detail is not None else {})
             if jobs or remaining <= 0:
-                return {"jobs": jobs}
-            if board.refusal is not None:       # jobs are free, but none for this offer now (the auction)
+                return {"jobs": jobs} | ({"reason": refusal} | extra if refusal is not None and not jobs else {})
+            if refusal is not None:             # jobs are free, but none for this offer now (the auction)
                 await asyncio.sleep(min(remaining, REFUSED_WAIT_S))
-                return {"jobs": [], "reason": board.refusal}
-            await board.wait_for_jobs(remaining)
+                return {"jobs": [], "reason": refusal} | extra
+            if board._new_job.is_set():         # free jobs exist but none for this miner (e.g. reserved): no spin
+                await asyncio.sleep(min(remaining, 1.0))
+            else:
+                await board.wait_for_jobs(remaining)
 
     @router.post(f"{MINER_PREFIX}/ask")
     async def ask(request: Request):
         """A hotkey's offer on a market priced by auction (pricing.py): micro-alpha per million verified tokens and
         the jobs it holds at once. Without one, a hotkey is served at the ceiling until the miners' release."""
         body = await request.json()
-        refused = await miner_error(body, "/tinker/ask", signing.verify_ask)
+        usd = "micro_usd_per_munits" in body
+        refused = await miner_error(body, "/tinker/ask", signing.verify_ask_usd if usd else signing.verify_ask)
         if refused is not None:
             return refused
         pricing = board.pricing
         if pricing is None:
             return _error(409, "not_auctioned")
+        if usd:                                 # a per-base market's offer: USD per million work units
+            micro = body.get("micro_usd_per_munits")
+            post_usd = getattr(pricing, "post_usd", None)
+            if post_usd is None:
+                return _error(409, "not_usd_priced")
+            if type(micro) is not int or micro <= 0:
+                return _error(400, "micro_usd_per_munits: a positive integer")
+            why = post_usd(body["miner_hotkey"], micro / 1e6)
+            if why is not None:
+                return _error(400, why)
+            return {"accepted": True, "pricing": pricing.mode, "auction": pricing.view(body["miner_hotkey"])}
         micro, capacity = body.get("micro_alpha_per_mtoken"), body.get("capacity")
         if type(micro) is not int or type(capacity) is not int:
             return _error(400, "micro_alpha_per_mtoken and capacity: integers")
@@ -245,7 +270,7 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
         commitment = board.commitment(job_id, index)
         if commitment is None:
             return _error(404, "no such commitment")
-        routing_stats(commitment.miner, job_id, index, over, cells)
+        routing_stats(commitment.miner, job_id, index, over, cells, commitment.prompt_len - 1)
         return {"ok": True}
 
     @router.post(f"{GATEWAY_PREFIX}/jobs")
@@ -261,7 +286,8 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
                 temperature=float(body.get("temperature", 1.0)), stop=tuple(body.get("stop") or ()),
                 adapter=None if adapter is None else Adapter(str(adapter["sha256"]), str(adapter["url"]),
                                                              int(adapter.get("rank", 32))),
-                nonce=str(body["nonce"]), routing_mode=body.get("routing")))
+                nonce=str(body["nonce"]), routing_mode=body.get("routing"), draw=body.get("draw"),
+                draw_offset=int(body.get("draw_offset") or 0)))
         except (KeyError, TypeError, ValueError) as error:
             return _error(400, str(error))
         return {"ok": True}

@@ -1,0 +1,385 @@
+"""The order source: an eval or batch order of a base market as jobs on its board.
+
+* **Jobs:** one per prompt with ``num_samples`` = the order's samples per prompt; sequence i is draw slot i (rollout
+  index i of the prompt's nonce, ``draw.order_nonce``). A slot to redo goes out again in a job of its own run of
+  slots (``rollout_start``), same nonce, so an honest miner draws the same tokens. Job ids are
+  ``<order>:<prompt>:<issue>``, the issue counted per prompt.
+* **Records:** each delivered sequence is one corpus submission in the order's record store, the shape the corpus
+  path writes (cursor = draw slot), plus ``market`` for the audit (``index``: the draw slot, ``sequence``: its
+  place in the board job, the ledger's index); written by ``flush``, kept in the snapshot until
+  then. The source never writes pay documents.
+* **Ledger:** the job's slot ledger (``corpus.slots``) is written from the source's state, so ``final_records``,
+  grading and delivery read the order as a corpus job's: consumed slots per prompt, each failed verdict as
+  ``<sid12>@<slot>@<hotkey>``, a slot whose issues are spent exhausted (``exhaust_slot``).
+* **Redo:** a failed verdict reopens its slot, the miner refused only when it was charged (an uncharged refusal,
+  e.g. an audit error or a drift, leaves the slot to the same miner), up to ``ATTEMPTS_PER_SLOT`` failed verdicts
+  per slot (the ledger's bound); a job the board fails (no miner completed it) reopens its slots; a slot issued
+  ``MAX_ATTEMPTS`` times is spent, and so is one whose job no eligible miner takes (``UNSERVED``, the market's
+  upkeep after ``UNSERVED_SPEND_S``). A closed order's queued jobs come back uncounted.
+* **Adapter URL:** minted per job when it is built (``mint_url``); a URL that lapses in the queue fails the job's
+  leases, and the re-issue carries a fresh one.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any
+
+from reliquary.base_market.draw import order_nonce
+from reliquary.corpus.slots import ATTEMPTS_PER_SLOT, SlotLedger
+from reliquary.tinker_market.jobs import Adapter, SampleJob
+
+logger = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 5                 # issues of one (prompt, slot)
+ADAPTER_URL_TTL_S = 6 * 3600
+RECORD_SCHEMA = "reliquary/corpus-submission-record/v1"
+LEDGER_SCHEMA = "reliquary/corpus-ledgers/v2"
+UNCOUNTED = ("order_closed", "cancelled")   # board failures that are not the slot's attempt
+UNSERVED = "no_eligible_miner"              # a board failure that spends the job's slots
+UNSERVED_SPEND_S = 1800.0                   # queued this long with every live miner refused: spent
+
+TODO, ISSUED, DELIVERED, PASSED, SPENT = "todo", "issued", "delivered", "passed", "spent"
+
+
+@dataclass(frozen=True)
+class CorpusJobView:
+    """What the source reads of a market order's corpus job."""
+    job_id: str
+    prompts: Mapping[int, tuple[int, ...]]      # source index -> prompt token ids
+    samples_per_prompt: int
+    max_new_tokens: int
+    draw: dict                                  # {kind, t, top_k, top_p, min_p}
+    seed: int | None
+    eos_ids: tuple[int, ...]
+    kind: str                                   # "eval" | "gen"
+    audit_q: float
+    prompt_start: int
+    prompt_count: int
+    deadline_at: float
+    adapter: dict | None = None                 # {"sha256", "rank"}
+    judge: Any = None                           # the job's ``corpus.job.DrawJudge`` (the audit's thresholds)
+
+
+def prompt_lines(body: bytes, sha256: str) -> dict[int, tuple[int, ...]]:
+    """The intake's artifact (``{prompt_index, prompt_token_ids}`` lines), checked against its sha256."""
+    if hashlib.sha256(body).hexdigest() != sha256:
+        raise ValueError("prompt ids artifact: sha256 mismatch")
+    out: dict[int, tuple[int, ...]] = {}
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        ids = row["prompt_token_ids"]
+        if not isinstance(ids, list) or not ids or any(type(t) is not int or t < 0 for t in ids):
+            raise ValueError(f"prompt {row.get('prompt_index')!r}: token ids required")
+        out[int(row["prompt_index"])] = tuple(ids)
+    return out
+
+
+def job_view(spec, artifact: bytes, *, audit_q: float) -> CorpusJobView:
+    """A market order's view from its manifest (``corpus.job.JobSpec`` with ``market``) and prompt artifact."""
+    from reliquary.eval.prompt_source import is_eval_job_id
+
+    market, s = spec.market, spec.sampling
+    if market is None:
+        raise ValueError(f"job {spec.job_id} is not a market order")
+    if s.draw is None or s.top_k == 1:
+        raise ValueError(f"job {spec.job_id}: a market order needs a forced draw, greedy refused")
+    if s.n != 1:
+        raise ValueError(f"job {spec.job_id}: one completion per draw slot (n 1)")
+    prompts = {p: ids for p, ids in prompt_lines(artifact, market["prompt_ids"]["sha256"]).items() if spec.owns(p)}
+    if len(prompts) != spec.prompt_count:
+        raise ValueError(f"job {spec.job_id}: {len(prompts)} prompts in the artifact, {spec.prompt_count} declared")
+    return CorpusJobView(
+        job_id=spec.job_id, prompts=prompts, samples_per_prompt=int(spec.slots_per_prompt),
+        max_new_tokens=int(s.max_new_tokens),
+        draw={"kind": str(s.draw), "t": float(s.temperature), "top_k": int(s.top_k), "top_p": float(s.top_p),
+              "min_p": float(s.min_p)},
+        seed=spec.seed, eos_ids=(int(spec.eos_token_id),), kind="eval" if is_eval_job_id(spec.job_id) else "gen",
+        audit_q=float(audit_q), prompt_start=int(spec.prompt_start), prompt_count=int(spec.prompt_count),
+        deadline_at=float(market["deadline_at"]), adapter=market["adapter"], judge=spec.judge)
+
+
+async def load_job_view(spec, eval_store, *, audit_q: float) -> CorpusJobView:
+    body = await eval_store.get_bytes(spec.market["prompt_ids"]["key"])
+    if body is None:
+        raise ValueError(f"job {spec.job_id}: prompt ids artifact missing")
+    return job_view(spec, body, audit_q=audit_q)
+
+
+def is_market_order_entry(entry) -> bool:
+    """A corpus order the order control leaves to its base market (intake's ``base_market`` param)."""
+    return (getattr(entry, "params", None) or {}).get("base_market") is True and bool(getattr(entry, "job_id", None))
+
+
+def order_task(entry, model_id: str, revision: str):
+    """The market's view of a market order's registry entry (``tinker_market.task.TinkerTask``, what ``Pay`` and
+    ``OrderRuntime`` read). Its deadline paces the order (``OrderSource.deadline_at``), it does not stop it."""
+    from reliquary.corpus.audit_policy import AUDIT_PARAM_KEYS
+    from reliquary.shared.task_registry import MECHANISM_CORPUS_GENERATION
+    from reliquary.tinker_market.task import TinkerTask
+    from reliquary.validator import corpus_periods as cp
+
+    if entry.mechanism != MECHANISM_CORPUS_GENERATION or not cp.is_period_task(entry):
+        raise ValueError(f"task {entry.task_id!r} is not a corpus task settled by period")
+    emission = entry.params.get(cp.MAX_PRICE_EMISSION_PARAM)
+    return TinkerTask(task_id=entry.task_id, job_id=entry.job_id, model_id=model_id, model_revision=revision,
+                      cap=float(entry.params["cap"]), max_price=cp.max_price(entry.params),
+                      audit_params={k: v for k, v in entry.params.items() if k in AUDIT_PARAM_KEYS},
+                      active=entry.status == "active", admitting=entry.admission == "open",
+                      emission=None if emission is None else float(emission), params=dict(entry.params))
+
+
+@dataclass
+class _Slot:
+    status: str = TODO
+    attempts: int = 0          # issues
+    failures: int = 0          # failed verdicts
+    refused: set = None        # hotkeys refused this slot
+
+    def __post_init__(self):
+        if self.refused is None:
+            self.refused = set()
+
+
+class OrderSource:
+    def __init__(self, job: CorpusJobView, *, records, adapter: Adapter | None, factors, clock,
+                 window_jobs: int = 64, ledgers=None, mint_url: Callable[[str], str] | None = None,
+                 decode: Callable[[Sequence[int]], str] | None = None, order_id: str | None = None) -> None:
+        self.job, self.records, self.adapter, self.factors, self.clock = job, records, adapter, factors, clock
+        self.window_jobs, self.ledgers, self.mint_url, self.decode = int(window_jobs), ledgers, mint_url, decode
+        self.order_id = order_id or job.job_id
+        self.deadline_at = job.deadline_at
+        self._slots: dict[tuple[int, int], _Slot] = {}
+        self._issue: dict[int, int] = {}                         # prompt -> next issue number
+        self._jobs: dict[str, tuple[int, list[int]]] = {}        # issued job id -> (prompt, slots)
+        self._sids: dict[str, tuple[int, int, str]] = {}         # awaiting a verdict -> (prompt, slot, hotkey)
+        self._consumed: dict[int, int] = {}                      # deliveries per prompt (the ledger's slots)
+        self._failed: dict[int, list[tuple[str, int, str]]] = {}  # failed verdicts per prompt
+        self._outbox: dict[str, dict] = {}                       # records not written yet
+        self._ledger_sha: str | None = None
+
+    # ---- jobs ----------------------------------------------------------------------------------------------
+    def _slot(self, p: int, s: int) -> _Slot:
+        return self._slots.setdefault((p, s), _Slot())
+
+    def _nonce(self, p: int) -> str:
+        return order_nonce(self.job.job_id, p, self.job.seed)
+
+    def _adapter(self) -> Adapter | None:
+        a = self.adapter
+        if a is None or self.mint_url is None:
+            return a
+        return replace(a, url=self.mint_url(a.sha256))
+
+    def pending_jobs(self, limit: int) -> list[SampleJob]:
+        """Up to ``limit`` jobs for the slots to do, prompt-major; their slots are issued."""
+        out: list[SampleJob] = []
+        n = self.job.samples_per_prompt
+        for p in sorted(self.job.prompts):
+            s = 0
+            while s < n and len(out) < limit:
+                if self._slots.get((p, s), _Slot()).status != TODO:
+                    s += 1
+                    continue
+                run = [s]
+                while run[-1] + 1 < n and self._slots.get((p, run[-1] + 1), _Slot()).status == TODO:
+                    run.append(run[-1] + 1)
+                out.append(self._issue_run(p, run))
+                s = run[-1] + 1
+            if len(out) >= limit:
+                break
+        return out
+
+    def _issue_run(self, p: int, run: list[int]) -> SampleJob:
+        k = self._issue.get(p, 0)
+        self._issue[p] = k + 1
+        refused: set[str] = set()
+        for s in run:
+            slot = self._slot(p, s)
+            slot.status, slot.attempts = ISSUED, slot.attempts + 1
+            refused |= slot.refused
+        job_id = f"{self.order_id}:{p}:{k}"
+        self._jobs[job_id] = (p, list(run))
+        return self._build(job_id, p, run, refused)
+
+    def _build(self, job_id: str, p: int, run: list[int], refused: set[str]) -> SampleJob:
+        return SampleJob(job_id=job_id, prompt_tokens=tuple(self.job.prompts[p]), num_samples=len(run),
+                         max_tokens=self.job.max_new_tokens, temperature=float(self.job.draw["t"]),
+                         stop=tuple(self.job.eos_ids), adapter=self._adapter(), nonce=self._nonce(p),
+                         refused_by=refused, order_id=self.order_id, job_class="elastic", draw=dict(self.job.draw),
+                         rollout_start=run[0])
+
+    def outstanding(self) -> set[str]:
+        return set(self._jobs)
+
+    def job_of(self, job_id: str) -> SampleJob | None:
+        """An issued job as it was built (a restart's replay of a result the board kept)."""
+        found = self._jobs.get(job_id)
+        return None if found is None else self._build(job_id, found[0], found[1], set())
+
+    def on_job_failed(self, job: SampleJob, reason: str) -> None:
+        """The board gave the job up (``reason``): its slots reopen; a closed order's uncounted."""
+        found = self._jobs.pop(job.job_id, None)
+        if found is None:
+            return
+        p, run = found
+        for s in run:
+            slot = self._slot(p, s)
+            if slot.status != ISSUED:
+                continue
+            if reason in UNCOUNTED:
+                slot.attempts = max(0, slot.attempts - 1)
+            else:
+                slot.refused |= set(job.refused_by)
+            slot.status = SPENT if slot.attempts >= MAX_ATTEMPTS or reason == UNSERVED else TODO
+
+    # ---- deliveries and verdicts -----------------------------------------------------------------------------
+    def on_delivered(self, job: SampleJob | None, result) -> list[str]:
+        """One submission record per sequence (queued for ``flush``); their submission ids."""
+        found = self._jobs.pop(result.job_id, None)
+        if found is None:
+            return []
+        p, run = found
+        sids = []
+        adapter = self.adapter.sha256 if self.adapter is not None else None
+        nonce = self._nonce(p)
+        offset = int(getattr(job, "draw_offset", 0) or 0)
+        for k, (s, seq) in enumerate(zip(run, result.sequences)):
+            tokens = [int(t) for t in seq["tokens"]]
+            sid = hashlib.sha256(f"{result.job_id}|{s}|{result.miner}".encode()).hexdigest()
+            slot = self._slot(p, s)
+            slot.status = DELIVERED
+            self._consumed[p] = self._consumed.get(p, 0) + 1
+            self._sids[sid] = (p, s, result.miner)
+            text = self.decode(tokens) if self.decode is not None else ""
+            self._outbox[sid] = {
+                "schema": RECORD_SCHEMA, "submission_id": sid, "job_id": self.job.job_id, "hotkey": result.miner,
+                "cursor": s, "prompt_index": p, "rendered_prompt": "", "received_at": float(result.finished),
+                "token_count": len(tokens), "completions": [{"tokens": tokens, "text": text, "proofs": []}],
+                "market": {"job_id": result.job_id, "index": s, "sequence": k, "nonce": nonce,
+                           "draw": dict(self.job.draw), "adapter_sha256": adapter,
+                           **({"draw_offset": offset} if offset else {})}}
+            sids.append(sid)
+        return sids
+
+    def awaiting(self) -> dict[str, tuple[int, int, str]]:
+        """Submissions awaiting a verdict: sid -> (prompt, slot, hotkey)."""
+        return dict(self._sids)
+
+    def record(self, sid: str) -> dict | None:
+        """A submission record not written yet."""
+        return self._outbox.get(sid)
+
+    def submission(self, sid: str) -> tuple[int, int, str] | None:
+        """(prompt, slot, hotkey) of a submission awaiting its verdict."""
+        return self._sids.get(sid)
+
+    def on_verdict(self, sid: str, passed: bool, *, charged: bool = True) -> None:
+        """A verdict; a failed one reopens its slot, the miner refused only when ``charged``."""
+        found = self._sids.pop(sid, None)
+        if found is None:
+            return
+        p, s, hotkey = found
+        slot = self._slot(p, s)
+        if passed:
+            slot.status = PASSED
+            return
+        slot.failures += 1
+        if charged:
+            slot.refused.add(hotkey)
+        self._failed.setdefault(p, []).append((sid, s, hotkey))
+        slot.status = SPENT if slot.failures >= ATTEMPTS_PER_SLOT or slot.attempts >= MAX_ATTEMPTS else TODO
+
+    # ---- progress --------------------------------------------------------------------------------------------
+    def _slot_units(self, p: int) -> float:
+        n = len(self.job.prompts[p])
+        if self.factors is None:
+            return float(n + self.job.max_new_tokens)
+        from reliquary.base_market.work import expected_units
+
+        return float(expected_units(self.factors, n, self.job.max_new_tokens, 1, n))
+
+    def progress(self) -> dict:
+        n = self.job.samples_per_prompt
+        done, remaining = 0, 0.0
+        for p in self.job.prompts:
+            for s in range(n):
+                status = self._slots.get((p, s), _Slot()).status
+                if status == PASSED:
+                    done += 1
+                elif status in (TODO, ISSUED):
+                    remaining += self._slot_units(p)
+        return {"done": done, "needed": len(self.job.prompts) * n, "remaining_units": remaining}
+
+    @property
+    def complete(self) -> bool:
+        """Every slot passed or spent."""
+        n = self.job.samples_per_prompt
+        return all(self._slots.get((p, s), _Slot()).status in (PASSED, SPENT)
+                   for p in self.job.prompts for s in range(n))
+
+    # ---- the job's ledger and records --------------------------------------------------------------------------
+    def ledger_snapshot(self) -> dict:
+        """The corpus slot ledger of the order's state (``corpus_service.ledger_snapshot``'s v2 form)."""
+        j = self.job
+        ledger = SlotLedger(j.prompt_count, j.samples_per_prompt, prompt_start=j.prompt_start)
+        for p, fails in self._failed.items():
+            for sid, s, hotkey in fails:
+                ledger.record_failure(p, sid, slot=s, hotkey=hotkey)
+        for (p, s), slot in self._slots.items():
+            if slot.status == SPENT and slot.failures < ATTEMPTS_PER_SLOT:
+                ledger.exhaust_slot(p, s)
+        snap: dict[str, Any] = {"schema": LEDGER_SCHEMA,
+                                "slots": {str(p): c for p, c in sorted(self._consumed.items())},
+                                "cursors": {}, "seen_pending": [], "seen_segments": []}
+        failed = ledger.failed_snapshot()
+        if failed:
+            snap["failed"] = {str(p): ids for p, ids in sorted(failed.items())}
+        return snap
+
+    async def flush(self) -> int:
+        """Writes the queued records, then the job's ledger when it changed; the records written."""
+        written = 0
+        for sid, record in list(self._outbox.items()):
+            created = await self.records.write_submission(self.job.job_id, sid, record)
+            written += bool(created)
+            self._outbox.pop(sid, None)
+        if self.ledgers is not None:
+            snap = self.ledger_snapshot()
+            sha = hashlib.sha256(json.dumps(snap, sort_keys=True).encode()).hexdigest()
+            if sha != self._ledger_sha:
+                _, etag = await self.ledgers.read_ledgers(self.job.job_id)
+                await self.ledgers.write_ledgers(self.job.job_id, snap, etag)
+                self._ledger_sha = sha
+        return written
+
+    # ---- state -----------------------------------------------------------------------------------------------
+    def snapshot(self) -> dict:
+        return {
+            "slots": {f"{p}:{s}": [v.status, v.attempts, v.failures, sorted(v.refused)]
+                      for (p, s), v in self._slots.items()},
+            "issue": {str(p): k for p, k in self._issue.items()},
+            "jobs": {j: [p, run] for j, (p, run) in self._jobs.items()},
+            "sids": {sid: list(v) for sid, v in self._sids.items()},
+            "consumed": {str(p): c for p, c in self._consumed.items()},
+            "failed": {str(p): [list(f) for f in fails] for p, fails in self._failed.items()},
+            "outbox": self._outbox, "ledger_sha": self._ledger_sha}
+
+    def restore(self, doc: Mapping) -> None:
+        self._slots = {}
+        for key, (status, attempts, failures, refused) in (doc.get("slots") or {}).items():
+            p, s = key.split(":")
+            self._slots[(int(p), int(s))] = _Slot(str(status), int(attempts), int(failures), set(refused))
+        self._issue = {int(p): int(k) for p, k in (doc.get("issue") or {}).items()}
+        self._jobs = {j: (int(p), [int(s) for s in run]) for j, (p, run) in (doc.get("jobs") or {}).items()}
+        self._sids = {sid: (int(p), int(s), str(hk)) for sid, (p, s, hk) in (doc.get("sids") or {}).items()}
+        self._consumed = {int(p): int(c) for p, c in (doc.get("consumed") or {}).items()}
+        self._failed = {int(p): [(str(a), int(b), str(c)) for a, b, c in fails]
+                        for p, fails in (doc.get("failed") or {}).items()}
+        self._outbox = dict(doc.get("outbox") or {})
+        self._ledger_sha = doc.get("ledger_sha")

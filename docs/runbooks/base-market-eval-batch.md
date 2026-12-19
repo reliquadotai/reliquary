@@ -1,0 +1,118 @@
+# Eval and batch orders on a base market, with a specialist
+
+Eval and batch orders of a listed base run on its per-base market (`reliquary/base_market`), with an optional
+uploaded adapter (a specialist). The order control keeps serving every other base. The base market itself is set
+up as in [base-market-switch.md](base-market-switch.md). Qwen4-35B-A3B is the only base with adapters and market
+orders for now. Agentic (signed-sandbox) orders on a base market: [base-market-agentic.md](base-market-agentic.md).
+
+## 1. Enable a base
+
+| Where | Variable | Value |
+|---|---|---|
+| admin and RL supervisor | `RELIQUARY_BASE_MARKETS` | the base model id, e.g. `Qwen/Qwen4-35B-A3B` |
+| admin | `RELIQUARY_RL_FRONT_URL` | the RL front: the admin reads the base's `/market` signals for an order's deadline (unset: 24 h) |
+| RL supervisor (base market process) | `RELIQUARY_AUDIT_EXECUTOR_TOKEN` | the audit executors' bearer (section 2) |
+| RL supervisor (base market process) | `RELIQUARY_AUDIT_CARD_UNITS_S` | audit card speed in units/s until a card's is measured (default 40000) |
+| admin and RL supervisor | `RELIQUARY_ENV_CATALOG_FILE` | the served env registry catalog, kept by `reliquary registry sync` (serve mode; the RL supervisor's own watch passes it to its children). Mandatory on the new path: see [lora-loops.md](lora-loops.md#the-env-registry-mandatory) |
+
+Restart the admin and the supervisor. Checks:
+
+- `GET /rl/<task>/market` answers `audit_backlog_units`, `audit_oldest_s`, `audit_cards_target`, `audit_cards_live`,
+  `audit_cards_release`.
+- A new eval or batch order on the base gets `base_market: true` and `deadline_at` in its registry params; the order
+  control does not serve it.
+
+Off: remove the base from `RELIQUARY_BASE_MARKETS` on the admin: new orders go the corpus path. Keep it on the
+supervisor until the base's market orders are final.
+
+## 2. Audit executors
+
+The base market says how many cards it wants (`reliquary/base_market/audit_pool.py`); the platform rents to it:
+
+| Signal | The platform |
+|---|---|
+| `audit_cards_target` | keeps this many cards rented (booting ones count); 1 while the base serves eval, batch or agentic orders, 0 on an RL-only base |
+| `audit_cards_release` | releases the cards listed (executor ids): drained, no lease left |
+| `audit_cards_live` | cards that claimed or heartbeat in the last 120 s; a rented card missing from it is replaced |
+
+- The target rises when the need stays above it for 2 min, or at once when the oldest item waits past 300 s: at
+  most 2 cards a step, 5 min between steps.
+- It falls one card at a time, after 20 min where the other cards cover the demand under 60 % of their speed, and
+  only a card rented 30 min or more. That card gets no new lease and is listed once its leases are done.
+- Demand: the units audited per second (10 min average) plus the backlog cleared in 5 min, with a 20 % margin.
+  Card speed: measured per card.
+- The target is kept in memory: a restart starts from the floor.
+
+Each card runs:
+
+```
+RELIQUARY_EXECUTOR_TOKEN=<token> reliquary corpus audit-executor \
+  --base-market-url <base market origin> --admin-url <admin origin> \
+  --executor-id <id> --model-id Qwen/Qwen4-35B-A3B --model-revision <revision>
+```
+
+- `--base-market-url`: the origin whose `/rl/internal/audit/{claim,heartbeat,<lease>/result}` reach the base's
+  market process (it replaces `--control`).
+- `--admin-url`: where the card reports adapter load tests (`POST /admin/v1/adapters/<sha256>/load-test`).
+- The token:
+  - registered in the admin executors (`POST /admin/v1/executors`, its `token_sha256`) with scope `corpus` or
+    `eval`, active, for the base's model and revision: the load-test route refuses any other (401);
+  - the same token as `RELIQUARY_AUDIT_EXECUTOR_TOKEN` on the base market process: the audit routes refuse any other
+    (401), and refuse everything while it is unset.
+- Adapters are cached on the card under `/workspace/adapters` (else `/var/tmp/adapters`), checked against their
+  sha256.
+
+## 3. Miners
+
+Minimum miner: a `mine-tinker` build that honours the job fields `draw`, `rollout_start` and `draw_offset` (the
+first release built after the LoRA market phase 2 merge). An older miner draws every sequence of a job from slot 0
+with the default draw: its redone slots (`rollout_start` > 0) and warped orders fail the audit as draw mismatches. Announce the release before the first market order on a base.
+
+## 4. Upload an adapter
+
+1. The platform puts the PEFT directory as a tar (`adapter_config.json`, `adapter_model.safetensors`) in its
+   bucket.
+2. `POST /admin/v1/adapters` with `object_key`, `sha256` (of the tar), `model`, `revision`, `account`,
+   `visibility` (`private` or `public`). The answer is the entry: `validating`, or `refused` with its `reason`.
+3. The next audit card to claim loads it once and reports the load test: `ready`, or `refused` with the card's
+   detail. `GET /admin/v1/adapters/<sha256>` reads the entry.
+4. An order names it with `adapter: <sha256>` and `account`.
+
+The same bytes uploaded again return the same entry (another account is added to it); the same bytes on another base
+answer 409.
+
+## 5. What the console shows on a refusal
+
+The adapter entry's `status: refused` and its `reason`, as the admin wrote it:
+
+| Reason | Meaning |
+|---|---|
+| `not a LoRA adapter` | unreadable tar, missing or extra files, keys not `lora_A`/`lora_B` weights |
+| `unsupported option: <key>` | DoRA, rsLoRA, rank or alpha patterns, `modules_to_save` |
+| `pickle weights refused` | weights not in safetensors |
+| `rank <r> over 32` | rank above the family's maximum |
+| `module not allowed: <module>` | a target outside the family's allowed LoRA targets |
+| `unknown module: <module>` / `shape mismatch: <module>` | does not fit the base's weights |
+| `non-finite weights`, `too large`, `family not served` | as named |
+| the card's detail (e.g. `KeyError: ...`) | the load test failed on the audit card |
+
+An order is refused at intake (400) with: `adapter not ready`, `adapter not yours`, `adapter of another base`,
+`adapters need a base market` (the base is not listed), `an adapter order names its account`, or `a market order is
+a forced-draw order on a prompt set, pinned to a revision`.
+
+## 6. GPU gate (needs the user's go)
+
+On Qwen4-35B-A3B, one uploaded adapter, 1x H200 miner and 1x H200 audit card:
+
+1. Enable the base (section 1) with `RELIQUARY_BASE_MARKET_PAY=shadow`; start the audit card (section 2) and one
+   miner on the minimum release (section 3).
+2. Upload the adapter; wait for `ready`.
+3. Create one eval order (a frozen set, `samples_per_prompt` > 1) and one batch order (an upload) on it.
+4. Pass when:
+   - the eval job turns `final` (`GET /admin/v1/jobs/<job>/status`) and grades on every prompt;
+   - the batch delivers (delivery v3) every row, its unaudited sequences paid after the 600 s hold;
+   - every verdict document carries the adapter's sha256 and no honest sequence is refused;
+   - `audit_oldest_s` stays under 300 s.
+5. Results go to the lab, not this repo.
+
+The in-process end to end (`tests/unit/test_base_market_phase2_e2e.py`) runs the same flow with fakes at the edges.

@@ -8,7 +8,8 @@ router softmax at the routed experts, renormalised when the router's ``norm_topk
 
 ``stats()`` after a forward: ``(cells_over, cells)`` over the completion rows (``prompt_len-1 .. rows-1``) times
 the layers, where a cell is over when ``inv = max(logit of an unclaimed expert) - min(logit of a claimed expert)``,
-clamped at 0, exceeds ``inv_epsilon``.
+clamped at 0, exceeds ``inv_epsilon``; ``stats_between(lo, hi)``: the same over rows ``lo .. hi-1`` alone (an
+episode's turn).
 """
 from __future__ import annotations
 
@@ -41,6 +42,7 @@ class RouterReplay:
         self._on_device: dict[torch.device, torch.Tensor] = {}
         self._prompt_len = 0
         self._over: dict[int, torch.Tensor] = {}       # layer -> cells over in this forward
+        self._row_over: dict[int, torch.Tensor] = {}   # layer -> per completion row: over or not
         self._cells: dict[int, int] = {}
         self._saved: list[tuple[nn.Module, object]] = []
         self._hook = None
@@ -78,11 +80,11 @@ class RouterReplay:
         if claim.numel() and int(claim.max()) >= experts:
             raise ValueError(f"expert id past {experts - 1}")
         self._claim, self._on_device, self._prompt_len = claim, {}, int(prompt_len)
-        self._over, self._cells = {}, {}
+        self._over, self._cells, self._row_over = {}, {}, {}
 
     def clear(self) -> None:
         """Forwards route with the model's own top-k again."""
-        self._claim, self._on_device, self._over, self._cells = None, {}, {}, {}
+        self._claim, self._on_device, self._over, self._cells, self._row_over = None, {}, {}, {}, {}
 
     def stats(self) -> tuple[int, int]:
         if self._claim is None or len(self._over) != len(self.routers):
@@ -90,12 +92,22 @@ class RouterReplay:
         over = int(sum(int(v) for v in self._over.values()))
         return over, int(sum(self._cells.values()))
 
+    def stats_between(self, lo: int, hi: int) -> tuple[int, int]:
+        """``stats()`` over rows ``lo .. hi-1`` (inside the completion rows)."""
+        if self._claim is None or len(self._row_over) != len(self.routers):
+            raise RuntimeError("no replayed forward since the last set()")
+        first = self._prompt_len - 1
+        if not first <= lo <= hi <= first + len(self._row_over[0]):
+            raise ValueError(f"rows {lo}..{hi} outside the completion rows")
+        over = int(sum(int(v[lo - first:hi - first].sum()) for v in self._row_over.values()))
+        return over, (hi - lo) * len(self._row_over)
+
     # ---- hooks -----------------------------------------------------------------------------------------------
     def _before_forward(self, _module, args, kwargs):
         batch = _batch_of(args, kwargs)
         if batch is not None and batch > 1:
             raise ValueError(f"the router replay takes one sequence per forward, got a batch of {batch}")
-        self._over, self._cells = {}, {}
+        self._over, self._cells, self._row_over = {}, {}, {}
 
     def _claimed(self, layer: int, device: torch.device) -> torch.Tensor:
         claim = self._on_device.get(device)
@@ -131,5 +143,7 @@ class RouterReplay:
         low = logits.gather(1, claimed).min(dim=-1).values
         high = logits.scatter(1, claimed, float("-inf")).max(dim=-1).values
         inv = (high - low).clamp(min=0)
-        self._over[layer] = (inv > self.inv_epsilon).sum().detach()
+        rows = (inv > self.inv_epsilon).detach()
+        self._row_over[layer] = rows
+        self._over[layer] = rows.sum()
         self._cells[layer] = int(claimed.shape[0])

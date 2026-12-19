@@ -1,3 +1,5 @@
+import pytest
+
 from reliquary.moe.windows import GroupWindows, MissWindows
 
 BASE = "qwen4-35b-a3b"
@@ -154,3 +156,42 @@ def test_a_database_without_the_allowance_column_still_opens(tmp_path):
     groups = GroupWindows(path, size=16, threshold=0.0030)
     assert groups.count("5M", BASE) == 15
     assert groups.add("5M", BASE, 40, 1000, "j/15"), "old rows count at cells x threshold: 55 > 48"
+
+
+# -- the market's statistic hook: each sequence's allowance from its rows ------------------------------------------
+
+def _books(tmp_path, family):
+    from reliquary.moe.routing import routing_shape
+    from reliquary.tinker_market.__main__ import routing_books
+
+    return routing_books(family, routing_shape(family), tmp_path, clock=lambda: 0.0)
+
+
+def _allowances(groups):
+    return [row[0] for row in groups.db.execute("SELECT allowance FROM groups ORDER BY seq")]
+
+
+def test_a_banded_familys_statistic_carries_the_allowance_of_its_rows(tmp_path):
+    from reliquary.models.registry import family_by_id
+
+    family = family_by_id("qwen4-35b-a3b")
+    _, groups, _, on_stats = _books(tmp_path, family)
+    on_stats("5M", "j1", 0, 3, 100 * 40, 32700)
+    on_stats("5M", "j2", 0, 3, 100 * 40, None)            # first row unknown: cells times the threshold
+    on_stats("5M", "j3", 0, 3, 100 * 40 + 1, 32700)       # not whole rows: cells times the threshold
+    want = family.moe_audit.group_allowance(first_row=32700, rows=100, layers=40)
+    assert _allowances(groups) == [pytest.approx(want), None, None]
+    assert want == pytest.approx(40 * (68 * 0.0030 + 32 * 0.0040))
+
+
+def test_a_family_without_bands_records_no_allowance(tmp_path):
+    from dataclasses import replace
+
+    from reliquary.models.registry import family_by_id
+
+    family = family_by_id("qwen4-35b-a3b")
+    plain = replace(family, moe_audit=replace(family.moe_audit, group_bands=(), group_thresholds=()))
+    _, groups, _, on_stats = _books(tmp_path, plain)
+    for k in range(16):
+        on_stats("5M", f"j{k}", 0, 12, 4000, 40000)
+    assert _allowances(groups) == [None] * 16, "the rule stays cells_over / cells against the threshold"

@@ -250,7 +250,8 @@ def score_sequences(
 
     A draw job's row (``corpus.draw_audit``) is ``(tokens, prompt_len, None, spans or None, draw)``: no proof to
     check (its score is ``(SCORE_OK, ())``), and ``draw`` (a ``DrawSpec`` or its wire dict) makes its score
-    ``(status, chunks, diagnostics)``, the draw's diagnostics as wire numbers.
+    ``(status, chunks, diagnostics)``, the draw's diagnostics as wire numbers. With one draw per span (a list, an
+    episode's turns), its diagnostics are a list, one per span under its own draw.
 
     A single-turn draw row with positions past ``draw_audit.RECHECK_GAP`` is then prefilled again under each of the
     model's other honest computations (``variants``: ``(name, context factory)``, ``modeling.numerics_variants``
@@ -267,11 +268,18 @@ def score_sequences(
     def spans_of(k):
         return sequences[k][3] if len(sequences[k]) > 3 else None
 
+    def one_spec(spec):
+        return spec if isinstance(spec, DrawSpec) else DrawSpec.from_wire(spec)
+
     def draw_of(k):
         if len(sequences[k]) <= 4 or sequences[k][4] is None:
             return None
         spec = sequences[k][4]
-        return spec if isinstance(spec, DrawSpec) else DrawSpec.from_wire(spec)
+        if isinstance(spec, (list, tuple)):                 # one spec per span: each span's own draw
+            if spans_of(k) is None or len(spec) != len(spans_of(k)):
+                raise ValueError("a row's span draws need as many spans")
+            return [one_spec(s) for s in spec]
+        return one_spec(spec)
 
     draws = [draw_of(k) for k in range(len(sequences))]
 
@@ -280,6 +288,10 @@ def score_sequences(
     def check(k, rows, chunk_score):
         proofs = sequences[k][2]
         score = (SCORE_OK, ()) if proofs is None else chunk_score(proofs)
+        if isinstance(draws[k], list):
+            tokens, prompt_len, spans = sequences[k][0], sequences[k][1], spans_of(k)
+            return (*score, [row_diagnostics(model.lm_head, [rows[j]], tokens, prompt_len, [tuple(spans[j])], spec)
+                             for j, spec in enumerate(draws[k])])
         if draws[k] is not None:
             tokens, prompt_len = sequences[k][0], sequences[k][1]
             far = {} if spans_of(k) is None else None

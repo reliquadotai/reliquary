@@ -494,7 +494,7 @@ class PodDeliveries:
             return lora_delivery.deliver_lora(
                 entry, self._store, OrderCheckpoints(self._store.client, self._store.bucket, entry.task_id),
                 is_final=rl_supervisor.admin_final, final_saves=final_saves,
-                retired_time=lora_delivery.entry_retired_time)
+                retired_time=lora_delivery.entry_retired_time, register=lora_delivery.adapter_registrar())
         return deliver_order(entry, self._store, is_final=rl_supervisor.admin_final, read_summary=rl_spend.read_spend,
                              read_executors=read_executors)
 

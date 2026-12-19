@@ -17,7 +17,10 @@ not answer for ``GATEWAY_LOST_S`` gets SIGTERM (SIGKILL 60 s later); its outage 
 exit is never counted, whatever the gateway answers by then.
 An order no longer listed gets SIGTERM, then SIGKILL after 60 s. An order whose stop is requested
 (``loop_stop_requested_at``) is never started or restarted: it ends ``done`` (``stopped_before_start``); a live loop
-reads the stop itself between steps."""
+reads the stop itself between steps.
+The env registry is mandatory: while the served catalog (``RELIQUARY_ENV_CATALOG_FILE``, kept by ``reliquary registry
+sync``) is unreadable no loop starts and the runner status says ``registry_unavailable``; an order naming a catalog env
+it does not serve is not started (its status reason ``environment_not_in_registry``) until a sync serves it."""
 from __future__ import annotations
 
 import asyncio
@@ -33,8 +36,9 @@ from typing import Any
 
 import httpx
 
+from reliquary.environment import native_versions
 from reliquary.lora_rl.keys import MIN_SECRET_BYTES, SECRET_ENV, loop_key, secret_fingerprint
-from reliquary.lora_rl.loop import EXIT_SAVE_FAILED, LoopSpec, write_spec_file
+from reliquary.lora_rl.loop import EXIT_SAVE_FAILED, SESSIONS_FILE, LoopSpec, write_spec_file
 from reliquary.lora_rl.metrics import MetricsPublisher, metric_env
 from reliquary.lora_rl.status import (
     LoopStatus, read_loop_status, write_loop_status, write_runner_status,
@@ -52,6 +56,9 @@ GATEWAY_TIMEOUT_S = 5.0
 # A live loop's gateway down this long (about two ticks after the first failed probe): the pod is lost.
 GATEWAY_LOST_S = 30.0
 TERMINAL = ("done", "gave_up")
+NOT_IN_REGISTRY = "environment_not_in_registry"
+# Sandbox sessions all agentic loops of the host hold at once (the orchestrator's own default cap).
+LOOP_SESSIONS_MAX_ENV, LOOP_SESSIONS_MAX = "RELIQUARY_LOOP_SESSIONS_MAX", 96
 
 
 @dataclass
@@ -84,7 +91,9 @@ class LoraLoopSupervisor:
     def __init__(self, admin, spawn: Callable[[Path, str], Any], *, state_dir: Path, secret: bytes | None,
                  admin_url: str, admin_secret: str, put, get, gateway_ok: Callable[[str], bool],
                  grader_socket: Path, clock: Callable[[], float] = time.time, limit: int = 4,
-                 give_up_after: int = 3, give_up_window_s: float = 3600.0) -> None:
+                 give_up_after: int = 3, give_up_window_s: float = 3600.0, sandbox: bool = False,
+                 sessions_max: int = LOOP_SESSIONS_MAX,
+                 registry: Callable[[], Mapping[str, Any]] | None = None) -> None:
         self._admin, self._spawn = admin, spawn
         self._state_dir = Path(state_dir)
         self._secret = secret
@@ -92,9 +101,15 @@ class LoraLoopSupervisor:
         self._put, self._get = put, get
         self._gateway_ok = gateway_ok
         self._grader_socket = Path(grader_socket)
+        self._sandbox = bool(sandbox)           # the loops can play agentic episodes (``sandbox_ready``)
+        self._sessions_max = int(sessions_max)
+        self._shares: dict[str, int] = {}
         self._clock = clock
         self._limit, self._give_up_after, self._give_up_window_s = limit, give_up_after, give_up_window_s
         self._loops: dict[str, _Loop] = {}
+        # The served registry catalog (``native_versions.served_document``), read each tick before any start.
+        self._registry = registry or (lambda: native_versions.served_document())
+        self._registry_down: str | None = None
         if secret is None:
             self._unavailable: str | None = "loop_key_secret_unset"
         elif len(secret) < MIN_SECRET_BYTES:
@@ -126,7 +141,7 @@ class LoraLoopSupervisor:
 
         steps = [lambda: self._start_missing(now, gateway_ok), lambda: self._observe(now),
                  lambda: self._handle_exits(now, gateway_ok), lambda: self._reap_stopping(now),
-                 lambda: self._write_statuses(now)]
+                 lambda: self._share_sessions(), lambda: self._write_statuses(now)]
         if rows is not None:
             steps.insert(0, lambda: self._sync_orders(rows, now))
         for step in steps:
@@ -193,12 +208,43 @@ class LoraLoopSupervisor:
 
     # -- processes -----------------------------------------------------------------------------------------------
 
+    async def _share_sessions(self) -> None:
+        """Each running agentic loop's share of the host's sessions (``split_sessions``), in its
+        ``<state>/<task>/sessions.json`` (the loop re-reads it)."""
+        needs = {task_id: loop.spec.max_live_sessions() for task_id, loop in self._loops.items()
+                 if loop.proc is not None and loop.spec.episodes}
+        shares = split_sessions(self._sessions_max, needs)
+        for task_id, cap in shares.items():
+            if self._shares.get(task_id) == cap:
+                continue
+            path = self._state_dir / task_id / SESSIONS_FILE
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"cap": cap}))
+            tmp.replace(path)
+        self._shares = shares
+
     def _alive(self) -> int:
         return sum(1 for loop in self._loops.values() if loop.proc is not None)
+
+    def _served_registry(self) -> Mapping[str, Any] | None:
+        """The served registry catalog, None (logged once) while it is unreadable: no loop starts."""
+        try:
+            document = self._registry()
+        except native_versions.RegistryUnavailable as exc:
+            if self._registry_down is None:
+                logger.error("lora loops: %s: no managed loop starts", exc)
+            self._registry_down = native_versions.RegistryUnavailable.code
+            return None
+        if self._registry_down is not None:
+            logger.info("lora loops: the env registry is readable again")
+        self._registry_down = None
+        return document
 
     async def _start_missing(self, now: float, gateway_ok: Callable[[str], bool]) -> None:
         if self._unavailable is not None:
             return
+        registry = self._served_registry()
         for task_id, loop in sorted(self._loops.items()):
             if loop.proc is not None or loop.kill_at is not None or loop.status.state in TERMINAL:
                 continue
@@ -210,8 +256,17 @@ class LoraLoopSupervisor:
                     loop.status.outages.append((loop.outage_start, now))
                     loop.outage_start = None
                 continue
-            if now < loop.restart_at:
+            if now < loop.restart_at or registry is None:
                 continue
+            missing = registry_missing(loop.spec, registry)
+            if missing:
+                if loop.status.reason != NOT_IN_REGISTRY:
+                    logger.error("lora loops: not starting %s: the env registry serves no version of %s", task_id,
+                                 ", ".join(missing))
+                loop.status.state, loop.status.reason = "starting", NOT_IN_REGISTRY
+                continue
+            if loop.status.reason == NOT_IN_REGISTRY:
+                loop.status.reason = None
             if not gateway_ok(loop.spec.base_url):
                 loop.status.state = "waiting_gateway"
                 continue
@@ -345,9 +400,19 @@ class LoraLoopSupervisor:
                 await write_loop_status(self._put, published)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("lora loops: the status of %s was not written (%r)", task_id, exc)
-        await write_runner_status(self._put, grader_socket=self._grader_socket.exists(), running=self._alive(),
-                                  limit=self._limit, written_at=now, reason=self._unavailable,
+        await write_runner_status(self._put, grader_socket=self._grader_socket.exists(), sandbox=self._sandbox,
+                                  running=self._alive(),
+                                  limit=self._limit, written_at=now,
+                                  reason=self._unavailable or self._registry_down,
                                   key_fingerprint=None if self._unavailable else secret_fingerprint(self._secret))
+
+
+def registry_missing(spec: LoopSpec, registry: Mapping[str, Any]) -> list[str]:
+    """The catalog envs of ``spec`` the served registry has no version of (customer versions are the hub's)."""
+    from reliquary.customer_env import is_customer_env
+
+    return [name for name, _, _ in spec.environments
+            if not is_customer_env(name) and native_versions.registry_entry(name, registry) is None]
 
 
 def _jsonl(path: Path) -> list[dict]:
@@ -410,6 +475,30 @@ def subprocess_spawn(state_dir: Path, env: Mapping[str, str]) -> Callable[[Path,
     return spawn
 
 
+def split_sessions(total: int, needs: Mapping[str, int]) -> dict[str, int]:
+    """``total`` sessions split across loops: the smallest needs met first, the rest shared evenly (at least 1)."""
+    shares, left = {}, int(total)
+    pending = sorted(needs.items(), key=lambda item: (item[1], item[0]))
+    while pending:
+        even = max(1, left // len(pending))
+        task_id, need = pending.pop(0)
+        shares[task_id] = min(int(need), even)
+        left = max(0, left - shares[task_id])
+    return shares
+
+
+def sandbox_ready(environ: Mapping[str, str]) -> bool:
+    """Whether a loop started here can play agentic episodes: the orchestrator's sandbox key is set (the child
+    inherits it), and the sandbox client, the harness and the env hub (it serves a version's tasks) are installed."""
+    import importlib.util
+
+    from reliquary.customer_env import hub
+
+    keyed = bool(environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE") or environ.get("RELIQUARY_SANDBOX_VALIDATOR_KEY_ID"))
+    installed = all(importlib.util.find_spec(name) is not None for name in ("reliquary_sandbox", "reliquary_harness"))
+    return keyed and installed and hub.hub() is not None
+
+
 def http_gateway_ok(base_url: str) -> bool:
     """Whether the order's gateway answers its health route (``/api/v1/healthz``)."""
     try:
@@ -419,4 +508,4 @@ def http_gateway_ok(base_url: str) -> bool:
 
 
 __all__ = ["BACKOFF_MAX_S", "BACKOFF_START_S", "GATEWAY_LOST_S", "KILL_AFTER_S", "LoraLoopSupervisor", "TICK_S", "http_gateway_ok",
-           "subprocess_spawn"]
+           "registry_missing", "sandbox_ready", "split_sessions", "subprocess_spawn"]

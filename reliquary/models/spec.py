@@ -47,6 +47,8 @@ class LoraSpec:
     renderer_no_thinking: str
     # Miles native LoRA (--megatron-to-hf-mode raw) on these target groups; None: the launcher's defaults.
     native_targets: str | None = None
+    # Module-name suffixes an uploaded adapter may touch; empty = no adapter market for the family.
+    allowed_targets: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,15 @@ class MoeAudit:
 
 
 @dataclass(frozen=True)
+class MarketFactors:
+    """The per-base market's work-unit table: output tokens weigh ``f[band]``, the band read on the sequence's final
+    length against ``edges`` (an edge belongs to the lower band); input tokens to compute weigh ``g``."""
+    edges: tuple[int, ...]
+    f: tuple[float, ...]
+    g: float
+
+
+@dataclass(frozen=True)
 class Family:
     id: str
     label: str
@@ -103,3 +114,6 @@ class Family:
     lora: LoraSpec | None
     stack: str = "v1"
     moe_audit: MoeAudit | None = None
+    market_factors: MarketFactors | None = None
+    # Its adapters reach miners in vLLM form (each projection its own LoRA): no rewrite, no stacked rank.
+    lora_published_vllm_form: bool = False

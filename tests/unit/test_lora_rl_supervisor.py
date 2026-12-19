@@ -14,6 +14,22 @@ from reliquary.lora_rl.status import RUNNER_STATUS_KEY, LoopStatus, loop_key_pat
 
 SECRET = b"s" * 32
 GATEWAY = "https://gw.example"
+DAPO = "reliquary_dapo_math_v1"
+
+
+def _registry(*names: str) -> dict:
+    return {"schema": "reliquary/env-catalog/v1", "environments": [
+        {"name": n, "version": f"customer:reliquary/{n}@" + "a" * 64, "kind": "single_turn", "rows": []}
+        for n in names]}
+
+
+@pytest.fixture(autouse=True)
+def served_registry(tmp_path, monkeypatch):
+    """The host serves the env registry (mandatory for managed loops)."""
+    path = tmp_path / "env-catalog.json"
+    path.write_text(json.dumps(_registry(DAPO)))
+    monkeypatch.setenv("RELIQUARY_ENV_CATALOG_FILE", str(path))
+    return path
 
 
 def _row(task_id: str) -> dict:
@@ -281,6 +297,86 @@ def test_runner_status_reflects_socket(tmp_path):
     rig.socket.unlink()
     rig.tick(15)
     assert rig.bucket.json(RUNNER_STATUS_KEY)["grader_socket"] is False
+
+
+def test_runner_status_reports_the_sandbox(tmp_path):
+    rig = Rig(tmp_path, "order-tinker-a")
+    rig.tick(0)
+    assert rig.bucket.json(RUNNER_STATUS_KEY)["sandbox"] is False
+    on = sup.LoraLoopSupervisor(
+        rig.admin, rig.spawn, state_dir=rig.state, secret=SECRET, admin_url="http://127.0.0.1:8790",
+        admin_secret="a" * 32, put=rig.bucket.put, get=rig.bucket.get, gateway_ok=lambda url: True,
+        grader_socket=rig.socket, clock=rig.clock, sandbox=True)
+    on.tick()
+    assert rig.bucket.json(RUNNER_STATUS_KEY)["sandbox"] is True
+
+
+def test_sandbox_ready_needs_the_key_and_the_hub(monkeypatch):
+    from reliquary.customer_env import hub
+
+    import importlib.util
+
+    monkeypatch.setattr(hub, "hub", lambda: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    assert sup.sandbox_ready({"RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE": "/k"}) is True
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "reliquary_sandbox" else object())
+    assert sup.sandbox_ready({"RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE": "/k"}) is False
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    assert sup.sandbox_ready({}) is False
+    monkeypatch.setattr(hub, "hub", lambda: None)
+    assert sup.sandbox_ready({"RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE": "/k"}) is False
+
+
+def test_split_sessions_fills_the_small_needs_first():
+    assert sup.split_sessions(96, {"a": 32, "b": 512}) == {"a": 32, "b": 64}
+    assert sup.split_sessions(96, {"a": 512, "b": 512}) == {"a": 48, "b": 48}
+    assert sup.split_sessions(96, {"a": 10}) == {"a": 10}
+    assert sup.split_sessions(96, {}) == {}
+
+
+AGENTIC = "customer:acct/tools@" + "c" * 64
+
+
+class AgenticAdmin(FakeAdmin):
+    def __init__(self, *task_ids, agentic=()):
+        super().__init__(*task_ids)
+        self.agentic = set(agentic)
+
+    def json(self, method, path, body=None):
+        answer = super().json(method, path, body)
+        for row in answer["orders"]:
+            if row["task_id"] in self.agentic:
+                row["lora"] = {**row["lora"], "environments": [
+                    {"name": AGENTIC, "share_bps": 10000, "max_new_tokens": 1024, "max_turns": 8,
+                     "episode": {"episode": {"max_turns": 8, "max_tokens_per_turn": 1024,
+                                             "max_episode_tokens": 8192}}}]}
+        return answer
+
+
+def test_supervisor_splits_the_session_budget_across_agentic_loops(tmp_path):
+    rig = Rig(tmp_path)
+    admin = AgenticAdmin("order-tinker-a", "order-tinker-b", "order-tinker-c",
+                         agentic=("order-tinker-a", "order-tinker-b"))
+    s = sup.LoraLoopSupervisor(
+        admin, rig.spawn, state_dir=rig.state, secret=SECRET, admin_url="http://127.0.0.1:8790",
+        admin_secret="a" * 32, put=rig.bucket.put, get=rig.bucket.get, gateway_ok=lambda url: True,
+        grader_socket=rig.socket, clock=rig.clock, sandbox=True, sessions_max=96)
+    s.tick()
+
+    def cap(task):
+        return json.loads((rig.state / task / sup.SESSIONS_FILE).read_text())["cap"]
+
+    assert cap("order-tinker-a") == cap("order-tinker-b") == 48        # each needs 2 x 16 x 8
+    assert not (rig.state / "order-tinker-c" / sup.SESSIONS_FILE).exists()
+    admin.task_ids.remove("order-tinker-a")
+    rig.clock.now = 100
+    s.tick()
+    rig.clock.now = 200
+    for _, path, _, proc in rig.spawn.calls:
+        if path.parent.name == "order-tinker-a":
+            proc.code = 0
+    s.tick()
+    assert cap("order-tinker-b") == 96
 
 
 def test_no_secret_runs_nothing_and_says_so(tmp_path):
@@ -574,3 +670,55 @@ def test_a_stop_requested_during_a_restart_backoff_is_not_restarted(tmp_path):
     status = rig.status(task)
     assert status.state == "done" and status.reason == "stopped_before_start"
     assert status.outages == [(15.0, 30.0)]          # its outage closed at the stop
+
+
+def test_no_served_registry_starts_no_loop_and_says_so(tmp_path, served_registry, monkeypatch, caplog):
+    caplog.set_level("INFO", logger=sup.__name__)
+    monkeypatch.delenv("RELIQUARY_ENV_CATALOG_FILE")
+    rig = Rig(tmp_path, "order-tinker-a")
+    rig.tick(0)
+    rig.tick(15)
+    assert rig.spawn.calls == []
+    runner = rig.bucket.json(RUNNER_STATUS_KEY)
+    assert runner["available"] is False and runner["reason"] == "registry_unavailable"
+    assert caplog.text.count("no managed loop starts") == 1              # logged once, not each tick
+    rig.admin.stops["order-tinker-a"] = 20.0                               # a stop is still honoured
+    rig.admin.task_ids.append("order-tinker-b")
+    rig.tick(20)
+    assert rig.status("order-tinker-a").state == "done" and rig.spawn.calls == []
+    served_registry.write_text("not json")                                # unreadable: the same
+    monkeypatch.setenv("RELIQUARY_ENV_CATALOG_FILE", str(served_registry))
+    rig.tick(30)
+    assert rig.spawn.calls == []
+    served_registry.write_text(json.dumps(_registry(DAPO)))
+    rig.tick(45)
+    assert [p.parent.name for _, p, _, _ in rig.spawn.calls] == ["order-tinker-b"]
+    assert rig.bucket.json(RUNNER_STATUS_KEY)["available"] is True
+
+
+def test_an_order_on_an_env_the_registry_does_not_serve_is_not_started(tmp_path, served_registry, caplog):
+    caplog.set_level("INFO", logger=sup.__name__)
+    served_registry.write_text(json.dumps(_registry("reliquary_code_v1")))
+    rig = Rig(tmp_path, "order-tinker-a")
+    rig.tick(0)
+    rig.tick(15)
+    assert rig.spawn.calls == []
+    status = rig.status("order-tinker-a")
+    assert status.state == "starting" and status.reason == "environment_not_in_registry"
+    assert caplog.text.count(DAPO) == 1                                   # named once in the log
+    assert rig.bucket.json(RUNNER_STATUS_KEY)["available"] is True        # other orders still run
+    served_registry.write_text(json.dumps(_registry(DAPO)))               # the next sync serves it
+    rig.tick(30)
+    assert len(rig.spawn.calls) == 1 and rig.status("order-tinker-a").reason is None
+
+
+def test_customer_versions_need_no_catalog_entry(tmp_path, served_registry):
+    served_registry.write_text(json.dumps(_registry()))
+    rig = Rig(tmp_path)
+    admin = AgenticAdmin("order-tinker-a", agentic=("order-tinker-a",))
+    s = sup.LoraLoopSupervisor(
+        admin, rig.spawn, state_dir=rig.state, secret=SECRET, admin_url="http://127.0.0.1:8790",
+        admin_secret="a" * 32, put=rig.bucket.put, get=rig.bucket.get, gateway_ok=lambda url: True,
+        grader_socket=rig.socket, clock=rig.clock, sandbox=True)
+    s.tick()
+    assert len(rig.spawn.calls) == 1

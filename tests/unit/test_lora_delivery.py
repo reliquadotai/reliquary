@@ -474,3 +474,31 @@ def test_managed_delivery_holds_only_the_retained_saves(setup):
     kept = [f"{s:06d}" for s in range(70 - 10 * MANAGED_PERIODIC_KEPT, 70, 10)]
     assert _slots(manifest) == {"weights/final", *(f"{k}/{n}" for k in ("weights", "sampler_weights") for n in kept)}
     assert manifest["latest"] == {"model_id": "m1", "kind": "weights", "name": "final"}
+
+
+def test_trained_adapter_registered_on_delivery(setup):
+    bucket, store, oc = setup
+    _named_and_auto_saves(bucket, oc, final_at=200.0)
+    entry = _managed_entry()
+    entry.params["training_order"]["account"] = "acct"
+    entry.contract = {"model_id": "r/m", "model_revision": "a" * 40}
+    seen = []
+    done = deliver_lora(entry, store, oc, is_final=lambda e: True, final_saves="done", retired_time=lambda e: RETIRED,
+                        register=lambda files, **kw: seen.append((files, kw)))
+    assert done == "delivered"
+    assert seen == [({"adapter.safetensors": b"fin"}, {"account": "acct", "model": "r/m", "revision": "a" * 40})]
+
+
+def test_a_failing_registration_never_blocks_the_delivery(setup):
+    bucket, store, oc = setup
+    _named_and_auto_saves(bucket, oc, final_at=200.0)
+    entry = _managed_entry()
+    entry.params["training_order"]["account"] = "acct"
+    entry.contract = {"model_id": "r/m", "model_revision": "a" * 40}
+
+    def boom(files, **kw):
+        raise RuntimeError("registry down")
+
+    assert deliver_lora(entry, store, oc, is_final=lambda e: True, final_saves="done", retired_time=lambda e: RETIRED,
+                        register=boom) == "delivered"
+    assert store.load_manifest(TASK) is not None

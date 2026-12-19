@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from reliquary.constants import MOE_ARCHITECTURES, SUPPORTED_ARCHITECTURES, architecture_of
 
 from reliquary.models.spec import (  # noqa: F401
-    SCHEMA, STACKS, TASKS, Base, Family, LoraSpec, MoeAudit, RlFit, Shape, State, Task,
+    SCHEMA, STACKS, TASKS, Base, Family, LoraSpec, MarketFactors, MoeAudit, RlFit, Shape, State, Task,
 )
 
 
@@ -56,6 +56,10 @@ def validate(families: Sequence[Family]) -> None:
                 raise ValueError(f"{f.id}: moe_audit top_k out of bounds")
         elif moe and f.stack != "v1" and any(s != "closed" for s in st.values()):
             raise ValueError(f"{f.id}: a MoE family on stack {f.stack} with a task not closed needs moe_audit")
+        mf = f.market_factors
+        if mf is not None and (len(mf.f) != len(mf.edges) + 1 or list(mf.edges) != sorted(set(mf.edges))
+                               or min(mf.edges, default=1) <= 0 or min(mf.f) <= 0 or mf.g <= 0):
+            raise ValueError(f"{f.id}: market_factors needs increasing edges, one more f than edges, all > 0")
         if f.shape.experts and f.architecture not in MOE_ARCHITECTURES and any(
             s != "closed" for s in st.values()
         ):

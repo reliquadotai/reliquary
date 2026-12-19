@@ -4,11 +4,16 @@ Launch catalogue (2026-12-17): Qwen3.5 9B and Qwen3.8 27B; Qwen4 joins once its 
 families are closed to new work; their code stays, and running jobs finish."""
 from __future__ import annotations
 
-from reliquary.models.spec import Base, Family, LoraSpec, MoeAudit, RlFit, Shape
+from reliquary.models.spec import Base, Family, LoraSpec, MarketFactors, MoeAudit, RlFit, Shape
 
 _R = "renderers:qwen38@"
 _CTX = 65536
 _T1 = ("H100", "H200", "B200")
+QWEN4_LORA_TARGETS = (
+    *(f"self_attn.{m}_proj" for m in "qkvo"),
+    *(f"linear_attn.{m}" for m in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")),
+    *(f"shared_expert.{m}_proj" for m in ("gate", "up", "down")),
+)
 
 
 def _tasks(open_=(), early=()):
@@ -79,7 +84,8 @@ FAMILIES: tuple[Family, ...] = (
         "qwen4-35b-a3b", "Qwen4 35B A3B", "Qwen4MoeForConditionalGeneration", Shape(2048, 40, 256), 35, 3,
         (Base("Qwen/Qwen4-35B-A3B", "c93e56b88723044caa5fb44d752795e41f7a0cc8", "qwen4-35B-A3B"),),
         _tasks(), None, (),
-        LoraSpec(("H200",), 1, 32, "reliquary_qwen4", "reliquary_qwen4_disable_thinking", native_targets="attn,mlp"),
+        LoraSpec(("H200",), 1, 32, "reliquary_qwen4", "reliquary_qwen4_disable_thinking", native_targets="attn,mlp",
+                allowed_targets=QWEN4_LORA_TARGETS),
         stack="qwen4",
         moe_audit=MoeAudit(
             replay=True, draw_floor=0.95, inv_epsilon=0.1, group_size=16, group_threshold=0.0030, top_k=8,
@@ -87,5 +93,8 @@ FAMILIES: tuple[Family, ...] = (
                           "rank-32 adapters worst 0.960 (2026-12-18); multi-turn episodes to 60k (2026-12-19)",
             group_bands=(32768,), group_thresholds=(0.0030, 0.0040),
         ),
+        # 1x H200, full batches, no prefix cache (LoRA market phase 0, 2026-12-18)
+        market_factors=MarketFactors((8192, 32768, 65536), (1.00, 2.05, 3.06, 5.45), 0.076),
+        lora_published_vllm_form=True,
     ),
 )

@@ -127,3 +127,16 @@ def market_command(controller_command: list[str], *, task_id: str, port: int, st
             wallet += [arg, controller_command[i + 1]]
     return [sys.executable, "-m", "reliquary.tinker_market", "serve", "--task-id", task_id, "--host", "127.0.0.1",
             "--port", str(port), "--state-dir", str(state_dir), *wallet]
+
+
+def base_market_command(controller_command: list[str], *, model_id: str, revision: str, port: int,
+                        state_dir) -> list[str]:
+    """The RL supervisor's command for a base's market (every Tinker order of ``model_id@revision``)."""
+    import sys
+
+    wallet: list[str] = []
+    for i, arg in enumerate(controller_command):
+        if arg in WALLET_OPTIONS and i + 1 < len(controller_command):
+            wallet += [arg, controller_command[i + 1]]
+    return [sys.executable, "-m", "reliquary.base_market", "serve", "--model-id", model_id, "--revision", revision,
+            "--host", "127.0.0.1", "--port", str(port), "--state-dir", str(state_dir), *wallet]

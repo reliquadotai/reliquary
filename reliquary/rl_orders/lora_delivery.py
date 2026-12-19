@@ -106,9 +106,11 @@ def _retained(named: list[dict]) -> list[dict]:
 
 def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckpoints, *,
                    is_final: Callable[[Any], bool], final_saves: str | None,
-                   retired_time: Callable[[Any], float] = entry_retired_time) -> str:
+                   retired_time: Callable[[Any], float] = entry_retired_time,
+                   register: Callable[..., Any] | None = None) -> str:
     """One attempt: ``delivered`` (the manifest exists), ``no_steps`` (no checkpoint was ever committed) or
-    ``waiting`` (the bill is not final, or the final saves are still landing)."""
+    ``waiting`` (the bill is not final, or the final saves are still landing). ``register(files, account=, model=,
+    revision=)`` takes a managed order's final adapter (``register_final``); its failure never blocks the delivery."""
     task_id = entry.task_id
     if store.load_manifest(task_id) is not None:
         return "delivered"
@@ -169,10 +171,57 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
         kept = store.load_manifest(task_id)
         if kept is None or kept["manifest_sha256"] != manifest["manifest_sha256"]:
             raise CheckpointConflict("another manifest was published for this order") from exc
+    if managed and register is not None:
+        register_final(entry, checkpoints, [e for e in saved if (e["kind"], e["name"]) == ("weights", FINAL_NAME)],
+                       register)
     removed = delete_prefix(store.client, store.bucket, f"{TINKER_PREFIX}{task_id}/")
     logger.info("lora delivery of %s: %d checkpoints, %d files; %s mirror objects dropped",
                 task_id, len(listed), len(files), removed)
     return "delivered"
+
+
+def register_final(entry: Any, checkpoints: OrderCheckpoints, finals: list[dict], register: Callable[..., Any]) -> None:
+    """Hand the order's final adapter (its files by name) to the adapter registry; logged, never raised."""
+    task_id = entry.task_id
+    try:
+        order, contract = entry.params["training_order"], entry.contract or {}
+        account = order.get("account")
+        if not finals or not account or not contract.get("model_id") or not contract.get("model_revision"):
+            logger.warning("lora delivery of %s: no final adapter or account to register", task_id)
+            return
+        final = min(finals, key=lambda e: e["model_id"])
+        files = {f["name"]: b"".join(_private_source(checkpoints, checkpoints.object_key(
+            final["model_id"], final["kind"], final["name"], final["commit_id"], f["name"]))) for f in final["files"]}
+        register(files, account=account, model=contract["model_id"], revision=contract["model_revision"])
+    except Exception:
+        logger.exception("lora delivery of %s: the final adapter was not registered", task_id)
+
+
+def adapter_registrar(registry: Any = None, *, base_shapes: Callable[[str, str], Any] | None = None) -> Callable[..., Any]:
+    """The ``register`` of a delivery: the files go to ``ingest_upload`` as a trained, private adapter."""
+    def register(files: Mapping[str, bytes], *, account: str, model: str, revision: str) -> Any:
+        import io
+        import tarfile
+
+        from reliquary.adapters.base_shapes import hub_base_shapes
+        from reliquary.adapters.registry import AdapterRegistry, R2Blobs, ingest_upload
+        from reliquary.models import registry as model_registry
+
+        family = model_registry.family_for_repo(model)
+        if family is None or not (family.lora and family.lora.allowed_targets):
+            logger.info("lora delivery: %s has no adapter market; the final adapter is not registered", model)
+            return None
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for name, data in sorted(files.items()):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        shapes = (base_shapes or hub_base_shapes)(model, revision)
+        return ingest_upload(registry or AdapterRegistry(R2Blobs()), tar_or_dir_bytes=buf.getvalue(), account=account,
+                             family=family, base_shapes=shapes, base_repo=model, base_revision=revision,
+                             visibility="private", source="trained")
+    return register
 
 
 def _mark_none(store: PodCheckpointStore, task_id: str, *, now: float, expires_at: float) -> None:

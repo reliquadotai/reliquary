@@ -49,3 +49,27 @@ def test_a_requests_poll_is_not_a_lease(monkeypatch):
     lease = signing.build_lease_binding(hotkey="5M", at=7, max_jobs=0, adapters_held=[], validator_hotkey="5V",
                                         path="/tinker/routing-requests")
     assert lease.hex() != body["signature"]
+
+
+# ---- LoRA market phase 1: free space, max context, USD offers --------------------------------------------------
+
+def _lease(**kw):
+    return signing.build_lease_binding(hotkey="5M", at=1, max_jobs=2, adapters_held=["a"], validator_hotkey="5V",
+                                       path="/tinker/lease", **kw)
+
+
+def test_old_binding_digest_unchanged_without_new_fields():
+    assert _lease() == _lease(free_tokens=None, max_context=None)
+
+
+def test_lease_binding_covers_free_tokens_and_max_context():
+    assert _lease(free_tokens=1000) != _lease(free_tokens=2000) != _lease()
+    assert _lease(max_context=8192) != _lease()
+
+
+def test_usd_ask_binding_covers_the_price():
+    a = signing.build_ask_usd_binding(hotkey="5M", at=1, micro_usd_per_munits=200_000, validator_hotkey="5V",
+                                      path="/tinker/ask")
+    b = signing.build_ask_usd_binding(hotkey="5M", at=1, micro_usd_per_munits=300_000, validator_hotkey="5V",
+                                      path="/tinker/ask")
+    assert a != b

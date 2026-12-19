@@ -645,3 +645,17 @@ def test_a_routing_generator_keeps_none_when_the_engine_returns_none(_vllm_outpu
     _run_group(generator, "a", [1, 2], 2)
 
     assert generator.take_routing("a") == [None, None]
+
+
+def test_free_tokens_reads_the_engine_kv_usage():
+    from types import SimpleNamespace
+
+    from reliquary.miner.vllm_generation import VLLMRolloutGenerator
+
+    cache = SimpleNamespace(num_gpu_blocks=100, block_size=16)
+    engine = SimpleNamespace(get_metrics=lambda: [SimpleNamespace(name="vllm:kv_cache_usage_perc", value=0.25)],
+                             llm_engine=SimpleNamespace(vllm_config=SimpleNamespace(cache_config=cache)))
+    gen = VLLMRolloutGenerator("model", engine=engine, sampling_params_class=object)
+    assert gen.free_tokens() == 1200
+    gen._llm = SimpleNamespace()
+    assert gen.free_tokens() is None

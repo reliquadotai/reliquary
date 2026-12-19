@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -24,7 +25,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from reliquary.admin.training import CreateLora, CreateTraining, LoraCheck  # route body models: FastAPI resolves them from globals
 from reliquary.admin.auth import (
@@ -45,6 +46,7 @@ _SUM_TOLERANCE = 1e-9
 DEFAULT_TASK_PREFIX = "order-"
 # ``auction``: order jobs with a token ceiling are priced by auction (``corpus.token_auction``).
 ORDER_PRICING_ENV = "RELIQUARY_ORDER_PRICING"
+REVIEW_KEPT_S = 3600.0          # a reviewed market order's deadline, kept for its create
 # "1": the deployment confirms that every validator with a permit runs a weight setter that gives
 # collector-rail tasks no weight (``shared.task_registry.require_fleet_knows_payout_rail``, the CLI's
 # ``--fleet-skips-collector-rail``). Without it no order is declared on the collector rail: a weight
@@ -242,6 +244,20 @@ class CreateJob(BaseModel):
     # obligations at J+2 from the collector's stake, at the rate frozen with the price ceiling, which such an
     # order therefore names. Declared only where ``RELIQUARY_ADMIN_FLEET_SKIPS_COLLECTOR_RAIL`` is 1.
     payout_rail: Literal["collector"] | None = None
+    # An order on a base market (``RELIQUARY_BASE_MARKETS``): the customer's account, and optionally one of its
+    # ready adapters (the sha256 of its registered tar) that the miners serve on the base.
+    account: str | None = Field(default=None, min_length=1, max_length=128)
+    adapter: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    # What intake worked out for a market order: its adapter entry and delivery deadline.
+    _market: dict | None = PrivateAttr(default=None)
+
+
+def market_plays_episode(episode: Mapping | None) -> bool:
+    """Whether a base market plays an order with this episode: a single-turn order, or a signed-sandbox episode
+    (its orchestrator). A replayed (suite) episode stays on the order control."""
+    from reliquary.corpus.job import EXECUTION_SIGNED_SANDBOX
+
+    return episode is None or (isinstance(episode, Mapping) and episode.get("execution") == EXECUTION_SIGNED_SANDBOX)
 
 
 def is_base_order(body: "CreateJob") -> bool:
@@ -317,6 +333,33 @@ class IngestUpload(BaseModel):
         if ".." in self.object_key:
             raise ValueError("object_key must not climb out of batch-inputs/")
         return self
+
+
+_SHA64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+class RegisterAdapter(BaseModel):
+    """An adapter tar the platform holds, to validate against its base."""
+
+    model_config = ConfigDict(extra="forbid")
+    object_key: str = Field(min_length=1, max_length=512, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    model: str = Field(min_length=1, max_length=256)
+    revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+    account: str = Field(min_length=1, max_length=128)
+    visibility: Literal["private", "public"] = "private"
+
+    @model_validator(mode="after")
+    def _no_climb(self):
+        if ".." in self.object_key:
+            raise ValueError("object_key must not climb out of its folder")
+        return self
+
+
+class AdapterLoadTest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ok: bool
+    detail: str | None = Field(default=None, max_length=500)
 
 
 class SetCap(BaseModel):
@@ -556,7 +599,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                      sandbox_machine_prefix: str | None = None, sandbox_machines=None,
                      order_sessions=None, training_runtime_store=None, rl_spend_reader=None,
                      pod_checkpoint_store=None, customer_envs=None,
-                     training_outputs_store=None, lora_runner_status=None) -> FastAPI:
+                     training_outputs_store=None, lora_runner_status=None,
+                     adapter_registry=None, base_shapes=None, market_signals=None) -> FastAPI:
     """The admin app. ``deliveries`` is the platform bucket's sink (None turns
     the export and grade routes off); ``records`` the subnet's record store;
     ``eval_store`` the subnet bucket holding the eval sets' grading files; ``order_sessions``
@@ -573,7 +617,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     ``customer_envs`` (the env hub's index; default: its ``from_environment``, ``customer_env.hub``) serves the
     customer env routes; unconfigured, they answer 503. Without the hub installed there is no such route.
     ``lora_runner_status()`` (async) returns the managed loop runner's status or None (default: its document in
-    the public bucket, ``lora_rl.status.read_runner_status``)."""
+    the public bucket, ``lora_rl.status.read_runner_status``).
+    ``adapter_registry`` (``adapters.registry``; default: the private bucket's) and ``base_shapes(repo, revision)``
+    (default: the base's safetensors headers) serve the adapter routes. ``market_signals(model, revision)`` (async)
+    returns a base market's queue and fleet signals (default: the RL front's, when ``RELIQUARY_RL_FRONT_URL`` is
+    set) that size a market order's delivery deadline."""
     from reliquary.infrastructure import corpus_executor_store as executors
     from reliquary.infrastructure import corpus_job_store as job_store
     from reliquary.infrastructure import task_registry_store as registry_store
@@ -1115,6 +1163,105 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         return sorted(k for k, v in sampling.items()
                       if k in given and v is not None and given[k] != v)
 
+    async def market_intake(body: CreateJob) -> None:
+        """A market order (its model has a base market): checked and its adapter resolved into ``body._market``.
+        Any other order is untouched, and may not name an adapter."""
+        from reliquary.base_market import intake
+        from reliquary.models import registry as model_registry
+
+        if body.model not in intake.market_bases(os.environ) or not market_plays_episode(body.episode):
+            if body.adapter is not None:
+                raise HTTPException(status_code=400, detail="adapters need a base market")
+            return
+        family = model_registry.family_for_repo(body.model)
+        if family is None or not (family.lora and family.lora.allowed_targets):
+            raise HTTPException(status_code=400, detail="family not served")
+        if (body.draw is None or body.qualification_id is not None or body.eval_set_id is None
+                or body.revision is None):
+            raise HTTPException(status_code=400, detail=(
+                "a market order is a forced-draw order on a prompt set, pinned to a revision"))
+        if body.sampling is None or body.sampling.top_k == 1 or body.sampling.temperature <= 0:
+            raise HTTPException(status_code=400, detail="a market order needs a forced draw, greedy refused")
+        market: dict = {"adapter": None}
+        if body.adapter is not None:
+            from reliquary.adapters.validate import AdapterRefused
+
+            if body.account is None:
+                raise HTTPException(status_code=400, detail="an adapter order names its account")
+            try:
+                entry = await asyncio.to_thread(adapters_registry().usable, body.adapter, account=body.account,
+                                                family_id=family.id, revision=body.revision)
+            except AdapterRefused as exc:
+                raise HTTPException(status_code=400, detail=exc.reason) from exc
+            market["adapter"] = {"sha256": entry.sha256, "rank": entry.rank}
+        try:
+            stored = await eval_jobs.read(body.job_id)
+        except Exception:
+            stored = None
+        if stored is not None and stored.get("deadline_at") is not None:
+            market["deadline_at"] = float(stored["deadline_at"])        # a replay keeps its first deadline
+        elif body.manifest_sha256 is not None and body.manifest_sha256 in reviewed_deadlines:
+            market["deadline_at"] = reviewed_deadlines[body.manifest_sha256][0]   # the deadline it was reviewed at
+        body._market = market
+
+    # A validated market order's deadline by its manifest sha256, so the create of that reviewed manifest builds it
+    # again (the deadline is quoted from live signals). In memory, kept REVIEW_KEPT_S.
+    reviewed_deadlines: dict[str, tuple[float, float]] = {}
+
+    def remember_review(manifest: Mapping) -> None:
+        from reliquary.protocol.release_contract import canonical_sha256
+
+        market = manifest.get("market")
+        if not market:
+            return
+        now = float(clock())
+        for sha in [k for k, (_, at) in reviewed_deadlines.items() if now - at > REVIEW_KEPT_S]:
+            del reviewed_deadlines[sha]
+        reviewed_deadlines[canonical_sha256(manifest)] = (float(market["deadline_at"]), now)
+
+    async def market_deadline(body: CreateJob, rows: list[dict], max_new_tokens: int | None = None) -> None:
+        """The deadline of a market order, once: from the market's signals and the order's expected work
+        (``max_new_tokens``: an episode's total, in place of the order's)."""
+        from reliquary.base_market import intake
+
+        market = body._market
+        if market is None or "deadline_at" in market:
+            return
+        lengths = [len(r["prompt_token_ids"]) for r in rows if "prompt_token_ids" in r]
+        units = intake.expected_units(body.prompt_count, body.samples_per_prompt,
+                                      max_new_tokens or body.max_new_tokens or 0,
+                                      sum(lengths) / len(lengths) if lengths else 0.0)
+        if market_signals is not None:
+            signals = await market_signals(body.model, body.revision)
+        else:
+            signals = await asyncio.to_thread(intake.fetch_signals, os.environ, body.model, body.revision)
+        market["deadline_at"] = intake.deadline_for(units, signals, now=float(clock()))
+
+    async def market_prompts(body: CreateJob, source) -> None:
+        """A market order's prompts as token ids, published beside the set (``<set>/market-ids/<sha256>.jsonl``,
+        one ``{prompt_index, prompt_token_ids}`` line each): ``messages`` rows are rendered with the model's chat
+        template, id rows copied. The job still draws from the set itself."""
+        from reliquary.base_market import intake
+        from reliquary.eval.prompt_source import load_eval_rows
+        from reliquary.eval.storage import subnet_key
+
+        rows = list(load_eval_rows(source))
+        if any("messages" in r for r in rows):
+            load = upload_tokenizer
+            if load is None:
+                from reliquary.validator.eval_control import load_cpu_tokenizer as load
+            tokenizer, _ = await asyncio.to_thread(load, body.model, body.revision)
+            rows = intake.render_rows(rows, tokenizer=tokenizer, thinking=body.thinking)
+        artifact = b"".join(
+            json.dumps({"prompt_index": i, "prompt_token_ids": r["prompt_token_ids"]}, sort_keys=True).encode()
+            + b"\n" for i, r in enumerate(rows))
+        sha = hashlib.sha256(artifact).hexdigest()
+        key = subnet_key(source.set_id, f"market-ids/{sha}.jsonl")
+        create = getattr(eval_store, "create_bytes", None) or eval_store.put_bytes
+        await create(key, artifact)
+        body._market["prompt_ids"] = {"key": key, "sha256": sha}
+        await market_deadline(body, rows)
+
     async def pinned_order_arguments(body: CreateJob, *, evaluation: bool, record_order: bool) -> dict:
         """A forced-draw order (eval or generation) on any source: no qualification. Its model is pinned from
         its own files (``orders.models``), its thresholds are its judge, and its declared conditions are the
@@ -1185,6 +1332,16 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             episode = order_episode(body, card, pin, evaluation=evaluation)
             source = eval_source_for(body.eval_set_id, prompts_body, body.prompt_count)
             register_eval_prompts(source, prompts_body)
+            if body._market is not None and episode is None:
+                await market_prompts(body, source)
+            elif body._market is not None:
+                # An agentic order: record 0 carries each task, no prompt ids artifact.
+                from reliquary.base_market import intake
+
+                refusal = intake.episode_cap_refusal(episode, os.environ)
+                if refusal is not None:
+                    raise HTTPException(status_code=422, detail=refusal)
+                await market_deadline(body, [], max_new_tokens=int(episode["max_total_tokens"]))
             if base_set:
                 from reliquary.protocol.external_eval import EXTERNAL_EVAL_ENVIRONMENT
 
@@ -1245,7 +1402,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                     # Written only when not bfloat16: a record without it reads bfloat16.
                     **({"dtype": dtype} if dtype not in (None, "bfloat16") else {}),
                     **({"reuse_auditors_only": True} if body.reuse_auditors_only else {}),
-                    **audit_executors_of(body)})
+                    **audit_executors_of(body),
+                    **({"adapter": body._market["adapter"], "base_market": True,
+                        "deadline_at": body._market["deadline_at"],
+                        **({"account": body.account} if body.account else {})}
+                       if body._market is not None else {})})
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
         audit = {"audit_q": 1.0} if evaluation else order_audit(body)
@@ -1453,6 +1614,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             )
         except (RegistryError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if body._market is not None:
+            manifest = {**manifest, "market": {k: body._market[k] for k in ("adapter", "deadline_at", "prompt_ids")
+                                               if k in body._market}}
         from reliquary.corpus.job import parse_job
 
         # A job pins its checkpoint at a commit sha, never a branch that can move under it.
@@ -1479,6 +1643,13 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if ((body.manifest_sha256 is not None and body.manifest_sha256 != canonical_sha256(manifest))
                 or (body.profile_sha256 is not None and body.profile_sha256 != entry.profile_sha256)):
             raise HTTPException(status_code=409, detail="reviewed_contract_changed")
+        if body._market is not None:
+            from dataclasses import replace
+
+            adapter = body._market["adapter"]
+            entry = replace(entry, params={**entry.params, "base_market": True,
+                                           "deadline_at": body._market["deadline_at"],
+                                           **({"adapter_sha256": adapter["sha256"]} if adapter else {})})
         return manifest, entry
 
     async def token_price(ceiling: TokenCeiling) -> dict:
@@ -1780,7 +1951,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     @router.post("/jobs/validate")
     async def validate_job(body: CreateJob) -> dict:
-        manifest, entry = await prepare_job(body, await resolve_rail(body))
+        rail = await resolve_rail(body)
+        await market_intake(body)
+        manifest, entry = await prepare_job(body, rail)
         entries, _ = await registry_store.read_registry(strict=False)
         named = [e for e in entries.values() if e.job_id == body.job_id]
         existing, _ = await job_store.read_job(body.job_id)
@@ -1800,6 +1973,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 (await draining_limits(float(entry.params["cap"])))(entries, updated)
             except RegistryError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+        remember_review(manifest)
         return job_contract(manifest, entry)
 
     def one_base_order(job_id: str):
@@ -1825,6 +1999,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             entries, _ = await registry_store.read_registry(strict=False)
             one_base_order(body.job_id)(entries)
         rail = await resolve_rail(body)
+        await market_intake(body)
         manifest, entry = await prepare_job(body, rail)
         cap = float(entry.params["cap"])
         if rail is not None and not any(
@@ -2208,7 +2383,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
         def lora_refused(refusal) -> JSONResponse:
             """A refused managed mix (``LoraMixRefused``): its code as ``detail`` and as ``code``."""
-            status = 503 if refusal.code == "loop_runner_unavailable" else 422
+            status = 503 if refusal.code in ("loop_runner_unavailable", "customer_env_tasks_unavailable",
+                                             "registry_unavailable") else 422
             return JSONResponse(status_code=status, content={"detail": refusal.code, "code": refusal.code,
                                                              "message": refusal.message})
 
@@ -2230,24 +2406,47 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             return [e for _, e in sorted(entries.items()) if e.task_id.startswith(task_prefix) and is_managed_lora(e)]
 
         def native_lora_names(environments):
-            """Native versions named by their catalog env, as a training order's (``native_names``)."""
+            """A native version named by the catalog env it stands for (the served registry's, else the env hub's);
+            the mix check then pins each catalog env's native version in its row. The registry is mandatory:
+            ``LoraMixRefused`` (``registry_unavailable``) when it is unreadable."""
+            from reliquary.admin.training import LoraMixRefused
             from reliquary.customer_env import is_customer_env
+            from reliquary.environment.native_versions import RegistryUnavailable, native_name, served_document
 
             native = getattr(customer_env_admin, "native_resolver", None)
             resolve = native(customer_envs_served) if native is not None else None
-            if resolve is None:
-                return environments
-            return [e.model_copy(update={"name": (resolve(e.name) if is_customer_env(e.name) else None) or e.name})
-                    for e in environments]
+
+            try:
+                document = served_document()
+            except RegistryUnavailable as exc:
+                raise LoraMixRefused("registry_unavailable", str(exc)) from exc
+
+            def name(env):
+                if not is_customer_env(env):
+                    return env
+                return native_name(env, document) or (resolve(env) if resolve is not None else None) or env
+
+            return [e.model_copy(update={"name": name(e.name)}) for e in environments]
 
         async def check_lora_mix(model, environments, training, account):
-            from reliquary.admin.training import lora_loop_limit, lora_mix_check
+            from types import SimpleNamespace
+
+            from reliquary.admin.training import LoraMixRefused, lora_loop_limit, lora_mix_check
 
             customer_env = (customer_env_admin.order_resolver(customer_envs_served)
                             if customer_env_admin is not None else None)
+            try:
+                # An agentic env server version's tasks, read here: the check is synchronous.
+                sources = await read_version_sources(SimpleNamespace(environments=environments, account=account),
+                                                     customer_env=customer_env, store=eval_store)
+            except ValueError as exc:
+                raise LoraMixRefused("environment_not_trainable", str(exc)[:500]) from exc
+            except Exception as exc:  # noqa: BLE001 - the bucket unreachable: retryable, never a 500
+                logger.warning("admin: version tasks unreadable for a managed check: %r", exc)
+                raise LoraMixRefused("customer_env_tasks_unavailable", type(exc).__name__) from exc
             return lora_mix_check(model, environments, training, account=account, customer_env=customer_env,
                                   runner=await runner_status(), running=len(await managed_lora_entries()),
-                                  limit=lora_loop_limit(), now=clock())
+                                  limit=lora_loop_limit(), now=clock(), customer_source=sources.__getitem__)
 
         @router.post("/training/lora/check")
         async def check_lora(body: LoraCheck):
@@ -2257,6 +2456,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
             try:
                 environments = native_lora_names(body.environments)
+            except LoraMixRefused as refusal:
+                return lora_refused(refusal)
             except ValueError as exc:
                 return lora_refused(LoraMixRefused("environment_not_trainable", str(exc)[:500]))
             try:
@@ -2304,6 +2505,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             if body.managed:
                 try:
                     body = body.model_copy(update={"environments": native_lora_names(body.environments)})
+                except LoraMixRefused as refusal:
+                    return lora_refused(refusal)
                 except ValueError as exc:
                     return lora_refused(LoraMixRefused("environment_not_trainable", str(exc)[:500]))
             task_id = lora_task_id(body, task_prefix)
@@ -2877,6 +3080,82 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             logger.warning("upload %s could not be ingested", body.object_key, exc_info=True)
             raise HTTPException(status_code=503, detail="upload_unavailable") from exc
 
+    adapter_registries: list = [adapter_registry]
+
+    def adapters_registry():
+        if adapter_registries[0] is None:
+            from reliquary.adapters.registry import AdapterRegistry, R2Blobs
+
+            adapter_registries[0] = AdapterRegistry(R2Blobs(), clock=clock)
+        return adapter_registries[0]
+
+    @router.post("/adapters")
+    async def register_adapter(body: RegisterAdapter) -> dict:
+        """A customer's adapter upload (a tar in the platform bucket), validated and registered ``validating``."""
+        from reliquary.adapters.registry import ingest_upload
+        from reliquary.adapters.validate import AdapterRefused
+        from reliquary.models import registry as model_registry
+
+        if deliveries is None:
+            raise HTTPException(status_code=503, detail="platform_bucket_unavailable")
+        family = model_registry.family_for_repo(body.model)
+        if family is None or not (family.lora and family.lora.allowed_targets):
+            raise HTTPException(status_code=422, detail="family_not_served")
+        data = await deliveries.get_bytes(body.object_key)
+        if data is None:
+            raise HTTPException(status_code=404, detail="object_unknown")
+        if hashlib.sha256(data).hexdigest() != body.sha256:
+            raise HTTPException(status_code=422, detail="sha256_mismatch")
+        if base_shapes is None:
+            from reliquary.adapters.base_shapes import hub_base_shapes as shapes_of
+        else:
+            shapes_of = base_shapes
+        try:
+            shapes = await asyncio.to_thread(shapes_of, body.model, body.revision)
+            entry = await asyncio.to_thread(
+                ingest_upload, adapters_registry(), tar_or_dir_bytes=data, account=body.account, family=family,
+                base_shapes=shapes, base_repo=body.model, base_revision=body.revision, visibility=body.visibility)
+        except AdapterRefused as exc:
+            raise HTTPException(status_code=409, detail=exc.reason) from exc
+        except Exception as exc:
+            logger.warning("adapter %s could not be registered", body.object_key, exc_info=True)
+            raise HTTPException(status_code=503, detail="adapter_unavailable") from exc
+        return entry.to_dict()
+
+    @router.get("/adapters/{sha}")
+    async def read_adapter(sha: str) -> dict:
+        entry = await asyncio.to_thread(adapters_registry().get, sha) if _SHA64.fullmatch(sha) else None
+        if entry is None:
+            raise HTTPException(status_code=404, detail="adapter_unknown")
+        return entry.to_dict()
+
+    # Called by an audit executor, which holds no admin key: its own token authorises it.
+    executor_router = APIRouter(prefix="/admin/v1")
+
+    @executor_router.post("/adapters/{sha}/load-test")
+    async def adapter_load_test(sha: str, body: AdapterLoadTest, request: Request) -> dict:
+        header = request.headers.get("authorization", "")
+        token = header[7:] if header.lower().startswith("bearer ") else ""
+        document = None
+        if token:
+            digest = token_sha256(token)
+            for candidate in await executors.list_executors():
+                if hmac.compare_digest(str(candidate.get("token_sha256", "")), digest):
+                    document = candidate
+        if (document is None or document.get("status") != "active"
+                or executors.scope_of(document) not in ("corpus", "eval")
+                or float(document.get("expires_at") or 0) <= clock()):
+            raise HTTPException(status_code=401, detail="executor_unauthorized")
+        registry = adapters_registry()
+        entry = _SHA64.fullmatch(sha) and await asyncio.to_thread(registry.get, sha)
+        if not entry:
+            raise HTTPException(status_code=404, detail="adapter_unknown")
+        if entry.status != "validating":
+            return entry.to_dict()
+        marked = await asyncio.to_thread(
+            registry.mark, sha, "ready" if body.ok else "refused", None if body.ok else (body.detail or "load test failed"))
+        return marked.to_dict()
+
     if customer_env_admin is not None:
         customer_env_admin.add_routes(router, customer_envs_served, deliveries=deliveries, eval_store=eval_store,
                                       load_tokenizer=upload_tokenizer)
@@ -3070,10 +3349,12 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=409, detail="job_not_drained")
         if job.episode is not None:
             from reliquary.eval.job_grading import JobNotGradable
+            from reliquary.infrastructure.corpus_record_store import without_turn_pay
 
             # Graded already by the order control's grader, from its signed transcripts: its grade documents.
             try:
-                job_rows = await EpisodeJobRows.collect(job, records, allow_incomplete=body.allow_incomplete)
+                job_rows = await EpisodeJobRows.collect(job, without_turn_pay(records),
+                                                        allow_incomplete=body.allow_incomplete)
             except JobNotGradable as exc:
                 raise HTTPException(status_code=409, detail=f"job_not_graded: {exc}"[:500]) from exc
             collected = {"samples_by_prompt": job_rows.samples_by_prompt}
@@ -3381,6 +3662,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(router)
+    app.include_router(executor_router)
     app.state.exports = exports
     app.state.gradings = gradings
     app.state.task_prefix = task_prefix

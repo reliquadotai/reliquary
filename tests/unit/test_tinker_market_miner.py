@@ -734,3 +734,126 @@ def test_a_spool_write_error_is_logged_and_the_job_not_submitted(tmp_path, caplo
         _drive(miner, lambda: "lease" in bodies and not miner._running and not miner._ready)
     assert "submit" not in bodies
     assert any("No space left on device" in r.getMessage() for r in caplog.records)
+
+
+# ---- LoRA market phase 1 --------------------------------------------------------------------------------------
+
+class _FreeGen:
+    max_num_seqs = 256
+
+    def free_tokens(self):
+        return 40_000
+
+
+def _phase1_miner(posted, clock, **kw):
+    from reliquary.tinker_market.miner import TinkerMiner
+
+    def post(url, body):
+        posted.append((url, body))
+        return {"jobs": []} if url.endswith("/lease") else {"accepted": True}
+
+    m = TinkerMiner(hotkey="5M", sign=lambda b: "sig", validator_hotkey="5V", generator=_FreeGen(), cache=None,
+                    eos_ids=[0], post=post, now=lambda: clock[0], wait_s=0, **kw)
+    m.set_markets(["https://f/rl/a"])
+    return m
+
+
+def test_lease_body_carries_free_tokens_when_known():
+    posted, clock = [], [1000.0]
+    m = _phase1_miner(posted, clock, max_context=16384)
+    m.lease_from("https://f/rl/a", 4, 0)
+    body = posted[-1][1]
+    assert body["free_tokens"] == 40_000 and body["max_context"] == 16384
+
+
+def test_full_miner_still_heartbeats_every_15s():
+    from reliquary.tinker_market.miner import HEARTBEAT_S
+
+    posted, clock = [], [1000.0]
+    m = _phase1_miner(posted, clock)
+    m.max_jobs = 0                                   # full: no room to lease
+    m.fill()
+    beats = [b for u, b in posted if u.endswith("/lease")]
+    assert len(beats) == 1 and beats[0]["max_jobs"] == 0 and beats[0]["free_tokens"] == 40_000
+    clock[0] += HEARTBEAT_S - 1
+    m.fill()
+    assert len([1 for u, _ in posted if u.endswith("/lease")]) == 1
+    clock[0] += 2
+    m.fill()
+    assert len([1 for u, _ in posted if u.endswith("/lease")]) == 2
+
+
+def test_ask_posts_usd_offer():
+    posted, clock = [], [1000.0]
+    m = _phase1_miner(posted, clock, ask_usd_per_munits=0.29)
+    m.post_asks()
+    [(url, body)] = [(u, b) for u, b in posted if u.endswith("/ask")]
+    assert body["micro_usd_per_munits"] == 290_000 and "micro_alpha_per_mtoken" not in body
+
+
+def test_not_admitted_backs_off_and_logs_cutoff(caplog):
+    from reliquary.tinker_market.miner import NOT_ADMITTED_BACKOFF_S, TinkerMiner
+
+    clock, calls = [1000.0], []
+
+    def post(url, body):
+        calls.append(url)
+        return {"jobs": [], "reason": "not_admitted", "cutoff_usd_per_munits": 0.1}
+
+    m = TinkerMiner(hotkey="5M", sign=lambda b: "sig", validator_hotkey="5V", generator=_FreeGen(), cache=None,
+                    eos_ids=[0], post=post, now=lambda: clock[0], wait_s=0)
+    m.set_markets(["https://f/rl/a"])
+    with caplog.at_level("INFO", logger="reliquary.tinker_market.miner"):
+        m.lease(4, 0)
+        m.lease(4, 0)
+    assert len(calls) == 1 and "0.1" in caplog.text
+    clock[0] += NOT_ADMITTED_BACKOFF_S + 1
+    m.lease(4, 0)
+    assert len(calls) == 2
+
+
+def test_qwen4_engine_rank_is_declared_rank(tmp_path):
+    import json
+
+    from reliquary.tinker_market.miner import vllm_max_lora_rank
+
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {"layer_types": ["linear_attention"]}}))
+    assert vllm_max_lora_rank(tmp_path, 32, published_vllm_form=True) == 32
+    assert vllm_max_lora_rank(tmp_path, 32) == 128
+
+
+def test_heartbeat_is_per_market():
+    from reliquary.tinker_market.miner import HEARTBEAT_S
+
+    posted, clock = [], [1000.0]
+    m = _phase1_miner(posted, clock)
+    m.set_markets(["https://f/rl/a", "https://f/rl/b"])
+    m.lease_from("https://f/rl/a", 1, 0)                # market a contacted just now
+    clock[0] += HEARTBEAT_S + 1
+    m.lease_from("https://f/rl/a", 1, 0)
+    m.max_jobs = 0
+    posted.clear()
+    m.fill()
+    beats = sorted(u for u, b in posted if u.endswith("/lease"))
+    assert beats == ["https://f/rl/b/tinker/lease"]
+
+
+def test_miner_passes_job_draw_to_forced_seed():
+    draw = {"kind": "inverse_cdf", "t": 0.8, "top_k": 20, "top_p": 0.9, "min_p": 0.0}
+    extra = draw_extra_args(NONCE, 2, 1.0, draw, 5)[FORCED_SEED_KEY]
+    assert extra["draw"] == "inverse_cdf" and extra["base_offset"] == 5
+    assert extra["warp"] == {"t": 0.8, "top_k": 20, "top_p": 0.9, "min_p": 0.0}
+    assert draw_extra_args(NONCE, 2, 0.7)[FORCED_SEED_KEY]["draw"] == "gumbel_max"
+
+
+def test_miner_draws_from_the_job_rollout_start(tmp_path):
+    sent = []
+    job = _job("re") | {"num_samples": 2, "rollout_start": 3}
+    generator = FakeGenerator()
+    miner = TinkerMiner(market_url="http://m/rl", hotkey="5Miner", sign=lambda b: "00", validator_hotkey="5V",
+                        generator=generator, cache=AdapterCache(tmp_path, fetch=lambda u: b""), eos_ids=[2],
+                        post=_queue_market([job], sent), wait_s=0, lora_request_class=FakeLora, step_s=0.01)
+    assert miner.fill() == 1
+    _drive(miner, lambda: "re" in sent)
+    [(_, _, extra, *_)] = generator.added
+    assert extra == [draw_extra_args(NONCE, 3, 1.0), draw_extra_args(NONCE, 4, 1.0)]

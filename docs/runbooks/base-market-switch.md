@@ -1,0 +1,41 @@
+# Switching a base to its per-base market
+
+One market process serves every Tinker order of a base (`reliquary/base_market`). Until a base is listed, its
+orders keep one market process each, as before. Eval and batch orders on a base market, with uploaded adapters:
+[base-market-eval-batch.md](base-market-eval-batch.md); agentic orders played by its orchestrator:
+[base-market-agentic.md](base-market-agentic.md).
+
+## Settings (on the RL supervisor host)
+
+| Variable | Meaning |
+|---|---|
+| `RELIQUARY_BASE_MARKETS` | comma list of base model ids served by a per-base market, e.g. `Qwen/Qwen4-35B-A3B` |
+| `RELIQUARY_BASE_MARKET_PAY` | `shadow` (default) or `on` |
+| `RELIQUARY_BASE_MARKET_CEILING_USD` | ceiling in USD per million work units; unset: the lowest `max_price_usd_per_mtoken` of the base's orders |
+| `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` | epoch seconds; before it a miner without a USD offer is served at the ceiling, after it refused with `no_offer` |
+
+`usd_per_alpha` and the miners' alpha per period come from the orders' registry params.
+
+## Steps
+
+1. **Shadow.** Set `RELIQUARY_BASE_MARKETS` and leave `RELIQUARY_BASE_MARKET_PAY` unset. Restart the RL supervisor.
+   The base's tasks now map to one port in the front's map file (`/rl/tasks` lists them with `auction.base`).
+   - Pay is as before: verdict documents without `lease_price`, counted in tokens, split under each order's cap.
+   - Check: `GET /rl/<task>/market` answers; gateway pods keep sampling; `GET /rl/<task>/trainer/tinker/config` per order.
+2. **Miner release.** Announce the `mine-tinker` release with `--usd-per-munits` and the compat date. Set
+   `RELIQUARY_BASE_MARKET_COMPAT_UNTIL` to that date.
+3. **On.** After miners post USD offers, set `RELIQUARY_BASE_MARKET_PAY=on` and restart the supervisor.
+   - Each lease is paid its miner's own offer per work unit, on the collector rail, bounded by the ceiling.
+   - Check the first settled archive of each order: `pricing` and `payout_rail: collector`, rewards = units x each lease's price.
+4. **After the compat date** miners without an offer get `no_offer`.
+
+## Rollback
+
+- Pay: set `RELIQUARY_BASE_MARKET_PAY=shadow` and restart.
+- Process: remove the base from `RELIQUARY_BASE_MARKETS` and restart. Each order gets its own market again (state in
+  `<state_dir>/<task>/`). Jobs leased on the base market at that moment expire and are re-submitted by the gateway.
+
+## Gate (phase 1)
+
+One managed LoRA RL order through the base market, in `shadow` then `on`, next to the same order on a per-order
+market: sample throughput and admitted rate are no lower over 1 h. Results go to the lab, not this repo.

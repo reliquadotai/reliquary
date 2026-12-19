@@ -16,7 +16,7 @@ The task is an ``rl-discovered-price`` async task, not a ``service-rl`` one: the
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -38,6 +38,9 @@ BILLING_BASIS = "matched_token_ceiling_and_trainer_time_v1"
 # auction on the collector rail (``task_registry._validate_payout_rail``). Without it no training order is
 # declared on the rail: an older reader refuses the whole registry, and its weight setter abstains.
 RL_COLLECTOR_RAIL_ENV = "RELIQUARY_ADMIN_FLEET_KNOWS_RL_COLLECTOR_RAIL"
+# JSON {catalog env: RL episode block}: what a managed order on a native agentic env plays (an operator-reviewed
+# ``bridged_episode describe`` block; the order sets its turns and per-turn cap). Unset: none is offered.
+EPISODE_TEMPLATES_ENV = "RELIQUARY_LORA_EPISODE_TEMPLATES"
 # The trainer backend this deployment's training orders run on (pods: Miles). Miles trains no image rollout yet
 # (``trainer.miles_datums``), so an image env is refused on it at the order.
 RL_ORDER_TRAINER_BACKEND_ENV = "RELIQUARY_RL_ORDER_TRAINER_BACKEND"
@@ -327,6 +330,32 @@ def _gateway_identity() -> str:
     return require().gateway_env_package()
 
 
+def agentic_episode_block(name: str, record: Any, *, model: str, max_turns: int, max_tokens_per_turn: int,
+                          customer_source=None, customer_identity=None,
+                          image_refusal: Callable[[], str | None] | None = None) -> dict:
+    """An agentic version's episode block (``rl_episodes.episode_block``) for an order on ``model``: native when
+    the gateway builds an env spec for every task (``customer_source(name)``, read before); a version showing
+    images refused by ``image_refusal()``. ValueError, a refusal, otherwise."""
+    from reliquary.customer_env.frozen import NATIVE_FORMATS, native_enabled, native_unbuildable
+    from reliquary.customer_env.rl_episodes import episode_block
+
+    native = False
+    if _format(record) in NATIVE_FORMATS and native_enabled():
+        if customer_source is None:
+            raise ValueError(f"customer_env_tasks_unavailable: {name}: its frozen tasks were not read for this order")
+        try:
+            source = customer_source(name)
+            # Native only when the gateway builds an env spec for every task (the env hub's rule).
+            native = native_unbuildable(source) is None
+            images = native and source.shows_images()
+        except Exception as exc:  # noqa: BLE001 - unreadable tasks are a refusal
+            raise ValueError(f"customer_env_tasks_unreadable: {name}: {exc}") from exc
+        if images and image_refusal is not None and (refusal := image_refusal()) is not None:
+            raise ValueError(refusal)
+    return episode_block(record, identity=(customer_identity or _gateway_identity)(), model=model,
+                         max_turns=max_turns, max_tokens_per_turn=max_tokens_per_turn, native=native)
+
+
 def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapping[str, Any],
                    created_at: float, customer_env=None, model_architecture: str | None = None,
                    customer_identity=None, pricing: str | None = None, customer_source=None,
@@ -354,8 +383,7 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
     if pricing == PRICING_CONTRACT and body.payout_rail is None:
         raise ValueError("a training order priced by contract goes on the collector rail: its debts are taken from "
                          "its J+2 pay")
-    from reliquary.customer_env.frozen import NATIVE_FORMATS, native_enabled, native_unbuildable
-    from reliquary.customer_env.rl_episodes import episode_block, is_agentic, version_alias
+    from reliquary.customer_env.rl_episodes import is_agentic, version_alias
     from reliquary.protocol.profiles import PROFILES
 
     shares = {e.name: e.share_bps / 10000 for e in body.environments}
@@ -372,25 +400,12 @@ def training_entry(body: CreateTraining, *, task_prefix: str, price_params: Mapp
         if is_agentic(record):
             if env.max_turns is None:
                 raise ValueError(f"customer env {env.name!r} is agentic: the order gives its max_turns")
-            native = False
-            if _format(record) in NATIVE_FORMATS and native_enabled():
-                if customer_source is None:
-                    raise ValueError(f"customer_env_tasks_unavailable: {env.name}: its frozen tasks were not read "
-                                     f"for this order")
-                try:
-                    source = customer_source(env.name)
-                    # Native only when the gateway builds an env spec for every task (the env hub's rule).
-                    native = native_unbuildable(source) is None
-                    images = native and source.shows_images()
-                except Exception as exc:  # noqa: BLE001 - unreadable tasks are a refusal
-                    raise ValueError(f"customer_env_tasks_unreadable: {env.name}: {exc}") from exc
-                if images and (refusal := image_env_refusal(model, backend=backend)) is not None:
-                    raise ValueError(refusal)
             alias = version_alias(env.name)
             agentic[env.name] = alias
-            episode_envs[alias] = episode_block(record, identity=(customer_identity or _gateway_identity)(),
-                                                model=model, max_turns=env.max_turns,
-                                                max_tokens_per_turn=env.max_new_tokens, native=native)
+            episode_envs[alias] = agentic_episode_block(
+                env.name, record, model=model, max_turns=env.max_turns, max_tokens_per_turn=env.max_new_tokens,
+                customer_source=customer_source, customer_identity=customer_identity,
+                image_refusal=lambda: image_env_refusal(model, backend=backend))
     single = [e for e in customer if e.name not in agentic]
     split = {name: shares.get(name, 0.0) for name in (*profile.environments, *(e.name for e in single))}
     split.update({alias: shares[name] for name, alias in agentic.items()})
@@ -538,18 +553,54 @@ def _native_settings(name: str) -> tuple[int, bool] | None:
     return int(env.max_new_tokens), env.thinking is not False
 
 
+def native_episode_template(name: str) -> dict | None:
+    """Catalog env ``name``'s RL episode block from the operator's file (``EPISODE_TEMPLATES_ENV``), or None."""
+    import json
+
+    path = os.environ.get(EPISODE_TEMPLATES_ENV)
+    if not path:
+        return None
+    with open(path, encoding="utf-8") as f:
+        templates = json.load(f)
+    template = templates.get(name) if isinstance(templates, dict) else None
+    return template if isinstance(template, dict) else None
+
+
+def native_agentic_block(name: str, template: Mapping[str, Any], *, max_turns: int, max_tokens_per_turn: int) -> dict:
+    """A native agentic env's block for an order: the template with the order's turns and per-turn cap, checked
+    with the RL path's rules (catalog RL rows only). ValueError otherwise."""
+    import copy
+
+    from reliquary.agentic.blocks import episode_env_alias, validate_episode_block
+
+    block = copy.deepcopy(dict(template))
+    episode = block.get("episode")
+    if not isinstance(episode, dict):
+        raise ValueError(f"{name}: its episode template has no episode")
+    episode.update(max_turns=int(max_turns), max_tokens_per_turn=int(max_tokens_per_turn))
+    return validate_episode_block(episode_env_alias(name), block)
+
+
 def lora_mix_check(model: str, environments, training: LoraTraining | None, *, account: str | None,
                    customer_env, runner: Mapping[str, Any] | None, running: int, limit: int,
-                   now: float | None = None) -> dict:
+                   now: float | None = None, customer_source=None, customer_identity=None,
+                   registry: Mapping[str, Any] | None = None,
+                   episode_template: Callable[[str], Mapping[str, Any] | None] | None = None) -> dict:
     """The mix a managed order on ``model`` trains: each env's share, completion length (a native env's profile
     length, a customer env's own; both at most ``training.max_completion_tokens``) and thinking (absent: on), the
     one renderer they agree on, and the loop queue. ``runner``: the loop runner's status
-    (``lora_rl.status.read_runner_status``). LoraMixRefused when the mix cannot run."""
+    (``lora_rl.status.read_runner_status``). An agentic customer version (its ``max_turns`` given; its length is
+    then the per-turn cap) also carries ``max_turns`` and its ``episode`` block (``agentic_episode_block``;
+    ``customer_source(name)``: its frozen tasks, read before). The env registry is mandatory: ``registry`` (default
+    the served catalog, ``native_versions.served_document``) unreadable is ``registry_unavailable``, a catalog env it
+    does not serve ``environment_not_in_registry``; a served one trains as its native version (the row's
+    ``version``). A native agentic one (SWE, TMax) plays ``episode_template(name)`` (default
+    ``native_episode_template``) with the order's turns. LoraMixRefused when the mix cannot run."""
     import time
 
     from reliquary.customer_env import is_customer_env
     from reliquary.customer_env.rl_episodes import is_agentic
-    from reliquary.env_catalog import entry as catalog_entry
+    from reliquary.environment import native_versions
     from reliquary.environment.registry import find_environment_spec
     from reliquary.models.registry import family_for_repo
 
@@ -564,12 +615,22 @@ def lora_mix_check(model: str, environments, training: LoraTraining | None, *, a
         raise LoraMixRefused("loop_runner_unavailable", "the loop runner has not reported recently")
     if runner.get("available") is False:
         raise LoraMixRefused("loop_runner_unavailable", f"the loop runner cannot run loops: {runner.get('reason')}")
+    if registry is None:
+        try:
+            registry = native_versions.served_document()
+        except native_versions.RegistryUnavailable as exc:
+            raise LoraMixRefused("registry_unavailable", str(exc)) from exc
     cap = None if training is None else training.max_completion_tokens
+    episode_template = native_episode_template if episode_template is None else episode_template
     trainable = set(trainable_environments())
     resolved = []
     for env in environments:
-        if env.max_turns is not None:
-            raise LoraMixRefused("environment_not_single_turn", f"{env.name!r}: a managed order takes no max_turns")
+        episode = served = None
+        if not is_customer_env(env.name):
+            served = native_versions.registry_entry(env.name, registry)
+            if served is None:
+                raise LoraMixRefused("environment_not_in_registry",
+                                     f"the env registry serves no version of {env.name!r}")
         if is_customer_env(env.name):
             if account is None or customer_env is None or env.max_new_tokens is None:
                 raise LoraMixRefused("environment_not_trainable",
@@ -578,18 +639,67 @@ def lora_mix_check(model: str, environments, training: LoraTraining | None, *, a
                 record = customer_env(env.name, account)
             except ValueError as exc:
                 raise LoraMixRefused("environment_not_trainable", f"customer env {env.name!r}: {exc}") from exc
-            if is_agentic(record):
-                raise LoraMixRefused("environment_not_single_turn", f"customer env {env.name!r} is agentic")
             length, thinking = int(env.max_new_tokens), env.thinking is not False
+            if is_agentic(record):
+                if env.max_turns is None:
+                    raise LoraMixRefused("environment_not_trainable",
+                                         f"customer env {env.name!r} is agentic: the order gives its max_turns")
+                if not family.renderer:
+                    raise LoraMixRefused("model_no_turn_renderer",
+                                         f"{model!r} has no turn renderer: agentic envs cannot play on it")
+                if runner.get("sandbox") is not True:
+                    raise LoraMixRefused("environment_sandbox_unavailable",
+                                         f"customer env {env.name!r} plays in sandboxes the loop host cannot open")
+                try:
+                    episode = agentic_episode_block(
+                        env.name, record, model=model, max_turns=env.max_turns,
+                        max_tokens_per_turn=length if cap is None else min(length, cap),
+                        customer_source=customer_source, customer_identity=customer_identity,
+                        image_refusal=lambda: "image_env_unsupported: the managed loop does not train on images")
+                except ValueError as exc:
+                    raise LoraMixRefused("environment_not_trainable", str(exc)[:500]) from exc
+            elif env.max_turns is not None:
+                raise LoraMixRefused("environment_not_single_turn",
+                                     f"customer env {env.name!r} is single-turn: it takes no max_turns")
+        elif served.get("kind") == "episode":
+            if env.max_turns is None:
+                raise LoraMixRefused("environment_not_single_turn",
+                                     f"environment {env.name!r} is agentic: the order gives its max_turns")
+            try:
+                template = episode_template(env.name)
+            except (OSError, ValueError) as exc:     # the operator's file unreadable: refused, never a 500
+                raise LoraMixRefused("environment_not_trainable", f"{env.name!r}: no readable RL episode template "
+                                     f"({type(exc).__name__})") from exc
+            if template is None:
+                raise LoraMixRefused("environment_not_trainable", f"environment {env.name!r} has no RL episode "
+                                     "template on this admin")
+            if not family.renderer:
+                raise LoraMixRefused("model_no_turn_renderer",
+                                     f"{model!r} has no turn renderer: agentic envs cannot play on it")
+            if runner.get("sandbox") is not True:
+                raise LoraMixRefused("environment_sandbox_unavailable",
+                                     f"environment {env.name!r} plays in sandboxes the loop host cannot open")
+            thinking = env.thinking is not False
+            try:
+                length = int(env.max_new_tokens or template["episode"]["max_tokens_per_turn"])
+                episode = native_agentic_block(env.name, template, max_turns=env.max_turns,
+                                               max_tokens_per_turn=length if cap is None else min(length, cap))
+            except (ValueError, KeyError, TypeError) as exc:
+                raise LoraMixRefused("environment_not_trainable", f"{env.name!r}: {exc}"[:500]) from exc
+        elif env.max_turns is not None:
+            if served.get("kind") == "suite":
+                raise LoraMixRefused("environment_not_trainable",
+                                     f"environment {env.name!r} is a suite: suites do not play on the managed loop")
+            raise LoraMixRefused("environment_not_single_turn", f"{env.name!r}: a managed order takes no max_turns")
         else:
             if env.max_new_tokens is not None or env.thinking is not None:
                 raise LoraMixRefused("environment_not_trainable",
                                      f"environment {env.name!r} keeps its profile's settings")
-            catalog = catalog_entry(env.name)
-            if catalog is not None and catalog.kind != "single_turn":
-                raise LoraMixRefused("environment_not_single_turn", f"environment {env.name!r} is {catalog.kind}")
+            if served.get("kind") != "single_turn":
+                raise LoraMixRefused("environment_not_single_turn",
+                                     f"environment {env.name!r} is {served.get('kind')}")
             settings = _native_settings(env.name)
-            if catalog is None or env.name not in trainable or settings is None:
+            if env.name not in trainable or settings is None:
                 raise LoraMixRefused("environment_not_trainable", f"environment {env.name!r} cannot train")
             spec = find_environment_spec(env.name)
             if (spec is not None and spec.admission_resource_class == "sandbox"
@@ -597,8 +707,13 @@ def lora_mix_check(model: str, environments, training: LoraTraining | None, *, a
                 raise LoraMixRefused("environment_grader_unavailable",
                                      f"environment {env.name!r} needs the grader socket on the loop host")
             length, thinking = settings
-        resolved.append({"name": env.name, "share_bps": env.share_bps,
-                         "max_new_tokens": length if cap is None else min(length, cap), "thinking": thinking})
+        row = {"name": env.name, "share_bps": env.share_bps,
+               "max_new_tokens": length if cap is None else min(length, cap), "thinking": thinking}
+        if episode is not None:
+            row.update(max_turns=int(env.max_turns), episode=episode)
+        if served is not None:
+            row["version"] = str(served["version"])
+        resolved.append(row)
     modes = {e["thinking"] for e in resolved}
     if len(modes) > 1:
         raise LoraMixRefused("environment_mix_conflict", "the environments disagree on thinking")
