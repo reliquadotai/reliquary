@@ -470,3 +470,31 @@ def test_a_reveal_is_forgiven_only_when_asked_after_its_order_stopped(tmp_path):
     missed(3, now + 160)
     assert count() == before, "a detached order keeps its stop"
 
+
+
+def test_a_slow_upkeep_is_not_downtime(tmp_path, monkeypatch):
+    """Liveness beats on its own: an upkeep awaiting the bucket for a minute (the base task's verdicts) is not
+    the market down, so leases are not extended for it."""
+    import reliquary.base_market.runtime as runtime
+
+    monkeypatch.setattr(runtime, "ALIVE_EVERY_S", 0.02)
+    m = _market(tmp_path, {"o1": _task("o1")})
+    beats = []
+    m.note_alive = lambda: beats.append(time.monotonic()) or 0.0
+
+    async def slow_upkeep():
+        await asyncio.sleep(10)
+
+    m.upkeep_once = slow_upkeep
+
+    async def run():
+        task = asyncio.create_task(m.run_forever())
+        await asyncio.sleep(0.3)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(run())
+    assert len(beats) >= 5, "liveness noted while the upkeep is still awaiting"

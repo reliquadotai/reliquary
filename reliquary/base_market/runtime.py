@@ -46,6 +46,8 @@ CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
+# Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
+ALIVE_EVERY_S = 5.0
 # An order source's changes go to its journal as they happen; its full state is written (and the journal emptied)
 # at most this often, or once the journal passes JOURNAL_COMPACT_BYTES.
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
@@ -1064,7 +1066,22 @@ class BaseMarket:
         self.save()
         logger.info("base market: base shard %s settled for good; let go", task_id)
 
+    async def alive_forever(self) -> None:
+        while True:
+            try:
+                self.note_alive()
+            except Exception:  # noqa: BLE001 - the next beat retries
+                logger.exception("base market liveness failed")
+            await asyncio.sleep(ALIVE_EVERY_S)
+
     async def run_forever(self) -> None:
+        alive = asyncio.create_task(self.alive_forever())
+        try:
+            await self._run_loops()
+        finally:
+            alive.cancel()
+
+    async def _run_loops(self) -> None:
         last = {"refresh": 0.0, "tick": 0.0, "settle": 0.0}
         while True:
             now = time.monotonic()
