@@ -1461,6 +1461,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             raise HTTPException(status_code=422, detail=str(exc)[:500]) from exc
         refusal = episode_renderer_refusal(pin.architecture, episode["renderer"],
                                            suite=episode.get("harness") == "suite")
+        if refusal is None and episode.get("harness") != "suite":
+            from reliquary.agentic.renderers import episode_pin_refusal
+
+            refusal = episode_pin_refusal(episode["renderer"], episode.get("harness_spec"))
         if refusal is not None:
             raise HTTPException(status_code=422, detail=refusal)
         return episode
@@ -2446,7 +2450,7 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             try:
                 # An agentic env server version's tasks, read here: the check is synchronous.
                 sources = await read_version_sources(SimpleNamespace(environments=environments, account=account),
-                                                     customer_env=customer_env, store=eval_store)
+                                                     customer_env=customer_env, store=eval_store, model=model)
             except ValueError as exc:
                 raise LoraMixRefused("environment_not_trainable", str(exc)[:500]) from exc
             except Exception as exc:  # noqa: BLE001 - the bucket unreachable: retryable, never a 500
@@ -3171,9 +3175,11 @@ def create_admin_app(*, secret: bytes, pool_max: float,
     @router.get("/models")
     async def models() -> dict:
         """The model registry: families, bases, task support, RL fit."""
+        from reliquary.agentic.renderers import with_episode_entries
         from reliquary.models import registry
 
-        return registry.to_document()
+        # Each family's ``episode``: the renderer and harness pin an agentic order on it plays (family_episode)
+        return with_episode_entries(registry.to_document())
 
     @router.get("/architectures")
     async def architectures() -> dict:

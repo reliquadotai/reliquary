@@ -234,10 +234,10 @@ def test_qwen4_is_registered_on_its_stack():
     assert (q.moe_audit.replay, q.moe_audit.draw_floor, q.moe_audit.inv_epsilon, q.moe_audit.group_size,
             q.moe_audit.group_threshold) == (True, 0.95, 0.1, 16, 0.0030)
     assert (q.moe_audit.group_bands, q.moe_audit.group_thresholds) == ((32768,), (0.0030, 0.0040))
-    # Batch, eval and single-turn LoRA RL; agentic waits for its turn renderer.
-    assert dict(q.tasks) == {"batch": "open", "eval": "open", "agentic": "closed", "rl_lora": "open",
+    # Batch, eval and single-turn LoRA RL; agentic episodes under native@1 in its own chat format.
+    assert dict(q.tasks) == {"batch": "open", "eval": "open", "agentic": "open", "rl_lora": "open",
                              "rl_full": "closed"}
-    assert q.renderer is None
+    assert q.renderer == "reliquary-harness:qwen4@"
     assert r.family_for_repo("Qwen/Qwen4-35B-A3B") is q
     assert r.family_for_shape("Qwen4MoeForConditionalGeneration", 2048, 40) is q
 

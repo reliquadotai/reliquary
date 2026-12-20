@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from reliquary.customer_env import parse_env_id
-from reliquary.customer_env.frozen import NATIVE, TOOLS, episode_harness, episode_tools, native_family
+from reliquary.customer_env.frozen import NATIVE, TOOLS, episode_harness, episode_tools, legacy_refusal, native_family
 
 EPISODE_CAPABILITY = "signed-sandbox-episode/v1"
 DEFAULT_MAX_TURNS = 32
@@ -38,8 +38,9 @@ def episode_block(record: Any, *, identity: str, model: str, max_turns: int | No
     """The order's block for an agentic version: its split, the gateway entry's identity, the tools and harness its
     format offers ``model`` (the order's base model: an env server's version plays ``native@1`` at its family's
     digest with the env's functions; a model without a family keeps ``openenv-step@1``; Harbor and verifiers keep
-    the bash compatibility harness), the order's turn and token bounds, the session budgets; its catalogue naming
-    the version. ``native`` False: the legacy choice whatever the model (a task builds no env spec)."""
+    the bash compatibility harness; on a native-only family every format plays ``native@1``), the order's turn and
+    token bounds, the session budgets; its catalogue naming the version. ``native`` False: the legacy choice
+    whatever the model (a task builds no env spec), refused on a native-only family (``legacy_refusal``)."""
     view = record if isinstance(record, Mapping) else record.view()
     env_id = view["env_id"]
     env = parse_env_id(env_id)
@@ -54,6 +55,8 @@ def episode_block(record: Any, *, identity: str, model: str, max_turns: int | No
                "max_episode_tokens": int(max_episode_tokens or DEFAULT_MAX_EPISODE_TOKENS),
                "budgets": {**DEFAULT_BUDGETS, **dict(budgets or {})}}
     family = native_family(fmt, model) if native else None
+    if family is None and (refusal := legacy_refusal(model)) is not None:
+        raise ValueError(f"{refusal} ({env_id})")
     if family is not None:
         from reliquary_harness.native import NATIVE_V1
 
