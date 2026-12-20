@@ -51,9 +51,9 @@ ALIVE_EVERY_S = 5.0
 # An order source's changes go to its journal as they happen; its full state is written (and the journal emptied)
 # at most this often, or once the journal passes JOURNAL_COMPACT_BYTES.
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
-# The base task's jobs on the board: BACKGROUND_HOTKEY_JOBS per live miner (each hotkey holds at most that many in
-# flight), within [BACKGROUND_WINDOW_MIN, BACKGROUND_WINDOW_MAX].
-BACKGROUND_HOTKEY_JOBS, BACKGROUND_WINDOW_MIN, BACKGROUND_WINDOW_MAX = 16, 64, 8192
+# The base task's jobs on the board: those leased plus BACKGROUND_QUEUED_PER_MINER queued per live miner (at least
+# BACKGROUND_WINDOW_MIN), BACKGROUND_WINDOW_MAX in all. A hotkey's share is bounded by its trust, not a job count.
+BACKGROUND_QUEUED_PER_MINER, BACKGROUND_WINDOW_MIN, BACKGROUND_WINDOW_MAX = 16, 64, 8192
 _AUTO = object()
 
 
@@ -262,19 +262,14 @@ class BasePricing:
 
     def admit_job(self, hotkey: str, job):
         """A client job: ``admit``. A background (base task) job, paid by the fixed share and not at an offer: any
-        hotkey on the market (a live offer, or served at the ceiling while ``compat_until``), admitted or not, while
-        its units in flight are under its trust allowance; leased at price 0."""
+        hotkey on the market (``on``: a live offer, or served at the ceiling while ``compat_until``), admitted or
+        not, while its units in flight are under its trust allowance (``shadow`` too); leased at price 0."""
         if job.job_class != "background":
-            return self.admit(hotkey)
-        m = self.market
-        if sum(1 for j in m.board._jobs.values()
-               if j.leased_by == hotkey and j.job_class == "background") >= BACKGROUND_HOTKEY_JOBS:
-            return "background_full"                        # no hotkey corners the base task
-        if self.mode == "shadow":
             return self.admit(hotkey)
         from reliquary.tinker_market.pricing import Grant
 
-        if m.admission.offer_of(hotkey) is None and not m.clock() < m.compat_until:
+        m = self.market
+        if self.mode == "on" and m.admission.offer_of(hotkey) is None and not m.clock() < m.compat_until:
             return "no_offer"
         held = m.board.inflight().get(hotkey, 0.0)
         if held >= m.admission.trust.allowance(hotkey, held):
@@ -928,9 +923,10 @@ class BaseMarket:
             self.save_source(task_id)
 
     def _background_window(self) -> int:
-        """The base task's jobs on the board: room for every live miner to hold its share."""
+        """The base task's jobs on the board: those leased, plus a queue every live miner can draw from."""
         live = len(self._live_miners(self.clock()))
-        return max(BACKGROUND_WINDOW_MIN, min(BACKGROUND_WINDOW_MAX, live * BACKGROUND_HOTKEY_JOBS))
+        leased = sum(1 for j in self.board._jobs.values() if j.job_class == "background" and j.leased_by is not None)
+        return min(BACKGROUND_WINDOW_MAX, leased + max(BACKGROUND_WINDOW_MIN, live * BACKGROUND_QUEUED_PER_MINER))
 
     async def _finish(self, task_id: str, runtime: OrderRuntime) -> None:
         """A drained order's ``finish`` (the base task: retired, so the plan's next shard starts), once; a failure

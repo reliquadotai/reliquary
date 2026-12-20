@@ -360,25 +360,38 @@ def test_deliveries_append_to_the_journal_and_a_crash_loses_nothing(tmp_path, mo
 
 # ---- pre-deploy review: window, journal failures, idle journals, final shards ------------------------------------
 
-def test_the_base_task_window_grows_with_live_miners_and_each_hotkey_holds_a_capped_share(tmp_path):
-    from reliquary.base_market.runtime import BACKGROUND_HOTKEY_JOBS, BACKGROUND_WINDOW_MIN
+def test_a_trusted_miner_takes_all_the_base_jobs_its_space_fits_and_the_queue_refills_for_the_others(tmp_path):
+    from reliquary.base_market.runtime import BACKGROUND_QUEUED_PER_MINER, BACKGROUND_WINDOW_MIN
 
     miners = [f"5M{i:02d}" for i in range(10)]
-    m = _market(tmp_path, Records(), base_prompts=400)
+    m = _market(tmp_path, Records(), base_prompts=2000)
     asyncio.run(m.upkeep_once())
     assert len(m.board._jobs) == BACKGROUND_WINDOW_MIN, "the floor before any miner is seen"
     for hk in miners:
         m.board.note_contact(hk, heartbeat=True)
+    m.admission.trust.restore({hk: 1e15 for hk in miners})
     asyncio.run(m.upkeep_once())
-    assert len(m.board._jobs) >= len(miners) * BACKGROUND_HOTKEY_JOBS
-    for hk in miners:
-        leased = m.board.lease(hk, max_jobs=1000, free_tokens=10**9)
-        assert len(leased) == BACKGROUND_HOTKEY_JOBS, hk
-    m.board.note_contact("5Late", heartbeat=True)          # one more miner: room for its share
+    queued = len(miners) * BACKGROUND_QUEUED_PER_MINER
+    assert len(m.board._jobs) == queued
+    big = m.board.lease(miners[0], max_jobs=1000, free_tokens=10**9)
+    assert len(big) == queued, "no per-hotkey job count: its space and its trust bound it"
     asyncio.run(m.upkeep_once())
-    assert m.board.lease(miners[0], max_jobs=10, free_tokens=10**9) == []
-    assert m.board.refusal == "background_full", "polling harder gets no more"
-    assert len(m.board.lease("5Late", max_jobs=1000, free_tokens=10**9)) == BACKGROUND_HOTKEY_JOBS
+    free = [j for j in m.board._jobs.values() if j.leased_by is None]
+    assert len(free) == queued, "what is leased does not take the others' room"
+    assert len(m.board.lease(miners[1], max_jobs=1000, free_tokens=10**9)) == queued
+    m.close()
+
+
+def test_a_new_hotkey_takes_base_jobs_only_within_its_trust_in_shadow_too(tmp_path):
+    m = _market(tmp_path, Records(), base_prompts=400)
+    m.board.note_contact("5New", heartbeat=True)
+    asyncio.run(m.upkeep_once())
+    unit = next(iter(m.board._jobs.values())).units
+    m.admission.trust.start_units = 3 * unit
+    leased = m.board.lease("5New", max_jobs=1000, free_tokens=10**9)
+    assert len(leased) == 3
+    assert m.board.lease("5New", max_jobs=1000, free_tokens=10**9) == []
+    assert m.board.refusal == "not_admitted"
     m.close()
 
 
