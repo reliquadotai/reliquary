@@ -85,8 +85,9 @@ class MixSchedule:
 
     def batch(self, index: int, groups: int, book=None) -> list[tuple[str, int]]:
         """``groups`` (env, problem index) pairs of batch ``index``. With a ``book`` (``cooldown.PromptBook``), each
-        env walks on from its cursor, pass after pass, past its blacklisted (solved) prompts; an env with all of its
-        prompts solved leaves the slot to the others; a mix with all solved draws the plain walk."""
+        env walks on from its cursor, pass after pass, past its blacklisted (solved) prompts, those waiting for their
+        result after the others; an env with nothing ready leaves the slot to the others; a mix with all solved draws
+        the plain walk."""
         out = []
         for g in range(groups):
             rng = random.Random(f"{self.seed}:batch:{index}:{g}")
@@ -96,17 +97,21 @@ class MixSchedule:
                 out.append(plain)
                 continue
             order = [name] + sorted((n for n in self.names if n != name), key=lambda n: rng.random())
-            out.append(next(((n, i) for n in order if (i := self._next_ready(n, book)) is not None), plain))
+            picked = next(((n, i) for waiting in (False, True) for n in order
+                           if (i := self._next_ready(n, book, waiting=waiting)) is not None), plain)
+            book.drawn(*picked)
+            out.append(picked)
         if book is not None:
             book.save()
         return out
 
-    def _next_ready(self, name: str, book) -> int | None:
-        """The next prompt of ``name``'s walk not blacklisted (its cursor moves past it), None when all are."""
+    def _next_ready(self, name: str, book, *, waiting: bool = True) -> int | None:
+        """The next prompt of ``name``'s walk not blacklisted (its cursor moves past it), None when all are; with
+        ``waiting`` False, not waiting for its result either."""
         start = book.cursor.get(name, 0)
         for step in range(self.sizes[name]):
             problem = self.env_order(name, start + step)
-            if book.ready(name, problem):
+            if book.ready(name, problem, waiting=waiting):
                 book.cursor[name] = start + step + 1
                 return problem
         return None

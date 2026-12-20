@@ -54,3 +54,28 @@ def test_a_mix_with_all_prompts_solved_still_draws():
 def test_without_a_book_the_schedule_is_unchanged():
     schedule = MixSchedule({"math": 1000, "code": 1000}, {"math": 0.8, "code": 0.2})
     assert schedule.batch(5, 32) == schedule.batch(5, 32, book=None)
+
+
+def test_a_prompt_waiting_for_its_result_is_drawn_after_the_others():
+    book = PromptBook()
+    schedule = MixSchedule({"a": 6}, {"a": 1.0}, seed=0)
+    first = {i for _, i in schedule.batch(0, 3, book=book)}
+    second = {i for _, i in schedule.batch(1, 3, book=book)}
+    assert not first & second and first | second == set(range(6)), "in flight: the others first"
+    for i in first:
+        book.record("a", i, [0.0, 1.0])
+    assert {i for _, i in schedule.batch(2, 3, book=book)} == first, "back once its result is in"
+    assert len(schedule.batch(3, 3, book=book)) == 3, "nothing else ready: an in-flight prompt is drawn anyway"
+
+
+def test_an_env_whose_prompts_are_all_in_flight_leaves_its_slots_to_the_others():
+    book = PromptBook()
+    schedule = MixSchedule({"a": 2, "b": 500}, {"a": 0.9, "b": 0.1}, seed=3)
+    first = schedule.batch(0, 8, book=book)
+    flying = {i for name, i in first if name == "a"}
+    assert flying == {0, 1}
+    again = [i for name, i in schedule.batch(1, 8, book=book) if name == "a"]
+    assert again == [], "a's two prompts wait for their results: b takes the slots"
+    for i in flying:
+        book.record("a", i, [0.0, 1.0])
+    assert any(name == "a" for name, _ in schedule.batch(2, 8, book=book))

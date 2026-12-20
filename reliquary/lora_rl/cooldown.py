@@ -2,8 +2,9 @@
 
 Each env is walked whole, pass after pass. A prompt whose group is **solved** (every reward at the top, 1.0 or more)
 is blacklisted: no later pass draws it. Every other prompt (signal, or too hard now) comes back on the next pass. A
-group with the same reward everywhere moves no weight (its advantage is zero); it stays in the training pass, which
-verifies (and so pays) its samples. The book (blacklist and each env's walk cursor) is saved in the run's log path,
+prompt drawn and waiting for its result (the async loop samples ahead) is drawn after the others. A group with the
+same reward everywhere moves no weight (its advantage is zero); it stays in the training pass, which verifies (and so
+pays) its samples. The book (blacklist and each env's walk cursor) is saved in the run's log path,
 so a resumed run keeps it.
 """
 from __future__ import annotations
@@ -22,6 +23,7 @@ class PromptBook:
         self.path = Path(path) if path is not None else None
         self.solved: dict[str, set[int]] = {}            # env -> blacklisted prompts
         self.cursor: dict[str, int] = {}                 # env -> next position of its walk
+        self.flying: dict[str, set[int]] = {}            # env -> drawn, result not back yet (not saved)
         self.counts = {"solved": 0, "hard": 0, "signal": 0}
         if self.path is not None and self.path.exists():
             data = json.loads(self.path.read_text())
@@ -29,12 +31,19 @@ class PromptBook:
             self.cursor = {env: int(c) for env, c in data["cursor"].items()}
             self.counts.update(data.get("counts") or {})
 
-    def ready(self, env: str, index: int) -> bool:
-        return int(index) not in self.solved.get(env, ())
+    def ready(self, env: str, index: int, *, waiting: bool = True) -> bool:
+        """Not solved; with ``waiting`` False, not waiting for its result either."""
+        if int(index) in self.solved.get(env, ()):
+            return False
+        return waiting or int(index) not in self.flying.get(env, ())
+
+    def drawn(self, env: str, index: int) -> None:
+        self.flying.setdefault(env, set()).add(int(index))
 
     def record(self, env: str, index: int, rewards: Sequence[float]) -> str | None:
         """The group's outcome (``solved``, ``hard``, ``signal``); a solved prompt is blacklisted. None under two
         rewards."""
+        self.flying.get(env, set()).discard(int(index))
         values = [float(r) for r in rewards]
         if len(values) < 2:
             return None
