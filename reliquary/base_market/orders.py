@@ -387,6 +387,10 @@ class OrderSource:
         """Complete, every verdict taken and every record written: nothing of the order is left here."""
         return not self._outbox and self.complete
 
+    def quiet(self) -> bool:
+        """Nothing issued, awaiting a verdict or unwritten: what a retired order, complete or not, ends at."""
+        return not self._outbox and not self._jobs and not self._sids
+
     def status_counts(self) -> dict:
         """The order's counts in the order control's job status form: prompts full (each slot passed or spent),
         complete (each slot passed), exhausted (full, a slot spent); sequences delivered; verdicts taken."""
