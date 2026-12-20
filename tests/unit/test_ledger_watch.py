@@ -552,7 +552,7 @@ class _ArchiveNode:
         return datetime.fromtimestamp(1_795_000_000, tz=timezone.utc)
 
 
-def _run_with_archive(monkeypatch, tmp_path, answers, *, second=None):
+def _run_with_archive(monkeypatch, tmp_path, answers, *, second=None, recompute=None):
     """The command's own run (``_run``), with nothing owed or standing: what it found, the archive node, the blocks the
     plan was recomputed at and the pauses taken. The plan's first read is the real one, the head's time. ``second``:
     the node the second archive node's address opens; None: no address is set."""
@@ -564,7 +564,7 @@ def _run_with_archive(monkeypatch, tmp_path, answers, *, second=None):
     chain = DelayChain(stake_rao=0, owners={})
     chain.head = head
 
-    async def recompute(*, head, chain, **reads):
+    async def recorded(*, head, chain, **reads):
         at = await chain.block_time(head)
         recomputed.append(head)
         return plan_check.Plan(obligations={}, rails={}, owners={}, subnet_owner=None, head=head, head_time=at)
@@ -582,7 +582,7 @@ def _run_with_archive(monkeypatch, tmp_path, answers, *, second=None):
         monkeypatch.setenv(archive_node.ARCHIVE_BACKUP_VARIABLE, SECOND + "\n")
     monkeypatch.setattr(bt, "AsyncSubtensor", lambda network: nodes[network])
     monkeypatch.setattr(payout_chain, "SubtensorPayoutChain", lambda *args, **kwargs: chain)
-    monkeypatch.setattr(plan_check, "recompute", recompute)
+    monkeypatch.setattr(plan_check, "recompute", recompute or recorded)
     monkeypatch.setattr(w, "read_public", lambda base_url, fetch: (merge_index(None, []), {}))
     monkeypatch.setattr(asyncio, "sleep", pause)
     args = w._parser().parse_args(["--payer", PAYER, "--collector-coldkey", COLLECTOR, "--collector-hotkey", "5Hot",
@@ -665,6 +665,39 @@ def test_a_silent_archive_node_leaves_the_second_its_own_time(monkeypatch, tmp_p
     assert (result.code, result.unread, recomputed) == (w.EXIT_OK, [], [result.head])
     assert given == [0.4] and len(node.asked) == 1 and second.times_at == [GIVEN]
     assert any("archive did not give it (TimeoutError: no message)" in note for note in result.notes)
+
+
+def test_the_second_archive_node_reuses_the_archives_the_first_read(monkeypatch, tmp_path):
+    # The archives are the bucket's, not the node's: a plan the first node could not finish does not read them again.
+    from reliquary.ledger import sources
+
+    read, real = [], sources.DirectoryArchives
+
+    class Counted(real):
+        async def refs(self, **kwargs):
+            read.append("refs")
+            return await super().refs(**kwargs)
+
+        async def closings(self, tasks, **kwargs):
+            read.append("closings")
+            return await super().closings(tasks, **kwargs)
+
+    monkeypatch.setattr(sources, "DirectoryArchives", Counted)
+    tried = []
+
+    async def recompute(*, head, chain, archives, **reads):
+        await archives.refs(work_from=0, full_tasks={})
+        await archives.closings([], as_of=1.0)
+        tried.append(head)
+        if len(tried) == 1:
+            raise ConnectionError("the first node dropped")
+        at = await chain.block_time(head)
+        return plan_check.Plan(obligations={}, rails={}, owners={}, subnet_owner=None, head=head, head_time=at)
+
+    second = _ArchiveNode([GIVEN])
+    result, _, _, _ = _run_with_archive(monkeypatch, tmp_path, [GIVEN], second=second, recompute=recompute)
+    assert result.code == w.EXIT_OK and len(tried) == 2
+    assert read == ["refs", "closings"]
 
 
 def test_two_archive_nodes_that_fail_are_both_said_without_the_address_or_its_key(monkeypatch, tmp_path):

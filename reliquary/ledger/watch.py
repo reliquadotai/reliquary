@@ -85,8 +85,8 @@ GRACE_BLOCKS = 600
 # standing was not executed by them.
 LATE_BLOCKS = 1_800
 CHAIN_TIMEOUT_SECONDS = 300.0
-# Reading a day's archives and the owners at an archive node takes longer than the head's reads.
-PLAN_TIMEOUT_SECONDS = 600.0
+# Reading the archives and the owners at an archive node (which limits historical reads) takes longer than the head's.
+PLAN_TIMEOUT_SECONDS = 1200.0
 # The head is read on one node and the plan recomputed on another, the archive node, which may not have that block yet
 # (2026-12-07, block 9668721). It is asked ARCHIVE_ASKS times, with ARCHIVE_PAUSE_SECONDS after each empty answer:
 # three blocks' time in all.
@@ -919,6 +919,29 @@ async def archive_reaches(chain, head: int) -> None:
         await asyncio.sleep(ARCHIVE_PAUSE_SECONDS)
 
 
+class _ReadOnce:
+    """The archives as one watch reads them: each ``refs`` or ``closings`` read answered once, so that a plan the
+    second archive node recomputes does not read the bucket again. A read that raises is not kept."""
+
+    def __init__(self, archives) -> None:
+        self._archives, self._kept = archives, {}
+
+    async def _once(self, name: str, *args, **kwargs):
+        key = (name, repr(args), repr(sorted(kwargs.items())))
+        if key not in self._kept:
+            self._kept[key] = await getattr(self._archives, name)(*args, **kwargs)
+        return self._kept[key]
+
+    async def refs(self, *args, **kwargs):
+        return await self._once("refs", *args, **kwargs)
+
+    async def closings(self, *args, **kwargs):
+        return await self._once("closings", *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._archives, name)
+
+
 async def _run(args, *, observe_plan: Callable[[Plan], None] | None = None, archive_reader=None) -> Watch:
     import bittensor as bt
 
@@ -938,7 +961,8 @@ async def _run(args, *, observe_plan: Callable[[Plan], None] | None = None, arch
             from reliquary.ledger import sources
             from reliquary.ledger.plan_check import ArchiveChain, recompute
 
-            archives = sources.BucketArchives() if args.archives == "r2" else sources.DirectoryArchives(args.archives)
+            archives = _ReadOnce(sources.BucketArchives() if args.archives == "r2"
+                                 else sources.DirectoryArchives(args.archives))
 
             async def plan_at(node, reads: Mapping) -> Plan:
                 nodes.append(node)
