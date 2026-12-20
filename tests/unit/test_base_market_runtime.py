@@ -621,3 +621,38 @@ def test_a_client_job_status_runs_open_full_retired_then_drained(tmp_path):
     counts["complete"] = False                               # cut before the end: final all the same
     doc = m.job_status("o1")
     assert (doc["state"], doc["counts_complete"], doc["audited"], doc["verified_tokens"]) == ("drained", True, 2, 40)
+
+
+def test_an_orders_board_slots_refill_apart_from_the_upkeep(tmp_path):
+    # A delivered job's slot is refilled by its own loop (refill_once), not after a whole upkeep pass.
+    from types import SimpleNamespace
+
+    from reliquary.tinker_market.jobs import SampleJob
+
+    issued = []
+
+    def pending_jobs(n):
+        out = [SampleJob(f"o1-j{len(issued) + i}", (1, 2), 1, 8, 1.0, (), None, "ab" * 8, order_id="o1")
+               for i in range(n)]
+        issued.extend(out)
+        return out
+
+    source = SimpleNamespace(window_jobs=4, pending_jobs=pending_jobs, drained=lambda: False, snapshot=lambda: {},
+                             on_job_failed=lambda job, reason: None)
+    tasks = {"o1": _task("o1")}
+
+    async def read_tasks():
+        return dict(tasks)
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks,
+                   make_order=lambda task: OrderRuntime(task=task, auth=_auth("x"), kind="order", source=source),
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   family=None)
+    asyncio.run(m.refresh())
+    assert m.refill_once() == 4 and m.refill_once() == 0, "up to the window"
+    m.board._jobs.pop(issued[0].job_id)                   # one delivered: its slot is free
+    assert m.refill_once() == 1 and len([j for j in m.board._jobs.values() if j.order_id == "o1"]) == 4
+    tasks["o1"] = _task("o1", active=False)
+    asyncio.run(m.refresh())
+    m.board._jobs.pop(issued[1].job_id, None)
+    assert m.refill_once() == 0, "a closed order is not refilled"

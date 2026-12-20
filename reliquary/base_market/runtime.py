@@ -48,6 +48,8 @@ DRAIN_S = 600.0            # queued units are wanted within this
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
+REFILL_EVERY_S = 2.0              # an order's board slots refilled on their own loop, not after a whole upkeep pass
+SLOW_UPKEEP_STEP_S = 5.0          # an upkeep step this slow is logged with its time
 # An order source's changes go to its journal as they happen; its full state is written (and the journal emptied)
 # at most this often, or once the journal passes JOURNAL_COMPACT_BYTES.
 JOURNAL_COMPACT_S, JOURNAL_COMPACT_BYTES = 60.0, 256 << 20
@@ -882,6 +884,38 @@ class BaseMarket:
                                task_id, job.job_id, now - job.created)
                 self.board._leave(job.job_id, failure=UNSERVED)
 
+    def _refill(self, task_id: str, runtime: OrderRuntime) -> int:
+        """Up to the order's window of jobs on the board (leased ones included): the jobs queued."""
+        source = runtime.source
+        held = sum(1 for j in self.board._jobs.values() if j.order_id == task_id and not j.episode_id)
+        window = self._background_window() if runtime.background else source.window_jobs
+        jobs = source.pending_jobs(max(0, window - held))
+        for i, job in enumerate(jobs):
+            try:
+                self.board.submit(job, order=task_id, job_class=job.job_class)
+            except JobError as exc:
+                logger.warning("base market: order %s: %d jobs not queued (%s)", task_id, len(jobs) - i, exc)
+                for left in jobs[i:]:                 # back to the source, uncounted
+                    source.on_job_failed(left, "order_closed")
+                return i
+        return len(jobs)
+
+    def refill_once(self) -> int:
+        """Every open order's board slots refilled (``_refill``), apart from the upkeep pass: a delivered job's slot
+        waits ``REFILL_EVERY_S``, not the audit sweep and record flushes. Episode orders start their episodes in
+        the upkeep. The jobs queued."""
+        queued = 0
+        for task_id, runtime in list(self.orders.items()):
+            source = runtime.source
+            if (source is None or getattr(source, "episodic", False) or runtime.stopped_at is not None
+                    or not runtime.task.open or (runtime.finish is not None and (runtime.finished or source.drained()))):
+                continue
+            n = self._refill(task_id, runtime)
+            if n:
+                self.save_source(task_id)
+                queued += n
+        return queued
+
     async def _source_upkeep(self) -> None:
         for task_id, runtime in [*self.orders.items(), *self.detached.items()]:
             source = runtime.source
@@ -908,17 +942,7 @@ class BaseMarket:
                     await self._finish(task_id, runtime)
                     continue
                 self._spend_unserved(task_id)
-                held = sum(1 for j in self.board._jobs.values() if j.order_id == task_id and not j.episode_id)
-                window = self._background_window() if runtime.background else source.window_jobs
-                jobs = source.pending_jobs(max(0, window - held))
-                for i, job in enumerate(jobs):
-                    try:
-                        self.board.submit(job, order=task_id, job_class=job.job_class)
-                    except JobError as exc:
-                        logger.warning("base market: order %s: %d jobs not queued (%s)", task_id, len(jobs) - i, exc)
-                        for left in jobs[i:]:                 # back to the source, uncounted
-                            source.on_job_failed(left, "order_closed")
-                        break
+                self._refill(task_id, runtime)
             if task_id in self._journals and not getattr(source, "episodic", False) and source.drained():
                 self._close_journal(task_id)
             self.save_source(task_id)
@@ -1016,7 +1040,15 @@ class BaseMarket:
         return gap
 
     async def upkeep_once(self) -> None:
-        now = self.clock()
+        steps: dict[str, float] = {}
+        mark = time.monotonic()
+
+        def lap(name: str) -> None:
+            nonlocal mark
+            now_ = time.monotonic()
+            steps[name] = now_ - mark
+            mark = now_
+
         for order in self.orders.values():
             if order.checkpoints is not None and order.stopped_at is not None and not getattr(order, "_stop_sent", False):
                 await asyncio.to_thread(order.checkpoints.stop, order.stopped_at)
@@ -1024,6 +1056,7 @@ class BaseMarket:
         await self.strike_pending()
         self.note_alive()
         self.board.sweep()
+        lap("strikes")
         if self.audit is not None:
             try:
                 await self.audit.sweep(finish=False)
@@ -1033,16 +1066,22 @@ class BaseMarket:
                 self.audit.save()                   # before the sources flush their records
             if self._finish_task is None or self._finish_task.done():
                 self._finish_task = asyncio.create_task(self._finish_verdicts())
+        lap("audit")
         await self._source_upkeep()
+        lap("sources")
         self._audit_demand()                        # the audit pool's windows run on every upkeep
         if self.reveals is not None:
             self.reveals.sweep()
         self.ledger.prune()
+        lap("reveals")
         for task_id, order in [*self.orders.items(), *self.detached.items()]:
             if order.pay is not None:
                 await self.ledger.flush(order.pay.records, order.pay.job_id, order.pay.settler.observe,
                                         only_order=task_id)
-        del now
+        lap("ledger")
+        if sum(steps.values()) > SLOW_UPKEEP_STEP_S:
+            logger.warning("base market: slow upkeep %.1fs (%s)", sum(steps.values()),
+                           ", ".join(f"{k} {v:.1f}s" for k, v in steps.items()))
 
     async def settle_once(self) -> None:
         for task_id, order in [*self.orders.items(), *self.detached.items()]:
@@ -1130,12 +1169,22 @@ class BaseMarket:
                 logger.exception("base market liveness failed")
             await asyncio.sleep(ALIVE_EVERY_S)
 
+    async def refill_forever(self) -> None:
+        while True:
+            try:
+                self.refill_once()
+            except Exception:  # noqa: BLE001 - the next beat retries
+                logger.exception("base market refill failed")
+            await asyncio.sleep(REFILL_EVERY_S)
+
     async def run_forever(self) -> None:
         alive = asyncio.create_task(self.alive_forever())
+        refill = asyncio.create_task(self.refill_forever())
         try:
             await self._run_loops()
         finally:
             alive.cancel()
+            refill.cancel()
 
     async def _run_loops(self) -> None:
         last = {"refresh": 0.0, "tick": 0.0, "settle": 0.0}
