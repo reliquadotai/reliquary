@@ -81,8 +81,10 @@ def gateway_command(model_path, settings: dict, pod: dict, config: dict) -> list
     if settings["extra_args"]:
         extra += " " + settings["extra_args"]
     gpus = str(settings["gpus"])
+    ep = int(settings.get("ep", 1))
     return [settings["python"], settings["launcher"], "serve", "--mode", "lora",
             "--hf-checkpoint", str(model_path), "--model-type", settings["model_type"], "--tp", str(settings["tp"]),
+            "--ep", str(ep),
             "--actor-num-gpus", gpus, "--num-gpus-per-node", gpus, "--tinker-port", str(settings["port"]),
             "--lora-rank", str(int(config.get("max_lora_rank") or 32)), "--n-adapters", str(pod["adapters"]),
             "--output-dir", str(settings["output_dir"]), "--extra-args", extra]
@@ -181,7 +183,8 @@ def gateway_defaults(model_id: str) -> dict[str, str]:
 
     family = family_for_repo(model_id)
     tp = family.lora.tp if family is not None and family.lora is not None else 1
-    defaults = {"RELIQUARY_MILES_TP": str(tp), "RELIQUARY_MILES_EXTRA_ARGS": ""}
+    ep = family.lora.ep if family is not None and family.lora is not None else 1
+    defaults = {"RELIQUARY_MILES_TP": str(tp), "RELIQUARY_MILES_EP": str(ep), "RELIQUARY_MILES_EXTRA_ARGS": ""}
     # Whatever the family's state: a market opened before its family closed still boots its gateway.
     base = next((b for b in family.bases if b.repo == model_id), None) if family is not None else None
     if family is not None and family.lora is not None and base is not None and base.miles_model_type:
@@ -202,6 +205,14 @@ def gateway_defaults(model_id: str) -> dict[str, str]:
             f"--tinker-routing-stats-epsilon {family.moe_audit.inv_epsilon}")
     defaults["RELIQUARY_MILES_EXTRA_ARGS"] = " ".join(pinned)
     return defaults
+
+
+def expert_parallel(miles_env: Mapping[str, str]) -> int:
+    """``RELIQUARY_MILES_EP`` (default 1), at least 1."""
+    raw = str(miles_env.get("RELIQUARY_MILES_EP", "") or "1").strip()
+    if not raw.isdigit() or int(raw) < 1:
+        raise ValueError(f"RELIQUARY_MILES_EP={raw!r} is not a positive integer")
+    return int(raw)
 
 
 def pod_miles_env(model_id: str, env: Mapping[str, str]) -> dict[str, str]:
@@ -229,7 +240,11 @@ def run(env: Mapping[str, str] = os.environ) -> int:
     model_path = snapshot_download(config["model_id"], revision=config["model_revision"])
     # LoRA mode keeps the launcher's 8192 tokens per GPU and full recompute (an 8B base on 80 GB, T18), not the
     # full-training pod's 64k defaults; TP defaults to the registry's Tinker spec, the order's env overrides it.
-    settings = miles_gateway.miles_settings(pod_miles_env(config["model_id"], env), base_model=config["model_id"])
+    miles_env = pod_miles_env(config["model_id"], env)
+    settings = {**miles_gateway.miles_settings(miles_env, base_model=config["model_id"]),
+                "ep": expert_parallel(miles_env)}
+    if settings["gpus"] % (settings["tp"] * settings["ep"]):
+        raise ValueError(f"{settings['gpus']} GPUs do not split into TP {settings['tp']} x EP {settings['ep']}")
     miles_gateway._ray_stop()
 
     def _terminate(signum, frame):

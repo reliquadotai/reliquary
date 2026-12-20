@@ -51,6 +51,14 @@ class LoraSpec:
     allowed_targets: tuple[str, ...] = ()
     # Tokens per GPU a managed loop's Miles gateway is booted with (``--max-tokens-per-gpu``); None: the launcher's.
     gateway_context: int | None = None
+    # Expert parallelism of the gateway (``--ep``): an MoE base's experts split over ``tp * ep`` GPUs. TP above 1
+    # turns on sequence parallel, which the routing stats refuse; EP keeps TP 1.
+    ep: int = 1
+
+    @property
+    def gpus(self) -> int:
+        """The GPUs a gateway runs on."""
+        return self.tp * self.ep
 
 
 @dataclass(frozen=True)

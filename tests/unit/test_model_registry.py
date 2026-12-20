@@ -95,7 +95,7 @@ def test_to_document_shape():
     assert d["params_b"] == {"total": 27, "active": 27}
     assert d["bases"][0]["miles_model_type"] == "qwen3.8-27B"
     assert d["rl_fit"][0]["measured"] is True
-    assert d["lora"] == {"gpu_families": ["H200", "B200"], "tp": 2, "max_lora_rank": 32,
+    assert d["lora"] == {"gpu_families": ["H200", "B200"], "tp": 2, "ep": 1, "gpus": 2, "max_lora_rank": 32,
                          "renderer_thinking": "qwen3_8_xhigh_reasoning",
                          "renderer_no_thinking": "qwen3_8_disable_thinking"}
     nine = next(x for x in doc["families"] if x["id"] == "qwen3.5-9b")["lora"]
@@ -267,7 +267,7 @@ def test_qwen4_lora_block_valid():
     f = r.family_by_id("qwen4-35b-a3b")
     assert f.tasks["rl_lora"] == "open" and f.bases[0].miles_model_type == "qwen4-35B-A3B"
     d = next(x for x in r.to_document()["families"] if x["id"] == "qwen4-35b-a3b")
-    assert d["lora"] == {"gpu_families": ["H200"], "tp": 2, "max_lora_rank": 32,
+    assert d["lora"] == {"gpu_families": ["H200"], "tp": 1, "ep": 2, "gpus": 2, "max_lora_rank": 32,
                          "renderer_thinking": "reliquary_qwen4",
                          "renderer_no_thinking": "reliquary_qwen4_disable_thinking"}
 
