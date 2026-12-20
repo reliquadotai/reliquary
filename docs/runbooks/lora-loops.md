@@ -32,6 +32,34 @@ removes the market's copy first). The market evicts any periodic save past the n
 lost pod saved cannot be deleted through its replacement), and the delivery lists only `final` and the newest 3.
 The derivation against the market's per-order caps is in `reliquary/tinker_market/checkpoints.py`.
 
+## Managed training outputs
+
+Roll out the same order-control build to the admin reader and the LoRA supervisor.
+Preserve the persistent loop state volume. The loop writes scalars into the cookbook
+log, the supervisor publishes the bounded history, and the admin serves it through
+`GET /admin/v1/training/{task_id}/outputs`. The client does not need a W&B binding.
+
+- The async training axis is `training_client/step`. The sync axis is `progress/batch`.
+  General `step` rows may contain costs or evaluations. A fresh first update at a
+  recorded save can supersede an abandoned tail. A shorter log alone cannot.
+- Completion tokens are actions across all trained turns. Throughput divides this
+  count by elapsed time between successive completed updates in the same process.
+  It is absent on the first update. Wait includes logging and scheduling before the
+  next batch enters training. Compute and save times come from cookbook spans.
+- Group counts cover groups handed to training and constant-reward groups discarded
+  between update starts. Asynchronous prefetch can put these counts in different
+  batches. Correctness and nonzero reward have separate series. Loss and gradient
+  norm appear only when supplied by the backend.
+- `training_configuration` reports allowlisted numeric settings with the original
+  observation time and step. Different environment caps have no single global value.
+  The last 128 `adapter_saves` report only the next batch and the final flag.
+  These are historical events. Only the delivery manifest authorizes downloads.
+
+Check one pilot order through the signed admin client. Compare two consecutive
+optimizer steps against the local log, confirm a nonzero duration, check the
+measured recipe against the running process, and confirm the last save after
+training stops. Keep service keys, raw logs, prompts and storage paths private.
+
 ## Before the first start
 
 - `RELIQUARY_LORA_LOOP_KEY_SECRET`: at least 32 bytes (`python -c 'import secrets; print(secrets.token_hex(32))'`),

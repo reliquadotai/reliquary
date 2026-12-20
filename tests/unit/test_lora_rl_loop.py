@@ -635,3 +635,73 @@ def test_native_target_family_trains_no_unembed(tmp_path, monkeypatch):
 
 def test_bridge_family_keeps_the_cookbook_default(tmp_path, monkeypatch):
     assert _created_lora_kwargs(tmp_path, monkeypatch, "Qwen/Qwen3-8B") == [{}]
+
+
+def test_real_cookbook_metrics_and_configuration_without_sampling(tmp_path, monkeypatch):
+    pytest.importorskip("tinker_cookbook")
+    from tinker_cookbook.rl import train
+    from tinker_cookbook.rl.metric_util import compute_trajectory_metrics
+    from tinker_cookbook.rl.types import TrajectoryGroup
+
+    from reliquary.lora_rl.metrics import map_row, step_configuration
+
+    spec = _spec(tmp_path, account="private-account", max_tokens=123456,
+                 environments=(("code", 5000, 256), ("math", 5000, 1024)), group_size=2)
+    config = loop.cookbook_config(spec)
+    fields = step_configuration(config, spec.max_tokens)
+    assert "reliquary/config/rollout.max_new_tokens" not in fields
+    assert "private-account" not in json.dumps(fields)
+    # A homogeneous batch from a mixed curriculum has only env/all in cookbook 0.8.
+    def trajectory(reward, size):
+        action = SimpleNamespace(tokens=range(size), prompt_cache_hit_tokens=0)
+        step = SimpleNamespace(reward=reward, ac=action, ob=SimpleNamespace(length=3),
+                               metrics={"correct": float(reward == 1)})
+        return SimpleNamespace(transitions=[step])
+
+    group = TrajectoryGroup(trajectories_G=[trajectory(0.5, 6), trajectory(0.0, 4)],
+                            final_rewards_G=[0.0, 0.0], metrics_G=[{}, {}])
+    builders = [SimpleNamespace(logging_tags=lambda: ["code"])]
+    sampler = object()
+    events = []
+
+    async def update(config, i_batch, *args, **kwargs):
+        return sampler, compute_trajectory_metrics([group], [["code"]])
+
+    def drop(trajectory_group, *args, **kwargs):
+        return None
+
+    monkeypatch.setattr(train, loop._StepGate.NAME, update)
+    monkeypatch.setattr(train, "drop_constant_reward_group", drop)
+    times = iter([1.0, 2.0, 5.0, 7.0])
+    monkeypatch.setattr(loop, "time", SimpleNamespace(monotonic=lambda: next(times), time=lambda: 1234.0))
+
+    async def run():
+        with loop._StepGate(train, events.append, max_tokens=spec.max_tokens):
+            train.drop_constant_reward_group(group)
+            train.drop_constant_reward_group(None)
+            client, first = await train.do_train_step_and_get_sampling_client(
+                config, 0, None, None, None, None, builders, [group])
+            assert client is sampler
+            _, second = await train.do_train_step_and_get_sampling_client(
+                config, 1, rollout_loops_P=builders, trajectory_groups_P=[group])
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert events == [0, 1] and train.drop_constant_reward_group is drop
+    assert train.do_train_step_and_get_sampling_client is update
+    assert "reliquary/step_s" not in first and first["reliquary/groups_rejected"] == 1
+    assert first["reliquary/observed_at"] == 1234
+    assert first["reliquary/config/model.lora_rank"] == 32
+    assert first["reliquary/config/limits.max_tokens"] == 123456
+    assert first["reliquary/config/repro.data_seed"] == 0
+    assert first["reliquary/config/rollout.samples_per_prompt"] == 2
+    assert "env/code/reward/total" not in second
+    step, values = map_row({**second, "training_client/step": 1}, ["code", "math"])
+    assert step == 1
+    assert values["async/step_s"] == 5 and values["async/wait_s"] == 3
+    assert values["async/completion_tokens"] == 10 and values["async/completion_tokens_per_s"] == 2
+    assert values["async/groups_accepted"] == 1 and values["async/groups_rejected"] == 0
+    assert values["train/reward"] == values["train/env/code/reward_mean"] == 0.25
+    assert values["train/env/code/reward_nonzero_ratio"] == 0.5
+    assert values["train/env/code/correct_ratio"] == 0
+    assert not any("math" in k for k in values)

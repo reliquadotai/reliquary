@@ -574,3 +574,26 @@ def test_a_stop_requested_during_a_restart_backoff_is_not_restarted(tmp_path):
     status = rig.status(task)
     assert status.state == "done" and status.reason == "stopped_before_start"
     assert status.outages == [(15.0, 30.0)]          # its outage closed at the stop
+
+
+def test_async_step_zero_then_final_save_without_new_metrics(tmp_path):
+    from reliquary.lora_rl.loop import _resume_batch
+    from reliquary.shared.training_outputs import metrics_key
+
+    task = "order-tinker-async"
+    rig = Rig(tmp_path, task)
+    rig.tick(1)
+    directory = rig.state / task
+    (directory / "metrics.jsonl").write_text(
+        '{"step":7}\n{"training_client/step":0,"env/all/reward/total":0}\n{"step":18}\n')
+    rig.tick(20)
+    assert rig.status(task).state == "running"
+    assert _resume_batch(directory) == 1
+    assert rig.bucket.json(metrics_key(task))["metrics"][0]["values"]["train/reward"] == 0
+    records = [{"batch": 99, "sampler_path": "private"},
+               {"batch": 1, "state_path": "private"}, {"batch": 1, "final": True, "state_path": "private"}]
+    (directory / "checkpoints.jsonl").write_text("\n".join(map(json.dumps, records)))
+    rig.tick(35)
+    result = rig.bucket.json(metrics_key(task))
+    assert result["adapter_saves"] == [{"batch": 1, "final": True}]
+    assert "private" not in json.dumps(result)
