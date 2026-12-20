@@ -70,6 +70,11 @@ COUNTS_WAIT_SECONDS = 20.0
 # only has to outlast a drawn record's audit (1-2 min), not a corpus period; at ~2 records
 # a minute a hotkey's stake still holds far more than 1/q records inside it.
 DEFAULT_GEN_CAP = 0.02
+# A base market's order on the collector rail: its miners are paid as bid (ceiling x tokens) by the payer at J+2,
+# the weights give it nothing, so its cap bounds no pay (``CorpusPeriodSettler.pays_as_bid``); only above 0 keeps
+# it open to pay. Declared at this nominal share and never resized: the emission pool's caps (within 1.0, as every
+# validator checks) stay for the work the weights pay.
+COLLECTOR_MARKET_CAP = 0.0001
 GEN_AUDIT_PARAMS = {"audit_q": 1.0, "audit_probation_submissions": 20,
                     "audit_hold_seconds": 600, "audit_suspect_seconds": 86400,
                     "audit_ban_after_failures": 3, "audit_ban_window_seconds": 604800,
@@ -1606,6 +1611,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         dtype = await order_dtype(body, order=evaluation or generation)
         # An episode order's renderer is its episode's.
         renderer_id = arguments.pop("renderer_id", THINKING_RENDERERS[body.thinking])
+        if market_on_collector(body, rail):
+            cap = COLLECTOR_MARKET_CAP
         try:
             manifest, entry = await asyncio.to_thread(
                 prepare, job_id=body.job_id, task_id=body.task_id, model=body.model,
@@ -1656,6 +1663,10 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                                            "deadline_at": body._market["deadline_at"],
                                            **({"adapter_sha256": adapter["sha256"]} if adapter else {})})
         return manifest, entry
+
+    def market_on_collector(body: CreateJob, rail) -> bool:
+        """A base market's order on the collector rail: declared at ``COLLECTOR_MARKET_CAP``, never sized."""
+        return rail == "collector" and body._market is not None
 
     async def token_price(ceiling: TokenCeiling) -> dict:
         """The registry params of an order's USD ceiling at today's rates: alpha
@@ -2058,7 +2069,8 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             entry = replace(entry, params={**entry.params,
                                            **await token_price(body.max_price_usd_per_mtoken),
                                            **order_pricing(rail == "collector", body.job_id)})
-            entry = await sized_entry(entry, parse_job(manifest), body.audit_executors)
+            if not market_on_collector(body, rail):
+                entry = await sized_entry(entry, parse_job(manifest), body.audit_executors)
         guard = await draining_limits(cap)
         if is_base_order(body):
             caps, single = guard, one_base_order(body.job_id)
@@ -2539,6 +2551,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
             if (body.payout_rail is None and os.environ.get(DEFAULT_RAIL_ENV, "").strip() == "collector"
                     and rl_collector_rail_acknowledged()):
                 body = body.model_copy(update={"payout_rail": "collector"})
+            if body.payout_rail == "collector":
+                # Its market pays it as bid on the collector rail: a nominal cap (``COLLECTOR_MARKET_CAP``).
+                body = body.model_copy(update={"cap": COLLECTOR_MARKET_CAP})
             if (answer := await replayed()) is not None:
                 return answer
             # After the replay: an order already created answers as such, whatever the load now.

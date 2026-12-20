@@ -270,7 +270,12 @@ def test_eval_and_batch_on_an_uploaded_adapter_end_to_end(world, admin, pins, mo
     assert admin("GET", f"/admin/v1/adapters/{sha}").json()["status"] == "ready"
 
     # 2. An eval order (8 prompts x 2) and a batch order (8 x 1) on the adapter, both on the base market.
-    on = {"model": QWEN4, "revision": REV, "adapter": sha, "account": "acct", "max_new_tokens": 16}
+    on = {"model": QWEN4, "revision": REV, "adapter": sha, "account": "acct", "max_new_tokens": 16,
+          "max_price_usd_per_mtoken": {"input": 1.0, "output": 5.0}}
+    from reliquary.admin import service as admin_service
+
+    monkeypatch.setenv(admin_service.COLLECTOR_RAIL_ENV, "1")    # orders on the collector rail, as in production
+    monkeypatch.setenv(admin_service.DEFAULT_RAIL_ENV, "collector")
     created = admin("POST", "/admin/v1/jobs", _order("eval", prompt_count=8, samples_per_prompt=2, **on))
     assert created.status_code == 201, created.text
     batch_set = _upload_set()
@@ -279,6 +284,9 @@ def test_eval_and_batch_on_an_uploaded_adapter_end_to_end(world, admin, pins, mo
     assert created.status_code == 201, created.text
     asyncio.run(market.refresh())
     assert sorted(market.orders) == [EVAL, BATCH]
+    for task_id in (EVAL, BATCH):                               # paid as bid by the payer: a nominal cap
+        entry = admin.registry["entries"][task_id]
+        assert float(entry.params["cap"]) == admin_service.COLLECTOR_MARKET_CAP and "cap_max" not in entry.params
     for runtime in market.orders.values():                      # pay as bid: the market pays "on"
         assert runtime.pay.settler._pay_as_bid and runtime.pay.settler._collector_from == market.pay_on_from_period
     orphan = market.make_order(replace(market.orders[EVAL].task, task_id="order-eval-p9", job_id="order-eval-p9"))
