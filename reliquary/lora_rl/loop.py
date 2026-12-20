@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from reliquary.lora_rl.cooldown import BOOK_FILE
 from reliquary.lora_rl.registry_rl import build_classes, coalesce_cookbook_sampling
 
 logger = logging.getLogger(__name__)
@@ -196,7 +197,8 @@ def cookbook_config(spec: LoopSpec):
                       versions=json.dumps(spec.versions, sort_keys=True),
                       task_id=spec.task_id, model_revision=spec.model_revision,
                       max_live_sessions=spec.max_live_sessions(),
-                      sessions_file=str(Path(spec.log_path) / SESSIONS_FILE) if spec.episodes else None)
+                      sessions_file=str(Path(spec.log_path) / SESSIONS_FILE) if spec.episodes else None,
+                      book_file=str(Path(spec.log_path) / BOOK_FILE))
     return Config(learning_rate=spec.learning_rate, dataset_builder=builder, model_name=spec.model,
                   recipe_name=RECIPE_NAME, renderer_name=spec.renderer, lora_rank=spec.lora_rank,
                   max_tokens=spec.max_completion_tokens, temperature=spec.temperature, log_path=spec.log_path,

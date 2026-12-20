@@ -279,3 +279,40 @@ def test_builder_loads_agentic_envs_apart(monkeypatch):
                           "sessions_file": None}
     assert dataset.schedule.sizes == {"a": 4, agentic: 9}
     assert {type(g).__name__ for g in dataset.get_batch(0)} == {"RegistryGroup", "AgenticGroup"}
+
+
+def test_a_group_s_rewards_feed_the_prompt_book_and_the_next_pass_skips_solved_prompts(monkeypatch, tmp_path):
+    import asyncio
+
+    pytest.importorskip("tinker_cookbook")
+    from types import SimpleNamespace
+
+    from tinker_cookbook import renderers, tokenizer_utils
+
+    from reliquary.lora_rl.cooldown import BOOK_FILE, PromptBook
+
+    class SingleTurn:
+        def __len__(self):
+            return 4
+
+        def get_problem(self, i):
+            return {"prompt": f"p{i}", "ground_truth": 1}
+
+    monkeypatch.setattr(registry_rl, "load_single_turn", lambda names, **kw: {n: SingleTurn() for n in names})
+    monkeypatch.setattr(tokenizer_utils, "get_tokenizer", lambda name: object())
+    monkeypatch.setattr(renderers, "get_renderer", lambda name, tokenizer: object())
+    *_, Builder = registry_rl.build_classes()
+    book_file = tmp_path / BOOK_FILE
+    builder = Builder(envs="a:1", groups_per_batch=4, group_size=2, model_name_for_tokenizer="m", renderer_name="r",
+                      book_file=str(book_file))
+    dataset, _ = asyncio.run(builder())
+    first = dataset.get_batch(0)
+    assert sorted(g.index for g in first) == [0, 1, 2, 3]
+
+    def trajectories(*rewards):
+        return [SimpleNamespace(transitions=[SimpleNamespace(reward=r)]) for r in rewards]
+    for group in first:
+        rewards = (1.0, 1.0) if group.index in (0, 1) else (0.0, 1.0)
+        asyncio.run(group.compute_group_rewards(trajectories(*rewards), []))
+    assert sorted(g.index for g in dataset.get_batch(1)[:2]) == [2, 3]
+    assert PromptBook(book_file).solved == {"a": {0, 1}}

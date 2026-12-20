@@ -111,3 +111,11 @@ are trained (the filter is off), so they are verified and paid.
 - How the engagement view of the orchestrator issuer is built for an RL order's episode env (no registry job: derive
   it from the episode block).
 - Task selection within a version: seeded walk like `MixSchedule.env_order`.
+
+## Prompt selection (2026-12-20)
+
+Each env of the mix is walked whole, pass after pass (`lora_rl/cooldown.py`, `MixSchedule.batch` with the order's
+`PromptBook`, saved as `prompt-book.json` in the run's log path). A prompt whose group is solved (every reward 1.0
+or more) is blacklisted; every other prompt (signal, or too hard now) comes back on the next pass. A group with the
+same reward everywhere moves no weight; it stays in the training pass, which verifies its samples. An env with all
+of its prompts solved leaves its slots to the others.

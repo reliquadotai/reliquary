@@ -83,14 +83,33 @@ class MixSchedule:
         offset = rng.randrange(n)
         return (offset + position * step) % n
 
-    def batch(self, index: int, groups: int) -> list[tuple[str, int]]:
-        """``groups`` (env, problem index) pairs of batch ``index``."""
+    def batch(self, index: int, groups: int, book=None) -> list[tuple[str, int]]:
+        """``groups`` (env, problem index) pairs of batch ``index``. With a ``book`` (``cooldown.PromptBook``), each
+        env walks on from its cursor, pass after pass, past its blacklisted (solved) prompts; an env with all of its
+        prompts solved leaves the slot to the others; a mix with all solved draws the plain walk."""
         out = []
         for g in range(groups):
             rng = random.Random(f"{self.seed}:batch:{index}:{g}")
             name = rng.choices(self.names, weights=self.weights)[0]
-            out.append((name, self.env_order(name, index * groups + g)))
+            plain = (name, self.env_order(name, index * groups + g))
+            if book is None:
+                out.append(plain)
+                continue
+            order = [name] + sorted((n for n in self.names if n != name), key=lambda n: rng.random())
+            out.append(next(((n, i) for n in order if (i := self._next_ready(n, book)) is not None), plain))
+        if book is not None:
+            book.save()
         return out
+
+    def _next_ready(self, name: str, book) -> int | None:
+        """The next prompt of ``name``'s walk not blacklisted (its cursor moves past it), None when all are."""
+        start = book.cursor.get(name, 0)
+        for step in range(self.sizes[name]):
+            problem = self.env_order(name, start + step)
+            if book.ready(name, problem):
+                book.cursor[name] = start + step + 1
+                return problem
+        return None
 
 
 def _gcd(a: int, b: int) -> int:
@@ -207,6 +226,13 @@ def coalesce_cookbook_sampling(coalescer: SampleCoalescer | None = None) -> Samp
     return coalescer
 
 
+def record_outcome(book, env_name: str, index: int | None, trajectory_group) -> None:
+    """The group's rewards (each trajectory's summed step rewards) into the order's prompt book, when it has one."""
+    if book is None or index is None:
+        return
+    book.record(env_name, index, [sum(float(t.reward) for t in traj.transitions) for traj in trajectory_group])
+
+
 def _cookbook_types():
     """The cookbook classes, imported only when training (the rest of this module needs none)."""
     import chz
@@ -256,16 +282,17 @@ def build_classes():
 
     class RegistryGroup(EnvGroupBuilder):
         def __init__(self, env_name: str, env: Any, problem: dict, renderer, group_size: int,
-                     max_new_tokens: int | None = None) -> None:
+                     max_new_tokens: int | None = None, *, index: int | None = None, book=None) -> None:
             self.env_name, self.env, self.problem, self.renderer, self.group_size = (
                 env_name, env, problem, renderer, group_size)
-            self.max_new_tokens = max_new_tokens
+            self.max_new_tokens, self.index, self.book = max_new_tokens, index, book
 
         async def make_envs(self):
             return [RegistryEnv(self.env_name, self.env, self.problem, self.renderer, self.max_new_tokens)
                     for _ in range(self.group_size)]
 
         async def compute_group_rewards(self, trajectory_group, env_group):
+            record_outcome(self.book, self.env_name, self.index, trajectory_group)
             return [(0.0, {}) for _ in trajectory_group]
 
         def logging_tags(self):
@@ -278,19 +305,20 @@ def build_classes():
 
         def __init__(self, envs: Mapping[str, Any], schedule: MixSchedule, *, renderer, groups_per_batch: int,
                      group_size: int, n_batches: int, lengths: Mapping[str, int] | None = None,
-                     agentic: Mapping[str, Any] | None = None) -> None:
-            # ``agentic``: the agentic envs of the mix (``agentic_rl.AgenticSource``), by name.
+                     agentic: Mapping[str, Any] | None = None, book=None) -> None:
+            # ``agentic``: the agentic envs of the mix (``agentic_rl.AgenticSource``), by name; ``book``: the order's
+            # ``cooldown.PromptBook`` (None: the plain seeded walk).
             self.envs, self.schedule, self.renderer, self.lengths = envs, schedule, renderer, dict(lengths or {})
             self.groups_per_batch, self.group_size, self.n_batches = groups_per_batch, group_size, n_batches
-            self.agentic = dict(agentic or {})
+            self.agentic, self.book = dict(agentic or {}), book
 
         def get_batch(self, index: int):
             if self.gate is not None:
                 self.gate(index)
-            return [self.agentic[name].group(i, self.group_size) if name in self.agentic else
+            return [self.agentic[name].group(i, self.group_size, book=self.book) if name in self.agentic else
                     RegistryGroup(name, self.envs[name], self.envs[name].get_problem(i), self.renderer,
-                                  self.group_size, self.lengths.get(name))
-                    for name, i in self.schedule.batch(index, self.groups_per_batch)]
+                                  self.group_size, self.lengths.get(name), index=i, book=self.book)
+                    for name, i in self.schedule.batch(index, self.groups_per_batch, book=self.book)]
 
         def __len__(self) -> int:
             return self.n_batches
@@ -312,6 +340,7 @@ def build_classes():
         model_revision: str | None = None   # the base's revision (the agentic turn renderer's tokenizer)
         max_live_sessions: int = 0          # sandbox sessions held at most (0: one per rollout of a batch)
         sessions_file: str | None = None    # the supervisor's share of the host's sessions for this loop
+        book_file: str | None = None        # the order's prompt book (``cooldown``); None: the plain seeded walk
 
         async def __call__(self):
             from tinker_cookbook.tokenizer_utils import get_tokenizer
@@ -332,9 +361,12 @@ def build_classes():
             sizes = {**{n: len(e) for n, e in envs.items()}, **{n: s.size for n, s in agentic.items()}}
             schedule = MixSchedule(sizes, weights, seed=self.seed)
             renderer = renderers.get_renderer(self.renderer_name, tokenizer=get_tokenizer(self.model_name_for_tokenizer))
+            from reliquary.lora_rl.cooldown import PromptBook
+
+            book = PromptBook(self.book_file) if self.book_file else None
             return RegistryMixDataset(envs, schedule, renderer=renderer, groups_per_batch=self.groups_per_batch,
                                       group_size=self.group_size, n_batches=self.n_batches,
-                                      lengths=lengths, agentic=agentic), None
+                                      lengths=lengths, agentic=agentic, book=book), None
 
     return RegistryEnv, RegistryGroup, RegistryMixDataset, RegistryMixDatasetBuilder
 

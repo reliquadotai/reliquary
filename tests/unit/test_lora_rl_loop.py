@@ -151,6 +151,7 @@ def test_cookbook_config_carries_episodes(tmp_path):
     assert builder.task_id == "order-tinker-t1" and builder.model_revision == "r"
     assert builder.max_live_sessions == 2 * 4 * 8      # the batch trained and the one sampled ahead
     assert builder.sessions_file == str(tmp_path / "order-tinker-t1" / "sessions.json")
+    assert builder.book_file == str(tmp_path / "order-tinker-t1" / "prompt-book.json"), "kept with the run's resume"
 
 
 def test_spec_file_roundtrip_and_mode(tmp_path):

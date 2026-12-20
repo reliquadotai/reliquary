@@ -368,10 +368,10 @@ class AgenticSource:
     max_turn_tokens: int
     max_episode_tokens: int
 
-    def group(self, index: int, group_size: int):
+    def group(self, index: int, group_size: int, *, book=None):
         _, AgenticGroup = agentic_classes()
         return AgenticGroup(self.name, index, group_size, self.player, max_turn_tokens=self.max_turn_tokens,
-                            max_episode_tokens=self.max_episode_tokens)
+                            max_episode_tokens=self.max_episode_tokens, book=book)
 
 
 _CURRENT_ENV: contextvars.ContextVar = contextvars.ContextVar("agentic_env", default=None)
@@ -437,8 +437,9 @@ def agentic_classes():
         """``group_size`` episodes of task ``index``; a failed one is left out, under 2 good the group drops."""
 
         def __init__(self, env_name: str, index: int, group_size: int, player, *, max_turn_tokens: int,
-                     max_episode_tokens: int) -> None:
+                     max_episode_tokens: int, book=None) -> None:
             self.env_name, self.index, self.group_size, self.player = env_name, int(index), int(group_size), player
+            self.book = book                # the order's prompt book (``cooldown``): the good episodes' rewards
             self.max_turn_tokens, self.max_episode_tokens = int(max_turn_tokens), int(max_episode_tokens)
             self._envs: list[AgenticEnv] = []
 
@@ -457,6 +458,9 @@ def agentic_classes():
             return await super().run(_ClosingPolicy(policy))
 
         async def compute_group_rewards(self, trajectory_group, env_group):
+            from reliquary.lora_rl.registry_rl import record_outcome
+
+            record_outcome(self.book, self.env_name, self.index, trajectory_group)
             return [(0.0, {}) for _ in trajectory_group]
 
         async def cleanup(self) -> None:
