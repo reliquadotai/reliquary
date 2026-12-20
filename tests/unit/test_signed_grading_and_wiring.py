@@ -280,7 +280,7 @@ def test_a_replay_validator_never_imports_the_sandbox():
     import sys
 
     code = ("import sys, reliquary.validator.corpus_validator, reliquary.validator.corpus_service, "
-            "reliquary.corpus.admission, reliquary.corpus.delivery, reliquary.miner.agentic_miner; "
+            "reliquary.corpus.admission, reliquary.corpus.delivery; "
             "print(any(m.startswith('reliquary_sandbox') for m in sys.modules))")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          cwd=Path(__file__).resolve().parents[2])

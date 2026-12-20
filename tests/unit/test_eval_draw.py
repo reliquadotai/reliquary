@@ -265,18 +265,6 @@ def test_the_miner_picks_a_free_slot_on_an_open_prompt():
     assert pick_draw_slot(job, {**body, "open_count": 0}, {}, set(), rng) is None
 
 
-def test_a_cut_last_turn_is_submitted_under_what_cut_it():
-    from reliquary.miner.agentic_miner import drawn_stop
-
-    job = SimpleNamespace(episode=SimpleNamespace(max_turns=3))
-    stops = frozenset({9})
-    turn = lambda *ids: SimpleNamespace(completion_ids=list(ids))  # noqa: E731
-    assert drawn_stop("agent_completed", [turn(1, 9)], job, stops) == "agent_completed"
-    assert drawn_stop("agent_completed", [turn(1, 2)], job, stops) == "context_length"
-    assert drawn_stop("agent_completed", [turn(9), turn(9), turn(1, 2)], job, stops) == "max_turns"
-    assert drawn_stop("max_turns", [turn(9)], job, stops) == "max_turns"
-
-
 def _diag(**fields):
     from reliquary.environment.forced_sampling import SeedConsistencyDiagnostics
 

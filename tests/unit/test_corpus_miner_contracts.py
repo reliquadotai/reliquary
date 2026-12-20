@@ -159,61 +159,6 @@ def test_the_exit_body_is_signed_for_its_job():
     assert CorpusExitRequest(**body).job_id == "job-1" and body["signature"] == "esig"
 
 
-@pytest.mark.parametrize(("order", "free"), [
-    ({"auction": {"pricing": "contract", "phase": "bidding", "budget": 0, "leased": 0}}, True),
-    ({"auction": {"pricing": "contract", "phase": "running", "budget": 0.0, "leased": 3}}, True),
-    ({"auction": {"pricing": "contract", "phase": "ended", "budget": 0, "leased": 0}}, False),
-    ({"auction": {"budget": 4, "leased": 4}}, False),
-])
-def test_the_follower_reads_a_contract_order(order, free):
-    from reliquary.miner.agentic_follow import leases_free
-
-    assert leases_free(order) is free
-
-
-def test_an_agentic_miner_bids_once_waits_out_the_window_and_stops_on_exit(monkeypatch):
-    import asyncio
-
-    from reliquary.miner import corpus_miner
-    from reliquary.miner.agentic_miner import Identity, harness_key, mine_agentic
-    from tests.unit.test_agentic_miner import FakeClient, FakeEngine, FakeRunner, _drawn_job
-
-    monkeypatch.setattr(corpus_miner, "WINDOW_WAIT_MIN_SECONDS", 0.01)
-    ends = time.time() - 1                                             # closing now: the shortest wait
-
-    class Client(FakeClient):
-        def __init__(self):
-            super().__init__()
-            self.asks, self.standing_bodies = [], []
-            self.answers = [_refused("bidding", _view("bidding", ends=ends)),
-                            _refused("exiting", _view("running", contract={"state": "exiting"}))]
-
-        def standing_ask(self, body):
-            self.standing_bodies.append(body)
-            return {"accepted": True, "reason": "accepted"}
-
-        def ask(self, body):
-            self.asks.append(body)
-            return {"accepted": True, "reason": "accepted", "detail": _view("bidding", ends=ends)}
-
-        def lease(self, body):
-            return self.answers.pop(0)
-
-        def release_lease(self, body):
-            return {"leased": False, "reason": "released"}
-
-    client = Client()
-    identity = Identity("5Hot", sign=lambda body: "sig", episodes=2, sign_lease=lambda body: "lsig",
-                        ask_alpha_per_mtoken=0.4, ask_capacity=8)
-    counts = asyncio.run(asyncio.wait_for(mine_agentic(
-        job=_drawn_job(), identities=[identity], client=client, engine=FakeEngine(),
-        runners={harness_key(None): FakeRunner()}, decode=lambda ids: "".join(map(str, ids)),
-        concurrency=1), timeout=10))
-    assert len(client.asks) == 1 and [b["capacity"] for b in client.standing_bodies] == [8, 0]   # withdrawn on exit
-    assert counts["5Hot"]["lease_bidding"] == 1 and counts["5Hot"]["lease_exiting"] == 1
-    assert client.answers == []
-
-
 def test_the_http_client_posts_standing_offers_and_exits():
     import httpx
 
@@ -281,120 +226,6 @@ def test_the_rl_transport_signs_its_standing_offer_and_exit_for_their_routes():
 def _contract_order(job_id, phase="running"):
     return {"job_id": job_id, "state": "open", "model": "org/A", "revision": "a" * 40, "pricing": "contract",
             "auction": {"pricing": "contract", "phase": phase, "ceiling_alpha_per_mtoken": 1.0}}
-
-
-def _follower(orders, own, **options):
-    from types import SimpleNamespace
-
-    from reliquary.miner import agentic_follow as follow
-
-    launched, children = [], {}
-
-    class Child:
-        def __init__(self):
-            self.code = None
-
-        def poll(self):
-            return self.code
-
-        def terminate(self):
-            self.code = -15
-
-        def wait(self, timeout=None):
-            return self.code
-
-        def kill(self):
-            self.code = -9
-
-    def launch(job_id, slot, hotkey):
-        launched.append(job_id)
-        children[job_id] = Child()
-        return children[job_id]
-
-    job = SimpleNamespace(checkpoint_repo="org/A", checkpoint_revision="a" * 40,
-                          episode=SimpleNamespace(kind="suite", max_total_tokens=1000))
-    follower = follow.AgenticFollower(
-        list_jobs=lambda: {"sandbox_hotkey": "5Val", "orders": orders()}, read_manifest=lambda job_id: job,
-        launch=launch, fetch=lambda m: None, parse=lambda raw: raw, serve_refusal=lambda j: None,
-        sleep=lambda s: None, own_view=own, **options)
-    return follower, launched, children
-
-
-def test_the_follower_starts_the_job_it_holds_a_contract_on(monkeypatch):
-    from reliquary.corpus import job as job_module
-
-    monkeypatch.setattr(job_module, "is_signed_sandbox", lambda job: False)
-    views = {"lost": {"phase": "running", "contract": None},
-             "won": {"phase": "running", "contract": {"state": "active", "price_alpha_per_mtoken": 0.3}},
-             "left": {"phase": "running", "contract": {"state": "exiting"}}}
-    orders = [_contract_order("lost"), _contract_order("left"), _contract_order("won"),
-              {"job_id": "auction", "state": "open", "model": "org/A", "revision": "a" * 40,
-               "auction": {"price_alpha_per_mtoken": 0.9}}]
-    follower, launched, _ = _follower(lambda: orders, views.get)
-    follower.step()
-    assert launched == ["won"]                        # its contract first, over a better paying auction
-    assert "left" in follower.done                    # its exit is final: never started again
-
-
-def test_a_child_left_uncontracted_frees_its_slot_until_a_window_opens(monkeypatch):
-    from reliquary.corpus import job as job_module
-    from reliquary.miner import agentic_follow as follow
-
-    monkeypatch.setattr(job_module, "is_signed_sandbox", lambda job: False)
-    now = [0.0]
-    views = {"a": {"phase": "bidding", "contract": None}, "b": {"phase": "running", "contract": None}}
-    orders = [_contract_order("a"), _contract_order("b")]
-    follower, launched, children = _follower(lambda: orders, views.get, clock=lambda: now[0])
-    follower.step()
-    assert launched == ["a"]                          # a window open: the child bids there
-    views["a"] = {"phase": "running", "contract": None}  # it lost: its child ends
-    children["a"].code = follow.UNCONTRACTED_EXIT_CODE
-    views["b"] = {"phase": "topup", "contract": None}
-    follower.step()
-    assert launched == ["a", "b"] and "a" in follower.uncontracted and "a" not in follower.done
-    # Without its own view, a left order waits UNCONTRACTED_RECHECK_SECONDS.
-    follower.own_view = None
-    children["b"].code = follow.UNCONTRACTED_EXIT_CODE
-    now[0] += 30
-    follower.step()
-    assert launched == ["a", "b"]
-    now[0] += follow.UNCONTRACTED_RECHECK_SECONDS
-    follower.step()
-    assert launched[2:] == ["a"]
-
-
-def test_a_followed_agentic_child_leaves_a_job_it_holds_no_contract_on():
-    import asyncio
-
-    from reliquary.miner.agentic_miner import Identity, harness_key, mine_agentic
-    from tests.unit.test_agentic_miner import FakeClient, FakeEngine, FakeRunner, _drawn_job
-
-    class Client(FakeClient):
-        def __init__(self):
-            super().__init__()
-            self.leases = 0
-
-        def standing_ask(self, body):
-            return {"accepted": True, "reason": "accepted"}
-
-        def ask(self, body):
-            return {"accepted": False, "reason": "window_closed", "detail": _view("running")}
-
-        def lease(self, body):
-            self.leases += 1
-            return _refused("not_contracted", _view("running"))
-
-        def release_lease(self, body):
-            return {"leased": False, "reason": "released"}
-
-    client = Client()
-    identity = Identity("5Hot", sign=lambda body: "sig", episodes=2, sign_lease=lambda body: "lsig",
-                        ask_alpha_per_mtoken=0.4, ask_capacity=8, leave_uncontracted=True)
-    counts = asyncio.run(asyncio.wait_for(mine_agentic(
-        job=_drawn_job(), identities=[identity], client=client, engine=FakeEngine(),
-        runners={harness_key(None): FakeRunner()}, decode=lambda ids: "".join(map(str, ids)),
-        concurrency=1), timeout=10))
-    assert counts["5Hot"]["left_uncontracted"] == 1 and client.leases == 1
 
 
 # --- leaving a contract withdraws the standing offer; the single-turn follower ----------------------------
@@ -498,15 +329,6 @@ def test_the_single_turn_follower_mines_its_contract_first_and_never_an_exited_j
     # its contract first; never "lost" (no window), "left" (its exit) nor "won" again after its exit
     assert mined[:3] == ["won", "auction", "later"] and "lost" not in mined and "left" not in mined
     assert mined.count("won") == 1 and mined.count("later") == 1
-
-
-def test_an_agentic_miner_offers_no_more_than_it_runs_at_once():
-    from reliquary.cli.main import _agentic_ask_capacity
-
-    assert _agentic_ask_capacity(0.4, None, 4) == 4
-    assert _agentic_ask_capacity(0.4, 16, 4) == 4                     # a follower slot's share: never more
-    assert _agentic_ask_capacity(0.4, 2, 4) == 2
-    assert _agentic_ask_capacity(None, None, 4) is None
 
 
 def test_a_withdrawal_still_refused_after_its_retry_is_not_counted():

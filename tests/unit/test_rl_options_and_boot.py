@@ -7,7 +7,6 @@ import pytest
 
 pytest.importorskip("reliquary_sandbox.attest")
 
-from reliquary.sandbox.routes import REFUSAL_STATUS  # noqa: E402
 from reliquary.sandbox.tasks import ResolvedTask  # noqa: E402
 from tests.unit.episode_v2_fixtures import ENV_PACKAGE, EPISODE, SANDBOX_ENV  # noqa: E402
 from tests.unit.sandbox_fixtures import ADDRESS, BUDGETS, ENV, IMAGE, MACHINE, NOW, capacity_report  # noqa: E402
@@ -180,13 +179,6 @@ async def test_without_a_boot_wait_the_start_is_unchanged(tmp_path):
         job.close()
     assert "watch_served_forever" not in names
     await services.stop()
-
-
-def test_the_unserved_refusal_is_retried():
-    from reliquary.miner.rl_episode_client import RL_THROTTLES
-
-    assert REFUSAL_STATUS["environment_unserved"] == 503
-    assert "environment_unserved" in RL_THROTTLES          # the miner reopens; never "not serving"
 
 
 @pytest.mark.parametrize("window", ["missing", 121, 600, 0, -5, "120", 120.0, True, None])

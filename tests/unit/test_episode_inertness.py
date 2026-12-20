@@ -52,8 +52,6 @@ EPISODE_MODULES = (
     "reliquary.protocol.service_episode", "reliquary.sandbox.rl_engagements", "reliquary.sandbox.rl_routes",
     "reliquary.validator.episode_admission", "reliquary.validator.episode_intake",
     "reliquary.validator.rl_sandbox_wiring", "reliquary.environment.signed_episode", "reliquary.miner.forced_draw",
-    "reliquary.miner.episode_group_miner", "reliquary.miner.episode_commit", "reliquary.miner.rl_episode_client",
-    "reliquary.miner.episode_mining",
 )
 
 
@@ -101,7 +99,6 @@ def test_a_cold_import_of_the_legacy_single_turn_and_corpus_entry_points_loads_n
         "         'reliquary.protocol.service_contract', 'reliquary.protocol.service_submission',\n"
         "         'reliquary.protocol.toploc_proof', 'reliquary.environment.registry',\n"
         "         'reliquary.services.runtime', 'reliquary.services.admission_policy',\n"
-        "         'reliquary.miner.corpus_generate_server', 'reliquary.miner.signed_episode',\n"
         "         'reliquary.miner.agentic_episode', 'reliquary.trainer.publisher', 'reliquary.cli.main']\n"
         "names += ['reliquary.validator.' + os.path.basename(p)[:-3] for p in glob.glob('reliquary/validator/corpus_*.py')]\n"
         "names += ['reliquary.corpus.' + os.path.basename(p)[:-3] for p in glob.glob('reliquary/corpus/*.py')\n"
@@ -343,7 +340,7 @@ EPISODE_ARMED_SUITES = (
     "test_toploc_check.py", "test_toploc_verdict.py", "test_forced_seed_verifier.py", "test_episode_protocol.py",
     "test_profile_golden_digests.py",
     # corpus miner and sandbox
-    "test_corpus_generate_server.py", "test_sandbox_sessions.py", "test_sandbox_routes.py",
+    "test_sandbox_sessions.py", "test_sandbox_routes.py",
     "test_signed_grading_and_wiring.py", "test_signed_intake.py", "test_signed_miner.py",
     "test_corpus_signature.py",
 )
@@ -410,4 +407,4 @@ def test_the_episode_tripwires_really_fire_and_record(episode_wires):
     assert episode_wires == ["reliquary.validator.verifier.signed_episode_spans",
                              "reliquary.shared.training_payload._is_signed_episode"]
     episode_wires.clear()
-    assert len(rl_tripwires.EPISODE_ARMED) >= 36 and len(rl_tripwires.EPISODE_CONDITIONAL) >= 16
+    assert len(rl_tripwires.EPISODE_ARMED) >= 36 and len(rl_tripwires.EPISODE_CONDITIONAL) >= 15

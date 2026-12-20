@@ -469,39 +469,6 @@ def test_a_quota_refusal_lowers_the_limit_and_holds_the_gate(tmp_path):
     assert signed_runner.live_limit == 1
 
 
-def test_the_live_limit_moves_both_ways():
-    from reliquary.miner.signed_episode import _LiveLimit
-
-    async def main():
-        limit = _LiveLimit(1)
-        await limit.acquire()
-        waiters = [asyncio.ensure_future(limit.acquire()) for _ in range(3)]
-        await asyncio.sleep(0)
-        assert limit.held == 1
-        limit.set_limit(3)                                  # grows: two waiters enter at once
-        await asyncio.sleep(0)
-        assert limit.held == 3 and sum(w.done() for w in waiters) == 2
-        limit.set_limit(1)                                  # shrinks: holders finish, nobody new enters
-        limit.release()
-        await asyncio.sleep(0)
-        assert limit.held == 2 and sum(w.done() for w in waiters) == 2
-        pending = next(w for w in waiters if not w.done())
-        pending.cancel()
-        await asyncio.gather(pending, return_exceptions=True)
-        limit.release()
-        limit.release()
-        await limit.acquire()
-        assert limit.held == 1
-
-    asyncio.run(main())
-
-
-def test_the_rl_runner_ignores_allowances():
-    from reliquary.miner.rl_episode_client import RlSignedEpisodeRunner
-
-    assert RlSignedEpisodeRunner.follows_allowance is False
-
-
 def test_fleet_full_refusals_are_counted_per_job_for_ten_minutes():
     book = SessionBook(SandboxPolicy())
     quota, clock = quota_of(book, capacity=2)
@@ -646,7 +613,7 @@ def test_the_open_request_bounds_the_want(want, ok):
 
 
 def test_the_want_is_signed_with_the_engagement():
-    from reliquary.miner.signed_episode import signed_open_request
+    from tests.unit.session_requests import signed_open_request  # noqa: E402
     from reliquary.protocol.signatures import build_sandbox_open_binding
 
     kw = dict(hotkey="5Hot", job_id=JOB, prompt_index=3, sign_binding=lambda b: b.hex(), now=NOW,
@@ -668,24 +635,6 @@ def test_the_miner_declares_its_want_only_once_the_validator_reads_it(tmp_path):
     old, old_runner = _miner_run(tmp_path / "old", grant_extra={"allowance": 10}, max_live=64)
     assert not old_runner.declares_want
     assert all("want" not in body["engagement"] for body in old.opened)
-
-
-def test_the_miners_want_is_its_batch_within_its_bound(tmp_path):
-    signed = tm._transcript(tmp_path)
-    signed_runner = tm.runner(tm.FakeSessions(grant=tm._grant(signed)), tm.FakeSandboxRunner(signed), max_live=64)
-    assert signed_runner.want == 64
-    from reliquary.miner.signed_episode import SignedSweEpisodeRunner
-
-    smaller = SignedSweEpisodeRunner(**{**_runner_kwargs(signed_runner), "max_live": 64, "want": 24})
-    assert smaller.want == 24
-    capped = SignedSweEpisodeRunner(**{**_runner_kwargs(signed_runner), "max_live": 6, "want": 24})
-    assert capped.want == 6
-
-
-def _runner_kwargs(signed_runner):
-    return dict(job=tm.JOB, hotkey=tm.HOT, sign_binding=lambda binding: "s", sessions=signed_runner._sessions,
-                model_name="m", renderer_model_dir="/ck", generate_url="http://127.0.0.1:1",
-                sampling=tm.JOB.sampling, source=signed_runner._source)
 
 
 def test_a_quota_refusal_also_turns_the_declaration_on(tmp_path):
@@ -727,20 +676,3 @@ def test_a_rolled_back_validator_turns_the_declaration_off_and_the_open_goes_thr
                      tm.FakeSandboxRunner(signed), max_live=16)
     with pytest.raises(tm.SessionRefused):
         asyncio.run(bare._open(3, object()))
-
-
-def test_the_rl_runner_never_declares():
-    from reliquary.miner.rl_episode_client import RlSignedEpisodeRunner
-
-    runner = object.__new__(RlSignedEpisodeRunner)
-    runner.declares_want, runner.want = True, 16
-    assert runner._declared_want() is None
-
-
-def test_each_hotkey_declares_its_share_of_the_process_batch():
-    from reliquary.miner.agentic_miner import declared_want
-
-    assert declared_want(64, 8, 1) == 8                  # the default --concurrency
-    assert declared_want(64, 128, 1) == 64               # bounded by --max-live-per-job
-    assert declared_want(64, 100, 3) == 34               # shared by its identities, rounded up
-    assert declared_want(64, 1, 4) == 1

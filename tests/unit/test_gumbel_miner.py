@@ -158,16 +158,6 @@ def test_the_fp32_head_defaults_to_the_active_profile(monkeypatch):
     assert _built_engine(monkeypatch)["hf_overrides"] == {"head_dtype": "float32"}
 
 
-def test_the_forced_corpus_core_takes_the_fp32_head(monkeypatch):
-    from tests.unit.test_forced_draw import _FakeLLM, _core
-
-    monkeypatch.setattr("reliquary.constants.LM_HEAD_FP32", True)
-    _core(True, monkeypatch)
-    assert _FakeLLM.kwargs["hf_overrides"] == {"head_dtype": "float32"}
-    _core(False, monkeypatch)  # free sampling draws nothing: the model's own head
-    assert "hf_overrides" not in _FakeLLM.kwargs
-
-
 def test_the_hf_processor_draws_gumbel(gumbel):
     from reliquary.miner.forced_seed_sampler import ForcedSeedLogitsProcessor
 

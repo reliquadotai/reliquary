@@ -1,21 +1,12 @@
 """The issuer reports its sessions and records their faults on the session record."""
 import asyncio
 import dataclasses
-import json
 from types import SimpleNamespace
 
 import pytest
 
 attest = pytest.importorskip("reliquary_sandbox.attest")
-
-from reliquary.miner.rl_episode_client import RlSignedEpisodeRunner  # noqa: E402
-from reliquary.miner.signed_episode import (  # noqa: E402
-    SignedSweEpisodeRunner,
-    open_refusal_of,
-    signed_close_request,
-)
 from reliquary.protocol.sandbox_session import SandboxSessionCloseRequest  # noqa: E402
-from reliquary.protocol.signatures import build_sandbox_close_binding  # noqa: E402
 from reliquary.sandbox import sessions as sessions_module  # noqa: E402
 from reliquary.sandbox.sessions import (  # noqa: E402
     Grant,
@@ -166,11 +157,6 @@ def test_a_pool_abort_caused_by_others_counts_toward_no_cap_and_frees_the_engage
     assert pool_abort_fault(own) is None                                  # the miner's own: an ordinary abort
 
 
-def test_both_runners_forward_a_receipt():
-    assert SignedSweEpisodeRunner.forwards_open_refusal is True
-    assert RlSignedEpisodeRunner.forwards_open_refusal is True
-
-
 def test_a_proven_runtime_start_failure_is_recorded(tmp_path, monkeypatch):
     env = rl(build(tmp_path))
     grant = open_(env, 0)
@@ -234,27 +220,6 @@ def test_the_close_request_carries_a_receipt_only_with_a_failed_open():
         SandboxSessionCloseRequest(**base, reason="withdraw", transcript={}, open_refusal=RECEIPT)
     with pytest.raises(ValueError):
         SandboxSessionCloseRequest(**base, reason="open_failed", open_refusal={"x": "y" * 5000})
-
-
-def test_the_miner_forwards_the_gateways_receipt_and_its_binding_is_unchanged():
-    error = RuntimeError("open refused")
-    error.open_refusal = RECEIPT
-    try:
-        try:
-            raise error
-        except RuntimeError as inner:
-            raise ValueError("the runner failed") from inner
-    except ValueError as outer:
-        assert open_refusal_of(outer) == RECEIPT
-    assert open_refusal_of(ValueError("no receipt")) is None
-    kwargs = {"hotkey": "5Hot", "session_id": "s", "reason": "open_failed", "transcript": None,
-              "sign_binding": lambda binding: "sig", "now": 1.0, "request_id": "a" * 32,
-              "validator_hotkey": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty", "path": "/rl/sessions/s/close"}
-    plain, carried = signed_close_request(**kwargs), signed_close_request(**kwargs, open_refusal=RECEIPT)
-    assert "open_refusal" not in plain and carried["open_refusal"] == RECEIPT
-    audience = {"validator_hotkey": kwargs["validator_hotkey"], "path": kwargs["path"]}
-    assert build_sandbox_close_binding(plain, **audience) == build_sandbox_close_binding(carried, **audience)
-    assert json.dumps(plain, sort_keys=True)          # still plain JSON
 
 
 def test_a_token_outlives_its_tasks_preparation_at_the_gateway(tmp_path, monkeypatch):

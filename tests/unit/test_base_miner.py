@@ -6,7 +6,6 @@ import pytest
 import typer
 
 from reliquary.cli import main
-from reliquary.miner import agentic_follow
 from reliquary.miner import order_follow as follow
 from reliquary.miner.corpus_miner import NOT_CONTRACTED_WAIT_SECONDS, mine_steps
 from tests.unit.test_draw_leases import _Gen, _granted, _Tok
@@ -36,19 +35,6 @@ class _Clock:
 
     def __call__(self):
         return self.now
-
-
-def test_base_ranked_last():
-    # Listed first and on the loaded model, the base order still waits for every customer order.
-    orders = [_base("base"), _priced("paid", model="org/B")]
-    assert follow.choose_order(orders, current=f"{MODEL}@{REV}") == ("paid", None)
-    assert follow.choose_order([_base("base")]) == ("base", None)
-    assert follow.choose_order([_base("base"), _contract("c")], held=frozenset({"c"})) == ("c", None)
-    # The agentic ranking too: a base order after an order paying nothing.
-    base = agentic_follow.Candidate("base", MODEL, 0.0, True, False, base=True)
-    free = agentic_follow.Candidate("free", "org/B", 0.0, True, False)
-    assert [c.job_id for c in agentic_follow.rank([base, free], loaded=frozenset({MODEL}))] == ["free", "base"]
-    assert agentic_follow.leases_free(_base("x")) and not agentic_follow.leases_free(_base("x", ended=True))
 
 
 def test_contract_preempts_base_and_releases_leases():

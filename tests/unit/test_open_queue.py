@@ -7,9 +7,6 @@ import pytest
 attest = pytest.importorskip("reliquary_sandbox.attest")
 
 from reliquary.sandbox.open_queue import OpenQueue  # noqa: E402
-from reliquary.miner.rl_episode_client import RL_FINAL_REFUSALS, RL_THROTTLES  # noqa: E402
-from reliquary.miner.signed_episode import SignedSweEpisodeRunner  # noqa: E402
-from reliquary.protocol.sandbox_session import SessionRefused  # noqa: E402
 from reliquary.sandbox.fleet import Placement  # noqa: E402
 from reliquary.sandbox.routes import REFUSAL_STATUS  # noqa: E402
 from reliquary.sandbox.sessions import Grant, _placement_class  # noqa: E402
@@ -434,17 +431,6 @@ def test_the_queue_refusals_are_retried_by_the_miner():
     assert REFUSAL_STATUS["sandbox_saturated"] == REFUSAL_STATUS["open_queue_full"] == 503
     assert REFUSAL_STATUS["open_queue_key_full"] == REFUSAL_STATUS["open_queued"] == 429
     assert REFUSAL_STATUS["task_unplaceable"] == 409
-
-
-def test_the_2c_miner_reopens_under_saturation_and_drops_an_unplaceable_seed():
-    assert {"sandbox_saturated", "open_queue_full"} <= RL_THROTTLES
-    assert "task_unplaceable" in RL_FINAL_REFUSALS
-    runner = SimpleNamespace(validator_throttles=RL_THROTTLES, _backoff=0, _unavailable=0,
-                             _hold_opens=lambda seconds: None)
-    for _ in range(12):                              # more than MAX_UNAVAILABLE in a row
-        answer = SignedSweEpisodeRunner._note_refusal(
-            runner, SessionRefused("sandbox_saturated", {}, status=503, retry_after=10))
-        assert answer.reason == "sandbox_saturated"  # never validator_unavailable
 
 
 def test_the_wiring_builds_the_queue_with_the_quota_and_wakes_it_on_each_poll(tmp_path):

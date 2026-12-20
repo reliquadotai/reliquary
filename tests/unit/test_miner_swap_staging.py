@@ -6,8 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from reliquary.miner.rl_async import FakeGroupGenerator, StagedShards, VllmGroupGenerator
-from reliquary.miner.rl_async_episodes import MixedGenerator
+from reliquary.miner.rl_async import FakeGroupGenerator, VllmGroupGenerator
 from reliquary.shared import ckpt_delta
 
 from tests.unit.test_rl_async_miner import index, miner_for
@@ -83,40 +82,6 @@ def test_a_failed_push_clears_the_staged_shards(tmp_path, writes):
     with pytest.raises(RuntimeError, match="push failed"):
         gen.load_weights(STATE, 2)                                   # groups running: raised, not rebuilt
     assert not gen.staged.folder.exists()
-
-
-class Loader:
-    """``EpisodeWeights``' staging surface without an engine."""
-
-    def __init__(self, folder):
-        self.staged, self._owns_staged, self.pushed = StagedShards(folder), True, []
-
-    def stage(self, state, version):
-        self.staged.stage(state, version)
-
-    def share_staged(self, staged):
-        self.staged, self._owns_staged = staged, False
-
-    def __call__(self, state, version):
-        self.pushed.append(self.staged.paths(state, version))
-        if self._owns_staged:
-            self.staged.clear()
-
-
-def test_a_mixed_miner_writes_one_copy_for_both_engines(tmp_path, writes):
-    from reliquary.miner.rl_async_episodes import EpisodeLeaseGenerator
-
-    single = vllm_gen(tmp_path)
-    loader = Loader(tmp_path / "episodes")
-    episodes = EpisodeLeaseGenerator.__new__(EpisodeLeaseGenerator)
-    episodes._load = loader
-    mixed = MixedGenerator(episodes=episodes, single=single)
-    assert single.staged is loader.staged
-    mixed.stage_weights(STATE, 9)
-    mixed.load_weights(STATE, 9)
-    assert len(writes) == 1
-    assert single._engine._llm.loaded == loader.pushed               # the same shards for both
-    assert not single.staged.folder.exists()
 
 
 class StagingGenerator(FakeGroupGenerator):

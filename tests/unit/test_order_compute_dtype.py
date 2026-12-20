@@ -433,25 +433,6 @@ def test_the_engine_dtype_refusal_names_both_dtypes():
     assert "float16" in refusal and "bfloat16" in refusal and "restart" in refusal
 
 
-def test_the_agentic_miner_refuses_a_core_in_another_dtype(monkeypatch):
-    import asyncio
-
-    from reliquary.miner import agentic_miner, corpus_generate_server, suite_episode
-
-    monkeypatch.setattr(corpus_generate_server, "VllmTurnCore",
-                        lambda checkpoint_dir, **kw: SimpleNamespace(dtype="bfloat16"))
-    monkeypatch.setattr(suite_episode, "suite_stop_ids", lambda encode: [2])
-    monkeypatch.setattr(agentic_miner, "has_draw", lambda job: True)
-    started = []
-    monkeypatch.setattr(corpus_generate_server, "GenerateEngine", lambda core, **kw: started.append(core))
-    job = SimpleNamespace(dtype="float16", sampling=SimpleNamespace(), episode=SimpleNamespace(
-        max_total_tokens=64, max_tokens_per_turn=8))
-    with pytest.raises(agentic_miner.CorpusMinerHalted, match="restart"):
-        asyncio.run(agentic_miner.run_suite_miner(job=job, checkpoint_dir="ckpt", proof=None,
-                                                  tokenizer=SimpleNamespace(), identities=[], client=None))
-    assert started == []
-
-
 def test_the_contract_bids_of_a_float16_job_stand_on_its_own_market():
     from reliquary.miner.corpus_miner import ContractBids
     from tests.unit.test_eval_draw import _job
@@ -475,48 +456,6 @@ def test_the_corpus_vllm_generator_builds_its_engine_in_the_jobs_dtype(monkeypat
     assert generator._llm.kwargs["dtype"] == dtype
     assert VllmGenerator("/fake/checkpoint", sampling, SimpleNamespace(chunk_tokens=32, topk=8),
                          7)._llm.kwargs["dtype"] == "bfloat16"
-
-
-def test_the_agentic_turn_core_builds_its_engine_in_the_jobs_dtype(monkeypatch):
-    from types import SimpleNamespace
-
-    from reliquary.miner.corpus_generate_server import VllmTurnCore
-    from tests.unit.test_forced_draw import _FakeLLM, _core
-
-    _core(True, monkeypatch)
-    assert _FakeLLM.kwargs["dtype"] == "bfloat16"
-    core = VllmTurnCore("ckpt", sampling=SimpleNamespace(temperature=1.0, top_p=1.0, top_k=0),
-                        proof=None, stop_token_ids=[2], max_total_tokens=64, forced=True, lm_head_fp32=True,
-                        dtype="float16")
-    assert _FakeLLM.kwargs["dtype"] == "float16" and core.dtype == "float16"
-    # The fp32 head is kept as it was.
-    assert _FakeLLM.kwargs["hf_overrides"] == {"head_dtype": "float32"}
-
-
-def test_the_suite_miner_builds_its_core_in_the_jobs_dtype(monkeypatch):
-    import asyncio
-    from types import SimpleNamespace
-
-    from reliquary.miner import agentic_miner, corpus_generate_server, suite_episode
-
-    built = {}
-
-    class _Stop(Exception):
-        pass
-
-    def core(checkpoint_dir, **kwargs):
-        built.update(kwargs)
-        raise _Stop
-
-    monkeypatch.setattr(corpus_generate_server, "VllmTurnCore", core)
-    monkeypatch.setattr(suite_episode, "suite_stop_ids", lambda encode: [2])
-    monkeypatch.setattr(agentic_miner, "has_draw", lambda job: True)
-    job = SimpleNamespace(dtype="float16", sampling=SimpleNamespace(), episode=SimpleNamespace(
-        max_total_tokens=64, max_tokens_per_turn=8))
-    with pytest.raises(_Stop):
-        asyncio.run(agentic_miner.run_suite_miner(job=job, checkpoint_dir="ckpt", proof=None,
-                                                  tokenizer=SimpleNamespace(), identities=[], client=None))
-    assert built["dtype"] == "float16" and built["forced"] is True and built["lm_head_fp32"] is True
 
 
 class _RolloutLLM:

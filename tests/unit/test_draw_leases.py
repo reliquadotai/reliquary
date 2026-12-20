@@ -330,28 +330,6 @@ def _episode(wall_s=7200, sandbox=True, max_total_tokens=60000):
                            sandbox=SimpleNamespace(budgets=budgets) if sandbox else None)
 
 
-def test_a_signed_episode_lease_outlasts_the_miners_episode_deadline():
-    from reliquary.corpus.draw_leases import EPISODE_LEASE_MARGIN_SECONDS, episode_lease_floor
-    from reliquary.miner.signed_episode import SignedSweEpisodeRunner
-
-    job = _job(episode=_episode())
-    # The miner's own bound on one episode, as its runner computes it.
-    runner = SignedSweEpisodeRunner.__new__(SignedSweEpisodeRunner)
-    runner._job = job
-    deadline = runner.deadline(0)
-    assert deadline == 900 + 7200 + 1800 + 120
-    assert episode_lease_floor(job) == deadline + EPISODE_LEASE_MARGIN_SECONDS
-    assert lease_seconds(job) >= deadline
-    ledger = SlotLedger(prompt_start=10, prompt_count=3, slots_per_prompt=2)
-    clock = Clock()
-    # Even a job or an auction asking for less: the lease still covers the episode.
-    leases = DrawLeases(job, clock=clock, seconds=100.0, limit_per_hotkey=False)
-    free = free_draw_slots(job, ledger, lambda p, s: False)
-    for asked in (None, 1.0, 520.0):
-        lease = leases.grant("a", free, seconds=asked)
-        assert lease.expires_at - lease.granted_at >= deadline
-
-
 def test_single_turn_and_unsigned_episode_leases_are_unchanged():
     from reliquary.corpus.draw_leases import episode_lease_floor
 

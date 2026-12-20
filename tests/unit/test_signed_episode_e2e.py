@@ -38,9 +38,7 @@ from reliquary.eval.rows import RowMap  # noqa: E402
 from reliquary.infrastructure import corpus_job_store as job_store  # noqa: E402
 from reliquary.infrastructure import corpus_record_store, sandbox_store  # noqa: E402
 from reliquary.infrastructure.corpus_record_store import BucketRecordStore  # noqa: E402
-from reliquary.miner.signed_episode import (  # noqa: E402
-    signed_close_request, signed_open_request,
-)
+from tests.unit.session_requests import signed_close_request, signed_open_request  # noqa: E402
 from reliquary.protocol.corpus_submission import CorpusSubmissionRequest  # noqa: E402
 from reliquary.protocol.sandbox_session import sandbox_close_path, sandbox_open_path  # noqa: E402
 from reliquary.protocol.signatures import (  # noqa: E402
@@ -257,16 +255,6 @@ async def start_episode(grant: dict, command: str):
     observations = [await router.answer(0, calls, call_id) for call_id, _, _ in calls]
     return Played(client=client, episode=episode, prompt=prompt, first=first, command=command,
                   full=R.next_prompt(prompt, first, observations), observations=observations)
-
-
-async def reattach(played: Played) -> None:
-    """The miner's HTTP client for an episode it keeps playing from another event loop
-    (the episode's id and key are all the gateway needs)."""
-    from reliquary_sandbox.episode_client import Episode
-
-    played.client = EpisodeClient(played.client.base_url)
-    played.episode = Episode(played.client, played.episode.id, played.episode.key,
-                             played.episode.record0)
 
 
 async def finish_episode(played: Played) -> Played:
@@ -556,130 +544,6 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
-@pytest.fixture
-def validator_process(tmp_path, gateway, r2, fixed_drand_chain, monkeypatch):  # noqa: F811
-    """`run_corpus_validator` for real (split front, so no GPU): signed jobs A and B and
-    replay episode job C, the sandbox key from the environment, the machine directory
-    in the fake bucket, uvicorn on 127.0.0.1. Stubbed: the GPU process, the model files,
-    the replay job's task set and grade executors, the env packages' install pins, and
-    the TOPLOC audit loop. `run(scenario)` starts it, runs `scenario(app, url)` while it
-    serves, and stops it; each call is a fresh process over the same bucket."""
-    import uvicorn
-
-    import reliquary.shared.modeling as modeling
-    from reliquary.environment import agentic_swe
-    from reliquary.environment.agentic_swe import SweSource
-    from reliquary.infrastructure import corpus_executor_store, storage, task_registry_store
-    from reliquary.sandbox import tasks
-    from reliquary.validator import (
-        agentic_intake, corpus_auditor, corpus_gpu, corpus_grade_remote, corpus_grading,
-        corpus_hot_jobs, corpus_service, corpus_validator,
-    )
-    from reliquary.validator.corpus_split import FrontSplit
-    from tests.unit import corpus_split_fakes as fakes
-
-    # Every R2 client is the fake bucket: nothing leaves the process.
-    for module in (corpus_executor_store, task_registry_store, storage):
-        monkeypatch.setattr(module, "get_s3_client", lambda **kw: r2.client)
-    for job in (JOB_B, JOB_C):
-        asyncio.run(job_store.write_job(job.to_contract(), None, **r2.kwargs))
-    asyncio.run(register(gateway))
-    key_file = tmp_path / "gw" / "gateway" / "validator.pem"
-    assert key_file.is_file()
-    monkeypatch.setenv("RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE", str(key_file))
-    monkeypatch.setenv("RELIQUARY_SANDBOX_VALIDATOR_KEY_ID", gateway.validator.key_id)
-
-    async def idle(*args, **kwargs):
-        await asyncio.sleep(3600)
-
-    async def info(run_dir, **kw):
-        return {"vocab_size": fakes.VOCAB}
-
-    async def no_executors(**kw):
-        return []
-
-    monkeypatch.setattr(modeling, "load_tokenizer", lambda path: TOKENIZER)
-    monkeypatch.setattr(corpus_gpu, "read_info", info)
-    monkeypatch.setattr(corpus_service, "renderer_for_job", lambda job, encode, **kw: object())
-    monkeypatch.setattr(corpus_validator, "_entry_profile", lambda entry: None)
-    monkeypatch.setattr(corpus_hot_jobs, "hot_job_refusal", lambda *a, **kw: None)
-    monkeypatch.setattr(corpus_auditor.CorpusAuditor, "run", idle)
-    monkeypatch.setattr(corpus_grading.CorpusGrader, "run", idle)       # graded by hand below
-    monkeypatch.setattr(corpus_validator, "settle_forever", idle)
-    # The replay job C: its task set, renderer, lease and (empty) grade executor registry.
-    monkeypatch.setattr(agentic_intake, "build_episode_intake", lambda job, **kw: SimpleNamespace(
-        renderer=R, source=SweSource([("i0", "p"), ("i1", "q"), ("i2", "r")])))
-    monkeypatch.setattr(agentic_intake, "build_grade_renderer", lambda job, **kw: SimpleNamespace())
-    monkeypatch.setattr(corpus_grade_remote, "check_replay_lease", lambda job, **kw: None)
-    monkeypatch.setattr(corpus_executor_store, "list_executors", no_executors)
-    # The signed jobs: the real `build_signed_episode_intake` and `wire_signed_job`, over
-    # this test's renderer and prompts instead of reliquary-swe's, without its install pins.
-    monkeypatch.setattr(agentic_swe, "episode_support_refusal", lambda *a, **kw: None)
-    monkeypatch.setattr(agentic_swe, "sandbox_support_refusal", lambda *a, **kw: None)
-    monkeypatch.setattr(agentic_swe, "load_turn_renderer", lambda directory, **kw: R)
-    monkeypatch.setattr(agentic_swe, "job_signed_source", lambda job: SOURCE)
-    monkeypatch.setattr(tasks.SweTaskResolver, "_resolve",
-                        lambda self, index: ResolvedTask(testing.FAKE_IMAGE, {}))
-    # Job B's wiring fails after its session view was registered.
-    real_judge = corpus_validator.wire_job_judge
-
-    def judge(w, **kw):
-        if w.job.job_id == JOB_B.job_id:
-            raise RuntimeError("job B's auditor cannot be wired")
-        return real_judge(w, **kw)
-
-    monkeypatch.setattr(corpus_validator, "wire_job_judge", judge)
-
-    class _Server(uvicorn.Server):
-        scenario = None
-
-        async def serve(self, sockets=None):
-            # No websocket routes: "auto" would import websockets.legacy, deprecated
-            # (an error under this suite's filterwarnings), as test_corpus_multi_job_validator.
-            self.config.ws = "none"
-            serving = asyncio.create_task(super().serve(sockets))
-            try:
-                deadline = time.monotonic() + 60
-                while not self.started:
-                    assert not serving.done() and time.monotonic() < deadline, "uvicorn did not start"
-                    await asyncio.sleep(0.01)
-                await _Server.scenario(self.config.app, f"http://127.0.0.1:{self.config.port}")
-            finally:
-                self.should_exit = True
-                await asyncio.wait_for(serving, 60)
-            raise _Stop()
-
-    monkeypatch.setattr(uvicorn, "Server", _Server)
-
-    def run(scenario, registry=None):
-        """`registry`: the hot job set's entries (None: the jobs given are the jobs served)."""
-        _Server.scenario = scenario
-
-        async def read_entries():
-            return dict(registry)
-
-        split = FrontSplit(directory=str(tmp_path), fingerprint=JOB.checkpoint_sha256,
-                           proof=fakes.PROOF, run_dir=str(tmp_path), links={})
-        with pytest.raises(_Stop):
-            asyncio.run(corpus_validator.run_corpus_validator(
-                jobs=[(_entry(j), 0.1) for j in (JOB.job_id, JOB_B.job_id, JOB_C.job_id)],
-                wallet=SimpleNamespace(hotkey=SimpleNamespace(ss58_address=VALIDATOR.ss58_address)),
-                netuid=81, signer_client=None, http_host="127.0.0.1", http_port=_free_port(),
-                set_weights=False, registration_gate=False, split=split,
-                read_registry=read_entries if registry is not None else None,
-                refresh_every_seconds=3600))
-
-    return SimpleNamespace(run=run, chunk=fakes.PROOF.chunk_tokens)
-
-
-def _sessions_client(url: str):
-    """The miner's own session client, over HTTP to the served validator."""
-    from reliquary.miner.signed_episode import HttpSandboxSessions
-
-    client = httpx.Client(base_url=url, trust_env=False, timeout=30)
-    return client, HttpSandboxSessions(client, validator_hotkey=VALIDATOR.ss58_address)
-
-
 def _open(sessions, *, job_id=JOB.job_id, prompt_index=0, request_id):
     return sessions.open(open_body(request_id, now=time.time(), prompt_index=prompt_index,
                                    job_id=job_id, prefix=sessions.prefix))
@@ -693,120 +557,6 @@ async def _refused(sessions, **kw):
     except SessionRefused as refused:
         return refused
     raise AssertionError(f"granted: {sorted(answer)}")
-
-
-def test_a_signed_job_served_by_the_real_validator_startup_across_a_restart(validator_process):
-    from reliquary.corpus.trajectory import BuiltTrajectory
-    from reliquary.miner.signed_episode import signed_trajectory_precheck, transcript_refusal
-    from reliquary.validator.corpus_grading import CorpusGrader
-
-    seen = {}
-    held, regraded = [], []
-
-    def hold(self, executor_id):
-        held.append(self._job.job_id)
-
-    async def regrade(self, executor_id):
-        regraded.append(self._job.job_id)
-
-    async def first_start(app, url):
-        services, job_set = app.state.corpus_sandbox, app.state.corpus_jobs
-        # Wired: A's view and its transcript grader; B's view forgotten when its
-        # wiring failed; the replay job C has no view.
-        assert set(services.jobs) == {JOB.job_id}
-        assert set(job_set.served) == {JOB.job_id, JOB_C.job_id}
-        assert isinstance(job_set.served[JOB.job_id].grader, SignedEpisodeGrader)
-        assert job_set.served[JOB.job_id].grader._parse_executor is not None
-        # A grade executor quarantine fans out to the replay grader only.
-        dispatcher = app.state.corpus_grade_remote
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(CorpusGrader, "hold_executor", hold)
-            patch.setattr(CorpusGrader, "regrade_executor", regrade)
-            for holder in dispatcher._holders:
-                holder("grade-executor-x")
-            await asyncio.gather(*(listener("grade-executor-x")
-                                   for listener in dispatcher._listeners))
-        await services.fleet.poll_once()
-        client, sessions = _sessions_client(url)
-        try:
-            refused = await _refused(sessions, job_id=JOB_B.job_id, request_id="b" * 32)
-            assert (refused.reason, refused.status) == ("job_not_served", 404)
-            grant = await asyncio.to_thread(_open, sessions, request_id="a" * 32)
-        finally:
-            client.close()
-        seen["grant"] = grant
-        seen["played"] = played = await start_episode(grant, RIGHT)
-        await played.client.aclose()                            # then the validator stops
-
-    validator_process.run(first_start)
-    assert held == [JOB_C.job_id] and regraded == [JOB_C.job_id]
-    grant, played = seen["grant"], seen["played"]
-
-    async def second_start(app, url):
-        services, job_set = app.state.corpus_sandbox, app.state.corpus_jobs
-        # The book came back from the bucket before the routes served.
-        restored = services.book.get(grant["session_id"])
-        assert restored is not None and restored.state == LIVE
-        assert services.book.reserved(JOB.job_id, 0, int(time.time())) == 1
-        assert set(services.jobs) == {JOB.job_id}           # B forgotten again
-        await services.fleet.poll_once()
-        client, sessions = _sessions_client(url)
-        try:
-            refused = await _refused(sessions, request_id="c" * 32)
-            assert (refused.reason, refused.status) == ("prompt_live_cap", 429)
-            assert refused.retry_after is not None
-            await reattach(played)
-            await finish_episode(played)
-            # The miner's own checks pass on what the validator will check.
-            assert transcript_refusal(played.transcript, job=JOB, hotkey=HOTKEY, index=0,
-                                      now=time.time()) is None
-            last = completion()
-            tokens = played.full[len(played.prompt):] + last
-            spans = ((0, len(played.first)), (len(played.full) - len(played.prompt), len(tokens)))
-            built = BuiltTrajectory(
-                prompt_ids=tuple(played.prompt), tokens=tuple(tokens), spans=spans,
-                proofs=tuple((PROOF,) * span_chunk_count(e - s, validator_process.chunk)
-                             for s, e in spans),
-                final_diff=played.finished.state.decode(), stop="agent_completed",
-                transcript=played.transcript)
-            assert signed_trajectory_precheck(R, max_turns=JOB.episode.max_turns)(built) is None
-            request = CorpusSubmissionRequest(
-                job_id=JOB.job_id, miner_hotkey=HOTKEY, cursor=0, prompt_index=0,
-                checkpoint_sha256=JOB.checkpoint_sha256,
-                rendered_prompt=TOKENIZER.decode(played.prompt), trajectory=built.wire(),
-                signature="unsigned")
-            request = request.model_copy(update={"signature": sign(build_corpus_binding(request))})
-            answer = await asyncio.to_thread(client.post, f"/corpus/jobs/{JOB.job_id}/submit",
-                                             json=request.model_dump())
-            assert answer.json()["reason"] == "accepted", answer.json()
-            assert services.book.get(grant["session_id"]).state == SUBMITTED
-            assert services.book.reserved(JOB.job_id, 0, int(time.time())) == 0
-
-            # Graded by the wired grader, from the transcript; exported once.
-            records = BucketRecordStore()
-            (submission_id,) = await records.list_submission_ids(JOB.job_id)
-            await records.write_verdict(JOB.job_id, submission_id, {"passed": True})
-            grade = await job_set.served[JOB.job_id].grader.grade_one(submission_id)
-            assert grade["status"] == "ok" and grade["graded_success"] is True
-            renderer = ExportRenderer()
-            renderer.rendered = list(played.prompt) + tokens
-            counts = {}
-            rows = [row async for row in episode_rows(
-                job=JOB, records=records, renderer=renderer, source=SOURCE, counts=counts,
-                quarantined=())]
-            assert len(rows) == 1 and counts["rows"] == 1
-
-            # Retired: its view is dropped and no session is opened for it again.
-            seen["registry"][TASKS[JOB.job_id]] = _entry(JOB.job_id, status="retired")
-            await job_set.refresh()
-            refused = await _refused(sessions, prompt_index=1, request_id="d" * 32)
-            assert (refused.reason, refused.status) == ("job_not_served", 404)
-            assert JOB.job_id not in services.jobs
-        finally:
-            client.close()
-
-    seen["registry"] = {TASKS[j]: _entry(j) for j in (JOB.job_id, JOB_B.job_id, JOB_C.job_id)}
-    validator_process.run(second_start, registry=seen["registry"])
 
 
 # -- opt-in: the real Qwen3.8 renderer and tokenizer ---------------------------------------

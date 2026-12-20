@@ -150,7 +150,6 @@ EPISODE_CONDITIONAL = (
     ("reliquary.protocol.service_submission", "validate_service_rollout_bindings",
      lambda a, k, r: bool(k.get("signed_episodes"))),
     ("reliquary.shared.training_payload", "_is_signed_episode", lambda a, k, r: bool(r)),
-    ("reliquary.miner.corpus_generate_server", "GenerateEngine.__init__", lambda a, k, r: k.get("draws") is not None),
     ("reliquary.miner.engine", "_single_turn_envs", lambda a, k, r: r[0] is not a[0]),
     ("reliquary.infrastructure.sandbox_store", "R2SessionStore.__init__",
      lambda a, k, r: k.get("prefix", "reliquary/sandbox/sessions/") != "reliquary/sandbox/sessions/"),

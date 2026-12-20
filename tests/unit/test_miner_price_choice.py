@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from reliquary.miner.engine import pick_env_and_prompt
-from reliquary.miner.episode_mining import pick_episode_task
 from reliquary.miner.rl_pay_client import PayWeights, env_choice_mode, weights_from_pay
 
 
@@ -107,21 +106,6 @@ def _view():
     return SimpleNamespace(accepting={"math": True, "code": True},
                            ranges={"math": (0, 100), "code": (0, 100)},
                            cooldowns={}, window=1)
-
-
-def test_episode_order_follows_the_weights():
-    rng = random.Random(2)
-    first = collections.Counter(
-        pick_episode_task(_view(), environments=["math", "code"], sizes={"math": 100, "code": 100},
-                          taken=set(), rng=rng, weights={"math": 9.0, "code": 1.0})[0]
-        for _ in range(2000))
-    assert first["math"] / 2000 > 0.85
-
-
-def test_episode_without_weights_is_todays_shuffle():
-    kwargs = dict(environments=["math", "code"], sizes={"math": 100, "code": 100}, taken=set())
-    assert (pick_episode_task(_view(), rng=random.Random(3), **kwargs)
-            == pick_episode_task(_view(), rng=random.Random(3), weights=None, **kwargs))
 
 
 def test_priced_envs_exhausted_falls_back_to_the_mix_instead_of_crashing():
