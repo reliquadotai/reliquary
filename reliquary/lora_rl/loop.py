@@ -91,7 +91,7 @@ class LoopSpec:
     account: str | None
     log_path: str
     seed: int = 0
-    save_every: int = 10
+    save_every: int = 5          # a restart resumes from the last save: at most 4 steps redone
     model_revision: str | None = None
     # An agentic env's episode block (``customer_env.rl_episodes.episode_block``), by env name.
     episodes: dict[str, dict] = dataclasses.field(default_factory=dict)

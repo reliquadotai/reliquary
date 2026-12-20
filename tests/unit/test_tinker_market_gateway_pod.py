@@ -217,7 +217,7 @@ def test_a_closed_familys_running_gateway_keeps_its_model_type():
 
 def test_qwen4_gateway_defaults_replay_args():
     d = gateway_pod.gateway_defaults("Qwen/Qwen4-35B-A3B")
-    assert d == {"RELIQUARY_MILES_TP": "1", "RELIQUARY_MILES_MODEL_TYPE": "qwen4-35B-A3B",
+    assert d == {"RELIQUARY_MILES_TP": "2", "RELIQUARY_MILES_MODEL_TYPE": "qwen4-35B-A3B",
                  "RELIQUARY_MILES_EXTRA_ARGS": "--megatron-to-hf-mode raw --target-modules attn,mlp "
                                                "--max-tokens-per-gpu 32768 --recompute-granularity full "
                                                "--recompute-method uniform --recompute-num-layers 1 "
@@ -236,7 +236,7 @@ def test_native_lora_args_come_from_the_registry():
 def test_qwen4_gateway_command_runs_native_lora_on_attn_mlp_and_an_env_cannot_drop_it():
     from reliquary.trainer import miles_gateway
 
-    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "1"}
+    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "2"}
     pod = gateway_pod.pod_settings(ENV)
     for given in (None, "--foo", "--target-modules attn,mlp,unembed"):
         pod_env = env if given is None else {**env, "RELIQUARY_MILES_EXTRA_ARGS": given}
@@ -261,7 +261,7 @@ def test_v1_gateway_defaults_unchanged():
 def test_qwen4_replay_args_reach_the_launcher_command():
     from reliquary.trainer import miles_gateway
 
-    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "1"}
+    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "2"}
     pod = gateway_pod.pod_settings(ENV)
     for model, present in (("Qwen/Qwen4-35B-A3B", True), ("Qwen/Qwen3.5-9B", False)):
         settings = miles_gateway.miles_settings({**gateway_pod.gateway_defaults(model), **env}, base_model=model)
@@ -302,7 +302,7 @@ def test_qwen4_loop_model_string_is_the_tokenizer_redirect_key(tmp_path):
 def test_a_pod_env_with_extra_args_keeps_the_replay_args():
     from reliquary.trainer import miles_gateway
 
-    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "1",
+    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "2",
            "RELIQUARY_MILES_EXTRA_ARGS": "--foo"}
     pod = gateway_pod.pod_settings(ENV)
     model = "Qwen/Qwen4-35B-A3B"

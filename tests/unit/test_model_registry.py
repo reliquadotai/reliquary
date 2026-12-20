@@ -267,7 +267,7 @@ def test_qwen4_lora_block_valid():
     f = r.family_by_id("qwen4-35b-a3b")
     assert f.tasks["rl_lora"] == "open" and f.bases[0].miles_model_type == "qwen4-35B-A3B"
     d = next(x for x in r.to_document()["families"] if x["id"] == "qwen4-35b-a3b")
-    assert d["lora"] == {"gpu_families": ["H200"], "tp": 1, "max_lora_rank": 32,
+    assert d["lora"] == {"gpu_families": ["H200"], "tp": 2, "max_lora_rank": 32,
                          "renderer_thinking": "reliquary_qwen4",
                          "renderer_no_thinking": "reliquary_qwen4_disable_thinking"}
 
