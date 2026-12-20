@@ -716,7 +716,7 @@ answers for ANY job, `free` or `miner_walk`:
   your episode ends, and submit still answers `prompt_full` then. Nothing in
   admission changes.
 
-`reliquary corpus mine-agentic` reads it on its own: before starting an
+The agentic miner (`corpus mine-agentic`, removed in phase 4) read it on its own: before starting an
 episode it uses a map at most 30 s old (read again otherwise, one read shared
 by every hotkey of the process), passes over the positions of each hotkey's
 walk whose prompt is full (count `skipped_full`) and starts no more episodes

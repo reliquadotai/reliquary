@@ -114,7 +114,7 @@ jobs:
         test_corpus_period_settlement test_corpus_quota test_corpus_settlement
         test_rl_async_episode_service test_rl_async_episodes
         test_rl_capacity test_rl_capacity_attacks test_rl_check_cap
-        test_rl_engagements test_rl_episode_e2e test_rl_episode_miner_side
+        test_rl_engagements
         test_rl_episode_routes test_rl_episode_wiring test_rl_options_and_boot
         test_rl_pay test_rl_prompt_ranges test_rl_quota
         test_rl_quota_wiring test_rl_saturation test_rl_session_events
