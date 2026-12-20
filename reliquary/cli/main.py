@@ -3742,19 +3742,6 @@ def _contract_exit_code(counts, leave_uncontracted: bool) -> None:
         raise typer.Exit(code=UNCONTRACTED_EXIT_CODE)
 
 
-def _agentic_ask_capacity(alpha: float | None, capacity: int | None, concurrency: int) -> int | None:
-    """The capacity an agentic miner offers: its episodes at once (``--concurrency``, a follower slot's share),
-    never more: a contract is charged on the rate it promises, and the validator caps a hotkey's contracts on a
-    market by it."""
-    if alpha is None:
-        return capacity
-    if capacity is not None and capacity > concurrency:
-        logger.warning("--ask-capacity %d is over the %d episodes this miner runs at once: offering %d",
-                       capacity, concurrency, concurrency)
-        return concurrency
-    return concurrency if capacity is None else capacity
-
-
 @corpus_app.command("mine")
 def corpus_mine(
     validator_url: str = typer.Option(..., "--validator-url"),
@@ -3796,7 +3783,7 @@ def corpus_mine(
 ) -> None:
     """Generate for the corpus job the validator serves, and submit it. Without --job-id, on a validator that
     lists its orders: mine its open single-turn orders one after another, each in its own process (agentic
-    orders are `corpus mine-agentic`'s)."""
+    orders are played by the base markets, not by miners)."""
     from reliquary.miner.env_packages import startup_check
     from reliquary.protocol.profiles import TASK_CONTRACT_ENV_VAR
 
@@ -3807,8 +3794,8 @@ def corpus_mine(
     startup_check(sync_envs=sync_envs)
 
     if job_id is None and _served_orders(validator_url) is not None:
-        from reliquary.miner.agentic_follow import http_listing
-        from reliquary.miner.order_follow import fetch_model, follow_orders, run_child, single_turn_filter
+        from reliquary.miner.order_follow import (
+            fetch_model, follow_orders, http_listing, run_child, single_turn_filter)
 
         argv = ["--validator-url", validator_url, "--wallet-name", wallet_name, "--hotkey", hotkey,
                 "--max-steps", str(max_steps)]
@@ -3925,255 +3912,6 @@ def corpus_mine(
     _contract_exit_code(counts, leave_uncontracted)
 
 
-@corpus_app.command("mine-agentic")
-def corpus_mine_agentic(
-    validator_url: str = typer.Option(..., "--validator-url"),
-    job_id: str = typer.Option(
-        None, "--job-id",
-        help="The episode job to mine; omitted, follow the validator's open agentic orders (best paying first)"),
-    wallet_name: str = typer.Option("default"),
-    hotkey: str = typer.Option("default"),
-    wallet_path: str = typer.Option(os.getenv("BT_WALLET_PATH", "")),
-    concurrency: int = typer.Option(
-        8, "--concurrency", help="Episodes at once (spec section 9: 8 to 11 on one H100)"),
-    episodes: int = typer.Option(0, "--episodes", help="0 = until the job completes"),
-    port: int = typer.Option(8011, "--port", help="Loopback port of the generate endpoint"),
-    gpu_memory_utilization: float = typer.Option(None, "--gpu-memory-utilization"),
-    max_num_seqs: int = typer.Option(
-        16, "--max-num-seqs",
-        help="vLLM's concurrent sequences; lower it if turns fail as preempted (unprovable)"),
-    validator_hotkey: str = typer.Option(
-        None, "--validator-hotkey",
-        help="The validator's ss58 hotkey; signed-sandbox jobs sign their session requests "
-             "for it. Omitted, the one the validator names in /corpus/jobs (sandbox_hotkey)"),
-    max_live_per_job: int = typer.Option(
-        64, "--max-live-per-job", min=1,
-        help="Signed-sandbox jobs: this miner's upper bound on live sessions at once for a hotkey "
-             "on the job (its batch). The validator names each hotkey's allowance (its fair share "
-             "of the sandbox fleet) and the miner grows to min(this, allowance); a validator that "
-             "names none keeps it at 4. Episodes also run at most --concurrency at once. The miner "
-             "declares min(this, --concurrency) as its want, which sizes the sandbox fleet: set "
-             "--concurrency to the episodes your GPU can run at once"),
-    sync_envs: bool = typer.Option(
-        True, "--sync-envs/--no-sync-envs",
-        help="At start, install the agentic orders' env packages and harness that are missing or not at this "
-             "build's pins (`reliquary miner-envs --sync`); the check is logged either way"),
-    ask_alpha_per_mtoken: float = typer.Option(
-        None, "--ask-alpha-per-mtoken",
-        help="An order priced by auction: the alpha per million verified tokens this hotkey works for"),
-    ask_capacity: int = typer.Option(
-        None, "--ask-capacity",
-        help="An order priced by auction: the samples this hotkey holds at once (default: its --concurrency)"),
-    exit_job: str = typer.Option(
-        None, "--exit-job",
-        help="An order priced by contract: leave this hotkey's contract on it with notice, print the validator's "
-             "answer and stop"),
-    leave_uncontracted: bool = typer.Option(
-        False, "--leave-uncontracted", hidden=True,
-        help="Set by the order follower: end (exit 75) on an order priced by contract this hotkey holds no "
-             "contract on, outside a window"),
-    max_jobs: int = typer.Option(
-        1, "--max-jobs", min=1,
-        help="Following orders (no --job-id): orders mined at once, each in its own process and vLLM, with an "
-             "even share of --concurrency. With --gpus, one card each; without, they split the card's memory"),
-    gpus: str = typer.Option(
-        "", "--gpus",
-        help="Following orders: comma-separated CUDA devices, one per order mined at once (--max-jobs left at 1 "
-             "becomes their count)"),
-    model: list[str] = typer.Option(
-        [], "--model",
-        help="Following orders: mine only orders on this model (repo or repo@revision); repeatable"),
-    max_context: int = typer.Option(
-        None, "--max-context",
-        help="Following orders: skip orders whose episodes take more tokens than this card holds"),
-) -> None:
-    """Mine an agentic (episode) corpus job against a local vLLM with per-turn
-    proofs. Without --job-id, follow the validator's open agentic orders: the ones this install
-    serves (env package at the order's pin, sandbox extra, --model, --max-context), best paying first,
-    each in its own process, the next one when it ends. A SWE replay job (harness bash) runs verifiers + reliquary-swe episodes
-    and needs Docker and the job's pinned reliquary-swe, verifiers and renderers.
-    A signed-sandbox SWE job needs no Docker: every tool call runs on the
-    validator's sandbox machines (it needs `--validator-hotkey` and the
-    reliquary[sandbox-miner] extra). A suite job (harness suite) runs a registered
-    episode environment in process and needs only that environment's pinned wheel."""
-    from reliquary.miner.env_packages import startup_check
-    from reliquary.protocol.profiles import TASK_CONTRACT_ENV_VAR
-
-    setup_logging("INFO")
-    if exit_job:
-        _corpus_exit(validator_url, exit_job, wallet_name=wallet_name, hotkey=hotkey, wallet_path=wallet_path)
-        return
-    startup_check(sync_envs=sync_envs)
-    from reliquary.customer_env.frozen import EVAL_CONTROL_URL_ENV
-
-    # A customer version's frozen tasks come from the order control serving its job (a miner has no env hub).
-    os.environ[EVAL_CONTROL_URL_ENV] = validator_url.rstrip("/")
-
-    if job_id is None:
-        _follow_agentic_orders(
-            validator_url=validator_url, validator_hotkey=validator_hotkey, max_jobs=max_jobs, gpus=gpus,
-            miner_hotkey=_wallet_address(wallet_name, hotkey, wallet_path),
-            models=model, max_context=max_context, port=port, concurrency=concurrency,
-            gpu_memory_utilization=gpu_memory_utilization,
-            argv=_agentic_child_argv(
-                validator_url=validator_url, wallet_name=wallet_name, hotkey=hotkey, wallet_path=wallet_path,
-                episodes=episodes, max_num_seqs=max_num_seqs, max_live_per_job=max_live_per_job,
-                ask_alpha_per_mtoken=ask_alpha_per_mtoken, ask_capacity=ask_capacity))
-        return
-    if TASK_CONTRACT_ENV_VAR not in os.environ:
-        _restart_with_served_contract(validator_url, job_id)
-    import bittensor as bt
-    import httpx
-    from huggingface_hub import snapshot_download
-
-    from reliquary.corpus.encoding import checkpoint_fingerprint
-    from reliquary.corpus.job import parse_job
-    from reliquary.miner.agentic_miner import Identity, run_agentic_miner
-    from reliquary.miner.corpus_miner import (
-        CorpusJobSelectionError,
-        HttpCorpusClient,
-        sandbox_sessions_prefix,
-        submits_scoped,
-    )
-    from reliquary.miner.suite_episode import is_suite_episode, suite_support
-    from reliquary.protocol.profiles import ACTIVE_PROTOCOL_PROFILE, toploc_proof
-    from reliquary.protocol.signatures import sign_corpus_lease, sign_corpus_submission
-    from reliquary.shared.modeling import load_tokenizer
-
-    proof = toploc_proof(ACTIVE_PROTOCOL_PROFILE)
-    if proof is None:
-        typer.echo("error: the active contract declares no toploc proof", err=True)
-        raise typer.Exit(code=4)
-    wallet_kwargs = {"name": wallet_name, "hotkey": hotkey}
-    if wallet_path:
-        wallet_kwargs["path"] = wallet_path
-    wallet = bt.Wallet(**wallet_kwargs)
-    client = HttpCorpusClient(httpx.Client(base_url=validator_url, timeout=300.0), job_id=job_id)
-    try:
-        job = parse_job(client.job())
-    except CorpusJobSelectionError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=2) from exc
-    if job.episode is None:
-        typer.echo(f"error: job {job.job_id!r} is not an episode job; use `corpus mine`", err=True)
-        raise typer.Exit(code=2)
-    client.scoped_submit = submits_scoped(job)
-    from reliquary.eval.prompt_source import (
-        is_eval_source, parse_eval_source, register_eval_prompts,
-    )
-
-    if is_eval_source(job.prompt_source):
-        # An eval job's rows (suite or signed) come from the validator serving it,
-        # checked against the sha256 its manifest names, before its source is built:
-        # a miner has no sets directory nor eval bucket.
-        try:
-            register_eval_prompts(parse_eval_source(job.prompt_source), client.eval_prompts())
-        except (ValueError, CorpusJobSelectionError) as exc:
-            typer.echo(f"error: the eval job's prompts are unusable: {exc}", err=True)
-            raise typer.Exit(code=2) from exc
-    sessions = source = None
-    signed = False
-    if is_suite_episode(job.episode):
-        # No verifiers, Docker or network: only the pinned environment wheel.
-        refusal, source = suite_support(job)
-        if refusal:
-            typer.echo(f"error: refusing to mine: {refusal}", err=True)
-            raise typer.Exit(code=4)
-    else:
-        from reliquary.corpus.job import is_signed_sandbox
-        from reliquary.environment.agentic_swe import (
-            episode_support_refusal,
-            job_customer_tasks,
-            job_prompt_service,
-            sandbox_support_refusal,
-        )
-
-        signed = is_signed_sandbox(job)
-        # The order control renders a bridged job's prompts for its miners: no env package needed here.
-        prompts_served = signed and job_prompt_service(job) is not None
-        refusal = episode_support_refusal(job.episode, need_verifiers=True, served_prompts=prompts_served) or (
-            sandbox_support_refusal(job.episode, need_bridge=True, read_tasks=job_customer_tasks(job),
-                                    served_prompts=prompts_served)
-            if signed else None)
-        if refusal:
-            typer.echo(f"error: {refusal}", err=True)
-            raise typer.Exit(code=4)
-    if signed:
-        from reliquary.miner.signed_episode import HttpSandboxSessions
-
-        from reliquary.miner.agentic_follow import served_sandbox_hotkey
-
-        served = served_sandbox_hotkey(validator_url)
-        if validator_hotkey and served and served != validator_hotkey:
-            typer.echo(f"error: --validator-hotkey {validator_hotkey} is not the hotkey this validator names "
-                       f"({served}): its session requests would be refused", err=True)
-            raise typer.Exit(code=2)
-        validator_hotkey = validator_hotkey or served
-        if not validator_hotkey:
-            typer.echo("error: a signed-sandbox job needs --validator-hotkey (the validator's "
-                       "ss58 hotkey: session requests are signed for it); this validator does not "
-                       "name it in /corpus/jobs", err=True)
-            raise typer.Exit(code=2)
-        try:
-            sessions = HttpSandboxSessions(httpx.Client(base_url=validator_url, timeout=60.0),
-                                           validator_hotkey=validator_hotkey,
-                                           prefix=sandbox_sessions_prefix(job))
-        except ValueError as exc:
-            typer.echo(f"error: {exc}", err=True)
-            raise typer.Exit(code=2) from exc
-    elif not is_suite_episode(job.episode):
-        from reliquary.miner.agentic_miner import docker_storage_warning
-
-        warning = docker_storage_warning()
-        if warning:
-            typer.echo(warning, err=True)
-    directory = snapshot_download(job.checkpoint_repo, revision=job.checkpoint_revision)
-    if checkpoint_fingerprint(directory) != job.checkpoint_sha256:
-        typer.echo("error: the downloaded checkpoint does not match the job's fingerprint", err=True)
-        raise typer.Exit(code=4)
-    identity = Identity(hotkey=wallet.hotkey.ss58_address,
-                        sign=lambda body: sign_corpus_submission(wallet, body),
-                        episodes=episodes or None,
-                        sign_binding=lambda binding: wallet.hotkey.sign(binding).hex(),
-                        sign_lease=lambda body: sign_corpus_lease(wallet, body),
-                        ask_alpha_per_mtoken=ask_alpha_per_mtoken,
-                        ask_capacity=_agentic_ask_capacity(ask_alpha_per_mtoken, ask_capacity, concurrency),
-                        leave_uncontracted=leave_uncontracted)
-    from reliquary.miner.agentic_miner import STOPPED_EXIT_CODE, until_terminated
-
-    counts = asyncio.run(until_terminated(run_agentic_miner(
-        job=job, checkpoint_dir=directory, proof=proof, tokenizer=load_tokenizer(directory),
-        identities=[identity], client=client, concurrency=concurrency, port=port,
-        gpu_memory_utilization=gpu_memory_utilization, max_num_seqs=max_num_seqs,
-        sessions=sessions, max_live_per_job=max_live_per_job, source=source)))
-    if counts is None:
-        typer.echo("stopped (SIGTERM): running episodes cancelled, their leases released", err=True)
-        raise typer.Exit(code=STOPPED_EXIT_CODE)
-    typer.echo({hotkey_: dict(c) for hotkey_, c in counts.items()})
-    halted = [hotkey_ for hotkey_, c in counts.items()
-              if c.get("halted") or c.get("identity_crashed")]
-    if halted:
-        hint = (" (a bad_signature: is --validator-hotkey this validator's hotkey?)"
-                if any(c.get("session_refused:bad_signature") for c in counts.values()) else "")
-        typer.echo(f"error: mining stopped for {', '.join(h[:8] for h in halted)}{hint}",
-                   err=True)
-        raise typer.Exit(code=3)
-    _contract_exit_code(next(iter(counts.values()), {}), leave_uncontracted)
-
-
-def _agentic_child_argv(*, validator_url, wallet_name, hotkey, wallet_path, episodes, max_num_seqs,
-                        max_live_per_job, ask_alpha_per_mtoken, ask_capacity) -> list[str]:
-    """The options every order's `corpus mine-agentic --job-id` child takes from its parent."""
-    argv = ["--validator-url", validator_url, "--wallet-name", wallet_name, "--hotkey", hotkey,
-            "--episodes", str(episodes), "--max-num-seqs", str(max_num_seqs),
-            "--max-live-per-job", str(max_live_per_job)]
-    for flag, value in (("--wallet-path", wallet_path or None), ("--ask-alpha-per-mtoken", ask_alpha_per_mtoken),
-                        ("--ask-capacity", ask_capacity)):
-        if value is not None:
-            argv += [flag, str(value)]
-    return argv
-
-
 def _wallet_address(wallet_name: str, hotkey: str, wallet_path: str) -> str | None:
     """The wallet hotkey's SS58 address, or None when it cannot be read (the follower then reads no own view)."""
     try:
@@ -4185,30 +3923,6 @@ def _wallet_address(wallet_name: str, hotkey: str, wallet_path: str) -> str | No
         logger.warning("the wallet's hotkey is unreadable: orders priced by contract are ranked without it",
                        exc_info=True)
         return None
-
-
-def _follow_agentic_orders(*, validator_url, validator_hotkey, max_jobs, gpus, models, max_context, port,
-                           concurrency, gpu_memory_utilization, argv, miner_hotkey=None) -> None:
-    from reliquary.customer_env.frozen import EVAL_CONTROL_URL_ENV
-    from reliquary.miner import agentic_follow as follow
-    from reliquary.miner.order_follow import fetch_model
-
-    # The control renders bridged eval jobs' prompts (and serves customer versions' tasks): the follower's checks
-    # ask it, as the `corpus mine-agentic` children it launches do.
-    os.environ[EVAL_CONTROL_URL_ENV] = validator_url.rstrip("/")
-    devices = [d.strip() for d in gpus.split(",") if d.strip()]
-    if devices and max_jobs == 1:
-        max_jobs = len(devices)
-    list_jobs, read_manifest = follow.http_listing(validator_url)
-    follower = follow.AgenticFollower(
-        list_jobs=list_jobs, read_manifest=read_manifest, fetch=fetch_model, max_jobs=max_jobs,
-        limits=follow.Limits(models=frozenset(models), max_context=max_context),
-        validator_hotkey=validator_hotkey,
-        own_view=follow.http_own_view(validator_url, miner_hotkey) if miner_hotkey else None,
-        fits=follow.memory_fit(max_jobs=max_jobs, gpus=devices, gpu_memory_utilization=gpu_memory_utilization),
-        launch=follow.popen_launcher(argv, max_jobs=max_jobs, port=port, concurrency=concurrency, gpus=devices,
-                                     gpu_memory_utilization=gpu_memory_utilization))
-    follow.run_until_terminated(follower)
 
 
 @corpus_app.command("status")
@@ -4338,8 +4052,8 @@ def _resolve_cli_environment_mix(value: str, *, service_contract=None) -> list[t
 
 def _resolve_legacy_miner_mix(value: str) -> list[tuple[str, int]]:
     """The legacy miner's env mix: installed envs of the protocol profile only. It never mines a signed-episode
-    env, so an env described by an RL order's public catalogue is never routed here: its name is refused with
-    a pointer to ``mine-episodes``, which builds it from the announcement."""
+    env, so an env described by an RL order's public catalogue is never routed here: its name is refused
+    (episodes are played by the base markets)."""
     from reliquary.environment.registry import find_environment_spec
 
     try:
@@ -4350,8 +4064,7 @@ def _resolve_legacy_miner_mix(value: str) -> list[tuple[str, int]]:
         if not unknown:
             raise
         raise ValueError(f"{exc}. {', '.join(unknown)} is not installed: a signed-episode env of an RL order "
-                         f"(described by its catalogue) is mined by `reliquary mine-episodes --episode-envs`, "
-                         f"never by `mine`") from exc
+                         f"(described by its catalogue) is not mined by `mine`") from exc
 
 
 def _raise_open_file_limit() -> None:
@@ -4930,93 +4643,6 @@ def mine(
     asyncio.run(_run())
 
 
-@app.command("mine-episodes")
-def mine_episodes(
-    episode_envs: str = typer.Option(
-        ..., "--episode-envs",
-        help="Comma-separated signed-episode environments to mine: registered ones, or envs the order's public "
-             "catalogue describes (built from the announcement; the installed env package must be the order's "
-             "pin). An env added to the running run is mined once the announcement names it: add its name "
-             "after it is announced, and restart the miner (the stack binds its prompts when it is built). One "
-             "miner engine serves envs with equal episode caps only: an env with other caps needs a miner "
-             "process of its own"),
-    validator_url: str = typer.Option(..., "--validator-url", help="The RL validator's URL"),
-    validator_hotkey: str = typer.Option(
-        ..., "--validator-hotkey",
-        help="The RL validator's ss58 hotkey: precommits and session opens are signed for it"),
-    wallet_name: str = typer.Option("default", help="Wallet name"),
-    hotkey: str = typer.Option("default", help="Hotkey name"),
-    wallet_path: str = typer.Option(os.getenv("BT_WALLET_PATH", ""), help="Optional wallet base path"),
-    generate_port: int = typer.Option(8012, "--generate-port", help="Loopback port of the generate endpoint"),
-    checkpoint_dir: str = typer.Option(
-        "", "--checkpoint-dir",
-        help="Where announced checkpoints are downloaded (huggingface_hub's cache by default)"),
-    max_live: int = typer.Option(
-        0, "--max-live", min=0, help="Live sessions per group (0 = every seed of the pool at once)"),
-    groups_in_flight: int = typer.Option(
-        2, "--groups-in-flight", min=1,
-        help="Most episode groups mined at once (your GPU's ceiling); the validator's allocation for your hotkey "
-             "sets how many run, never more than this"),
-    harness_env: list[str] = typer.Option(
-        [], "--harness-env",
-        help="KEY=VALUE passed to the episode harness (repeatable; no secrets here: ps shows them)"),
-    harness_env_file: str = typer.Option(
-        "", "--harness-env-file",
-        help="File of KEY=VALUE lines for the episode harness: where its secrets (API keys) belong"),
-    seconds_per_wave: float = typer.Option(
-        300.0, "--seconds-per-wave",
-        help="Expected time of one wave of live sessions: a collection window shorter than the pool's "
-             "waves at --max-live is warned about at startup"),
-    gpu_memory_utilization: float = typer.Option(
-        0.6, "--gpu-memory-utilization",
-        help="vLLM's share of the GPU; the HF proof model takes the rest of the same GPU"),
-    max_num_seqs: int = typer.Option(16, "--max-num-seqs", help="vLLM's concurrent sequences"),
-    log_level: str = typer.Option("INFO", help="Log level"),
-) -> None:
-    """Mine signed-episode groups on the RL validator: per window, precommit a task, play its public seed
-    pool against a local forced-draw vLLM (sandbox tool calls on the validator's machines), and submit
-    one proved group. Needs the reliquary[sandbox-miner] extra and the order's pinned env package. The
-    legacy `mine` never mines these environments.
-
-    Run it under a supervisor that restarts it (systemd Restart=always, a docker restart policy): on a
-    new checkpoint or order it drains its groups and exits with code 75 to be restarted on it. Exit 2:
-    bad flags; exit 4: refusal to start (an env, its package pin or the engine caps)."""
-    from reliquary.miner.episode_mining import (
-        EpisodeMinerConfig,
-        parse_episode_environments,
-        parse_harness_env,
-    )
-
-    setup_logging(log_level)
-    try:
-        config = EpisodeMinerConfig(
-            environments=parse_episode_environments(episode_envs), validator_url=validator_url.rstrip("/"),
-            validator_hotkey=validator_hotkey, generate_port=generate_port,
-            checkpoint_dir=checkpoint_dir or None, max_live=max_live or None, groups_in_flight=groups_in_flight,
-            harness_env=parse_harness_env(harness_env, env_file=harness_env_file or None) or None,
-            gpu_memory_utilization=gpu_memory_utilization, max_num_seqs=max_num_seqs,
-            seconds_per_wave=seconds_per_wave)
-    except (ValueError, OSError) as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=2) from exc
-    import bittensor as bt
-
-    from reliquary.miner import episode_mining
-
-    wallet_kwargs = {"name": wallet_name, "hotkey": hotkey}
-    if wallet_path:
-        wallet_kwargs["path"] = wallet_path
-    wallet = bt.Wallet(**wallet_kwargs)
-    try:
-        asyncio.run(episode_mining.run_episode_miner(config=config, wallet=wallet))
-    except episode_mining.CheckpointChanged as exc:   # restart me on the new checkpoint (supervisor)
-        typer.echo(f"restart: {exc}", err=True)
-        raise typer.Exit(code=episode_mining.EXIT_CHECKPOINT_CHANGED) from exc
-    except ValueError as exc:   # a refusal to start: an env, its package or the engine caps
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=4) from exc
-
-
 async def _discover_rl_validator() -> tuple[str, str | None]:
     """The first validator axon on the metagraph (``submitter.discover_validator``): (url, hotkey)."""
     from reliquary.infrastructure.chain import NETUID, close_subtensor, get_metagraph, get_subtensor
@@ -5243,8 +4869,7 @@ def _rl_exit(validator_url: str, validator_hotkey: str, wallet, environment: str
 @app.command("mine-async")
 def mine_async(
     environments: str = typer.Option(
-        ..., "--environments", help="Comma-separated RL environments: single-turn ones on vLLM, the validator's "
-        "signed-episode ones (GET /rl/episodes) on the forced episode engine and the validator's sandboxes"),
+        ..., "--environments", help="Comma-separated single-turn RL environments, mined on vLLM"),
     validator_url: str = typer.Option(
         "", "--validator-url", help="The RL validator's URL (default: the validator's axon on the metagraph)"),
     validator_hotkey: str = typer.Option(
@@ -5281,18 +4906,6 @@ def mine_async(
     quantization: str = typer.Option("", "--quantization", help="vLLM weight format, e.g. fp8 (default: bf16)"),
     dry_run: bool = typer.Option(False, "--dry-run", help="An in-process fake validator: no network, no wallet"),
     fake_generator: bool = typer.Option(False, "--fake-generator", help="Generate fake tokens on CPU (tests)"),
-    generate_port: int = typer.Option(8013, "--generate-port",
-                                      help="Episode envs: loopback port of the forced generate endpoint"),
-    episode_max_num_seqs: int = typer.Option(64, "--episode-max-num-seqs",
-                                             help="Episode envs: the episode engine's concurrent sequences"),
-    episode_gpu_memory_utilization: float = typer.Option(
-        0.0, "--episode-gpu-memory-utilization",
-        help="Episode envs: the episode engine's GPU share (0: --gpu-memory-utilization; split the GPU when "
-             "single-turn and episode envs are mined by one process)"),
-    harness_env: list[str] = typer.Option(
-        [], "--harness-env", help="Episode envs: KEY=VALUE for the harness (repeatable; no secrets: ps shows them)"),
-    harness_env_file: str = typer.Option(
-        "", "--harness-env-file", help="Episode envs: file of KEY=VALUE lines for the harness (its secrets)"),
     share_setup: bool = typer.Option(
         False, "--share-setup", help="Opt in: send this process's GPUs (model, memory), CPU and RAM to the "
         "validator at start and every 6 h. Informational only, never scored"),
@@ -5320,14 +4933,10 @@ def mine_async(
 ) -> None:
     """Mine the asynchronous RL protocol: lease prompts within the measured quota, generate 16 rollouts per lease
     on the latest checkpoint held (deltas downloaded in the background), and submit every leased group."""
-    from reliquary.miner.episode_mining import parse_harness_env
     from reliquary.miner.rl_async import AsyncMinerConfig, run_async_miner
 
     setup_logging(log_level)
     names = tuple(name.strip() for name in environments.split(",") if name.strip())
-    episode_options = {"generate_port": generate_port, "max_num_seqs": episode_max_num_seqs,
-                       "gpu_memory_utilization": episode_gpu_memory_utilization or gpu_memory_utilization,
-                       "harness_env": parse_harness_env(harness_env, env_file=harness_env_file or None) or None}
     if not dry_run and validator_url and not validator_hotkey:
         typer.echo("error: --validator-url needs --validator-hotkey (or give neither: discovery)", err=True)
         raise typer.Exit(code=2)
@@ -5380,7 +4989,7 @@ def mine_async(
             config, validator_url=validator_url.rstrip("/"), validator_hotkey=validator_hotkey, wallet=wallet,
             base_model_dir=base_model or None, work_dir=work_dir, initial_dir=initial_checkpoint or None,
             initial_version=None if initial_version < 0 else initial_version, swap=weight_swap, dry_run=dry_run,
-            fake_generator=fake_generator, episode_options=episode_options,
+            fake_generator=fake_generator,
             share_setup=setup_note if share_setup else None, rl_task=rl_task or None,
             engine_kwargs={"gpu_memory_utilization": gpu_memory_utilization, "max_num_seqs": max_num_seqs,
                            "max_model_len": max_model_len or None, "quantization": quantization or None}))

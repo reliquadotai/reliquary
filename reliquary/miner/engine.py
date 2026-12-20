@@ -365,9 +365,8 @@ def pick_env_and_prompt(
 
 
 def _single_turn_envs(envs: dict, mix: list) -> tuple[dict, list]:
-    """``envs`` and ``mix`` without the signed-episode envs: those are mined by
-    ``reliquary.miner.episode_group_miner.EpisodeGroupMiner``, never as single-turn text. ValueError when
-    none is left."""
+    """``envs`` and ``mix`` without the signed-episode envs: those are never mined as single-turn text.
+    ValueError when none is left."""
     def signed(name: str) -> bool:
         try:
             return get_environment_spec(name).interaction_mode == "signed_episode"
@@ -377,12 +376,10 @@ def _single_turn_envs(envs: dict, mix: list) -> tuple[dict, list]:
     left_out = sorted(name for name in envs if signed(name))
     if not left_out:
         return envs, mix            # untouched (the same objects)
-    logger.warning("signed-episode environments %s are not mined by the single-turn engine "
-                   "(EpisodeGroupMiner mines them)", left_out)
+    logger.warning("signed-episode environments %s are not mined by the single-turn engine", left_out)
     kept = {name: env for name, env in envs.items() if name not in left_out}
     if not kept:
-        raise ValueError("no single-turn environment to mine: signed-episode environments are mined by "
-                         "reliquary.miner.episode_group_miner.EpisodeGroupMiner")
+        raise ValueError("no single-turn environment to mine: signed-episode environments are not mined here")
     return kept, [(name, weight) for name, weight in mix if name not in left_out]
 
 

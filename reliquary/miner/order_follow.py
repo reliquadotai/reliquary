@@ -140,9 +140,28 @@ def child_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return {k: v for k, v in (os.environ if env is None else env).items() if k != TASK_CONTRACT_ENV_VAR}
 
 
+def http_listing(validator_url: str):
+    """``(list_jobs, read_manifest)`` over the validator's HTTP routes."""
+    import httpx
+
+    http = httpx.Client(base_url=validator_url, timeout=60.0)
+
+    def list_jobs() -> Mapping | None:
+        response = http.get("/corpus/jobs")
+        response.raise_for_status()
+        return response.json()
+
+    def read_manifest(job_id: str) -> Mapping:
+        from reliquary.miner.corpus_miner import HttpCorpusClient
+
+        return HttpCorpusClient(http, job_id=job_id).job()
+
+    return list_jobs, read_manifest
+
+
 def single_turn_filter(read_manifest: Callable[[str], Mapping]) -> Callable[[Mapping], bool]:
     """Whether a listed order is a single-turn one (`corpus mine`'s), read once from its manifest. An agentic
-    (episode) order is `corpus mine-agentic`'s; an unreadable manifest is tried again next time."""
+    (episode) order is not a miner's to play; an unreadable manifest is tried again next time."""
     kinds: dict[str, bool] = {}
 
     def takes(order: Mapping) -> bool:
@@ -154,7 +173,7 @@ def single_turn_filter(read_manifest: Callable[[str], Mapping]) -> Callable[[Map
                 logger.warning("order %s: its manifest is unreadable", job_id, exc_info=True)
                 return True
             if not kinds[job_id]:
-                logger.info("order %s is an agentic one: `reliquary corpus mine-agentic` mines it", job_id)
+                logger.info("order %s is an agentic one: miners do not play it", job_id)
         return kinds[job_id]
 
     return takes
