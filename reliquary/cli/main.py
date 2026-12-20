@@ -2519,6 +2519,15 @@ def rl_lora_loops(
     from reliquary.validator.rl_supervisor import StateLocked, lock_state_dir
 
     setup_logging(log_level)
+    # bittensor's logging leaves basicConfig a no-op: the loops' own lines get their own handler (a loop's exits).
+    loops_logger = logging.getLogger("reliquary.lora_rl")
+    if not loops_logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s | %(name)s | %(levelname)s | %(message)s",
+                                               "%Y-%m-%d %H:%M:%S"))
+        loops_logger.addHandler(handler)
+        loops_logger.setLevel(getattr(logging, log_level.upper(), logging.INFO))
+        loops_logger.propagate = False
     admin_url = os.getenv("RELIQUARY_ADMIN_URL", "http://127.0.0.1:8790")
     admin_secret = os.getenv("RELIQUARY_ADMIN_SECRET", "")
     if not admin_secret:

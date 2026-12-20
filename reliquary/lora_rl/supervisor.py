@@ -39,7 +39,7 @@ import httpx
 from reliquary.environment import native_versions
 from reliquary.lora_rl.keys import MIN_SECRET_BYTES, SECRET_ENV, loop_key, secret_fingerprint
 from reliquary.lora_rl.loop import EXIT_SAVE_FAILED, SESSIONS_FILE, LoopSpec, write_spec_file
-from reliquary.lora_rl.metrics import MetricsPublisher, metric_env
+from reliquary.lora_rl.metrics import MetricsPublisher, metric_env, row_step
 from reliquary.lora_rl.status import (
     LoopStatus, read_loop_status, write_loop_status, write_runner_status,
 )
@@ -296,7 +296,7 @@ class LoraLoopSupervisor:
         for task_id, loop in self._loops.items():
             rows = _metric_rows(loop.spec.log_path)
             if rows:
-                loop.status.step = int(rows[-1]["progress/batch"])
+                loop.status.step = row_step(rows[-1])
             checkpoints = len(_checkpoint_records(loop.spec.log_path))
             if checkpoints > loop.checkpoints:
                 loop.checkpoints, loop.status.last_checkpoint_at = checkpoints, now
@@ -329,6 +329,7 @@ class LoraLoopSupervisor:
             lost = loop.lost_kill_at is not None
             loop.lost_since = loop.lost_kill_at = None
             status = loop.status
+            _note_exit(loop.spec.log_path, now, code, "gateway_lost" if lost else "exit", row_step_last(loop))
             if code == 0:
                 logger.info("lora loops: the loop of %s is done", task_id)
                 status.state, status.reason = "done", None
@@ -434,12 +435,30 @@ def _jsonl(path: Path) -> list[dict]:
     return out
 
 
+EXITS_FILE = "exits.jsonl"
+
+
+def _note_exit(log_path: str, now: float, code: int, cause: str, step: int | None) -> None:
+    """One line per loop exit in the order's log dir: when, the exit code, why (``gateway_lost``: stopped by the
+    supervisor after its gateway stopped answering; ``exit``: the loop ended itself), the last logged step."""
+    try:
+        with open(Path(log_path) / EXITS_FILE, "a") as f:
+            f.write(json.dumps({"at": now, "code": code, "cause": cause, "step": step}) + "\n")
+    except OSError:
+        logger.warning("lora loops: the exit of %s was not noted", log_path)
+
+
+def row_step_last(loop) -> int | None:
+    rows = _metric_rows(loop.spec.log_path)
+    return row_step(rows[-1]) if rows else None
+
+
 def _metric_rows(log_path: str) -> list[dict]:
-    return [r for r in _jsonl(Path(log_path) / "metrics.jsonl") if "progress/batch" in r]
+    return [r for r in _jsonl(Path(log_path) / "metrics.jsonl") if row_step(r) is not None]
 
 
 def _max_batch(rows: list[dict]) -> int:
-    return max((int(r["progress/batch"]) for r in rows), default=-1)
+    return max((row_step(r) for r in rows), default=-1)
 
 
 def _checkpoint_records(log_path: str) -> list[dict]:

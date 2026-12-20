@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from reliquary.lora_rl.cooldown import BOOK_FILE
+from reliquary.lora_rl.metrics import row_step
 from reliquary.lora_rl.registry_rl import build_classes, coalesce_cookbook_sampling
 
 logger = logging.getLogger(__name__)
@@ -468,8 +469,9 @@ def _resume_batch(log_path: str) -> int:
                 row = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(row, dict) and "progress/batch" in row:
-                last = int(row["progress/batch"])
+            step = row_step(row)
+            if step is not None:
+                last = step
     return 0 if last is None else last + 1
 
 

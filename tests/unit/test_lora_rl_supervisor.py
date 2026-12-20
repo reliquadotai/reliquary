@@ -114,6 +114,7 @@ class Rig:
         self.socket = tmp_path / "grader.sock"
         self.state = tmp_path / "state"
         self.batch = 0
+        self.step_key = "progress/batch"
         self.sup = sup.LoraLoopSupervisor(
             self.admin, self.spawn, state_dir=self.state, secret=secret, admin_url="http://127.0.0.1:8790",
             admin_secret="a" * 32, put=self.bucket.put, get=self.bucket.get,
@@ -126,7 +127,7 @@ class Rig:
     def row(self, task_id: str, sampled: int | None = None, batch: int | None = None) -> None:
         log = self.state / task_id
         log.mkdir(parents=True, exist_ok=True)
-        row = {"progress/batch": self.batch if batch is None else batch, "env/all/reward/total": 0.5}
+        row = {self.step_key: self.batch if batch is None else batch, "env/all/reward/total": 0.5}
         if sampled is not None:
             row["tokens/cumulative/sampled"] = sampled
         if batch is None:
@@ -766,3 +767,20 @@ def test_customer_versions_need_no_catalog_entry(tmp_path, served_registry):
         grader_socket=rig.socket, clock=rig.clock, sandbox=True)
     s.tick()
     assert len(rig.spawn.calls) == 1
+
+
+def test_cookbook_rows_logged_as_step_count_as_progress(tmp_path):
+    # tinker-cookbook 0.8 logs ``step``, not ``progress/batch``: a loop that trains is running, not starting.
+    task = "order-tinker-a"
+    rig = Rig(tmp_path, task)
+    rig.step_key = "step"
+    rig.tick(0)
+    rig.row(task)
+    rig.row(task)
+    rig.tick(30)
+    status = rig.status(task)
+    assert (status.state, status.step, status.outages) == ("running", 1, [])
+    rig.spawn.last.code = 1                                   # it exits: the exit is noted with its step
+    rig.tick(60)
+    exits = [json.loads(line) for line in (rig.state / task / sup.EXITS_FILE).read_text().splitlines()]
+    assert exits == [{"at": 60.0, "code": 1, "cause": "exit", "step": 1}]
