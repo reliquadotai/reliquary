@@ -582,3 +582,40 @@ def test_a_retired_order_writes_its_closing_once_settled_for_good(tmp_path):
     asyncio.run(m.settle_once())
     asyncio.run(m.settle_once())
     assert closings == ["o1"]
+
+
+def test_a_client_job_status_runs_open_full_retired_then_drained(tmp_path):
+    # The platform polls the order control's status form; final counts are the settled totals (the admin's).
+    from types import SimpleNamespace
+
+    counts = {"prompts_full": 1, "prompts_complete": 1, "prompts_exhausted": 0, "submissions_accepted": 3,
+              "audited": 3, "passed": 2, "complete": False}
+    state = {"drained": False}
+    source = SimpleNamespace(job=SimpleNamespace(prompts={0: [1], 1: [2]}), status_counts=lambda: dict(counts),
+                             drained=lambda: state["drained"])
+    settler = SimpleNamespace(set_max_price=lambda v: None, open_periods={"24300": {}}, settled_count=2,
+                              totals={"verdicts": 2, "passed": 2, "verified_tokens": 40, "complete": True})
+    pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None)
+    tasks = {"o1": _task("o1")}
+
+    async def read_tasks():
+        return dict(tasks)
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks,
+                   make_order=lambda task: OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order",
+                                                        source=source),
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   pay_mode="on", family=None)
+    asyncio.run(m.refresh())
+    assert m.job_status("o2") is None
+    doc = m.job_status("o1")
+    assert (doc["state"], doc["prompts_total"], doc["audited"], doc["counts_complete"]) == ("open", 2, 3, False)
+    counts["complete"] = True
+    assert m.job_status("o1")["state"] == "full"
+    tasks["o1"] = _task("o1", active=False)
+    asyncio.run(m.refresh())
+    state["drained"] = True
+    assert m.job_status("o1")["state"] == "retired", "a period still open"
+    settler.open_periods = {}
+    doc = m.job_status("o1")
+    assert (doc["state"], doc["counts_complete"], doc["audited"], doc["verified_tokens"]) == ("drained", True, 2, 40)

@@ -287,6 +287,10 @@ def test_eval_and_batch_on_an_uploaded_adapter_end_to_end(world, admin, pins, mo
     asyncio.run(market.upkeep_once())
     queued = list(market.board._jobs.values())
     assert sorted((j.order_id, j.num_samples) for j in queued) == [(EVAL, 2)] * 8 + [(BATCH, 1)] * 8
+    status = client.get(f"/corpus/jobs/{EVAL}/status").json()          # what the platform polls
+    assert (status["state"], status["prompts_total"], status["submissions_accepted"], status["complete"]) == \
+        ("open", 8, 0, False)
+    assert client.get("/corpus/jobs/order-gen-nope/status").status_code == 404
     assert {j.adapter.sha256 for j in queued} == {sha}
 
     # 3. Two miners past their probation on the base lease and submit; every audited sequence is revealed and
@@ -357,6 +361,10 @@ def test_eval_and_batch_on_an_uploaded_adapter_end_to_end(world, admin, pins, mo
     assert collected["samples_by_prompt"] == {p: 2 for p in range(8)} and 1 < collected["audited"] < 17
     batch_counts = asyncio.run(stored_job_counts(records, BATCH))
     assert batch_counts["unaudited"] == 0 and batch_counts["verdicts"] == 8
+    status = client.get(f"/corpus/jobs/{EVAL}/status").json()
+    assert (status["state"], status["complete"], status["prompts_complete"], status["prompts_exhausted"]) == \
+        ("full", True, 8, 0), status
+    assert status["submissions_accepted"] == status["audited"] == counts["verdicts"] and status["passed"] == 16
 
     # Pay documents: every passed verdict at its own miner's offer per work unit; the refusal unpaid.
     price = {hk: usd_to_share(usd, **RATE) for hk, usd in OFFERS.items()}

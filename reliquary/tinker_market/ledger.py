@@ -116,6 +116,13 @@ class TinkerLedger:
             row = self.db.execute("SELECT order_id FROM deliveries WHERE job_id=? LIMIT 1", (job_id,)).fetchone()
         return None if row is None or not row[0] else str(row[0])
 
+    def delivered_since(self, order_id: str, since: float) -> int:
+        """Sequences delivered for an order since ``since`` (per-base market)."""
+        with self.lock:
+            row = self.db.execute("SELECT COUNT(*) FROM deliveries WHERE order_id=? AND at>=?",
+                                  (order_id, since)).fetchone()
+        return int(row[0])
+
     def has_verdict(self, job_id: str, idx: int) -> bool:
         return self.verdict_of(job_id, idx) is not None
 

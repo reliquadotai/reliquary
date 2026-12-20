@@ -387,6 +387,23 @@ class OrderSource:
         """Complete, every verdict taken and every record written: nothing of the order is left here."""
         return not self._outbox and self.complete
 
+    def status_counts(self) -> dict:
+        """The order's counts in the order control's job status form: prompts full (each slot passed or spent),
+        complete (each slot passed), exhausted (full, a slot spent); sequences delivered; verdicts taken."""
+        n = self.job.samples_per_prompt
+        complete = exhausted = passed = 0
+        for p in self.job.prompts:
+            states = [self._status(p, s) for s in range(n)]
+            passed += states.count(PASSED)
+            if all(x == PASSED for x in states):
+                complete += 1
+            elif all(x in (PASSED, SPENT) for x in states):
+                exhausted += 1
+        failed = sum(len(fails) for fails in self._failed.values())
+        return {"prompts_full": complete + exhausted, "prompts_complete": complete, "prompts_exhausted": exhausted,
+                "submissions_accepted": sum(self._consumed.values()), "audited": passed + failed, "passed": passed,
+                "complete": self.complete}
+
     # ---- the job's ledger and records --------------------------------------------------------------------------
     def ledger_snapshot(self) -> dict:
         """The corpus slot ledger of the order's state (``corpus_service.ledger_snapshot``'s v2 form)."""

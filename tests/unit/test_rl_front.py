@@ -358,3 +358,25 @@ async def test_a_card_started_before_its_market_waits_through_the_fronts_answers
         answer = await ex._first_heartbeat()
     assert answer["model_id"] == "M1" and len(waits) == 3 and waits == sorted(waits)
     assert max(waits) <= mod.START_RETRY_MAX_SECONDS
+
+
+async def test_a_job_status_comes_from_the_base_market_that_serves_it(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+
+    async def serves(request: Request) -> JSONResponse:
+        job = request.path_params["job"]
+        if job != "order-gen-x":
+            return JSONResponse({"detail": "corpus_job_not_served"}, status_code=404)
+        return JSONResponse({"job_id": job, "state": "open"})
+
+    s.apps[8003] = Starlette(routes=[Route("/corpus/jobs/{job}/status", serves)])
+    _with_bases(s, {"M1@r": {"port": 8002, "model": "M1", "revision": "r"},
+                    "M2@r": {"port": 8003, "model": "M2", "revision": "r"}})
+    s.apps[8002] = Starlette(routes=[Route("/corpus/jobs/{job}/status", lambda r: JSONResponse({}, status_code=404))])
+    async with s.client() as c:
+        r = await c.get("/corpus/jobs/order-gen-x/status")
+        assert r.status_code == 200 and r.json() == {"job_id": "order-gen-x", "state": "open"}
+        r = await c.get("/corpus/jobs/order-gen-y/status")
+        assert r.status_code == 404 and r.json() == {"detail": "corpus_job_not_served"}
+        s.down.add(8003)
+        assert (await c.get("/corpus/jobs/order-gen-x/status")).status_code == 404

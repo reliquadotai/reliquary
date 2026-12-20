@@ -1076,6 +1076,32 @@ class BaseMarket:
         except Exception:  # noqa: BLE001 - retried next pass
             logger.exception("base market: order %s closing not written; retried", task_id)
 
+    def job_status(self, job_id: str) -> dict | None:
+        """A client order's job status in the order control's form (``corpus_job_status.job_status``), which the
+        platform polls at ``/corpus/jobs/<job>/status``; None for a job this market does not serve. Verdict counts
+        are the source's while the order runs, the settler's settled totals once everything is settled (what the
+        admin's final counts read)."""
+        for task_id, order in [*self.orders.items(), *self.detached.items()]:
+            if order.background or order.kind != "order" or order.source is None or order.task.job_id != job_id:
+                continue
+            source, settler = order.source, (order.pay.settler if order.pay is not None else None)
+            counts = source.status_counts()
+            totals = settler.totals if settler is not None else None
+            settled = (source.drained() and settler is not None and settler.open_periods == {}
+                       and self.ledger.oldest_unwritten(order_id=task_id) is None)
+            final = settled and totals is not None and bool(totals.get("complete", True))
+            if final:
+                counts |= {"audited": int(totals.get("verdicts", 0)), "passed": int(totals.get("passed", 0))}
+            retired = task_id in self.detached or not order.task.active
+            state = ("drained" if retired and final else "retired" if retired
+                     else "full" if counts["complete"] else "open")
+            return {"job_id": job_id, "state": state, "prompts_total": len(source.job.prompts), **counts,
+                    "verified_tokens": int((totals or {}).get("verified_tokens", 0)),
+                    "settled": int(settler.settled_count or 0) if settler is not None else 0,
+                    "accepted_last_hour": self.ledger.delivered_since(task_id, self.clock() - 3600.0),
+                    "counts_complete": final}
+        return None
+
     def _settled_for_good(self, task_id: str, order: OrderRuntime, window) -> bool:
         """A stopped base shard with nothing left: drained, its pay documents written, its settler holding no
         unsettled verdict."""
@@ -1262,6 +1288,13 @@ def build_base_app(market: BaseMarket, *, validator_hotkey: str, verify: bool = 
     @app.get("/rl/market")
     async def signals():
         return market.signals()
+
+    @app.get("/corpus/jobs/{job_id}/status")
+    async def job_status(job_id: str):
+        doc = market.job_status(job_id)
+        if doc is None:
+            return JSONResponse({"detail": "corpus_job_not_served"}, status_code=404)
+        return JSONResponse(doc, headers={"Cache-Control": "no-store"})
 
     _audit_routes(app, market)
 

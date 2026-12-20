@@ -6,7 +6,9 @@ controller of each task, which listens on a local port (the supervisor's map fil
 * ``/rl/internal/audit/*`` and ``/rl/internal/market``  ->  the base market named by ``X-Reliquary-Base``:
   ``model@revision``, or a model alone when one revision of it runs (409 ``base_ambiguous`` when several do); no
   header: the only one when there is one. A dot, empty or encoded-slash segment there is refused;
-* ``GET /rl/tasks``  ->  the live tasks with their auction views and models (miners pick a task from it).
+* ``GET /rl/tasks``  ->  the live tasks with their auction views and models (miners pick a task from it);
+* ``GET /corpus/jobs/<job>/status``  ->  the base market serving that client job (the first to answer 200), else
+  404 ``corpus_job_not_served`` (the host's proxy asks the order control first).
 
 Trainer paths (``/rl/<task>/trainer/*``) cross the front only over HTTPS (the request's scheme: the host's TLS
 terminator's ``X-Forwarded-Proto``, believed only from the addresses ``behind_terminator`` trusts) unless
@@ -18,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
@@ -33,6 +36,8 @@ logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 64 * 1024 * 1024
 AUCTION_TIMEOUT_S = 2.0
 DRAW_FLOOR = 0.9
+STATUS_TIMEOUT_S = 10.0
+_JOB_STATUS = re.compile(r"/corpus/jobs/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/status")
 # A Tinker market holds one long-poll per sample call: a customer's RL step is thousands at once.
 POOL_TIMEOUT_S = 30.0
 MAX_TASK_CONNECTIONS = 4096
@@ -186,9 +191,23 @@ def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.Asy
         views = await asyncio.gather(*(task_view(t, int(v["port"]), v.get("model")) for t, v in listed.items()))
         return JSONResponse([v for v in views if v is not None], headers={"Cache-Control": "no-store"})
 
+    async def job_status(path: str, bases: dict) -> Response:
+        """A client job's status from the base market that serves it."""
+        for base in bases.values():
+            port = int(base["port"])
+            try:
+                r = await client_for(port).get(upstream_url(port, path, ""), timeout=STATUS_TIMEOUT_S)
+            except httpx.HTTPError:
+                continue
+            if r.status_code == 200:
+                return Response(r.content, media_type="application/json", headers={"Cache-Control": "no-store"})
+        return JSONResponse({"detail": "corpus_job_not_served"}, status_code=404, headers={"Cache-Control": "no-store"})
+
     async def route(request: Request) -> Response:
         path = request.url.path
         current = tasks_map.get()
+        if request.method == "GET" and _JOB_STATUS.fullmatch(path):
+            return await job_status(path, current["bases"])
         if path.startswith("/rl/internal/audit/") or path == "/rl/internal/market":
             # A base market's audit and market routes: the base is named by X-Reliquary-Base.
             if _traversal(request, path):
