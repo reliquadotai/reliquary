@@ -97,6 +97,7 @@ from reliquary.ledger.payout import (
     KIND_BURN,
     KIND_BURN_TRANSFER,
     PAID,
+    ChainRateLimited,
     ChainReadError,
     proxy_results,
     reconcile_events,
@@ -119,6 +120,9 @@ UNKNOWN_DEBT = ("invalid_archive", "unvalued")
 EXECUTION = ("Proxy", "proxy_announced")
 # Hotkeys whose owners are asked for in one request.
 OWNERS_ASKED = 200
+# An archive node limits historical reads: a period's owners it refuses for that are asked again after a pause (the
+# read holds its slot meanwhile, so the reads slow down), up to OWNERS_RATE_LIMIT_REFUSALS refusals in a row.
+OWNERS_RATE_LIMIT_PAUSE_SECONDS, OWNERS_RATE_LIMIT_REFUSALS = 15.0, 40
 # Blocks read where the last time read says the one looked for is, before the search halves what is left.
 BLOCK_GUESSES = 5
 # An account as a node answers it: 32 bytes of hex with their prefix.
@@ -1026,7 +1030,14 @@ async def recompute(*, head: int, wanted: Iterable[str], covered: Iterable[str],
 
     async def read_period(earn_at: float, hotkeys: set[str]) -> None:
         async with gate:
-            owners[earn_at].update(await chain.hotkey_owners(hotkeys, int(await chain.block_at(earn_at))))
+            for refused in range(1, OWNERS_RATE_LIMIT_REFUSALS + 1):
+                try:
+                    owners[earn_at].update(await chain.hotkey_owners(hotkeys, int(await chain.block_at(earn_at))))
+                    return
+                except ChainRateLimited:
+                    if refused == OWNERS_RATE_LIMIT_REFUSALS:
+                        raise
+                    await asyncio.sleep(OWNERS_RATE_LIMIT_PAUSE_SECONDS)
 
     async def read_owners(ids: Iterable[str]) -> None:
         named = [plan.obligations[oid] for oid in set(ids) if oid in plan.obligations and oid not in plan.owners]
