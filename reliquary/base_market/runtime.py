@@ -332,6 +332,7 @@ class BaseMarket:
         self._final: set[str] = set()                       # base shards settled for good: never attached again
         self._detached_at: dict[str, float] = {}            # when an order left the registry
         self.detached: dict[str, OrderRuntime] = {}        # left the registry: settled on, not routable
+        self._closed: set[str] = set()                     # retired client orders whose closing is written
         if family is _AUTO:
             from reliquary.models.registry import family_for_repo
 
@@ -1054,6 +1055,26 @@ class BaseMarket:
                     await order.spend.write(settled=window is not None)
             if self._settled_for_good(task_id, order, window):
                 self._let_go(task_id)
+            elif window is None and task_id not in self._closed and (
+                    task_id in self.detached or not order.task.active):          # retired, or left the registry
+                await self._close(task_id, order)
+
+    async def _close(self, task_id: str, order: OrderRuntime) -> None:
+        """A retired client order with nothing left to settle writes its closing (``settler.write_closing``): the
+        payer holds a retired contract order's pay until it is there. A market order pays as bid, with no contract
+        debts, so its residual is a measured zero. Retried next pass while it fails."""
+        if order.background or order.pay is None or self.ledger.oldest_unwritten(order_id=task_id) is not None:
+            return
+        settler = order.pay.settler
+        write = getattr(settler, "write_closing", None)
+        if write is None or getattr(settler, "open_periods", {}) != {}:
+            return
+        try:
+            if await write():
+                self._closed.add(task_id)
+                logger.info("base market: order %s closed (closing written)", task_id)
+        except Exception:  # noqa: BLE001 - retried next pass
+            logger.exception("base market: order %s closing not written; retried", task_id)
 
     def _settled_for_good(self, task_id: str, order: OrderRuntime, window) -> bool:
         """A stopped base shard with nothing left: drained, its pay documents written, its settler holding no

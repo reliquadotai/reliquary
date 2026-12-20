@@ -540,3 +540,45 @@ def test_verdicts_finish_on_their_own_task_one_at_a_time(tmp_path):
 
     asyncio.run(run())
     assert calls["sweep"] == [False, False, False]
+
+
+def test_a_retired_order_writes_its_closing_once_settled_for_good(tmp_path):
+    # The payer holds a retired contract order's pay until its closing: a market order (pay as bid, no contract
+    # debts) writes it, a measured zero, once its verdicts are written and no period is open.
+    from types import SimpleNamespace
+
+    closings, open_periods = [], {"24300": {}}
+
+    async def write_closing():
+        closings.append("o1")
+        return True
+
+    async def settle():
+        return None
+
+    settler = SimpleNamespace(set_max_price=lambda v: None, settle_once=settle, write_closing=write_closing,
+                              open_periods=open_periods)
+    pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None, records=None,
+                          job_id="o1")
+    tasks = {"o1": _task("o1"), "o2": _task("o2")}        # an empty registry read detaches nothing
+
+    async def read_tasks():
+        return dict(tasks)
+
+    def make(task):
+        return OrderRuntime(task=task, auth=_auth("x"), pay=pay if task.task_id == "o1" else None, kind="order")
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks, make_order=make,
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   pay_mode="on", family=None)
+    asyncio.run(m.refresh())
+    asyncio.run(m.settle_once())
+    assert closings == [], "a running order writes no closing"
+    tasks["o1"] = _task("o1", active=False)                 # retired: listed until its bill is final
+    asyncio.run(m.refresh())
+    asyncio.run(m.settle_once())
+    assert closings == [], "a period still open: not yet"
+    open_periods.clear()
+    asyncio.run(m.settle_once())
+    asyncio.run(m.settle_once())
+    assert closings == ["o1"]

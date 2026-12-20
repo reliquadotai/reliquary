@@ -261,7 +261,7 @@ def make_market_order(task, *, market, jobs, decoder, registry=None, archives=r2
                                       archives=archives(task))
     else:
         pay = Pay(task, records=records, clock=market.clock, oldest_pending=oldest_pending, archives=archives(task),
-                  settler_kw={"pay_as_bid": True, "collector_from": market.pay_on_from_period} if on else None)
+                  settler_kw={"pay_as_bid": True, "collector_from": market.pay_on_from_period, "residual": dict} if on else None)
 
     async def no_gateway(token: str) -> bool:
         return False
@@ -366,7 +366,7 @@ def serve(args) -> None:
                   oldest_pending=lambda: market.ledger.oldest_unwritten(order_id=task.task_id),
                   loop_secret=managed_loop_secret(task, os.environ),
                   archives=r2_archives(task),
-                  settler_kw={"pay_as_bid": True, "collector_from": market.pay_on_from_period} if on else None)
+                  settler_kw={"pay_as_bid": True, "collector_from": market.pay_on_from_period, "residual": dict} if on else None)
         checkpoints = OrderCheckpoints(pod_delivery.private_client(), os.getenv("R2_BUCKET_ID", "reliquary"),
                                        task.task_id, managed=bool((task.params.get("training_order") or {}).get("lora")))
         runtime = OrderRuntime(task=task, auth=executor_trainer_auth(task.task_id), pay=pay, checkpoints=checkpoints)
