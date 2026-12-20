@@ -895,3 +895,15 @@ def test_a_missing_task_resolver_is_a_permanent_refusal(sandbox_modules, caplog)
         assert slept == [] and len(sessions.opened) == 1
 
     run(main())
+
+
+def test_a_loop_bounds_episodes_by_its_gateway_context():
+    from reliquary.models.registry import family_for_repo
+
+    qwen4 = family_for_repo("Qwen/Qwen4-35B-A3B")
+    assert agentic_rl.loop_context(qwen4, {}) == 32768
+    assert agentic_rl.loop_context(qwen4, {"RELIQUARY_BASE_MARKET_MAX_CONTEXT": "16384"}) == 16384
+    from reliquary.base_market.__main__ import base_context
+
+    nine = family_for_repo("Qwen/Qwen3.5-9B")
+    assert agentic_rl.loop_context(nine, {}) == base_context(nine, {}), "no gateway context: the base's"

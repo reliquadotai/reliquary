@@ -191,6 +191,10 @@ def gateway_defaults(model_id: str) -> dict[str, str]:
     pinned = []
     if defaults.get("RELIQUARY_MILES_MODEL_TYPE") and family.lora.native_targets:
         pinned.append(f"--megatron-to-hf-mode raw --target-modules {family.lora.native_targets}")
+    context = family.lora.gateway_context if family is not None and family.lora is not None else None
+    if context:
+        pinned.append(f"--max-tokens-per-gpu {int(context)} --recompute-granularity full --recompute-method uniform "
+                      "--recompute-num-layers 1")
     shape = routing_shape(family) if family is not None else None
     if shape is not None and defaults.get("RELIQUARY_MILES_MODEL_TYPE"):
         pinned.append(

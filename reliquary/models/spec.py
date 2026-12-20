@@ -49,6 +49,8 @@ class LoraSpec:
     native_targets: str | None = None
     # Module-name suffixes an uploaded adapter may touch; empty = no adapter market for the family.
     allowed_targets: tuple[str, ...] = ()
+    # Tokens per GPU a managed loop's Miles gateway is booted with (``--max-tokens-per-gpu``); None: the launcher's.
+    gateway_context: int | None = None
 
 
 @dataclass(frozen=True)

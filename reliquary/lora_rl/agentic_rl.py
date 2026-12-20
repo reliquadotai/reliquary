@@ -504,6 +504,16 @@ def turn_renderer_refusal(model: str, policy=None) -> str | None:
     return None if refusal is None else f"{policy.environment}: {refusal}"
 
 
+def loop_context(family, environ) -> int | None:
+    """The longest episode a loop's gateway takes: the base's context and the family's LoRA gateway context, the
+    smaller; None when neither is known."""
+    from reliquary.base_market.__main__ import base_context
+
+    known = [c for c in (base_context(family, environ),
+                         family.lora.gateway_context if family is not None and family.lora is not None else None) if c]
+    return min(known) if known else None
+
+
 async def loop_episodes(blocks: Mapping[str, Mapping[str, Any]], *, task_id: str | None, model: str,
                         revision: str | None, max_live: int, environ: Mapping[str, str] | None = None,
                         sessions_file: str | None = None) -> dict[str, AgenticSource]:
@@ -526,7 +536,7 @@ async def loop_episodes(blocks: Mapping[str, Mapping[str, Any]], *, task_id: str
     if not task_id:
         raise RuntimeError("agentic envs need the order's task id (its sessions' store prefix)")
     environ = os.environ if environ is None else environ
-    context = base_context(family_for_repo(model), environ)
+    context = loop_context(family_for_repo(model), environ)
     checkpoint_dir = await asyncio.to_thread(_model_files, model, revision)
     renderer_for = renderer_for_checkpoint(checkpoint_dir)
     views: dict[str, LoopEnvView] = {}

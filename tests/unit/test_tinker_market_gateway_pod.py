@@ -219,6 +219,8 @@ def test_qwen4_gateway_defaults_replay_args():
     d = gateway_pod.gateway_defaults("Qwen/Qwen4-35B-A3B")
     assert d == {"RELIQUARY_MILES_TP": "1", "RELIQUARY_MILES_MODEL_TYPE": "qwen4-35B-A3B",
                  "RELIQUARY_MILES_EXTRA_ARGS": "--megatron-to-hf-mode raw --target-modules attn,mlp "
+                                               "--max-tokens-per-gpu 32768 --recompute-granularity full "
+                                               "--recompute-method uniform --recompute-num-layers 1 "
                                                "--use-rollout-routing-replay --tinker-routing 40,8,256 "
                                                "--tinker-routing-stats-epsilon 0.1"}
 
@@ -316,3 +318,10 @@ def test_a_pod_env_with_extra_args_keeps_the_replay_args():
     both = gateway_pod.pod_miles_env(model, {**env, "RELIQUARY_MILES_EXTRA_ARGS":
                                              gateway_pod.gateway_defaults(model)["RELIQUARY_MILES_EXTRA_ARGS"]})
     assert both["RELIQUARY_MILES_EXTRA_ARGS"].count("--use-rollout-routing-replay") == 1
+
+
+def test_a_family_with_a_lora_gateway_context_boots_its_gateway_at_that_context():
+    # Qwen4's loop gateway takes multi-turn episodes past the launcher's 8192 tokens per GPU (one H200 holds 32768).
+    args = gateway_pod.gateway_defaults("Qwen/Qwen4-35B-A3B")["RELIQUARY_MILES_EXTRA_ARGS"]
+    assert "--max-tokens-per-gpu 32768" in args and "--recompute-granularity full" in args
+    assert "--max-tokens-per-gpu" not in gateway_pod.gateway_defaults("Qwen/Qwen3.5-9B")["RELIQUARY_MILES_EXTRA_ARGS"]

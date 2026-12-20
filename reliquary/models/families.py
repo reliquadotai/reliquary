@@ -85,8 +85,9 @@ FAMILIES: tuple[Family, ...] = (
         (Base("Qwen/Qwen4-35B-A3B", "c93e56b88723044caa5fb44d752795e41f7a0cc8", "qwen4-35B-A3B"),),
         # Turns rendered by the harness's own qwen4 module, under native@1 only (agentic.renderers)
         _tasks(("batch", "eval", "agentic", "rl_lora")), "reliquary-harness:qwen4@", (),
+        # 32768 tokens per GPU: multi-turn episodes on one H200 (107 GB, agentic gate 2026-12-20)
         LoraSpec(("H200",), 1, 32, "reliquary_qwen4", "reliquary_qwen4_disable_thinking", native_targets="attn,mlp",
-                allowed_targets=QWEN4_LORA_TARGETS),
+                allowed_targets=QWEN4_LORA_TARGETS, gateway_context=32768),
         stack="qwen4",
         moe_audit=MoeAudit(
             replay=True, draw_floor=0.95, inv_epsilon=0.1, group_size=16, group_threshold=0.0030, top_k=8,
