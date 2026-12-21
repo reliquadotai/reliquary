@@ -93,7 +93,7 @@ jobs:
             --security-opt no-new-privileges --pids-limit 512 --memory 4g --cpus 2 \
             --tmpfs /tmp:rw,nosuid,nodev,size=1g \
             --tmpfs /home/miner/.cache:rw,nosuid,nodev,uid=10001,gid=10001,size=1g \
-            "$IMAGE:miner-sha-$SOURCE_SHA" reliquary corpus mine --help
+            "$IMAGE:miner-sha-$SOURCE_SHA" reliquary mine-tinker --help
       - name: Record the resolved dependencies
         run: |
           docker run --rm --network none --read-only --cap-drop ALL \
