@@ -353,9 +353,19 @@ class JobBoard:
         # class for the rest of the call, not the call.
         per_job = getattr(pricing, "admit_job", None) if pricing is not None else None
         refused: dict[str, str] = {}
+        client = False                            # a client job this miner may take: no background job with it
         for job in free:
             if len(out) >= max(0, int(max_jobs)):
                 break
+            if job.job_class == "background":
+                if client:
+                    break
+            elif not client and job.job_class not in refused:
+                why = per_job(miner, job) if per_job is not None else None
+                if isinstance(why, str):
+                    refused[job.job_class] = why
+                    continue
+                client = True
             if room is not None:
                 need = len(job.prompt_tokens) + job.max_tokens * job.num_samples
                 if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space

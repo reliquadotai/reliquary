@@ -85,15 +85,17 @@ def test_the_base_task_is_queued_as_background_work(tmp_path):
     m.close()
 
 
-def test_background_takes_only_a_quarter_of_the_free_space_while_clients_wait(tmp_path):
+def test_no_background_job_is_given_while_a_client_job_waits(tmp_path):
     m = _market(tmp_path, Records(), client_prompts=6)
     asyncio.run(m.upkeep_once())
-    free = 20_000
-    leased = m.board.lease("5Miner", max_jobs=100, free_tokens=free)
-    classes = [m.board._jobs[j["job_id"]].job_class for j in leased]
-    assert classes[:6] == ["elastic"] * 6, "every waiting client job first"
-    background = [m.board._jobs[j["job_id"]] for j in leased if m.board._jobs[j["job_id"]].job_class == "background"]
-    assert background and sum(map(_size, background)) <= 0.25 * free
+
+    def lease(**kw):
+        return [m.board._jobs[j["job_id"]].job_class for j in m.board.lease("5Miner", **kw)]
+
+    assert lease(max_jobs=4, free_tokens=1_000_000) == ["elastic"] * 4
+    assert lease(max_jobs=100, free_tokens=1) == [], "a client job is waiting for room: the space stays free"
+    assert lease(max_jobs=100, free_tokens=1_000_000) == ["elastic"] * 2, "the last client jobs, no background with them"
+    assert set(lease(max_jobs=100, free_tokens=20_000)) == {"background"}, "no client job left: the base task"
     m.close()
 
 
@@ -505,7 +507,8 @@ def test_an_idle_journal_is_not_compacted_and_a_drained_or_detached_one_is_close
     asyncio.run(m.upkeep_once())
     assert saved == [], "nothing changed: no compaction"
     [base_job] = [j for j in m.board._jobs.values() if j.order_id == BASE_ORDER]
-    m.board.lease("5Miner", max_jobs=10, free_tokens=100_000)
+    for _ in range(2):                                     # the client job, then the base task
+        m.board.lease("5Miner", max_jobs=10, free_tokens=100_000)
     m.board.submit_result("5Miner", base_job.job_id, _seqs(4))
     for sid in list(m.orders[BASE_ORDER].source.awaiting()):
         m.on_order_verdict(BASE_ORDER, sid, True)

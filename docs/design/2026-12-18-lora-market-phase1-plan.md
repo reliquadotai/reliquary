@@ -137,14 +137,14 @@ def test_registry_refuses_bad_factor_table(): ...   # len(f) != len(edges)+1 -> 
 - Produces:
   - `@dataclass OrderPace(order_id: str, remaining_units: float, deadline_at: float, served_units_s: float = 0.0)`.
   - `floors(orders: Mapping[str, OrderPace], now: float) -> dict[str, float]`, which is `remaining / max(MIN_TIME_LEFT_S, deadline - now)`, with `MIN_TIME_LEFT_S = 60`.
-  - `Scheduler(orders_view: Callable[[], Mapping[str, OrderPace]], *, starve_s: float = 600.0, background_share: float = 0.25, clock)`.
+  - `Scheduler(orders_view: Callable[[], Mapping[str, OrderPace]], *, starve_s: float = 600.0, clock)`.
   - `__call__(free: list[SampleJob], miner: str, held_adapters: set[str], free_tokens: float | None) -> list[SampleJob]`, the ranker plugged into `JobBoard(rank=...)`.
 - **Order of the ranking:**
   1. Class: `pressed`, then `elastic`, with an elastic job older than `starve_s` counting as pressed.
   2. Within a class, orders whose `served_units_s` is under their floor come first, the furthest under first. The others follow, the smallest `remaining_units` first (the surplus goes to the order closest to done).
   3. Then a job whose adapter is held by the miner (or whose `prev_miner == miner`).
   4. Then the oldest.
-  5. Background jobs come last. While any client job is queued, background is cut to `background_share * free_tokens`.
+  5. Background jobs come last. A lease call that has a client job the miner may take gives no background job (`JobBoard.lease`).
 - **`served_units_s`** comes from the market runtime (Task 6): the EMA over 300 s of the units each order received.
 
 - [ ] **Step 1: Failing tests:**
