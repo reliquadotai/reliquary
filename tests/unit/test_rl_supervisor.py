@@ -253,3 +253,59 @@ def test_a_retired_address_ends_with_its_base_market(tmp_path):
     rig.final.add("q4-a")
     rig.sup.tick()
     assert rig.procs["base:Q4@r"].signals == ["term"] and rig.map()["retired"] == {}
+
+
+def test_a_new_order_is_routed_before_the_old_retired_ones_are_checked(tmp_path, monkeypatch):
+    from reliquary.validator import rl_supervisor
+
+    rig = Rig(tmp_path, base_market_of=_q4)
+    rig.map_path.write_text(json.dumps({"tasks": {"q4-draining": {"port": 9100}}}))
+    rig.sup = Supervisor(lambda: rig.entries, rig.spawn, ports=range(9100, 9103), map_path=rig.map_path,
+                         clock=lambda: rig.now, final_of=lambda e: check(e.task_id), base_market_of=_q4)
+    for n in range(3):
+        rig.add(f"q4-a-old{n}", status="retired")
+    rig.add("q4-draining", status="retired")
+    rig.add("q4-new")
+    elapsed, checks = [0.0], []
+    monkeypatch.setattr(rl_supervisor.time, "monotonic", lambda: elapsed[0])
+
+    def check(task_id):
+        if task_id != "q4-draining":
+            assert set(rig.map()["tasks"]) == {"q4-new", "q4-draining"}, "both routed before any old order's check"
+            checks.append(task_id)
+            elapsed[0] += rl_supervisor.FINAL_CHECKS_S
+        return task_id != "q4-draining"
+
+    for n in range(3):
+        rig.sup.tick()
+        assert len(checks) == n + 1, "one slow check ends the tick's budget"
+    rig.sup.tick()
+    assert len(checks) == 3, "an order known final is not checked again"
+    assert set(rig.map()["tasks"]) == {"q4-new", "q4-draining"}
+
+
+def test_a_retired_order_not_checked_yet_is_not_delivered(tmp_path, monkeypatch):
+    from reliquary.validator import rl_supervisor
+
+    offered: list[str] = []
+    rig = Rig(tmp_path, deliveries=SimpleNamespace(offer=lambda e: offered.append(e.task_id)))
+    rig.add("old", status="retired")
+    rig.final.add("old")
+    monkeypatch.setattr(rl_supervisor, "FINAL_CHECKS_S", 0.0)
+    rig.sup.tick()
+    assert offered == []
+    monkeypatch.setattr(rl_supervisor, "FINAL_CHECKS_S", 20.0)
+    rig.sup.tick()
+    assert offered == ["old"]
+
+
+def test_a_dead_base_market_restarts_for_a_retired_order_still_draining(tmp_path):
+    rig = Rig(tmp_path, base_market_of=_q4)
+    rig.add("q4-a")
+    rig.sup.tick()
+    rig.add("q4-a", status="retired")
+    rig.procs["base:Q4@r"].code = 1
+    rig.sup.tick()
+    rig.now += 31
+    rig.sup.tick()
+    assert len(rig.spawned) == 2

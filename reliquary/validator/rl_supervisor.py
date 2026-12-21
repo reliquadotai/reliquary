@@ -34,6 +34,8 @@ BACKOFF_MAX_S = 600.0
 NO_SPEND_ALERT_AFTER_S = 24 * 3600.0
 NO_SPEND_ALERT_EVERY_S = 3600.0
 SWEEP_EVERY_S = 3600.0
+# Checking that an old retired order is final lists its whole job; past this, the rest waits for the next tick.
+FINAL_CHECKS_S = 20.0
 # A retired market order's address stays routed this long: past the longest lease (65 536 tokens at
 # ``tinker_market.jobs.LEASE_TOKENS_PER_S``), so a miner still delivers the jobs it leased through it.
 RETIRED_ROUTE_S = 3 * 3600.0
@@ -82,6 +84,8 @@ class Supervisor:
         self._written: str | None = None
         self._models: dict[str, dict] = {}
         self._finished: set[str] = set()                           # stopped for good (final)
+        self._unchecked: set[str] = set()                          # retired, finality not looked at yet
+        self._routed_before = self._load_routed()                  # what the last supervisor's map routed
         self._unserved: set[str] = set()                           # on no base market (logged once)
         self._chosen: str | None = None                            # the current default
         self._order_path = None if order_path is None else Path(order_path)
@@ -91,6 +95,12 @@ class Supervisor:
         self._retired_seen: dict[str, float] = {}
         self._alerted_at: dict[str, float] = {}
         self._swept_at: float | None = None
+
+    def _load_routed(self) -> set[str]:
+        try:
+            return set(json.loads(self._map_path.read_text())["tasks"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return set()
 
     def backoff_of(self, task_id: str) -> float:
         return self._backoff.get(task_id, BACKOFF_START_S)
@@ -172,7 +182,8 @@ class Supervisor:
             if (entry.status == "retired" and TRAINING_PARAM in entry.params
                     and not requires_owned_training_runtime(entry.params[TRAINING_PARAM])
                     and task_id not in self._running and task_id not in self._stopping
-                    and task_id not in self._aliases and self._deliveries.offer(entry)):
+                    and task_id not in self._aliases and task_id not in self._unchecked
+                    and self._deliveries.offer(entry)):
                 return
 
     def _sweep_expired(self, entries: Mapping[str, Any], now: float) -> None:
@@ -211,6 +222,17 @@ class Supervisor:
             return
         for key in self._standing:
             self._ensure_base(key, None, now)
+        # What miners may hold work on first, routed at once; then the old retired orders, a few seconds a tick.
+        first = {t for t, e in entries.items() if e.status == "active" or t in self._routed_before}
+        self._start_tasks({t: entries[t] for t in first}, now)
+        self._read_models(entries)
+        self._note_order(entries)
+        self._choose_default(entries)
+        self._write_map()
+        self._start_tasks({t: e for t, e in entries.items() if t not in first}, now, budget_s=FINAL_CHECKS_S)
+
+    def _start_tasks(self, entries: Mapping[str, Any], now: float, budget_s: float = float("inf")) -> None:
+        began = time.monotonic()
         for task_id, entry in sorted(entries.items()):
             market_order = entry.params.get("base_market") is True and TRAINING_PARAM not in entry.params
             if (entry.status not in ("active", "retired")
@@ -219,10 +241,18 @@ class Supervisor:
                     or task_id in self._running or task_id in self._stopping
                     or self._restart_at.get(task_id, 0.0) > now):
                 continue
-            if entry.status == "retired" and self._is_final(task_id, entry):
-                self._finished.add(task_id)
-                self._restart_at.pop(task_id, None)
-                continue                       # a retired task runs on until its bill is final
+            if entry.status == "retired":
+                if task_id in self._finished:
+                    continue
+                checked = task_id in self._aliases             # by ``_stop_finished``, this tick
+                if not checked and time.monotonic() - began >= budget_s:
+                    self._unchecked.add(task_id)
+                    continue
+                self._unchecked.discard(task_id)
+                if not checked and self._is_final(task_id, entry):
+                    self._finished.add(task_id)
+                    self._restart_at.pop(task_id, None)
+                    continue                   # a retired task runs on until its bill is final
             key = self._base_market_of(entry)
             if key is not None:
                 self._start_base(task_id, key, entry, now)
