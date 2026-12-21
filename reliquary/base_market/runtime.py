@@ -447,7 +447,7 @@ class BaseMarket:
                 runtime.task = task
                 if runtime.pay is not None:
                     runtime.pay.update(task)
-        for task_id, runtime in self.orders.items():
+        for task_id, runtime in list(self.orders.items()):     # awaits inside: snapshot the orders
             if runtime.source is None and runtime.source_factory is not None:
                 await self._attach_source(task_id, runtime)
         for task_id in [t for t in self.orders if t not in tasks and t not in self._final]:
@@ -595,7 +595,7 @@ class BaseMarket:
                 "auction": self.pricing.view()}
 
     async def admit(self, hotkey: str):
-        for order in self.orders.values():
+        for order in list(self.orders.values()):        # awaits inside: a sync may add or detach orders
             if order.pay is not None and await order.pay.is_banned(hotkey):
                 return "banned"
         if self.registered is None:
@@ -1015,7 +1015,7 @@ class BaseMarket:
             for hotkey, _base, failure in book.strikes():
                 self.admission.trust.failed(hotkey)
                 try:
-                    for order in self.orders.values():
+                    for order in list(self.orders.values()):
                         if order.pay is not None:
                             await order.pay.strike(hotkey, failure_id=failure)
                 except Exception:  # noqa: BLE001 - retried next pass
@@ -1050,7 +1050,7 @@ class BaseMarket:
             steps[name] = now_ - mark
             mark = now_
 
-        for order in self.orders.values():
+        for order in list(self.orders.values()):
             if order.checkpoints is not None and order.stopped_at is not None and not getattr(order, "_stop_sent", False):
                 await asyncio.to_thread(order.checkpoints.stop, order.stopped_at)
                 order._stop_sent = True
