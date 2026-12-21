@@ -34,6 +34,9 @@ BACKOFF_MAX_S = 600.0
 NO_SPEND_ALERT_AFTER_S = 24 * 3600.0
 NO_SPEND_ALERT_EVERY_S = 3600.0
 SWEEP_EVERY_S = 3600.0
+# A retired market order's address stays routed this long: past the longest lease (65 536 tokens at
+# ``tinker_market.jobs.LEASE_TOKENS_PER_S``), so a miner still delivers the jobs it leased through it.
+RETIRED_ROUTE_S = 3 * 3600.0
 DEFAULT_TASK_ENV = "RELIQUARY_RL_DEFAULT_TASK"
 TRAINING_PARAM = "training_order"
 
@@ -64,6 +67,7 @@ class Supervisor:
         # runs under that key in ``_running``, and each of its tasks maps to its port.
         self._base_market_of = base_market_of
         self._aliases: dict[str, str] = {}
+        self._retired_routes: dict[str, tuple[str, float]] = {}     # task -> its base market, routed until
         self._registry_reader = registry_reader
         self._spawn = spawn
         self._ports = ports
@@ -137,6 +141,10 @@ class Supervisor:
             if entry is None or (entry.status == "retired" and self._is_final(task_id, entry)):
                 del self._aliases[task_id]
                 self._finished.add(task_id)
+                self._retired_routes[task_id] = (key, now + RETIRED_ROUTE_S)
+        for task_id, (key, until) in list(self._retired_routes.items()):
+            if now >= until:
+                del self._retired_routes[task_id]
         for key, run in list(self._running.items()):
             if key.startswith("base:") and key not in self._aliases.values() and key not in self._standing:
                 logger.info("rl supervisor: stopping %s (no task left)", key)
@@ -329,6 +337,9 @@ class Supervisor:
                            "tasks": {t: {"port": r.port, "run": t,
                                          **({"model": self._models[t]} if t in self._models else {})}
                                      for t, r in sorted(self._visible().items())},
+                           # Routed, not listed: a retired market order's address, for the leases taken through it.
+                           "retired": {t: {"port": self._running[k].port}
+                                       for t, (k, _) in sorted(self._retired_routes.items()) if k in self._running},
                            # Every running base market, standing or not, by model@revision: the audit relay's targets.
                            "bases": {k[len("base:"):]:
                                      {"port": r.port, "model": k[len("base:"):].rpartition("@")[0],

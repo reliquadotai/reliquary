@@ -380,3 +380,23 @@ async def test_a_job_status_comes_from_the_base_market_that_serves_it(tmp_path):
         assert r.status_code == 404 and r.json() == {"detail": "corpus_job_not_served"}
         s.down.add(8003)
         assert (await c.get("/corpus/jobs/order-gen-x/status")).status_code == 404
+
+
+def _with_retired(s, retired):
+    spec = json.loads(s.map.read_text())
+    spec["retired"] = retired
+    s.map.write_text(json.dumps(spec))
+
+
+async def test_a_retired_orders_address_still_reaches_its_market_and_is_not_listed(tmp_path):
+    s = Stack(tmp_path, {"a": 8001})
+    _with_retired(s, {"old": {"port": 8002}})
+    async with s.client() as c:
+        sent = await c.post("/rl/old/tinker/submit", content=b"{}")
+        listed = (await c.get("/rl/tasks")).json()
+        trainer = await c.get("/rl/old/trainer/tinker/config")
+    assert sent.status_code == 200
+    assert sent.json()["task"] == "b" and sent.json()["path"] == "/rl/tinker/submit"
+    assert sent.json()["prefix"] == "/rl/old"
+    assert [t["task_id"] for t in listed] == ["a"]
+    assert trainer.status_code == 404, "a retired order's trainer has nothing left to read"

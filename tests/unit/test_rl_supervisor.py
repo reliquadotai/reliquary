@@ -127,7 +127,7 @@ def test_a_dead_controller_restarts_with_backoff(tmp_path):
 def test_the_map_names_a_default_task(tmp_path):
     rig = Rig(tmp_path)
     rig.sup.tick()
-    assert rig.map() == {"default": None, "tasks": {}, "bases": {}}
+    assert rig.map() == {"default": None, "tasks": {}, "bases": {}, "retired": {}}
     rig.add("t-a")
     rig.sup.tick()
     rig.now += 15
@@ -510,3 +510,34 @@ def test_the_map_lists_every_running_base_even_a_standing_one_with_no_task(tmp_p
     assert rig.map()["tasks"] == {}
     assert rig.map()["bases"] == {"Qwen/Qwen4-35B-A3B@c93e": {"port": 9100, "model": "Qwen/Qwen4-35B-A3B",
                                                               "revision": "c93e"}}
+
+
+def test_a_retired_market_orders_address_stays_routed_and_unlisted_for_its_leases(tmp_path):
+    from reliquary.validator.rl_supervisor import RETIRED_ROUTE_S
+
+    rig = Rig(tmp_path, base_market_of=_q4)
+    rig.add("q4-a")
+    rig.add("q4-b")
+    rig.sup.tick()
+    rig.add("q4-a", status="retired")
+    rig.final.add("q4-a")
+    rig.sup.tick()
+    assert set(rig.map()["tasks"]) == {"q4-b"}, "no longer listed"
+    assert rig.map()["retired"] == {"q4-a": {"port": 9100}}, "its miners' leases are the market's: still routed"
+    del rig.entries["q4-a"]                                      # gone from the registry: the same
+    rig.now += RETIRED_ROUTE_S - 1
+    rig.sup.tick()
+    assert rig.map()["retired"] == {"q4-a": {"port": 9100}}
+    rig.now += 2
+    rig.sup.tick()
+    assert rig.map()["retired"] == {}
+
+
+def test_a_retired_address_ends_with_its_base_market(tmp_path):
+    rig = Rig(tmp_path, base_market_of=_q4)
+    rig.add("q4-a")
+    rig.sup.tick()
+    rig.add("q4-a", status="retired")
+    rig.final.add("q4-a")
+    rig.sup.tick()
+    assert rig.procs["base:Q4@r"].signals == ["term"] and rig.map()["retired"] == {}

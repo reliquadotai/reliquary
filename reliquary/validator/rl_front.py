@@ -79,7 +79,7 @@ class _TaskMap:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._stamp: tuple[int, int] | None = None
-        self._value: dict[str, Any] = {"default": None, "tasks": {}, "bases": {}}
+        self._value: dict[str, Any] = {"default": None, "tasks": {}, "bases": {}, "retired": {}}
 
     def get(self) -> dict[str, Any]:
         try:
@@ -90,8 +90,9 @@ class _TaskMap:
                 tasks = {str(t): v for t, v in (raw.get("tasks") or {}).items() if int(v["port"]) > 0}
                 default = raw.get("default")
                 bases = {str(b): v for b, v in (raw.get("bases") or {}).items() if int(v["port"]) > 0}
+                retired = {str(t): v for t, v in (raw.get("retired") or {}).items() if int(v["port"]) > 0}
                 self._value = {"default": str(default) if default is not None else None, "tasks": tasks,
-                               "bases": bases}
+                               "bases": bases, "retired": retired}
                 self._stamp = stamp
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             logger.warning("rl front: task map %s unreadable; keeping the last one", self.path)
@@ -228,6 +229,12 @@ def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.Asy
             if segments[3] == "trainer":
                 if not allow_plain_trainer and request.url.scheme != "https":
                     return _refuse(403, "trainer_needs_tls")
+        elif len(segments) > 3 and segments[1] == "rl" and segments[2] in current["retired"]:
+            # A retired market order: its miners still deliver what they leased through this address.
+            if segments[3] == "trainer":
+                return _refuse(404, "not_found")
+            port = int(current["retired"][segments[2]]["port"])
+            return await proxy(request, port, "/rl/" + "/".join(segments[3:]), f"/rl/{segments[2]}")
         else:
             if segments[1:3] == ["rl", "trainer"]:
                 return _refuse(404, "not_found")
