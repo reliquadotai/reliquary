@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import struct
 import sys
+import time
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -401,7 +402,15 @@ async def test_a_marker_names_the_period_of_the_failed_attempt(monkeypatch, tmp_
 
     # The attempt starts in CURRENT; by the time it has abstained the clock is three periods on.
     clock = iter([NOW])
-    monkeypatch.setattr(wov_mod.time, "time", lambda: next(clock, NOW + 3 * cp.PERIOD_SECONDS))
+
+    class _Clock:  # only the module's own reads advance it: logging or the loop calling time.time must not
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def time(self):
+            return next(clock, NOW + 3 * cp.PERIOD_SECONDS)
+
+    monkeypatch.setattr(wov_mod, "time", _Clock())
     monkeypatch.setattr(wov_mod, "read_registry", AsyncMock(side_effect=OSError("registry unreadable")))
     monkeypatch.setattr(wov_mod.chain, "get_subtensor", AsyncMock(return_value=object()))
     monkeypatch.setattr(wov_mod.chain, "close_subtensor", AsyncMock(return_value=None))
