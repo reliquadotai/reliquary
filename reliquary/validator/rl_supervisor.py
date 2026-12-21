@@ -34,6 +34,9 @@ BACKOFF_MAX_S = 600.0
 NO_SPEND_ALERT_AFTER_S = 24 * 3600.0
 NO_SPEND_ALERT_EVERY_S = 3600.0
 SWEEP_EVERY_S = 3600.0
+# A retired market order's address stays routed this long: past the longest lease (65 536 tokens at
+# ``tinker_market.jobs.LEASE_TOKENS_PER_S``), so a miner still delivers the jobs it leased through it.
+RETIRED_ROUTE_S = 3 * 3600.0
 DEFAULT_TASK_ENV = "RELIQUARY_RL_DEFAULT_TASK"
 TRAINING_PARAM = "training_order"
 
@@ -54,8 +57,17 @@ class Supervisor:
                  ports: range, map_path: Path, clock: Callable[[], float] = time.time,
                  final_of: Callable[[Any], bool], default_task: str | None = None,
                  order_path: Path | None = None, has_spend: Callable[[Any], bool] | None = None,
-                 deliveries: Any = None, registry_watch: Any = None) -> None:
+                 deliveries: Any = None, registry_watch: Any = None,
+                 base_market_of: Callable[[Any], str | None] = lambda entry: None,
+                 standing_bases: tuple[str, ...] = ()) -> None:
         self._registry_watch = registry_watch
+        # Base markets that run with or without an order (an adapter's load test needs its base's market).
+        self._standing = tuple(standing_bases)
+        # A task served by its base's market process (``base:<model>@<rev>``, LoRA market phase 1): the process
+        # runs under that key in ``_running``, and each of its tasks maps to its port.
+        self._base_market_of = base_market_of
+        self._aliases: dict[str, str] = {}
+        self._retired_routes: dict[str, tuple[str, float]] = {}     # task -> its base market, routed until
         self._registry_reader = registry_reader
         self._spawn = spawn
         self._ports = ports
@@ -124,6 +136,21 @@ class Supervisor:
                 run.proc.kill()
 
     def _stop_finished(self, entries: Mapping[str, Any], now: float) -> None:
+        for task_id, key in list(self._aliases.items()):
+            entry = entries.get(task_id)
+            if entry is None or (entry.status == "retired" and self._is_final(task_id, entry)):
+                del self._aliases[task_id]
+                self._finished.add(task_id)
+                self._retired_routes[task_id] = (key, now + RETIRED_ROUTE_S)
+        for task_id, (key, until) in list(self._retired_routes.items()):
+            if now >= until:
+                del self._retired_routes[task_id]
+        for key, run in list(self._running.items()):
+            if key.startswith("base:") and key not in self._aliases.values() and key not in self._standing:
+                logger.info("rl supervisor: stopping %s (no task left)", key)
+                run.proc.terminate()
+                del self._running[key]
+                self._stopping[key] = (run, now + KILL_AFTER_S)
         for task_id, run in list(self._running.items()):
             entry = entries.get(task_id)
             if entry is None or entry.status != "retired":
@@ -144,7 +171,7 @@ class Supervisor:
             if (entry.status == "retired" and TRAINING_PARAM in entry.params
                     and not requires_owned_training_runtime(entry.params[TRAINING_PARAM])
                     and task_id not in self._running and task_id not in self._stopping
-                    and self._deliveries.offer(entry)):
+                    and task_id not in self._aliases and self._deliveries.offer(entry)):
                 return
 
     def _sweep_expired(self, entries: Mapping[str, Any], now: float) -> None:
@@ -181,9 +208,13 @@ class Supervisor:
         if self._registry_watch is not None and not self._registry_watch.ready:
             logger.warning("rl supervisor: no registry catalog served yet; no controller starts")
             return
+        for key in self._standing:
+            self._ensure_base(key, None, now)
         for task_id, entry in sorted(entries.items()):
-            if (entry.status not in ("active", "retired") or TRAINING_PARAM not in entry.params
-                    or requires_owned_training_runtime(entry.params[TRAINING_PARAM])
+            market_order = entry.params.get("base_market") is True and TRAINING_PARAM not in entry.params
+            if (entry.status not in ("active", "retired")
+                    or (not market_order and (TRAINING_PARAM not in entry.params
+                                              or requires_owned_training_runtime(entry.params[TRAINING_PARAM])))
                     or task_id in self._running or task_id in self._stopping
                     or self._restart_at.get(task_id, 0.0) > now):
                 continue
@@ -191,6 +222,12 @@ class Supervisor:
                 self._finished.add(task_id)
                 self._restart_at.pop(task_id, None)
                 continue                       # a retired task runs on until its bill is final
+            key = self._base_market_of(entry)
+            if key is not None:
+                self._start_base(task_id, key, entry, now)
+                continue
+            if market_order:                   # an eval or batch order: only its base's market serves it
+                continue
             port = self._free_port()
             if port is None:
                 logger.error("rl supervisor: no free port for %s", task_id)
@@ -204,8 +241,40 @@ class Supervisor:
             self._restart_at.pop(task_id, None)
             self._running[task_id] = _Running(proc, port, now)
 
+    def _start_base(self, task_id: str, key: str, entry: Any, now: float) -> None:
+        if task_id in self._finished:
+            return
+        if self._ensure_base(key, entry, now):
+            self._aliases[task_id] = key
+
+    def _ensure_base(self, key: str, entry: Any, now: float) -> bool:
+        """The base's market process runs (started now if it can be): whether it does."""
+        if key in self._running:
+            return True
+        if key in self._stopping or self._restart_at.get(key, 0.0) > now:
+            return False
+        port = self._free_port()
+        if port is None:
+            logger.error("rl supervisor: no free port for %s", key)
+            return False
+        try:
+            proc = self._spawn(key, port, entry)
+        except OSError as exc:
+            logger.error("rl supervisor: cannot start %s (%r)", key, exc)
+            self._restart_at[key] = now + self._backoff.get(key, BACKOFF_START_S)
+            return False
+        self._restart_at.pop(key, None)
+        self._running[key] = _Running(proc, port, now)
+        return True
+
+    def _visible(self) -> dict[str, "_Running"]:
+        """The tasks the front routes: each controller's own, and each base market's tasks on its port."""
+        out = {t: r for t, r in self._running.items() if not t.startswith("base:")}
+        out.update({t: self._running[k] for t, k in self._aliases.items() if k in self._running})
+        return out
+
     def _read_models(self, entries: Mapping[str, Any]) -> None:
-        self._models = {t: m for t in self._running if (m := task_model(entries.get(t))) is not None}
+        self._models = {t: m for t in self._visible() if (m := task_model(entries.get(t))) is not None}
 
     def _load_order(self) -> list[str]:
         if self._order_path is None:
@@ -228,15 +297,15 @@ class Supervisor:
     def _kept(self, task_id: str | None, entries: Mapping[str, Any] | None) -> bool:
         if task_id is None or task_id in self._finished or (entries is not None and task_id not in entries):
             return False
-        return task_id in self._running or task_id in self._restart_at
+        return task_id in self._visible() or task_id in self._restart_at
 
     def _choose_default(self, entries: Mapping[str, Any] | None) -> None:
         if self._kept(self._default_task, entries):
             self._chosen = self._default_task
         elif not self._kept(self._chosen, entries):
             rank = {t: i for i, t in enumerate(self._order)}
-            self._chosen = min(self._running, key=lambda t: (rank.get(t, len(rank)), self._running[t].started, t),
-                               default=None)
+            visible = self._visible()
+            self._chosen = min(visible, key=lambda t: (rank.get(t, len(rank)), visible[t].started, t), default=None)
 
     def _alert_unbilled(self, entries: Mapping[str, Any], now: float) -> None:
         if self._has_spend is None:
@@ -267,7 +336,15 @@ class Supervisor:
         body = json.dumps({"default": self._chosen,
                            "tasks": {t: {"port": r.port, "run": t,
                                          **({"model": self._models[t]} if t in self._models else {})}
-                                     for t, r in sorted(self._running.items())}},
+                                     for t, r in sorted(self._visible().items())},
+                           # Routed, not listed: a retired market order's address, for the leases taken through it.
+                           "retired": {t: {"port": self._running[k].port}
+                                       for t, (k, _) in sorted(self._retired_routes.items()) if k in self._running},
+                           # Every running base market, standing or not, by model@revision: the audit relay's targets.
+                           "bases": {k[len("base:"):]:
+                                     {"port": r.port, "model": k[len("base:"):].rpartition("@")[0],
+                                      "revision": k.rpartition("@")[2]}
+                                     for k, r in sorted(self._running.items()) if k.startswith("base:")}},
                           sort_keys=True)
         if body == self._written:
             return
@@ -340,8 +417,20 @@ def subprocess_spawn(command: list[str], state_dir: Path, env: Mapping[str, str]
     def spawn(task_id: str, port: int, entry: Any = None) -> Any:
         task_dir = state_dir / task_id
         task_dir.mkdir(parents=True, exist_ok=True)
-        from reliquary.tinker_market.task import is_tinker_entry, market_command
+        from reliquary.tinker_market.task import base_market_command, is_tinker_entry, market_command
 
+        if task_id.startswith("base:"):
+            # A base's market: every Tinker order of the base, on one loopback port behind the front.
+            model, _, revision = task_id[len("base:"):].rpartition("@")
+            log = open(state_dir / f"{task_id.replace('/', '_')}.log", "ab")
+            try:
+                return subprocess.Popen(
+                    base_market_command(command, model_id=model, revision=revision, port=port,
+                                        state_dir=state_dir / task_id.replace("/", "_")),
+                    env={k: v for k, v in env.items() if k not in CHILD_DROPPED_ENV},
+                    stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            finally:
+                log.close()
         if is_tinker_entry(entry):
             # A Tinker order: its market in place of the RL controller, on the same loopback port behind the front.
             log = open(state_dir / f"{task_id}.log", "ab")
@@ -365,6 +454,40 @@ def subprocess_spawn(command: list[str], state_dir: Path, env: Mapping[str, str]
         finally:
             log.close()
     return spawn
+
+
+BASE_MARKETS_ENV = "RELIQUARY_BASE_MARKETS"     # comma list of base model ids served by one market per base
+
+
+def base_market_from_env(env: Mapping[str, str]) -> Callable[[Any], str | None]:
+    """The supervisor's ``base_market_of``: a Tinker order, or an eval or batch order intake gave a market
+    (``params.base_market``, its model from its contract), on a listed base runs in its base's market process."""
+    bases = {b.strip() for b in str(env.get(BASE_MARKETS_ENV, "")).split(",") if b.strip()}
+
+    def of(entry: Any) -> str | None:
+        from reliquary.tinker_market.task import tinker_model
+
+        model = None
+        if bases:
+            model = tinker_model(entry)
+            if model is None and (getattr(entry, "params", None) or {}).get("base_market") is True:
+                model = task_model(entry)
+        return f"base:{model['id']}@{model['revision']}" if model and model["id"] in bases else None
+    return of
+
+
+def standing_bases_from_env(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The listed bases (``BASE_MARKETS_ENV``) the model registry knows, as market keys at its revision: their
+    markets run from the supervisor's start, orders or not."""
+    from reliquary.models.registry import family_for_repo
+
+    keys = []
+    for repo in sorted({b.strip() for b in str(env.get(BASE_MARKETS_ENV, "")).split(",") if b.strip()}):
+        family = family_for_repo(repo)
+        base = next((b for b in (family.bases if family is not None else ()) if b.repo == repo), None)
+        if base is not None:
+            keys.append(f"base:{repo}@{base.revision}")
+    return tuple(keys)
 
 
 class StateLocked(RuntimeError):
@@ -393,13 +516,27 @@ def read_registry_entries() -> Mapping[str, Any]:
     return asyncio.run(task_registry_store.read_registry(strict=False))[0]
 
 
-def admin_final(entry: Any) -> bool:
-    """The admin's own ``final`` for a training task (the spend route's rule, on the summary in the bucket)."""
+def admin_final(entry: Any, *, records: Any = None) -> bool:
+    """The admin's own ``final`` for a training task (the spend route's rule, on the summary in the bucket). An eval
+    or batch order of a base market writes no spend summary: it is final once retired and its job drained (every
+    submission judged, every verdict settled; ``stored_job_counts`` on ``records``, default the bucket's)."""
+    if entry.status != "retired":
+        return False
+    if (getattr(entry, "params", None) or {}).get("base_market") is True and TRAINING_PARAM not in entry.params:
+        import asyncio
+
+        from reliquary.validator.corpus_job_status import stored_job_counts
+
+        if records is None:
+            from reliquary.infrastructure.corpus_record_store import BucketRecordStore
+
+            records = BucketRecordStore()
+        return bool(asyncio.run(stored_job_counts(records, entry.job_id))["drained"])
     from reliquary.admin.service import _round_time
     from reliquary.admin.training import training_spend
     from reliquary.validator import rl_spend
 
-    if entry.status != "retired" or entry.retired_at is None:
+    if entry.retired_at is None:
         return False
     summary = rl_spend.read_spend(entry.task_id)           # a training task's run is its task id
     if summary is None or summary.get("task_id") != entry.task_id:

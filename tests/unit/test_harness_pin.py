@@ -200,7 +200,8 @@ def test_native_is_served_at_each_family_digest(monkeypatch):
     from reliquary_harness.families import FAMILIES
     from reliquary_harness.native import NATIVE_V1
 
-    assert set(agentic_swe.NATIVE_DIGESTS) == set(FAMILIES) == {"qwen38", "qwen35"}
+    # qwen4 is served from agentic.renderers (agentic_swe's bytes are sealed)
+    assert set(agentic_swe.NATIVE_DIGESTS) == set(FAMILIES) == {"qwen38", "qwen35", "qwen4"}
     for family, digest in agentic_swe.NATIVE_DIGESTS.items():
         assert digest == NATIVE_V1.digest_for(family)
         pin = {"id": NATIVE_V1.id, "version": NATIVE_V1.version, "digest": digest}

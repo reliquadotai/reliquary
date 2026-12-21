@@ -232,6 +232,16 @@ def auto_model_class_for_config(config: Any):
     return AutoModelForCausalLM
 
 
+def _causal_lm_class(text_config):
+    """The causal LM class transformers maps ``text_config`` to; None when it maps none."""
+    from transformers import AutoModelForCausalLM
+
+    try:
+        return AutoModelForCausalLM._model_mapping[type(text_config)]
+    except (KeyError, AttributeError):
+        return None
+
+
 def load_text_only_model(source: str, **kwargs):
     """The language model alone, for a caller that only ever proves text.
 
@@ -252,8 +262,11 @@ def load_text_only_model(source: str, **kwargs):
     state = honour_recurrent_state_dtype if fp32_recurrent_state_enabled() else (lambda model: model)
     if text_config is None:
         return state(load_text_generation_model(source, **kwargs))
-    if kwargs.get("attn_implementation") == "flash_attention_2" and max_head_dim(text_config) > FLASH_ATTN_MAX_HEAD_DIM:
-        # FlashAttention 2 refuses heads over 256 (Gemma 4's global layers: 512): the kernel torch ships instead.
+    if kwargs.get("attn_implementation") == "flash_attention_2" and (
+            max_head_dim(text_config) > FLASH_ATTN_MAX_HEAD_DIM
+            or not getattr(_causal_lm_class(text_config), "_supports_flash_attn", True)):
+        # FlashAttention 2 refuses heads over 256 (Gemma 4's global layers: 512), and some models have none
+        # (Qwen4): the kernel torch ships instead.
         kwargs["attn_implementation"] = "sdpa"
     fixed = FIXED_EXPERTS_IMPLEMENTATION.get(getattr(config, "model_type", None))
     if fixed is not None and "experts_implementation" not in kwargs:
@@ -303,6 +316,13 @@ def turn_end_token_id(tokenizer, declared_stops: Iterable[int] = ()) -> int | No
     if tail and tail[0] in stops and tail[0] in set(getattr(tokenizer, "all_special_ids", ()) or ()):
         return int(tail[0])
     return eos
+
+
+def remote_code_compat_dir(directory) -> str | None:
+    """A checkpoint whose own tokenizer is remote code (Qwen4) ships a plain one with its chat template in
+    ``tokenizer-compat/``: that folder, or None."""
+    compat = Path(directory) / "tokenizer-compat"
+    return str(compat) if (compat / "tokenizer.json").is_file() else None
 
 
 def load_tokenizer(source: str, **kwargs):

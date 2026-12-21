@@ -26,25 +26,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-import uuid
-from contextlib import suppress
 from dataclasses import dataclass, replace
-from types import SimpleNamespace
 from typing import Any
 
-FINISH_MARGIN_S = 60.0
-"""The agent stops this long before the episode's wall deadline, so `finish` is in time."""
-CANCELLED_FINISH_TIMEOUT_S = 120.0
-"""When the run is cancelled, `finish` (which frees the box) gets at most this long before
-the cancellation propagates; the gateway's own deadline closes the episode otherwise."""
+from reliquary.agentic.renderers import native_env_spec  # noqa: F401 - shared, re-exported here
+from reliquary.agentic.runner import CANCELLED_FINISH_TIMEOUT_S, FINISH_MARGIN_S, numbered_calls
+
 API_KEY_VAR = "RELIQUARY_GENERATE_KEY"
-
-
-def native_env_spec(body):
-    """Record 0's env spec, checked (`check_env_spec`): what a native episode's renderer and router read."""
-    from reliquary_sandbox.env_spec import check_env_spec
-
-    return check_env_spec(body["env_spec"])
 
 
 def validator_calls(renderer, turn):
@@ -53,12 +41,7 @@ def validator_calls(renderer, turn):
     does not offer: every call would be refused. Any other harness's turn is returned as is."""
     if (getattr(getattr(renderer, "spec", None), "actions", None) or {}).get("mode") != "mcp":
         return turn
-    calls = renderer.tool_calls(turn.completion_ids, turn.prompt_ids)
-    return replace(turn, calls=tuple((f"call_{i}", name, arguments) for i, (name, arguments) in enumerate(calls)))
-
-
-class _FormatError(Exception):
-    """The model's turn is malformed (`turn_format_violation`): the episode ends on it."""
+    return replace(turn, calls=numbered_calls(renderer, turn.completion_ids, turn.prompt_ids))
 
 
 @dataclass(frozen=True)
@@ -149,93 +132,56 @@ class HarnessEpisodeRunner:
         renderer = turn_renderer_for(self._pin, tuple(body["tools"]), self._renderer_dir, {"env_spec": env_spec})
         return renderer, function_names(env_spec)
 
-    async def run(self, *, token: dict[str, Any], prompt: str | None, on_trace=None) -> HarnessEpisodeResult:
-        """Open the token's episode and play it. The offered tools are record 0's (signed),
-        for both the renderer's tool list and the router's refusals."""
-        from reliquary_harness.engine import GenerateEngine
-        from reliquary_harness.loop import play
-
-        from reliquary.corpus.trajectory_parse import STOP_FORMAT_ERROR, turn_format_violation
+    async def _factory(self, body):
+        """The runner's renderer factory: record 0's native env spec, or the bash harness's tools."""
         from reliquary_sandbox.attest.records import FUNCTIONS_TOOLS_VERSION
-        from reliquary_sandbox.episode_client import EpisodeClient
-        from reliquary_sandbox.observation import require_tools_version
-        from reliquary_sandbox.tool_routing import ToolRouter
 
         from reliquary.environment.agentic_swe import is_native_pin
 
-        loop = asyncio.get_running_loop()
-        # Taken before the open: the gateway's wall time starts no earlier (when the box is
-        # prepared), so this deadline is never later than the gateway's.
-        started = loop.time()
-        trace = SimpleNamespace(id=uuid.uuid4().hex, stop_condition=None)
-        async with EpisodeClient(self._url) as client:
-            episode = await client.open(token)
-            router, error = None, None
-            try:
-                body = episode.record0["body"]
-                deadline = started + max(1.0, body["budgets"]["wall_s"] - FINISH_MARGIN_S)
-                require_tools_version(body["tools_version"])
-                tools = tuple(body["tools"])
-                if body["tools_version"] == FUNCTIONS_TOOLS_VERSION:
-                    renderer, offered = await asyncio.to_thread(self._native, body)
-                    router = ToolRouter(episode, offered=offered, content=True)
-                    prompt = None                          # the env spec's first message
-                elif is_native_pin(self._pin):
-                    raise ValueError(f"a native harness plays reliquary-tools/3, record 0 opened "
-                                     f"{body['tools_version']}")
-                else:
-                    router = ToolRouter(episode, offered=tools)
-                    renderer = await self._renderer(tools)
-                engine = GenerateEngine(renderer, client=self._engine_client(), model=self._model,
-                                        sampling=self._sampling)
-                if on_trace is not None:
-                    on_trace(trace)
+        if body["tools_version"] == FUNCTIONS_TOOLS_VERSION:
+            renderer, offered = await asyncio.to_thread(self._native, body)
+            return renderer, offered, True
+        if is_native_pin(self._pin):
+            raise ValueError(f"a native harness plays reliquary-tools/3, record 0 opened "
+                             f"{body['tools_version']}")
+        tools = tuple(body["tools"])
+        return await self._renderer(tools), tools, False
 
-                async def generate(prompt_ids, bridged_from):
-                    turn = validator_calls(renderer, await engine.turn(prompt_ids, session_id=trace.id,
-                                                                        bridged_from=bridged_from))
-                    if self._format_stop and turn_format_violation(renderer, turn.completion_ids,
-                                                                       turn.prompt_ids):
-                        raise _FormatError                     # logged by the engine: the episode's last turn
-                    return turn
+    async def run(self, *, token: dict[str, Any], prompt: str | None, on_trace=None) -> HarnessEpisodeResult:
+        """Open the token's episode and play it with the local engine as the model."""
+        from reliquary_harness.engine import GenerateEngine
 
-                async def answer(turn, calls, call_id):
-                    # The gateway's rendering of the signed record, in the variant's observation format;
-                    # a refused call (no record) is answered with its fixed text as is.
-                    before = len(router.records)
-                    text = await router.answer(turn, calls, call_id)
-                    if len(router.records) > before:
-                        if getattr(renderer, "observation_format", "plain") != "plain":
-                            text = renderer.observation(router.records[-1]["body"], text)
-                        return text
-                    # A call answered locally: the harness may have its own text for it (mini's format errors).
-                    _, name, arguments = next(call for call in calls if call[0] == call_id)
-                    local = getattr(renderer, "refusal_observation", None)
-                    own = local(name, arguments) if local is not None else None
-                    return text if own is None else own
+        from reliquary.agentic.runner import EpisodeRunner, StopEpisode
+        from reliquary.corpus.trajectory_parse import STOP_FORMAT_ERROR, turn_format_violation
+        from reliquary_sandbox.episode_client import EpisodeClient
 
-                async with asyncio.timeout_at(deadline):
-                    outcome = await play(renderer=renderer, prompt=prompt, max_turns=self._max_turns,
-                                         generate=generate, answer=answer,
-                                         closed=lambda: router.final is not None)
-                trace.stop_condition = outcome.stop
-            except _FormatError:
-                trace.stop_condition = STOP_FORMAT_ERROR
-            except TimeoutError:
-                error = "stopped before the episode's wall budget ran out"
-            except Exception as failure:  # the episode is still finished below
-                error = f"{type(failure).__name__}: {failure}"
-            except BaseException:
-                # Cancelled or interrupted: try to free the box, briefly, then propagate.
-                with suppress(Exception):
-                    async with asyncio.timeout(CANCELLED_FINISH_TIMEOUT_S):
-                        await episode.finish()
-                raise
-            finished = await episode.finish()
-            transcript = (await episode.transcript())["transcript"]
-        refusals = tuple(router.refusals) if router is not None else ()
-        return HarnessEpisodeResult(episode.id, trace, finished.record, finished.state, transcript,
-                                    refusals, error)
+        built: dict[str, Any] = {}
+
+        async def factory(body):
+            renderer, offered, content = await self._factory(body)
+            built["renderer"] = renderer
+            built["engine"] = GenerateEngine(renderer, client=self._engine_client(), model=self._model,
+                                             sampling=self._sampling)
+            return renderer, offered, content
+
+        def traced(trace):
+            built["trace"] = trace
+            if on_trace is not None:
+                on_trace(trace)
+
+        async def generate(prompt_ids, bridged_from):
+            renderer = built["renderer"]
+            turn = validator_calls(renderer, await built["engine"].turn(
+                prompt_ids, session_id=built["trace"].id, bridged_from=bridged_from))
+            if self._format_stop and turn_format_violation(renderer, turn.completion_ids, turn.prompt_ids):
+                raise StopEpisode(STOP_FORMAT_ERROR)       # logged by the engine: the episode's last turn
+            return turn
+
+        runner = EpisodeRunner(renderer_factory=factory, episode_client=EpisodeClient(self._url),
+                               max_turns=self._max_turns, wall_margin_s=FINISH_MARGIN_S)
+        result = await runner.run(token=token, prompt=prompt, generate=generate, on_trace=traced)
+        return HarnessEpisodeResult(result.episode_id, result.trace, result.final, result.state,
+                                    result.transcript, result.refusals, result.error)
 
 
 __all__ = ["CANCELLED_FINISH_TIMEOUT_S", "FINISH_MARGIN_S", "HarnessEpisodeResult", "HarnessEpisodeRunner",

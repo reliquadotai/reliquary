@@ -50,7 +50,11 @@ def _job_body(job: "SampleJob") -> str:
         "nonce": job.nonce, "leased_by": job.leased_by, "leased_at": job.leased_at,
         "lease_expires": job.lease_expires, "refused_by": sorted(job.refused_by), "attempts": job.attempts,
         "free_expiry": job.free_expiry, "price": job.price, "offer": job.offer,
-        "routing_mode": job.routing_mode}, separators=(",", ":"))
+        "routing_mode": job.routing_mode, "order_id": job.order_id, "job_class": job.job_class,
+        "episode_id": job.episode_id, "turn": job.turn, "prev_miner": job.prev_miner,
+        "prev_context_len": job.prev_context_len, "units": job.units,
+        "draw": job.draw, "draw_offset": job.draw_offset,
+        "rollout_start": job.rollout_start}, separators=(",", ":"))
 
 
 def _job_of(job_id: str, body: str, created: float) -> "SampleJob":
@@ -66,7 +70,12 @@ def _job_of(job_id: str, body: str, created: float) -> "SampleJob":
                      leased_at=float(d.get("leased_at") or 0.0), lease_expires=float(d.get("lease_expires") or 0.0),
                      refused_by=set(d.get("refused_by") or ()), attempts=int(d.get("attempts") or 0),
                      free_expiry=bool(d.get("free_expiry")), price=d.get("price"), offer=d.get("offer"),
-                     routing_mode=d.get("routing_mode"))
+                     routing_mode=d.get("routing_mode"), order_id=d.get("order_id") or "",
+                     job_class=d.get("job_class") or "pressed", episode_id=d.get("episode_id") or "",
+                     turn=int(d.get("turn") or 0), prev_miner=d.get("prev_miner"),
+                     prev_context_len=int(d.get("prev_context_len") or 0), units=float(d.get("units") or 0.0),
+                     draw=d.get("draw"), draw_offset=int(d.get("draw_offset") or 0),
+                     rollout_start=int(d.get("rollout_start") or 0))
 
 
 class JobStore:

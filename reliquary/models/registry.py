@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from reliquary.constants import MOE_ARCHITECTURES, SUPPORTED_ARCHITECTURES, architecture_of
 
 from reliquary.models.spec import (  # noqa: F401
-    SCHEMA, STACKS, TASKS, Base, Family, LoraSpec, MoeAudit, RlFit, Shape, State, Task,
+    SCHEMA, STACKS, TASKS, Base, Family, LoraSpec, MarketFactors, MoeAudit, RlFit, Shape, State, Task,
 )
 
 
@@ -52,10 +52,16 @@ def validate(families: Sequence[Family]) -> None:
             if (len(thresholds) != (len(bands) + 1 if bands else 0) or any(b < 1 for b in bands)
                     or any(a >= b for a, b in zip(bands, bands[1:])) or any(not 0 <= t < 1 for t in thresholds)):
                 raise ValueError(f"{f.id}: moe_audit group bands out of bounds")
+            if audit.group_min_rows < 0 or not (audit.group_early_factor == 0 or audit.group_early_factor >= 1):
+                raise ValueError(f"{f.id}: moe_audit group_min_rows or group_early_factor out of bounds")
             if not 1 <= audit.top_k <= f.shape.experts:
                 raise ValueError(f"{f.id}: moe_audit top_k out of bounds")
         elif moe and f.stack != "v1" and any(s != "closed" for s in st.values()):
             raise ValueError(f"{f.id}: a MoE family on stack {f.stack} with a task not closed needs moe_audit")
+        mf = f.market_factors
+        if mf is not None and (len(mf.f) != len(mf.edges) + 1 or list(mf.edges) != sorted(set(mf.edges))
+                               or min(mf.edges, default=1) <= 0 or min(mf.f) <= 0 or mf.g <= 0):
+            raise ValueError(f"{f.id}: market_factors needs increasing edges, one more f than edges, all > 0")
         if f.shape.experts and f.architecture not in MOE_ARCHITECTURES and any(
             s != "closed" for s in st.values()
         ):
@@ -154,6 +160,8 @@ def to_document() -> dict:
                     "group_threshold": f.moe_audit.group_threshold,
                     "group_bands": list(f.moe_audit.group_bands),
                     "group_thresholds": list(f.moe_audit.group_thresholds),
+                    "group_min_rows": f.moe_audit.group_min_rows,
+                    "group_early_factor": f.moe_audit.group_early_factor,
                     "top_k": f.moe_audit.top_k,
                     "reveal_deadline_s": f.moe_audit.reveal_deadline_s,
                     "commitment_ttl_s": f.moe_audit.commitment_ttl_s,
@@ -163,6 +171,8 @@ def to_document() -> dict:
                 else {
                     "gpu_families": list(f.lora.gpu_families),
                     "tp": f.lora.tp,
+                    "ep": f.lora.ep,
+                    "gpus": f.lora.gpus,
                     "max_lora_rank": f.lora.max_lora_rank,
                     "renderer_thinking": f.lora.renderer_thinking,
                     "renderer_no_thinking": f.lora.renderer_no_thinking,

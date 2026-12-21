@@ -57,6 +57,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from reliquary.agentic.renderers import renderer_for_checkpoint  # noqa: F401 - re-exported
 from reliquary.shared.ckpt_index import checkpoint_key_version, index_key, run_prefix
 from reliquary.shared.task_registry import RL_START_POOL_PARAM
 
@@ -1102,33 +1103,6 @@ def load_episode_environments(settings: RlAsyncSettings, *, build_source=None) -
 
     return {name: load_episode_environment(name, block, build_source=build_source)
             for name, block in settings.episodes.items()}
-
-
-def renderer_for_checkpoint(checkpoint: str) -> Callable[[Any], Any]:
-    """The turn renderer of the run's tokenizer over a policy's harness, tools and surface variant (one per
-    combination; variant 0 and no harness: the window validator's). A native harness's is
-    ``agentic_swe.NativeRenderers`` of its pin (each episode renders its record 0)."""
-    renderers: dict[tuple, Any] = {}
-
-    def renderer_for(policy, variant: int = 0, spec=None):
-        """``spec``: one harness of the policy's mix (default: its first, the only one without a mix)."""
-        from reliquary.environment.agentic_swe import (
-            NativeRenderers, load_turn_renderer, policy_default_harness, policy_pin,
-        )
-
-        tools, spec = tuple(policy.tools), spec or policy_default_harness(policy)
-        if spec.native:
-            pin = policy_pin(policy, spec)
-            key = (tools, spec.key, pin["digest"])
-            if key not in renderers:
-                renderers[key] = NativeRenderers(pin, str(checkpoint))
-            return renderers[key]
-        key = (tools, spec.key, int(variant))
-        if key not in renderers:
-            renderers[key] = load_turn_renderer(str(checkpoint), tools=tools, spec=spec, variant=int(variant))
-        return renderers[key]
-
-    return renderer_for
 
 
 def wire_episode_sandbox(rl: RlAsync, config, *, validator_hotkey: str, environments: Mapping[str, Any],

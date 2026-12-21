@@ -19,6 +19,18 @@ class ScoreResult:
     error: str | None = None
 
 
+def tls_context(cert: tuple[str, str] | None, ca: str | None):
+    """The reward host's TLS as one SSLContext: httpx 0.28 drops ``cert`` when ``verify`` is a path."""
+    import ssl
+
+    if cert is None and ca is None:
+        return True
+    context = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
+    if cert is not None:
+        context.load_cert_chain(*cert)
+    return context
+
+
 class RemoteRewardClient:
     """``RewardClient``'s interface over a reward host. ``fresh`` asks for a new sandbox per call."""
 
@@ -27,7 +39,7 @@ class RemoteRewardClient:
         import httpx
 
         self._image, self._fresh = image, fresh
-        self._http = httpx.Client(base_url=base_url.rstrip("/"), cert=cert, verify=ca or True,
+        self._http = httpx.Client(base_url=base_url.rstrip("/"), verify=tls_context(cert, ca),
                                   timeout=timeout_s, transport=transport)
         self.provenance = None
 
@@ -69,7 +81,7 @@ class RemoteEpisodes:
                  timeout_s: float = 3600.0, transport=None) -> None:
         import httpx
 
-        self._http = httpx.Client(base_url=base_url.rstrip("/"), cert=cert, verify=ca or True, timeout=timeout_s,
+        self._http = httpx.Client(base_url=base_url.rstrip("/"), verify=tls_context(cert, ca), timeout=timeout_s,
                                   transport=transport)
 
     def run(self, image: str, declared: dict, script: str, *, env_id: str):

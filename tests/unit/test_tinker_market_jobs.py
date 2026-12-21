@@ -247,3 +247,185 @@ def test_a_replay_job_takes_only_commit_or_upload():
     board, _ = _board(routing_shape=SHAPE)
     with pytest.raises(JobError, match="routing"):
         board.submit(_replay_job("reveal"))
+
+
+# ---- LoRA market phase 1: classes, orders, free-space leasing, liveness ----------------------------------------
+
+def _sized(job_id, prompt_len, max_tokens, n=1):
+    return SampleJob(job_id=job_id, prompt_tokens=tuple(range(1, prompt_len + 1)), num_samples=n,
+                     max_tokens=max_tokens, temperature=1.0, stop=(), adapter=None, nonce="ab" * 16)
+
+
+def test_lease_fits_free_tokens():
+    board, _ = _board()
+    board.submit(_sized("big", 20, 10_000))        # 10 020
+    board.submit(_sized("huge", 20, 30_000))       # 30 020
+    board.submit(_sized("small", 20, 5_000))       # 5 020
+    got = [j["job_id"] for j in board.lease("m1", max_jobs=8, free_tokens=16_000)]
+    assert got == ["big", "small"]
+
+
+def test_lease_skips_jobs_over_max_context():
+    board, _ = _board()
+    board.submit(_sized("long", 20, 9_000))
+    board.submit(_sized("short", 20, 1_000))
+    assert [j["job_id"] for j in board.lease("m1", max_jobs=8, max_context=4_096)] == ["short"]
+
+
+def test_old_lease_call_keeps_max_samples_rule():
+    board, _ = _board()
+    for i in range(3):
+        board.submit(_job(f"j{i}", n=128))
+    assert len(board.lease("m1", max_jobs=8)) == 2
+
+
+def test_free_tokens_lifts_the_max_samples_rule():
+    board, _ = _board()
+    for i in range(3):
+        board.submit(_job(f"j{i}", n=128))
+    assert len(board.lease("m1", max_jobs=8, free_tokens=10_000_000)) == 3
+
+
+def test_silent_miner_leases_requeue_after_60s():
+    board, clock = _board()
+    board.lease_s = 10_000
+    board.submit(_job("j1"))
+    board.lease("m1", max_jobs=1, free_tokens=100_000)
+    clock.t += 59
+    board.sweep()
+    assert board.stats()["leased"] == 1
+    clock.t += 2
+    board.sweep()
+    assert board.stats() == {"queued": 1, "leased": 0, "results_waiting": 0}
+    assert board.lease("m1", max_jobs=1, free_tokens=100_000) == []      # refused to it from now on
+    assert board.lease("m2", max_jobs=1, free_tokens=100_000)[0]["job_id"] == "j1"
+
+
+def test_a_silent_miner_lease_requeues_on_the_first_sweep_at_an_epoch_clock():
+    """At an epoch clock a sub-ULP nudge is lost: the sweep that finds the miner down must still requeue."""
+    board, clock = _board()
+    clock.t = 1_797_648_630.5210376
+    board.lease_s = 10_000
+    board.submit(_job("j1"))
+    board.lease("m1", max_jobs=1, free_tokens=100_000)
+    clock.t += 61
+    board.sweep()
+    assert board.stats() == {"queued": 1, "leased": 0, "results_waiting": 0}
+
+
+def test_contact_keeps_a_busy_miner_alive():
+    board, clock = _board()
+    board.lease_s = 10_000
+    board.submit(_job("j1"))
+    board.lease("m1", max_jobs=1, free_tokens=100_000)
+    for _ in range(5):
+        clock.t += 30
+        board.note_contact("m1")
+    board.sweep()
+    assert board.stats()["leased"] == 1
+
+
+def test_old_miner_without_heartbeat_keeps_per_lease_expiry():
+    board, clock = _board()
+    board.lease_s = 10_000
+    board.submit(_job("j1"))
+    board.lease("m1", max_jobs=1)
+    clock.t += 120
+    board.sweep()
+    assert board.stats()["leased"] == 1
+
+
+def test_silence_during_our_downtime_is_free():
+    board, clock = _board()
+    board.lease_s = 10_000
+    board.note_alive()
+    board.submit(_job("j1"))
+    board.lease("m1", max_jobs=1, free_tokens=100_000)
+    clock.t += 300                                   # the market itself was down
+    board.note_alive()
+    clock.t += 30
+    board.sweep()
+    assert board.stats()["leased"] == 1
+
+
+def test_submit_rejects_unknown_class():
+    board, _ = _board()
+    job = _job()
+    job.job_class = "urgent"
+    with pytest.raises(JobError, match="class"):
+        board.submit(job)
+
+
+def test_board_sets_expected_units_from_its_factor_table():
+    from reliquary.models.spec import MarketFactors
+
+    board, _ = _board(factors=MarketFactors((8192,), (1.0, 2.0), 0.1))
+    board.submit(_sized("j1", 100, 1000, n=2))
+    [lease] = board.lease("m1", max_jobs=1, free_tokens=100_000)
+    assert board.job("j1").units == 2 * 1000 + 100 * 0.1
+
+
+def test_lease_view_carries_order_and_class():
+    board, _ = _board()
+    job = _job()
+    job.order_id, job.job_class, job.episode_id, job.turn = "o1", "elastic", "e1", 2
+    board.submit(job)
+    [lease] = board.lease("m1", max_jobs=1)
+    assert (lease["order_id"], lease["job_class"], lease["episode_id"], lease["turn"]) == ("o1", "elastic", "e1", 2)
+
+
+def test_rank_hook_orders_the_free_jobs():
+    calls = []
+
+    def rank(free, miner, held, free_tokens):
+        calls.append((miner, free_tokens))
+        return sorted(free, key=lambda j: j.job_id, reverse=True)
+
+    board, _ = _board(rank=rank)
+    board.submit(_job("a"))
+    board.submit(_job("b"))
+    assert [j["job_id"] for j in board.lease("m1", max_jobs=2, free_tokens=1000)] == ["b", "a"]
+    assert calls == [("m1", 1000)]
+
+
+_DRAW = {"kind": "inverse_cdf", "t": 0.8, "top_k": 20, "top_p": 0.9, "min_p": 0.0}
+
+
+def test_job_draw_round_trips_store_and_lease_view(tmp_path):
+    from reliquary.tinker_market.store import JobStore
+
+    path = tmp_path / "jobs.sqlite3"
+    board = JobBoard(vocab_size=100, lease_s=10, store=JobStore(path))
+    job = _job()
+    job.draw, job.draw_offset = dict(_DRAW), 7
+    board.submit(job)
+    again = JobBoard(vocab_size=100, lease_s=10, store=JobStore(path))
+    [lease] = again.lease("m1", max_jobs=1)
+    assert lease["draw"] == _DRAW and lease["draw_offset"] == 7
+    plain = _job("j2")
+    assert "draw" not in plain.lease_view() and "draw_offset" not in plain.lease_view()
+
+
+def test_submit_refuses_inverse_cdf_with_min_p():
+    board, _ = _board()
+    job = _job()
+    job.draw = {**_DRAW, "min_p": 0.1}
+    with pytest.raises(JobError, match="min_p"):
+        board.submit(job)
+    job = _job("j2")
+    job.draw = {**_DRAW, "kind": "greedy"}
+    with pytest.raises(JobError, match="draw"):
+        board.submit(job)
+
+
+def test_job_rollout_start_round_trips_store_and_lease_view(tmp_path):
+    from reliquary.tinker_market.store import JobStore
+
+    path = tmp_path / "jobs.sqlite3"
+    board = JobBoard(vocab_size=100, lease_s=10, store=JobStore(path))
+    job = _job()
+    job.rollout_start = 3
+    board.submit(job)
+    [lease] = JobBoard(vocab_size=100, lease_s=10, store=JobStore(path)).lease("m1", max_jobs=1)
+    assert lease["rollout_start"] == 3
+    assert "rollout_start" not in _job("j2").lease_view()

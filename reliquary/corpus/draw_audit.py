@@ -39,15 +39,19 @@ class DrawSpec:
     domain: str
     warp: Warp = IDENTITY_WARP
     edge_margin: float = 0.0
+    offset: int = 0                # the draw starts at this model-token position (a later turn's base_offset)
 
     def to_wire(self) -> dict[str, Any]:
-        return {"randomness": self.randomness, "prompt_idx": self.prompt_idx,
+        wire = {"randomness": self.randomness, "prompt_idx": self.prompt_idx,
                 "checkpoint_hash": self.checkpoint_hash, "rollout_index": self.rollout_index,
                 "domain": self.domain, "warp": self.warp.to_dict(), "edge_margin": self.edge_margin}
+        if self.offset:
+            wire["offset"] = self.offset
+        return wire
 
     @classmethod
     def from_wire(cls, raw: Mapping) -> "DrawSpec":
-        if not isinstance(raw, Mapping) or set(raw) != set(_SPEC_FIELDS):
+        if not isinstance(raw, Mapping) or set(raw) - {"offset"} != set(_SPEC_FIELDS):
             raise ValueError(f"a draw spec has exactly {list(_SPEC_FIELDS)}")
         for name in ("prompt_idx", "rollout_index"):
             if isinstance(raw[name], bool) or not isinstance(raw[name], int) or raw[name] < 0:
@@ -58,16 +62,19 @@ class DrawSpec:
         margin = raw["edge_margin"]
         if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not 0 <= margin <= MAX_EDGE_MARGIN:
             raise ValueError(f"draw spec edge_margin must be in [0, {MAX_EDGE_MARGIN}]")
+        offset = raw.get("offset", 0)
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("draw spec offset must be a non-negative whole number")
         warp = Warp.from_dict(raw["warp"])
         check_warp(warp)
         return cls(raw["randomness"], raw["prompt_idx"], raw["checkpoint_hash"], raw["rollout_index"],
-                   raw["domain"], warp, float(margin))
+                   raw["domain"], warp, float(margin), offset)
 
     def uniforms(self, positions: int) -> list[float]:
         from reliquary.environment.forced_sampling import u_range
 
         return u_range(self.randomness, self.prompt_idx, self.checkpoint_hash, self.rollout_index,
-                       int(positions), domain=self.domain)
+                       self.offset + int(positions), domain=self.domain)[self.offset:]
 
 
 def spec_for(job: Any, prompt_index: int, draw_slot: int, completion: int = 0) -> DrawSpec:

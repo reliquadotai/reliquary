@@ -70,7 +70,7 @@ class Pay:
     settler, kept in line with the registry entry by ``update``."""
 
     def __init__(self, task, *, records, archives, oldest_pending, clock=time.time,
-                 loop_secret: bytes | None = None) -> None:
+                 loop_secret: bytes | None = None, settler_kw: dict | None = None) -> None:
         from reliquary.validator.corpus_miner_states import MinerStates
         from reliquary.validator.corpus_period_settlement import CorpusPeriodSettler
 
@@ -79,7 +79,7 @@ class Pay:
         self.miner_states = MinerStates(records, task.job_id, clock=clock)
         self.settler = CorpusPeriodSettler(task_id=task.task_id, job_id=task.job_id, cap=task.cap, records=records,
                                            archives=archives, oldest_pending=oldest_pending, clock=clock,
-                                           max_price=task.max_price)
+                                           max_price=task.max_price, **(settler_kw or {}))
         self.update(task)
 
     def update(self, task) -> None:
@@ -199,6 +199,89 @@ def lab_gateway_auth():
     return auth
 
 
+def routing_strike_mode() -> str:
+    """``RELIQUARY_ROUTING_STRIKES``: ``enforce`` (default) or ``observe``. Read once at startup, logged."""
+    mode = os.environ.get("RELIQUARY_ROUTING_STRIKES", "enforce").strip().lower() or "enforce"
+    if mode not in ("enforce", "observe"):
+        raise ValueError(f"RELIQUARY_ROUTING_STRIKES must be enforce or observe, got {mode!r}")
+    logger.info("routing strikes: %s", mode)
+    return mode
+
+
+def observe_strikes(books) -> int:
+    """Observe mode: each queued window strike is logged and counted, then dropped; nobody is struck."""
+    seen = 0
+    for book in books:
+        if book is None:
+            continue
+        for hotkey, base, failure in book.strikes():
+            logger.warning("routing strike observed (not applied): %s on %s, failure %s", hotkey, base, failure[:12])
+            book.observe(failure)
+            seen += 1
+    return seen
+
+
+def routing_strikes_observed(*books) -> int:
+    return sum(book.observed() for book in books if book is not None)
+
+
+def routing_books(family, shape, state: Path, *, clock, stopped_at=lambda job_id: None):
+    """A replay base's reveal book and per-miner windows (None x 4 otherwise). A failing window, or an invalid
+    reveal, queues its strike in the windows' own file; the market drains it (``strikes``/``struck``). A reveal
+    that closes missed is not held against the miner only when its job's order had stopped (``stopped_at(job_id)``,
+    when) before the reveal was asked: asked earlier, the miner knew the sequence was audited."""
+    if shape is None:
+        return None, None, None, None
+    from reliquary.moe.reveals import RevealBook, sequence_key
+    from reliquary.moe.windows import GroupWindows, MissWindows, failure_id
+
+    audit = family.moe_audit
+    groups = GroupWindows(state / "moe-groups.sqlite3", size=audit.group_size, threshold=audit.group_threshold,
+                          min_cells=audit.group_min_rows * family.shape.num_layers,   # cells = rows x MoE layers
+                          early_factor=audit.group_early_factor)
+    misses = MissWindows(state / "moe-misses.sqlite3", size=16, limit=2)
+
+    def on_outcome(hotkey: str, outcome: str, key: str) -> None:
+        # called synchronously by the book; must not raise (a raising callback loses the outcome)
+        if outcome != "revealed":
+            logger.info("tinker market: routing reveal %s of %s: %s", key, hotkey, outcome)
+        if outcome == "invalid":
+            try:
+                logger.warning("tinker market: confirmed failure of %s: invalid routing reveal %s", hotkey, key)
+                misses.queue_strike(hotkey, family.id, failure_id("invalid", hotkey, family.id, key))
+            except Exception:  # noqa: BLE001
+                logger.exception("tinker market: strike for reveal %s of %s not queued", key, hotkey)
+        if outcome == "missed":
+            job_id, _, idx = key.rpartition("/")
+            stop = stopped_at(job_id)
+            asked = reveals.requested_at(job_id, int(idx)) if stop is not None else None
+            if asked is not None and stop <= asked:
+                return
+        try:
+            if misses.record(hotkey, family.id, outcome == "missed", ref=key):
+                logger.warning("tinker market: confirmed failure of %s: missed routing reveals", hotkey)
+        except Exception:  # noqa: BLE001
+            logger.exception("tinker market: routing reveal outcome %s of %s not recorded", key, hotkey)
+
+    layers = family.shape.num_layers
+
+    def on_routing_stats(miner: str, job_id: str, index: int, cells_over: int, cells: int,
+                         first_row: int | None = None) -> None:
+        """One sequence's statistic over its rows ``first_row ..`` (``cells`` = rows x layers); with position
+        bands it carries ``MoeAudit.group_allowance`` of those rows."""
+        allowance = None
+        if audit.group_bands and first_row is not None and cells % layers == 0:
+            allowance = audit.group_allowance(first_row=first_row, rows=cells // layers, layers=layers)
+        if groups.add(miner, family.id, cells_over, cells, sequence_key(job_id, index), allowance=allowance):
+            logger.warning("tinker market: confirmed failure of %s: routing statistic over the group "
+                           "threshold (window over %s / allowance %.1f)", miner, *groups.last_failure)
+
+    reveals = RevealBook(state / "tinker-routing.sqlite3", base=family.id, shape=shape,
+                         deadline_s=audit.reveal_deadline_s, on_outcome=on_outcome,
+                         retention_s=audit.commitment_ttl_s, now=clock)
+    return reveals, groups, misses, on_routing_stats
+
+
 def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None, ledger=None,
                  read_registry=None, spend_put=None, checkpoints=None):
     """The app and its upkeep (sweep, outbox flush, settlement), from parsed ``serve`` args. Without ``pay`` (the
@@ -206,7 +289,6 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     from fastapi import FastAPI
 
     from reliquary.models.registry import family_for_repo
-    from reliquary.moe.reveals import RevealBook
     from reliquary.moe.routing import routing_shape
     from reliquary.tinker_market.jobs import JobBoard
     from reliquary.tinker_market.ledger import TinkerLedger
@@ -223,39 +305,10 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
     shape = routing_shape(family) if family is not None else None
     board = JobBoard(vocab_size=args.vocab_size, lease_s=args.lease_s, store=store, routing_shape=shape,
                      **({"commitment_ttl_s": audit.commitment_ttl_s} if audit is not None else {}))
-    reveals = groups = misses = on_routing_stats = None
-    if shape is not None:                       # a replay base: its reveal book and per-miner windows
-        from reliquary.moe.reveals import sequence_key
-        from reliquary.moe.windows import GroupWindows, MissWindows, failure_id
-
-        # a failing window queues its strike in its own file; upkeep strikes it (strike_pending)
-        groups = GroupWindows(state / "moe-groups.sqlite3", size=audit.group_size, threshold=audit.group_threshold)
-        misses = MissWindows(state / "moe-misses.sqlite3", size=16, limit=2)
-
-        def on_outcome(hotkey: str, outcome: str, key: str) -> None:
-            # called synchronously by the book; must not raise (a raising callback loses the outcome)
-            if outcome != "revealed":
-                logger.info("tinker market: routing reveal %s of %s: %s", key, hotkey, outcome)
-            if outcome == "invalid":
-                try:
-                    logger.warning("tinker market: confirmed failure of %s: invalid routing reveal %s", hotkey, key)
-                    misses.queue_strike(hotkey, family.id, failure_id("invalid", hotkey, family.id, key))
-                except Exception:  # noqa: BLE001
-                    logger.exception("tinker market: strike for reveal %s of %s not queued", key, hotkey)
-            try:
-                if misses.record(hotkey, family.id, outcome == "missed", ref=key):
-                    logger.warning("tinker market: confirmed failure of %s: missed routing reveals", hotkey)
-            except Exception:  # noqa: BLE001
-                logger.exception("tinker market: routing reveal outcome %s of %s not recorded", key, hotkey)
-
-        def on_routing_stats(miner: str, job_id: str, index: int, cells_over: int, cells: int) -> None:
-            if groups.add(miner, family.id, cells_over, cells, sequence_key(job_id, index)):
-                logger.warning("tinker market: confirmed failure of %s: routing statistic over the group "
-                               "threshold", miner)
-
-        reveals = RevealBook(state / "tinker-routing.sqlite3", base=family.id, shape=shape,
-                             deadline_s=audit.reveal_deadline_s, on_outcome=on_outcome,
-                             retention_s=audit.commitment_ttl_s, now=pay.clock if pay is not None else time.time)
+    observe = shape is not None and routing_strike_mode() == "observe"
+    reveals, groups, misses, on_routing_stats = routing_books(
+        family, shape, state, clock=pay.clock if pay is not None else time.time,
+        stopped_at=lambda job_id: ledger.stopped_at() if stopped() else None)
 
     def note_alive() -> None:
         """Our liveness; a downtime gap also moves the pending reveal deadlines."""
@@ -265,7 +318,10 @@ def build_market(args, *, gateway_auth, pay: Pay | None = None, registered=None,
 
     async def strike_pending() -> None:
         """Strike each queued confirmed failure, then drop it; one that fails stays queued for the next pass and
-        the next one is tried. The lab strikes nobody."""
+        the next one is tried. The lab strikes nobody. Observe mode only logs and counts them."""
+        if observe:
+            observe_strikes((groups, misses))
+            return
         for book in (groups, misses):
             if book is None:
                 continue
@@ -589,7 +645,7 @@ def main(argv=None) -> None:
     m.add_argument("--eos-ids", required=True, help="comma-separated stop ids when a job names none")
     m.add_argument("--adapter-dir", default="tinker-adapters")
     m.add_argument("--max-adapters-on-disk", type=int, default=64)
-    m.add_argument("--max-loras", type=int, default=16)
+    m.add_argument("--max-loras", type=int, default=8)
     m.add_argument("--max-lora-rank", type=int, default=32)
     m.add_argument("--max-jobs", type=int, default=32)
     m.add_argument("--max-model-len", type=int, default=16384)

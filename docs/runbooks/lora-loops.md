@@ -87,6 +87,58 @@ docker run -d --name lora-grader --restart unless-stopped --init --privileged --
 and add `-v /run/reliquary-grader-lora:/tmp` to the `docker run` below. The loops' other temporary files then
 live in that host directory too.
 
+## The env registry (mandatory)
+
+Every host of the managed path serves the env registry: the admin (it checks and creates managed mixes) and the loop
+host (it grades). On each, keep the served catalog current and point the services at it:
+
+```bash
+RELIQUARY_REGISTRY_SIGNER=<snapshot signer ss58> RELIQUARY_REGISTRY_MODE=serve \
+  reliquary registry sync --state-dir /var/lib/reliquary/registry --packages /var/lib/reliquary/registry/packages
+# then, for the admin and `reliquary rl lora-loops`:
+RELIQUARY_ENV_CATALOG_FILE=/var/lib/reliquary/registry/env-catalog.json
+```
+
+There is no fallback to the image's code catalog (`reliquary/environment/native_versions.py`):
+
+| Where | File unset, missing or unreadable | Catalog env the registry does not serve |
+|---|---|---|
+| admin (`/training/lora/check`, `POST /training/lora` managed) | 503 `registry_unavailable` | 422 `environment_not_in_registry` |
+| loop supervisor | no loop starts; runner status `available: false`, reason `registry_unavailable` (the admin then answers 503 `loop_runner_unavailable`) | the order is not started, its status reason `environment_not_in_registry`, retried each tick |
+| loop process | exits (`RegistryUnavailable`) | exits (`NotInRegistry`) |
+
+Customer versions (`customer:<account>/...`) are the env hub's and need no catalog entry; the file is still required.
+A managed order's row names each catalog env's native version (`version`); the loop grades a single-turn env with the
+registry's served spec (with `--packages`, pinned grader packages are installed next to the image). When a later
+snapshot serves another version, the loop grades with the served one and logs it.
+
+## Agentic versions (sandbox episodes)
+
+A native agentic env (`reliquary-swe`, `reliquary-terminal`) is ordered under its catalog name with `max_turns`.
+The admin builds its block from an operator-reviewed template (`python -m reliquary.environment.bridged_episode
+describe`): `RELIQUARY_LORA_EPISODE_TEMPLATES` names a JSON file `{catalog env: block}` on the admin; an env
+without a template is refused (`environment_not_trainable`). Its package must be installed on the loop host at the
+template's `env_package`. Suites do not play on the managed loop.
+
+A managed order may train on an agentic customer version (`kind: agentic`, given its `max_turns`). Its loop plays
+the episodes itself (`reliquary/lora_rl/agentic_rl.py`): each turn is a sample through the order's gateway, the
+tools run in sandbox sessions the loop opens under the orchestrator's key, stored under
+`reliquary/sandbox/lora-loop-sessions/<task>/`. All agentic loops of the host share
+`RELIQUARY_LOOP_SESSIONS_MAX` live sessions (default 96): the supervisor writes each running loop's share to
+`<state>/<task>/sessions.json`, at most its need (2 x `groups_per_batch` x `group_size`). An episode plays at most
+2700 s (its first turn must still be in the gateway's sample registry when it trains). An episode that spends its
+budget, fills the base's context or hits that cap scores 0; one that errors or gets no session is left out of its
+group, and a group with fewer than 2 such good episodes is dropped.
+
+The container needs what the base market's orchestrator needs: `RELIQUARY_SANDBOX_VALIDATOR_KEY_FILE` (and
+`_KEY_ID`; the key file mounted read-only), the R2 credentials of the sandbox store and machine directory, and
+`reliquary-sandbox`, `reliquary-harness` and `reliquary-envhub` installed (the hub serves a version's tasks). The
+order's base needs a turn renderer in the models registry (Qwen4 has none yet: refused `model_no_turn_renderer`).
+The runner status says `sandbox: true` only when the key is set and the three packages are installed; otherwise
+the admin refuses agentic mixes (`environment_sandbox_unavailable`) and single-turn orders are unaffected. Check:
+`sandbox` in `rl/lora-loops/status.json`. The loop logs `agentic env <name>: <n> tasks, ...` at start and `no
+session for ...` when the fleet refuses it.
+
 ## Run
 
 Build the env file from the running order-control container, as the swap scripts do, then start the supervisor:
@@ -110,12 +162,17 @@ sudo -E docker run -d --name lora-loops --network host --restart unless-stopped 
 sudo shred -u /root/lora-loops.env
 ```
 
+Mount the registry state directory read-only and name its catalog (mandatory, see above): add
+`-v /var/lib/reliquary/registry:/var/lib/reliquary/registry:ro -e RELIQUARY_ENV_CATALOG_FILE=/var/lib/reliquary/registry/env-catalog.json`
+(drop any other `RELIQUARY_ENV_CATALOG_FILE` the copied env file holds). With `--packages`, the pinned packages
+directory is under it.
 Add `-v /run/reliquary-grader-lora:/tmp` when the grader sidecar runs. One supervisor per state directory: a
 second one exits on `supervisor.lock`.
 
 Check it: `rl/lora-loops/status.json` in the public bucket is rewritten every 15 s
-(`{"available": true, "grader_socket": ..., "running": n, "limit": 4, "key_fingerprint": "...", "written_at": ...}`);
-the admin treats a status older than 120 s as no runner.
+(`{"available": true, "grader_socket": ..., "sandbox": ..., "running": n, "limit": 4, "key_fingerprint": "...", "written_at": ...}`);
+the admin treats a status older than 120 s as no runner. `"available": false, "reason": "registry_unavailable"`: the
+catalog file is unset or unreadable on this host.
 
 Swapping the image: stop the container (`docker stop -t 90 lora-loops`; the loops are its children and end with
 it) and start it again on the new image. The loops restart from their last checkpoint; the published restarts,

@@ -507,3 +507,17 @@ def test_a_late_part_of_a_pay_as_bid_period_is_paid_its_prices_too():
     asyncio.run(_contract_settler(records, archives).settle_once())
     late = [doc for (work, entry), doc in sorted(archives.docs.items())][-1]
     assert late["rewards_by_hotkey"] == {"h4": pytest.approx(10_000_000 * 8e-9)}
+
+
+def test_settler_pay_as_bid_pays_each_own_offer():
+    records, archives = Records(), Archives()
+    records.verdicts = _replay_05175326()
+    s = CorpusPeriodSettler(task_id="tinker-x", job_id="tinker-x", cap=0.25, records=records, archives=archives,
+                            oldest_pending=lambda: None, genesis=lambda: GENESIS, clock=lambda: at(9),
+                            max_price=CEILING, collector_from=0, pay_as_bid=True)
+    asyncio.run(s.settle_once())
+    (doc,) = archives.docs.values()
+    assert doc["rewards_by_hotkey"] == {"h1": pytest.approx(40_000_000 * 8.37e-9),
+                                        "h2": pytest.approx(30_000_000 * 8.5e-9),
+                                        "h3": pytest.approx(8_913_538 * 4.2e-10)}
+    assert doc["payout_rail"] == "collector"

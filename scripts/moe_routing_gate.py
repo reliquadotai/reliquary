@@ -212,8 +212,11 @@ def _market(args, family, shape, work: Path):
     windows = GroupWindows(work / "windows.db", size=audit.group_size, threshold=audit.group_threshold)
     window_failures: list[str] = []
 
-    def routing_stats(miner, job_id, index, over, cells):
-        if windows.add(miner, family.id, over, cells, f"{job_id}/{index}"):
+    def routing_stats(miner, job_id, index, over, cells, first_row=None):
+        layers = family.shape.num_layers
+        allowance = (audit.group_allowance(first_row=first_row, rows=cells // layers, layers=layers)
+                     if audit.group_bands and first_row is not None and cells % layers == 0 else None)
+        if windows.add(miner, family.id, over, cells, f"{job_id}/{index}", allowance=allowance):
             window_failures.append(f"{job_id}/{index}")
 
     async def gateway_auth(token: str) -> bool:

@@ -393,6 +393,15 @@ def wire_signed_job(w, *, services: SandboxServices, routes: Callable[[], Any],
         check = getattr(w, "is_banned", None)
         return False if check is None else bool(await check(hotkey))
 
+    w.sandbox_view = signed_job_view(job, resolver_factory=resolver_factory,
+                                     slots_remaining=slots_remaining, is_banned=is_banned)
+    if publish:
+        services.publish(w)
+
+
+def signed_job_view(job, *, resolver_factory=SweTaskResolver, slots_remaining=None,
+                    is_banned=None) -> SignedJobView:
+    """A signed job's view for a session issuer: its rows and the task each one places."""
     rows = job_row_map(job)                   # resolved once: the view keeps it
     if getattr(job.episode, "is_bridged", False) and resolver_factory is SweTaskResolver:
         # A bridged eval env: the image and limits of the env the gateway serves, with
@@ -409,11 +418,8 @@ def wire_signed_job(w, *, services: SandboxServices, routes: Callable[[], Any],
             # Row `index` places the image of the task its set's reference names.
             return await resolve_row(rows.index(index))
 
-    w.sandbox_view = SignedJobView(
-        job=job, resolve_task=resolve_task,
-        slots_remaining=slots_remaining, is_banned=is_banned, rows=rows)
-    if publish:
-        services.publish(w)
+    return SignedJobView(job=job, resolve_task=resolve_task, slots_remaining=slots_remaining,
+                         is_banned=is_banned, rows=rows)
 
 
 def wire_signed_grader(w, *, judge_records, parse_executor=None) -> None:
@@ -424,4 +430,4 @@ def wire_signed_grader(w, *, judge_records, parse_executor=None) -> None:
 
 
 __all__ = ["CLOSE_CONCURRENCY", "SandboxServices", "SandboxValidatorConfig",
-           "build_sandbox_services", "wire_signed_grader", "wire_signed_job"]
+           "build_sandbox_services", "signed_job_view", "wire_signed_grader", "wire_signed_job"]

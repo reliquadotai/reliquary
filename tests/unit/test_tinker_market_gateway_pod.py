@@ -217,8 +217,10 @@ def test_a_closed_familys_running_gateway_keeps_its_model_type():
 
 def test_qwen4_gateway_defaults_replay_args():
     d = gateway_pod.gateway_defaults("Qwen/Qwen4-35B-A3B")
-    assert d == {"RELIQUARY_MILES_TP": "1", "RELIQUARY_MILES_MODEL_TYPE": "qwen4-35B-A3B",
+    assert d == {"RELIQUARY_MILES_TP": "1", "RELIQUARY_MILES_EP": "2", "RELIQUARY_MILES_MODEL_TYPE": "qwen4-35B-A3B",
                  "RELIQUARY_MILES_EXTRA_ARGS": "--megatron-to-hf-mode raw --target-modules attn,mlp "
+                                               "--max-tokens-per-gpu 32768 --recompute-granularity full "
+                                               "--recompute-method uniform --recompute-num-layers 1 "
                                                "--use-rollout-routing-replay --tinker-routing 40,8,256 "
                                                "--tinker-routing-stats-epsilon 0.1"}
 
@@ -234,7 +236,7 @@ def test_native_lora_args_come_from_the_registry():
 def test_qwen4_gateway_command_runs_native_lora_on_attn_mlp_and_an_env_cannot_drop_it():
     from reliquary.trainer import miles_gateway
 
-    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "1"}
+    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "2"}
     pod = gateway_pod.pod_settings(ENV)
     for given in (None, "--foo", "--target-modules attn,mlp,unembed"):
         pod_env = env if given is None else {**env, "RELIQUARY_MILES_EXTRA_ARGS": given}
@@ -259,7 +261,7 @@ def test_v1_gateway_defaults_unchanged():
 def test_qwen4_replay_args_reach_the_launcher_command():
     from reliquary.trainer import miles_gateway
 
-    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "1"}
+    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "2"}
     pod = gateway_pod.pod_settings(ENV)
     for model, present in (("Qwen/Qwen4-35B-A3B", True), ("Qwen/Qwen3.5-9B", False)):
         settings = miles_gateway.miles_settings({**gateway_pod.gateway_defaults(model), **env}, base_model=model)
@@ -300,7 +302,7 @@ def test_qwen4_loop_model_string_is_the_tokenizer_redirect_key(tmp_path):
 def test_a_pod_env_with_extra_args_keeps_the_replay_args():
     from reliquary.trainer import miles_gateway
 
-    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "1",
+    env = {"RELIQUARY_MILES_LAUNCHER": "run.py", "RELIQUARY_MILES_OUTPUT_DIR": "/out", "RELIQUARY_MILES_GPUS": "2",
            "RELIQUARY_MILES_EXTRA_ARGS": "--foo"}
     pod = gateway_pod.pod_settings(ENV)
     model = "Qwen/Qwen4-35B-A3B"
@@ -316,3 +318,24 @@ def test_a_pod_env_with_extra_args_keeps_the_replay_args():
     both = gateway_pod.pod_miles_env(model, {**env, "RELIQUARY_MILES_EXTRA_ARGS":
                                              gateway_pod.gateway_defaults(model)["RELIQUARY_MILES_EXTRA_ARGS"]})
     assert both["RELIQUARY_MILES_EXTRA_ARGS"].count("--use-rollout-routing-replay") == 1
+
+
+def test_a_family_with_a_lora_gateway_context_boots_its_gateway_at_that_context():
+    # Qwen4's loop gateway takes multi-turn episodes past the launcher's 8192 tokens per GPU (one H200 holds 32768).
+    args = gateway_pod.gateway_defaults("Qwen/Qwen4-35B-A3B")["RELIQUARY_MILES_EXTRA_ARGS"]
+    assert "--max-tokens-per-gpu 32768" in args and "--recompute-granularity full" in args
+    assert "--max-tokens-per-gpu" not in gateway_pod.gateway_defaults("Qwen/Qwen3.5-9B")["RELIQUARY_MILES_EXTRA_ARGS"]
+
+
+def test_qwen4_gateway_runs_expert_parallel_on_two_gpus():
+    # TP 1 x EP 2: TP2 would turn on sequence parallel, which the routing stats refuse.
+    from reliquary.tinker_market import gateway_pod as gp
+
+    env = gp.pod_miles_env("Qwen/Qwen4-35B-A3B", {})
+    assert (env["RELIQUARY_MILES_TP"], env["RELIQUARY_MILES_EP"], gp.expert_parallel(env)) == ("1", "2", 2)
+    settings = {"python": "py", "launcher": "run.py", "model_type": "qwen4-35B-A3B", "tp": 1, "ep": 2, "gpus": 2,
+                "port": 10613, "output_dir": "/out", "extra_args": ""}
+    cmd = gp.gateway_command("/m", settings, {"trainer_url": "http://t", "public_url": "http://p", "adapters": 4},
+                             {"model_id": "Qwen/Qwen4-35B-A3B", "task_id": "order-tinker-x", "max_lora_rank": 32})
+    assert cmd[cmd.index("--tp") + 1] == "1" and cmd[cmd.index("--ep") + 1] == "2"
+    assert cmd[cmd.index("--actor-num-gpus") + 1] == "2"
