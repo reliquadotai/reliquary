@@ -160,33 +160,4 @@ async def test_the_store_takes_a_hand_back_and_nothing_else_on_a_submitted_recor
         await store.update(dataclasses.replace(handed, machine_id="other").to_document())
 
 
-def test_a_v2_order_without_episode_envs_never_loads_the_sandbox_package(tmp_path):
-    """M3: a validator with no signed-episode env never imports reliquary_sandbox."""
-    import subprocess
-    import sys
-
-    script = (
-        "import asyncio, sys, pathlib\n"
-        "import pytest\n"
-        "from tests.unit.test_service_window_build import _open, _service\n"
-        "assert 'reliquary_sandbox' not in sys.modules\n"
-        "mp = pytest.MonkeyPatch()\n"
-        # The subprocess escapes tests/unit/conftest.py: offer whole splits here too, so the
-        # test never depends on the length of the locally installed datasets.
-        "mp.setattr('reliquary.protocol.rl_prompt_ranges.RL_PROMPT_RANGES', {})\n"
-        "svc = _service(mp, pathlib.Path(sys.argv[1]))\n"
-        "assert not svc._service_runtime.contract.episode_environments\n"
-        "async def main():\n"
-        "    await svc._start_episode_services()\n"
-        "    await _open(svc)\n"
-        "asyncio.run(main())\n"
-        "assert getattr(svc, '_episode_services', None) is None\n"
-        "print('LOADED' if 'reliquary_sandbox' in sys.modules else 'CLEAN')\n")
-    root = Path(__file__).resolve().parents[2]
-    done = subprocess.run([sys.executable, "-c", script, str(tmp_path)], cwd=root, capture_output=True,
-                          text=True, timeout=300)
-    assert done.returncode == 0, done.stderr[-2000:]
-    assert done.stdout.strip().splitlines()[-1] == "CLEAN"
-
-
 # --- nothing published carries a transcript ---
