@@ -297,7 +297,7 @@ def build_router(board: JobBoard, *, gateway_auth: Callable[[str], Awaitable[boo
         if not await gateway(request):
             return _error(401, "gateway token required")
         try:
-            result = await board.result(job_id, min(max(wait_s, 0.0), MAX_WAIT_S))
+            result = await board.result(job_id, min(max(wait_s, 0.0), MAX_WAIT_S), reread=True)
         except JobError as error:
             return _error(404, str(error))
         if result is None:
