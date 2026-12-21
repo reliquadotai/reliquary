@@ -11,6 +11,7 @@ qualified record.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -25,10 +26,21 @@ _SCORER: dict[str, object] = {}
 _SCORER_LOCK = threading.Lock()
 
 
+def _run_sync(make_coro):
+    """Run a coroutine to its end from sync code, also under a running event loop (an async dataset builder
+    reads a version's rows through the sync ``len``): there it runs on its own loop in a worker thread."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(make_coro())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(make_coro())).result()
+
+
 def _bucket_get(key: str) -> bytes | None:
     from reliquary.eval.storage import SubnetEvalStore
 
-    return asyncio.run(SubnetEvalStore().get_bytes(key))
+    return _run_sync(lambda: SubnetEvalStore().get_bytes(key))
 
 
 ROWS_URL_ENV = "RELIQUARY_CUSTOMER_ENV_ROWS_URL"

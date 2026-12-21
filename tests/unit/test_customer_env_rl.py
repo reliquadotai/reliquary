@@ -95,3 +95,25 @@ def test_a_contract_naming_a_customer_env_makes_it_known_to_the_registry():
     assert find_environment_spec("customer:bad") is None
     env = spec.create()
     assert isinstance(env, CustomerEnvironment) and env.name == str(ENV)
+
+
+def test_the_bucket_is_read_from_inside_a_running_event_loop(monkeypatch):
+    """The managed LoRA loop builds its dataset in a coroutine and sizes a version through the sync ``len``,
+    which reads the bucket: that read must not call ``asyncio.run`` on the running loop."""
+    import asyncio
+
+    from reliquary.customer_env import rl as customer_rl
+    from reliquary.eval import storage
+
+    class _Store:
+        async def get_bytes(self, key):
+            await asyncio.sleep(0)
+            return b"body:" + key.encode()
+
+    monkeypatch.setattr(storage, "SubnetEvalStore", _Store)
+    assert customer_rl._bucket_get("k") == b"body:k"  # no loop running
+
+    async def inside_a_loop():
+        return customer_rl._bucket_get("k")
+
+    assert asyncio.run(inside_a_loop()) == b"body:k"
