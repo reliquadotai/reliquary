@@ -238,6 +238,19 @@ def record_outcome(book, env_name: str, index: int | None, trajectory_group) -> 
     book.record(env_name, index, [sum(float(t.reward) for t in traj.transitions) for traj in trajectory_group])
 
 
+def answer_content(message, termination, renderer) -> str:
+    """What the grader reads: the text after the reasoning. A thinking reply cut off comes back as plain text (its
+    block opens in the prompt): only what follows ``</think>`` is an answer, a draft in the reasoning is not."""
+    from tinker_cookbook import renderers
+
+    from reliquary.eval.grading import answer_text
+
+    content = renderers.get_text_content(message)
+    if termination.is_clean or renderer.disables_thinking or not isinstance(message["content"], str):
+        return content
+    return answer_text("text", content, thinking=True)
+
+
 def _cookbook_types():
     """The cookbook classes, imported only when training (the rest of this module needs none)."""
     import chz
@@ -277,8 +290,8 @@ def build_classes():
             return self.renderer.build_generation_prompt(convo), self.stop_condition
 
         async def step(self, action, *, extra=None):
-            message, _termination = self.renderer.parse_response(action)
-            content = renderers.get_text_content(message)
+            message, termination = self.renderer.parse_response(action)
+            content = answer_content(message, termination, self.renderer)
             reward = await asyncio.to_thread(self.env.compute_reward, self.problem, content)
             reward = min(1.0, max(0.0, float(reward)))
             return StepResult(reward=reward, episode_done=True, next_observation=tinker.ModelInput.empty(),
