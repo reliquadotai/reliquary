@@ -18,16 +18,7 @@ import secrets
 from collections.abc import Callable
 
 from reliquary.corpus.eval_draw import has_draw
-from reliquary.corpus.suite_episode import (
-    SuiteSource,
-    episode_seed,
-    job_suite_source,
-    replay_stop,
-    suite_spec,
-    suite_span_refusal,
-    suite_spec_refusal,
-    turn_ids,
-)
+from reliquary.corpus.suite_episode import episode_seed, job_suite_source, replay_stop, suite_span_refusal, turn_ids
 from reliquary.corpus.trajectory import BuiltTrajectory
 from reliquary.miner.agentic_episode import EpisodeResult
 
@@ -38,41 +29,6 @@ logger = logging.getLogger(__name__)
 MAX_OBSERVATION_BYTES = 64 * 1024
 # A suite episode is CPU tool calls between turns: the bound is the turns.
 DEADLINE_SECONDS = 3600.0
-
-
-def is_suite_episode(episode) -> bool:
-    return bool(getattr(episode, "is_suite", False))
-
-
-def suite_support(job) -> tuple[str | None, SuiteSource | None]:
-    """``(refusal, None)`` when this miner cannot run the suite ``job``, else
-    ``(None, source)``: the job's one source, for its runner. The validator's
-    own refusals (registry, manifest pin, renderer, turn limit), then the
-    installed wheel must be the artifact that manifest pins, and the job's
-    source must build (for an eval job: its rows registered, at its split,
-    every reference the instance it names)."""
-    from reliquary.environment.agentic.external import verify_external_artifact
-
-    episode = job.episode
-    refusal = suite_spec_refusal(episode)
-    if refusal:
-        return refusal, None
-    spec = suite_spec(episode)
-    if spec.external_distribution is not None:
-        try:
-            verify_external_artifact(spec)
-        except (ValueError, TypeError) as exc:
-            return (f"{spec.name} needs the {spec.external_distribution} wheel at manifest "
-                    f"{episode.env.version}: {exc}"), None
-    try:
-        return None, job_suite_source(job)
-    except (ValueError, RuntimeError, TypeError) as exc:
-        return str(exc), None
-
-
-def suite_support_refusal(job) -> str | None:
-    """Why this miner cannot run the suite ``job``, or None (``suite_support``)."""
-    return suite_support(job)[0]
 
 
 def suite_stop_ids(encode: Callable[[str], list[int]]) -> list[int]:
@@ -277,5 +233,4 @@ class SuiteEpisodeRunner:
         return outcome.refusal
 
 
-__all__ = ["SuiteEpisodeRunner", "is_suite_episode", "suite_stop_ids", "suite_support",
-           "suite_support_refusal", "trajectory_checks_refusal"]
+__all__ = ["SuiteEpisodeRunner", "suite_stop_ids", "trajectory_checks_refusal"]
