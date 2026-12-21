@@ -18,7 +18,7 @@ SANDBOX_COMMIT = "60488cfbb056e14e637395f44cda9adc0c78778d"  # 745eae3 + the har
 
 # The gateway (reliquary-sandbox-gateway, private) the tests run as a local gateway: it depends on the client at
 # SANDBOX_COMMIT. Never a dependency of a miner or a validator.
-SANDBOX_GATEWAY_COMMIT = "9fb01fe3141edc27d20d8d6687ad3e076cc29b19"  # refuses control tools, at the client above
+SANDBOX_GATEWAY_COMMIT = "21a767b0f2d9699590e2bdf7cb95cfae36546218"  # refuses control tools, at the client above
 # Earlier releases this one serves identically: the same option digests, bridged env
 # identities and task fingerprints for every task without a network or sidecars (d680d5e
 # changes only the harness/ distribution of 7743b57; 68e819a adds only the customer entry and

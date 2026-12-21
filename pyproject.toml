@@ -104,7 +104,7 @@ miner-envs = [
 # The gateway service (distribution reliquary-sandbox-gateway), for the tests that run a local gateway (CI and our
 # hosts only: the repository is private, read with a token). `reliquary.sandbox.SANDBOX_GATEWAY_COMMIT` is the same commit.
 sandbox-test = [
-    "reliquary-sandbox-gateway[service] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@9fb01fe3141edc27d20d8d6687ad3e076cc29b19",
+    "reliquary-sandbox-gateway[service] @ git+https://github.com/reliquadotai/reliquary-sandbox.git@21a767b0f2d9699590e2bdf7cb95cfae36546218",
 ]
 
 [project.scripts]
