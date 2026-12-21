@@ -434,7 +434,8 @@ def test_routing_stats_are_attributed_to_the_committing_miner(tmp_path):
     assert client.post("/rl/trainer/tinker/routing-stats", json=stats).status_code == 401
     assert client.post("/rl/trainer/tinker/routing-stats", json=stats | {"miner": "5Other"},
                        headers=AUTH).json() == {"ok": True}
-    assert seen == [("5Miner", "j1", 0, 3, 320)], "the miner of the commitment, never the body's"
+    first_row = board.commitment("j1", 0).prompt_len - 1
+    assert seen == [("5Miner", "j1", 0, 3, 320, first_row)], "the miner of the commitment, never the body's"
     assert client.post("/rl/trainer/tinker/routing-stats", json=stats | {"index": 1},
                        headers=AUTH).status_code == 404
     for bad in ({"cells_over": 321}, {"cells_over": -1}, {"cells": 0, "cells_over": 0}, {"cells": 1.5},
@@ -521,11 +522,12 @@ def test_a_failing_group_window_is_a_confirmed_failure(tmp_path):
 
     app, pay, _ = _replay_market(tmp_path)
     assert (app.state.groups.size, app.state.groups.threshold) == (16, 0.0030)
+    assert app.state.groups.min_cells == 32768 * 40            # the window also waits for 32768 rows
     with TestClient(app) as client:
         for i in range(16):
             _commit_and_request(client, f"j{i}")
             assert client.post("/rl/trainer/tinker/routing-stats", json={
-                "job_id": f"j{i}", "index": 0, "cells_over": 5, "cells": 1000}, headers=AUTH).json() == {"ok": True}
+                "job_id": f"j{i}", "index": 0, "cells_over": 410, "cells": 82000}, headers=AUTH).json() == {"ok": True}
         asyncio.run(app.state.strike_pending())
         assert _failures(pay, "5Miner") == 1
 
@@ -629,3 +631,84 @@ def test_a_window_decision_survives_a_restart_before_its_strike(tmp_path):
     app, _, _ = _replay_market(tmp_path, pay)
     asyncio.run(app.state.strike_pending())
     assert _failures(pay, "5Miner") == 1
+
+
+# ---- LoRA market phase 1 --------------------------------------------------------------------------------------
+
+def test_heartbeat_lease_records_contact_without_jobs():
+    client, board, _ = _client()
+    reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=0, free_tokens=50_000, max_context=8192))
+    assert reply.status_code == 200 and reply.json()["jobs"] == []
+    assert "5Miner" in board._contact
+
+
+def test_lease_route_passes_free_tokens():
+    client, board, _ = _client()
+    client.post("/rl/trainer/tinker/jobs", json=_job("small"), headers=AUTH)
+    assert len(client.post("/rl/tinker/lease", json=_miner(max_jobs=1, free_tokens=100)).json()["jobs"]) == 1
+    big = _job("big") | {"max_tokens": 1000}
+    client.post("/rl/trainer/tinker/jobs", json=big, headers=AUTH)
+    assert client.post("/rl/tinker/lease", json=_miner(max_jobs=1, free_tokens=100)).json()["jobs"] == []
+    assert len(client.post("/rl/tinker/lease", json=_miner(max_jobs=1, free_tokens=5000)).json()["jobs"]) == 1
+
+
+def test_usd_ask_route_posts_to_the_admission():
+    client, board, _ = _client()
+    posted = []
+
+    class Pricing:
+        mode = "on"
+
+        def post_usd(self, hk, usd):
+            posted.append((hk, usd))
+
+        def view(self, hk=None):
+            return {"pricing": "on"}
+
+    board.pricing = Pricing()
+    reply = client.post("/rl/tinker/ask", json=_miner(micro_usd_per_munits=200_000))
+    assert reply.json()["accepted"] is True and posted == [("5Miner", 0.2)]
+
+
+def test_not_admitted_lease_names_the_cutoff():
+    client, board, _ = _client()
+
+    class Pricing:
+        mode, applied = "on", True
+
+        def admit(self, hk):
+            return "not_admitted"
+
+        def refusal_detail(self, hk):
+            return {"error": "not_admitted", "cutoff_usd_per_munits": 0.1}
+
+    board.pricing = Pricing()
+    client.post("/rl/trainer/tinker/jobs", json=_job(), headers=AUTH)
+    reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, wait_s=0)).json()
+    assert reply["jobs"] == [] and reply["reason"] == "not_admitted" and reply["cutoff_usd_per_munits"] == 0.1
+
+
+def test_a_poller_with_only_reserved_jobs_free_does_not_spin():
+    client, board, _ = _client()
+    board.rank = lambda free, miner, held, tokens: [j for j in free if miner == "5A" or j.job_id != "r"]
+    client.post("/rl/trainer/tinker/jobs", json=_job("r"), headers=AUTH)
+    calls = []
+    real = board.lease
+    board.lease = lambda *a, **k: calls.append(1) or real(*a, **k)
+    t0 = time.monotonic()
+    reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, wait_s=3)).json()
+    assert reply["jobs"] == [] and 2.5 <= time.monotonic() - t0 < 4.5
+    assert len(calls) <= 5
+
+
+def test_observe_mode_counts_an_invalid_reveal_without_striking(tmp_path, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("RELIQUARY_ROUTING_STRIKES", "observe")
+    app, pay, _ = _replay_market(tmp_path)
+    with TestClient(app) as client:
+        _commit_and_request(client, "j1")
+        client.post("/rl/tinker/routing", json=_miner(job_id="j1", index=0, routing="not-a-routing"))
+        asyncio.run(app.state.strike_pending())
+        assert _failures(pay, "5Miner") == 0
+        assert app.state.misses.observed() == 1 and app.state.misses.strikes() == []

@@ -9,3 +9,9 @@ if _os.environ.get("RELIQUARY_ENV_CATALOG_FILE"):
 
     _bootstrap()
 del _os
+
+# agentic_swe's bytes are sealed: the harness families it predates are served from agentic.renderers at its import.
+from reliquary.agentic.renderers import install_agentic_swe_hook as _install_agentic_swe_hook  # noqa: E402
+
+_install_agentic_swe_hook()
+del _install_agentic_swe_hook

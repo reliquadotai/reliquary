@@ -397,3 +397,64 @@ def test_market_errors_survive_bittensor_muting_every_logger(caplog):
     with caplog.at_level(logging.INFO):
         logger.error("upkeep failed")
     assert "upkeep failed" in caplog.text
+
+
+# ---- LoRA market phase 1: pay at the offer, in work units, per order ------------------------------------------
+
+def test_dropped_but_admitted_sample_is_paid(tmp_path):
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=Clock())
+    ledger.deliver("j1", "5Real", [100], units=[150.0], order_id="o1", price=2e-9)
+    counts, _ = ledger.intake([_verdict("j1", 0, paid=False)], pay_admitted=True)
+    assert counts["paid"] == 1
+
+
+def test_refused_sample_unpaid_even_with_pay_admitted(tmp_path):
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=Clock())
+    ledger.deliver("j1", "5Real", [100], units=[150.0], order_id="o1", price=2e-9)
+    counts, _ = ledger.intake([_verdict("j1", 0, admitted=False)], pay_admitted=True)
+    assert counts["paid"] == 0 and counts["refused"] == 1
+
+
+def test_paid_doc_counts_units_not_tokens(tmp_path):
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=Clock())
+    ledger.deliver("j1", "5Real", [100, 40], units=[176.0, 40.0], order_id="o1", price=2e-9)
+    ledger.intake([_verdict("j1", 0), _verdict("j1", 1)], pay_admitted=True, debit=lambda hk, v: 0.0)
+    records = Records()
+    asyncio.run(ledger.flush(records, "job", job_of=lambda order: f"job-{order}"))
+    [doc] = records.verdicts.values()
+    assert doc["token_count"] == 216 and doc["lease_price"] == 2e-9 and doc["samples"] == 2
+
+
+def test_docs_split_per_order_price_and_flushed_to_each_job(tmp_path):
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=Clock())
+    ledger.deliver("j1", "5Real", [10], units=[10.0], order_id="o1", price=2e-9)
+    ledger.deliver("j2", "5Real", [10], units=[10.0], order_id="o2", price=2e-9)
+    ledger.deliver("j3", "5Real", [10], units=[10.0], order_id="o2", price=3e-9)
+    ledger.intake([_verdict("j1", 0), _verdict("j2", 0), _verdict("j3", 0)], pay_admitted=True,
+                  debit=lambda hk, v: 0.0)
+    jobs = []
+
+    class Rec(Records):
+        async def write_verdict(self, job_id, sid, doc):
+            jobs.append((job_id, doc["lease_price"]))
+
+    asyncio.run(ledger.flush(Rec(), "job", job_of=lambda order: f"job-{order}"))
+    assert sorted(jobs) == [("job-o1", 2e-9), ("job-o2", 2e-9), ("job-o2", 3e-9)]
+
+
+def test_flush_only_order_leaves_the_others(tmp_path):
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=Clock())
+    ledger.deliver("j1", "5Real", [10], order_id="o1")
+    ledger.deliver("j2", "5Real", [10], order_id="o2")
+    ledger.intake([_verdict("j1", 0), _verdict("j2", 0)])
+    records = Records()
+    assert asyncio.run(ledger.flush(records, "job-o1", only_order="o1")) == 1
+    assert ledger.unwritten() == 1
+
+
+def test_oldest_unwritten_per_order(tmp_path):
+    clock = Clock()
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=clock)
+    ledger.deliver("j1", "5Real", [10], order_id="o1")
+    ledger.intake([_verdict("j1", 0)])
+    assert ledger.oldest_unwritten(order_id="o2") is None and ledger.oldest_unwritten(order_id="o1") is not None

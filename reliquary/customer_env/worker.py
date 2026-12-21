@@ -168,6 +168,35 @@ def serve(backend_factory: Callable[[], Backend], lines: Iterable[bytes], out: I
         out.flush()
 
 
+class WholeWrites:
+    """Every byte of each write: a raw pipe write may take only part of it (gVisor takes 64 KiB at a time), and
+    a response cut short leaves the host waiting for a line that never ends."""
+
+    def __init__(self, raw) -> None:
+        self._raw = raw
+
+    def write(self, data) -> int:
+        import time
+
+        view = memoryview(data)
+        while view:
+            written = self._raw.write(view)
+            if written is None:  # a non-blocking pipe that is full
+                time.sleep(0.001)
+                continue
+            view = view[written:]
+        return len(data)
+
+    def flush(self) -> None:
+        self._raw.flush()
+
+    def fileno(self) -> int:
+        return self._raw.fileno()
+
+    def close(self) -> None:
+        self._raw.close()
+
+
 def protocol_stdout() -> IO[bytes]:
     """The protocol's own copy of stdout; fd 1 and ``sys.stdout`` then point at stderr, so nothing the
     customer's code writes (``print``, a C extension writing fd 1, a child process) reaches the protocol."""
@@ -177,7 +206,7 @@ def protocol_stdout() -> IO[bytes]:
     channel = os.fdopen(os.dup(1), "wb", buffering=0)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
-    return channel
+    return WholeWrites(channel)
 
 
 def main() -> None:

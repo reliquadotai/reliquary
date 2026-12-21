@@ -151,6 +151,8 @@ class SandboxPolicy:
     # Refused opens per hotkey per rolling minute before `open_refused_rate` (429): a
     # refused open costs ledger reads and is free to send.
     max_refused_opens_per_minute: int = 60
+    # A hotkey holds at most one session per prompt (squatting); the orchestrator plays a prompt's samples at once.
+    one_session_per_prompt: bool = True
 
     _ENV = {"max_live_per_hotkey": "RELIQUARY_SANDBOX_MAX_LIVE_PER_HOTKEY",
             "max_live_per_hotkey_job": "RELIQUARY_SANDBOX_MAX_LIVE_PER_HOTKEY_JOB",
@@ -175,6 +177,30 @@ class SandboxPolicy:
                     raise ValueError(f"{variable} must be a positive integer")
                 values[name] = value
         return cls(**values)
+
+    @classmethod
+    def orchestrator(cls, environ: Mapping[str, str] = os.environ, base: SandboxPolicy | None = None) -> SandboxPolicy:
+        """The orchestrator's own limits: ``RELIQUARY_ORCHESTRATOR_MAX_LIVE`` sessions in all and
+        ``RELIQUARY_ORCHESTRATOR_MAX_PER_ORDER`` per order (job); no hourly, aborted or refused-open rate (it is
+        our key, not a miner's). The rest is ``base``'s (default: the env's sandbox policy)."""
+        values = {}
+        for name, variable, default in (("max_live_per_hotkey", ORCHESTRATOR_MAX_LIVE_ENV, ORCHESTRATOR_MAX_LIVE),
+                                        ("max_live_per_hotkey_job", ORCHESTRATOR_MAX_PER_ORDER_ENV,
+                                         ORCHESTRATOR_MAX_PER_ORDER)):
+            value = int(environ.get(variable) or default)
+            if value <= 0:
+                raise ValueError(f"{variable} must be a positive integer")
+            values[name] = value
+        return replace(base or cls.from_env(environ), **values, max_opens_per_hour=UNCAPPED,
+                       max_aborted_per_day=UNCAPPED, max_refused_opens_per_minute=UNCAPPED,
+                       one_session_per_prompt=False)
+
+
+ORCHESTRATOR_KIND = "orchestrator"
+ORCHESTRATOR_MAX_LIVE_ENV, ORCHESTRATOR_MAX_PER_ORDER_ENV = ("RELIQUARY_ORCHESTRATOR_MAX_LIVE",
+                                                             "RELIQUARY_ORCHESTRATOR_MAX_PER_ORDER")
+ORCHESTRATOR_MAX_LIVE, ORCHESTRATOR_MAX_PER_ORDER = 96, 32
+UNCAPPED = 1 << 30
 
 
 @dataclass(frozen=True)
@@ -470,8 +496,9 @@ _NOT_DECLARED = frozenset({"miner_banned", "job_not_served", "job_not_signed", "
 
 # A customer session's memory budget: its task's (or the job's) plus a quarter, at least 512 MiB, at most the gateways'
 # per-box memory cap (cath-2's episode max memory, 16 GiB).
-CUSTOMER_MEMORY_MARGIN_MIN = 512 * 1024**2
-CUSTOMER_MEMORY_CEILING = 16 * 1024**3
+from reliquary.sandbox.task_budgets import (  # noqa: E402, F401 - re-exported
+    CUSTOMER_MEMORY_CEILING, CUSTOMER_MEMORY_MARGIN_MIN, task_budgets,
+)
 
 
 class CorpusEngagements:
@@ -534,40 +561,37 @@ class CorpusEngagements:
                                job_id, type(exc).__name__)
                 return Refusal("ledger_unavailable", {"job_id": job_id}, retry_after=retry)
 
-        try:
-            task = await asyncio.wait_for(view.resolve_task(index), timeout)
-        except Exception as exc:
-            logger.warning("sandbox open: task %d of job %s unresolved (%s)", index, job_id,
-                           type(exc).__name__)
-            return Refusal("task_unavailable", {"prompt_index": index}, retry_after=retry)
-        spec = job.episode.sandbox
-        budgets = spec.budgets.to_contract()
-        for name, value in task.limits.items():
-            if name in budgets:
-                budgets[name] = max(budgets[name], int(value))
-        cpu_millis = getattr(task, "cpu_millis", None)
-        if getattr(job.episode, "customer", None) and "wall_s" in task.limits and cpu_millis:
-            # A customer task's CPU time is its wall time on every CPU it declares (a Harbor task's 2 h on 4 CPUs
-            # is 8 CPU hours): a lower budget would close the run on CPU (infra, redone) before its own limit.
-            budgets["cpu_s"] = max(budgets["cpu_s"], -(-budgets["wall_s"] * cpu_millis // 1000))
-        if getattr(job.episode, "customer", None) and "memory_bytes" in budgets:
-            # The gateway sizes the box's room to this budget: a room of exactly the task's memory failed room_oom
-            # with an idle agent (2026-12-14, the room's system and the env's services take their share).
-            memory = budgets["memory_bytes"]
-            budgets["memory_bytes"] = min(CUSTOMER_MEMORY_CEILING,
-                                          max(memory, memory + max(CUSTOMER_MEMORY_MARGIN_MIN, memory // 4)))
-        # The engagement and the reservation name the row; the token names its task.
-        ref = view.rows.ref(index)
-        return EngagementTerms(engagement=corpus_engagement(job.job_id, index), env=spec.env,
-                               split=ref.split, index=ref.index,
-                               checkpoint=job.checkpoint_sha256, image=task.image,
-                               env_package=spec.env_package, budgets=budgets,
-                               job_id=job.job_id, prompt_index=index,
-                               env_options_sha256=getattr(task, "env_options_sha256", None),
-                               env_lock_sha256=getattr(task, "env_lock_sha256", None),
-                               prepare_timeout_s=getattr(task, "prepare_timeout_s", None),
-                               slots_remaining=int(remaining), refresh_slots=refresh_slots,
-                               tools_version=session_tools_version(spec.tools))
+        return await signed_task_terms(view, index, timeout=timeout, retry=retry,
+                                       slots_remaining=int(remaining), refresh_slots=refresh_slots)
+
+
+async def signed_task_terms(view: SignedJobView, index: int, *, timeout: float, retry: int,
+                            slots_remaining: int | None = None,
+                            refresh_slots: Callable[[], Awaitable[int | None | Refusal]] | None = None
+                            ) -> EngagementTerms | Refusal:
+    """A signed job's row ``index`` as session terms: its task resolved (image, limits, digests) under the job's
+    sandbox budgets; the engagement names the row (``corpus_engagement``)."""
+    job_id, job = view.job.job_id, view.job
+    try:
+        task = await asyncio.wait_for(view.resolve_task(index), timeout)
+    except Exception as exc:
+        logger.warning("sandbox open: task %d of job %s unresolved (%s)", index, job_id,
+                       type(exc).__name__)
+        return Refusal("task_unavailable", {"prompt_index": index}, retry_after=retry)
+    spec = job.episode.sandbox
+    budgets = task_budgets(spec.budgets.to_contract(), task, customer=bool(getattr(job.episode, "customer", None)))
+    # The engagement and the reservation name the row; the token names its task.
+    ref = view.rows.ref(index)
+    return EngagementTerms(engagement=corpus_engagement(job.job_id, index), env=spec.env,
+                           split=ref.split, index=ref.index,
+                           checkpoint=job.checkpoint_sha256, image=task.image,
+                           env_package=spec.env_package, budgets=budgets,
+                           job_id=job.job_id, prompt_index=index,
+                           env_options_sha256=getattr(task, "env_options_sha256", None),
+                           env_lock_sha256=getattr(task, "env_lock_sha256", None),
+                           prepare_timeout_s=getattr(task, "prepare_timeout_s", None),
+                           slots_remaining=slots_remaining, refresh_slots=refresh_slots,
+                           tools_version=session_tools_version(spec.tools))
 
 
 class RlPrecommitEngagements:
@@ -829,7 +853,7 @@ class SessionBook:
             return None
         held = [r for r in self._sessions.values()
                 if r.hotkey == hotkey and r.job_id == job_id and self._holds(r, now)]
-        if any(r.prompt_index == prompt_index for r in held):
+        if self.policy.one_session_per_prompt and any(r.prompt_index == prompt_index for r in held):
             return Refusal("prompt_live_cap", {"job_id": job_id, "prompt_index": prompt_index})
         cap = (self.policy.max_live_per_hotkey_job if self.live_caps is None
                else int(self.live_caps(hotkey)[1]))
@@ -1936,9 +1960,115 @@ class SessionIssuer:
         return False
 
 
+class OrchestratorEngagements:
+    """The orchestrator's engagement (``{"kind": "orchestrator", "job_id", "prompt_index", "episode_id"}``): a row of
+    a signed job it plays on its base market. No ban, slot or squatting read: the order's source owns its slots
+    and opens at most its caps. ``views(job_id)``: the job's ``SignedJobView`` (``resolve_task`` and ``rows``)."""
+
+    kind = ORCHESTRATOR_KIND
+
+    def __init__(self, views: Callable[[str], SignedJobView | None], policy: SandboxPolicy) -> None:
+        self._views, self._policy = views, policy
+
+    async def terms(self, hotkey: str, engagement: Mapping[str, Any]) -> EngagementTerms | Refusal:
+        job_id, index = engagement.get("job_id"), engagement.get("prompt_index")
+        view = self._views(job_id) if isinstance(job_id, str) else None
+        if view is None:
+            return Refusal("job_not_served", {"job_id": job_id})
+        if isinstance(index, bool) or not isinstance(index, int) or not view.job.owns(index):
+            return Refusal("prompt_mismatch", {"prompt_index": index})
+        return await signed_task_terms(view, index, timeout=self._policy.io_timeout_s,
+                                       retry=self._policy.retry_after_s)
+
+
+class OrchestratorSessions:
+    """The orchestrator's sessions on its own issuer, under its own key (``hotkey``): opened per episode, settled by
+    it once played. Tokens never leave this process. ``views``: job id -> ``SignedJobView``."""
+
+    def __init__(self, issuer: SessionIssuer, hotkey: str, views: dict[str, SignedJobView] | None = None,
+                 clock: Callable[[], float] = time.time, fleet=None) -> None:
+        self.issuer, self.hotkey, self.clock, self.fleet = issuer, str(hotkey), clock, fleet
+        self.views = views if views is not None else {}
+
+    async def start(self) -> list[asyncio.Task]:
+        """Before the first open: the directory read, our sessions restored and the ones left live released;
+        then the fleet's loop and the session upkeep (returned, cancelled at shutdown)."""
+        if self.fleet is not None:
+            await self.fleet.refresh_if_due()
+        await self.issuer.restore()
+        released = await self.release_restored()
+        if released:
+            logger.info("orchestrator: %d sessions left live by a restart released", released)
+        loops = [asyncio.create_task(self.issuer.maintain_forever(60))]
+        if self.fleet is not None:
+            loops.append(asyncio.create_task(self.fleet.run()))
+        return loops
+
+    @property
+    def max_live(self) -> int:
+        return int(self.issuer.policy.max_live_per_hotkey)
+
+    @property
+    def per_order(self) -> int:
+        return int(self.issuer.policy.max_live_per_hotkey_job)
+
+    def live(self, job_id: str | None = None) -> int:
+        now = int(self.clock())
+        return sum(1 for r in self.issuer.book.of_hotkey(self.hotkey)
+                   if SessionBook._holds(r, now) and (job_id is None or r.job_id == job_id))
+
+    def free(self) -> int:
+        return max(0, self.max_live - self.live())
+
+    async def open(self, job_id: str, prompt_index: int, episode_id: str) -> Grant | Refusal:
+        engagement = {"kind": ORCHESTRATOR_KIND, "job_id": job_id, "prompt_index": int(prompt_index),
+                      "episode_id": episode_id}
+        return await self.issuer.open(hotkey=self.hotkey, request_id=hashlib.sha256(episode_id.encode()).hexdigest(),
+                                      engagement=engagement)
+
+    async def close(self, session_id: str, transcript: Mapping[str, Any] | None, *, kept: bool) -> str | None:
+        """Settle a played session: ``kept`` (its episode was written) closes it ``final`` and marks it submitted;
+        otherwise it is closed (a graded one withdrawn, a failed open reported). Returns its last state."""
+        if transcript is None:
+            answer = await self.issuer.close(hotkey=self.hotkey, session_id=session_id, reason="open_failed",
+                                             transcript=None)
+            return None if isinstance(answer, Refusal) else answer["state"]
+        answer = await self.issuer.close(hotkey=self.hotkey, session_id=session_id, reason="final",
+                                         transcript=transcript)
+        state = None if isinstance(answer, Refusal) else answer["state"]
+        if state not in SUBMITTABLE:
+            return state
+        if not kept:
+            answer = await self.issuer.close(hotkey=self.hotkey, session_id=session_id, reason=WITHDRAW,
+                                             transcript=transcript)
+            return None if isinstance(answer, Refusal) else answer["state"]
+        if await self.issuer.claim(session_id, hotkey=self.hotkey) is not None:
+            return state
+        try:
+            if await self.issuer.persist_submitted([session_id]) != 1:
+                raise RuntimeError("orchestrator session not persisted")
+            await self.issuer.submitted(session_id)
+        except BaseException:
+            await self.issuer.release_claim(session_id)
+            raise
+        return SUBMITTED
+
+    async def release_restored(self) -> int:
+        """At start: our live sessions from before (their tokens died with the process) reported failed opens, so
+        they hold no cap. Returns how many."""
+        released = 0
+        for record in self.issuer.book.of_hotkey(self.hotkey):
+            if record.state == LIVE:
+                answer = await self.issuer.close(hotkey=self.hotkey, session_id=record.session_id,
+                                                 reason="open_failed", transcript=None)
+                released += not isinstance(answer, Refusal)
+        return released
+
+
 __all__ = ["ABORTED", "CAPACITY_REFUSALS", "CLOSED", "CLOSED_GRADED", "DEFAULT_PREPARE_TIMEOUT_S",
            "GATEWAY_PREPARE_SLACK_S", "GRADING_POOL_ABORT", "HANDED_BACK", "LAPSED", "LIVE", "LOST_OPEN_WINDOW_S", "OPEN_TRANSIT_S",
            "SUBMITTED", "VOIDED", "CorpusEngagements", "EngagementBook", "EngagementTerms", "FanOutEvents", "Grant",
-           "JobNotReady", "Refusal", "RlPrecommitEngagements", "SandboxPolicy", "SessionBook", "SessionEvents",
+           "JobNotReady", "ORCHESTRATOR_KIND", "OrchestratorEngagements", "OrchestratorSessions", "Refusal",
+           "RlPrecommitEngagements", "SandboxPolicy", "SessionBook", "SessionEvents",
            "SessionIssuer", "SessionRecord", "SignedJobView", "engagement_digest", "pool_abort_fault",
-           "runtime_start_fault", "session_submittable", "token_validity_s"]
+           "runtime_start_fault", "session_submittable", "signed_task_terms", "token_validity_s"]

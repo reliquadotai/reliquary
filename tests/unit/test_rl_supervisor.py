@@ -127,7 +127,7 @@ def test_a_dead_controller_restarts_with_backoff(tmp_path):
 def test_the_map_names_a_default_task(tmp_path):
     rig = Rig(tmp_path)
     rig.sup.tick()
-    assert rig.map() == {"default": None, "tasks": {}}
+    assert rig.map() == {"default": None, "tasks": {}, "bases": {}, "retired": {}}
     rig.add("t-a")
     rig.sup.tick()
     rig.now += 15
@@ -350,3 +350,194 @@ def test_a_tinker_order_runs_its_market_on_the_controller_port(tmp_path, monkeyp
     from reliquary.validator.rl_supervisor import task_model
 
     assert task_model(entry) == {"id": "Qwen/Qwen3-8B", "revision": "a" * 40}
+
+
+# ---- LoRA market phase 1: one market process per base --------------------------------------------------------
+
+def _q4(entry):
+    return "base:Q4@r" if entry.task_id.startswith("q4") else None
+
+
+def test_supervisor_maps_tasks_of_one_base_to_one_port(tmp_path):
+    rig = Rig(tmp_path, base_market_of=_q4)
+    for t in ("q4-a", "q4-b", "t-c"):
+        rig.add(t)
+    rig.sup.tick()
+    rig.sup.tick()
+    assert rig.spawned == [("base:Q4@r", 9100), ("t-c", 9101)]
+    tasks = rig.map()["tasks"]
+    assert {t: v["port"] for t, v in tasks.items()} == {"q4-a": 9100, "q4-b": 9100, "t-c": 9101}
+    assert rig.map()["default"] in ("q4-a", "q4-b", "t-c")
+
+
+def test_supervisor_stops_base_process_when_no_task_left(tmp_path):
+    rig = Rig(tmp_path, base_market_of=_q4)
+    rig.add("q4-a")
+    rig.add("q4-b")
+    rig.sup.tick()
+    rig.add("q4-a", status="retired")
+    rig.final.add("q4-a")
+    rig.sup.tick()
+    assert rig.procs["base:Q4@r"].signals == [] and set(rig.map()["tasks"]) == {"q4-b"}
+    rig.add("q4-b", status="retired")
+    rig.final.add("q4-b")
+    rig.sup.tick()
+    assert rig.procs["base:Q4@r"].signals == ["term"] and rig.map()["tasks"] == {}
+
+
+def test_base_process_restarts_after_death(tmp_path):
+    rig = Rig(tmp_path, base_market_of=_q4)
+    rig.add("q4-a")
+    rig.sup.tick()
+    rig.procs["base:Q4@r"].code = 1
+    rig.sup.tick()
+    rig.now += 3600
+    rig.sup.tick()
+    assert [s for s in rig.spawned if s[0] == "base:Q4@r"] == [("base:Q4@r", 9100), ("base:Q4@r", 9100)]
+
+
+def test_base_market_command(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: seen.update(cmd=cmd, env=kw["env"]) or Proc())
+    subprocess_spawn(["reliquary", "validate", "--wallet-name", "w"], tmp_path, {"PATH": "/bin"})(
+        "base:Qwen/Qwen4-35B-A3B@c93e", 9100, None)
+    cmd = seen["cmd"]
+    assert cmd[1:4] == ["-m", "reliquary.base_market", "serve"]
+    assert cmd[cmd.index("--model-id") + 1] == "Qwen/Qwen4-35B-A3B" and cmd[cmd.index("--revision") + 1] == "c93e"
+    assert cmd[cmd.index("--port") + 1] == "9100" and cmd[cmd.index("--wallet-name") + 1] == "w"
+
+
+def test_base_markets_from_env_only_lists_named_bases():
+    from reliquary.tinker_market.task import build_tinker_task_entry
+    from reliquary.validator.rl_supervisor import base_market_from_env
+
+    q4 = build_tinker_task_entry(task_id="order-tinker-a", job_id="order-tinker-a", model_id="Qwen/Qwen4-35B-A3B",
+                                 model_revision="c93e", cap=0.05)
+    q8 = build_tinker_task_entry(task_id="order-tinker-b", job_id="order-tinker-b", model_id="Qwen/Qwen3-8B",
+                                 model_revision="b968", cap=0.05)
+    of = base_market_from_env({"RELIQUARY_BASE_MARKETS": "Qwen/Qwen4-35B-A3B"})
+    assert of(q4) == "base:Qwen/Qwen4-35B-A3B@c93e" and of(q8) is None
+    assert base_market_from_env({})(q4) is None
+
+
+def test_a_market_order_alone_starts_its_base_market(tmp_path, monkeypatch):
+    from reliquary.validator import rl_supervisor
+    from reliquary.validator.rl_supervisor import base_market_from_env
+
+    monkeypatch.setattr(rl_supervisor, "task_model", lambda e: getattr(e, "model", None))
+    rig = Rig(tmp_path, base_market_of=base_market_from_env({"RELIQUARY_BASE_MARKETS": "Qwen/Qwen4-35B-A3B"}))
+    for task_id, model in (("order-eval-a", "Qwen/Qwen4-35B-A3B"), ("order-eval-b", "Qwen/Qwen3-8B")):
+        rig.add(task_id, training=False)
+        rig.entries[task_id].params["base_market"] = True
+        rig.entries[task_id].model = {"id": model, "revision": "c93e"}
+    rig.add("order-gen-plain", training=False)
+    rig.sup.tick()
+    rig.sup.tick()
+    assert rig.spawned == [("base:Qwen/Qwen4-35B-A3B@c93e", 9100)], "an unlisted base's order starts nothing"
+    assert {t: v["port"] for t, v in rig.map()["tasks"].items()} == {"order-eval-a": 9100}
+
+
+def test_a_listed_base_market_runs_with_no_order_and_is_never_stopped_for_lack_of_one(tmp_path):
+    # An adapter uploaded on a base with no live order is load-tested by the base's market: it must run.
+    rig = Rig(tmp_path, base_market_of=_q4, standing_bases=("base:Q4@r",))
+    rig.sup.tick()
+    assert rig.spawned == [("base:Q4@r", 9100)] and rig.map()["tasks"] == {}
+    rig.add("q4-a")
+    rig.sup.tick()
+    assert rig.spawned == [("base:Q4@r", 9100)] and rig.map()["tasks"]["q4-a"]["port"] == 9100
+    rig.add("q4-a", status="retired")
+    rig.final.add("q4-a")
+    rig.sup.tick()
+    assert rig.procs["base:Q4@r"].signals == [] and rig.map()["tasks"] == {}
+
+
+def test_standing_bases_from_env_take_the_registry_revision():
+    from reliquary.validator.rl_supervisor import standing_bases_from_env
+
+    assert standing_bases_from_env({"RELIQUARY_BASE_MARKETS": "Qwen/Qwen4-35B-A3B, Org/Unknown"}) == (
+        "base:Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8",)
+    assert standing_bases_from_env({}) == ()
+
+
+class _Drain:
+    """A market order's record store as ``stored_job_counts`` lists it."""
+
+    def __init__(self):
+        self.drained = False
+
+    async def read_job(self, job_id):
+        return None, None
+
+    async def read_ledgers(self, job_id):
+        return None, None
+
+    async def list_submission_ids(self, job_id):
+        return ["s1"]
+
+    async def list_verdict_ids(self, job_id):
+        return ["s1"] if self.drained else []
+
+    async def read_settlement(self, job_id):
+        return ({"settled": ["s1"]} if self.drained else {}), None
+
+
+def test_a_retired_market_order_turns_final_once_its_job_drained(tmp_path, monkeypatch):
+    from reliquary.validator import rl_supervisor
+    from reliquary.validator.rl_supervisor import admin_final
+
+    monkeypatch.setattr(rl_supervisor, "task_model", lambda e: getattr(e, "model", None))
+    records = _Drain()
+    rig = Rig(tmp_path, base_market_of=lambda e: "base:Q4@r")
+    rig.sup._final_of = lambda entry: admin_final(entry, records=records)
+    rig.add("order-eval-a", training=False)
+    entry = rig.entries["order-eval-a"]
+    entry.params["base_market"] = True
+    entry.job_id, entry.retired_at, entry.model = "order-eval-a", None, {"id": "Q4", "revision": "r"}
+    rig.sup.tick()
+    assert rig.map()["tasks"]["order-eval-a"]["port"] == 9100
+    entry.status, entry.retired_at = "retired", 1000
+    assert admin_final(entry, records=records) is False, "no spend summary is asked of a market order"
+    rig.sup.tick()
+    assert rig.procs["base:Q4@r"].signals == [], "retired, not drained: runs on"
+    records.drained = True
+    rig.sup.tick()
+    assert rig.procs["base:Q4@r"].signals == ["term"] and rig.map()["tasks"] == {}
+
+
+def test_the_map_lists_every_running_base_even_a_standing_one_with_no_task(tmp_path):
+    rig = Rig(tmp_path, base_market_of=_q4, standing_bases=("base:Qwen/Qwen4-35B-A3B@c93e",))
+    rig.sup.tick()
+    assert rig.map()["tasks"] == {}
+    assert rig.map()["bases"] == {"Qwen/Qwen4-35B-A3B@c93e": {"port": 9100, "model": "Qwen/Qwen4-35B-A3B",
+                                                              "revision": "c93e"}}
+
+
+def test_a_retired_market_orders_address_stays_routed_and_unlisted_for_its_leases(tmp_path):
+    from reliquary.validator.rl_supervisor import RETIRED_ROUTE_S
+
+    rig = Rig(tmp_path, base_market_of=_q4)
+    rig.add("q4-a")
+    rig.add("q4-b")
+    rig.sup.tick()
+    rig.add("q4-a", status="retired")
+    rig.final.add("q4-a")
+    rig.sup.tick()
+    assert set(rig.map()["tasks"]) == {"q4-b"}, "no longer listed"
+    assert rig.map()["retired"] == {"q4-a": {"port": 9100}}, "its miners' leases are the market's: still routed"
+    del rig.entries["q4-a"]                                      # gone from the registry: the same
+    rig.now += RETIRED_ROUTE_S - 1
+    rig.sup.tick()
+    assert rig.map()["retired"] == {"q4-a": {"port": 9100}}
+    rig.now += 2
+    rig.sup.tick()
+    assert rig.map()["retired"] == {}
+
+
+def test_a_retired_address_ends_with_its_base_market(tmp_path):
+    rig = Rig(tmp_path, base_market_of=_q4)
+    rig.add("q4-a")
+    rig.sup.tick()
+    rig.add("q4-a", status="retired")
+    rig.final.add("q4-a")
+    rig.sup.tick()
+    assert rig.procs["base:Q4@r"].signals == ["term"] and rig.map()["retired"] == {}

@@ -454,6 +454,11 @@ class VLLMRolloutGenerator:
             # Raw logprobs: the model's own, before the forced draw's processor rewrites the row.
             self._settings.update(enable_lora=True, max_loras=int(max_loras), max_lora_rank=int(max_lora_rank),
                                   logprobs_mode="raw_logprobs")
+        from reliquary.shared.modeling import remote_code_compat_dir
+
+        if remote_code_compat_dir(model_path) is not None:
+            # Its own tokenizer and processor are remote code: token ids in and out, no multimodal input.
+            self._settings.update(skip_tokenizer_init=True, limit_mm_per_prompt={"image": 0, "video": 0})
         self.routing = bool(routing)
         if self.routing:
             # A replay base: each sequence's routed experts come back with it; the prefix cache must not drop rows.
@@ -489,6 +494,16 @@ class VLLMRolloutGenerator:
             f"@{revision}" if revision else "", self.dtype,
         )
         return engine
+
+    def free_tokens(self) -> int | None:
+        """The engine's free KV space in tokens (its usage metric x its block count), or None when it does not tell:
+        a per-base market then leases by today's rule."""
+        try:
+            usage = next(m.value for m in self._llm.get_metrics() if m.name == "vllm:kv_cache_usage_perc")
+            cache = self._llm.llm_engine.vllm_config.cache_config
+            return int((1.0 - float(usage)) * int(cache.num_gpu_blocks) * int(cache.block_size))
+        except Exception:  # noqa: BLE001 - an engine without the metric or the config
+            return None
 
     def reload(self, model_path: str, revision: str | None = None) -> None:
         """Point the generator at new weights, in the dtype it was built in.

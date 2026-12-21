@@ -77,3 +77,11 @@ def test_publisher_appends_only_new_steps(tmp_path):
     # a fresh publisher (restart) reads what is already published
     assert asyncio.run(MetricsPublisher("order-t1", put, get, lambda: 1.0).publish(log, ["e1"])) == 0
     assert asyncio.run(publisher.publish(tmp_path / "missing.jsonl", ["e1"])) == 0
+
+
+def test_a_row_logged_as_step_maps_like_progress_batch():
+    # tinker-cookbook 0.8 logs ``step``; older versions ``progress/batch``.
+    from reliquary.lora_rl.metrics import map_row, row_step
+
+    assert map_row({"step": 4, "env/all/reward/total": 0.3}, ["t"])[0] == 4
+    assert row_step({"progress/batch": 2}) == 2 and row_step({"env/all/reward/total": 1}) is None

@@ -34,7 +34,10 @@ NATIVE = ("native", "1")
 FUNCTIONS_TOOLS = ("functions",)
 NATIVE_FORMATS = frozenset({"openenv"})
 """Formats a model with a native family plays under ``native@1``, offered the env's own functions. Harbor and
-verifiers tasks keep bash and edit under the compatibility harness."""
+verifiers tasks keep bash and edit under the compatibility harness, except on a native-only family."""
+NATIVE_ONLY_FORMATS = frozenset(TOOLS)
+"""Formats a native-only family (``native_only``: one the harness renders with its own module, e.g. qwen4) plays
+under ``native@1``: every one, since no compatibility harness renders its turns."""
 IMAGE_SAMPLE = 8
 """The first tasks whose prompts tell an image env (a screenshot in a prompt), as the env hub reads them."""
 NATIVE_SWITCH = "RELIQUARY_NATIVE_HARNESS"
@@ -49,14 +52,39 @@ def native_enabled(env: Mapping[str, str] | None = None) -> bool:
     return (os.environ if env is None else env).get(NATIVE_SWITCH, "").strip() == "1"
 
 
-def native_family(fmt: str, model: str | None):
-    """The model's native family when a ``fmt`` version plays under ``native@1``, else None (``model``: the order's
-    base model, never a fine-tuned checkpoint's repo; always None with ``NATIVE_SWITCH`` off)."""
-    if fmt not in NATIVE_FORMATS or not model or not native_enabled():
+def _harness_family(model: str | None):
+    if not model:
         return None
     from reliquary_harness.families import family_for_model
 
     return family_for_model(model)
+
+
+def native_only(family) -> bool:
+    """Whether a harness family is rendered by the harness's own module, not a ``renderers`` template: no
+    compatibility harness renders its turns."""
+    return family is not None and not family.renderer.startswith("renderers:")
+
+
+def native_family(fmt: str, model: str | None):
+    """The model's native family when a ``fmt`` version plays under ``native@1``, else None (``model``: the order's
+    base model, never a fine-tuned checkpoint's repo; always None with ``NATIVE_SWITCH`` off)."""
+    if fmt not in NATIVE_FORMATS | NATIVE_ONLY_FORMATS or not native_enabled():
+        return None
+    family = _harness_family(model)
+    if fmt in NATIVE_FORMATS or native_only(family):
+        return family
+    return None
+
+
+def legacy_refusal(model: str | None) -> str | None:
+    """Why ``model`` cannot play a version under a compatibility harness (bash, step), or None: a native-only
+    family plays native@1 or nothing, never another family's template."""
+    family = _harness_family(model)
+    if native_only(family):
+        return (f"model_plays_native_only: {model} plays agentic episodes under native@1 only "
+                f"({'its tasks must each build an env spec' if native_enabled() else 'the native switch is off'})")
+    return None
 
 
 def native_unbuildable(source) -> str | None:
@@ -281,7 +309,9 @@ def tasks_body_and_sha(env_id: str, read) -> tuple[bytes, str]:
     return body, hashlib.sha256(body).hexdigest()
 
 
-__all__ = ["EPISODE_PROMPTS_PATH", "EVAL_CONTROL_URL_ENV", "EVAL_TASKS_PATH", "HARNESS", "RL_TASKS_PATH", "TASKS_HEADER", "TOOLS",
+__all__ = ["EPISODE_PROMPTS_PATH", "EVAL_CONTROL_URL_ENV", "EVAL_TASKS_PATH", "HARNESS", "NATIVE_FORMATS",
+           "NATIVE_ONLY_FORMATS", "RL_TASKS_PATH", "TASKS_HEADER", "TOOLS", "legacy_refusal", "native_family",
+           "native_only",
            "FrozenTaskSource", "FrozenTasksUnavailable", "customer_manifest_sha256", "job_prompts_reader",
            "job_tasks_reader", "read_tasks",
            "tasks_body_and_sha", "tasks_from_controller"]

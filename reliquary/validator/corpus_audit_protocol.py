@@ -29,8 +29,13 @@ AUDIT_PROTOCOL_V3 = "reliquary.corpus-audit/v3"
 AUDIT_PROTOCOL_V4 = "reliquary.corpus-audit/v4"
 PROTOCOLS = (AUDIT_PROTOCOL, AUDIT_PROTOCOL_V2, AUDIT_PROTOCOL_V3, AUDIT_PROTOCOL_V4)
 DRAW_PROTOCOLS = (AUDIT_PROTOCOL_V3, AUDIT_PROTOCOL_V4)
+# Not a lease protocol: a claim's tag that the executor scores items with span draws (an episode's turns). An
+# executor without it is never leased one.
+AUDIT_SPAN_DRAWS = "reliquary.corpus-audit/span-draws"
 ProtocolName = Literal["reliquary.corpus-audit/v1", "reliquary.corpus-audit/v2", "reliquary.corpus-audit/v3",
                        "reliquary.corpus-audit/v4"]
+ClaimTag = Literal["reliquary.corpus-audit/v1", "reliquary.corpus-audit/v2", "reliquary.corpus-audit/v3",
+                   "reliquary.corpus-audit/v4", "reliquary.corpus-audit/span-draws"]
 # An agentic item's assistant spans, one per turn: as many as the longest trajectory admission takes (a signed
 # episode, ``protocol.submission.MAX_SIGNED_EPISODE_TURNS``; a test pins the bound to every turn cap). Below it, an
 # admitted trajectory fits no lease: every executor refuses it, loses the lease and is quarantined.
@@ -65,8 +70,8 @@ class ClaimRequest(_Strict):
     model_id: str = Field(min_length=1, max_length=256)
     model_revision: str = Field(min_length=1, max_length=256)
     # What the executor can score; an executor that predates v2 sends none.
-    protocols: list[ProtocolName] = Field(
-        default_factory=lambda: [AUDIT_PROTOCOL], min_length=1, max_length=4)
+    protocols: list[ClaimTag] = Field(
+        default_factory=lambda: [AUDIT_PROTOCOL], min_length=1, max_length=5)
     # The dtypes whose weights it holds now; absent (an older executor, or bfloat16 alone): bfloat16.
     dtypes: list[DtypeName] | None = Field(default=None, min_length=1, max_length=2)
 
@@ -87,6 +92,23 @@ class AuditItem(_Strict):
     spans: list[tuple[int, int]] | None = Field(default=None, max_length=MAX_ITEM_SPANS)
     # v3: the sample's public draw context (``corpus.draw_audit.DrawSpec`` wire); no proofs then.
     draw: dict | None = None
+    # A base market's items: the sequence's adapter ``{sha256, url}``, its revealed routing on a replay base
+    # (``moe.routing.encode_routing``), and ``load_test`` for an adapter to try (attach and one forward, unscored).
+    adapter: dict | None = None
+    routing: str | None = Field(default=None, max_length=1 << 26)
+    load_test: bool | None = None
+    # An episode's turns: one ``DrawSpec`` wire per span (each turn's own draw offset); ``draw`` is the first's.
+    span_draws: list[dict] | None = Field(default=None, max_length=MAX_ITEM_SPANS)
+
+    @field_validator("adapter")
+    @classmethod
+    def _adapter(cls, adapter):
+        if adapter is not None:
+            sha, url = adapter.get("sha256"), adapter.get("url")
+            if set(adapter) != {"sha256", "url"} or not isinstance(sha, str) or len(sha) != 64 \
+                    or not isinstance(url, str) or not url:
+                raise ValueError("an item's adapter is {sha256: 64 hex, url}")
+        return adapter
 
     @field_validator("draw")
     @classmethod
@@ -97,8 +119,21 @@ class AuditItem(_Strict):
             DrawSpec.from_wire(draw)
         return draw
 
+    @field_validator("span_draws")
+    @classmethod
+    def _span_draw_specs(cls, draws):
+        if draws is not None:
+            from reliquary.corpus.draw_audit import DrawSpec
+
+            for draw in draws:
+                DrawSpec.from_wire(draw)
+        return draws
+
     @model_validator(mode="after")
     def _spans_fit(self) -> "AuditItem":
+        if self.span_draws is not None and (self.draw is None or self.spans is None
+                                            or len(self.span_draws) != len(self.spans)):
+            raise ValueError("span draws need a drawn item with as many spans")
         if self.draw is not None and self.proofs:
             raise ValueError("a drawn item carries no proofs: the draw is its check")
         if self.draw is None and len(self.tokens) > MAX_SEQUENCE_TOKENS:
@@ -146,6 +181,12 @@ def draw_protocol(draw: dict) -> str:
     return AUDIT_PROTOCOL_V4 if warp.get("top_k") == 1 else AUDIT_PROTOCOL_V3
 
 
+class RoutingStats(_Strict):
+    """A replayed sequence's router statistic: cells over the inversion bound, of all its cells."""
+    cells_over: int = Field(ge=0)
+    cells: int = Field(ge=0)
+
+
 class ItemScore(_Strict):
     status: Literal["ok", "proof_undecodable", "bad_proof_shape", "error"]
     # Per chunk: exp_mismatches, mant_err_mean, mant_err_median.
@@ -154,6 +195,11 @@ class ItemScore(_Strict):
     detail: str | None = Field(default=None, max_length=512)
     # v3: the item's draw diagnostics (``corpus.draw_audit.diagnostics_to_wire``).
     draw: dict | None = None
+    # A replay base's item: the router statistic of its replayed forward.
+    routing: RoutingStats | None = None
+    # An item with span draws: each span's diagnostics and, on a replay base, its router statistic, in span order.
+    span_draws: list[dict] | None = Field(default=None, max_length=MAX_ITEM_SPANS)
+    span_routing: list[RoutingStats] | None = Field(default=None, max_length=MAX_ITEM_SPANS)
 
     @field_validator("draw")
     @classmethod
@@ -163,6 +209,16 @@ class ItemScore(_Strict):
 
             diagnostics_from_wire(draw)
         return draw
+
+    @field_validator("span_draws")
+    @classmethod
+    def _span_diagnostics(cls, draws):
+        if draws is not None:
+            from reliquary.corpus.draw_audit import diagnostics_from_wire
+
+            for draw in draws:
+                diagnostics_from_wire(draw)
+        return draws
 
     @field_validator("chunks")
     @classmethod
@@ -178,6 +234,7 @@ class AuditResult(_Strict):
 
 
 __all__ = [
+    "AUDIT_SPAN_DRAWS",
     "AUDIT_PROTOCOL",
     "AUDIT_PROTOCOL_V2",
     "AUDIT_PROTOCOL_V3",

@@ -38,6 +38,13 @@ def test_stats_hold_only_unsettled_verdicts():
     assert stats.unsettled() == (1, 1, 5)
 
 
+def test_a_market_turns_pay_document_is_not_the_jobs_work():
+    stats = JobStats()
+    stats.observe("e", _verdict(tokens=0))
+    stats.observe("t", {**_verdict(tokens=4), "episode": "e"})
+    assert stats.unsettled() == (1, 1, 0)
+
+
 def test_accepted_last_hour_forgets_older_acceptances():
     now = [1000.0]
     stats = JobStats(clock=lambda: now[0])

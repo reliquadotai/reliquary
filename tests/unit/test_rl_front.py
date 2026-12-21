@@ -261,3 +261,142 @@ async def test_tasks_name_each_tasks_model_from_the_map(tmp_path):
     async with s.client() as c:
         listed = {t["task_id"]: t for t in (await c.get("/rl/tasks")).json()}
     assert listed["a"]["model"] == {"id": "Qwen/Qwen3.5-4B", "revision": "r1"} and listed["b"]["model"] is None
+
+
+def _with_bases(s, bases):
+    spec = json.loads(s.map.read_text())
+    spec["bases"] = bases
+    s.map.write_text(json.dumps(spec))
+
+
+async def test_audit_paths_go_to_the_base_named_by_the_header(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    _with_bases(s, {"M1": {"port": 8002, "revision": "r"}, "M2": {"port": 8001, "revision": "r"}})
+    async with s.client() as c:
+        r = await c.post("/rl/internal/audit/claim", json={}, headers={"X-Reliquary-Base": "M1"})
+        assert r.json()["task"] == "b" and r.json()["path"] == "/rl/internal/audit/claim"
+        assert (await c.post("/rl/internal/audit/claim", json={}, headers={"X-Reliquary-Base": "M2"})).json()["task"] == "a"
+        assert (await c.post("/rl/internal/audit/claim", json={}, headers={"X-Reliquary-Base": "nope"})).status_code == 409
+
+
+async def test_a_single_base_needs_no_header_and_market_path_is_rewritten(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    _with_bases(s, {"M1": {"port": 8002, "revision": "r"}})
+    async with s.client() as c:
+        assert (await c.post("/rl/internal/audit/x/result", json={})).json()["task"] == "b"
+        r = await c.get("/rl/internal/market")
+        assert r.json()["task"] == "b" and r.json()["path"] == "/rl/market"
+
+
+async def test_two_bases_without_header_answer_409_and_none_answers_404(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    async with s.client() as c:
+        r = await c.post("/rl/internal/audit/claim", json={})
+        assert r.status_code == 404 and r.json() == {"error": "base_unknown"}
+        _with_bases(s, {"M1": {"port": 8002, "revision": "r"}, "M2": {"port": 8001, "revision": "r"}})
+        r = await c.post("/rl/internal/audit/claim", json={})
+        assert r.status_code == 409 and r.json() == {"error": "base_unknown"}
+
+
+async def test_base_markets_are_keyed_by_model_at_revision(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    _with_bases(s, {"Q4@r1": {"port": 8001, "model": "Q4", "revision": "r1"},
+                    "Q4@r2": {"port": 8002, "model": "Q4", "revision": "r2"},
+                    "Q9@r1": {"port": 8002, "model": "Q9", "revision": "r1"}})
+    async with s.client() as c:
+        async def task(base):
+            return await c.post("/rl/internal/audit/claim", json={}, headers={"X-Reliquary-Base": base})
+
+        assert (await task("Q4@r1")).json()["task"] == "a" and (await task("Q4@r2")).json()["task"] == "b"
+        assert (await task("Q9")).json()["task"] == "b", "a model alone picks its single live revision"
+        both = await task("Q4")
+        assert both.status_code == 409 and both.json() == {"error": "base_ambiguous"}
+        assert (await task("Q4@r3")).status_code == 409
+
+
+async def test_the_audit_relay_refuses_traversal_segments(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    _with_bases(s, {"M1@r": {"port": 8002, "model": "M1", "revision": "r"}})
+    async with s.client() as c:
+        for path in ("/rl/internal/audit/%2e%2e/%2e%2e/rl/x", "/rl/internal/audit/%2E%2e/claim",
+                     "/rl/internal/audit/a%2f..%2fb", "/rl/internal/audit//claim"):
+            r = await c.post(path, json={})
+            assert r.status_code == 404 and r.json() == {"error": "not_found"}, path
+        assert (await c.post("/rl/internal/audit/claim", json={})).json()["task"] == "b"
+    from reliquary.validator.rl_front import _traversal
+
+    for path in ("/rl/internal/audit/../../rl/x", "/rl/internal/audit/./claim", "/rl/internal/market/.."):
+        assert _traversal(Request({"type": "http", "path": path, "raw_path": path.encode(), "headers": []}), path)
+    assert not _traversal(Request({"type": "http", "path": "/rl/internal/audit/claim", "headers": []}),
+                          "/rl/internal/audit/claim")
+
+
+async def test_a_card_started_before_its_market_waits_through_the_fronts_answers(tmp_path, monkeypatch):
+    """No base mapped yet (404), the market down behind the front (503): the first heartbeat retries."""
+    from reliquary.validator import corpus_audit_executor as mod
+
+    waits = []
+
+    async def fake_sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:                                # the market comes up behind the front
+            _with_bases(s, {"M1@r": {"port": 8002, "model": "M1", "revision": "r"}})
+            s.down.add(8002)
+        if len(waits) == 3:
+            s.down.discard(8002)
+            s.apps[8002] = beat
+
+    async def heartbeat(request):
+        return JSONResponse({"executor_id": "e", "model_id": "M1", "model_revision": "r"})
+
+    beat = Starlette(routes=[Route("/rl/internal/audit/heartbeat", heartbeat, methods=["POST"])])
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+    monkeypatch.setattr(mod.asyncio, "sleep", fake_sleep)
+    async with s.client() as c:
+        ex = mod.AuditExecutor(http=c, executor_id="e", token="t", model_id="M1", model_revision="r",
+                               prefix="/rl/internal/audit", base_market=True, load_model=lambda m, r: None)
+        answer = await ex._first_heartbeat()
+    assert answer["model_id"] == "M1" and len(waits) == 3 and waits == sorted(waits)
+    assert max(waits) <= mod.START_RETRY_MAX_SECONDS
+
+
+async def test_a_job_status_comes_from_the_base_market_that_serves_it(tmp_path):
+    s = Stack(tmp_path, {"a": 8001}, default="a")
+
+    async def serves(request: Request) -> JSONResponse:
+        job = request.path_params["job"]
+        if job != "order-gen-x":
+            return JSONResponse({"detail": "corpus_job_not_served"}, status_code=404)
+        return JSONResponse({"job_id": job, "state": "open"})
+
+    s.apps[8003] = Starlette(routes=[Route("/corpus/jobs/{job}/status", serves)])
+    _with_bases(s, {"M1@r": {"port": 8002, "model": "M1", "revision": "r"},
+                    "M2@r": {"port": 8003, "model": "M2", "revision": "r"}})
+    s.apps[8002] = Starlette(routes=[Route("/corpus/jobs/{job}/status", lambda r: JSONResponse({}, status_code=404))])
+    async with s.client() as c:
+        r = await c.get("/corpus/jobs/order-gen-x/status")
+        assert r.status_code == 200 and r.json() == {"job_id": "order-gen-x", "state": "open"}
+        r = await c.get("/corpus/jobs/order-gen-y/status")
+        assert r.status_code == 404 and r.json() == {"detail": "corpus_job_not_served"}
+        s.down.add(8003)
+        assert (await c.get("/corpus/jobs/order-gen-x/status")).status_code == 404
+
+
+def _with_retired(s, retired):
+    spec = json.loads(s.map.read_text())
+    spec["retired"] = retired
+    s.map.write_text(json.dumps(spec))
+
+
+async def test_a_retired_orders_address_still_reaches_its_market_and_is_not_listed(tmp_path):
+    s = Stack(tmp_path, {"a": 8001})
+    _with_retired(s, {"old": {"port": 8002}})
+    async with s.client() as c:
+        sent = await c.post("/rl/old/tinker/submit", content=b"{}")
+        listed = (await c.get("/rl/tasks")).json()
+        trainer = await c.get("/rl/old/trainer/tinker/config")
+    assert sent.status_code == 200
+    assert sent.json()["task"] == "b" and sent.json()["path"] == "/rl/tinker/submit"
+    assert sent.json()["prefix"] == "/rl/old"
+    assert [t["task_id"] for t in listed] == ["a"]
+    assert trainer.status_code == 404, "a retired order's trainer has nothing left to read"

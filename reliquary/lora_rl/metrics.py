@@ -31,6 +31,22 @@ def metric_env(name: str) -> str:
     return _UNSAFE.sub("_", name)[:MAX_TAG] or "_"
 
 
+STEP_KEYS = ("progress/batch", "step")      # cookbook 0.8 logs ``step``; older versions ``progress/batch``
+
+
+def row_step(row) -> int | None:
+    """A cookbook metrics row's step, None for a row without one."""
+    if not isinstance(row, Mapping):
+        return None
+    for key in STEP_KEYS:
+        if key in row and not isinstance(row[key], bool):
+            try:
+                return int(row[key])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
 def map_row(row: Mapping[str, float], env_tags: Sequence[str]) -> tuple[int, dict[str, float]]:
     """``(step, values)`` for one cookbook row. A single-env mix only logs ``env/all/*``: it is that env's."""
     values: dict[str, float] = {}
@@ -42,7 +58,10 @@ def map_row(row: Mapping[str, float], env_tags: Sequence[str]) -> tuple[int, dic
     for key, out in _GLOBAL_KEYS.items():
         if key in row:
             values[out] = row[key]
-    return int(row["progress/batch"]), values
+    step = row_step(row)
+    if step is None:
+        raise KeyError("step")
+    return step, values
 
 
 class MetricsPublisher:

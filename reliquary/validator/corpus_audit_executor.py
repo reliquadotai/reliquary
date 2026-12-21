@@ -9,10 +9,16 @@ a verdict, and needs no inbound port.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import logging
 import os
+import shutil
+import tarfile
 import time
+from collections import OrderedDict
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from reliquary.validator.corpus_audit_protocol import (
@@ -20,20 +26,76 @@ from reliquary.validator.corpus_audit_protocol import (
     AUDIT_PROTOCOL_V2,
     AUDIT_PROTOCOL_V3,
     AUDIT_PROTOCOL_V4,
+    AUDIT_SPAN_DRAWS,
     ITEM_ERROR,
     AuditLease,
 )
 from reliquary.corpus.job import DEFAULT_DTYPE, DTYPES
-from reliquary.validator.lease_executor import TOKEN_ENV, LeaseExecutor, serve_executor
+from reliquary.validator.lease_executor import (
+    REQUEST_TIMEOUT_SECONDS, TOKEN_ENV, LeaseExecutor, serve_executor,
+)
 
 logger = logging.getLogger(__name__)
 
 HEARTBEAT_SECONDS = 20.0
+START_RETRY_FIRST_SECONDS = 2.0     # first wait when the market is not up yet
+START_RETRY_MAX_SECONDS = 60.0
+START_RETRY_STATUSES = frozenset({404, 409, 502, 503, 504})   # the front: no market mapped yet, or it is down
 IDLE_SECONDS = 2.0
 # After a control refused v3, how long before the executor offers it again.
 V3_RETRY_SECONDS = 600.0
 AUDIT_PREFIX = "/corpus/internal/audit"
 EVAL_AUDIT_PREFIX = "/corpus/internal/eval-audit"
+BASE_MARKET_AUDIT_PREFIX = "/rl/internal/audit"
+ADAPTER_FILES = frozenset({"adapter_config.json", "adapter_model.safetensors"})
+MAX_ADAPTER_BYTES = 1 << 30
+LOAD_TEST_TOKENS = 16
+
+
+class AdapterCache:
+    """Adapter tarballs by sha256, extracted under ``root``, the least recently used dropped past ``max_items``.
+    ``fetch(url) -> bytes``; the bytes are checked against the sha before anything is extracted."""
+
+    def __init__(self, root, fetch: Callable[[str], bytes], max_items: int = 16) -> None:
+        self.root, self._fetch, self.max_items = Path(root), fetch, max_items
+        self._lru: OrderedDict[str, Path] = OrderedDict()
+
+    def path(self, sha: str, url: str) -> Path:
+        if sha in self._lru and self._lru[sha].is_dir():
+            self._lru.move_to_end(sha)
+            return self._lru[sha]
+        data = self._fetch(url)
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise ValueError(f"adapter {sha[:12]} does not match its sha256")
+        target = self.root / sha
+        staging = self.root / f".{sha}.tmp"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+                names = {m.name for m in tar.getmembers()}
+                if names != ADAPTER_FILES:
+                    raise ValueError(f"adapter {sha[:12]} holds {sorted(names)}")
+                tar.extractall(staging, filter="data")
+            shutil.rmtree(target, ignore_errors=True)
+            staging.rename(target)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        self._lru[sha] = target
+        while len(self._lru) > self.max_items:
+            _, old = self._lru.popitem(last=False)
+            shutil.rmtree(old, ignore_errors=True)
+        return target
+
+
+def fetch_adapter(url: str) -> bytes:
+    import httpx
+
+    response = httpx.get(url, timeout=120.0, follow_redirects=True)
+    response.raise_for_status()
+    if len(response.content) > MAX_ADAPTER_BYTES:
+        raise ValueError("adapter tarball too large")
+    return response.content
 
 
 # A rented pod's root disk can be a few dozen GB while its volume holds a terabyte.
@@ -261,6 +323,10 @@ def _release_cuda() -> None:
 SWAP_MIN_SECONDS = 600.0
 
 
+def _item_error(exc: Exception) -> dict:
+    return {"status": ITEM_ERROR, "chunks": [], "detail": str(exc)[:500]}
+
+
 class AuditExecutor(LeaseExecutor):
     kind = "audit executor"
 
@@ -274,13 +340,22 @@ class AuditExecutor(LeaseExecutor):
                  heartbeat_seconds: float = HEARTBEAT_SECONDS,
                  idle_seconds: float = IDLE_SECONDS,
                  clock: Callable[[], float] = time.monotonic,
-                 prefix: str = AUDIT_PREFIX) -> None:
+                 prefix: str = AUDIT_PREFIX,
+                 base_market: bool = False, admin_url: str | None = None,
+                 adapters: AdapterCache | None = None, attach: Callable[..., Callable[[], None]] | None = None,
+                 replay_for: Callable[[Any], Any] | None = None, routing_shape=None) -> None:
         # The eval control serves the same protocol under its own prefix.
         super().__init__(http=http, executor_id=executor_id, token=token, prefix=prefix,
                          heartbeat_seconds=heartbeat_seconds, idle_seconds=idle_seconds,
                          clock=clock)
         self.model_id, self.model_revision = model_id, model_revision
         self._load_model = load_model
+        # A base market's executor: items may carry an adapter and, on a replay base, the miner's routing;
+        # ``admin_url`` takes the adapters' load-test verdicts.
+        self._base_market, self._admin_url = base_market, admin_url
+        self._name_base()
+        self._adapters, self._attach, self._replay_for = adapters, attach, replay_for
+        self._routing_shape = routing_shape
         self._progress = progress
         self._model_bytes = model_bytes
         # dtype -> its loaded weights (``SWAP_MIN_SECONDS``); when the last load happened.
@@ -299,6 +374,7 @@ class AuditExecutor(LeaseExecutor):
         # What it offers beyond v1 (and the corpus control's v2): 2 the draws v3 and v4, 1 v3 only, 0 neither.
         # An older control refuses a protocol it does not know: the executor steps down, and offers all again later.
         self._draws = 2
+        self._spans = True                      # a base market's executor tags its claims: it scores span draws
         self._draws_retry_at = 0.0
         # Completion tokens per second at full load (``calibrate_capacity``), per dtype measured.
         self._capacities: dict[str, float] = {}
@@ -415,11 +491,36 @@ class AuditExecutor(LeaseExecutor):
             # The control falls back to what it measures: never a reason not to serve.
             logger.exception("audit executor %s: capacity not measured in %s", self._executor_id, dtype)
 
+    def _name_base(self) -> None:
+        # The front relays the base market's routes by this header: model@revision when known.
+        if self._base_market and self.model_id:
+            self._headers["X-Reliquary-Base"] = (f"{self.model_id}@{self.model_revision}" if self.model_revision
+                                                 else self.model_id)
+
+    async def _first_heartbeat(self) -> dict:
+        """The first heartbeat, retried with capped exponential backoff while the market is not up: unreachable, or
+        not up behind the front (404/409 no base mapped yet, 502/503/504 the market down or starting)."""
+        import httpx
+
+        wait = START_RETRY_FIRST_SECONDS
+        while True:
+            try:
+                return await self.heartbeat()
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                if (isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code not in START_RETRY_STATUSES):
+                    raise
+                logger.warning("audit executor %s: market not reachable (%r); retrying in %.0f s",
+                               self._executor_id, exc, wait)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, START_RETRY_MAX_SECONDS)
+
     async def start(self) -> None:
         """Learn the registered model from the control when not given, then load it."""
-        answer = await self.heartbeat()
+        answer = await self._first_heartbeat()
         if self.model_id is None or self.model_revision is None:
             self.model_id, self.model_revision = answer["model_id"], answer["model_revision"]
+            self._name_base()
         elif (self.model_id, self.model_revision) != (answer["model_id"], answer["model_revision"]):
             raise RuntimeError(
                 f"this executor is registered for {answer['model_id']}@{answer['model_revision']}, "
@@ -483,9 +584,105 @@ class AuditExecutor(LeaseExecutor):
             logger.warning("audit executor cannot measure its download: %r", exc)
             return None
 
+    def _replay(self, model):
+        """The router replay of a replay base (a base market's executor only), else None."""
+        if not self._base_market:
+            return None
+        if self._routing_shape is None:
+            from reliquary.models.registry import family_for_repo
+            from reliquary.moe.routing import routing_shape
+
+            family = family_for_repo(self.model_id)
+            shape = None if family is None else routing_shape(family)
+            if shape is None:
+                self._routing_shape = False
+                return None
+            self._routing_shape, self._inv_epsilon = shape, family.moe_audit.inv_epsilon
+        if self._routing_shape is False:
+            return None
+        if self._replay_for is not None:
+            return self._replay_for(model)
+        from reliquary.moe.replay import RouterReplay
+
+        return RouterReplay(model, inv_epsilon=self._inv_epsilon)
+
+    def _adapter_dir(self, adapter: dict) -> Path:
+        if self._adapters is None:
+            raise ValueError("this executor takes no adapters")
+        return self._adapters.path(adapter["sha256"], adapter["url"])
+
+    def _attach_lora(self, model, adapter: dict | None) -> Callable[[], None]:
+        if adapter is None:
+            return lambda: None
+        attach = self._attach
+        if attach is None:
+            from reliquary.lora.apply import attach_lora as attach
+        return attach(model, self._adapter_dir(adapter))
+
+    @staticmethod
+    def _row(i) -> tuple:
+        if i.span_draws is not None:            # an episode: each span under its own draw
+            return (i.tokens, i.prompt_len, None, [tuple(s) for s in i.spans], list(i.span_draws))
+        return ((i.tokens, i.prompt_len, None, None if i.spans is None else [tuple(s) for s in i.spans], i.draw)
+                if i.draw is not None
+                else (i.tokens, i.prompt_len, i.proofs) if i.spans is None
+                else (i.tokens, i.prompt_len, i.proofs, [tuple(s) for s in i.spans]))
+
+    def _score_group(self, model, lease: AuditLease, items: list) -> list[dict]:
+        """One adapter's items, scored with it attached (and each item under its own routing on a replay base). An
+        episode's item (span draws) scores each span under its draw: ``span_draws`` (and ``span_routing``) in span
+        order."""
+        from reliquary.validator.corpus_audit import score_sequences
+        from reliquary.validator.corpus_gpu import scores_to_wire
+
+        def wire(scores) -> list[dict]:
+            return [{"status": status, "chunks": chunks,
+                     **({"span_draws" if isinstance(extra[0], list) else "draw": extra[0]} if extra else {})}
+                    for status, chunks, *extra in scores_to_wire(scores)]
+
+        def score(rows):
+            scores, _, _ = score_sequences(model, rows, chunk_tokens=lease.chunk_tokens, topk=lease.topk,
+                                           batch_tokens=self._batch_tokens)
+            return scores
+
+        detach = self._attach_lora(model, items[0].adapter)
+        try:
+            replay = self._replay(model)
+            if replay is None:
+                return wire(score([self._row(i) for i in items]))
+            # One sequence per forward, under its own routing.
+            from reliquary.moe.routing import decode_routing
+
+            shape, out = self._routing_shape, []
+            with replay:
+                for i in items:
+                    try:
+                        if i.routing is None:
+                            raise ValueError("a replay base's item without routing")
+                        rows = len(i.tokens) - 1
+                        canonical = decode_routing(i.routing, shape, rows,
+                                                   max_bytes=rows * shape.layers * shape.top_k)
+                        replay.set(canonical, rows, i.prompt_len)
+                        [scored] = wire(score([self._row(i)]))
+                        if scored["status"] == "ok":
+                            over, cells = replay.stats()
+                            scored["routing"] = {"cells_over": over, "cells": cells}
+                            if i.span_draws is not None:        # each turn's rows: its own miner's statistic
+                                scored["span_routing"] = [
+                                    dict(zip(("cells_over", "cells"), replay.stats_between(a - 1, b - 1)))
+                                    for a, b in i.spans]
+                        out.append(scored)
+                    except Exception as exc:  # noqa: BLE001 - this item only
+                        logger.warning("audit executor: item not replayed: %r", exc)
+                        out.append(_item_error(exc))
+                    finally:
+                        replay.clear()
+            return out
+        finally:
+            detach()
+
     def _score(self, lease: AuditLease) -> list[dict]:
         from reliquary.protocol.toploc import MIN_CHUNK_TOKENS
-        from reliquary.validator.corpus_audit import score_sequences
 
         try:
             if lease.min_chunk_tokens not in (None, MIN_CHUNK_TOKENS):
@@ -496,24 +693,60 @@ class AuditExecutor(LeaseExecutor):
             if model is None:
                 # Never scored in another dtype: the batch goes back to the control.
                 raise ValueError(f"lease is in {dtype}, this executor holds {sorted(self._models) or 'nothing'}")
-            scores, _, _ = score_sequences(
-                model,
-                [(i.tokens, i.prompt_len, None, None if i.spans is None else [tuple(s) for s in i.spans], i.draw)
-                 if i.draw is not None
-                 else (i.tokens, i.prompt_len, i.proofs) if i.spans is None
-                 else (i.tokens, i.prompt_len, i.proofs, [tuple(s) for s in i.spans])
-                 for i in lease.items],
-                chunk_tokens=lease.chunk_tokens, topk=lease.topk,
-                batch_tokens=self._batch_tokens)
+            groups: dict[str | None, list[int]] = {}
+            for n, item in enumerate(lease.items):
+                groups.setdefault(item.adapter["sha256"] if item.adapter else None, []).append(n)
+            out: list[dict | None] = [None] * len(lease.items)
+            for indexes in groups.values():
+                items = [lease.items[n] for n in indexes]
+                try:
+                    wire = self._score_group(model, lease, items)
+                except Exception as exc:
+                    logger.exception("audit executor could not score a group of lease %s", lease.lease_id[:8])
+                    wire = [_item_error(exc) for _ in items]
+                for n, w in zip(indexes, wire):
+                    out[n] = w
+            return out
         except Exception as exc:
             # Ours: the batch goes back to the control, nobody is judged on it.
             logger.exception("audit executor could not score lease %s", lease.lease_id[:8])
-            return [{"status": ITEM_ERROR, "chunks": [], "detail": str(exc)[:500]}
-                    for _ in lease.items]
-        from reliquary.validator.corpus_gpu import scores_to_wire
+            return [_item_error(exc) for _ in lease.items]
 
-        return [{"status": status, "chunks": chunks, **({"draw": extra[0]} if extra else {})}
-                for status, chunks, *extra in scores_to_wire(scores)]
+    def _load_test(self, lease: AuditLease) -> tuple[str, bool, str | None]:
+        """Attach the lease's adapter and run one forward on a short prompt: (sha, ok, detail)."""
+        item = lease.items[0]
+        sha = (item.adapter or {}).get("sha256", "")
+        try:
+            import torch
+
+            if not self._base_market or item.adapter is None:
+                raise ValueError("a load test needs a base market and an adapter")
+            model = self._models.get(lease.dtype or DEFAULT_DTYPE) or self._model
+            if model is None:
+                raise ValueError("no weights loaded")
+            detach = self._attach_lora(model, item.adapter)
+            try:
+                device = next(model.parameters()).device
+                ids = torch.tensor([item.tokens[:LOAD_TEST_TOKENS]], dtype=torch.long, device=device)
+                with torch.no_grad():
+                    model(input_ids=ids)
+            finally:
+                detach()
+            return sha, True, None
+        except Exception as exc:  # noqa: BLE001 - the adapter's fault or ours, said to the admin
+            logger.warning("load test of adapter %s failed: %r", sha[:12], exc)
+            return sha, False, f"{type(exc).__name__}: {exc}"[:500]
+
+    async def _report_load_test(self, sha: str, ok: bool, detail: str | None) -> None:
+        if not sha:
+            return
+        if not self._admin_url:
+            logger.warning("load test of adapter %s: no --admin-url, not reported", sha[:12])
+            return
+        body = {"ok": ok, **({"detail": detail} if detail else {})}
+        response = await self._http.post(f"{self._admin_url.rstrip('/')}/admin/v1/adapters/{sha}/load-test",
+                                         json=body, headers=self._headers, timeout=REQUEST_TIMEOUT_SECONDS)
+        response.raise_for_status()
 
     async def step(self) -> bool:
         """One claim; True when a lease was scored and posted."""
@@ -525,37 +758,54 @@ class AuditExecutor(LeaseExecutor):
         if self._models and set(self._models) != {DEFAULT_DTYPE}:
             # The dtypes it holds; left out when only bfloat16, so an older control takes the claim as before.
             body["dtypes"] = sorted(self._models)
-        if self._draws < 2 and self._clock() >= self._draws_retry_at:
-            self._draws = 2
+        if (self._draws < 2 or not self._spans) and self._clock() >= self._draws_retry_at:
+            self._draws, self._spans = 2, True
         base = [AUDIT_PROTOCOL, AUDIT_PROTOCOL_V2] if self._prefix == AUDIT_PREFIX else [AUDIT_PROTOCOL]
         draws = [AUDIT_PROTOCOL_V3, AUDIT_PROTOCOL_V4][:self._draws]
+        spans = [AUDIT_SPAN_DRAWS] if self._base_market and self._spans and draws else []
         if draws or self._prefix == AUDIT_PREFIX:
             # The eval control scores v1 (pairs), v3 (forced draws) and v4 (greedy forced draws).
-            body["protocols"] = base + draws
+            body["protocols"] = base + draws + spans
         response = await self._post(f"{self._prefix}/claim", body)
-        if response.status_code == 422 and self._draws:
-            # A control that predates v4 (or v3) refuses it: claim without it (at last as before v3: corpus v1+v2,
-            # eval no field), and offer it again later, so an upgraded control gets it without a restart.
-            logger.warning("audit control at %s does not take %s; claiming without it", self._prefix, draws[-1])
-            self._draws -= 1
+        if response.status_code == 422 and (spans or self._draws):
+            # A control that predates the span tag, v4 or v3 refuses it: claim without it, newest first (at last as
+            # before v3: corpus v1+v2, eval no field), and offer it again later, so an upgraded control gets it
+            # without a restart.
+            dropped = spans[0] if spans else draws[-1]
+            logger.warning("audit control at %s does not take %s; claiming without it", self._prefix, dropped)
+            if spans:
+                self._spans = False
+            else:
+                self._draws -= 1
             self._draws_retry_at = self._clock() + V3_RETRY_SECONDS
             return await self.step()
         if response.status_code == 204:
             return False
         response.raise_for_status()
         lease = AuditLease.model_validate(response.json())
-        scores = await asyncio.to_thread(self._score, lease)
+        if lease.items and lease.items[0].load_test:
+            sha, ok, detail = await asyncio.to_thread(self._load_test, lease)
+            await self._report_load_test(sha, ok, detail)
+            scores = [{"status": "ok" if ok else ITEM_ERROR, "chunks": []}]
+        else:
+            scores = await asyncio.to_thread(self._score, lease)
         await self.post_result(lease.lease_id, {"scores": scores})
         return True
 
 
 def run_audit_executor(*, control_url: str, executor_id: str, model_id: str | None = None,
-                       model_revision: str | None = None, prefix: str = AUDIT_PREFIX) -> None:
+                       model_revision: str | None = None, prefix: str = AUDIT_PREFIX,
+                       base_market: bool = False, admin_url: str | None = None,
+                       adapter_dir: str | None = None) -> None:
     # Before the first CUDA allocation, which fixes the allocator's settings.
     os.environ.setdefault(ALLOC_CONF_ENV, ALLOC_CONF)
+    market = {}
+    if base_market:
+        root = adapter_dir or os.path.join(VOLUME_DIR if os.path.isdir(VOLUME_DIR) else "/var/tmp", "adapters")
+        market = {"base_market": True, "admin_url": admin_url, "adapters": AdapterCache(root, fetch_adapter)}
     serve_executor(control_url, lambda **client: AuditExecutor(
         executor_id=executor_id, model_id=model_id, model_revision=model_revision,
-        progress=download_progress, prefix=prefix, **client))
+        progress=download_progress, prefix=prefix, **market, **client))
 
 
-__all__ = ["AuditExecutor", "DiskTooSmall", "batch_tokens_for", "SlowDownload", "TOKEN_ENV", "load_public_model", "run_audit_executor"]
+__all__ = ["AdapterCache", "AuditExecutor", "BASE_MARKET_AUDIT_PREFIX", "DiskTooSmall", "batch_tokens_for", "SlowDownload", "TOKEN_ENV", "load_public_model", "run_audit_executor"]

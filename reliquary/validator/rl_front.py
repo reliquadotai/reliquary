@@ -3,7 +3,12 @@ controller of each task, which listens on a local port (the supervisor's map fil
 
 * ``/rl/<task>/<rest>``  ->  ``http://127.0.0.1:<port>/rl/<rest>`` of that task's controller;
 * ``/rl/<rest>`` and every non-``/rl`` path  ->  the default task's controller (503 while it restarts);
-* ``GET /rl/tasks``  ->  the live tasks with their auction views and models (miners pick a task from it).
+* ``/rl/internal/audit/*`` and ``/rl/internal/market``  ->  the base market named by ``X-Reliquary-Base``:
+  ``model@revision``, or a model alone when one revision of it runs (409 ``base_ambiguous`` when several do); no
+  header: the only one when there is one. A dot, empty or encoded-slash segment there is refused;
+* ``GET /rl/tasks``  ->  the live tasks with their auction views and models (miners pick a task from it);
+* ``GET /corpus/jobs/<job>/status``  ->  the base market serving that client job (the first to answer 200), else
+  404 ``corpus_job_not_served`` (the host's proxy asks the order control first).
 
 Trainer paths (``/rl/<task>/trainer/*``) cross the front only over HTTPS (the request's scheme: the host's TLS
 terminator's ``X-Forwarded-Proto``, believed only from the addresses ``behind_terminator`` trusts) unless
@@ -15,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
@@ -30,6 +36,8 @@ logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 64 * 1024 * 1024
 AUCTION_TIMEOUT_S = 2.0
 DRAW_FLOOR = 0.9
+STATUS_TIMEOUT_S = 10.0
+_JOB_STATUS = re.compile(r"/corpus/jobs/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/status")
 # A Tinker market holds one long-poll per sample call: a customer's RL step is thousands at once.
 POOL_TIMEOUT_S = 30.0
 MAX_TASK_CONNECTIONS = 4096
@@ -39,6 +47,26 @@ _HOP_BY_HOP = {"x-forwarded-prefix", "connection", "keep-alive", "proxy-authenti
 
 class _BodyTooLarge(Exception):
     pass
+
+
+def _base_of(bases: dict, want: str) -> tuple[dict | None, str]:
+    """The relay's target among the supervisor's ``bases`` (keyed ``model@revision``) for the header ``want``."""
+    if not want:
+        return (next(iter(bases.values())), "") if len(bases) == 1 else (None, "base_unknown")
+    if want in bases:
+        return bases[want], ""
+    same = [v for k, v in bases.items() if (v.get("model") or k.rpartition("@")[0] or k) == want]
+    if len(same) == 1:
+        return same[0], ""
+    return None, "base_ambiguous" if same else "base_unknown"
+
+
+def _traversal(request: Request, path: str) -> bool:
+    """A dot or empty segment, or an encoded slash, dot or backslash, in a relayed path."""
+    raw = request.scope.get("raw_path", b"").decode("latin-1").lower()
+    segments = path.split("/")[1:]
+    return (any(s in ("", ".", "..") for s in segments) or "%2f" in raw or "%2e" in raw or "%5c" in raw
+            or "\\" in path)
 
 
 def _refuse(status: int, error: str) -> JSONResponse:
@@ -51,7 +79,7 @@ class _TaskMap:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._stamp: tuple[int, int] | None = None
-        self._value: dict[str, Any] = {"default": None, "tasks": {}}
+        self._value: dict[str, Any] = {"default": None, "tasks": {}, "bases": {}, "retired": {}}
 
     def get(self) -> dict[str, Any]:
         try:
@@ -61,7 +89,10 @@ class _TaskMap:
                 raw = json.loads(self.path.read_text())
                 tasks = {str(t): v for t, v in (raw.get("tasks") or {}).items() if int(v["port"]) > 0}
                 default = raw.get("default")
-                self._value = {"default": str(default) if default is not None else None, "tasks": tasks}
+                bases = {str(b): v for b, v in (raw.get("bases") or {}).items() if int(v["port"]) > 0}
+                retired = {str(t): v for t, v in (raw.get("retired") or {}).items() if int(v["port"]) > 0}
+                self._value = {"default": str(default) if default is not None else None, "tasks": tasks,
+                               "bases": bases, "retired": retired}
                 self._stamp = stamp
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             logger.warning("rl front: task map %s unreadable; keeping the last one", self.path)
@@ -161,9 +192,32 @@ def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.Asy
         views = await asyncio.gather(*(task_view(t, int(v["port"]), v.get("model")) for t, v in listed.items()))
         return JSONResponse([v for v in views if v is not None], headers={"Cache-Control": "no-store"})
 
+    async def job_status(path: str, bases: dict) -> Response:
+        """A client job's status from the base market that serves it."""
+        for base in bases.values():
+            port = int(base["port"])
+            try:
+                r = await client_for(port).get(upstream_url(port, path, ""), timeout=STATUS_TIMEOUT_S)
+            except httpx.HTTPError:
+                continue
+            if r.status_code == 200:
+                return Response(r.content, media_type="application/json", headers={"Cache-Control": "no-store"})
+        return JSONResponse({"detail": "corpus_job_not_served"}, status_code=404, headers={"Cache-Control": "no-store"})
+
     async def route(request: Request) -> Response:
         path = request.url.path
         current = tasks_map.get()
+        if request.method == "GET" and _JOB_STATUS.fullmatch(path):
+            return await job_status(path, current["bases"])
+        if path.startswith("/rl/internal/audit/") or path == "/rl/internal/market":
+            # A base market's audit and market routes: the base is named by X-Reliquary-Base.
+            if _traversal(request, path):
+                return _refuse(404, "not_found")
+            bases = current["bases"]
+            hit, why = _base_of(bases, request.headers.get("x-reliquary-base", "").strip())
+            if hit is None:
+                return _refuse(404 if not bases else 409, why)
+            return await proxy(request, int(hit["port"]), path.replace("/rl/internal/market", "/rl/market"), None)
         segments = path.split("/")   # "", "rl", <task>, ...
         if segments[1:2] == ["rl"] and "" in segments[2:-1]:
             return _refuse(404, "not_found")
@@ -175,6 +229,12 @@ def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.Asy
             if segments[3] == "trainer":
                 if not allow_plain_trainer and request.url.scheme != "https":
                     return _refuse(403, "trainer_needs_tls")
+        elif len(segments) > 3 and segments[1] == "rl" and segments[2] in current["retired"]:
+            # A retired market order: its miners still deliver what they leased through this address.
+            if segments[3] == "trainer":
+                return _refuse(404, "not_found")
+            port = int(current["retired"][segments[2]]["port"])
+            return await proxy(request, port, "/rl/" + "/".join(segments[3:]), f"/rl/{segments[2]}")
         else:
             if segments[1:3] == ["rl", "trainer"]:
                 return _refuse(404, "not_found")

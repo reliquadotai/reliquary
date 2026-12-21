@@ -10,6 +10,7 @@ ungraded samples as failures.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 import hashlib
 import json
 
@@ -418,3 +419,31 @@ def test_episode_correct_is_the_grade_documents_success(tmp_path, monkeypatch):
         (0, 1.0, False), (0, 0.25, True), (1, None, None)]
     note = _report(tmp_path)["provenance"]["note"]
     assert "suite-replay" in note and "TOPLOC proves the completions" not in note
+
+
+def test_a_market_episodes_turn_pay_documents_are_not_rows(tmp_path, monkeypatch):
+    """A per-base market writes each turn's pay beside the episode's verdict: never a submission to grade."""
+    job, rows, subnet = _publish(tmp_path, monkeypatch, "swe")
+    records = _GradeRecords(job, submissions_readable=False)
+    for (prompt, k) in [(0, 0), (0, 1), (1, 0), (1, 1)]:
+        records.submit(_sid(prompt, k), prompt, reward=1.0)
+    records.verdicts["f" * 64] = {"passed": True, "audited": True, "hotkey": "5Miner", "token_count": 4,
+                                  "episode": _sid(0, 0), "lease_price": 2e-9}
+    records.settled.append("f" * 64)               # the settler settles it as any verdict
+    manifest = _grade_job(tmp_path, job, records, subnet)
+    assert manifest["complete"] is True and manifest["rows"] == 4
+    assert _report(tmp_path)["provenance"]["miner_hotkeys"] == 2
+
+
+def test_turn_pay_documents_read_as_absent_verdicts():
+    from reliquary.eval.grading import EpisodeJobRows
+    from reliquary.infrastructure.corpus_record_store import without_turn_pay
+
+    job = SimpleNamespace(job_id="j")
+    records = _GradeRecords(job, submissions_readable=False)
+    records.submit(_sid(0, 0), 0, reward=1.0)
+    records.verdicts["f" * 64] = {"passed": True, "audited": True, "hotkey": "5Miner", "token_count": 4,
+                                  "episode": _sid(0, 0), "lease_price": 2e-9}
+    collected = asyncio.run(EpisodeJobRows.collect(job, without_turn_pay(records), allow_incomplete=False))
+    assert collected.samples_by_prompt == {0: 1} and collected.verdicts == 1 and collected.ungraded == 0
+    assert collected.hotkeys == {"hk0"}

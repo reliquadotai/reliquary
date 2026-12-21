@@ -2371,6 +2371,9 @@ async def read_control_status(**client_kwargs) -> dict | None:
     return None if body is None else json.loads(body)
 
 
+_MARKET_ORDERS_LOGGED: set[str] = set()
+
+
 def order_job_refusal(entry, job) -> str | None:
     """Why the order control will not serve a registry entry, or None: an eval
     job draws from its eval set, a generation order from a packaged catalog
@@ -2379,6 +2382,11 @@ def order_job_refusal(entry, job) -> str | None:
     from reliquary.eval.prompt_source import is_eval_job_id, is_eval_source, is_gen_job_id
     from reliquary.protocol import profiles
 
+    if (getattr(entry, "params", None) or {}).get("base_market") is True:
+        if entry.job_id not in _MARKET_ORDERS_LOGGED:
+            _MARKET_ORDERS_LOGGED.add(entry.job_id)
+            logger.info("order control: %s is a base market order, served by its market", entry.job_id)
+        return "a base market order is served by its market"
     if is_eval_job_id(entry.job_id):
         if not is_eval_source(job.prompt_source):
             return f"prompt source {job.prompt_source!r} is not an eval set"
@@ -2632,8 +2640,9 @@ def _model_config(directory: str, repo: str, revision: str) -> dict:
 
 
 def _cpu_tokenizer(directory: str, repo: str, revision: str):
-    from reliquary.shared.modeling import load_tokenizer
+    from reliquary.shared.modeling import load_tokenizer, remote_code_compat_dir
 
+    directory = remote_code_compat_dir(directory) or directory
     try:
         return load_tokenizer(directory)
     except (OSError, ValueError, TypeError, KeyError) as exc:

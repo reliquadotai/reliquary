@@ -163,3 +163,22 @@ def test_commitments_follow_the_bases_retention(tmp_path):
     clock.t += 2
     board.sweep()
     assert board._store.commitment("j1", 0) is None
+
+
+def test_store_round_trips_new_fields_and_reads_old_rows(tmp_path):
+    import json
+    import sqlite3
+
+    from reliquary.tinker_market.store import _job_body, _job_of
+
+    job = _job("j1")
+    job.order_id, job.job_class, job.episode_id, job.turn = "o1", "elastic", "e1", 3
+    job.prev_miner, job.prev_context_len, job.units = "m0", 1234, 99.5
+    back = _job_of("j1", _job_body(job), 1.0)
+    assert (back.order_id, back.job_class, back.episode_id, back.turn, back.prev_miner, back.prev_context_len,
+            back.units) == ("o1", "elastic", "e1", 3, "m0", 1234, 99.5)
+    old = json.loads(_job_body(_job("j2")))
+    for k in ("order_id", "job_class", "episode_id", "turn", "prev_miner", "prev_context_len", "units"):
+        old.pop(k, None)
+    legacy = _job_of("j2", json.dumps(old), 1.0)
+    assert (legacy.order_id, legacy.job_class, legacy.turn, legacy.units) == ("", "pressed", 0, 0.0)

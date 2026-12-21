@@ -45,12 +45,51 @@ def test_only_single_turn_environments_are_served(monkeypatch):
     class Episode:
         pass
 
-    import reliquary.environment as environment
+    from reliquary.environment import native_versions
 
-    monkeypatch.setattr(environment, "load_environment", lambda name: SingleTurn() if name == "st" else Episode())
+    monkeypatch.setattr(native_versions, "single_turn_environment",
+                        lambda name, version=None: SingleTurn() if name == "st" else Episode())
     assert list(registry_rl.load_single_turn(["st"])) == ["st"]
     with pytest.raises(ValueError, match="single-turn"):
         registry_rl.load_single_turn(["ep"])
+
+
+def test_a_native_env_is_graded_by_the_registrys_served_spec(monkeypatch):
+    from reliquary.environment import native_versions
+
+    class SingleTurn:
+        def __len__(self):
+            return 3
+
+        def get_problem(self, i):
+            return {"prompt": "p"}
+
+        def compute_reward(self, problem, completion):
+            return 1.0
+
+    asked = []
+    monkeypatch.setattr(native_versions, "single_turn_environment",
+                        lambda name, version=None: asked.append((name, version)) or SingleTurn())
+    version = "customer:reliquary/st@" + "a" * 64
+    assert list(registry_rl.load_single_turn(["st", "other"], versions={"st": version})) == ["st", "other"]
+    assert asked == [("st", version), ("other", None)]
+
+
+def test_the_loop_refuses_without_a_served_registry_or_an_env_it_does_not_serve(tmp_path, monkeypatch):
+    import json
+
+    import reliquary.environment as environment
+    from reliquary.environment import native_versions
+
+    monkeypatch.setattr(environment, "load_environment", lambda name: pytest.fail("code registry read"))
+    monkeypatch.delenv(native_versions.CATALOG_FILE_ENV, raising=False)
+    with pytest.raises(native_versions.RegistryUnavailable):
+        registry_rl.load_single_turn(["reliquary_dapo_math_v1"])
+    path = tmp_path / "env-catalog.json"
+    path.write_text(json.dumps({"schema": "reliquary/env-catalog/v1", "environments": []}))
+    monkeypatch.setenv(native_versions.CATALOG_FILE_ENV, str(path))
+    with pytest.raises(native_versions.NotInRegistry):
+        registry_rl.load_single_turn(["reliquary_dapo_math_v1"])
 
 
 def test_a_groups_sample_calls_become_one_call_with_its_size():
@@ -70,14 +109,17 @@ def test_a_groups_sample_calls_become_one_call_with_its_size():
                                            _logprobs_list=[-0.1, -0.2]) for i in range(num_samples)]
             return tinker.SampleResponse(sequences=seqs)
 
+    coalescer = SampleCoalescer(window_s=0.01)
+
     async def run():
-        coalescer, client = SampleCoalescer(window_s=0.01), Client()
+        client = Client()
         a, b = tinker.ModelInput.from_ints([1, 2, 3]), tinker.ModelInput.from_ints([4, 5])
         return await asyncio.gather(*[coalescer.sample(client, prompt=p, stop=[9], max_tokens=8, temperature=1.0)
                                       for p in [a] * 16 + [b] * 4])
 
     results = asyncio.run(run())
     assert sorted(calls) == [((1, 2, 3), 16), ((4, 5), 4)]
+    assert coalescer.sampled_tokens == 2 * 20 and coalescer.input_tokens == 3 + 2      # one prompt per job
     assert all(len(r.sequences) == 1 for r in results)
     assert sorted(r.sequences[0].tokens[0] for r in results[:16]) == list(range(16))
 
@@ -132,7 +174,7 @@ def test_env_rollout_limits_per_env(monkeypatch):
 
     loaded = {}
 
-    def load(names, *, account=None):
+    def load(names, *, account=None, versions=None):
         loaded["account"] = account
         return {n: SingleTurn() for n in names}
 
@@ -191,3 +233,86 @@ def test_a_mix_names_customer_versions():
     for bad in ("a:b", "env:O.3"):
         with pytest.raises(ValueError):
             parse_mix(bad)
+
+
+def test_builder_loads_agentic_envs_apart(monkeypatch):
+    import asyncio
+    import json
+
+    pytest.importorskip("tinker_cookbook")
+    from tinker_cookbook import renderers, tokenizer_utils
+
+    from reliquary.lora_rl import agentic_rl
+
+    class SingleTurn:
+        def __len__(self):
+            return 4
+
+        def get_problem(self, i):
+            return {"prompt": f"p{i}"}
+
+    agentic = "customer:acme/tools@" + "c" * 64
+    block = {"episode": {"max_turns": 4, "max_tokens_per_turn": 512, "max_episode_tokens": 4096}}
+    seen = {}
+
+    def load(names, *, account=None, versions=None):
+        seen["single"] = list(names)
+        return {n: SingleTurn() for n in names}
+
+    async def loop_episodes(blocks, **kw):
+        seen["blocks"], seen["kw"] = blocks, kw
+        return {agentic: agentic_rl.AgenticSource(name=agentic, size=9, player=None, max_turn_tokens=512,
+                                                  max_episode_tokens=4096)}
+
+    monkeypatch.setattr(registry_rl, "load_single_turn", load)
+    monkeypatch.setattr(agentic_rl, "loop_episodes", loop_episodes)
+    monkeypatch.setattr(tokenizer_utils, "get_tokenizer", lambda name: object())
+    monkeypatch.setattr(renderers, "get_renderer", lambda name, tokenizer: object())
+    *_, Builder = registry_rl.build_classes()
+    builder = Builder(envs=f"a:5000,{agentic}:5000", lengths=json.dumps({"a": 512, agentic: 512}), account="acme",
+                      groups_per_batch=16, group_size=2, model_name_for_tokenizer="m", renderer_name="r",
+                      episodes=json.dumps({agentic: block}), task_id="order-tinker-t1", model_revision="rev",
+                      max_live_sessions=64)
+    dataset, _ = asyncio.run(builder())
+    assert seen["single"] == ["a"] and seen["blocks"] == {agentic: block}
+    assert seen["kw"] == {"task_id": "order-tinker-t1", "model": "m", "revision": "rev", "max_live": 64,
+                          "sessions_file": None}
+    assert dataset.schedule.sizes == {"a": 4, agentic: 9}
+    assert {type(g).__name__ for g in dataset.get_batch(0)} == {"RegistryGroup", "AgenticGroup"}
+
+
+def test_a_group_s_rewards_feed_the_prompt_book_and_the_next_pass_skips_solved_prompts(monkeypatch, tmp_path):
+    import asyncio
+
+    pytest.importorskip("tinker_cookbook")
+    from types import SimpleNamespace
+
+    from tinker_cookbook import renderers, tokenizer_utils
+
+    from reliquary.lora_rl.cooldown import BOOK_FILE, PromptBook
+
+    class SingleTurn:
+        def __len__(self):
+            return 4
+
+        def get_problem(self, i):
+            return {"prompt": f"p{i}", "ground_truth": 1}
+
+    monkeypatch.setattr(registry_rl, "load_single_turn", lambda names, **kw: {n: SingleTurn() for n in names})
+    monkeypatch.setattr(tokenizer_utils, "get_tokenizer", lambda name: object())
+    monkeypatch.setattr(renderers, "get_renderer", lambda name, tokenizer: object())
+    *_, Builder = registry_rl.build_classes()
+    book_file = tmp_path / BOOK_FILE
+    builder = Builder(envs="a:1", groups_per_batch=4, group_size=2, model_name_for_tokenizer="m", renderer_name="r",
+                      book_file=str(book_file))
+    dataset, _ = asyncio.run(builder())
+    first = dataset.get_batch(0)
+    assert sorted(g.index for g in first) == [0, 1, 2, 3]
+
+    def trajectories(*rewards):
+        return [SimpleNamespace(transitions=[SimpleNamespace(reward=r)]) for r in rewards]
+    for group in first:
+        rewards = (1.0, 1.0) if group.index in (0, 1) else (0.0, 1.0)
+        asyncio.run(group.compute_group_rewards(trajectories(*rewards), []))
+    assert sorted(g.index for g in dataset.get_batch(1)[:2]) == [2, 3]
+    assert PromptBook(book_file).solved == {"a": {0, 1}}

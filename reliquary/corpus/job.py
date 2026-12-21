@@ -64,7 +64,7 @@ _JOB_FIELDS = (
 # manifest that predates it stores and hashes byte-identically. A binary that
 # predates it refuses a manifest carrying it (unknown field): miners and
 # validators of a job with ``prompt_start > 0`` need a build that knows it.
-_OPTIONAL_JOB_FIELDS = ("prompt_start", "seed", "submit", "episode", "judge", "max_prompt_tokens", "dtype")
+_OPTIONAL_JOB_FIELDS = ("prompt_start", "seed", "submit", "episode", "judge", "max_prompt_tokens", "dtype", "market")
 # The dtype miners generate in and the audit scores in. Absent: bfloat16, so every manifest before it hashes as
 # before; a binary that predates it refuses a float16 manifest (unknown field). float16 is for forced-draw jobs only:
 # a toploc proof's thresholds are bfloat16's.
@@ -163,7 +163,8 @@ _SUITE_EPISODE_FIELDS = ("env", "harness", "renderer", "max_turns", "max_tokens_
 _SUITE_ENV_FIELDS = ("package", "name", "version", "split")
 _ENV_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_]{0,127}\Z")
 _COMMIT_RE = re.compile(r"\A[0-9a-f]{40}\Z")
-_RENDERER_RE = re.compile(r"\Arenderers:[a-z0-9.]+@\d+\.\d+\.\d+\Z")
+# A `renderers` template, or a family the harness renders itself (`reliquary-harness:qwen4@1`, native@1 only)
+_RENDERER_RE = re.compile(r"\A(?:renderers:[a-z0-9.]+@\d+\.\d+\.\d+|reliquary-harness:[a-z0-9.]+@\d+)\Z")
 
 # How an episode's environment steps are trusted. "replay" (the default, never
 # written, so every manifest that predates it hashes byte-identically): the miner
@@ -392,6 +393,29 @@ def _dtype(raw) -> str:
     return value
 
 
+def _market(raw) -> dict | None:
+    if "market" not in raw:
+        return None
+    value = raw["market"]
+    # An agentic order names no prompt ids: its episodes start from their record 0.
+    keys = {"adapter", "deadline_at"} if "episode" in raw else {"adapter", "deadline_at", "prompt_ids"}
+    if not isinstance(value, Mapping) or set(value) != keys:
+        raise JobError(f"market must name {', '.join(sorted(keys))}")
+    adapter, deadline, ids = value["adapter"], value["deadline_at"], value.get("prompt_ids")
+    if adapter is not None and not (
+            isinstance(adapter, Mapping) and set(adapter) == {"sha256", "rank"}
+            and isinstance(adapter["sha256"], str) and _SHA256_RE.match(adapter["sha256"])
+            and type(adapter["rank"]) is int and adapter["rank"] > 0):
+        raise JobError("market.adapter is null or {sha256, rank}")
+    if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+        raise JobError("market.deadline_at must be a positive time")
+    if "episode" not in raw and not (
+            isinstance(ids, Mapping) and set(ids) == {"key", "sha256"} and isinstance(ids["key"], str)
+            and ids["key"] and isinstance(ids["sha256"], str) and _SHA256_RE.match(ids["sha256"])):
+        raise JobError("market.prompt_ids is {key, sha256}")
+    return json.loads(json.dumps(value))
+
+
 def job_dtype(job) -> str:
     """A job's compute dtype, on any job shape (a ``JobSpec``, a test's namespace, None): bfloat16 unless set."""
     value = getattr(job, "dtype", None)
@@ -592,6 +616,8 @@ class JobSpec:
     max_prompt_tokens: int | None = None
     # The compute dtype of its miners and its audit (``DTYPES``); written only when not the default.
     dtype: str = DEFAULT_DTYPE
+    # A base market order only: its adapter, delivery deadline and the artifact of its prompts as token ids.
+    market: dict | None = None
 
     @property
     def prompt_end(self) -> int:
@@ -650,6 +676,7 @@ class JobSpec:
             **({"judge": self.judge.to_contract()} if self.judge != DEFAULT_DRAW_JUDGE else {}),
             **({"max_prompt_tokens": self.max_prompt_tokens} if self.max_prompt_tokens is not None else {}),
             **({"dtype": self.dtype} if self.dtype != DEFAULT_DTYPE else {}),
+            **({"market": json.loads(json.dumps(self.market))} if self.market is not None else {}),
             **({"episode": self.episode.to_contract()} if self.episode is not None else {}),
         }
 
@@ -1224,6 +1251,7 @@ def parse_job(raw: Mapping[str, Any]) -> JobSpec:
         submit=_submit(raw),
         max_prompt_tokens=_max_prompt_tokens(raw, sampling),
         dtype=_dtype(raw),
+        market=_market(raw),
         judge=_judge(raw),
         episode=(_parse_episode(raw["episode"], is_eval_source(prompt_source))
                  if "episode" in raw else None),

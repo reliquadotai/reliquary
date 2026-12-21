@@ -107,3 +107,16 @@ def test_lora_digest_equals_pre_rename_literal():
 
 def test_digest_covers_max_tokens():
     assert lora_order_digest(CreateLora(**_FIXTURE)) != lora_order_digest(CreateLora(**{**_FIXTURE, "max_tokens": 6000}))
+
+
+def test_a_lora_order_on_the_collector_rail_holds_a_nominal_cap(on, monkeypatch):
+    # Paid as bid by the payer, never by the weights: its cap bounds no pay, so it takes no room from the pool.
+    from reliquary.admin import service
+
+    monkeypatch.setenv(training.RL_COLLECTOR_RAIL_ENV, "1")
+    monkeypatch.setenv(service.COLLECTOR_RAIL_ENV, "1")
+    created = on("POST", "/admin/v1/training/lora", _order(cap=0.84, payout_rail="collector"))
+    assert created.status_code == 201, created.text
+    assert float(on.registry["entries"][TASK].params["cap"]) == service.COLLECTOR_MARKET_CAP
+    again = on("POST", "/admin/v1/training/lora", _order(cap=0.84, payout_rail="collector"))
+    assert again.status_code == 200 and again.json()["created"] is False

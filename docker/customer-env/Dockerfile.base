@@ -14,7 +14,8 @@ RUN pip install --no-cache-dir setuptools==80.9.0 wheel==0.45.1 hatchling==1.27.
 # In site-packages, not on PYTHONPATH: the worker runs under `python -I`, which ignores PYTHONPATH and the
 # working directory, so nothing the customer ships can shadow a module of ours.
 ARG SITE=/usr/local/lib/python3.12/site-packages
-COPY reliquary/__init__.py ${SITE}/reliquary/__init__.py
+# Not the package's own __init__ (it imports modules the base does not ship): a bare one.
+RUN mkdir -p ${SITE}/reliquary && printf '__version__ = "0.1.0"\n' > ${SITE}/reliquary/__init__.py
 COPY reliquary/eval/__init__.py reliquary/eval/protocol.py reliquary/eval/verifiers_source.py \
      reliquary/eval/sandboxed_runtime.py ${SITE}/reliquary/eval/
 COPY reliquary/customer_env/__init__.py reliquary/customer_env/worker.py reliquary/customer_env/episode.py \

@@ -184,7 +184,9 @@ shard per order.
   base entry with it fails the strict registry parse, so every validator would refuse the registry: never write a
   base entry by hand; always write it through the admin (`POST /admin/v1/jobs`) or the CLI (`tasks set-cap
   --pricing base`), which apply these defaults and checks.
-- Only the order control serves it (an `order-gen-` job); the corpus control refuses pricing `base`.
+- The order control serves it (an `order-gen-` job), or, when its model is listed in `RELIQUARY_BASE_MARKETS`, that
+  base's market as background work (`docs/runbooks/base-market-eval-batch.md` section 7); the corpus control refuses
+  pricing `base`.
 - Lease time: the default `lease_seconds(job)` (300 s + `max_new_tokens / 10`, about 32 min at 16,384).
 - Dropping a base lease is free, and a coldkey a contract still needs is refused `contracted_elsewhere`. A base
   lease dropped on expiry is gone: unlike an auction lease, its late delivery is not accepted.
@@ -273,7 +275,9 @@ is created with, and the shards in the order they run.
 - `"paused": true`, or an exhausted plan, creates nothing. A base order created by hand is left alone: the plan
   waits for it to end. `RELIQUARY_BASE_SUPPLY=0` turns the loop off.
 - `GET /admin/v1/base` answers the active base order (job, task, model, revision) and the plan's progress. The
-  platform reads it to keep one audit card on the base model while a base order is active.
+  platform reads `active` to keep one audit card on the base model while a base order is active; a base order its
+  market serves is answered under `market` instead (`active` null: the market's audit pool audits it), and
+  `plan.served_by` says who serves the plan's next shard (`market` or `order_control`).
 - Sampling: Qwen3.8-27B's own (temperature 1.0, top-k 20, top-p 0.95) at its default effort. Measured
   2026-12-02 on the production miner and audit paths: BF16 128/128 samples pass (match at least 0.986); the FP8
   checkpoint fails (74/128 against a BF16 audit), so the base model is the BF16 checkpoint.

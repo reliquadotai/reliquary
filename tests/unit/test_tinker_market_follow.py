@@ -61,3 +61,25 @@ def test_the_follower_reads_the_list_again_when_due_and_keeps_its_markets_on_err
     now[0] = 120
     follower.step()
     assert miner.markets == ["http://front/rl/t-new"]
+
+
+def test_follow_keeps_one_url_per_base():
+    from reliquary.tinker_market.follow import tinker_markets
+
+    def row(task, base):
+        return {"task_id": task, "auction": {"kind": "tinker", "open": True, "task_id": task, "base": base,
+                                              "model": {"id": "Q4", "revision": "r"}}}
+
+    found = tinker_markets([row("o1", "Q4@r"), row("o2", "Q4@r"), row("plain", None)], model_id="Q4")
+    assert [m["task_id"] for m in found] == ["o1", "plain"]
+
+
+def test_follow_prefers_an_open_order_url_of_a_base():
+    from reliquary.tinker_market.follow import tinker_markets
+
+    def row(task, order_open):
+        return {"task_id": task, "auction": {"kind": "tinker", "open": True, "task_id": task, "base": "Q4@r",
+                                              "order_open": order_open, "model": {"id": "Q4", "revision": "r"}}}
+
+    found = tinker_markets([row("o-retired", False), row("o-live", True)], model_id="Q4")
+    assert [m["task_id"] for m in found] == ["o-live"]
