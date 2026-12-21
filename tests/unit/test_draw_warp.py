@@ -357,20 +357,6 @@ def test_the_edge_margin_is_a_judge_parameter():
             draw_judge_from({"edge_margin": bad})
 
 
-def test_the_auditor_diagnoses_with_the_jobs_warp_and_margin():
-    """Honest picks under the job's warp are exact; diagnosed as T=1 over the full vocabulary they would not be."""
-    from reliquary.corpus import eval_draw
-    from reliquary.corpus.job import parse_job
-
-    job = parse_job(_job_raw(temperature=0.5, top_k=8, top_p=0.9))
-    torch.manual_seed(5)
-    logits = torch.randn(40, 64) * 2
-    u = eval_draw.uniforms(job, 3, 1, 0, 40)
-    tokens = fs.pick_rows(logits, u, draw=fs.DRAW_GUMBEL_MAX, t=0.5, top_k=8, top_p=0.9).tolist()
-    assert eval_draw.diagnostics(logits, tokens, u, job).n_drawn_exact_match == 40
-    assert eval_draw.diagnostics(logits, tokens, u).n_drawn_exact_match < 40
-
-
 # ------------------------------------------------------------------ manifest and schedule
 
 

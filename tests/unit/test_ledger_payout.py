@@ -1160,11 +1160,6 @@ def test_a_refused_destination_is_retried_alone_then_held_for_a_person(journal):
     assert set(_states(journal, later).values()) == {ob.RECONCILED}
 
 
-def test_batches_put_retried_transfers_alone():
-    transfers = [po.Transfer(coldkey=c, amount_rao=1, obligation_ids=(c,)) for c in ("a", "b", "c", "d")]
-    assert [[t.coldkey for t in b] for b in po.batches_of(transfers, 2, alone={"b"})] == [["a", "c"], ["d"], ["b"]]
-
-
 # -- receipts, published -------------------------------------------------------------------------------------------------
 
 

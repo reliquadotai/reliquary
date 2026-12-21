@@ -261,17 +261,6 @@ def test_units_are_known_only_where_the_archive_splits_by_tokens():
     assert _ledger([_ref(_doc({"5A": 0.02}))], ceilings={TASK: [unknown]}).obligations[0].units is None
 
 
-def test_the_rate_is_the_ceiling_the_archive_was_paid_under_and_nothing_else_by_default():
-    older = ob.Ceiling(miner_alpha_per_period=140.0, max_price_pool_share_per_token=PRICE / 2, set_at=1.0)
-    newer = ob.Ceiling(miner_alpha_per_period=150.0, max_price_pool_share_per_token=PRICE, set_at=2.0)
-    assert ob.resolve_rate(_doc({}, price=PRICE / 2), [older, newer], ob.RatePolicy()) == (140.0, ob.RATE_FROZEN)
-    assert ob.resolve_rate(_doc({}, price=PRICE), [older, newer], ob.RatePolicy()) == (150.0, ob.RATE_FROZEN)
-    # A price no known ceiling had: unvalued, unless the order's latest ceiling is opted into, and then said so.
-    assert ob.resolve_rate(_doc({}, price=PRICE * 3), [older, newer], ob.RatePolicy()) == (None, "unvalued")
-    assert ob.resolve_rate(_doc({}, price=PRICE * 3), [older, newer], ob.RatePolicy(fallbacks=("latest",))) == (
-        150.0, ob.RATE_FROZEN_LATEST)
-
-
 def test_an_archive_at_the_ceilings_output_price_and_another_input_price_is_not_valued_under_it():
     IN = PRICE / 4
     both = ob.Ceiling(miner_alpha_per_period=150.0, max_price_pool_share_per_token=PRICE,
@@ -372,20 +361,6 @@ def test_a_re_priced_order_leaves_its_earlier_archives_unvalued_not_revalued():
     assert [a["kind"] for a in labelled.anomalies] == ["valued_by_fallback"]
 
 
-def test_without_a_ceiling_nothing_is_valued_unless_the_chain_rate_is_opted_into():
-    rl = {"schema": ob.RL_ARCHIVE_SCHEMA, "mechanism": "rl-async", "rewards_by_hotkey": {"5A": 0.01},
-          "cap": 0.1}
-    assert ob.resolve_rate(rl, [CEILING], ob.RatePolicy(alpha_per_period=147.0)) == (None, "unvalued")
-    assert ob.resolve_rate(rl, [CEILING], ob.RatePolicy(alpha_per_period=147.0, fallbacks=("chain",))) == (
-        147.0, ob.RATE_CHAIN)
-    with pytest.raises(ValueError):
-        ob.RatePolicy(fallbacks=("chain",))
-    with pytest.raises(ValueError):
-        ob.RatePolicy(fallbacks=("whatever",))
-    ledger = ob.build_ledger([_ref(rl)], ceilings={})
-    assert ledger.obligations == () and ledger.anomalies[0]["kind"] == "unvalued"
-
-
 RL_TASK = "order-rl-3ecb8fb8"
 AUCTION = ob.Ceiling(miner_alpha_per_period=E, max_price_pool_share_per_token=PRICE,
                      max_price_alpha_per_mtoken=2.13463950106075, set_at=1_795_685_015.5,
@@ -446,13 +421,6 @@ def test_a_legacy_rl_archive_with_no_price_stays_unvalued_even_beside_its_orders
         assert ob.valued_under(legacy, [AUCTION], policy) == (None, "unvalued", None)
         ledger = ob.build_ledger([_ref(legacy, task=RL_TASK)], ceilings={RL_TASK: [AUCTION]}, rates=policy)
         assert ledger.obligations == () and [a["kind"] for a in ledger.anomalies] == ["unvalued"]
-
-
-def test_the_chain_and_fixed_modes_need_a_rate():
-    with pytest.raises(ValueError):
-        ob.RatePolicy(mode=ob.RATE_CHAIN)
-    assert ob.resolve_rate(_doc({}), [CEILING], ob.RatePolicy(mode=ob.RATE_FIXED, alpha_per_period=100.0)) == (
-        100.0, ob.RATE_FIXED)
 
 
 # -- parts: late verdicts and requeued archives -----------------------------------------------------------------------

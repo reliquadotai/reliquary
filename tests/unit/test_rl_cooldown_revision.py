@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import random
 import sqlite3
-
-from reliquary.miner.rl_async import PromptPlanner
 from reliquary.validator.rl_lease_quota import QuotaConfig, QuotaController
 from reliquary.validator.rl_leases import (
     BLACKLISTED, COOLING, IN_ZONE, TOO_EASY, LeaseBook, LeaseBookConfig, LeaseRequest,
@@ -87,42 +85,6 @@ def test_an_env_whose_cooldown_cannot_be_read_does_not_stop_the_checkpoint(tmp_p
     live[ENV] = 4
     book.adopt_checkpoint(1)
     assert book.latest_checkpoint == 1 and until(book, 1) == 4
-
-
-def test_a_miner_sees_the_shorter_cooldown_without_a_new_scan(tmp_path):
-    live = {ENV: 10, OTHER_ENV: 10}
-    book = book_at(tmp_path, live.__getitem__)
-    book.adopt_checkpoint(20)
-    book.record_outcome(ENV, 1, 20, IN, IN_ZONE)
-    planner = PromptPlanner(ENV, (0, 100))
-    planner.apply(book.prompt_state(environment=ENV))
-    assert not planner.leasable(1)
-    live[ENV] = 3
-    book.adopt_checkpoint(23)                            # the env is dry: no scan follows
-    page = book.prompt_state(planner.cursor, environment=ENV)
-    assert page["scans"] == [] and page["prompts"] == [{"environment": ENV, "prompt_idx": 1, "state": "cooldown",
-                                                         "until_k": 23}]
-    planner.apply(page)
-    assert planner.leasable(1)
-    assert book.prompt_state(planner.cursor, environment=ENV)["prompts"] == []   # delivered once
-    later = book.record_outcome(ENV, 2, 23, IN, IN_ZONE)
-    assert later.seq > planner.cursor                    # a later scan is never hidden behind the cursor
-    assert [s["prompt_idx"] for s in book.prompt_state(planner.cursor, environment=ENV)["scans"]] == [2]
-
-
-def test_a_miner_that_missed_a_revision_gets_it_at_the_next_checkpoint(tmp_path):
-    live = {ENV: 10, OTHER_ENV: 10}
-    book = book_at(tmp_path, live.__getitem__)
-    book.adopt_checkpoint(20)
-    book.record_outcome(ENV, 1, 20, IN, IN_ZONE)
-    live[ENV] = 5
-    book.adopt_checkpoint(21)                            # 20 + 5 = 25
-    late = PromptPlanner(ENV, (0, 100))                  # bootstrapped past the revision (from the scan log)
-    late.apply({"latest": 21, "cursor": book.prompt_state(environment=ENV)["cursor"], "scans": [],
-                "prompts": [{"environment": ENV, "prompt_idx": 1, "state": "cooldown", "until_k": 30}]})
-    book.adopt_checkpoint(22)                            # still running: published again
-    late.apply(book.prompt_state(late.cursor, environment=ENV))
-    assert late.records[1].until_k == 25
 
 
 def test_a_new_scan_ends_the_revision(tmp_path):

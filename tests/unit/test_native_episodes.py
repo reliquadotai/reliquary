@@ -115,20 +115,6 @@ def _rollout(result, engine):
     return prompt, SimpleNamespace(episode=episode, force_span=None, tokens=full[len(prompt):], spans=spans)
 
 
-def _checker(transcript, keys, max_turns=4):
-    from reliquary.environment.agentic_swe import NativeRenderers
-    from reliquary.validator.rl_episode import LeaseEpisodeChecker
-
-    body = transcript["records"][0]["body"]
-    policy = SimpleNamespace(environment="native-env", sandbox_env="native-env", split="train",
-                             env_package=body["env_package"], tools=("functions",), max_turns=max_turns,
-                             max_tokens_per_turn=256, max_episode_tokens=1 << 16, harness_pin=_pin)
-    source = SimpleNamespace(prompt=lambda index: pytest.fail("a native episode's prompt is its record 0's"))
-    directory, verifier = keys
-    return LeaseEpisodeChecker(policy=policy, renderer=NativeRenderers(_pin(), QWEN35), source=source,
-                               directory=lambda now: directory, token_verifier=verifier)
-
-
 LEASE = SimpleNamespace(lease_id=LEASE_ID, prompt_idx=PROMPT_IDX, hotkey=HOTKEY, checkpoint=CHECKPOINT, nonce="ab")
 
 

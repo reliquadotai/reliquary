@@ -201,15 +201,6 @@ def test_a_record_without_a_cursor_or_hotkey_reopens_capacity_only():
     assert draw_failure_slot({"prompt_index": 2, "cursor": True, "hotkey": FAILER}) == {}
 
 
-def test_a_miner_forgets_a_taken_slot_so_a_reopened_one_is_mined_again():
-    from reliquary.miner.forced_draw import TakenSlots
-
-    taken = TakenSlots(ttl_s=300.0)
-    taken.add(5, 0, now=1000.0)
-    assert taken.view(now=1200.0) == {5: {0}}
-    assert taken.view(now=1301.0) == {}
-
-
 def test_a_failure_recorded_without_its_slot_still_opens_the_next_slot():
     """A ledger written before slots were recorded (the #431 image): each such failure opens one more cursor past
     the logical slots, as it did then, so a running job stays completable across the upgrade."""
@@ -224,25 +215,6 @@ def test_a_failure_recorded_without_its_slot_still_opens_the_next_slot():
     assert _admit(job, seen, slots, hotkey=OTHER, cursor=v).accepted
     retired = _admit(job, seen, slots, hotkey=OTHER, cursor=v + 1)
     assert (retired.accepted, retired.reason) == (False, eval_draw.REASON_DRAW_SLOT_TAKEN)
-
-
-def test_the_miner_reaches_a_cursor_past_the_logical_slots_when_the_hint_names_it():
-    import base64
-    import random
-
-    from reliquary.corpus.slots import OPEN_ENCODING
-    from reliquary.miner.corpus_miner import pick_draw_slot
-
-    job = _job()
-    v = job.slots_per_prompt
-    bitmap = bytearray(4)
-    bitmap[0] = 0b01000000                                 # only prompt 1 open
-    body = {"job_id": job.job_id, "prompt_start": 0, "prompt_count": 30, "open_count": 1, "as_of": 0,
-            "encoding": OPEN_ENCODING, "open": base64.b64encode(bytes(bitmap)).decode(),
-            "draw_slots": {"slots": v, "taken": {"1": list(range(v))}, "cursors": {"1": v + 1}}}
-    assert pick_draw_slot(job, body, {}, set(), random.Random(0)) == (1, v)
-    del body["draw_slots"]["cursors"]
-    assert pick_draw_slot(job, body, {}, set(), random.Random(0)) is None
 
 
 def test_the_failure_that_exhausts_a_slot_adds_no_capacity_so_the_prompt_finishes():

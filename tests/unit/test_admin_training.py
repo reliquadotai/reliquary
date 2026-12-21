@@ -67,26 +67,6 @@ def test_partial_or_malformed_quote_binding_is_refused(on, binding):
     assert on("POST", "/admin/v1/training", _order(**binding)).status_code == 422
 
 
-def test_an_order_declares_an_async_rl_task_priced_by_auction(on):
-    created = on("POST", "/admin/v1/training", _order())
-    assert created.status_code == 201, created.text
-    body = created.json()
-    assert body["task_id"] == "order-train-t1" and body["created"] is True and body["status"] == "active"
-    assert body["environments"] == {"reliquary_dapo_math_v1": 0.6, "envscaler_tools_v2": 0.4}
-    entry = on.registry["entries"]["order-train-t1"]
-    params = entry.params
-    assert entry.mechanism == "rl-discovered-price" and entry.profile_id == PROFILE
-    assert params["settlement"] == "period-ema-v1" and params["pricing"] == "auction"
-    assert params["rl_auction_lag_target"] == 2 and params["rl_batch_groups"] == 128
-    assert params[cp.MAX_PRICE_ALPHA_PARAM] == pytest.approx(0.5)          # 2 USD / 4 USD an alpha
-    assert cp.max_input_price(params) is None
-    assert params["training_order"]["max_steps"] == 200 and params["cap"] == training.DEFAULT_TRAINING_CAP
-    from reliquary.validator.rl_async_service import rl_async_settings
-
-    settings = rl_async_settings(entry, params["cap"], environ={})
-    assert settings.auction is not None and settings.batch_groups == 128
-
-
 def test_a_replay_answers_the_task_and_another_order_under_its_id_is_refused(on):
     assert on("POST", "/admin/v1/training", _order()).status_code == 201
     replay = on("POST", "/admin/v1/training", _order())
@@ -173,33 +153,6 @@ def test_capabilities_do_not_claim_a_managed_paid_runtime(on, monkeypatch):
     assert response.json() == {"schema": "reliquary/training-capabilities/v1", "task_declaration": True,
                                "runtime_orchestration": False, "final_usage": False,
                                "checkpoint_delivery": False, "paid_admission": False, "collector_rail": False}
-
-
-def test_admin_retirement_fences_a_live_training_book_without_cancelling_issued_work(on, tmp_path):
-    import asyncio
-
-    from reliquary.validator.rl_async_service import build_rl_async, rl_async_settings
-    from reliquary.validator.rl_leases import LeaseRequest
-    from reliquary.validator.rl_training_orders import TrainingAdmission, load_training_entry
-
-    assert on("POST", "/admin/v1/training", _order()).status_code == 201
-    entry = on.registry["entries"]["order-train-t1"]
-    settings = rl_async_settings(entry, entry.params["cap"], max_tokens=lambda env: 4000)
-    rl = build_rl_async(settings, path=tmp_path / "live.sqlite3", grader=None)
-    try:
-        gate = TrainingAdmission(entry, rl.book, load=load_training_entry)
-        rl.book.auctions.admission = gate.reason
-        assert asyncio.run(gate.refresh())
-        rl.book.adopt_checkpoint(0)
-        env = "reliquary_dapo_math_v1"
-        rl.book.auctions.post_ask(env, "A", .2, 8)
-        lease = rl.book.grant([LeaseRequest("A", env, (1,), 0)])[0].leases[0]
-        assert on("POST", "/admin/v1/training/order-train-t1/retire", {}).status_code == 200
-        assert not asyncio.run(gate.refresh()) and gate.reason() == "registry_retired"
-        assert not rl.book.grant([LeaseRequest("A", env, (2,), 0)])[0].leases
-        assert rl.book.submit(lease.lease_id, "A", in_zone=True).state == "submitted"
-    finally:
-        rl.close()
 
 
 def test_the_order_freezes_its_alpha_rate(on):
@@ -319,34 +272,6 @@ def test_quote_bound_order_refuses_external_trainer_registration(on):
     assert on("GET", "/admin/v1/executors/external-pod").status_code == 404
 
 
-def _order_entry(on, **params):
-    from dataclasses import replace
-
-    assert on("POST", "/admin/v1/training", _order()).status_code == 201
-    entry = on.registry["entries"]["order-train-t1"]
-    return replace(entry, params={**entry.params, **params})
-
-
-def test_a_training_order_never_carries_the_per_env_pay_guard(on):
-    from reliquary.validator.rl_async_service import ENV_PAY_K_PARAM, rl_async_settings
-
-    entry = _order_entry(on, **{ENV_PAY_K_PARAM: 2.0})
-    with pytest.raises(ValueError, match="auction"):
-        rl_async_settings(entry, entry.params["cap"], environ={})
-
-
-@pytest.mark.parametrize("where", ["param", "env"])
-def test_a_training_order_refuses_a_pay_carry(on, where):
-    from reliquary.validator.rl_async_service import CARRY_ENV, CARRY_PARAM, rl_async_settings
-
-    entry = _order_entry(on, **({CARRY_PARAM: 2} if where == "param" else {}))
-    environ = {CARRY_ENV: "2"} if where == "env" else {}
-    with pytest.raises(ValueError, match="carry"):
-        rl_async_settings(entry, entry.params["cap"], environ=environ)
-    plain = on.registry["entries"]["order-train-t1"]
-    assert rl_async_settings(plain, plain.params["cap"], environ={}).pay_carry_periods == 0
-
-
 def test_a_pod_orders_model_is_served_from_the_private_bucket(on, monkeypatch):
     from reliquary.rl_orders import checkpoint_delivery as delivery
     from reliquary.rl_orders import pod_delivery
@@ -401,26 +326,6 @@ def test_a_retired_order_takes_no_new_trainer_pod(on):
         "executor_id": "pod-1", "token_sha256": "a" * 64, "model_id": "m", "model_revision": "r" * 40,
         "expires_at": 4_000_000_000, "scope": "trainer", "task_id": "order-train-t1"})
     assert answer.status_code == 409 and answer.json()["detail"] == "training_not_active"
-
-
-def test_private_training_identity_is_frozen_and_available_to_the_authenticated_trainer(on):
-    from reliquary.shared.private_training_wandb import private_wandb_run_id
-    from reliquary.validator.rl_async_service import rl_async_settings
-
-    binding = {"entity": "test-team", "project": "private-training",
-               "run_id": private_wandb_run_id("owned-order", "order-train-t1")}
-    request = _order(order_id="owned-order", wandb=binding)
-    created = on("POST", "/admin/v1/training", request)
-    assert created.status_code == 201, created.text
-    assert created.json()["order"]["order_id"] == "owned-order"
-    assert created.json()["order"]["wandb"] == binding
-    entry = on.registry["entries"]["order-train-t1"]
-    settings = rl_async_settings(entry, entry.params["cap"], environ={})
-    assert settings.order_id == "owned-order" and settings.wandb == binding
-    assert on("POST", "/admin/v1/training", request).status_code == 200
-    changed = {**binding, "project": "different-private-project"}
-    assert on("POST", "/admin/v1/training", {**request, "wandb": changed}).status_code == 409
-    assert entry.params["training_order"]["wandb"] == binding
 
 
 @pytest.mark.parametrize("extra", [

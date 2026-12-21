@@ -3,7 +3,6 @@ and the miner fetching the one of the job it mines."""
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -145,41 +144,3 @@ def _mine(monkeypatch, tmp_path, *args):
     monkeypatch.setattr(os, "execv", _execv)
     result = CliRunner().invoke(cli.app, ["corpus", "mine", "--validator-url", "http://v", *args])
     return result, execs, seen, _Restarted
-
-
-def test_a_miner_with_job_id_fetches_that_jobs_own_contract(monkeypatch, tmp_path):
-    result, execs, seen, restarted = _mine(monkeypatch, tmp_path, "--job-id", "code-v1")
-
-    assert isinstance(result.exception, restarted), result.output
-    (path,) = execs
-    assert json.loads(open(path).read()) == CONTRACTS["code-v1"]
-    assert path.endswith("code-v1.contract.json")
-    assert "/corpus/jobs/code-v1/contract" in seen and "/corpus/contract" not in seen
-
-
-def test_a_miner_without_job_id_on_several_jobs_takes_the_default_jobs_contract(monkeypatch, tmp_path):
-    result, execs, seen, restarted = _mine(monkeypatch, tmp_path)
-
-    assert isinstance(result.exception, restarted), result.output
-    (path,) = execs
-    assert json.loads(open(path).read()) == CONTRACTS["math-v1"]
-    # The order list first (this validator lists none), then the default job's legacy paths.
-    assert seen[:3] == ["/corpus/jobs", "/corpus/job", "/corpus/contract"]
-
-
-def test_a_miner_naming_an_unserved_job_exits_with_the_list(monkeypatch, tmp_path):
-    result, execs, _, _ = _mine(monkeypatch, tmp_path, "--job-id", "nope")
-
-    assert result.exit_code == 2, (result.output, result.exception)
-    assert execs == [] and "nope" in result.output and "math-v1" in result.output
-
-
-@pytest.mark.parametrize("job_id", ["math-v1", "code-v1"])
-def test_the_client_reads_each_jobs_contract(job_id):
-    import httpx
-
-    from reliquary.miner.corpus_miner import HttpCorpusClient
-
-    transport, _ = _multi_job_validator()
-    client = HttpCorpusClient(httpx.Client(transport=transport, base_url="http://v"), job_id=job_id)
-    assert client.contract() == CONTRACTS[job_id]

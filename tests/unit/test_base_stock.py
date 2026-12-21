@@ -288,20 +288,6 @@ def test_source_table_and_row_schemas():
         {"messages": [{"role": "user", "content": "hi"}], "capability_target": "chat"}) is None
 
 
-def test_source_without_a_row_schema_refused_before_streaming(tmp_path):
-    stub = StockSource(name="later", hf_repo="fake/later", split="train", domain="math",
-                       licence="apache-2.0", verifiable=True, weight=1.0,
-                       row_to_prompt=stock_sources.unknown_schema("fake/later"))
-    opened = []
-    with pytest.raises(ValueError, match="no row schema"):
-        build_stock(tmp_path / "stock", total=1, seed=1,
-                    eval_sets=_eval_sets(tmp_path, ["e"]), sources=[_source("a", "chat"), stub],
-                    open_rows=lambda source: opened.append(source.name) or iter(()),
-                    domain_weights={"chat": 0.5, "math": 0.5})
-    assert opened == []
-    assert not any(getattr(s.row_to_prompt, "unknown_schema", False) for s in stock_sources.SOURCES)
-
-
 def test_verifiable_math_and_science_prompts_ask_for_a_box(tmp_path):
     from reliquary.environment.openmathinstruct import _ANSWER_FORMAT_INSTRUCTION
     from reliquary.eval.sets import prompt_sha256

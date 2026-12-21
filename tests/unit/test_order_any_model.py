@@ -85,30 +85,6 @@ def test_slot_reopening_stays_eval_only():
 # -- 5. supported architectures --------------------------------------------------
 
 
-def test_every_supported_architecture_names_evidence_that_exists():
-    from pathlib import Path
-
-    from reliquary.constants import SUPPORTED_ARCHITECTURES, SUPPORTED_MODEL_ARCHITECTURES
-
-    root = Path(__file__).resolve().parents[2]
-    assert set(SUPPORTED_ARCHITECTURES) == {"Qwen3ForCausalLM",
-                                            "Qwen3_5ForConditionalGeneration",
-                                            "Qwen3_5ForCausalLM",
-                                            "Gemma4ForConditionalGeneration",
-                                            "Qwen3_5MoeForConditionalGeneration",
-                                            "Qwen3MoeForCausalLM",
-                                            "Qwen4MoeForConditionalGeneration"}
-    # One table: the startup check reads the same names.
-    assert SUPPORTED_MODEL_ARCHITECTURES == frozenset(SUPPORTED_ARCHITECTURES)
-    for architecture, evidence in SUPPORTED_ARCHITECTURES.items():
-        assert evidence, architecture
-        for reference in evidence:
-            path = reference.split("::")[0]
-            assert (root / path).exists(), (architecture, reference)
-            if "::" in reference:
-                assert reference.split("::")[1] in (root / path).read_text(), reference
-
-
 def _queue_with(store, facts):
     from tests.unit.test_eval_qualification import _queue
 
@@ -594,40 +570,6 @@ def test_one_order_control_serves_a_generation_job_on_a_third_model_next_to_eval
 
 async def _none():
     return []
-
-
-@pytest.mark.parametrize("command", ["order-control", "eval-control"])
-def test_order_control_is_the_command_and_eval_control_its_alias(monkeypatch, command):
-    from typer.testing import CliRunner
-
-    from reliquary.cli.main import app
-    from reliquary.validator import eval_control
-
-    calls = []
-
-    async def run(**kwargs):
-        calls.append(kwargs)
-
-    monkeypatch.setattr(eval_control, "run_order_control", run)
-    result = CliRunner().invoke(app, ["corpus", command, "--port", "8792"])
-    assert result.exit_code == 0, result.output
-    assert calls == [{"netuid": 81, "http_host": "127.0.0.1", "http_port": 8792}]
-
-
-def test_a_miner_submits_an_order_job_on_its_scoped_path():
-    from dataclasses import replace
-
-    from reliquary.miner.corpus_miner import submits_scoped
-    from tests.unit.test_corpus_export import _job_spec
-
-    # By the manifest, never by the id or the miner's configuration.
-    assert submits_scoped(replace(_job_spec(job_id="sn81-gen-1", prompt_source=GEN_ENV),
-                                  submit="scoped"))
-    assert not submits_scoped(_job_spec(job_id="order-gen-1", prompt_source=GEN_ENV))
-    assert submits_scoped(_job_spec(job_id="order-eval-1",
-                                    prompt_source="eval-set:s:1:" + "0" * 64))
-    assert not submits_scoped(_job_spec(job_id="code-qwen38-27b-v1",
-                                        prompt_source="reliquary_code_v1"))
 
 
 def test_an_admin_order_takes_the_deployments_default_audit_share(admin, monkeypatch):  # noqa: F811

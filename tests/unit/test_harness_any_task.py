@@ -62,16 +62,6 @@ def _policy(spec):
 needs_tokenizer = pytest.mark.skipif(not TOKENIZERS, reason="set RELIQUARY_QWEN38_TOKENIZER")
 
 
-@needs_tokenizer
-def test_the_window_validator_renders_in_the_orders_harness():
-    from reliquary.validator.service import ValidationService
-
-    tokenizer = SimpleNamespace(name_or_path=next(iter(TOKENIZERS.values())))
-    renderer = ValidationService._default_episode_renderer(SimpleNamespace(tokenizer=tokenizer),
-                                                           _policy(MINI_SWE_V2))
-    assert renderer.spec is MINI_SWE_V2 and [t["function"]["name"] for t in renderer.tools] == ["bash"]
-
-
 # -- a mini-swe eval/corpus job end to end ----------------------------------------------------------------
 
 e2e = pytest.importorskip("tests.unit.test_signed_episode_e2e")

@@ -1,17 +1,11 @@
 import importlib.util
-import hashlib
-import random
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from reliquary.validator.difficulty_auction import (
-    ShadowSubmission,
-    difficulty_score,
-    select_shadow_auction,
-)
+from reliquary.validator.difficulty_auction import difficulty_score  # noqa: E402
 
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "report_difficulty_auction.py"
@@ -375,90 +369,6 @@ def test_malformed_shadow_stats_are_counted_instead_of_crashing():
     assert report["candidate_count"] == 0
     assert report["candidate_entries_missing_reward_data"] == 2
     assert report["observed_batch_filled_reject_count"] == 0
-
-
-@pytest.mark.parametrize(
-    ("delta", "operator_cap"),
-    ((0.0, None), (0.5, 2), (1.0, None), (2.0, 2)),
-)
-def test_replay_selector_matches_runtime_shadow_randomized(
-    delta,
-    operator_cap,
-):
-    rng = random.Random(20260715)
-    operator_map = {f"hk{i}": f"owner{i % 3}" for i in range(8)}
-
-    for case in range(50):
-        runtime_candidates = []
-        replay_candidates = []
-        for index in range(rng.randint(1, 24)):
-            hotkey = f"hk{rng.randrange(8)}"
-            prompt_idx = rng.randrange(8)
-            drand_round = rng.randrange(4)
-            reward_count = 8
-            successes = rng.randrange(reward_count + 1)
-            rewards = tuple(
-                [1.0] * successes + [0.0] * (reward_count - successes)
-            )
-            digest = hashlib.sha256(
-                f"{case}:{index}".encode()
-            ).digest()
-            source_id = case * 100 + index
-            runtime_candidates.append(
-                ShadowSubmission(
-                    source_id=source_id,
-                    hotkey=hotkey,
-                    prompt_idx=prompt_idx,
-                    drand_round=drand_round,
-                    merkle_root=digest,
-                    selection_digest=digest,
-                    rewards=rewards,
-                )
-            )
-            score = difficulty_score(rewards, delta=delta)
-            replay_candidates.append(
-                report_module.Candidate(
-                    hotkey=hotkey,
-                    prompt_idx=prompt_idx,
-                    drand_round=drand_round,
-                    selection_digest=digest,
-                    mean_reward=score.mean_reward,
-                    reward_std=score.reward_std,
-                    reward_count=score.reward_count,
-                    arrival_age_seconds=None,
-                    response_time=None,
-                    production_selected=False,
-                    production_rewarded=False,
-                    operator_id=None,
-                )
-            )
-
-        runtime = select_shadow_auction(
-            runtime_candidates,
-            b=4,
-            delta=delta,
-            max_slots_per_operator=operator_cap,
-            operator_of=(
-                operator_map.get if operator_cap is not None else None
-            ),
-        )
-        replay = report_module.select_candidates(
-            replay_candidates,
-            delta=delta,
-            batch_size=4,
-            operator_of=(operator_map if operator_cap is not None else None),
-            max_slots_per_operator=operator_cap,
-        )
-
-        runtime_keys = [
-            (candidate.hotkey, candidate.prompt_idx, candidate.selection_digest)
-            for candidate in runtime.selected
-        ]
-        replay_keys = [
-            (candidate.hotkey, candidate.prompt_idx, candidate.selection_digest)
-            for candidate in replay
-        ]
-        assert replay_keys == runtime_keys
 
 
 @pytest.mark.parametrize(

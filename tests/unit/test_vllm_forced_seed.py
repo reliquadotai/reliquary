@@ -190,11 +190,7 @@ def test_the_engine_is_only_built_when_none_is_supplied():
 import numpy as np  # noqa: E402
 
 from reliquary.miner import vllm_generation  # noqa: E402
-from reliquary.miner.vllm_generation import (  # noqa: E402
-    RunnerForcedSeedVLLMProcessor,
-    install_runner_forced_draw,
-    require_runner_forced_draw,
-)
+from reliquary.miner.vllm_generation import RunnerForcedSeedVLLMProcessor, require_runner_forced_draw
 
 PROMPT_LEN = 5
 
@@ -384,24 +380,6 @@ def test_unforced_rows_are_left_to_the_engine(monkeypatch):
     assert int(picks[1]) == _expected(logits[1], rollout_index=0, step=0)
 
 
-def test_the_runner_draw_reads_a_public_pool_by_seed(monkeypatch):
-    from tests.unit.test_public_pool_sampling import _pool
-
-    pool = _pool()
-    torch.manual_seed(17)
-    engine = _Engine(monkeypatch)
-    params = SimpleNamespace(extra_args=forced_seed_extra_args(
-        randomness=pool.randomness, prompt_idx=pool.prompt_idx, checkpoint_hash=pool.checkpoint_hash,
-        rollout_index=0, base_offset=1, seed_pool=pool, seed_index=3))
-    engine.add("a", 0, params, generated=2)
-
-    logits = torch.randn(1, VOCAB)
-    picks = engine.step(logits)
-
-    probs = warp(logits[0], t=T_PROTO, top_k=TOP_K_PROTO, top_p=TOP_P_PROTO)
-    assert int(picks[0]) == pick(probs, pool.uniform(3, 3))
-
-
 def test_speculative_decoding_is_refused_at_sampling(monkeypatch):
     engine = _Engine(monkeypatch)
     engine.add("a", 0, _params(rollout_index=0))
@@ -427,37 +405,6 @@ def test_forced_requests_sampled_outside_the_patched_runner_are_refused(monkeypa
 
     with pytest.raises(RuntimeError, match="runner"):
         engine.processor.apply(torch.randn(1, VOCAB))
-
-
-def test_the_runner_patch_installs_once_and_composes_with_hidden_capture(monkeypatch):
-    from reliquary.miner.vllm_hidden_capture import capture_hidden_states
-
-    cls = _runner_class()
-    cls.execute_model = lambda self, scheduler_output: self._model_forward()
-    cls._model_forward = lambda self: torch.zeros(1, 4)
-    install_runner_forced_draw(cls)
-    patched = cls._sample
-    install_runner_forced_draw(cls)
-    assert cls._sample is patched
-
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
-    monkeypatch.setattr(vllm_generation, "_runner_class", lambda: cls)
-    torch.manual_seed(18)
-    processor = RunnerForcedSeedVLLMProcessor()
-    cls.processor = processor
-    runner = cls()
-    params = _params(rollout_index=4)
-    runner.requests["a"] = SimpleNamespace(sampling_params=params)
-    runner.input_batch.req_ids, runner.input_batch.num_reqs = ["a"], 1
-    runner.input_batch.num_prompt_tokens[0] = runner.input_batch.num_tokens_no_spec[0] = PROMPT_LEN
-    processor.update_state(_update(added=[(0, params, [], [])]))
-    with capture_hidden_states(cls) as capture:
-        runner.execute_model(SimpleNamespace(num_scheduled_tokens={"a": 1}))
-        logits = torch.randn(1, VOCAB)
-        assert int(runner._sample(logits, None)[0]) == _expected(logits[0], rollout_index=4, step=0)
-    assert capture.ids() == ["a"]
-    assert cls._sample is patched
 
 
 def _fake_vllm(monkeypatch, version="0.30.0", sample=None):

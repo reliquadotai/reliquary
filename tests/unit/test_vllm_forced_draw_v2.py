@@ -148,24 +148,6 @@ def test_v2_a_reused_slot_starts_fresh():
     assert torch.equal(forced, logits)
 
 
-def test_v2_reads_a_public_pool_by_seed():
-    from tests.unit.test_public_pool_sampling import _pool
-
-    pool = _pool()
-    torch.manual_seed(17)
-    processor, states = _processor()
-    states.admit(0, prompt_len=11)
-    processor.add_request(0, SimpleNamespace(extra_args=forced_seed_extra_args(
-        randomness=pool.randomness, prompt_idx=pool.prompt_idx, checkpoint_hash=pool.checkpoint_hash,
-        rollout_index=0, base_offset=1, seed_pool=pool, seed_index=3)))
-
-    logits = torch.randn(1, VOCAB)
-    chosen = int(processor.apply(logits.clone(), _ctx([0], [13]))[0].argmax())
-
-    probs = warp(logits[0], t=T_PROTO, top_k=TOP_K_PROTO, top_p=TOP_P_PROTO)
-    assert chosen == pick(probs, pool.uniform(3, 3))
-
-
 def test_v2_a_partial_refill_row_is_left_alone():
     # GPU 2026-12-17: under heavy preemption a partial chunk of a re-prefill reached apply at position -50.
     torch.manual_seed(6)

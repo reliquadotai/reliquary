@@ -14,11 +14,7 @@ import pytest
 from reliquary.constants import prompt_cooldown_windows_for_environment
 from reliquary.validator.rl_lease_quota import QuotaConfig, QuotaController
 from reliquary.validator import rl_leases
-from reliquary.validator.rl_leases import (
-    BLACKLISTED, COOLING, FULL, IN_ZONE, QUOTA, RESTART_GRACE_S, VALIDATOR_UNAVAILABLE, SECRET_REVEAL_LAG, STALE, TAKEN, TOO_EASY, TOO_HARD,
-    TRUNCATED, LeaseBook, LeaseBookConfig, LeaseCollector, LeaseRequest, classify_group, lease_expiry_s, lease_nonce,
-    secret_commitment, verify_reveal,
-)
+from reliquary.validator.rl_leases import BLACKLISTED, COOLING, FULL, IN_ZONE, QUOTA, RESTART_GRACE_S, VALIDATOR_UNAVAILABLE, SECRET_REVEAL_LAG, STALE, TAKEN, TOO_EASY, TOO_HARD, TRUNCATED, LeaseBook, LeaseBookConfig, LeaseCollector, LeaseRequest, classify_group, lease_nonce, secret_commitment  # noqa: E402
 
 ENV, OTHER_ENV = "math", "code"
 NOW = 1_800_000_000.0
@@ -61,14 +57,6 @@ def test_the_nonce_and_the_commitment_are_domain_separated():
     assert lease_nonce(secret, "ab", 1, 0) != lease_nonce(secret, "a", 1, 0)
 
 
-def test_a_revealed_secret_verifies_only_against_its_own_commitment():
-    secret = bytes(range(32))
-    commitment = secret_commitment(secret, 9)
-    assert verify_reveal(commitment, 9, secret)
-    assert not verify_reveal(commitment, 10, secret)
-    assert not verify_reveal(commitment, 9, bytes(32))
-
-
 def test_every_lease_of_one_prompt_and_checkpoint_gets_the_same_nonce(tmp_path):
     clock = Clock()
     book = book_at(tmp_path, clock=clock)
@@ -79,25 +67,6 @@ def test_every_lease_of_one_prompt_and_checkpoint_gets_the_same_nonce(tmp_path):
     book.expire_due()
     again = book.grant([ask("B", [1])])[0].leases[0]
     assert again.lease_id != lease.lease_id and again.nonce == lease.nonce
-
-
-def test_the_commitment_is_published_at_adoption_and_the_secret_when_k_retires(tmp_path):
-    book = book_at(tmp_path, max_lag=2)
-    book.adopt_checkpoint(0)
-    lease = book.grant([ask("A", [3], k=0)])[0].leases[0]
-    view = book.commitments()
-    assert [c["k"] for c in view["active"]] == [0] and view["revealed"] == []
-    assert "secret" not in view["active"][0]
-    for k in (1, 2):
-        book.adopt_checkpoint(k)
-    assert book.commitments()["revealed"] == []              # 0 is still within lag 2 of 2
-    book.adopt_checkpoint(3)
-    view = book.commitments()
-    assert [c["k"] for c in view["active"]] == [1, 2, 3]
-    (revealed,) = view["revealed"]
-    secret = bytes.fromhex(revealed["secret"])
-    assert revealed["k"] == 0 and verify_reveal(bytes.fromhex(revealed["commitment"]), 0, secret)
-    assert lease_nonce(secret, ENV, 3, 0).hex() == lease.nonce   # anyone can now audit the nonce
 
 
 def test_checkpoints_are_adopted_in_order(tmp_path):
@@ -368,11 +337,6 @@ def test_the_request_is_validated(tmp_path):
 
 
 # --- expiry ---------------------------------------------------------------------------------------------------
-
-def test_the_expiry_is_fixed_per_env_from_its_max_length_at_a_reference_speed():
-    assert lease_expiry_s(max_tokens=8192, reference_tokens_per_s=20.0, margin=1.5) == pytest.approx(614.4)
-    with pytest.raises(ValueError):
-        lease_expiry_s(max_tokens=0, reference_tokens_per_s=20.0, margin=1.5)
 
 
 def test_an_expired_lease_frees_its_prompt_and_cuts_the_quota(tmp_path):

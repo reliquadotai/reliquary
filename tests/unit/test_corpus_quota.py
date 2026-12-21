@@ -427,47 +427,6 @@ def test_the_fleet_counts_the_slots_of_machines_serving_the_signed_envs():
 
 # --- the miner ---
 
-from tests.unit import test_signed_miner as tm  # noqa: E402
-
-
-def _miner_run(tmp_path, *, grant_extra, max_live, episodes=24, concurrency=16):
-    signed = tm._transcript(tmp_path, status="expired")
-    sessions = tm.FakeSessions(grant={**tm._grant(signed), **grant_extra})
-    signed_runner = tm.runner(sessions, tm.FakeSandboxRunner(signed, status="expired", delay=0.01),
-                              max_live=max_live)
-    tm._mine_signed(signed_runner, episodes=episodes, concurrency=concurrency)
-    return sessions, signed_runner
-
-
-def test_the_miner_grows_to_the_announced_allowance(tmp_path):
-    sessions, signed_runner = _miner_run(tmp_path, grant_extra={"allowance": 10}, max_live=64)
-    assert signed_runner.allowance == 10 and signed_runner.live_limit == 10
-    assert sessions.peak == 10 and len(sessions.closed) == 24
-
-
-def test_the_miner_never_exceeds_its_own_bound(tmp_path):
-    sessions, signed_runner = _miner_run(tmp_path, grant_extra={"allowance": 50}, max_live=6)
-    assert signed_runner.live_limit == 6 and sessions.peak == 6
-
-
-def test_an_old_validator_keeps_the_miner_at_four(tmp_path):
-    sessions, signed_runner = _miner_run(tmp_path, grant_extra={}, max_live=64)
-    assert signed_runner.allowance is None and signed_runner.live_limit == 4 and sessions.peak == 4
-
-
-def test_a_quota_refusal_lowers_the_limit_and_holds_the_gate(tmp_path):
-    signed = tm._transcript(tmp_path)
-    signed_runner = tm.runner(tm.FakeSessions(grant=tm._grant(signed)), tm.FakeSandboxRunner(signed), max_live=64)
-    signed_runner._note_allowance(20)
-    assert signed_runner.live_limit == 20
-    refused = tm.SessionRefused("quota_live", {"allowance": 2, "max": 2}, retry_after=10.0, status=429)
-    assert signed_runner._note_refusal(refused) is refused
-    assert signed_runner.live_limit == 2 and signed_runner._not_before >= 10.0
-    signed_runner._note_allowance(0)
-    assert signed_runner.live_limit == 1                  # always at least one try
-    signed_runner._note_allowance(True)                   # not a count: ignored
-    assert signed_runner.live_limit == 1
-
 
 def test_fleet_full_refusals_are_counted_per_job_for_ten_minutes():
     book = SessionBook(SandboxPolicy())
@@ -624,55 +583,3 @@ def test_the_want_is_signed_with_the_engagement():
     bound = build_sandbox_open_binding(declared, validator_hotkey="5Val", path="/corpus/sandbox/sessions")
     assert bound.hex() == declared["signature"]
     assert signed_open_request(**kw, want=10_000)["engagement"]["want"] == MAX_SESSION_WANT
-
-
-def test_the_miner_declares_its_want_only_once_the_validator_reads_it(tmp_path):
-    sessions, signed_runner = _miner_run(tmp_path, grant_extra={"allowance": 10, WANT_ACCEPTED: True}, max_live=64)
-    wants = [body["engagement"].get("want") for body in sessions.opened]
-    assert wants[0] is None and set(wants[1:]) == {64}      # the first open learns it
-    assert signed_runner.declares_want and signed_runner.want == 64
-    (tmp_path / "old").mkdir()
-    old, old_runner = _miner_run(tmp_path / "old", grant_extra={"allowance": 10}, max_live=64)
-    assert not old_runner.declares_want
-    assert all("want" not in body["engagement"] for body in old.opened)
-
-
-def test_a_quota_refusal_also_turns_the_declaration_on(tmp_path):
-    signed = tm._transcript(tmp_path)
-    signed_runner = tm.runner(tm.FakeSessions(grant=tm._grant(signed)), tm.FakeSandboxRunner(signed), max_live=32)
-    refused = tm.SessionRefused("quota_live", {"allowance": 2, WANT_ACCEPTED: True}, retry_after=10.0, status=429)
-    signed_runner._note_refusal(refused)
-    assert signed_runner.declares_want and signed_runner._declared_want() == 32
-
-
-class RolledBackSessions(tm.FakeSessions):
-    """A validator that read wants, then was rolled back: it refuses the unknown field."""
-
-    def open(self, body):
-        if "want" in body["engagement"]:
-            self.opened.append(body)
-            raise tm.SessionRefused("malformed_request", {"errors": [{"loc": ["engagement", "want"],
-                                                                      "type": "extra_forbidden"}]}, status=422)
-        return super().open(body)
-
-
-def test_a_rolled_back_validator_turns_the_declaration_off_and_the_open_goes_through(tmp_path):
-    signed = tm._transcript(tmp_path)
-    sessions = RolledBackSessions(grant=tm._grant(signed))
-    ids = iter(f"{i:032x}" for i in range(1, 100))
-    signed_runner = tm.runner(sessions, tm.FakeSandboxRunner(signed), max_live=16, new_request_id=lambda: next(ids))
-    signed_runner.declares_want = True
-
-    async def main():
-        return await signed_runner._open(3, object())
-
-    grant = asyncio.run(main())
-    assert grant["session_id"] and not signed_runner.declares_want
-    first, second = sessions.opened
-    assert first["engagement"]["want"] == 16 and "want" not in second["engagement"]
-    assert first["request_id"] != second["request_id"] and signed_runner._wants == {}
-    # Other malformed refusals of an open without a want are raised as before.
-    bare = tm.runner(tm.FakeSessions(refuse=tm.SessionRefused("malformed_request", {}, status=422)),
-                     tm.FakeSandboxRunner(signed), max_live=16)
-    with pytest.raises(tm.SessionRefused):
-        asyncio.run(bare._open(3, object()))

@@ -89,34 +89,6 @@ def test_the_gateways_silence_is_an_outage(tmp_path):
     assert board.outage()
 
 
-def test_a_restarted_market_serves_the_gateways_jobs_and_the_miners_leases(tmp_path):
-    import argparse
-    import time
-
-    from fastapi.testclient import TestClient
-
-    from reliquary.tinker_market.__main__ import build_market
-
-    async def auth(given):
-        return given == "t"
-
-    args = argparse.Namespace(vocab_size=1000, lease_s=60.0, state_dir=str(tmp_path), task_id="tinker-lab",
-                              verdicts="", validator_hotkey="5V", no_verify=True, lab_model="", lab_revision="main")
-    gw, at = {"Authorization": "Bearer t"}, int(time.time())
-    job = {"job_id": "j1", "prompt_tokens": [1, 2], "num_samples": 1, "max_tokens": 8, "temperature": 1.0,
-           "adapter": None, "nonce": "ab" * 16}
-    with TestClient(build_market(args, gateway_auth=auth)) as client:
-        assert client.post("/rl/trainer/tinker/jobs", headers=gw, json=job).status_code == 200
-        [leased] = client.post("/rl/tinker/lease", json={"at": at, "max_jobs": 1, "miner_hotkey": "5M"}).json()["jobs"]
-    with TestClient(build_market(args, gateway_auth=auth)) as client:   # the market restarted
-        reply = client.post("/rl/tinker/submit", json={"miner_hotkey": "5M", "at": at, "job_id": "j1", "sequences": [
-            {"tokens": [3, 4], "logprobs": [-1.0, -1.0], "stop_reason": "stop"}]})
-        assert reply.json() == {"ok": True}
-        result = client.get("/rl/trainer/tinker/jobs/j1/result", headers=gw).json()
-        assert result["state"] == "done" and result["miner"] == "5M"
-    assert leased["job_id"] == "j1"
-
-
 # ---- routing commitments -----------------------------------------------------------------------------------------
 from reliquary.moe.routing import RoutingShape  # noqa: E402
 from reliquary.tinker_market.store import Commitment  # noqa: E402

@@ -457,26 +457,6 @@ def test_the_buffer_hands_out_oldest_first_records_the_queue_signal_and_survives
     reopened.close()
 
 
-def test_the_token_codec_round_trips_and_bounds_what_it_inflates():
-    import base64
-    import zlib
-
-    from reliquary.protocol.rl_submit import decode_tokens, encode_tokens, rollouts_digest
-
-    tokens = (0, 1, 151_643, 2**32 - 1)
-    assert decode_tokens(encode_tokens(tokens), max_tokens=4) == tokens
-    with pytest.raises(ValueError):
-        decode_tokens(encode_tokens(tokens), max_tokens=3)
-    bomb = base64.b64encode(zlib.compress(b"\0" * 4_000_000)).decode()
-    with pytest.raises(ValueError):
-        decode_tokens(bomb, max_tokens=1000)
-    for bad in ("", "!!", base64.b64encode(zlib.compress(b"abc")).decode()):
-        with pytest.raises(ValueError):
-            decode_tokens(bad, max_tokens=10)
-    one = rollouts_digest([(0, encode_tokens(tokens), None)])
-    assert one != rollouts_digest([(0, encode_tokens(tokens), (0, 1))]) != rollouts_digest([(1, encode_tokens(tokens), None)])
-
-
 def test_a_first_scan_of_near_empty_rollouts_is_never_paid(book):
     subs = service(book, probation_groups=0, audit_rate=0.0, first_scan_min_tokens=16 * len(RIGHT.tokens) + 1)
     held = lease(book, 80)

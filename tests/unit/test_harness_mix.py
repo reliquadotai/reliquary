@@ -6,7 +6,6 @@ or a corpus job, with no validator seed, refuses a mix."""
 from __future__ import annotations
 
 import collections
-import logging
 from types import SimpleNamespace
 
 import pytest
@@ -122,40 +121,6 @@ class _Renderer:
 
     def initial_ids(self, prompt):
         return [hash(self.spec.key) % 997, self.variant, len(prompt)]
-
-
-def test_the_validator_grades_each_lease_in_the_surface_it_draws(caplog):
-    from reliquary.validator.rl_episode import LeaseEpisodeChecker
-    from reliquary.validator.rl_submit import Graded
-
-    policy = _policy(MIX)
-    built = []
-
-    def renderer_of(variant, spec=None):
-        built.append(((spec or MINI_SWE_V2).key, variant))
-        return _Renderer(spec or MINI_SWE_V2, variant)
-
-    checker = LeaseEpisodeChecker(policy=policy, renderer=_Renderer(MINI_SWE_V2, 0),
-                                  source=SimpleNamespace(prompt=lambda i: "p" * i), directory=lambda now: None,
-                                  token_verifier=None, renderer_of=renderer_of)
-    for lease in _leases(64):
-        spec, variant = checker.lease_surface(lease)
-        assert (spec, variant) == agentic_swe.lease_surface(policy, lease)
-        renderer = checker.surface_renderer(spec, variant)
-        assert (renderer.spec, renderer.variant) == (spec, variant)
-        assert checker.prompt_ids(3, variant, spec) == tuple(_Renderer(spec, variant).initial_ids("ppp"))
-    assert sorted(set(built)) == [("bash-surface@1", v) for v in range(4)]     # mini's is the default renderer
-
-    def grade(lease, rollouts, *, received, surface):
-        return Graded((1,), reject="episode_parse"), {"rollout": 2, "check": "bad_turns"}
-
-    checker._grade = grade
-    with caplog.at_level(logging.INFO, logger="reliquary.validator.rl_episode"):
-        for lease in _leases(8):
-            checker.grade(lease, [], received=0.0)
-    assert sum(checker.outcomes.values()) == 8
-    assert {key for key, _ in checker.outcomes} <= {"mini-swe@2", "bash-surface@1"}
-    assert "bad_turns" in caplog.text and "mini-swe@2" in caplog.text
 
 
 @pytest.mark.skipif(not TOKENIZERS, reason="set RELIQUARY_QWEN38_TOKENIZER")

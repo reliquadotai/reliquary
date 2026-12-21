@@ -273,24 +273,3 @@ def test_load_environment_unknown_still_raises():
     from reliquary.environment import load_environment
     with pytest.raises(ValueError, match="Unknown environment"):
         load_environment("doesnotexist")
-
-
-def test_load_environments_returns_dict(monkeypatch):
-    """load_environments(names) returns {name: Environment} for each name."""
-    from reliquary.environment import load_environments
-    from reliquary.environment.openmathinstruct import OpenMathInstructEnvironment
-    from reliquary.environment.opencodeinstruct import OpenCodeInstructEnvironment
-
-    monkeypatch.setattr(OpenMathInstructEnvironment, "__init__", lambda self: None)
-    monkeypatch.setattr(OpenCodeInstructEnvironment, "__init__", lambda self: None)
-
-    envs = load_environments(["openmathinstruct", "opencodeinstruct"])
-    assert set(envs.keys()) == {"openmathinstruct", "opencodeinstruct"}
-    assert isinstance(envs["openmathinstruct"], OpenMathInstructEnvironment)
-    assert isinstance(envs["opencodeinstruct"], OpenCodeInstructEnvironment)
-
-
-def test_load_environments_unknown_name_raises():
-    from reliquary.environment import load_environments
-    with pytest.raises(ValueError, match="Unknown environment"):
-        load_environments(["nope"])

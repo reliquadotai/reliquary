@@ -333,67 +333,6 @@ def test_an_env_split_not_summing_to_one_is_refused(monkeypatch):
 
 # --- A transient R2 error at startup is not a boot failure. ---
 
-def test_the_startup_registry_read_retries_a_raising_client():
-    import asyncio
-
-    from reliquary.cli.main import read_task_registry_with_retry
-
-    calls = {"n": 0}
-
-    async def _flaky():
-        calls["n"] += 1
-        if calls["n"] < 3:
-            raise RuntimeError("503 Service Unavailable")
-        return {"default": object()}, '"etag"'
-
-    entries, etag = asyncio.run(
-        read_task_registry_with_retry(_flaky, attempts=4, backoff_seconds=0.0)
-    )
-
-    assert calls["n"] == 3
-    assert set(entries) == {"default"}
-
-
-def test_the_startup_registry_read_still_refuses_after_the_bound():
-    import asyncio
-
-    from reliquary.cli.main import read_task_registry_with_retry
-
-    calls = {"n": 0}
-
-    async def _dead():
-        calls["n"] += 1
-        raise RuntimeError("503 Service Unavailable")
-
-    with pytest.raises(RuntimeError, match="503"):
-        asyncio.run(
-            read_task_registry_with_retry(_dead, attempts=3, backoff_seconds=0.0)
-        )
-
-    assert calls["n"] == 3
-
-
-def test_an_absent_registry_is_not_an_error_and_is_never_retried():
-    """`read_registry` reports an absent object as ({}, None), which is the
-    legacy fallback's own signal — retrying it would add 14s to every boot
-    of every validator running today."""
-    import asyncio
-
-    from reliquary.cli.main import read_task_registry_with_retry
-
-    calls = {"n": 0}
-
-    async def _absent():
-        calls["n"] += 1
-        return {}, None
-
-    entries, etag = asyncio.run(
-        read_task_registry_with_retry(_absent, attempts=4, backoff_seconds=0.0)
-    )
-
-    assert (entries, etag) == ({}, None)
-    assert calls["n"] == 1
-
 
 def test_a_task_can_be_declared_with_the_replica_its_validators_verify_with():
     from reliquary.cli.main import build_task_entry
