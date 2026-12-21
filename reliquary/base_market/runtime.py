@@ -126,8 +126,9 @@ class OrderRuntime:
 def settler_bound(runtime: OrderRuntime, ceiling_share: float) -> float:
     """The most a unit of the order may pay under pay as bid: the base's ceiling per unit (no lease is taken above
     it). A market order keeps its own ceiling when the base's is lower: the base bound never cuts below what the
-    order itself allows."""
-    own = runtime.task.max_price if runtime.kind == "order" else None
+    order itself allows. A LoRA order alike: settled at the base's bound, its archives named a price no registry
+    ceiling holds, and the payout ledger could not value them."""
+    own = runtime.task.max_price if not runtime.background else None
     return max(ceiling_share, float(own)) if own is not None else ceiling_share
 
 

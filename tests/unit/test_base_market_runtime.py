@@ -187,16 +187,18 @@ def test_on_mode_never_cuts_a_market_order_below_its_own_ceiling(tmp_path):
     def make(task):
         settler = SimpleNamespace(set_max_price=seen.setdefault(task.task_id, []).append)
         pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None)
-        return OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order")
+        return OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order" if task.task_id != "o-lora" else "tinker")
 
     base = 0.50 / 1e6 / 2.0 / 100.0
+    lora = TinkerTask(task_id="o-lora", job_id="o-lora", model_id=MODEL, model_revision=REV, cap=0.1,
+                      max_price=base * 5, audit_params={}, active=True, admitting=True)
     high = TinkerTask(task_id="o-high", job_id="o-high", model_id=MODEL, model_revision=REV, cap=0.1,
                       max_price=base * 3, audit_params={}, active=True, admitting=True)
     low = TinkerTask(task_id="o-low", job_id="o-low", model_id=MODEL, model_revision=REV, cap=0.1,
                      max_price=base / 3, audit_params={}, active=True, admitting=True)
 
     async def read_tasks():
-        return {"o-high": high, "o-low": low}
+        return {"o-high": high, "o-low": low, "o-lora": lora}
 
     m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks, make_order=make, factors=F,
                    vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
@@ -204,6 +206,7 @@ def test_on_mode_never_cuts_a_market_order_below_its_own_ceiling(tmp_path):
     asyncio.run(m.refresh())
     assert seen["o-high"][-1] == base * 3, "its own ceiling kept"
     assert seen["o-low"][-1] == base, "the base's ceiling per unit as the bound"
+    assert seen["o-lora"][-1] == base * 5, "a LoRA order keeps its own ceiling: its archives name its price"
 
 
 def test_board_refuses_adapter_rank_over_base_max(tmp_path):
