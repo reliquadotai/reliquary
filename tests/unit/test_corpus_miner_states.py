@@ -303,3 +303,26 @@ def test_the_ban_check_reads_the_document_at_most_every_few_seconds(r2):
     clock[0] += BAN_CHECK_MAX_AGE_SECONDS + 0.1
     assert asyncio.run(is_banned("B"))
     assert BAN_CHECK_MAX_AGE_SECONDS <= 5
+
+
+def test_a_base_shares_the_forfeit_but_not_the_ban(r2):
+    """BASE_TRUST_FIELDS: a confirmed failure on one order of a base forfeits the hotkey's unpaid work on the
+    others (the later forfeit wins); suspicion and bans stay on the order that saw the failure."""
+    import asyncio
+
+    from reliquary.corpus.audit_policy import AuditParams, after_confirmed_failure, forfeits
+    from reliquary.infrastructure.corpus_record_store import BucketRecordStore
+    from reliquary.validator.corpus_miner_states import BASE_TRUST_FIELDS, MinerStates
+
+    params = AuditParams()
+    a = MinerStates(BucketRecordStore(), "order-a", trust_id="trust-base", trust_fields=BASE_TRUST_FIELDS)
+    b = MinerStates(BucketRecordStore(), "order-b", trust_id="trust-base", trust_fields=BASE_TRUST_FIELDS)
+    plain = MinerStates(BucketRecordStore(), "order-c", trust_id="trust-base")
+    asyncio.run(a.update("hk", lambda m: after_confirmed_failure(m, params, 1000.0, "f" * 64, received_at=500.0)))
+    seen_by_b = asyncio.run(b.get("hk"))
+    assert seen_by_b.forfeit_before == 500.0 and forfeits(seen_by_b, 400.0) and not forfeits(seen_by_b, 600.0)
+    assert seen_by_b.suspect_until is None and seen_by_b.banned_until is None
+    assert asyncio.run(a.get("hk")).suspect_until is not None
+    assert asyncio.run(plain.get("hk")).forfeit_before is None, "the default trust shares the probation alone"
+    asyncio.run(b.update("hk", lambda m: after_confirmed_failure(m, params, 1100.0, "e" * 64, received_at=450.0)))
+    assert asyncio.run(a.get("hk")).forfeit_before == 500.0, "an earlier forfeit never moves a later one back"
