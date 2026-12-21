@@ -1182,3 +1182,48 @@ def test_receipts_saved_per_order_are_counted_per_hotkey_after_a_restart(tmp_pat
     env.coord.state_path.write_text(json.dumps(doc))
     env.coord.restore()
     assert env.coord._seen == {"5Miner": [1.0, 2.0, 3.0]}
+
+
+def test_the_state_file_keeps_no_sequence_and_a_restart_reads_it_back(tmp_path):
+    env = Env(tmp_path, kind="gen", prompts=3, samples=2)
+    env.deliver()
+    env.sweep()
+    saved = json.loads((tmp_path / "audit.json").read_text())
+    assert saved["items"] and all("tokens" not in i and "routing" not in i for i in saved["items"])
+    before = {sid: (i["tokens"], i.get("routing")) for sid, i in env.coord._items.items()}
+    again = env.make()
+    again.restore()
+    assert {sid: (i["tokens"], i.get("routing")) for sid, i in again._items.items()} == before
+
+
+def test_a_state_saved_with_its_sequences_moves_them_to_the_payload_store(tmp_path):
+    env = Env(tmp_path, kind="gen", prompts=2, samples=1)
+    env.deliver()
+    env.sweep()
+    old = env.coord.snapshot()
+    old["items"] = [{**i, "tokens": env.coord._items[i["sid"]]["tokens"], "routing": None} for i in old["items"]]
+    (tmp_path / "audit.json").write_text(json.dumps(old))
+    (tmp_path / "audit.payloads.sqlite3").unlink()
+    again = env.make()
+    again.restore()
+    assert {sid: i["tokens"] for sid, i in again._items.items()} == {
+        sid: i["tokens"] for sid, i in env.coord._items.items()}
+    third = env.make()
+    third.restore()
+    assert set(third._items) == set(env.coord._items), "migrated once, read back from the store after"
+
+
+def test_a_decided_items_payload_leaves_the_store(tmp_path):
+    import sqlite3
+
+    env = Env(tmp_path, kind="gen", prompts=12, samples=1)
+    env.sampled()
+    delivered = [sid for _, sids in env.deliver() for sid in sids]
+    env.sweep()
+    held = [sid for sid in delivered if not drawn(RAND, sid, 0.2)]
+    env.clock.t += HOLD_S + 1
+    env.sweep()
+    env.coord.save()
+    rows = {r[0] for r in sqlite3.connect(tmp_path / "audit.payloads.sqlite3").execute("SELECT sid FROM payloads")}
+    assert held and not set(held) & set(env.coord._items) and not set(held) & rows
+    assert rows == set(env.coord._items), "the store holds exactly the items still pending"
