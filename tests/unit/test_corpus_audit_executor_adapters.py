@@ -163,6 +163,74 @@ def test_routing_installed_per_item_on_replay_base(events):
                       ("set", 8, 2, 2), ("score", 1), "clear", "exit"]
 
 
+def test_single_turn_items_are_replayed_in_one_batch(events):
+    """A replay base's single-turn items go to the scorer together, each under its own claim; a bad routing, a
+    twin of another item's tokens and an episode stay alone."""
+    shape = RoutingShape(layers=2, top_k=2, experts=8)
+    routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
+
+    class Replay:
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def __exit__(self, *exc):
+            events.append("exit")
+
+        def set_many(self, entries):
+            events.append(("set_many", [(len(t), rows, p) for t, _c, rows, p in entries]))
+
+        def stats_of(self, j):
+            return j, 10 * (j + 1)
+
+        def set(self, canonical, rows, prompt_len):
+            events.append(("set", rows))
+
+        def stats(self):
+            return 7, 70
+
+        def clear(self):
+            events.append("clear")
+
+    ex = _executor(_Model(), routing_shape=shape, replay_for=lambda model: Replay())
+    out = ex._score(_lease([_item([1, 2, 3, 4], routing=routing(3)), _item([1, 2, 3]),
+                            _item([5, 6, 7], routing=routing(2)), _item([1, 2, 3, 4], routing=routing(3))]))
+    assert [o["status"] for o in out] == ["ok", "error", "ok", "ok"]
+    assert [o.get("routing") for o in out] == [{"cells_over": 0, "cells": 10}, None,
+                                               {"cells_over": 1, "cells": 20}, {"cells_over": 7, "cells": 70}]
+    assert events == ["enter", ("set_many", [(4, 3, 2), (3, 2, 2)]), ("score", 2), "clear",
+                      ("set", 3), ("score", 1), "clear", "exit"]
+
+
+def test_a_failed_batch_is_replayed_one_by_one(events, monkeypatch):
+    shape = RoutingShape(layers=2, top_k=2, experts=8)
+    routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
+
+    class Replay:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def set_many(self, entries):
+            raise ValueError("a forward holds a sequence the replay was not given")
+
+        def set(self, canonical, rows, prompt_len):
+            events.append(("set", rows))
+
+        def stats(self):
+            return 1, 2
+
+        def clear(self):
+            pass
+
+    ex = _executor(_Model(), routing_shape=shape, replay_for=lambda model: Replay())
+    out = ex._score(_lease([_item([1, 2, 3, 4], routing=routing(3)), _item([5, 6, 7], routing=routing(2))]))
+    assert [o.get("routing") for o in out] == [{"cells_over": 1, "cells": 2}] * 2
+    assert events == [("set", 3), ("score", 1), ("set", 2), ("score", 1)]
+
+
 def test_load_test_item_without_adapter_is_an_error_result():
     ex = _executor(_Model())
     sha, ok, detail = ex._load_test(_lease([_item([1] * 20, load_test=True)]))

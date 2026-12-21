@@ -211,3 +211,107 @@ def test_stats_between_on_recorded_rows():
     assert replay.stats_between(7, 9) == (2, 4)
     with pytest.raises(ValueError):
         replay.stats_between(2, 5)
+
+
+OTHER = [1, 8, 4, 22, 40, 13, 2]          # a second, shorter sequence: padded in a batch with IDS
+
+
+def _single(model, ids, canonical, prompt_len):
+    """One sequence replayed alone: its completion states and stats."""
+    from reliquary.moe.replay import RouterReplay
+    from reliquary.validator.corpus_audit import batch_completion_hidden_states
+
+    with RouterReplay(model, inv_epsilon=EPS) as replay:
+        replay.set(canonical, rows=len(ids) - 1, prompt_len=prompt_len)
+        [hidden] = batch_completion_hidden_states(model, [(ids, prompt_len)])
+        return hidden, replay.stats()
+
+
+def test_a_batch_replays_each_sequence_as_alone(model):
+    """Right-padded together, each sequence routes to its own claim and gets the stats it gets alone."""
+    from reliquary.moe.replay import RouterReplay
+    from reliquary.validator.corpus_audit import batch_completion_hidden_states
+
+    claims = [(IDS, _bottom(model), PROMPT_LEN), (OTHER, _own(model, OTHER)[1], 3)]
+    alone = [_single(model, ids, c, p) for ids, c, p in claims]
+    with RouterReplay(model, inv_epsilon=EPS) as replay:
+        replay.set_many([(ids, c, len(ids) - 1, p) for ids, c, p in claims])
+        batched = batch_completion_hidden_states(model, [(OTHER, 3), (IDS, PROMPT_LEN)])   # another order
+        stats = [replay.stats_of(0), replay.stats_of(1)]
+    torch.testing.assert_close(batched[1], alone[0][0], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(batched[0], alone[1][0], atol=1e-5, rtol=1e-5)
+    assert stats == [alone[0][1], alone[1][1]]
+    layers = len(_routers(model))
+    assert stats[0] == ((len(IDS) - PROMPT_LEN) * layers,) * 2 and stats[1] == (0, (len(OTHER) - 3) * layers)
+
+
+def test_a_batched_entry_forwarded_alone_keeps_its_claim(model):
+    """A row prefilled again on its own (the draw recheck) still finds its claim among the batch's."""
+    from reliquary.moe.replay import RouterReplay
+    from reliquary.validator.corpus_audit import batch_completion_hidden_states
+
+    hidden, stats = _single(model, IDS, _bottom(model), PROMPT_LEN)
+    with RouterReplay(model, inv_epsilon=EPS) as replay:
+        replay.set_many([(OTHER, _own(model, OTHER)[1], len(OTHER) - 1, 3),
+                         (IDS, _bottom(model), len(IDS) - 1, PROMPT_LEN)])
+        [again] = batch_completion_hidden_states(model, [(IDS, PROMPT_LEN)])
+        assert replay.stats_of(1) == stats
+        with pytest.raises(RuntimeError):
+            replay.stats_of(0)                  # never forwarded
+    torch.testing.assert_close(again, hidden, atol=1e-6, rtol=0)
+
+
+def test_a_batch_refuses_a_sequence_it_was_not_given_and_twin_entries(model):
+    from reliquary.moe.replay import RouterReplay
+    from reliquary.validator.corpus_audit import batch_completion_hidden_states
+
+    own = _own(model)[1]
+    with RouterReplay(model, inv_epsilon=EPS) as replay:
+        replay.set_many([(IDS, own, len(IDS) - 1, PROMPT_LEN)])
+        with pytest.raises(ValueError, match="not given"):
+            batch_completion_hidden_states(model, [(IDS, PROMPT_LEN), (OTHER, 3)])
+        with pytest.raises(ValueError, match="same tokens"):
+            replay.set_many([(IDS, own, len(IDS) - 1, PROMPT_LEN)] * 2)
+        replay.clear()
+        plain = _forward(model)
+    torch.testing.assert_close(plain, _forward(model), atol=0, rtol=0)
+
+
+def test_the_executor_gives_the_same_verdicts_batched_as_one_by_one(model):
+    """The audit executor end to end on the tiny Qwen4: real replay, real scorer, forced-draw items. Batched, each
+    item's draw diagnostics and routing statistic are the ones it gets scored alone."""
+    from reliquary.base_market.draw import audit_spec
+    from reliquary.moe.replay import RouterReplay
+    from reliquary.moe.routing import RoutingShape, encode_routing
+    from reliquary.validator.corpus_audit_executor import AuditExecutor
+    from reliquary.validator.corpus_audit_protocol import AUDIT_PROTOCOL_V3, AuditLease
+
+    layers, k = len(_routers(model)), _routers(model)[0].top_k
+    shape = RoutingShape(layers=layers, top_k=k, experts=int(_routers(model)[0].num_experts))
+    draw = audit_spec("0" * 32, 0, None, 1.0).to_wire()
+    third = [3, 9, 27, 81, 4, 16, 64, 2, 6]
+    items = [{"tokens": ids, "prompt_len": p, "proofs": [], "draw": draw, "routing": encode_routing(c)}
+             for ids, c, p in [(IDS, _bottom(model), PROMPT_LEN), (OTHER, _own(model, OTHER)[1], 3),
+                               (third, _own(model, third)[1], 2)]]
+    lease = AuditLease.model_validate({
+        "protocol": AUDIT_PROTOCOL_V3, "lease_id": "1" * 32, "model_id": "m", "model_revision": "r",
+        "chunk_tokens": 8, "topk": 4, "expires_at": 1e12, "items": items, "dtype": "bfloat16"})
+
+    class OneByOne(RouterReplay):
+        set_many = property(lambda self: (_ for _ in ()).throw(AttributeError("set_many")))
+
+    def run(replay_class):
+        ex = AuditExecutor(http=None, executor_id="e", token="t", model_id="m", model_revision="r",
+                           prefix="/rl/internal/audit", base_market=True, routing_shape=shape,
+                           replay_for=lambda m: replay_class(m, inv_epsilon=EPS), batch_tokens=4096)
+        ex._models = {"bfloat16": model}
+        return ex._score(lease)
+
+    batched, alone = run(RouterReplay), run(OneByOne)
+    assert [o["status"] for o in batched] == ["ok"] * 3
+    assert [o["routing"] for o in batched] == [o["routing"] for o in alone]
+    assert batched[0]["routing"]["cells_over"] > 0 and batched[1]["routing"]["cells_over"] == 0
+    for b, a in zip(batched, alone):
+        assert b["draw"].keys() == a["draw"].keys()
+        for key, value in b["draw"].items():
+            assert value == pytest.approx(a["draw"][key], rel=1e-4, abs=1e-5), key
