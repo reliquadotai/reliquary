@@ -1152,3 +1152,33 @@ def test_base_task_load_drains_at_bucket_latency(tmp_path):
     rate = held / drain_s
     print(f"drained {held} held sequences in {drain_s:.2f} s ({rate:.0f} sequences/s); longest turn {max(turns):.2f} s")
     assert rate > 200 / 60 * 3, "three times the load"
+
+
+def _hex(n):
+    import hashlib
+    return hashlib.sha256(f"sid-{n}".encode()).hexdigest()
+
+
+def test_a_hotkeys_receipts_on_every_order_count_for_the_slow_hotkey_rule(tmp_path):
+    """q 0.2: a hotkey needs 5 receipts in the hold to be sampled. Three on each of two orders of the base are six:
+    drawn at q, not audited whole because each order alone saw three."""
+    env = Env(tmp_path, kind="gen", prompts=1, samples=1)
+    env.sampled()
+    sids = [_hex(n) for n in range(6)]
+    for n, sid in enumerate(sids):
+        order, job = (ORDER, JOB) if n < 3 else ("order-gen-other", "order-gen-2")
+        env.coord.deliver(order, sid, {"job_id": job, "board_job": "b", "seq": 0, "slot": 0, "tokens": [1, 2, 3, 4],
+                                       "prompt_len": 3, "draw": audit_spec("0" * 32, 0, DRAW, 0.7).to_wire(),
+                                       "adapter": None, "hotkey": "5Miner", "received_at": env.clock.t,
+                                       "kind": "gen", "routing": None, "delivered": None})
+    env.sweep()
+    queued = {sid for sid, i in env.coord._items.items() if i["state"] == "queued"}
+    assert queued == {sid for sid in sids if drawn(RAND, sid, 0.2)} and len(queued) < len(sids)
+
+
+def test_receipts_saved_per_order_are_counted_per_hotkey_after_a_restart(tmp_path):
+    env = Env(tmp_path, kind="gen")
+    doc = env.coord.snapshot() | {"seen": {f"{ORDER}|5Miner": [1.0, 2.0], "order-gen-other|5Miner": [3.0]}}
+    env.coord.state_path.write_text(json.dumps(doc))
+    env.coord.restore()
+    assert env.coord._seen == {"5Miner": [1.0, 2.0, 3.0]}

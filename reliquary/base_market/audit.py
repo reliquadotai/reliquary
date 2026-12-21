@@ -6,6 +6,8 @@ audit executors claim, and what a verdict does.
   audited at 100 % in probation or suspect, else drawn at the order's q from the drand round after its receipt
   (``randomness``), else held ``hold_seconds`` and paid unaudited (looked at again then: a sequence its miner's
   confirmed failure forfeits, or of a banned miner, is unpaid; a miner back in probation or suspect is audited).
+  A hotkey's recent receipts (the slow-hotkey rule) count over every order of the base, and its forfeit is shared
+  with them through the same document (``BASE_TRUST_FIELDS``): a miner spreads its flow over the base's orders.
 * **Leases** (``claim``): the oldest queued sequence's adapter, then every queued sequence of that adapter up to a
   lease's item and token bounds; each item carries ``adapter: {sha256, url}`` (a signed URL) and, on a replay base,
   the miner's ``routing``. A load test (one per ``validating`` adapter, ``load_tests``) goes out first, alone in its
@@ -147,7 +149,7 @@ class AuditCoordinator:
         self.trust_id = trust_doc_id(base)
         self._items: dict[str, dict] = {}
         self._done: dict[str, None] = {}                 # ordered: oldest first
-        self._seen: dict[str, list[float]] = {}          # "order|hotkey" -> receipts inside the hold
+        self._seen: dict[str, list[float]] = {}          # hotkey -> its receipts inside the hold, every order
         self._jobs: dict[str, str] = {}                  # order -> its corpus job id
         self._load_tested: dict[str, float] = {}
         self._leases: dict[str, dict] = {}
@@ -189,7 +191,7 @@ class AuditCoordinator:
             return
         self._items[sid] = {**item, "sid": sid, "order": order_id, "state": "undecided", "errors": 0}
         self._jobs[order_id] = item["job_id"]
-        self._seen.setdefault(f"{order_id}|{item['hotkey']}", []).append(float(item["received_at"]))
+        self._seen.setdefault(item["hotkey"], []).append(float(item["received_at"]))
         self._dirty = True
 
     def holds(self, sid: str) -> bool:
@@ -219,7 +221,7 @@ class AuditCoordinator:
         self._items[sid] = entry
         self._jobs[order_id] = item["job_id"]
         for miner in {s["miner"] for s in spans}:
-            self._seen.setdefault(f"{order_id}|{miner}", []).append(received)
+            self._seen.setdefault(miner, []).append(received)
         self._dirty = True
 
     def on_unrecorded_turns(self, order_id: str, episode_id: str, item: dict) -> None:
@@ -566,7 +568,7 @@ class AuditCoordinator:
                     known, randomness = await self._randomness(item)
                     if not known:
                         continue
-                    recent = len(self._seen.get(f"{order}|{item['hotkey']}", ()))
+                    recent = len(self._seen.get(item["hotkey"], ()))
                     choice = decision(state, params=params, now=now, received_at=item["received_at"],
                                       recent_submissions=recent, randomness_hex=randomness,
                                       submission_id=item["sid"])
@@ -583,7 +585,7 @@ class AuditCoordinator:
         if not known:
             return None
         choices = {decision(states[m], params=params, now=now, received_at=item["received_at"],
-                            recent_submissions=len(self._seen.get(f"{order}|{m}", ())), randomness_hex=randomness,
+                            recent_submissions=len(self._seen.get(m, ())), randomness_hex=randomness,
                             submission_id=item["sid"]) for m in miners}
         if choices & {"audit", "void_banned"}:
             return "audit"
@@ -725,11 +727,12 @@ class AuditCoordinator:
     def _miner_states(self, order: str):
         states = self._states.get(order)
         if states is None:
-            from reliquary.validator.corpus_miner_states import MinerStates
+            from reliquary.validator.corpus_miner_states import BASE_TRUST_FIELDS, MinerStates
 
             states = self._states[order] = MinerStates(
                 self.records_of(order), self._jobs[order], trust_id=self.trust_id,
-                trust_cap=self.params_of(order).probation_submissions, clock=self.clock)
+                trust_cap=self.params_of(order).probation_submissions, clock=self.clock,
+                trust_fields=BASE_TRUST_FIELDS)
         return states
 
     async def _update_state(self, order: str, hotkey: str, change) -> None:
@@ -958,7 +961,11 @@ class AuditCoordinator:
                                                              "reason": None if admitted else "refused",
                                                              "charge": False}
         self._done = dict.fromkeys(doc.get("done") or ())
-        self._seen = {k: [float(t) for t in v] for k, v in (doc.get("seen") or {}).items()}
+        # Keys written before 2026-12-21 were "order|hotkey": counted per hotkey from now on.
+        seen: dict[str, list[float]] = {}
+        for key, times in (doc.get("seen") or {}).items():
+            seen.setdefault(key.rsplit("|", 1)[-1], []).extend(float(t) for t in times)
+        self._seen = seen
         self._jobs = dict(doc.get("jobs") or {})
         self._load_tested = {k: float(v) for k, v in (doc.get("load_tested") or {}).items()}
 
