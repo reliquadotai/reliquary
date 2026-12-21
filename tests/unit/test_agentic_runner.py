@@ -12,7 +12,6 @@ import pytest
 pytest.importorskip("reliquary_harness.loop")
 pytest.importorskip("reliquary_harness.engine")
 
-from reliquary.agentic import runner as runner_module  # noqa: E402
 from reliquary.agentic.runner import EpisodeRunner, StopEpisode, turn_from_tokens  # noqa: E402
 from reliquary_harness.engine import Turn  # noqa: E402
 
@@ -129,57 +128,3 @@ def test_turn_from_tokens_parses_calls():
     assert turn.calls == (("call_0", "bash", '{"cmd": "ls"}'),)
     assert turn.finish_reason == "length" and turn.prompt_ids == (1, 2) and turn.completion_ids == (7, 8)
     assert turn_from_tokens(FakeRenderer(), [1], [5], "stop").calls == ()
-
-
-def test_miner_wrapper_keeps_its_public_surface():
-    from reliquary.miner import harness_episode as miner
-
-    assert miner.FINISH_MARGIN_S == runner_module.FINISH_MARGIN_S == 60.0
-    assert miner.CANCELLED_FINISH_TIMEOUT_S == runner_module.CANCELLED_FINISH_TIMEOUT_S
-    assert {"HarnessEpisodeRunner", "HarnessEpisodeResult", "validator_calls"} <= set(miner.__all__)
-    turn = Turn((1,), (7,), (), "stop")
-    assert miner.validator_calls(SimpleNamespace(spec=None), turn) is turn
-    mcp = SimpleNamespace(spec=SimpleNamespace(actions={"mode": "mcp"}), tool_calls=FakeRenderer().tool_calls)
-    assert miner.validator_calls(mcp, turn).calls == (("call_0", "bash", '{"cmd": "ls"}'),)
-
-
-def test_miner_wrapper_unchanged(monkeypatch):
-    """The miner's runner plays through the shared one, its engine as the model and its format stop intact."""
-    from reliquary.miner import harness_episode as miner
-
-    client = FakeClient()
-    ec = types.ModuleType("reliquary_sandbox.episode_client")
-    ec.EpisodeClient = lambda url: client
-    monkeypatch.setitem(sys.modules, "reliquary_sandbox.episode_client", ec)
-    for name, attrs in (("reliquary_sandbox.attest", {}),
-                        ("reliquary_sandbox.attest.records", {"FUNCTIONS_TOOLS_VERSION": "reliquary-tools/3"})):
-        module = types.ModuleType(name)
-        module.__dict__.update(attrs)
-        monkeypatch.setitem(sys.modules, name, module)
-    swe = types.ModuleType("reliquary.environment.agentic_swe")      # needs the pinned harness
-    swe.is_native_pin = lambda pin: False
-    monkeypatch.setitem(sys.modules, "reliquary.environment.agentic_swe", swe)
-    sessions = []
-
-    class Engine:
-        def __init__(self, renderer, *, client, model, sampling):
-            self.renderer = renderer
-
-        async def turn(self, prompt_ids, *, session_id, bridged_from):
-            sessions.append(session_id)
-            return turn_from_tokens(self.renderer, prompt_ids, [8], "stop")
-
-    monkeypatch.setattr("reliquary_harness.engine.GenerateEngine", Engine)
-
-    async def run():
-        runner = miner.HarnessEpisodeRunner(
-            gateway_url="u", model="m", renderer_dir="d", generate_url="g",
-            sampling=SimpleNamespace(temperature=1.0, top_p=1.0), max_tokens=8, max_turns=3,
-            client=object(), load_renderer=lambda directory, tools: FakeRenderer())
-        traces = []
-        return await runner.run(token={}, prompt="go", on_trace=traces.append), traces
-
-    result, traces = asyncio.run(run())
-    assert isinstance(result, miner.HarnessEpisodeResult) and result.error is None
-    assert result.trace.stop_condition == "agent_completed" and traces == [result.trace]
-    assert sessions == [result.trace.id]

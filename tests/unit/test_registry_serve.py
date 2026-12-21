@@ -16,7 +16,6 @@ from reliquary.customer_env.registry import Registry, subnet_key
 from reliquary.customer_env.registry_watch import CATALOG_FILE, SHADOW_FILE, RegistryWatch
 from reliquary.env_catalog import CATALOG_FILE_ENV, CODE_CATALOG, catalog_document, from_document
 from reliquary.protocol.release_contract import canonical_json_bytes
-from tests.unit.test_rl_supervisor import Rig
 
 KEY = Keypair.create_from_mnemonic(Keypair.generate_mnemonic())
 
@@ -233,24 +232,6 @@ class Watch:
     def tick(self):
         changed, self.changed = self.changed, False
         return changed
-
-
-def test_the_supervisor_waits_for_a_catalog_and_restarts_controllers_on_a_new_one(tmp_path):
-    watch = Watch()
-    rig = Rig(tmp_path, registry_watch=watch)
-    rig.add("t-a")
-    rig.sup.tick()
-    assert rig.spawned == []
-    watch.ready = True
-    rig.sup.tick()
-    assert rig.spawned == [("t-a", 9100)]
-    watch.changed = True
-    rig.sup.tick()
-    assert rig.procs["t-a"].signals == ["term"] and rig.spawned == [("t-a", 9100)]
-    rig.procs["t-a"].code = 0
-    rig.sup.tick()
-    rig.sup.tick()
-    assert [t for t, _ in rig.spawned] == ["t-a", "t-a"]
 
 
 # -- the sync other hosts run next to their services ---------------------------------------------------------

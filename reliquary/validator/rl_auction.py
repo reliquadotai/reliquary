@@ -35,8 +35,16 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from reliquary.corpus.token_auction import (
-    CONTRACT_WINDOW_PARAM, PRICING_AUCTION, PRICING_CONTRACT, PRICING_MODES, PRICING_PARAM, AuctionParams, Terms,
-    TokenAuction, auction_params, contract_window_seconds, pricing_mode, state_path_for,
+    PRICING_AUCTION,
+    PRICING_CONTRACT,
+    PRICING_MODES,
+    AuctionParams,
+    Terms,
+    TokenAuction,
+    auction_params,
+    contract_window_seconds,
+    pricing_mode,
+    state_path_for,
 )
 
 LAG_TARGET_PARAM = "rl_auction_lag_target"
@@ -60,10 +68,6 @@ FINAL_STOPS = frozenset({"retired", "deadline", "max_steps", "max_tokens", "regi
 logger = logging.getLogger(__name__)
 
 
-def rl_auction_declared(params: Mapping | None) -> bool:
-    return isinstance(params, Mapping) and params.get(PRICING_PARAM) in PRICING_MODES
-
-
 def lag_target(params: Mapping | None) -> int:
     value = (params or {}).get(LAG_TARGET_PARAM, DEFAULT_LAG_TARGET)
     if isinstance(value, bool) or float(value) != int(float(value)) or not 1 <= int(float(value)) <= MAX_LAG_TARGET:
@@ -78,26 +82,6 @@ def env_budget(share: float, batch_groups: int, lag: int, buffered: int, trainab
     if missing <= 0:
         return 0
     return math.ceil(missing / max(YIELD_FLOOR, min(1.0, float(trainable))))
-
-
-def auction_settings(params: Mapping, targets: Mapping[str, float], *, batch_groups: int) -> dict | None:
-    """The registry params an RL auction reads (pricing, the ceiling and its emission, the lag target), checked;
-    None when the task is not priced by auction or contract. ValueError on a bad declaration."""
-    from reliquary.validator.corpus_periods import MAX_PRICE_PARAMS
-
-    if not rl_auction_declared(params):
-        if PRICING_PARAM in params:
-            raise ValueError(f"unknown pricing {params[PRICING_PARAM]!r}")
-        return None
-    declared = auction_params(params)
-    if declared is None:
-        return None
-    lag_target(params)
-    if batch_groups < 1 or not targets:
-        raise ValueError("an RL auction needs the trainer's batch and a target mix")
-    return {k: params[k] for k in (PRICING_PARAM, LAG_TARGET_PARAM, TRAINING_ORDER_PARAM, CONTRACT_WINDOW_PARAM,
-                                   *MAX_PRICE_PARAMS)
-            if k in params}
 
 
 class RlAuctions:
@@ -472,5 +456,4 @@ class RlAuctions:
             auction.save(force=True)
 
 
-__all__ = ["DEFAULT_LAG_TARGET", "FINAL_STOPS", "auction_settings", "LAG_TARGET_PARAM", "RlAuctions", "env_budget",
-           "lag_target", "rl_auction_declared"]
+__all__ = ["DEFAULT_LAG_TARGET", "FINAL_STOPS", "LAG_TARGET_PARAM", "RlAuctions", "env_budget", "lag_target"]

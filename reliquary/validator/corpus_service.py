@@ -1648,25 +1648,6 @@ async def verify_ledgers(store: Any, job: JobSpec) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 
 
-def refuse_unsigned_corpus_submissions(request: CorpusSubmissionRequest) -> bool:
-    """Refuse every submission, because nothing can yet verify one.
-
-    ``protocol/signatures.py`` binds a GRPO window envelope -- window, merkle
-    root, drand round -- and carries no binding over a corpus submission's job,
-    cursor or tokens; no miner signs one either. Until that binding exists this
-    is what the mount wires in, so the route is reachable and unusable rather
-    than open. Not a placeholder to be quietly replaced by ``True``: replacing
-    it means writing the binding.
-
-    Raises rather than returning False so the miner is told this validator
-    cannot verify, not that its signature was wrong.
-    """
-    del request
-    raise CorpusSignatureUnavailable(
-        "this binary carries no corpus signature binding"
-    )
-
-
 def _refuse(
     reason: CorpusRejectReason, detail: Mapping[str, Any] | None = None
 ) -> CorpusSubmissionResponse:
@@ -3842,66 +3823,15 @@ def build_corpus_jobs_router(routers: Mapping[str, APIRouter] | CorpusJobRoutes,
     return router
 
 
-__all__ = [
-    "ASK_PATH",
-    "ASK_SCOPED_PATH",
-    "AUCTION_SCOPED_PATH",
-    "CURSOR_PATH",
-    "CURSOR_SCOPED_PATH",
-    "EXIT_SCOPED_PATH",
-    "CorpusJobRoutes",
-    "CorpusPromptSourceError",
-    "JOB_RETIRED",
-    "CorpusSignatureUnavailable",
-    "EnvironmentPromptJob",
-    "JOBS_PATH",
-    "NEXT_PATH",
-    "NEXT_SCOPED_PATH",
-    "OPEN_CACHE_SECONDS",
-    "OPEN_MAX_PROMPTS",
-    "LEASE_PATH",
-    "LEASE_RELEASE_PATH",
-    "LEASE_RELEASE_SCOPED_PATH",
-    "LEASE_SCOPED_PATH",
-    "OPEN_PATH",
-    "OPEN_SCOPED_PATH",
-    "SKIP_PATH",
-    "SKIP_SCOPED_PATH",
-    "STANDING_ASKS_PATH",
-    "JOB_PATH",
-    "JOB_SCOPED_PATH",
-    "LEDGER_SCHEMA",
-    "LEDGER_SCHEMA_V1",
-    "LEDGER_SCHEMA_V2",
-    "LEDGER_SCHEMA_V3",
-    "LedgerState",
-    "MAX_RESOLVED_PROMPT_SOURCES",
-    "LedgerSnapshotError",
-    "PromptFidelity",
-    "RECORD_SCHEMA",
-    "SEAL_THRESHOLD",
-    "SEGMENT_MAX",
-    "SUBMIT_PATH",
-    "SUBMIT_SCOPED_PATH",
-    "SeenIndex",
-    "SeenView",
-    "SegmentRef",
-    "SingleTurnPromptJob",
-    "SingleTurnPromptRenderer",
-    "ChatTemplatePromptRenderer",
-    "CHAT_TEMPLATE_RENDERERS",
-    "build_corpus_jobs_router",
-    "build_corpus_router",
-    "downgrade_ledgers_v1",
-    "ensure_ledgers_v2",
-    "migrate_ledgers_at_startup",
-    "verify_ledgers",
-    "ledger_snapshot",
-    "prompt_job_for_spec",
-    "rebuild_ledgers",
-    "recover_pending_records",
-    "seal_chunks",
-    "refuse_unsigned_corpus_submissions",
-    "renderer_for_job",
-    "resolve_prompt_source",
-]
+__all__ = ["ASK_PATH", "ASK_SCOPED_PATH", "AUCTION_SCOPED_PATH", "CURSOR_PATH", "CURSOR_SCOPED_PATH",
+    "EXIT_SCOPED_PATH", "CorpusJobRoutes", "CorpusPromptSourceError", "JOB_RETIRED", "CorpusSignatureUnavailable",
+    "EnvironmentPromptJob", "JOBS_PATH", "NEXT_PATH", "NEXT_SCOPED_PATH", "OPEN_CACHE_SECONDS", "OPEN_MAX_PROMPTS",
+    "LEASE_PATH", "LEASE_RELEASE_PATH", "LEASE_RELEASE_SCOPED_PATH", "LEASE_SCOPED_PATH", "OPEN_PATH",
+    "OPEN_SCOPED_PATH", "SKIP_PATH", "SKIP_SCOPED_PATH", "STANDING_ASKS_PATH", "JOB_PATH", "JOB_SCOPED_PATH",
+    "LEDGER_SCHEMA", "LEDGER_SCHEMA_V1", "LEDGER_SCHEMA_V2", "LEDGER_SCHEMA_V3", "LedgerState",
+    "MAX_RESOLVED_PROMPT_SOURCES", "LedgerSnapshotError", "PromptFidelity", "RECORD_SCHEMA", "SEAL_THRESHOLD",
+    "SEGMENT_MAX", "SUBMIT_PATH", "SUBMIT_SCOPED_PATH", "SeenIndex", "SeenView", "SegmentRef", "SingleTurnPromptJob",
+    "SingleTurnPromptRenderer", "ChatTemplatePromptRenderer", "CHAT_TEMPLATE_RENDERERS", "build_corpus_jobs_router",
+    "build_corpus_router", "downgrade_ledgers_v1", "ensure_ledgers_v2", "migrate_ledgers_at_startup",
+    "verify_ledgers", "ledger_snapshot", "prompt_job_for_spec", "rebuild_ledgers", "recover_pending_records",
+    "seal_chunks", "renderer_for_job", "resolve_prompt_source"]

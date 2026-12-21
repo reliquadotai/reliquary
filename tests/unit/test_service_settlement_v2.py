@@ -6,7 +6,6 @@ import pytest
 
 from reliquary.protocol.service_contract import ServiceContract
 from reliquary.protocol.service_schedule import initial_schedule
-from reliquary.services.exploration import exploration_cap, exploration_price
 from reliquary.services.settlement import SettlementError, settle_window, validate_service_archive_v2
 from tests.unit.service_v2_fixtures import CODE, MATH, contract_v2, contract_v2_dict
 
@@ -265,31 +264,6 @@ def test_price_and_cap_come_from_the_contract_in_settle_and_validate():
         settle([], pools, {MATH: {"x": 14}}, contract=richer)
     with pytest.raises(SettlementError, match="another order"):
         settle_window(archive=archive([]), envelope=envelope(contract, pools), contract=richer, exploration={}, aborted=False)
-
-
-def test_ledger_cap_and_settlement_cap_are_the_same_test(tmp_path):
-    """What the ledger admits, settlement accepts: fill a ledger to its cap and settle its counts."""
-    import sqlite3
-
-    from reliquary.services.exploration import ExplorationLedger
-    for picks, slots, pool in ((6, 8, 0.4), (7, 16, 0.32), (2, 4, 1e-7), (3, 5, 0.123456789)):
-        book = ExplorationLedger(sqlite3.connect(":memory:"), order_sha256="a" * 64)
-        price = exploration_price(pool, picks_target=picks, batch_slots=slots, price_bps=1500)
-        cap = exploration_cap(pool, cap_bps=1000)
-        i = 0
-        with book.db:
-            while book.reserve(window=1, environment=MATH, observation_id=f"{i:064x}", hotkey=f"h{i % 3}", prompt_idx=i,
-                               amount=price, cap=cap, draw_round=5, new_hotkey_audit_groups=0) is not None:
-                i += 1
-            book.resolve_draws(1, environment=MATH, beacon_for_round=lambda r: "ab" * 32, audit_bps=0, run_salt=b"s" * 32)
-            book.finalize_window(1, environment=MATH)
-        assert i == 1000 * picks * slots // 1500                 # 10 % of the pool in 15 % units
-        counts = book.payable(1, environment=MATH)
-        assert sum(counts.values()) == i
-        record = settle([("a", MATH)] * (picks * slots), {MATH: pool, CODE: pool}, {MATH: counts}, picks=picks, slots=slots)
-        validate(record, picks=picks, slots=slots)
-        assert math.fsum(v for v in record["service_training_by_environment"][MATH].values()) + math.fsum(
-            n * price * record["service_scale_by_environment"][MATH] for n in counts.values()) == pytest.approx(pool, abs=1e-12)
 
 
 def good_record():

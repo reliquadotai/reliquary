@@ -594,34 +594,6 @@ def test_the_vocab_size_is_read_from_the_config(tmp_path):
         _config_vocab_size(tmp_path)
 
 
-@pytest.mark.parametrize("flag", ["1", "0"])
-def test_the_cli_passes_intake_only(monkeypatch, flag):
-    from reliquary.cli import main
-    from reliquary.validator import corpus_validator
-
-    seen = []
-
-    async def fake(**kwargs):
-        seen.append(kwargs)
-
-    monkeypatch.setattr(corpus_validator, "run_corpus_validator", fake)
-    monkeypatch.setenv("RELIQUARY_CORPUS_INTAKE_ONLY", flag)
-    for jobs in ([("e", 0.1)], [("e", 0.1), ("f", 0.2)]):
-        asyncio.run(main._run_corpus(jobs=jobs, wallet=None, netuid=1, signer_client=None,
-                                     http_host="h", http_port=1, set_weights=False))
-    assert [k["intake_only"] for k in seen] == [flag == "1"] * 2
-
-
-def test_the_cli_refuses_intake_only_with_the_split(monkeypatch):
-    from reliquary.cli import main
-
-    monkeypatch.setenv("RELIQUARY_CORPUS_INTAKE_ONLY", "1")
-    monkeypatch.setenv("RELIQUARY_CORPUS_SPLIT", "1")
-    with pytest.raises(RuntimeError, match="intake-only"):
-        asyncio.run(main._run_corpus(jobs=[("e", 0.1)], wallet=None, netuid=1, signer_client=None,
-                                     http_host="h", http_port=1, set_weights=False))
-
-
 def test_the_judge_pays_only_graded_submissions_and_hears_of_voids():
     from reliquary.protocol.profiles import ACTIVE_PROTOCOL_PROFILE, toploc_proof
     from reliquary.validator.corpus_job_status import JobStats

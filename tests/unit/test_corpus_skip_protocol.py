@@ -1,21 +1,14 @@
 """The skip's wire and its signature: a skip signature is never a submission
 signature, and the other way round."""
 
-from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
-from reliquary.protocol.corpus_submission import (
-    CorpusRejectReason,
-    CorpusSkipRequest,
-    CorpusSubmissionRequest,
-)
-from reliquary.protocol.signatures import (
+from reliquary.protocol.corpus_submission import CorpusRejectReason, CorpusSkipRequest
+from reliquary.protocol.signatures import (  # noqa: E402
     build_corpus_binding,
     build_corpus_skip_binding,
-    sign_corpus_skip,
-    verify_corpus_signature,
     verify_corpus_skip_signature,
 )
 
@@ -82,46 +75,6 @@ def test_a_skip_binding_is_never_a_submission_binding():
 
 def test_a_bad_hex_skip_signature_does_not_verify():
     assert verify_corpus_skip_signature(_skip(signature="zz")) is False
-
-
-def test_a_real_keypair_round_trips_a_skip():
-    bt = pytest.importorskip("bittensor")
-    keypair = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
-    body = _skip(miner_hotkey=keypair.ss58_address, signature="")
-    body["signature"] = sign_corpus_skip(SimpleNamespace(hotkey=keypair), body)
-    assert verify_corpus_skip_signature(body) is True
-    assert verify_corpus_skip_signature(CorpusSkipRequest(**body)) is True
-    assert verify_corpus_skip_signature(dict(body, cursor=4)) is False
-
-
-def test_a_skip_signature_cannot_sign_a_submission_and_vice_versa():
-    """Same job, hotkey, cursor and index on both: only the domain tells the
-    two apart, and it must."""
-    bt = pytest.importorskip("bittensor")
-    keypair = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
-    wallet = SimpleNamespace(hotkey=keypair)
-    hotkey = keypair.ss58_address
-
-    skip = _skip(miner_hotkey=hotkey, signature="")
-    skip_signature = sign_corpus_skip(wallet, skip)
-    as_submission = _submission(miner_hotkey=hotkey, signature=skip_signature)
-    assert verify_corpus_signature(as_submission) is False
-    assert verify_corpus_signature(CorpusSubmissionRequest(**as_submission)) is False
-
-    submission = _submission(miner_hotkey=hotkey)
-    submission_signature = keypair.sign(build_corpus_binding(submission)).hex()
-    assert verify_corpus_signature(dict(submission, signature=submission_signature)) is True
-    assert verify_corpus_skip_signature(
-        _skip(miner_hotkey=hotkey, signature=submission_signature)) is False
-
-
-def test_sign_corpus_skip_requires_bittensor(monkeypatch):
-    from reliquary.protocol import signatures
-
-    monkeypatch.setattr(signatures, "bt", None)
-    with pytest.raises(ImportError):
-        signatures.sign_corpus_skip(object(), _skip())
-    assert signatures.verify_corpus_skip_signature(_skip()) is False
 
 
 def test_the_skip_domain_is_v2():

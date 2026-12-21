@@ -74,32 +74,6 @@ def test_an_rl_env_whose_harness_this_build_does_not_serve_is_not_loaded():
         load_episode_environment(EPISODE, block)
 
 
-def test_the_validator_grades_a_lease_in_the_variant_it_draws_for_it():
-    from types import SimpleNamespace
-
-    from reliquary.validator.rl_episode import LeaseEpisodeChecker
-
-    class Renderer:
-        def __init__(self, variant):
-            self.variant = variant
-
-        def initial_ids(self, prompt):
-            return [self.variant, len(prompt)]
-
-    block = validate_episode_block(EPISODE, {"episode": {**episode_block(), "harness": _pin(BASH_SURFACE_V1)}})
-    policy = async_episode_policy(EPISODE, block)
-    built = []
-    checker = LeaseEpisodeChecker(policy=policy, renderer=Renderer(0), source=SimpleNamespace(prompt=lambda i: "p" * i),
-                                  directory=lambda now: None, token_verifier=None,
-                                  renderer_of=lambda v: built.append(v) or Renderer(v))
-    leases = [SimpleNamespace(nonce=f"{i:064x}", lease_id="L", prompt_idx=3) for i in range(32)]
-    for lease in leases:
-        variant = checker.lease_variant(lease)
-        assert variant == agentic_swe.lease_variant(BASH_SURFACE_V1, lease)
-        assert checker.prompt_ids(lease.prompt_idx, variant) == (variant, 3)
-    assert sorted(set(built)) == [1, 2, 3]          # one renderer per variant, built once
-
-
 def test_tasks_create_pins_the_harness_each_episode_env_plays():
     from reliquary.cli.main import with_episode_harnesses
     from reliquary_harness.spec import MINI_SWE_V2

@@ -68,23 +68,6 @@ RL_REUSES_CORPUS_ROWS: dict[str, str] = {
 }
 
 
-def rl_prompt_range(environment: str, universe_n: int) -> tuple[int, int]:
-    """The ``[start, end)`` slice of ``environment``'s train split RL may draw from."""
-    universe_n = int(universe_n)
-    entry = RL_PROMPT_RANGES.get(environment)
-    if entry is None:
-        return (0, universe_n)
-    if universe_n != entry.source_length:
-        raise ValueError(
-            f"{environment}: the RL prompt range was cut against {entry.source_length} "
-            f"rows, the installed train split has {universe_n}"
-        )
-    end = universe_n if entry.end is None else entry.end
-    if not 0 <= entry.start < end <= universe_n:
-        raise ValueError(f"{environment}: empty or invalid RL prompt range")
-    return (entry.start, end)
-
-
 MAX_EXCLUDED_ENTRIES = 4096
 
 
@@ -170,30 +153,5 @@ RL_EXCLUDED_WORLDS: dict[str, tuple[frozenset[str], str]] = {
 }
 
 
-def rl_excluded_prompts(environment: str, env: Any) -> frozenset[int]:
-    """Rows of ``environment``'s RL range RL never draws: those whose scenario (``env.scenario(row).env_id``) is a
-    world of ``RL_EXCLUDED_WORLDS``; empty for an environment without an entry."""
-    entry = RL_EXCLUDED_WORLDS.get(environment)
-    if entry is None:
-        return frozenset()
-    start, end = rl_prompt_range(environment, len(env))
-    return frozenset(row for row in range(start, end) if env.scenario(row).env_id in entry[0])
-
-
-def rl_prompt_rows(environment: str, env: Any) -> tuple[int, int] | PromptRows:
-    """``rl_prompt_range`` of the loaded ``env``, as ``PromptRows`` minus ``rl_excluded_prompts`` when it has any."""
-    start, end = rl_prompt_range(environment, len(env))
-    excluded = sorted(rl_excluded_prompts(environment, env))
-    if not excluded:
-        return (start, end)
-    spans: list[tuple[int, int]] = []
-    for row in excluded:
-        if spans and spans[-1][1] == row:
-            spans[-1] = (spans[-1][0], row + 1)
-        else:
-            spans.append((row, row + 1))
-    return PromptRows(start, end, tuple(spans))
-
-
 __all__ = ["MAX_EXCLUDED_ENTRIES", "RL_EXCLUDED_WORLDS", "RL_PROMPT_RANGES", "RL_REUSES_CORPUS_ROWS", "PromptRows",
-           "RlPromptRange", "parse_prompt_rows", "rl_excluded_prompts", "rl_prompt_range", "rl_prompt_rows"]
+    "RlPromptRange", "parse_prompt_rows"]

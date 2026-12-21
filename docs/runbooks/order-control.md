@@ -1,5 +1,8 @@
 # Order control: build and run
 
+> Phase 4 (2026-12): the commands this page describes were removed with the per-order and miner-side paths.
+> Work is served by the base markets ([mining-tinker.md](../mining-tinker.md)). Kept as history.
+
 The GPU-less control serving every order job, evaluations (`${RELIQUARY_ADMIN_TASK_PREFIX}eval-`) and
 generation orders on any model (`${RELIQUARY_ADMIN_TASK_PREFIX}gen-`). Design:
 `docs/design/2026-10-01-any-model-datasets-design.md`; rulings: the "Any-model datasets" section of

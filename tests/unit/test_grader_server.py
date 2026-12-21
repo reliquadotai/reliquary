@@ -63,21 +63,6 @@ def _request(sock_path: str, code: str, cases: list[dict], timeout_s: float = 5.
         return json.loads(buf.split(b"\n", 1)[0])
 
 
-def _wait_for_health_update(
-    health_path: Path,
-    previous_updated_at: float,
-    *,
-    timeout_s: float = 2.0,
-) -> dict:
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        snapshot = json.loads(health_path.read_text(encoding="utf-8"))
-        if snapshot["updated_at"] > previous_updated_at:
-            return snapshot
-        time.sleep(0.01)
-    raise AssertionError("grader health heartbeat did not advance updated_at")
-
-
 def test_server_grades_correct_code(grader_server):
     resp = _request(
         grader_server.socket_path,
@@ -429,44 +414,6 @@ def test_stop_releases_metrics_listener_for_restart(tmp_path):
         server.stop()
 
 
-def test_idle_health_heartbeat_refreshes_process_telemetry():
-    from reliquary.environment.grader.server import GraderServer
-    from reliquary.infrastructure.process_health import (
-        GRADER_HEALTH_STALE_SECONDS,
-        collect_process_health,
-    )
-
-    with tempfile.TemporaryDirectory(prefix="ghb-", dir="/tmp") as tmp:
-        root = Path(tmp)
-        health_path = root / "grader-health.json"
-        server = GraderServer(
-            socket_path=str(root / "grader.sock"),
-            pool_size=0,
-            metrics_port=0,
-            health_path=str(health_path),
-            health_heartbeat_s=0.05,
-        )
-        server.start()
-        try:
-            initial = json.loads(health_path.read_text(encoding="utf-8"))
-            refreshed = _wait_for_health_update(
-                health_path,
-                initial["updated_at"],
-            )
-            telemetry = collect_process_health(grader_health_path=health_path)
-
-            assert GRADER_HEALTH_STALE_SECONDS == 120.0
-            assert refreshed["workers_alive"] == 0
-            assert refreshed["workers_busy"] == 0
-            assert refreshed["shutdown_complete"] is False
-            assert telemetry["grader"]["updated_at"] >= refreshed["updated_at"]
-            assert telemetry["grader"]["age_seconds"] < 1.0
-            assert telemetry["grader"]["stale"] is False
-            assert "grader_health_stale" not in telemetry["warning_reasons"]
-        finally:
-            server.stop()
-
-
 def test_shutdown_joins_health_heartbeat_and_publishes_completion():
     from reliquary.environment.grader.server import GraderServer
 
@@ -581,29 +528,6 @@ def test_grader_sigterm_publishes_clean_shutdown():
             process.kill()
             process.wait(timeout=5.0)
         short_tmp.cleanup()
-
-
-def test_bundle_cpu_rlimit_covers_a_whole_worker_lifetime():
-    """``RLIMIT_CPU`` is per-process CUMULATIVE, but a pool worker serves
-    ``recycle_after_evals`` requests before it is recycled.
-
-    Sizing it as if it were a per-request timeout kills healthy workers
-    mid-request once their *accumulated* CPU crosses the limit. The miner whose
-    case happened to be running is then blamed for a sandbox crash it did not
-    cause. The per-request bound is the server's wall-clock reader deadline,
-    not this rlimit.
-    """
-    from reliquary.environment.grader import server as srv
-
-    config = json.loads(
-        (Path(srv.__file__).parent / "bundle" / "config.json").read_text()
-    )
-    rlimits = {entry["type"]: entry for entry in config["process"]["rlimits"]}
-    cpu = rlimits["RLIMIT_CPU"]
-    required = srv.worker_lifetime_cpu_budget_seconds()
-
-    assert cpu["soft"] >= required
-    assert cpu["hard"] >= required
 
 
 def test_worker_death_records_the_exit_signal(grader_server):

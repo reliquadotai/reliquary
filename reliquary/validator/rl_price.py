@@ -223,14 +223,6 @@ def _move(price: float, signal: EnvSignal, params: AsyncPriceParams) -> tuple[fl
     return price, HOLD
 
 
-def advance_async(state: PriceState, signal: EnvSignal, params: AsyncPriceParams) -> PriceDecision:
-    """One env's price after one tick (pure). ``r`` carries the tick's supply/demand ratio (None: hold)."""
-    price, regime = _move(state.price, signal, params)
-    price = min(max(price, params.base.floor), params.base.cap)
-    return PriceDecision(price=price, last_good=state.last_good, recent_fill_prices=(), r=signal.ratio,
-                         r_smoothed=None, regime=regime)
-
-
 @dataclass
 class AsyncPriceController:
     """Per-env multipliers, persisted in ``book``'s file. ``targets``: env -> target share of trained tokens (the
@@ -522,7 +514,5 @@ def _tick_level(self, queue: QueueTick, full: Iterable[str] = (), now: float | N
     return decisions
 
 
-__all__ = [
-    "ASYNC_BASE_PARAMS", "ASYNC_PRICE_FLOOR", "ASYNC_PRICE_RISE", "DESCEND", "HOLD", "RISE", "AsyncPriceController",
-    "AsyncPriceParams", "EnvSignal", "QueueTick", "advance_async",
-]
+__all__ = ["ASYNC_BASE_PARAMS", "ASYNC_PRICE_FLOOR", "ASYNC_PRICE_RISE", "DESCEND", "HOLD", "RISE",
+    "AsyncPriceController", "AsyncPriceParams", "EnvSignal", "QueueTick"]

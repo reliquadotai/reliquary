@@ -115,41 +115,6 @@ def test_the_summary_is_written_under_the_run_after_a_settle(tmp_path):
     assert written[-1][1]["written_at"] == NOW + 60
 
 
-def test_the_ledger_loop_writes_the_summary_after_its_settle():
-    from reliquary.validator.rl_async_service import rl_async_loops
-
-    calls = []
-    ledger = SimpleNamespace(ingest=lambda: calls.append("ingest") or 0,
-                             settle=lambda: calls.append("settle") or [{"work_period": 1, "rewards_by_hotkey": {},
-                                                                         "scale": 1.0}])
-
-    class Spend:
-        async def write(self, *, settled):
-            calls.append(("spend", settled))
-
-    async def publish(archives):
-        calls.append("publish")
-
-    ledger.publish = publish
-    rl = SimpleNamespace(ledger=ledger)
-
-    async def run():
-        loops = rl_async_loops(rl, archives=object(), spend=Spend(), every={"ledger": 60})
-        task = asyncio.ensure_future(loops[2])                                     # the ledger loop
-        for _ in range(50):
-            await asyncio.sleep(0.01)
-            if "publish" in calls:
-                break
-        task.cancel()
-        for other in loops[:2] + loops[3:]:
-            other.close()
-        await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(run())
-    # the summary first: an archive publish that fails does not hold it back
-    assert calls[:4] == ["ingest", "settle", ("spend", True), "publish"]
-
-
 
 def _deliver(rl, clock, prompt, *, train=True):
     lease = rl.book.grant([LeaseRequest("A", ENV, (prompt,), 0)])[0].leases[0]
@@ -248,35 +213,6 @@ def test_a_retired_order_stops_leasing(tmp_path):
     assert spend_summary(rl, now=NOW + 5)["stopped_at"] == NOW + 5
 
 
-def test_the_controller_follows_its_tasks_retire():
-    from reliquary.validator.rl_async_service import rl_async_loops
-
-    retired = []
-    statuses = iter(["active", "retired"])
-
-    async def status():
-        return next(statuses, "retired")
-
-    rl = SimpleNamespace(book=SimpleNamespace(auctions=SimpleNamespace(retire=lambda: retired.append(True))))
-
-    async def run():
-        loops = rl_async_loops(rl, archives=None, registry_status=status, every={"registry": 0.01, "expire": 60,
-                                                                                  "audit": 60, "ledger": 60,
-                                                                                  "price": 60})
-        task = asyncio.ensure_future(loops[-1])                                    # the registry follow
-        for _ in range(100):
-            await asyncio.sleep(0.01)
-            if retired:
-                break
-        task.cancel()
-        for other in loops[:-1]:
-            other.close()
-        await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(run())
-    assert retired
-
-
 # --- final review ----------------------------------------------------------------------------------------------
 def test_the_summary_names_the_last_period_its_settle_closed(tmp_path):
     rl, clock = _rl(tmp_path)
@@ -296,39 +232,6 @@ def test_groups_left_when_no_trainer_ever_called_stop_blocking_after_the_grace(t
     gone = NOW + 10 + rl.ledger.config.outage_grace_s + 1
     clock.t = gone
     assert spend_summary(rl, now=gone)["pending"]["buffered"] == 0
-
-
-def test_a_failing_spend_write_does_not_hold_the_archive_publish():
-    from reliquary.validator.rl_async_service import rl_async_loops
-
-    calls = []
-    ledger = SimpleNamespace(ingest=lambda: 0, settle=lambda: [])
-
-    class Spend:
-        async def write(self, *, settled):
-            calls.append("spend")
-            raise RuntimeError("bucket down")
-
-    async def publish(archives):
-        calls.append("publish")
-
-    ledger.publish = publish
-    rl = SimpleNamespace(ledger=ledger)
-
-    async def run():
-        loops = rl_async_loops(rl, archives=object(), spend=Spend(), every={"ledger": 60})
-        task = asyncio.ensure_future(loops[2])
-        for _ in range(50):
-            await asyncio.sleep(0.01)
-            if "publish" in calls:
-                break
-        task.cancel()
-        for other in loops[:2] + loops[3:]:
-            other.close()
-        await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(run())
-    assert calls[:2] == ["spend", "publish"]
 
 
 def test_the_summary_lists_the_dead_pieces_and_caps_the_open_one_at_the_stop(tmp_path):

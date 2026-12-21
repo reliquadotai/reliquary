@@ -1,9 +1,9 @@
 """One registry of model families, read by every task type."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
-from reliquary.constants import MOE_ARCHITECTURES, SUPPORTED_ARCHITECTURES, architecture_of
+from reliquary.constants import MOE_ARCHITECTURES, SUPPORTED_ARCHITECTURES
 
 from reliquary.models.spec import (  # noqa: F401
     SCHEMA, STACKS, TASKS, Base, Family, LoraSpec, MarketFactors, MoeAudit, RlFit, Shape, State, Task,
@@ -92,30 +92,8 @@ def family_by_id(id: str) -> Family | None:
     return next((f for f in FAMILIES if f.id == id), None)
 
 
-def family_for_shape(architecture: str, hidden_size: int, num_layers: int) -> Family | None:
-    return next(
-        (
-            f
-            for f in FAMILIES
-            if (f.architecture, f.shape.hidden_size, f.shape.num_layers)
-            == (architecture, hidden_size, num_layers)
-        ),
-        None,
-    )
-
-
 def family_for_repo(repo: str) -> Family | None:
     return next((f for f in FAMILIES if any(b.repo == repo for b in f.bases)), None)
-
-
-def shape_of(config: Mapping) -> tuple[str, int, int] | None:
-    arch = architecture_of(dict(config))
-    text = config.get("text_config") or {}
-    hidden = text.get("hidden_size", config.get("hidden_size"))
-    layers = text.get("num_hidden_layers", config.get("num_hidden_layers"))
-    if arch is None or hidden is None or layers is None:
-        return None
-    return arch, int(hidden), int(layers)
 
 
 def to_document() -> dict:

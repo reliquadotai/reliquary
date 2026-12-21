@@ -104,29 +104,6 @@ def test_the_gateway_pod_reads_its_task():
     assert client.get("/rl/trainer/tinker/config", headers=AUTH).json()["model_id"] == "Qwen/Qwen3-8B"
 
 
-def test_an_offer_is_posted_on_an_auctioned_market_and_its_allowance_is_kept(tmp_path, monkeypatch):
-    from reliquary.tinker_market import routes
-    from reliquary.tinker_market.pricing import build_pricing
-    from reliquary.validator import corpus_periods as cp
-
-    monkeypatch.setattr(routes, "REFUSED_WAIT_S", 0.0)
-    client, board, _ = _client()
-    assert client.post("/rl/tinker/ask", json=_miner(micro_alpha_per_mtoken=500_000, capacity=1)).json()[
-        "error"] == "not_auctioned"
-    board.pricing = build_pricing(cp.price_params(2.0, 100.0, 0) | {"pricing": "auction"}, model_id="m",
-                                  task_id="t", state_dir=tmp_path, demand=board.demand, holdings=board.holdings,
-                                  mode="on")
-    reply = client.post("/rl/tinker/ask", json=_miner(micro_alpha_per_mtoken=500_000, capacity=1)).json()
-    assert reply["accepted"] and reply["pricing"] == "on"
-    assert client.post("/rl/tinker/ask", json=_miner(micro_alpha_per_mtoken=0, capacity=1)).status_code == 400
-    for job_id in ("j1", "j2"):
-        client.post("/rl/trainer/tinker/jobs", headers=AUTH, json=_job(job_id))
-    first = client.post("/rl/tinker/lease", json=_miner(max_jobs=2)).json()
-    assert len(first["jobs"]) == 1                                         # its capacity: one job
-    again = client.post("/rl/tinker/lease", json=_miner(max_jobs=2, wait_s=5)).json()
-    assert again == {"jobs": [], "reason": "allowance_full"}
-
-
 def test_the_ask_binding_is_its_own():
     bt = pytest.importorskip("bittensor")
     key = bt.Keypair.create_from_mnemonic(bt.Keypair.generate_mnemonic())
@@ -401,26 +378,6 @@ def test_reveal_routes_are_absent_on_a_plain_base():
                                                                  "cells": 1}, headers=AUTH).status_code == 404
 
 
-def test_the_market_builds_its_reveal_book_only_on_a_replay_base(tmp_path):
-    import argparse
-
-    from reliquary.tinker_market.__main__ import build_market
-
-    def args(model, state):
-        return argparse.Namespace(vocab_size=1000, lease_s=60.0, state_dir=str(tmp_path / state), task_id="t",
-                                  verdicts="", validator_hotkey="5V", no_verify=True, lab_model=model,
-                                  lab_revision="main")
-
-    replay = build_market(args("Qwen/Qwen4-35B-A3B", "a"), gateway_auth=_auth(TOKEN))
-    assert replay.state.reveals.base == "qwen4-35b-a3b" and replay.state.reveals.deadline_s == 600
-    assert (tmp_path / "a" / "tinker-routing.sqlite3").exists()
-    with TestClient(replay) as client:
-        assert client.post("/rl/trainer/tinker/routing-requests", json={"job_id": "j", "index": 0},
-                           headers=AUTH).status_code == 404       # no such commitment
-    plain = build_market(args("Qwen/Qwen3-8B", "b"), gateway_auth=_auth(TOKEN))
-    assert plain.state.reveals is None and not (tmp_path / "b" / "tinker-routing.sqlite3").exists()
-
-
 # ---- per-miner windows: the group rule and missed reveals --------------------------------------------------------
 def test_routing_stats_are_attributed_to_the_committing_miner(tmp_path):
     board = JobBoard(vocab_size=100, lease_s=30, routing_shape=SHAPE, store=JobStore(tmp_path / "jobs.sqlite3"))
@@ -444,112 +401,10 @@ def test_routing_stats_are_attributed_to_the_committing_miner(tmp_path):
     assert len(seen) == 1
 
 
-def _replay_market(tmp_path, pay=None):
-    """A Qwen4 market with its pay path: the app, its pay and its clock. ``pay``: restart a market on it."""
-    import argparse
-
-    from reliquary.tinker_market.__main__ import Pay, build_market
-    from reliquary.tinker_market.task import build_tinker_task_entry, tinker_task
-    from reliquary.validator import corpus_periods as cp
-    from tests.unit.test_tinker_market_ledger import Archives, Clock, Records
-
-    if pay is None:
-        clock = Clock()
-        task = tinker_task(build_tinker_task_entry(
-            task_id="order-tinker-qwen4", job_id="order-tinker-qwen4", model_id="Qwen/Qwen4-35B-A3B",
-            model_revision="main", cap=0.05, overrides=cp.price_params(1.0, 1.0, 0) | {"pricing": "auction"},
-            audit_params={"audit_ban_after_failures": 3}))
-        pay = Pay(task, records=Records(), archives=Archives(), oldest_pending=lambda: None, clock=clock)
-    task, clock = pay.task, pay.clock
-    args = argparse.Namespace(vocab_size=1000, lease_s=60.0, state_dir=str(tmp_path), task_id=task.task_id,
-                              verdicts="", validator_hotkey="5V", no_verify=True)
-    return build_market(args, gateway_auth=_auth(TOKEN), pay=pay), pay, clock
-
-
 QWEN4_CANON = bytes(range(8)) * (3 * 40)      # 2 prompt + 2 completion - 1 rows, 40 layers, top-8 sorted
 
 
-def _commit_and_request(client, job_id, hotkey="5Miner", digest="ab" * 32):
-    """A commit job delivered by ``hotkey``, then its reveal requested."""
-    at = int(time.time())
-    client.post("/rl/trainer/tinker/jobs", json=_job(job_id), headers=AUTH)
-    [job] = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, miner_hotkey=hotkey, at=at)).json()["jobs"]
-    assert job["routing"] == "commit"
-    seqs = [{"tokens": [5, 6], "logprobs": [-0.1, -0.2], "stop_reason": "stop", "routing_sha256": digest}]
-    assert client.post("/rl/tinker/submit", json=_miner(job_id=job_id, sequences=seqs, miner_hotkey=hotkey,
-                                                        at=at)).json() == {"ok": True}
-    assert client.post("/rl/trainer/tinker/routing-requests", json={"job_id": job_id, "index": 0},
-                       headers=AUTH).json() == {"ok": True}
-
-
-def _failures(pay, hotkey):
-    import asyncio
-
-    return len(asyncio.run(pay.miner_states.get(hotkey)).confirmed_failures)
-
-
-def test_an_invalid_reveal_is_a_confirmed_failure(tmp_path):
-    import asyncio
-
-    app, pay, _ = _replay_market(tmp_path)
-    with TestClient(app) as client:
-        _commit_and_request(client, "j1")
-        bad = client.post("/rl/tinker/routing", json=_miner(job_id="j1", index=0, routing="not-a-routing"))
-        assert bad.json() == {"ok": False, "error": "invalid"}
-        asyncio.run(app.state.strike_pending())
-        assert _failures(pay, "5Miner") == 1
-
-
-def test_two_missed_reveals_are_a_confirmed_failure(tmp_path):
-    import asyncio
-
-    app, pay, clock = _replay_market(tmp_path)
-    with TestClient(app) as client:
-        _commit_and_request(client, "j1")
-        clock.t += 601
-        app.state.reveals.sweep()
-        asyncio.run(app.state.strike_pending())
-        assert _failures(pay, "5Miner") == 0, "one miss in 16 requests is not a failure"
-        _commit_and_request(client, "j2")
-        clock.t += 601
-        app.state.reveals.sweep()
-        asyncio.run(app.state.strike_pending())
-        assert _failures(pay, "5Miner") == 1
-
-
-def test_a_failing_group_window_is_a_confirmed_failure(tmp_path):
-    import asyncio
-
-    app, pay, _ = _replay_market(tmp_path)
-    assert (app.state.groups.size, app.state.groups.threshold) == (16, 0.0030)
-    assert app.state.groups.min_cells == 32768 * 40            # the window also waits for 32768 rows
-    with TestClient(app) as client:
-        for i in range(16):
-            _commit_and_request(client, f"j{i}")
-            assert client.post("/rl/trainer/tinker/routing-stats", json={
-                "job_id": f"j{i}", "index": 0, "cells_over": 410, "cells": 82000}, headers=AUTH).json() == {"ok": True}
-        asyncio.run(app.state.strike_pending())
-        assert _failures(pay, "5Miner") == 1
-
-
 # ---- final-review fixes: downtime, commitment ttl, strikes --------------------------------------------------------
-def test_market_downtime_leaves_pending_reveals_pending(tmp_path):
-    from reliquary.moe.routing import encode_routing
-    from reliquary.tinker_market.store import JobStore
-
-    app, pay, clock = _replay_market(tmp_path)
-    with TestClient(app) as client:
-        _commit_and_request(client, "j1", digest=routing_sha256(QWEN4_CANON))
-    store = JobStore(tmp_path / "tinker-jobs.sqlite3")
-    store.mark_alive(time.time() - 1000)        # the market went quiet 1000 s ago
-    store.close()
-    clock.t += 1000
-    app, _, _ = _replay_market(tmp_path, pay)
-    with TestClient(app) as client:             # the restart takes the gap before serving reveals
-        app.state.reveals.sweep()
-        assert app.state.reveals.state("j1", 0) == "pending"
-        reveal = _miner(job_id="j1", index=0, routing=encode_routing(QWEN4_CANON))
-        assert client.post("/rl/tinker/routing", json=reveal).json() == {"ok": True}
 
 
 def test_a_reveal_request_past_the_commitment_ttl_is_refused(tmp_path):
@@ -567,70 +422,6 @@ def test_a_reveal_request_past_the_commitment_ttl_is_refused(tmp_path):
     clock[0] += 14401
     assert client.post("/rl/trainer/tinker/routing-requests", json={"job_id": "j1", "index": 0},
                        headers=AUTH).status_code == 404
-
-
-def test_an_invalid_reveal_strikes_even_when_the_miss_window_fails(tmp_path, monkeypatch):
-    import asyncio
-
-    app, pay, _ = _replay_market(tmp_path)
-
-    def broken(*a, **kw):
-        raise RuntimeError("disk full")
-
-    monkeypatch.setattr(app.state.misses, "record", broken)
-    with TestClient(app) as client:
-        _commit_and_request(client, "j1")
-        client.post("/rl/tinker/routing", json=_miner(job_id="j1", index=0, routing="not-a-routing"))
-        asyncio.run(app.state.strike_pending())
-        assert _failures(pay, "5Miner") == 1
-
-
-def test_a_strike_retried_counts_once(tmp_path):
-    import asyncio
-
-    _, pay, _ = _replay_market(tmp_path)
-    asyncio.run(pay.strike("5Miner", failure_id="f" * 64))
-    asyncio.run(pay.strike("5Miner", failure_id="f" * 64))
-    assert _failures(pay, "5Miner") == 1
-    asyncio.run(pay.strike("5Miner"))
-    asyncio.run(pay.strike("5Miner"))
-    assert _failures(pay, "5Miner") == 3, "without an id each call is its own failure"
-
-
-def test_a_failing_strike_does_not_block_the_next(tmp_path):
-    import asyncio
-
-    app, pay, _ = _replay_market(tmp_path)
-    app.state.misses.queue_strike("5Bad", "qwen4-35b-a3b", "a" * 64)
-    app.state.misses.queue_strike("5Good", "qwen4-35b-a3b", "b" * 64)
-    strike = pay.strike
-
-    async def flaky(hotkey, failure_id=None):
-        if hotkey == "5Bad":
-            raise OSError("records unreachable")
-        await strike(hotkey, failure_id=failure_id)
-
-    pay.strike = flaky
-    asyncio.run(app.state.strike_pending())
-    assert _failures(pay, "5Good") == 1
-    assert [s.hotkey for s in app.state.misses.strikes()] == ["5Bad"], "kept for the next pass"
-    pay.strike = strike
-    asyncio.run(app.state.strike_pending())
-    assert _failures(pay, "5Bad") == 1 and app.state.misses.strikes() == []
-
-
-def test_a_window_decision_survives_a_restart_before_its_strike(tmp_path):
-    import asyncio
-
-    app, pay, clock = _replay_market(tmp_path)
-    with TestClient(app) as client:
-        for job_id in ("j1", "j2"):
-            _commit_and_request(client, job_id)
-            clock.t += 601
-            app.state.reveals.sweep()            # two misses: the window fails, no strike yet
-    app, _, _ = _replay_market(tmp_path, pay)
-    asyncio.run(app.state.strike_pending())
-    assert _failures(pay, "5Miner") == 1
 
 
 # ---- LoRA market phase 1 --------------------------------------------------------------------------------------
@@ -699,16 +490,3 @@ def test_a_poller_with_only_reserved_jobs_free_does_not_spin():
     reply = client.post("/rl/tinker/lease", json=_miner(max_jobs=1, wait_s=3)).json()
     assert reply["jobs"] == [] and 2.5 <= time.monotonic() - t0 < 4.5
     assert len(calls) <= 5
-
-
-def test_observe_mode_counts_an_invalid_reveal_without_striking(tmp_path, monkeypatch):
-    import asyncio
-
-    monkeypatch.setenv("RELIQUARY_ROUTING_STRIKES", "observe")
-    app, pay, _ = _replay_market(tmp_path)
-    with TestClient(app) as client:
-        _commit_and_request(client, "j1")
-        client.post("/rl/tinker/routing", json=_miner(job_id="j1", index=0, routing="not-a-routing"))
-        asyncio.run(app.state.strike_pending())
-        assert _failures(pay, "5Miner") == 0
-        assert app.state.misses.observed() == 1 and app.state.misses.strikes() == []

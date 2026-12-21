@@ -10,12 +10,16 @@ import pytest
 
 from reliquary.corpus.token_auction import AuctionParams
 from reliquary.validator import corpus_periods as cp
-from reliquary.validator.emission_price import PriceState
 from reliquary.validator.rl_ledger import FORFEITED, LedgerConfig, RlPayLedger
 from reliquary.validator.rl_lease_quota import QuotaConfig, QuotaController
 from reliquary.validator.rl_leases import LeaseBook
-from reliquary.validator.rl_price import (
-    DESCEND, HOLD, RISE, AsyncPriceController, AsyncPriceParams, EnvSignal, QueueTick, advance_async,
+from reliquary.validator.rl_price import (  # noqa: E402
+    DESCEND,
+    HOLD,
+    RISE,
+    AsyncPriceController,
+    AsyncPriceParams,
+    QueueTick,
 )
 from reliquary.validator.rl_submit import AuditResult
 from tests.unit.test_rl_submit import ENV, NOW, RIGHT, book, group, lease, service, small_cap  # noqa: F401
@@ -121,41 +125,6 @@ def test_a_ban_forfeits_what_is_unsettled_and_what_lands_during_it(book):
     board = ledger.balances()
     assert board["A"]["accrued"] == 0 and board["A"]["forfeited"] > 0 and board["A"]["banned_until"] == NOW + 86410
     assert board["B"]["accrued"] == pytest.approx(GROUP_TOKENS * NOMINAL)
-
-
-def test_the_async_price_moves_on_supply_against_its_share_of_the_trainer_speed():
-    params = AsyncPriceParams()
-    state = PriceState(price=1.0, last_good=1.0)
-    short = advance_async(state, EnvSignal(300, supply_tps=400, demand_tps=500), params)          # r = 0.8
-    assert (short.regime, short.price, short.r) == (RISE, pytest.approx(1.05), pytest.approx(0.8))
-    hold = advance_async(state, EnvSignal(300, 500, 500), params)
-    assert hold.regime == HOLD and hold.price == 1.0
-    over = advance_async(state, EnvSignal(300, 600, 500), params)                                 # r = 1.2
-    assert over.regime == DESCEND and over.price == pytest.approx(0.817 ** 0.1)                  # -2 % per tick
-    full = advance_async(state, EnvSignal(300, 500, 500, full=True), params)                      # the cap refused it
-    assert full.regime == DESCEND
-    short_but_full = advance_async(state, EnvSignal(300, 100, 500, full=True), params)            # the mix still moves
-    assert short_but_full.regime == RISE
-    # the queue's guards: a full queue raises no price, a waiting trainer lowers none
-    assert advance_async(state, EnvSignal(300, 100, 500, capped=True), params).regime == HOLD
-    assert advance_async(state, EnvSignal(300, 600, 500, starved=True), params).regime == HOLD
-    assert advance_async(state, EnvSignal(300, 500, 500, full=True, starved=True), params).regime == HOLD
-    no_speed = advance_async(state, EnvSignal(300, 100, None), params)                           # trainer unknown
-    assert no_speed.regime == HOLD and no_speed.r is None
-    capped = advance_async(PriceState(3.9, 1.0), EnvSignal(300, 0, 500), params)
-    assert capped.price == 4.0
-    floored = advance_async(PriceState(0.02, 1.0), EnvSignal(3e6, 10**9, 1), params)
-    assert floored.price == 0.02
-    # a waiting trainer: the mix still moves (relative = supply share / target share), within the band it does not
-    assert advance_async(state, EnvSignal(300, 600, 500, starved=True, relative=1.05), params).regime == HOLD
-    over = advance_async(state, EnvSignal(300, 600, 500, starved=True, relative=3.0), params)
-    assert over.regime == DESCEND and over.price == pytest.approx(1 / 1.02)
-    short = advance_async(state, EnvSignal(300, 100, 500, starved=True, relative=0.5), params)
-    assert short.regime == RISE and short.price == pytest.approx(1.05 * 1.02)
-    both_short = advance_async(state, EnvSignal(300, 100, 500, starved=True, relative=1.3), params)
-    assert both_short.regime == RISE and both_short.price == pytest.approx(1.05 / 1.02)  # short, less than the rest
-    assert advance_async(state, EnvSignal(300, 100, 500, capped=True, starved=True, relative=0.5),
-                         params).regime == HOLD                                         # the full queue still wins
 
 
 def test_the_controller_reads_the_trainer_speed_from_the_queue_persists_and_prices_per_token(book):
@@ -433,13 +402,6 @@ def test_every_env_has_one_nominal_and_the_target_mix_pays_the_start_pool(book):
             AsyncPriceController(book, targets, CAP, PLANNED, start_pool=bad)
 
 
-def test_the_multiplier_ceiling_lets_scarcity_reach_the_cap(book):
-    assert AsyncPriceController(book, {ENV: 1.0}, CAP, PLANNED, start_pool=CAP / 2).params.base.cap == 4.0
-    low = AsyncPriceController(book, {ENV: 1.0}, CAP, PLANNED, start_pool=CAP / 10)
-    assert low.params.base.cap == pytest.approx(10.0)
-    assert advance_async(PriceState(9.9, 1.0), EnvSignal(300, 0, 500), low.params).price == pytest.approx(10.0)
-
-
 @pytest.mark.parametrize("multiplier, total, scale", [(1.0, CAP / 2, 1.0), (1.5, 0.75 * CAP, 1.0),
                                                       (3.0, CAP, CAP / (1.5 * CAP))])
 def test_scarcity_raises_the_total_above_the_start_pool_up_to_the_cap(book, multiplier, total, scale):
@@ -455,41 +417,6 @@ def test_scarcity_raises_the_total_above_the_start_pool_up_to_the_cap(book, mult
     assert doc["accrued_total"] == pytest.approx(multiplier * CAP / 2)
     assert doc["scale"] == pytest.approx(scale) and sum(doc["rewards_by_hotkey"].values()) == pytest.approx(total)
     assert ledger.board(NOW)["start_pool"] == CAP / 2 and ledger.board(NOW)["cap"] == CAP
-
-
-def test_the_pay_route_publishes_prices_and_balances(book):
-    pytest.importorskip("bittensor")
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from reliquary.validator.rl_lease_routes import build_rl_lease_router
-    from reliquary.validator.rl_leases import LeaseCollector
-    from tests.unit.test_rl_lease_routes import MINER, VALIDATOR
-
-    subs = service(book, probation_groups=0)
-    ledger = ledger_for(book, subs)
-    trained(book, subs, 1, hotkey=MINER.ss58_address)
-    ledger.ingest()
-    app = FastAPI()
-    app.include_router(build_rl_lease_router(book=book, collector=LeaseCollector(book, interval_s=0.0),
-                                             validator_hotkey=VALIDATOR.ss58_address, clock=lambda: NOW,
-                                             pay=ledger))
-    client = TestClient(app)
-    body = client.get("/rl/pay").json()
-    assert body["policy"] == "pay-per-matched-token/v1" and body["floor"] == 0.90
-    assert body["environments"][ENV]["token_price"] == pytest.approx(NOMINAL)
-    assert body["hotkeys"][MINER.ss58_address]["accrued"] == pytest.approx(GROUP_TOKENS * NOMINAL)
-    one = client.get("/rl/pay", params={"hotkey": VALIDATOR.ss58_address}).json()
-    assert one["hotkeys"] == {VALIDATOR.ss58_address: {"accrued": 0.0, "paid": 0.0, "forfeited": 0.0}}
-    assert client.get("/rl/pay", params={"hotkey": "nope"}).status_code == 422
-
-    from reliquary.validator.server import ValidatorServer
-
-    server = ValidatorServer()
-    server.mount_rl_lease_router(build_rl_lease_router(
-        book=book, collector=LeaseCollector(book, interval_s=0.0), validator_hotkey=VALIDATOR.ss58_address,
-        clock=lambda: NOW, pay=ledger))
-    assert TestClient(server.app).get("/rl/pay").json()["policy"] == "pay-per-matched-token/v1"
 
 
 def test_the_public_board_is_rebuilt_at_most_every_15_seconds(book):

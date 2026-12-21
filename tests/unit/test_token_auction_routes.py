@@ -204,39 +204,6 @@ def test_a_few_dear_leases_do_not_price_a_whole_period(period_rule):
 # ------------------------------------------------------------------ the miner
 
 
-def test_the_miner_posts_its_ask_before_leasing_and_again_when_the_validator_has_none():
-    from tests.unit.test_draw_leases import _Gen, _granted, _LeasingClient, _mine
-
-    class _AskingClient(_LeasingClient):
-        def __init__(self, leases):
-            super().__init__(leases)
-            self.asks = []
-            self.order = []
-
-        def ask(self, body):
-            self.asks.append(body)
-            self.order.append("ask")
-            return {"accepted": True, "reason": "accepted"}
-
-        def lease(self, body):
-            self.order.append("lease")
-            return super().lease(body)
-
-    client = _AskingClient([{"leased": False, "reason": "no_ask"}, _granted(10, 0, "aa" * 16)])
-    _mine(client, _Gen(), max_steps=3, sign_lease=lambda body: "sig", ask_alpha_per_mtoken=0.25)
-    assert client.order[:3] == ["ask", "lease", "ask"]
-    assert client.asks[0]["micro_alpha_per_mtoken"] == 250_000
-    assert client.submitted == [(10, 0)]
-
-
-def test_a_miner_without_an_ask_waits_on_a_job_priced_by_auction():
-    from tests.unit.test_draw_leases import _Gen, _LeasingClient, _mine
-
-    client = _LeasingClient([{"leased": False, "reason": "no_ask"}])
-    counts = _mine(client, _Gen(), max_steps=1, sign_lease=lambda body: "sig")
-    assert counts["lease_no_ask"] == 1 and client.submitted == []
-
-
 def test_an_ask_is_signed_under_its_own_domain():
     from reliquary.protocol.signatures import CORPUS_ASK_DOMAIN, build_corpus_lease_binding
 
@@ -460,49 +427,3 @@ def test_a_swapping_offer_is_signed_under_its_own_domain():
     assert build_corpus_lease_binding({**ask, "swap": None}) == build_corpus_lease_binding(ask)
     assert build_corpus_lease_binding({**ask, "swap": False}) == build_corpus_lease_binding(ask)
     assert build_corpus_lease_binding({**ask, "swap": True}) != build_corpus_lease_binding(ask)
-
-
-def test_the_miner_takes_its_next_lease_from_the_submissions_answer():
-    from tests.unit.test_draw_leases import _Gen, _granted, _LeasingClient, _mine
-
-    class _SwappingClient(_LeasingClient):
-        def __init__(self, leases):
-            super().__init__(leases)
-            self.asks = []
-            self.next = [[{"lease_id": "bb" * 16, "prompt_index": 11, "slot": 0, "expires_at": 1e12}], []]
-
-        def ask(self, body):
-            self.asks.append(body)
-            return {"accepted": True, "reason": "accepted"}
-
-        def submit(self, body):
-            super().submit(body)
-            return {"accepted": True, "reason": "accepted",
-                    "detail": {"next_leases": self.next.pop(0) if self.next else []}}
-
-    client = _SwappingClient([_granted(10, 0, "aa" * 16)])
-    counts = _mine(client, _Gen(), max_steps=2, sign_lease=lambda body: "sig", ask_alpha_per_mtoken=0.25)
-    assert client.asks[0]["swap"] is True
-    assert client.submitted == [(10, 0), (11, 0)]
-    assert len(client.lease_bodies) == 1 and counts["lease_swapped"] == 1
-
-
-def test_the_miner_asks_without_swap_from_a_validator_that_predates_it():
-    from reliquary.miner.corpus_miner import CorpusPermanentFailure
-    from tests.unit.test_draw_leases import _Gen, _granted, _LeasingClient, _mine
-
-    class _OldClient(_LeasingClient):
-        def __init__(self, leases):
-            super().__init__(leases)
-            self.asks = []
-
-        def ask(self, body):
-            self.asks.append(body)
-            if "swap" in body:
-                raise CorpusPermanentFailure("extra field", status=422)
-            return {"accepted": True, "reason": "accepted"}
-
-    client = _OldClient([_granted(10, 0, "aa" * 16)])
-    _mine(client, _Gen(), max_steps=1, sign_lease=lambda body: "sig", ask_alpha_per_mtoken=0.25)
-    assert ["swap" in a for a in client.asks] == [True, False]
-    assert client.submitted == [(10, 0)]

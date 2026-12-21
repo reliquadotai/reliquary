@@ -235,20 +235,6 @@ def test_the_intake_takes_no_state_from_a_bridged_env(bridged, monkeypatch):
     assert refused.reason == "sandbox_state_mismatch"
 
 
-def test_the_miner_submits_no_state_for_a_bridged_env(bridged, monkeypatch):
-    pytest.importorskip("reliquary_sandbox.attest")
-    from reliquary.miner import signed_episode
-    from tests.unit.test_signed_miner import HOT, FakeSessions
-
-    job = _eval_job(monkeypatch)
-    miner = signed_episode.SignedSweEpisodeRunner(
-        job=job, hotkey=HOT, sign_binding=lambda binding: "sig", sessions=FakeSessions(),
-        model_name="m", renderer_model_dir="/ck", generate_url="http://127.0.0.1:1",
-        sampling=job.sampling)
-    assert miner.requires_text_state is False and miner._source.prompt(2) == "tmax prompt 9"
-    assert signed_episode.SignedSweEpisodeRunner.requires_text_state is True   # SWE jobs unchanged
-
-
 # -- the set and the eval job ----------------------------------------------------------
 
 def test_a_set_freezes_references_to_the_bridged_env(monkeypatch, tmp_path):

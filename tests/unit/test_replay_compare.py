@@ -1,8 +1,6 @@
 import json
 
-from reliquary.corpus.replay_compare import (
-    Action, ReplayReport, actions_from_trace, compare, normalize,
-)
+from reliquary.corpus.replay_compare import Action, ReplayReport, compare, normalize  # noqa: E402
 
 
 def _trace(*turns):
@@ -13,23 +11,6 @@ def _trace(*turns):
         nodes.append({"message": {"role": "tool", "content": out}})
     nodes.append({"message": {"role": "assistant", "content": "done"}})
     return {"nodes": nodes}
-
-
-def test_actions_follow_the_trace_order():
-    t = _trace(("bash", json.dumps({"command": "ls"}), "a\nb\n"),
-               ("edit", json.dumps({"path": "x", "old_str": "1", "new_str": "2"}), "Edited x"))
-    assert actions_from_trace(t) == [
-        Action("bash", '{"command": "ls"}', "a\nb\n"),
-        Action("edit", '{"path": "x", "old_str": "1", "new_str": "2"}', "Edited x"),
-    ]
-
-
-def test_openai_style_function_field_is_read_too():
-    t = _trace()
-    t["nodes"].insert(2, {"message": {"role": "assistant", "tool_calls": [
-        {"id": "c", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}})
-    t["nodes"].insert(3, {"message": {"role": "tool", "content": "x"}})
-    assert actions_from_trace(t) == [Action("bash", "{}", "x")]
 
 
 def test_normalize_hides_durations_and_carriage_returns():

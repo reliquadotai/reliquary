@@ -1,5 +1,8 @@
 # Detached Trainer — Operator Runbook
 
+> Phase 4 (2026-12): the commands this page describes were removed with the per-order and miner-side paths.
+> Work is served by the base markets ([mining-tinker.md](mining-tinker.md)). Kept as history.
+
 The validator writes one training payload (or tombstone) per sealed
 window to R2 under `reliquary/training/`; a standalone
 `reliquary train-worker` process consumes them strictly in order, runs

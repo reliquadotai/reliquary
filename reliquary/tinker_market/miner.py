@@ -72,14 +72,6 @@ def draw_extra_args(nonce: str, rollout_index: int, temperature: float, draw: di
                                   base_offset=int(offset), draw=kind, warp=warp)
 
 
-def draw_keys(nonce: str, rollout_index: int, length: int) -> list[int]:
-    """The Gumbel key of every token of that sequence: what the gateway registers and the training forward checks."""
-    from reliquary.environment.forced_sampling import gumbel_key
-    from reliquary.protocol.rl_draw import lease_uniforms
-
-    return [gumbel_key(u) for u in lease_uniforms(nonce, 0, 0, int(rollout_index), int(length))]
-
-
 class AdapterCache:
     """sha256 -> extracted PEFT dir, at most ``max_adapters`` on disk (least recently used evicted)."""
 

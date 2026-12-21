@@ -16,7 +16,7 @@ import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 
-from reliquary.customer_env import EnvId, parse_env_id
+from reliquary.customer_env import EnvId
 
 STATUSES = ("queued", "building", "qualifying", "qualified", "refused", "disabled")
 REASONS = ("package_invalid", "build_failed", "start_failed", "freeze_failed", "examples_failed",
@@ -163,18 +163,4 @@ class Registry:
         return sorted((Record(**json.loads(r[0])) for r in rows), key=lambda r: r.created_at)
 
 
-def resolve(registry: Registry, env: str, *, account: str, product: str) -> Record:
-    """A qualified version an order of ``account`` may use for ``product``, or ValueError."""
-    from reliquary.customer_env import check_order_env
-
-    parse_env_id(env)
-    record = registry.get(env)
-    if record is None:
-        raise ValueError("customer_env_unknown")
-    if record.status != "qualified":
-        raise ValueError(f"customer_env_not_qualified: {record.status}")
-    check_order_env(env, account=account, product=product, uses=record.uses, public=record.public)
-    return record
-
-
-__all__ = ["REASONS", "Record", "Registry", "STATUSES", "SUBNET_PREFIX", "resolve", "subnet_key"]
+__all__ = ["REASONS", "Record", "Registry", "STATUSES", "SUBNET_PREFIX", "subnet_key"]

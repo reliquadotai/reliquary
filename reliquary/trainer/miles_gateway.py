@@ -28,7 +28,6 @@ chunk 256 matches 64 at steady state and warms up faster.
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import shlex
@@ -164,17 +163,6 @@ def miles_settings(env: Mapping[str, str] = os.environ, *, base_model: str | Non
             "python": str(env.get("RELIQUARY_MILES_PYTHON", "")).strip() or sys.executable}
 
 
-def gateway_command(model_path, settings: dict, *, base_model: str, grad_norm_skip: float) -> list[str]:
-    extra = f"--tinker-base-model {base_model} --tinker-grad-norm-skip {float(grad_norm_skip)}"
-    if settings["extra_args"]:
-        extra += " " + settings["extra_args"]
-    gpus = str(settings["gpus"])
-    return [settings["python"], settings["launcher"], "serve", "--mode", "full", "--no-inference",
-            "--hf-checkpoint", str(model_path), "--model-type", settings["model_type"], "--tp", str(settings["tp"]),
-            "--actor-num-gpus", gpus, "--num-gpus-per-node", gpus, "--tinker-port", str(settings["port"]),
-            "--output-dir", str(settings["output_dir"]), "--extra-args", extra]
-
-
 def _ray_stop() -> None:
     subprocess.run(["ray", "stop", "--force"], check=False, capture_output=True, timeout=120)
 
@@ -230,31 +218,6 @@ class GatewayProcess:
         self.cleanup()                          # Ray workers outlive the launcher's process group
 
 
-def _port_taken(port: int) -> bool:
-    import socket
-
-    with socket.socket() as probe:
-        probe.settimeout(2)
-        return probe.connect_ex(("127.0.0.1", int(port))) == 0
-
-
-def launch_gateway(model_path, settings: dict, *, base_model: str, grad_norm_skip: float, env: dict) -> GatewayProcess:
-    """A gateway nobody stopped (the trainer killed) holds the GPUs and the port: Ray is stopped first, and a port
-    still answering refuses the launch (never train on a stale gateway's weights)."""
-    _ray_stop()
-    if _port_taken(settings["port"]):
-        raise RuntimeError(f"port {settings['port']} is already in use: a previous gateway is still running")
-    gateway = GatewayProcess(gateway_command(model_path, settings, base_model=base_model, grad_norm_skip=grad_norm_skip),
-                             log_path=settings["output_dir"] / "gateway.log", env=env,
-                             base_url=f"http://127.0.0.1:{settings['port']}")
-    try:
-        gateway.wait_ready(timeout_s=settings["ready_s"])
-    except BaseException:
-        gateway.stop()
-        raise
-    return gateway
-
-
 # what the gateway's reliquary_gate reads from its own ``reliquary``: must be the trainer's
 _GATE_CONSTANTS = ("PROTOCOL_VERSION", "RL_ROLLOUT_MATCH_FLOOR", "RL_GROUP_MATCH_FLOOR", "RL_FORGERY_MATCH_FLOOR",
                    "RL_GAP_TOLERANCE", "RL_SUBSTITUTE_GAP", "RL_TERMINAL_GAP", "FORCED_SEED_STOCHASTIC_MAXPROB",
@@ -267,59 +230,6 @@ out = {name: getattr(c, name) for name in %r}
 out["gumbel_noise"] = [round(float(v), 9) for v in gumbel_noise(torch.tensor([12345, -7]), torch.arange(4))[0]]
 print(json.dumps(out))
 """
-
-
-def gate_constants() -> dict:
-    """This process's gate constants and a Gumbel-noise probe."""
-    out = subprocess.run([sys.executable, "-c", _CONSTANTS_SCRIPT % (_GATE_CONSTANTS,)], capture_output=True,
-                         text=True, check=True, timeout=300)
-    return json.loads(out.stdout.strip().splitlines()[-1])
-
-
-def check_gateway_constants(python: str, *, local: dict | None = None) -> None:
-    """Refuse a gateway whose ``reliquary`` would judge differently from this trainer (another commit or profile)."""
-    local = gate_constants() if local is None else local
-    out = subprocess.run([python, "-c", _CONSTANTS_SCRIPT % (_GATE_CONSTANTS,)], capture_output=True, text=True,
-                         timeout=300)
-    if out.returncode != 0:
-        raise RuntimeError(f"the gateway's python cannot import reliquary: {out.stderr[-500:]}")
-    remote = json.loads(out.stdout.strip().splitlines()[-1])
-    differ = sorted(k for k in local if remote.get(k) != local[k])
-    if differ:
-        raise RuntimeError(f"the gateway's reliquary differs from the trainer's: {differ}")
-
-
-def create_full_training_client(base_url: str, base_model: str, api_key: str = API_KEY):
-    """A full-model Tinker training client (the SDK has no full-model helper: ``create_model`` with the gateway's
-    ``parameterization`` extension)."""
-    import httpx
-    import tinker
-
-    service = tinker.ServiceClient(base_url=base_url, api_key=api_key)
-    model_seq_id = service.holder.get_training_client_id()
-    with httpx.Client(base_url=base_url, headers={"X-API-Key": api_key}, timeout=60) as http:
-        response = http.post("/api/v1/create_model", json={
-            "session_id": service.holder.get_session_id(), "model_seq_id": model_seq_id,
-            "base_model": base_model, "parameterization": {"type": "full"}})
-        response.raise_for_status()
-        created = response.json()
-        deadline = time.monotonic() + 900
-        while True:
-            poll = http.post("/api/v1/retrieve_future", json={"request_id": created["request_id"]})
-            poll.raise_for_status()
-            result = poll.json()
-            if "error" in result:
-                raise RuntimeError(f"create_model failed: {result}")
-            if result.get("type") != "try_again":
-                break
-            if time.monotonic() > deadline:
-                raise TimeoutError("create_model timed out")
-            time.sleep(1)
-    from tinker.lib.public_interfaces.training_client import fetch_training_info
-
-    model_id = created["model_id"]
-    info = service.holder.run_coroutine_threadsafe(fetch_training_info(service.holder, model_id)).result()
-    return tinker.TrainingClient(service.holder, model_seq_id=model_seq_id, model_id=model_id, info=info)
 
 
 class _WatchedFuture:
@@ -360,21 +270,5 @@ class WatchedClient:
         return call
 
 
-def checkpoint_deleter(base_url: str, api_key: str = API_KEY) -> Callable[[str], None]:
-    """``delete(tinker_path)`` through the gateway's REST route; a failure is logged (the export is only disk)."""
-    import httpx
-
-    def delete(path: str) -> None:
-        model_id, rest = path.removeprefix("tinker://").split("/", 1)
-        try:
-            httpx.delete(f"{base_url}/api/v1/training_runs/{model_id}/checkpoints/{rest}",
-                         headers={"X-API-Key": api_key}, timeout=120).raise_for_status()
-        except httpx.HTTPError as exc:
-            logger.warning("could not delete the gateway export %s: %s", path, exc)
-
-    return delete
-
-
-__all__ = ["DEFAULT_CHUNK", "DEFAULT_EXTRA_ARGS", "DEFAULT_TP_BY_MODEL_TYPE", "MILES_MODEL_TYPES", "GatewayProcess", "WatchedClient",
-           "check_gateway_constants", "checkpoint_deleter", "create_full_training_client", "gate_constants",
-           "gateway_command", "launch_gateway", "miles_model_type", "miles_settings", "visible_gpu_count"]
+__all__ = ["DEFAULT_CHUNK", "DEFAULT_EXTRA_ARGS", "DEFAULT_TP_BY_MODEL_TYPE", "MILES_MODEL_TYPES", "GatewayProcess",
+    "WatchedClient", "miles_model_type", "miles_settings", "visible_gpu_count"]

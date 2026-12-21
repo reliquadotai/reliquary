@@ -3815,105 +3815,13 @@ async def order_sandbox_services(*, registration=None, environ=None, build=None,
 ORDER_CONTROL_IMPORTS = ("bittensor_drand", "huggingface_hub", "transformers")
 
 
-def _import(name: str) -> None:
-    import importlib
-
-    importlib.import_module(name)
-
-
-def _verify_environment(env: str) -> None:
-    """The env's package installed, its artifact verified, and its digest the
-    catalog's (the one orders are qualified against)."""
-    from reliquary.environment.agentic.external import verify_external_artifact
-    from reliquary.protocol.environment_catalog import ENVIRONMENT_CATALOG
-    from reliquary.validator import corpus_service
-
-    spec = corpus_service.ENVIRONMENT_SPECS[env]
-    verify_external_artifact(spec)
-    pinned = getattr(ENVIRONMENT_CATALOG.get(env), "environment_manifest_sha256", None)
-    if spec.environment_manifest_sha256 != pinned:
-        raise ValueError(f"{env}: installed {spec.environment_manifest_sha256} is not the "
-                         f"catalog's {pinned}")
-
-
-def _verify_rl_environment(env: str) -> None:
-    """An env a training order may name, loadable by its RL controller: an
-    external one's package installed at the version and artifact the registry
-    pins; a built-in one is checked against its manifest at import."""
-    from reliquary.environment.agentic.external import verify_external_artifact
-    from reliquary.environment.registry import ENVIRONMENT_SPECS
-
-    spec = ENVIRONMENT_SPECS[env]
-    if spec.external_distribution is not None:
-        verify_external_artifact(spec)
-
-
-def order_control_runtime_check() -> dict:
-    """Everything the order control needs at runtime, checked without a GPU
-    or a network: ``{"imports", "environments", "rl_environments", "ok"}``,
-    each entry "ok" or why not (`reliquary corpus order-control-check`, run
-    at image build). ``rl_environments``: every env a training order may
-    name (``admin.training.trainable_environments``), for the RL controllers
-    `reliquary rl supervise` runs from the same image."""
-    from reliquary.admin.training import trainable_environments
-    from reliquary.eval.qualification import ORDER_ENVIRONMENTS
-
-    report: dict[str, Any] = {"imports": {}, "environments": {}, "rl_environments": {}}
-    for name in ORDER_CONTROL_IMPORTS:
-        try:
-            _import(name)
-            report["imports"][name] = "ok"
-        except Exception as exc:
-            report["imports"][name] = f"{type(exc).__name__}: {exc}"
-    for env in sorted(ORDER_ENVIRONMENTS):
-        try:
-            _verify_environment(env)
-            report["environments"][env] = "ok"
-        except Exception as exc:
-            report["environments"][env] = f"{type(exc).__name__}: {exc}"
-    for env in trainable_environments():
-        try:
-            _verify_rl_environment(env)
-            report["rl_environments"][env] = "ok"
-        except Exception as exc:
-            report["rl_environments"][env] = f"{type(exc).__name__}: {exc}"
-    report["ok"] = all(v == "ok" for part in ("imports", "environments", "rl_environments")
-                       for v in report[part].values())
-    return report
-
-
 build_order_control = build_eval_control
 run_order_control = run_eval_control
 
 
-__all__ = [
-    "ORDER_SANDBOX_KEY_SETTINGS",
-    "BatchParked",
-    "ItemsUnreadable",
-    "OrderArchives",
-    "build_order_control",
-    "wire_order_judge",
-    "order_control_runtime_check",
-    "qualification_refusal",
-    "pinned_order_refusal",
-    "order_audit_scorers",
-    "order_job_refusal",
-    "order_sandbox_services",
-    "run_order_control",
-    "EVAL_AUDIT_PREFIX",
-    "EVAL_CONTROL_STATUS_KEY",
-    "EvalArchives",
-    "EvalExecutorDirectory",
-    "MAX_SCORERS",
-    "PairedAuditDispatcher",
-    "PoolView",
-    "build_eval_control",
-    "build_eval_executor_router",
-    "eval_auditor",
-    "eval_job_refusal",
-    "load_cpu_tokenizer",
-    "model_facts",
-    "read_control_status",
-    "run_eval_control",
-    "write_control_status",
-]
+__all__ = ["ORDER_SANDBOX_KEY_SETTINGS", "BatchParked", "ItemsUnreadable", "OrderArchives", "build_order_control",
+    "wire_order_judge", "qualification_refusal", "pinned_order_refusal", "order_audit_scorers", "order_job_refusal",
+    "order_sandbox_services", "run_order_control", "EVAL_AUDIT_PREFIX", "EVAL_CONTROL_STATUS_KEY", "EvalArchives",
+    "EvalExecutorDirectory", "MAX_SCORERS", "PairedAuditDispatcher", "PoolView", "build_eval_control",
+    "build_eval_executor_router", "eval_auditor", "eval_job_refusal", "load_cpu_tokenizer", "model_facts",
+    "read_control_status", "run_eval_control", "write_control_status"]

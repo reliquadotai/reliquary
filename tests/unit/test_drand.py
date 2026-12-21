@@ -1,4 +1,4 @@
-from reliquary.infrastructure.drand import get_mock_beacon, get_beacon
+from reliquary.infrastructure.drand import get_mock_beacon  # noqa: E402
 
 
 class TestMockBeacon:
@@ -20,19 +20,6 @@ class TestMockBeacon:
     def test_randomness_is_64_chars(self):
         b = get_mock_beacon()
         assert len(b["randomness"]) == 64
-
-
-class TestGetBeacon:
-    def test_mock_mode(self):
-        b = get_beacon(use_drand=False)
-        assert "randomness" in b
-        assert b["source"] == "mock"
-
-    def test_mock_has_all_fields(self):
-        b = get_beacon(use_drand=False)
-        assert "round" in b
-        assert "randomness" in b
-        assert "source" in b
 
 
 def test_get_drand_beacon_does_not_call_verify_synchronously(monkeypatch):

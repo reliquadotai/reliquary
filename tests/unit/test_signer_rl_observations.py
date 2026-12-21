@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -274,103 +273,4 @@ def test_the_client_refuses_a_signature_from_another_key(monkeypatch, tmp_path, 
     client = _remote_client(monkeypatch, app, keypair.ss58_address)
     with pytest.raises(RuntimeError, match="unexpected hotkey"):
         client.sign_rl_observation(copy.deepcopy(_head(other.ss58_address)))
-    journal.close()
-
-
-async def test_the_scan_log_publisher_signs_heads_and_pages_through_the_signer(monkeypatch, tmp_path, keypair):
-    """End to end: the lease book's scans, published through ``scan_publisher(signer_client=)`` with the signer's
-    public identity only, read back and verified by the miner's reader; past a page boundary."""
-    from reliquary.protocol.rl_scan_log import read_scan_log
-    from reliquary.signer.client import PublicWalletIdentity
-    from reliquary.validator.rl_lease_quota import QuotaController
-    from reliquary.validator.rl_leases import LeaseBook, LeaseBookConfig
-    from reliquary.validator.rl_observations import ObservationBoard, scan_publisher
-
-    app, backend, journal = _app(tmp_path, keypair)
-    client = _remote_client(monkeypatch, app, keypair.ss58_address)
-    book = LeaseBook(tmp_path / "rl.sqlite3", LeaseBookConfig(expiry_s={"math": 600.0}, cooldown_of=lambda env: 2),
-                     quota=QuotaController(), clock=lambda: 1000.0)
-    objects: dict[str, bytes] = {}
-
-    async def put(key, body, content_type, cache_control):
-        objects[key] = body
-
-    async def get(key):
-        return objects.get(key)
-
-    wallet = PublicWalletIdentity.from_address(keypair.ss58_address)    # no private key on the controller
-    publisher = scan_publisher(book, run=RUN, task_id="rl-async", wallet=wallet, put=put, get=get,
-                               clock=lambda: NOW, signer_client=client)
-    segments = pub.PAGE_SEGMENTS + 1
-    for prompt in range(segments):                                       # one scan, one segment per flush
-        book.record_outcome("math", prompt, 0, [1.0] * 8 + [0.0] * 8, "in_zone", now=1500.0 + prompt)
-        while await publisher.flush() is not None:
-            pass
-    assert f"{ROOT}/index-000001-000200.json" in objects
-    head = pub.verify_index(objects[f"{ROOT}/index.json"], keypair.ss58_address, expected_run_id=RUN, root=ROOT)
-    assert head["last_number"] == segments and len(head["pages"]) == 1
-    board = ObservationBoard(publisher, presign=lambda key: f"mem://{key}")
-
-    async def ask(after):
-        return board.answer(after)
-
-    async def fetch(url):
-        return objects[url.removeprefix("mem://")]
-    events, last = await read_scan_log(ask, fetch, keypair.ss58_address)
-    assert last == segments and len(events) == segments
-    kinds = [p[: len(pub.INDEX_DOMAIN)] for p in backend.payloads]
-    assert set(kinds) == {pub.INDEX_DOMAIN} and len(backend.payloads) >= segments + 1   # every head + the page
-    await publisher.close()
-    book.close()
-    journal.close()
-
-
-async def test_the_async_validator_signs_both_public_boards_through_the_signer(monkeypatch, tmp_path, keypair):
-    """``_public_boards`` with a signer client: the checkpoint index and the scan log are both signed by signer-01
-    (the wallet is the signer's public identity, holding no key)."""
-    import json as _json
-
-    import reliquary.infrastructure.storage as storage
-    from reliquary.shared.ckpt_index import index_key, verify_index_signature
-    from reliquary.signer.client import PublicWalletIdentity
-    from reliquary.validator.rl_async_service import _public_boards
-    from reliquary.validator.rl_lease_quota import QuotaController
-    from reliquary.validator.rl_leases import LeaseBook, LeaseBookConfig
-    from tests.unit.test_signer_rl_index import _index
-
-    app, backend, journal = _app(tmp_path, keypair)
-    client = _remote_client(monkeypatch, app, keypair.ss58_address)
-    objects = {index_key(RUN): _json.dumps(_index(run=RUN)).encode()}
-
-    class Bucket:
-        exceptions = SimpleNamespace(NoSuchKey=KeyError)
-
-        def get_object(self, Bucket, Key):
-            if Key not in objects:
-                raise KeyError(Key)
-            return {"Body": SimpleNamespace(read=lambda: objects[Key])}
-
-        def put_object(self, Bucket, Key, Body, **_kw):
-            objects[Key] = Body
-
-        def generate_presigned_url(self, op, Params, ExpiresIn):
-            return f"mem://{Params['Key']}"
-
-    monkeypatch.setattr(storage, "public_checkpoint_client", lambda: Bucket())
-    monkeypatch.setattr(storage, "public_checkpoint_bucket", lambda: "public")
-    book = LeaseBook(tmp_path / "rl.sqlite3", LeaseBookConfig(expiry_s={"math": 600.0}, cooldown_of=lambda env: 2),
-                     quota=QuotaController(), clock=lambda: 1000.0)
-    rl = SimpleNamespace(book=book, settings=SimpleNamespace(run=RUN, task_id="rl-async"), board=None,
-                         observations=None)
-    wallet = PublicWalletIdentity.from_address(keypair.ss58_address)
-    publisher = _public_boards(rl, wallet, keypair.ss58_address, client)
-    publisher.clock = lambda: NOW
-    answer = await rl.board.answer()
-    assert verify_index_signature(answer["index"], answer["signature"], keypair.ss58_address)
-    book.record_outcome("math", 1, 0, [1.0] * 8 + [0.0] * 8, "in_zone", now=1500.0)
-    assert await publisher.flush() is not None
-    assert rl.observations.answer()["index"]["last_number"] == 1
-    assert len(backend.payloads) == 2 and backend.payloads[1].startswith(pub.INDEX_DOMAIN)
-    await publisher.close()
-    book.close()
     journal.close()

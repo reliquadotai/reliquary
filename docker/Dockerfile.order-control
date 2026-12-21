@@ -198,4 +198,6 @@ EXPOSE 8791
 #   -e RELIQUARY_ORDER_SANDBOX_KEY_FILE=/run/reliquary/sandbox-order-control.pem
 #   -e RELIQUARY_ORDER_SANDBOX_KEY_ID=<its key id> -e RELIQUARY_ORDER_SANDBOX_HOTKEY=<ss58>
 #   -e RELIQUARY_SANDBOX_MACHINE_IDS='["<gateway id>", ...]'
-ENTRYPOINT ["reliquary", "corpus", "order-control", "--host", "0.0.0.0", "--port", "8791"]
+# One image for the admin, the RL supervisor, the base markets and the LoRA loops: the command is given at run time.
+ENTRYPOINT ["reliquary"]
+CMD ["--help"]

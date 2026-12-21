@@ -1,4 +1,4 @@
-"""The pieces the LoRA market shares with the old miner/validator path live in shared modules; the old modules
+"""The pieces the LoRA market shares with the old validator path live in shared modules; the old modules
 re-export them (their callers keep working until phase 4), and the market's code imports the shared ones."""
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ ROOT = Path(__file__).resolve().parents[2] / "reliquary"
     ("reliquary.validator.rl_async_episodes", "reliquary.agentic.blocks",
      ("validate_episode_block", "async_episode_policy", "load_episode_environment", "episode_prompt_rows")),
     ("reliquary.validator.rl_async_service", "reliquary.agentic.renderers", ("renderer_for_checkpoint",)),
-    ("reliquary.miner.harness_episode", "reliquary.agentic.renderers", ("native_env_spec",)),
     ("reliquary.base_market.__main__", "reliquary.sandbox.orchestrator",
      ("orchestrator_sessions", "orchestrator_sessions_on")),
     ("reliquary.base_market.__main__", "reliquary.agentic.runner", ("runner_factory_for",)),
@@ -31,7 +30,7 @@ SHARED = {"validate_episode_block", "async_episode_policy", "load_episode_enviro
           "renderer_for_checkpoint", "native_env_spec", "orchestrator_sessions", "orchestrator_sessions_on",
           "runner_factory_for"}
 OLD_PATH = ("reliquary.validator.rl_async_episodes", "reliquary.validator.rl_async_service",
-            "reliquary.miner.harness_episode", "reliquary.base_market.__main__")
+            "reliquary.base_market.__main__")
 
 
 @pytest.mark.parametrize("path", ["lora_rl/agentic_rl.py", "base_market/__main__.py"])

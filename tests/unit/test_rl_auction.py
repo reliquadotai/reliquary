@@ -203,29 +203,6 @@ def _auctioned(entry, **extra):
     return replace(entry, params={**entry.params, "pricing": "auction", **price_params(1.0, 1.0, NOW), **extra})
 
 
-def test_an_async_rl_task_is_declared_priced_by_auction(tmp_path):
-    from reliquary.shared.task_registry import RegistryError, validate_entry
-    from reliquary.validator.rl_async_service import build_rl_async, rl_async_settings
-
-    entry, env = _rl_entry()
-    declared = _auctioned(entry, rl_auction_lag_target=3)
-    validate_entry(declared)
-    settings = rl_async_settings(declared, 0.4, max_tokens=lambda e: 4000)
-    assert settings.auction["pricing"] == "auction" and settings.auction["rl_auction_lag_target"] == 3
-    assert rl_async_settings(entry, 0.4, max_tokens=lambda e: 4000).auction is None
-    rl = build_rl_async(settings, path=tmp_path / "rl.sqlite3", grader=None)
-    try:
-        assert rl.book.quota is None and rl.book.auctions.lag == 3
-        assert rl.book.config.max_pending_groups is None                 # the batch bounds the leases, not a cap
-        assert set(rl.book.auctions.auctions) == {env}
-    finally:
-        rl.close()
-    with pytest.raises(RegistryError):
-        validate_entry(_auctioned(entry, rl_auction_lag_target=0))
-    with pytest.raises(ValueError, match="no use on a task priced by auction"):
-        rl_async_settings(_auctioned(entry, rl_env_pay_k=2.0), 0.4, max_tokens=lambda e: 4000)
-
-
 def test_a_lag_target_is_an_rl_param():
     from dataclasses import replace
 
@@ -238,69 +215,6 @@ def test_a_lag_target_is_an_rl_param():
 
 
 # --- the miner's offers ------------------------------------------------------------------------------------------
-
-
-class AskingTransport:
-    def __init__(self, refuse=None):
-        from reliquary.miner.rl_async import DryRunTransport
-
-        self.inner, self.asks, self.refuse = DryRunTransport(quota=4), [], refuse
-
-    async def ask(self, env, price, capacity):
-        from reliquary.miner.rl_async import RequestRefused
-
-        if self.refuse:
-            raise RequestRefused(self.refuse, retryable=False)
-        self.asks.append((env, price, capacity))
-        return {"accepted": True, "auction": {"allowance": capacity}}
-
-    def __getattr__(self, name):
-        return getattr(self.inner, name)
-
-
-def _miner(transport, clock):
-    from reliquary.miner.rl_async import AsyncMiner, AsyncMinerConfig, FakeGroupGenerator, PromptPlanner
-
-    config = AsyncMinerConfig(environments=(ENV,), asks={ENV: (500_000, 8)})
-    return AsyncMiner(config, transport=transport, generator=FakeGroupGenerator(),
-                      planners={ENV: PromptPlanner(ENV, (0, 50), rng=random.Random(0), clock=clock)},
-                      loaded_version=0, rng=random.Random(0), clock=clock)
-
-
-def test_the_miner_posts_its_offers_before_leasing_and_every_ten_minutes(tmp_path):
-    import asyncio
-
-    clock = Clock()
-    transport = AskingTransport()
-    miner = _miner(transport, clock)
-    asyncio.run(miner.refresh_quota())
-    asyncio.run(miner.refresh_quota())
-    assert transport.asks == [(ENV, 500_000, 8)]                       # not again within ten minutes
-    clock.t += 601
-    asyncio.run(miner.refresh_quota())
-    miner._note_refusal(miner.planners[ENV], 3, NO_ASK)                # the validator lost it: at once
-    asyncio.run(miner.post_asks())
-    assert len(transport.asks) == 3
-
-
-def test_a_validator_without_an_auction_is_not_asked_again(tmp_path):
-    import asyncio
-
-    transport = AskingTransport(refuse="not_auctioned")
-    miner = _miner(transport, Clock())
-    assert asyncio.run(miner.post_asks()) == 0 and miner._asks_served is False
-
-
-def test_the_cli_reads_one_price_or_one_per_env():
-    from reliquary.cli.main import _rl_asks
-
-    assert _rl_asks(["0.5"], ("a", "b"), 8) == {"a": (500_000, 8), "b": (500_000, 8)}
-    assert _rl_asks(["0.5", "b=2"], ("a", "b"), 4) == {"a": (500_000, 4), "b": (2_000_000, 4)}
-    assert _rl_asks(["b=2"], ("a", "b"), 4) == {"b": (2_000_000, 4)}
-    with pytest.raises(ValueError):
-        _rl_asks(["c=1"], ("a", "b"), 4)
-    with pytest.raises(ValueError):
-        _rl_asks(["0"], ("a",), 4)
 
 
 def test_the_yield_is_measured_on_the_envs_graded_groups(paid_book):
@@ -429,21 +343,6 @@ def test_a_training_order_task_carries_its_limits_to_the_auction():
     assert auctions.limits == {"max_steps": 5, "deadline_at": NOW + 60, "max_tokens": 9}
 
 
-def test_real_service_settings_preserve_and_enforce_the_training_order_limits(tmp_path):
-    from reliquary.validator.rl_async_service import build_rl_async, rl_async_settings
-
-    entry, env = _rl_entry()
-    limits = {"max_steps": 5, "deadline_at": NOW + 60, "max_tokens": 9}
-    entry = _auctioned(entry, training_order=limits)
-    settings = rl_async_settings(entry, .4, max_tokens=lambda env: 4000)
-    rl = build_rl_async(settings, path=tmp_path / "rl.sqlite3", grader=None, clock=lambda: NOW + 60)
-    try:
-        assert rl.book.auctions.limits == limits
-        assert rl.book.auctions.budget(env) == 0 and rl.book.auctions.stopped() == "deadline"
-    finally:
-        rl.close()
-
-
 def test_a_token_budget_waits_for_the_ledger_to_consume_pending_work(tmp_path):
     book, auctions, clock = _limited(tmp_path, max_tokens=GROUP_TOKENS * 2)
     subs = service(book, probation_groups=0)
@@ -467,16 +366,3 @@ def test_a_token_budget_without_a_ledger_is_fenced(tmp_path):
     assert auctions.stopped() == "ledger_pending"
     assert not book.grant([ask("A", [1])])[0].leases
     book.close()
-
-
-def test_rl_contract_settings():
-    from reliquary.validator.rl_auction import auction_settings, rl_auction_declared
-
-    entry, env = _rl_entry()
-    declared = _auctioned(entry)
-    contract = {**declared.params, "pricing": "contract"}
-    assert rl_auction_declared(contract) and rl_auction_declared(declared.params)
-    settings = auction_settings(contract, {env: 1.0}, batch_groups=4)
-    assert settings["pricing"] == "contract"
-    with pytest.raises(ValueError):
-        auction_settings({**contract, "pricing": "dutch"}, {env: 1.0}, batch_groups=4)

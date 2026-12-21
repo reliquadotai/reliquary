@@ -29,10 +29,6 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from reliquary.constants import (
-    FORCED_SEED_GUMBEL_BOUNDARY_EPSILON,
-    FORCED_SEED_STOCHASTIC_MAXPROB,
-)
 from reliquary.environment.forced_sampling import DRAW_GUMBEL_MAX, FAR_MISS_GAP, Warp, u_range
 
 EVAL_DRAW = DRAW_GUMBEL_MAX
@@ -131,31 +127,12 @@ def uniforms(job: Any, prompt_index: int, draw_slot: int, completion: int, posit
                    context["rollout_index"], int(positions), domain=EVAL_DRAW_DOMAIN)
 
 
-def diagnostics(logits, token_ids, u_values, job: Any = None):
-    """``seed_consistency_diagnostics`` under the job's draw: its warp, a cut moved by its judge's ``edge_margin``
-    counted as drift. No job: T=1 over the full vocabulary."""
-    from reliquary.environment.forced_sampling import IDENTITY_WARP, seed_consistency_diagnostics
-
-    warp = IDENTITY_WARP if job is None else job_warp(job)
-    judge = getattr(job, "judge", None)
-    return seed_consistency_diagnostics(
-        logits, list(token_ids), list(u_values), t=warp.t, top_k=warp.top_k, top_p=warp.top_p, min_p=warp.min_p,
-        edge_margin=0.0 if judge is None else float(judge.edge_margin),
-        stochastic_threshold=FORCED_SEED_STOCHASTIC_MAXPROB,
-        boundary_epsilon=FORCED_SEED_GUMBEL_BOUNDARY_EPSILON, draw=EVAL_DRAW)
-
-
 def _counted(d) -> tuple[int, int]:
     """(positions, exact) the floor reads: every drawn position. Honest misses are near-ties, which stay near-ties
     at any temperature, so a count over stochastic positions only would refuse more honest samples as the
     temperature drops (measured on Qwen3.8-27B, 2026-10-31: 3.4 % at T 1, 21 % at T 0.7 / top_p 0.8, against
     0.1-0.3 % over every position)."""
     return d.n_positions, d.n_drawn_exact_match
-
-
-def match_rate(d) -> float:
-    counted, exact = _counted(d)
-    return exact / counted if counted else 0.0
 
 
 def allowed_misses(counted: int, policy: Any = None) -> int:
@@ -216,6 +193,7 @@ def parse_draw(raw: Mapping[str, Any]) -> str | None:
     return value
 
 
-__all__ = ["EVAL_CHARGE_FLOOR", "EVAL_CHARGE_MIN_POSITIONS", "EVAL_EDIT_FAR_MISSES", "EVAL_DRAW", "EVAL_DRAW_DOMAIN", "EVAL_GAP_TOLERANCE", "EVAL_TERMINAL_GAP", "REASON_BAD_CURSOR", "REASON_DRAW_MISMATCH", "REASON_DRAW_SLOT_TAKEN", "allowed_misses", "attempt_digests", "diagnostics", "draw_context",
-           "draw_randomness", "has_draw", "job_warp", "judge", "match_rate", "parse_draw", "rollout_index", "slot_count",
-           "slot_key", "uniforms"]
+__all__ = ["EVAL_CHARGE_FLOOR", "EVAL_CHARGE_MIN_POSITIONS", "EVAL_EDIT_FAR_MISSES", "EVAL_DRAW", "EVAL_DRAW_DOMAIN",
+    "EVAL_GAP_TOLERANCE", "EVAL_TERMINAL_GAP", "REASON_BAD_CURSOR", "REASON_DRAW_MISMATCH", "REASON_DRAW_SLOT_TAKEN",
+    "allowed_misses", "attempt_digests", "draw_context", "draw_randomness", "has_draw", "job_warp", "judge",
+    "parse_draw", "rollout_index", "slot_count", "slot_key", "uniforms"]

@@ -9,10 +9,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from reliquary.environment.forced_sampling import gumbel_key, u_at
 from reliquary.miner.vllm_generation import FORCED_SEED_KEY
 from reliquary.tinker_market.jobs import JobBoard
-from reliquary.tinker_market.miner import AdapterCache, TinkerMiner, draw_extra_args, draw_keys
+from reliquary.tinker_market.miner import AdapterCache, TinkerMiner, draw_extra_args  # noqa: E402
 from reliquary.tinker_market.routes import build_router
 
 NONCE = "ef" * 16
@@ -87,14 +86,6 @@ def _drive(miner, until, timeout=10.0):
 class FakeLora:
     def __init__(self, name, lora_id, path):
         self.name, self.lora_id, self.path = name, lora_id, path
-
-
-def test_the_draw_is_the_lease_draw_keyed_by_the_job_nonce():
-    extra = draw_extra_args(NONCE, 3, 0.7)[FORCED_SEED_KEY]
-    assert (extra["randomness"], extra["prompt_idx"], extra["checkpoint_hash"], extra["rollout_index"]) == \
-        (NONCE, 0, "k0", 3)
-    assert extra["draw"] == "gumbel_max" and extra["warp"]["t"] == 0.7
-    assert draw_keys(NONCE, 3, 4) == [gumbel_key(u_at(NONCE, 0, "k0", 3, t)) for t in range(4)]
 
 
 def test_adapter_cache_checks_the_hash_and_evicts(tmp_path):
