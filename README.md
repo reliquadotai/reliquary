@@ -185,6 +185,7 @@ pytest -q --ignore=tests/gpu --ignore=tests/integration/test_grader_e2e.py
 
 | Guide | Purpose |
 | --- | --- |
+| [Architecture](ARCHITECTURE.md) | Where each product runs in the code |
 | [Mining a base market](docs/mining-tinker.md) | The command, offers, adapters |
 | [Orders](docs/orders.md) | How batch and evaluation orders are built, audited and delivered |
 | [Validating](docs/validating.md) | Running a validator |
