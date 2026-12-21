@@ -89,18 +89,10 @@ forward is checked once per architecture, before it enters the preset.
 - On an upload's group, the order repeats the group's sampling, `max_tokens`, `seed` and `n`
   (`upload_sampling_differs` otherwise).
 - An evaluation needs a set with references (ours, or an upload with `purpose: "eval"`).
-- The admin writes an order record (`reliquary/order-job/v2`: kind, pin, source, conditions); the order control
-  serves the job only if it matches that record (`eval_control.pinned_order_refusal`).
-- Slot leases (`corpus.draw_leases`): on a signed-episode job (SWE, TMax) every lease, default or
-  auction-shortened, lasts at least the miner's episode deadline (`signed_episode_deadline`: open 900 s +
-  sandbox `wall_s` + grading 1800 s + submit 120 s) plus 300 s, i.e. 10,320 s for `wall_s` 7200. Other
-  jobs keep `300 + tokens / 10` s (auction: 2× the hotkey's slow delivery, floor 300 s). Each lease
-  `granted` / `granted_second` / `taken` / `released` / `expired` logs one INFO line
-  (`draw lease <event> job= prompt= slot= hotkey= secs=`); leases are never renewed. A lease past its time is
-  `lapsed`: its slot reopens, and its hotkey may still deliver it (accepted at its price, uncharged: `taken ... late`)
-  for one more default lease time; it is `expired` and charged once another hotkey takes the slot or that time
-  runs out. An auction's per-hotkey lease time keeps the default while the hotkey's live leases are over 10 % of
-  its observed deliveries plus those leases (`token_auction.lease_seconds`).
+- The admin writes an order record (`reliquary/order-job/v2`: kind, pin, source, conditions); the base market of
+  the order's model serves the job as its board's jobs (`reliquary/base_market/orders.py`).
+- Leases are the base market's: a miner leases jobs from the board of the base it keeps loaded, whatever the
+  order (`reliquary/base_market/runtime.py`).
 
 ### The payout rail (`payout_rail`)
 
@@ -134,14 +126,10 @@ An order is paid by the weights unless its create names the collector:
 
 ## 4. Audits
 
-The order control loads no model: each audit batch goes to a GPU executor of the order's model, which
-scores the forced draw and decides it. `RELIQUARY_ORDER_AUDIT_SCORERS` (default 1) sets how many
-executors score each batch; with more than one they must agree.
-
-An operator can set `reuse_auditors_only` on a pinned draw job with a frozen prompt set.
-In single-scorer mode it can borrow the existing draw auditor only when no paid audit is waiting
-or running on that executor. Its backlog, results and lease time do not contribute to fleet sizing.
-The control reports support and the eligible executor identity in its status response.
+The base market audits its eval and batch orders (`reliquary/base_market/audit.py`): a miner in probation or
+suspect is audited at 100 %, otherwise a sequence is drawn at the order's q or held and paid unaudited. Audit
+cards of the base claim leases of queued sequences, grouped by adapter; how many cards are rented follows the
+audit demand (`reliquary/base_market/audit_pool.py`).
 
 ## 5. Grading and reports
 
@@ -184,9 +172,8 @@ shard per order.
   base entry with it fails the strict registry parse, so every validator would refuse the registry: never write a
   base entry by hand; always write it through the admin (`POST /admin/v1/jobs`) or the CLI (`tasks set-cap
   --pricing base`), which apply these defaults and checks.
-- The order control serves it (an `order-gen-` job), or, when its model is listed in `RELIQUARY_BASE_MARKETS`, that
-  base's market as background work (`docs/runbooks/base-market-eval-batch.md` section 7); the corpus control refuses
-  pricing `base`.
+- The base market of its model serves it as background work (`reliquary/base_task`,
+  `docs/runbooks/base-market-eval-batch.md` section 7).
 - Lease time: the default `lease_seconds(job)` (300 s + `max_new_tokens / 10`, about 32 min at 16,384).
 - Dropping a base lease is free, and a coldkey a contract still needs is refused `contracted_elsewhere`. A base
   lease dropped on expiry is gone: unlike an auction lease, its late delivery is not accepted.
@@ -249,9 +236,9 @@ admin (`POST /admin/v1/jobs`, section 3): a pinned forced-draw generation order 
   place.
 
 When a shard is exhausted its job completes: leases are refused `job_complete` and its view says `ended` once
-every slot is filled (refreshed from the ledger at every autoclose pass, so a slot a failed audit reopens shows
-again). Once it is also drained (every submission audited and settled), the order control ends the
-order and retires its task by itself (`corpus_autoclose`, every 600 s). Then create the next shard's order the
+every slot is filled (refreshed from the ledger, so a slot a failed audit reopens shows
+again). Once it is also drained (every submission audited and settled), the base market ends the
+order and retires its task by itself. Then create the next shard's order the
 same way.
 
 ### The base plan: one shard after the other
