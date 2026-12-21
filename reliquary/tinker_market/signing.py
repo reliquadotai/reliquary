@@ -137,8 +137,3 @@ def verify_reveal(body: dict, *, validator_hotkey: str, path: str) -> bool:
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
     return verify_hotkey_signature(str(body["miner_hotkey"]), binding, str(body.get("signature") or ""))
-
-
-def sign(wallet_hotkey, binding: bytes) -> str:
-    """The miner side: ``wallet.hotkey`` signs the binding (hex)."""
-    return wallet_hotkey.sign(binding).hex()

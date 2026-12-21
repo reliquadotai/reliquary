@@ -2,10 +2,8 @@
 engagement it opens, and what a rollout commit binds for its episode. Pure: no I/O, no GPU."""
 from __future__ import annotations
 
-import hashlib
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Any
 
 from reliquary.protocol.release_contract import canonical_json_bytes
@@ -49,50 +47,6 @@ def _uint(value: Any, name: str, high: int = MAX_SAFE_INTEGER) -> int:
 
 # A pool has at most 128 seeds (service_contract pool_seeds); SignedEpisodeMetadata.seed_index is le=127.
 MAX_ENGAGEMENT_SEED = 127
-
-
-@dataclass(frozen=True, slots=True)
-class EpisodePrecommit:
-    """What a miner commits to before opening sessions: the order, the window, the env
-    and task, the checkpoint and the task's public seed pool. Its digest names every session it opens."""
-
-    order: str
-    window: int
-    environment: str
-    task_index: int
-    checkpoint: str
-    pool_sha256: str
-    hotkey: str
-
-    def __post_init__(self) -> None:
-        _sha(self.order, "order")
-        _uint(self.window, "window")
-        if not isinstance(self.environment, str) or not _ENVIRONMENT.fullmatch(self.environment):
-            raise EpisodeWireError("environment: canonical environment id required")
-        _uint(self.task_index, "task_index")
-        if not isinstance(self.checkpoint, str) or not _REVISION.fullmatch(self.checkpoint):
-            raise EpisodeWireError("checkpoint: the window checkpoint's 40-hex revision required")
-        _sha(self.pool_sha256, "pool_sha256")
-        if not isinstance(self.hotkey, str) or not _SS58.fullmatch(self.hotkey):
-            raise EpisodeWireError("hotkey: a bounded ss58 address required")
-
-    def to_dict(self) -> dict:
-        return {"schema": PRECOMMIT_SCHEMA, "order": self.order, "window": self.window,
-                "environment": self.environment, "task_index": self.task_index,
-                "checkpoint": self.checkpoint, "pool_sha256": self.pool_sha256, "hotkey": self.hotkey}
-
-    @classmethod
-    def from_dict(cls, value: Any) -> EpisodePrecommit:
-        if (not isinstance(value, Mapping) or set(value) != _PRECOMMIT_FIELDS
-                or value["schema"] != PRECOMMIT_SCHEMA):
-            raise EpisodeWireError("unknown episode precommit")
-        return cls(order=value["order"], window=value["window"], environment=value["environment"],
-                   task_index=value["task_index"], checkpoint=value["checkpoint"],
-                   pool_sha256=value["pool_sha256"], hotkey=value["hotkey"])
-
-    @property
-    def sha256(self) -> str:
-        return hashlib.sha256(canonical_json_bytes(self.to_dict())).hexdigest()
 
 
 def rl_engagement(window: int, precommit_sha256: str, seed_index: int) -> str:

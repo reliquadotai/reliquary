@@ -200,15 +200,6 @@ class RuntimeFingerprint(BaseModel):
         return self
 
 
-class RuntimeContract(BaseModel):
-    """Capability response served separately from strict legacy `/state`."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    telemetry_version: Literal[2] = 2
-    validator_profile: RuntimeFingerprint
-
-
 class BatchSubmissionRequest(BaseModel):
     """v2 miner→validator payload: one group of M rollouts on one prompt."""
 
@@ -320,55 +311,6 @@ class BatchSubmissionRequest(BaseModel):
         if self.service_binding is None:
             value.pop("service_binding", None)
         return value
-
-
-class BatchSubmissionResponse(BaseModel):
-    """Validator verdict on a submission."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    accepted: bool
-    reason: RejectReason
-    _retry_after_seconds: float | None = PrivateAttr(default=None)
-
-
-class SubmissionPrecommitRequest(BaseModel):
-    """Small signed commitment sent before a potentially large submission.
-
-    ``payload_sha256`` commits the exact serialized reveal and
-    ``payload_bytes`` binds its ingress accounting size. A successful precommit
-    reserves one normal per-window submission attempt; it does not reserve an
-    auction slot or bypass content validation.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    miner_hotkey: str = Field(..., min_length=1)
-    prompt_idx: int = Field(..., ge=0)
-    window_start: int = Field(..., ge=0)
-    merkle_root: str = Field(..., pattern=r"^[0-9a-fA-F]{64}$")
-    checkpoint_hash: str = Field(..., min_length=0, max_length=256)
-    environment: str = Field(..., min_length=1, max_length=64)
-    payload_bytes: int = Field(..., gt=0)
-    payload_sha256: str = Field(..., pattern=r"^[0-9a-fA-F]{64}$")
-    drand_round: int = Field(..., ge=0)
-    protocol_version: int = Field(default=0, ge=0)
-    generation_profile_id: str = Field(default="", max_length=64)
-    nonce: str = Field(..., min_length=1, max_length=128)
-    precommit_signature: str = Field(
-        ..., min_length=2, max_length=256, pattern=r"^[0-9a-fA-F]+$"
-    )
-
-
-class SubmissionPrecommitResponse(BaseModel):
-    """Receipt authorizing one matching body reveal during upload grace."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    accepted: bool
-    reason: RejectReason
-    receipt_id: str | None = None
-    upload_deadline_ts: float | None = None
 
 
 
@@ -494,39 +436,6 @@ class GrpoBatchState(BaseModel):
         return value
 
 
-def encode_cooldown_bitmap(
-    prompt_indices: set[int] | frozenset[int] | list[int],
-    prompt_range: tuple[int, int],
-) -> tuple[str, int]:
-    """Encode cooldown membership inside one active prompt slice."""
-    start, end = prompt_range
-    if start < 0 or end < start:
-        raise ValueError("invalid prompt range")
-    span = end - start
-    bitmap = bytearray((span + 7) // 8)
-    count = 0
-    candidates = (
-        (
-            prompt_idx
-            for prompt_idx in range(start, end)
-            if prompt_idx in prompt_indices
-        )
-        if isinstance(prompt_indices, (set, frozenset))
-        and span < len(prompt_indices)
-        else prompt_indices
-    )
-    for prompt_idx in candidates:
-        offset = int(prompt_idx) - start
-        if not 0 <= offset < span:
-            continue
-        byte_n, bit_n = divmod(offset, 8)
-        mask = 1 << bit_n
-        if not bitmap[byte_n] & mask:
-            bitmap[byte_n] |= mask
-            count += 1
-    return base64.b64encode(bitmap).decode("ascii"), count
-
-
 def decode_cooldown_bitmap(
     encoded: str,
     prompt_range: tuple[int, int],
@@ -612,121 +521,6 @@ class MinerState(BaseModel):
         if self.service_policy is None:
             value.pop("service_policy", None)
         return value
-
-
-class Verdict(BaseModel):
-    """One lifecycle verdict for a submission.
-
-    Surfaced via the validator's ``GET /verdicts/{hotkey}`` endpoint so that
-    miners can follow a submission without waiting for the R2 archive. The
-    /submit response carries only ``SUBMITTED`` under the production worker
-    path. Auction candidates then receive an admission verdict and, at seal,
-    a second verdict whose non-null ``selected_for_batch`` and ``rewarded``
-    fields report the final result. Deferred-proof failures are reported by
-    that final record.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    merkle_root: str = Field(..., pattern=r"^[0-9a-fA-F]{64}$")
-    window_n: int | None = Field(default=None, ge=0)
-    accepted: bool
-    reason: RejectReason
-    ts: float = Field(..., description="Unix timestamp when the verdict landed")
-    stage: Literal["admission", "final"] | None = None
-    is_final: bool | None = None
-    selection_status: Literal["pending", "selected", "not_selected"] | None = None
-    outcome_code: str | None = None
-    explanation: str | None = None
-    reason_details: dict[str, Any] | None = None
-    environment: str | None = None
-    prompt_idx: int | None = None
-    checkpoint_revision: str | None = None
-    receipt_id: str | None = None
-    ordering_policy: str | None = None
-    rank_scope: Literal["window_environment"] | None = None
-    proof_status: Literal["pending", "passed", "failed", "skipped", "unknown"] | None = None
-    proof_reason: str | None = None
-    body_received_ts: float | None = None
-    proof_recorded_ts: float | None = None
-    proof_duration_seconds: float | None = None
-    finalized_ts: float | None = None
-    batch_index: int | None = None
-    selection_target: int | None = None
-    selected_count: int | None = None
-    # Service runs only (detail fields, absent from every legacy verdict).
-    service_contract_sha256: str | None = None
-    service_purpose: str | None = None
-    exploration_fraction: float | None = None
-    # Optional observability fields. Older verdict records omit these; the
-    # endpoint excludes nulls so legacy consumers keep seeing the compact shape
-    # for entries that lack lifecycle metadata.
-    # Group reward std — the same value the sigma gate compares against
-    # SIGMA_MIN, and the `std` factor of the auction value std·(1-mean)^delta.
-    # Without it a miner can see that a submission lost but not that its own
-    # rollouts were too uniform to be worth anything.
-    sigma: float | None = None
-    arrival_ts: float | None = None
-    decision_ts: float | None = None
-    submitted_drand_round: int | None = None
-    arrival_drand_round: int | None = None
-    drand_delta: int | None = None
-    seal_trigger_round: int | None = None
-    prompt_hash_lead: str | None = None
-    canonical_rank: int | None = None
-    selection_reason: str | None = None
-    accepted_into_pool: bool | None = None
-    selected_for_batch: bool | None = None
-    rewarded: bool | None = None
-    reject_stage: str | None = None
-    reject_reason: str | None = None
-    # Which capacity ran out. ``batch_filled`` alone cannot distinguish "the
-    # window sealed before you" from "your hotkey owes proof-failure debt" —
-    # opposite miner-side fixes.
-    batch_filled_reason: str | None = None
-    payload_bytes: int | None = None
-    body_read_ms: float | None = None
-    body_parse_ms: float | None = None
-    ingress_ms: float | None = None
-    upload_precommit_status: str | None = None
-    precommit_arrival_ts: float | None = None
-    queue_wait_ms: float | None = None
-    reward_grading_ms: float | None = None
-    admission_commit_ms: float | None = None
-    admission_prepare_ms: float | None = None
-    commit_lock_wait_ms: float | None = None
-    commit_ms: float | None = None
-    verify_ms: float | None = None
-    total_ms: float | None = None
-
-
-class VerdictsResponse(BaseModel):
-    """Reply body of ``GET /verdicts/{hotkey}``: list of recent verdicts for
-    one miner hotkey, ordered by timestamp ascending. Empty list is a
-    valid response — it just means the hotkey hasn't fired anything the
-    validator has remembered (capacity-limited ring buffer)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    verdicts: list[Verdict]
-
-
-class SequencedVerdict(Verdict):
-    """A verdict with a monotonic per-hotkey cursor."""
-
-    sequence: int = Field(..., ge=1)
-
-
-class VerdictsPage(BaseModel):
-    """Gap-detectable verdict page used by ``GET /miner-verdicts``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    verdicts: list[SequencedVerdict]
-    next_cursor: int = Field(..., ge=0)
-    oldest_available_cursor: int = Field(..., ge=0)
-    truncated: bool = False
-    stream_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
 
 
 class ModelInfo(BaseModel):

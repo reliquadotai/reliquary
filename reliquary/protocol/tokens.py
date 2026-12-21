@@ -15,7 +15,6 @@ else:
     except ImportError:
         PretrainedConfig = Any  # type: ignore
 
-from reliquary.shared.hf_compat import resolve_max_context_length, resolve_vocab_size
 
 logger = logging.getLogger(__name__)
 
@@ -93,43 +92,3 @@ def prompt_messages(prompt_text: str, system: str | None = None) -> list[dict]:
 
 def _raw_text(prompt_text: str, system: str | None) -> str:
     return f"{system}\n\n{prompt_text}" if system else prompt_text
-
-
-def verify_tokens(tokens: list[int], model_config: PretrainedConfig | Any) -> bool:
-    """Verify token list validity for model processing."""
-    if not tokens:
-        logger.warning("Empty token list in commit")
-        return False
-
-    vocab_size = resolve_vocab_size(model_config)
-    if vocab_size is not None:
-        if not _validate_token_ids(tokens, vocab_size):
-            return False
-    else:
-        logger.debug("Model config lacks vocab_size; skipping token-id bounds check")
-
-    if not _validate_sequence_length(tokens, model_config):
-        return False
-
-    return True
-
-
-def _validate_token_ids(tokens: list[int], vocab_size: int) -> bool:
-    """Check that all token IDs are within vocabulary bounds."""
-    invalid_tokens = [t for t in tokens if not isinstance(t, int) or t < 0 or t >= vocab_size]
-    if invalid_tokens:
-        logger.warning(
-            "Invalid token IDs found: %s (vocab_size=%d)", invalid_tokens[:10], vocab_size
-        )
-        return False
-    return True
-
-
-def _validate_sequence_length(tokens: list[int], model_config: PretrainedConfig | Any) -> bool:
-    """Check that token sequence doesn't exceed model's max length."""
-    max_length = resolve_max_context_length(model_config)
-
-    if len(tokens) > max_length:
-        logger.warning("Token sequence (%d) exceeds model max length (%d)", len(tokens), max_length)
-        return False
-    return True

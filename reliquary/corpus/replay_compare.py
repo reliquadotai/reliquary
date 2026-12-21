@@ -73,35 +73,6 @@ class ReplayReport:
         return len(self.mismatched) / self.compared if self.compared else 0.0
 
 
-def _call_fields(call: dict) -> tuple[str, str]:
-    function = call.get("function")
-    if isinstance(function, dict):
-        return str(function.get("name") or ""), str(function.get("arguments") or "")
-    return str(call.get("name") or ""), str(call.get("arguments") or "")
-
-
-def actions_from_trace(trace: dict) -> list[Action]:
-    """Every tool call with the tool message that answered it, in order.
-
-    A tool call with no answering tool message is dropped silently. That is
-    fine for gate M2 (honest traces); production must parse actions from the
-    TOPLOC-verified tokens with the pinned renderer and refuse such calls
-    (spec section 5, N5).
-    """
-    actions: list[Action] = []
-    pending: list[tuple[str, str]] = []
-    for node in trace.get("nodes", []):
-        message = node.get("message") or {}
-        role = message.get("role")
-        if role == "assistant":
-            pending.extend(_call_fields(c) for c in message.get("tool_calls") or [])
-        elif role == "tool" and pending:
-            tool, arguments = pending.pop(0)
-            content = message.get("content")
-            actions.append(Action(tool, arguments, content if isinstance(content, str) else str(content)))
-    return actions
-
-
 def normalize(text: str) -> str:
     for pattern, replacement in _RULES:
         text = pattern.sub(replacement, text)

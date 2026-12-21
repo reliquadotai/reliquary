@@ -125,12 +125,6 @@ def verify(data: bytes, signer_ss58: str, *, min_number: int = 0) -> dict:
     return body
 
 
-def active(snapshots: Iterable[Mapping[str, Any]], block: int) -> Mapping[str, Any] | None:
-    """The snapshot in force at ``block``: the highest number whose activation block has come."""
-    due = [s for s in snapshots if s["activate_at_block"] <= block]
-    return max(due, key=lambda s: s["number"]) if due else None
-
-
 ENTRY_FIELDS = ("kind", "lengths", "orders", "bridged")
 
 
@@ -434,9 +428,9 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - operator c
     return 0 if not result.get("divergences") else 1
 
 
-__all__ = ["HEAD_KEY", "PREFIX", "SCHEMA", "SIGNED_DOMAIN", "SnapshotInvalid", "Versions", "active", "build",
-           "code_grader", "code_runtime", "divergences", "entry", "publish", "read_versions", "served_catalog",
-           "shadow_check", "sign", "signing_payload", "snapshot_key", "verify"]
+__all__ = ["HEAD_KEY", "PREFIX", "SCHEMA", "SIGNED_DOMAIN", "SnapshotInvalid", "Versions", "build", "code_grader",
+    "code_runtime", "divergences", "entry", "publish", "read_versions", "served_catalog", "shadow_check", "sign",
+    "signing_payload", "snapshot_key", "verify"]
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -657,27 +657,6 @@ def get_mock_beacon() -> dict[str, Any]:
     }
 
 
-def get_beacon(
-    round_id: str = "latest", use_drand: bool = True, use_fallback: bool = False
-) -> dict[str, Any]:
-    """
-    Convenience wrapper:
-      - round_id: "latest" or round number as string/int
-      - use_drand=False forces mock (testing only)
-      - use_fallback=False (default) raises on network errors
-    """
-    if not use_drand:
-        return get_mock_beacon()
-    try:
-        rid = None if str(round_id) == "latest" else int(round_id)
-        return get_drand_beacon(rid, use_fallback=use_fallback)
-    except Exception as e:
-        logger.warning(f"[Drand] get_beacon error: {e}")
-        if use_fallback:
-            return get_mock_beacon()
-        raise
-
-
 # ───────────────────────────────  BOOTSTRAP  ───────────────────────────────
 
 # Honor DRAND_CHAIN env var at import time and warm up parameters.
