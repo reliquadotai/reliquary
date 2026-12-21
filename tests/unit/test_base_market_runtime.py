@@ -685,3 +685,17 @@ def test_an_episode_orders_final_counts_stay_per_episode(tmp_path):
     asyncio.run(m.refresh())
     doc = m.job_status("o1")
     assert (doc["state"], doc["audited"], doc["passed"], doc["verified_tokens"]) == ("drained", 3, 2, 900)
+
+
+def test_admit_survives_an_order_added_while_it_awaits(tmp_path):
+    """A registry sync that attaches an order while admit awaits a ban check must not break the lease."""
+    tasks = {"a": _task("a")}
+    m = _market(tmp_path, tasks)
+
+    class Pay:
+        async def is_banned(self, hotkey):
+            m.orders["b"] = _make_order(_task("b"))
+            return False
+
+    m.orders["a"].pay = Pay()
+    assert asyncio.run(m.admit("5Miner")) is True
