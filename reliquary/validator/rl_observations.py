@@ -50,11 +50,6 @@ def order_sha256(task_id: str, run: str) -> str:
     return hashlib.sha256(canonical_json_bytes({"task_id": task_id, "run": run, "log": "rl-async-scans/v1"})).hexdigest()
 
 
-def project_scans(events: list[dict], *, flush_at: float) -> list[dict]:
-    """Published events: the allow-listed keys only (the journal builds nothing else; this keeps it so)."""
-    return [{k: e[k] for k in EVENT_KEYS if k in e} for e in events]
-
-
 class ScanJournal:
     """``ObservationPublisher``'s runtime over ``LeaseBook``: the scans are the log, seq is the scan's seq."""
 
@@ -160,23 +155,6 @@ def bucket_io(client, bucket: str) -> tuple[Callable[..., Awaitable[None]], Call
     return put, get
 
 
-def remote_document_signer(client) -> Callable[[dict], str]:
-    """Sign heads and pages through the remote signer's observation operation
-    (``RemoteSignerClient.sign_rl_observation``): the controller holds no private key."""
-    return lambda body: bytes(client.sign_rl_observation(dict(body))).hex()
-
-
-def scan_publisher(book, *, run: str, task_id: str, wallet, put, get=None, clock=time.time, signer_client=None):
-    """The scan log's publisher, signing with the remote signer when ``signer_client`` is given (``wallet`` is then
-    its public identity), else with the local wallet."""
-    from reliquary.shared.ckpt_index import observations_root
-
-    journal = ScanJournal(book, order_sha256=order_sha256(task_id, run))
-    signer = None if signer_client is None else remote_document_signer(signer_client)
-    return pub.ObservationPublisher(journal, run_id=run, task_id=task_id, wallet=wallet, put=put, get=get,
-                                    clock=clock, root=observations_root(run), project=project_scans, signer=signer)
-
-
 # --- serving ------------------------------------------------------------------------------------------------------
 class ObservationBoard:
     """``GET /rl/observations``: the head the publisher last wrote, with presigned URLs (the bucket is private)."""
@@ -199,18 +177,4 @@ class ObservationBoard:
                 "urls_expire_at": int(self._clock()) + int(self._ttl)}
 
 
-async def rl_observations_response(board: ObservationBoard | None, after: str = "0"):
-    from fastapi.responses import JSONResponse
-
-    try:
-        after_n = int(after)
-    except ValueError:
-        return JSONResponse(status_code=422, content={"reason": "malformed_request"})
-    answer = None if board is None else board.answer(after_n)
-    if answer is None:
-        return JSONResponse(status_code=503, content={"status": "unavailable"}, headers={"Retry-After": "60"})
-    return JSONResponse(content=answer, headers={"Cache-Control": "private, max-age=15"})
-
-
-__all__ = ["FLUSH_EVERY_S", "MAX_URLS", "ObservationBoard", "ScanJournal", "bucket_io", "order_sha256",
-           "project_scans", "remote_document_signer", "rl_observations_response", "scan_publisher"]
+__all__ = ["FLUSH_EVERY_S", "MAX_URLS", "ObservationBoard", "ScanJournal", "bucket_io", "order_sha256"]

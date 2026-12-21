@@ -24,21 +24,16 @@ accounting hears of it."""
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import logging
-import math
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from reliquary.protocol.service_episode import GROUPS_IN_FLIGHT
-from reliquary.sandbox.rl_engagements import (
-    EpisodeEnvironmentView, NoOutcomes, OpenQuota, RlEpisodeEngagements, SessionOutcomes, SessionQuota,
-)
+from reliquary.sandbox.rl_engagements import EpisodeEnvironmentView, NoOutcomes
 from reliquary.sandbox.rl_yield import decision_row
-from reliquary.sandbox.sessions import FanOutEvents, Refusal, SandboxPolicy, SessionBook, SessionIssuer
-from reliquary.validator.corpus_registration import NOT_REGISTERED
+from reliquary.sandbox.sessions import Refusal, SessionBook, SessionIssuer
 from reliquary.validator.episode_admission import EpisodeGroupChecker
 from reliquary.validator.episode_intake import EpisodeGroupIntake
 
@@ -64,22 +59,6 @@ NO_PER_KEY_CAP = 1 << 30
 """The policy's per-hotkey live and hourly-open caps when the yield quota decides: no fixed per-key maximum."""
 
 
-def rl_sandbox_policy(base: SandboxPolicy, pool_seeds: int, *,
-                      groups_in_flight: int = RL_GROUPS_IN_FLIGHT) -> SandboxPolicy:
-    """``base`` raised for RL groups: ``max_live_per_hotkey`` >= (2M + 1) per group in flight, and the
-    hourly open and daily abort caps scaled by the same factor over the defaults (a group opens 2M
-    sessions at once; the corpus defaults are sized for one session per prompt)."""
-    default = SandboxPolicy()
-    live = (int(pool_seeds) + 1) * int(groups_in_flight)
-    if base.max_live_per_hotkey >= live:
-        live = base.max_live_per_hotkey
-    scale = math.ceil(live / default.max_live_per_hotkey)
-    return dataclasses.replace(
-        base, max_live_per_hotkey=live,
-        max_opens_per_hour=max(base.max_opens_per_hour, default.max_opens_per_hour * scale),
-        max_aborted_per_day=max(base.max_aborted_per_day, default.max_aborted_per_day * scale))
-
-
 def episode_group_sizes(policies: Mapping[str, Any]) -> dict[str, int]:
     """Each episode env's group size M (half its seed pool), by every name the env goes by: the order's env name
     (what an open names) and its sandbox env (what a session record stores). A name with two sizes is refused."""
@@ -89,24 +68,6 @@ def episode_group_sizes(policies: Mapping[str, Any]) -> dict[str, int]:
             if sizes.setdefault(key, policy.pool_seeds // 2) != policy.pool_seeds // 2:
                 raise ValueError(f"episode env name {key!r} has two group sizes; the yield quota needs one")
     return sizes
-
-
-def stop_ids_from_metadata(config: Mapping | None, generation_config: Mapping | None, tokenizer) -> set[int]:
-    """The EOS set ``shared.modeling.resolve_eos_token_ids`` derives, from a remote proof worker's
-    reported metadata (plain dicts, nested ``text_config`` included) and the local tokenizer.
-
-    Config only: the worker reports its config and generation config, not its tokenizer's
-    eos, so the comparison with the batcher's set (whose proxies carry the same metadata) checks the
-    configs; the real model's nested ``text_config`` eos is to be checked in remote mode before deploy."""
-    from reliquary.shared.modeling import _iter_token_ids
-
-    eos: set[int] = set()
-    for source in (generation_config, config, (config or {}).get("text_config")):
-        if isinstance(source, Mapping):
-            eos.update(_iter_token_ids(source.get("eos_token_id")))
-    if tokenizer is not None:
-        eos.update(_iter_token_ids(getattr(tokenizer, "eos_token_id", None)))
-    return eos
 
 
 def episode_stop_set_refusal(renderer_stops: Mapping[str, Collection[int]], proof_stops: Collection[int],
@@ -885,310 +846,9 @@ OBSERVATIONS_TOKEN_ENV = "RELIQUARY_SERVICE_OBSERVATIONS_TOKEN"     # server.SER
 """The operator's bearer token for ``GET /rl/saturation`` (the service observations' token when unset)."""
 
 
-def build_saturation_router(snapshot: Callable[[], dict | None]):
-    """``GET {RL_PREFIX}/saturation``: the operator's saturation view, ADMIN-ONLY like ``/service-observations``
-    (it names hotkeys and shows live scarcity): ``Authorization: Bearer <token>`` (``RELIQUARY_RL_SATURATION_TOKEN``,
-    else ``RELIQUARY_SERVICE_OBSERVATIONS_TOKEN``), compared in constant time; no token configured: 404 whatever the
-    request; a missing or wrong one: 401. It serves the snapshot the background job computed last (503 before the
-    first): a request computes nothing."""
-    import hmac
-    import os
-
-    from fastapi import APIRouter, HTTPException, Request
-
-    router = APIRouter()
-
-    async def saturation(request: Request) -> dict:
-        token = os.environ.get(RL_SATURATION_TOKEN_ENV, "") or os.environ.get(OBSERVATIONS_TOKEN_ENV, "")
-        if not token:
-            raise HTTPException(status_code=404, detail="not_found")
-        supplied = request.headers.get("Authorization", "")
-        if not hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode()):
-            raise HTTPException(status_code=401, detail="unauthorized")
-        cached = snapshot()
-        if cached is None:
-            raise HTTPException(status_code=503, detail="not_ready", headers={"Retry-After": "10"})
-        return cached
-
-    # The annotations are strings here (postponed): the request type is given explicitly, as FastAPI resolves them
-    # from the module's globals, where this lazily imported name is not.
-    saturation.__annotations__ = {"request": Request, "return": dict}
-    router.add_api_route(f"{RL_PREFIX}/saturation", saturation, methods=["GET"])
-    return router
-
-
-def rl_registration(server) -> Callable:
-    """The sandbox routes' registration check, over the RL server's registration gate."""
-    from reliquary.protocol.submission import RejectReason
-
-    async def registration(hotkey: str) -> str | None:
-        reason = await server._registration_reject_reason(hotkey)
-        if reason is None:
-            return None
-        return NOT_REGISTERED if reason is RejectReason.HOTKEY_NOT_REGISTERED else "unavailable"
-
-    return registration
-
-
-def _check_caps(quota, clock: Callable[[], float]) -> dict:
-    """With the yield quota, the intake's check caps: a hotkey checks only the groups it can submit now (as the
-    session claim judges them), at most as many at once as there are; one operator at most
-    ``MAX_CHECKS_RUNNING - 1`` at once (one slot always left to the others), on the RL intake's own
-    ``MAX_CHECKS_RUNNING`` slots; and its per-minute check budget scales with its allocation. Without it, the
-    intake's defaults (a cap per operator)."""
-    from reliquary.sandbox.rl_capacity import MAX_CHECKS_RUNNING
-    from reliquary.sandbox.rl_quota import YieldQuota
-
-    if not isinstance(quota, YieldQuota):
-        return {}
-    return {"checks_allowed": lambda hotkey, received: quota.submittable(hotkey, int(clock()), received),
-            "max_checks_running": MAX_CHECKS_RUNNING, "checks_scale": quota.cap_scale}
-
-
 ALLOCATION_ANSWER_TTL_S = 5.0
 """How long one hotkey's answer of the allocation route is served from its snapshot before it is recomputed."""
 
 
-def _allocation_of(quota, pool_seeds: Mapping[str, int] | Callable[[], Mapping[str, int]], *,
-                   clock: Callable[[], float] = time.time,
-                   ttl_s: float = ALLOCATION_ANSWER_TTL_S) -> Callable[[str], dict]:
-    """What the allocation route answers a hotkey about itself: its entity (``lane``), its POTENTIAL in sessions
-    (its weighted share with its own demand unbounded; a pooled hotkey: its entity's maximum per member) and, per
-    env, the groups that potential holds in that env's own pool size (at least one). Before the fleet can be sized,
-    ``groups`` is None: the miner keeps its own number rather than drop to one group. Each hotkey's answer is a
-    snapshot kept ``ttl_s`` (the route never recomputes a potential per call)."""
-    cache: dict[str, tuple[float, dict]] = {}
-
-    def allocation_of(hotkey: str) -> dict:
-        now = float(clock())
-        # read live: an env added later is named (a callable: the envs counted now)
-        sizes = {str(env): int(p) for env, p in (pool_seeds() if callable(pool_seeds) else pool_seeds).items()}
-        kept = cache.get(hotkey)
-        if kept is not None and now - kept[0] < ttl_s:
-            return kept[1]
-        if not quota.capacity_known():
-            answer = {"hotkey": hotkey, "lane": None, "sessions": None, "groups": None, "pool_seeds": sizes}
-        else:
-            sessions = int(quota.sessions_allowed(hotkey))
-            answer = {"hotkey": hotkey, "lane": quota.lane(hotkey), "sessions": sessions,
-                      "groups": {env: max(1, math.ceil(sessions / p)) for env, p in sizes.items()},
-                      "pool_seeds": sizes}
-        for stale in [h for h, (at, _) in cache.items() if now - at >= ttl_s]:
-            del cache[stale]
-        cache[hotkey] = (now, answer)
-        return answer
-
-    return allocation_of
-
-
-def build_rl_episode_services(
-    config, *, validator_hotkey: str, runtime, environments: Mapping[str, Any],
-    renderer_for: Callable[[Any], Any], current_window: Callable[[], int | None], chunk_tokens: int,
-    window_started_at: Callable[[int], float | None] | None = None,
-    proof_stop_ids: Collection[int] | None = None, remote_stop_ids: Collection[int] | None = None,
-    precommit_retention_s: float = MIN_PRECOMMIT_RETENTION_S,
-    registration=None, quota: SessionQuota | None = None, outcomes: SessionOutcomes | None = None,
-    signer=None, store_kwargs=None, session_store=None, read_documents=None, fetch_report=None,
-    clock: Callable[[], float] = time.time, open_body_timeout_s: float | None = None,
-    max_preauth_opens: int | None = None,
-    yield_path=None, ledger=None, operator_of: Callable[[str], str | None] | None = None,
-    window_uses: Callable[[int], Any] | None = None, require_resources: bool = False,
-    boot_wait_s: float | None = None,
-) -> RlEpisodeServices:
-    """``environments``: the order's episode envs as loaded (``SignedEpisodeEnvironment``; their
-    ``source`` is the env's task source); ``renderer_for(policy)``: the turn renderer of the policy's tokenizer over
-    the policy's tools; ``current_window()``: the service window admissions are open for (memory only:
-    it is read on the event loop); ``window_started_at(window)``: when this process opened it, None for
-    a window it did not open (a resumed one); ``proof_stop_ids`` / ``remote_stop_ids``: the batcher's
-    stop set and a remote proof worker's (``episode_stop_set_refusal``, checked when given).
-
-    ``yield_path``: the yield ledger's SQLite file (None: no ledger, sessions carry no fault and no ledger
-    hears of them), opened here, on the caller's thread; ``ledger``: an already opened ledger instead (the
-    validator opens it in a worker thread); ``operator_of(hotkey)``: the chain operator, read only to tell
-    whether a saturation was the refused miner's own doing; ``window_uses``: ``ServiceRuntime.window_uses``
-    (blocking; called in a worker thread); ``require_resources``: RL sessions go only to machines reporting their
-    CPU and memory ``resources`` (production; a machine without them is logged once and gets none);
-    ``boot_wait_s``: at start, wait at most this long for a machine serving each episode env, then start the
-    unserved ones degraded (None: no check)."""
-    from reliquary_sandbox.attest import Ed25519TokenVerifier, Signer, load_private_key
-
-    from reliquary.infrastructure import sandbox_store
-    from reliquary.sandbox import require_sandbox
-    from reliquary.sandbox.fleet import Fleet, http_fetch_report
-    from reliquary.sandbox.rl_yield import LedgerEvents, SessionYieldLedger
-    from reliquary.sandbox.rl_routes import (
-        BODY_TIMEOUT_S, MAX_PREAUTH, build_allocation_router, build_episode_precommit_router,
-    )
-    from reliquary.sandbox.routes import build_sandbox_sessions_router
-
-    require_sandbox()
-    from reliquary.sandbox import SANDBOX_COMMIT, sandbox_commit_refusal
-
-    refusal = sandbox_commit_refusal(SANDBOX_COMMIT)
-    if refusal is not None:     # an older verifier would charge gateway-signed refusals to miners
-        logger.error("ALERT signed-episode RL cannot start: %s (sync the validator's environment)", refusal)
-        raise ValueError(f"signed episodes cannot start: {refusal}")
-    contract = runtime.contract
-    policies = {name: contract.episode_policy(name) for name in contract.episode_environments
-                if name in environments}
-    if not policies:
-        raise ValueError("no episode environment of the order is loaded")
-    renderers = {name: renderer_for(p) for name, p in policies.items()}
-    if proof_stop_ids is not None:
-        why = episode_stop_set_refusal({name: r.stop_ids for name, r in renderers.items()}, proof_stop_ids,
-                                       remote_stop_ids)
-        if why is not None:
-            raise ValueError(f"signed episodes cannot be proven: {why}")
-    from reliquary.sandbox.rl_quota import YieldQuota
-
-    pool_seeds = max(p.pool_seeds for p in policies.values())
-    policy = rl_sandbox_policy(config.policy or SandboxPolicy(), pool_seeds)
-    yield_quota = (yield_path is not None or ledger is not None) and (quota is None or isinstance(quota, YieldQuota))
-    if yield_quota:
-        # The yield quota decides how many sessions a hotkey holds and opens (no fixed per-key maximum); the
-        # daily abort cap is not lifted (an abort is neutral and frees its seed): it scales with the allocation.
-        policy = dataclasses.replace(policy, max_live_per_hotkey=NO_PER_KEY_CAP, max_opens_per_hour=NO_PER_KEY_CAP)
-    signer = signer or Signer(config.key_id, load_private_key(config.key_file))
-    token_verifier = Ed25519TokenVerifier({**config.retired_keys, signer.key_id: signer.public_key_b64})
-    kw = dict(store_kwargs or {})
-
-    async def documents():
-        return await sandbox_store.list_machines(**kw)
-
-    async def record(machine_id, *, at, summary):
-        return await sandbox_store.record_machine_heartbeat(machine_id, at=at, summary=summary, **kw)
-
-    fleet = Fleet(read_documents=read_documents or documents, fetch_report=fetch_report or http_fetch_report,
-                  clock=clock, record_heartbeat=record if read_documents is None else None,
-                  directory_refresh_s=config.directory_refresh_s,
-                  directory_max_age_s=config.directory_max_age_s,
-                  directory_read_timeout_s=config.directory_read_timeout_s,
-                  machine_ids=config.machine_ids)
-    fleet.resources_required = bool(require_resources)
-    if yield_path is not None and ledger is not None:
-        raise ValueError("pass the yield ledger's path or the ledger, not both")
-    book = SessionBook(policy)
-    if ledger is None and yield_path is not None:
-        ledger = SessionYieldLedger(yield_path, clock=clock)
-    tiers = None
-    built: dict = {}             # the services, once built: the routers and the quota are built before them
-
-    def counted_reservations():
-        # The reservations of the envs counted now (the current window's, tiers settled); every env before the
-        # services exist.
-        services = built.get("services")
-        return tiers.reservations() if services is None else services.reservations()
-
-    if yield_quota and quota is None:
-        from reliquary.sandbox.rl_capacity import SessionTiers
-
-        # The fleet size, in sessions of each env at its largest task tier that the machines' slots, CPU and
-        # memory hold (never the bare slots: an allocation must never exceed what placement can host).
-        tiers = SessionTiers(policies)
-        # M by every name an env goes by: the env name an open passes and the sandbox env a session stores.
-        quota = YieldQuota(ledger=ledger, pool_seeds=pool_seeds,
-                           group_size=min(p.pool_seeds for p in policies.values()) // 2,
-                           capacity=lambda: fleet.session_capacity(reservations=counted_reservations()),
-                           reported=getattr(fleet, "session_reported", None),
-                           group_sizes=episode_group_sizes(policies), retry_after_s=policy.retry_after_s, clock=clock,
-                           # a hotkey's groups on one env: within its share of that env's machines
-                           env_capacities=lambda: {env: row["slots"] for env, row in fleet.capacity_by_env(
-                               reservations=counted_reservations()).items()},
-                           env_names=_env_names(policies))
-    if ledger is not None and isinstance(quota, YieldQuota):
-        ledger.allow_capacity_verdicts(quota.groups_allowed)      # capacity verdicts: per hotkey and window
-        book.cap_scale = quota.cap_scale                          # the per-hotkey rates scale with the allocation
-    queue = saturation = None
-    if isinstance(quota, YieldQuota):
-        # RL opens finding no room wait in the fair queue (outside the issuer lock) instead of being refused.
-        from reliquary.sandbox.open_queue import OpenQueue
-        from reliquary.sandbox.rl_metrics import SaturationMonitor
-
-        saturation = SaturationMonitor(clock=clock)
-        queue = OpenQueue(rank=quota.rank, headroom=lambda hotkey: quota.headroom(hotkey, int(clock())),
-                          owed=lambda hotkey, engagement: quota.owed(hotkey, engagement, int(clock())),
-                          on_wait=saturation.record_wait)
-    resolvers = {name: environments[name].source.resolve for name in policies}
-    if tiers is not None:
-        resolvers = {name: _observing(tiers, name, resolve) for name, resolve in resolvers.items()}
-    views = {name: EpisodeEnvironmentView(policy=p, resolve_task=resolvers[name]) for name, p in policies.items()}
-    engagements = RlEpisodeEngagements(precommits=runtime.episode_precommit, environments=views.get,
-                                       current_window=current_window, book=book,
-                                       recorded_at=runtime.episode_precommit_recorded_at,
-                                       quota=quota or OpenQuota(), clock=clock,
-                                       window_started_at=window_started_at)
-    issuer = SessionIssuer(
-        book=book,
-        store=session_store or sandbox_store.R2SessionStore(prefix=sandbox_store.RL_SESSION_PREFIX, **kw),
-        fleet=fleet, signer=signer, token_verifier=token_verifier,
-        engagements={"rl_precommit": engagements}, policy=policy, clock=clock,
-        events=None if ledger is None else FanOutEvents(
-            LedgerEvents(ledger), quota if isinstance(quota, YieldQuota) else None, saturation),
-        record_faults=ledger is not None,
-        open_refusal_check=None if ledger is None else fleet.open_refusal_valid, queue=queue,
-        operator_of=operator_of if ledger is not None else None,
-        entitled=quota.sessions_allowed if ledger is not None and isinstance(quota, YieldQuota) else None)
-    fleet.on_drained = issuer.void_machine
-    if queue is not None:
-        fleet.on_polled = queue.notify                            # each poll may show freed room
-    sessions_router = build_sandbox_sessions_router(
-        issuer, policy=policy, validator_hotkey=validator_hotkey, prefix=RL_PREFIX, registration=registration,
-        clock=clock, max_concurrent_closes=config.close_concurrency,
-        close_body_timeout_s=config.close_body_timeout_s, max_preauth_closes=config.close_preauth_concurrency,
-        # the opens are bounded like the precommits
-        open_body_timeout_s=BODY_TIMEOUT_S if open_body_timeout_s is None else open_body_timeout_s,
-        max_preauth_opens=MAX_PREAUTH if max_preauth_opens is None else max_preauth_opens)
-
-    async def admit(value):
-        return await built["services"].precommit_admission(value)
-
-    precommit_router = build_episode_precommit_router(
-        record=runtime.record_episode_precommit, current_window=current_window,
-        validator_hotkey=validator_hotkey, policy=policy, prefix=RL_PREFIX, registration=registration,
-        clock=clock, admit=admit,
-        precheck=lambda value: runtime.record_episode_precommit(value, dry_run=True))
-    checkers = {name: EpisodeGroupChecker(policy=p, renderer=renderers[name], source=environments[name].source,
-                                          chunk_tokens=chunk_tokens)
-                for name, p in policies.items()}
-    outcomes = outcomes or ledger or NoOutcomes()
-    window_open = (None if window_started_at is None
-                   else (lambda window: isinstance(window, int) and window_started_at(window) is not None))
-    intake = EpisodeGroupIntake(checkers=checkers, precommits=runtime.episode_precommit,
-                                directory=fleet.directory_if_ready, token_verifier=token_verifier,
-                                sessions=issuer, seen=book.submitted_ids, outcomes=outcomes,
-                                window_open=window_open, check_metrics=saturation, **_check_caps(quota, clock))
-    logger.info("rl episode services built for %s (validator key %s)", sorted(policies), signer.key_id)
-    routers = (sessions_router, precommit_router)
-    pool_sizes = {name: int(p.pool_seeds) for name, p in policies.items()}
-    if isinstance(quota, YieldQuota):
-        routers += (build_allocation_router(
-            _allocation_of(quota, lambda: built["services"].allocation_pool_sizes(), clock=clock),
-            validator_hotkey=validator_hotkey, policy=policy, prefix=RL_PREFIX, registration=registration,
-            clock=clock),)
-    if saturation is not None:
-        routers += (build_saturation_router(lambda: built["services"].cached_saturation()),)
-    services = RlEpisodeServices(signer=signer, token_verifier=token_verifier, fleet=fleet, book=book,
-                             issuer=issuer, routers=routers, intake=intake,
-                             environments=tuple(sorted(policies)), runtime=runtime, outcomes=outcomes,
-                             clock=clock, precommit_retention_s=float(precommit_retention_s),
-                             ledger=ledger, quota=quota, queue=queue, window_uses=window_uses, policies=policies,
-                             window_open=window_open, current_window=current_window, operator_of=operator_of,
-                             served={name: (p.sandbox_env, p.env_package,
-                                            getattr(environments[name].source, "options_sha256", None))
-                                     for name, p in policies.items()},
-                             resolvers=resolvers, boot_wait_s=boot_wait_s, views=views, saturation=saturation,
-                             tiers=tiers, task_counts={name: _task_count(environments[name].source) for name in policies},
-                             raw_resolvers={name: environments[name].source.resolve for name in policies},
-                             renderer_for=renderer_for,
-                             proof_stop_ids=None if proof_stop_ids is None else frozenset(proof_stop_ids),
-                             remote_stop_ids=None if remote_stop_ids is None else frozenset(remote_stop_ids),
-                             chunk_tokens=int(chunk_tokens), pool_seeds=int(pool_seeds), pool_sizes=pool_sizes,
-                             renderers={tuple(p.tools): renderers[name] for name, p in policies.items()})
-    engagements.serving_refusal = services.serving_refusal
-    built["services"] = services
-    return services
-
-
-__all__ = ["BOOT_FLEET_WAIT_S", "MIN_PRECOMMIT_RETENTION_S", "NO_PER_KEY_CAP", "RL_GROUPS_IN_FLIGHT", "RL_PREFIX", "YIELD_FLUSH_SECONDS", "RlEpisodeServices",
-           "build_rl_episode_services", "episode_group_sizes", "episode_stop_set_refusal", "rl_registration", "rl_sandbox_policy",
-           "stop_ids_from_metadata"]
+__all__ = ["BOOT_FLEET_WAIT_S", "MIN_PRECOMMIT_RETENTION_S", "NO_PER_KEY_CAP", "RL_GROUPS_IN_FLIGHT", "RL_PREFIX",
+    "YIELD_FLUSH_SECONDS", "RlEpisodeServices", "episode_group_sizes", "episode_stop_set_refusal"]
