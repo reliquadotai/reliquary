@@ -1130,7 +1130,9 @@ class BaseMarket:
             settled = (retired and source.quiet() and settler is not None and settler.open_periods == {}
                        and self.ledger.oldest_unwritten(order_id=task_id) is None)
             final = settled and totals is not None and bool(totals.get("complete", True))
-            if final:
+            if final and not getattr(source, "episodic", False):
+                # An episode order's settled totals also count each turn's pay; its verdicts are per episode
+                # (the source's), as the admin counts them.
                 counts |= {"audited": int(totals.get("verdicts", 0)), "passed": int(totals.get("passed", 0))}
             state = ("drained" if retired and final else "retired" if retired
                      else "full" if counts["complete"] else "open")

@@ -656,3 +656,29 @@ def test_an_orders_board_slots_refill_apart_from_the_upkeep(tmp_path):
     asyncio.run(m.refresh())
     m.board._jobs.pop(issued[1].job_id, None)
     assert m.refill_once() == 0, "a closed order is not refilled"
+
+
+def test_an_episode_orders_final_counts_stay_per_episode(tmp_path):
+    # Its settled totals also count turn pay: the platform checks audited against the admin's per-episode verdicts.
+    from types import SimpleNamespace
+
+    counts = {"prompts_full": 2, "prompts_complete": 2, "prompts_exhausted": 0, "submissions_accepted": 3,
+              "audited": 3, "passed": 2, "complete": True}
+    source = SimpleNamespace(job=SimpleNamespace(prompts={0: [1], 1: [2]}), status_counts=lambda: dict(counts),
+                             quiet=lambda: True, episodic=True, on_job_failed=lambda job, reason: None)
+    settler = SimpleNamespace(set_max_price=lambda v: None, open_periods={}, settled_count=40,
+                              totals={"verdicts": 40, "passed": 38, "verified_tokens": 900, "complete": True})
+    pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None)
+    tasks = {"o1": _task("o1", active=False)}
+
+    async def read_tasks():
+        return dict(tasks)
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks,
+                   make_order=lambda task: OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order",
+                                                        source=source),
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   pay_mode="on", family=None)
+    asyncio.run(m.refresh())
+    doc = m.job_status("o1")
+    assert (doc["state"], doc["audited"], doc["passed"], doc["verified_tokens"]) == ("drained", 3, 2, 900)
