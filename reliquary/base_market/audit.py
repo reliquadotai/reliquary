@@ -49,7 +49,9 @@ import json
 import logging
 import math
 import secrets
+import sqlite3
 import time
+from array import array
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -109,6 +111,50 @@ def market_audit_params(audit_params: Mapping, kind: str) -> AuditParams:
     return replace(base, q=q, probation_submissions=PROBATION_SUBMISSIONS, hold_seconds=HOLD_S)
 
 
+_HEAVY = ("tokens", "routing")          # an item's fields kept in the payload store, not in the state file
+
+
+class _Payloads:
+    """Each item's tokens and routing, written once beside the audit state (``<state>.payloads.sqlite3``): the state
+    file keeps the rest, so a save writes a few hundred bytes per item instead of its sequence (at ~10k queued items
+    the whole file ran to 5 GB, re-encoded on the loop at every save). Writes wait for ``flush`` (``save``)."""
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS payloads (sid TEXT PRIMARY KEY, tokens BLOB NOT NULL, routing TEXT)")
+        self._put: dict[str, tuple[bytes, str | None]] = {}
+        self._gone: set[str] = set()
+
+    def put(self, item: dict) -> None:
+        self._put[item["sid"]] = (array("I", item["tokens"]).tobytes(), item.get("routing"))
+        self._gone.discard(item["sid"])
+
+    def drop(self, sid: str) -> None:
+        self._put.pop(sid, None)
+        self._gone.add(sid)
+
+    def load(self, sid: str) -> tuple[list[int], str | None] | None:
+        row = self.db.execute("SELECT tokens, routing FROM payloads WHERE sid = ?", (sid,)).fetchone()
+        return None if row is None else (array("I", row[0]).tolist(), row[1])
+
+    def flush(self) -> None:
+        if not self._put and not self._gone:
+            return
+        self.db.execute("BEGIN")
+        try:
+            self.db.executemany("INSERT OR REPLACE INTO payloads VALUES (?, ?, ?)",
+                                [(sid, t, r) for sid, (t, r) in self._put.items()])
+            self.db.executemany("DELETE FROM payloads WHERE sid = ?", [(sid,) for sid in self._gone])
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self._put, self._gone = {}, set()
+
+
 def trust_doc_id(base: str) -> str:
     """The miners document holding each hotkey's probation progress on this base (a record store job id:
     lowercase, at most 63 characters)."""
@@ -148,6 +194,7 @@ class AuditCoordinator:
         self.lease_s, self.token_budget = float(lease_s), int(token_budget)
         self.trust_id = trust_doc_id(base)
         self._items: dict[str, dict] = {}
+        self._payloads = _Payloads(self.state_path.with_name(self.state_path.stem + ".payloads.sqlite3"))
         self._done: dict[str, None] = {}                 # ordered: oldest first
         self._seen: dict[str, list[float]] = {}          # hotkey -> its receipts inside the hold, every order
         self._jobs: dict[str, str] = {}                  # order -> its corpus job id
@@ -190,6 +237,7 @@ class AuditCoordinator:
         if sid in self._items or sid in self._done:
             return
         self._items[sid] = {**item, "sid": sid, "order": order_id, "state": "undecided", "errors": 0}
+        self._payloads.put(self._items[sid])
         self._jobs[order_id] = item["job_id"]
         self._seen.setdefault(item["hotkey"], []).append(float(item["received_at"]))
         self._dirty = True
@@ -219,6 +267,7 @@ class AuditCoordinator:
             entry["state"], entry["outcome"] = "verdict", {"passed": False, "audited": False, "reason": "unplaced",
                                                            "charge": False, "spans": []}
         self._items[sid] = entry
+        self._payloads.put(entry)
         self._jobs[order_id] = item["job_id"]
         for miner in {s["miner"] for s in spans}:
             self._seen.setdefault(miner, []).append(received)
@@ -718,6 +767,7 @@ class AuditCoordinator:
             routing = self.reveals.routing(item["board_job"], item["seq"]) if state == "revealed" else None
             if routing is not None:
                 item["routing"], item["state"] = encode_routing(routing), "queued"
+                self._payloads.put(item)
             else:
                 item["state"], item["outcome"] = "verdict", {"passed": False, "audited": False,
                                                              "reason": f"routing_{state or 'missed'}",
@@ -810,6 +860,7 @@ class AuditCoordinator:
 
     def _decided(self, sid: str) -> None:
         self._items.pop(sid, None)
+        self._payloads.drop(sid)
         self._done[sid] = None
         while len(self._done) > DONE_KEPT:
             self._done.pop(next(iter(self._done)))
@@ -935,7 +986,7 @@ class AuditCoordinator:
     def snapshot(self) -> dict:
         items = []
         for item in self._items.values():
-            item = {k: v for k, v in item.items() if k != "lease"}
+            item = {k: v for k, v in item.items() if k != "lease" and k not in _HEAVY}
             if item["state"] == "leased":
                 item["state"] = "queued"
             if item.get("parts"):
@@ -950,7 +1001,18 @@ class AuditCoordinator:
             doc = json.loads(self.state_path.read_text())
         except FileNotFoundError:
             return
-        self._items = {i["sid"]: i for i in doc.get("items") or ()}
+        self._items = {}
+        for item in doc.get("items") or ():
+            if "tokens" in item:                 # a state saved before the payload store: moved into it
+                self._payloads.put(item)
+            else:
+                payload = self._payloads.load(item["sid"])
+                if payload is None:
+                    logger.error("base market audit: item %s has no saved tokens; dropped", item["sid"][:12])
+                    continue
+                item["tokens"], item["routing"] = payload
+            self._items[item["sid"]] = item
+        self._payloads.flush()
         for item in self._items.values():
             if item.get("episode"):
                 self._restore_episode(item)
@@ -985,6 +1047,7 @@ class AuditCoordinator:
         if not self._dirty:
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._payloads.flush()                  # before the state that names them
         tmp = self.state_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.snapshot()))
         tmp.replace(self.state_path)
