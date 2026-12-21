@@ -82,6 +82,7 @@ class Supervisor:
         self._written: str | None = None
         self._models: dict[str, dict] = {}
         self._finished: set[str] = set()                           # stopped for good (final)
+        self._unserved: set[str] = set()                           # on no base market (logged once)
         self._chosen: str | None = None                            # the current default
         self._order_path = None if order_path is None else Path(order_path)
         self._order: list[str] = self._load_order()
@@ -226,20 +227,9 @@ class Supervisor:
             if key is not None:
                 self._start_base(task_id, key, entry, now)
                 continue
-            if market_order:                   # an eval or batch order: only its base's market serves it
-                continue
-            port = self._free_port()
-            if port is None:
-                logger.error("rl supervisor: no free port for %s", task_id)
-                continue
-            try:
-                proc = self._spawn(task_id, port, entry)
-            except OSError as exc:
-                logger.error("rl supervisor: cannot start %s (%r)", task_id, exc)
-                self._restart_at[task_id] = now + self._backoff.get(task_id, BACKOFF_START_S)
-                continue
-            self._restart_at.pop(task_id, None)
-            self._running[task_id] = _Running(proc, port, now)
+            if task_id not in self._unserved:  # only a base's market serves a task
+                self._unserved.add(task_id)
+                logger.warning("rl supervisor: %s is on no base market; not started", task_id)
 
     def _start_base(self, task_id: str, key: str, entry: Any, now: float) -> None:
         if task_id in self._finished:
@@ -392,32 +382,10 @@ CHILD_DROPPED_ENV = ("RELIQUARY_RL_TRAINER_TOKEN", "RELIQUARY_RL_TRAINER_BIND")
 PROFILE_ENV = ("RELIQUARY_PROTOCOL_PROFILE", "RELIQUARY_TASK_CONTRACT")
 
 
-def child_profile(entry: Any, task_dir: Path) -> tuple[dict[str, str], list[str]]:
-    """The environment and options that make a controller run ``entry``'s profile and model: its carried contract
-    (written to ``task_dir``) or its profile id, and ``--checkpoint`` its model."""
-    if entry is None:
-        return {}, []
-    env: dict[str, str] = {}
-    contract = getattr(entry, "contract", None)
-    if contract:
-        task_dir.mkdir(parents=True, exist_ok=True)
-        path = task_dir / "contract.json"
-        _write_atomic(path, json.dumps(contract, sort_keys=True))
-        env["RELIQUARY_TASK_CONTRACT"] = str(path)
-    elif getattr(entry, "profile_id", None):
-        env["RELIQUARY_PROTOCOL_PROFILE"] = str(entry.profile_id)
-    model = task_model(entry)
-    return env, (["--checkpoint", model["id"]] if model is not None else [])
-
-
 def subprocess_spawn(command: list[str], state_dir: Path, env: Mapping[str, str]) -> Callable[..., Any]:
-    """Start ``command`` (``reliquary validate`` and the host's wallet options) as an async RL controller on
-    loopback: no ``--external-ip`` (the front owns the axon), no weights set (the host's own validator does), its
-    own state directory (``<state_dir>/<task>``), its task's profile and model, and no trainer listener."""
+    """Start a base's market on loopback with the wallet options of ``command``, in its own state directory."""
     def spawn(task_id: str, port: int, entry: Any = None) -> Any:
-        task_dir = state_dir / task_id
-        task_dir.mkdir(parents=True, exist_ok=True)
-        from reliquary.tinker_market.task import base_market_command, is_tinker_entry, market_command
+        from reliquary.tinker_market.task import base_market_command
 
         if task_id.startswith("base:"):
             # A base's market: every Tinker order of the base, on one loopback port behind the front.
@@ -431,28 +399,7 @@ def subprocess_spawn(command: list[str], state_dir: Path, env: Mapping[str, str]
                     stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             finally:
                 log.close()
-        if is_tinker_entry(entry):
-            # A Tinker order: its market in place of the RL controller, on the same loopback port behind the front.
-            log = open(state_dir / f"{task_id}.log", "ab")
-            try:
-                return subprocess.Popen(
-                    market_command(command, task_id=task_id, port=port, state_dir=task_dir),
-                    env={k: v for k, v in env.items() if k not in CHILD_DROPPED_ENV},
-                    stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-            finally:
-                log.close()
-        profile_env, options = child_profile(entry, task_dir)
-        dropped = CHILD_DROPPED_ENV + (PROFILE_ENV if profile_env else ())
-        child = {k: v for k, v in env.items() if k not in dropped}
-        log = open(state_dir / f"{task_id}.log", "ab")
-        try:
-            return subprocess.Popen(
-                [*command, *options, "--no-set-weights", "--http-host", "127.0.0.1", "--http-port", str(port)],
-                env={**child, **profile_env, "RELIQUARY_RL_MODE": "async", "RELIQUARY_TASK_ID": task_id,
-                     "RELIQUARY_RL_RUN": task_id, "RELIQUARY_STATE_DIR": str(task_dir)},
-                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        finally:
-            log.close()
+        raise OSError(f"{task_id} is not a base market")
     return spawn
 
 
@@ -551,5 +498,5 @@ def has_spend(entry: Any) -> bool:
     return rl_spend.read_spend(entry.task_id) is not None
 
 
-__all__ = ["DEFAULT_TASK_ENV", "StateLocked", "Supervisor", "TICK_S", "admin_final", "child_profile", "has_spend",
-           "lock_state_dir", "read_registry_entries", "subprocess_spawn"]
+__all__ = ["DEFAULT_TASK_ENV", "StateLocked", "Supervisor", "TICK_S", "admin_final", "has_spend", "lock_state_dir",
+    "read_registry_entries", "subprocess_spawn"]
