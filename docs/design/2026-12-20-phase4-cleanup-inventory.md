@@ -126,9 +126,9 @@ Verdict: **dead once** (1) no agentic order is served off a market and (2) no RL
 | File | What refers to the set | Verdict |
 |---|---|---|
 | `docs/mining-orders.md` | `corpus mine-agentic`, `miner-envs`, the sandbox extra | rewrite with the set |
-| `docs/harness-design.md` | the miner loop | rewrite or archive |
+| `docs/archive/harness-design.md` | the miner loop | rewrite or archive |
 | `docs/runbooks/agentic-corpus-swe.md`, `rl-bridged-episode-envs.md`, `evaluation-on-our-validator.md`, `corpus-task-launch.md` | miner agentic commands | edit |
-| `docs/rl-async-implementation-map.md`, `docs/next-rl-run-decisions.md` | old RL episode mining | edit or archive |
+| `docs/archive/rl-async-implementation-map.md`, `docs/archive/next-rl-run-decisions.md` | old RL episode mining | edit or archive |
 | `pyproject.toml` extras `sandbox-miner`, `miner-envs` | what an agentic miner installs | dead once (1); `miner/env_packages.py` stays (`customer_env/snapshot.py:199`, `Dockerfile.order-control`) |
 | `miner-overrides.txt` | the agentic miner venv | dead once (1) |
 | `Dockerfile.miner`, `Dockerfile.miner-qwen4`, their two CI workflows | `corpus mine` images | still live (single-turn orders) |

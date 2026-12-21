@@ -4,7 +4,7 @@
 > Work is served by the base markets ([mining-tinker.md](mining-tinker.md)). Kept as history.
 
 Plan of 2026-10-16, for the launch the week of 2026-10-19. Everything in
-`docs/rl-async-design.md` is coded on `feat/rl-async`; these tests decide the remaining
+`docs/archive/rl-async-design.md` is coded on `feat/rl-async`; these tests decide the remaining
 numbers (design §6) and confirm the risky assumptions (design §8). Each test names what it
 decides and its pass criterion. Results go to `~/offpolicy-lab/results/qualif-2026-10/`.
 

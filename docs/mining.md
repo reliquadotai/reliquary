@@ -6,7 +6,7 @@
 > **Mining today is on Batch and Evals orders: see [Mining orders](mining-orders.md).** The RL run this guide
 > describes ended on 2026-11-02.
 
-Operational guide for running a miner on Bittensor subnet 81. For conceptual background see [docs/concepts.md](concepts.md).
+Operational guide for running a miner on Bittensor subnet 81. For conceptual background see [docs/archive/concepts.md](docs/archive/concepts.md).
 
 ## Boot sequence
 
@@ -190,7 +190,7 @@ where `α ≈ 0.027` (`EMA_ALPHA = 2 / (72 + 1)`). Once per subnet epoch (~360 b
 
 A miner may win multiple distinct prompt slots in one environment. Unused slots burn; completion length, boundary tier, and runner-up count do not change a selected group's payment. In v6 `rewarded=true` if and only if `selected_for_batch=true`.
 
-See [docs/concepts.md](concepts.md#economic-model) for the full economic model.
+See [docs/archive/concepts.md](docs/archive/concepts.md#economic-model) for the full economic model.
 
 ### Rejection reasons
 
@@ -420,7 +420,7 @@ The model is `Qwen/Qwen3-4B-Base` at the revision advertised in the generation c
 - For OpenMath, retain the prompt's boxed-answer instruction and ensure the final reward-bearing answer is in a well-formed `\boxed{...}` or `\fbox{...}` span. Plain trailing numbers and `Answer:` lines score zero.
 - Checkpoint downloads are sharded safetensors. Custom miners must download the complete pinned model and tokenizer snapshot rather than mixing files from another Qwen revision.
 
-See [reasoning-prompt-v5-cutover.md](reasoning-prompt-v5-cutover.md) for the
+See [docs/archive/reasoning-prompt-v5-cutover.md](docs/archive/reasoning-prompt-v5-cutover.md) for the
 exact prompts, fresh-base requirement, evaluation matrix, and activation gates.
 
 ### OpenCode mode

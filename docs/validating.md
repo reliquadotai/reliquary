@@ -478,7 +478,7 @@ uses the same trust model as the R2 archive.
 
 For submit lifecycle fields, drand timing interpretation, `batch_filled`
 reasons, and final selected vs rewarded semantics, see
-[Validator Observability Notes](validator_observability.md).
+[Validator Observability Notes](docs/archive/validator_observability.md).
 
 ---
 
@@ -494,7 +494,7 @@ reasons, and final selected vs rewarded semantics, see
 | Watchtower never updates | Check the `com.centurylinklabs.watchtower.enable: "true"` label survived your edits to the compose file, and that watchtower itself is running (`docker ps`). |
 | HF publish failing (trainer) | Verify `HF_TOKEN` has write access: `huggingface-cli whoami` and try a manual `huggingface-cli upload`. |
 
-For deeper protocol-level issues (high `GRAIL_FAIL`, batches not sealing, EMA drift), see [concepts.md](concepts.md) for the verification pipeline and reject reason reference.
+For deeper protocol-level issues (high `GRAIL_FAIL`, batches not sealing, EMA drift), see [docs/archive/concepts.md](docs/archive/concepts.md) for the verification pipeline and reject reason reference.
 
 ---
 
@@ -552,7 +552,7 @@ current constants are explained from the miner's perspective in
 | `EMA_ALPHA` | ≈0.0274 | Weight-update smoothing (`2/(72+1)` — ~25-window half-life) |
 | `REJECTED_LIST_CAP_PER_HOTKEY` | 5 | Max rejected samples retained per hotkey per window archive |
 
-Source of truth: `reliquary/constants.py`. If any of these change, this table and `concepts.md` need a sync.
+Source of truth: `reliquary/constants.py`. If any of these change, this table and `docs/archive/concepts.md` need a sync.
 
 ### Fill-closed training journal
 

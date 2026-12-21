@@ -91,7 +91,7 @@ each turn is a job of the base's market ([base-market-agentic.md](base-market-ag
 
 The steps (gateways and pre-pull first, install and allowlist, the conformance gate, `add`, the miners'
 restart, `set --active`), the waiting status and the automatic switch-off are in "Operating multi-turn RL
-capacity (phase 2)" of `docs/next-rl-run-decisions.md`. The conformance report must be a gate of exactly this
+capacity (phase 2)" of `docs/archive/next-rl-run-decisions.md`. The conformance report must be a gate of exactly this
 env under the catalogue's image lock: it records `image_lock_sha256`, and the validator refuses a report whose
 lock is not the catalogue's, or that names none.
 
