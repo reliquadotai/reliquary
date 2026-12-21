@@ -154,6 +154,9 @@ class MetricsPublisher:
         # Only a fresh first update at a known save may invalidate that tail.
         latest_at = max(seen.values(), default=0)
         high = max(seen, default=-1)
+        # Re-reading the same concatenated log must not resurrect steps from before a rewind.
+        restart = max(((m["observed_at"], m["checkpoint"]) for m in previous.get("metrics", [])
+                       if m["values"].get("async/resume_batch") == m["checkpoint"]), default=None)
         save_batches = {s["batch"] for s in saves}
         new = {}
         for row in rows:
@@ -163,10 +166,15 @@ class MetricsPublisher:
             at = row.get("reliquary/observed_at")
             measured = finite(at) and 0 < at < 1e11
             beginning = row.get("reliquary/attempt_start") == 1 and step in save_batches and measured
+            if restart and step >= restart[1] and measured and at < restart[0]:
+                continue
             if beginning and at > latest_at and step <= high:
-                previous = dict(previous)
-                previous["metrics"] = [m for m in previous["metrics"] if m["checkpoint"] < step]
-                previous.pop("training_configuration", None)
+                if previous:
+                    previous = dict(previous)
+                    previous["metrics"] = [m for m in previous["metrics"] if m["checkpoint"] < step]
+                    previous.pop("training_configuration", None)
+                restart = (at, step)
+                high = step
                 seen = {k: t for k, t in seen.items() if k < step}
                 new = {k: item for k, item in new.items() if k < step}
                 floor = min(floor, step)
@@ -178,6 +186,10 @@ class MetricsPublisher:
                 values["async/resume_batch"] = step
             fields = {k.removeprefix(_CONFIG_PREFIX): v for k, v in row.items() if k.startswith(_CONFIG_PREFIX)}
             new[step] = (step, at if measured else self.clock(), values, fields)
+            high = max(high, step)
+            if measured:
+                seen[step] = at
+                latest_at = max(latest_at, at)
         if not new and (not saves or saves == previous.get("adapter_saves")):
             return 0
         document = append_measurements(previous or None, self.task_id, (new[k] for k in sorted(new)),

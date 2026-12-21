@@ -151,6 +151,11 @@ failures, outages and replay credit are read back from the bucket, and each loop
 a restart, its replayed tokens and an outage from its status's last write. So the pod time of a `lora-loops` stop
 (a swap, or the service down) is an outage: it is not billed.
 
+Each retained optimizer observation may carry `parameters`, the numeric settings
+from that update. The exporter applies the same allowlist at capture, replay
+and read time. A missing setting stays unknown even if the latest configuration
+reports it. A saved adapter batch and a measured update have separate clocks.
+
 ## Operate
 
 - **Logs.** The supervisor: `docker logs lora-loops`. Each loop's output: `/var/lib/reliquary/lora-loops/<task>.log`

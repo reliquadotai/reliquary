@@ -101,6 +101,12 @@ def configuration_values(values: Mapping) -> dict:
     return clean
 
 
+def _step_parameters(fields):
+    """Keep the numeric settings measured on this update only."""
+    clean = configuration_values(fields) if isinstance(fields, Mapping) else {}
+    return {"parameters": clean} if clean else {}
+
+
 def _configuration(data):
     if not isinstance(data, Mapping) or data.get("schema") != _CONFIG_SCHEMA:
         return None
@@ -154,6 +160,7 @@ def append_measurements(previous, run: str, measurements, *, saves=None) -> dict
                     "checkpoint": k,
                     "observed_at": at,
                     "values": metric_values(row["values"]),
+                    **_step_parameters(row.get("parameters")),
                 }
     for checkpoint, observed_at, values, fields in measurements:
         if not isinstance(checkpoint, int) or not valid_step(checkpoint) or not finite(observed_at):
@@ -162,6 +169,7 @@ def append_measurements(previous, run: str, measurements, *, saves=None) -> dict
             "checkpoint": checkpoint,
             "observed_at": observed_at,
             "values": metric_values(values),
+            **_step_parameters(fields),
         }
         if fields and (not config or checkpoint >= config["checkpoint"]):
             config = _configuration({
@@ -342,6 +350,7 @@ class TrainingOutputsStore:
                         "checkpoint": checkpoint,
                         "observed_at": at,
                         "values": metric_values(row["values"]),
+                        **_step_parameters(row.get("parameters")),
                     }
                 )
         rows = [] if clean is None else clean["metrics"]

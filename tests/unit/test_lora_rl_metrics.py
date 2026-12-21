@@ -128,6 +128,9 @@ def test_publisher_backlog_replay_and_privacy(tmp_path, monkeypatch):
     raw = json.loads(stored[key])
     assert raw["metrics_truncated"] and [r["checkpoint"] for r in raw["metrics"]] == [2, 3]
     assert raw["metrics"][-1]["values"]["train/reward"] == 0.4
+    assert raw["metrics"][0]["parameters"] == {"repro.data_seed": 0, "optimizer.learning_rate": 1e-5}
+    assert "parameters" not in raw["metrics"][1]  # replay did not report settings
+    raw["metrics"][0]["parameters"].update({"api_key": "private", "rollout.temperature": -1})
     raw["training_configuration"]["values"]["arbitrary"] = "private"
     raw["adapter_saves"] = [{"batch": k, "state_path": "private", "final": k == 130} for k in range(131)]
     raw["adapter_saves"].append({"batch": True, "final": "bad"})
@@ -137,6 +140,8 @@ def test_publisher_backlog_replay_and_privacy(tmp_path, monkeypatch):
             return raw if name == key else None
 
     result = Store(client=object()).outputs("task-a")
+    assert result["metrics"][0]["parameters"] == {"repro.data_seed": 0, "optimizer.learning_rate": 1e-5}
+    assert "parameters" not in result["metrics"][1]
     assert result["training_configuration"] == {
         "schema": "reliquary/training-configuration/v1", "checkpoint": 3, "observed_at": 103,
         "values": {"repro.data_seed": 0, "optimizer.learning_rate": 1e-5},
@@ -177,5 +182,13 @@ def test_restart_removes_only_the_abandoned_tail(tmp_path):
     assert doc["metrics"][10]["values"]["async/resume_batch"] == 10
     assert "training_configuration" not in doc
     assert publish(new) == doc
+    # The first collection may contain the old and resumed attempts together.
+    store.clear()
+    backlog = rows + new[10:]
+    merged = publish(backlog)
+    assert [r["checkpoint"] for r in merged["metrics"]] == list(range(12))
+    assert "parameters" not in merged["metrics"][-1]
+    assert merged["metrics"][10]["values"]["async/resume_batch"] == 10
+    assert publish(backlog) == merged
     saves.append({"batch": 12, "name": "final", "state_path": "private"})
     assert publish(new)["adapter_saves"][-1] == {"batch": 12, "final": True}
