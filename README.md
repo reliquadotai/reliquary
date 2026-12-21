@@ -41,7 +41,7 @@
   ·
   <a href="https://huggingface.co/ReliquaryForge">Models</a>
   ·
-  <a href="docs/mining-orders.md">Bring a GPU</a>
+  <a href="docs/mining-tinker.md">Bring a GPU</a>
 </p>
 
 ---
@@ -159,12 +159,12 @@ train them. [Read the vision →](VISION.md)
 Set your price per million verified tokens. The cheapest offers get work first.
 
 ```sh
-reliquary corpus mine --validator-url https://api.reliqua.ai \
+reliquary mine-tinker --validator-url https://api.reliqua.ai --validator-hotkey <validator ss58> \
   --wallet-name YOUR_WALLET --hotkey YOUR_HOTKEY \
-  --ask-alpha-per-mtoken 0.4 --ask-capacity 8
+  --base-model Qwen/Qwen4-35B-A3B --ask-alpha-per-mtoken 0.4 --ask-capacity 16
 ```
 
-Full guide: [Mining orders](docs/mining-orders.md).
+Full guide: [Mining a base market](docs/mining-tinker.md).
 
 ## In the open
 
@@ -185,7 +185,7 @@ pytest -q --ignore=tests/gpu --ignore=tests/integration/test_grader_e2e.py
 
 | Guide | Purpose |
 | --- | --- |
-| [Mining orders](docs/mining-orders.md) | The command, the order list, pricing |
+| [Mining a base market](docs/mining-tinker.md) | The command, offers, adapters |
 | [Orders](docs/orders.md) | How batch and evaluation orders are built, audited and delivered |
 | [Validating](docs/validating.md) | Running a validator |
 

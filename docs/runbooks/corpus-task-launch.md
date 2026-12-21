@@ -1,5 +1,8 @@
 # Corpus task launch
 
+> Phase 4 (2026-12): the commands this page describes were removed with the per-order and miner-side paths.
+> Work is served by the base markets ([mining-tinker.md](../mining-tinker.md)). Kept as history.
+
 This runbook takes one corpus generation job from nothing to a delivered
 dataset: a frozen checkpoint, a prompt source, miners paid per verified token
 out of a fixed share of emission. The order of the sections is the production

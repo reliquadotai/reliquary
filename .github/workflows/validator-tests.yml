@@ -115,8 +115,8 @@ jobs:
         test_rl_async_episode_service test_rl_async_episodes
         test_rl_capacity test_rl_capacity_attacks test_rl_check_cap
         test_rl_engagements
-        test_rl_episode_routes test_rl_episode_wiring test_rl_options_and_boot
-        test_rl_pay test_rl_prompt_ranges test_rl_quota
+        test_rl_episode_wiring test_rl_options_and_boot
+        test_rl_prompt_ranges
         test_rl_quota_wiring test_rl_saturation test_rl_session_events
         test_rl_yield test_rl_yield_wiring test_sandbox_dependency
         test_sandbox_directory test_sandbox_fleet test_sandbox_routes
@@ -268,30 +268,20 @@ jobs:
             tests/unit/test_v6_emission.py \
             tests/unit/test_v6_seal_seam.py \
             tests/unit/test_fill_close_and_emit.py \
-            tests/unit/test_fill_closed_batch_assembler.py \
             tests/unit/test_fill_closed_profile.py \
-            tests/unit/test_fill_closed_rotation.py \
             tests/unit/test_bounded_fill_service.py \
-            tests/unit/test_trainer_macro_boundary.py \
             tests/unit/test_prove_on_arrival.py \
             tests/unit/test_pick_by_rate.py \
             tests/unit/test_pick_pacing.py \
             tests/unit/test_rate_ordered_admission.py \
             tests/unit/test_remote_cpu_executor.py \
             tests/unit/test_all_token_auth_enforce.py \
-            tests/unit/test_prepare_v5_fill_checkpoint.py \
             tests/unit/test_semantic_signer.py \
-            tests/unit/test_checkpoint_store.py \
             tests/unit/test_weight_only_validator.py \
-            tests/unit/test_v1_bootstrap.py \
-            tests/unit/test_v1_cutover.py \
-            tests/unit/test_trainer_publication_recovery.py \
             tests/unit/test_remote_proof_controller.py \
             tests/unit/test_seed_pool.py \
-            tests/unit/test_public_pool_sampling.py \
             tests/unit/test_service_policy_admission.py \
-            tests/unit/test_service_checkpoint_adoption.py \
-            tests/integration/test_remote_proof_mtls.py
+            tests/unit/test_service_checkpoint_adoption.py
       - name: Check inherited V5 authenticity boundaries
         run: |
           pytest -q tests/unit/test_grpo_window_batcher.py \

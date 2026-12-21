@@ -1,5 +1,8 @@
 # Running a Reliquary Miner
 
+> Phase 4 (2026-12): the commands this page describes were removed with the per-order and miner-side paths.
+> Work is served by the base markets ([mining-tinker.md](mining-tinker.md)). Kept as history.
+
 > **Mining today is on Batch and Evals orders: see [Mining orders](mining-orders.md).** The RL run this guide
 > describes ended on 2026-11-02.
 

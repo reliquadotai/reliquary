@@ -3,7 +3,7 @@
 # Two Pythons, one reliquary source (/opt/reliquary):
 # * the image's Python runs the gateway: Miles (the reliquadotai/miles fork, branch ``reliquary``), Megatron, Ray,
 #   and reliquary installed without dependencies (the reliquary_gate loss imports its constants and Gumbel noise);
-# * /opt/trainer-venv runs ``reliquary train-async``: reliquary's full runtime (bittensor for the signed checkpoint
+# * /opt/trainer-venv holds reliquary's full runtime (bittensor for the signed checkpoint
 #   index, boto3 for R2, wandb) on CPU torch. The trainer holds no GPU; the gateway holds them all.
 # At start the trainer refuses a gateway whose reliquary would judge differently (``check_gateway_constants``).
 # No RELIQUARY_MILES_* is needed beyond the ones below: card count, TP, model type, flags and chunk have defaults
@@ -53,4 +53,4 @@ ENV RELIQUARY_TRAINER_BACKEND=miles \
     RELIQUARY_MILES_OUTPUT_DIR=/root/trainer/miles
 
 ENTRYPOINT ["/opt/trainer-venv/bin/reliquary"]
-CMD ["train-async"]
+CMD ["--help"]
