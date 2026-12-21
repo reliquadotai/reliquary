@@ -50,6 +50,9 @@ BASE_MARKET_AUDIT_PREFIX = "/rl/internal/audit"
 ADAPTER_FILES = frozenset({"adapter_config.json", "adapter_model.safetensors"})
 MAX_ADAPTER_BYTES = 1 << 30
 LOAD_TEST_TOKENS = 16
+# A replay base batches only sequences up to this length: padded with a mask, attention holds rows x width^2 (a few
+# 16k rows asked 35-50 GB on an H200), and a long sequence alone already fills the card.
+REPLAY_BATCH_MAX_TOKENS = 4096
 
 
 class AdapterCache:
@@ -684,7 +687,8 @@ class AuditExecutor(LeaseExecutor):
             seen: set[tuple] = set()
             for n, i in enumerate(items):
                 key = tuple(i.tokens)
-                if i.spans is not None or not hasattr(replay, "set_many") or key in seen:
+                if (i.spans is not None or not hasattr(replay, "set_many") or key in seen
+                        or len(i.tokens) > REPLAY_BATCH_MAX_TOKENS):
                     continue
                 try:
                     batched.append((n, canonical_of(i)))

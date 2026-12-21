@@ -202,6 +202,41 @@ def test_single_turn_items_are_replayed_in_one_batch(events):
                       ("set", 3), ("score", 1), "clear", "exit"]
 
 
+def test_a_long_sequence_is_replayed_alone(events, monkeypatch):
+    from reliquary.validator import corpus_audit_executor
+
+    monkeypatch.setattr(corpus_audit_executor, "REPLAY_BATCH_MAX_TOKENS", 3)
+    shape = RoutingShape(layers=2, top_k=2, experts=8)
+    routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
+
+    class Replay:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def set_many(self, entries):
+            events.append(("set_many", len(entries)))
+
+        def stats_of(self, j):
+            return 0, 1
+
+        def set(self, canonical, rows, prompt_len):
+            events.append(("set", rows))
+
+        def stats(self):
+            return 0, 1
+
+        def clear(self):
+            pass
+
+    ex = _executor(_Model(), routing_shape=shape, replay_for=lambda model: Replay())
+    ex._score(_lease([_item([1, 2, 3, 4], routing=routing(3)), _item([5, 6, 7], routing=routing(2)),
+                      _item([8, 9, 10], routing=routing(2))]))
+    assert events == [("set_many", 2), ("score", 2), ("set", 3), ("score", 1)]
+
+
 def test_a_failed_batch_is_replayed_one_by_one(events, monkeypatch):
     shape = RoutingShape(layers=2, top_k=2, experts=8)
     routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
