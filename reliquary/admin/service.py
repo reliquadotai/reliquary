@@ -644,10 +644,14 @@ def create_admin_app(*, secret: bytes, pool_max: float,
         if request.url.query:
             raise HTTPException(status_code=400, detail="query_not_signed")
         body = await request.body()
-        refusal = verifier.refusal(request.method, request.url.path,
-                                   request.headers.get(TIMESTAMP_HEADER),
-                                   request.headers.get(NONCE_HEADER),
-                                   request.headers.get(SIGNATURE_HEADER), body)
+        headers = (request.headers.get(TIMESTAMP_HEADER), request.headers.get(NONCE_HEADER),
+                   request.headers.get(SIGNATURE_HEADER))
+        # The platform signs the path as sent (an id's ":" and "@" percent-encoded), other clients the
+        # decoded path: either one is the signed request. A bad signature records no nonce.
+        raw = request.scope.get("raw_path", b"").decode("latin-1")
+        refusal = verifier.refusal(request.method, raw or request.url.path, *headers, body)
+        if refusal == "bad_signature" and raw and raw != request.url.path:
+            refusal = verifier.refusal(request.method, request.url.path, *headers, body)
         if refusal is not None:
             logger.warning("admin request %s %s refused: %s", request.method,
                            request.url.path, refusal)
