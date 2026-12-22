@@ -131,3 +131,6 @@ class Family:
     market_factors: MarketFactors | None = None
     # Its adapters reach miners in vLLM form (each projection its own LoRA): no rewrite, no stacked rank.
     lora_published_vllm_form: bool = False
+    # The token ids of ``<think>`` and ``</think>``: a prompt left open on the first makes the model reason before
+    # its answer.
+    think_ids: tuple[int, int] | None = None
