@@ -795,6 +795,16 @@ class BaseMarket:
                 return
             if applied:
                 logger.info("base market: order %s: %d journaled changes replayed", task_id, applied)
+        holds, load = getattr(self.audit, "holds", None), getattr(source, "load_written", None)
+        if holds is not None and load is not None:
+            # Delivered after the audit's last save, its record flushed before we stopped: only the store has it.
+            try:
+                found = await load(holds)
+            except Exception:  # noqa: BLE001 - only this order waits; retried at the next refresh
+                logger.exception("base market: order %s records not read back; retried", task_id)
+                return
+            if found:
+                logger.info("base market: order %s: %d submissions handed to the audit again", task_id, found)
         runtime.source = source
         if journaled:
             self.save_source(task_id, force=True)      # snapshot plus journal folded; the journal starts over

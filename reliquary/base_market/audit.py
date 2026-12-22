@@ -283,7 +283,7 @@ class AuditCoordinator:
 
     def reconcile(self, order_id: str, job_id: str, source) -> int:
         """The sequences ``source`` awaits a verdict for that this coordinator does not hold (delivered after its
-        last save): rebuilt from the source's unwritten records. Returns how many were added."""
+        last save): rebuilt from the source's records. Returns how many were added."""
         added = 0
         for sid, (p, _s, _hk) in source.awaiting().items():
             if sid in self._items or sid in self._done:

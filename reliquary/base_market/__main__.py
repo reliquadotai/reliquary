@@ -403,11 +403,11 @@ def serve(args) -> None:
     holder["market"] = market
     market.sessions, market.orchestrator = orchestrator_status(os.environ, hotkey=args.validator_hotkey)
     market_audit(market)
-    asyncio.run(market.refresh())
-    app = build_base_app(market, validator_hotkey=args.validator_hotkey, verify=not args.no_verify)
     import bittensor  # noqa: F401 - loaded before unmuting: its import mutes every other logger
 
-    unmute_logs()
+    unmute_logs()                       # before the refresh: what a restart finds wrong is logged there
+    asyncio.run(market.refresh())
+    app = build_base_app(market, validator_hotkey=args.validator_hotkey, verify=not args.no_verify)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
