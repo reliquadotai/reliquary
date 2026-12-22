@@ -9,6 +9,7 @@ from reliquary.models.spec import Base, Family, LoraSpec, MarketFactors, MoeAudi
 _R = "renderers:qwen38@"
 _CTX = 65536
 _T1 = ("H100", "H200", "B200")
+_THINK = (248068, 248069)
 QWEN4_LORA_TARGETS = (
     *(f"self_attn.{m}_proj" for m in "qkvo"),
     *(f"linear_attn.{m}" for m in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")),
@@ -33,6 +34,7 @@ FAMILIES: tuple[Family, ...] = (
         _tasks(("batch", "eval", "agentic", "rl_lora"), ("rl_full",)), _R,
         (_fit("H200", 8, 4, 75_000_000, True), _fit("H200", 4, 4, 50_000_000), _fit("H100", 8, 4, 70_000_000)),
         LoraSpec(_T1, 1, 32, "qwen3_5", "qwen3_5_disable_thinking"),
+        think_ids=_THINK,
     ),
     Family(
         "qwen3.8-27b", "Qwen3.8 27B", "Qwen3_5ForConditionalGeneration", Shape(5120, 64, None), 27, 27,
@@ -40,6 +42,7 @@ FAMILIES: tuple[Family, ...] = (
         _tasks(("batch", "eval", "agentic"), ("rl_lora", "rl_full")), _R,
         (_fit("H200", 8, 8, 30_800_000, True),),
         LoraSpec(("H200", "B200"), 2, 32, "qwen3_8_xhigh_reasoning", "qwen3_8_disable_thinking"),
+        think_ids=_THINK,
     ),
     Family(
         "qwen3.5-4b", "Qwen3.5 4B", "Qwen3_5ForConditionalGeneration", Shape(2560, 32, None), 4, 4,
@@ -101,5 +104,6 @@ FAMILIES: tuple[Family, ...] = (
         # 1x H200, full batches, no prefix cache (LoRA market phase 0, 2026-12-18)
         market_factors=MarketFactors((8192, 32768, 65536), (1.00, 2.05, 3.06, 5.45), 0.076),
         lora_published_vllm_form=True,
+        think_ids=_THINK,
     ),
 )

@@ -146,6 +146,8 @@ One delivery for every order (`reliquary/corpus/delivery.py`); the eval grading 
 
 - `format`: `parquet` (one row per completion) or `openai_jsonl` (one line per `custom_id`, its samples as
   `choices`, a `chat.completion` or `text_completion` body by the set's endpoint).
+  A chat answer to a prompt left open on `<think>` has its reasoning in `message.reasoning_content` and the text
+  after the first `</think>` in `message.content` (empty when the budget ended the reasoning).
 - Each row: ids (`custom_id`, `problem_id`, `prompt_index`, `completion_index`), the draw (`draw_slot`,
   `sample_index`, `seed`), token ids and text, `finish_reason`, `audited` and `draw_match`.
 - `include_truncated` (default true: a length-cut answer is a valid sample at that cap), `filter`

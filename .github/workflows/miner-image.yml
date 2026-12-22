@@ -113,7 +113,12 @@ jobs:
       - name: Publish the checked candidate
         id: publish
         run: |
-          docker push "$IMAGE:miner-sha-$SOURCE_SHA"
+          # The registry sometimes drops a large layer ("unknown blob"); a second push resumes from the layers it kept.
+          for attempt in 1 2 3 4; do
+            docker push "$IMAGE:miner-sha-$SOURCE_SHA" && break
+            test "$attempt" -lt 4
+            sleep 20
+          done
           reference="$(docker image inspect "$IMAGE:miner-sha-$SOURCE_SHA" --format '{{index .RepoDigests 0}}')"
           test "${reference%@*}" = "$IMAGE"
           digest="${reference#*@}"
