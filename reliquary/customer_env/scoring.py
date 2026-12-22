@@ -5,6 +5,8 @@ qualified record; the score comes from the reward host. Nothing here imports cus
 """
 from __future__ import annotations
 
+import collections
+import hashlib
 import json
 import os
 import threading
@@ -15,6 +17,7 @@ from reliquary.customer_env import is_customer_env, parse_env_id
 from reliquary.customer_env.remote import RewardInfrastructureError, ScoreResult
 
 MAX_REFERENCE_CHARS = 512
+MAX_AHEAD = 4096  # scores kept for a grading that has not read them yet
 
 
 def check_reference(grader: str, text: Any) -> dict:
@@ -38,6 +41,7 @@ class CustomerScorer:
     def __init__(self, image_for: Callable[[str], str], open_client: Callable[[str], Any]) -> None:
         self._image_for, self._open = image_for, open_client
         self._clients: dict[str, Any] = {}
+        self._ahead: collections.OrderedDict[str, float] = collections.OrderedDict()
         self._lock = threading.Lock()
 
     def _client(self, env_id: str):
@@ -53,6 +57,24 @@ class CustomerScorer:
 
     def score(self, env_id: str, ref_text: str, answer: str) -> tuple[float | None, str]:
         """``(score, detail)``: a score, or None with why (the customer's code on this item, or ours)."""
+        with self._lock:
+            known = self._ahead.get(self._key(env_id, ref_text, answer))
+        return (known, "") if known is not None else self._ask(env_id, ref_text, answer)
+
+    @staticmethod
+    def _key(env_id: str, ref_text: str, answer: str) -> str:
+        return hashlib.sha256(json.dumps([env_id, ref_text, answer]).encode()).hexdigest()
+
+    def score_ahead(self, env_id: str, ref_text: str, answer: str) -> None:
+        """Keep this item's score for the ``score`` call to come. No score: nothing kept, ``score`` asks again."""
+        value, _ = self._ask(env_id, ref_text, answer)
+        if value is not None:
+            with self._lock:
+                self._ahead[self._key(env_id, ref_text, answer)] = value
+                while len(self._ahead) > MAX_AHEAD:
+                    self._ahead.popitem(last=False)
+
+    def _ask(self, env_id: str, ref_text: str, answer: str) -> tuple[float | None, str]:
         ref = check_reference(env_id, ref_text)
         try:
             (result,) = self.score_many(env_id, [ref], [answer])
