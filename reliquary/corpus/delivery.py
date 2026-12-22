@@ -828,6 +828,8 @@ async def episode_rows(*, job, records, renderer, source, counts: dict, sft_only
     A suite job's rows are ``suite_episode_row``s: ``source`` is its
     ``SuiteSource``, ``codec`` the checkpoint tokenizer's ``encode``/``decode``
     (an object with both), and ``renderer`` is unused."""
+    from reliquary.infrastructure.corpus_record_store import is_turn_pay
+
     suite = job.episode.is_suite
     if suite and codec is None:
         raise ValueError("a suite episode export replays its trajectories: it needs a codec")
@@ -838,7 +840,7 @@ async def episode_rows(*, job, records, renderer, source, counts: dict, sft_only
     ids = list(await records.list_verdict_ids(job.job_id))
     voided = set(await records.list_voided_ids(job.job_id))
     read_voided = getattr(records, "read_voided", None)
-    counts.update(verdicts=len(ids), passing_submissions=0, voided=0, ungraded=0, held=0,
+    counts.update(verdicts=0, passing_submissions=0, voided=0, ungraded=0, held=0,
                   uncertified=0, not_successful=0, missing_records=0, task_mismatch=0,
                   prompt_mismatch=0, unparseable=0, unrendered=0, kind_mismatch=0,
                   sandbox_unavailable=0, sft_rows=0, rows=0)
@@ -846,6 +848,10 @@ async def episode_rows(*, job, records, renderer, source, counts: dict, sft_only
     for start in range(0, len(ids), window):
         chunk = ids[start:start + window]
         verdicts = await _bounded((records.read_verdict(job.job_id, s) for s in chunk), gate)
+        # A market episode's turn pay documents are paid work, not submissions.
+        chunk, verdicts = [s for s, v in zip(chunk, verdicts) if not is_turn_pay(v)], [
+            v for v in verdicts if not is_turn_pay(v)]
+        counts["verdicts"] += len(chunk)
         passing = [sid for sid, v in zip(chunk, verdicts) if v and v.get("passed") and not is_tail_twin(v)]
         counts["passing_submissions"] += len(passing)
         kept = [sid for sid in passing if sid not in voided]

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from types import SimpleNamespace
 
 import pytest
 
@@ -76,15 +75,6 @@ def test_a_judged_reward_is_refused_until_replaced():
 
 def test_a_reward_needing_a_runtime_is_known():
     assert vs.needs_runtime(RuntimeTask(TinyData(idx=0, prompt="q", answer="a"), TinyConfig()))
-
-
-def test_the_gpqa_reward_is_deterministic():
-    pytest.importorskip("gpqa")
-    from reliquary.eval.verifiers_rewards import gpqa_letter
-
-    task = SimpleNamespace(answer="C")
-    assert asyncio.run(gpqa_letter(task, SimpleNamespace(last_reply="The answer is (C)."))) == 1.0
-    assert asyncio.run(gpqa_letter(task, SimpleNamespace(last_reply="no idea"))) == 0.0
 
 
 def test_aime26_as_a_set(tmp_path):

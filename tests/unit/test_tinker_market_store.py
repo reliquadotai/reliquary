@@ -1,6 +1,8 @@
 import asyncio
 
-from reliquary.tinker_market.jobs import DOWNTIME_GAP_S, GATEWAY_QUIET_S, Adapter, JobBoard, SampleJob
+import pytest
+
+from reliquary.tinker_market.jobs import DOWNTIME_GAP_S, GATEWAY_QUIET_S, Adapter, JobBoard, JobError, SampleJob
 from reliquary.tinker_market.store import JobStore
 
 
@@ -89,34 +91,6 @@ def test_the_gateways_silence_is_an_outage(tmp_path):
     assert board.outage()
 
 
-def test_a_restarted_market_serves_the_gateways_jobs_and_the_miners_leases(tmp_path):
-    import argparse
-    import time
-
-    from fastapi.testclient import TestClient
-
-    from reliquary.tinker_market.__main__ import build_market
-
-    async def auth(given):
-        return given == "t"
-
-    args = argparse.Namespace(vocab_size=1000, lease_s=60.0, state_dir=str(tmp_path), task_id="tinker-lab",
-                              verdicts="", validator_hotkey="5V", no_verify=True, lab_model="", lab_revision="main")
-    gw, at = {"Authorization": "Bearer t"}, int(time.time())
-    job = {"job_id": "j1", "prompt_tokens": [1, 2], "num_samples": 1, "max_tokens": 8, "temperature": 1.0,
-           "adapter": None, "nonce": "ab" * 16}
-    with TestClient(build_market(args, gateway_auth=auth)) as client:
-        assert client.post("/rl/trainer/tinker/jobs", headers=gw, json=job).status_code == 200
-        [leased] = client.post("/rl/tinker/lease", json={"at": at, "max_jobs": 1, "miner_hotkey": "5M"}).json()["jobs"]
-    with TestClient(build_market(args, gateway_auth=auth)) as client:   # the market restarted
-        reply = client.post("/rl/tinker/submit", json={"miner_hotkey": "5M", "at": at, "job_id": "j1", "sequences": [
-            {"tokens": [3, 4], "logprobs": [-1.0, -1.0], "stop_reason": "stop"}]})
-        assert reply.json() == {"ok": True}
-        result = client.get("/rl/trainer/tinker/jobs/j1/result", headers=gw).json()
-        assert result["state"] == "done" and result["miner"] == "5M"
-    assert leased["job_id"] == "j1"
-
-
 # ---- routing commitments -----------------------------------------------------------------------------------------
 from reliquary.moe.routing import RoutingShape  # noqa: E402
 from reliquary.tinker_market.store import Commitment  # noqa: E402
@@ -163,3 +137,47 @@ def test_commitments_follow_the_bases_retention(tmp_path):
     clock.t += 2
     board.sweep()
     assert board._store.commitment("j1", 0) is None
+
+
+def test_store_round_trips_new_fields_and_reads_old_rows(tmp_path):
+    import json
+    import sqlite3
+
+    from reliquary.tinker_market.store import _job_body, _job_of
+
+    job = _job("j1")
+    job.order_id, job.job_class, job.episode_id, job.turn = "o1", "elastic", "e1", 3
+    job.prev_miner, job.prev_context_len, job.units = "m0", 1234, 99.5
+    back = _job_of("j1", _job_body(job), 1.0)
+    assert (back.order_id, back.job_class, back.episode_id, back.turn, back.prev_miner, back.prev_context_len,
+            back.units) == ("o1", "elastic", "e1", 3, "m0", 1234, 99.5)
+    old = json.loads(_job_body(_job("j2")))
+    for k in ("order_id", "job_class", "episode_id", "turn", "prev_miner", "prev_context_len", "units"):
+        old.pop(k, None)
+    legacy = _job_of("j2", json.dumps(old), 1.0)
+    assert (legacy.order_id, legacy.job_class, legacy.turn, legacy.units) == ("", "pressed", 0, 0.0)
+
+
+def test_a_gateway_reads_a_result_again_after_a_lost_reply(tmp_path):
+    from reliquary.tinker_market.jobs import REREAD_S
+
+    async def run():
+        clock = Clock()
+        board = _board(tmp_path / "jobs.sqlite3", clock)
+        board.submit(_job("j1"))
+        # The reply of a dropped long poll is lost: the retried one, waiting at the same time, gets the result too.
+        polls = [asyncio.create_task(board.result("j1", 5, reread=True)) for _ in range(2)]
+        await asyncio.sleep(0)
+        board.lease("m1", max_jobs=1)
+        board.submit_result("m1", "j1", _seqs())
+        assert [(await p).miner for p in polls] == ["m1", "m1"]
+        board.submit(_job("j1"))                               # a retried submit queues nothing
+        assert board.stats() == {"queued": 0, "leased": 0, "results_waiting": 0}
+        again = _board(tmp_path / "jobs.sqlite3", clock)       # and through a restart
+        assert (await again.result("j1", 0.1, reread=True)).miner == "m1"
+        clock.t += REREAD_S + 1
+        again.sweep()
+        with pytest.raises(JobError):
+            await again.result("j1", 0.01, reread=True)
+        assert _board(tmp_path / "jobs.sqlite3", clock).stats()["results_waiting"] == 0
+    asyncio.run(run())

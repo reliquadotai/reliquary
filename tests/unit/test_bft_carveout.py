@@ -1,10 +1,6 @@
 from types import SimpleNamespace
 
-from reliquary.validator.verifier import (
-    evaluate_all_token_auth_shadow,
-    evaluate_token_authenticity,
-    validate_force_span,
-)
+from reliquary.validator.verifier import evaluate_token_authenticity, validate_force_span  # noqa: E402
 
 # In these fixtures: atomic </think> = 777, canonical FORCE ids = [777, 7, 8],
 # prompt_length = 2, thinking budget = 2 (the thinking part is tokens[2:4]).
@@ -104,16 +100,3 @@ def test_auth_exempts_force_positions():
     assert ok is False
     ok2, _ = evaluate_token_authenticity(proof, threshold=1e-6, exempt_positions={2, 3, 4})
     assert ok2 is True
-
-
-def test_all_token_shadow_exempts_force_positions():
-    proof = SimpleNamespace(
-        completion_chosen_probs=[0.9, 0.8, 1e-12, 1e-12, 1e-12, 0.7],
-        completion_argmax_probs=[0.9, 0.8, 0.99, 0.99, 0.99, 0.7],
-        completion_argmax_ids=[1, 2, 3, 4, 5, 6],
-    )
-    ok, metrics = evaluate_all_token_auth_shadow(
-        proof, threshold=1e-6, exempt_positions={2, 3, 4},
-    )
-    assert ok is True
-    assert metrics["findings"] == 0

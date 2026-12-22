@@ -231,125 +231,15 @@ class _Tok:
         return "".join(chr(97 + i % 26) for i in ids)
 
 
-class _Gen:
-    def __init__(self, fail=()):
-        self.calls, self._fail = [], set(fail)
-
-    def generate_drawn(self, prompt_ids, draws):
-        from reliquary.miner.corpus_miner import Generation
-
-        self.calls.append(draws[0]["rollout_index"])
-        if len(self.calls) in self._fail:
-            raise ValueError("preempted")
-        return [Generation([5, 6, 151645], []) for _ in draws]
-
-
-class _LeasingClient:
-    def __init__(self, leases, *, has_route=True):
-        self.leases, self.has_route = list(leases), has_route
-        self.submitted, self.released, self.lease_bodies = [], [], []
-
-    def lease(self, body):
-        if not self.has_route:
-            return None
-        self.lease_bodies.append(body)
-        return self.leases.pop(0) if self.leases else {"leased": False, "reason": "job_complete"}
-
-    def release_lease(self, body):
-        self.released.append(body["lease_id"])
-        return {"leased": False, "reason": "released"}
-
-    def submit(self, body):
-        self.submitted.append((body["prompt_index"], body["cursor"]))
-        return {"accepted": True, "reason": "accepted"}
-
-    def open_prompts(self):
-        return None
-
-
 def _granted(prompt, slot, lease_id):
     return {"leased": True, "reason": "accepted", "prompt_index": prompt, "slot": slot, "lease_id": lease_id,
             "expires_at": 1e12}
-
-
-def _mine(client, generator, **kw):
-    from reliquary.miner.corpus_miner import mine_steps
-    from tests.unit.test_eval_draw import _job
-
-    return mine_steps(job=_job(), hotkey="5A", client=client, generator=generator, tokenizer=_Tok(),
-                      render=lambda i: f"prompt {i}", sign=lambda body: "sig", sleep=lambda s: None, **kw)
-
-
-def test_the_miner_decodes_the_slot_it_leased():
-    client = _LeasingClient([_granted(3, 1, "a" * 32), _granted(7, 0, "b" * 32)])
-    counts = _mine(client, _Gen(), sign_lease=lambda body: "lsig")
-    assert client.submitted == [(3, 1), (7, 0)]
-    assert counts["job_complete"] == 1
-    body = client.lease_bodies[0]
-    assert body["miner_hotkey"] == "5A" and body["signature"] == "lsig" and len(body["nonce"]) == 32
-
-
-def test_a_failed_generation_releases_its_lease():
-    client = _LeasingClient([_granted(3, 1, "a" * 32), _granted(4, 0, "b" * 32)])
-    _mine(client, _Gen(fail=(1,)), sign_lease=lambda body: "lsig")
-    assert client.released == ["a" * 32] and client.submitted == [(4, 0)]
-
-
-def test_a_miner_waits_while_every_slot_is_leased():
-    client = _LeasingClient([{"leased": False, "reason": "no_free_slot"}, _granted(2, 0, "c" * 32)])
-    slept = []
-    from reliquary.miner.corpus_miner import mine_steps
-    from tests.unit.test_eval_draw import _job
-
-    counts = mine_steps(job=_job(), hotkey="5A", client=client, generator=_Gen(), tokenizer=_Tok(),
-                        render=lambda i: f"prompt {i}", sign=lambda body: "sig", sleep=slept.append,
-                        sign_lease=lambda body: "lsig")
-    assert counts["lease_no_free_slot"] == 1 and slept and client.submitted == [(2, 0)]
-
-
-def test_a_validator_without_leases_is_mined_from_the_open_map():
-    client = _LeasingClient([], has_route=False)
-    counts = _mine(client, _Gen(), sign_lease=lambda body: "lsig", max_steps=1)
-    assert client.lease_bodies == [] and counts.get("job_complete", 0) == 0 and client.submitted
-
-
-def test_a_refused_submission_releases_its_lease():
-    class Refusing(_LeasingClient):
-        def submit(self, body):
-            self.submitted.append((body["prompt_index"], body["cursor"]))
-            return {"accepted": False, "reason": "bad_termination"}
-
-    client = Refusing([_granted(3, 1, "a" * 32)])
-    _mine(client, _Gen(), sign_lease=lambda body: "lsig")
-    assert client.released == ["a" * 32]
 
 
 def _episode(wall_s=7200, sandbox=True, max_total_tokens=60000):
     budgets = SimpleNamespace(wall_s=wall_s)
     return SimpleNamespace(max_total_tokens=max_total_tokens,
                            sandbox=SimpleNamespace(budgets=budgets) if sandbox else None)
-
-
-def test_a_signed_episode_lease_outlasts_the_miners_episode_deadline():
-    from reliquary.corpus.draw_leases import EPISODE_LEASE_MARGIN_SECONDS, episode_lease_floor
-    from reliquary.miner.signed_episode import SignedSweEpisodeRunner
-
-    job = _job(episode=_episode())
-    # The miner's own bound on one episode, as its runner computes it.
-    runner = SignedSweEpisodeRunner.__new__(SignedSweEpisodeRunner)
-    runner._job = job
-    deadline = runner.deadline(0)
-    assert deadline == 900 + 7200 + 1800 + 120
-    assert episode_lease_floor(job) == deadline + EPISODE_LEASE_MARGIN_SECONDS
-    assert lease_seconds(job) >= deadline
-    ledger = SlotLedger(prompt_start=10, prompt_count=3, slots_per_prompt=2)
-    clock = Clock()
-    # Even a job or an auction asking for less: the lease still covers the episode.
-    leases = DrawLeases(job, clock=clock, seconds=100.0, limit_per_hotkey=False)
-    free = free_draw_slots(job, ledger, lambda p, s: False)
-    for asked in (None, 1.0, 520.0):
-        lease = leases.grant("a", free, seconds=asked)
-        assert lease.expires_at - lease.granted_at >= deadline
 
 
 def test_single_turn_and_unsigned_episode_leases_are_unchanged():

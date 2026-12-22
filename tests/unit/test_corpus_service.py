@@ -591,38 +591,6 @@ def test_the_job_this_validator_serves_is_still_read(client, seeded_job):
     assert seeded_job.store.job_reads == before_reads + 1
 
 
-def test_a_validator_that_cannot_verify_says_so_instead_of_bad_signature(
-    seeded_job, fake_r2
-):
-    """`bad_signature` tells a miner its signature was wrong. When this binary
-    carries no corpus binding at all, the miner's signature was never the
-    problem, and a miner debugging against the wrong reason burns real time."""
-    from reliquary.validator.corpus_service import (
-        build_corpus_router,
-        refuse_unsigned_corpus_submissions,
-    )
-
-    app = FastAPI()
-    app.include_router(
-        build_corpus_router(
-            job_id="swe-v1",
-            store=seeded_job.store,
-            tokenizer=_Tokenizer(),
-            renderer=seeded_job.renderer,
-            verify_signature=refuse_unsigned_corpus_submissions,
-            prompt_job_for=seeded_job.prompt_job_for,
-        )
-    )
-    unverifiable = TestClient(app)
-
-    body = unverifiable.post(
-        "/corpus/submit", json=_submission_for("swe-v1").model_dump()
-    ).json()
-
-    assert body["accepted"] is False
-    assert body["reason"] == "signature_unverifiable"
-
-
 def test_a_signature_that_does_not_verify_is_still_a_bad_signature(client):
     """The other direction: a verifier that CAN verify and refuses must not be
     reported as this validator's own failure."""

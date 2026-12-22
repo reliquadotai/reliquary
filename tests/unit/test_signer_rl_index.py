@@ -2,7 +2,6 @@
 bytes; the run fixed by policy; the latest version never going back; the client and the checkpoint board over it."""
 from __future__ import annotations
 
-import asyncio
 import copy
 import json
 from dataclasses import dataclass, field
@@ -11,7 +10,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from reliquary.shared.ckpt_index import (
-    SIGNING_DOMAIN, anchor_key, delta_key, index_key, index_signing_payload, verify_index_signature,
+    SIGNING_DOMAIN,
+    anchor_key,
+    delta_key,
+    index_signing_payload,
+    verify_index_signature,
 )
 from reliquary.signer.client import RemoteSignerClient
 from reliquary.signer.journal import SignerJournal
@@ -185,26 +188,6 @@ def _remote_client(monkeypatch, app, hotkey: str) -> RemoteSignerClient:
     client.base_url, client._tls_context, client.netuid = "https://signer.test", None, 81
     client.expected_hotkey, client.repo_id = hotkey, "o/r"
     return client
-
-
-def test_the_client_and_the_checkpoint_board_sign_through_the_signer(monkeypatch, tmp_path, keypair):
-    from reliquary.validator.rl_async_service import index_signer_for
-    from reliquary.validator.rl_checkpoint import RlCheckpointBoard
-
-    app, backend, journal = _app(tmp_path, keypair)
-    client = _remote_client(monkeypatch, app, keypair.ss58_address)
-    index = _index()
-    assert verify_index_signature(index, client.sign_rl_index(index).hex(), keypair.ss58_address)
-
-    published = {index_key(RUN): json.dumps(_index(version=3)).encode()}
-    board = RlCheckpointBoard(load_index=lambda: published[index_key(RUN)],
-                              index_signer=index_signer_for(None, client),
-                              validator_hotkey=keypair.ss58_address, presign=lambda key: f"https://r2/{key}")
-    answer = asyncio.run(board.answer())
-    assert answer["index"]["latest"]["version"] == 3
-    assert verify_index_signature(answer["index"], answer["signature"], keypair.ss58_address)
-    assert len(backend.payloads) == 2
-    journal.close()
 
 
 def test_the_client_refuses_a_signature_from_another_key(monkeypatch, tmp_path, keypair):

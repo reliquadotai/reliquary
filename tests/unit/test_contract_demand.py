@@ -1,10 +1,7 @@
-import sqlite3
 
 import pytest
 
-from reliquary.corpus.contract_demand import (
-    QUEUE_MAX_CARD_SECONDS, Limiter, OrderDemand, RlDemand, rl_trainer_waiting,
-)
+from reliquary.corpus.contract_demand import QUEUE_MAX_CARD_SECONDS, Limiter, OrderDemand  # noqa: E402
 
 
 class Clock:
@@ -92,29 +89,6 @@ def test_waiting_since_needed_exceeds_committed(clock):
     assert d.waiting_seconds(clock()) == 40
     d.note_committed(20)
     assert d.waiting_seconds(clock()) == 0
-
-
-def test_rl_demand_follows_budget_and_trainer_wait(tmp_path, clock):
-    db = tmp_path / "book.sqlite"
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE rl_trainer_waits(start REAL NOT NULL, end REAL, polled REAL)")
-    con.execute("INSERT INTO rl_trainer_waits VALUES (?, ?, NULL)", (clock() - 900, clock() - 800))
-    con.execute("INSERT INTO rl_trainer_waits VALUES (?, NULL, NULL)", (clock() - 400, ))
-    con.commit()
-    con.close()
-    budget = [50]
-    d = RlDemand(budget=lambda: budget[0], trainer_waiting=rl_trainer_waiting(db, clock))
-    assert d.needed_slots(clock()) == 50
-    assert d.waiting_seconds(clock()) == 400
-    budget[0] = 80
-    assert d.needed_slots(clock()) == 55
-
-
-def test_trainer_waiting_missing_table_or_file_is_zero(tmp_path, clock):
-    assert rl_trainer_waiting(tmp_path / "none.sqlite", clock)() == 0
-    db = tmp_path / "b.sqlite"
-    sqlite3.connect(db).close()
-    assert rl_trainer_waiting(db, clock)() == 0
 
 
 def test_a_share_that_does_not_cap_is_still_reported(clock):

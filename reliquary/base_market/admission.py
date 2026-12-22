@@ -1,0 +1,155 @@
+"""Dollar offers and merit admission on the per-base market.
+
+Each tick: live offers ranked by ``usd x (2 - reliability)``; the cheapest are admitted until their rate covers
+demand x (1 + margin); a silent miner is left out of the ranking. A miner already admitted is cut only when the
+cheaper ones cover demand x (1 + 2 margin) without it (hysteresis). An admitted miner holds up to its trust
+allowance in units in flight; an allowance falls by at most ``drop_fraction`` per ``drop_step_s`` (a dead band below
+that), and rises at once. Pay is each miner's own offer (pay.py); this module only decides who leases how much."""
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+
+from reliquary.base_market.trust import TrustRamp
+
+HORIZON_S = 60.0          # units in flight a new miner's trust stands for, as a rate
+PROBATION_PER_COLDKEY = 16    # hotkeys of one coldkey in probation at once
+
+
+@dataclass
+class Offer:
+    hotkey: str
+    usd_per_munits: float
+    posted_at: float
+    priced_at: float = 0.0
+
+
+class Admission:
+    def __init__(self, *, ceiling_usd: float, reliability: Callable[[str], float], trust: TrustRamp,
+                 margin: float = 0.15, offer_ttl_s: float = 3600.0, reprice_s: float = 600.0,
+                 drop_fraction: float = 0.10, drop_step_s: float = 300.0, dead_band: float = 0.10,
+                 coldkey_of: Callable[[str], str | None] | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.ceiling_usd = ceiling_usd
+        self.reliability = reliability
+        self.trust = trust
+        self.margin = margin
+        self.offer_ttl_s = offer_ttl_s
+        self.reprice_s = reprice_s
+        self.drop_fraction, self.drop_step_s, self.dead_band = drop_fraction, drop_step_s, dead_band
+        self.clock = clock
+        self.coldkey_of = coldkey_of or (lambda hk: None)
+        self.probation_open: Callable[[], bool] = lambda: True      # the market closes it while the audit is late
+        self._seasoned: set[str] = set()      # hotkeys that held an allowance once; the rest are in probation
+        self._offers: dict[str, Offer] = {}
+        self._admitted: set[str] = set()
+        self._allow: dict[str, list[float | None]] = {}   # hk -> [current, moved_at]
+        self._cutoff: float | None = None
+
+    # ---- offers ----------------------------------------------------------------------------------------------
+    def post(self, hotkey: str, usd_per_munits: float) -> str | None:
+        now = self.clock()
+        if not usd_per_munits > 0:
+            return "bad_price"
+        if usd_per_munits > self.ceiling_usd:
+            return "over_ceiling"
+        old = self._offers.get(hotkey)
+        if hotkey not in self._seasoned and (old is None or not self._live(old, now)):
+            if not self.probation_open() or self._probation_count(self._coldkey(hotkey), now) >= PROBATION_PER_COLDKEY:
+                return "probation_full"
+        if old is not None and self._live(old, now) and old.usd_per_munits != usd_per_munits:
+            if now - old.priced_at < self.reprice_s:
+                return "repriced_too_soon"
+            old.usd_per_munits, old.priced_at = usd_per_munits, now
+        elif old is None or not self._live(old, now):
+            self._offers[hotkey] = Offer(hotkey, usd_per_munits, now, now)
+            return None
+        self._offers[hotkey].posted_at = now
+        return None
+
+    def _coldkey(self, hotkey: str) -> str:
+        return self.coldkey_of(hotkey) or hotkey
+
+    def _probation_count(self, coldkey: str, now: float) -> int:
+        return sum(1 for o in self._offers.values() if o.hotkey not in self._seasoned and self._live(o, now)
+                   and self._coldkey(o.hotkey) == coldkey)
+
+    def _live(self, o: Offer, now: float) -> bool:
+        """Posted within the TTL and at or under the ceiling of now (a lowered ceiling drops it)."""
+        return now - o.posted_at <= self.offer_ttl_s and o.usd_per_munits <= self.ceiling_usd
+
+    def offer_of(self, hotkey: str) -> float | None:
+        o = self._offers.get(hotkey)
+        return o.usd_per_munits if o is not None and self._live(o, self.clock()) else None
+
+    # ---- the tick --------------------------------------------------------------------------------------------
+    def tick(self, demand_units_s: float, measured_units_s: Mapping[str, float],
+             inflight: Mapping[str, float], silent: Callable[[str], bool] = lambda hk: False) -> None:
+        """``silent(hk)``: a miner down (no contact for a while) covers no demand; its allowance is left as is."""
+        now = self.clock()
+        live = [o for o in self._offers.values() if self._live(o, now) and not silent(o.hotkey)]
+        for hk in [hk for hk, o in self._offers.items() if not self._live(o, now)]:
+            if now - self._offers[hk].posted_at > self.offer_ttl_s:
+                self._offers.pop(hk)
+            self._allow.pop(hk, None)
+        live.sort(key=lambda o: (o.usd_per_munits * (2.0 - self.reliability(o.hotkey)), o.posted_at))
+
+        def rate(hk: str) -> float:
+            m = measured_units_s.get(hk)
+            return float(m) if m else self.trust.allowance(hk, inflight.get(hk, 0.0)) / HORIZON_S
+
+        admit_to, keep_to = demand_units_s * (1 + self.margin), demand_units_s * (1 + 2 * self.margin)
+        admitted, covered = [], 0.0
+        for o in live:
+            cheaper = covered
+            if cheaper < admit_to or (o.hotkey in self._admitted and cheaper < keep_to):
+                admitted.append(o)
+                covered += rate(o.hotkey)
+        self._admitted = {o.hotkey for o in admitted}
+        self._cutoff = admitted[-1].usd_per_munits if admitted else None
+        for o in live:
+            raw = self.trust.allowance(o.hotkey, inflight.get(o.hotkey, 0.0)) if o.hotkey in self._admitted else 0.0
+            self._move(o.hotkey, raw, now)
+            if raw > 0:
+                self._seasoned.add(o.hotkey)
+
+    def _move(self, hk: str, raw: float, now: float) -> None:
+        cur, moved = self._allow.get(hk, [None, None])
+        if cur is None or raw >= cur:
+            self._allow[hk] = [raw, moved]
+            return
+        if cur - raw <= self.dead_band * cur or (moved is not None and now - moved < self.drop_step_s):
+            return
+        self._allow[hk] = [max(raw, cur * (1 - self.drop_fraction)), now]
+
+    # ---- reads -----------------------------------------------------------------------------------------------
+    def allowance(self, hotkey: str) -> float:
+        if self.offer_of(hotkey) is None:
+            return 0.0
+        cur = self._allow.get(hotkey, [None, None])[0]
+        return float(cur or 0.0)
+
+    def refusal(self, hotkey: str) -> dict:
+        if self.offer_of(hotkey) is None:
+            return {"error": "no_offer"}
+        return {"error": "not_admitted", "cutoff_usd_per_munits": self._cutoff}
+
+    def view(self) -> dict:
+        now = self.clock()
+        return {"cutoff_usd_per_munits": self._cutoff, "ceiling_usd_per_munits": self.ceiling_usd,
+                "admitted": len(self._admitted), "offers": sum(1 for o in self._offers.values() if self._live(o, now)),
+                "probation_open": bool(self.probation_open())}
+
+    def snapshot(self) -> dict:
+        return {"offers": {hk: [o.usd_per_munits, o.posted_at, o.priced_at] for hk, o in self._offers.items()},
+                "allow": {hk: list(v) for hk, v in self._allow.items()}, "admitted": sorted(self._admitted),
+                "cutoff": self._cutoff, "seasoned": sorted(self._seasoned), "trust": self.trust.snapshot()}
+
+    def restore(self, d: dict) -> None:
+        self._offers = {hk: Offer(hk, float(v[0]), float(v[1]), float(v[2])) for hk, v in d.get("offers", {}).items()}
+        self._allow = {hk: [v[0], v[1]] for hk, v in d.get("allow", {}).items()}
+        self._admitted = set(d.get("admitted", ()))
+        self._cutoff = d.get("cutoff")
+        self._seasoned = set(d.get("seasoned", ())) | {hk for hk, v in self._allow.items() if v[0]}
+        self.trust.restore(d.get("trust", {}))

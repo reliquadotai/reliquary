@@ -1967,6 +1967,33 @@ def test_a_period_s_owners_are_read_together_and_once(payer_journal):
     assert sorted(reads) == [(["5A", "5B"], block) for block in ends]
 
 
+def test_a_period_s_owners_refused_for_the_node_s_rate_limit_are_asked_again(payer_journal, monkeypatch):
+    # An archive node limits historical reads: a refused read is asked again after a pause, not the whole plan.
+    monkeypatch.setattr(pc, "OWNERS_RATE_LIMIT_PAUSE_SECONDS", 0.0)
+    case = Case(payer_journal)
+    real, refused = case.chain.hotkey_owners, []
+
+    async def limited(hotkeys, block):
+        if len(refused) < 3:
+            refused.append(block)
+            raise po.ChainRateLimited("the node refused the read for its rate limit: Historical work rate limit")
+        return await real(hotkeys, block)
+    case.chain.hotkey_owners = limited
+    plan = case.plan()
+    assert len(refused) == 3 and set(plan.owners) == {o.obligation_id for o in case.obligations}
+
+
+def test_owners_refused_past_the_bound_raise(payer_journal, monkeypatch):
+    monkeypatch.setattr(pc, "OWNERS_RATE_LIMIT_PAUSE_SECONDS", 0.0)
+    case = Case(payer_journal)
+
+    async def always(hotkeys, block):
+        raise po.ChainRateLimited("the node refused the read for its rate limit")
+    case.chain.hotkey_owners = always
+    with pytest.raises(po.ChainRateLimited):
+        case.plan()
+
+
 def test_only_the_owners_not_read_yet_are_asked_for_again(payer_journal):
     # The standing batch names 5A's work; 5B's, due and in no batch, is read after it, for the same period.
     case = Case(payer_journal)

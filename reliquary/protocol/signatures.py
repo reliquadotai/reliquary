@@ -85,25 +85,6 @@ def build_commit_binding(
     return h.digest()
 
 
-def sign_commit_binding(
-    tokens: list[int],
-    randomness_hex: str,
-    model_name: str,
-    layer_index: int,
-    commitments: list[dict],
-    wallet: bt.Wallet,  # type: ignore[misc]
-) -> bytes:
-    """Sign the commit-binding message with wallet hotkey."""
-    if bt is None:
-        raise ImportError("bittensor is required for sign_commit_binding")
-
-    if not hasattr(wallet, "hotkey") or not hasattr(wallet.hotkey, "sign"):
-        raise TypeError("Wallet must provide hotkey.sign()")
-
-    msg = build_commit_binding(tokens, randomness_hex, model_name, layer_index, commitments)
-    return wallet.hotkey.sign(msg)  # type: ignore[union-attr]
-
-
 def build_public_group_commit_binding(
     tokens: list[int], randomness_hex: str, model_name: str, layer_index: int,
     commitments: list[dict], seed_pool: dict,
@@ -118,19 +99,6 @@ def build_public_group_commit_binding(
         h.update(len(part).to_bytes(4, "big"))
         h.update(part)
     return h.digest()
-
-
-def sign_public_group_commit_binding(
-    tokens: list[int], randomness_hex: str, model_name: str, layer_index: int,
-    commitments: list[dict], seed_pool: dict, wallet,
-) -> bytes:
-    if bt is None:
-        raise ImportError("bittensor is required for commit signing")
-    if not hasattr(wallet, "hotkey") or not hasattr(wallet.hotkey, "sign"):
-        raise TypeError("Wallet must provide hotkey.sign()")
-    return wallet.hotkey.sign(build_public_group_commit_binding(
-        tokens, randomness_hex, model_name, layer_index, commitments, seed_pool,
-    ))
 
 
 def build_service_commit_binding(
@@ -157,21 +125,6 @@ def build_service_commit_binding(
     return h.digest()
 
 
-def sign_service_commit_binding(
-    tokens: list[int], randomness_hex: str, model_name: str, layer_index: int,
-    commitments: list[dict], service_binding: dict, wallet,
-    seed_pool: dict | None = None,
-) -> bytes:
-    if bt is None:
-        raise ImportError("bittensor is required for commit signing")
-    if not hasattr(wallet, "hotkey") or not hasattr(wallet.hotkey, "sign"):
-        raise TypeError("Wallet must provide hotkey.sign()")
-    return wallet.hotkey.sign(build_service_commit_binding(
-        tokens, randomness_hex, model_name, layer_index, commitments,
-        service_binding, seed_pool,
-    ))
-
-
 def build_service_episode_commit_binding(
     tokens: list[int], randomness_hex: str, model_name: str, layer_index: int,
     commitments: list[dict], service_binding: dict, seed_pool: dict, episode: dict,
@@ -189,19 +142,6 @@ def build_service_episode_commit_binding(
         h.update(len(part).to_bytes(4, "big"))
         h.update(part)
     return h.digest()
-
-
-def sign_service_episode_commit_binding(
-    tokens: list[int], randomness_hex: str, model_name: str, layer_index: int,
-    commitments: list[dict], service_binding: dict, seed_pool: dict, episode: dict, wallet,
-) -> bytes:
-    if bt is None:
-        raise ImportError("bittensor is required for commit signing")
-    if not hasattr(wallet, "hotkey") or not hasattr(wallet.hotkey, "sign"):
-        raise TypeError("Wallet must provide hotkey.sign()")
-    return wallet.hotkey.sign(build_service_episode_commit_binding(
-        tokens, randomness_hex, model_name, layer_index, commitments, service_binding, seed_pool, episode,
-    ))
 
 
 def build_episode_commit_binding(
@@ -234,31 +174,6 @@ def build_episode_commit_binding(
         h.update(len(part).to_bytes(4, "big"))
         h.update(part)
     return h.digest()
-
-
-def sign_episode_commit_binding(
-    tokens: list[int],
-    randomness_hex: str,
-    model_name: str,
-    layer_index: int,
-    commitments: list[dict],
-    episode: dict,
-    wallet: bt.Wallet,  # type: ignore[misc]
-) -> bytes:
-    if bt is None:
-        raise ImportError("bittensor is required for sign_episode_commit_binding")
-    if not hasattr(wallet, "hotkey") or not hasattr(wallet.hotkey, "sign"):
-        raise TypeError("Wallet must provide hotkey.sign()")
-    return wallet.hotkey.sign(  # type: ignore[union-attr]
-        build_episode_commit_binding(
-            tokens,
-            randomness_hex,
-            model_name,
-            layer_index,
-            commitments,
-            episode,
-        )
-    )
 
 
 def verify_commit_signature(commit: dict, wallet_address: str) -> bool:
@@ -470,50 +385,6 @@ def build_envelope_binding(
     return h.digest()
 
 
-def sign_envelope(
-    *,
-    wallet,
-    miner_hotkey: str,
-    window_start: int,
-    prompt_idx: int,
-    merkle_root: str,
-    checkpoint_hash: str,
-    drand_round: int,
-    randomness: str,
-    nonce: str,
-    protocol_version: int = 0,
-    generation_profile_id: str = "",
-    pool_selection: dict | None = None,
-    service_binding: dict | None = None,
-) -> bytes:
-    """Sign the canonical envelope binding with the miner's hotkey keypair.
-
-    Caller is expected to set ``miner_hotkey`` to ``wallet.hotkey.ss58_address``;
-    the binding intentionally includes the hotkey so a stolen signature
-    can't be reattributed to a different signer.
-    """
-    if bt is None:
-        raise ImportError("bittensor is required for sign_envelope")
-    if not hasattr(wallet, "hotkey") or not hasattr(wallet.hotkey, "sign"):
-        raise TypeError("Wallet must provide hotkey.sign()")
-
-    msg = build_envelope_binding(
-        miner_hotkey=miner_hotkey,
-        window_start=window_start,
-        prompt_idx=prompt_idx,
-        merkle_root=merkle_root,
-        checkpoint_hash=checkpoint_hash,
-        drand_round=drand_round,
-        randomness=randomness,
-        nonce=nonce,
-        protocol_version=protocol_version,
-        generation_profile_id=generation_profile_id,
-        pool_selection=pool_selection,
-        service_binding=service_binding,
-    )
-    return wallet.hotkey.sign(msg)  # type: ignore[union-attr]
-
-
 def verify_envelope_signature(
     *,
     miner_hotkey: str,
@@ -568,93 +439,6 @@ def verify_envelope_signature(
         return bool(keypair.verify(data=msg, signature=sig_bytes))
     except Exception as e:
         logger.debug("envelope signature verify failed: %s", e)
-        return False
-
-
-def build_precommit_binding(
-    *,
-    miner_hotkey: str,
-    window_start: int,
-    prompt_idx: int,
-    merkle_root: str,
-    checkpoint_hash: str,
-    environment: str,
-    payload_bytes: int,
-    payload_sha256: str,
-    drand_round: int,
-    randomness: str,
-    protocol_version: int,
-    nonce: str,
-    generation_profile_id: str = "",
-) -> bytes:
-    """Build the domain-separated upload-precommit message.
-
-    This repeats the envelope's routing identity and additionally binds the
-    environment, exact serialized byte count and digest, and protocol version.
-    The validator can therefore reserve a short reveal grace without trusting
-    an unsigned header or any miner-controlled arrival timestamp, and the miner
-    cannot replace a committed body with a same-sized reveal.
-    """
-
-    def _lp(value: bytes) -> bytes:
-        return len(value).to_bytes(4, "big") + value
-
-    def _hex_bytes(value: str) -> bytes:
-        clean = (value or "").strip().replace("0x", "").replace("0X", "")
-        if len(clean) % 2:
-            clean = "0" + clean
-        return bytes.fromhex(clean) if clean else b""
-
-    fields = (
-        miner_hotkey.encode("utf-8"),
-        int(window_start).to_bytes(8, "big", signed=False),
-        int(prompt_idx).to_bytes(8, "big", signed=False),
-        _hex_bytes(merkle_root),
-        (checkpoint_hash or "").encode("utf-8"),
-        environment.encode("utf-8"),
-        int(payload_bytes).to_bytes(8, "big", signed=False),
-        _hex_bytes(payload_sha256),
-        int(drand_round).to_bytes(8, "big", signed=False),
-        _hex_bytes(randomness),
-        int(protocol_version).to_bytes(8, "big", signed=False),
-        nonce.encode("utf-8"),
-    )
-    h = hashlib.sha256()
-    if generation_profile_id:
-        h.update(PRECOMMIT_DOMAIN_V3)
-        fields = (*fields, generation_profile_id.encode("utf-8"))
-    else:
-        # Exact legacy binding: existing v2 precommit signatures remain valid.
-        h.update(PRECOMMIT_DOMAIN)
-    for field in fields:
-        h.update(_lp(field))
-    return h.digest()
-
-
-def sign_precommit(*, wallet, **binding_fields) -> bytes:
-    """Sign a canonical upload precommit with the miner hotkey."""
-    if bt is None:
-        raise ImportError("bittensor is required for sign_precommit")
-    if not hasattr(wallet, "hotkey") or not hasattr(wallet.hotkey, "sign"):
-        raise TypeError("Wallet must provide hotkey.sign()")
-    return wallet.hotkey.sign(build_precommit_binding(**binding_fields))
-
-
-def verify_precommit_signature(
-    *, precommit_signature: str, **binding_fields
-) -> bool:
-    """Verify a signed upload precommit, failing closed on malformed input."""
-    if bt is None or not precommit_signature:
-        return False
-    try:
-        signature = bytes.fromhex(precommit_signature)
-        message = build_precommit_binding(**binding_fields)
-        keypair = bt.Keypair(  # type: ignore[union-attr]
-            ss58_address=binding_fields["miner_hotkey"]
-        )
-        return bool(keypair.verify(data=message, signature=signature))
-    except Exception as exc:
-        logger.debug("precommit signature verify failed: %s", exc)
         return False
 
 
@@ -745,12 +529,6 @@ def corpus_submission_id(request) -> str:
     return build_corpus_binding(request).hex()
 
 
-def sign_corpus_submission(wallet, request) -> str:
-    if bt is None:
-        raise ImportError("bittensor is required for sign_corpus_submission")
-    return wallet.hotkey.sign(build_corpus_binding(request)).hex()  # type: ignore[union-attr]
-
-
 def verify_corpus_signature(request) -> bool:
     """False on any failure; fail-closed without bittensor, like the envelope."""
     if bt is None:
@@ -792,12 +570,6 @@ def build_corpus_skip_binding(request) -> bytes:
         h.update(len(part).to_bytes(4, "big"))
         h.update(part)
     return h.digest()
-
-
-def sign_corpus_skip(wallet, request) -> str:
-    if bt is None:
-        raise ImportError("bittensor is required for sign_corpus_skip")
-    return wallet.hotkey.sign(build_corpus_skip_binding(request)).hex()  # type: ignore[union-attr]
 
 
 def verify_corpus_skip_signature(request) -> bool:
@@ -894,13 +666,6 @@ def build_corpus_lease_binding(request) -> bytes:
     if body.get("count") is None:
         return _bound(CORPUS_LEASE_DOMAIN, parts)
     return _bound(CORPUS_LEASE_COUNT_DOMAIN, [*parts, int(body["count"]).to_bytes(8, "big", signed=False)])
-
-
-def sign_corpus_lease(wallet, request) -> str:
-    """A lease request's or a release's signature (``CorpusLeaseRequest`` / ``CorpusLeaseReleaseRequest``)."""
-    if bt is None:
-        raise ImportError("bittensor is required for sign_corpus_lease")
-    return wallet.hotkey.sign(build_corpus_lease_binding(request)).hex()  # type: ignore[union-attr]
 
 
 def verify_corpus_lease_signature(request) -> bool:
@@ -1012,57 +777,9 @@ def verify_sandbox_close_signature(request, *, validator_hotkey: str, path: str)
 EPISODE_PRECOMMIT_DOMAIN = b"reliquary/episode-precommit/v1"
 
 
-def build_episode_precommit_binding(precommit, *, at: int, validator_hotkey: str, path: str) -> bytes:
-    """``precommit``: an ``EpisodePrecommit`` or its ``to_dict()``; EpisodeWireError if malformed."""
-    from reliquary.protocol.release_contract import canonical_json_bytes
-    from reliquary.protocol.service_episode import EpisodePrecommit
-
-    if not isinstance(precommit, EpisodePrecommit):
-        precommit = EpisodePrecommit.from_dict(precommit)
-    if type(at) is not int:
-        raise TypeError("at: integer seconds required")
-    return _bound(EPISODE_PRECOMMIT_DOMAIN, [
-        canonical_json_bytes(precommit.to_dict()), at.to_bytes(8, "big", signed=False),
-        *_audience(validator_hotkey, path)])
-
-
-def verify_episode_precommit_signature(hotkey: str, precommit, *, at: int, signature: str,
-                                       validator_hotkey: str, path: str) -> bool:
-    """False on any failure (malformed precommit, or one naming another hotkey, included);
-    fail-closed without bittensor."""
-    from reliquary.protocol.service_episode import EpisodePrecommit
-
-    try:
-        parsed = precommit if isinstance(precommit, EpisodePrecommit) else EpisodePrecommit.from_dict(precommit)
-        if parsed.hotkey != hotkey:
-            return False
-        binding = build_episode_precommit_binding(parsed, at=at, validator_hotkey=validator_hotkey,
-                                                  path=path)
-    except (TypeError, ValueError, OverflowError, KeyError):
-        return False
-    return verify_hotkey_signature(hotkey, binding, signature)
-
-
 # A miner's request for its own RL session allocation, signed for one validator and route: only the hotkey's
 # owner learns its standing.
 RL_ALLOCATION_DOMAIN = b"reliquary/rl-allocation/v1"
-
-
-def build_rl_allocation_binding(*, hotkey: str, at: int, validator_hotkey: str, path: str) -> bytes:
-    if type(at) is not int or at < 0:
-        raise TypeError("at: non-negative integer seconds required")
-    return _bound(RL_ALLOCATION_DOMAIN, [str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False),
-                                         *_audience(validator_hotkey, path)])
-
-
-def verify_rl_allocation_signature(hotkey: str, *, at: int, signature: str, validator_hotkey: str,
-                                   path: str) -> bool:
-    """False on any failure; fail-closed without bittensor."""
-    try:
-        binding = build_rl_allocation_binding(hotkey=hotkey, at=at, validator_hotkey=validator_hotkey, path=path)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return verify_hotkey_signature(hotkey, binding, signature)
 
 
 # A miner's RL lease request (rl-async-design.md §4.2), signed for one validator and route. The prompt list is
@@ -1070,53 +787,9 @@ def verify_rl_allocation_signature(hotkey: str, *, at: int, signature: str, vali
 RL_LEASE_DOMAIN = b"reliquary/rl-lease/v1"
 
 
-def build_rl_lease_binding(*, hotkey: str, at: int, environment: str, checkpoint: int, prompt_ids,
-                           validator_hotkey: str, path: str) -> bytes:
-    if type(at) is not int or at < 0:
-        raise TypeError("at: non-negative integer seconds required")
-    if type(checkpoint) is not int or checkpoint < 0:
-        raise TypeError("checkpoint: non-negative integer required")
-    ids = list(prompt_ids)
-    if any(type(p) is not int or p < 0 for p in ids):
-        raise TypeError("prompt ids: non-negative integers required")
-    prompts = hashlib.sha256(b"".join(p.to_bytes(8, "big", signed=False) for p in ids)).digest()
-    return _bound(RL_LEASE_DOMAIN, [
-        str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False), str(environment).encode("utf-8"),
-        checkpoint.to_bytes(8, "big", signed=False), len(ids).to_bytes(4, "big"), prompts,
-        *_audience(validator_hotkey, path)])
-
-
-def verify_rl_lease_signature(hotkey: str, *, at: int, environment: str, checkpoint: int, prompt_ids,
-                              signature: str, validator_hotkey: str, path: str) -> bool:
-    """False on any failure; fail-closed without bittensor."""
-    try:
-        binding = build_rl_lease_binding(hotkey=hotkey, at=at, environment=environment, checkpoint=checkpoint,
-                                         prompt_ids=prompt_ids, validator_hotkey=validator_hotkey, path=path)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return verify_hotkey_signature(hotkey, binding, signature)
-
-
 # A miner's read of its own open RL leases (``GET /rl/lease/mine``, to recover them after losing its journal): only
 # the hotkey can list them (they carry nonces), signed for one validator and route.
 RL_LEASE_MINE_DOMAIN = b"reliquary/rl-lease-mine/v1"
-
-
-def build_rl_lease_mine_binding(*, hotkey: str, at: int, validator_hotkey: str, path: str) -> bytes:
-    if type(at) is not int or at < 0:
-        raise TypeError("at: non-negative integer seconds required")
-    return _bound(RL_LEASE_MINE_DOMAIN, [str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False),
-                                         *_audience(validator_hotkey, path)])
-
-
-def verify_rl_lease_mine_signature(hotkey: str, *, at: int, signature: str, validator_hotkey: str,
-                                   path: str) -> bool:
-    """False on any failure; fail-closed without bittensor."""
-    try:
-        binding = build_rl_lease_mine_binding(hotkey=hotkey, at=at, validator_hotkey=validator_hotkey, path=path)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return verify_hotkey_signature(hotkey, binding, signature)
 
 
 # A miner giving up one of its open RL leases (``POST /rl/lease/forfeit``): charged as its expiry, the quota slot
@@ -1124,51 +797,9 @@ def verify_rl_lease_mine_signature(hotkey: str, *, at: int, signature: str, vali
 RL_LEASE_FORFEIT_DOMAIN = b"reliquary/rl-lease-forfeit/v1"
 
 
-def build_rl_lease_forfeit_binding(*, hotkey: str, at: int, lease_id: str, validator_hotkey: str,
-                                   path: str) -> bytes:
-    if type(at) is not int or at < 0:
-        raise TypeError("at: non-negative integer seconds required")
-    return _bound(RL_LEASE_FORFEIT_DOMAIN, [str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False),
-                                            str(lease_id).encode("utf-8"), *_audience(validator_hotkey, path)])
-
-
-def verify_rl_lease_forfeit_signature(hotkey: str, *, at: int, lease_id: str, signature: str,
-                                      validator_hotkey: str, path: str) -> bool:
-    """False on any failure; fail-closed without bittensor."""
-    try:
-        binding = build_rl_lease_forfeit_binding(hotkey=hotkey, at=at, lease_id=lease_id,
-                                                 validator_hotkey=validator_hotkey, path=path)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return verify_hotkey_signature(hotkey, binding, signature)
-
-
 # A hotkey's offer on one env of an RL task priced by auction (``rl_auction``): its price per million matched
 # tokens and the groups it can hold at once, signed for one validator and route, single-use.
 RL_ASK_DOMAIN = b"reliquary/rl-ask/v1"
-
-
-def build_rl_ask_binding(*, hotkey: str, at: int, environment: str, micro_alpha_per_mtoken: int, capacity: int,
-                         validator_hotkey: str, path: str) -> bytes:
-    for name, value in (("at", at), ("micro_alpha_per_mtoken", micro_alpha_per_mtoken), ("capacity", capacity)):
-        if type(value) is not int or value < 0:
-            raise TypeError(f"{name}: non-negative integer required")
-    return _bound(RL_ASK_DOMAIN, [str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False),
-                                  str(environment).encode("utf-8"),
-                                  micro_alpha_per_mtoken.to_bytes(8, "big", signed=False),
-                                  capacity.to_bytes(4, "big", signed=False), *_audience(validator_hotkey, path)])
-
-
-def verify_rl_ask_signature(hotkey: str, *, at: int, environment: str, micro_alpha_per_mtoken: int, capacity: int,
-                            signature: str, validator_hotkey: str, path: str) -> bool:
-    """False on any failure; fail-closed without bittensor."""
-    try:
-        binding = build_rl_ask_binding(hotkey=hotkey, at=at, environment=environment,
-                                       micro_alpha_per_mtoken=micro_alpha_per_mtoken, capacity=capacity,
-                                       validator_hotkey=validator_hotkey, path=path)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return verify_hotkey_signature(hotkey, binding, signature)
 
 
 # An RL task priced by contract (``corpus.order_contracts``): a hotkey's standing offer on an env's market
@@ -1177,70 +808,6 @@ def verify_rl_ask_signature(hotkey: str, *, at: int, environment: str, micro_alp
 RL_STANDING_ASK_DOMAIN = b"reliquary/rl-standing-ask/v1"
 
 
-def build_rl_standing_ask_binding(*, hotkey: str, at: int, environment: str, micro_alpha_per_mtoken: int,
-                                  capacity: int, validator_hotkey: str, path: str) -> bytes:
-    for name, value in (("at", at), ("micro_alpha_per_mtoken", micro_alpha_per_mtoken), ("capacity", capacity)):
-        if type(value) is not int or value < 0:
-            raise TypeError(f"{name}: non-negative integer required")
-    return _bound(RL_STANDING_ASK_DOMAIN, [str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False),
-                                           str(environment).encode("utf-8"),
-                                           micro_alpha_per_mtoken.to_bytes(8, "big", signed=False),
-                                           capacity.to_bytes(4, "big", signed=False),
-                                           *_audience(validator_hotkey, path)])
-
-
-def verify_rl_standing_ask_signature(hotkey: str, *, at: int, environment: str, micro_alpha_per_mtoken: int,
-                                     capacity: int, signature: str, validator_hotkey: str, path: str) -> bool:
-    """False on any failure; fail-closed without bittensor."""
-    try:
-        binding = build_rl_standing_ask_binding(hotkey=hotkey, at=at, environment=environment,
-                                                micro_alpha_per_mtoken=micro_alpha_per_mtoken, capacity=capacity,
-                                                validator_hotkey=validator_hotkey, path=path)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return verify_hotkey_signature(hotkey, binding, signature)
-
-
-def build_rl_exit_binding(*, hotkey: str, at: int, environment: str, validator_hotkey: str, path: str) -> bytes:
-    if type(at) is not int or at < 0:
-        raise TypeError("at: non-negative integer seconds required")
-    return _bound(CONTRACT_EXIT_DOMAIN, [b"rl", str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False),
-                                         str(environment).encode("utf-8"), *_audience(validator_hotkey, path)])
-
-
-def verify_rl_exit_signature(hotkey: str, *, at: int, environment: str, signature: str, validator_hotkey: str,
-                             path: str) -> bool:
-    """False on any failure; fail-closed without bittensor."""
-    try:
-        binding = build_rl_exit_binding(hotkey=hotkey, at=at, environment=environment,
-                                        validator_hotkey=validator_hotkey, path=path)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return verify_hotkey_signature(hotkey, binding, signature)
-
-
 # A miner's async RL submission (rl-async-design.md §4.4), signed for one validator and route: the lease it ends
 # and the digest of its rollouts (``protocol.rl_submit.rollouts_digest``).
 RL_SUBMIT_DOMAIN = b"reliquary/rl-submit/v1"
-
-
-def build_rl_submit_binding(*, hotkey: str, at: int, lease_id: str, rollouts_digest: bytes,
-                            validator_hotkey: str, path: str) -> bytes:
-    if type(at) is not int or at < 0:
-        raise TypeError("at: non-negative integer seconds required")
-    if not isinstance(rollouts_digest, (bytes, bytearray)) or len(rollouts_digest) != 32:
-        raise TypeError("rollouts digest: 32 bytes required")
-    return _bound(RL_SUBMIT_DOMAIN, [
-        str(hotkey).encode("utf-8"), at.to_bytes(8, "big", signed=False), str(lease_id).encode("utf-8"),
-        bytes(rollouts_digest), *_audience(validator_hotkey, path)])
-
-
-def verify_rl_submit_signature(hotkey: str, *, at: int, lease_id: str, rollouts_digest: bytes, signature: str,
-                               validator_hotkey: str, path: str) -> bool:
-    """False on any failure; fail-closed without bittensor."""
-    try:
-        binding = build_rl_submit_binding(hotkey=hotkey, at=at, lease_id=lease_id, rollouts_digest=rollouts_digest,
-                                          validator_hotkey=validator_hotkey, path=path)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return verify_hotkey_signature(hotkey, binding, signature)

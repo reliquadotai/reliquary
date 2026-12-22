@@ -148,7 +148,9 @@ async def grade_served_job(job_id: str, *, out: str | Path, allow_incomplete: bo
                              f"rows, but the job is {'an' if job.episode else 'no'} episode job")
     if interaction in REFERENCE_INTERACTIONS:
         # Graded already by the job's grader: its grade documents, never the records.
-        job_rows = await grading.EpisodeJobRows.collect(job, records,
+        from reliquary.infrastructure.corpus_record_store import without_turn_pay
+
+        job_rows = await grading.EpisodeJobRows.collect(job, without_turn_pay(records),
                                                         allow_incomplete=allow_incomplete)
         collected = {"samples_by_prompt": job_rows.samples_by_prompt}
     else:

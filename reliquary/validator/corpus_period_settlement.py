@@ -116,6 +116,7 @@ class CorpusPeriodSettler:
                  emission: float | None = None,
                  outstanding: Callable[[], tuple[Mapping[str, dict], float] | None] | None = None,
                  base: bool = False,
+                 pay_as_bid: bool = False,
                  residual: Callable[[], Mapping[str, float] | None] | None = None,
                  closings=None) -> None:
         # A contract task's residual debts per hotkey (pool share) at its end: ``write_closing`` stores them once.
@@ -139,6 +140,8 @@ class CorpusPeriodSettler:
         # Pool share one prompt token may pay, beside it; None: prompts unpaid.
         self._max_input_price = None if max_input_price is None else float(max_input_price)
         self._collector_from = collector_from
+        # Pay as bid without contracts (the per-base LoRA market): every lease its own price on the collector rail.
+        self._pay_as_bid = bool(pay_as_bid)
         self._task_id = task_id
         self._job_id = job_id
         self._cap = float(cap)
@@ -205,7 +208,7 @@ class CorpusPeriodSettler:
         """A contract job's period on the collector rail: each lease is paid its own price, bounded only by the
         ceiling x the period's tokens. The collector pays it at J+2 and the weights give it nothing, so no share of
         the emission is at stake and the cap does not bound it."""
-        return (self._outstanding is not None and self._max_price is not None
+        return ((self._outstanding is not None or self._pay_as_bid) and self._max_price is not None
                 and self._collector_from is not None and period >= self._collector_from)
 
     def set_cap(self, cap: float) -> None:

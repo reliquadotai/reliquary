@@ -1,3 +1,5 @@
+import pytest
+
 from reliquary.moe.windows import GroupWindows, MissWindows
 
 BASE = "qwen4-35b-a3b"
@@ -154,3 +156,148 @@ def test_a_database_without_the_allowance_column_still_opens(tmp_path):
     groups = GroupWindows(path, size=16, threshold=0.0030)
     assert groups.count("5M", BASE) == 15
     assert groups.add("5M", BASE, 40, 1000, "j/15"), "old rows count at cells x threshold: 55 > 48"
+
+
+# -- the market's statistic hook: each sequence's allowance from its rows ------------------------------------------
+
+def _books(tmp_path, family):
+    from reliquary.moe.routing import routing_shape
+    from reliquary.tinker_market.__main__ import routing_books
+
+    return routing_books(family, routing_shape(family), tmp_path, clock=lambda: 0.0)
+
+
+def _allowances(groups):
+    return [row[0] for row in groups.db.execute("SELECT allowance FROM groups ORDER BY seq")]
+
+
+def test_a_banded_familys_statistic_carries_the_allowance_of_its_rows(tmp_path):
+    from reliquary.models.registry import family_by_id
+
+    family = family_by_id("qwen4-35b-a3b")
+    _, groups, _, on_stats = _books(tmp_path, family)
+    on_stats("5M", "j1", 0, 3, 100 * 40, 32700)
+    on_stats("5M", "j2", 0, 3, 100 * 40, None)            # first row unknown: cells times the threshold
+    on_stats("5M", "j3", 0, 3, 100 * 40 + 1, 32700)       # not whole rows: cells times the threshold
+    want = family.moe_audit.group_allowance(first_row=32700, rows=100, layers=40)
+    assert _allowances(groups) == [pytest.approx(want), None, None]
+    assert want == pytest.approx(40 * (68 * 0.0030 + 32 * 0.0040))
+
+
+def test_a_family_without_bands_records_no_allowance(tmp_path):
+    from dataclasses import replace
+
+    from reliquary.models.registry import family_by_id
+
+    family = family_by_id("qwen4-35b-a3b")
+    plain = replace(family, moe_audit=replace(family.moe_audit, group_bands=(), group_thresholds=()))
+    _, groups, _, on_stats = _books(tmp_path, plain)
+    for k in range(16):
+        on_stats("5M", f"j{k}", 0, 12, 4000, 40000)
+    assert _allowances(groups) == [None] * 16, "the rule stays cells_over / cells against the threshold"
+
+
+def test_a_reveal_missed_is_forgiven_only_when_asked_after_the_order_stopped(tmp_path):
+    from reliquary.models.registry import family_by_id
+    from reliquary.moe.routing import routing_shape
+    from reliquary.tinker_market.__main__ import routing_books
+    from reliquary.tinker_market.store import Commitment
+
+    family = family_by_id("qwen4-35b-a3b")
+    clock = [0.0]
+    reveals, _, misses, _ = routing_books(family, routing_shape(family), tmp_path, clock=lambda: clock[0],
+                                          stopped_at=lambda job_id: 100.0 if job_id == "j" else None)
+
+    def missed(job, idx, asked_at):
+        clock[0] = asked_at
+        reveals.request(job, idx, Commitment("5M", "ab" * 32, 3, 4, asked_at))
+        clock[0] = asked_at + 10_000
+        reveals.sweep()
+
+    count = lambda: misses.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0]  # noqa: E731
+    missed("j", 0, 50.0)                                  # asked before the stop: counted
+    assert count() == 1
+    missed("j", 1, 150.0)                                 # asked after it: not counted
+    assert count() == 1
+    missed("other", 0, 30_000.0)                          # another job's order is still running
+    assert len(list(misses.strikes())) == 1, "j/0 and other/0 reach the limit; j/1 was not counted"
+
+
+# -- a minimum of cells before the window decides ---------------------------------------------------------------
+
+def _rows_groups(tmp_path, min_cells):
+    return GroupWindows(tmp_path / "groups.sqlite3", size=16, threshold=0.0030, min_cells=min_cells)
+
+
+def test_min_cells_zero_is_the_sequence_window(tmp_path):
+    groups = _rows_groups(tmp_path, 0)
+    assert [groups.add("5M", BASE, 5, 1000, f"j/{i}") for i in range(16)] == [False] * 15 + [True]
+
+
+def test_a_window_waits_for_its_cells(tmp_path):
+    groups = _rows_groups(tmp_path, 40_000)
+    # 16 short sequences at 0.5 %: 16 000 cells, under the minimum, no decision yet
+    assert not any(groups.add("5M", BASE, 5, 1000, f"j/{i}") for i in range(16))
+    assert groups.count("5M", BASE) == 16
+    # sequences keep coming: the window grows past 16 until it holds 40 000 cells, then decides
+    verdicts = [groups.add("5M", BASE, 5, 1000, f"k/{i}") for i in range(24)]
+    assert verdicts == [False] * 23 + [True]
+
+
+def test_the_oldest_leaves_only_while_both_minimums_hold(tmp_path):
+    groups = _rows_groups(tmp_path, 20_000)
+    for i in range(16):
+        groups.add("5M", BASE, 0, 1000, f"short/{i}")                 # 16 000 cells
+    assert not groups.add("5M", BASE, 0, 10_000, "long/0")            # 26 000 cells, 17 sequences: decides, passes
+    # the oldest short one leaves only if 16 sequences and 20 000 cells remain: 25 000 left, so it went
+    assert groups.count("5M", BASE) == 16
+    # then each add trims back to 16 sequences and 25 000 cells (75 cells allowed at 0.30 %)
+    assert groups.add("5M", BASE, 0, 1000, "short/16") is False
+    assert groups.add("5M", BASE, 90, 1000, "short/17") is True       # 90 over in the window > 0.30 % x cells
+
+
+def test_a_negative_minimum_is_refused(tmp_path):
+    import pytest
+    with pytest.raises(ValueError):
+        _rows_groups(tmp_path, -1)
+
+
+def test_the_market_window_waits_for_the_family_minimum_rows(tmp_path):
+    from reliquary.models.registry import family_by_id
+
+    family = family_by_id("qwen4-35b-a3b")
+    _, groups, _, _ = _books(tmp_path, family)
+    assert family.moe_audit.group_min_rows == 32768
+    assert groups.min_cells == 32768 * family.shape.num_layers
+    assert groups.early_factor == family.moe_audit.group_early_factor == 2.0
+
+
+# -- an early decision on a gross excess --------------------------------------------------------------------------
+
+def _early_groups(tmp_path, min_cells, early):
+    return GroupWindows(tmp_path / "groups.sqlite3", size=16, threshold=0.0030, min_cells=min_cells,
+                        early_factor=early)
+
+
+def test_a_gross_excess_decides_before_the_cells_minimum(tmp_path):
+    groups = _early_groups(tmp_path, 1_000_000, 2.0)
+    # 16 sequences at 0.7 %: more than 2 x the 0.30 % allowance, long before 1 000 000 cells
+    assert [groups.add("5M", BASE, 7, 1000, f"j/{i}") for i in range(16)] == [False] * 15 + [True]
+
+
+def test_a_moderate_excess_waits_for_the_cells_minimum(tmp_path):
+    groups = _early_groups(tmp_path, 1_000_000, 2.0)
+    # 0.5 %: over the threshold, under 2 x: no decision while the window is short of cells
+    assert not any(groups.add("5M", BASE, 5, 1000, f"j/{i}") for i in range(40))
+    assert groups.count("5M", BASE) == 40
+
+
+def test_the_early_decision_needs_the_sequences(tmp_path):
+    groups = _early_groups(tmp_path, 1_000_000, 2.0)
+    assert not any(groups.add("5M", BASE, 100, 1000, f"j/{i}") for i in range(15))
+
+
+def test_an_early_factor_under_one_is_refused(tmp_path):
+    import pytest
+    with pytest.raises(ValueError):
+        _early_groups(tmp_path, 0, 0.5)

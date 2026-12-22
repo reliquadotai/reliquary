@@ -167,21 +167,6 @@ def owed_by_period(obligations: Iterable[Obligation], journal: Journal,
     return dict(owed)
 
 
-def owed_by_task(obligations: Iterable[Obligation], journal: Journal,
-                 collector_tasks: Mapping[str, int] | Sequence[str], now: float) -> dict[str, int]:
-    """``owed_by_period``, by task."""
-    owed: dict[str, int] = defaultdict(int)
-    for (task, _), rao in owed_by_period(obligations, journal, collector_tasks, now).items():
-        owed[task] += rao
-    return dict(owed)
-
-
-def owed_rao(obligations: Iterable[Obligation], journal: Journal, collector_tasks: Mapping[str, int] | Sequence[str],
-             now: float) -> int:
-    """``owed_by_task``, over every task."""
-    return sum(owed_by_task(obligations, journal, collector_tasks, now).values())
-
-
 def window_from(now: float, days: float = DEFAULT_UNSETTLED_DAYS) -> int:
     """The first work period of the audit window: the one ``days`` before ``now``."""
     return cp.period_of(float(now) - float(days) * 86_400)
@@ -215,16 +200,6 @@ def unsettled_by_task(collector_tasks: Mapping[str, int], settled: Iterable[tupl
             continue
         held[task] = len(open_periods) * amount_rao(ceiling, rate)
     return held, unbounded
-
-
-def unsettled_rao(collector_tasks: Mapping[str, int], settled: Iterable[tuple[str, int]], *,
-                  period_ceilings: Mapping[str, float], rates: Mapping[str, float], now: float,
-                  days: float = DEFAULT_UNSETTLED_DAYS, closed: Mapping[str, Closed] | None = None
-                  ) -> tuple[int, list[str]]:
-    """``unsettled_by_task``, over every task."""
-    held, unbounded = unsettled_by_task(collector_tasks, settled, period_ceilings=period_ceilings, rates=rates,
-                                        now=now, days=days, closed=closed)
-    return sum(held.values()), unbounded
 
 
 def recent_most(obligations: Iterable[Obligation], collector_tasks: Mapping[str, int] | Sequence[str], *,
@@ -681,7 +656,6 @@ async def record_burn(*, journal: Journal, chain: PayoutChain, config: PayoutCon
     return close_receipt(receipt)
 
 
-__all__ = ["DEFAULT_AHEAD_DAYS", "DEFAULT_UNSETTLED_DAYS", "REGISTRY_NOT_READ",
-           "SURPLUS_RECEIPT_SCHEMA", "BASIS_CEILING", "BASIS_RECENT", "Closed", "RailBound", "bound_left",
-           "closed_rails", "kept", "owed_by_period", "owed_by_task", "owed_rao", "rail_bounds", "recent_most",
-           "record_burn", "reserve_again", "run_burn", "unsettled_by_task", "unsettled_rao", "window_from"]
+__all__ = ["DEFAULT_AHEAD_DAYS", "DEFAULT_UNSETTLED_DAYS", "REGISTRY_NOT_READ", "SURPLUS_RECEIPT_SCHEMA",
+    "BASIS_CEILING", "BASIS_RECENT", "Closed", "RailBound", "bound_left", "closed_rails", "kept", "owed_by_period",
+    "rail_bounds", "recent_most", "record_burn", "reserve_again", "run_burn", "unsettled_by_task", "window_from"]

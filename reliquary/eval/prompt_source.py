@@ -70,38 +70,6 @@ def is_tinker_job_id(job_id, task_prefix: str | None = None) -> bool:
 def is_order_job_id(job_id, task_prefix: str | None = None) -> bool:
     """An order job (eval or generation): the order control's, never the corpus control's."""
     return is_eval_job_id(job_id, task_prefix) or is_gen_job_id(job_id, task_prefix)
-
-
-def order_jobs_route_regex(task_prefix: str | None = None) -> str:
-    """The nginx location regex of every order job's routes, from the one
-    prefix setting (``RELIQUARY_ADMIN_TASK_PREFIX``)."""
-    base = eval_job_prefix(task_prefix)[:-len("eval-")]
-    escaped = "".join(f"\\{c}" if c in ".^$*+?{}[]\\|()" else c for c in base)
-    return f"^/corpus/jobs/{escaped}(eval|gen)-"
-
-
-def order_routes_nginx(task_prefix: str | None = None, *, port: int = 8791,
-                       owner_leases: bool = False) -> str:
-    """The nginx locations sending order jobs and their executors to the order
-    control (``reliquary corpus order-nginx`` prints them)."""
-    locations = (
-        "# Order jobs (eval and generation): miners' scoped reads, submits and sandbox\n"
-        "# sessions (a close carries up to 9 MiB: keep client_max_body_size >= 9m).\n"
-        f"location ~ {order_jobs_route_regex(task_prefix)} {{\n"
-        f"    proxy_pass http://127.0.0.1:{port};\n}}\n"
-        "# Their executors (audit pairs and qualification): never the corpus control's.\n"
-        "location ~ ^/corpus/internal/eval-audit/ {\n"
-        f"    proxy_pass http://127.0.0.1:{port};\n}}\n")
-    if owner_leases:
-        # Only on the TLS vhost whose owner journal lives on this order control.
-        locations += (
-            "location = /corpus/owner/lease-observations {\n"
-            "    limit_except GET { deny all; }\n"
-            "    proxy_cache off;\n"
-            "    proxy_set_header Authorization $http_authorization;\n"
-            "    proxy_set_header X-Owner-Lease-Metrics $http_x_owner_lease_metrics;\n"
-            f"    proxy_pass http://127.0.0.1:{port};\n}}\n")
-    return locations
 SETS_DIR_ENV = "RELIQUARY_EVAL_SETS_DIR"
 _SOURCE_RE = re.compile(
     r"\Aeval-set:([a-z0-9][a-z0-9_-]{0,127}):([1-9][0-9]{0,8}):([0-9a-f]{64})\Z")
@@ -335,30 +303,8 @@ class EvalSetSpec:
         return EvalSetEnvironment(self.source, load_eval_rows(self.source))
 
 
-__all__ = [
-    "eval_job_prefix",
-    "gen_job_prefix",
-    "is_eval_job_id",
-    "is_gen_job_id",
-    "is_order_job_id",
-    "order_jobs_route_regex",
-    "order_routes_nginx",
-    "EVAL_SOURCE_PREFIX",
-    "EvalSetEnvironment",
-    "EvalSetSpec",
-    "EvalSource",
-    "FETCHERS",
-    "eval_source_for",
-    "forget_eval_prompts",
-    "head_lines",
-    "is_eval_source",
-    "job_prompt_lines",
-    "load_eval_rows",
-    "parse_eval_source",
-    "register_eval_prompts",
-    "REFERENCE_INTERACTIONS",
-    "reference_of",
-    "set_interaction",
-    "single_turn_messages",
-    "declared_environment",
-]
+__all__ = ["eval_job_prefix", "gen_job_prefix", "is_eval_job_id", "is_gen_job_id", "is_order_job_id",
+    "EVAL_SOURCE_PREFIX", "EvalSetEnvironment", "EvalSetSpec", "EvalSource", "FETCHERS", "eval_source_for",
+    "forget_eval_prompts", "head_lines", "is_eval_source", "job_prompt_lines", "load_eval_rows", "parse_eval_source",
+    "register_eval_prompts", "REFERENCE_INTERACTIONS", "reference_of", "set_interaction", "single_turn_messages",
+    "declared_environment"]

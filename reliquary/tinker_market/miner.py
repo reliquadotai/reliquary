@@ -49,34 +49,36 @@ LEASE_BASE_S = 60.0            # the board's default lease (JobBoard.lease_s): w
                                # how long the miner keeps resubmitting a job (the market refuses it after its lease)
 SUBMIT_BACKOFF_S = (1.0, 2.0, 4.0, 8.0, 15.0)   # then 15 s between tries, until the lease ends
 ENGINE_FAILURES_TO_EXIT = 3    # consecutive failed engine slices: the engine is dead, exit for a restart
+HEARTBEAT_S = 15.0             # a full miner still calls its markets this often (per-base market liveness)
+NOT_ADMITTED_BACKOFF_S = 30.0  # a market that did not admit its offer is asked again after this
 IDLE_LEASE_S = 0.5             # between two lease calls while the miner holds all it can
 REVEAL_POLL_S = 10.0           # between two reveal-request polls of a market
 
 
-def draw_extra_args(nonce: str, rollout_index: int, temperature: float) -> dict:
+def draw_extra_args(nonce: str, rollout_index: int, temperature: float, draw: dict | None = None,
+                    offset: int = 0) -> dict:
     """The vLLM ``extra_args`` of sequence ``rollout_index`` of a job: the lease draw (``protocol.rl_draw``) with
-    prompt 0 and checkpoint 0, Gumbel-max at the job's temperature over the full vocabulary."""
+    prompt 0 and checkpoint 0. The job's ``draw`` (kind and warp) when it has one, else Gumbel-max at the job's
+    temperature over the full vocabulary; the draw starts at model-token position ``offset``."""
     from reliquary.miner.vllm_generation import forced_seed_extra_args
     from reliquary.protocol.rl_draw import lease_draw_context
 
-    return forced_seed_extra_args(**lease_draw_context(nonce, 0, 0), rollout_index=int(rollout_index), draw=DRAW,
-                                  warp={"t": float(temperature), "top_k": 0, "top_p": 1.0, "min_p": 0.0})
-
-
-def draw_keys(nonce: str, rollout_index: int, length: int) -> list[int]:
-    """The Gumbel key of every token of that sequence: what the gateway registers and the training forward checks."""
-    from reliquary.environment.forced_sampling import gumbel_key
-    from reliquary.protocol.rl_draw import lease_uniforms
-
-    return [gumbel_key(u) for u in lease_uniforms(nonce, 0, 0, int(rollout_index), int(length))]
+    kind = DRAW
+    warp = {"t": float(temperature), "top_k": 0, "top_p": 1.0, "min_p": 0.0}
+    if draw:
+        kind = str(draw["kind"])
+        warp = {name: draw[name] for name in ("t", "top_k", "top_p", "min_p")}
+    return forced_seed_extra_args(**lease_draw_context(nonce, 0, 0), rollout_index=int(rollout_index),
+                                  base_offset=int(offset), draw=kind, warp=warp)
 
 
 class AdapterCache:
     """sha256 -> extracted PEFT dir, at most ``max_adapters`` on disk (least recently used evicted)."""
 
     def __init__(self, root: Path, *, max_adapters: int = 64,
-                 fetch: Callable[[str], bytes] | None = None) -> None:
+                 fetch: Callable[[str], bytes] | None = None, published_vllm_form: bool = False) -> None:
         self.root = Path(root)
+        self.published_vllm_form = published_vllm_form     # the base's adapters come in vLLM form: no rewrite
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_adapters = max_adapters
         self._fetch = fetch or _http_get
@@ -119,7 +121,8 @@ class AdapterCache:
             shutil.rmtree(tmp, ignore_errors=True)
             raise ValueError(f"adapter {sha256[:12]}: no adapter_config.json")
         try:
-            to_vllm_form(tmp)
+            if not self.published_vllm_form:
+                to_vllm_form(tmp)
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
@@ -184,14 +187,16 @@ def to_vllm_form(adapter_dir: Path) -> int:
     return max((int(t.shape[0]) for k, t in tensors.items() if k.endswith("lora_A.weight")), default=0)
 
 
-def vllm_max_lora_rank(model_dir: Path | str, max_lora_rank: int) -> int:
+def vllm_max_lora_rank(model_dir: Path | str, max_lora_rank: int, *, published_vllm_form: bool = False) -> int:
     """The engine's ``max_lora_rank`` for adapters of rank ``max_lora_rank`` on this base: three times it on a model
-    with GatedDeltaNet layers (``to_vllm_form``'s in_proj_qkv), rounded up to a rank vLLM accepts."""
+    with GatedDeltaNet layers (``to_vllm_form``'s in_proj_qkv), unless the base's adapters are published in vLLM
+    form already (``published_vllm_form``: no stacking), rounded up to a rank vLLM accepts."""
     import json
 
     config = json.loads((Path(model_dir) / "config.json").read_text())
     text = config.get("text_config") or config
-    needed = max_lora_rank * (3 if "linear_attention" in (text.get("layer_types") or []) else 1)
+    stacked = not published_vllm_form and "linear_attention" in (text.get("layer_types") or [])
+    needed = max_lora_rank * (3 if stacked else 1)
     allowed = (1, 8, 16, 32, 64, 128, 256, 320, 512)     # vllm.config.lora.MaxLoRARanks
     return next((r for r in allowed if r >= needed), needed)
 
@@ -211,7 +216,8 @@ class TinkerMiner:
                  lora_request_class: Any = None, now: Callable[[], float] = time.time,
                  ask_alpha_per_mtoken: float | None = None, ask_capacity: int = 16, adapter_workers: int = 4,
                  submit_workers: int = 16, step_s: float = STEP_S, max_samples: int | None = None,
-                 routing_shape: Any = None, spool: Any = None) -> None:
+                 routing_shape: Any = None, spool: Any = None, ask_usd_per_munits: float | None = None,
+                 max_context: int | None = None) -> None:
         self.markets: list[str] = [] if market_url is None else [market_url.rstrip("/")]
         self.hotkey = hotkey
         self._sign = sign
@@ -230,6 +236,12 @@ class TinkerMiner:
         self.ask_alpha_per_mtoken = ask_alpha_per_mtoken
         self.ask_capacity = int(ask_capacity)
         self._asked: dict[str, float] = {}
+        # Per-base markets: its USD offer (per million work units), the longest context it takes, and its
+        # liveness (a heartbeat even when full) and back-off after a "not admitted".
+        self.ask_usd_per_munits = ask_usd_per_munits
+        self.max_context = max_context
+        self._contacted: dict[str, float] = {}       # market -> its last contact
+        self._backoff_until: dict[str, float] = {}
         self.step_s = step_s
         # Sequences held at most before leasing again: the engine's batch (a lease runs from its grant, queued
         # sequences included). One lease call adds at most the market's LEASE_MAX_SAMPLES on top.
@@ -266,15 +278,31 @@ class TinkerMiner:
             from vllm.lora.request import LoRARequest as cls
         return cls(sha256[:16], self.cache.lora_id(sha256), str(path))
 
+    def _free_tokens(self) -> int | None:
+        probe = getattr(self.generator, "free_tokens", None)
+        try:
+            free = probe() if callable(probe) else None
+        except Exception:  # noqa: BLE001 - unknown free space: the old lease rule
+            return None
+        return int(free) if isinstance(free, (int, float)) else None
+
     def lease_from(self, url: str, max_jobs: int, wait_s: float) -> list[dict]:
         at = int(self._now())
-        held = self.cache.held()
+        held = self.cache.held() if self.cache is not None else []
+        free = self._free_tokens()
         body = {"miner_hotkey": self.hotkey, "at": at, "max_jobs": max_jobs, "adapters_held": held,
                 "wait_s": wait_s}
+        extra = {k: v for k, v in (("free_tokens", free), ("max_context", self.max_context)) if v is not None}
+        body |= extra
         body["signature"] = self._sign(signing.build_lease_binding(
             hotkey=self.hotkey, at=at, max_jobs=max_jobs, adapters_held=held,
-            validator_hotkey=self.validator_hotkey, path="/tinker/lease"))
+            validator_hotkey=self.validator_hotkey, path="/tinker/lease", **extra))
         reply = self._post(f"{url}/tinker/lease", body)
+        self._contacted[url] = self._now()
+        if reply.get("reason") in ("not_admitted", "no_offer"):
+            self._backoff_until[url] = self._now() + NOT_ADMITTED_BACKOFF_S
+            logger.info("market %s: %s (cutoff %s USD per M units)", url, reply["reason"],
+                        reply.get("cutoff_usd_per_munits"))
         if reply.get("error"):
             if self._refused.get(url) != reply["error"]:
                 logger.warning("market %s refused the lease: %s", url, reply["error"])
@@ -291,6 +319,8 @@ class TinkerMiner:
             room = max_jobs - len(leased)
             if room <= 0:
                 break
+            if self._backoff_until.get(url, -1e18) > self._now():
+                continue
             wait = wait_s if i == len(self.markets) - 1 and not leased else 0.0
             leased += [(url, job) for job in self.lease_from(url, room, wait)]
         return leased
@@ -305,6 +335,9 @@ class TinkerMiner:
 
     def post_asks(self) -> None:
         """Post its offer to each market not asked within ``ASK_EVERY_S``."""
+        if self.ask_usd_per_munits is not None:
+            self._post_usd_asks()
+            return
         if self.ask_alpha_per_mtoken is None:
             return
         micro = int(round(float(self.ask_alpha_per_mtoken) * 1e6))
@@ -328,6 +361,39 @@ class TinkerMiner:
                             self.ask_capacity)
             elif reply.get("error") != "not_auctioned":
                 logger.warning("tinker ask on %s refused: %s", url, reply.get("error"))
+
+    def _post_usd_asks(self) -> None:
+        micro = int(round(float(self.ask_usd_per_munits) * 1e6))
+        for url in self.markets:
+            if self._now() - self._asked.get(url, -1e18) < ASK_EVERY_S:
+                continue
+            at = int(self._now())
+            body = {"miner_hotkey": self.hotkey, "at": at, "micro_usd_per_munits": micro}
+            body["signature"] = self._sign(signing.build_ask_usd_binding(
+                hotkey=self.hotkey, at=at, micro_usd_per_munits=micro, validator_hotkey=self.validator_hotkey,
+                path="/tinker/ask"))
+            try:
+                reply = self._post(f"{url}/tinker/ask", body)
+            except Exception as error:  # noqa: BLE001 - asked again next round
+                logger.warning("tinker ask to %s failed (%s)", url, error)
+                continue
+            self._asked[url] = self._now()
+            if reply.get("accepted"):
+                logger.info("tinker ask on %s: %.4f USD per M units", url, self.ask_usd_per_munits)
+            else:
+                logger.warning("tinker ask on %s refused: %s", url, reply.get("error"))
+
+    def heartbeat(self) -> None:
+        """A full miner still tells its markets it is alive (and its free space) every ``HEARTBEAT_S``."""
+        if self._free_tokens() is None:
+            return
+        for url in self.markets:
+            if self._now() - self._contacted.get(url, -1e18) < HEARTBEAT_S:
+                continue
+            try:
+                self.lease_from(url, 0, 0.0)
+            except Exception as error:  # noqa: BLE001 - the next beat retries
+                logger.warning("heartbeat to %s failed (%s)", url, error)
 
     def poll_reveals(self) -> None:
         """Ask each market not polled within ``REVEAL_POLL_S`` which routings it wants, and reveal each one held
@@ -403,15 +469,17 @@ class TinkerMiner:
         """One lease round (the lease thread): post the offer when due, then lease up to ``max_jobs`` held; jobs
         whose adapter is held are ready at once, the others wait for its fetch (started once per adapter). The
         number of jobs leased."""
+        self.poll_reveals()                     # also for markets already left (a stopped order's)
         if not self.markets:
             return 0
         self.post_asks()
-        self.poll_reveals()
         jobs = self._held_jobs()
         room = self.max_jobs - len(jobs)
         if room <= 0 or sum(int(j["num_samples"]) for j in jobs) >= self.max_samples:
+            self.heartbeat()
             return 0
         leased = self.lease(room, self.wait_s if not jobs else 0.0)
+        self.heartbeat()                        # markets the lease round did not reach this time
         fetch: list[tuple[str, str]] = []
         for url, job in leased:
             until = job.get("lease_expires")
@@ -472,7 +540,9 @@ class TinkerMiner:
             try:
                 self.generator.add_group(
                     job["job_id"], list(job["prompt_tokens"]),
-                    [draw_extra_args(job["nonce"], i, job["temperature"]) for i in range(job["num_samples"])],
+                    [draw_extra_args(job["nonce"], job.get("rollout_start", 0) + i, job["temperature"],
+                                     job.get("draw"), job.get("draw_offset", 0))
+                     for i in range(job["num_samples"])],
                     int(job["max_tokens"]), eos_ids=stop, lora_request=lora, logprobs=True)
             except Exception as error:  # noqa: BLE001 - one bad job must not stop the engine
                 logger.warning("job %s not started (%s); left to expire", job["job_id"], error)

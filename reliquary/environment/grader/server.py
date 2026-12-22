@@ -121,22 +121,6 @@ STDIO_MAX_GUEST_BYTES = 256 * 1024
 STDIO_MAX_OUTPUT_CAP = 64 * 1024 * 1024
 
 
-def worker_lifetime_cpu_budget_seconds(
-    recycle_after_evals: int = GRADER_WORKER_RECYCLE_AFTER_EVALS,
-    eval_timeout_s: float = GRADER_EVAL_TIMEOUT_SECONDS,
-) -> float:
-    """CPU seconds one worker may legitimately burn before it is recycled.
-
-    ``RLIMIT_CPU`` is per-process and CUMULATIVE, so the sandbox bundle must
-    cover a whole worker lifetime, not one request. Sizing it per-request
-    SIGKILLs healthy workers partway through their eval budget and charges the
-    death to whichever miner's case happened to be running.
-    """
-    return recycle_after_evals * (
-        eval_timeout_s + GRADER_EVAL_WALL_CUSHION_SECONDS
-    )
-
-
 def _exit_label(returncode: int | None) -> str:
     """Prometheus-safe label for how a worker process ended."""
     if returncode is None:

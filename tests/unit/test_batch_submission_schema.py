@@ -4,14 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from reliquary.constants import M_ROLLOUTS
-from reliquary.protocol.submission import (
-    BatchSubmissionRequest,
-    BatchSubmissionResponse,
-    GrpoBatchState,
-    RejectReason,
-    RolloutSubmission,
-    WindowState,
-)
+from reliquary.protocol.submission import BatchSubmissionRequest, GrpoBatchState, RejectReason, RolloutSubmission, WindowState  # noqa: E402
 
 
 def _valid_rollouts(k: int = 4):
@@ -119,19 +112,6 @@ def test_malformed_merkle_root_rejected():
             merkle_root="zz",
             rollouts=_valid_rollouts(),
         )
-
-
-def test_all_reject_reasons_serialisable():
-    for reason in RejectReason:
-        resp = BatchSubmissionResponse(accepted=False, reason=reason)
-        assert resp.model_dump()["reason"] == reason.value
-
-
-def test_accepted_response():
-    resp = BatchSubmissionResponse(accepted=True, reason=RejectReason.ACCEPTED)
-    dumped = resp.model_dump()
-    assert dumped["accepted"] is True
-    assert dumped["reason"] == RejectReason.ACCEPTED.value
 
 
 def test_grpo_batch_state_exposes_cooldown():

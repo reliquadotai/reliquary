@@ -51,6 +51,34 @@ TAIL_TWIN = "tail_twin"
 # A single-turn record's prompt length in the job's tokens (absent on older
 # records and on episodes): what an input-priced ceiling pays for.
 PROMPT_TOKEN_COUNT = "prompt_token_count"
+# A per-base market's turn pay document names its episode's submission here: paid and settled like any verdict,
+# never a customer submission (no record, no grade, no row).
+TURN_PAY = "episode"
+
+
+def is_turn_pay(verdict: Any) -> bool:
+    """Whether a verdict document is a market episode's turn pay document (``TURN_PAY``)."""
+    return isinstance(verdict, Mapping) and verdict.get(TURN_PAY) is not None
+
+
+class _WithoutTurnPay:
+    """A record store whose turn pay documents read as absent verdicts (``eval.grading`` is sealed: it filters
+    nothing itself)."""
+
+    def __init__(self, records: Any) -> None:
+        self._records = records
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._records, name)
+
+    async def read_verdict(self, job_id: str, submission_id: str) -> Any:
+        verdict = await self._records.read_verdict(job_id, submission_id)
+        return None if is_turn_pay(verdict) else verdict
+
+
+def without_turn_pay(records: Any) -> Any:
+    """``records`` for an episode job's grading rows: a market episode's turn pay documents are never rows."""
+    return _WithoutTurnPay(records)
 
 
 def _validated_id(submission_id: Any) -> str:

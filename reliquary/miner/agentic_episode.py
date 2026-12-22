@@ -46,21 +46,6 @@ def env_config(episode, *, harness_env: dict | None = None) -> dict:
     }
 
 
-def network_notice_refusal() -> str | None:
-    """Why this miner must not mine, or None: the validator renders every
-    prompt with its pinned copy of verifiers' restricted-network notice
-    (ruling P13), so an installed verifiers whose notice differs would get
-    every honest trajectory refused as ``prompt_mismatch``."""
-    from verifiers.v1.dialects.base import CAPABILITY_NOTICE
-
-    from reliquary.environment.agentic_swe import PINNED_NETWORK_NOTICE
-
-    if CAPABILITY_NOTICE != PINNED_NETWORK_NOTICE:
-        return ("the installed verifiers' network notice differs from the one the validator "
-                "renders prompts with: every trajectory would be refused as prompt_mismatch")
-    return None
-
-
 # Past the task's own phase timeouts (setup + agent + finalize + scoring),
 # verifiers itself should already have ended the episode.
 DEADLINE_MARGIN_SECONDS = 300.0
@@ -142,4 +127,4 @@ class SweEpisodeRunner:
                                    or "episode not ok"))
 
 
-__all__ = ["EpisodeResult", "SweEpisodeRunner", "env_config", "network_notice_refusal"]
+__all__ = ["EpisodeResult", "SweEpisodeRunner", "env_config"]

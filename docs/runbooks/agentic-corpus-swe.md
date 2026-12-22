@@ -1,5 +1,8 @@
 # Agentic corpus execution
 
+> Phase 4 (2026-12): the miner command `corpus mine-agentic` is removed. Agentic orders are played by the
+> base markets ([base-market-agentic.md](base-market-agentic.md)); the miner parts below are history.
+
 An episode job is defined by its immutable manifest and served task contract.
 The contract pins the checkpoint, renderer, environment artifacts, token
 budgets, and proof rules used by the producer and verifier.

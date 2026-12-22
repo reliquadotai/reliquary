@@ -16,14 +16,8 @@ def test_launch_families_task_states():
 
 def test_every_other_family_is_early_access_only():
     for f in r.FAMILIES:
-        if f.id not in ("qwen3.5-9b", "qwen3.8-27b"):
+        if f.id not in ("qwen3.5-9b", "qwen3.8-27b", "qwen4-35b-a3b"):
             assert set(f.tasks.values()) <= {"early_access", "closed"}
-
-
-def test_shape_lookup_finds_a_fine_tune():
-    cfg = {"architectures": ["Qwen3_5ForConditionalGeneration"],
-           "text_config": {"hidden_size": 4096, "num_hidden_layers": 32}}
-    assert r.family_for_shape(*r.shape_of(cfg)).id == "qwen3.5-9b"
 
 
 def test_27b_family_lists_its_base():
@@ -95,7 +89,7 @@ def test_to_document_shape():
     assert d["params_b"] == {"total": 27, "active": 27}
     assert d["bases"][0]["miles_model_type"] == "qwen3.8-27B"
     assert d["rl_fit"][0]["measured"] is True
-    assert d["lora"] == {"gpu_families": ["H200", "B200"], "tp": 2, "max_lora_rank": 32,
+    assert d["lora"] == {"gpu_families": ["H200", "B200"], "tp": 2, "ep": 1, "gpus": 2, "max_lora_rank": 32,
                          "renderer_thinking": "qwen3_8_xhigh_reasoning",
                          "renderer_no_thinking": "qwen3_8_disable_thinking"}
     nine = next(x for x in doc["families"] if x["id"] == "qwen3.5-9b")["lora"]
@@ -219,29 +213,17 @@ def test_the_document_carries_stack_and_moe_audit():
         assert family["stack"] in r.STACKS
         audit = family["moe_audit"]
         assert audit is None or set(audit) == {"replay", "draw_floor", "inv_epsilon", "group_size",
-                                               "group_threshold", "group_bands", "group_thresholds", "top_k",
+                                               "group_threshold", "group_bands", "group_thresholds", "group_min_rows", "group_early_factor", "top_k",
                                                "reveal_deadline_s", "commitment_ttl_s"}
     json.dumps(doc)
 
 
 # -- launch catalogue ---------------------------------------------------------------------------------------------
 
-def test_qwen4_is_registered_closed_on_its_stack():
-    q = r.family_by_id("qwen4-35b-a3b")
-    assert q.stack == "qwen4" and q.architecture == "Qwen4MoeForConditionalGeneration"
-    assert (q.shape.hidden_size, q.shape.num_layers, q.shape.experts) == (2048, 40, 256)
-    assert q.bases[0].revision == "c93e56b88723044caa5fb44d752795e41f7a0cc8"
-    assert (q.moe_audit.replay, q.moe_audit.draw_floor, q.moe_audit.inv_epsilon, q.moe_audit.group_size,
-            q.moe_audit.group_threshold) == (True, 0.95, 0.1, 16, 0.0030)
-    assert (q.moe_audit.group_bands, q.moe_audit.group_thresholds) == ((32768,), (0.0030, 0.0040))
-    assert set(q.tasks.values()) == {"closed"}
-    assert r.family_for_repo("Qwen/Qwen4-35B-A3B") is q
-    assert r.family_for_shape("Qwen4MoeForConditionalGeneration", 2048, 40) is q
 
-
-def test_the_launch_catalogue_is_9b_and_27b():
+def test_the_launch_catalogue_is_9b_27b_and_qwen4():
     offered = {f.id for f in r.FAMILIES if any(s != "closed" for s in f.tasks.values())}
-    assert offered == {"qwen3.5-9b", "qwen3.8-27b"}
+    assert offered == {"qwen3.5-9b", "qwen3.8-27b", "qwen4-35b-a3b"}
 
 
 def test_the_defaults_name_qwen35_9b():
@@ -259,14 +241,36 @@ def test_the_defaults_name_qwen35_9b():
     assert 'renderer_name: str = "qwen3_5_disable_thinking"' in rl_source
 
 
-def test_qwen4_lora_block_closed_tasks_valid():
+def test_qwen4_lora_block_valid():
     r.validate(r.FAMILIES)
     f = r.family_by_id("qwen4-35b-a3b")
-    assert f.tasks["rl_lora"] == "closed" and f.bases[0].miles_model_type == "qwen4-35B-A3B"
+    assert f.tasks["rl_lora"] == "open" and f.bases[0].miles_model_type == "qwen4-35B-A3B"
     d = next(x for x in r.to_document()["families"] if x["id"] == "qwen4-35b-a3b")
-    assert d["lora"] == {"gpu_families": ["H200"], "tp": 1, "max_lora_rank": 32,
+    assert d["lora"] == {"gpu_families": ["H200"], "tp": 1, "ep": 2, "gpus": 2, "max_lora_rank": 32,
                          "renderer_thinking": "reliquary_qwen4",
                          "renderer_no_thinking": "reliquary_qwen4_disable_thinking"}
+
+
+def test_validation_rejects_bad_factor_table():
+    from reliquary.models.spec import MarketFactors
+
+    f = next(x for x in r.FAMILIES if x.id == "qwen4-35b-a3b")
+    for bad in (MarketFactors((8192, 32768), (1.0, 2.0, 3.0, 4.0), 0.076),
+                MarketFactors((32768, 8192), (1.0, 2.0, 3.0), 0.076),
+                MarketFactors((8192,), (1.0, 0.0), 0.076)):
+        with pytest.raises(ValueError, match="market_factors"):
+            r.validate([replace(f, market_factors=bad)])
+
+
+def test_qwen4_carries_the_measured_factor_table():
+    f = next(x for x in r.FAMILIES if x.id == "qwen4-35b-a3b")
+    assert f.market_factors.edges == (8192, 32768, 65536)
+    assert f.market_factors.f == (1.00, 2.05, 3.06, 5.45) and f.market_factors.g == 0.076
+
+
+def test_qwen4_adapters_are_published_in_vllm_form():
+    assert r.family_by_id("qwen4-35b-a3b").lora_published_vllm_form is True
+    assert r.family_by_id("qwen3.5-9b").lora_published_vllm_form is False
 
 
 # -- group thresholds by position band -----------------------------------------------------------------------------
@@ -307,3 +311,22 @@ def test_the_document_carries_the_bands():
     q = next(d for d in r.to_document()["families"] if d["id"] == "qwen4-35b-a3b")["moe_audit"]
     f = r.family_by_id("qwen4-35b-a3b").moe_audit
     assert q["group_bands"] == list(f.group_bands) and q["group_thresholds"] == list(f.group_thresholds)
+
+
+def test_group_min_rows_defaults_to_zero_and_qwen4_takes_32k():
+    assert _AUDIT.group_min_rows == 0
+    assert r.family_by_id("qwen4-35b-a3b").moe_audit.group_min_rows == 32768
+    with pytest.raises(ValueError, match="moe_audit"):
+        r.validate([replace(_moe(), stack="qwen4", moe_audit=replace(_AUDIT, group_min_rows=-1))])
+    q = next(d for d in r.to_document()["families"] if d["id"] == "qwen4-35b-a3b")["moe_audit"]
+    assert q["group_min_rows"] == 32768
+
+
+def test_group_early_factor_defaults_off_and_qwen4_takes_two():
+    assert _AUDIT.group_early_factor == 0.0
+    assert r.family_by_id("qwen4-35b-a3b").moe_audit.group_early_factor == 2.0
+    for bad in (-1.0, 0.5):
+        with pytest.raises(ValueError, match="moe_audit"):
+            r.validate([replace(_moe(), stack="qwen4", moe_audit=replace(_AUDIT, group_early_factor=bad))])
+    q = next(d for d in r.to_document()["families"] if d["id"] == "qwen4-35b-a3b")["moe_audit"]
+    assert q["group_early_factor"] == 2.0

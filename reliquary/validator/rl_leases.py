@@ -140,20 +140,6 @@ def secret_commitment(secret: bytes, checkpoint: int) -> bytes:
     return _bound(COMMIT_DOMAIN, [bytes(secret), _u64(checkpoint)])
 
 
-def verify_reveal(commitment: bytes, checkpoint: int, secret: bytes) -> bool:
-    try:
-        return _secrets.compare_digest(secret_commitment(secret, checkpoint), bytes(commitment))
-    except (TypeError, ValueError):
-        return False
-
-
-def lease_expiry_s(*, max_tokens: int, reference_tokens_per_s: float, margin: float) -> float:
-    """A lease's fixed lifetime for an env: its longest generation at a slow reference speed, times a margin."""
-    if not (max_tokens > 0 and reference_tokens_per_s > 0 and margin >= 1.0):
-        raise ValueError("max_tokens and reference speed must be positive, margin >= 1")
-    return float(max_tokens) / float(reference_tokens_per_s) * float(margin)
-
-
 def classify_group(rewards, truncated, *, max_truncated: int = MAX_TRUNCATED_PER_SUBMISSION,
                    sigma_min: float = SIGMA_MIN_V4) -> str:
     """A graded group's verdict: ``truncated`` past ``max_truncated``, else ``in_zone`` at population sigma >=
@@ -1084,10 +1070,9 @@ class LeaseCollector:
                 future.set_result(answer)
 
 
-__all__ = [
-    "BANNED", "BLACKLISTED", "BOX_FAILED", "BOX_FAILED_OVER_BUDGET", "COMMIT_DOMAIN", "COOLDOWN", "COOLING", "EXPIRED", "EXPIRED_CAUSE", "FORFEITED", "FULL", "IN_ZONE", "NONCE_DOMAIN", "OPEN", "QUOTA",
-    "VALIDATOR_UNAVAILABLE", "ORDER_DRAIN", "NO_ASK", "ASK_ABOVE_PRICE", "AUCTION_REFUSALS",
-    "REFUSALS", "RELEASED", "SECRET_REVEAL_LAG", "STALE", "SUBMITTED", "TAKEN", "TOO_EASY", "TOO_HARD", "TRUNCATED", "VERDICTS",
-    "Lease", "LeaseAnswer", "LeaseBook", "LeaseBookConfig", "LeaseCollector", "LeaseRequest", "Scan",
-    "classify_group", "lease_expiry_s", "lease_nonce", "secret_commitment", "verify_reveal",
-]
+__all__ = ["BANNED", "BLACKLISTED", "BOX_FAILED", "BOX_FAILED_OVER_BUDGET", "COMMIT_DOMAIN", "COOLDOWN", "COOLING",
+    "EXPIRED", "EXPIRED_CAUSE", "FORFEITED", "FULL", "IN_ZONE", "NONCE_DOMAIN", "OPEN", "QUOTA",
+    "VALIDATOR_UNAVAILABLE", "ORDER_DRAIN", "NO_ASK", "ASK_ABOVE_PRICE", "AUCTION_REFUSALS", "REFUSALS", "RELEASED",
+    "SECRET_REVEAL_LAG", "STALE", "SUBMITTED", "TAKEN", "TOO_EASY", "TOO_HARD", "TRUNCATED", "VERDICTS", "Lease",
+    "LeaseAnswer", "LeaseBook", "LeaseBookConfig", "LeaseCollector", "LeaseRequest", "Scan", "classify_group",
+    "lease_nonce", "secret_commitment"]

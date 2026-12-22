@@ -12,10 +12,7 @@ import pytest
 
 from reliquary.constants import M_ROLLOUTS
 from reliquary.services import admission_policy as policy
-from reliquary.services.admission_policy import (
-    LANE_EXPLORATION, LANE_TRAINING, ExplorationEntitlement, default_missing_box, exploration_pay_entitlement,
-    missing_box_is_uncertain, service_lane, uncertain_rollout_indices,
-)
+from reliquary.services.admission_policy import LANE_EXPLORATION, LANE_TRAINING, ExplorationEntitlement, exploration_pay_entitlement, missing_box_is_uncertain, service_lane  # noqa: E402
 from reliquary.services.scoring import classify_signal
 from tests.unit.service_v2_fixtures import CODE, MATH, SCIENCE, contract_v2, contract_v2_dict
 
@@ -70,31 +67,11 @@ def test_missing_box_is_uncertain_for_math_and_a_plain_zero_for_science_and_code
     assert missing_box_is_uncertain(CODE, c) is False
 
 
-def test_the_default_comes_from_the_environment_type():
-    assert default_missing_box("reliquary_dapo_math_v1") == "uncertain"
-    assert default_missing_box("reliquary_hard_math_v1") == "uncertain"
-    assert default_missing_box("openmathinstruct") == "uncertain"
-    assert default_missing_box(SCIENCE) == "graded"
-    assert default_missing_box(CODE) == "graded"
-    assert default_missing_box("an_env_added_later") == "graded"
-
-
 def test_a_contract_cannot_make_a_box_matter_where_the_environment_has_none():
     c = contract_v2(envs=(MATH, CODE), missing_box="uncertain")
     assert c.environment(CODE)["missing_box"] == "uncertain"
     assert missing_box_is_uncertain(CODE, c) is False
     assert missing_box_is_uncertain("not_a_registered_env", c) is False
-
-
-def test_length_capped_rollouts_are_uncertain_whatever_the_box_policy():
-    # A science or code group has no unboxed index to offer; its capped rollouts still count.
-    assert uncertain_rollout_indices(truncated_indices=(5, 2), unboxed_indices=(), size=M) == (5, 2)
-    assert uncertain_rollout_indices(truncated_indices=(5,), unboxed_indices=(5, 1), size=M) == (5, 1)
-    assert uncertain_rollout_indices(size=M) == ()
-    with pytest.raises(ValueError):
-        uncertain_rollout_indices(truncated_indices=(M,), size=M)
-    with pytest.raises(ValueError):
-        uncertain_rollout_indices(unboxed_indices=(True,), size=M)
 
 
 # -- training lane -----------------------------------------------------------------------
@@ -141,23 +118,6 @@ def test_uncertainty_that_could_collapse_the_signal_is_still_refused():
     # the only failure is uncertain: it may have been a success
     assert not lane_admits(req(), contract(), vector(M - 1), uncertain_indices=(M - 1,),
                                      attainable_rewards=BINARY)
-
-
-def test_the_same_vector_in_a_science_env_has_no_uncertainty():
-    """15/16 with the failure unboxed. Maths: the failure is uncertain, the group could be
-    uniform, refused. Science: the missing box is a plain 0, the group is in zone."""
-    c = contract_v2(envs=(MATH, SCIENCE), shares={MATH: 5000, SCIENCE: 5000})
-    rewards, unboxed = vector(M - 1), (M - 1,)
-    seen = {}
-    for env in (MATH, SCIENCE):
-        uncertain = uncertain_rollout_indices(
-            unboxed_indices=unboxed if missing_box_is_uncertain(env, c) else (), size=M)
-        seen[env] = (uncertain, lane_admits(req(), c, rewards, uncertain_indices=uncertain,
-                                                      attainable_rewards=BINARY))
-    assert seen == {MATH: ((M - 1,), False), SCIENCE: ((), True)}
-    # ... and a length-capped rollout is uncertain in science too
-    capped = uncertain_rollout_indices(truncated_indices=(M - 1,), size=M)
-    assert not lane_admits(req(), c, rewards, uncertain_indices=capped, attainable_rewards=BINARY)
 
 
 def test_an_unknown_lattice_proves_nothing():

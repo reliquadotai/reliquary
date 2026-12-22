@@ -119,25 +119,3 @@ def test_read_from_the_bucket_and_from_the_controller():
         tasks_from_controller("http://c", version, get=lambda url, params: Response(200, body, "0" * 64))
     with pytest.raises(FrozenTasksUnavailable, match="503"):
         tasks_from_controller("http://c", version, get=lambda url, params: Response(503, b"", ""))
-
-
-def test_the_controller_serves_a_runs_versions_tasks_with_their_digest(monkeypatch):
-    from fastapi import APIRouter, FastAPI
-    from fastapi.testclient import TestClient
-
-    from reliquary.customer_env import parse_env_id, rl
-
-    body = _body()
-    version = _version(body)
-    bucket = {subnet_key(parse_env_id(version), "tasks.jsonl"): body}
-    monkeypatch.setattr(rl, "_bucket_get", bucket.get)
-    monkeypatch.setattr(rl, "task_environments", lambda: [version])
-    router = APIRouter()
-    rl.mount_rows_routes(router)
-    app = FastAPI()
-    app.include_router(router)
-    client = TestClient(app)
-    served = client.get("/rl/customer-envs/tasks", params={"env": version})
-    assert served.status_code == 200 and served.content == body
-    assert served.headers[TASKS_HEADER] == hashlib.sha256(body).hexdigest()
-    assert client.get("/rl/customer-envs/tasks", params={"env": "customer:x/y@" + "0" * 64}).status_code == 404

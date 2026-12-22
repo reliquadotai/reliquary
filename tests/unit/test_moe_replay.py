@@ -171,3 +171,43 @@ def test_stats_before_a_forward_are_refused(model):
         replay.set(own, rows=len(IDS) - 1, prompt_len=PROMPT_LEN)
         with pytest.raises(RuntimeError):
             replay.stats()
+
+
+def test_stats_between_count_one_turns_rows(model):
+    from reliquary.moe.replay import RouterReplay
+
+    layers = len(_routers(model))
+    rows = len(IDS) - 1
+    with RouterReplay(model, inv_epsilon=EPS) as replay:
+        replay.set(_bottom(model), rows=rows, prompt_len=PROMPT_LEN)
+        _forward(model)
+        first, second = replay.stats_between(PROMPT_LEN - 1, 6), replay.stats_between(6, rows)
+        assert first == ((6 - PROMPT_LEN + 1) * layers,) * 2 and second == ((rows - 6) * layers,) * 2
+        assert (first[0] + second[0], first[1] + second[1]) == replay.stats()
+        with pytest.raises(ValueError):
+            replay.stats_between(0, 3)          # prompt rows are not measured
+
+
+def test_stats_between_on_recorded_rows():
+    """Without a Qwen4 in this transformers: the per-row record ``_measure`` keeps, read back per turn."""
+    from torch import nn
+
+    from reliquary.moe.replay import RouterReplay
+
+    class FakeTopKRouter(nn.Module):
+        top_k, num_experts = 2, 8
+
+    model = nn.Sequential(FakeTopKRouter(), FakeTopKRouter())
+    replay = RouterReplay(model, inv_epsilon=EPS)
+    replay.set(bytes([0, 1] * 2 * 9), rows=9, prompt_len=4)            # completion rows 3..8
+    with pytest.raises(RuntimeError):
+        replay.stats_between(3, 9)
+    logits = torch.zeros(6, 8)
+    logits[[0, 4], 5] = 1.0                                           # rows 3 and 7: an unclaimed expert ahead
+    for layer in range(2):
+        replay._measure(layer, logits, torch.tensor([[0, 1]] * 6))
+    assert replay.stats() == (4, 12)
+    assert replay.stats_between(3, 5) == (2, 4) and replay.stats_between(5, 7) == (0, 4)
+    assert replay.stats_between(7, 9) == (2, 4)
+    with pytest.raises(ValueError):
+        replay.stats_between(2, 5)

@@ -295,38 +295,6 @@ def test_a_refused_order_entry_is_named_in_the_control_status(monkeypatch):
 # -- I4. miners route without configuration; one source for the nginx regex --------
 
 
-def _miner_posts(job, job_id):
-    """Where a miner set up as `reliquary corpus mine` does posts a submission."""
-    from reliquary.miner.corpus_miner import HttpCorpusClient, submits_scoped
-
-    paths = []
-
-    class _Http:
-        def post(self, path, json=None):
-            paths.append(path)
-            return SimpleNamespace(status_code=200, json=lambda: {"ok": True},
-                                   raise_for_status=lambda: None)
-
-    client = HttpCorpusClient(_Http(), job_id=job_id)
-    client.scoped_submit = submits_scoped(job)
-    client.submit({})
-    return paths
-
-
-def test_a_miner_on_an_operator_corpus_job_keeps_the_legacy_submit(admin, monkeypatch):  # noqa: F811
-    """Deployed corpus controls answer 404 on the scoped submit: a prod job
-    (no marker in its manifest) is submitted on /corpus/submit, --job-id or not."""
-    from tests.unit.test_corpus_export import _job_spec
-
-    prod = _job_spec(job_id="code-qwen38-27b-v1", prompt_source="reliquary_code_v1")
-    assert _miner_posts(prod, "code-qwen38-27b-v1") == ["/corpus/submit"]
-    assert _miner_posts(prod, None) == ["/corpus/submit"]
-    # An order job declared by the admin carries the marker: its own route.
-    entry, job, _, _ = _declared_gen(admin, monkeypatch)
-    assert job.submit == "scoped"
-    assert _miner_posts(job, job.job_id) == [f"/corpus/jobs/{job.job_id}/submit"]
-
-
 def test_a_manifest_without_the_marker_stores_and_parses_as_before():
     from reliquary.corpus.job import JobError, parse_job
     from tests.unit.test_corpus_export import _job_spec
@@ -351,46 +319,6 @@ def test_the_order_control_refuses_a_generation_job_without_the_marker(monkeypat
     entry, job = _gen_entry_and_job()
     assert order_job_refusal(entry, job) is None
     assert "scoped" in order_job_refusal(entry, replace(job, submit=None))
-
-
-@pytest.mark.parametrize("prefix", ["order-", "sn81-", "a.b-"])
-def test_the_order_routes_follow_the_configured_prefix(prefix):
-    import re
-
-    from reliquary.eval.prompt_source import order_jobs_route_regex, order_routes_nginx
-
-    pattern = re.compile(order_jobs_route_regex(prefix))
-    assert pattern.match(f"/corpus/jobs/{prefix}gen-1/submit")
-    assert pattern.match(f"/corpus/jobs/{prefix}eval-1/job")
-    assert not pattern.match("/corpus/jobs/code-qwen38-27b-v1/submit")
-    assert not pattern.match(f"/corpus/jobs/{prefix}other-1/job")
-    snippet = order_routes_nginx(prefix, port=8791)
-    assert order_jobs_route_regex(prefix) in snippet
-    assert "^/corpus/internal/eval-audit/" in snippet and "127.0.0.1:8791" in snippet
-
-
-def test_the_nginx_snippet_is_printed_from_the_prefix_and_documented(monkeypatch):
-    from pathlib import Path
-
-    from typer.testing import CliRunner
-
-    from reliquary.cli.main import app
-
-    monkeypatch.setenv("RELIQUARY_ADMIN_TASK_PREFIX", "sn81-")
-    result = CliRunner().invoke(app, ["corpus", "order-nginx", "--port", "8791"])
-    assert result.exit_code == 0 and "sn81-" in result.output
-    assert "/corpus/owner/" not in result.output
-    private = CliRunner().invoke(app, ["corpus", "order-nginx", "--port", "8792", "--owner-leases"])
-    assert private.exit_code == 0
-    assert private.output.count("/corpus/owner/") == 1
-    route = private.output.split("location = /corpus/owner/lease-observations {")[1]
-    assert "proxy_pass http://127.0.0.1:8792;" in route
-    assert "proxy_cache off;" in route
-    assert "limit_except GET { deny all; }" in route
-    assert "proxy_set_header Authorization $http_authorization;" in route
-    assert "proxy_set_header X-Owner-Lease-Metrics $http_x_owner_lease_metrics;" in route
-    text = Path("docs/design/2026-10-01-evaluation-on-subnet-design.md").read_text()
-    assert "reliquary corpus order-nginx" in text
 
 
 # -- I5. the sampled audit of a generation order, through executor pairs ------------
@@ -552,32 +480,6 @@ def test_a_generation_order_settles_through_the_order_archives():
 
 
 # -- I5. what the order-control image needs ------------------------------------------
-
-
-def test_the_order_control_runtime_check_names_every_missing_piece(monkeypatch):
-    from reliquary.validator import eval_control
-
-    seen = []
-    monkeypatch.setattr(eval_control, "_import", lambda name: seen.append(name))
-    monkeypatch.setattr(eval_control, "_verify_environment", lambda env: None)
-    monkeypatch.setattr(eval_control, "_verify_rl_environment", lambda env: None)
-    report = eval_control.order_control_runtime_check()
-    assert set(seen) >= {"bittensor_drand", "huggingface_hub", "transformers"}
-    assert set(report["environments"]) == set(qual.ORDER_ENVIRONMENTS)
-    assert set(report["rl_environments"]) == set(trainable_environments())
-    assert report["ok"] is True
-
-    def missing(env):
-        raise ValueError(f"external environment distribution for {env} is not installed")
-
-    monkeypatch.setattr(eval_control, "_verify_environment", missing)
-    report = eval_control.order_control_runtime_check()
-    assert report["ok"] is False and "not installed" in report["environments"][GEN_ENV]
-
-    monkeypatch.setattr(eval_control, "_verify_environment", lambda env: None)
-    monkeypatch.setattr(eval_control, "_verify_rl_environment", missing)
-    report = eval_control.order_control_runtime_check()
-    assert report["ok"] is False and "not installed" in report["rl_environments"]["reliquary_hard_math_v1"]
 
 
 def test_every_trainable_environment_is_registered_and_installed_by_the_order_control_image():

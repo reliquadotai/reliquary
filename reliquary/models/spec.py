@@ -47,6 +47,18 @@ class LoraSpec:
     renderer_no_thinking: str
     # Miles native LoRA (--megatron-to-hf-mode raw) on these target groups; None: the launcher's defaults.
     native_targets: str | None = None
+    # Module-name suffixes an uploaded adapter may touch; empty = no adapter market for the family.
+    allowed_targets: tuple[str, ...] = ()
+    # Tokens per GPU a managed loop's Miles gateway is booted with (``--max-tokens-per-gpu``); None: the launcher's.
+    gateway_context: int | None = None
+    # Expert parallelism of the gateway (``--ep``): an MoE base's experts split over ``tp * ep`` GPUs. TP above 1
+    # turns on sequence parallel, which the routing stats refuse; EP keeps TP 1.
+    ep: int = 1
+
+    @property
+    def gpus(self) -> int:
+        """The GPUs a gateway runs on."""
+        return self.tp * self.ep
 
 
 @dataclass(frozen=True)
@@ -69,6 +81,10 @@ class MoeAudit:
     commitment_ttl_s: int = 14400
     group_bands: tuple[int, ...] = ()
     group_thresholds: tuple[float, ...] = ()
+    # The group window decides only once it also holds this many completion rows (0: on its sequences alone).
+    group_min_rows: int = 0
+    # Short of group_min_rows, the window still fails over this many times its allowance (0: it waits).
+    group_early_factor: float = 0.0
 
     def group_allowance(self, *, first_row: int, rows: int, layers: int) -> float:
         """The cells over a sequence may carry in its group window: ``layers`` times the threshold of each of rows
@@ -89,6 +105,15 @@ class MoeAudit:
 
 
 @dataclass(frozen=True)
+class MarketFactors:
+    """The per-base market's work-unit table: output tokens weigh ``f[band]``, the band read on the sequence's final
+    length against ``edges`` (an edge belongs to the lower band); input tokens to compute weigh ``g``."""
+    edges: tuple[int, ...]
+    f: tuple[float, ...]
+    g: float
+
+
+@dataclass(frozen=True)
 class Family:
     id: str
     label: str
@@ -103,3 +128,6 @@ class Family:
     lora: LoraSpec | None
     stack: str = "v1"
     moe_audit: MoeAudit | None = None
+    market_factors: MarketFactors | None = None
+    # Its adapters reach miners in vLLM form (each projection its own LoRA): no rewrite, no stacked rank.
+    lora_published_vllm_form: bool = False

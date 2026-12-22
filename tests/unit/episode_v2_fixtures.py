@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 
 from reliquary.protocol.service_contract import ServiceContract
-from reliquary.services.runtime import ServiceRuntime, protocol_slot_geometry
-from tests.unit.service_v2_fixtures import MATH, contract_v2_dict, qualification_v2
+from tests.unit.service_v2_fixtures import MATH, contract_v2_dict
 
 EPISODE = "reliquary_test_episode_v1"
 SANDBOX_ENV = "reliquary-swe"            # the fake gateway's env name (test_signed_episode_e2e)
@@ -73,20 +71,6 @@ def episode_contract(**kwargs) -> ServiceContract:
     return ServiceContract.from_dict(episode_contract_dict(**kwargs))
 
 
-def episode_runtime(tmp_path, contract=None, *, window=1) -> ServiceRuntime:
-    """A real runtime with ``window`` frozen and announced on the episode order."""
-    contract = contract or episode_contract()
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    rt = ServiceRuntime(tmp_path / "runtime.sqlite3", contract, qualification_v2(contract),
-                        now=time.time() - 10, drand_round_at=lambda instant: 1_000)
-    rt.ensure_checkpoint(checkpoint_n=0, repo="models/test", revision=REVISION)
-    picks, slots = protocol_slot_geometry()
-    rt.open_window(window, pools={name: POOL for name in contract.environments}, picks_target=picks,
-                   batch_slots=slots, now=time.time() - 5)
-    rt.announcement(window=window, randomness=WINDOW_BEACON)
-    return rt
-
-
 from reliquary.protocol.seed_pool import SeedPool  # noqa: E402
 
 
@@ -94,14 +78,6 @@ def episode_pool(contract, *, task=TASK, window=1, randomness=WINDOW_BEACON, che
     """The public pool of (EPISODE, task, window), exactly as the runtime announces it."""
     return SeedPool.from_contract(contract, environment=EPISODE, prompt_idx=task, checkpoint_hash=checkpoint,
                                   pool_epoch=window, randomness=randomness)
-
-
-def episode_precommit(contract, *, hotkey, task=TASK, window=1):
-    from reliquary.protocol.service_episode import EpisodePrecommit
-
-    return EpisodePrecommit(order=contract.sha256, window=window, environment=EPISODE, task_index=task,
-                            checkpoint=REVISION,
-                            pool_sha256=episode_pool(contract, task=task, window=window).sha256, hotkey=hotkey)
 
 
 def signed_episode_metadata(*, precommit_sha256, seed_index, spans, transcript, stop="agent_completed") -> dict:
@@ -190,78 +166,6 @@ def episode_signers(tmp_path):
 
 
 FIRST_TURN_TEXT = 20
-
-
-def play_episode(*, validator, machine, precommit, seed, session_id, reward, calls=1, output="ok",
-                 last=None, issued_at=None, last_calls=0):
-    """One honest two-turn episode in the fake renderer's ids (``tests.unit.test_trajectory_parse``):
-    turn 1 (twenty text tokens, so the default episode has exactly CHALLENGE_K model tokens) makes
-    ``calls`` bash calls, each answered by one signed call record; turn 2 (``last``,
-    default nine text tokens, ``last_calls`` calls and the terminator) ends it; the gateway signed a
-    record for each of ``last_calls`` (a turn cut by a limit after its calls ran). Returns
-    ``(tokens, spans, transcript)``: tokens with the prompt, absolute spans, the gateway-signed
-    transcript (graded ``reward``)."""
-    from reliquary_sandbox.observation import render_observation
-
-    from reliquary.corpus.signed_parse import signed_records
-    from reliquary.protocol.service_episode import rl_engagement
-    from tests.unit.sandbox_fixtures import NOW, claims, transcript
-    from tests.unit.test_trajectory_parse import CALL, TERM, TEXT, FakeRenderer
-
-    renderer = FakeRenderer()
-    issued_at = NOW if issued_at is None else issued_at
-    prompt = renderer.initial_ids(PROMPT_TEXT)
-    first = [TEXT] * FIRST_TURN_TEXT + [CALL] * calls + [TERM]
-    session = claims(session_id=session_id, hotkey=precommit.hotkey,
-                     engagement=rl_engagement(precommit.window, precommit.sha256, seed), split=SPLIT,
-                     index=precommit.task_index, checkpoint=precommit.checkpoint, issued_at=issued_at,
-                     expires_at=issued_at + 4500)
-    signed = transcript(validator, machine, session, status="graded", reward=float(reward),
-                        env_package=ENV_PACKAGE,
-                        calls=[{"turn": 0, "k": k, "arguments": {"command": f"c{k}"}, "output": output}
-                               for k in range(calls)]
-                        + [{"turn": 1, "k": k, "arguments": {"command": f"c{k}"}, "output": output}
-                           for k in range(last_calls)])
-    observations = [render_observation(body.to_dict()) for body in signed_records(signed).calls[:calls]]
-    full = renderer.next_prompt(prompt, first, observations)
-    tokens = full + (list(last) if last is not None else [TEXT] * 9 + [CALL] * last_calls + [TERM])
-    spans = [(len(prompt), len(prompt) + len(first)), (len(full), len(tokens))]
-    return tokens, spans, signed
-
-
-def half_rewards() -> list[float]:
-    from reliquary.constants import M_ROLLOUTS
-
-    return [1.0] * (M_ROLLOUTS // 2) + [0.0] * (M_ROLLOUTS - M_ROLLOUTS // 2)
-
-
-def episode_group(contract, *, validator, machine, hotkey="5Hot", rewards=None, seeds=None, task=TASK,
-                  window=1, calls=1, last=None, stop="agent_completed", last_calls=0):
-    """M honest episodes of one precommit, one per chosen seed (rollout i plays seed i of the selection)."""
-    from types import SimpleNamespace
-
-    from reliquary.constants import M_ROLLOUTS
-    from reliquary.protocol.service_submission import ServiceBinding
-
-    pool = episode_pool(contract, task=task, window=window)
-    precommit = episode_precommit(contract, hotkey=hotkey, task=task, window=window)
-    selection = pool.selection(list(range(M_ROLLOUTS)) if seeds is None else list(seeds))
-    rewards = half_rewards() if rewards is None else list(rewards)
-    rollouts = []
-    for index, seed in enumerate(selection.seeds):
-        tokens, spans, signed = play_episode(validator=validator, machine=machine, precommit=precommit, seed=seed,
-                                             session_id=f"s-{seed}", reward=rewards[index], calls=calls, last=last,
-                                             last_calls=last_calls)
-        episode = signed_episode_metadata(precommit_sha256=precommit.sha256, seed_index=seed, spans=spans,
-                                          transcript=signed, stop=stop)
-        commit = signed_episode_commit(tokens=tokens, spans=spans, episode=episode, selection=selection,
-                                       index=index, contract=contract)
-        rollouts.append(SimpleNamespace(tokens=tokens, reward=0.0, commit=commit, env_name=EPISODE))
-    request = SimpleNamespace(
-        miner_hotkey=hotkey, prompt_idx=task, window_start=window, checkpoint_hash=REVISION,
-        pool_selection=selection.to_dict(), rollouts=rollouts,
-        service_binding=ServiceBinding(contract.sha256, "training").to_dict())
-    return SimpleNamespace(request=request, precommit=precommit, selection=selection, pool=pool, rewards=rewards)
 
 
 def batch_request(group):

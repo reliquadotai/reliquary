@@ -21,7 +21,7 @@ def tinker_markets(listing: Iterable[Mapping[str, Any]], *, model_id: str, revis
                    pinned: str | None = None) -> list[dict]:
     """The open Tinker markets of ``model_id`` (and ``revision`` when given) in a ``GET /rl/tasks`` answer, best
     price first (ties to the lowest task id): ``{"task_id", "revision", "price"}``. ``pinned``: that task only."""
-    found = []
+    found, bases = [], {}
     for row in listing:
         view = row.get("auction") if isinstance(row, Mapping) else None
         if not isinstance(view, Mapping) or view.get("kind") != "tinker" or not view.get("open"):
@@ -33,8 +33,18 @@ def tinker_markets(listing: Iterable[Mapping[str, Any]], *, model_id: str, revis
         if revision is not None and model.get("revision") != revision:
             continue
         price = view.get("price_alpha_per_mtoken")
-        found.append({"task_id": task_id, "revision": model.get("revision"),
-                      "price": float(price) if isinstance(price, (int, float)) else 0.0})
+        entry = {"task_id": task_id, "revision": model.get("revision"),
+                 "price": float(price) if isinstance(price, (int, float)) else 0.0}
+        base = view.get("base")
+        if base:                     # one market process per base: one URL, an open order's (it outlives a retired one)
+            seen = bases.get(base)
+            if seen is not None:
+                if view.get("order_open") and not seen[1]:
+                    found[found.index(seen[0])] = entry
+                    bases[base] = (entry, True)
+                continue
+            bases[base] = (entry, bool(view.get("order_open")))
+        found.append(entry)
     return sorted(found, key=lambda m: (-m["price"], m["task_id"]))
 
 

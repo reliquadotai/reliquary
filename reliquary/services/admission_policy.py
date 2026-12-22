@@ -88,20 +88,6 @@ MATH_ENVIRONMENTS = frozenset({"openmathinstruct", "reliquary_dapo_math_v1", "re
 EXPLORATION_TRUNCATED = "truncated"
 
 
-def default_missing_box(environment: str) -> str:
-    """The ``missing_box`` value a contract should carry for this environment (its type decides)."""
-    return MISSING_BOX_UNCERTAIN if environment in MATH_ENVIRONMENTS else MISSING_BOX_GRADED
-
-
-def missing_box_problems(contract: ServiceContract) -> list[str]:
-    """R22: every env's ``missing_box`` must be its by-type default; one line per env that is not."""
-    return [
-        f"{name}: missing_box is {env['missing_box']!r}, the default for its type is {default_missing_box(name)!r}"
-        for name, env in sorted(contract.environments.items())
-        if env["missing_box"] != default_missing_box(name)
-    ]
-
-
 def missing_box_is_uncertain(environment: str, contract: ServiceContract) -> bool:
     """Whether a properly terminated completion with no ``\\boxed`` is an uncertain outcome.
 
@@ -122,12 +108,6 @@ def _indices(values, size: int) -> tuple[int, ...]:
     if any(type(index) is not int or not 0 <= index < size for index in out):
         raise ValueError("a rollout index must identify one rollout of the group")
     return out
-
-
-def uncertain_rollout_indices(*, truncated_indices=(), unboxed_indices=(), size: int) -> tuple[int, ...]:
-    """Rollouts whose reward is not trusted: cut by the length cap (every environment), or
-    terminated without a box where the caller established that a missing box is uncertain."""
-    return _indices((*truncated_indices, *unboxed_indices), size)
 
 
 @dataclass(frozen=True, slots=True)

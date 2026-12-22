@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from reliquary.constants import CODE_ADMISSION_WALL_SECONDS, MATH_ADMISSION_WALL_SECONDS
-from reliquary.protocol.episode_retry import RETRYABLE_STAGES
 from reliquary.protocol.service_episode import GROUPS_IN_FLIGHT
 from reliquary.protocol.submission import RejectReason
 from reliquary.sandbox.rl_engagements import NoOutcomes, SessionOutcomes
@@ -495,5 +494,5 @@ class EpisodeGroupIntake:
 
 
 __all__ = ["ADMISSION_DEADLINE_S", "CLAIM_HOLD_WALLS", "CLAIM_TTL_MARGIN", "CheckProgress", "DEFAULT_MAX_CHECKS_IN_FLIGHT",
-           "DEFAULT_MAX_CHECKS_PER_MINUTE", "MAX_CHECKS_RUNNING", "RETRYABLE_STAGES", "EpisodeClaim",
+           "DEFAULT_MAX_CHECKS_PER_MINUTE", "MAX_CHECKS_RUNNING", "EpisodeClaim",
            "EpisodeGroupIntake"]

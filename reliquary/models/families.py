@@ -1,14 +1,19 @@
 """The family data. Shapes and revisions read from HF config.json on 2026-12-14 (Qwen4: 2026-12-18).
 
-Launch catalogue (2026-12-17): Qwen3.5 9B and Qwen3.8 27B; Qwen4 joins once its routing audit is live. The other
-families are closed to new work; their code stays, and running jobs finish."""
+Launch catalogue (2026-12-17): Qwen3.5 9B and Qwen3.8 27B; Qwen4 (2026-12-19): batch, eval and LoRA RL; agentic
+under native@1 (2026-12-22). The other families are closed to new work; their code stays, and running jobs finish."""
 from __future__ import annotations
 
-from reliquary.models.spec import Base, Family, LoraSpec, MoeAudit, RlFit, Shape
+from reliquary.models.spec import Base, Family, LoraSpec, MarketFactors, MoeAudit, RlFit, Shape
 
 _R = "renderers:qwen38@"
 _CTX = 65536
 _T1 = ("H100", "H200", "B200")
+QWEN4_LORA_TARGETS = (
+    *(f"self_attn.{m}_proj" for m in "qkvo"),
+    *(f"linear_attn.{m}" for m in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj")),
+    *(f"shared_expert.{m}_proj" for m in ("gate", "up", "down")),
+)
 
 
 def _tasks(open_=(), early=()):
@@ -78,14 +83,23 @@ FAMILIES: tuple[Family, ...] = (
     Family(
         "qwen4-35b-a3b", "Qwen4 35B A3B", "Qwen4MoeForConditionalGeneration", Shape(2048, 40, 256), 35, 3,
         (Base("Qwen/Qwen4-35B-A3B", "c93e56b88723044caa5fb44d752795e41f7a0cc8", "qwen4-35B-A3B"),),
-        _tasks(), None, (),
-        LoraSpec(("H200",), 1, 32, "reliquary_qwen4", "reliquary_qwen4_disable_thinking", native_targets="attn,mlp"),
+        # Turns rendered by the harness's own qwen4 module, under native@1 only (agentic.renderers)
+        _tasks(("batch", "eval", "agentic", "rl_lora")), "reliquary-harness:qwen4@", (),
+        # EP2 on 2 H200, 32768 tokens per GPU: on one H200 (a ~114 GB base) a managed run filled the card and its
+        # trainer died at step 11 (OOM, 2026-12-20); two hold the experts in halves with room for multi-turn
+        # episodes. TP stays 1: TP2 turns on sequence parallel, which the routing stats refuse.
+        LoraSpec(("H200",), 1, 32, "reliquary_qwen4", "reliquary_qwen4_disable_thinking", native_targets="attn,mlp",
+                allowed_targets=QWEN4_LORA_TARGETS, gateway_context=32768, ep=2),
         stack="qwen4",
         moe_audit=MoeAudit(
             replay=True, draw_floor=0.95, inv_epsilon=0.1, group_size=16, group_threshold=0.0030, top_k=8,
             calibrated_on="2026-12-16 H200: replay match 0.992; V2 forced-draw trace 2026-12-18; "
                           "rank-32 adapters worst 0.960 (2026-12-18); multi-turn episodes to 60k (2026-12-19)",
-            group_bands=(32768,), group_thresholds=(0.0030, 0.0040),
+            group_bands=(32768,), group_thresholds=(0.0030, 0.0040), group_min_rows=32768,
+            group_early_factor=2.0,
         ),
+        # 1x H200, full batches, no prefix cache (LoRA market phase 0, 2026-12-18)
+        market_factors=MarketFactors((8192, 32768, 65536), (1.00, 2.05, 3.06, 5.45), 0.076),
+        lora_published_vllm_form=True,
     ),
 )

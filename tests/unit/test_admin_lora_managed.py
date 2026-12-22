@@ -6,6 +6,8 @@ import time
 
 import pytest
 
+import reliquary.env_catalog  # noqa: F401 - both load their catalog at import: the code's, before the fixture's file
+import reliquary.protocol.environment_catalog  # noqa: F401
 from reliquary.admin import training
 from reliquary.admin.training import (
     CreateLora, LoraMixRefused, LoraTraining, TrainingEnvironment, lora_mix_check, lora_order_digest,
@@ -21,6 +23,29 @@ TRAINING = {"group_size": 8, "groups_per_batch": 32, "learning_rate": 4e-5, "lor
             "max_completion_tokens": 2048, "temperature": 1.0}
 MIX = [{"name": DAPO, "share_bps": 7000}, {"name": CODE, "share_bps": 3000}]
 GATEWAY = "https://lora-abc.example.com"
+
+
+def _version(name, digest="a"):
+    return f"customer:reliquary/{name}@" + digest * 64
+
+
+def registry_document(*, without=(), versions=None):
+    """A served catalog naming each code catalog env (as ``reliquary registry sync`` writes it)."""
+    from reliquary.env_catalog import CODE_CATALOG, catalog_document
+
+    versions = versions or {}
+    return {"schema": "reliquary/env-catalog/v1", "environments": [
+        {**e, "version": versions.get(e["name"], _version(e["name"]))}
+        for e in catalog_document(CODE_CATALOG)["environments"] if e["name"] not in without]}
+
+
+@pytest.fixture(autouse=True)
+def served_registry(tmp_path, monkeypatch):
+    """Every test runs on a host serving the registry (it is mandatory for managed mixes)."""
+    path = tmp_path / "env-catalog.json"
+    path.write_text(json.dumps(registry_document()))
+    monkeypatch.setenv("RELIQUARY_ENV_CATALOG_FILE", str(path))
+    return path
 
 
 def _training(**over):
@@ -77,14 +102,82 @@ def test_check_refuses_episode_env():
     assert refused.value.code == "environment_not_single_turn"
 
 
-def test_check_refuses_agentic_customer_env():
-    def customer_env(name, account):
-        return {"kind": "agentic"}
+def _agentic_check(env, *, runner=None, training_over=None):
+    from tests.unit.test_customer_env_training import GATEWAY, agentic
 
-    env = TrainingEnvironment(name="customer:acme/tools@1", share_bps=10000, max_new_tokens=1024)
+    runner = {"grader_socket": True, "sandbox": True, "written_at": time.time()} if runner is None else runner
+    return lora_mix_check(Q9, [env], _training(**(training_over or {})), account="acme", customer_env=agentic(),
+                          customer_identity=lambda: GATEWAY, runner=runner, running=0, limit=4)
+
+
+def test_check_agentic_customer_env_carries_its_episode_block():
+    from reliquary.validator.rl_async_episodes import validate_episode_block
+    from tests.unit.test_customer_env_training import AGENTIC, GATEWAY
+
+    env = TrainingEnvironment(name=AGENTIC, share_bps=10000, max_new_tokens=4096, max_turns=24)
+    (resolved,) = _agentic_check(env, training_over={"max_completion_tokens": 1024})["environments"]
+    assert resolved["name"] == AGENTIC and resolved["max_turns"] == 24 and resolved["max_new_tokens"] == 1024
+    block = resolved["episode"]
+    assert block["catalogue"] == {"customer": {"env_id": AGENTIC, "tasks_sha256": "c" * 64}}
+    assert block["episode"]["max_turns"] == 24 and block["episode"]["max_tokens_per_turn"] == 1024
+    assert block["episode"]["env_package"] == GATEWAY
+    assert validate_episode_block("v_x", block)["episode"] == block["episode"]
+
+
+def test_check_agentic_needs_max_turns():
+    from tests.unit.test_customer_env_training import AGENTIC
+
+    env = TrainingEnvironment(name=AGENTIC, share_bps=10000, max_new_tokens=1024)
+    with pytest.raises(LoraMixRefused) as refused:
+        _agentic_check(env)
+    assert refused.value.code == "environment_not_trainable"
+
+
+def test_check_agentic_needs_the_sandbox():
+    from tests.unit.test_customer_env_training import AGENTIC
+
+    env = TrainingEnvironment(name=AGENTIC, share_bps=10000, max_new_tokens=1024, max_turns=8)
+    with pytest.raises(LoraMixRefused) as refused:
+        _agentic_check(env, runner={"grader_socket": True, "written_at": time.time()})
+    assert refused.value.code == "environment_sandbox_unavailable"
+
+
+def test_check_agentic_needs_a_base_with_a_turn_renderer(monkeypatch):
+    import dataclasses
+
+    from reliquary.models import registry as models
+    from tests.unit.test_customer_env_training import AGENTIC
+
+    family = models.family_for_repo(Q9)
+    monkeypatch.setattr(models, "family_for_repo", lambda model: dataclasses.replace(family, renderer=None))
+    env = TrainingEnvironment(name=AGENTIC, share_bps=10000, max_new_tokens=1024, max_turns=8)
+    with pytest.raises(LoraMixRefused) as refused:
+        _agentic_check(env)
+    assert refused.value.code == "model_no_turn_renderer"
+
+
+def test_check_route_store_failure_is_503(monkeypatch, request):
+    async def unreachable(body, *, customer_env, store):
+        raise OSError("r2 down")
+
+    monkeypatch.setattr(training, "read_version_sources", unreachable)
+    on = request.getfixturevalue("on")
+    answer = on("POST", "/admin/v1/training/lora/check", {"model": Q9, "environments": MIX, "training": TRAINING})
+    assert answer.status_code == 503 and answer.json()["code"] == "customer_env_tasks_unavailable"
+
+
+def test_check_refuses_max_turns_on_a_single_turn_env():
+    def customer_env(name, account):
+        return {"kind": "single_turn"}
+
+    env = TrainingEnvironment(name="customer:acme/math@1", share_bps=10000, max_new_tokens=1024, max_turns=4)
     with pytest.raises(LoraMixRefused) as refused:
         lora_mix_check(Q9, [env], _training(), account="acme", customer_env=customer_env,
-                       runner={"grader_socket": True, "written_at": time.time()}, running=0, limit=4)
+                       runner={"grader_socket": True, "sandbox": True, "written_at": time.time()}, running=0,
+                       limit=4)
+    assert refused.value.code == "environment_not_single_turn"
+    with pytest.raises(LoraMixRefused) as refused:
+        _check([{"name": DAPO, "share_bps": 10000, "max_turns": 4}])
     assert refused.value.code == "environment_not_single_turn"
 
 
@@ -105,9 +198,46 @@ def test_check_refuses_code_without_grader():
     assert refused.value.code == "environment_grader_unavailable"
 
 
-def test_check_refuses_untrainable_native():
+def test_check_refuses_an_env_the_registry_does_not_serve(served_registry):
     with pytest.raises(LoraMixRefused) as refused:
         _check([{"name": "no_such_env_v1", "share_bps": 10000}])
+    assert refused.value.code == "environment_not_in_registry"
+    served_registry.write_text(json.dumps(registry_document(without=(CODE,))))
+    with pytest.raises(LoraMixRefused) as refused:      # a code catalog env the registry dropped
+        _check()
+    assert refused.value.code == "environment_not_in_registry" and CODE in refused.value.message
+
+
+@pytest.mark.parametrize("body", [None, "", "{}", "not json"])
+def test_check_without_a_readable_registry_is_refused(served_registry, monkeypatch, body):
+    if body is None:
+        monkeypatch.delenv("RELIQUARY_ENV_CATALOG_FILE")
+    else:
+        served_registry.write_text(body)
+    with pytest.raises(LoraMixRefused) as refused:
+        _check()
+    assert refused.value.code == "registry_unavailable"
+
+
+def test_check_never_falls_back_to_the_code_catalog_for_a_customer_only_mix(monkeypatch):
+    def customer_env(name, account):
+        return {"kind": "single_turn"}
+
+    monkeypatch.delenv("RELIQUARY_ENV_CATALOG_FILE")
+    envs = [TrainingEnvironment(name="customer:acme/math@1", share_bps=10000, max_new_tokens=1024)]
+    with pytest.raises(LoraMixRefused) as refused:
+        lora_mix_check(Q9, envs, _training(), account="acme", customer_env=customer_env,
+                       runner={"grader_socket": True, "written_at": time.time()}, running=0, limit=4)
+    assert refused.value.code == "registry_unavailable"
+
+
+def test_check_refuses_untrainable_native(served_registry):
+    document = registry_document()
+    document["environments"].append({"name": "reliquarylogic_v1", "version": _version("reliquarylogic_v1"),
+                                     "kind": "single_turn", "rows": []})
+    served_registry.write_text(json.dumps(document))
+    with pytest.raises(LoraMixRefused) as refused:
+        _check([{"name": "reliquarylogic_v1", "share_bps": 10000}])      # served, but no RL rows
     assert refused.value.code == "environment_not_trainable"
 
 
@@ -465,3 +595,105 @@ def test_view_retired_time_is_the_round_in_epoch_seconds(on, monkeypatch):
 
     monkeypatch.setattr(service, "_round_time", unknown)
     assert training.training_view(retired)["retired_time"] is None
+
+
+# Registry first: a catalog env trains as its native registry version.
+
+SWE = "reliquary-swe"
+SWE_TEMPLATE = {  # what `python -m reliquary.environment.bridged_episode describe` gives an operator to review
+    "catalogue": {"package": "reliquary-swe==0.3.0", "rl_split": "train", "image_lock_sha256": "7" * 64,
+                  "options": {"defaults": {"per_call_timeout_s": 600}, "tools": ["bash", "edit"],
+                              "splits": {"train": {"split": "train"}}}},
+    "episode": {"kind": "signed-sandbox-episode/v1", "sandbox_env": "reliquary-swe", "split": "train",
+                "env_package": "reliquary-swe==0.3.0+ge8e1f1ed62a639ae.vfb2", "tools": ["bash", "edit"],
+                "max_turns": 48, "max_tokens_per_turn": 16384, "max_episode_tokens": 65536,
+                "budgets": {"cpu_s": 3600, "disk_bytes": 10737418240, "max_calls": 192, "memory_bytes": 2147483648,
+                            "per_call_timeout_s": 600, "pids": 1024, "wall_s": 7200}},
+    "rows": {"start": 9276, "end": 11248},
+}
+
+
+def _native_check(envs, *, templates=None, versions=None, runner=None, **over):
+    runner = {"grader_socket": True, "sandbox": True, "written_at": time.time()} if runner is None else runner
+    return lora_mix_check(Q9, [TrainingEnvironment(**e) for e in envs], _training(**over), account=None,
+                          customer_env=None, runner=runner, running=0, limit=4,
+                          registry=registry_document(versions=versions), episode_template=(templates or {}).get)
+
+
+def test_check_rows_name_each_native_envs_registry_version():
+    version = _version(DAPO, "d")
+    rows = _native_check(MIX, versions={DAPO: version})["environments"]
+    assert [(r["name"], r.get("version")) for r in rows] == [(DAPO, version), (CODE, _version(CODE))]
+
+
+def test_check_a_native_agentic_env_trains_with_its_episode_block():
+    from reliquary.agentic.blocks import episode_env_alias, validate_episode_block
+
+    version = "customer:reliquary/reliquary-swe@" + "b" * 64
+    (row,) = _native_check([{"name": SWE, "share_bps": 10000, "max_new_tokens": 4096, "max_turns": 24}],
+                           templates={SWE: SWE_TEMPLATE}, versions={SWE: version},
+                           max_completion_tokens=2048)["environments"]
+    assert row["name"] == SWE and row["version"] == version and row["max_turns"] == 24
+    assert row["max_new_tokens"] == 2048 and row["thinking"] is True
+    episode = row["episode"]["episode"]
+    assert episode["max_turns"] == 24 and episode["max_tokens_per_turn"] == 2048
+    assert row["episode"]["catalogue"] == SWE_TEMPLATE["catalogue"] and row["episode"]["rows"] == SWE_TEMPLATE["rows"]
+    assert episode_env_alias(SWE) == "reliquary_swe"
+    assert validate_episode_block(episode_env_alias(SWE), row["episode"]) == row["episode"]
+
+
+@pytest.mark.parametrize("env,templates,code", [
+    ({"name": SWE, "share_bps": 10000, "max_turns": 8}, {}, "environment_not_trainable"),         # no template
+    ({"name": SWE, "share_bps": 10000}, {SWE: SWE_TEMPLATE}, "environment_not_single_turn"),     # no max_turns
+    ({"name": "envscaler_tools_v2", "share_bps": 10000, "max_turns": 8}, {}, "environment_not_trainable"),
+])
+def test_check_refuses_a_native_agentic_env_it_cannot_play(env, templates, code):
+    with pytest.raises(LoraMixRefused) as refused:
+        _native_check([env], templates=templates)
+    assert refused.value.code == code
+
+
+def test_check_a_native_agentic_env_needs_the_sandbox():
+    with pytest.raises(LoraMixRefused) as refused:
+        _native_check([{"name": SWE, "share_bps": 10000, "max_turns": 8}], templates={SWE: SWE_TEMPLATE},
+                      runner={"grader_socket": True, "written_at": time.time()})
+    assert refused.value.code == "environment_sandbox_unavailable"
+
+
+def test_episode_templates_are_read_from_the_operators_file(tmp_path, monkeypatch):
+    path = tmp_path / "templates.json"
+    path.write_text(json.dumps({SWE: SWE_TEMPLATE}))
+    monkeypatch.setenv(training.EPISODE_TEMPLATES_ENV, str(path))
+    assert training.native_episode_template(SWE) == SWE_TEMPLATE
+    assert training.native_episode_template(DAPO) is None
+    monkeypatch.delenv(training.EPISODE_TEMPLATES_ENV)
+    assert training.native_episode_template(SWE) is None
+
+
+def test_check_route_pins_the_served_registry_version(on, served_registry):
+    version = _version(DAPO, "d")
+    served_registry.write_text(json.dumps(registry_document(versions={DAPO: version})))
+    # named by its native version or by its catalog env: the same row
+    for name in (version, DAPO):
+        mix = [{"name": name, "share_bps": 7000}, {"name": CODE, "share_bps": 3000}]
+        answer = on("POST", "/admin/v1/training/lora/check", {"model": Q9, "environments": mix, "training": TRAINING})
+        assert answer.status_code == 200, answer.text
+        assert [(e["name"], e.get("version")) for e in answer.json()["environments"]] == [(DAPO, version),
+                                                                                         (CODE, _version(CODE))]
+
+
+@pytest.mark.parametrize("route", ["/admin/v1/training/lora/check", "/admin/v1/training/lora"])
+def test_routes_refuse_without_a_readable_registry(on, served_registry, monkeypatch, route):
+    body = _order("r1") if route.endswith("/lora") else {"model": Q9, "environments": MIX, "training": TRAINING}
+    monkeypatch.delenv("RELIQUARY_ENV_CATALOG_FILE")
+    answer = on("POST", route, body)
+    assert answer.status_code == 503 and answer.json()["code"] == "registry_unavailable", answer.text
+    # a native version id cannot be mapped either: the same refusal, before anything else
+    native = {**body, "environments": [{"name": _version(DAPO), "share_bps": 10000}]}
+    answer = on("POST", route, native)
+    assert answer.status_code == 503 and answer.json()["code"] == "registry_unavailable", answer.text
+    served_registry.write_text(json.dumps(registry_document(without=(CODE,))))
+    monkeypatch.setenv("RELIQUARY_ENV_CATALOG_FILE", str(served_registry))
+    answer = on("POST", route, body)
+    assert answer.status_code == 422 and answer.json()["code"] == "environment_not_in_registry", answer.text
+    assert on("GET", "/admin/v1/training/lora").json()["orders"] == []

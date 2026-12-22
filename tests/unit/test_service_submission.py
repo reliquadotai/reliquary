@@ -1,5 +1,4 @@
 import copy
-from types import SimpleNamespace
 import pytest
 
 from reliquary.constants import CHALLENGE_K, M_ROLLOUTS
@@ -108,48 +107,6 @@ def test_optional_fields_remain_absent_in_legacy_serialization():
     miner = MinerState(state=WindowState.OPEN, window_n=1, anchor_block=1, environments={})
     assert "service_policy" not in state.model_dump()
     assert "service_policy" not in miner.model_dump()
-
-
-@pytest.mark.parametrize("pool", [False, True])
-def test_real_sr25519_service_proof_and_envelope_reject_mutated_intent(monkeypatch, pool):
-    from bittensor_wallet import Keypair
-    from reliquary.protocol import signatures
-
-    # Fixed test-only key; never an operational wallet.
-    key = Keypair.create_from_seed("0x" + "01" * 32)
-    wallet = SimpleNamespace(hotkey=key)
-    monkeypatch.setattr(signatures, "bt", SimpleNamespace(Keypair=Keypair))
-    commit = _commit(pool=pool)
-    metadata = commit["rollout"]
-    commit["signature"] = signatures.sign_service_commit_binding(
-        commit["tokens"], commit["beacon"]["randomness"], "test", 1,
-        commit["commitments"], metadata["service_binding"], wallet,
-        seed_pool=metadata.get("seed_pool"),
-    ).hex()
-    assert signatures.verify_commit_signature(commit, key.ss58_address)
-    for field, value in (("purpose", "training"), ("contract_sha256", "cc" * 32), ("rollout_index", 1)):
-        altered = copy.deepcopy(commit)
-        altered["rollout"]["service_binding"][field] = value
-        assert not signatures.verify_commit_signature(altered, key.ss58_address)
-    assert not signatures.verify_commit_signature({**commit, "proof_version": "v7"}, key.ss58_address)
-    if pool:
-        altered = copy.deepcopy(commit)
-        altered["rollout"]["seed_pool"]["seed_index"] = SEEDS[0] + 1
-        assert not signatures.verify_commit_signature(altered, key.ss58_address)
-    fields = dict(miner_hotkey=key.ss58_address, window_start=4, prompt_idx=7,
-                  merkle_root="aa" * 32, checkpoint_hash="d" * 40, drand_round=9,
-                  randomness="ab" * 32, nonce="fresh",
-                  service_binding=ServiceBinding("aa" * 32, "exploration").to_dict(),
-                  pool_selection=PoolSelection("bb" * 32, SEEDS).to_dict() if pool else None)
-    sig = signatures.sign_envelope(wallet=wallet, **fields).hex()
-    assert signatures.verify_envelope_signature(envelope_signature=sig, **fields)
-    assert not signatures.verify_envelope_signature(envelope_signature=sig,
-        **{**fields, "service_binding": ServiceBinding("aa" * 32, "training").to_dict()})
-    assert not signatures.verify_envelope_signature(envelope_signature=sig,
-        **{**fields, "service_binding": None})
-    if pool:
-        assert not signatures.verify_envelope_signature(envelope_signature=sig,
-            **{**fields, "pool_selection": PoolSelection("bb" * 32, OTHER).to_dict()})
 
 
 def test_request_schema_bounds_the_selection_to_one_seed_per_rollout():

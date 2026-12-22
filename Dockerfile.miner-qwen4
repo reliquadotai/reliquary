@@ -38,4 +38,4 @@ USER 10001:10001
 HEALTHCHECK NONE
 # The operator supplies the authenticated corpus mining command.
 ENTRYPOINT []
-CMD ["reliquary", "corpus", "mine", "--help"]
+CMD ["reliquary", "mine-tinker", "--help"]

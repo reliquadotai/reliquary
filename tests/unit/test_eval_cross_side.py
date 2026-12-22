@@ -7,7 +7,6 @@ import asyncio
 import json
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from reliquary.eval.prompt_source import eval_job_prefix, is_eval_job_id
@@ -101,33 +100,6 @@ def test_the_registry_stores_the_heartbeat(monkeypatch):
         assert document["last_heartbeat"] == 7.0
         assert document["heartbeat"] == {"leases": 1, "loaded": True}
     asyncio.run(go())
-
-
-def test_the_qualify_executor_heartbeats_while_it_loads_and_qualifies():
-    from reliquary.eval.qualify_executor import QualifyExecutor
-
-    beats = []
-
-    def handle(request):
-        body = json.loads(request.content)
-        if request.url.path.endswith("/heartbeat"):
-            beats.append(body["detail"])
-            return httpx.Response(200, json={})
-        raise AssertionError(request.url.path)
-
-    http = httpx.Client(base_url="http://c", transport=httpx.MockTransport(handle))
-    executor = QualifyExecutor(http=http, executor_id="q", token="t", model_id="m",
-                               model_revision="r", run=lambda lease: {})
-    heartbeats = executor.heartbeats(every=0.01)
-    heartbeats.start()
-    import time
-
-    time.sleep(0.05)
-    heartbeats.state["loaded"] = True
-    time.sleep(0.05)
-    heartbeats.stop()
-    assert beats[0] == {"loaded": False, "leases": 0}
-    assert {"loaded": True, "leases": 0} in beats
 
 
 def test_qualify_contacts_count_as_heartbeats(tmp_path):

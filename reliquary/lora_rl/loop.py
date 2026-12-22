@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from reliquary.lora_rl.cooldown import BOOK_FILE
 from reliquary.lora_rl.metrics import group_measurements, metric_step, step_configuration
 from reliquary.lora_rl.registry_rl import build_classes, coalesce_cookbook_sampling
 
@@ -33,7 +34,10 @@ logger = logging.getLogger(__name__)
 
 # Seconds before the deadline at which the loop stops, so that the final save lands before the market stops.
 FINAL_SAVE_MARGIN_S = 900.0
+# Before a step's spend is measured, an agentic rollout is taken as this many turns of the completion cap.
+AGENTIC_TURNS_ESTIMATE = 4
 RECIPE_NAME = "reliquary_lora_rl"
+SESSIONS_FILE = "sessions.json"     # the loop's share of the host's sandbox sessions (``agentic_rl.SessionBudget``)
 # Asynchronous RL: the miners sample the next step while the pod trains this one. A step trains groups sampled
 # about this many steps back; the gateway's draw gate (match floor) holds the miners to the recent adapters.
 SAMPLING_STEPS_AHEAD = 1
@@ -69,6 +73,16 @@ class LoopStopped(Exception):
         self.reason, self.batch = reason, batch
 
 
+LONG_REPLY_TOKENS = 8192
+
+
+def _save_every(lora: Mapping[str, Any]) -> int:
+    """Every step when replies are long or episodes: a save takes about a minute, such a step ten or more."""
+    slow = (int(lora["training"]["max_completion_tokens"]) >= LONG_REPLY_TOKENS
+            or any(e.get("episode") for e in lora["environments"]))
+    return 1 if slow else 5
+
+
 @dataclass(frozen=True)
 class LoopSpec:
     task_id: str
@@ -87,13 +101,21 @@ class LoopSpec:
     account: str | None
     log_path: str
     seed: int = 0
-    save_every: int = 10
+    save_every: int = 5          # a restart resumes from the last save: at most 4 steps redone (``_save_every``)
+    model_revision: str | None = None
+    # An agentic env's episode block (``customer_env.rl_episodes.episode_block``), by env name.
+    episodes: dict[str, dict] = dataclasses.field(default_factory=dict)
+    # A native env's registry version (``environment.native_versions``), by env name: its grader is the served one.
+    versions: dict[str, str] = dataclasses.field(default_factory=dict)
 
     @classmethod
     def from_admin(cls, row: Mapping[str, Any], *, log_root: Path) -> LoopSpec:
         """From a ``GET /admin/v1/training/lora`` row."""
         lora, training = row["lora"], row["lora"]["training"]
         return cls(task_id=row["task_id"], base_url=lora["gateway_url"], model=row["model"],
+                   model_revision=row.get("model_revision"),
+                   episodes={e["name"]: dict(e["episode"]) for e in lora["environments"] if e.get("episode")},
+                   versions={e["name"]: str(e["version"]) for e in lora["environments"] if e.get("version")},
                    renderer=lora["renderer"],
                    environments=tuple((e["name"], int(e["share_bps"]), int(e["max_new_tokens"]))
                                       for e in lora["environments"]),
@@ -103,6 +125,7 @@ class LoopSpec:
                    temperature=float(training["temperature"]),
                    max_tokens=None if row.get("max_tokens") is None else int(row["max_tokens"]),
                    deadline_at=float(row["deadline_at"]), account=row.get("account"),
+                   save_every=_save_every(lora),
                    log_path=str(Path(log_root) / row["task_id"]))
 
     def to_dict(self) -> dict[str, Any]:
@@ -113,6 +136,10 @@ class LoopSpec:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LoopSpec:
         return cls(**{**data, "environments": tuple((str(n), int(b), int(m)) for n, b, m in data["environments"])})
+
+    def max_live_sessions(self) -> int:
+        """Sandbox sessions the loop holds at most: one per rollout of the batches sampling at once."""
+        return (SAMPLING_STEPS_AHEAD + 1) * self.groups_per_batch * self.group_size
 
 
 def write_spec_file(path: Path, spec: LoopSpec, *, admin_url: str, admin_secret: bytes) -> None:
@@ -138,9 +165,12 @@ def read_spec_file(path: Path) -> tuple[LoopSpec, str, bytes]:
 
 
 def stop_reason(spec: LoopSpec, *, now: float, tokens_used: int, stop_requested: bool,
-                market_stopped: bool) -> str | None:
-    """Why the loop stops now, or None. The token stop keeps in hand the completion tokens of the batches sampling
-    can still be on when the next step is refused: the one being trained and the ones sampled ahead of it."""
+                market_stopped: bool, batch_tokens: int | None = None) -> str | None:
+    """Why the loop stops now, or None. The token stop keeps in hand the tokens of the batches sampling can still
+    be on when the next step is refused: the one being trained and the ones sampled ahead of it. A single-turn
+    mix's batch is its completion cap per rollout; an agentic mix's is what a step was measured to spend
+    (``batch_tokens``, turn inputs counted), before any measure ``AGENTIC_TURNS_ESTIMATE`` turns per rollout
+    (an episode's worst case would keep an order from starting)."""
     if stop_requested:
         return "cancel"
     if market_stopped:
@@ -148,6 +178,8 @@ def stop_reason(spec: LoopSpec, *, now: float, tokens_used: int, stop_requested:
     if now >= spec.deadline_at - FINAL_SAVE_MARGIN_S:
         return "deadline"
     batch = spec.groups_per_batch * spec.group_size * spec.max_completion_tokens
+    if spec.episodes:
+        batch = int(batch_tokens) if batch_tokens else batch * AGENTIC_TURNS_ESTIMATE
     if spec.max_tokens is not None and tokens_used >= spec.max_tokens - (SAMPLING_STEPS_AHEAD + 1) * batch:
         return "max_tokens"
     return None
@@ -173,7 +205,12 @@ def cookbook_config(spec: LoopSpec):
     lengths = json.dumps({name: length for name, _, length in spec.environments}, sort_keys=True)
     builder = Builder(envs=mix, lengths=lengths, account=spec.account, groups_per_batch=spec.groups_per_batch,
                       group_size=spec.group_size, model_name_for_tokenizer=spec.model, renderer_name=spec.renderer,
-                      n_batches=MAX_BATCHES, seed=spec.seed)
+                      n_batches=MAX_BATCHES, seed=spec.seed, episodes=json.dumps(spec.episodes, sort_keys=True),
+                      versions=json.dumps(spec.versions, sort_keys=True),
+                      task_id=spec.task_id, model_revision=spec.model_revision,
+                      max_live_sessions=spec.max_live_sessions(),
+                      sessions_file=str(Path(spec.log_path) / SESSIONS_FILE) if spec.episodes else None,
+                      book_file=str(Path(spec.log_path) / BOOK_FILE))
     return Config(learning_rate=spec.learning_rate, dataset_builder=builder, model_name=spec.model,
                   recipe_name=RECIPE_NAME, renderer_name=spec.renderer, lora_rank=spec.lora_rank,
                   max_tokens=spec.max_completion_tokens, temperature=spec.temperature, log_path=spec.log_path,
@@ -327,10 +364,14 @@ class _StopState:
     count only holds verified tokens and is published every few minutes, the local one is current. ``base`` is
     the sampled total of the checkpoint the run resumed from."""
 
-    def __init__(self, spec: LoopSpec, local: Callable[[], int], *, base: int = 0) -> None:
+    def __init__(self, spec: LoopSpec, local: Callable[[], int], *, base: int = 0,
+                 spent: Callable[[], int] | None = None) -> None:
         self.spec, self.local, self.base = spec, local, base
         self.polled: Mapping[str, Any] = {}
         self.on_stop: Callable[[], None] = lambda: None
+        # ``spent``: tokens sampled and sent so far (inputs counted); its growth between two steps is a batch.
+        self.spent, self._spent_at, self._steps = spent, None, []
+        self.batch_tokens: int | None = None
 
     def tokens_used(self) -> int:
         return max(self.base + self.local(), int(self.polled.get("tokens_used") or 0))
@@ -338,9 +379,19 @@ class _StopState:
     def reason(self) -> str | None:
         return stop_reason(self.spec, now=time.time(), tokens_used=self.tokens_used(),
                            stop_requested=bool(self.polled.get("stop_requested")),
-                           market_stopped=bool(self.polled.get("market_stopped")))
+                           market_stopped=bool(self.polled.get("market_stopped")), batch_tokens=self.batch_tokens)
+
+    def _measure(self) -> None:
+        if self.spent is None:
+            return
+        now = int(self.spent())
+        if self._spent_at is not None:
+            self._steps = [*self._steps[-1:], now - self._spent_at]
+            self.batch_tokens = max(self._steps)        # the larger of the last two steps
+        self._spent_at = now
 
     def gate(self, batch: int) -> None:
+        self._measure()
         reason = self.reason()
         if reason is not None:
             self.on_stop()
@@ -474,7 +525,22 @@ def _resume_batch(log_path: str) -> int:
     return 0 if last is None else last + 1
 
 
-async def run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable[Mapping[str, Any]]],
+async def run_loop(spec: LoopSpec, **kwargs) -> str:
+    """``_run_loop``; at its end, however it ends, the sandbox sessions of its agentic envs still live are closed
+    (a finished order's loop never restarts to release them)."""
+    try:
+        return await _run_loop(spec, **kwargs)
+    finally:
+        if spec.episodes:
+            from reliquary.lora_rl import agentic_rl
+
+            try:
+                await asyncio.wait_for(agentic_rl.release_sessions(), CLOSE_TIMEOUT_S)
+            except Exception:  # noqa: BLE001 - they lapse on their own
+                logger.exception("the loop's sandbox sessions were not released")
+
+
+async def _run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable[Mapping[str, Any]]],
                    every_s: float = 15.0, step_grace_s: float = STEP_GRACE_S,
                    save_timeout_s: float = SAVE_TIMEOUT_S, cancel_wait_s: float = CANCEL_WAIT_S,
                    delete_checkpoint: Callable[[str], None] | None = None) -> str:
@@ -499,7 +565,8 @@ async def run_loop(spec: LoopSpec, *, api_key: str, poll: Callable[[], Awaitable
     os.environ["TINKER_API_KEY"] = api_key
     Path(spec.log_path).mkdir(parents=True, exist_ok=True)
     coalescer = coalesce_cookbook_sampling()    # one sample job per group, not per sequence; counts what it sampled
-    stop = _StopState(spec, lambda: coalescer.sampled_tokens, base=_resumed_sampled_tokens(spec.log_path))
+    stop = _StopState(spec, lambda: coalescer.sampled_tokens, base=_resumed_sampled_tokens(spec.log_path),
+                      spent=lambda: coalescer.sampled_tokens + coalescer.input_tokens)
     config = cookbook_config(spec)
     pruner = _Pruner(spec.log_path, delete_checkpoint or gateway_delete(spec.base_url, api_key), MANAGED_PERIODIC_KEPT)
     with (

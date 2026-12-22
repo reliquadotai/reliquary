@@ -75,29 +75,3 @@ def test_a_managed_market_without_a_secret_stops_at_start():
     byol = _pay({"mode": "lora"}).task
     assert managed_loop_secret(byol, {}) is None
     assert managed_loop_secret(_pay(None).task, {}) is None
-
-
-def test_a_managed_market_logs_a_secret_mismatch_with_the_loop_runner(monkeypatch):
-    import asyncio
-    import json
-
-    from reliquary.lora_rl.keys import secret_fingerprint
-    from reliquary.lora_rl.status import RUNNER_STATUS_KEY
-    from reliquary.tinker_market import __main__ as market
-    from reliquary.tinker_market.__main__ import check_loop_runner
-
-    errors = []
-    monkeypatch.setattr(market.logger, "error", lambda msg, *a: errors.append(msg % a))
-
-    def getter(fp):
-        async def get(key):
-            assert key == RUNNER_STATUS_KEY
-            return json.dumps({"available": True, "key_fingerprint": fp}).encode()
-        return get
-
-    managed = _pay({"mode": "lora", "lora": {"environments": []}}).task
-    assert asyncio.run(check_loop_runner(managed, SECRET, getter(secret_fingerprint(SECRET)))) is None
-    assert asyncio.run(check_loop_runner(managed, SECRET, getter(secret_fingerprint(b"t" * 32))))
-    assert len(errors) == 1 and "RELIQUARY_LORA_LOOP_KEY_SECRET differs" in errors[0]
-    assert asyncio.run(check_loop_runner(_pay({"mode": "lora"}).task, SECRET,
-                                         getter(secret_fingerprint(b"t" * 32)))) is None

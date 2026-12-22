@@ -121,30 +121,6 @@ class YieldStats:
         return self.decided + self.capacity_neutral
 
 
-def multiplier(yield_ratio: float) -> float:
-    if yield_ratio >= YIELD_FULL:
-        return 1.0
-    if yield_ratio <= YIELD_FLOOR:
-        return 0.0
-    return (yield_ratio - YIELD_FLOOR) / (YIELD_FULL - YIELD_FLOOR)
-
-
-def standing(stats: YieldStats, *, pool_seeds: int) -> str:
-    if stats.graduation < YIELD_MIN_DECIDED:
-        if stats.decided >= NEWCOMER_EXIT_GROUPS * int(pool_seeds) and stats.yield_ratio <= YIELD_FLOOR:
-            return LOW_YIELD
-        return NEWCOMER
-    return LOW_YIELD if stats.yield_ratio <= YIELD_FLOOR else MAIN
-
-
-def weight(stats: YieldStats, *, pool_seeds: int) -> float:
-    """``w`` of a MAIN hotkey: its concurrent useful sessions over 24 h x the yield multiplier; 0 otherwise. Linear
-    in the volume (split-invariant); continuous through YIELD_FLOOR (the multiplier is 0 there)."""
-    if standing(stats, pool_seeds=pool_seeds) != MAIN:
-        return 0.0
-    return float(stats.useful_s_24h) / USEFUL_HORIZON_S * multiplier(stats.yield_ratio)
-
-
 def water_fill(capacity: float, claims: Mapping[Hashable, tuple[float, float]]) -> dict[Hashable, float]:
     """Weighted max-min fair shares of ``capacity`` among ``claims`` = {entity: (weight, demand)}: each gets
     ``min(demand, weighted share)``; what the capped ones leave is re-spread by weight until it is used up."""
@@ -318,61 +294,14 @@ class SessionTiers:
         return found
 
 
-__all__ = [
-    "ALLOCATION_REFRESH_S",
-    "ASK_FORGET_S",
-    "CAPACITY_VERDICT_ALERT_SESSIONS",
-    "CAPACITY_VERDICT_ALERT_SHARE",
-    "CAPACITY_VERDICT_TOP",
-    "CHECKER_BUSY_ALERT_PER_MIN",
-    "DEMAND_MEMORY_S",
-    "DEMAND_TTL_S",
-    "GRACE_SESSIONS",
-    "LOW_YIELD",
-    "LOW_YIELD_MAX_GROUPS",
-    "LOW_YIELD_OPENS_PERIOD_S",
-    "LOW_YIELD_SHARE",
-    "MAIN",
-    "MAX_CHECKS_RUNNING",
-    "MIN_SERVING_MACHINES",
-    "NEWCOMER",
-    "NEWCOMER_ENTITY",
-    "NEWCOMER_EXIT_GROUPS",
-    "NEWCOMER_MAX_GROUPS",
-    "NEWCOMER_SHARE",
-    "NEWCOMER_TAKES_SPARE",
-    "NEWCOMER_WEIGHT",
-    "OPENS_PERIOD_S",
-    "OPENS_PER_LIVE_PER_HOUR",
-    "PRESENT_WINDOW_S",
-    "QUEUE_AGING_FORGET_S",
-    "QUEUE_AGING_S",
-    "QUEUE_FAIR_EVERY",
-    "QUEUE_HOLD_AFTER_S",
-    "QUEUE_MAX_PER_KEY",
-    "QUEUE_MAX_WAITING",
-    "QUEUE_WAIT_S",
-    "SATURATION_ALERT_FOR_S",
-    "SATURATION_ALERT_FREE_FRACTION",
-    "SATURATION_ALERT_REFUSALS_PER_MIN",
-    "SATURATION_ALERT_WAIT_S",
-    "SATURATION_CHECK_S",
-    "SATURATION_WINDOW_S",
-    "USEFUL_HORIZON_S",
-    "YIELD_FLOOR",
-    "YIELD_FULL",
-    "YIELD_MIN_DECIDED",
-    "YIELD_SESSIONS",
-    "Allocation",
-    "SessionTiers",
-    "YieldStats",
-    "allocate",
-    "entity_sizes",
-    "multiplier",
-    "opens_for",
-    "potential",
-    "sessions_of",
-    "standing",
-    "water_fill",
-    "weight",
-]
+__all__ = ["ALLOCATION_REFRESH_S", "ASK_FORGET_S", "CAPACITY_VERDICT_ALERT_SESSIONS", "CAPACITY_VERDICT_ALERT_SHARE",
+    "CAPACITY_VERDICT_TOP", "CHECKER_BUSY_ALERT_PER_MIN", "DEMAND_MEMORY_S", "DEMAND_TTL_S", "GRACE_SESSIONS",
+    "LOW_YIELD", "LOW_YIELD_MAX_GROUPS", "LOW_YIELD_OPENS_PERIOD_S", "LOW_YIELD_SHARE", "MAIN", "MAX_CHECKS_RUNNING",
+    "MIN_SERVING_MACHINES", "NEWCOMER", "NEWCOMER_ENTITY", "NEWCOMER_EXIT_GROUPS", "NEWCOMER_MAX_GROUPS",
+    "NEWCOMER_SHARE", "NEWCOMER_TAKES_SPARE", "NEWCOMER_WEIGHT", "OPENS_PERIOD_S", "OPENS_PER_LIVE_PER_HOUR",
+    "PRESENT_WINDOW_S", "QUEUE_AGING_FORGET_S", "QUEUE_AGING_S", "QUEUE_FAIR_EVERY", "QUEUE_HOLD_AFTER_S",
+    "QUEUE_MAX_PER_KEY", "QUEUE_MAX_WAITING", "QUEUE_WAIT_S", "SATURATION_ALERT_FOR_S",
+    "SATURATION_ALERT_FREE_FRACTION", "SATURATION_ALERT_REFUSALS_PER_MIN", "SATURATION_ALERT_WAIT_S",
+    "SATURATION_CHECK_S", "SATURATION_WINDOW_S", "USEFUL_HORIZON_S", "YIELD_FLOOR", "YIELD_FULL", "YIELD_MIN_DECIDED",
+    "YIELD_SESSIONS", "Allocation", "SessionTiers", "YieldStats", "allocate", "entity_sizes", "opens_for",
+    "potential", "sessions_of", "water_fill"]

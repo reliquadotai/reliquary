@@ -4,8 +4,6 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
-
-from reliquary.miner.engine import _compute_merkle_root
 from reliquary.protocol.legacy_merkle import (
     compute_legacy_rollouts_merkle_root,
     legacy_submission_merkle_matches,
@@ -26,14 +24,6 @@ def _rollout(**changes):
     }
     values.update(changes)
     return SimpleNamespace(**values)
-
-
-def test_legacy_helper_matches_current_miner_implementation():
-    rollouts = [_rollout(), _rollout(tokens=[1, 2, 4])]
-
-    assert compute_legacy_rollouts_merkle_root(rollouts) == (
-        _compute_merkle_root(rollouts)
-    )
 
 
 def test_legacy_root_golden_vector_is_frozen():

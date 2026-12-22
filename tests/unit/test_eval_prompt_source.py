@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 
-import httpx
 import pytest
 
 from reliquary.eval import prompt_source as ps
@@ -98,28 +97,6 @@ def test_a_corpus_job_reads_its_prompts_from_the_set(built):
     # A job claiming more rows than its source names is refused.
     with pytest.raises(CorpusPromptSourceError):
         prompt_job_for_spec(_job(source.name, count=5))
-
-
-def test_the_miner_reads_an_eval_jobs_prompts_and_submits_on_its_scoped_path():
-    from reliquary.miner.corpus_miner import HttpCorpusClient
-
-    seen = []
-
-    def handle(request):
-        seen.append((request.method, request.url.path))
-        if request.url.path.endswith("/eval-prompts"):
-            return httpx.Response(200, content=b'{"x":1}\n')
-        return httpx.Response(200, json={"accepted": True, "reason": "accepted"})
-
-    http = httpx.Client(base_url="http://v", transport=httpx.MockTransport(handle))
-    client = HttpCorpusClient(http, job_id="order-eval-7")
-    assert client.eval_prompts() == b'{"x":1}\n'
-    client.scoped_submit = True  # the miner sets it once the manifest names an eval set
-    client.submit({"a": 1})
-    assert ("POST", "/corpus/jobs/order-eval-7/submit") in seen
-    plain = HttpCorpusClient(http, job_id="code-v1")
-    plain.submit({"a": 1})
-    assert ("POST", "/corpus/submit") in seen
 
 
 def test_the_corpus_control_never_wires_an_eval_job():

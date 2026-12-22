@@ -63,15 +63,6 @@ def test_adjacent_ranges_join():
 # --- the lists the repository reads, derived from the catalog ------------------------------------------------
 
 
-def test_the_rl_prompt_ranges_are_the_catalogs():
-    from reliquary.protocol.rl_prompt_ranges import rl_prompt_range
-
-    assert rl_prompt_range("reliquary_code_v1", 2_481_806) == (200_000, 2_381_806)
-    assert rl_prompt_range("envscaler_tools_v2", 7_825) == (0, 1_296)
-    assert rl_prompt_range("reliquary_telecom_solo_v2", 1_713) == (1_220, 1_713)
-    assert rl_prompt_range("reliquary_science_v1", 10_871) == (0, 10_871)
-
-
 def test_the_generation_order_sources_and_bridged_packages_are_the_catalogs():
     from reliquary.corpus.job import BRIDGED_EVAL_PACKAGES
     from reliquary.eval.qualification import ORDER_ENVIRONMENTS

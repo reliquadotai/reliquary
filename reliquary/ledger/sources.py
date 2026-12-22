@@ -472,11 +472,6 @@ def job_drain(api: str, job_id: str | None, *, fetch=http_json) -> tuple[bool, s
     return state == "drained", f"state {state!r}", count if complete else None
 
 
-def job_drained(api: str, job_id: str | None, *, fetch=http_json) -> tuple[bool, str]:
-    drained, detail, _ = job_drain(api, job_id, fetch=fetch)
-    return drained, detail
-
-
 def api_pending(api: str, *, now: float, settled: Iterable[tuple[str, int]] = (), fetch=http_json,
                 first_seen: Mapping[str, float] | None = None) -> tuple[list[PendingWork], dict[str, str]]:
     """Work awaiting audit, from the public routes: each served job's unsettled
@@ -716,27 +711,7 @@ async def chain_alpha_per_period(subtensor, netuid: int) -> float:
     return float(read["miner_alpha_per_block"]) * cp.PERIOD_SECONDS / BLOCK_SECONDS
 
 
-__all__ = [
-    "BucketArchives",
-    "ClosingsRead",
-    "DEFAULT_API",
-    "DirectoryArchives",
-    "RegistryView",
-    "api_ceilings",
-    "api_pending",
-    "chain_alpha_per_period",
-    "closing_late",
-    "closing_of",
-    "contract_tasks_of",
-    "epoch_pay_from_info",
-    "http_json",
-    "job_drained",
-    "list_bucket_archives",
-    "read_collector_status",
-    "read_epoch_pays",
-    "read_registry_ceilings",
-    "registry_ceilings",
-    "terms_changed",
-    "tier_check",
-    "selected",
-]
+__all__ = ["BucketArchives", "ClosingsRead", "DEFAULT_API", "DirectoryArchives", "RegistryView", "api_ceilings",
+    "api_pending", "chain_alpha_per_period", "closing_late", "closing_of", "contract_tasks_of", "epoch_pay_from_info",
+    "http_json", "list_bucket_archives", "read_collector_status", "read_epoch_pays", "read_registry_ceilings",
+    "registry_ceilings", "terms_changed", "tier_check", "selected"]

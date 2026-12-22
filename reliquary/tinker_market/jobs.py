@@ -14,7 +14,8 @@ them (the gateway's sample registry), and the miner is paid from that verdict.
   ``LEASE_TOKENS_PER_S`` (a long generation gets the time to finish) goes back to the queue, and the miner that let
   it expire is not given that job again. A lease holds at most ``LEASE_MAX_SAMPLES`` sequences (one vLLM batch at
   its default ``max_num_seqs``), whatever ``max_jobs`` asks: past it a GPU needs a second pass and misses the lease.
-* **Results** wait until the gateway reads them, at most ``result_ttl_s``.
+* **Results** wait until the gateway reads them, at most ``result_ttl_s``; it may read one again for ``REREAD_S``
+  (its reply can be lost on the way).
 * **Routing** (a replay base, ``routing_shape`` set): each sequence carries ``routing_sha256``, the sha256 of its
   canonical routing (``reliquary.moe.routing``); on an ``"upload"`` job also ``routing``, checked against it. The
   commitments stay in the store for ``commitment_ttl_s`` after delivery, and no reveal is requested past it. A plain base ignores both fields.
@@ -43,6 +44,9 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 ROUTING_MODES = ("commit", "upload")
 LEASE_TOKENS_PER_S = 8.0       # the slowest decode a lease allows for (one sequence of a full batch, with an adapter)
 LEASE_MAX_SAMPLES = 256        # sequences in one lease: a miner's batch
+PREFILL_FLOOR_TOK_S = 2000.0   # the slowest prompt prefill a lease allows for
+MINER_SILENT_S = 60.0          # a heartbeating miner silent this long is down: its leases go back
+CLASSES = ("pressed", "elastic", "background")
 DOWNTIME_GAP_S = 30.0          # a longer silence of the market's upkeep is our downtime
 GATEWAY_QUIET_S = 180.0        # three of the gateway pod's config reads (gateway_pod.KEEPALIVE_S)
 
@@ -57,6 +61,9 @@ class Adapter:
     sha256: str
     url: str
     rank: int = 32
+
+
+REREAD_S = 300.0      # a gateway's lost reply is asked again within its request timeout and its backoff
 
 
 @dataclass
@@ -79,6 +86,16 @@ class SampleJob:
     price: float | None = None     # its lease's price and its holder's offer (pool share per token; pricing.py)
     offer: float | None = None
     routing_mode: str | None = None  # a replay base: "commit" or "upload" (JobBoard.submit sets it)
+    order_id: str = ""             # per-base market: the order it serves, its class, its episode turn
+    job_class: str = "pressed"
+    episode_id: str = ""
+    turn: int = 0
+    prev_miner: str | None = None
+    prev_context_len: int = 0
+    units: float = 0.0             # expected work units (worst case), set at submit when the board has factors
+    draw: dict | None = None       # the order's draw: {"kind", "t", "top_k", "top_p", "min_p"}; None = Gumbel-max at temperature
+    draw_offset: int = 0           # the miner's forced draw starts at this model-token position (base_offset)
+    rollout_start: int = 0         # sequence i draws rollout index rollout_start + i (a re-issued order slot)
 
     def lease_view(self) -> dict:
         """What a miner needs to generate it."""
@@ -96,7 +113,23 @@ class SampleJob:
         }
         if self.routing_mode is not None:
             view["routing"] = self.routing_mode
+        if self.draw is not None:
+            view["draw"] = dict(self.draw)
+        if self.draw_offset:
+            view["draw_offset"] = self.draw_offset
+        if self.rollout_start:
+            view["rollout_start"] = self.rollout_start
+        if self.order_id:
+            view.update(order_id=self.order_id, job_class=self.job_class, episode_id=self.episode_id, turn=self.turn)
         return view
+
+
+def reserved_for(job, now: float, silent, affinity_s: float) -> str | None:
+    """The miner a later turn still waits for, or None once the wait is over or that miner is silent."""
+    m = job.prev_miner
+    if m is None or now - job.created >= affinity_s or silent(m):
+        return None
+    return m
 
 
 @dataclass
@@ -108,12 +141,34 @@ class JobResult:
     price: float | None = None
 
 
+DRAW_FIELDS = ("kind", "t", "top_k", "top_p", "min_p")
+
+
+def _checked_draw(draw) -> dict:
+    """The order's draw spec, normalised, or a JobError (unknown kind, bad warp, min-p under the inverse CDF)."""
+    from reliquary.environment.forced_sampling import check_draw
+
+    if not isinstance(draw, dict) or set(draw) != set(DRAW_FIELDS):
+        raise JobError(f"draw: exactly {list(DRAW_FIELDS)}")
+    try:
+        out = {"kind": str(draw["kind"]), "t": float(draw["t"]), "top_k": int(draw["top_k"]),
+               "top_p": float(draw["top_p"]), "min_p": float(draw["min_p"])}
+        check_draw(out["kind"], t=out["t"], top_k=out["top_k"], top_p=out["top_p"], min_p=out["min_p"])
+    except (TypeError, ValueError) as error:
+        raise JobError(f"draw: {error}") from error
+    return out
+
+
 class JobBoard:
     def __init__(self, *, vocab_size: int, lease_s: float = 60.0, result_ttl_s: float = 600.0,
                  max_queued: int = 100_000, max_attempts: int = 5,
                  clock: Callable[[], float] = time.time, store=None,
-                 routing_shape: RoutingShape | None = None, commitment_ttl_s: float = 14400.0) -> None:
+                 routing_shape: RoutingShape | None = None, commitment_ttl_s: float = 14400.0,
+                 factors=None, rank: Callable[..., list] | None = None) -> None:
         self.vocab_size = vocab_size
+        self.factors = factors                # models.spec.MarketFactors: expected units per job
+        self.rank = rank                      # (free, miner, held adapters, free tokens) -> ordered free jobs
+        self._contact: dict[str, float] = {}  # heartbeating miners' last contact
         self.routing_shape = routing_shape
         self.commitment_ttl_s = commitment_ttl_s
         self.lease_s = lease_s
@@ -124,6 +179,7 @@ class JobBoard:
         self._jobs: OrderedDict[str, SampleJob] = OrderedDict()   # queued or leased, oldest first
         self._results: dict[str, JobResult] = {}
         self._failed: dict[str, str] = {}
+        self._reread: OrderedDict[str, tuple[float, JobResult | str]] = OrderedDict()   # read once, oldest first
         self._waiters: dict[str, asyncio.Event] = {}
         self._new_job = asyncio.Event()
         self._store = store
@@ -157,13 +213,28 @@ class JobBoard:
             self._store.finish(job_id, result=result, failure=failure, commitments=commitments)
         self._finish(job_id)
 
-    def _read(self, job_id: str):
+    def _read(self, job_id: str, *, reread: bool = False):
+        """``reread``: the reader may ask again for ``REREAD_S``; a result stays on disk until then."""
+        if reread and job_id in self._reread:
+            return self._reread[job_id][1]
         out = self._results.pop(job_id, None)
+        if reread and out is not None:
+            self._reread[job_id] = (self._clock(), out)
+            return out
         if out is None:
             out = self._failed.pop(job_id, None)
-        if out is not None and self._store is not None:
-            self._store.drop_result(job_id)
+        if out is not None:
+            if reread:
+                self._reread[job_id] = (self._clock(), out)
+            if self._store is not None:
+                self._store.drop_result(job_id)
         return out
+
+    def _forget(self, job_id: str) -> None:
+        """A result read ``REREAD_S`` ago."""
+        self._reread.pop(job_id, None)
+        if self._store is not None:
+            self._store.drop_result(job_id)
 
     # ---- our liveness ---------------------------------------------------------------------------------------
     def note_alive(self, now: float | None = None) -> float:
@@ -182,6 +253,8 @@ class JobBoard:
                     touched.append(job)
             self._save(*touched)
             downtime = (last, now)
+            for miner in self._contact:                 # silence during our downtime is not theirs
+                self._contact[miner] = now
             logger.warning("tinker market: down %.0f s; %d leases extended", gap, len(touched))
         else:
             gap = 0.0
@@ -214,7 +287,7 @@ class JobBoard:
 
     # ---- gateway side ---------------------------------------------------------------------------------------
     def submit(self, job: SampleJob) -> None:
-        if job.job_id in self._jobs or job.job_id in self._results:
+        if job.job_id in self._jobs or job.job_id in self._results or job.job_id in self._reread:
             return                                                   # a retried submit
         if len(self._jobs) >= self.max_queued:
             raise JobError("sample queue full")
@@ -224,6 +297,19 @@ class JobBoard:
             raise JobError("num_samples in [1, 128] and max_tokens >= 1 required")
         if not job.temperature > 0:
             raise JobError("the forced draw needs a positive temperature")
+        if job.job_class not in CLASSES:
+            raise JobError(f"job class: one of {CLASSES}")
+        if job.draw is not None:
+            job.draw = _checked_draw(job.draw)
+        if job.draw_offset < 0:
+            raise JobError("draw_offset: a non-negative integer")
+        if job.rollout_start < 0:
+            raise JobError("rollout_start: a non-negative integer")
+        if self.factors is not None:
+            from reliquary.base_market.work import expected_units
+
+            n = len(job.prompt_tokens)
+            job.units = expected_units(self.factors, n, job.max_tokens, job.num_samples, n)
         if self.routing_shape is None:
             job.routing_mode = None
         else:
@@ -236,10 +322,11 @@ class JobBoard:
         self._waiters.setdefault(job.job_id, asyncio.Event())
         self._new_job.set()
 
-    async def result(self, job_id: str, timeout_s: float) -> JobResult | str | None:
-        """The job's result, its failure reason (str), or None if neither came within ``timeout_s``."""
-        if job_id in self._results or job_id in self._failed:
-            return self._read(job_id)
+    async def result(self, job_id: str, timeout_s: float, *, reread: bool = False) -> JobResult | str | None:
+        """The job's result, its failure reason (str), or None if neither came within ``timeout_s``.
+        ``reread``: a remote reader, which may ask again (``_read``)."""
+        if job_id in self._results or job_id in self._failed or (reread and job_id in self._reread):
+            return self._read(job_id, reread=reread)
         event = self._waiters.get(job_id)
         if event is None:
             raise JobError(f"unknown job {job_id}")
@@ -248,35 +335,83 @@ class JobBoard:
         except TimeoutError:
             return None
         self._waiters.pop(job_id, None)
-        return self._read(job_id)
+        return self._read(job_id, reread=reread)
 
     def cancel(self, job_id: str) -> None:
         if job_id in self._jobs:
             self._leave(job_id, failure="cancelled")
 
     # ---- miner side -----------------------------------------------------------------------------------------
-    def lease(self, miner: str, *, max_jobs: int, adapters_held: Iterable[str] = ()) -> list[dict]:
+    def job(self, job_id: str) -> SampleJob | None:
+        return self._jobs.get(job_id)
+
+    def note_contact(self, miner: str, now: float | None = None, *, heartbeat: bool = False) -> None:
+        """A signed call from ``miner``. ``heartbeat``: it declared its free space, so it calls even when full
+        and the silence rule applies to it."""
+        if heartbeat or miner in self._contact:
+            self._contact[miner] = self._clock() if now is None else now
+
+    def lease(self, miner: str, *, max_jobs: int, adapters_held: Iterable[str] = (), free_tokens: int | None = None,
+              max_context: int | None = None) -> list[dict]:
         now = self._clock()
+        self.note_contact(miner, now, heartbeat=free_tokens is not None)
         self.sweep(now)
         held = set(adapters_held)
         free = [j for j in self._jobs.values() if j.leased_by is None and miner not in j.refused_by]
-        free.sort(key=lambda j: (j.adapter is not None and j.adapter.sha256 not in held, j.created))
+        if max_context is not None:
+            free = [j for j in free if len(j.prompt_tokens) + j.max_tokens <= max_context]
+        if self.rank is not None:
+            free = self.rank(free, miner, held, free_tokens)
+        else:
+            free.sort(key=lambda j: (j.adapter is not None and j.adapter.sha256 not in held, j.created))
+        room = None if free_tokens is None else int(free_tokens)
+        idle = room is not None and not any(j.leased_by == miner for j in self._jobs.values())
         out, samples, leased = [], 0, []
         self.refusal = None                       # why the auction gave this call nothing (routes: its answer)
         pricing = self.pricing
         held_now = self.holdings().get(miner, 0) if pricing is not None else 0
-        for job in free[:max(0, int(max_jobs))]:
-            if out and samples + job.num_samples > LEASE_MAX_SAMPLES:
+        # A pricing with ``admit_job`` decides per job class (the per-base market's background): a refusal skips that
+        # class for the rest of the call, not the call.
+        per_job = getattr(pricing, "admit_job", None) if pricing is not None else None
+        refused: dict[str, str] = {}
+        client = False                            # a client job this miner may take: no background job with it
+        for job in free:
+            if len(out) >= max(0, int(max_jobs)):
+                break
+            if job.job_class == "background":
+                if client:
+                    break
+            elif not client and job.job_class not in refused:
+                why = per_job(miner, job) if per_job is not None else None
+                if isinstance(why, str):
+                    refused[job.job_class] = why
+                    continue
+                client = True
+            if room is not None:
+                need = len(job.prompt_tokens) + job.max_tokens * job.num_samples
+                if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space
+                    continue
+            elif out and samples + job.num_samples > LEASE_MAX_SAMPLES:
                 break
             grant = None
-            if pricing is not None:
+            if per_job is not None:
+                if job.job_class in refused:
+                    continue
+                grant = per_job(miner, job)
+                if isinstance(grant, str):
+                    refused[job.job_class] = grant
+                    continue
+            elif pricing is not None:
                 grant = pricing.admit(miner)
                 if isinstance(grant, str):          # the auction gives it nothing more now
                     if not out:
                         self.refusal = grant
                     break
             samples += job.num_samples
-            default = self.lease_s + job.max_tokens / LEASE_TOKENS_PER_S
+            if room is not None:
+                room = max(0, room - (len(job.prompt_tokens) + job.max_tokens * job.num_samples))
+            default = (self.lease_s + len(job.prompt_tokens) / PREFILL_FLOOR_TOK_S
+                       + job.max_tokens / LEASE_TOKENS_PER_S)
             seconds = default if pricing is None else pricing.lease_seconds(miner, default, held_now + len(leased))
             job.leased_by, job.leased_at = miner, now
             job.lease_expires = now + seconds
@@ -287,6 +422,8 @@ class JobBoard:
                 pricing.granted(grant)
             leased.append(job)
             out.append(job.lease_view())
+        if refused and not out:
+            self.refusal = next(iter(refused.values()))
         self._save(*leased)
         if not any(j.leased_by is None for j in self._jobs.values()):
             self._new_job.clear()
@@ -369,7 +506,11 @@ class JobBoard:
     def sweep(self, now: float | None = None) -> None:
         now = self._clock() if now is None else now
         for job in list(self._jobs.values()):
-            if job.leased_by is not None and now > job.lease_expires:
+            seen = self._contact.get(job.leased_by) if job.leased_by is not None else None
+            down = seen is not None and now - seen > MINER_SILENT_S and now <= job.lease_expires
+            if down:
+                job.lease_expires = now                 # its miner is down: the lease ends now
+            if job.leased_by is not None and (down or now > job.lease_expires):
                 if job.free_expiry:                 # lived through our downtime: not the miner's, not an attempt
                     job.attempts = max(0, job.attempts - 1)
                 else:
@@ -386,6 +527,8 @@ class JobBoard:
             if now - res.finished > self.result_ttl_s:
                 self._read(job_id)
                 self._waiters.pop(job_id, None)
+        while self._reread and now - next(iter(self._reread.values()))[0] > REREAD_S:
+            self._forget(next(iter(self._reread)))
         if self._store is not None and self.routing_shape is not None:
             self._store.prune_commitments(now - self.commitment_ttl_s)
 

@@ -134,14 +134,6 @@ def test_a_stdio_program_group_gets_wall_per_program_run_up_to_a_ceiling():
     assert scorer.budget("openmathinstruct", ["a"] * 16, None) == 45.0          # other envs: unchanged
 
 
-def test_the_async_validator_starts_the_grader_service_only_for_code_envs():
-    from reliquary.cli.main import _envs_need_grader
-
-    assert _envs_need_grader(["openmathinstruct", "opencodeinstruct"])
-    assert not _envs_need_grader(["openmathinstruct"])
-    assert not _envs_need_grader(["swe_v1"])                  # a bridged episode env: scored by its sandbox
-
-
 RECYCLING = r"""
 import bittensor  # noqa: F401  the parent imports it too, as the validator does
 from reliquary.validator.rl_submit import PooledScorer

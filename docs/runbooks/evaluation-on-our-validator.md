@@ -297,9 +297,9 @@ reliquary jobs create --fleet-knows-corpus-generation \
   the set directory, or the subnet bucket credentials (published set). It serves
   them at `/corpus/jobs/<job>/eval-prompts`; miners fetch them there.
 - Miners need a release containing this branch; an older release refuses the
-  manifest (unknown `prompt_source`), by design. They mine with
-  `reliquary corpus mine-agentic --validator-url https://api.reliqua.ai --job-id <job> ...`
-  (needs only the environment's pinned wheel).
+  manifest (unknown `prompt_source`), by design. They mined with
+  `reliquary corpus mine-agentic` (removed in phase 4: agentic evals are played by the base markets,
+  `docs/runbooks/base-market-agentic.md`).
 - Validator: section 3, on a Lium card holding the checkpoint
   (`RELIQUARY_TASK_ID=<job>`, the job's contract, `reliquary validate ...`).
 - `reliquary jobs status <job>` until `drained: yes`, then
@@ -335,7 +335,7 @@ Before the first run, in order:
    (as the SWE corpus jobs, `docs/runbooks/agentic-corpus-swe.md`; `env.split` the
    set's split, never `train`: a signed eval job naming `train` is refused, an old
    miner would mine the wrong rows), `jobs create --eval-set ... --episode-file ...`,
-   miners with `mine-agentic --validator-hotkey <validator-ss58>`, validator on a
+   episodes played by the base market (`docs/runbooks/base-market-agentic.md`), validator on a
    card, `eval grade`, `eval compare`, retire, stop.
    Rows no box can pass (tests that need the internet: our boxes have none) leave the
    sample with `build-set --exclude-file <{instance id: reason}.json>`: they are dropped

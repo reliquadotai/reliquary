@@ -431,3 +431,13 @@ print("ok", any(m.startswith("reliquary_sandbox") for m in sys.modules))
                          cwd=Path(__file__).resolve().parents[2])
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.strip().splitlines()[-1] == "ok False"
+
+
+def test_a_market_episodes_turn_pay_documents_are_not_exported_nor_counted():
+    plain_rows, plain = _collect(False)
+    records = _Records()
+    records.verdicts["f" * 64] = {"passed": True, "hotkey": "5Miner", "token_count": 4,
+                                  "episode": IDS["certified"]}
+    rows, counts = _collect(False, records)
+    assert counts == plain and len(rows) == len(plain_rows)
+    assert counts["verdicts"] == len(IDS)

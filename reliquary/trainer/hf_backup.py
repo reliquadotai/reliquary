@@ -13,13 +13,9 @@ any step waiting behind it (only the newest waits).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
 import hashlib
 import logging
 from pathlib import Path
-import shutil
-import tempfile
-import threading
 import uuid
 
 from reliquary.shared.checkpoint_identity import (
@@ -27,106 +23,6 @@ from reliquary.shared.checkpoint_identity import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def write_backup_profile(folder: Path, *, lr_schedule_step: int | None,
-                         checkpoint_run: str, task_id: str) -> Path:
-    from reliquary.validator.checkpoint_profile import write_checkpoint_profile
-
-    step = require_checkpoint_number(lr_schedule_step, field="backup optimizer step")
-    if not all(isinstance(value, str) and value.strip() == value and value
-               for value in (checkpoint_run, task_id)):
-        raise ValueError("backup requires its actual async run and task identity")
-    return write_checkpoint_profile(folder, extra={"lr_schedule_step": step,
-        "async_checkpoint_run": checkpoint_run, "async_task_id": task_id})
-
-
-def plan_backup_rotation(
-    steps: Iterable[int],
-    *,
-    keep_last: int,
-    milestone_every: int | None = None,
-    milestones: Iterable[int] = (),
-) -> tuple[list[int], list[int]]:
-    """(kept, deleted) backup steps: the ``keep_last`` newest, plus every
-    milestone (a multiple of ``milestone_every`` or listed), kept forever."""
-    if keep_last < 1:
-        raise ValueError("keep_last must be at least 1")
-    ordered = sorted(set(int(s) for s in steps))
-    pinned = set(int(m) for m in milestones)
-    keep = set(ordered[-keep_last:])
-    keep |= {s for s in ordered if s in pinned or (milestone_every and s % milestone_every == 0)}
-    return [s for s in ordered if s in keep], [s for s in ordered if s not in keep]
-
-
-class BackgroundHfBackup:
-    def __init__(
-        self,
-        *,
-        upload: Callable[[int, Path], None],
-        list_backups: Callable[[], list[int]],
-        delete_backup: Callable[[int], None],
-        keep_last: int,
-        milestone_every: int | None = None,
-        milestones: Iterable[int] = (),
-        staging_dir: str | Path | None = None,
-    ) -> None:
-        self._upload, self._list, self._delete = upload, list_backups, delete_backup
-        self._rotation = dict(keep_last=keep_last, milestone_every=milestone_every,
-                              milestones=tuple(milestones))
-        self._staging = Path(staging_dir) if staging_dir else None
-        self._pending: tuple[int, Callable[[Path], None]] | None = None
-        self._cond = threading.Condition()
-        self._stopped = False
-        self.completed: list[int] = []
-        self.dropped: list[int] = []
-        self._thread = threading.Thread(target=self._run, name="hf-backup", daemon=True)
-        self._thread.start()
-
-    def submit(self, step: int, save: Callable[[Path], None]) -> None:
-        """Queue a backup of ``step``; ``save(folder)`` writes the checkpoint in
-        the worker thread, so it must read an immutable snapshot."""
-        with self._cond:
-            if self._pending is not None:
-                self.dropped.append(self._pending[0])
-            self._pending = (int(step), save)
-            self._cond.notify()
-
-    def close(self, timeout: float | None = None) -> None:
-        with self._cond:
-            self._stopped = True
-            self._cond.notify()
-        self._thread.join(timeout)
-
-    def _run(self) -> None:
-        while True:
-            with self._cond:
-                while self._pending is None and not self._stopped:
-                    self._cond.wait()
-                if self._pending is None:
-                    return
-                step, save = self._pending
-                self._pending = None
-            try:
-                self._backup(step, save)
-                self.completed.append(step)
-            except Exception:
-                logger.exception("HF backup of step %d failed; training continues", step)
-
-    def _backup(self, step: int, save: Callable[[Path], None]) -> None:
-        if self._staging is not None:
-            # mkdtemp does not create its parent: a fresh state volume has no staging dir yet.
-            self._staging.mkdir(parents=True, mode=0o700, exist_ok=True)
-        folder = Path(tempfile.mkdtemp(prefix=f"hf-backup-{step}-", dir=self._staging))
-        try:
-            save(folder)
-            self._upload(step, folder)
-        finally:
-            shutil.rmtree(folder, ignore_errors=True)
-        _, delete = plan_backup_rotation(self._list(), **self._rotation)
-        for old in delete:
-            self._delete(old)
-            logger.info("HF backup of step %d deleted by rotation", old)
 
 
 class HfRepoPerBackup:

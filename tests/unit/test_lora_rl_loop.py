@@ -52,7 +52,111 @@ def test_from_admin_reads_the_row(tmp_path):
                             renderer="qwen3_disable_thinking", environments=(("a", 7000, 512), ("b", 3000, 4096)),
                             group_size=8, groups_per_batch=16, learning_rate=1e-5, lora_rank=16,
                             max_completion_tokens=4096, temperature=0.9, max_tokens=9_000_000, deadline_at=12345.0,
-                            account="acme", log_path=str(tmp_path / "order-tinker-t1"))
+                            account="acme", log_path=str(tmp_path / "order-tinker-t1"), model_revision="r")
+
+
+BLOCK = {"episode": {"max_turns": 12, "max_tokens_per_turn": 1024, "max_episode_tokens": 32768},
+         "catalogue": {"customer": {"env_id": "customer:acme/tools@" + "c" * 64, "tasks_sha256": "c" * 64}}}
+
+
+def test_spec_from_admin_carries_episodes(tmp_path):
+    agentic = "customer:acme/tools@" + "c" * 64
+    row = {"task_id": "order-tinker-t1", "model": "Qwen/Qwen3-8B", "model_revision": "r", "account": "acme",
+           "deadline_at": 1.0, "max_tokens": None,
+           "lora": {"environments": [{"name": "a", "share_bps": 5000, "max_new_tokens": 512, "thinking": True},
+                                     {"name": agentic, "share_bps": 5000, "max_new_tokens": 1024, "thinking": True,
+                                      "max_turns": 12, "episode": BLOCK}],
+                    "training": {"group_size": 8, "groups_per_batch": 16, "learning_rate": 1e-5, "lora_rank": 16,
+                                 "max_completion_tokens": 4096, "temperature": 0.9},
+                    "renderer": "qwen3", "gateway_url": "https://tinker-t1.example"}}
+    spec = LoopSpec.from_admin(row, log_root=tmp_path)
+    assert spec.environments == (("a", 5000, 512), (agentic, 5000, 1024))
+    assert spec.episodes == {agentic: BLOCK} and spec.model_revision == "r"
+    assert spec.save_every == 1, "an episode step is slow: saved every time"
+    row["lora"]["environments"].pop()
+    assert LoopSpec.from_admin(row, log_root=tmp_path).save_every == 5
+    row["lora"]["training"]["max_completion_tokens"] = 16384
+    assert LoopSpec.from_admin(row, log_root=tmp_path).save_every == 1
+    path = tmp_path / "spec.json"
+    write_spec_file(path, spec, admin_url="http://a", admin_secret=b"s" * 40)
+    assert read_spec_file(path)[0] == spec
+
+
+def test_spec_from_an_older_dict(tmp_path):
+    old = _spec(tmp_path).to_dict()
+    for key in ("episodes", "model_revision", "versions"):
+        old.pop(key)
+    spec = LoopSpec.from_dict(old)
+    assert spec.episodes == {} and spec.model_revision is None and spec.versions == {}
+
+
+def test_spec_carries_each_native_envs_registry_version(tmp_path):
+    version = "customer:reliquary/a@" + "a" * 64
+    row = {"task_id": "order-tinker-t1", "model": "Qwen/Qwen3-8B", "account": None, "deadline_at": 1.0,
+           "max_tokens": None,
+           "lora": {"environments": [{"name": "a", "share_bps": 5000, "max_new_tokens": 512, "thinking": True,
+                                      "version": version},
+                                     {"name": "b", "share_bps": 5000, "max_new_tokens": 512, "thinking": True}],
+                    "training": {"group_size": 8, "groups_per_batch": 16, "learning_rate": 1e-5, "lora_rank": 16,
+                                 "max_completion_tokens": 4096, "temperature": 0.9},
+                    "renderer": "qwen3", "gateway_url": "https://tinker-t1.example"}}
+    spec = LoopSpec.from_admin(row, log_root=tmp_path)
+    assert spec.versions == {"a": version}
+    assert LoopSpec.from_dict(spec.to_dict()) == spec
+    pytest.importorskip("tinker_cookbook")
+    assert json.loads(loop.cookbook_config(spec).dataset_builder.versions) == {"a": version}
+
+
+def test_an_agentic_order_with_max_tokens_can_start(tmp_path):
+    # the worst case of the default block (32 turns, 64k tokens) would reserve ~33M tokens: never reserved
+    agentic = "customer:acme/tools@" + "c" * 64
+    block = {"episode": {"max_turns": 32, "max_tokens_per_turn": 2048, "max_episode_tokens": 65536}}
+    spec = _spec(tmp_path, max_tokens=10_000_000, groups_per_batch=32, group_size=8, max_completion_tokens=2048,
+                 deadline_at=1e12, environments=((agentic, 10000, 2048),), episodes={agentic: block})
+    quiet = dict(stop_requested=False, market_stopped=False)
+    assert stop_reason(spec, now=0, tokens_used=0, **quiet) is None
+    # before any measure: a modest estimate per batch (each rollout a few turns of the per-turn cap)
+    estimate = 32 * 8 * 2048 * loop.AGENTIC_TURNS_ESTIMATE
+    assert stop_reason(spec, now=0, tokens_used=10_000_000 - 2 * estimate, **quiet) == "max_tokens"
+    assert stop_reason(spec, now=0, tokens_used=10_000_000 - 2 * estimate - 1, **quiet) is None
+    # once measured: two batches of what a step actually spent
+    assert stop_reason(spec, now=0, tokens_used=8_000_000, batch_tokens=1_000_000, **quiet) == "max_tokens"
+    assert stop_reason(spec, now=0, tokens_used=7_999_999, batch_tokens=1_000_000, **quiet) is None
+
+
+def test_a_single_turn_mix_keeps_its_reserve(tmp_path):
+    spec = _spec(tmp_path, max_tokens=2_000_000, deadline_at=1e12)
+    quiet = dict(stop_requested=False, market_stopped=False)
+    assert stop_reason(spec, now=0, tokens_used=951_424, batch_tokens=1, **quiet) == "max_tokens"
+
+
+def test_the_gate_measures_what_a_step_spends(tmp_path):
+    spent = [0]
+    state = loop._StopState(_spec(tmp_path, deadline_at=1e12), lambda: 0, spent=lambda: spent[0])
+    state.gate(0)
+    assert state.batch_tokens is None
+    spent[0] = 300
+    state.gate(1)
+    assert state.batch_tokens == 300
+    spent[0] = 1000
+    state.gate(2)
+    assert state.batch_tokens == 700
+    spent[0] = 1100
+    state.gate(3)
+    assert state.batch_tokens == 700          # the larger of the last two steps
+
+
+def test_cookbook_config_carries_episodes(tmp_path):
+    pytest.importorskip("tinker_cookbook")
+    agentic = "customer:acme/tools@" + "c" * 64
+    spec = _spec(tmp_path, environments=(("a", 5000, 2048), (agentic, 5000, 1024)), episodes={agentic: BLOCK},
+                 model_revision="r", group_size=4, groups_per_batch=8)
+    builder = loop.cookbook_config(spec).dataset_builder
+    assert json.loads(builder.episodes) == {agentic: BLOCK}
+    assert builder.task_id == "order-tinker-t1" and builder.model_revision == "r"
+    assert builder.max_live_sessions == 2 * 4 * 8      # the batch trained and the one sampled ahead
+    assert builder.sessions_file == str(tmp_path / "order-tinker-t1" / "sessions.json")
+    assert builder.book_file == str(tmp_path / "order-tinker-t1" / "prompt-book.json"), "kept with the run's resume"
 
 
 def test_spec_file_roundtrip_and_mode(tmp_path):
@@ -153,7 +257,7 @@ def test_run_loop_saves_final_on_stop(tmp_path, monkeypatch):
     assert record["name"] == "final" and record["final"] is True
     config = seen["config"]
     assert (config.max_tokens, config.save_every, config.eval_every, config.recipe_name, config.log_path) == \
-        (2048, 10, 0, "reliquary_lora_rl", spec.log_path)
+        (2048, 5, 0, "reliquary_lora_rl", spec.log_path)
     assert dict(FakeService.__dict__) == originals, "the client class is put back as it was"
 
 
@@ -290,7 +394,7 @@ def _fake_envs(monkeypatch):
             return 0.0
 
     monkeypatch.setattr(registry_rl, "load_single_turn",
-                        lambda names, *, account=None: {n: SingleTurn() for n in names})
+                        lambda names, *, account=None, versions=None: {n: SingleTurn() for n in names})
     monkeypatch.setattr(tokenizer_utils, "get_tokenizer", lambda name: object())
     monkeypatch.setattr(renderers, "get_renderer", lambda name, tokenizer: object())
 
@@ -572,6 +676,8 @@ def test_the_loop_trains_asynchronously_with_a_verified_loss(tmp_path):
     # the gateway verifies (and pays) miner samples only under its substituted losses
     assert config.training_loss_fn() in ("importance_sampling", "ppo", "cispo", "dro", "gspo")
     assert config.training_loss_fn() == "ppo"
+    # constant groups train: their turns are verified (and paid) like any other
+    assert config.remove_constant_reward_groups is False
 
 
 def _created_lora_kwargs(tmp_path, monkeypatch, model):

@@ -36,8 +36,10 @@ class JobStats:
         self._accepted: collections.deque[float] = collections.deque()
 
     def observe(self, submission_id: str, verdict: dict | None) -> None:
-        if verdict is None or verdict.get("tail_twin"):
-            return                            # a contract order's tail twin: paid, never counted as the job's work
+        from reliquary.infrastructure.corpus_record_store import is_turn_pay
+
+        if verdict is None or verdict.get("tail_twin") or is_turn_pay(verdict):
+            return                            # a tail twin or a market turn's pay: paid, never the job's work
         passed = bool(verdict.get("passed"))
         self._unsettled[submission_id] = (passed, int(verdict.get("token_count") or 0))
 
@@ -200,8 +202,12 @@ async def stored_job_counts(records: Any, job_id: str, *, with_final: bool = Fal
     drained = quiet and unsettled == 0 and pending is None
     final = drained or (with_final and quiet and job is not None and await final_records(
         records, job, after, verdicts, verdict_passed))
+    # A market episode job's verdicts also hold its turns' pay documents (no submission of their own): settled and
+    # drained with the rest, reported as the submissions' verdicts only.
+    market_episodes = job is not None and getattr(job, "episode", None) is not None and getattr(job, "market", None)
     return {
-        "submissions": len(submissions), "verdicts": len(verdicts), "unaudited": unaudited,
+        "submissions": len(submissions), "verdicts": len(verdicts & submissions if market_episodes else verdicts),
+        "unaudited": unaudited,
         "settled": len(settled), "unsettled": unsettled,
         "pending_records": pending_records,
         "pending_window": (pending.get("window", pending.get("work_period"))

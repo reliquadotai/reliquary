@@ -252,25 +252,6 @@ def test_rl_auction_task_unchanged(tmp_path):
         book.close()
 
 
-def test_build_rl_async_wires_contracts(tmp_path, monkeypatch):
-    from reliquary.validator.rl_async_service import build_rl_async, rl_async_settings
-    from tests.unit.test_rl_auction import _auctioned, _rl_entry
-
-    entry, env = _rl_entry()
-    declared = _auctioned(entry, pricing="contract", contract_window_seconds=300)
-    settings = rl_async_settings(declared, 0.4, max_tokens=lambda e: 4000)
-    rl = build_rl_async(settings, path=tmp_path / "rl.sqlite3", grader=None, coldkey_of=lambda h: "COLD")
-    try:
-        contracts = rl.book.auctions.auction(env)
-        assert isinstance(contracts, OrderContracts)
-        assert rl.book.auctions.pricing == "contract" and rl.book.auctions.coldkey_of("x") == "COLD"
-        assert contracts._market == f"rl|{env}" and contracts._window_seconds == 300
-        assert contracts._demand.waiting_seconds(NOW) == 0.0          # no trainer wait open
-        assert rl.book.auctions._db_path == str(tmp_path / "rl.sqlite3")
-    finally:
-        rl.close()
-
-
 def test_a_passing_fence_still_names_the_window_or_a_missing_contract(contracted):
     book, auctions, clock = contracted
     auctions.admission = lambda: "trainer_starting"

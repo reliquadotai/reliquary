@@ -25,6 +25,8 @@ RUN pip install --require-hashes --no-deps \
 
 WORKDIR /opt/reliquary
 COPY reliquary/__init__.py reliquary/payout_burn_account.py reliquary/payout_era.py /opt/reliquary/reliquary/
+# reliquary/__init__.py installs the agentic renderer hook at import (standard library only).
+COPY reliquary/agentic/__init__.py reliquary/agentic/renderers.py /opt/reliquary/reliquary/agentic/
 COPY reliquary/ledger/__init__.py reliquary/ledger/watch_proof.py /opt/reliquary/reliquary/ledger/
 COPY reliquary/signer /opt/reliquary/reliquary/signer
 COPY reliquary/services/__init__.py reliquary/services/publication.py /opt/reliquary/reliquary/services/

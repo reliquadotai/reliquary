@@ -61,9 +61,14 @@ import dataclasses
 import json
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+
+from reliquary.agentic.blocks import (  # noqa: F401 - shared with the LoRA loop, re-exported here
+    _BLOCK_FIELDS, _refuse_outside_rl_rows, _rollouts, async_episode_policy, episode_prompt_rows,
+    load_episode_environment, validate_episode_block,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,80 +83,6 @@ RESTORE_BACKOFF_S = 5.0
 STOP_TIMEOUT_S = 10.0
 MEMORY_FLOOR_ENV = "RELIQUARY_RL_EPISODE_MEMORY_FLOOR_BYTES"
 """Controller-side memory floor per env (``memory_floors``): JSON {env: bytes}, e.g. {"swe_v1": 4294967296}."""
-_BLOCK_FIELDS = frozenset({"episode", "catalogue", "version", "rows"})
-
-
-def _rollouts() -> int:
-    from reliquary.protocol.rl_submit import GROUP_ROLLOUTS
-
-    return GROUP_ROLLOUTS
-
-
-def validate_episode_block(name: str, block: Any) -> dict:
-    """One ``rl_episode_envs`` entry, checked with the order's rules; a canonical copy. ValueError otherwise."""
-    from reliquary.protocol.service_contract import (
-        _ENV_ID, MAX_RL_EPISODE_TOKENS, PUBLIC_SEED_POOL, ServiceContractError, _validate_episode,
-        validate_catalogue,
-    )
-
-    if not isinstance(name, str) or not _ENV_ID.fullmatch(name):
-        raise ValueError(f"invalid episode environment id {name!r}")
-    if not isinstance(block, Mapping) or "episode" not in block or not set(block) <= _BLOCK_FIELDS:
-        raise ValueError(f"{name}: an episode env entry is {{episode, catalogue?, version?, rows?}}")
-    copy = json.loads(json.dumps(dict(block)))
-    env = {"episode": copy["episode"], "sampling": {"kind": PUBLIC_SEED_POOL}, "missing_box": "graded"}
-    try:
-        _validate_episode(name, env, max_episode_tokens=MAX_RL_EPISODE_TOKENS)
-        if "catalogue" in copy:
-            validate_catalogue(name, copy["catalogue"], copy["episode"])
-    except ServiceContractError as exc:
-        raise ValueError(str(exc)) from exc
-    version = copy.get("version")
-    if version is not None and (not isinstance(version, str) or len(version) != 64
-                                or any(c not in "0123456789abcdef" for c in version)):
-        raise ValueError(f"{name}.version must be a sha256 hex digest")
-    rows = None
-    if "rows" in copy:
-        from reliquary.protocol.rl_prompt_ranges import parse_prompt_rows
-
-        rows = parse_prompt_rows(copy["rows"], f"{name}.rows")
-    if "customer" not in (copy.get("catalogue") or {}):
-        # A version's frozen tasks train when its owner opened it to RL (the admin's index, checked at the order);
-        # every other env's rows are the catalog's RL rows.
-        _refuse_outside_rl_rows(name, copy["episode"], rows)
-    return copy
-
-
-def _refuse_outside_rl_rows(name: str, episode: Mapping[str, Any], rows) -> None:
-    """The environment catalog decides what RL may draw: the block's package must be a catalog env, its split an
-    RL split, and its rows (all of the split without ``rows``) RL rows of it. Never an eval or batch split."""
-    from reliquary.env_catalog import package_name, refuse_rl_rows
-
-    intervals: list[tuple[int, int]] = []
-    if rows is not None:
-        start = rows.start
-        for a, b in (*rows.exclude, (rows.end, rows.end)):
-            if start < a:
-                intervals.append((start, a))
-            start = b
-    try:
-        refuse_rl_rows(package_name(episode["env_package"]), episode["split"], intervals, whole_split=rows is None)
-    except ValueError as exc:
-        raise ValueError(f"{name}: {exc}") from None
-
-
-def episode_prompt_rows(name: str, block: Mapping[str, Any], taskset_rows: int):
-    """The ``PromptRows`` a validated block offers of a taskset of ``taskset_rows`` rows (no ``rows``: all of
-    them). ValueError when the declared rows run past the taskset."""
-    from reliquary.protocol.rl_prompt_ranges import PromptRows, parse_prompt_rows
-
-    taskset_rows = int(taskset_rows)
-    if "rows" not in block:
-        return PromptRows(0, taskset_rows)
-    rows = parse_prompt_rows(block["rows"], f"{name}.rows")
-    if rows.end > taskset_rows:
-        raise ValueError(f"{name}.rows ends at {rows.end}, past the installed taskset's {taskset_rows} rows")
-    return rows
 
 
 def episode_blocks(params: Mapping[str, Any], envs=None) -> dict[str, dict]:
@@ -166,22 +97,6 @@ def episode_blocks(params: Mapping[str, Any], envs=None) -> dict[str, dict]:
         if missing:
             raise ValueError(f"episode envs {missing} are not in the task's env_split")
     return blocks
-
-
-def async_episode_policy(name: str, block: Mapping[str, Any], *, rollouts: int | None = None):
-    """The ``EpisodeEnvPolicy`` of a validated block on the async path (its pool: 2 x the lease's rollouts)."""
-    from reliquary.protocol.service_contract import (
-        EPISODE_BUDGET_FIELDS, EpisodeEnvPolicy, harness_mix_pairs, harness_pairs,
-    )
-
-    episode = block["episode"]
-    return EpisodeEnvPolicy(
-        environment=name, sandbox_env=episode["sandbox_env"], split=episode["split"],
-        env_package=episode["env_package"], tools=tuple(episode["tools"]), max_turns=episode["max_turns"],
-        max_tokens_per_turn=episode["max_tokens_per_turn"], max_episode_tokens=episode["max_episode_tokens"],
-        budgets=tuple((f, episode["budgets"][f]) for f in EPISODE_BUDGET_FIELDS),
-        pool_seeds=2 * int(rollouts or _rollouts()), harness=harness_pairs(episode),
-        harness_mix=harness_mix_pairs(episode))
 
 
 def memory_floors(raw: str | None = None) -> dict[str, int]:
@@ -224,17 +139,6 @@ def episode_policies(blocks: Mapping[str, Mapping[str, Any]], floors: Mapping[st
     return policies
 
 
-def episode_lease_expiry_s(policy, *, reference_tokens_per_s: float, margin: float,
-                           slack_s: float = EPISODE_SESSION_SLACK_S) -> float:
-    """An episode lease's lifetime: its token budget at the reference speed x margin, plus the session's wall
-    budget and the open/prepare/upload slack (the module doc)."""
-    from reliquary.validator.rl_leases import lease_expiry_s
-
-    decode = lease_expiry_s(max_tokens=int(policy.max_episode_tokens), reference_tokens_per_s=reference_tokens_per_s,
-                            margin=margin)
-    return float(decode + float(policy.budgets_dict()["wall_s"]) + float(slack_s))
-
-
 def expiry_overrides(params: Mapping[str, Any]) -> dict[str, float]:
     raw = params.get(LEASE_EXPIRY_PARAM) or {}
     if not isinstance(raw, Mapping):
@@ -245,57 +149,6 @@ def expiry_overrides(params: Mapping[str, Any]) -> dict[str, float]:
             raise ValueError(f"{LEASE_EXPIRY_PARAM}[{name!r}] must be a positive number of seconds")
         out[str(name)] = float(seconds)
     return out
-
-
-def load_episode_environment(name: str, block: Mapping[str, Any], *, build_source=None):
-    """The env's ``SignedEpisodeEnvironment`` (its ``source`` is the task source). Blocking: a bridged env loads
-    its package and its taskset. ValueError when the install is not the block's."""
-    from reliquary.environment.agentic_swe import harness_value_refusal
-    from reliquary.environment.registry import find_environment_spec
-    from reliquary.environment.signed_episode import SignedEpisodeEnvironment
-
-    # The harness (or every harness of the mix) the block names must be one this build serves at that digest,
-    # and a code scaffold needs the block's tools to be bash (+ edit) (refused, never judged).
-    refusal = harness_value_refusal(block["episode"].get("harness"), block["episode"].get("tools"))
-    if refusal:
-        raise ValueError(f"{name}: {refusal}")
-    catalogue = block.get("catalogue")
-    if catalogue is None:
-        from reliquary.environment import load_environment
-
-        spec = find_environment_spec(name)
-        if spec is None or spec.interaction_mode != "signed_episode":
-            raise ValueError(f"{name}: no catalogue and not a registered signed-episode environment")
-        environment = load_environment(name)
-        episode_prompt_rows(name, block, len(environment))
-        return environment
-    from reliquary.environment.bridged_episode import (
-        BridgedEnvConfig, BridgedEpisodeSource, catalogue_spec, customer_source, is_customer_catalogue,
-    )
-    from reliquary.environment.registry import register_catalogue_spec
-
-    pinned = block["episode"]["env_package"]
-    if is_customer_catalogue(catalogue):
-        # A version's frozen tasks, served by the gateways' customer entry: read through the env hub.
-        source = (build_source or customer_source)(catalogue, env_package=pinned, validator=True)
-    else:
-        config = BridgedEnvConfig.from_catalogue(name, catalogue)
-        source = (build_source or BridgedEpisodeSource)(config)
-    if source.identity != pinned:
-        raise ValueError(f"{name}: {source.identity} is installed, the task pins {pinned}")
-    manifest = source.manifest_sha256()
-    if block.get("version") is not None and manifest != block["version"]:
-        raise ValueError(f"{name}: the installed taskset's manifest {manifest[:16]} is not the task's "
-                         f"{str(block['version'])[:16]}")
-    episode_prompt_rows(name, block, len(source))
-    register_catalogue_spec(catalogue_spec(name, manifest))
-    return SignedEpisodeEnvironment(name, source)
-
-
-def episodes_answer(blocks: Mapping[str, Mapping[str, Any]], expiry: Mapping[str, float]) -> dict:
-    """``GET /rl/episodes``: what a miner builds its episode policies and task prompts from."""
-    return {"environments": {name: {**dict(block), "lease_expiry_s": float(expiry[name])}
-                             for name, block in sorted(blocks.items()) if name in expiry}}
 
 
 # --- the sandbox side ---------------------------------------------------------------------------------------------
@@ -365,89 +218,6 @@ class RlLeaseSandbox:
         await self.issuer.drain(timeout)
 
 
-def build_rl_lease_sandbox(
-    config, *, validator_hotkey: str, lease_book, environments: Mapping[str, Any], policies: Mapping[str, Any],
-    renderer_for: Callable[[Any], Any], registration=None, signer=None, store_kwargs=None, session_store=None,
-    read_documents=None, fetch_report=None, clock: Callable[[], float] = time.time,
-    require_resources: bool = False, task_id: str | None = None,
-) -> RlLeaseSandbox:
-    """``config``: ``sandbox_wiring.SandboxValidatorConfig``; ``lease_book``: the async ``LeaseBook``;
-    ``environments[env].source``: each episode env's task source; ``policies[env]``: its ``EpisodeEnvPolicy``
-    (``async_episode_policy``); ``renderer_for(policy)``: the turn renderer of the run's tokenizer over the
-    policy's tools. ``read_documents`` / ``fetch_report`` / ``session_store`` / ``signer``: tests."""
-    from reliquary_sandbox.attest import Ed25519TokenVerifier, Signer, load_private_key
-
-    from reliquary.infrastructure import sandbox_store
-    from reliquary.sandbox import SANDBOX_COMMIT, require_sandbox, sandbox_commit_refusal
-    from reliquary.sandbox.fleet import Fleet, http_fetch_report
-    from reliquary.sandbox.rl_engagements import EpisodeEnvironmentView, RlLeaseEngagements
-    from reliquary.sandbox.rl_routes import BODY_TIMEOUT_S, MAX_PREAUTH
-    from reliquary.sandbox.routes import build_sandbox_sessions_router
-    from reliquary.sandbox.sessions import SandboxPolicy, SessionBook, SessionIssuer
-    from reliquary.validator.rl_episode import LeaseEpisodeChecker
-    from reliquary.validator.rl_sandbox_wiring import NO_PER_KEY_CAP, RL_PREFIX, rl_sandbox_policy
-
-    require_sandbox()
-    refusal = sandbox_commit_refusal(SANDBOX_COMMIT)
-    if refusal is not None:     # an older verifier would charge gateway-signed refusals to miners
-        logger.error("ALERT signed-episode RL cannot start: %s (sync the validator's environment)", refusal)
-        raise ValueError(f"signed episodes cannot start: {refusal}")
-    missing = sorted(set(policies) - set(environments))
-    if missing or not policies:
-        raise ValueError(f"episode envs without a loaded environment: {missing or 'none declared'}")
-    rollouts = _rollouts()
-    policy = rl_sandbox_policy(config.policy or SandboxPolicy(), 2 * rollouts)
-    # The lease quota decides how many sessions a hotkey holds (16 per open lease, one per rollout): no fixed
-    # per-key live or hourly-open cap; the daily abort cap stays (scaled for 16-session groups).
-    policy = dataclasses.replace(policy, max_live_per_hotkey=NO_PER_KEY_CAP, max_opens_per_hour=NO_PER_KEY_CAP)
-    signer = signer or Signer(config.key_id, load_private_key(config.key_file))
-    token_verifier = Ed25519TokenVerifier({**config.retired_keys, signer.key_id: signer.public_key_b64})
-    kw = dict(store_kwargs or {})
-
-    async def documents():
-        return await sandbox_store.list_machines(**kw)
-
-    async def record(machine_id, *, at, summary):
-        return await sandbox_store.record_machine_heartbeat(machine_id, at=at, summary=summary, **kw)
-
-    fleet = Fleet(read_documents=read_documents or documents, fetch_report=fetch_report or http_fetch_report,
-                  clock=clock, record_heartbeat=record if read_documents is None else None,
-                  directory_refresh_s=config.directory_refresh_s, directory_max_age_s=config.directory_max_age_s,
-                  directory_read_timeout_s=config.directory_read_timeout_s,
-                  machine_ids=config.machine_ids)
-    fleet.resources_required = bool(require_resources)
-    book = SessionBook(policy)
-    views = {name: EpisodeEnvironmentView(policy=p, resolve_task=environments[name].source.resolve)
-             for name, p in policies.items()}
-    engagements = RlLeaseEngagements(book=lease_book, environments=views.get, sessions=book, rollouts=rollouts,
-                                     clock=clock)
-    issuer = SessionIssuer(
-        book=book, store=session_store or sandbox_store.R2SessionStore(prefix=sandbox_store.RL_LEASE_SESSION_PREFIX,
-                                                                       **kw),
-        fleet=fleet, signer=signer, token_verifier=token_verifier, engagements={"rl_lease": engagements},
-        policy=policy, clock=clock,
-        # a failed open's signed receipt is checked and recorded: it frees the rollout (``engagement_held``)
-        record_faults=True, open_refusal_check=fleet.open_refusal_valid)
-    fleet.on_drained = issuer.void_machine
-    router = build_sandbox_sessions_router(
-        issuer, policy=policy, validator_hotkey=validator_hotkey, prefix=RL_PREFIX, registration=registration,
-        clock=clock, max_concurrent_closes=config.close_concurrency,
-        close_body_timeout_s=config.close_body_timeout_s, max_preauth_closes=config.close_preauth_concurrency,
-        open_body_timeout_s=BODY_TIMEOUT_S, max_preauth_opens=MAX_PREAUTH, task_id=task_id)
-    checkers = {name: LeaseEpisodeChecker(policy=p, renderer=renderer_for(p), source=environments[name].source,
-                                          directory=fleet.directory_if_ready, token_verifier=token_verifier,
-                                          renderer_of=lambda variant, p=p, **kw: renderer_for(p, variant=variant,
-                                                                                               **kw))
-                for name, p in policies.items()}
-    logger.info("rl lease sandbox built for %s (validator key %s)", sorted(policies), signer.key_id)
-    return RlLeaseSandbox(signer=signer, token_verifier=token_verifier, fleet=fleet, book=book, issuer=issuer,
-                          routers=(router,), checkers=checkers, environments=tuple(sorted(policies)), views=views,
-                          rollouts=rollouts)
-
-
-__all__ = [
-    "EPISODE_ENVS_PARAM", "EPISODE_SESSION_SLACK_S", "LEASE_EXPIRY_PARAM", "MEMORY_FLOOR_ENV", "RlLeaseSandbox",
-    "async_episode_policy", "build_rl_lease_sandbox", "episode_blocks", "episode_lease_expiry_s",
-    "episode_policies", "episode_prompt_rows", "memory_floors", "episodes_answer", "expiry_overrides",
-    "load_episode_environment", "validate_episode_block",
-]
+__all__ = ["EPISODE_ENVS_PARAM", "EPISODE_SESSION_SLACK_S", "LEASE_EXPIRY_PARAM", "MEMORY_FLOOR_ENV",
+    "RlLeaseSandbox", "async_episode_policy", "episode_blocks", "episode_policies", "episode_prompt_rows",
+    "memory_floors", "expiry_overrides", "load_episode_environment", "validate_episode_block"]

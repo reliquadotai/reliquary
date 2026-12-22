@@ -144,80 +144,11 @@ def test_what_collector_rail_work_is_owed_is_never_burned(journal):
     assert after["owed_rao"] == 0 and after["planned_rao"] == 2 * ALPHA
 
 
-def test_owed_is_net_of_a_contract_orders_offsets(tmp_path, monkeypatch, journal):
-    """The surplus reads the ledger the payer pays: what a closing takes is never owed, so it is burned."""
-    import os
-
-    from reliquary.infrastructure.corpus_closing_store import CLOSING_SCHEMA
-    from reliquary.ledger import cli, sources
-    from tests.unit.test_ledger_payout import _ceilings
-
-    async def read(**_):
-        return sources.RegistryView(ceilings=_ceilings(PAID), pay_ceilings={}, floored=[], collector_tasks=[PAID],
-                                    collector_from={PAID: 0}, contract_tasks=(PAID,), retired_tasks=(PAID,))
-    monkeypatch.setattr(sources, "read_registry_ceilings", read)
-    root = tmp_path / "archives"
-    (root / PAID).mkdir(parents=True)
-    (root / "closings").mkdir()
-    settled = cp.period_end(WORK) + 600
-    doc = {"task_id": PAID, "job_id": PAID, "work_period": WORK, "rewards_by_hotkey": {"5A": 0.01}, "cap": 0.5,
-           "budget": 0.5, "max_price_per_token": 1e-8, "pricing": "contract", "settled_at": settled}
-    (root / PAID / f"{WORK:010d}-{WORK + 1:010d}.json").write_text(json.dumps(doc))
-    closing = root / "closings" / f"{PAID}.json"
-    body = {"schema": CLOSING_SCHEMA, "task_id": PAID, "residual_debts_by_hotkey": {"5A": 0.002}}
-
-    def owed(closed_at):
-        closing.write_text(json.dumps({**body, "closed_at": closed_at}))
-        os.utime(closing, (settled - 9_000, settled - 9_000))     # a file's time proves nothing
-        ledger, rails, _, _ = asyncio.run(cli._collector_ledger(
-            now=NOW, pay_day=date(2026, 11, 28), terms=ob.PayTerms(), archives=str(root), prices="registry",
-            api=None, history_days=0, only_collector=True))
-        (obligation,) = ledger.obligations
-        return obligation, sp.owed_rao(ledger.obligations, journal, rails, NOW), ledger.contract_holds
-
-    net, owed_net, holds = owed(settled + 3_000)
-    assert net.offset_rao > 0 and net.amount_rao == net.gross_rao - net.offset_rao
-    assert owed_net == net.amount_rao and holds == {}
-    # A closing written after the surplus's time is not read yet: the order is held, and its whole pay owed.
-    gross, owed_gross, holds = owed(NOW + 1)
-    assert gross.offset_rao == 0 and owed_gross == gross.amount_rao == net.gross_rao
-    assert holds == {PAID: ob.CLOSING_MISSING}
-
-
-def test_owed_counts_due_journal_rows_the_ledger_no_longer_lists_and_the_larger_amount(journal):
-    obligations = _ledger({PAID: {"5A": 0.01}})
-    chain = FakeChain(stake_rao=50 * ALPHA, owners=OWNERS, on_submit="fail")
-    _pass(obligations, journal, chain)                    # refused once: due again, in the journal
-    amount = obligations[0].amount_rao
-    assert sp.owed_rao([], journal, (PAID,), NOW) == amount
-    assert sp.owed_rao([replace(obligations[0], amount_rao=amount // 2)], journal, (PAID,), NOW) == amount
-    assert sp.owed_rao([replace(obligations[0], amount_rao=amount * 2)], journal, (PAID,), NOW) == amount * 2
-    # Work before the rail's first period is the weights' to pay: not owed.
-    assert sp.owed_rao(_ledger({PAID: {"5B": 0.01}}, work=WORK - 1), journal, {PAID: WORK}, NOW) == amount
-    # Each is owed for its own work period, the one the journal holds: so it is split at the window like any other.
-    assert sp.owed_by_period([], journal, (PAID,), NOW) == {(PAID, WORK): amount}
-
-
 def test_native_rail_work_is_not_owed_by_the_collector(journal):
     obligations = _ledger({"order-gen-native": {"5A": 0.05}})
     chain = FakeChain(stake_rao=3 * ALPHA, owners=OWNERS)
     receipt = _burn(journal, chain, obligations=obligations, cap=100 * ALPHA, execute=False)
     assert receipt["owed_rao"] == 0 and receipt["planned_rao"] == 3 * ALPHA
-
-
-def test_work_awaiting_audit_is_held_back_at_its_period_ceiling():
-    now = cp.period_end(WORK + 3) - 60                      # inside work period WORK + 3
-    held, unbounded = sp.unsettled_rao({PAID: WORK, "order-b": WORK + 2}, [(PAID, WORK), (PAID, WORK + 2)],
-                                       period_ceilings={PAID: 0.05, "order-b": 0.1}, rates={PAID: 100.0}, now=now,
-                                       days=1)
-    # PAID: periods WORK+1 and WORK+3 have no archive; order-b has no frozen rate to bound it.
-    assert held == 2 * ob.amount_rao(0.05, 100.0) and unbounded == ["order-b"]
-    assert sp.unsettled_by_task({PAID: WORK}, [(PAID, WORK), (PAID, WORK + 2)], period_ceilings={PAID: 0.05},
-                                rates={PAID: 100.0}, now=now, days=1) == ({PAID: held}, [])
-    chain = FakeChain(stake_rao=20 * ALPHA, owners=OWNERS)
-    snapshot = po.Journal(":memory:", read_only=True)
-    receipt = _burn(snapshot, chain, execute=False, cap=100 * ALPHA, unsettled=held)
-    assert receipt["unsettled_rao"] == held and receipt["surplus_rao"] == 20 * ALPHA - held
 
 
 def test_nothing_is_burned_when_what_is_owed_cannot_be_known(journal):
@@ -319,31 +250,6 @@ def test_an_ended_order_is_known_by_its_last_audited_period_and_released_after_t
             sp.closed_rails(rails, ended=[PAID], settled=settled, now=end, days=bad)
 
 
-def test_an_ended_order_keeps_no_period_to_come_and_its_work_awaiting_audit_until_it_is_released():
-    now = cp.period_end(WORK + 4) + 86_400
-    known = {"period_ceilings": {PAID: 0.05, "order-b": 0.05}, "rates": {PAID: 100.0, "order-b": 100.0}}
-    per = ob.amount_rao(0.05, 100.0) + 1
-    rails = {PAID: WORK, "order-b": WORK}
-    ended = {PAID: sp.Closed(last=WORK + 4, released=False)}
-    after = cp.period_of(now) + 1
-    for closed in (ended, {PAID: sp.Closed(last=WORK + 4, released=True)}):
-        bounds, _ = sp.rail_bounds(rails, now=now, closed=closed, **known)
-        assert bounds[PAID] == sp.RailBound(first=after, last=after - 1, per_period_rao=per, ended=True,
-                                            window_from=WORK)
-        assert sp.bound_left(bounds)[PAID]["ahead_rao"] == 0
-        # An open order keeps its periods to come, up to two days ahead.
-        assert bounds["order-b"] == sp.RailBound(first=after, last=cp.period_of(now + 2 * 86_400),
-                                                 per_period_rao=per, window_from=WORK)
-    # Its work awaiting audit: counted as for an open order until it is released, then nothing.
-    open_ones, _ = sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, **known)
-    assert open_ones[PAID] > 0 and open_ones["order-b"] > 0
-    assert sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, closed=ended, **known)[0] == open_ones
-    released = {PAID: sp.Closed(last=WORK + 4, released=True)}
-    held, _ = sp.unsettled_by_task(rails, [(PAID, WORK)], now=now, closed=released, **known)
-    assert held == {"order-b": open_ones["order-b"]}
-    assert sp.unsettled_rao(rails, [(PAID, WORK)], now=now, closed=released, **known)[0] == open_ones["order-b"]
-
-
 def test_the_registry_view_names_the_orders_that_ended():
     from reliquary.ledger import sources
 
@@ -367,35 +273,6 @@ def test_the_registry_view_names_the_orders_that_ended():
     assert view.retired_jobs == {"retired": "job-retired", "retired-zero": None}
 
 
-def test_a_job_reads_drained_only_when_its_public_status_says_so():
-    from reliquary.ledger import sources
-
-    asked = []
-
-    def answer(state):
-        def fetch(url):
-            asked.append(url)
-            if isinstance(state, Exception):
-                raise state
-            return state
-        return fetch
-
-    assert sources.job_drained("https://api.test/", "job a/1", fetch=answer({"state": "drained"})) == (
-        True, "state 'drained'")
-    assert asked == ["https://api.test/corpus/jobs/job%20a%2F1/status"]
-    assert sources.job_drained("https://api.test", "j", fetch=answer({"state": "retired"})) == (
-        False, "state 'retired'")
-    assert sources.job_drained("https://api.test", "j", fetch=answer({})) == (False, "state None")
-    assert sources.job_drained("https://api.test", "j", fetch=answer(None)) == (False, "no status")
-    assert sources.job_drained("https://api.test", "j", fetch=answer(["drained"])) == (False, "no status")
-    drained, why = sources.job_drained("https://api.test", "j", fetch=answer(TimeoutError("slow")))
-    assert not drained and why == "status unreadable: TimeoutError: slow"
-    asked.clear()
-    assert sources.job_drained("https://api.test", None, fetch=answer({"state": "drained"})) == (
-        False, "no job named in the registry")
-    assert asked == []
-
-
 def test_a_retired_order_whose_job_has_not_drained_is_never_released():
     rails, settled = {PAID: WORK, "order-b": WORK}, [(PAID, WORK), ("order-b", WORK)]
     long_after = cp.period_end(WORK) + 30 * 86_400
@@ -404,29 +281,6 @@ def test_a_retired_order_whose_job_has_not_drained_is_never_released():
     # Drained, it is released once the audit days have passed since its last audited period, not before.
     assert not sp.closed_rails(rails, ended=[PAID], settled=settled, now=cp.period_end(WORK) + 86_399,
                                days=1.0)[PAID].released
-
-
-def test_a_period_the_validator_settles_after_a_cap_0_it_has_not_read_yet_is_kept(journal):
-    # The registry caps the order at 0 (not retired) once WORK + 4 is audited. The validator reads the 0 at its
-    # next refresh, minutes later: in between it settles WORK + 5 at the cap it still holds.
-    rails, known = {PAID: WORK}, {"period_ceilings": {PAID: 0.05}, "rates": {PAID: 147.6}}
-    before, capped_at = [(PAID, WORK), (PAID, WORK + 4)], cp.period_end(WORK + 5) + 60
-    closed = sp.closed_rails(rails, ended=[PAID], settled=before, now=capped_at)
-    assert closed == {PAID: sp.Closed(last=WORK + 4, released=False)}
-    # Before its archive, WORK + 5 awaits audit: kept at its period ceiling.
-    waiting, _ = sp.unsettled_by_task(rails, before, now=capped_at, closed=closed, **known)
-    audited, _ = sp.unsettled_by_task(rails, [*before, (PAID, WORK + 5)], now=capped_at, closed=closed, **known)
-    assert waiting[PAID] - audited[PAID] == ob.amount_rao(0.05, 147.6)
-    # Its archive lands ten minutes after the period's end: its pay is owed in detail, and it is the last audited
-    # period, which the order is released a week after, not before.
-    late = _ledger({PAID: {"5A": 0.01}}, work=WORK + 5)
-    after = [*before, (PAID, WORK + 5)]
-    closed = sp.closed_rails(rails, ended=[PAID], settled=after, now=late[0].earned_at)
-    assert closed == {PAID: sp.Closed(last=WORK + 5, released=False)}
-    assert sp.owed_by_task(late, journal, rails, late[0].earned_at) == {PAID: late[0].amount_rao}
-    week = cp.period_end(WORK + 5) + 7 * 86_400
-    assert not sp.closed_rails(rails, ended=[PAID], settled=after, now=week - 1)[PAID].released
-    assert sp.closed_rails(rails, ended=[PAID], settled=after, now=week)[PAID].released
 
 
 def test_a_tasks_three_terms_are_added(journal):
