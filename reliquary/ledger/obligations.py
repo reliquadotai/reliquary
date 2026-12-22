@@ -821,15 +821,34 @@ def _rewards(document: Mapping) -> dict[str, Fraction]:
     return rewards
 
 
+# The first entry period whose per-base market archives are paid their leases' prices. Earlier ones keep the bound
+# their batches were announced at: the watch recomputes a paid batch to the rao.
+BID_PAID_FROM_ENTRY = 24_329
+
+
+def _pays_its_bids(document: Mapping) -> bool:
+    """Whether the settler paid each lease its own price (``CorpusPeriodSettler.pays_as_bid``): a contract, or a
+    per-base market order. The latter carries no mark: its budget is past its cap, which min(cap, price x units)
+    never is."""
+    if document.get("payout_rail") != "collector":
+        return False
+    if document.get("pricing") == "contract":
+        return True
+    budget, cap = document.get("budget"), document.get("cap")
+    return (document.get("pricing") is None and budget is not None and cap is not None
+            and int(document.get("entry_period") or 0) >= BID_PAID_FROM_ENTRY
+            and _fraction(budget, "the archive's budget") > _fraction(cap, "the archive's cap") > 0)
+
+
 def _archive_bound(document: Mapping, pay_ceiling: float | None) -> Fraction | None:
     """The most an archive's work period may pay, in pool share: its budget (the
     settler's min(cap, price x units)) and the weight setter's bound
-    (``cp.archive_bound``: its cap, never past the task's pay ceiling). A contract archive on the collector rail:
-    its budget alone (price x units)."""
+    (``cp.archive_bound``: its cap, never past the task's pay ceiling). An archive that pays its leases'
+    prices (``_pays_its_bids``): its budget alone (price x units)."""
     bounds = []
     if document.get("budget") is not None:
         bounds.append(_fraction(document["budget"], "the archive's budget"))
-    if document.get("pricing") == "contract" and document.get("payout_rail") == "collector":
+    if _pays_its_bids(document):
         # Paid by the collector at its leases' prices: its budget (ceiling x tokens) alone bounds it, not the cap.
         return min(bounds) if bounds else None
     recorded = document.get("cap")
