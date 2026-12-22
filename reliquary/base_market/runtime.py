@@ -49,6 +49,7 @@ UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
 REFILL_EVERY_S = 2.0              # an order's board slots refilled on their own loop, not after a whole upkeep pass
+LEASE_PACE_STALE_S = 5.0    # a lease ranks orders on remaining units at most this old
 SLOW_UPKEEP_STEP_S = 5.0          # an upkeep step this slow is logged with its time
 # An order source's changes go to its journal as they happen; its full state is written (and the journal emptied)
 # at most this often, or once the journal passes JOURNAL_COMPACT_BYTES.
@@ -345,7 +346,8 @@ class BaseMarket:
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
         self.admission.probation_open = lambda: self._audit_demand()["probation_open"]
-        self.scheduler = Scheduler(self.paces, clock=clock, silent=self._miner_silent)
+        self._lease_remaining: dict[str, tuple[object, float, float]] = {}     # order -> source, read at, units
+        self.scheduler = Scheduler(self._lease_paces, clock=clock, silent=self._miner_silent)
         self.continuations = Continuations(clock=clock)     # the gateway's delivered sequences (prefix continuation)
         self._store = JobStore(self.state / "base-jobs.sqlite3")
         audit = family.moe_audit if family is not None else None
@@ -477,7 +479,19 @@ class BaseMarket:
         seen = self.board._contact.get(miner)           # phase 1 liveness book
         return seen is not None and self.clock() - seen > MINER_SILENT_S
 
-    def paces(self) -> dict[str, OrderPace]:
+    def _lease_paces(self) -> dict[str, OrderPace]:
+        """``paces`` for ranking a lease: counting an order's slots on every lease call held the event loop, so its
+        remaining units are up to ``LEASE_PACE_STALE_S`` old."""
+        self._lease_remaining = {k: v for k, v in self._lease_remaining.items() if k in self.orders}
+        return self.paces(remaining_of=self._recent_remaining)
+
+    def _recent_remaining(self, task_id: str, source) -> float:
+        now, kept = time.monotonic(), self._lease_remaining.get(task_id)
+        if kept is None or kept[0] is not source or now - kept[1] > LEASE_PACE_STALE_S:
+            kept = self._lease_remaining[task_id] = (source, now, source.progress()["remaining_units"])
+        return kept[2]
+
+    def paces(self, remaining_of: Callable[[str, object], float] | None = None) -> dict[str, OrderPace]:
         now = self.clock()
         queued: dict[str, float] = {}
         for j in self.board._jobs.values():
@@ -488,7 +502,9 @@ class BaseMarket:
             if o.kind == "order":
                 if o.source is None or o.background:      # the base task: no floor, no deadline
                     continue
-                remaining, deadline = o.source.progress()["remaining_units"], float(o.source.deadline_at)
+                remaining = (o.source.progress()["remaining_units"] if remaining_of is None
+                             else remaining_of(task_id, o.source))
+                deadline = float(o.source.deadline_at)
                 out[task_id] = OrderPace(task_id, remaining, deadline, self._rate(self._served, task_id, now))
                 continue
             remaining = (max(0.0, float(t.max_tokens) - self._delivered_units.get(task_id, 0.0))

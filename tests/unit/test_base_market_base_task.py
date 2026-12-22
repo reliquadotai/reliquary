@@ -126,6 +126,26 @@ def test_background_work_is_never_committed_work(tmp_path):
     m.close()
 
 
+def test_leases_share_one_count_of_an_orders_remaining_work(tmp_path, monkeypatch):
+    from reliquary.base_market import runtime
+
+    m = _market(tmp_path, Records(), client_prompts=6)
+    asyncio.run(m.upkeep_once())
+    source, counts = m.orders[CLIENT].source, []
+    real = source.progress
+    monkeypatch.setattr(source, "progress", lambda: counts.append(1) or real())
+    m._lease_remaining.clear()
+    for _ in range(5):
+        m.board.lease("5Miner", max_jobs=1, free_tokens=20_000)
+    assert len(counts) == 1, "a lease call does not count every slot again"
+    m.paces()
+    assert len(counts) == 2, "the admission and the signals read the exact count"
+    monkeypatch.setattr(runtime, "LEASE_PACE_STALE_S", -1.0)
+    m.board.lease("5Miner", max_jobs=1, free_tokens=20_000)
+    assert len(counts) == 3, "an old count is read again"
+    m.close()
+
+
 def test_a_background_delivery_is_recorded_in_output_tokens_at_no_price(tmp_path):
     m = _market(tmp_path, Records(), mode="on")
     asyncio.run(m.upkeep_once())
