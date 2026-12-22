@@ -944,3 +944,14 @@ def test_reconcile_names_an_awaiting_episode_the_audit_lost(tmp_path, caplog):
     with caplog.at_level(logging.ERROR, logger=episodes.logger.name):
         src.reconcile_audit(Audit())
     assert any("f" * 12 in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
+
+
+def test_reconcile_takes_an_episode_read_back_from_the_store(tmp_path):
+    m = _market(tmp_path, sessions=Sessions(), runner=Runner(), records=Records())
+    asyncio.run(m.refresh())
+    src, handed = _source(m), []
+    src._sids["f" * 64] = (0, 0, KEY)
+    src._written["f" * 64] = {"schema": "read back"}
+    src.hand_to_audit = lambda audit, sid, record: handed.append((sid, record["schema"]))
+    src.reconcile_audit(Audit())
+    assert handed == [("f" * 64, "read back")]

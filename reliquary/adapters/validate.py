@@ -59,6 +59,11 @@ def weights_path(adapter_dir: Path) -> Path:
     return path
 
 
+def peft_key(key: str) -> str:
+    """The PEFT name of an adapter tensor: the trainer's sampler export leaves the ``base_model.model.`` prefix out."""
+    return PREFIX + key if key.startswith("model.") else key
+
+
 def _base_name(module: str, base_shapes: Mapping[str, tuple[int, int]]) -> str | None:
     if module in base_shapes:
         return module
@@ -88,12 +93,15 @@ def validate_adapter(adapter_dir: Path, *, family: Family, base_shapes: Mapping[
     shapes: dict[str, dict[str, tuple[int, ...]]] = {}
     try:
         with safe_open(str(path), framework="pt") as f:
-            for key in f.keys():
+            names = [peft_key(k) for k in f.keys()]
+            if len(set(names)) != len(names):
+                raise AdapterRefused("duplicate tensor names")
+            for raw, key in zip(f.keys(), names):
                 m = _KEY.match(key)
                 if not key.startswith(PREFIX) or not m:
                     raise AdapterRefused("not a LoRA adapter")
                 module = m["mod"][len(PREFIX):]
-                shapes.setdefault(module, {})[m["ab"]] = tuple(f.get_slice(key).get_shape())
+                shapes.setdefault(module, {})[m["ab"]] = tuple(f.get_slice(raw).get_shape())
     except AdapterRefused:
         raise
     except Exception:

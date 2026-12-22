@@ -11,7 +11,7 @@ from reliquary.protocol.release_contract import canonical_sha256
 from reliquary.rl_orders import pod_delivery
 from reliquary.rl_orders.checkpoint_delivery import CHUNK_BYTES, CheckpointUnavailable, _artifact_id
 from reliquary.rl_orders.pod_delivery import NONE_SCHEMA, SCHEMA, SCHEMA_V2, PodCheckpointStore, PodDeliveries
-from reliquary.rl_orders.lora_delivery import RETENTION_S, deliver_lora, sweep_expired
+from reliquary.rl_orders.lora_delivery import RETENTION_S, deliver_lora, peft_named, sweep_expired
 from reliquary.tinker_market.checkpoints import PREFIX as TINKER_PREFIX
 from reliquary.tinker_market.checkpoints import OrderCheckpoints
 from reliquary.validator.rl_supervisor import Supervisor
@@ -479,6 +479,7 @@ def test_managed_delivery_holds_only_the_retained_saves(setup):
 def test_trained_adapter_registered_on_delivery(setup):
     bucket, store, oc = setup
     _named_and_auto_saves(bucket, oc, final_at=200.0)
+    _save(bucket, oc, "m1", "sampler_weights", "final", 200.0, {"adapter_model.safetensors": b"peft", "adapter_parametrization.json": b"{}"})
     entry = _managed_entry()
     entry.params["training_order"]["account"] = "acct"
     entry.contract = {"model_id": "r/m", "model_revision": "a" * 40}
@@ -486,7 +487,7 @@ def test_trained_adapter_registered_on_delivery(setup):
     done = deliver_lora(entry, store, oc, is_final=lambda e: True, final_saves="done", retired_time=lambda e: RETIRED,
                         register=lambda files, **kw: seen.append((files, kw)))
     assert done == "delivered"
-    assert seen == [({"adapter.safetensors": b"fin"}, {"account": "acct", "model": "r/m", "revision": "a" * 40})]
+    assert seen == [({"adapter_model.safetensors": b"peft"}, {"account": "acct", "model": "r/m", "revision": "a" * 40})]
 
 
 def test_a_failing_registration_never_blocks_the_delivery(setup):
@@ -502,3 +503,26 @@ def test_a_failing_registration_never_blocks_the_delivery(setup):
     assert deliver_lora(entry, store, oc, is_final=lambda e: True, final_saves="done", retired_time=lambda e: RETIRED,
                         register=boom) == "delivered"
     assert store.load_manifest(TASK) is not None
+
+
+def test_the_delivered_peft_adapter_carries_the_names_peft_loads(setup):
+    import torch
+    from safetensors.torch import load, save
+
+    bucket, store, oc = setup
+    names = ("model.layers.0.q_proj.lora_A.weight", "model.layers.0.q_proj.lora_B.weight")
+    tensors = {n: torch.full((2, 3), float(i), dtype=torch.bfloat16) for i, n in enumerate(names)}
+    raw = save(tensors, metadata={"format": "pt"})
+    _save(bucket, oc, "m1", "weights", "final", 200.0, {"adapter_model.safetensors": raw})
+    _save(bucket, oc, "m1", "sampler_weights", "final", 200.0, {"adapter_model.safetensors": raw})
+    assert _deliver_entry(_managed_entry(), store, oc) == "delivered"
+    manifest = store.load_manifest(TASK)
+    by_id = {f["artifact_id"]: f for f in manifest["files"]}
+    got = {c["kind"]: by_id[c["artifact_ids"][0]] for c in manifest["checkpoints"]}
+    body = {k: bucket.objects[f"{store._folder(TASK)}/objects/{f['sha256']}"] for k, f in got.items()}
+    assert body["weights"] == raw                                # the training state is delivered as saved
+    delivered = load(body["sampler_weights"])
+    assert set(delivered) == {"base_model.model." + n for n in names}
+    assert all(torch.equal(delivered["base_model.model." + n], t) for n, t in tensors.items())
+    assert peft_named(body["sampler_weights"]) == body["sampler_weights"]
+    assert peft_named(b"not safetensors") == b"not safetensors"

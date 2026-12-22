@@ -558,7 +558,7 @@ class EpisodeSource(OrderSource):
         for sid in list(self._sids):
             if holds is not None and holds(sid):
                 continue
-            record = self._outbox.get(sid)
+            record = self.record(sid)
             if record is None:
                 logger.error("base market audit: order %s episode submission %s awaits a verdict but has no record "
                              "here", self.order_id, sid[:12])

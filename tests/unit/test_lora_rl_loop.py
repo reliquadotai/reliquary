@@ -72,6 +72,11 @@ def test_spec_from_admin_carries_episodes(tmp_path):
     spec = LoopSpec.from_admin(row, log_root=tmp_path)
     assert spec.environments == (("a", 5000, 512), (agentic, 5000, 1024))
     assert spec.episodes == {agentic: BLOCK} and spec.model_revision == "r"
+    assert spec.save_every == 1, "an episode step is slow: saved every time"
+    row["lora"]["environments"].pop()
+    assert LoopSpec.from_admin(row, log_root=tmp_path).save_every == 5
+    row["lora"]["training"]["max_completion_tokens"] = 16384
+    assert LoopSpec.from_admin(row, log_root=tmp_path).save_every == 1
     path = tmp_path / "spec.json"
     write_spec_file(path, spec, admin_url="http://a", admin_secret=b"s" * 40)
     assert read_spec_file(path)[0] == spec
@@ -252,7 +257,7 @@ def test_run_loop_saves_final_on_stop(tmp_path, monkeypatch):
     assert record["name"] == "final" and record["final"] is True
     config = seen["config"]
     assert (config.max_tokens, config.save_every, config.eval_every, config.recipe_name, config.log_path) == \
-        (2048, 10, 0, "reliquary_lora_rl", spec.log_path)
+        (2048, 5, 0, "reliquary_lora_rl", spec.log_path)
     assert dict(FakeService.__dict__) == originals, "the client class is put back as it was"
 
 

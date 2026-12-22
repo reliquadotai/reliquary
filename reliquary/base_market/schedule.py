@@ -25,17 +25,12 @@ def floors(orders: Mapping[str, OrderPace], now: float) -> dict[str, float]:
     return {k: o.remaining_units / max(MIN_TIME_LEFT_S, o.deadline_at - now) for k, o in orders.items()}
 
 
-def _size(job) -> int:
-    return len(job.prompt_tokens) + job.max_tokens * job.num_samples
-
-
 class Scheduler:
     def __init__(self, orders_view: Callable[[], Mapping[str, OrderPace]], *, starve_s: float = 600.0,
-                 background_share: float = 0.25, clock: Callable[[], float] = time.time,
+                 clock: Callable[[], float] = time.time,
                  affinity_s: float = AFFINITY_S, silent: Callable[[str], bool] = lambda m: False) -> None:
         self.orders_view = orders_view
         self.starve_s = starve_s
-        self.background_share = background_share
         self.clock = clock
         self.affinity_s = affinity_s
         self.silent = silent
@@ -66,14 +61,5 @@ class Scheduler:
             warm = (j.adapter is not None and j.adapter.sha256 in held_adapters) or j.prev_miner == miner
             return 0 if warm else 1
 
-        ranked = sorted(free, key=lambda j: (klass(j), pace(j), local(j), j.created))
-        if free_tokens is None or not any(j.job_class != "background" for j in ranked):
-            return ranked
-        budget, out = self.background_share * float(free_tokens), []
-        for j in ranked:
-            if j.job_class == "background":
-                if _size(j) > budget:
-                    continue
-                budget -= _size(j)
-            out.append(j)
-        return out
+        # Client jobs first; ``JobBoard.lease`` gives no background job in a call that has a client job to give.
+        return sorted(free, key=lambda j: (klass(j), pace(j), local(j), j.created))

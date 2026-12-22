@@ -49,6 +49,7 @@ UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
 REFILL_EVERY_S = 2.0              # an order's board slots refilled on their own loop, not after a whole upkeep pass
+LEASE_PACE_STALE_S = 5.0    # a lease ranks orders on remaining units at most this old
 SLOW_UPKEEP_STEP_S = 5.0          # an upkeep step this slow is logged with its time
 # An order source's changes go to its journal as they happen; its full state is written (and the journal emptied)
 # at most this often, or once the journal passes JOURNAL_COMPACT_BYTES.
@@ -177,13 +178,17 @@ class BaseBoard(JobBoard):
         if owner is not None and owner != (order or CURRENT_ORDER.get()):
             raise JobError(f"unknown job {job_id}")
 
-    async def result(self, job_id: str, timeout_s: float, *, order: str | None = None):
+    async def result(self, job_id: str, timeout_s: float, *, order: str | None = None, reread: bool = False):
         """``order``: the reader's order when it is not the request's (an in-process source)."""
         self._mine(job_id, order)
-        out = await super().result(job_id, timeout_s)
-        if out is not None:
+        out = await super().result(job_id, timeout_s, reread=reread)
+        if out is not None and not reread:
             self._owner.pop(job_id, None)
         return out
+
+    def _forget(self, job_id: str) -> None:
+        super()._forget(job_id)
+        self._owner.pop(job_id, None)
 
     def cancel(self, job_id: str, *, order: str | None = None) -> None:
         self._mine(job_id, order)
@@ -345,7 +350,8 @@ class BaseMarket:
         self.admission = Admission(ceiling_usd=ceiling_usd, reliability=reliability, trust=trust or TrustRamp(),
                                    coldkey_of=coldkey_of, clock=clock)
         self.admission.probation_open = lambda: self._audit_demand()["probation_open"]
-        self.scheduler = Scheduler(self.paces, clock=clock, silent=self._miner_silent)
+        self._lease_remaining: dict[str, tuple[object, float, float]] = {}     # order -> source, read at, units
+        self.scheduler = Scheduler(self._lease_paces, clock=clock, silent=self._miner_silent)
         self.continuations = Continuations(clock=clock)     # the gateway's delivered sequences (prefix continuation)
         self._store = JobStore(self.state / "base-jobs.sqlite3")
         audit = family.moe_audit if family is not None else None
@@ -477,7 +483,19 @@ class BaseMarket:
         seen = self.board._contact.get(miner)           # phase 1 liveness book
         return seen is not None and self.clock() - seen > MINER_SILENT_S
 
-    def paces(self) -> dict[str, OrderPace]:
+    def _lease_paces(self) -> dict[str, OrderPace]:
+        """``paces`` for ranking a lease: counting an order's slots on every lease call held the event loop, so its
+        remaining units are up to ``LEASE_PACE_STALE_S`` old."""
+        self._lease_remaining = {k: v for k, v in self._lease_remaining.items() if k in self.orders}
+        return self.paces(remaining_of=self._recent_remaining)
+
+    def _recent_remaining(self, task_id: str, source) -> float:
+        now, kept = time.monotonic(), self._lease_remaining.get(task_id)
+        if kept is None or kept[0] is not source or now - kept[1] > LEASE_PACE_STALE_S:
+            kept = self._lease_remaining[task_id] = (source, now, source.progress()["remaining_units"])
+        return kept[2]
+
+    def paces(self, remaining_of: Callable[[str, object], float] | None = None) -> dict[str, OrderPace]:
         now = self.clock()
         queued: dict[str, float] = {}
         for j in self.board._jobs.values():
@@ -488,7 +506,9 @@ class BaseMarket:
             if o.kind == "order":
                 if o.source is None or o.background:      # the base task: no floor, no deadline
                     continue
-                remaining, deadline = o.source.progress()["remaining_units"], float(o.source.deadline_at)
+                remaining = (o.source.progress()["remaining_units"] if remaining_of is None
+                             else remaining_of(task_id, o.source))
+                deadline = float(o.source.deadline_at)
                 out[task_id] = OrderPace(task_id, remaining, deadline, self._rate(self._served, task_id, now))
                 continue
             remaining = (max(0.0, float(t.max_tokens) - self._delivered_units.get(task_id, 0.0))
@@ -779,6 +799,16 @@ class BaseMarket:
                 return
             if applied:
                 logger.info("base market: order %s: %d journaled changes replayed", task_id, applied)
+        holds, load = getattr(self.audit, "holds", None), getattr(source, "load_written", None)
+        if holds is not None and load is not None:
+            # Delivered after the audit's last save, its record flushed before we stopped: only the store has it.
+            try:
+                found = await load(holds)
+            except Exception:  # noqa: BLE001 - only this order waits; retried at the next refresh
+                logger.exception("base market: order %s records not read back; retried", task_id)
+                return
+            if found:
+                logger.info("base market: order %s: %d submissions handed to the audit again", task_id, found)
         runtime.source = source
         if journaled:
             self.save_source(task_id, force=True)      # snapshot plus journal folded; the journal starts over
@@ -1131,6 +1161,7 @@ class BaseMarket:
             settled = (retired and source.quiet() and settler is not None and settler.open_periods == {}
                        and self.ledger.oldest_unwritten(order_id=task_id) is None)
             final = settled and totals is not None and bool(totals.get("complete", True))
+            unpaid = None if settled or not retired else self._unpaid_counts(task_id, source, settler, counts)
             if final and not getattr(source, "episodic", False):
                 # An episode order's settled totals also count each turn's pay; its verdicts are per episode
                 # (the source's), as the admin counts them.
@@ -1138,11 +1169,28 @@ class BaseMarket:
             state = ("drained" if retired and final else "retired" if retired
                      else "full" if counts["complete"] else "open")
             return {"job_id": job_id, "state": state, "prompts_total": len(source.job.prompts), **counts,
-                    "verified_tokens": int((totals or {}).get("verified_tokens", 0)),
+                    "verified_tokens": (unpaid if unpaid is not None
+                                        else int((totals or {}).get("verified_tokens", 0))),
                     "settled": int(settler.settled_count or 0) if settler is not None else 0,
                     "accepted_last_hour": self.ledger.delivered_since(task_id, self.clock() - 3600.0),
-                    "counts_complete": final}
+                    "counts_complete": final or unpaid is not None}
         return None
+
+    def _unpaid_counts(self, task_id: str, source, settler, counts: Mapping) -> int | None:
+        """A retired order's final verified tokens before its last periods are paid (delivery does not wait for pay;
+        ``drained`` still does), or None. Final only when the settled totals plus the open periods hold exactly the
+        source's verdicts: a stale settler pass, or one between a payment and its open period's removal, does not.
+        An episode order's settler also counts turn pay, so it cannot be compared: it waits for the settlement."""
+        totals = settler.totals if settler is not None else None
+        if (totals is None or not totals.get("complete", True) or not settler.open_periods
+                or getattr(source, "episodic", False) or not source.quiet()
+                or self.ledger.oldest_unwritten(order_id=task_id) is not None):
+            return None
+        rows = [totals, *settler.open_periods.values()]
+        if any(sum(int(r.get(k, 0)) for r in rows) != int(counts[of])
+               for k, of in (("verdicts", "audited"), ("passed", "passed"))):
+            return None
+        return sum(int(r.get("verified_tokens", 0)) for r in rows)
 
     def _settled_for_good(self, task_id: str, order: OrderRuntime, window) -> bool:
         """A stopped base shard with nothing left: drained, its pay documents written, its settler holding no

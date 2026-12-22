@@ -3623,6 +3623,9 @@ def create_admin_app(*, secret: bytes, pool_max: float,
                 job_rows = None
                 if body.source == "job":
                     job_rows, provenance = await job_grading_source(body)
+                    from reliquary.customer_env.prefetch import prefetched
+
+                    job_rows = prefetched(job_rows, sets, thinking=bool(provenance.get("thinking")))
                 if service_contract is not None:
                     from reliquary.services.mapping import validate_grading_context
                     try:

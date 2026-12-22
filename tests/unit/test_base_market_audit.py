@@ -67,6 +67,9 @@ class Records:
         self.subs[sid] = json.loads(json.dumps(record))
         return True
 
+    async def read_submission(self, job_id, sid):
+        return self.subs.get(sid)
+
     async def write_verdict(self, job_id, sid, verdict):
         assert job_id == JOB and len(sid) == 64
         if sid in self.verdicts:
@@ -618,6 +621,20 @@ def test_trust_doc_id_is_a_record_store_job_id():
     other = trust_doc_id(f"{MODEL}@{'c93e56b88723044caa5fb44d752795e41f7a0cc8'}")
     assert JOB_ID_RE.match(trust_doc_id(BASE)) and JOB_ID_RE.match(other)
     assert trust_doc_id(BASE) != other and trust_doc_id(BASE) == trust_doc_id(BASE)
+
+
+def test_reconcile_takes_a_record_already_written(tmp_path):
+    env = Env(tmp_path, kind="eval", prompts=1, samples=1)
+    [(job, [late])] = env.deliver()
+    asyncio.run(env.source.flush())
+    env.coord = env.make()                             # restarted before its save, after the source's flush
+    assert env.coord.reconcile(ORDER, JOB, env.source) == 0
+    assert asyncio.run(env.source.load_written(env.coord.holds)) == 1
+    assert env.coord.reconcile(ORDER, JOB, env.source) == 1
+    env.sweep()
+    [item] = env.claim().items
+    assert item.tokens == [1, 2, 3, 10, 11, 2] and item.draw == audit_spec(job.nonce, 0, DRAW, 0.7).to_wire()
+    assert asyncio.run(env.source.load_written(env.coord.holds)) == 0 and late in env.coord._items
 
 
 def test_reconcile_keeps_the_items_draw_offset(tmp_path):
