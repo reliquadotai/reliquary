@@ -137,11 +137,10 @@ def from_environment() -> CustomerScorer | None:
 
 def bucket_image_for(read=None) -> Callable[[str], str]:
     def get(key: str) -> bytes | None:
-        import asyncio
-
+        from reliquary.customer_env.rl import _run_sync
         from reliquary.eval.storage import SubnetEvalStore
 
-        return asyncio.run(SubnetEvalStore().get_bytes(key))
+        return _run_sync(lambda: SubnetEvalStore().get_bytes(key))  # also under the RL loop's running loop
 
     read = read or get
     cache: dict[str, str] = {}

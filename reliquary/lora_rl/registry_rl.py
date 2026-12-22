@@ -17,13 +17,18 @@ agentic env (its episode block in ``episodes``, the managed loop's) is played by
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import random
+import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+GRADE_RETRY_S = 600.0                           # a grading service away longer than this ends the loop
+GRADE_BACKOFF_S = (1.0, 2.0, 5.0, 10.0, 30.0)
 
 
 def parse_mix(text: str) -> dict[str, float]:
@@ -238,6 +243,19 @@ def record_outcome(book, env_name: str, index: int | None, trajectory_group) -> 
     book.record(env_name, index, [sum(float(t.reward) for t in traj.transitions) for traj in trajectory_group])
 
 
+def answer_content(message, termination, renderer) -> str:
+    """What the grader reads: the text after the reasoning. A thinking reply cut off comes back as plain text (its
+    block opens in the prompt): only what follows ``</think>`` is an answer, a draft in the reasoning is not."""
+    from tinker_cookbook import renderers
+
+    from reliquary.eval.grading import answer_text
+
+    content = renderers.get_text_content(message)
+    if termination.is_clean or renderer.disables_thinking or not isinstance(message["content"], str):
+        return content
+    return answer_text("text", content, thinking=True)
+
+
 def _cookbook_types():
     """The cookbook classes, imported only when training (the rest of this module needs none)."""
     import chz
@@ -246,6 +264,22 @@ def _cookbook_types():
     from tinker_cookbook.rl.types import Env, EnvGroupBuilder, RLDataset, RLDatasetBuilder, StepResult
 
     return chz, tinker, renderers, Env, EnvGroupBuilder, RLDataset, RLDatasetBuilder, StepResult
+
+
+async def graded(env: Any, problem: dict, content: str) -> float:
+    """The env's grade, asked again while its grading service fails (a dropped connection, a restart): grading twice
+    changes nothing, and a raise here ends the whole loop."""
+    from reliquary.environment.grader_client import GraderInfrastructureError
+
+    deadline = time.monotonic() + GRADE_RETRY_S
+    for attempt in itertools.count():
+        try:
+            return await asyncio.to_thread(env.compute_reward, problem, content)
+        except GraderInfrastructureError as error:
+            if time.monotonic() >= deadline:
+                raise
+            logger.warning("grading failed, asked again: %s", error)
+            await asyncio.sleep(GRADE_BACKOFF_S[min(attempt, len(GRADE_BACKOFF_S) - 1)])
 
 
 def build_classes():
@@ -277,9 +311,9 @@ def build_classes():
             return self.renderer.build_generation_prompt(convo), self.stop_condition
 
         async def step(self, action, *, extra=None):
-            message, _termination = self.renderer.parse_response(action)
-            content = renderers.get_text_content(message)
-            reward = await asyncio.to_thread(self.env.compute_reward, self.problem, content)
+            message, termination = self.renderer.parse_response(action)
+            content = answer_content(message, termination, self.renderer)
+            reward = await graded(self.env, self.problem, content)
             reward = min(1.0, max(0.0, float(reward)))
             return StepResult(reward=reward, episode_done=True, next_observation=tinker.ModelInput.empty(),
                               next_stop_condition=self.stop_condition,

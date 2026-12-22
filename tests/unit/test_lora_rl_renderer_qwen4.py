@@ -200,6 +200,23 @@ def test_parse_response_splits_reasoning():
     assert termination.is_stop_sequence and message["content"] == "answer"
 
 
+def test_a_reply_cut_off_in_its_reasoning_has_no_answer_to_grade():
+    from reliquary.lora_rl.registry_rl import answer_content
+
+    fake = FakeTokenizer()
+    think_c, end = fake.SPECIALS["</think>"], fake.SPECIALS["<|im_end|>"]
+
+    def graded(ids, thinking=True):
+        renderer = _renderer(fake, thinking)
+        return answer_content(*renderer.parse_response(ids), renderer)
+
+    assert graded(fake.data("draft: 4")) == "", "the draft of a truncated reasoning is not an answer"
+    assert graded(fake.data("draft: 4") + [end]) == ""
+    assert graded(fake.data("draft: 4") + [think_c] + fake.data("5") + [end]) == "5"
+    assert graded(fake.data("draft: 4") + [think_c] + fake.data("5")) == "5"
+    assert graded(fake.data("5"), thinking=False) == "5"
+
+
 def test_generation_prompt_layout():
     fake = FakeTokenizer()
     for thinking, effort, tail in ((True, "high", "<think>"), (False, "off", "<think></think>")):

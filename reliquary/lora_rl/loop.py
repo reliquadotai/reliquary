@@ -73,6 +73,16 @@ class LoopStopped(Exception):
         self.reason, self.batch = reason, batch
 
 
+LONG_REPLY_TOKENS = 8192
+
+
+def _save_every(lora: Mapping[str, Any]) -> int:
+    """Every step when replies are long or episodes: a save takes about a minute, such a step ten or more."""
+    slow = (int(lora["training"]["max_completion_tokens"]) >= LONG_REPLY_TOKENS
+            or any(e.get("episode") for e in lora["environments"]))
+    return 1 if slow else 5
+
+
 @dataclass(frozen=True)
 class LoopSpec:
     task_id: str
@@ -91,7 +101,7 @@ class LoopSpec:
     account: str | None
     log_path: str
     seed: int = 0
-    save_every: int = 5          # a restart resumes from the last save: at most 4 steps redone
+    save_every: int = 5          # a restart resumes from the last save: at most 4 steps redone (``_save_every``)
     model_revision: str | None = None
     # An agentic env's episode block (``customer_env.rl_episodes.episode_block``), by env name.
     episodes: dict[str, dict] = dataclasses.field(default_factory=dict)
@@ -115,6 +125,7 @@ class LoopSpec:
                    temperature=float(training["temperature"]),
                    max_tokens=None if row.get("max_tokens") is None else int(row["max_tokens"]),
                    deadline_at=float(row["deadline_at"]), account=row.get("account"),
+                   save_every=_save_every(lora),
                    log_path=str(Path(log_root) / row["task_id"]))
 
     def to_dict(self) -> dict[str, Any]:
