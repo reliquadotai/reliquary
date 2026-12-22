@@ -280,9 +280,12 @@ class TinkerLedger:
             self.db.execute("INSERT OR IGNORE INTO stop(id, at, reason) VALUES(0, ?, ?)", (now, reason))
         return self.stopped_at()
 
-    def unwritten(self) -> int:
+    def unwritten(self, order_id: str | None = None) -> int:
+        """Verdict documents not yet in the store (``order_id``: that order's only, on a per-base market)."""
         with self.lock:
-            return int(self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
+            row = (self.db.execute("SELECT COUNT(*) FROM outbox").fetchone() if order_id is None else
+                   self.db.execute("SELECT COUNT(*) FROM outbox WHERE order_id=?", (order_id,)).fetchone())
+        return int(row[0])
 
     def oldest_unwritten(self, order_id: str | None = None) -> float | None:
         """When the oldest verdict document not yet in the store was received: what holds a period's close

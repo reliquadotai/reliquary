@@ -276,3 +276,10 @@ def test_oldest_unwritten_per_order(tmp_path):
     ledger.deliver("j1", "5Real", [10], order_id="o1")
     ledger.intake([_verdict("j1", 0)])
     assert ledger.oldest_unwritten(order_id="o2") is None and ledger.oldest_unwritten(order_id="o1") is not None
+
+
+def test_unwritten_per_order(tmp_path):
+    ledger = TinkerLedger(tmp_path / "l.sqlite3", clock=Clock())
+    ledger.deliver("j1", "5Real", [10], order_id="o1")
+    ledger.intake([_verdict("j1", 0)])
+    assert ledger.unwritten("o2") == 0 and ledger.unwritten("o1") == ledger.unwritten() == 1

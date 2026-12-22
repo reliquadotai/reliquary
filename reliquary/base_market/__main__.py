@@ -382,7 +382,7 @@ def serve(args) -> None:
                 task_id=task.task_id, max_price=float(pay.task.max_price or 0.0),
                 emission=float(pay.task.emission or 0.0), state=state or {}, open_periods=pay.settler.open_periods,
                 stopped_at=runtime.stopped_at, settled_through=through, settle_margin_s=ADMISSION_SLACK_SECONDS,
-                pending={"open_jobs": open_jobs, "unwritten": market.ledger.unwritten()}, now=now,
+                pending={"open_jobs": open_jobs, "unwritten": market.ledger.unwritten(task.task_id)}, now=now,
                 final_saves=final)
 
         runtime.spend = TinkerSpendPublisher(summary, put, task_id=task.task_id)
