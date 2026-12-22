@@ -1,6 +1,8 @@
 import asyncio
 
-from reliquary.tinker_market.jobs import DOWNTIME_GAP_S, GATEWAY_QUIET_S, Adapter, JobBoard, SampleJob
+import pytest
+
+from reliquary.tinker_market.jobs import DOWNTIME_GAP_S, GATEWAY_QUIET_S, Adapter, JobBoard, JobError, SampleJob
 from reliquary.tinker_market.store import JobStore
 
 
@@ -154,3 +156,28 @@ def test_store_round_trips_new_fields_and_reads_old_rows(tmp_path):
         old.pop(k, None)
     legacy = _job_of("j2", json.dumps(old), 1.0)
     assert (legacy.order_id, legacy.job_class, legacy.turn, legacy.units) == ("", "pressed", 0, 0.0)
+
+
+def test_a_gateway_reads_a_result_again_after_a_lost_reply(tmp_path):
+    from reliquary.tinker_market.jobs import REREAD_S
+
+    async def run():
+        clock = Clock()
+        board = _board(tmp_path / "jobs.sqlite3", clock)
+        board.submit(_job("j1"))
+        # The reply of a dropped long poll is lost: the retried one, waiting at the same time, gets the result too.
+        polls = [asyncio.create_task(board.result("j1", 5, reread=True)) for _ in range(2)]
+        await asyncio.sleep(0)
+        board.lease("m1", max_jobs=1)
+        board.submit_result("m1", "j1", _seqs())
+        assert [(await p).miner for p in polls] == ["m1", "m1"]
+        board.submit(_job("j1"))                               # a retried submit queues nothing
+        assert board.stats() == {"queued": 0, "leased": 0, "results_waiting": 0}
+        again = _board(tmp_path / "jobs.sqlite3", clock)       # and through a restart
+        assert (await again.result("j1", 0.1, reread=True)).miner == "m1"
+        clock.t += REREAD_S + 1
+        again.sweep()
+        with pytest.raises(JobError):
+            await again.result("j1", 0.01, reread=True)
+        assert _board(tmp_path / "jobs.sqlite3", clock).stats()["results_waiting"] == 0
+    asyncio.run(run())

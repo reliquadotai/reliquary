@@ -14,7 +14,8 @@ them (the gateway's sample registry), and the miner is paid from that verdict.
   ``LEASE_TOKENS_PER_S`` (a long generation gets the time to finish) goes back to the queue, and the miner that let
   it expire is not given that job again. A lease holds at most ``LEASE_MAX_SAMPLES`` sequences (one vLLM batch at
   its default ``max_num_seqs``), whatever ``max_jobs`` asks: past it a GPU needs a second pass and misses the lease.
-* **Results** wait until the gateway reads them, at most ``result_ttl_s``.
+* **Results** wait until the gateway reads them, at most ``result_ttl_s``; it may read one again for ``REREAD_S``
+  (its reply can be lost on the way).
 * **Routing** (a replay base, ``routing_shape`` set): each sequence carries ``routing_sha256``, the sha256 of its
   canonical routing (``reliquary.moe.routing``); on an ``"upload"`` job also ``routing``, checked against it. The
   commitments stay in the store for ``commitment_ttl_s`` after delivery, and no reveal is requested past it. A plain base ignores both fields.
@@ -60,6 +61,9 @@ class Adapter:
     sha256: str
     url: str
     rank: int = 32
+
+
+REREAD_S = 300.0      # a gateway's lost reply is asked again within its request timeout and its backoff
 
 
 @dataclass
@@ -175,6 +179,7 @@ class JobBoard:
         self._jobs: OrderedDict[str, SampleJob] = OrderedDict()   # queued or leased, oldest first
         self._results: dict[str, JobResult] = {}
         self._failed: dict[str, str] = {}
+        self._reread: OrderedDict[str, tuple[float, JobResult | str]] = OrderedDict()   # read once, oldest first
         self._waiters: dict[str, asyncio.Event] = {}
         self._new_job = asyncio.Event()
         self._store = store
@@ -208,13 +213,28 @@ class JobBoard:
             self._store.finish(job_id, result=result, failure=failure, commitments=commitments)
         self._finish(job_id)
 
-    def _read(self, job_id: str):
+    def _read(self, job_id: str, *, reread: bool = False):
+        """``reread``: the reader may ask again for ``REREAD_S``; a result stays on disk until then."""
+        if reread and job_id in self._reread:
+            return self._reread[job_id][1]
         out = self._results.pop(job_id, None)
+        if reread and out is not None:
+            self._reread[job_id] = (self._clock(), out)
+            return out
         if out is None:
             out = self._failed.pop(job_id, None)
-        if out is not None and self._store is not None:
-            self._store.drop_result(job_id)
+        if out is not None:
+            if reread:
+                self._reread[job_id] = (self._clock(), out)
+            if self._store is not None:
+                self._store.drop_result(job_id)
         return out
+
+    def _forget(self, job_id: str) -> None:
+        """A result read ``REREAD_S`` ago."""
+        self._reread.pop(job_id, None)
+        if self._store is not None:
+            self._store.drop_result(job_id)
 
     # ---- our liveness ---------------------------------------------------------------------------------------
     def note_alive(self, now: float | None = None) -> float:
@@ -267,7 +287,7 @@ class JobBoard:
 
     # ---- gateway side ---------------------------------------------------------------------------------------
     def submit(self, job: SampleJob) -> None:
-        if job.job_id in self._jobs or job.job_id in self._results:
+        if job.job_id in self._jobs or job.job_id in self._results or job.job_id in self._reread:
             return                                                   # a retried submit
         if len(self._jobs) >= self.max_queued:
             raise JobError("sample queue full")
@@ -302,10 +322,11 @@ class JobBoard:
         self._waiters.setdefault(job.job_id, asyncio.Event())
         self._new_job.set()
 
-    async def result(self, job_id: str, timeout_s: float) -> JobResult | str | None:
-        """The job's result, its failure reason (str), or None if neither came within ``timeout_s``."""
-        if job_id in self._results or job_id in self._failed:
-            return self._read(job_id)
+    async def result(self, job_id: str, timeout_s: float, *, reread: bool = False) -> JobResult | str | None:
+        """The job's result, its failure reason (str), or None if neither came within ``timeout_s``.
+        ``reread``: a remote reader, which may ask again (``_read``)."""
+        if job_id in self._results or job_id in self._failed or (reread and job_id in self._reread):
+            return self._read(job_id, reread=reread)
         event = self._waiters.get(job_id)
         if event is None:
             raise JobError(f"unknown job {job_id}")
@@ -314,7 +335,7 @@ class JobBoard:
         except TimeoutError:
             return None
         self._waiters.pop(job_id, None)
-        return self._read(job_id)
+        return self._read(job_id, reread=reread)
 
     def cancel(self, job_id: str) -> None:
         if job_id in self._jobs:
@@ -353,9 +374,19 @@ class JobBoard:
         # class for the rest of the call, not the call.
         per_job = getattr(pricing, "admit_job", None) if pricing is not None else None
         refused: dict[str, str] = {}
+        client = False                            # a client job this miner may take: no background job with it
         for job in free:
             if len(out) >= max(0, int(max_jobs)):
                 break
+            if job.job_class == "background":
+                if client:
+                    break
+            elif not client and job.job_class not in refused:
+                why = per_job(miner, job) if per_job is not None else None
+                if isinstance(why, str):
+                    refused[job.job_class] = why
+                    continue
+                client = True
             if room is not None:
                 need = len(job.prompt_tokens) + job.max_tokens * job.num_samples
                 if need > room and not (idle and not out):     # an idle miner takes a job bigger than its space
@@ -496,6 +527,8 @@ class JobBoard:
             if now - res.finished > self.result_ttl_s:
                 self._read(job_id)
                 self._waiters.pop(job_id, None)
+        while self._reread and now - next(iter(self._reread.values()))[0] > REREAD_S:
+            self._forget(next(iter(self._reread)))
         if self._store is not None and self.routing_shape is not None:
             self._store.prune_commitments(now - self.commitment_ttl_s)
 

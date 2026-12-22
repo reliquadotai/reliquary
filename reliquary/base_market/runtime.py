@@ -178,13 +178,17 @@ class BaseBoard(JobBoard):
         if owner is not None and owner != (order or CURRENT_ORDER.get()):
             raise JobError(f"unknown job {job_id}")
 
-    async def result(self, job_id: str, timeout_s: float, *, order: str | None = None):
+    async def result(self, job_id: str, timeout_s: float, *, order: str | None = None, reread: bool = False):
         """``order``: the reader's order when it is not the request's (an in-process source)."""
         self._mine(job_id, order)
-        out = await super().result(job_id, timeout_s)
-        if out is not None:
+        out = await super().result(job_id, timeout_s, reread=reread)
+        if out is not None and not reread:
             self._owner.pop(job_id, None)
         return out
+
+    def _forget(self, job_id: str) -> None:
+        super()._forget(job_id)
+        self._owner.pop(job_id, None)
 
     def cancel(self, job_id: str, *, order: str | None = None) -> None:
         self._mine(job_id, order)
