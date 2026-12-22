@@ -17,7 +17,7 @@ FROM ${MILES_IMAGE}
 
 ARG MILES_REPO=https://github.com/reliquadotai/miles.git
 # Not pushed yet: this feat/qwen4-lora commit must be pushed to reliquadotai/miles before the image builds.
-ARG MILES_COMMIT=23cd042c3caf3f68c9ae93613e2d1bde7328a0e3
+ARG MILES_COMMIT=bd6fe3a9112cda4f9654ea23d5a5d90044c576b3
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 
