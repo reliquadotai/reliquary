@@ -283,3 +283,12 @@ def test_unwritten_per_order(tmp_path):
     ledger.deliver("j1", "5Real", [10], order_id="o1")
     ledger.intake([_verdict("j1", 0)])
     assert ledger.unwritten("o2") == 0 and ledger.unwritten("o1") == ledger.unwritten() == 1
+
+
+def test_strike_check_seeks_the_last_verdicts(tmp_path):
+    """The strike check reads its window, not a miner's whole history (one check per verdict)."""
+    ledger = TinkerLedger(tmp_path / "l.sqlite3")
+    plan = " ".join(str(r[-1]) for r in ledger.db.execute(
+        "EXPLAIN QUERY PLAN SELECT rowid, admitted FROM verdicts WHERE miner=? AND rowid>? "
+        "ORDER BY rowid DESC LIMIT ?", ("m", -1, 50)))
+    assert "TEMP B-TREE" not in plan and "rowid>?" in plan

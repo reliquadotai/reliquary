@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS deliveries (job_id TEXT, idx INTEGER, miner TEXT NOT 
 CREATE TABLE IF NOT EXISTS verdicts (job_id TEXT, idx INTEGER, miner TEXT NOT NULL, admitted INTEGER NOT NULL,
     at REAL NOT NULL, PRIMARY KEY (job_id, idx));
 CREATE INDEX IF NOT EXISTS verdicts_by_miner ON verdicts (miner, at);
+CREATE INDEX IF NOT EXISTS verdicts_by_miner_row ON verdicts (miner);
 CREATE TABLE IF NOT EXISTS strikes (miner TEXT PRIMARY KEY, after_row INTEGER NOT NULL, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (submission_id TEXT PRIMARY KEY, doc TEXT NOT NULL, received_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS stop (id INTEGER PRIMARY KEY CHECK (id = 0), at REAL NOT NULL, reason TEXT NOT NULL);
