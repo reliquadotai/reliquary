@@ -608,3 +608,26 @@ def test_a_contract_archive_off_the_collector_rail_keeps_its_cap():
     doc = _doc({"5A": 0.5}, budget=0.6, cap=0.25, pricing="contract", payout_rail="native")
     (obligation,) = _ledger([_ref(doc)]).obligations
     assert obligation.amount_rao == math.floor(Fraction(0.25) * Fraction(E) * 10**9)
+
+
+def _market_doc(rewards, *, entry=ob.BID_PAID_FROM_ENTRY, **kw):
+    return _doc(rewards, **{"budget": 0.68, "cap": 0.0001, "payout_rail": "collector", "entry_period": entry, **kw})
+
+
+def test_a_per_base_market_archive_is_bound_by_its_budget_not_its_cap():
+    ledger = _ledger([_ref(_market_doc({"5A": 0.33, "5B": 0.27}))], pay_ceilings={TASK: 0.0001})
+    assert [o.amount_rao for o in ledger.obligations] == [ob.amount_rao(0.33, E), ob.amount_rao(0.27, E)]
+    assert ledger.anomalies == () and ledger.cut_tasks == frozenset()
+    over = _ledger([_ref(_market_doc({"5A": 0.5, "5B": 0.5}))])
+    assert sum(o.amount_rao for o in over.obligations) <= math.floor(Fraction(0.68) * Fraction(E) * 10**9)
+
+
+@pytest.mark.parametrize("kw", [{"entry": ob.BID_PAID_FROM_ENTRY - 1}, {"payout_rail": "native"},
+                                {"pricing": "auction"}])
+def test_an_archive_announced_before_or_not_paid_its_bids_keeps_its_cap(kw):
+    (obligation,) = _ledger([_ref(_market_doc({"5A": 0.33}, **kw))]).obligations
+    assert obligation.amount_rao == math.floor(Fraction(0.0001) * Fraction(E) * 10**9)
+
+
+def test_a_market_archive_closed_by_a_zero_cap_owes_nothing():
+    assert _ledger([_ref(_market_doc({"5A": 0.33}, cap=0.0))]).obligations == ()

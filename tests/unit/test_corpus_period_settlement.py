@@ -521,3 +521,23 @@ def test_settler_pay_as_bid_pays_each_own_offer():
                                         "h2": pytest.approx(30_000_000 * 8.5e-9),
                                         "h3": pytest.approx(8_913_538 * 4.2e-10)}
     assert doc["payout_rail"] == "collector"
+
+
+def test_the_payer_owes_a_market_period_what_the_settler_paid_past_its_cap(monkeypatch):
+    # Settler to payer: the ledger must not cut what the market paid at its leases' prices.
+    from reliquary.ledger import obligations as ob
+    monkeypatch.setattr(ob, "BID_PAID_FROM_ENTRY", 0)
+    records, archives = Records(), Archives()
+    records.verdicts = _replay_05175326()
+    asyncio.run(CorpusPeriodSettler(
+        task_id="order-x", job_id="order-x", cap=1e-4, records=records, archives=archives,
+        oldest_pending=lambda: None, genesis=lambda: GENESIS, clock=lambda: at(9),
+        max_price=CEILING, collector_from=0, pay_as_bid=True).settle_once())
+    ((work, entry), doc), = archives.docs.items()
+    ledger = ob.build_ledger(
+        [ob.ArchiveRef(task_id="order-x", work_period=work, entry_period=entry, document=doc, settled_at=at(9))],
+        ceilings={"order-x": [ob.Ceiling(miner_alpha_per_period=100.0, max_price_pool_share_per_token=CEILING)]},
+        pay_ceilings={"order-x": 1e-4})
+    assert ledger.anomalies == ()
+    assert {o.hotkey: o.amount_rao for o in ledger.obligations} == {
+        h: ob.amount_rao(share, 100.0) for h, share in doc["rewards_by_hotkey"].items()}
