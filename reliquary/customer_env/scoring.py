@@ -20,6 +20,10 @@ MAX_REFERENCE_CHARS = 512
 MAX_AHEAD = 4096  # scores kept for a grading that has not read them yet
 
 
+def reference(key: str, prompt_sha256: str) -> str:
+    return json.dumps({"key": key, "prompt_sha256": prompt_sha256}, sort_keys=True, separators=(",", ":"))
+
+
 def check_reference(grader: str, text: Any) -> dict:
     parse_env_id(grader)
     if not isinstance(text, str) or len(text) > MAX_REFERENCE_CHARS:
@@ -106,6 +110,15 @@ def default_scorer() -> CustomerScorer | None:
         return _DEFAULT[0]
 
 
+def set_default_scorer(scorer: CustomerScorer | None) -> None:
+    """Replace this process's scorer (tests, or a host that builds its own)."""
+    with _DEFAULT_LOCK:
+        old = _DEFAULT[0] if _DEFAULT else None
+        _DEFAULT[:] = [scorer]
+    if old is not None and old is not scorer:
+        old.close()
+
+
 def from_environment() -> CustomerScorer | None:
     """The scorer this host is configured for, or None: ``RELIQUARY_REWARD_HOST_URL``, the client certificate
     (``RELIQUARY_REWARD_HOST_CLIENT_CERT`` / ``_CLIENT_KEY``), the host's CA (``RELIQUARY_REWARD_HOST_CA``) and the
@@ -160,4 +173,4 @@ def bucket_image_for(read=None) -> Callable[[str], str]:
 
 
 __all__ = ["CustomerScorer", "bucket_image_for", "check_reference", "default_scorer", "from_environment",
-    "is_customer_env"]
+           "is_customer_env", "reference", "set_default_scorer"]
