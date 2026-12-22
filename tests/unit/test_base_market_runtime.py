@@ -626,6 +626,47 @@ def test_a_client_job_status_runs_open_full_retired_then_drained(tmp_path):
     assert (doc["state"], doc["counts_complete"], doc["audited"], doc["verified_tokens"]) == ("drained", True, 2, 40)
 
 
+def test_a_retired_orders_counts_are_final_before_its_last_period_is_paid(tmp_path):
+    from types import SimpleNamespace
+
+    counts = {"prompts_full": 2, "prompts_complete": 1, "prompts_exhausted": 1, "submissions_accepted": 5,
+              "audited": 5, "passed": 4, "complete": True}
+    source = SimpleNamespace(job=SimpleNamespace(prompts={0: [1], 1: [2]}), status_counts=lambda: dict(counts),
+                             quiet=lambda: True)
+    row = {"verdicts": 3, "passed": 2, "verified_tokens": 30}
+    settler = SimpleNamespace(set_max_price=lambda v: None, open_periods={"24300": row}, settled_count=2,
+                              totals={"verdicts": 2, "passed": 2, "verified_tokens": 40, "complete": True})
+    pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None)
+    tasks = {"o1": _task("o1")}
+
+    async def read_tasks():
+        return dict(tasks)
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks,
+                   make_order=lambda task: OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order",
+                                                        source=source),
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   pay_mode="on", family=None)
+    asyncio.run(m.refresh())
+    assert m.job_status("o1")["counts_complete"] is False, "still running"
+    tasks["o1"] = _task("o1", active=False)
+    asyncio.run(m.refresh())
+    doc = m.job_status("o1")
+    assert (doc["state"], doc["counts_complete"], doc["audited"], doc["passed"], doc["verified_tokens"]) == (
+        "retired", True, 5, 4, 70), "delivered before pay, never drained before it"
+    settler.open_periods = {"24300": {**row, "verdicts": 2}}
+    assert m.job_status("o1")["counts_complete"] is False, "a pass older than the last verdict"
+    settler.open_periods = {"24300": row}
+    settler.totals = {"verdicts": 5, "passed": 4, "verified_tokens": 70, "complete": True}
+    assert m.job_status("o1")["counts_complete"] is False, "paid, its open period not removed yet: never twice"
+    settler.open_periods = {}
+    doc = m.job_status("o1")
+    assert (doc["state"], doc["verified_tokens"]) == ("drained", 70)
+    settler.open_periods, settler.totals = {"24300": row}, {"verdicts": 2, "passed": 2, "verified_tokens": 40}
+    source.episodic = True
+    assert m.job_status("o1")["counts_complete"] is False, "an episode order waits for the settlement"
+
+
 def test_an_orders_board_slots_refill_apart_from_the_upkeep(tmp_path):
     # A delivered job's slot is refilled by its own loop (refill_once), not after a whole upkeep pass.
     from types import SimpleNamespace

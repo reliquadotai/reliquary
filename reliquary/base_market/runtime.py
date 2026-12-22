@@ -1157,6 +1157,7 @@ class BaseMarket:
             settled = (retired and source.quiet() and settler is not None and settler.open_periods == {}
                        and self.ledger.oldest_unwritten(order_id=task_id) is None)
             final = settled and totals is not None and bool(totals.get("complete", True))
+            unpaid = None if settled or not retired else self._unpaid_counts(task_id, source, settler, counts)
             if final and not getattr(source, "episodic", False):
                 # An episode order's settled totals also count each turn's pay; its verdicts are per episode
                 # (the source's), as the admin counts them.
@@ -1164,11 +1165,28 @@ class BaseMarket:
             state = ("drained" if retired and final else "retired" if retired
                      else "full" if counts["complete"] else "open")
             return {"job_id": job_id, "state": state, "prompts_total": len(source.job.prompts), **counts,
-                    "verified_tokens": int((totals or {}).get("verified_tokens", 0)),
+                    "verified_tokens": (unpaid if unpaid is not None
+                                        else int((totals or {}).get("verified_tokens", 0))),
                     "settled": int(settler.settled_count or 0) if settler is not None else 0,
                     "accepted_last_hour": self.ledger.delivered_since(task_id, self.clock() - 3600.0),
-                    "counts_complete": final}
+                    "counts_complete": final or unpaid is not None}
         return None
+
+    def _unpaid_counts(self, task_id: str, source, settler, counts: Mapping) -> int | None:
+        """A retired order's final verified tokens before its last periods are paid (delivery does not wait for pay;
+        ``drained`` still does), or None. Final only when the settled totals plus the open periods hold exactly the
+        source's verdicts: a stale settler pass, or one between a payment and its open period's removal, does not.
+        An episode order's settler also counts turn pay, so it cannot be compared: it waits for the settlement."""
+        totals = settler.totals if settler is not None else None
+        if (totals is None or not totals.get("complete", True) or not settler.open_periods
+                or getattr(source, "episodic", False) or not source.quiet()
+                or self.ledger.oldest_unwritten(order_id=task_id) is not None):
+            return None
+        rows = [totals, *settler.open_periods.values()]
+        if any(sum(int(r.get(k, 0)) for r in rows) != int(counts[of])
+               for k, of in (("verdicts", "audited"), ("passed", "passed"))):
+            return None
+        return sum(int(r.get("verified_tokens", 0)) for r in rows)
 
     def _settled_for_good(self, task_id: str, order: OrderRuntime, window) -> bool:
         """A stopped base shard with nothing left: drained, its pay documents written, its settler holding no
