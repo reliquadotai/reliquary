@@ -155,3 +155,9 @@ def test_offers_and_pods():
     found = trainer_pods(pods, executor_id=node)
     assert [p["id"] for p in found] == ["p1"] and found[0]["ssh"] == "ssh root@1.2.3.4 -p 2222"
     assert trainer_pods(pods, exclude=["p1"]) == []
+
+
+def test_async_step_counter_excludes_non_training_rows():
+    rows = metric_rows([{"step": 88}, {"training_client/step": 0}, {"progress/batch": 1},
+                        {"training_client/step": 2.5}, {"training_client/step": -1}])
+    assert [r["progress/batch"] for r in rows] == [0, 1]
