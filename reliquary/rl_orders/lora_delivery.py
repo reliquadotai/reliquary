@@ -172,8 +172,8 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
         if kept is None or kept["manifest_sha256"] != manifest["manifest_sha256"]:
             raise CheckpointConflict("another manifest was published for this order") from exc
     if managed and register is not None:
-        register_final(entry, checkpoints, [e for e in saved if (e["kind"], e["name"]) == ("weights", FINAL_NAME)],
-                       register)
+        finals = [e for e in saved if (e["kind"], e["name"]) == ("sampler_weights", FINAL_NAME)]
+        register_final(entry, checkpoints, finals, register)
     removed = delete_prefix(store.client, store.bucket, f"{TINKER_PREFIX}{task_id}/")
     logger.info("lora delivery of %s: %d checkpoints, %d files; %s mirror objects dropped",
                 task_id, len(listed), len(files), removed)
@@ -181,7 +181,8 @@ def deliver_lora(entry: Any, store: PodCheckpointStore, checkpoints: OrderCheckp
 
 
 def register_final(entry: Any, checkpoints: OrderCheckpoints, finals: list[dict], register: Callable[..., Any]) -> None:
-    """Hand the order's final adapter (its files by name) to the adapter registry; logged, never raised."""
+    """Hand the order's final adapter (its ``sampler_weights`` files by name: ``weights`` is the training state)
+    to the adapter registry; logged, never raised."""
     task_id = entry.task_id
     try:
         order, contract = entry.params["training_order"], entry.contract or {}

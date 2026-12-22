@@ -39,3 +39,30 @@ def test_normalize_refuses_unserved_family(tmp_path):
     with pytest.raises(AdapterRefused) as e:
         normalize_adapter(make(tmp_path), family=get_family("qwen3-30b-a3b"))
     assert e.value.reason == "family not served"
+
+
+def test_trainer_export_without_peft_prefix_normalizes_to_the_same_bytes(tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    from reliquary.adapters.validate import validate_adapter
+
+    fam = get_family("qwen4-35b-a3b")
+    peft, bare = make(tmp_path, "peft"), make(tmp_path, "bare")
+    path = bare / "adapter_model.safetensors"
+    save_file({k.removeprefix("base_model.model."): t for k, t in load_file(str(path)).items()}, str(path))
+    assert validate_adapter(bare, family=fam, base_shapes=SHAPES) == validate_adapter(peft, family=fam, base_shapes=SHAPES)
+    assert normalize_adapter(bare, family=fam) == normalize_adapter(peft, family=fam)
+
+
+def test_a_tensor_named_both_ways_is_refused(tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    from reliquary.adapters.validate import validate_adapter
+
+    d = make(tmp_path)
+    path = d / "adapter_model.safetensors"
+    tensors = load_file(str(path))
+    save_file({**tensors, **{k.removeprefix("base_model.model."): t.clone() for k, t in tensors.items()}}, str(path))
+    with pytest.raises(AdapterRefused) as e:
+        validate_adapter(d, family=get_family("qwen4-35b-a3b"), base_shapes=SHAPES)
+    assert e.value.reason == "duplicate tensor names"

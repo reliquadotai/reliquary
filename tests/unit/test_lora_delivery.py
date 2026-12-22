@@ -479,6 +479,7 @@ def test_managed_delivery_holds_only_the_retained_saves(setup):
 def test_trained_adapter_registered_on_delivery(setup):
     bucket, store, oc = setup
     _named_and_auto_saves(bucket, oc, final_at=200.0)
+    _save(bucket, oc, "m1", "sampler_weights", "final", 200.0, {"adapter_model.safetensors": b"peft"})
     entry = _managed_entry()
     entry.params["training_order"]["account"] = "acct"
     entry.contract = {"model_id": "r/m", "model_revision": "a" * 40}
@@ -486,7 +487,7 @@ def test_trained_adapter_registered_on_delivery(setup):
     done = deliver_lora(entry, store, oc, is_final=lambda e: True, final_saves="done", retired_time=lambda e: RETIRED,
                         register=lambda files, **kw: seen.append((files, kw)))
     assert done == "delivered"
-    assert seen == [({"adapter.safetensors": b"fin"}, {"account": "acct", "model": "r/m", "revision": "a" * 40})]
+    assert seen == [({"adapter_model.safetensors": b"peft"}, {"account": "acct", "model": "r/m", "revision": "a" * 40})]
 
 
 def test_a_failing_registration_never_blocks_the_delivery(setup):
