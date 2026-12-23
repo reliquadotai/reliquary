@@ -51,6 +51,8 @@ TAIL_TWIN = "tail_twin"
 # A single-turn record's prompt length in the job's tokens (absent on older
 # records and on episodes): what an input-priced ceiling pays for.
 PROMPT_TOKEN_COUNT = "prompt_token_count"
+# In a market episode's metadata: which of its prompt's samples it played (its record's ``market.index``).
+EPISODE_SLOT = "episode_slot"
 # A per-base market's turn pay document names its episode's submission here: paid and settled like any verdict,
 # never a customer submission (no record, no grade, no row).
 TURN_PAY = "episode"
@@ -306,12 +308,14 @@ _META_KEYS = {
     # A job priced by contract (``corpus.order_contracts``): its lease's audit share.
     LEASE_Q: re.compile(rb'"lease_q":(-?[0-9][0-9.eE+-]*)'),
     TAIL_TWIN: re.compile(rb'"tail_twin":(true)'),
+    # A market episode (``base_market.episodes``): the sample of its prompt it played.
+    EPISODE_SLOT: re.compile(rb'"episode_id":"[^"\\]*","index":([0-9]+)'),
 }
 
 
 def _lease_terms(found: Mapping) -> dict:
     """The lease terms of a record's metadata, present only on a job priced by auction,
-    and its prompt token count, present only when the record holds one."""
+    its prompt token count, present only when the record holds one, and a market episode's slot."""
     terms = {}
     for name in ("lease_price", "lease_debit", LEASE_Q):
         value = found.get(name)
@@ -321,6 +325,8 @@ def _lease_terms(found: Mapping) -> dict:
         terms[PROMPT_TOKEN_COUNT] = int(found[PROMPT_TOKEN_COUNT])
     if found.get(TAIL_TWIN) in (True, b"true"):
         terms[TAIL_TWIN] = True
+    if found.get(EPISODE_SLOT) is not None:
+        terms[EPISODE_SLOT] = int(found[EPISODE_SLOT])
     return terms
 
 
@@ -359,8 +365,10 @@ async def read_submission_meta(job_id, submission_id, *,
     record = await _read(key, executor=executor, **client_kwargs)
     if record is None:
         return None
+    market = record.get("market") or {}
+    slot = {EPISODE_SLOT: market["index"]} if "episode_id" in market else {}
     return {"hotkey": record["hotkey"], "received_at": record.get("received_at"),
-            "token_count": int(record["token_count"]), **_lease_terms(record)}
+            "token_count": int(record["token_count"]), **_lease_terms({**record, **slot})}
 
 
 async def list_submission_ids(job_id, **client_kwargs) -> list[str]:
