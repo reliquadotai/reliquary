@@ -569,7 +569,10 @@ class BaseMarket:
         keeps up."""
         from reliquary.base_market.audit import HOLD_S
 
-        floor = AUDIT_FLOOR_WITH_ORDERS if any(o.kind == "order" for o in self.orders.values()) else 0
+        # A stopped order stays in ``orders``, and the base task never ends: what they leave to audit asks for cards,
+        # they do not.
+        running = any(o.kind == "order" and not o.background and o.stopped_at is None for o in self.orders.values())
+        floor = AUDIT_FLOOR_WITH_ORDERS if running else 0
         backlog = getattr(self.audit, "backlog", None)
         b = backlog() if backlog is not None else {"units": 0.0, "oldest_s": 0.0}
         leased = self.audit.leased_by() if hasattr(self.audit, "leased_by") else ()

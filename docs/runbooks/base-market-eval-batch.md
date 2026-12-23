@@ -31,14 +31,14 @@ The base market says how many cards it wants (`reliquary/base_market/audit_pool.
 
 | Signal | The platform |
 |---|---|
-| `audit_cards_target` | keeps this many cards rented (booting ones count); 1 while the base serves eval, batch or agentic orders, 0 on an RL-only base |
+| `audit_cards_target` | keeps this many cards rented (booting ones count); at least 2 while an eval, batch or agentic order runs on the base; else what is left to audit asks for (the base task included), down to 0 |
 | `audit_cards_release` | releases the cards listed (executor ids): drained, no lease left |
 | `audit_cards_live` | cards that claimed or heartbeat in the last 120 s; a rented card missing from it is replaced |
 
 - The target rises when the need stays above it for 2 min, or at once when the oldest item waits past 300 s: at
   most 2 cards a step, 5 min between steps.
-- It falls one card at a time, after 20 min where the other cards cover the demand under 60 % of their speed, and
-  only a card rented 30 min or more. That card gets no new lease and is listed once its leases are done.
+- It falls one card at a time, after 60 min where the other cards cover the demand under 60 % of their speed, and
+  only a card rented 90 min or more. That card gets no new lease and is listed once its leases are done.
 - Demand: the units audited per second (10 min average) plus the backlog cleared in 5 min, with a 20 % margin.
   Card speed: measured per card.
 - The target is kept in memory: a restart starts from the floor.
