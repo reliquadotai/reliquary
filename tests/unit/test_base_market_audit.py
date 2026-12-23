@@ -1289,3 +1289,19 @@ def test_a_banned_miner_gets_no_pass_counted_in_a_batch(tmp_path):
     asyncio.run(env.coord.finish_pending())
     assert not [sid for sid, ok in env.verdicts if ok]
     assert env.records.miner("5Miner").get("audited_passed", 0) == 0
+
+
+def test_an_item_waiting_for_its_reveal_is_no_cards_backlog(tmp_path):
+    """2026-12-23: items waiting for their miners' routing reveals counted as late audit work, and the pool kept
+    adding cards that had nothing to take."""
+    env = Env(tmp_path, kind="eval", samples=2, audit_params={"audit_q": 1.0})
+    env.deliver()
+    env.sweep()
+    items = list(env.coord._items.values())
+    items[0]["state"] = "reveal"
+    env.clock.t += 900
+    b = env.coord.backlog()
+    assert b["oldest_s"] >= 900 and b["items"] == len(items)
+    assert b["card_units"] < b["units"]
+    if len(items) == 1:
+        assert b["card_oldest_s"] == 0.0
