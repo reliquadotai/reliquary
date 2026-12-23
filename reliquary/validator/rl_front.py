@@ -21,6 +21,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 64 * 1024 * 1024
 AUCTION_TIMEOUT_S = 2.0
+STALE_VIEW_S = 300.0     # a busy market (its view timed out) stays listed this long on its last view
 DRAW_FLOOR = 0.9
 STATUS_TIMEOUT_S = 10.0
 _JOB_STATUS = re.compile(r"/corpus/jobs/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/status")
@@ -110,6 +112,7 @@ def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.Asy
     others need. The trainer TLS gate reads the request's scheme (serve it through ``behind_terminator``)."""
     tasks_map = _TaskMap(map_path)
     clients: dict[int, httpx.AsyncClient] = {}
+    last_views: dict[str, tuple[float, dict]] = {}   # task -> (when, its last listed view)
 
     def client_for(port: int) -> httpx.AsyncClient:
         if port not in clients:
@@ -176,6 +179,8 @@ def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.Asy
         return view
 
     async def auction_view(task_id: str, port: int) -> dict | None:
+        """The task's listed view; a slow answer reuses its last one (``STALE_VIEW_S``): miners follow the list,
+        and a market missing from it for a moment would lose their leases."""
         try:
             r = await asyncio.wait_for(client_for(port).get(upstream_url(port, "/rl/auction", ""),
                                                             timeout=AUCTION_TIMEOUT_S), AUCTION_TIMEOUT_S)
@@ -183,8 +188,16 @@ def build_front_app(map_path: Path, *, client_factory: Callable[[int], httpx.Asy
                 return {"task_id": task_id, "environments": {}, "auction": None, "draw_floor": DRAW_FLOOR}
             view = r.json()
             envs = {env: v.get("share") for env, v in (view.get("environments") or {}).items()}
-            return {"task_id": task_id, "environments": envs, "auction": view, "draw_floor": DRAW_FLOOR}
-        except (httpx.HTTPError, ValueError, AttributeError, asyncio.TimeoutError):
+            listed = {"task_id": task_id, "environments": envs, "auction": view, "draw_floor": DRAW_FLOOR}
+            last_views[task_id] = (time.monotonic(), listed)
+            return listed
+        except (httpx.TimeoutException, asyncio.TimeoutError):
+            seen = last_views.get(task_id)
+            if seen is not None and time.monotonic() - seen[0] <= STALE_VIEW_S:
+                return json.loads(json.dumps(seen[1]))
+            return None
+        except (httpx.HTTPError, ValueError, AttributeError):
+            last_views.pop(task_id, None)
             return None
 
     async def tasks(request: Request) -> Response:

@@ -26,6 +26,7 @@ from reliquary.tinker_market.ledger import TinkerLedger
 from reliquary.validator.corpus_audit_protocol import (
     AUDIT_PROTOCOL_V3,
     AUDIT_SPAN_DRAWS,
+    AuditLease,
     AuditResult,
     ClaimRequest,
 )
@@ -925,6 +926,33 @@ def test_replay_episode_takes_each_turns_routing_and_skips_a_missed_one(tmp_path
                                                                 (True, None)]
     assert sorted(d["hotkey"] for d in ep.outbox()) == ["5B", "5C"] and env.records.miner("5A") == {}
     assert ep.calls == [(sid, False, False, ())], "re-run, nobody refused"
+
+
+def test_the_route_builds_a_lease_off_the_event_loop(tmp_path):
+    import threading
+
+    from reliquary.moe.routing import encode_routing
+
+    reveals = Reveals()
+    env = Env(tmp_path, kind="eval", reveals=reveals)
+    ep = Episodes(env)
+    sid, item = ep.deliver([("5A", 4), ("5B", 3)])
+    jobs = [s["board_job"] for s in item["spans"]]
+    env.sweep()
+    reveals.states.update({(j, 0): "revealed" for j in jobs})
+    reveals.routings[(jobs[0], 0)] = bytes([1]) * 12
+    reveals.routings[(jobs[1], 0)] = bytes([2]) * 22
+    env.sweep()
+    threads = []
+    read = reveals.routing
+    reveals.routing = lambda *a: threads.append(threading.current_thread()) or read(*a)
+    req = ClaimRequest(executor_id="ex1", model_id=MODEL, model_revision=REV,
+                       protocols=[AUDIT_PROTOCOL_V3, AUDIT_SPAN_DRAWS])
+    body = asyncio.run(env.coord.claim_json(req))
+    lease = AuditLease.model_validate_json(body)
+    assert threads and threading.main_thread() not in threads, "reveals read and encoded in a thread"
+    assert [w.routing for w in lease.items][-1] == encode_routing(bytes([2]) * 22)
+    assert env.coord.leased_by() == {"ex1"} and asyncio.run(env.coord.claim_json(req)) is None
 
 
 def test_episode_items_go_only_to_executors_that_score_span_draws(tmp_path):

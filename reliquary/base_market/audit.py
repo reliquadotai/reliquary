@@ -308,6 +308,19 @@ class AuditCoordinator:
 
     # ---- the executors' side ---------------------------------------------------------------------------------
     def claim(self, req: ClaimRequest) -> AuditLease | None:
+        build = self._claim(req)
+        return None if build is None else build()
+
+    async def claim_json(self, req: ClaimRequest) -> bytes | None:
+        """``claim`` for the executors' route: items picked on the loop, the lease built in a thread (its routings
+        encoded, its JSON), so a large lease never stalls the market's other routes."""
+        build = self._claim(req)
+        if build is None:
+            return None
+        return await asyncio.to_thread(lambda: build().model_dump_json(by_alias=True).encode())
+
+    def _claim(self, req: ClaimRequest) -> Callable[[], AuditLease] | None:
+        """The lease's items picked and marked leased; what builds it, or None (nothing to lease)."""
         if (req.model_id, req.model_revision) != (self.model_id, self.model_revision):
             raise LeaseRefused(409, "wrong_model")
         if req.dtypes and "bfloat16" not in req.dtypes:
@@ -320,7 +333,7 @@ class AuditCoordinator:
         if AUDIT_PROTOCOL_V3 in req.protocols:
             lease = self._load_test_lease(req.executor_id, now)
             if lease is not None:
-                return lease
+                return lambda: lease
         spans_ok = AUDIT_SPAN_DRAWS in req.protocols     # an older executor never gets an episode's item
         queued = sorted((i for i in self._items.values() if i["state"] == "queued" and self._open_parts(i)
                          and (spans_ok or not i.get("episode"))
@@ -354,13 +367,16 @@ class AuditCoordinator:
                                   "expires": expires, "claimed": now, "units": tokens}
         self._dirty = True
         wired = {"adapter": {"sha256": adapter, "url": url}} if adapter is not None else {}
-        return AuditLease(protocol=protocol, lease_id=lease_id, model_id=self.model_id,
-                          model_revision=self.model_revision, chunk_tokens=_CHUNK_TOKENS, topk=_TOPK,
-                          expires_at=expires, dtype="bfloat16", items=[
-                              {"tokens": i["tokens"], "prompt_len": i["prompt_len"], "proofs": [], "draw": i["draw"],
-                               **wired, **({"routing": i["routing"]} if i.get("routing") is not None else {})}
-                              if part is None else {**self._part_wire(i, part), **wired}
-                              for i, part in picked])
+        specs = [({"tokens": i["tokens"], "prompt_len": i["prompt_len"], "proofs": [], "draw": i["draw"],
+                   **wired, **({"routing": i["routing"]} if i.get("routing") is not None else {})}, None)
+                 if part is None else self._part_spec(i, part, wired) for i, part in picked]
+
+        def build() -> AuditLease:                   # reads only the snapshot and the reveal book (thread-safe)
+            return AuditLease(protocol=protocol, lease_id=lease_id, model_id=self.model_id,
+                              model_revision=self.model_revision, chunk_tokens=_CHUNK_TOKENS, topk=_TOPK,
+                              expires_at=expires, dtype="bfloat16",
+                              items=[self._with_routing(wire, ref) for wire, ref in specs])
+        return build
 
     @staticmethod
     def _open_parts(item: dict) -> list:
@@ -369,22 +385,30 @@ class AuditCoordinator:
             return [None]
         return [k for k, p in enumerate(item["parts"] or ()) if p["state"] == "queued"]
 
-    def _part_wire(self, item: dict, k: int) -> dict:
-        """One part of an episode as a lease item: the tokens to its last turn, its spans and their draws."""
-        from reliquary.moe.routing import encode_routing
-
+    def _part_spec(self, item: dict, k: int, wired: dict) -> tuple[dict, tuple[str, int] | None]:
+        """One part of an episode as a lease item: the tokens to its last turn, its spans and their draws; and
+        its last turn's reveal to add (``_with_routing``): its board job and byte length."""
         part = item["parts"][k]
         spans = [item["spans"][j] for j in part["spans"]]
         wire = {"tokens": item["tokens"][:part["end"]], "prompt_len": item["prompt_len"], "proofs": [],
                 "spans": [[s["start"], s["end"]] for s in spans], "draw": spans[0]["draw"],
-                "span_draws": [s["draw"] for s in spans]}
-        if part.get("routed_by") is not None:            # its last turn's whole reveal, read from the book
-            raw = self.reveals.routing(part["routed_by"], 0) if self.reveals is not None else None
-            if raw is not None and len(raw) == (part["end"] - 1) * item["routing_rb"]:
-                wire["routing"] = encode_routing(bytes(raw))
-            else:                                        # the executor refuses it: an audit error, uncharged
-                logger.error("base market audit: reveal of %s gone; its part goes without routing",
-                             part["routed_by"])
+                "span_draws": [s["draw"] for s in spans], **wired}
+        if part.get("routed_by") is None:
+            return wire, None
+        return wire, (part["routed_by"], (part["end"] - 1) * item["routing_rb"])
+
+    def _with_routing(self, wire: dict, ref: tuple[str, int] | None) -> dict:
+        """A part's wire with its last turn's whole reveal, read from the book and encoded."""
+        from reliquary.moe.routing import encode_routing
+
+        if ref is None:
+            return wire
+        routed_by, size = ref
+        raw = self.reveals.routing(routed_by, 0) if self.reveals is not None else None
+        if raw is not None and len(raw) == size:
+            return {**wire, "routing": encode_routing(bytes(raw))}
+        # the executor refuses it: an audit error, uncharged
+        logger.error("base market audit: reveal of %s gone; its part goes without routing", routed_by)
         return wire
 
     def _load_test_lease(self, executor_id: str, now: float) -> AuditLease | None:
