@@ -48,6 +48,7 @@ DRAIN_S = 600.0            # queued units are wanted within this
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
+AUDIT_EVERY_S = 10.0              # the audit's sweep on its own loop: a slow upkeep (bucket writes) never delays a card's work
 REFILL_EVERY_S = 2.0              # an order's board slots refilled on their own loop, not after a whole upkeep pass
 LEASE_PACE_STALE_S = 5.0    # a lease ranks orders on remaining units at most this old
 SLOW_UPKEEP_STEP_S = 5.0          # an upkeep step this slow is logged with its time
@@ -375,6 +376,7 @@ class BaseMarket:
         self.pay_on_from_period: int | None = None
         self.audit = None          # the order audit coordinator (``audit.for_market``)
         self._finish_task: asyncio.Task | None = None   # the audit's verdicts being finished (one at a time)
+        self._audit_lock = asyncio.Lock()               # one audit sweep at a time (upkeep and its own loop)
         from reliquary.base_market.audit_pool import AuditPool
         self.audit_pool = AuditPool(clock=clock, default_card_units_s=float(
             os.environ.get("RELIQUARY_AUDIT_CARD_UNITS_S", "40000")))      # the cards the audit wants rented
@@ -1093,15 +1095,7 @@ class BaseMarket:
         self.note_alive()
         self.board.sweep()
         lap("strikes")
-        if self.audit is not None:
-            try:
-                await self.audit.sweep(finish=False)
-            except Exception:  # noqa: BLE001 - the next pass retries
-                logger.exception("base market: audit sweep failed")
-            finally:
-                self.audit.save()                   # before the sources flush their records
-            if self._finish_task is None or self._finish_task.done():
-                self._finish_task = asyncio.create_task(self._finish_verdicts())
+        await self.audit_once()                     # saved before the sources flush their records
         lap("audit")
         await self._source_upkeep()
         lap("sources")
@@ -1217,6 +1211,30 @@ class BaseMarket:
         self.save()
         logger.info("base market: base shard %s settled for good; let go", task_id)
 
+    async def audit_once(self) -> None:
+        """One audit sweep (decisions, reveals in, held items due), saved; its verdicts finished on their own task."""
+        if self.audit is None:
+            return
+        async with self._audit_lock:
+            try:
+                await self.audit.sweep(finish=False)
+            except Exception:  # noqa: BLE001 - the next pass retries
+                logger.exception("base market: audit sweep failed")
+            finally:
+                self.audit.save()
+        if self._finish_task is None or self._finish_task.done():
+            self._finish_task = asyncio.create_task(self._finish_verdicts())
+
+    async def audit_forever(self) -> None:
+        """2026-12-23: upkeeps of 100 s (records and ledger flushes) held every item several passes before a card
+        could take it, with cards idle. The sweep runs every AUDIT_EVERY_S as well."""
+        while True:
+            await asyncio.sleep(AUDIT_EVERY_S)
+            try:
+                await self.audit_once()
+            except Exception:  # noqa: BLE001 - the next beat retries
+                logger.exception("base market audit loop failed")
+
     async def alive_forever(self) -> None:
         while True:
             try:
@@ -1236,11 +1254,13 @@ class BaseMarket:
     async def run_forever(self) -> None:
         alive = asyncio.create_task(self.alive_forever())
         refill = asyncio.create_task(self.refill_forever())
+        audit = asyncio.create_task(self.audit_forever())
         try:
             await self._run_loops()
         finally:
             alive.cancel()
             refill.cancel()
+            audit.cancel()
 
     async def _run_loops(self) -> None:
         last = {"refresh": 0.0, "tick": 0.0, "settle": 0.0}
