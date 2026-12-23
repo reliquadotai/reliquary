@@ -191,6 +191,12 @@ class SubtensorPayoutChain:
 
         try:
             return await asyncio.wait_for(coro, timeout=READ_TIMEOUT_SECONDS)
+        except asyncio.CancelledError as exc:
+            # The substrate client shares one in-flight call between readers: a sibling's timeout cancels it for all.
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            raise ChainReadError("a read shared with another was cancelled with it") from exc
         except SubstrateRequestException as exc:
             if RATE_LIMITED in str(exc).lower():
                 raise ChainRateLimited(f"the node refused the read for its rate limit: {exc}") from exc
