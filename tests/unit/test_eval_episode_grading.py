@@ -115,7 +115,7 @@ class _GradeRecords:
             return None
         return {"hotkey": record["hotkey"], "received_at": 1.0, "token_count": 7,
                 "prompt_index": record["prompt_index"],
-                **({"episode_slot": record["slot"]} if "slot" in record else {})}
+                **({"episode_slot": (record["prompt_index"], record["slot"])} if "slot" in record else {})}
 
     async def read_settlement(self, job_id):
         return {"settled": list(self.settled), "pending": None}, None
@@ -474,14 +474,18 @@ def test_a_slot_a_market_played_twice_is_one_sample(tmp_path, monkeypatch):
 
 def test_two_plays_of_one_slot_do_not_complete_a_prompt(tmp_path, monkeypatch):
     from reliquary.eval.grading import EpisodeJobRows
+    from reliquary.infrastructure.corpus_record_store import without_turn_pay
 
     job, rows, _ = _publish(tmp_path, monkeypatch)
     records = _GradeRecords(job, submissions_readable=False)
     _play(records, _sid(0, 0), 0, 1, at=2.0)
     _play(records, _sid(0, 1), 0, 1, at=1.0)
     _play(records, _sid(1, 0), 1, 0)
-    collected = asyncio.run(EpisodeJobRows.collect(job, records, allow_incomplete=False))
+    records.submit(_sid(1, 1), 1, reward=1.0)
+    records.voided.add(_sid(1, 1))                             # quarantined: still left out
+    collected = asyncio.run(EpisodeJobRows.collect(job, without_turn_pay(records), allow_incomplete=False))
     assert collected.samples_by_prompt == {0: 1, 1: 1}
+    assert [sid for sid, *_ in collected._passing] == [_sid(0, 1), _sid(1, 0)]
 
 
 def test_turn_pay_documents_read_as_absent_verdicts():

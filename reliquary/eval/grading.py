@@ -36,7 +36,6 @@ from reliquary.eval.prompt_source import REFERENCE_INTERACTIONS
 from reliquary.eval.sets import open_source, prompt_sha256, validated_set_id
 from reliquary.eval.storage import subnet_key
 from reliquary.eval.protocol import digest, public_taskset, validate_request, validate_set
-from reliquary.infrastructure.corpus_record_store import EPISODE_SLOT
 
 logger = logging.getLogger(__name__)
 
@@ -681,25 +680,13 @@ def episode_limit_cut_fails(job) -> bool:
     return episode is not None and limit_cuts_fail(episode)
 
 
-def _first_plays(passing: list[tuple[str, int, dict | None, dict]]) -> list:
-    """``passing`` with one play per slot, the first received: a market killed before it saved a delivered
-    episode plays that slot again, and both pass."""
-    first: dict[tuple[int, int], str] = {}
-    for sid, index, _, verdict in sorted(passing, key=lambda row: (float(row[3].get("received_at") or 0.0), row[0])):
-        first.setdefault((index, verdict.get(EPISODE_SLOT)), sid)
-    return [row for row in passing
-            if row[3].get(EPISODE_SLOT) is None or first[(row[1], row[3][EPISODE_SLOT])] == row[0]]
-
-
 class EpisodeJobRows:
     """The passing submissions of an episode (suite) or signed-SWE eval job,
     pre-graded from the grade documents the job's grader wrote: the latest
     regrade, else the grade. The submission records are never read, except
-    the tail of a passing one (``read_submission_meta``): one that has no grade,
-    to learn its row (a store without that reader reads the whole record of
-    those only), and a market episode's, to learn its tokens (its verdict pays
-    nobody and counts 0) and its slot. A slot that a restarted market played
-    twice is one sample: its first play. Same interface as ``JobRows``: ``prompt_index`` maps to
+    the tail of a passing one that has no grade (``read_submission_meta``),
+    to learn its row; a store without that reader reads the whole record of
+    those only. Same interface as ``JobRows``: ``prompt_index`` maps to
     ``problem_id`` through the set's order, and within a problem the passing
     submissions in submission-id order are samples 0, 1, ... A voided pass,
     like a failed one, is left out (a missing sample).
@@ -735,7 +722,6 @@ class EpisodeJobRows:
         lister = getattr(records, "list_voided_ids", None)
         voided = set(await lister(job_id)) if lister is not None else set()
         read_regrade = getattr(records, "read_regrade", None)
-        reader = getattr(records, "read_submission_meta", None)
         gate = asyncio.Semaphore(concurrency)
 
         async def one(submission_id):
@@ -743,12 +729,6 @@ class EpisodeJobRows:
                 verdict = await records.read_verdict(job_id, submission_id)
                 if not verdict or not verdict.get("passed") or submission_id in voided:
                     return submission_id, verdict, False, None
-                if reader is not None and "turns" in verdict:
-                    # Each turn of a market episode is paid under its own document: the output tokens an order
-                    # bills are the ones its record counts.
-                    meta = await reader(job_id, submission_id) or {}
-                    verdict = {**verdict, EPISODE_SLOT: meta.get(EPISODE_SLOT),
-                               "token_count": int(verdict.get("token_count") or meta.get("token_count") or 0)}
                 document = (await read_regrade(job_id, submission_id)
                             if read_regrade is not None else None)
                 if document is None:
@@ -762,6 +742,7 @@ class EpisodeJobRows:
                 f"job {job_id} has {len(missing)} passing submissions still ungraded "
                 f"(e.g. {missing[0][:12]}): wait for its grader, or pass --allow-incomplete "
                 "to count them as failures")
+        reader = getattr(records, "read_submission_meta", None)
 
         async def place(submission_id):
             # Only the row of an ungraded pass is unknown: the tail says it.
@@ -783,7 +764,6 @@ class EpisodeJobRows:
                                "counted missing", sid[:12], job_id)
                 continue
             passing.append((sid, int(source["prompt_index"]), document, verdict))
-        passing = _first_plays(passing)
         return cls(job=job, passing=passing, verdicts=[v for _, v, _, _ in read if v],
                    ungraded=len(missing))
 

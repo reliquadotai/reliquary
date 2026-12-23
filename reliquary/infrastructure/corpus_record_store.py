@@ -51,7 +51,7 @@ TAIL_TWIN = "tail_twin"
 # A single-turn record's prompt length in the job's tokens (absent on older
 # records and on episodes): what an input-priced ceiling pays for.
 PROMPT_TOKEN_COUNT = "prompt_token_count"
-# In a market episode's metadata: which of its prompt's samples it played (its record's ``market.index``).
+# In a market episode's metadata: its prompt and which of its samples it played (``prompt_index``, ``market.index``).
 EPISODE_SLOT = "episode_slot"
 # A per-base market's turn pay document names its episode's submission here: paid and settled like any verdict,
 # never a customer submission (no record, no grade, no row).
@@ -64,22 +64,64 @@ def is_turn_pay(verdict: Any) -> bool:
 
 
 class _WithoutTurnPay:
-    """A record store whose turn pay documents read as absent verdicts (``eval.grading`` is sealed: it filters
-    nothing itself)."""
+    """A record store as an episode job's grading rows read it (``eval.grading`` is sealed: it sorts nothing out
+    itself). A market pays each turn of an episode apart, so there:
+
+    * a turn pay document reads as an absent verdict;
+    * a passed episode's verdict, which counts 0 tokens, reads with the output tokens of its record: what an order
+      is billed;
+    * a slot played twice (its market was killed before it saved the delivery) is one sample, its first play: the
+      others read as voided."""
 
     def __init__(self, records: Any) -> None:
         self._records = records
+        self._verdicts: dict[str, Any] = {}
+        self._slots: dict[str, tuple[int, int]] = {}         # a market episode -> its prompt and slot
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._records, name)
 
     async def read_verdict(self, job_id: str, submission_id: str) -> Any:
+        if submission_id not in self._verdicts:
+            self._verdicts[submission_id] = await self._episode_verdict(job_id, submission_id)
+        return self._verdicts[submission_id]
+
+    async def _episode_verdict(self, job_id: str, submission_id: str) -> Any:
         verdict = await self._records.read_verdict(job_id, submission_id)
-        return None if is_turn_pay(verdict) else verdict
+        if not verdict or is_turn_pay(verdict):
+            return None
+        reader = getattr(self._records, "read_submission_meta", None)
+        if reader is None or "turns" not in verdict or not verdict.get("passed") or verdict.get("token_count"):
+            return verdict
+        meta = await reader(job_id, submission_id) or {}
+        if meta.get(EPISODE_SLOT) is not None:
+            self._slots[submission_id] = meta[EPISODE_SLOT]
+        return {**verdict, "token_count": int(meta.get("token_count") or 0)}
+
+    async def list_voided_ids(self, job_id: str) -> list[str]:
+        lister = getattr(self._records, "list_voided_ids", None)
+        voided = set(await lister(job_id)) if lister is not None else set()
+        gate = asyncio.Semaphore(16)
+
+        async def read(submission_id: str) -> tuple[float, str]:
+            async with gate:
+                verdict = await self.read_verdict(job_id, submission_id) or {}
+            return float(verdict.get("received_at") or 0.0), submission_id
+
+        ids = [sid for sid in await self._records.list_verdict_ids(job_id) if sid not in voided]
+        played: set[tuple[int, int]] = set()
+        for _, submission_id in sorted(await asyncio.gather(*(read(sid) for sid in ids))):
+            slot = self._slots.get(submission_id)
+            if slot in played:
+                voided.add(submission_id)
+            elif slot is not None:
+                played.add(slot)
+        return sorted(voided)
 
 
 def without_turn_pay(records: Any) -> Any:
-    """``records`` for an episode job's grading rows: a market episode's turn pay documents are never rows."""
+    """``records`` for an episode job's grading rows: one passing play per slot of a market episode, with its output
+    tokens; its turn pay documents are never rows."""
     return _WithoutTurnPay(records)
 
 
@@ -308,8 +350,8 @@ _META_KEYS = {
     # A job priced by contract (``corpus.order_contracts``): its lease's audit share.
     LEASE_Q: re.compile(rb'"lease_q":(-?[0-9][0-9.eE+-]*)'),
     TAIL_TWIN: re.compile(rb'"tail_twin":(true)'),
-    # A market episode (``base_market.episodes``): the sample of its prompt it played.
-    EPISODE_SLOT: re.compile(rb'"episode_id":"[^"\\]*","index":([0-9]+)'),
+    # A market episode (``base_market.episodes``): ``market`` ends with these three keys.
+    EPISODE_SLOT: re.compile(rb'"episode_id":"[^"\\]*","index":([0-9]+),"nonce":"[^"\\]*"},"prompt_index":([0-9]+)'),
 }
 
 
@@ -326,7 +368,8 @@ def _lease_terms(found: Mapping) -> dict:
     if found.get(TAIL_TWIN) in (True, b"true"):
         terms[TAIL_TWIN] = True
     if found.get(EPISODE_SLOT) is not None:
-        terms[EPISODE_SLOT] = int(found[EPISODE_SLOT])
+        index, prompt = found[EPISODE_SLOT]
+        terms[EPISODE_SLOT] = (int(prompt), int(index))
     return terms
 
 
@@ -366,7 +409,7 @@ async def read_submission_meta(job_id, submission_id, *,
     if record is None:
         return None
     market = record.get("market") or {}
-    slot = {EPISODE_SLOT: market["index"]} if "episode_id" in market else {}
+    slot = {EPISODE_SLOT: (market["index"], record["prompt_index"])} if "episode_id" in market else {}
     return {"hotkey": record["hotkey"], "received_at": record.get("received_at"),
             "token_count": int(record["token_count"]), **_lease_terms({**record, **slot})}
 
