@@ -58,30 +58,28 @@ specialist, in public, on GPUs all over the world, and every token is verified.
 ## Build a specialist
 
 One loop, three products. Your specialist is a LoRA on an open base model:
-Qwen4 at launch, with more and larger models to follow. Batch and Eval run with
-pilot users today; RL ships in the first release, and everything opens to
-everyone at launch.
+Qwen4 today, with more and larger models to follow. Batch, Eval and RL are
+open to everyone.
 
 | | What it does | Status |
 | --- | --- | --- |
-| **Batch** | Generate training data for your task from a pinned open model | Pilot |
-| **Eval** | Measure a model against its base and the frontier, every answer inspectable | Pilot |
-| **RL** | Hosted LoRA training: RL on your own tasks and graders, no cluster to run | First release |
-| **Use per token** | Run your specialist in batch and evals, with no GPU to rent | First release |
+| **Batch** | Generate training data for your task from a pinned open model | Live |
+| **Eval** | Measure a model against its base and the frontier, every answer inspectable | Live |
+| **RL** | Hosted LoRA training: RL on your own tasks and graders, no cluster to run | Live |
+| **Use per token** | Run your specialist in batch and evals, with no GPU to rent | Live |
 | **Real-time API** | Call any specialist per token, like any hosted model | Coming soon |
 | **Builders earn** | When others call your specialist, you earn | Coming soon |
 
-**Why open.** Research compounds when it's shared. From launch, every run on
+**Why open.** Research compounds when it's shared. Every run on
 Reliquary is public by default: recipe, environments, curves and weights.
-Anyone can check a result, cite it, or start from your specialist. Bringing a GPU already needs no
-permission; at launch, training opens to everyone the same way.
+Anyone can check a result, cite it, or start from your specialist. Bringing a GPU needs no
+permission, and neither does training.
 [Live network dashboard →](https://www.reliqua.ai/dashboard)
 
 ### Quickstart
 
 Batch and evaluations speak the OpenAI Batch API. Point your usual SDK at
-Reliquary with a workspace key from [the app](https://app.reliqua.ai/keys) (pilot
-access until launch); each JSONL line names a Hugging Face model in its body.
+Reliquary with a workspace key from [the app](https://app.reliqua.ai/keys); each JSONL line names a Hugging Face model in its body.
 
 ```python
 from openai import OpenAI
