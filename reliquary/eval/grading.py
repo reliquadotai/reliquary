@@ -684,9 +684,10 @@ class EpisodeJobRows:
     """The passing submissions of an episode (suite) or signed-SWE eval job,
     pre-graded from the grade documents the job's grader wrote: the latest
     regrade, else the grade. The submission records are never read, except
-    the tail of a passing one that has no grade (``read_submission_meta``),
-    to learn its row; a store without that reader reads the whole record of
-    those only. Same interface as ``JobRows``: ``prompt_index`` maps to
+    the tail of a passing one (``read_submission_meta``): one that has no grade,
+    to learn its row (a store without that reader reads the whole record of
+    those only), and a market episode's, to learn its tokens (its verdict pays
+    nobody and counts 0). Same interface as ``JobRows``: ``prompt_index`` maps to
     ``problem_id`` through the set's order, and within a problem the passing
     submissions in submission-id order are samples 0, 1, ... A voided pass,
     like a failed one, is left out (a missing sample).
@@ -722,6 +723,7 @@ class EpisodeJobRows:
         lister = getattr(records, "list_voided_ids", None)
         voided = set(await lister(job_id)) if lister is not None else set()
         read_regrade = getattr(records, "read_regrade", None)
+        reader = getattr(records, "read_submission_meta", None)
         gate = asyncio.Semaphore(concurrency)
 
         async def one(submission_id):
@@ -729,6 +731,11 @@ class EpisodeJobRows:
                 verdict = await records.read_verdict(job_id, submission_id)
                 if not verdict or not verdict.get("passed") or submission_id in voided:
                     return submission_id, verdict, False, None
+                if reader is not None and "turns" in verdict and not verdict.get("token_count"):
+                    # Each turn of a market episode is paid under its own document: the output tokens an order
+                    # bills are the ones its record counts.
+                    meta = await reader(job_id, submission_id)
+                    verdict = {**verdict, "token_count": int((meta or {}).get("token_count") or 0)}
                 document = (await read_regrade(job_id, submission_id)
                             if read_regrade is not None else None)
                 if document is None:
@@ -742,7 +749,6 @@ class EpisodeJobRows:
                 f"job {job_id} has {len(missing)} passing submissions still ungraded "
                 f"(e.g. {missing[0][:12]}): wait for its grader, or pass --allow-incomplete "
                 "to count them as failures")
-        reader = getattr(records, "read_submission_meta", None)
 
         async def place(submission_id):
             # Only the row of an ungraded pass is unknown: the tail says it.

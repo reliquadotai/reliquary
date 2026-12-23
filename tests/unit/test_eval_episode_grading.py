@@ -435,6 +435,19 @@ def test_a_market_episodes_turn_pay_documents_are_not_rows(tmp_path, monkeypatch
     assert _report(tmp_path)["provenance"]["miner_hotkeys"] == 2
 
 
+def test_a_market_episode_bills_the_tokens_of_its_record(tmp_path, monkeypatch):
+    """Its verdict counts 0, each turn being paid apart: a customer is billed what the record counts."""
+    job, rows, subnet = _publish(tmp_path, monkeypatch, "swe")
+    records = _GradeRecords(job, submissions_readable=False)
+    for (prompt, k) in [(0, 0), (0, 1), (1, 0), (1, 1)]:
+        records.submit(_sid(prompt, k), prompt, reward=1.0, tokens=0)
+        records.verdicts[_sid(prompt, k)]["turns"] = [{"job_id": "j", "miner": "5Miner", "passed": True}]
+    manifest = _grade_job(tmp_path, job, records, subnet)
+    assert manifest["complete"] is True
+    assert _report(tmp_path)["billing"]["completion_tokens"] == 4 * 7
+    assert sorted(records.meta_reads) == sorted(records.subs) and records.full_reads == []
+
+
 def test_turn_pay_documents_read_as_absent_verdicts():
     from reliquary.eval.grading import EpisodeJobRows
     from reliquary.infrastructure.corpus_record_store import without_turn_pay
