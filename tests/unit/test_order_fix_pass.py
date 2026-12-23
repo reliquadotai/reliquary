@@ -504,7 +504,7 @@ def test_the_order_control_image_installs_and_checks_its_runtime():
     from pathlib import Path
 
     dockerfile = Path("docker/Dockerfile.order-control").read_text()
-    assert "order-control-check" in dockerfile
+    assert "python -m reliquary.validator.order_control_check" in dockerfile
     for distribution in ("reliquary-logic", "reliquary-dapo-math",
                          "reliquary-instruction-following", "reliquary-code"):
         assert distribution in dockerfile

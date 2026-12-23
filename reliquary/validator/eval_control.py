@@ -3810,11 +3810,6 @@ async def order_sandbox_services(*, registration=None, environ=None, build=None,
     return services, None
 
 
-# What the order control imports beyond the base install: the drand draw of
-# the partial audit, the model files read on CPU.
-ORDER_CONTROL_IMPORTS = ("bittensor_drand", "huggingface_hub", "transformers")
-
-
 build_order_control = build_eval_control
 run_order_control = run_eval_control
 

@@ -188,7 +188,8 @@ def training_refusal(body: CreateTraining, *, customer_env=None) -> str | None:
 def trainable_environments() -> tuple[str, ...]:
     """Every env some training order may name (``training_refusal`` lets it through): an env of a Gumbel-max
     profile with live RL rows in the catalog. A controller loads each env its order gives a share, so the host
-    running the controllers carries every one of them (``reliquary corpus order-control-check``)."""
+    running the controllers carries every one of them (its image's build checks it:
+    ``python -m reliquary.validator.order_control_check``)."""
     from reliquary.env_catalog import entry as catalog_entry
     from reliquary.protocol.profiles import DRAW_GUMBEL_MAX, PROFILES
 
