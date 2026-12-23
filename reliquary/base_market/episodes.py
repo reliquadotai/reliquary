@@ -194,6 +194,10 @@ class EpisodeSource(OrderSource):
         """The episodes whose turn jobs the market keeps: running or unsettled."""
         return set(self._running) | set(self._unsettled)
 
+    def quiet(self) -> bool:
+        """And no episode running or unsettled: its delivered turns are still to be judged and paid."""
+        return super().quiet() and not self.running()
+
     def live(self) -> int:
         return len(self._running)
 
@@ -262,7 +266,9 @@ class EpisodeSource(OrderSource):
         slot.status = SPENT if spend or slot.attempts >= MAX_ATTEMPTS else TODO
 
     def _save(self) -> None:
-        self.market.save_source(self.order_id)
+        # In full: the journal holds the verdicts only, so a market killed before its next full write would play its
+        # delivered episodes again and never hand over the turns of those it was running.
+        self.market.save_source(self.order_id, force=True)
         for episode_id in list(self._stale):      # after the save: a restore never reads a file it still names
             if episode_id not in self._running and episode_id not in self._unsettled:
                 path = self._episode_path(episode_id)
