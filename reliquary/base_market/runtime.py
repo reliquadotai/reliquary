@@ -571,7 +571,9 @@ class BaseMarket:
         backlog = getattr(self.audit, "backlog", None)
         b = backlog() if backlog is not None else {"units": 0.0, "oldest_s": 0.0}
         leased = self.audit.leased_by() if hasattr(self.audit, "leased_by") else ()
-        pool = self.audit_pool.update(floor=floor, backlog_units=b["units"], oldest_s=b["oldest_s"], leased_by=leased)
+        # The cards follow what they can take: a reveal still due from a miner waits for that miner, not a card.
+        pool = self.audit_pool.update(floor=floor, backlog_units=b.get("card_units", b["units"]),
+                                      oldest_s=b.get("card_oldest_s", b["oldest_s"]), leased_by=leased)
         return {"audit_backlog_units": b["units"], "audit_oldest_s": b["oldest_s"],
                 "audit_cards_wanted": pool["audit_cards_target"], **pool,
                 "probation_open": not b["oldest_s"] > HOLD_S / 2}

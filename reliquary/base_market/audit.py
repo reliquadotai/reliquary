@@ -1019,8 +1019,12 @@ class AuditCoordinator:
         now = self.clock()
         waiting = [i for i in self._items.values()
                    if i["state"] in AUDIT_STATES]
+        # What a card can take now: an item waiting for its miner's routing reveal is no card's work.
+        ready = [i for i in waiting if i["state"] != "reveal"]
         return {"items": len(waiting), "units": float(sum(self._units(i) for i in waiting)),
-                "oldest_s": max((now - i["received_at"] for i in waiting), default=0.0)}
+                "oldest_s": max((now - i["received_at"] for i in waiting), default=0.0),
+                "card_units": float(sum(self._units(i) for i in ready)),
+                "card_oldest_s": max((now - i["received_at"] for i in ready), default=0.0)}
 
     @staticmethod
     def _units(item: dict) -> int:
