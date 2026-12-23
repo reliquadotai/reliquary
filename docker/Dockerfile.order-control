@@ -92,6 +92,9 @@ RUN E="git+https://github.com/reliquadotai/reliquary-environments.git" \
 # release later than the venv's requires it, and the venv's transformers, which loads it when
 # it is importable, fails on it at the first `from transformers import PreTrainedModel`. It is
 # removed: the tasksets load without it (checked below).
+# `opentelemetry` is another: a namespace package, so Python joins this directory's modules to the venv's. The API's
+# 1.46 brings `opentelemetry.logs`, which FastAPI loads when it is there and which fails on the venv's 1.44: no
+# service would start. It is removed too: the tasksets use the venv's.
 ARG TASKSETS_REPO=git+https://github.com/PrimeIntellect-ai/research-environments.git@f2e0d70968f9d89421c8035091febee8e9ac3975
 RUN R="${TASKSETS_REPO}#subdirectory=environments" \
  && pip install --target /opt/evalsets-site \
@@ -100,6 +103,7 @@ RUN R="${TASKSETS_REPO}#subdirectory=environments" \
       "ifbench @ ${R}/if/ifbench" "mmlu-pro @ ${R}/knowledge/mmlu_pro" \
       "livecodebench @ ${R}/code/livecodebench" \
  && rm -rf /opt/evalsets-site/kernels /opt/evalsets-site/kernels-*.dist-info \
+           /opt/evalsets-site/opentelemetry /opt/evalsets-site/opentelemetry_*.dist-info \
  && echo /opt/evalsets-site > "$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/zzz-evalsets.pth"
 # Reliquary's own single-turn tasksets (tasksets/): HMMT Feb 2026, GraphWalks, OpenAI MRCR,
 # HLE-Diamond deterministic subset, SciCode (graded by the SciCode grading service). Non-editable
