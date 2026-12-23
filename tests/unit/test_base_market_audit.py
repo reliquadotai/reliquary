@@ -1244,3 +1244,48 @@ def test_a_decided_items_payload_leaves_the_store(tmp_path):
     rows = {r[0] for r in sqlite3.connect(tmp_path / "audit.payloads.sqlite3").execute("SELECT sid FROM payloads")}
     assert held and not set(held) & set(env.coord._items) and not set(held) & rows
     assert rows == set(env.coord._items), "the store holds exactly the items still pending"
+
+
+def test_a_batch_of_audited_passes_writes_the_miners_document_once(tmp_path):
+    """A thousand verdicts audited together counted their passes one read and write each (2026-12-23: ~0.7 s a
+    verdict, decided verdicts waited two hours): the batch writes each order's miners document once."""
+    records = SlowRecords()
+    env = Env(tmp_path, kind="eval", samples=8, audit_params={"audit_q": 1.0}, records=records)
+    [(_, sids)] = env.deliver()
+    env.sweep()
+    lease = env.claim()
+    for item in env.coord._items.values():
+        if item["state"] == "leased":
+            item["state"], item["outcome"] = "verdict", {"passed": True, "audited": True, "reason": None,
+                                                         "charge": False}
+    env.coord._leases.clear()
+    writes = []
+    write = records.write_miners
+
+    async def counted(job_id, doc, etag):
+        writes.append(job_id)
+        return await write(job_id, doc, etag)
+
+    records.write_miners = counted
+    asyncio.run(env.coord.finish_pending())
+    assert lease is not None
+    assert sorted(sid for sid, ok in env.verdicts if ok) == sorted(sids)
+    assert env.records.miner("5Miner")["audited_passed"] == 8
+    assert writes.count(JOB) == 1, writes
+
+
+def test_a_banned_miner_gets_no_pass_counted_in_a_batch(tmp_path):
+    env = Env(tmp_path, kind="eval", samples=4, audit_params={"audit_q": 1.0})
+    env.deliver()
+    env.sweep()
+    env.claim()
+    for item in env.coord._items.values():
+        if item["state"] == "leased":
+            item["state"], item["outcome"] = "verdict", {"passed": True, "audited": True, "reason": None,
+                                                         "charge": False}
+    env.coord._leases.clear()
+    doc, _ = env.records.miners.get(JOB, ({}, None))
+    env.records.miners[JOB] = ({**doc, "5Miner": {"banned_until": env.clock.t + 3600}}, None)
+    asyncio.run(env.coord.finish_pending())
+    assert not [sid for sid, ok in env.verdicts if ok]
+    assert env.records.miner("5Miner").get("audited_passed", 0) == 0
