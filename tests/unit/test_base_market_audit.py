@@ -1305,3 +1305,33 @@ def test_an_item_waiting_for_its_reveal_is_no_cards_backlog(tmp_path):
     assert b["card_units"] < b["units"]
     if len(items) == 1:
         assert b["card_oldest_s"] == 0.0
+
+
+def test_the_audit_sweeps_on_its_own_loop_whatever_the_upkeep(monkeypatch):
+    """2026-12-23: 100 s upkeeps held every item several passes before a card could take it."""
+    from reliquary.base_market import runtime
+
+    sweeps = []
+
+    class Audit:
+        async def sweep(self, finish=True):
+            sweeps.append(finish)
+
+        def save(self):
+            pass
+
+        async def finish_pending(self):
+            pass
+
+    market = SimpleNamespace(audit=Audit(), _audit_lock=asyncio.Lock(), _finish_task=None)
+    market._finish_verdicts = lambda: runtime.BaseMarket._finish_verdicts(market)
+    market.audit_once = lambda: runtime.BaseMarket.audit_once(market)
+    monkeypatch.setattr(runtime, "AUDIT_EVERY_S", 0.01)
+
+    async def run():
+        loop = asyncio.create_task(runtime.BaseMarket.audit_forever(market))
+        await asyncio.sleep(0.1)
+        loop.cancel()
+
+    asyncio.run(run())
+    assert len(sweeps) >= 3 and not any(sweeps)
