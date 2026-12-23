@@ -156,3 +156,16 @@ def test_the_live_card_ids_are_published():
     clock.t += 121
     pool.seen("c2")
     assert pool.update(floor=1, backlog_units=0, oldest_s=0)["audit_cards_live_ids"] == ["c2"]
+
+
+def test_the_target_stops_at_what_the_platform_rents():
+    """2026-12-23: a backlog late for hours raised the target to 403 cards; the platform rents 8, and the target
+    came down one card per 20 minutes, keeping every card long after the backlog."""
+    from reliquary.base_market.audit_pool import MAX_CARDS, UP_COOLDOWN_S, AuditPool
+
+    t = [0.0]
+    pool = AuditPool(clock=lambda: t[0])
+    for _ in range(200):
+        pool.update(floor=1, backlog_units=50_000_000, oldest_s=10_000)
+        t[0] += UP_COOLDOWN_S + 1
+    assert pool.target == MAX_CARDS
