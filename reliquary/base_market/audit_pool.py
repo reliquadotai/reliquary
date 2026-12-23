@@ -28,8 +28,8 @@ UP_AFTER_S = 120.0
 UP_STEP = 2
 UP_COOLDOWN_S = 300.0
 DOWN_UTIL = 0.6
-DOWN_AFTER_S = 1200.0
-MIN_RENTAL_S = 1800.0
+DOWN_AFTER_S = 3600.0
+MIN_RENTAL_S = 5400.0
 SILENT_S = 120.0
 # The platform rents at most this many cards per base (worker/base-market-audit.ts, MARKET_MAX_CARDS): a target past
 # it is never met, and released one card per DOWN_AFTER_S it would keep every card long after the backlog.

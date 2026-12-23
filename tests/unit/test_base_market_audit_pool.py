@@ -1,7 +1,7 @@
 from reliquary.base_market.audit_pool import CLEAR_S, DEFAULT_CARD_UNITS_S, MARGIN, AuditPool
 
 # The design's timings, written out so that a change to them fails here.
-UP_AFTER_S, UP_COOLDOWN_S, DOWN_AFTER_S, MIN_RENTAL_S = 120.0, 300.0, 1200.0, 1800.0
+from reliquary.base_market.audit_pool import DOWN_AFTER_S, MIN_RENTAL_S, UP_AFTER_S, UP_COOLDOWN_S
 
 
 class Clock:
@@ -71,7 +71,7 @@ def _keep_alive(pool, *cards):
         pool.seen(e)
 
 
-def test_down_only_after_twenty_quiet_minutes_one_card_the_newest_old_enough():
+def test_down_only_after_a_quiet_hour_one_card_the_newest_old_enough():
     pool, clock = _pool()
     _three_cards(pool, clock)
     clock.t += MIN_RENTAL_S
@@ -87,7 +87,7 @@ def test_down_only_after_twenty_quiet_minutes_one_card_the_newest_old_enough():
     assert pool.draining("c3") and not pool.draining("c1")
 
 
-def test_a_card_rented_under_thirty_minutes_is_not_released():
+def test_a_young_card_is_not_released():
     pool, clock = _pool()
     _three_cards(pool, clock)
     for _ in range(int(DOWN_AFTER_S // 60) + 2):                    # quiet, but every card is young

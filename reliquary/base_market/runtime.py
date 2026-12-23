@@ -60,6 +60,9 @@ BACKGROUND_QUEUED_PER_MINER, BACKGROUND_WINDOW_MIN, BACKGROUND_WINDOW_MAX = 16, 
 _AUTO = object()
 
 
+# Audit cards kept while the base serves orders: one card dying, or being renewed, never stops the audit.
+AUDIT_FLOOR_WITH_ORDERS = 2
+
 class _Journal:
     """One order source's journal file: a line per change, written whole or not at all (a failed write is cut
     back, and raises)."""
@@ -559,12 +562,12 @@ class BaseMarket:
         return (committed + float(units)) / max(self._fleet(), 1.0)
 
     def _audit_demand(self) -> dict:
-        """The audit pool's load and the cards it wants rented (``audit_pool``: floor 1 while the base serves an
+        """The audit pool's load and the cards it wants rented (``audit_pool``: floor ``AUDIT_FLOOR_WITH_ORDERS`` while the base serves an
         eval, batch or agentic order, quick to add, slow to release); new miners are let in only while the audit
         keeps up."""
         from reliquary.base_market.audit import HOLD_S
 
-        floor = 1 if any(o.kind == "order" for o in self.orders.values()) else 0
+        floor = AUDIT_FLOOR_WITH_ORDERS if any(o.kind == "order" for o in self.orders.values()) else 0
         backlog = getattr(self.audit, "backlog", None)
         b = backlog() if backlog is not None else {"units": 0.0, "oldest_s": 0.0}
         leased = self.audit.leased_by() if hasattr(self.audit, "leased_by") else ()
