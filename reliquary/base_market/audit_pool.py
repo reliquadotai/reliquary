@@ -28,9 +28,12 @@ UP_AFTER_S = 120.0
 UP_STEP = 2
 UP_COOLDOWN_S = 300.0
 DOWN_UTIL = 0.6
-DOWN_AFTER_S = 1200.0
-MIN_RENTAL_S = 1800.0
+DOWN_AFTER_S = 3600.0
+MIN_RENTAL_S = 5400.0
 SILENT_S = 120.0
+# The platform rents at most this many cards per base (worker/base-market-audit.ts, MARKET_MAX_CARDS): a target past
+# it is never met, and released one card per DOWN_AFTER_S it would keep every card long after the backlog.
+MAX_CARDS = 8
 
 
 class AuditPool:
@@ -96,7 +99,7 @@ class AuditPool:
             self._below_since = None
             self._above_since = now if self._above_since is None else self._above_since
             if (late or now - self._above_since >= UP_AFTER_S) and now - self._last_up >= UP_COOLDOWN_S:
-                self.target = min(max(need, self.target + 1), self.target + UP_STEP)
+                self.target = min(max(need, self.target + 1), self.target + UP_STEP, max(MAX_CARDS, int(floor)))
                 self._last_up, self._above_since = now, None
         else:
             self._above_since = None

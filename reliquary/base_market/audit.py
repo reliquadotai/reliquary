@@ -785,6 +785,15 @@ class AuditCoordinator:
                 trust_fields=BASE_TRUST_FIELDS)
         return states
 
+    async def _update_states(self, order: str, changes) -> None:
+        """Several miners' state changes in one write, under the order's lock (``_update_state``)."""
+        loop = asyncio.get_running_loop()
+        if self._locks_loop is not loop:
+            self._state_locks, self._locks_loop = {}, loop
+        lock = self._state_locks.setdefault(order, asyncio.Lock())
+        async with lock:
+            await self._miner_states(order).update_many(changes)
+
     async def _update_state(self, order: str, hotkey: str, change) -> None:
         """One miner state change, one at a time per order: a result and the sweep finish verdicts of the same
         batch at once, and two writers of the order's miners document conflict on every write."""
@@ -802,8 +811,10 @@ class AuditCoordinator:
         return state
 
     async def _finish_all(self, items: list[dict]) -> None:
+        await self._count_passes(items)
         for item in items:
-            if item["sid"] in self._finishing:            # a result and a sweep on the same verdict
+            # A result and a sweep on the same verdict; or one finished while the passes were counted.
+            if item["sid"] in self._finishing or self._items.get(item["sid"]) is not item:
                 continue
             self._finishing.add(item["sid"])
             try:
@@ -812,6 +823,41 @@ class AuditCoordinator:
                 logger.exception("base market audit: verdict on %s not recorded; retried", item["sid"][:12])
             finally:
                 self._finishing.discard(item["sid"])
+
+    async def _count_passes(self, items: list[dict]) -> None:
+        """The audited passes of a batch counted in their miners' states with one write per order, not one read and
+        write per verdict (2026-12-23: ~0.7 s each, a thousand verdicts left decided for two hours). The ban and
+        forfeit checks of ``_finish`` apply to each pass the same way."""
+        by_order: dict[str, list[dict]] = {}
+        for item in items:
+            outcome = item.get("outcome") or {}
+            if (not item.get("episode") and not item.get("counted") and outcome.get("passed")
+                    and outcome.get("audited") and item["sid"] not in self._finishing):
+                by_order.setdefault(item["order"], []).append(item)
+        now = self.clock()
+        for order, passes in by_order.items():
+            params = self.params_of(order)
+            per_hotkey: dict[str, list[dict]] = {}
+            for item in passes:
+                per_hotkey.setdefault(item["hotkey"], []).append(item)
+
+            def change_for(owned: list[dict]):
+                def change(m):
+                    for item in owned:
+                        if effective_state(m, now, params) == "banned" or forfeits(m, item["received_at"]):
+                            continue
+                        m = after_pass(m, params, 0.0, item["sid"])
+                    return m
+                return change
+
+            try:
+                await self._update_states(order, {hk: change_for(owned) for hk, owned in per_hotkey.items()})
+            except Exception:  # noqa: BLE001 - each verdict counts its own pass in _finish
+                logger.exception("base market audit: passes of %s not counted together", order)
+                continue
+            for item in passes:
+                item["counted"] = True
+            self._dirty = True
 
     async def _finish(self, item: dict) -> None:
         """Apply a decided outcome: miner state, verdict document, ledger, trust, the source. Each step is
@@ -829,7 +875,7 @@ class AuditCoordinator:
                 outcome = {"passed": False, "audited": False, "reason": "banned", "charge": False}
             elif forfeits(state, item["received_at"]):
                 outcome = {"passed": False, "audited": outcome["audited"], "reason": "forfeited", "charge": False}
-        if outcome["passed"] and outcome["audited"]:
+        if outcome["passed"] and outcome["audited"] and not item.get("counted"):
             await self._update_state(order, hotkey, lambda m: after_pass(m, params, 0.0, sid))
         if outcome.get("charge"):
             await self._update_state(order, hotkey,
