@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.6
-# The order control (`reliquary corpus order-control`): the validator image,
+# The service image (the admin, `reliquary rl supervise`, the base markets, the LoRA loops): the validator image,
 # plus the packaged sources generation orders draw from, layered the way the
 # production corpus image is (prod image + `pip install` of the reviewed
 # environment wheels from reliquary-environments). See docs/runbooks/order-control.md.
@@ -21,7 +21,8 @@
 # The other RL training envs (a training order may name any env of a Gumbel profile with live RL
 # rows: `reliquary.admin.training.trainable_environments`) are installed from reliquary-environments
 # at a pinned commit, below; their artifact pins each file's digest and the version, so the source
-# of the bytes does not matter and a wrong commit fails `order-control-check`.
+# of the bytes does not matter and a wrong commit fails the build
+# (`python -m reliquary.validator.order_control_check`).
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
@@ -129,7 +130,7 @@ RUN pip freeze | grep -iE "^(torch|torchvision|transformers|numpy|pydantic|httpx
 RUN python -m pip install --no-deps "setuptools==77.0.3" \
  && (python -m pip check || true) | grep -v "^tinker-cookbook 0.8.0 has requirement torch>=2.10" \
     | grep -v "^No broken requirements" | (! grep .) \
- && reliquary corpus order-control-check
+ && python -m reliquary.validator.order_control_check
 
 # Fails the build unless what the services of this image import when they start loads
 # with /opt/evalsets-site on the path: the order control, the admin, `reliquary rl supervise`,
