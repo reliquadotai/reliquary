@@ -122,6 +122,23 @@ def test_never_below_the_floor():
     assert out["audit_cards_target"] == 1 and out["audit_cards_release"] == []
 
 
+def test_the_last_card_goes_after_a_quiet_hour_without_orders():
+    pool, clock = _pool()
+    for _ in range(90):                                             # an order runs: two cards at work
+        clock.t += 60
+        for e in ("c1", "c2"):
+            pool.scored(e, 60 * DEFAULT_CARD_UNITS_S / 2, 30.0)
+        assert pool.update(floor=2, backlog_units=0, oldest_s=0)["audit_cards_target"] == 2
+    targets = []
+    for _ in range(int(3 * DOWN_AFTER_S // 60)):                    # then none
+        clock.t += 60
+        _keep_alive(pool, *(e for e in pool.live() if not pool.draining(e)))
+        targets.append(pool.update(floor=0, backlog_units=0, oldest_s=0)["audit_cards_target"])
+    assert sorted(set(targets), reverse=True) == [2, 1, 0] and targets[-1] == 0
+    # A last item to audit still asks for a card.
+    assert pool.update(floor=0, backlog_units=1.0, oldest_s=301)["audit_cards_target"] == 1
+
+
 def test_measured_card_speed_replaces_the_default():
     pool, clock = _pool()
     pool.scored("c1", units=2_000_000, busy_s=100.0)                # 20 000 units/s

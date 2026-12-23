@@ -60,6 +60,16 @@ def test_cards_target_floor_and_late_backlog(tmp_path):
     assert d["audit_cards_target"] == 4 and d["audit_backlog_units"] == 600 * 40_000 * 2.5
 
 
+def test_a_stopped_order_asks_for_no_card(tmp_path):
+    m = _market(tmp_path, {"o1": _task("o1"), "o2": _task("o2")})
+    m.audit = _Backlog(units=0.0)
+    for o in m.orders.values():
+        o.kind, o.stopped_at = "order", 1.0                  # ended: it stays in the registry
+    assert m._audit_demand()["audit_cards_target"] == 0
+    m.orders["o2"].stopped_at = None
+    assert m._audit_demand()["audit_cards_target"] == 2
+
+
 def test_probation_closes_when_audit_late(tmp_path):
     m = _market(tmp_path, {"o1": _task("o1")})
     m.audit = _Backlog(oldest_s=10.0)

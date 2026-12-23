@@ -3,8 +3,8 @@
 * **Demand** (units/s): the units its cards audited per second, smoothed over ``EMA_S``, plus the backlog cleared in
   ``CLEAR_S``. A card's speed is measured (units over the time from its claim to its result), the default until one
   is.
-* **Need** = ceil(demand x ``MARGIN`` / card speed), at least the floor (1 while the base serves eval, batch or
-  agentic orders, else 0).
+* **Need** = ceil(demand x ``MARGIN`` / card speed), at least the floor (``AUDIT_FLOOR_WITH_ORDERS`` while an eval,
+  batch or agentic order runs on the base, else 0).
 * **Up**: the need above the target for ``UP_AFTER_S`` (at once when the oldest item waits past ``LATE_S``), at most
   ``UP_STEP`` cards a step, ``UP_COOLDOWN_S`` between steps (a card boots in 1-5 min).
 * **Down**: the cards but one cover the demand under ``DOWN_UTIL`` for ``DOWN_AFTER_S``; one card at a time, rented
@@ -28,6 +28,9 @@ UP_AFTER_S = 120.0
 UP_STEP = 2
 UP_COOLDOWN_S = 300.0
 DOWN_UTIL = 0.6
+# The smoothed demand of a quiet base only tends to zero: under this share of a card it counts as none, or the last
+# card would stay rented until the market restarts.
+IDLE_UTIL = 0.01
 DOWN_AFTER_S = 3600.0
 MIN_RENTAL_S = 5400.0
 SILENT_S = 120.0
@@ -91,7 +94,7 @@ class AuditPool:
             self._cards.pop(e)
             self._draining.discard(e)
         speed = self.card_units_s()
-        demand = self._ema + float(backlog_units) / CLEAR_S
+        demand = (self._ema if self._ema > IDLE_UTIL * speed else 0.0) + float(backlog_units) / CLEAR_S
         need = max(int(floor), math.ceil(demand * MARGIN / speed - 1e-9)) if demand > 0 else int(floor)
         late = oldest_s > LATE_S
         self.target = max(self.target, int(floor))
