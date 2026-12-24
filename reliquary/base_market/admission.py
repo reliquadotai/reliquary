@@ -86,7 +86,8 @@ class Admission:
     # ---- the tick --------------------------------------------------------------------------------------------
     def tick(self, demand_units_s: float, measured_units_s: Mapping[str, float],
              inflight: Mapping[str, float], silent: Callable[[str], bool] = lambda hk: False) -> None:
-        """``silent(hk)``: a miner down (no contact for a while) covers no demand; its allowance is left as is."""
+        """``silent(hk)``: a miner down (no contact for a while) covers no demand; its allowance is left as is.
+        ``inflight`` is not read: an allowance follows the measured rate, never what a hotkey holds."""
         now = self.clock()
         live = [o for o in self._offers.values() if self._live(o, now) and not silent(o.hotkey)]
         for hk in [hk for hk, o in self._offers.items() if not self._live(o, now)]:
@@ -97,7 +98,7 @@ class Admission:
 
         def rate(hk: str) -> float:
             m = measured_units_s.get(hk)
-            return float(m) if m else self.trust.allowance(hk, inflight.get(hk, 0.0)) / HORIZON_S
+            return float(m) if m else self.trust.capacity(hk, 0.0, now) / HORIZON_S
 
         admit_to, keep_to = demand_units_s * (1 + self.margin), demand_units_s * (1 + 2 * self.margin)
         admitted, covered = [], 0.0
@@ -109,7 +110,8 @@ class Admission:
         self._admitted = {o.hotkey for o in admitted}
         self._cutoff = admitted[-1].usd_per_munits if admitted else None
         for o in live:
-            raw = self.trust.allowance(o.hotkey, inflight.get(o.hotkey, 0.0)) if o.hotkey in self._admitted else 0.0
+            raw = (self.trust.capacity(o.hotkey, measured_units_s.get(o.hotkey, 0.0), now)
+                   if o.hotkey in self._admitted else 0.0)
             self._move(o.hotkey, raw, now)
             if raw > 0:
                 self._seasoned.add(o.hotkey)

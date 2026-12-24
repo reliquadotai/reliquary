@@ -740,3 +740,23 @@ def test_admit_survives_an_order_added_while_it_awaits(tmp_path):
 
     m.orders["a"].pay = Pay()
     assert asyncio.run(m.admit("5Miner")) is True
+
+
+def test_a_declared_space_never_lifts_the_measured_capacity(tmp_path):
+    from reliquary.base_market.trust import TrustRamp
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    m.compat_until = clock.t + 10_000
+    m.admission.trust = TrustRamp(start_units=10.0)
+    for _ in range(200):
+        m.admission.trust.verified("5Hog")                 # full trust, nothing delivered yet
+    c = _client(m)
+    for k in range(6):
+        c.post("/rl/trainer/tinker/jobs", json=_job(f"j{k}"), headers=_gw("o1"))
+    got = c.post("/rl/tinker/lease", json=_miner("5Hog", max_jobs=6, free_tokens=10**9)).json()["jobs"]
+    assert len(got) == 3, "4.2 units a job under a start of 10, whatever it declares"
+    clock.t += 3600
+    m.board.note_gateway()                                 # the gateway is up: the expiries are the miner's
+    m.board.sweep()
+    assert len(m.admission.trust._lapses["5Hog"]) == 3, "each lease it let expire is counted"
