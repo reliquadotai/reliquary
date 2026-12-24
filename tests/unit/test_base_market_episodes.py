@@ -6,6 +6,7 @@ import shutil
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from reliquary.base_market.draw import order_nonce
@@ -931,6 +932,64 @@ def _refused_rounds(m, rounds):
         return src
 
     return asyncio.run(go())
+
+
+class _DownRunner:
+    """A granted session whose gateway cannot open the episode, ``down`` times; then it plays."""
+
+    def __init__(self, exc, down):
+        self.exc, self.down, self.inner = exc, down, Runner(turns=1)
+
+    def factory(self, grant, keep_renderer):
+        if self.down <= 0:
+            return self.inner.factory(grant, keep_renderer)
+        self.down -= 1
+        exc = self.exc
+
+        class Down:
+            async def run(self, **_):
+                raise exc
+        return Down()
+
+
+class _GatewayError(Exception):
+    def __init__(self, status, detail):
+        super().__init__(f"{status}: {detail}")
+        self.status = status
+
+
+def _outage(tmp_path, exc, down):
+    runner = _DownRunner(exc, down)
+    m = _market(tmp_path, sessions=Sessions(), runner=runner, records=Records())
+    before = time.time()
+    src = _refused_rounds(m, down)
+    return src, src._slot(0, 0), before
+
+
+@pytest.mark.parametrize("exc", [_GatewayError(409, "image not present on this machine"),
+                                 _GatewayError(503, "the task box could not be prepared"),
+                                 httpx.ConnectError("refused")])
+def test_a_gateway_that_cannot_open_costs_the_slot_no_attempt(tmp_path, exc):
+    """2026-12-23: the sandbox provider was down for 14 minutes and seven slots spent their five attempts in it."""
+    from reliquary.base_market.episodes import GATEWAY_HOLD_S
+    from reliquary.base_market.orders import MAX_ATTEMPTS, TODO
+
+    src, slot, before = _outage(tmp_path, exc, MAX_ATTEMPTS + 3)
+    assert (slot.status, slot.attempts) == (TODO, 0)
+    assert src._hold_until >= before + GATEWAY_HOLD_S - 1, "no new episode right away"
+
+
+def test_a_gateway_that_never_opens_spends_the_slot_in_the_end(tmp_path):
+    from reliquary.base_market.episodes import MAX_REFUSALS
+    from reliquary.base_market.orders import SPENT
+
+    _, slot, _ = _outage(tmp_path, _GatewayError(503, "the task box could not be prepared"), MAX_REFUSALS)
+    assert slot.status == SPENT
+
+
+def test_a_task_its_gateway_refuses_still_costs_an_attempt(tmp_path):
+    _, slot, _ = _outage(tmp_path, _GatewayError(422, "the token's image is not this task's image"), 1)
+    assert slot.attempts == 1
 
 
 def test_task_unavailable_counts_from_its_third_refusal(tmp_path):

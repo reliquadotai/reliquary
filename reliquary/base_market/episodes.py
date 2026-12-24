@@ -58,6 +58,7 @@ MAX_REFUSALS = 20            # uncounted refusals in a row that spend a slot (ca
 CAPACITY_REFUSALS = frozenset({"sandbox_capacity", "sandbox_saturated", "open_queue_full", "environment_unserved",
                                "live_cap", "job_live_cap", "prompt_live_cap", "aborted_cap", "open_rate_cap",
                                "open_refused_rate", "session_busy"})
+GATEWAY_HOLD_S = 60.0        # no new episode for this long after a gateway could not open one
 REFUSED_SPEND_S = 6 * 3600.0  # or refused this long since the first of them
 RESTORES_COUNTED = 2         # restores in a row of one slot from which the release counts
 START_BATCH_S = 10.0         # new episodes wait while the pressed queue holds more than this many seconds of work
@@ -145,6 +146,17 @@ def _refusal(grant) -> str | None:
     if getattr(grant, "token", None) is not None:
         return None
     return str(getattr(grant, "reason", None) or grant)
+
+
+def _gateway_fault(exc: Exception) -> bool:
+    """Whether an episode could not open because of its machine (its image gone, no box, unreachable), as when the
+    sandbox provider is down: an attempt the slot does not pay."""
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status == 409 or status >= 500
+    import httpx
+
+    return isinstance(exc, httpx.TransportError)
 
 
 class EpisodeSource(OrderSource):
@@ -366,12 +378,12 @@ class EpisodeSource(OrderSource):
             self._hold_until = self.clock() + float(getattr(grant, "retry_after", None) or 10)
             self._release(episode_id, counted=counted, spend=spend)
             return
-        self._refusals.pop((p, s), None)
         holder: dict[str, MarketGenerate] = {}
         adapter = self._adapter()
         nonce = order_nonce(self.job.job_id, p, self.job.seed)
 
         def keep_renderer(renderer) -> None:
+            self._refusals.pop((p, s), None)             # it opened: the slot's refusals in a row end
             gen = holder["gen"] = self._gens[episode_id] = MarketGenerate(
                 self.market, order_id=self.order_id, renderer=renderer, episode_id=episode_id, prompt_index=p,
                 slot=s, nonce=nonce, draw=self.job.draw, max_tokens_per_turn=self.config.max_tokens_per_turn,
@@ -382,13 +394,14 @@ class EpisodeSource(OrderSource):
         async def generate(prompt_ids, bridged_from):
             return await holder["gen"](prompt_ids, bridged_from)
 
-        result, record, state = None, None, None
+        result, record, state, unopened = None, None, None, False
         try:
             runner = self.runner_factory(grant, keep_renderer)
             prompt = self.prompt_of(p) if self.prompt_of is not None else None
             result = await runner.run(token=grant.token, prompt=prompt, generate=generate)
             record = self._record(episode_id, p, s, result, holder.get("gen"), nonce, adapter)
-        except Exception:  # noqa: BLE001 - the episode is not submitted; its turns are kept below
+        except Exception as exc:  # noqa: BLE001 - the episode is not submitted; its turns are kept below
+            unopened = "gen" not in holder and _gateway_fault(exc)
             logger.exception("base market: order %s episode %s failed", self.order_id, episode_id)
         finally:
             transcript = getattr(result, "transcript", None)
@@ -401,7 +414,10 @@ class EpisodeSource(OrderSource):
                 logger.warning("base market: order %s episode %s: its session ended %s, not submitted",
                                self.order_id, episode_id, state)
             gen = holder.get("gen")
-            self._release(episode_id, counted=True)
+            counted, spend = self._refused(p, s, "gateway_unavailable") if unopened else (True, False)
+            if unopened:
+                self._hold_until = self.clock() + GATEWAY_HOLD_S
+            self._release(episode_id, counted=counted, spend=spend)
             if gen is not None:
                 self._keep_unsettled(episode_id, Unsettled.of(gen, p))
                 self.settle()
