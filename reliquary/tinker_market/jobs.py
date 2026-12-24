@@ -222,18 +222,6 @@ class JobBoard:
             return job.max_tokens
         return max(1, min(job.max_tokens, math.ceil(ratio * job.max_tokens)))
 
-    def expected_units(self, job: SampleJob) -> float:
-        """``job.units`` (worst case) at its expected length."""
-        n = self.expected_tokens(job)
-        if n >= job.max_tokens or not job.units:
-            return job.units
-        if self.factors is None:
-            return job.units * n / job.max_tokens
-        from reliquary.base_market.work import expected_units
-
-        p = len(job.prompt_tokens)
-        return expected_units(self.factors, p, n, job.num_samples, p)
-
     def _note_lengths(self, job: SampleJob, sequences: Sequence[dict]) -> None:
         self._lengths.setdefault(job.order_id, deque(maxlen=EXPECTED_KEEP)).extend(
             len(seq["tokens"]) / job.max_tokens for seq in sequences)
@@ -430,9 +418,9 @@ class JobBoard:
                     continue
                 client = True
             if room is not None:
-                # Several sequences count at their expected length: most stop well before max_tokens. One alone counts at
-                # max_tokens, so that a long one waits for a card with the space; so does the base task, which leaves
-                # space on the card for customers' work.
+                # Several sequences count at their expected length: most stop well before max_tokens. One alone counts
+                # at max_tokens, so that a long one waits for a card with the space; so does the base task, which
+                # leaves space on the card for customers' work.
                 longest = job.num_samples == 1 or job.job_class == "background"
                 each = job.max_tokens if longest else self.expected_tokens(job)
                 need = len(job.prompt_tokens) + each * job.num_samples

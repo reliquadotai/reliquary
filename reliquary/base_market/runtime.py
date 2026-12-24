@@ -232,19 +232,13 @@ class BaseBoard(JobBoard):
             self._leave(job_id, failure="order_closed")
         return len(queued)
 
-    def inflight(self) -> dict[str, float]:
-        """Expected units leased per miner (``expected_units``)."""
+    def inflight(self, *, background: bool = True) -> dict[str, float]:
+        """Units leased per miner; ``background`` False: client jobs only (what a client allowance bounds)."""
         out: dict[str, float] = {}
         for j in self._jobs.values():
-            if j.leased_by is not None:
-                out[j.leased_by] = out.get(j.leased_by, 0.0) + self.expected_units(j)
+            if j.leased_by is not None and (background or j.job_class != "background"):
+                out[j.leased_by] = out.get(j.leased_by, 0.0) + j.units
         return out
-
-    def held(self, miner: str, *, background: bool = True, worst: bool = False) -> float:
-        """Expected units ``miner`` has leased (``worst``: at ``max_tokens``); ``background`` False: client jobs only
-        (what a client allowance bounds)."""
-        return sum(j.units if worst else self.expected_units(j) for j in self._jobs.values()
-                   if j.leased_by == miner and (background or j.job_class != "background"))
 
     def _lapse(self, job, now: float) -> None:
         # Whatever ``outage()`` says: a miner delivers here, not to a gateway, and most orders have none.
@@ -276,9 +270,10 @@ class BasePricing:
         terms = lease_terms(m.admission, hotkey, compat=compat, **kw)
         if terms is None:
             return "no_offer"
+        held = m.board.inflight(background=False).get(hotkey, 0.0)     # the base task never holds back a client job
         allowed = (m.admission.allowance(hotkey) if m.admission.offer_of(hotkey) is not None
-                   else m.admission.trust.capacity(hotkey, m.measured_rate(hotkey), m.clock()))
-        if self._full(hotkey, allowed, background=False):     # the base task never holds back a client job
+                   else m.admission.trust.capacity(hotkey, m.clock()))
+        if held >= allowed:
             return "not_admitted"
         return Grant(terms[0], terms[1], compat=m.admission.offer_of(hotkey) is None)
 
@@ -293,15 +288,9 @@ class BasePricing:
         m = self.market
         if self.mode == "on" and m.admission.offer_of(hotkey) is None and not m.clock() < m.compat_until:
             return "no_offer"
-        if self._full(hotkey, m.admission.trust.capacity(hotkey, m.measured_rate(hotkey), m.clock()), background=True):
+        if m.board.inflight().get(hotkey, 0.0) >= m.admission.trust.capacity(hotkey, m.clock()):
             return "not_admitted"
         return Grant(0.0, 0.0)
-
-    def _full(self, hotkey: str, allowed: float, *, background: bool) -> bool:
-        """Whether it holds ``allowed`` units. Up to the start, jobs count at ``max_tokens``: it has not shown yet that
-        it delivers, and at their expected length the start would cover an order's whole window."""
-        worst = allowed <= self.market.admission.trust.start_units
-        return self.market.board.held(hotkey, background=background, worst=worst) >= allowed
 
     def post_usd(self, hotkey: str, usd_per_munits: float) -> str | None:
         why = self.market.admission.post(hotkey, usd_per_munits)
@@ -674,7 +663,7 @@ class BaseMarket:
                             units=units if on else None, order_id=job.order_id)
         total = float(sum(units)) if units is not None else float(sum(counts))
         self._rates.setdefault(result.miner, deque()).append((now, total))
-        self.admission.trust.landed(result.miner, now, job.units or 1.0, total)
+        self.admission.trust.landed(result.miner, now, job.units or 1.0)
         self._served.setdefault(job.order_id, deque()).append((now, total))
         self._delivered_units[job.order_id] = self._delivered_units.get(job.order_id, 0.0) + total
         runtime = self.orders.get(job.order_id) or self.detached.get(job.order_id)

@@ -56,7 +56,7 @@ def test_an_offer_that_delivers_nothing_now_covers_the_starts_rate():
     a, clock = _adm()
     for _ in range(50):
         a.trust.verified("a")
-    a.trust.landed("a", clock.t, leased=1.0, delivered=3.6e6)           # 1,000 units a second over the hour
+    a.trust.landed("a", clock.t - 600, 3.6e6)               # 1,000 units a second over the hour
     a.post("a", 0.10)
     a.post("b", 0.20)
     a.tick(demand_units_s=100.0, measured_units_s={"b": 50.0}, inflight={})

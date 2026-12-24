@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import deque
 
 import pytest
 from fastapi.testclient import TestClient
@@ -801,7 +800,7 @@ class _Fleet:
 def test_a_pause_leaves_a_miner_its_room(tmp_path, job_class):
     f = _Fleet(tmp_path, "5Miner")
     for minute in range(60):                                # an hour at 1 unit a second
-        f.m.admission.trust.landed("5Miner", f.clock.t + 60 * minute, 60.0, 60.0)
+        f.m.admission.trust.landed("5Miner", f.clock.t + 60 * minute, 60.0)
     f.clock.t += 60 * 60 + 360
     f.queue(40, job_class)
     assert f.m.measured_rate("5Miner") == 0
@@ -811,21 +810,30 @@ def test_a_pause_leaves_a_miner_its_room(tmp_path, job_class):
     assert f.m.admission.allowance("5Miner") > 1_000, "its first offer keeps it too"
 
 
-def test_the_start_holds_jobs_at_their_longest(tmp_path):
-    from reliquary.tinker_market.jobs import EXPECTED_MIN_SEEN
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_work_held_and_delivered_counts_alike_whatever_the_answers_length(tmp_path, tokens):
+    f = _Fleet(tmp_path, "5Miner", "5Idle")
+    f.queue(60)
+    f.deliver("5Miner", f.ask("5Miner"), tokens)            # the 2 jobs of the start, in one go
+    assert len(f.ask("5Miner", 30)) == 16, "8 times what landed within 5 minutes: 4 x 600 s of it"
+    assert len(f.ask("5Idle", 30)) == 2, "nothing delivered yet"
 
-    f = _Fleet(tmp_path, "5Proven", "5Idle")
-    f.queue(EXPECTED_MIN_SEEN + 40)
-    while f.jobs - f.m.board.demand() < EXPECTED_MIN_SEEN:
-        f.deliver("5Proven", f.ask("5Proven"), tokens=1)    # the order's sequences stop at 1 token of 4
-    assert len(f.ask("5Idle")) == 2, "nothing delivered yet: 4.2 units a job, not the 1.2 expected"
-    f.m.admission.trust.capacity = lambda hk, rate, now=None: 16.0      # its deliveries allow more than the start
-    assert len(f.ask("5Proven", 30)) == 14, "1.2 each"
+
+def test_a_priced_miner_that_stopped_falls_back_to_the_start(tmp_path):
+    f = _Fleet(tmp_path, "5Miner")
+    f.m.admission.trust.landed("5Miner", f.clock.t, 100.0)  # room for 190 jobs, then nothing more
+    for _ in range(4 * 120):                                # 4 hours of ticks, its price still posted
+        f.clock.t += 30
+        f.m.admission.post("5Miner", 0.20)
+        f.m.board.note_contact("5Miner")
+        f.m.tick()
+    f.queue(60)
+    assert len(f.ask("5Miner", 60)) <= 3, "not the order's whole window"
 
 
 def test_what_a_miner_holds_takes_nothing_from_another(tmp_path):
     f = _Fleet(tmp_path, "5Big", "5Small")
-    f.m._rates["5Big"] = deque([(f.clock.t, 3_000.0)])
+    f.m.admission.trust.landed("5Big", f.clock.t, 3_000.0)
     f.queue(40)
     assert len(f.ask("5Big", 30)) == 30
     assert len(f.ask("5Small")) == 2
@@ -833,15 +841,14 @@ def test_what_a_miner_holds_takes_nothing_from_another(tmp_path):
 
 def test_a_lease_lost_now_and_then_leaves_the_multiple_whole(tmp_path):
     f = _Fleet(tmp_path, "5Miner")
-    f.m._rates["5Miner"] = deque([(f.clock.t, 3_000.0)])
+    trust = f.m.admission.trust
+    trust.landed("5Miner", f.clock.t, 80.0)
     f.queue(20)
     held = f.ask("5Miner", 20)
-    f.deliver("5Miner", held[1:])
+    f.deliver("5Miner", held[1:])                           # 160 units landed
     f.clock.t += 3_600
-    f.m.board.sweep()                                       # one lease of 20 lapsed
-    f.m._rates["5Miner"] = deque([(f.clock.t, 3_000.0)])    # 10 units a second
-    f.m.admission.post("5Miner", 0.20)
-    f.m.board.note_contact("5Miner")
-    f.queue(1)
-    f.m.tick()
-    assert f.m.admission.allowance("5Miner") == 4 * 10.0 * 600, "5 % of the work it leased within the hour"
+    f.m.board.sweep()                                       # one lease of 4.2 units lapsed
+    assert trust._lapsed.total("5Miner", f.clock.t) == pytest.approx(4.2)
+    landed = trust._landed.total("5Miner", f.clock.t, 3_600)
+    assert trust.allowance("5Miner", 100.0, f.clock.t) == 400.0, "under 5 % of the work it leased"
+    assert landed == 0 and trust.capacity("5Miner", f.clock.t) == 8.0, "nothing for an hour: the start"
