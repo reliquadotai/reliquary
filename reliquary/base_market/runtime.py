@@ -349,6 +349,7 @@ class BaseMarket:
         self._closed: set[str] = set()                     # retired client orders whose closing is written
         self._written: dict[str, int] = {}                 # order -> pay documents flushed to its record store
         self._settle_seen: dict[str, int] = {}             # order -> ``_written`` as its last settle pass started
+        self._open_seen: dict[str, int] = {}               # the same, for a whole pass that counted its open periods
         self._idle_since: dict[str, float] = {}            # closed orders with nothing left to settle -> last read
         self._settling: str | None = None                  # the order whose pay is being settled now
         if family is _AUTO:
@@ -1174,8 +1175,13 @@ class BaseMarket:
     async def _settle_order(self, task_id: str, order: OrderRuntime) -> None:
         window, seen = None, self._written.get(task_id, 0)
         if order.pay is not None:
-            window = await order.pay.settler.settle_once()
+            settler = order.pay.settler
+            self._open_seen.pop(task_id, None)
+            counted_at = getattr(settler, "open_periods_at", None)
+            window = await settler.settle_once()
             self._settle_seen[task_id] = seen
+            if getattr(settler, "open_periods_at", None) != counted_at:
+                self._open_seen[task_id] = seen
             if window is not None:
                 logger.info("base market: order %s settled period %d", task_id, window)
             if order.spend is not None:
@@ -1240,12 +1246,19 @@ class BaseMarket:
         """A retired order's final verified tokens before its last periods are paid (delivery does not wait for pay;
         ``drained`` still does), or None. Final only when the settled totals plus the open periods hold exactly the
         source's verdicts: a stale settler pass, or one between a payment and its open period's removal, does not.
-        An episode order's settler also counts turn pay, so it cannot be compared: it waits for the settlement."""
+        An episode order's settler also counts turn pay, so the verdicts cannot be compared: its counts are read
+        between two settle passes, the last one whole and after every document, with nothing left in the audit."""
         totals = settler.totals if settler is not None else None
         if (totals is None or not totals.get("complete", True) or not settler.open_periods
-                or getattr(source, "episodic", False) or not source.quiet() or not self._all_seen(task_id)):
+                or not source.quiet() or not self._all_seen(task_id)):
             return None
         rows = [totals, *settler.open_periods.values()]
+        if getattr(source, "episodic", False):
+            holds = getattr(self.audit, "holds_order", None)
+            if (self._open_seen.get(task_id) != self._written.get(task_id, 0)
+                    or (holds is not None and holds(task_id))):
+                return None
+            return sum(int(r.get("verified_tokens", 0)) for r in rows)
         if any(sum(int(r.get(k, 0)) for r in rows) != int(counts[of])
                for k, of in (("verdicts", "audited"), ("passed", "passed"))):
             return None

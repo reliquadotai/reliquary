@@ -62,8 +62,9 @@ def is_turn_pay(verdict: Any) -> bool:
 
 
 class _WithoutTurnPay:
-    """A record store whose turn pay documents read as absent verdicts (``eval.grading`` is sealed: it filters
-    nothing itself)."""
+    """A record store whose turn pay documents read as absent verdicts, and whose passed episodes' verdicts hold the
+    tokens their turns generated (stored as 0: each turn is paid under its own document). ``eval.grading`` is sealed:
+    it neither filters nor counts them itself."""
 
     def __init__(self, records: Any) -> None:
         self._records = records
@@ -73,7 +74,13 @@ class _WithoutTurnPay:
 
     async def read_verdict(self, job_id: str, submission_id: str) -> Any:
         verdict = await self._records.read_verdict(job_id, submission_id)
-        return None if is_turn_pay(verdict) else verdict
+        if is_turn_pay(verdict):
+            return None
+        if not verdict or not verdict.get("passed") or verdict.get("token_count"):
+            return verdict
+        reader = getattr(self._records, "read_submission_meta", None) or self._records.read_submission
+        meta = await reader(job_id, submission_id)
+        return verdict if meta is None else {**verdict, "token_count": int(meta.get("token_count") or 0)}
 
 
 def without_turn_pay(records: Any) -> Any:

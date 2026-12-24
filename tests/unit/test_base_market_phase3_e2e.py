@@ -483,6 +483,9 @@ def test_agentic_episodes_on_a_base_market_end_to_end(world):
     assert counts["verdicts"] == 5 and counts["unaudited"] == 0
     rows = asyncio.run(EpisodeJobRows.collect(eval_job, without_turn_pay(records), allow_incomplete=False))
     assert rows.samples_by_prompt == {0: 2, 1: 2} and rows.verdicts == 5 and rows.ungraded == 0
+    generated = {sid: sum(t["end"] - t["start"] for t in turns) for sid, turns in turns_of.items()}
+    assert sum(v["token_count"] for _, _, _, v in rows._passing) == sum(
+        n for sid, n in generated.items() if sid != failed) > 0, "billed on what the turns generated"
     exported = {}
 
     class Unrendered(Renderer):                          # the rows need the job's real renderer: counts only here
