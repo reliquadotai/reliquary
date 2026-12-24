@@ -71,6 +71,7 @@ class MarketGenerate:
         self.turns: list[TurnRecord] = []
         self.sequence: list[int] = []              # the last turn's prompt and completion
         self.images: list[str] = []                # the images ``sequence`` shows (data URIs, prompt order)
+        self.image_pad = getattr(renderer, "image_pad_id", None)   # each image's placeholder id in the ids
         self.pending: SampleJob | None = None      # the turn job awaited, not recorded yet
         self.on_change: Callable[[], None] | None = None
 

@@ -115,6 +115,7 @@ class Unsettled:
     sequence: list = field(default_factory=list)
     pending: dict | None = None
     images: list = field(default_factory=list)
+    image_pad: int | None = None
 
     @classmethod
     def of(cls, gen: MarketGenerate, prompt: int) -> "Unsettled":
@@ -122,7 +123,8 @@ class Unsettled:
         pending = None if job is None else {"job_id": job.job_id, "prompt": [int(t) for t in job.prompt_tokens],
                                             "draw_offset": int(job.draw_offset),
                                             **({"images": list(job.images)} if job.images else {})}
-        return cls(prompt, gen.slot, list(gen.turns), list(gen.sequence), pending, list(gen.images))
+        return cls(prompt, gen.slot, list(gen.turns), list(gen.sequence), pending, list(gen.images),
+                   getattr(gen, "image_pad", None))
 
     def add(self, result) -> None:
         """The pending job's delivery as the next turn."""
@@ -136,12 +138,14 @@ class Unsettled:
 
     def doc(self) -> dict:
         return {"prompt": self.prompt, "slot": self.slot, "turns": [list(t) for t in self.turns],
-                "sequence": self.sequence, "pending": self.pending, **({"images": self.images} if self.images else {})}
+                "sequence": self.sequence, "pending": self.pending,
+                **({"images": self.images, "image_pad": self.image_pad} if self.images else {})}
 
     @classmethod
     def from_doc(cls, doc: Mapping) -> "Unsettled":
         return cls(int(doc["prompt"]), int(doc["slot"]), [TurnRecord(*row) for row in doc.get("turns") or ()],
-                   [int(t) for t in doc.get("sequence") or ()], doc.get("pending"), list(doc.get("images") or ()))
+                   [int(t) for t in doc.get("sequence") or ()], doc.get("pending"), list(doc.get("images") or ()),
+                   doc.get("image_pad"))
 
 
 def _refusal(grant) -> str | None:
@@ -471,7 +475,8 @@ class EpisodeSource(OrderSource):
                 "hotkey": self.open_session.hotkey, "received_at": float(self.clock()), "kind": self.job.kind,
                 "spans": [{"start": t.prompt_len, "end": t.prompt_len + t.completion_len, "miner": t.miner,
                            "board_job": t.job_id, "draw_offset": int(t.draw_offset)} for t in placed],
-                "unplaced": unplaced, "unrecorded": True, **({"images": list(gen.images)} if gen.images else {})}
+                "unplaced": unplaced, "unrecorded": True,
+                **({"images": list(gen.images), "image_pad": gen.image_pad} if gen.images else {})}
 
     def _record(self, episode_id: str, p: int, s: int, result, gen: MarketGenerate | None, nonce: str,
                 adapter: Adapter | None) -> dict | None:
@@ -517,7 +522,8 @@ class EpisodeSource(OrderSource):
                               "draw_offset": turn.draw_offset, "adapter_sha256": sha}
         trajectory["prompt_tokens"] = list(built.prompt_ids)
         sid = episode_sid(self.order_id, episode_id)
-        images = {"images": list(gen.images)} if gen is not None and gen.images else {}
+        images = ({"images": list(gen.images), "image_pad": gen.image_pad} if gen is not None and gen.images
+                  else {})
         return {"schema": RECORD_SCHEMA_V2, "submission_id": sid, "job_id": self.job.job_id,
                 "hotkey": self.open_session.hotkey, "cursor": s, "prompt_index": p, "rendered_prompt": "",
                 "received_at": float(self.clock()), "token_count": sum(e - b for b, e in built.spans),
@@ -567,7 +573,8 @@ class EpisodeSource(OrderSource):
                 "received_at": float(record["received_at"]), "kind": self.job.kind,
                 "spans": [{"start": n + int(t["start"]), "end": n + int(t["end"]), "miner": t["market"]["miner"],
                            "board_job": t["market"]["job_id"], "draw_offset": int(t["market"]["draw_offset"])}
-                          for t in trajectory["turns"]], **({"images": list(m["images"])} if m.get("images") else {})}
+                          for t in trajectory["turns"]],
+                **({"images": list(m["images"]), "image_pad": m["image_pad"]} if m.get("images") else {})}
 
     def hand_to_audit(self, audit, sid: str, record: Mapping) -> None:
         deliver = getattr(audit, "deliver_episode", None)
