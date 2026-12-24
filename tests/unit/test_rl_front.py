@@ -400,3 +400,20 @@ async def test_a_retired_orders_address_still_reaches_its_market_and_is_not_list
     assert sent.json()["prefix"] == "/rl/old"
     assert [t["task_id"] for t in listed] == ["a"]
     assert trainer.status_code == 404, "a retired order's trainer has nothing left to read"
+
+
+async def test_a_busy_task_stays_listed_on_its_last_view(stack, monkeypatch):
+    import reliquary.validator.rl_front as front
+
+    monkeypatch.setattr(front, "AUCTION_TIMEOUT_S", 0.3)
+    async with stack.client() as c:
+        first = (await c.get("/rl/tasks")).json()
+        async def busy(request):
+            await asyncio.Event().wait()
+
+        stack.apps[8002] = Starlette(routes=[Route("/rl/auction", busy)])   # its next view times out
+        listed = await asyncio.wait_for(c.get("/rl/tasks"), 2.0)
+        monkeypatch.setattr(front, "STALE_VIEW_S", 0.0)
+        later = await asyncio.wait_for(c.get("/rl/tasks"), 2.0)
+    assert [t["task_id"] for t in listed.json()] == ["a", "b"] and listed.json() == first
+    assert [t["task_id"] for t in later.json()] == ["a"], "not past STALE_VIEW_S"

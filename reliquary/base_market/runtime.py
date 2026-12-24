@@ -1331,10 +1331,10 @@ def _audit_routes(app, market: BaseMarket) -> None:
         except ValueError as exc:
             return JSONResponse({"error": str(exc)[:500]}, status_code=422)
         try:
-            lease = market.audit.claim(body)
+            lease = await market.audit.claim_json(body)
         except LeaseRefused as exc:
             return JSONResponse({"error": exc.detail}, status_code=exc.status)
-        return Response(status_code=204) if lease is None else lease
+        return Response(status_code=204) if lease is None else Response(lease, media_type="application/json")
 
     @app.post(f"{AUDIT_PREFIX}/heartbeat")
     async def audit_heartbeat(request: Request):
