@@ -52,9 +52,9 @@ class _FakeMultiObjectR2:
         if Key not in self.objects:
             raise _client_error("NoSuchKey")
         body, etag = self.objects[Key]
-        if Range is not None:  # "bytes=a-b", inclusive, as S3
-            start, end = (int(x) for x in Range.removeprefix("bytes=").split("-"))
-            body = body[start:end + 1]
+        if Range is not None:  # "bytes=a-b", inclusive, or "bytes=-n", the last n bytes, as S3
+            start, end = Range.removeprefix("bytes=").split("-")
+            body = body[int(start):int(end) + 1] if start else body[-int(end):]
 
         class _Body:
             def __init__(self, data):
