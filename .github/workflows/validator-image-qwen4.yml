@@ -2,20 +2,27 @@ name: Build qwen4 validator (audit executor) image
 
 on:
   workflow_dispatch:
-  push:
-    branches: [feat/validator-image-qwen4]
-    paths: [".github/workflows/validator-image-qwen4.yml"]
+  pull_request:
+    paths:
+      - "Dockerfile.validator-qwen4"
+      - ".github/workflows/validator-image-qwen4.yml"
+      - "pyproject.toml"
+      - ".dockerignore"
+      - "docker/entrypoint.sh"
+      - "scripts/build_grader_bundle.sh"
 
 permissions:
   contents: read
 
 concurrency:
-  group: validator-image-qwen4-${{ github.sha }}
+  group: validator-image-qwen4-${{ github.event.pull_request.head.sha || github.sha }}
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.ref_type == 'branch'
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -23,7 +30,7 @@ jobs:
       packages: write
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/reliquary-evaluation
-      SOURCE_SHA: ${{ github.sha }}
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Free disk space for the CUDA base
         uses: jlumbroso/free-disk-space@v1.3.1
@@ -37,6 +44,7 @@ jobs:
           swap-storage: false
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
       - name: Build
         run: |
@@ -66,6 +74,11 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish
         run: |
-          docker push "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}"
+          # The registry sometimes drops a large layer ("unknown blob"); a second push resumes from the layers it kept.
+          for attempt in 1 2 3 4; do
+            docker push "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" && break
+            test "$attempt" -lt 4
+            sleep 20
+          done
           ref="$(docker image inspect "$IMAGE:validator-qwen4-sha-${SOURCE_SHA::8}" --format '{{index .RepoDigests 0}}')"
           echo "Published: $ref" >> "$GITHUB_STEP_SUMMARY"; echo "$ref"
