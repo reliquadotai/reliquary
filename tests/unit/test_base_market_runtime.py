@@ -740,3 +740,91 @@ def test_admit_survives_an_order_added_while_it_awaits(tmp_path):
 
     m.orders["a"].pay = Pay()
     assert asyncio.run(m.admit("5Miner")) is True
+
+
+def _settled_market(tmp_path, clock, settle):
+    """A market with one retired order ``o1`` whose settler's pass is ``settle``; its closings."""
+    from types import SimpleNamespace
+
+    closings = []
+
+    async def write_closing():
+        closings.append("o1")
+        return True
+
+    settler = SimpleNamespace(set_max_price=lambda v: None, settle_once=settle, write_closing=write_closing,
+                              observe=lambda sid, doc: None, open_periods={})
+    pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None, records=None,
+                          job_id="o1")
+
+    async def read_tasks():
+        return {"o1": _task("o1", active=False)}
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks,
+                   make_order=lambda task: OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order"),
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   pay_mode="on", family=None, clock=clock)
+    asyncio.run(m.refresh())
+    return m, closings
+
+
+def test_a_closed_order_is_read_again_only_after_a_new_document_or_an_hour(tmp_path):
+    from reliquary.base_market.runtime import SETTLED_RECHECK_S
+
+    now, passes = [1_000_000.0], []
+
+    async def settle():
+        passes.append(now[0])
+
+    m, closings = _settled_market(tmp_path, lambda: now[0], settle)
+    for _ in range(3):
+        asyncio.run(m.settle_once())
+        now[0] += 60
+    assert len(passes) == 1 and closings == ["o1"]
+    m._observer("o1", m.orders["o1"])("s1", {})             # a late pay document flushed
+    asyncio.run(m.settle_once())
+    assert len(passes) == 2
+    now[0] += SETTLED_RECHECK_S
+    asyncio.run(m.settle_once())
+    assert len(passes) == 3
+
+
+def test_a_document_flushed_during_the_settle_pass_holds_the_closing(tmp_path):
+    late = [True]
+
+    async def settle():
+        if late:                                           # after this pass listed the verdicts
+            late.clear()
+            m._observer("o1", m.orders["o1"])("s1", {})
+
+    m, closings = _settled_market(tmp_path, lambda: 1_000_000.0, settle)
+    asyncio.run(m.settle_once())
+    assert closings == [], "the pass did not read that document"
+    asyncio.run(m.settle_once())
+    assert closings == ["o1"]
+
+
+def test_the_upkeep_does_not_wait_for_a_settle_pass(tmp_path, monkeypatch):
+    from reliquary.base_market import runtime as rt
+
+    monkeypatch.setattr(rt, "UPKEEP_EVERY_S", 0.01)
+
+    async def settle():
+        await asyncio.sleep(3600)
+
+    m, _ = _settled_market(tmp_path, lambda: 1_000_000.0, settle)
+    beats = []
+
+    async def upkeep():
+        beats.append(m._settling)
+
+    m.upkeep_once = upkeep
+
+    async def run():
+        loops = asyncio.create_task(m.run_forever())
+        await asyncio.sleep(0.3)
+        loops.cancel()
+        await asyncio.gather(loops, return_exceptions=True)
+
+    asyncio.run(run())
+    assert beats.count("o1") >= 3

@@ -1,8 +1,8 @@
-# The qwen4 stack's async RL trainer and LoRA gateway, on the Miles fork's ``main``
+# The qwen4 stack's async RL trainer and LoRA gateway, on reliquadotai/miles main (Qwen4 LoRA, image prompts)
 # (the same layout as Dockerfile.trainer-miles, plus build-time checks that Qwen4 can run in it).
 #
 # Two Pythons, one reliquary source (/opt/reliquary):
-# * the image's Python runs the gateway: Miles (the reliquadotai/miles fork, branch ``main``), Megatron, Ray,
+# * the image's Python runs the gateway: Miles (the reliquadotai/miles fork, branch ``reliquary``), Megatron, Ray,
 #   and reliquary installed without dependencies (the reliquary_gate loss imports its constants and Gumbel noise);
 # * /opt/trainer-venv holds reliquary's full runtime (bittensor for the signed checkpoint
 #   index, boto3 for R2, wandb) on CPU torch. The trainer holds no GPU; the gateway holds them all.
@@ -16,7 +16,8 @@ ARG MILES_IMAGE=radixark/miles:v0.2.0
 FROM ${MILES_IMAGE}
 
 ARG MILES_REPO=https://github.com/reliquadotai/miles.git
-ARG MILES_COMMIT=496bb66dfcab1459deb594cf4c7f2c218d9826dc
+# main after #8 (Qwen4 LoRA RL on image prompts: --tinker-vision, the Qwen4 mm provider), with #7 (sample deadline)
+ARG MILES_COMMIT=286554cff181b81f969ed6f13352c24fd2ded2dc
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 

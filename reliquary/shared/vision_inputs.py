@@ -59,14 +59,23 @@ def signed_images(calls, renderer, prompt: str | None = None, *, turns: int | No
 
 
 def _vision_of(model: Any):
-    """The checkpoint's processor and image placeholder id, loaded once per model."""
+    """The checkpoint's image processor (as ``processor.image_processor``) and image placeholder id, loaded once per
+    model. The image processor is transformers' own class (no remote code, Qwen4's included) and the id comes from
+    the checkpoint's plain tokenizer (Qwen4: ``tokenizer-compat/``)."""
     cached = getattr(model, "_reliquary_vision", None)
     if cached is None:
-        from transformers import AutoProcessor
+        from types import SimpleNamespace
+
+        from transformers import AutoImageProcessor, AutoTokenizer
+
+        from reliquary.shared.modeling import remote_code_compat_dir
 
         source = model.config._name_or_path
-        processor = AutoProcessor.from_pretrained(source)
-        cached = (processor, int(processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")))
+        tokenizer = AutoTokenizer.from_pretrained(remote_code_compat_dir(source) or source)
+        pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        if not isinstance(pad, int) or pad == tokenizer.unk_token_id:
+            raise ValueError(f"{source}: its tokenizer has no <|image_pad|>")
+        cached = (SimpleNamespace(image_processor=AutoImageProcessor.from_pretrained(source)), int(pad))
         model._reliquary_vision = cached
     return cached
 

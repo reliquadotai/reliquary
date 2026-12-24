@@ -339,3 +339,18 @@ def test_qwen4_gateway_runs_expert_parallel_on_two_gpus():
                              {"model_id": "Qwen/Qwen4-35B-A3B", "task_id": "order-tinker-x", "max_lora_rank": 32})
     assert cmd[cmd.index("--tp") + 1] == "1" and cmd[cmd.index("--ep") + 1] == "2"
     assert cmd[cmd.index("--actor-num-gpus") + 1] == "2"
+
+
+def test_a_gateway_for_an_image_order_boots_the_familys_vision_provider():
+    pod = gateway_pod.pod_settings(ENV)
+    settings = {"python": "py", "launcher": "run.py", "model_type": "qwen4-35B-A3B", "tp": 1, "gpus": 2, "port": 1,
+                "output_dir": "/out", "extra_args": "--megatron-to-hf-mode raw"}
+    config = {"model_id": "Qwen/Qwen4-35B-A3B", "max_lora_rank": 32, "task_id": "order-tinker-t1"}
+    text = gateway_pod.gateway_command("/m", settings, pod, config)
+    assert "--tinker-vision" not in text[text.index("--extra-args") + 1]
+    cmd = gateway_pod.gateway_command("/m", settings, pod, config | {"vision": True})
+    extra = cmd[cmd.index("--extra-args") + 1]
+    assert extra.endswith("--tinker-vision --custom-model-provider-path "
+                          "miles_plugins.models.qwen3_8_next.model_provider.get_qwen3_8_next_mm_model_provider")
+    with pytest.raises(RuntimeError, match="no vision provider"):
+        gateway_pod.gateway_command("/m", settings, pod, config | {"model_id": "Qwen/Qwen3-8B", "vision": True})

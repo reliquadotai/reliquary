@@ -32,10 +32,16 @@ DRAW_PROTOCOLS = (AUDIT_PROTOCOL_V3, AUDIT_PROTOCOL_V4)
 # Not a lease protocol: a claim's tag that the executor scores items with span draws (an episode's turns). An
 # executor without it is never leased one.
 AUDIT_SPAN_DRAWS = "reliquary.corpus-audit/span-draws"
+# A claim's tag that the executor holds the checkpoint's vision tower: it scores items whose prompts show images. An
+# executor without it is never leased one.
+AUDIT_IMAGES = "reliquary.corpus-audit/images"
+MAX_ITEM_IMAGES = 64
+MAX_IMAGE_URI_CHARS = 16 << 20
 ProtocolName = Literal["reliquary.corpus-audit/v1", "reliquary.corpus-audit/v2", "reliquary.corpus-audit/v3",
                        "reliquary.corpus-audit/v4"]
 ClaimTag = Literal["reliquary.corpus-audit/v1", "reliquary.corpus-audit/v2", "reliquary.corpus-audit/v3",
-                   "reliquary.corpus-audit/v4", "reliquary.corpus-audit/span-draws"]
+                   "reliquary.corpus-audit/v4", "reliquary.corpus-audit/span-draws",
+                   "reliquary.corpus-audit/images"]
 # An agentic item's assistant spans, one per turn: as many as the longest trajectory admission takes (a signed
 # episode, ``protocol.submission.MAX_SIGNED_EPISODE_TURNS``; a test pins the bound to every turn cap). Below it, an
 # admitted trajectory fits no lease: every executor refuses it, loses the lease and is quarantined.
@@ -99,6 +105,9 @@ class AuditItem(_Strict):
     load_test: bool | None = None
     # An episode's turns: one ``DrawSpec`` wire per span (each turn's own draw offset); ``draw`` is the first's.
     span_draws: list[dict] | None = Field(default=None, max_length=MAX_ITEM_SPANS)
+    # The images its prompt shows (data URIs, prompt order), one run of the checkpoint's image placeholder each.
+    images: list[Annotated[str, Field(max_length=MAX_IMAGE_URI_CHARS, pattern=r"^data:image/")]] | None = Field(
+        default=None, min_length=1, max_length=MAX_ITEM_IMAGES)
 
     @field_validator("adapter")
     @classmethod
@@ -234,6 +243,7 @@ class AuditResult(_Strict):
 
 
 __all__ = [
+    "AUDIT_IMAGES",
     "AUDIT_SPAN_DRAWS",
     "AUDIT_PROTOCOL",
     "AUDIT_PROTOCOL_V2",
