@@ -127,7 +127,7 @@ def test_jobs_pinned_at_the_first_native_client_keep_running(monkeypatch):
 def test_jobs_pinned_before_the_control_tools_keep_running(monkeypatch):
     """745eae3 only drops an env's control tools from its env spec and marks them on the task (no harness digest
     moves): a job pinning 2f5dd21 keeps running; the gateway 9fb01fe refuses a call to one."""
-    assert sandbox.SANDBOX_GATEWAY_COMMIT == "21a767b0f2d9699590e2bdf7cb95cfae36546218"
+    assert sandbox.SANDBOX_GATEWAY_COMMIT == "726246380ee700f421af5a4d7716e67cf93e5646"
     before = "2f5dd21c081d714affcdc90e5e907c4e0e632ddf"
     assert before in sandbox.COMPATIBLE_SANDBOX_COMMITS
     monkeypatch.setattr(sandbox, "_installed_commit", lambda: sandbox.SANDBOX_COMMIT)
