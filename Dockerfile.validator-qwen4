@@ -24,9 +24,9 @@ RUN apt-get update -qq && apt-get install -y -qq \
 RUN python3.12 -m venv /opt/reliquary-venv
 ENV PATH="/opt/reliquary-venv/bin:${PATH}"
 
-# torch 2.7.0 + CUDA 12.8 (matches our Targon setup)
+# torch 2.7.0 + CUDA 12.8 (matches our Targon setup); torchvision processes images as the miners' engine does
 RUN pip install --upgrade pip wheel setuptools \
- && pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cu128
+ && pip install torch==2.7.0 torchvision==0.22.0 --index-url https://download.pytorch.org/whl/cu128
 
 # flash-attn prebuilt wheel for torch 2.7 / cu12 / cp312 / cxx11abi=TRUE.
 # Do NOT rename the wheel on download: pip parses the version and platform
@@ -51,10 +51,10 @@ COPY . /opt/reliquary
 RUN printf '%s\n' "${RELIQUARY_BUILD_REVISION}" \
       > /opt/reliquary/.build-revision \
  && python -c "import tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; skip = ('transformers', 'huggingface-hub', 'torch'); print('\n'.join(d for d in deps if not d.replace(' ', '').lower().startswith(skip)))" > /tmp/deps.txt \
- && printf 'torch==2.7.0\ntransformers==5.27.1\nhuggingface-hub==2.8.0\n' > /tmp/keep.txt \
+ && printf 'torch==2.7.0\ntorchvision==0.22.0\ntransformers==5.27.1\nhuggingface-hub==2.8.0\n' > /tmp/keep.txt \
  && pip install --constraint /tmp/keep.txt -r /tmp/deps.txt \
  && pip install --no-deps -e . \
- && python -c "import transformers, huggingface_hub; assert transformers.__version__ == '5.27.1' and huggingface_hub.__version__ == '2.8.0'; from transformers import Qwen4MoeForConditionalGeneration; import reliquary.validator.corpus_audit_executor, flash_attn, fla, causal_conv1d"
+ && python -c "import transformers, huggingface_hub; assert transformers.__version__ == '5.27.1' and huggingface_hub.__version__ == '2.8.0'; from transformers import Qwen4MoeForConditionalGeneration; import reliquary.validator.corpus_audit_executor, flash_attn, fla, causal_conv1d, torchvision, PIL"
 
 # boto3 for R2 (weight-only mode + trainer archive uploads)
 RUN pip install boto3
