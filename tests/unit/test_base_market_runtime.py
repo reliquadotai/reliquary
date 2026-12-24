@@ -280,6 +280,47 @@ def test_offer_over_a_lowered_ceiling_is_not_admitted(tmp_path):
     assert m.admission.allowance("5Miner") == 0 and m.admission.offer_of("5Miner") is None
 
 
+def test_work_waiting_past_the_drain_time_is_open_to_every_offer(tmp_path):
+    from reliquary.base_market.runtime import DRAIN_S
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    c = _client(m)
+    m.admission.post("5Cheap", 0.20)                  # covers the demand on paper, but its context is too short
+    m.admission.post("5Other", 0.40)
+    c.post("/rl/trainer/tinker/jobs", json=_job("j0"), headers=_gw("o1"))
+
+    def ask(hk, **kw):
+        clock.t += 1
+        m.tick()
+        return c.post("/rl/tinker/lease", json=_miner(hk, max_jobs=1, free_tokens=100, **kw)).json()
+
+    assert ask("5Cheap", max_context=5) == {"jobs": []}
+    assert ask("5Other")["reason"] == "not_admitted"
+    clock.t += DRAIN_S - 10
+    assert ask("5Cheap", max_context=5) == {"jobs": []}
+    assert ask("5Other")["reason"] == "not_admitted", "the cheapest still has the time the queue is given"
+    clock.t += 10
+    assert [j["job_id"] for j in ask("5Other")["jobs"]] == ["j0"]
+    clock.t += 1
+    m.tick()
+    assert m.admission.view()["admitted"] == 1, "nothing waits any more: the cheapest alone covers the demand"
+
+
+def test_waiting_base_task_work_admits_nobody(tmp_path):
+    from reliquary.base_market.runtime import DRAIN_S
+    from reliquary.tinker_market.jobs import SampleJob
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    for hk, usd in (("5Cheap", 0.20), ("5Other", 0.40)):
+        m.admission.post(hk, usd)
+    m.board.submit(SampleJob("bg", (1, 2), 1, 4, 1.0, (), None, "cd" * 16), order="o1", job_class="background")
+    clock.t += DRAIN_S + 60
+    m.tick()
+    assert m.admission.allowance("5Other") == 0
+
+
 def test_detached_order_still_takes_verdicts_for_its_leased_jobs(tmp_path):
     tasks = {"o1": _task("o1"), "o2": _task("o2")}
     m = _market(tmp_path, tasks)

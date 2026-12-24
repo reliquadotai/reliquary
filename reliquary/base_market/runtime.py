@@ -537,8 +537,10 @@ class BaseMarket:
     def tick(self) -> None:
         now = self.clock()
         paces = self.paces()
-        queued = sum(j.units for j in self.board._jobs.values()
-                     if j.leased_by is None and j.job_class != "background")     # background asks for no miner
+        # Work still queued past DRAIN_S: the offers that cover the demand on paper do not do it, so every offer is
+        # admitted. Background asks for no miner.
+        queued = sum(math.inf if now - j.created > DRAIN_S else j.units for j in self.board._jobs.values()
+                     if j.leased_by is None and j.job_class != "background")
         demand = sum(floors(paces, now).values()) + queued / DRAIN_S
         measured = {hk: r for hk in list(self._rates) if (r := self._rate(self._rates, hk, now)) > 0}
         self.admission.tick(demand, measured, self.board.inflight(), silent=self._miner_silent)
