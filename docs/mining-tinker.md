@@ -35,8 +35,8 @@ validator: your requests are signed for it, and with another address every lease
 **Keep `--max-model-len` at 65536.** It is the longest job you are given, prompt and output together. Its default,
 16384, leaves out the base task (16,384 output tokens on top of its prompt) and agentic work (an episode goes up to
 60,000 tokens), and nothing tells you: your leases come back empty. If vLLM refuses to start because the context does
-not fit your GPU, raise `--gpu-memory-utilization` first, then lower the length; the base task alone needs a few
-thousand tokens above 16384.
+not fit your GPU, raise `--gpu-memory-utilization` first, then lower the length: 24576 is enough for the base task
+alone.
 
 On Qwen3.5 models the miner rewrites each adapter for vLLM as it arrives: the export's `in_proj_q/k/v` LoRAs of a
 GatedDeltaNet layer become one `in_proj_qkv` LoRA with the same product (rank 3r), so it starts vLLM with
@@ -81,8 +81,11 @@ Customers' jobs go to the cheapest offers first. Your leases answer `not_admitte
 - cheaper offers cover the demand: a lower price gets you in;
 - you already hold as much work as the market trusts you with, 1.5 million units at first and 20 % more after each
   verified delivery: a lower price changes nothing;
-- customers' work has just come back after a quiet time (your log says `cutoff None`): the market counts its demand
-  every 30 seconds, so it clears by itself. Do not change your price.
+- customers' work has just come back after a quiet time and the market has not counted it yet. It does so about every
+  30 seconds, up to two minutes under load: this clears by itself.
+
+If your log says `cutoff None`, no customer's work was waiting at the last count: it is one of the last two cases, so
+do not change your price.
 
 A work unit is one output token, times 1 when the whole sequence (prompt and output) is at most 8,192 tokens, 2.05 up
 to 32,768, 3.06 up to 65,536 and 5.45 beyond, plus 0.076 for each prompt token to compute.
