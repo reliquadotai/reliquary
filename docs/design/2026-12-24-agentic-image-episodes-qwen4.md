@@ -72,9 +72,21 @@ envhub `admin.py` vision refusal follows `family.vision` (no change once the fam
 
 ### D. Managed agentic LoRA RL (after the eval milestone)
 
-`lora_rl/agentic_rl` builds `ModelInput` with image chunks; `renderer_qwen4` image parts; Miles gateway accepts
-image chunks and the trainer passes pixels through a Qwen4 multimodal provider (Qwen3.5's frozen tower port);
-lift `training.py` refusals.
+* Loop (`lora_rl/agentic_rl`, `lora_rl/image_inputs`): a prompt that shows images is a Tinker `ModelInput` of text
+  chunks and one `ImageChunk` per placeholder run (`expected_tokens` = the run's length; WebP goes as PNG of the same
+  pixels). Sample coalescing keys on each image's digest.
+* Gateway (Miles `feat/qwen4-vision`, on `feat/qwen4-lora` + `feat/tinker-vision`): a vision gateway fills an image
+  sample prompt's pad runs, sends its images to the miners (`SampleJob.images`) and registers each sample with the
+  sha256 of the images its prompt showed; a datum matches a sample only when its own images there are the same. The
+  pad id comes from the config's `image_token_id`.
+* Trainer: `get_qwen3_8_next_mm_model_provider` builds Qwen4 with mRoPE (interleaved [11, 11, 10], positions equal
+  to HF Qwen4's `get_rope_index`), the PLE hooks (n-grams hash the pad ids, as HF does) and the Qwen3.5 vision
+  tower port (HF's Qwen4 and Qwen3.5 vision code is identical). Under mRoPE the QSA indexer reads one rotary row per
+  packed token: a query its own, a compressed key its block's first token's, as HF Qwen4 rotates a key group.
+* Orders: a managed order on an image env needs a harness family that reads images, a LoRA spec naming a vision
+  provider (Qwen4) and `RELIQUARY_LORA_IMAGE_ORDERS=1`; it then asks its gateway for images (`--tinker-vision` and
+  the provider). The RL auction (full Miles trainer) still refuses image envs. `renderer_qwen4` (single-turn
+  registry envs) stays text only.
 
 ## Milestones
 
@@ -99,5 +111,10 @@ support): image 11/36, text 3/18. Open before opening image evals:
    envs without top_k/top_p.
 2. Routing: per-turn medians match text, single image turns reach 0.013-0.017 (text 0.006); the group window
    (16 sequences, 0.0030/0.0040) needs a measurement on image episodes.
-3. Not done: managed agentic LoRA RL with images (D), the platform's vision flag and docs, deployment (harness pin =
-   fleet update; miners start with --max-images, image audit cards with RELIQUARY_AUDIT_IMAGES=1).
+3. Not done: the platform's vision flag and docs, deployment (harness pin = fleet update; miners start with
+   --max-images, image audit cards with RELIQUARY_AUDIT_IMAGES=1, LoRA gateways on the Miles vision build with
+   RELIQUARY_LORA_IMAGE_ORDERS=1).
+
+D GPU gate (managed LoRA on Qwen4, the miner sampling image prompts through the market, the vision gateway checking
+its tokens): honest image samples 16/16 admitted and paid, pooled match 0.990 (text 0.983); a datum with other image
+bytes matches no sample; 3 training steps 48/48 at 0.986; routing window 0.00068, no strike.
