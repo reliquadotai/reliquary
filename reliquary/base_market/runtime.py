@@ -45,6 +45,7 @@ logger = logging.getLogger(__name__)
 CURRENT_ORDER: ContextVar[str | None] = ContextVar("base_market_order", default=None)
 RATE_WINDOW_S = 300.0      # measured units/s: units verified-delivered over this window
 DRAIN_S = 600.0            # queued units are wanted within this
+OPEN_AFTER_S = 450.0       # customers' work queued this long is open to every offer (an agentic turn waits 660 s)
 UPKEEP_EVERY_S, TICK_EVERY_S, SETTLE_EVERY_S, REFRESH_EVERY_S = 10.0, 30.0, 60.0, 60.0
 # Liveness beats on its own task: a slow upkeep (awaiting the bucket) is not downtime, a blocked loop is.
 ALIVE_EVERY_S = 5.0
@@ -552,8 +553,10 @@ class BaseMarket:
     def tick(self) -> None:
         now = self.clock()
         paces = self.paces()
-        queued = sum(j.units for j in self.board._jobs.values()
-                     if j.leased_by is None and j.job_class != "background")     # background asks for no miner
+        # Work still queued past OPEN_AFTER_S: the offers that cover the demand on paper do not do it, so every offer
+        # is admitted. Background asks for no miner.
+        queued = sum(math.inf if now - j.created > OPEN_AFTER_S else j.units for j in self.board._jobs.values()
+                     if j.leased_by is None and j.job_class != "background")
         demand = sum(floors(paces, now).values()) + queued / DRAIN_S
         measured = {hk: r for hk in list(self._rates) if (r := self._rate(self._rates, hk, now)) > 0}
         self.admission.tick(demand, measured, self.board.inflight(), silent=self._miner_silent)

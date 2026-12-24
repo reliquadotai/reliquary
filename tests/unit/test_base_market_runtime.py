@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from reliquary.base_market.runtime import CURRENT_ORDER, BaseMarket, OrderRuntime, build_base_app
@@ -278,6 +279,55 @@ def test_offer_over_a_lowered_ceiling_is_not_admitted(tmp_path):
     m.admission.ceiling_usd = 0.30
     m.tick()
     assert m.admission.allowance("5Miner") == 0 and m.admission.offer_of("5Miner") is None
+
+
+def _waiting(job_class, **kw):
+    from reliquary.tinker_market.jobs import SampleJob
+
+    return SampleJob("j0", (1, 2), 1, 4, 1.0, (), None, "cd" * 16, **kw), {"order": "o1", "job_class": job_class}
+
+
+@pytest.mark.parametrize("job_class, kw", [("pressed", {}), ("elastic", {}),
+                                           ("pressed", {"episode_id": "e1", "turn": 1})])
+def test_customers_work_left_waiting_is_open_to_every_offer(tmp_path, job_class, kw):
+    from reliquary.base_market.runtime import OPEN_AFTER_S, TICK_EVERY_S
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    c = _client(m)
+    m.admission.post("5Idle", 0.10)                   # these two cover the demand on paper: one never calls,
+    m.admission.post("5Short", 0.20)                  # the other's context is too short
+    m.admission.post("5Other", 0.40)
+    job, where = _waiting(job_class, **kw)
+    m.board.submit(job, **where)
+
+    def ask(hk, **kw):
+        return c.post("/rl/tinker/lease", json=_miner(hk, max_jobs=1, free_tokens=100, **kw)).json()
+
+    waited = 0.0
+    while not (got := ask("5Other"))["jobs"]:         # both call at every tick, as miners do
+        assert got["reason"] == "not_admitted" and waited <= OPEN_AFTER_S
+        assert ask("5Short", max_context=5)["jobs"] == []
+        clock.t += TICK_EVERY_S
+        waited += TICK_EVERY_S
+        m.tick()
+    assert waited >= OPEN_AFTER_S, "the cheapest offers come first until then"
+    m.tick()
+    assert m.admission.view()["admitted"] == 1, "nothing waits any more: the cheapest alone covers the demand"
+
+
+def test_waiting_base_task_work_admits_nobody(tmp_path):
+    from reliquary.base_market.runtime import OPEN_AFTER_S
+
+    clock = Clock()
+    m = _market(tmp_path, {"o1": _task("o1")}, clock=clock, mode="on")
+    for hk, usd in (("5Cheap", 0.20), ("5Other", 0.40)):
+        m.admission.post(hk, usd)
+    job, where = _waiting("background")
+    m.board.submit(job, **where)
+    clock.t += OPEN_AFTER_S + 60
+    m.tick()
+    assert m.admission.allowance("5Other") == 0
 
 
 def test_detached_order_still_takes_verdicts_for_its_leased_jobs(tmp_path):
