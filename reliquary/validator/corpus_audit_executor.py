@@ -51,6 +51,9 @@ BASE_MARKET_AUDIT_PREFIX = "/rl/internal/audit"
 ADAPTER_FILES = frozenset({"adapter_config.json", "adapter_model.safetensors"})
 MAX_ADAPTER_BYTES = 1 << 30
 LOAD_TEST_TOKENS = 16
+# A replay base batches only sequences up to this length: padded with a mask, attention holds rows x width^2 (a few
+# 16k rows asked 35-50 GB on an H200), and a long sequence alone already fills the card.
+REPLAY_BATCH_MAX_TOKENS = 4096
 
 
 class AdapterCache:
@@ -386,6 +389,7 @@ class AuditExecutor(LeaseExecutor):
         self._draws = 2
         self._spans = True                      # a base market's executor tags its claims: it scores span draws
         self._images = images_enabled()         # ... and, holding the vision tower, images
+        self._images_refused = False            # by a control that does not know the tag, until it is offered again
         self._draws_retry_at = 0.0
         # Completion tokens per second at full load (``calibrate_capacity``), per dtype measured.
         self._capacities: dict[str, float] = {}
@@ -660,9 +664,12 @@ class AuditExecutor(LeaseExecutor):
             """One item; with images, through the whole multimodal model (``corpus_audit.vision``)."""
             if not i.images:
                 return wire(score([self._row(i)]))
+            from reliquary.shared.modeling import VISION_AUDIT_MARK
             from reliquary.shared.vision_inputs import commit_vision
             from reliquary.validator.corpus_audit import vision
 
+            if not getattr(model, VISION_AUDIT_MARK, False):       # a text model takes pixel values and ignores them
+                raise ValueError("an item with images on a model loaded without its vision tower")
             inputs = commit_vision({"tokens": list(i.tokens), "images": list(i.images)}, model,
                                    device=next(model.parameters()).device)
             with vision(inputs):
@@ -683,33 +690,68 @@ class AuditExecutor(LeaseExecutor):
                         logger.warning("audit executor: item with images not scored: %r", exc)
                         out.append(_item_error(exc))
                 return out
-            # One sequence per forward, under its own routing.
             from reliquary.moe.routing import decode_routing
 
-            shape, out = self._routing_shape, []
+            shape = self._routing_shape
+
+            def canonical_of(i) -> bytes:
+                if i.routing is None:
+                    raise ValueError("a replay base's item without routing")
+                rows = len(i.tokens) - 1
+                return decode_routing(i.routing, shape, rows, max_bytes=rows * shape.layers * shape.top_k)
+
+            def one(i) -> dict:
+                """One sequence per forward, under its own routing (an episode's spans, images, or a batch's fallback)."""
+                try:
+                    replay.set(canonical_of(i), len(i.tokens) - 1, i.prompt_len)
+                    [scored] = score_one(i)
+                    if scored["status"] == "ok":
+                        over, cells = replay.stats()
+                        scored["routing"] = {"cells_over": over, "cells": cells}
+                        if i.span_draws is not None:        # each turn's rows: its own miner's statistic
+                            scored["span_routing"] = [
+                                dict(zip(("cells_over", "cells"), replay.stats_between(a - 1, b - 1)))
+                                for a, b in i.spans]
+                    return scored
+                except Exception as exc:  # noqa: BLE001 - this item only
+                    logger.warning("audit executor: item not replayed: %r", exc)
+                    return _item_error(exc)
+                finally:
+                    replay.clear()
+
+            out: list[dict | None] = [None] * len(items)
+            batched: list[tuple[int, bytes]] = []       # single-turn items: packed into forwards like any base's
+            seen: set[tuple] = set()
+            for n, i in enumerate(items):
+                key = tuple(i.tokens)
+                if (i.spans is not None or i.images or not hasattr(replay, "set_many") or key in seen
+                        or len(i.tokens) > REPLAY_BATCH_MAX_TOKENS):
+                    continue
+                try:
+                    batched.append((n, canonical_of(i)))
+                    seen.add(key)
+                except Exception as exc:  # noqa: BLE001 - this item only
+                    logger.warning("audit executor: item not replayed: %r", exc)
+                    out[n] = _item_error(exc)
             with replay:
-                for i in items:
+                if batched:
                     try:
-                        if i.routing is None:
-                            raise ValueError("a replay base's item without routing")
-                        rows = len(i.tokens) - 1
-                        canonical = decode_routing(i.routing, shape, rows,
-                                                   max_bytes=rows * shape.layers * shape.top_k)
-                        replay.set(canonical, rows, i.prompt_len)
-                        [scored] = score_one(i)
-                        if scored["status"] == "ok":
-                            over, cells = replay.stats()
-                            scored["routing"] = {"cells_over": over, "cells": cells}
-                            if i.span_draws is not None:        # each turn's rows: its own miner's statistic
-                                scored["span_routing"] = [
-                                    dict(zip(("cells_over", "cells"), replay.stats_between(a - 1, b - 1)))
-                                    for a, b in i.spans]
-                        out.append(scored)
-                    except Exception as exc:  # noqa: BLE001 - this item only
-                        logger.warning("audit executor: item not replayed: %r", exc)
-                        out.append(_item_error(exc))
+                        replay.set_many([(items[n].tokens, c, len(items[n].tokens) - 1, items[n].prompt_len)
+                                         for n, c in batched])
+                        scored = wire(score([self._row(items[n]) for n, _ in batched]))
+                        for j, ((n, _), s) in enumerate(zip(batched, scored)):
+                            if s["status"] == "ok":
+                                over, cells = replay.stats_of(j)
+                                s["routing"] = {"cells_over": over, "cells": cells}
+                            out[n] = s
+                    except Exception as exc:  # noqa: BLE001 - scored again one by one
+                        logger.warning("audit executor: batched replay of %d items failed, one by one: %r",
+                                       len(batched), exc)
                     finally:
                         replay.clear()
+                for n, i in enumerate(items):
+                    if out[n] is None:
+                        out[n] = one(i)
             return out
         finally:
             detach()
@@ -791,12 +833,12 @@ class AuditExecutor(LeaseExecutor):
         if self._models and set(self._models) != {DEFAULT_DTYPE}:
             # The dtypes it holds; left out when only bfloat16, so an older control takes the claim as before.
             body["dtypes"] = sorted(self._models)
-        if (self._draws < 2 or not self._spans) and self._clock() >= self._draws_retry_at:
-            self._draws, self._spans = 2, True
+        if (self._draws < 2 or not self._spans or self._images_refused) and self._clock() >= self._draws_retry_at:
+            self._draws, self._spans, self._images_refused = 2, True, False
         base = [AUDIT_PROTOCOL, AUDIT_PROTOCOL_V2] if self._prefix == AUDIT_PREFIX else [AUDIT_PROTOCOL]
         draws = [AUDIT_PROTOCOL_V3, AUDIT_PROTOCOL_V4][:self._draws]
         spans = [AUDIT_SPAN_DRAWS] if self._base_market and self._spans and draws else []
-        if spans and self._images:
+        if spans and self._images and not self._images_refused:
             spans.append(AUDIT_IMAGES)
         if draws or self._prefix == AUDIT_PREFIX:
             # The eval control scores v1 (pairs), v3 (forced draws) and v4 (greedy forced draws).
@@ -809,7 +851,7 @@ class AuditExecutor(LeaseExecutor):
             dropped = spans[-1] if spans else draws[-1]
             logger.warning("audit control at %s does not take %s; claiming without it", self._prefix, dropped)
             if dropped == AUDIT_IMAGES:
-                self._images = False
+                self._images_refused = True
             elif spans:
                 self._spans = False
             else:

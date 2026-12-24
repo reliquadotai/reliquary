@@ -17,7 +17,7 @@ from reliquary.base_market.draw import audit_spec
 from reliquary.moe.routing import RoutingShape, encode_routing
 from reliquary.validator import corpus_audit
 from reliquary.validator.corpus_audit_executor import AdapterCache, AuditExecutor
-from reliquary.validator.corpus_audit_protocol import AUDIT_PROTOCOL_V3, AuditLease
+from reliquary.validator.corpus_audit_protocol import AUDIT_PROTOCOL_V3, ITEM_ERROR, AuditLease
 
 DRAW = audit_spec("0" * 32, 0, None, 1.0).to_wire()
 SHA_A, SHA_B = "a" * 64, "b" * 64
@@ -163,6 +163,186 @@ def test_routing_installed_per_item_on_replay_base(events):
                       ("set", 8, 2, 2), ("score", 1), "clear", "exit"]
 
 
+def test_single_turn_items_are_replayed_in_one_batch(events):
+    """A replay base's single-turn items go to the scorer together, each under its own claim; a bad routing, a
+    twin of another item's tokens and an episode stay alone."""
+    shape = RoutingShape(layers=2, top_k=2, experts=8)
+    routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
+
+    class Replay:
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def __exit__(self, *exc):
+            events.append("exit")
+
+        def set_many(self, entries):
+            events.append(("set_many", [(len(t), rows, p) for t, _c, rows, p in entries]))
+
+        def stats_of(self, j):
+            return j, 10 * (j + 1)
+
+        def set(self, canonical, rows, prompt_len):
+            events.append(("set", rows))
+
+        def stats(self):
+            return 7, 70
+
+        def clear(self):
+            events.append("clear")
+
+    ex = _executor(_Model(), routing_shape=shape, replay_for=lambda model: Replay())
+    out = ex._score(_lease([_item([1, 2, 3, 4], routing=routing(3)), _item([1, 2, 3]),
+                            _item([5, 6, 7], routing=routing(2)), _item([1, 2, 3, 4], routing=routing(3))]))
+    assert [o["status"] for o in out] == ["ok", "error", "ok", "ok"]
+    assert [o.get("routing") for o in out] == [{"cells_over": 0, "cells": 10}, None,
+                                               {"cells_over": 1, "cells": 20}, {"cells_over": 7, "cells": 70}]
+    assert events == ["enter", ("set_many", [(4, 3, 2), (3, 2, 2)]), ("score", 2), "clear",
+                      ("set", 3), ("score", 1), "clear", "exit"]
+
+
+def test_a_long_sequence_is_replayed_alone(events, monkeypatch):
+    from reliquary.validator import corpus_audit_executor
+
+    monkeypatch.setattr(corpus_audit_executor, "REPLAY_BATCH_MAX_TOKENS", 3)
+    shape = RoutingShape(layers=2, top_k=2, experts=8)
+    routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
+
+    class Replay:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def set_many(self, entries):
+            events.append(("set_many", len(entries)))
+
+        def stats_of(self, j):
+            return 0, 1
+
+        def set(self, canonical, rows, prompt_len):
+            events.append(("set", rows))
+
+        def stats(self):
+            return 0, 1
+
+        def clear(self):
+            pass
+
+    ex = _executor(_Model(), routing_shape=shape, replay_for=lambda model: Replay())
+    ex._score(_lease([_item([1, 2, 3, 4], routing=routing(3)), _item([5, 6, 7], routing=routing(2)),
+                      _item([8, 9, 10], routing=routing(2))]))
+    assert events == [("set_many", 2), ("score", 2), ("set", 3), ("score", 1)]
+
+
+def test_a_failed_batch_is_replayed_one_by_one(events, monkeypatch):
+    shape = RoutingShape(layers=2, top_k=2, experts=8)
+    routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
+
+    class Replay:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def set_many(self, entries):
+            raise ValueError("a forward holds a sequence the replay was not given")
+
+        def set(self, canonical, rows, prompt_len):
+            events.append(("set", rows))
+
+        def stats(self):
+            return 1, 2
+
+        def clear(self):
+            pass
+
+    ex = _executor(_Model(), routing_shape=shape, replay_for=lambda model: Replay())
+    out = ex._score(_lease([_item([1, 2, 3, 4], routing=routing(3)), _item([5, 6, 7], routing=routing(2))]))
+    assert [o.get("routing") for o in out] == [{"cells_over": 1, "cells": 2}] * 2
+    assert events == [("set", 3), ("score", 1), ("set", 2), ("score", 1)]
+
+
+def _with_tower():
+    from reliquary.shared.modeling import VISION_AUDIT_MARK
+
+    model = _Model()
+    setattr(model, VISION_AUDIT_MARK, True)
+    return model
+
+
+@pytest.mark.parametrize("replayed", [True, False])
+def test_an_item_with_images_is_an_error_on_a_model_without_its_vision_tower(monkeypatch, events, replayed):
+    """A text model takes pixel values and ignores them: the item is ours to retry, the text beside it is scored."""
+    from contextlib import nullcontext
+
+    from reliquary.shared import vision_inputs
+
+    monkeypatch.setattr(vision_inputs, "commit_vision", lambda commit, model, device=None: {"pixel_values": None})
+    shape = RoutingShape(layers=2, top_k=2, experts=8)
+    routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
+
+    class Replay(nullcontext):
+        set = stats = clear = staticmethod(lambda *a, **kw: (0, 1))
+
+    ex = _executor(_Model(), routing_shape=shape if replayed else False, replay_for=lambda model: Replay())
+    out = ex._score(_lease([_item([1, 2, 3, 4], routing=routing(3)),
+                            {**_item([5, 6, 7], routing=routing(2)), "images": ["data:image/png;base64,AA"]}]))
+    assert [o["status"] for o in out] == ["ok", ITEM_ERROR] and "vision tower" in out[1]["detail"]
+    assert events == [("score", 1)]
+
+
+def test_an_item_with_images_is_replayed_alone_with_its_images(monkeypatch):
+    """Never in a batch, which reads text only: the two text items go together, it goes through the whole model."""
+    from reliquary.shared import vision_inputs
+
+    shape, log = RoutingShape(layers=2, top_k=2, experts=8), []
+    routing = lambda rows: encode_routing(bytes([0, 1] * (rows * 2)))  # noqa: E731
+    monkeypatch.setattr(vision_inputs, "commit_vision",
+                        lambda commit, model, device=None: {"pixel_values": commit["images"]})
+
+    def fake_score(model, rows, **kw):
+        log.append(("score", [len(r[0]) for r in rows], corpus_audit._VISION.get()))
+        return [("ok", ()) for _ in rows], 0.0, 0.0
+
+    monkeypatch.setattr(corpus_audit, "score_sequences", fake_score)
+
+    class Replay:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def set_many(self, entries):
+            log.append(("set_many", [len(t) for t, *_ in entries]))
+
+        def stats_of(self, j):
+            return j, 1
+
+        def set(self, canonical, rows, prompt_len):
+            log.append(("set", rows))
+
+        def stats(self):
+            return 5, 9
+
+        def clear(self):
+            pass
+
+    image = "data:image/png;base64,AA"
+    ex = _executor(_with_tower(), routing_shape=shape, replay_for=lambda model: Replay())
+    out = ex._score(_lease([_item([1, 2, 3, 4], routing=routing(3)),
+                            {**_item([5, 6, 7, 8, 9], routing=routing(4)), "images": [image]},
+                            _item([5, 6, 7], routing=routing(2))]))
+    assert [o["routing"] for o in out] == [{"cells_over": 0, "cells": 1}, {"cells_over": 5, "cells": 9},
+                                           {"cells_over": 1, "cells": 1}]
+    assert log == [("set_many", [4, 3]), ("score", [4, 3], None),
+                   ("set", 4), ("score", [5], {"pixel_values": [image]})]
+
+
 def test_load_test_item_without_adapter_is_an_error_result():
     ex = _executor(_Model())
     sha, ok, detail = ex._load_test(_lease([_item([1] * 20, load_test=True)]))
@@ -305,6 +485,34 @@ def test_a_base_market_executor_tags_its_claim_and_drops_the_tag_for_an_older_co
     now[0] += V3_RETRY_SECONDS + 1
     asyncio.run(ex.step())
     assert claims[-1][-1] == AUDIT_SPAN_DRAWS
+
+
+def test_the_images_tag_refused_by_an_older_control_is_offered_again_later(monkeypatch):
+    from reliquary.validator.corpus_audit_executor import IMAGES_ENV, V3_RETRY_SECONDS
+    from reliquary.validator.corpus_audit_protocol import AUDIT_IMAGES, AUDIT_SPAN_DRAWS
+
+    monkeypatch.setenv(IMAGES_ENV, "1")
+    claims, now, upgraded = [], [0.0], [False]
+
+    class Http:
+        async def post(self, path, json=None, **kw):
+            claims.append(list(json["protocols"]))
+            refused = AUDIT_IMAGES in claims[-1] and not upgraded[0]
+            return type("R", (), {"status_code": 422 if refused else 204, "raise_for_status": lambda self: None,
+                                  "json": lambda self: {}})()
+
+    ex = AuditExecutor(http=Http(), executor_id="e", token="t", model_id="m", model_revision="r",
+                       prefix="/rl/internal/audit", base_market=True, load_model=lambda m, r: None,
+                       clock=lambda: now[0])
+    ex.heartbeat_if_due = lambda: asyncio.sleep(0)
+    asyncio.run(ex.step())
+    assert claims[0][-1] == AUDIT_IMAGES and claims[1][-1] == AUDIT_SPAN_DRAWS
+    asyncio.run(ex.step())
+    assert claims[2] == claims[1], "not offered at every claim"
+    upgraded[0] = True
+    now[0] += V3_RETRY_SECONDS + 1
+    asyncio.run(ex.step())
+    assert claims[3] == claims[0]
 
 
 def test_a_base_market_executor_names_its_base_on_every_call():
