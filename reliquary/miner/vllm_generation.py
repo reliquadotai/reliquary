@@ -418,6 +418,19 @@ def forced_draw_engine() -> tuple[str, type]:
     return engine, processor
 
 
+def _image_pad_id(model_path: str) -> int:
+    """The checkpoint's ``<|image_pad|>`` id (its plain tokenizer: ``tokenizer-compat/`` for Qwen4)."""
+    from transformers import AutoTokenizer
+
+    from reliquary.shared.modeling import remote_code_compat_dir
+
+    tokenizer = AutoTokenizer.from_pretrained(remote_code_compat_dir(model_path) or model_path)
+    pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    if not isinstance(pad, int) or pad == tokenizer.unk_token_id:
+        raise ValueError(f"{model_path}: its tokenizer has no <|image_pad|>")
+    return int(pad)
+
+
 class VLLMRolloutGenerator:
     """A group of rollouts for one prompt, generated concurrently on vLLM.
 
@@ -432,7 +445,7 @@ class VLLMRolloutGenerator:
         engine: Any | None = None, sampling_params_class: Any | None = None,
         lm_head_fp32: bool | None = None, quantization: str | None = None,
         max_loras: int = 0, max_lora_rank: int = 32, dtype: str = "bfloat16",
-        routing: bool = False,
+        routing: bool = False, images: int = 0,
     ) -> None:
         self.model_path = model_path
         self.revision = revision
@@ -456,7 +469,14 @@ class VLLMRolloutGenerator:
                                   logprobs_mode="raw_logprobs")
         from reliquary.shared.modeling import remote_code_compat_dir
 
-        if remote_code_compat_dir(model_path) is not None:
+        self.images = int(images)
+        self._image_pad: int | None = None
+        if self.images:
+            # A prompt holds up to ``images`` images: the engine loads the checkpoint's processor (remote code for
+            # Qwen4) and expands each image's one placeholder (``add_group``).
+            self._settings.update(trust_remote_code=True, limit_mm_per_prompt={"image": self.images, "video": 0})
+            self._image_pad = _image_pad_id(model_path)
+        elif remote_code_compat_dir(model_path) is not None:
             # Its own tokenizer and processor are remote code: token ids in and out, no multimodal input.
             self._settings.update(skip_tokenizer_init=True, limit_mm_per_prompt={"image": 0, "video": 0})
         self.routing = bool(routing)
@@ -612,11 +632,13 @@ class VLLMRolloutGenerator:
     # --- continuous batching: groups join the running engine, each returns when its last rollout ends -------
     def add_group(self, key: str, prompt_tokens: list[int], extra_args: list[dict[str, Any]],
                   max_new_tokens: int, *, eos_ids: list[int], lora_request: Any = None,
-                  logprobs: bool = False) -> None:
+                  logprobs: bool = False, images: list[str] | None = None) -> None:
         """Queue one group's requests in the running engine (``step_groups`` drives it). ``key`` names the group
         in what ``step_groups`` returns; the draw is per request, as in ``generate_batch``. ``lora_request``: the
         group's adapter (None: the base model); ``logprobs``: keep each rollout's raw logprobs (``take_logprobs``,
-        the engine needs ``logprobs_mode="raw_logprobs"``)."""
+        the engine needs ``logprobs_mode="raw_logprobs"``); ``images``: the prompt's images (data URIs, prompt order),
+        each one run of ``<|image_pad|>`` in ``prompt_tokens`` (an engine started with ``images``)."""
+        engine_input = self._engine_input(prompt_tokens, images)
         sampling_params = self._sampling_params_class
         if sampling_params is None:
             from vllm import SamplingParams as sampling_params
@@ -640,8 +662,7 @@ class VLLMRolloutGenerator:
                                          **({"logprobs": 0} if logprobs else {}))
                 params.output_kind = RequestOutputKind.FINAL_ONLY
                 request_id = f"rl-{key}-{index}"
-                self._llm.llm_engine.add_request(request_id, {"prompt_token_ids": list(prompt_tokens)}, params,
-                                                 **lora)
+                self._llm.llm_engine.add_request(request_id, dict(engine_input), params, **lora)
                 added.append(request_id)
                 pending[request_id] = (key, index, set(stop_ids))
         except Exception:
@@ -654,6 +675,21 @@ class VLLMRolloutGenerator:
             self._group_logprobs.pop(key, None)
             self._group_routing.pop(key, None)
             raise
+
+    def _engine_input(self, prompt_tokens: list[int], images: list[str] | None) -> dict[str, Any]:
+        """The engine's prompt: the ids, or (with images) each placeholder run collapsed to one pad, which the engine
+        expands again from the image (measured on Qwen4: its prompt ids then equal the processor's) and the images."""
+        if not images:
+            return {"prompt_token_ids": list(prompt_tokens)}
+        if not self.images or len(images) > self.images:
+            raise ValueError(f"a prompt with {len(images)} images on an engine that reads {self.images}")
+        from reliquary_harness.images import decode_image, engine_prompt
+
+        ids = engine_prompt([int(t) for t in prompt_tokens], self._image_pad)
+        if ids.count(self._image_pad) != len(images):
+            raise ValueError(f"the prompt holds {ids.count(self._image_pad)} image placeholder runs for "
+                             f"{len(images)} images")
+        return {"prompt_token_ids": ids, "multi_modal_data": {"image": [decode_image(uri) for uri in images]}}
 
     def step_groups(self, budget_s: float) -> list[tuple[str, list[list[int]]]]:
         """Step the engine for about ``budget_s`` seconds, or until a group completes; the completed groups as

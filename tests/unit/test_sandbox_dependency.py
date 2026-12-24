@@ -127,7 +127,7 @@ def test_jobs_pinned_at_the_first_native_client_keep_running(monkeypatch):
 def test_jobs_pinned_before_the_control_tools_keep_running(monkeypatch):
     """745eae3 only drops an env's control tools from its env spec and marks them on the task (no harness digest
     moves): a job pinning 2f5dd21 keeps running; the gateway 9fb01fe refuses a call to one."""
-    assert sandbox.SANDBOX_GATEWAY_COMMIT == "21a767b0f2d9699590e2bdf7cb95cfae36546218"
+    assert sandbox.SANDBOX_GATEWAY_COMMIT == "726246380ee700f421af5a4d7716e67cf93e5646"
     before = "2f5dd21c081d714affcdc90e5e907c4e0e632ddf"
     assert before in sandbox.COMPATIBLE_SANDBOX_COMMITS
     monkeypatch.setattr(sandbox, "_installed_commit", lambda: sandbox.SANDBOX_COMMIT)
@@ -139,8 +139,19 @@ def test_jobs_pinned_before_the_control_tools_keep_running(monkeypatch):
 def test_jobs_pinned_before_the_qwen4_renderer_keep_running(monkeypatch):
     """60488cf only adds the harness's qwen4 family (no sandbox module, no released digest moves): a job pinning
     745eae3 keeps running, and an install still at 745eae3 is accepted."""
-    assert sandbox.SANDBOX_COMMIT == "60488cfbb056e14e637395f44cda9adc0c78778d"
     before = "745eae37154cbec3d71fa5586e2f078f2c4fb398"
+    assert before in sandbox.COMPATIBLE_SANDBOX_COMMITS
+    monkeypatch.setattr(sandbox, "_installed_commit", lambda: sandbox.SANDBOX_COMMIT)
+    assert sandbox.sandbox_commit_refusal(before) is None
+    monkeypatch.setattr(sandbox, "_installed_commit", lambda: before)
+    assert sandbox.sandbox_commit_refusal(sandbox.SANDBOX_COMMIT) is None
+
+
+def test_jobs_pinned_before_qwen4_read_images_keep_running(monkeypatch):
+    """492a0b3 only changes the qwen4 renderer (image parts; no sandbox module moves, the old qwen4 digest is still
+    served): a job pinning 60488cf keeps running, and an install still at 60488cf is accepted."""
+    assert sandbox.SANDBOX_COMMIT == "492a0b3a7899ac76cd9d52a65fe17ff941c6e8ad"
+    before = "60488cfbb056e14e637395f44cda9adc0c78778d"
     assert before in sandbox.COMPATIBLE_SANDBOX_COMMITS
     monkeypatch.setattr(sandbox, "_installed_commit", lambda: sandbox.SANDBOX_COMMIT)
     assert sandbox.sandbox_commit_refusal(before) is None

@@ -84,9 +84,13 @@ class Pay:
     def config(self) -> dict:
         """The gateway pod's start (``GET /rl/trainer/tinker/config``)."""
         task = self.task
-        return {"task_id": task.task_id, "model_id": task.model_id, "model_revision": task.model_revision,
-                "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id,
-                "api_key_sha256s": self.api_key_sha256s()}
+        config = {"task_id": task.task_id, "model_id": task.model_id, "model_revision": task.model_revision,
+                  "max_lora_rank": task.max_lora_rank, "eos_token_id": task.eos_token_id,
+                  "api_key_sha256s": self.api_key_sha256s()}
+        lora = (task.params.get("training_order") or {}).get("lora")
+        if isinstance(lora, dict) and lora.get("vision"):
+            config["vision"] = True             # a managed order on an image env: the gateway trains images
+        return config
 
     def api_key_sha256s(self) -> list[str]:
         """The keys the market adds to its pod's gateway: a managed order's loop key digest, else none."""
@@ -251,12 +255,13 @@ def mine(args) -> None:
     wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
     generator = VLLMRolloutGenerator(args.model, max_model_len=args.max_model_len, max_num_seqs=args.max_num_seqs,
                                      gpu_memory_utilization=args.gpu_memory_utilization, max_loras=args.max_loras,
-                                     max_lora_rank=args.max_lora_rank)
+                                     max_lora_rank=args.max_lora_rank, images=args.max_images)
     miner = TinkerMiner(market_url=args.market_url, hotkey=wallet.hotkey.ss58_address,
                         sign=lambda binding: wallet.hotkey.sign(binding).hex(),
                         validator_hotkey=args.validator_hotkey, generator=generator,
                         cache=AdapterCache(Path(args.adapter_dir), max_adapters=args.max_adapters_on_disk),
-                        eos_ids=[int(x) for x in args.eos_ids.split(",")], max_jobs=args.max_jobs)
+                        eos_ids=[int(x) for x in args.eos_ids.split(",")], max_jobs=args.max_jobs,
+                        max_images=args.max_images)
     logging.info("tinker miner %s on %s", wallet.hotkey.ss58_address, args.market_url)
     import threading
 
@@ -283,6 +288,7 @@ def main(argv=None) -> None:
     m.add_argument("--adapter-dir", default="tinker-adapters")
     m.add_argument("--max-adapters-on-disk", type=int, default=64)
     m.add_argument("--max-loras", type=int, default=8)
+    m.add_argument("--max-images", type=int, default=0)
     m.add_argument("--max-lora-rank", type=int, default=32)
     m.add_argument("--max-jobs", type=int, default=32)
     m.add_argument("--max-model-len", type=int, default=16384)

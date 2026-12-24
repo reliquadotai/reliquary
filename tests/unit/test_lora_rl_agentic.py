@@ -907,3 +907,32 @@ def test_a_loop_bounds_episodes_by_its_gateway_context():
 
     nine = family_for_repo("Qwen/Qwen3.5-9B")
     assert agentic_rl.loop_context(nine, {}) == base_context(nine, {}), "no gateway context: the base's"
+
+
+def test_an_image_prompt_reaches_the_cookbook_as_text_and_image_chunks():
+    pytest.importorskip("tinker")
+    import base64
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), (1, 2, 3)).save(buf, format="PNG")
+    uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    pad = 248056
+
+    async def main():
+        async def play(bridge):
+            await bridge.turn([1, pad, pad, 2], [9], [uri], pad)
+            return 1.0
+
+        bridge = EpisodeBridge(play)
+        event = await bridge.start()
+        assert event == ("prompt", [1, pad, pad, 2], [9], ([uri], pad))
+        observation = agentic_rl._observation(event[1], event[3:])
+        assert [c.type for c in observation.chunks] == ["encoded_text", "image", "encoded_text"]
+        assert observation.chunks[1].data == buf.getvalue() and observation.length == 4
+        assert agentic_rl._observation([1, 2], ()).to_ints() == [1, 2]
+        await bridge.step([3], "stop")
+
+    run(main())

@@ -274,6 +274,35 @@ def load_text_only_model(source: str, **kwargs):
     return state(mark_logit_softcap(AutoModelForCausalLM.from_pretrained(source, config=text_config, **kwargs)))
 
 
+VISION_AUDIT_MARK = "_reliquary_vision_audit"
+"""Set on a model ``load_vision_model`` loaded: the audit forwards its text through its language model alone (the
+module a text-only load holds) and an image sequence through the whole multimodal model."""
+
+
+def load_vision_model(source: str, **kwargs):
+    """A multimodal checkpoint with its vision tower, for an audit that reads images (``load_text_only_model``'s
+    attention, experts and recurrent-state settings). Marked ``VISION_AUDIT_MARK``."""
+    from transformers import AutoConfig, AutoModelForImageTextToText
+
+    if "torch_dtype" in kwargs and "dtype" not in kwargs:
+        kwargs["dtype"] = kwargs.pop("torch_dtype")
+    config = AutoConfig.from_pretrained(source, **_config_kwargs(kwargs))
+    text_config = getattr(config, "text_config", None)
+    if text_config is None:
+        raise ValueError(f"{source}: not a multimodal checkpoint (no text_config)")
+    if kwargs.get("attn_implementation") == "flash_attention_2" and (
+            max_head_dim(text_config) > FLASH_ATTN_MAX_HEAD_DIM
+            or not getattr(_causal_lm_class(text_config), "_supports_flash_attn", True)):
+        kwargs["attn_implementation"] = "sdpa"
+    fixed = FIXED_EXPERTS_IMPLEMENTATION.get(getattr(config, "model_type", None))
+    if fixed is not None and "experts_implementation" not in kwargs:
+        kwargs["experts_implementation"] = fixed
+    state = honour_recurrent_state_dtype if fp32_recurrent_state_enabled() else (lambda model: model)
+    model = state(mark_logit_softcap(AutoModelForImageTextToText.from_pretrained(source, **kwargs)))
+    setattr(model, VISION_AUDIT_MARK, True)
+    return model
+
+
 def load_text_generation_model(source: str, **kwargs):
     """Load the model class used for text-only generation/training/proofs.
 

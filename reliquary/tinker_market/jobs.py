@@ -96,6 +96,7 @@ class SampleJob:
     draw: dict | None = None       # the order's draw: {"kind", "t", "top_k", "top_p", "min_p"}; None = Gumbel-max at temperature
     draw_offset: int = 0           # the miner's forced draw starts at this model-token position (base_offset)
     rollout_start: int = 0         # sequence i draws rollout index rollout_start + i (a re-issued order slot)
+    images: tuple[str, ...] = ()   # the prompt's images (data URIs, prompt order): one collapsed pad run each
 
     def lease_view(self) -> dict:
         """What a miner needs to generate it."""
@@ -121,6 +122,8 @@ class SampleJob:
             view["rollout_start"] = self.rollout_start
         if self.order_id:
             view.update(order_id=self.order_id, job_class=self.job_class, episode_id=self.episode_id, turn=self.turn)
+        if self.images:
+            view["images"] = list(self.images)
         return view
 
 
@@ -352,7 +355,8 @@ class JobBoard:
             self._contact[miner] = self._clock() if now is None else now
 
     def lease(self, miner: str, *, max_jobs: int, adapters_held: Iterable[str] = (), free_tokens: int | None = None,
-              max_context: int | None = None) -> list[dict]:
+              max_context: int | None = None, max_images: int | None = None) -> list[dict]:
+        """``max_images``: the most images a prompt may hold for this miner's engine (None or 0: text jobs only)."""
         now = self._clock()
         self.note_contact(miner, now, heartbeat=free_tokens is not None)
         self.sweep(now)
@@ -360,6 +364,7 @@ class JobBoard:
         free = [j for j in self._jobs.values() if j.leased_by is None and miner not in j.refused_by]
         if max_context is not None:
             free = [j for j in free if len(j.prompt_tokens) + j.max_tokens <= max_context]
+        free = [j for j in free if len(j.images) <= int(max_images or 0)]
         if self.rank is not None:
             free = self.rank(free, miner, held, free_tokens)
         else:

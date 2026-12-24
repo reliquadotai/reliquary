@@ -174,7 +174,10 @@ class SampleCoalescer:
         self.input_tokens = 0            # prompt tokens sent so far, once per sample job
 
     async def sample(self, client, *, prompt, stop, max_tokens: int, temperature: float):
-        key = (id(client), tuple(prompt.to_ints()), repr(stop), int(max_tokens), float(temperature))
+        from reliquary.lora_rl.image_inputs import prompt_key
+
+        # an image prompt has no to_ints(): its key holds each image's digest
+        key = (id(client), prompt_key(prompt), repr(stop), int(max_tokens), float(temperature))
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         waiting = self._pending.setdefault(key, [])

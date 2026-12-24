@@ -26,6 +26,7 @@ from reliquary.validator.corpus_audit_protocol import (
     AUDIT_PROTOCOL_V2,
     AUDIT_PROTOCOL_V3,
     AUDIT_PROTOCOL_V4,
+    AUDIT_IMAGES,
     AUDIT_SPAN_DRAWS,
     ITEM_ERROR,
     AuditLease,
@@ -270,15 +271,25 @@ def calibrate_capacity(score: Callable[[list, int], Any], *, vocab: int, batch_t
     return sum(len(tokens) - prompt for tokens, prompt, *_ in rows) / elapsed
 
 
+IMAGES_ENV = "RELIQUARY_AUDIT_IMAGES"
+""""1": the executor loads the checkpoint with its vision tower and scores items whose prompts show images
+(``AUDIT_IMAGES``). Off: text only, as before."""
+
+
+def images_enabled(env=None) -> bool:
+    return (os.environ if env is None else env).get(IMAGES_ENV, "").strip() == "1"
+
+
 def load_public_model(model_id: str, revision: str, dtype: str = "bfloat16"):
     """The checkpoint from the public HF repo at the pinned revision, with no
     credential at all (``token=False``), on the pod's volume when it has one,
-    in ``dtype`` (its jobs' compute dtype, ``JobSpec.dtype``)."""
+    in ``dtype`` (its jobs' compute dtype, ``JobSpec.dtype``); with its vision tower
+    when ``IMAGES_ENV`` is on."""
     import torch
     from huggingface_hub import snapshot_download
 
     from reliquary.constants import ATTN_IMPLEMENTATION
-    from reliquary.shared.modeling import load_text_only_model
+    from reliquary.shared.modeling import load_text_only_model, load_vision_model
 
     cache_dir = _cache_dir()
     try:
@@ -288,9 +299,8 @@ def load_public_model(model_id: str, revision: str, dtype: str = "bfloat16"):
         _check_disk(model_id, revision, cache_dir)
         directory = snapshot_download(model_id, revision=revision, token=False, cache_dir=cache_dir)
     pin_kernel_configs()
-    return load_text_only_model(
-        directory, torch_dtype=getattr(torch, dtype), attn_implementation=ATTN_IMPLEMENTATION,
-    ).to("cuda").eval()
+    load = load_vision_model if images_enabled() else load_text_only_model
+    return load(directory, torch_dtype=getattr(torch, dtype), attn_implementation=ATTN_IMPLEMENTATION).to("cuda").eval()
 
 
 def weight_bytes(model) -> int | None:
@@ -375,6 +385,7 @@ class AuditExecutor(LeaseExecutor):
         # An older control refuses a protocol it does not know: the executor steps down, and offers all again later.
         self._draws = 2
         self._spans = True                      # a base market's executor tags its claims: it scores span draws
+        self._images = images_enabled()         # ... and, holding the vision tower, images
         self._draws_retry_at = 0.0
         # Completion tokens per second at full load (``calibrate_capacity``), per dtype measured.
         self._capacities: dict[str, float] = {}
@@ -645,11 +656,33 @@ class AuditExecutor(LeaseExecutor):
                                            batch_tokens=self._batch_tokens)
             return scores
 
+        def score_one(i):
+            """One item; with images, through the whole multimodal model (``corpus_audit.vision``)."""
+            if not i.images:
+                return wire(score([self._row(i)]))
+            from reliquary.shared.vision_inputs import commit_vision
+            from reliquary.validator.corpus_audit import vision
+
+            inputs = commit_vision({"tokens": list(i.tokens), "images": list(i.images)}, model,
+                                   device=next(model.parameters()).device)
+            with vision(inputs):
+                return wire(score([self._row(i)]))
+
         detach = self._attach_lora(model, items[0].adapter)
         try:
             replay = self._replay(model)
             if replay is None:
-                return wire(score([self._row(i) for i in items]))
+                if not any(i.images for i in items):
+                    return wire(score([self._row(i) for i in items]))
+                out = []
+                for i in items:          # a sequence with images is forwarded alone
+                    try:
+                        [scored] = score_one(i)
+                        out.append(scored)
+                    except Exception as exc:  # noqa: BLE001 - this item only
+                        logger.warning("audit executor: item with images not scored: %r", exc)
+                        out.append(_item_error(exc))
+                return out
             # One sequence per forward, under its own routing.
             from reliquary.moe.routing import decode_routing
 
@@ -663,7 +696,7 @@ class AuditExecutor(LeaseExecutor):
                         canonical = decode_routing(i.routing, shape, rows,
                                                    max_bytes=rows * shape.layers * shape.top_k)
                         replay.set(canonical, rows, i.prompt_len)
-                        [scored] = wire(score([self._row(i)]))
+                        [scored] = score_one(i)
                         if scored["status"] == "ok":
                             over, cells = replay.stats()
                             scored["routing"] = {"cells_over": over, "cells": cells}
@@ -763,6 +796,8 @@ class AuditExecutor(LeaseExecutor):
         base = [AUDIT_PROTOCOL, AUDIT_PROTOCOL_V2] if self._prefix == AUDIT_PREFIX else [AUDIT_PROTOCOL]
         draws = [AUDIT_PROTOCOL_V3, AUDIT_PROTOCOL_V4][:self._draws]
         spans = [AUDIT_SPAN_DRAWS] if self._base_market and self._spans and draws else []
+        if spans and self._images:
+            spans.append(AUDIT_IMAGES)
         if draws or self._prefix == AUDIT_PREFIX:
             # The eval control scores v1 (pairs), v3 (forced draws) and v4 (greedy forced draws).
             body["protocols"] = base + draws + spans
@@ -771,9 +806,11 @@ class AuditExecutor(LeaseExecutor):
             # A control that predates the span tag, v4 or v3 refuses it: claim without it, newest first (at last as
             # before v3: corpus v1+v2, eval no field), and offer it again later, so an upgraded control gets it
             # without a restart.
-            dropped = spans[0] if spans else draws[-1]
+            dropped = spans[-1] if spans else draws[-1]
             logger.warning("audit control at %s does not take %s; claiming without it", self._prefix, dropped)
-            if spans:
+            if dropped == AUDIT_IMAGES:
+                self._images = False
+            elif spans:
                 self._spans = False
             else:
                 self._draws -= 1
