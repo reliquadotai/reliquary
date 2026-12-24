@@ -30,7 +30,8 @@ def _spread(loaded):
     with torch.no_grad():
         for m in _routers(loaded):
             m.weight.mul_(20.0)      # random init logits are ~0.1 apart: spread them past the epsilon
-            m.norm_topk_prob = getattr(m, "norm_topk_prob", True)       # a Qwen3.5 router always renormalises
+            if not hasattr(transformers, "Qwen4MoeForConditionalGeneration"):
+                m.norm_topk_prob = True       # a Qwen3.5 router always renormalises
     return loaded
 
 
@@ -154,6 +155,32 @@ def test_stats_count_cells_over_the_epsilon(model):
         replay.set(_bottom(model), rows=len(IDS) - 1, prompt_len=PROMPT_LEN)
         _forward(model)
         assert replay.stats() == (completion_rows * layers, completion_rows * layers)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_only_the_completion_rows_are_counted(model, batched):
+    """The prompt rows claim the worst experts, the completion rows the model's own: counted one by one here."""
+    from reliquary.moe.replay import RouterReplay
+    from reliquary.validator.corpus_audit import batch_completion_hidden_states
+
+    layers, k = len(_routers(model)), _routers(model)[0].top_k
+    cut = (PROMPT_LEN - 1) * layers * k
+    mixed = _bottom(model)[:cut] + _own(model)[1][cut:]
+    with RouterReplay(model, inv_epsilon=EPS) as replay:
+        if batched:
+            replay.set_many([(IDS, mixed, len(IDS) - 1, PROMPT_LEN)])
+        else:
+            replay.set(mixed, rows=len(IDS) - 1, prompt_len=PROMPT_LEN)
+        _, seen = _captured(model, IDS, lambda m, ids: batch_completion_hidden_states(m, [(ids, PROMPT_LEN)]))
+        got = replay.stats_of(0) if batched else replay.stats()
+    claim = torch.frombuffer(bytearray(mixed), dtype=torch.uint8).reshape(-1, layers, k).long()
+    over = 0
+    for layer, (logits, _) in enumerate(seen):
+        for row in range(PROMPT_LEN - 1, len(IDS) - 1):
+            claimed, values = set(claim[row, layer].tolist()), logits[row].tolist()
+            best = max(v for expert, v in enumerate(values) if expert not in claimed)
+            over += best - min(values[expert] for expert in claimed) > EPS
+    assert got == (over, (len(IDS) - PROMPT_LEN) * layers)
 
 
 def test_rows_past_the_claim_use_the_models_top_k(model):

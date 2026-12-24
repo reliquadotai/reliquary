@@ -100,6 +100,7 @@ def validate_adapter(adapter_dir: Path, *, family: Family, base_shapes: Mapping[
         raise AdapterRefused("not a LoRA adapter")
 
     targets: set[str] = set()
+    named: set[str] = set()
     for module in sorted(shapes):
         suffix = next((t for t in allowed if module.endswith("." + t)), None)
         if suffix is None:
@@ -107,6 +108,9 @@ def validate_adapter(adapter_dir: Path, *, family: Family, base_shapes: Mapping[
         base = base_name(module, base_shapes)
         if base is None:
             raise AdapterRefused(f"unknown module: {module}")
+        if base in named:           # one layer under both its names: an auditor would add both, an engine maybe one
+            raise AdapterRefused("duplicate tensor names")
+        named.add(base)
         pair = shapes[module]
         out, inp = base_shapes[base]
         if pair.get("A") != (rank, inp) or pair.get("B") != (out, rank):

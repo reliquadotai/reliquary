@@ -48,6 +48,15 @@ def test_vl_prefix_mapping(tmp_path, family):
     assert validate_adapter(make(tmp_path), family=family, base_shapes=shapes).rank == 4
 
 
+def test_refuses_a_layer_under_both_its_names(tmp_path, family):
+    whole = build_adapter(SHAPES, TARGETS, 4, 1, 0.1)
+    text = {k.replace("model.language_model.", "model."): v.clone() for k, v in whole.items()}
+    write_adapter(tmp_path / "text", text, rank=4, alpha=8, targets=TARGETS, base_model="x")
+    write_adapter(tmp_path / "both", {**whole, **text}, rank=4, alpha=8, targets=TARGETS, base_model="x")
+    assert validate_adapter(tmp_path / "text", family=family, base_shapes=SHAPES).rank == 4
+    assert refused(tmp_path / "both", family) == "duplicate tensor names"
+
+
 def test_refuses_disallowed_target_naming_it(tmp_path, family):
     d = make(tmp_path, targets=TARGETS + ("input_mix_weight_up",))
     assert refused(d, family) == f"module not allowed: {L}mlp_hyper_connection.input_mix_weight_up"
