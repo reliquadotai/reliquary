@@ -386,3 +386,24 @@ def test_a_failed_verdict_read_raises_after_the_others_finish():
 
     assert asyncio.run(settle()) == 0
     assert records.state == {}
+
+
+def test_a_verdict_stored_during_the_listing_never_misses_its_period():
+    # The base market flushes its outbox beside the settle pass: a verdict leaves "pending" as it is stored.
+    pending = {"at": 20.0}
+
+    class Racing(_Records):
+        async def list_verdict_ids(self, job_id):
+            listed = await super().list_verdict_ids(job_id)
+            if pending["at"] is not None:
+                self.verdicts[_id(2)] = _v("b", 100, at=20.0)
+                pending["at"] = None
+            return listed
+
+    records, archives = Racing({_id(1): _v("a", 100)}), _Archives()
+    settler = _settler(records, archives, lambda: CLOSED(0), fed=False)      # lists on every pass, as the market does
+    settler._oldest_pending = lambda: pending["at"]
+    assert asyncio.run(settler.settle_once()) is None, "period 0 still had a verdict pending"
+    assert asyncio.run(settler.settle_once()) == 0
+    assert sorted(records.state["settled"]) == [_id(1), _id(2)]
+    assert records.state["totals"]["verdicts"] == 2
