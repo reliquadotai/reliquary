@@ -132,8 +132,9 @@ def test_a_first_node_that_does_not_answer_leaves_the_second_to_be_read(monkeypa
 @pytest.mark.parametrize("second, why", [
     (_Node(fails=ConnectionError(f"refused at {SECOND}, key {KEY}")),
      "could not be read (ConnectionError: refused at <the second archive node>, key <key>)"),
-    # The chain itself stopped: the second node is no better.
-    (_Node(age=12_300), "has a last final block 205 min old"),
+    # The chain itself stopped: the second node is no better. It is one second older here, because these nodes date
+    # their block as they answer: with equal ages, the one that takes longer to answer would look newer.
+    (_Node(age=12_301), "has a last final block 205 min old"),
 ])
 def test_a_late_first_node_is_still_read_when_the_second_is_no_better(monkeypatch, second, why):
     first = _Node(age=12_300)
