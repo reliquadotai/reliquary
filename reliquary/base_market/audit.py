@@ -256,6 +256,10 @@ class AuditCoordinator:
         """Whether a submission is held here or already decided."""
         return sid in self._items or sid in self._done
 
+    def holds_order(self, order_id: str) -> bool:
+        """Whether anything of an order is still to be judged or settled here."""
+        return any(item["order"] == order_id for item in self._items.values())
+
     def deliver_episode(self, order_id: str, sid: str, item: dict) -> None:
         """An episode to decide (``EpisodeSource.audit_item``'s shape). A submission already known is ignored."""
         if self.holds(sid):

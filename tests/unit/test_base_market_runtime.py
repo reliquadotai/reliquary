@@ -662,9 +662,83 @@ def test_a_retired_orders_counts_are_final_before_its_last_period_is_paid(tmp_pa
     settler.open_periods = {}
     doc = m.job_status("o1")
     assert (doc["state"], doc["verified_tokens"]) == ("drained", 70)
-    settler.open_periods, settler.totals = {"24300": row}, {"verdicts": 2, "passed": 2, "verified_tokens": 40}
-    source.episodic = True
-    assert m.job_status("o1")["counts_complete"] is False, "an episode order waits for the settlement"
+
+
+def _episode_market(tmp_path, settle):
+    """A market with one retired agentic order ``o1``: 3 episodes judged, their turns' pay in an open period."""
+    from types import SimpleNamespace
+
+    counts = {"prompts_full": 2, "prompts_complete": 2, "prompts_exhausted": 0, "submissions_accepted": 3,
+              "audited": 3, "passed": 2, "complete": True}
+    source = SimpleNamespace(job=SimpleNamespace(prompts={0: [1], 1: [2]}), status_counts=lambda: dict(counts),
+                             quiet=lambda: True, episodic=True, on_job_failed=lambda job, reason: None)
+    settler = SimpleNamespace(set_max_price=lambda v: None, settle_once=settle, observe=lambda sid, doc: None,
+                              open_periods=None, open_periods_at=None, settled_count=10,
+                              totals={"verdicts": 10, "passed": 10, "verified_tokens": 400, "complete": True})
+    pay = SimpleNamespace(settler=settler, update=lambda task: None, stop_reason=lambda now: None, records=None,
+                          job_id="o1")
+
+    async def read_tasks():
+        return {"o1": _task("o1", active=False)}
+
+    m = BaseMarket(MODEL, REV, state_dir=tmp_path, read_tasks=read_tasks,
+                   make_order=lambda task: OrderRuntime(task=task, auth=_auth("x"), pay=pay, kind="order",
+                                                        source=source),
+                   factors=F, vocab_size=100, ceiling_usd=0.50, usd_per_alpha=2.0, miner_alpha_per_period=100.0,
+                   pay_mode="on", family=None)
+    asyncio.run(m.refresh())
+    return m, settler
+
+
+def _counting(settler_of, passes):
+    async def settle():
+        passes.append(1)
+        settler_of().open_periods = {"24300": {"verdicts": 30, "passed": 28, "verified_tokens": 500}}
+        settler_of().open_periods_at = float(len(passes))
+    return settle
+
+
+def test_an_agentic_orders_counts_are_final_before_its_last_period_is_paid(tmp_path):
+    m, settler = _episode_market(tmp_path, _counting(lambda: settler, []))
+    assert m.job_status("o1")["counts_complete"] is False, "no settle pass counted its open periods yet"
+    asyncio.run(m.settle_once())
+    doc = m.job_status("o1")
+    assert (doc["state"], doc["counts_complete"], doc["audited"], doc["passed"], doc["verified_tokens"]) == (
+        "retired", True, 3, 2, 900), "per episode, its tokens the turns'"
+    m._observer("o1", m.orders["o1"])("s1", {})             # a turn's pay document written since
+    assert m.job_status("o1")["counts_complete"] is False
+    asyncio.run(m.settle_once())
+    assert m.job_status("o1")["counts_complete"] is True
+
+
+def test_an_agentic_orders_counts_are_not_read_during_or_after_a_broken_settle_pass(tmp_path):
+    passes, seen = [], []
+
+    async def settle():
+        seen.append(m.job_status("o1")["counts_complete"])
+        await _counting(lambda: settler, passes)()
+        if len(passes) == 2:
+            raise RuntimeError("store down after a payment")
+
+    m, settler = _episode_market(tmp_path, settle)
+    asyncio.run(m.settle_once())
+    assert m.job_status("o1")["counts_complete"] is True
+    asyncio.run(m.settle_once())
+    assert m.job_status("o1")["counts_complete"] is False, "a period may be both paid and still open"
+    asyncio.run(m.settle_once())
+    assert seen == [False, False, False] and m.job_status("o1")["counts_complete"] is True
+
+
+def test_an_agentic_order_waits_for_the_turns_the_audit_still_holds(tmp_path):
+    from types import SimpleNamespace
+
+    m, settler = _episode_market(tmp_path, _counting(lambda: settler, []))
+    asyncio.run(m.settle_once())
+    held = {"o1"}
+    m.audit = SimpleNamespace(holds_order=lambda order: order in held)
+    assert m.job_status("o1")["counts_complete"] is False, "an abandoned episode's turns are still to be paid"
+    held.clear()
+    assert m.job_status("o1")["counts_complete"] is True
 
 
 def test_an_orders_board_slots_refill_apart_from_the_upkeep(tmp_path):

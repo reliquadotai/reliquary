@@ -200,11 +200,11 @@ async def stored_job_counts(records: Any, job_id: str, *, with_final: bool = Fal
     quiet = (unaudited == 0 and pending_records == 0
              and before_etag == after_etag and before == after)
     drained = quiet and unsettled == 0 and pending is None
-    final = drained or (with_final and quiet and job is not None and await final_records(
-        records, job, after, verdicts, verdict_passed))
     # A market episode job's verdicts also hold its turns' pay documents (no submission of their own): settled and
     # drained with the rest, reported as the submissions' verdicts only.
-    market_episodes = job is not None and getattr(job, "episode", None) is not None and getattr(job, "market", None)
+    market_episodes = _market_episodes(job)
+    final = drained or (with_final and quiet and job is not None and await final_records(
+        records, job, after, verdicts & submissions if market_episodes else verdicts, verdict_passed))
     return {
         "submissions": len(submissions), "verdicts": len(verdicts & submissions if market_episodes else verdicts),
         "unaudited": unaudited,
@@ -218,20 +218,26 @@ async def stored_job_counts(records: Any, job_id: str, *, with_final: bool = Fal
     }
 
 
+def _market_episodes(job: Any) -> bool:
+    return bool(getattr(job, "episode", None) is not None and getattr(job, "market", None))
+
+
 async def final_records(records: Any, job: Any, ledgers: Mapping, verdict_ids: Iterable[str],
                         verdict_passed: dict[str, bool] | None = None) -> bool:
-    """Whether a quiet single-turn eval or forced-draw job (every submission
-    audited, no record pending, ledgers unchanged across the read) is final:
-    no prompt still open, and every failed verdict recorded in the ledgers (the
-    auditor writes the verdict, then reopens its slot). Any other job is final
-    once drained: an episode's grade may still change, and a job retired
-    before it filled may still take a submission it admitted."""
+    """Whether a quiet eval or forced-draw job (every submission audited, no
+    record pending, ledgers unchanged across the read) is final: no prompt
+    still open, and every failed verdict recorded in the ledgers (the auditor
+    writes the verdict, then reopens its slot). A market's episode job also
+    needs every passing episode graded: that grade is read from its signed
+    transcript, once. Any other job is final once drained: another episode
+    job's grade may still change, and a job retired before it filled may still
+    take a submission it admitted."""
     from reliquary.corpus.eval_draw import has_draw
     from reliquary.corpus.slots import _failure_id
     from reliquary.eval.prompt_source import is_eval_source
     from reliquary.validator.corpus_service import rebuild_ledgers
 
-    if getattr(job, "episode", None) is not None:
+    if getattr(job, "episode", None) is not None and not _market_episodes(job):
         return False
     if not (is_eval_source(getattr(job, "prompt_source", "")) or has_draw(job)):
         return False
@@ -248,7 +254,12 @@ async def final_records(records: Any, job: Any, ledgers: Mapping, verdict_ids: I
                 return False  # listed before it was readable
             cache[sid] = bool(verdict.get("passed"))
     recorded = {_failure_id(entry) for ids in slots.failed_snapshot().values() for entry in ids}
-    return all(cache[sid] or sid[:12] in recorded for sid in verdict_ids)
+    if not all(cache[sid] or sid[:12] in recorded for sid in verdict_ids):
+        return False
+    if not _market_episodes(job):
+        return True
+    graded = set(await records.list_grade_ids(job.job_id))
+    return all(sid in graded for sid in verdict_ids if cache[sid])
 
 
 __all__ = [
